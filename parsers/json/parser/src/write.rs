@@ -83,21 +83,23 @@ pub fn write_to<T: Write<Json> + ?Sized>(value: &T, mut sink: impl std::io::Writ
 pub fn write_pretty<T: Write<Json> + ?Sized>(value: &T, indent: &str) -> Result<String, Error> {
     let compact = write(value)?;
     let mut out = String::with_capacity(compact.len() * 2);
-    pretty_into(&compact, indent, &mut out);
+    pretty_into(&compact, indent, &mut out)?;
     Ok(out)
 }
 
 /// JSON text laid out as [`write_pretty`] lays out a value: `text` is
 /// held to be JSON, as what [`write`](fn@write) gives is, and the whitespace
 /// between its tokens is replaced. A string's bytes are kept as they
-/// are.
-pub fn pretty(text: &str, indent: &str) -> String {
+/// are. Nesting past the readers' depth limit is refused as they refuse
+/// it: each level is an indent more on every line inside it.
+pub fn pretty(text: &str, indent: &str) -> Result<String, Error> {
     let mut out = String::with_capacity(text.len() * 2);
-    pretty_into(text, indent, &mut out);
-    out
+    pretty_into(text, indent, &mut out)?;
+    Ok(out)
 }
 
-fn pretty_into(text: &str, indent: &str, out: &mut String) {
+fn pretty_into(text: &str, indent: &str, out: &mut String) -> Result<(), Error> {
+    let max = <Json as crate::Format>::LIMITS.depth;
     let bytes = text.as_bytes();
     let mut depth = 0usize;
     let newline = |out: &mut String, depth: usize| {
@@ -137,6 +139,9 @@ fn pretty_into(text: &str, indent: &str, out: &mut String) {
                     run = i;
                     continue;
                 }
+                if depth == max {
+                    return Err(Error::limit(i, "nesting", max));
+                }
                 depth += 1;
                 newline(out, depth);
                 run = i + 1;
@@ -162,6 +167,7 @@ fn pretty_into(text: &str, indent: &str, out: &mut String) {
         i += 1;
     }
     out.push_str(&text[run..]);
+    Ok(())
 }
 
 macro_rules! write_int {

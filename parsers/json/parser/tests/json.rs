@@ -181,6 +181,19 @@ fn ast_path_holds_to_the_nesting_limit() {
         .unwrap();
 }
 
+/// `pretty` lays text out no deeper than the readers read: an indent a
+/// level made 16,000 opening brackets into 16,000 lines of up to 16,000
+/// indents each.
+#[test]
+fn pretty_holds_to_the_nesting_limit() {
+    let max = <parso_json::Json as parso_json::Format>::LIMITS.depth;
+    assert!(parso_json::pretty(&"[".repeat(max), "  ").is_ok());
+    for n in [1_000, 4_000, 16_000] {
+        let err = parso_json::pretty(&"[".repeat(n), "  ").unwrap_err();
+        assert_eq!(err.to_string(), format!("nesting past the limit of {max} at byte {max}"));
+    }
+}
+
 #[test]
 fn serialization_rejects_non_json() {
     assert!(json().to_string(&f64::NAN).is_err());

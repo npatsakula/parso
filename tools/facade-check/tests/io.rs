@@ -203,7 +203,7 @@ fn json_is_laid_out_as_serde_json_lays_it_out() {
     // Text laid out again, its strings as they were.
     let text = r#" { "a" : [ 1 , { } , "x, [y]: \"z\"" ] , "b":{"c":null} } "#;
     assert_eq!(
-        parso::json::pretty(text, "  "),
+        parso::json::pretty(text, "  ").unwrap(),
         "{\n  \"a\": [\n    1,\n    {},\n    \"x, [y]: \\\"z\\\"\"\n  ],\n  \"b\": {\n    \"c\": null\n  }\n}"
     );
     assert_eq!(parso::json::write_pretty(&7u8, "  ").unwrap(), "7");
