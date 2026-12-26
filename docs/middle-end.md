@@ -225,3 +225,55 @@ terminal graph × merged automaton; a wrong-but-existing pairing
 like `terminal 't' = False` is C2/C3 land), the ReadJson derive's
 baked kind literals (behavior-neutral const swap), and parso-xml's
 migration (same four hand copies there).
+
+## The source protocol to core (2026-11-02)
+
+The pull protocol — `next_tok` → 12-byte `Tok`, `TK_END` + sticky
+error, the register contract — moved from parso-json to
+`parso_core::source`, with the ONE error touchpoint (`take_sticky`)
+as a type parameter: json binds it as a local alias trait
+blanket-implemented over `TokSource<'i, Error>` (`type` aliases cannot
+serve in bound/impl position — e0404, the plan's named fallback), xml
+binds its own at the same trait. The generic sources followed:
+`ScanSource<Sc>` (the fused cursor's core — ws skip, one `scan_one`
+per pull) ungated, `MaskSource<Sc>` (the lazy mask tier) under `simd`,
+each format contributing only a binding: the facts cache, the error
+mapping at the sticky boundary, the maintained path. The receipt for
+the move: `mask-tokens` **−19.1%** — the json binding had been reading
+its `OnceLock<Option<BridgeFacts>>` on EVERY pull; the core stores the
+`&'static` facts it was built with. `fused-native` −6.1%, nothing
+regressed.
+
+The mask license became DATA — and the data had been unsound:
+`quote_pairs` took `d.open[0]` whatever the opener's length (xml's
+Comment/Cdata/PI would all register `<` as a quote byte) and never
+looked at the body. `mask_pairs()` now licenses a delimited token iff
+the span the masks would draw IS the span the DFA draws: single-byte
+same-byte open/close, a real escape mark (the kernel's `0`
+none-sentinel forbids escapeless pairs), the PLAIN body with needles
+exactly `{quote, escape}` (every other byte munches — xml's AttrDq
+also excludes `<`, `>`, `&`, so a mask span would cross bytes the
+scanner rejects AT SCAN, unseen by any read path), and quote-byte
+exclusivity (no maximal-munch competitor). Seven license tests pin the
+acceptance and the rejections. Consequence, by proof not hope: xml
+holds NO license — its mask tier is honestly degenerate (the
+pure-structural marks `=`/`>` over the compiled core).
+
+xml gained the token tier the protocol exists for: `EventCursor`
+walks any `TokSource` instead of owning a batch producer — `peek`/
+`consume` over a pushback buffer replaced the two lookahead sites
+(the `text_run` verbatim probe's peeked-but-unconsumed violations
+become the build loop's first pull), `BatchSource` keeps the receipts'
+winner as the default, `new_scan` exposes the early-exit tier (a
+batch lexes the whole document even when the consumer stops at the
+first match; pulls stop when the walk stops), and the token-tier
+differential races every source against the emitted scanner itself —
+kinds, spans, verdicts — over DOCS + TRAPS + the deser-xml fixtures.
+The events/dom/typed before/after receipt is deferred with a recorded
+reason: the only run sat on a loaded machine and moved the untouched
+quick-xml control with it (BENCHMARKS.md has the story).
+
+Recorded non-goals: the streaming tier keeps `scan_step` (window
+carry is orthogonal to the source trait), and `PathFrames` stays
+json-side (xml's errors carry offsets, not paths; a format that wants
+maintained paths moves it with a consumer).

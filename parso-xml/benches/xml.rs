@@ -361,6 +361,31 @@ fn bench_xml(c: &mut Criterion) {
     group.bench_function("lex-emitted", |b| {
         b.iter(|| parso_xml::xmllex::lex(black_box(&text)).unwrap().len())
     });
+    // The token-tier pulls (rung 3/4): the compiled scan core, one
+    // scan_one per token, and the degenerate mask tier over it (no
+    // licensed pairs — the pure-structural marks only). The batch's
+    // number is `lex-emitted` itself.
+    group.bench_function("scan-tokens", |b| {
+        use parso_core::source::{ScanSource, TokSource};
+        b.iter(|| {
+            let mut s = ScanSource::<parso_xml::xmllex::XmlLex>::new(
+                black_box(&text),
+            );
+            let mut n = 0usize;
+            while !s.next_tok().is_end() {
+                n += 1;
+            }
+            n
+        })
+    });
+    #[cfg(feature = "simd")]
+    group.bench_function("mask-tokens", |b| {
+        b.iter(|| {
+            parso_xml::MaskSource::new(black_box(&text))
+                .unwrap()
+                .count()
+        })
+    });
     group.bench_function("structural", |b| {
         b.iter(|| {
             parso_xml::xmllex::structural(black_box(&text))

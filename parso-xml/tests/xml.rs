@@ -1169,5 +1169,16 @@ fn token_sources_agree_with_the_scanner() {
             scan, r,
             "the pull core must equal the scanner: {d}"
         );
+        // The mask tier (degenerate for xml — no licensed pairs, the
+        // pure-structural marks over the compiled core) must stream
+        // identically too.
+        #[cfg(feature = "simd")]
+        {
+            let mask = stream(parso_xml::MaskSource::new(d).unwrap());
+            assert_eq!(
+                mask, r,
+                "the mask source must equal the scanner: {d}"
+            );
+        }
     }
 }

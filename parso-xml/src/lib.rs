@@ -117,8 +117,12 @@ use parso_macros::grammar;
 use parso_macros::lexer;
 
 mod source;
+#[cfg(feature = "simd")]
+mod simd_source;
 mod stream;
 mod typed;
+#[cfg(feature = "simd")]
+pub use simd_source::MaskSource;
 pub use source::{BatchSource, ScanTokSource};
 pub use stream::{EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed};
