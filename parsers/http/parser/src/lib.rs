@@ -38,7 +38,7 @@
 //!
 //! A read gives the head and how many bytes it took, the body being
 //! what follows; [`Prefix::Needed`] where the bytes end before the head
-//! does, to be asked again when more have come ([`Buffered`]); an error
+//! does, to be asked again when more have come ([`buffered`]); an error
 //! where the bytes that are there are no head, said at the byte that
 //! can be in no line of one, or at the end of a line that is not the
 //! one due. Nothing is kept between two reads and nothing is copied: a
@@ -102,7 +102,8 @@ mod status;
 pub use body::BodyKind;
 pub use chunked::{ChunkLimits, Chunked, Extensions, Piece};
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::stream::{Buffered, Prefix};
+pub use head::{ends, ends_with};
+pub use parso_core::stream::{Buffered, Ends, Prefix};
 pub use status::Status;
 
 /// A header: its name, and its value with the spaces around it left
@@ -251,6 +252,13 @@ impl Parser {
             Profile::Lenient => head::lenient::response(input, &self.limits),
         }
     }
+}
+
+/// `source`'s bytes kept until heads are read of them, each head's end
+/// found by [`ends`] as they come: a head is read once, when it is
+/// whole, and not again at each read of the source.
+pub fn buffered<R>(source: R) -> Buffered<R> {
+    Buffered::new(source).with_ends(ends())
 }
 
 /// Reads a request's head off the front of `input`, strictly, under

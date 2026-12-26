@@ -52,6 +52,62 @@ pub(crate) fn bounded<T>(read: Prefix<T>, input: &[u8], limits: &HeadLimits) -> 
     }
 }
 
+/// Where a head ends, its bytes scanned once as they come: an empty
+/// line after the first, or a line of spaces right after it (a
+/// lenient head of no header). Past a limit, or at a line of spaces
+/// before the first, the head is said to end, for the read to say why.
+struct HeadEnds {
+    limits: HeadLimits,
+    /// The bytes scanned, where the line being scanned begins, and the
+    /// lines so far that are no fold.
+    scanned: usize,
+    line_start: usize,
+    lines: usize,
+}
+
+impl crate::Ends for HeadEnds {
+    fn walk(&mut self, bytes: &[u8]) -> Result<Prefix<()>> {
+        while let Some(at) = bytes[self.scanned..].iter().position(|&b| b == b'\n') {
+            let (start, end) = (self.line_start, self.scanned + at + 1);
+            (self.scanned, self.line_start) = (end, end);
+            let line = &bytes[start..end];
+            let spaces = line.iter().all(|b| b" \t\r\n".contains(b));
+            match (self.lines, spaces) {
+                (0, true) if line.len() <= 2 => continue,
+                (_, true) if line.len() <= 2 || self.lines < 2 => return Ok(Prefix::Value((), end)),
+                _ if line.len() > self.limits.line => return Ok(Prefix::Value((), end)),
+                _ => self.lines += usize::from(self.lines == 0 || !matches!(line[0], b' ' | b'\t')),
+            }
+            if self.lines > self.limits.headers + 1 {
+                return Ok(Prefix::Value((), end));
+            }
+        }
+        self.scanned = bytes.len();
+        match bytes.len() > self.limits.head || bytes.len() - self.line_start > self.limits.line {
+            true => Ok(Prefix::Value((), bytes.len())),
+            false => Ok(Prefix::Needed(bytes.len() + 1)),
+        }
+    }
+
+    fn clear(&mut self) {
+        (self.scanned, self.line_start, self.lines) = (0, 0, 0);
+    }
+}
+
+/// What says where a head ends as its bytes come, under `limits`, for
+/// [`Buffered::with_ends`](crate::Buffered::with_ends): a head is then
+/// read once, when it is whole or past a limit, however slowly its
+/// bytes come; a [`Parser`](crate::Parser)'s, of its limits.
+pub fn ends_with(limits: HeadLimits) -> impl crate::Ends + Send {
+    HeadEnds { limits, scanned: 0, line_start: 0, lines: 0 }
+}
+
+/// [`ends_with`] under [`HeadLimits::DEFAULT`], [`request`](crate::request)'s
+/// and [`response`](crate::response)'s.
+pub fn ends() -> impl crate::Ends + Send {
+    ends_with(HeadLimits::DEFAULT)
+}
+
 /// A line read whole, held to `line`.
 #[inline]
 pub(crate) fn line_within(start: usize, len: usize, limits: &HeadLimits) -> Result<()> {

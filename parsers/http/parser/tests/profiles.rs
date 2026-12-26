@@ -170,3 +170,48 @@ fn a_folded_header_is_held_to_the_line_limit() {
     let (head, _) = LENIENT.response(b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n").unwrap().value().unwrap();
     assert_eq!(head.headers[0].value, b"a\r\n b");
 }
+
+/// A source that gives its bytes cut at `cut`, then a byte a read when
+/// `cut` is 0.
+struct Cut<'a>(&'a [u8], usize);
+
+impl std::io::Read for Cut<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.len().min(buf.len()).min(if self.1 == 0 { 1 } else { std::mem::take(&mut self.1) });
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
+/// A head that comes in two pieces, cut anywhere, or a byte a read, is
+/// read by `buffered` as it is read whole, under each profile: a head
+/// and its length, or the same error.
+#[test]
+fn every_cut_of_a_head_agrees_with_a_whole_read() {
+    let heads: [(&[u8], bool); 9] = [
+        (b"GET /a HTTP/1.1\r\nHost: a\r\nX: 1\r\n\r\nbody", true),
+        (b"\r\n\r\nGET / HTTP/1.1\r\n\r\n", true),
+        (b"GET / HTTP/1.1\nHost: a\n\nbody", true),
+        (b"GET / HTTP/1.1\r\nHost a\r\n\r\n", true),
+        (b"GET / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", true),
+        (b"HTTP/1.1 200 OK\r\nServer:\tx\r\n \ty\r\n\r\nbody", false),
+        (b"HTTP/1.1 200 OK\r\n  \r\nbody", false),
+        (b"HTTP/1.1 200 OK\r\n\n\r\n", false),
+        (b"HTTP/1.1 204\r\nA: b\r\n\r\n", false),
+    ];
+    for parser in [STRICT, COMPATIBLE, LENIENT] {
+        let read = |b: &[u8], request: bool| match request {
+            true => parser.request(b).map(|p| p.map(|h| format!("{h:?}"))),
+            false => parser.response(b).map(|p| p.map(|h| format!("{h:?}"))),
+        };
+        for (bytes, request) in heads {
+            let whole = read(bytes, request).map(|p| p.value().map(|(h, _)| h)).map_err(|e| e.to_string());
+            for cut in 0..bytes.len() {
+                let mut stream = parso_http::Buffered::new(Cut(bytes, cut)).with_ends(parso_http::ends());
+                let got = stream.next(|b| read(b, request)).map_err(|e| e.to_string());
+                assert_eq!(got, whole, "{parser:?} {:?} cut at {cut}", String::from_utf8_lossy(bytes));
+            }
+        }
+    }
+}

@@ -194,3 +194,32 @@ fn der_name_display() {
         assert_eq!(name.to_string().len(), n + 3);
     });
 }
+
+/// A source that gives a byte a read.
+struct Trickle<'a>(&'a [u8]);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.len().min(buf.len()).min(1);
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
+/// A head of 4, 16 and 64 KiB that comes a byte a read is scanned for
+/// its end once and read once, the same `Request` as read whole.
+#[test]
+fn an_http_head_a_byte_at_a_time() {
+    linear("an http head a byte at a time", 4 << 10, |size| {
+        let mut head = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..60 {
+            head.extend(format!("X-{i:02}: {}\r\n", "v".repeat(size / 64 - 9)).bytes());
+        }
+        head.extend(b"\r\n");
+        assert!(head.len() <= size);
+        let whole = format!("{:?}", parso_http::request(&head).unwrap().value().unwrap().0);
+        let got = parso_http::buffered(Trickle(&head)).next(|b| Ok(parso_http::request(b)?.map(|r| format!("{r:?}"))));
+        assert_eq!(got.unwrap(), Some(whole));
+    });
+}
