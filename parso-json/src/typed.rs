@@ -1183,9 +1183,9 @@ impl<'i> ReadJson<'i> for f64 {
             );
             return Err(cur.error_here(msg));
         }
-        match cur.span_text(t).parse::<f64>() {
-            Ok(v) => Ok(v),
-            Err(_) => {
+        match crate::parse_f64(cur.span_text(t)) {
+            Some(v) => Ok(v),
+            None => {
                 let msg = format!("invalid number `{}`", cur.span_text(t));
                 Err(cur.error_here(msg))
             }

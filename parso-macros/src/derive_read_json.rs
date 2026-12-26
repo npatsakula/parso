@@ -1763,6 +1763,13 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32"
         | "i64" | "isize" | "f32" | "f64" => {
             let t = &seg.ident;
+            // An `f64` is read by the crate's own conversion, one pass over
+            // the digits where that is exact; every other number by `str`'s.
+            let parsed = if id == "f64" {
+                quote! { ::parso_json::parse_f64(cur.text_i(v)).ok_or(()) }
+            } else {
+                quote! { cur.text_i(v).parse::<#t>() }
+            };
             quote! {{
                 let v = cur.pull_raw();
                 if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::number))  {
@@ -1770,7 +1777,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                         cur.tok_err(v, "expected a number"),
                     );
                 }
-                match cur.text_i(v).parse::<#t>() {
+                match #parsed {
                     ::core::result::Result::Ok(x) => x,
                     ::core::result::Result::Err(_) => {
                         let m = ::std::format!(

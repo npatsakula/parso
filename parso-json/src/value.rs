@@ -103,7 +103,7 @@ impl Value<'_> {
     /// out-of-range magnitudes — matching `str::parse`).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Num(t) => t.as_str().parse::<f64>().ok(),
+            Value::Num(t) => crate::parse_f64(t.as_str()),
             _ => None,
         }
     }

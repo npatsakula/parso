@@ -813,3 +813,129 @@ fn writers_spell_as_the_lexer_reads() {
     }
     assert_eq!((sp::True, sp::False, sp::Null), ("true", "false", "null"));
 }
+
+/// A small generator for the two properties below.
+struct Lcg(u64);
+impl Lcg {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+}
+
+/// `parse_f64` is `str::parse` to the bit, on numbers in and out of the case it reads
+/// itself: digits up to and past nineteen, integers around 2^53, powers of ten around
+/// 22 either way, zeros in front and behind, and text that is no JSON number.
+#[test]
+fn floats_read_as_str_parse_reads_them() {
+    let same = |text: &str| {
+        let (ours, std) = (parso_json::parse_f64(text), text.parse::<f64>().ok());
+        assert_eq!(ours.map(f64::to_bits), std.map(f64::to_bits), "{text}: {ours:?} and {std:?}");
+    };
+    for text in [
+        "0", "-0", "0.0", "-0.0", "1", "-1", "9007199254740992", "9007199254740993", "9007199254740991",
+        "-9007199254740993", "1e22", "1e23", "1e-22", "1e-23", "9007199254740992e22", "9007199254740992e-22",
+        "0.1", "0.3", "2.5e-3", "1E5", "1e+5", "123456789012345678", "1234567890123456789", "12345678901234567890",
+        "0.000000000000000000001", "0.0000000000000000001", "1.7976931348623157e308", "1e309", "5e-324", "1e-400",
+        "4.35", "0.000001", "100000000000000000000000", "-65.613616999999977", "0.9999999999999999", "1e1000000",
+        "1e-1000000", "1e99999999999999999999", "0e99999999999999999999",
+        // What the lexer never hands over, and `str::parse` has its own word on.
+        "", "-", ".", ".5", "1.", "1e", "1e+", "+1", "01", "1.e3", "inf", "NaN", "1 ", " 1", "0x10", "1_0", "--1", "1e5.0",
+    ] {
+        same(text);
+    }
+    let mut r = Lcg(0xf10a7);
+    let mut exact = 0;
+    for _ in 0..400_000 {
+        let mut text = String::new();
+        if r.next(3) == 0 {
+            text.push('-');
+        }
+        // An integer part: zero, or digits with no zero in front.
+        let whole = [0, 1, 1, 2, 3, 5, 8, 15, 16, 17, 19, 20, 25][r.next(13)];
+        if whole == 0 {
+            text.push('0');
+        }
+        for d in 0..whole {
+            text.push((b'0' + if d == 0 { 1 + r.next(9) } else { r.next(10) } as u8) as char);
+        }
+        if r.next(4) != 0 {
+            text.push('.');
+            for _ in 0..r.next(8) {
+                text.push('0');
+            }
+            for _ in 0..1 + [0, 1, 2, 6, 11, 12, 15, 17, 22][r.next(9)] {
+                text.push((b'0' + r.next(10) as u8) as char);
+            }
+        }
+        if r.next(3) == 0 {
+            text.push(['e', 'E'][r.next(2)]);
+            text.push_str(["", "+", "-"][r.next(3)]);
+            text.push_str(&[0, 1, 5, 21, 22, 23, 40, 300, 330][r.next(9)].to_string());
+        }
+        same(&text);
+        let digits = text.bytes().take_while(|b| !matches!(b, b'e' | b'E')).filter(u8::is_ascii_digit).count();
+        exact += (digits <= 15) as usize;
+    }
+    // The generator did reach the case that is read here and the one that isn't.
+    assert!(exact > 100_000 && exact < 300_000, "{exact}");
+}
+
+/// A string body decodes as serde_json decodes it between quotes, or is refused where
+/// serde_json refuses it: plain runs of every length around the eight bytes looked at
+/// at once, every simple escape, `\u` with pairs, lone halves and bad digits, and
+/// escapes cut off by the end.
+#[test]
+fn string_bodies_decode_as_serde_json_decodes_them() {
+    let pieces = [
+        "a", "bc", "defghij", "klmnopqrs", "é", "日本", "😀", " ", "/",
+        "\\\"", "\\\\", "\\/", "\\b", "\\f", "\\n", "\\r", "\\t",
+        "\\u0041", "\\u00e9", "\\u65E5", "\\ud83d\\ude00", "\\uD83D\\uDE00", "\\u0000", "\\uffff",
+        // What is refused.
+        "\\ud83d", "\\ude00", "\\ud83d\\u0041", "\\ud83dx", "\\u12", "\\u12g4", "\\x", "\\", "\\u", "\\é", "\\U0041",
+    ];
+    let mut r = Lcg(0x57f1);
+    let (mut decoded, mut refused, mut borrowed) = (0, 0, 0);
+    for case in 0..200_000 {
+        let mut body = String::new();
+        let count = r.next(7);
+        for at in 0..count {
+            // Mostly what decodes, so that long bodies do.
+            let p = if r.next(40) == 0 { 24 + r.next(pieces.len() - 24) } else { r.next(24) };
+            // A backslash or a `\u` cut off is cut off by the end: before another piece
+            // it would take that piece's first byte for its own, and before `\"` leave a
+            // bare quote, which no body has.
+            if matches!(pieces[p], "\\" | "\\u" | "\\u12" | "\\ud83d") && at + 1 != count {
+                continue;
+            }
+            body.push_str(pieces[p]);
+        }
+        let ours = parso_json::unescape_value(&body);
+        let serde = serde_json::from_str::<String>(&format!("\"{body}\""));
+        match (ours, serde) {
+            (Ok(ours), Ok(serde)) => {
+                assert_eq!(*ours, serde, "case {case}: {body}");
+                assert_eq!(matches!(ours, std::borrow::Cow::Borrowed(_)), !body.contains('\\'), "case {case}: {body}");
+                borrowed += matches!(ours, std::borrow::Cow::Borrowed(_)) as usize;
+                decoded += 1;
+            }
+            (Err(_), Err(_)) => refused += 1,
+            (ours, serde) => panic!("case {case}: {body}: {ours:?} and {serde:?}"),
+        }
+    }
+    assert!(decoded > 100_000 && refused > 10_000 && borrowed > 5_000, "{decoded} {refused} {borrowed}");
+    // What a refusal says.
+    for (body, why) in [
+        ("a\\ud83d", "lone leading surrogate in \\u escape"),
+        ("a\\ud83dx", "lone leading surrogate in \\u escape"),
+        ("\\ud83d\\u0041", "invalid low surrogate in \\u escape"),
+        ("\\ude00", "lone trailing surrogate in \\u escape"),
+        ("\\u12g4", "invalid \\u escape"),
+        ("\\u12", "invalid \\u escape"),
+        ("\\x", "invalid escape in string"),
+        ("abc\\", "invalid escape in string"),
+        ("\\é", "invalid escape in string"),
+    ] {
+        assert_eq!(parso_json::unescape_value(body).unwrap_err().to_string(), why, "{body}");
+    }
+}

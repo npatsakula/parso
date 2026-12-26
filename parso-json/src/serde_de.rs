@@ -294,7 +294,7 @@ fn visit_num<'de, V: Visitor<'de>>(
             visitor.visit_i64(x)
         }
     } else {
-        visitor.visit_f64(t.parse::<f64>().unwrap_or(f64::NAN))
+        visitor.visit_f64(crate::parse_f64(t).unwrap_or(f64::NAN))
     }
 }
 

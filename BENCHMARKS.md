@@ -2365,3 +2365,90 @@ So the two walks stay two. What already holds them together is unchanged: one
 `syntax.rs` for what a token begins and for the DOCTYPE, the steps' types for the
 order inside a tag, `checks.rs` for what no grammar says, and the differential, which
 is what would catch them parting.
+
+## Numbers and escapes (2026-11-12, M4 Max, parso-plan-lab)
+
+Where the typed read stood against serde_json, one run: ahead by 11% to 16% on the
+documents of objects and plain strings, behind by 10% to 26% on the four of floats and
+by 16% on `twitterescaped`. This is what those two were made of and what was done.
+
+**What a float costs, alone.** `numstr` converts the number texts of a document,
+already found, best of 25 passes after 300 ms of work, nanoseconds a float; two runs:
+
+| document | digits | `str::parse` | `parse_f64` | fast-float2 | lexical-core |
+|---|---|---:|---:|---:|---:|
+| `canada` | 17 | 9.70, 10.54 | 10.55, 10.48 | 8.59, 8.49 | 8.05, 8.65 |
+| `numbers` | 12 | 6.67, 6.83 | 4.24, 4.27 | 5.29, 5.09 | 4.93, 5.06 |
+| `mesh` | 12 | 6.97, 7.24 | 4.07, 4.20 | 5.29, 5.18 | 5.15, 5.07 |
+| `mesh.pretty` | 17 | 8.59, 8.91 | 7.81, 7.91 | 6.12, 6.15 | 6.33, 6.10 |
+
+`parse_f64` is new: a number of at most seventeen bytes after its sign, whose digits
+are an integer of at most 2^53 and whose power of ten is at most 22 either way, is one
+multiplication or one division of two exact doubles, read in one pass with eight
+digits of the fraction at a time; every other number is `str::parse`'s. It is the
+fastest of the four on twelve digits. On seventeen it is `str::parse`, which is within
+a fifth of the two crates, so no other conversion would have bought much there, and
+none was written. The figures are with the exact case inlined; it was then put out of
+line, below.
+
+**What a float costs in a read.** `floatparts`, nanoseconds a float, best of 40:
+`scan` finds the tokens, `skipped` reads the document skipping every value, `kept`
+reads it into the document's vectors taking each number's token and converting
+nothing, `f64` converts.
+
+| | `scan` | `skipped` | `kept` | `f64` | serde_json | serde_json, `float_roundtrip` |
+|---|---:|---:|---:|---:|---:|---:|
+| `numbers`, 15.0 bytes a float | 5.73 | 7.01 | 8.49 | 14.94 | 10.69 | 12.49 |
+| `canada`, 20.3 bytes a float | 6.33 | 9.76 | 17.66 | 31.03 | 24.31 | 36.00 |
+
+(The last column and its `f64`, 14.80 and 29.27, are another build's run.) On
+`canada` eight of the thirty-one nanoseconds are the vectors, a `Vec<f64>` a point,
+and thirteen the conversion; read as `(f64, f64)` a point it is 21.88. serde_json is
+ahead there by not rounding: without `float_roundtrip` it reads 11,975 of `canada`'s
+111,080 floats to other bits than `str::parse` does, and with it none, at 36.00 to
+parso's 29 to 31. On `numbers` serde_json's default is right on all 10,001 and is
+still ahead, reading a number's digits once where parso finds the token and then
+reads it.
+
+**What an escape costs.** The body of every string with a backslash, `unescape`
+against itself before, nanoseconds a byte: `twitter` 0.737 to 0.286, where an escape
+is a `\"` or a `\n` in text, and `twitterescaped` 0.856 to 0.527, where the text is
+`\uXXXX` a character, 31,818 of them in 209,766 bytes. It went `char` by `char` and
+pushed each; it now copies what stands between two backslashes as one run, finds the
+next eight bytes at a time, and reads four hex digits through a table with one test.
+A plain string, the copy included: 16.08 to 14.39 ns on `twitterescaped`'s, 14.7 bytes
+each, of which the copy alone is 11.
+
+**The read.** `typed` against 5bfb6c5 by `ab.py --stages typed,serde-typed`, four
+layouts, 3 rounds of 15 passes, MB/s at the median layout, the base's spread, and
+serde_json in the same run:
+
+| document | 5bfb6c5 | now | | spread | serde_json | parso / serde |
+|---|---:|---:|---:|---:|---:|---:|
+| `twitter` | 1911 | 2029 | +6.2% | 2.2% | 1882 | 1.08 |
+| `twitterescaped` | 1132 | 1253 | +10.7% | 2.0% | 1321 | 0.95 |
+| `citm_catalog` | 1934 | 1954 | +1.0% | 5.2% | 1710 | 1.14 |
+| `canada` | 696 | 696 | +0.0% | 1.4% | 764 | 0.91 |
+| `numbers` | 836 | 948 | +13.3% | 0.5% | 1166 | 0.81 |
+| `mesh` | 838 | 919 | +9.6% | 2.2% | 955 | 0.96 |
+| `mesh.pretty` | 1326 | 1360 | +2.6% | 3.4% | 1460 | 0.93 |
+| `github_events` | 2252 | 2322 | +3.1% | 4.7% | 1966 | 1.18 |
+| `random` | 830 | 883 | +6.3% | 2.7% | 741 | 1.19 |
+
+The four float documents are from the run of the final form, the other five from the
+run before it, whose only difference is the next paragraph's and no float of theirs.
+serde_json moved −2.0% to +2.0% across the two.
+
+Two things cost `canada` and were found by it. With eighteen bytes let into the exact
+case whatever the first, it read 5.2% slower at a spread of 2.2%: half its numbers
+have no sign and are eighteen bytes of seventeen digits, and each ran the case to its
+end to be refused. With the sign counted out and the case inlined it was still −1.4%,
+−1.0% and −2.3% in three runs at spreads of 0.6%, 0.9% and 0.9%; out of line it is
++0.0%, for `numbers` at +13.3% where it had +15.3% and `mesh` at +9.6% where it had
++12.4%. Out of line is kept, none slower being the rule.
+
+What is left: `numbers` at 0.81 of serde_json and `canada` at 0.91 of a serde_json that doesn't round,
+both the price of finding a number and then reading it; a conversion in the scan's
+own pass is the rung that would take it and isn't this one. `twitterescaped` at
+0.95, where a `\u` still costs about three and a half nanoseconds, a
+`char` pushed each.

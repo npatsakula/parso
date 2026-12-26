@@ -606,63 +606,259 @@ const PLAIN: [Option<u8>; 128] = {
 
 /// Decodes a JSON string body (without quotes); returns a borrowed
 /// slice when there are no escapes, otherwise builds an owned string.
+///
+/// What stands between two backslashes is copied as one run, and an
+/// escape is read from the bytes: by `char`, with every plain one pushed
+/// on its own, the body of an escaped string decoded at 0.74 to 0.86 ns a
+/// byte, which was the whole of what `twitterescaped` read slower than
+/// `twitter` (BENCHMARKS.md, "Numbers and escapes").
 pub(crate) fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
-    if !raw.contains('\\') {
+    let bytes = raw.as_bytes();
+    let Some(mut i) = backslash(bytes, 0) else {
         return Ok(std::borrow::Cow::Borrowed(raw));
-    }
+    };
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+    out.push_str(&raw[..i]);
+    loop {
+        // `bytes[i]` is a backslash.
+        let Some(&e) = bytes.get(i + 1) else {
+            return Err(Error::custom("invalid escape in string"));
+        };
+        if e == b'u' {
+            let hi = hex4(bytes, i + 2)?;
+            i += 6;
+            let code = if (0xD800..0xDC00).contains(&hi) {
+                // Surrogate pair: expect a low surrogate next.
+                if !(bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u')) {
+                    return Err(Error::custom("lone leading surrogate in \\u escape"));
+                }
+                let lo = hex4(bytes, i + 2)?;
+                i += 6;
+                if !(0xDC00..0xE000).contains(&lo) {
+                    return Err(Error::custom("invalid low surrogate in \\u escape"));
+                }
+                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+            } else if (0xDC00..0xE000).contains(&hi) {
+                return Err(Error::custom("lone trailing surrogate in \\u escape"));
+            } else {
+                hi
+            };
+            out.push(char::from_u32(code).ok_or_else(|| Error::custom("invalid \\u escape"))?);
+        } else {
+            match PLAIN.get(e as usize).copied().flatten() {
+                Some(p) => out.push(p as char),
+                None => return Err(Error::custom("invalid escape in string")),
+            }
+            i += 2;
+        }
+        // Escapes come in runs, text written `\uXXXX` a character: the
+        // next one is looked for where it most often is before anywhere.
+        if bytes.get(i) == Some(&b'\\') {
             continue;
         }
-        match chars.next() {
-            Some(e) if (e as u32) < 128 => match PLAIN[e as usize] {
-                Some(p) => out.push(p as char),
-                None => match e {
-                    'u' => {
-                        let hi = hex4(&mut chars)?;
-                        let code = if (0xD800..0xDC00).contains(&hi) {
-                            // Surrogate pair: expect a low surrogate next.
-                            if !(chars.next() == Some('\\') && chars.next() == Some('u')) {
-                                return Err(Error::custom("lone leading surrogate in \\u escape"));
-                            }
-                            let lo = hex4(&mut chars)?;
-                            if !(0xDC00..0xE000).contains(&lo) {
-                                return Err(Error::custom("invalid low surrogate in \\u escape"));
-                            }
-                            0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                        } else if (0xDC00..0xE000).contains(&hi) {
-                            return Err(Error::custom("lone trailing surrogate in \\u escape"));
-                        } else {
-                            hi
-                        };
-                        out.push(
-                            char::from_u32(code)
-                                .ok_or_else(|| Error::custom("invalid \\u escape"))?,
-                        );
-                    }
-                    _ => return Err(Error::custom("invalid escape in string")),
-                },
-            },
-            Some(_) => return Err(Error::custom("invalid escape in string")),
-            None => return Err(Error::custom("invalid escape in string")),
+        // The run up to the next escape. Both ends are ASCII's, a
+        // backslash or what an escape ended with, so they are boundaries.
+        match backslash(bytes, i) {
+            Some(next) => {
+                out.push_str(&raw[i..next]);
+                i = next;
+            }
+            None => {
+                out.push_str(&raw[i..]);
+                return Ok(std::borrow::Cow::Owned(out));
+            }
         }
     }
-    Ok(std::borrow::Cow::Owned(out))
 }
 
-fn hex4(chars: &mut std::str::Chars<'_>) -> Result<u32> {
-    let mut v = 0u32;
-    for _ in 0..4 {
-        let d = chars
-            .next()
-            .and_then(|c| c.to_digit(16))
-            .ok_or_else(|| Error::custom("invalid \\u escape"))?;
-        v = v * 16 + d;
+/// Where the next backslash at or after `from` stands. Eight bytes at a
+/// time and then one: most strings are a dozen bytes with none, which a
+/// search set up for long haystacks spends longer starting than looking.
+#[inline]
+fn backslash(bytes: &[u8], from: usize) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut i = from;
+    while let Some(chunk) = bytes.get(i..i + 8) {
+        let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        let x = word ^ (ONES * b'\\' as u64);
+        let hit = x.wrapping_sub(ONES) & !x & HIGH;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
     }
-    Ok(v)
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The four hex digits of a `\u` escape at `at`.
+#[inline]
+fn hex4(bytes: &[u8], at: usize) -> Result<u32> {
+    let Some(&[a, b, c, d]) = bytes.get(at..at + 4).and_then(|four| <&[u8; 4]>::try_from(four).ok()) else {
+        return Err(Error::custom("invalid \\u escape"));
+    };
+    let (a, b, c, d) = (HEX[a as usize], HEX[b as usize], HEX[c as usize], HEX[d as usize]);
+    // 255 for a byte that is no digit, so one test for the four.
+    if (a | b | c | d) > 15 {
+        return Err(Error::custom("invalid \\u escape"));
+    }
+    Ok((a as u32) << 12 | (b as u32) << 8 | (c as u32) << 4 | d as u32)
+}
+
+/// A hex digit's value by its byte, 255 for a byte that is none.
+const HEX: [u8; 256] = {
+    let mut t = [255u8; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = match b as u8 {
+            b'0'..=b'9' => b as u8 - b'0',
+            b'a'..=b'f' => b as u8 - b'a' + 10,
+            b'A'..=b'F' => b as u8 - b'A' + 10,
+            _ => 255,
+        };
+        b += 1;
+    }
+    t
+};
+
+/// A JSON number's text as an `f64`, correctly rounded: `None` only for
+/// text `str::parse` refuses too, which the lexer's `Num` never is.
+///
+/// A number of at most seventeen bytes after its sign whose digits are an integer of at
+/// most 2^53 and whose power of ten is at most 22 either way is exact in
+/// one multiplication or one division, both operands being exact and the
+/// operation rounding once (Clinger's case); it is read here in one pass
+/// over the digits. Every other number goes to `str::parse`, which is
+/// also right and reads the text again from its start.
+#[inline]
+pub fn parse_f64(text: &str) -> Option<f64> {
+    // Seventeen digits are past 2^53 but for the few that begin with
+    // zeros, and a text of more than seventeen bytes after its sign has
+    // them unless it has an exponent, which is as rare: it isn't looked
+    // at, so that a document of such numbers, coordinates written out in
+    // full, pays nothing here. The sign is counted out because half of
+    // such a document has none: with eighteen bytes let in whatever the
+    // first, `canada` read 5.2% slower. It is also why the digits can't
+    // wrap in `exact_f64`: seventeen bytes are at most seventeen of them,
+    // and nineteen fit.
+    let bytes = text.as_bytes();
+    let signed = (bytes.first() == Some(&b'-')) as usize;
+    if bytes.len() - signed <= 17
+        && let Some(v) = exact_f64(bytes)
+    {
+        return Some(v);
+    }
+    text.parse::<f64>().ok()
+}
+
+/// Eight ASCII digits as their number, or `None` where one of the eight
+/// bytes is no digit: the pairs, the fours and the eight summed in three
+/// multiplications, as fast_float and simdjson read them.
+#[inline(always)]
+fn eight_digits(bytes: &[u8]) -> Option<u64> {
+    let v = u64::from_le_bytes(bytes.try_into().ok()?);
+    let all_digits = (v & 0xF0F0_F0F0_F0F0_F0F0) | ((v.wrapping_add(0x0606_0606_0606_0606) & 0xF0F0_F0F0_F0F0_F0F0) >> 4);
+    if all_digits != 0x3333_3333_3333_3333 {
+        return None;
+    }
+    let v = (v & 0x0F0F_0F0F_0F0F_0F0F).wrapping_mul(2561) >> 8;
+    let v = (v & 0x00FF_00FF_00FF_00FF).wrapping_mul(6_553_601) >> 16;
+    Some((v & 0x0000_FFFF_0000_FFFF).wrapping_mul(42_949_672_960_001) >> 32)
+}
+
+/// Powers of ten an `f64` holds exactly.
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Clinger's case of [`parse_f64`], or `None` for a number outside it and
+/// for text that isn't a JSON number. For at most seventeen bytes after
+/// a sign, which [`parse_f64`] sees to.
+#[inline(never)]
+fn exact_f64(b: &[u8]) -> Option<f64> {
+    // Where one IEEE operation on doubles is one rounding. 32-bit x86
+    // may compute in wider registers and round twice.
+    if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        return None;
+    }
+    let negative = b.first() == Some(&b'-');
+    let mut i = negative as usize;
+    let start = i;
+    let mut mantissa = 0u64;
+    while let Some(d) = b.get(i).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10) {
+        mantissa = mantissa.wrapping_mul(10).wrapping_add(d as u64);
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    let mut exponent = 0i64;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        let point = i;
+        // Eight digits in one multiplication chain where eight stand.
+        if let Some(eight) = b.get(i..i + 8).and_then(eight_digits) {
+            mantissa = mantissa.wrapping_mul(100_000_000).wrapping_add(eight);
+            i += 8;
+        }
+        while let Some(d) = b.get(i).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10) {
+            mantissa = mantissa.wrapping_mul(10).wrapping_add(d as u64);
+            i += 1;
+        }
+        if i == point {
+            return None;
+        }
+        exponent = -((i - point) as i64);
+    }
+    if mantissa > 1 << 53 {
+        return None;
+    }
+    if let Some(b'e' | b'E') = b.get(i) {
+        i += 1;
+        let minus = match b.get(i) {
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let from = i;
+        let mut written = 0i64;
+        while let Some(d) = b.get(i).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10) {
+            // Past any exponent this case takes, and far from wrapping.
+            if written > 1_000 {
+                return None;
+            }
+            written = written * 10 + d as i64;
+            i += 1;
+        }
+        if i == from {
+            return None;
+        }
+        exponent += if minus { -written } else { written };
+    }
+    if i != b.len() {
+        return None;
+    }
+    let value = mantissa as f64;
+    let value = match exponent {
+        0 => value,
+        1..=22 => value * POW10[exponent as usize],
+        -22..=-1 => value / POW10[(-exponent) as usize],
+        _ => return None,
+    };
+    Some(if negative { -value } else { value })
 }
 
 /// The Str token's escape set, as data: the derived body-exit bytes
