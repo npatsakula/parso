@@ -18,9 +18,9 @@
 use parso_core::counted::CountedEngine;
 use parso_core::ir::{LexIr, NoIr};
 use parso_core::ir_walk::ParseIr;
-use parso_core::lex::{ByteLexer, Spanned};
+use parso_core::lex::Spanned;
 use parso_core::lr::{ExpectedTerm, Lr};
-use parso_core::modes::{ModedByteLexer, ModedLexError};
+use parso_core::modes::ModedLexError;
 use parso_core::syntax::{Found, Lexing, SyntaxError};
 use parso_core::tape::{Child, Reduction, RuleSym};
 
@@ -32,10 +32,6 @@ use std::sync::Arc;
 enum Scanner {
     /// A lexer of text, by its IR.
     Ir(LexIr),
-    /// One that has no IR, its whitespace being no set of ASCII: by the
-    /// engines that walk a state a byte.
-    Plain(ByteLexer),
-    Moded(ModedByteLexer),
     Counted(CountedEngine),
 }
 
@@ -161,11 +157,9 @@ impl Handle {
             Tokens::Text(lexer) => {
                 let lowered = lexer.lower()?;
                 let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
-                let scanner = match (lowered.ir()?, lowered.is_moded()) {
-                    (Ok(ir), _) => Scanner::Ir(ir),
-                    (Err(NoIr::States), _) => return Err(over_cap(lexer.pos)),
-                    (Err(NoIr::Whitespace), false) => Scanner::Plain(lowered.plain()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
-                    (Err(NoIr::Whitespace), true) => Scanner::Moded(lowered.moded()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
+                let scanner = match lowered.ir()? {
+                    Ok(ir) => Scanner::Ir(ir),
+                    Err(NoIr::States) => return Err(over_cap(lexer.pos)),
                 };
                 (names, Arc::new(scanner))
             }
@@ -268,8 +262,6 @@ impl Handle {
                 }
                 return Ok(scan);
             }
-            Scanner::Plain(lexer) => (lexer.lex_str(input).map_err(|e| e.into_syntax(end))?, 0),
-            Scanner::Moded(lexer) => lexer.lex_str_open(input).map_err(|e| e.into_syntax(end))?,
             Scanner::Counted(engine) => (engine.lex(input.as_bytes()).map_err(|e| e.into_syntax(end))?, 0),
         };
         self.seen(tokens, open, end)

@@ -43,15 +43,12 @@ pub enum Alphabet {
 pub enum NoIr {
     /// The merged automaton of a mode is over its cap of states.
     States,
-    /// Whitespace that is not a set of ASCII characters.
-    Whitespace,
 }
 
 impl std::fmt::Display for NoIr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             NoIr::States => "a mode's merged automaton is over its cap of states",
-            NoIr::Whitespace => "the whitespace is not a set of ASCII characters",
         })
     }
 }
@@ -96,6 +93,9 @@ pub struct ModeIr {
     ws: ByteSet,
     /// `ws` as a table, which is what the loop over whitespace reads.
     skips: [bool; 256],
+    /// Whitespace that is no set of bytes, a comment or a character past
+    /// ASCII: its automaton, of one kind, and `ws` is empty.
+    gap: Option<Automaton>,
     /// The flat kind of the mode's first token, and how many it has.
     first_kind: u32,
     kinds: u32,
@@ -528,6 +528,12 @@ impl LexIr {
             }
             next += mode.kinds;
             mode.automaton.verify(self.alphabet, mode.kinds).map_err(|e| format!("mode {at}: {e}"))?;
+            if let Some(gap) = &mode.gap {
+                gap.verify(self.alphabet, 1).map_err(|e| format!("mode {at}, its whitespace: {e}"))?;
+                if !mode.ws.is_empty() {
+                    return Err(format!("mode {at}: whitespace both a set and an automaton"));
+                }
+            }
         }
         if next as usize != self.then.len() {
             return Err("the transitions are not one a kind".to_string());
@@ -563,9 +569,7 @@ impl LexIr {
         if let [mode] = &*self.modes {
             let mut pos = 0;
             loop {
-                while pos < bytes.len() && mode.skips[bytes[pos] as usize] {
-                    pos += 1;
-                }
+                pos = mode.skip(bytes, pos);
                 if pos == bytes.len() {
                     return Ok(0);
                 }
@@ -580,9 +584,7 @@ impl LexIr {
         let mut pos = 0;
         loop {
             let mode = &self.modes[stack.current()];
-            while pos < bytes.len() && mode.skips[bytes[pos] as usize] {
-                pos += 1;
-            }
+            pos = mode.skip(bytes, pos);
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
@@ -643,7 +645,11 @@ impl LexIr {
             let a = &mode.automaton;
             let digest = a.trans.iter().chain(a.accept.iter()).fold(0xcbf2_9ce4_8422_2325u64, |hash, word| (hash ^ *word as u64).wrapping_mul(0x0100_0000_01b3));
             let sep = mode.sep.as_ref().map_or("none".to_string(), |sep| sep.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
-            writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {}", mode.first_kind, mode.first_kind + mode.kinds, bytes(&mode.ws)).unwrap();
+            let ws = match &mode.gap {
+                Some(gap) => format!("an automaton of {} states", gap.states() - 1),
+                None => bytes(&mode.ws),
+            };
+            writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {ws}", mode.first_kind, mode.first_kind + mode.kinds).unwrap();
             writeln!(out, "  {} states: plain 1..={}, passed, final from {}; start {}; tables {digest:016x}", a.states() - 1, a.plain, a.first_final, a.start).unwrap();
             for (s, way) in (a.plain as usize + 1..).zip(&*a.ways) {
                 let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.first_kind + a.accept[s] as u32 - 1) };
@@ -691,12 +697,12 @@ pub mod baked {
         Automaton { trans: Cow::Borrowed(trans), accept: Cow::Borrowed(accept), start, plain, first_final, ways: Cow::Borrowed(ways) }
     }
 
-    pub const fn mode(sep: Option<&'static [u8]>, ws: ByteSet, first_kind: u32, kinds: u32, automaton: Automaton) -> ModeIr {
+    pub const fn mode(sep: Option<&'static [u8]>, ws: ByteSet, gap: Option<Automaton>, first_kind: u32, kinds: u32, automaton: Automaton) -> ModeIr {
         let sep = match sep {
             Some(sep) => Some(Cow::Borrowed(sep)),
             None => None,
         };
-        ModeIr { sep, ws, skips: skips_of(ws), first_kind, kinds, automaton }
+        ModeIr { sep, ws, skips: skips_of(ws), gap, first_kind, kinds, automaton }
     }
 
     pub const fn ir(alphabet: Alphabet, modes: &'static [ModeIr], then: &'static [Transition]) -> LexIr {
@@ -717,8 +723,7 @@ impl LexIr {
         // The modes in a static of their own: a value of them is not one
         // a constant may drop.
         let mut out = format!("{{ static MODES: [{core}::ir::ModeIr; {}] = [", self.modes.len());
-        for mode in &*self.modes {
-            let a = &mode.automaton;
+        let automaton = |a: &Automaton| {
             let ways: Vec<String> = a
                 .ways
                 .iter()
@@ -728,21 +733,12 @@ impl LexIr {
                     Way::Range { lo, hi } => format!("{core}::ir::Way::Range {{ lo: {lo}, hi: {hi} }}"),
                 })
                 .collect();
+            format!("{core}::ir::baked::automaton(&[{}], &[{}], {}, {}, {}, &[{}])", list(&a.trans), list(&a.accept), a.start, a.plain, a.first_final, ways.join(","))
+        };
+        for mode in &*self.modes {
             let sep = mode.sep.as_ref().map_or("None".to_string(), |sep| format!("Some(&{:?})", &**sep));
-            write!(
-                out,
-                "{core}::ir::baked::mode({sep}, {}, {}, {}, {core}::ir::baked::automaton(&[{}], &[{}], {}, {}, {}, &[{}])),",
-                set(&mode.ws),
-                mode.first_kind,
-                mode.kinds,
-                list(&a.trans),
-                list(&a.accept),
-                a.start,
-                a.plain,
-                a.first_final,
-                ways.join(",")
-            )
-            .unwrap();
+            let gap = mode.gap.as_ref().map_or("None".to_string(), |gap| format!("Some({})", automaton(gap)));
+            write!(out, "{core}::ir::baked::mode({sep}, {}, {gap}, {}, {}, {}),", set(&mode.ws), mode.first_kind, mode.kinds, automaton(&mode.automaton)).unwrap();
         }
         write!(out, "]; {core}::ir::baked::ir({core}::ir::Alphabet::{:?}, &MODES, &[", self.alphabet).unwrap();
         for then in &*self.then {
@@ -754,14 +750,36 @@ impl LexIr {
 }
 
 impl ModeIr {
+    /// Past the whitespace at `pos`.
+    #[inline(always)]
+    fn skip(&self, bytes: &[u8], mut pos: usize) -> usize {
+        match &self.gap {
+            None => {
+                while pos < bytes.len() && self.skips[bytes[pos] as usize] {
+                    pos += 1;
+                }
+            }
+            Some(gap) => {
+                while let (_, Some((_, end))) = gap.token(bytes, pos, true) {
+                    pos = end;
+                }
+            }
+        }
+        pos
+    }
+
     fn of(bytes: &ByteLexer, sep: Option<Vec<u8>>, first_kind: usize) -> Result<ModeIr, NoIr> {
-        let ws = match (&bytes.ws_bytes, &sep) {
-            (Some(ws), _) => ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))),
+        let alphabet = if bytes.raw { Alphabet::Raw } else { Alphabet::Utf8 };
+        let (ws, gap) = match (&bytes.ws_bytes, &sep) {
+            (Some(ws), _) => (ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))), None),
             // A raw mode skips nothing.
-            (None, None) => ByteSet::empty(),
-            (None, Some(_)) => return Err(NoIr::Whitespace),
+            (None, None) => (ByteSet::empty(), None),
+            (None, Some(_)) => {
+                let merged = crate::bytes::compile_merged(std::slice::from_ref(&bytes.ws)).ok_or(NoIr::States)?;
+                (ByteSet::empty(), Some(Automaton::of(&merged, alphabet)))
+            }
         };
-        Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: bytes.fast.clone().ok_or(NoIr::States)? })
+        Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), gap, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: bytes.fast.clone().ok_or(NoIr::States)? })
     }
 }
 
@@ -813,6 +831,35 @@ mod tests {
                 (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
             }
         }
+    }
+
+    /// Whitespace that is no set of bytes, a comment to the end of its
+    /// line and a space past ASCII: an automaton of its own in the IR,
+    /// lexed as the engine lexes it, baked or not.
+    #[test]
+    fn whitespace_that_is_an_automaton_is_skipped() {
+        let comment = Re::sym('#').concat(Re::not_set(['\n']).star()).concat(Re::sym('\n'));
+        let ws = Re::set([' ', '\n', '\u{a0}']).union(comment);
+        let lexer = Lexer::new(' ', ws, vec![Re::set('a'..='z').plus(), Re::set('0'..='9').plus(), s("=")]).unwrap();
+        let engine = lexer.compile_bytes().unwrap();
+        assert!(engine.ws_bytes.is_none());
+        let ir = LexIr::of_text(&lexer).unwrap();
+        ir.verify().unwrap();
+        assert!(ir.modes[0].gap.is_some() && ir.dump().contains("ws an automaton of"), "{}", ir.dump());
+        assert!(ir.bake("parso_core").contains("Some(parso_core::ir::baked::automaton("));
+        for input in ["a = 1", "a\u{a0}=\u{a0}1 # one\nb=2", "# only\n", "#", "a # open", "a\u{a1}", "\u{a0}\u{a0}", "a #x\n#y\n\n b", "a ?"] {
+            let want = engine.lex_str(input).map(|spans| spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>());
+            match (tokens(&ir, input), want) {
+                (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
+            }
+        }
+        // The automaton of the whitespace damaged is refused.
+        let mut bad = ir.clone();
+        let gap = bad.modes.to_mut()[0].gap.as_mut().unwrap();
+        gap.first_final -= 1;
+        assert!(bad.verify().is_err());
     }
 
     #[test]
