@@ -4,7 +4,7 @@
 use bson::{Bson, Document as Theirs};
 use parso_bson::extjson::Mode;
 use parso_bson::{
-    doc, project, project_bytes, read, write, Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Uuid, Value,
+    doc, project, read, write, Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Uuid, Value,
 };
 use proptest::prelude::*;
 use std::borrow::Cow;
@@ -306,13 +306,20 @@ proptest! {
                     Some((n, _)) if !n.contains('.') => paths.push(format!("{name}.{n}")),
                     _ => paths.push(format!("{name}.none")),
                 },
+                // Into an array: of the documents in it, a name one of them has.
+                Some((name, Value::Array(items))) if !name.contains('.') && j % 2 == 0 => {
+                    let inner = items.iter().filter_map(|v| match v { Value::Document(d) => d.get(j / 2), _ => None }).next();
+                    match inner {
+                        Some((n, _)) if !n.contains('.') => paths.push(format!("{name}.{n}")),
+                        _ => paths.push(format!("{name}.none")),
+                    }
+                }
                 Some((name, _)) if !name.contains('.') => paths.push(name.to_string()),
                 _ => paths.push("absent".into()),
             }
         }
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-        let projected = project_bytes(&bytes, &refs).unwrap();
-        let got: Value = read(&projected).unwrap();
+        let got: Value = project(&bytes, &refs).unwrap();
         prop_assert_eq!(got, expected(&doc, &refs));
     }
 }
@@ -345,8 +352,7 @@ fn expected_in(doc: &Document<'_>, paths: &[&[&str]]) -> Value<'static> {
 
 /// A projection read as a `Value`, owned.
 fn pv(bytes: &[u8], paths: &[&str]) -> Result<Value<'static>, parso_bson::Error> {
-    let projected = project_bytes(bytes, paths)?;
-    Ok(read::<Value>(&projected)?.into_owned())
+    Ok(project::<Value>(bytes, paths)?.into_owned())
 }
 
 #[test]
@@ -388,6 +394,83 @@ fn a_projection_stops_where_it_has_what_it_asked_for() {
     // A name there twice: the first.
     let twice = write(&Value::Document(vec![("a".into(), Value::Int32(1)), ("a".into(), Value::Int32(2))])).unwrap();
     assert_eq!(pv(&twice, &["a"]).unwrap(), doc! { "a": 1 });
+}
+
+#[test]
+fn a_projection_borrows_from_its_input() {
+    #[derive(parso_bson::ReadBson, Debug, PartialEq)]
+    struct User<'a> {
+        name: &'a str,
+        email: Option<&'a str>,
+        last: Option<Login<'a>>,
+        logins: Vec<Login<'a>>,
+    }
+    #[derive(parso_bson::ReadBson, Debug, PartialEq)]
+    struct Login<'a> {
+        ip: &'a str,
+        agent: Option<&'a str>,
+    }
+    let bytes = write(&doc! {
+        "name": "ada",
+        "email": "ada@example.org",
+        "last": { "agent": "curl", "ip": "10.0.0.1" },
+        "logins": [{ "ip": "10.0.0.2", "agent": "wget" }, 3, { "agent": "lynx", "ip": "10.0.0.3" }],
+    })
+    .unwrap();
+    let user: User = project(&bytes, &["name", "last.ip", "logins.ip"]).unwrap();
+    let ip = |ip| Login { ip, agent: None };
+    assert_eq!(user, User { name: "ada", email: None, last: Some(ip("10.0.0.1")), logins: vec![ip("10.0.0.2"), ip("10.0.0.3")] });
+    // Each text is the input's bytes, not a copy of them.
+    let within = |text: &str| bytes.as_ptr_range().contains(&text.as_ptr());
+    assert!(within(user.name) && within(user.last.as_ref().unwrap().ip) && user.logins.iter().all(|l| within(l.ip)));
+    // Asked for whole, what is under a name is all there.
+    let user: User = project(&bytes, &["name", "last", "logins.ip", "logins.agent"]).unwrap();
+    assert_eq!(user.last, Some(Login { ip: "10.0.0.1", agent: Some("curl") }));
+    assert_eq!(user.logins[1], Login { ip: "10.0.0.3", agent: Some("lynx") });
+}
+
+#[test]
+fn a_projection_s_errors_are_at_bytes_of_its_input() {
+    #[derive(parso_bson::ReadBson, Debug)]
+    #[allow(dead_code)]
+    struct Row<'a> {
+        b: Inner<'a>,
+    }
+    #[derive(parso_bson::ReadBson, Debug)]
+    #[allow(dead_code)]
+    struct Inner<'a> {
+        c: &'a str,
+        n: Option<i32>,
+    }
+    let mut bytes = write(&doc! { "a": "first", "b": { "x": 1, "c": "text", "n": "not a number" } }).unwrap();
+    // Text that is not UTF-8, at its own byte of the whole input.
+    let t = bytes.windows(4).position(|w| w == b"text").unwrap();
+    bytes[t + 1] = 0xFF;
+    let e = project::<Row>(&bytes, &["b.c"]).unwrap_err();
+    assert!(e.to_string().contains(&format!("at byte {}", t + 1)), "{e}");
+    assert_eq!(e.offset(), Some(t + 1));
+    // A value of another type than the field's, at its element's first byte.
+    bytes[t + 1] = b'e';
+    let n = bytes.windows(3).position(|w| w == [0x02, b'n', 0]).unwrap();
+    let e = project::<Row>(&bytes, &["b.c", "b.n"]).unwrap_err();
+    assert_eq!(e.offset(), Some(n), "{e}");
+    // Asked for alone, what is wrong in what is not asked for is not seen.
+    let row: Row = project(&bytes, &["b.c"]).unwrap();
+    assert_eq!(row.b.c, "text");
+}
+
+#[test]
+fn a_projection_does_not_look_into_what_it_passes_over() {
+    // A document not asked for, damaged inside: a type no element has.
+    let mut bytes = write(&doc! { "skip": { "k": 1, "deep": [1, 2] }, "a": 1, "arr": [{ "k": 2 }] }).unwrap();
+    let k = bytes.windows(2).position(|w| w == b"k\0").unwrap() - 1;
+    bytes[k] = 0x42;
+    assert!(read::<Value>(&bytes).is_err());
+    assert_eq!(pv(&bytes, &["a"]).unwrap(), doc! { "a": 1 });
+    // Its length past its document's is still refused.
+    let mut long = write(&doc! { "skip": { "k": 1 }, "a": 1 }).unwrap();
+    long[9] = 0x7F;
+    assert!(pv(&long, &["a"]).is_err());
 }
 
 #[test]

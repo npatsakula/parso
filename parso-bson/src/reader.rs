@@ -11,7 +11,7 @@
 
 use crate::grammar::bson::grammar::Prod;
 use crate::grammar::bson::token::{K_Doc, K_End, K_Stop};
-use crate::grammar::name;
+use crate::grammar::{name, CLOSING};
 use crate::Error;
 use parso_core::format::Key;
 
@@ -23,7 +23,34 @@ pub use parso_core::counted::Token;
 /// that reads itself, or [`Reader::begin_document`] and
 /// [`Reader::begin_array`], and then for as long as [`Reader::more`]
 /// says so an element, its name by [`Reader::key`] before its value.
-pub type Reader<'i> = crate::grammar::bson::Reader<'i, Error>;
+///
+/// It derefs to the grammar's cursor, `next_element`, `peek_element`
+/// and `skip_element` among what it has.
+#[derive(Clone)]
+pub struct Reader<'i> {
+    cur: crate::grammar::bson::Reader<'i, Error>,
+    /// What a projection lets a read see, [`crate::project`]; `None`
+    /// for every other read, which then costs a test of it where a
+    /// container opens, and nothing per element: a container a
+    /// projection opens says so in its [`Items`].
+    filter: Option<Box<Filter>>,
+}
+
+impl<'i> std::ops::Deref for Reader<'i> {
+    type Target = crate::grammar::bson::Reader<'i, Error>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.cur
+    }
+}
+
+impl std::ops::DerefMut for Reader<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cur
+    }
+}
 
 /// How a struct's fields stand in the input: by name in a document, or
 /// by place in an array.
@@ -33,13 +60,31 @@ pub enum Record {
     Array,
 }
 
-/// A document or an array being read: whether its end has been taken.
-/// Read through by [`Reader::more`]; neither says how many elements it
-/// has.
+/// A document or an array being read: whether its end has been taken,
+/// and whether a projection is choosing its elements. Read through by
+/// [`Reader::more`]; neither says how many elements it has.
 #[derive(Debug)]
-pub struct Items(bool);
+pub struct Items(u8);
+
+/// What [`Items`] holds: open, every element seen by the read; read to
+/// its end; open, a projection's [`Filter`] letting elements through.
+const OPEN: u8 = 0;
+const DONE: u8 = 1;
+const PROJECTED: u8 = 2;
 
 impl<'i> Reader<'i> {
+    /// A cursor at the start of `input`.
+    pub fn new(input: &'i [u8]) -> Self {
+        Reader { cur: crate::grammar::bson::Reader::new(input), filter: None }
+    }
+
+    /// A cursor at the start of `input` that lets a read see, of the
+    /// document there, only the elements `paths` name: what
+    /// [`crate::project`] reads through.
+    pub(crate) fn projecting(input: &'i [u8], paths: &[&str]) -> Self {
+        Reader { cur: crate::grammar::bson::Reader::new(input), filter: Some(Box::new(Filter::new(paths))) }
+    }
+
     /// The same cursor under `limits`: containers nest as deep as
     /// `limits.depth`. Asked before the first read.
     pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
@@ -87,8 +132,11 @@ impl<'i> Reader<'i> {
         if !self.at_document() {
             return Err(self.mistyped("a document"));
         }
+        if self.filter.is_some() {
+            return self.opening("a document");
+        }
         self.next("a document")?;
-        Ok(Items(false))
+        Ok(Items(OPEN))
     }
 
     /// Takes an array's opening; its values are the caller's to read,
@@ -98,8 +146,11 @@ impl<'i> Reader<'i> {
         if self.peek_element() != Some(Prod::array) {
             return Err(self.mistyped("an array"));
         }
+        if self.filter.is_some() {
+            return self.opening("an array");
+        }
         self.next("an array")?;
-        Ok(Items(false))
+        Ok(Items(OPEN))
     }
 
     /// Whether the container `items` are of has one more element,
@@ -107,14 +158,17 @@ impl<'i> Reader<'i> {
     /// which is taken, and `false` from then on.
     #[inline]
     pub fn more(&mut self, items: &mut Items) -> Result<bool, Error> {
-        if items.0 {
-            return Ok(false);
+        if items.0 != OPEN {
+            return match items.0 {
+                DONE => Ok(false),
+                _ => self.more_projected(items),
+            };
         }
         if self.peek_element().is_some() {
             return Ok(true);
         }
         self.close()?;
-        items.0 = true;
+        items.0 = DONE;
         Ok(false)
     }
 
@@ -123,6 +177,16 @@ impl<'i> Reader<'i> {
     fn close(&mut self) -> Result<(), Error> {
         self.expect(K_Stop, "an element")?;
         self.expect(K_End, "the end of a document's bytes")?;
+        Ok(())
+    }
+
+    /// [`Reader::close`] where a projection may have a frame for the
+    /// container, which goes with it: a tuple's end, a variant's.
+    fn close_any(&mut self) -> Result<(), Error> {
+        self.close()?;
+        if let Some(filter) = &mut self.filter {
+            filter.frames.pop();
+        }
         Ok(())
     }
 
@@ -179,7 +243,7 @@ impl<'i> Reader<'i> {
         if self.peek_element().is_some() {
             return Err(Error::mismatch(self.pos(), format!("an array of {len}"), "a longer one"));
         }
-        self.close()
+        self.close_any()
     }
 
     /// Takes the name of an enum's variant and says whether a value
@@ -206,6 +270,176 @@ impl<'i> Reader<'i> {
         if self.peek_element().is_some() {
             return Err(Error::mismatch(self.pos(), "a document of one element, a variant", "one of more"));
         }
-        self.close()
+        self.close_any()
+    }
+}
+
+/// What a projection lets a read see: for each container open, which of
+/// its elements, and for the next one entered, what it is to see of its.
+///
+/// The paths are a tree of names, `nodes[0]` the document's; each
+/// container is read under a [`Frame`] of its own, pushed where it opens
+/// and popped where it closes, so what the read sees is what the paths
+/// name and nothing it is not asked for reaches it.
+#[derive(Clone, Debug)]
+struct Filter {
+    nodes: Vec<Node>,
+    frames: Vec<Frame>,
+    /// What the container about to open is to see: set by
+    /// [`Reader::more`] for the element it lets through, `None` for any
+    /// container no element of a filtered one opens (inside one let
+    /// through whole, or a value read in place, a tuple's).
+    pending: Option<See>,
+}
+
+/// One name of a path, and the names under it.
+#[derive(Clone, Debug)]
+struct Node {
+    name: Box<[u8]>,
+    /// A path ends here: the element is let through whole.
+    whole: bool,
+    children: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum See {
+    /// Everything, as an unprojected read.
+    All,
+    /// The elements under the names of `nodes[n]`'s children.
+    Fields(usize),
+    /// An array's documents, each seen as `Fields(n)`; what is no
+    /// document left out.
+    Docs(usize),
+}
+
+#[derive(Clone, Debug)]
+struct Frame {
+    see: See,
+    /// How deep the container is, the lexer's depth once it opened:
+    /// what passing over its rest names it by.
+    depth: usize,
+    /// Of each child name under `Fields`, whether an element of it has
+    /// been let through: the first is, as a database takes it.
+    found: Vec<bool>,
+    /// How many have not, and when none, the rest is not looked at.
+    left: usize,
+}
+
+impl Filter {
+    fn new(paths: &[&str]) -> Filter {
+        let mut nodes = vec![Node { name: Box::default(), whole: false, children: Vec::new() }];
+        for path in paths {
+            let mut at = 0;
+            for name in path.split('.') {
+                let found = nodes[at].children.iter().copied().find(|&c| *nodes[c].name == *name.as_bytes());
+                at = found.unwrap_or_else(|| {
+                    nodes.push(Node { name: name.as_bytes().into(), whole: false, children: Vec::new() });
+                    let child = nodes.len() - 1;
+                    nodes[at].children.push(child);
+                    child
+                });
+            }
+            nodes[at].whole = true;
+        }
+        Filter { nodes, frames: Vec::new(), pending: Some(See::Fields(0)) }
+    }
+}
+
+/// A projection's side of the reader: taken only where it has a
+/// [`Filter`], each out of line.
+impl Reader<'_> {
+    /// A container opens, its opening the token ahead (`what`), which
+    /// is taken: its frame, what the element let through for it says, or
+    /// everything.
+    #[inline(never)]
+    fn opening(&mut self, what: &str) -> Result<Items, Error> {
+        let depth = self.lexer().depth();
+        let filter = self.filter.as_mut().expect("asked where there is one");
+        let see = filter.pending.take().unwrap_or(See::All);
+        let wanted = match see {
+            See::Fields(n) => filter.nodes[n].children.len(),
+            _ => 0,
+        };
+        filter.frames.push(Frame { see, depth, found: vec![false; wanted], left: wanted });
+        self.next(what)?;
+        Ok(Items(PROJECTED))
+    }
+
+    /// [`Reader::more`] of a projection: the elements of this container
+    /// its frame does not let through passed over, by their lengths, and
+    /// where it has all it asked for, its rest.
+    #[inline(never)]
+    fn more_projected(&mut self, items: &mut Items) -> Result<bool, Error> {
+        loop {
+            let filter = self.filter.as_mut().expect("asked where there is one");
+            filter.pending = None;
+            let frame = filter.frames.last_mut().expect("a container is open");
+            if let (See::Fields(_), 0) = (frame.see, frame.left) {
+                // Everything asked for is here: the rest is not looked at,
+                // what is ahead (lexed already, or failed) among it.
+                let depth = frame.depth;
+                self.lexer_mut().pass_rest(depth, CLOSING);
+            }
+            let Some(prod) = self.peek_element() else {
+                self.close_any()?;
+                items.0 = DONE;
+                return Ok(false);
+            };
+            let token = self.peek().expect("an element is ahead");
+            let element = name(self.lexer().bytes(token));
+            let filter = self.filter.as_mut().expect("asked where there is one");
+            let frame = filter.frames.last_mut().expect("a container is open");
+            let next = match frame.see {
+                See::All => return Ok(true),
+                See::Docs(n) => (prod == Prod::sub).then_some(See::Fields(n)),
+                See::Fields(n) => {
+                    let nodes = &filter.nodes;
+                    let place = nodes[n].children.iter().position(|&c| *nodes[c].name == *element);
+                    match place {
+                        Some(i) if !frame.found[i] => {
+                            frame.found[i] = true;
+                            frame.left -= 1;
+                            let child = nodes[n].children[i];
+                            match prod {
+                                _ if nodes[child].whole => Some(See::All),
+                                Prod::sub => Some(See::Fields(child)),
+                                Prod::array => Some(See::Docs(child)),
+                                // A path into what is neither: nothing there.
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            match next {
+                Some(see) => {
+                    filter.pending = Some(see);
+                    return Ok(true);
+                }
+                None => self.pass_element(prod)?,
+            }
+        }
+    }
+
+    /// Passes over the element ahead, which a projection does not let
+    /// through: a document's or an array's elements by its length, not
+    /// lexed, and anything else as [`Reader::skip_element`] does.
+    fn pass_element(&mut self, prod: Prod) -> Result<(), Error> {
+        if !matches!(prod, Prod::sub | Prod::array) {
+            return self.skip_element();
+        }
+        let depth = self.lexer().depth();
+        self.bump();
+        if !self.lexer_mut().pass_rest(depth, CLOSING) {
+            // Its bytes end before its closing zero could: what is
+            // there, element by element, to the error.
+            while self.peek_element().is_some() {
+                self.skip_element()?;
+            }
+        }
+        self.expect(K_Stop, "an element")?;
+        self.expect(K_End, "the end of a document's bytes")?;
+        Ok(())
     }
 }

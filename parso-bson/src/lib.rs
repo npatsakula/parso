@@ -42,9 +42,9 @@
 //!   3339, a decimal to and from its text as the spec has it, a UUID as
 //!   bytes of subtype 4.
 //! * [`doc!`] and [`bson!`] write a [`Value`] as JSON is written.
-//! * [`project`] reads some fields of a document, the rest passed over by
-//!   their lengths and the walk ended where every field asked for is
-//!   found.
+//! * [`project`] reads some fields of a document, borrowed from it as
+//!   [`read`] borrows, the rest passed over by their lengths and the walk
+//!   ended where every field asked for is found.
 //! * `extjson` (the feature of that name) is MongoDB's Extended JSON, both
 //!   forms, written and read through `parso-json`.
 //! * [`Reader`] is the cursor a [`Read<'_, Bson>`](crate::Read) written by hand reads from,
@@ -67,7 +67,7 @@ pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use own::Uuid;
-pub use project::{project, project_bytes};
+pub use project::project;
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
 pub use write::{encoded_len, write, write_into, write_to, Writer};
 

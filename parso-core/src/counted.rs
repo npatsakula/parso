@@ -993,6 +993,46 @@ impl<'a, H: Headers> Cursor<'a, H> {
         self.opened & (EXTENT | WAIVED) == EXTENT | WAIVED && self.pos == self.input.len() && self.ends == 0
     }
 
+    /// Passes over what is left of an open container that says its
+    /// length in bytes, the one `depth` containers deep ([`Cursor::depth`]
+    /// once it opened): every container opened in it since is closed
+    /// unread, and the cursor stands `keep` bytes short of where its
+    /// bytes stop, the next token looked for there — a format's closing
+    /// byte, where it has one. Nothing between is lexed. For a reader
+    /// that has what it wants of a container: a projection.
+    ///
+    /// `false`, with nothing changed, where that container is not open,
+    /// or it or one opened in it since does not say its length in bytes
+    /// or is bytes entered, or an end is owed, or the cursor is past
+    /// that point already.
+    pub fn pass_rest(&mut self, depth: usize, keep: usize) -> bool {
+        let open = self.frames.len();
+        if depth == 0 || depth > open || self.ends != 0 {
+            return false;
+        }
+        // The innermost container's frame is the cursor's own; the k-th's,
+        // under it, is `frames[k]`, which is where the (k+1)-th pushed it.
+        let opened = |k: usize| if k == open { self.opened } else { self.frames[k].1 };
+        if (depth..=open).any(|k| opened(k) & (EXTENT | WAIVED) != EXTENT) {
+            return false;
+        }
+        // Each container closed pushed where the input stopped before it.
+        let closed = open - depth;
+        let end = if closed == 0 { self.input.len() } else { self.limits[self.limits.len() - closed] };
+        let Some(to) = end.checked_sub(keep).filter(|&to| to >= self.pos) else {
+            return false;
+        };
+        for _ in 0..closed {
+            let limit = self.limits.pop().expect("a container of bytes kept where the input stopped");
+            self.input = &self.whole[..limit];
+            (self.owed, self.opened) = self.frames.pop().expect("not empty");
+        }
+        self.pos = to;
+        (self.header, self.count) = (0, 0);
+        self.failed = false;
+        true
+    }
+
     /// Leaves the bytes entered, read to their end: the input is what
     /// it was, from where they stop. `false`, with nothing changed,
     /// where bytes of them are left, or a container in them is open,
@@ -1456,6 +1496,27 @@ impl<'i, H: Headers> Ahead<'i, H> {
             self.bump_past();
         }
         left
+    }
+
+    /// How many containers are open, the one the token ahead opens
+    /// among them: [`Cursor::depth`].
+    #[inline]
+    pub fn depth(&self) -> usize {
+        self.cursor.depth()
+    }
+
+    /// Passes over the rest of the container `depth` deep, the token
+    /// ahead and whatever it failed on among it: what is ahead is then
+    /// the token `keep` bytes short of where its bytes stop.
+    /// [`Cursor::pass_rest`], whose `false` this is, nothing changed.
+    #[inline(never)]
+    pub fn pass_rest(&mut self, depth: usize, keep: usize) -> bool {
+        if !self.cursor.pass_rest(depth, keep) {
+            return false;
+        }
+        self.failed = None;
+        self.bump_any();
+        true
     }
 
     /// [`Lookahead::bump`] where what is ahead is not what was lexed
