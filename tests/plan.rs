@@ -64,3 +64,16 @@ fn verified_route_matches_syntactic_on_the_real_grammars() {
         }
     }
 }
+
+/// The fixture transcription is a CHECKED mirror now: `plan_common::json`
+/// (the de-facto seventh copy of the rule list) must equal the DSL's own
+/// emitted lexer rule-for-rule (`Re: PartialEq`) — the bridge round's
+/// closing differential; a DSL edit that forgets the fixture fails here
+/// instead of silently planning a different grammar than the scanner
+/// scans.
+#[cfg(feature = "json")]
+#[test]
+fn plan_fixture_matches_the_emitted_lexer() {
+    let emitted = parso::json::lexer().expect("the checks re-run, Ok");
+    assert_eq!(emitted.regexes(), plan_common::json());
+}

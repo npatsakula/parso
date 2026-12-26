@@ -1632,19 +1632,19 @@ mod reference {
     use super::*;
 
     fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
+        // The exact-terminal spellings come from the PROVED bridge —
+        // derived from the lexer's own rules at handle construction,
+        // never a hand `'t' => "true"` table (the section law's
+        // weakest link, closed).
+        let json = crate::Json::new()?;
         let mut out = String::new();
         for token in tokens {
             match token {
-                Tok::Exact('{') => out.push('{'),
-                Tok::Exact('}') => out.push('}'),
-                Tok::Exact('[') => out.push('['),
-                Tok::Exact(']') => out.push(']'),
-                Tok::Exact(',') => out.push(','),
-                Tok::Exact(':') => out.push(':'),
-                Tok::Exact('t') => out.push_str("true"),
-                Tok::Exact('f') => out.push_str("false"),
-                Tok::Exact('n') => out.push_str("null"),
-                Tok::Exact(c) => out.push(c),
+                Tok::Exact(c) => out.push_str(
+                    json.bridge
+                        .exact_spelling(c)
+                        .expect("the bridge proved print spellings"),
+                ),
                 Tok::Payload(JsonTokOwn::Str(s)) => {
                     out.push('"');
                     escape_into(&s, &mut out);

@@ -1,20 +1,34 @@
 plan: lex
   group 0
-    kind 6 lit ","
+    kind 0 delimited "\"".."\"" plain
   group 1
-    kind 7 lit ":"
+    kind 6 lit ","
   group 2
-    kind 4 lit "["
+    kind 7 lit ":"
   group 3
-    kind 5 lit "]"
+    kind 4 lit "["
   group 4
-    kind 9 lit "false"
+    kind 5 lit "]"
   group 5
-    kind 10 lit "null"
+    kind 9 lit "false"
   group 6
-    kind 8 lit "true"
+    kind 10 lit "null"
   group 7
-    kind 2 lit "{"
+    kind 8 lit "true"
   group 8
+    kind 2 lit "{"
+  group 9
     kind 3 lit "}"
-plan: Structural declined
+plan: structural
+  arm 0: delimited "\"".."\"" plain
+  arm 1: staged
+  arm 2: lit "{"
+  arm 3: lit "}"
+  arm 4: lit "["
+  arm 5: lit "]"
+  arm 6: lit ","
+  arm 7: lit ":"
+  arm 8: lit "true"
+  arm 9: lit "false"
+  arm 10: lit "null"
+  dispatch: 21 bytes live

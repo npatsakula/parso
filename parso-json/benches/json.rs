@@ -16,7 +16,6 @@ use criterion::criterion_main;
 use criterion::profiler::Profiler;
 use criterion::Criterion;
 use criterion::Throughput;
-use parso_core::cfg::Tok;
 use parso_json::Json;
 use parso_json::JsonTok;
 use serde::Deserialize;
@@ -199,9 +198,14 @@ fn proto_number_len(b: &[u8], start: usize) -> Option<usize> {
 }
 
 fn convert(t: &JsonTok<'_>) -> &'static str {
+    // the grammar's payload names (`Str`/`Num`) — the first cut of
+    // this bench said "str"/"num", the parse silently returned an
+    // empty vec, and the group measured "lex 1 MB, parse nothing"
+    // for its whole life; the sanity assert below makes that
+    // impossible to reintroduce
     match t {
-        JsonTok::Str(_) => "str",
-        JsonTok::Num(_) => "num",
+        JsonTok::Str(_) => "Str",
+        JsonTok::Num(_) => "Num",
     }
 }
 
@@ -479,24 +483,19 @@ fn bench_json(c: &mut Criterion) {
         b.iter(|| structural_masks(black_box(&big)))
     });
     g.bench_function("lex+map+lr-parse", |b| {
+        // the map rides the PROVED bridge (Json::map_tokens) — the
+        // hand kind→Tok map this replaced carried the same catch-all
+        // disease as the library's, and the local convert's wrong
+        // payload names made every parse empty
+        let tokens = json.map_tokens(&big, &byte_lexer.lex_str(&big).unwrap()).unwrap();
+        let sane = parser.parse(convert, &tokens);
+        assert!(
+            !sane.is_empty(),
+            "the lex+map+lr-parse group must actually parse"
+        );
         b.iter(|| {
             let spans = byte_lexer.lex_str(black_box(&big)).unwrap();
-            let tokens: Vec<Tok<char, JsonTok<'_>>> = spans
-                .iter()
-                .map(|s| match s.kind {
-                    0 => Tok::Payload(JsonTok::Str(&big[s.start..s.start + s.len])),
-                    1 => Tok::Payload(JsonTok::Num(&big[s.start..s.start + s.len])),
-                    2 => Tok::Exact('{'),
-                    3 => Tok::Exact('}'),
-                    4 => Tok::Exact('['),
-                    5 => Tok::Exact(']'),
-                    6 => Tok::Exact(','),
-                    7 => Tok::Exact(':'),
-                    8 => Tok::Exact('t'),
-                    9 => Tok::Exact('f'),
-                    _ => Tok::Exact('n'),
-                })
-                .collect();
+            let tokens = json.map_tokens(&big, &spans).unwrap();
             parser.parse(convert, &tokens).len()
         })
     });

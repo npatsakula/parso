@@ -782,3 +782,26 @@ the sources made serde's semantics work through BOTH the batch and
 the fused cursor, with the format-property boundary recorded (a
 JSON-shape feature; binary formats may lack self-delimiting values
 and can have outright ambiguous tagless writes).
+
+## The scanner↔parser bridge round (2026-11-02)
+
+The `json/stages/lex+map+lr-parse` entry was **measuring a parse of
+nothing**: its local `convert` said `"str"/"num"` where the grammar's
+payload terminals are `"Str"/"Num"`, so every LR parse silently
+returned an empty vec — the receipt for the whole round (the sixth
+hand copy of the bridge's facts, actively drifted). Fixed alongside
+the bridge's retirement of every hand copy: the map now rides the
+proved `Json::map_tokens` (kind→terminal through
+`parso_core::compat::Bridge`, constructed and closed at every
+`Json::new`), the convert carries the real names, and a **non-empty
+sanity assert** runs before the measurement so the group can never
+silently parse nothing again.
+
+Honest numbers, idle machine, same session: the corrected entry lands
+at **17.9 ms** (from a fake-good 2.6 ms, +588%) — lex (the byte
+lexer) ~2.6 ms of it, the rest the real LR parse over 10 000 records
+with full tree building. Not comparable to the typed tiers (it builds
+`Ast` trees); it is the stage breakdown's own line, now finally
+telling the truth. The parse-side walk tiers are untouched by the
+bridge — `map_tokens` maps, it does not scan — and their entries
+above are unchanged.

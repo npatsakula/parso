@@ -32,37 +32,54 @@ pub fn entity() -> Re<char> {
         .concat(Re::sym(';'))
 }
 
-/// json's eleven tokens (the jsontok DSL order).
+/// json's eleven tokens (the jsontok DSL order) — a faithful
+/// transcription, rule for rule, PINNED equal to the emitted lexer
+/// by `plan_fixture_matches_the_emitted_lexer` (this fixture feeds
+/// the plan goldens, so a transcription drift means the goldens
+/// describe a different grammar than the scanner scans — the first
+/// run of that pin caught exactly this: the old fixture's string
+/// body excluded the raw whitespace the DSL accepts, and its number
+/// was a sign-cased union the DSL lowers differently).
 pub fn json() -> Vec<Re<char>> {
-    let ws_body = Re::not_set([
-        '"', '\\', ' ', '\t', '\n', '\r',
-    ])
-    .union(Re::string(['\\', '\\']))
-    .union(Re::string(['\\', '/']))
-    .union(Re::string(['\\', 'b']))
-    .union(Re::string(['\\', 'f']))
-    .union(Re::string(['\\', 'n']))
-    .union(Re::string(['\\', 'r']))
-    .union(Re::string(['\\', 't']));
-    let str_esc = ws_body.clone().union(
-        Re::string(['\\', 'u']).concat(
-            Re::set(chars(&['0'..='9', 'a'..='f', 'A'..='F'])).repeat(4, 4),
-        ),
-    );
-    let frac = Re::sym('.').concat(Re::set('0'..='9').plus());
-    let exp = Re::set(['e', 'E'])
-        .concat(Re::set(['+', '-']).opt())
-        .concat(Re::set('0'..='9').plus());
-    let num_tail = frac.opt().concat(exp).opt();
-    let leading_zero = Re::sym('0').concat(num_tail.clone());
-    let leading_digit = Re::set('1'..='9')
-        .concat(Re::set('0'..='9').star())
-        .concat(num_tail.clone());
-    let negative = Re::sym('-').concat(leading_zero.clone())
-        .union(Re::sym('-').concat(leading_digit.clone()));
+    let digit = Re::set('0'..='9');
+    let hex = Re::set(chars(&['0'..='9', 'a'..='f', 'A'..='F']));
+    let str_body = Re::not_set(['"', '\\'])
+        .union(
+            Re::sym('\\').concat(Re::set([
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't',
+            ])),
+        )
+        .union(
+            Re::sym('\\')
+                .concat(Re::sym('u'))
+                .concat(hex.clone())
+                .concat(hex.clone())
+                .concat(hex.clone())
+                .concat(hex),
+        )
+        .star();
+    let str_tok =
+        Re::sym('"').concat(str_body).concat(Re::sym('"'));
+    let int = Re::sym('0')
+        .union(Re::set('1'..='9').concat(digit.clone().star()));
+    let num_tok = Re::sym('-')
+        .opt()
+        .concat(int)
+        .concat(
+            (Re::sym('.').concat(digit.clone().plus())).opt(),
+        )
+        .concat(
+            (Re::sym('e')
+                .union(Re::sym('E'))
+                .concat(
+                    Re::sym('+').union(Re::sym('-')).opt(),
+                )
+                .concat(digit.clone().plus()))
+            .opt(),
+        );
     vec![
-        Re::sym('"').concat(str_esc).concat(Re::sym('"')),
-        leading_zero.union(leading_digit).union(negative),
+        str_tok,
+        num_tok,
         Re::sym('{'),
         Re::sym('}'),
         Re::sym('['),

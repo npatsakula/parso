@@ -172,3 +172,45 @@ const folds). Landed as the pre-registered gates demanded, and the gates decided
   (fixed by exact reserve, not by removing the kinds).
 - The pre-sizing lesson generalizes: measure every "obvious" cleanup
   on this codebase; the hot paths punish even trivial refactors.
+
+
+## The scanner↔parser bridge (C1 closure, 2026-11-02)
+
+The two derived artifacts — the scanner (kinds, u8) and the grammar
+(terminals, `Sym::Exact`/`Payload`) — were bridged by HAND: six
+copies of the kind↔terminal↔spelling fact, one ending in
+`_ => Tok::Exact('n')` (a lexer-grown kind would parse as null),
+and the bench's copy had already drifted (`"str"/"num"` vs the
+grammar's `"Str"/"Num"` — it silently parsed nothing). The bridge
+cannot be INFERRED (kinds are bare indices; terminal chars are free
+vocabulary — `'t'` for the `true` rule), so it is DECLARED once and
+PROVED:
+
+- **DSL**: `terminal '<char>' = <Variant>;` in `grammar!` — the
+  exact-terminal side (payloads always linked via marker types);
+  presence-gated discipline (zero declarations keep the old
+  linkage — formats migrate by adding declarations and inheriting
+  the checks).
+- **Three proof layers**: macro-time is syntactic (declarations vs
+  used vocabulary, distinctness, dead vocabulary); host-compile
+  time is existence (marker types + the named `K_*` ABI from
+  `lexer!`); runtime is values — `compat::Bridge::new` proves the
+  bijection (count + distinct + in-range ⇒ permutation — the check
+  the catch-all arms silently defeated) and derives the print
+  spellings from the rules themselves (`shape::literal`; an exact
+  terminal over a non-literal rule errors — the section law cannot
+  drift through a hand spelling table).
+- **The facade** (`Json::new`) runs the proof at every handle
+  construction; `map_tokens` and the reference printer read the
+  proved data. All six hand copies are gone; the plan fixture
+  became a checked mirror and its first run caught the goldens
+  gating a grammar that was never the scanner's (structural
+  declined vs planned — the golden now pins the real plan).
+
+Out of scope, recorded for the next rungs: C2 (lexical totality —
+`L(G) ∩ ¬dom(S) = ∅` over the product CFG + `language_is_empty`),
+C3 (adjacency round-trip — the maximal-munch proof over the LR
+terminal graph × merged automaton; a wrong-but-existing pairing
+like `terminal 't' = False` is C2/C3 land), the ReadJson derive's
+baked kind literals (behavior-neutral const swap), and parso-xml's
+migration (same four hand copies there).
