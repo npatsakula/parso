@@ -69,9 +69,8 @@ impl Writer {
         if len < 0x80 {
             self.out[mark] = len as u8;
         } else {
-            let mut length = Vec::with_capacity(5);
-            put::length(&mut length, len)?;
-            self.out.splice(mark..=mark, length);
+            let (said, n) = put::length_bytes(len)?;
+            self.out.splice(mark..=mark, said[..n].iter().copied());
         }
         Ok(())
     }

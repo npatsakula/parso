@@ -269,18 +269,25 @@ pub mod put {
     /// A length, the one way it is written: its byte under 128, and
     /// otherwise how many bytes say it and those.
     pub fn length(out: &mut Vec<u8>, len: usize) -> Result<(), Error> {
+        let (said, n) = length_bytes(len)?;
+        out.extend_from_slice(&said[..n]);
+        Ok(())
+    }
+
+    /// The bytes of a length, the first `n` of the five: one under 128,
+    /// else a count of them and the fewest that say it.
+    pub fn length_bytes(len: usize) -> Result<([u8; 5], usize), Error> {
         let Ok(len) = u32::try_from(len) else {
             return Err(Error::custom("a value of more than 4 GiB"));
         };
+        let mut said = [len as u8, 0, 0, 0, 0];
         if len < 0x80 {
-            out.push(len as u8);
-        } else {
-            let bytes = len.to_be_bytes();
-            let skip = len.leading_zeros() as usize / 8;
-            out.push(0x80 | (4 - skip) as u8);
-            out.extend_from_slice(&bytes[skip..]);
+            return Ok((said, 1));
         }
-        Ok(())
+        let skip = len.leading_zeros() as usize / 8;
+        said[0] = 0x80 | (4 - skip) as u8;
+        said[1..5 - skip].copy_from_slice(&len.to_be_bytes()[skip..]);
+        Ok((said, 5 - skip))
     }
 
     /// The fewest bytes that say `n`, in the buffer from the index on.

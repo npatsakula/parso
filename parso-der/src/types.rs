@@ -428,9 +428,19 @@ impl<'i, T: Read<'i, Der>> At<'i> for SetOf<T> {
 
 impl<T: Write<Der>> Write<Der> for SetOf<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        let mut each = self.0.iter().map(crate::write).collect::<Result<Vec<_>, _>>()?;
-        each.sort_unstable();
-        out.constructed(Tag::SET, |out| each.iter().try_for_each(|value| out.raw(value)))
+        // One value is in order as it is, as an X.509 name's each are.
+        if self.0.len() < 2 {
+            return out.constructed(Tag::SET, |out| self.0.iter().try_for_each(|value| value.write(out)));
+        }
+        // Each value's bytes in one buffer, put in the order of their bytes.
+        let (mut all, mut each) = (Vec::new(), Vec::with_capacity(self.0.len()));
+        for value in &self.0 {
+            let at = all.len();
+            crate::write_into(value, &mut all)?;
+            each.push(at..all.len());
+        }
+        each.sort_unstable_by(|a, b| all[a.clone()].cmp(&all[b.clone()]));
+        out.constructed(Tag::SET, |out| each.iter().try_for_each(|value| out.raw(&all[value.clone()])))
     }
 }
 

@@ -202,8 +202,13 @@ pub mod put {
 
     #[cold]
     fn long(out: &mut Vec<u8>, at: usize, len: usize) {
-        let mut said = Vec::with_capacity(5);
-        varint(&mut said, len as u64);
-        out.splice(at..at + 1, said);
+        // The varint on the stack, seven bits a byte, the low first.
+        let (mut said, mut n, mut rest) = ([0u8; 10], 0, len as u64);
+        while rest >= 0x80 {
+            said[n] = rest as u8 | 0x80;
+            (n, rest) = (n + 1, rest >> 7);
+        }
+        said[n] = rest as u8;
+        out.splice(at..at + 1, said[..=n].iter().copied());
     }
 }
