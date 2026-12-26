@@ -219,7 +219,7 @@ struct Var {
 }
 
 /// The `#[field = "…"]` rename (shared with ReadJson).
-fn field_rename(attrs: &[syn::Attribute]) -> Option<String> {
+fn field_rename(attrs: &[syn::Attribute]) -> Result<Option<String>, syn::Error> {
     for a in attrs {
         if a.path().is_ident("field") {
             match &a.meta {
@@ -230,12 +230,12 @@ fn field_rename(attrs: &[syn::Attribute]) -> Option<String> {
                             ..
                         }),
                     ..
-                }) => return Some(s.value()),
-                _ => return Some(String::new()),
+                }) => return Ok(Some(s.value())),
+                _ => return Err(syn::Error::new_spanned(a, "expected #[field = \"...\"]")),
             }
         }
     }
-    None
+    Ok(None)
 }
 
 pub fn expand(input: TokenStream) -> TokenStream {
@@ -300,7 +300,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 for fld in &f.named {
                     let ident =
                         fld.ident.as_ref().expect("named fields");
-                    let json_name = field_rename(&fld.attrs)
+                    let renamed = match field_rename(&fld.attrs) {
+                        Ok(r) => r,
+                        Err(e) => return e.to_compile_error().into(),
+                    };
+                    let json_name = renamed
                         .or_else(|| {
                             case.and_then(|c| {
                                 convert_case(&syn::ext::IdentExt::unraw(ident).to_string(), c)
@@ -654,7 +658,7 @@ fn parse_variant(
     v: &Variant,
     case: Option<crate::names::Case>,
 ) -> Result<Var, syn::Error> {
-    let json_name = field_rename(&v.attrs)
+    let json_name = field_rename(&v.attrs)?
         .or_else(|| {
             case.and_then(|c| convert_case(&syn::ext::IdentExt::unraw(&v.ident).to_string(), c))
         })
@@ -677,7 +681,7 @@ fn parse_variant(
             for f in &n.named {
                 let ident =
                     f.ident.as_ref().expect("named fields have idents");
-                let fname = match field_rename(&f.attrs) {
+                let fname = match field_rename(&f.attrs)? {
                     Some(n) => n,
                     None => case
                         .and_then(|c| {
@@ -698,4 +702,26 @@ fn parse_variant(
         ident: v.ident.clone(),
         kind,
     })
+}
+
+#[cfg(test)]
+mod field_attr_tests {
+    use super::field_rename;
+
+    /// A `#[field]` that is no `#[field = "…"]` is refused, under the
+    /// attribute. It was once taken as a rename to the empty name, and a
+    /// struct with only `WriteJson` derived wrote `"":` for the field.
+    #[test]
+    fn a_malformed_field_attribute_is_an_error() {
+        let named = |src: &str| -> syn::Field {
+            let s: syn::ItemStruct = syn::parse_str(&format!("struct S {{ {src} }}")).unwrap();
+            s.fields.into_iter().next().unwrap()
+        };
+        assert_eq!(field_rename(&named("#[field = \"n\"] x: u8").attrs).unwrap(), Some("n".to_string()));
+        assert_eq!(field_rename(&named("x: u8").attrs).unwrap(), None);
+        for bad in ["#[field(nonsense)] x: u8", "#[field] x: u8", "#[field = 3] x: u8"] {
+            let e = field_rename(&named(bad).attrs).unwrap_err();
+            assert_eq!(e.to_string(), "expected #[field = \"...\"]", "{bad}");
+        }
+    }
 }

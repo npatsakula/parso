@@ -510,14 +510,15 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     Ok(c) => c,
                     Err(e) => return e.to_compile_error().into(),
                 };
-                let fs: Vec<Field> = f
+                let fs: Vec<Field> = match f
                     .named
                     .iter()
                     .map(|fld| parse_field(fld, case))
-                    .collect::<Result<_, _>>()
-                    .unwrap_or_else(|e| {
-                        panic!("field parse: {e}")
-                    });
+                    .collect::<Result<_, syn::Error>>()
+                {
+                    Ok(fs) => fs,
+                    Err(e) => return e.to_compile_error().into(),
+                };
                 (
                     struct_bodies(
                         &trait_life,
@@ -624,10 +625,7 @@ fn parse_field(
                     ..
                 }) => rename = Some(s.value()),
                 _ => {
-                    return Err(syn::Error::new(
-                        proc_macro2::Span::call_site(),
-                        "expected #[field = \"...\"]",
-                    ));
+                    return Err(syn::Error::new_spanned(a, "expected #[field = \"...\"]"));
                 }
             }
         }
@@ -666,10 +664,7 @@ fn parse_field(
                     ..
                 }) => aliases.push(s.value()),
                 _ => {
-                    return Err(syn::Error::new(
-                        proc_macro2::Span::call_site(),
-                        "expected #[alias = \"...\"]",
-                    ))
+                    return Err(syn::Error::new_spanned(a, "expected #[alias = \"...\"]"))
                 }
             }
         } else if a.path().is_ident("default") {
@@ -1136,10 +1131,7 @@ fn parse_variant(
                     ..
                 }) => rename = Some(s.value()),
                 _ => {
-                    return Err(syn::Error::new(
-                        proc_macro2::Span::call_site(),
-                        "expected #[field = \"...\"]",
-                    ));
+                    return Err(syn::Error::new_spanned(a, "expected #[field = \"...\"]"));
                 }
             }
         }

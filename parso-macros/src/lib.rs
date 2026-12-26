@@ -41,6 +41,7 @@ mod arms;
 mod ast;
 mod descent;
 mod steps;
+mod stub;
 mod lr_arms;
 
 use arms::{
@@ -57,7 +58,7 @@ mod derive_write_json;
 /// cursor (attribute syntax in `derive_read_xml.rs`).
 #[proc_macro_derive(ReadXml, attributes(attr, tag, text, deny_unknown))]
 pub fn derive_read_xml(input: TokenStream) -> TokenStream {
-    derive_read_xml::expand(input)
+    with_skeleton(stub::Derive::ReadXml, input, derive_read_xml::expand)
 }
 
 /// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
@@ -65,7 +66,7 @@ pub fn derive_read_xml(input: TokenStream) -> TokenStream {
 /// `derive_read_json.rs`).
 #[proc_macro_derive(ReadJson, attributes(field, untagged, allow_undecided, rename_all, deny_unknown, default, alias, tag))]
 pub fn derive_read_json(input: TokenStream) -> TokenStream {
-    derive_read_json::expand(input)
+    with_skeleton(stub::Derive::ReadJson, input, derive_read_json::expand)
 }
 
 /// `#[derive(WriteJson)]` — docs/writejson.md: the write twin of the
@@ -74,7 +75,17 @@ pub fn derive_read_json(input: TokenStream) -> TokenStream {
 /// `derive_write_json.rs`; shares `#[field]` renames with ReadJson).
 #[proc_macro_derive(WriteJson, attributes(field, untagged, allow_undecided, rename_all, tag))]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
-    derive_write_json::expand(input)
+    with_skeleton(stub::Derive::WriteJson, input, derive_write_json::expand)
+}
+
+/// A derive, and beside its error the trait implemented by a body never
+/// reached (see `stub`), so one mistake in an attribute is one error.
+fn with_skeleton(which: stub::Derive, input: TokenStream, expand: fn(TokenStream) -> TokenStream) -> TokenStream {
+    let mut out = TokenStream2::from(expand(input.clone()));
+    if stub::is_only_error(&out) {
+        out.extend(stub::derive(which, input.into()));
+    }
+    out.into()
 }
 
 // ---------------------------------------------------------------------
@@ -1085,11 +1096,16 @@ mod names {
 
 #[proc_macro]
 pub fn lexer(input: TokenStream) -> TokenStream {
-    let parsed: LexerInput = match syn::parse(input) {
-        Ok(p) => p,
-        Err(e) => return e.to_compile_error().into(),
+    let raw = TokenStream2::from(input.clone());
+    let mut out = match syn::parse::<LexerInput>(input) {
+        Ok(parsed) => expand_lexer(parsed),
+        Err(e) => e.to_compile_error(),
     };
-    expand_lexer(parsed).into()
+    // A refusal keeps the names: see `stub`.
+    if stub::is_only_error(&out) {
+        out.extend(stub::lexer(raw));
+    }
+    out.into()
 }
 
 /// The lexer! lowering (the `expand_grammar` shape — the proc-macro
@@ -1199,7 +1215,8 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // Emission.
     let vis = &parsed.vis;
     let name = &parsed.name;
-    let module = format_ident!("{}", name.to_string().to_lowercase());
+    // The module carries the name's span, so an editor goes from `module::…` to the DSL.
+    let module = Ident::new(&name.to_string().to_lowercase(), name.span());
     let variants: Vec<&Ident> = parsed.tokens.iter().map(|(n, _)| n).collect();
     let runtime_regexes: Vec<TokenStream2> =
         parsed.tokens.iter().map(|(_, e)| to_tokens(e, &runtime)).collect();
@@ -2245,7 +2262,8 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
 
     let vis = &parsed.vis;
     let name = &parsed.name;
-    let module = format_ident!("{}", name.to_string().to_lowercase());
+    // The module carries the name's span, so an editor goes from `module::…` to the DSL.
+    let module = Ident::new(&name.to_string().to_lowercase(), name.span());
     let kind_arms = variants
         .iter()
         .enumerate()
@@ -2419,6 +2437,9 @@ struct GrammarInput {
     skips: Vec<Ident>,
     /// `choose rule, rule;` — rules whose choice of production readers ask for.
     chooses: Vec<Ident>,
+    /// Where each production's label was first written, for the span of
+    /// its `Prod` variant.
+    label_spans: Vec<(String, proc_macro2::Span)>,
     /// `ast;` — the grammar gets a tree in types of its own.
     ast: Option<proc_macro2::Span>,
     /// `steps;`: the productions as positions a reader moves through.
@@ -2561,6 +2582,7 @@ impl Parse for GrammarInput {
             ast: None,
             steps: None,
             rules: Vec::new(),
+            label_spans: Vec::new(),
         };
         while !content.is_empty() {
             let kw: Ident = content.parse()?;
@@ -2598,6 +2620,9 @@ impl Parse for GrammarInput {
                         let prod: syn::LitStr = body.parse()?;
                         if body.peek(Token![,]) {
                             body.parse::<Token![,]>()?;
+                        }
+                        if !out.label_spans.iter().any(|(l, _)| *l == prod.value()) {
+                            out.label_spans.push((prod.value(), prod.span()));
                         }
                         alts.push((items, prod.value()));
                     }
@@ -2754,6 +2779,32 @@ fn lower_seq(
     syms
 }
 
+/// The first place each name in `items` is written, sugar looked into.
+fn collect_ref_spans(items: &[SeqItem], out: &mut Vec<(String, proc_macro2::Span)>) {
+    for item in items {
+        match item {
+            SeqItem::Char(_) => {}
+            SeqItem::Ref(id) => {
+                if !out.iter().any(|(n, _)| id == n) {
+                    out.push((id.to_string(), id.span()));
+                }
+            }
+            SeqItem::Opt(inner) | SeqItem::Rep { items: inner, .. } => collect_ref_spans(inner, out),
+            SeqItem::Group(alts) => alts.iter().for_each(|alt| collect_ref_spans(alt, out)),
+            SeqItem::Sep { item, sep, .. } => {
+                collect_ref_spans(item, out);
+                collect_ref_spans(sep, out);
+            }
+        }
+    }
+}
+
+/// `<prefix><name>` with the span of where a rule names `name`.
+fn spanned_token(prefix: &str, name: &str, spans: &[(String, proc_macro2::Span)]) -> Ident {
+    let span = spans.iter().find(|(n, _)| n == name).map_or_else(proc_macro2::Span::call_site, |(_, s)| *s);
+    Ident::new(&format!("{prefix}{name}"), span)
+}
+
 fn fresh(counter: &mut usize) -> usize {
     *counter += 1;
     *counter
@@ -2761,11 +2812,16 @@ fn fresh(counter: &mut usize) -> usize {
 
 #[proc_macro]
 pub fn grammar(input: TokenStream) -> TokenStream {
-    let parsed = match syn::parse::<GrammarInput>(input.clone()) {
-        Ok(p) => p,
-        Err(e) => return e.to_compile_error().into(),
+    let raw = TokenStream2::from(input.clone());
+    let mut out = match syn::parse::<GrammarInput>(input) {
+        Ok(parsed) => expand_grammar(parsed),
+        Err(e) => e.to_compile_error(),
     };
-    expand_grammar(parsed).into()
+    // A refusal keeps the names: see `stub`.
+    if stub::is_only_error(&out) {
+        out.extend(stub::grammar(raw));
+    }
+    out.into()
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
@@ -3104,13 +3160,21 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // params (`Grammar<Ex, Pn, Nt, Pr, Nd>`) — the macro now
     // instantiates with types instead of strings; core's string
     // instantiation stays the floor for hand-built grammars.
+    // A variant carries the span of what named it in the DSL, a rule's
+    // name or a production's label, so an editor goes from `Node::value`
+    // or `Prod::array` to where the grammar says it. Names the sugar
+    // makes up have none and stay at the call.
     let vocab = |names: &mut Vec<(proc_macro2::Ident, String)>,
-                     orig: &str|
+                     orig: &str,
+                     span: Option<proc_macro2::Span>|
      -> syn::Result<()> {
         if names.iter().any(|(_, o)| o == orig) {
             return Ok(());
         }
-        let v = variant_of(orig);
+        let mut v = variant_of(orig);
+        if let Some(span) = span {
+            v.set_span(span);
+        }
         if let Some((_, other)) = names
             .iter()
             .find(|(id, _)| *id == v)
@@ -3130,13 +3194,14 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let mut node_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
     let mut prod_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
     for (_, nt, _, _) in &rows {
-        if let Err(e) = vocab(&mut node_vocab, nt) {
+        let span = parsed.rules.iter().find(|(r, _)| r == nt).map(|(r, _)| r.span());
+        if let Err(e) = vocab(&mut node_vocab, nt, span) {
             return e.to_compile_error();
         }
     }
     for (_, _, prod, _) in &rows {
         if let Some(p) = prod
-            && let Err(e) = vocab(&mut prod_vocab, p)
+            && let Err(e) = vocab(&mut prod_vocab, p, parsed.label_spans.iter().find(|(l, _)| l == p).map(|(_, s)| *s))
         {
             return e.to_compile_error();
         }
@@ -3150,7 +3215,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     };
 
     // Emission.
-    let module = format_ident!("{}", parsed.name.to_string().to_lowercase());
+    let module = Ident::new(&parsed.name.to_string().to_lowercase(), parsed.name.span());
     let row_code = rows.iter().map(|(node, nt, prod, syms)| {
         // node == nt by construction (see the vocabulary note)
         let _ = node;
@@ -3191,6 +3256,16 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let label_arms = parsed.labels.iter().map(|(c, text)| {
         quote! { #runtime::lr::ExpectedTerm::Exact(#c) => ::std::format!("{}", #text), }
     });
+    // Where each token a rule names is first written. What is emitted
+    // to ask the lexer's module for it carries that span, so a name the
+    // lexer doesn't have is an error under the name and not under the
+    // whole `grammar!`, and an editor goes from it to the token.
+    let mut ref_spans: Vec<(String, proc_macro2::Span)> = Vec::new();
+    for (_, alts) in &parsed.rules {
+        for (items, _) in alts {
+            collect_ref_spans(items, &mut ref_spans);
+        }
+    }
     let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
         quote! { #runtime::lr::ExpectedTerm::Payload(#name) => ::std::format!("{}", #text), }
     });
@@ -3198,7 +3273,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         Some(path) => token_refs
             .iter()
             .map(|t| {
-                let marker = format_ident!("__token_{}", t);
+                let marker = spanned_token("__token_", &t.to_string(), &ref_spans);
                 quote! {
                     const _: () = {
                         use super::*;
@@ -3241,7 +3316,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         let kind_exprs: Vec<TokenStream2> = payloads
             .iter()
             .map(|p| {
-                let k = format_ident!("K_{}", p);
+                let k = spanned_token("K_", &p.to_string(), &ref_spans);
                 quote! { #path::#k }
             })
             .chain(parsed.terminals.iter().map(|(_, id)| {
@@ -3320,7 +3395,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                         unreachable!("the end of input has no kind")
                     }
                 };
-                let k = format_ident!("K_{}", id);
+                let k = spanned_token("K_", &id.to_string(), &ref_spans);
                 quote! { #path::#k }
             };
             let prod_of = |p: &str| {
@@ -3363,7 +3438,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
                 parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
             };
-            let k = format_ident!("K_{}", id);
+            let k = spanned_token("K_", &id.to_string(), &ref_spans);
             quote! { #path::#k }
         };
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
@@ -3467,7 +3542,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                         parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
                         parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
                     };
-                    let k = format_ident!("K_{}", id);
+                    let k = spanned_token("K_", &id.to_string(), &ref_spans);
                     quote! { #path::#k }
                 };
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
