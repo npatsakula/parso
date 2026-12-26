@@ -1,0 +1,394 @@
+//! MessagePack whole, through the counted lexer and an ordinary
+//! grammar: lengths and counts are followed by the lexer, which closes
+//! each container with an end token, and the grammar over those kinds
+//! is LR(1) and decided by one token. Held to `rmpv` on generated
+//! values in every width a count can be written in, and on damage.
+
+use parso::cfg::{Ast, Grammar, Sym, Tok};
+use parso::counted::{Count, CountedCtorError, CountedError, CountedLexer, Form, Then};
+use parso::lex::Spanned;
+use parso::nu::Certificate;
+use parso::re::Re;
+use proptest::prelude::*;
+use rmpv::Value;
+use std::sync::LazyLock;
+
+const NIL: usize = 0;
+const BOOL: usize = 1;
+const INT: usize = 2;
+const FLOAT: usize = 3;
+const STR: usize = 4;
+const BIN: usize = 5;
+const EXT: usize = 6;
+const ARRAY: usize = 7;
+const MAP: usize = 8;
+const KINDS: usize = 9;
+const END: usize = KINDS;
+
+/// A tag, then `n` bytes of any value.
+fn fixed(tag: u8, n: usize) -> Re<u8> {
+    Re::sym(tag).concat(Re::any().repeat(n, n))
+}
+
+fn msgpack() -> &'static CountedLexer {
+    static LEXER: LazyLock<CountedLexer> = LazyLock::new(|| lexer_of(false));
+    &LEXER
+}
+
+/// `rmpv` reads the byte the format reserves, `0xc1`, as nil. To hold
+/// damage to it the lexer is given the same reading.
+fn msgpack_as_rmpv_reads() -> &'static CountedLexer {
+    static LEXER: LazyLock<CountedLexer> = LazyLock::new(|| lexer_of(true));
+    &LEXER
+}
+
+fn lexer_of(reserved_is_nil: bool) -> CountedLexer {
+    let plain = |kind, header| Form { kind, header, then: Then::Plain };
+    let bytes = |kind, header, count| Form { kind, header, then: Then::Bytes(count) };
+    let items = |kind, header, count| Form { kind, header, then: Then::Items(count) };
+    let mut forms = vec![
+        plain(NIL, Re::sym(0xc0)),
+        plain(BOOL, Re::set([0xc2, 0xc3])),
+        plain(INT, Re::set(0x00..=0x7f)),
+        plain(INT, Re::set(0xe0..=0xff)),
+        plain(FLOAT, fixed(0xca, 4)),
+        plain(FLOAT, fixed(0xcb, 8)),
+        bytes(STR, Re::set(0xa0..=0xbf), Count::tag(0x1f)),
+        items(ARRAY, Re::set(0x90..=0x9f), Count::tag(0x0f)),
+        items(MAP, Re::set(0x80..=0x8f), Count::tag(0x0f).times(2)),
+    ];
+    // uint 8–64 and int 8–64.
+    for (tag, n) in [(0xcc, 1), (0xcd, 2), (0xce, 4), (0xcf, 8)] {
+        forms.push(plain(INT, fixed(tag, n)));
+        forms.push(plain(INT, fixed(tag + 4, n)));
+    }
+    // fixext 1–16: a type byte and the data.
+    for (tag, n) in [(0xd4, 1), (0xd5, 2), (0xd6, 4), (0xd7, 8), (0xd8, 16)] {
+        forms.push(plain(EXT, fixed(tag, 1 + n)));
+    }
+    for (i, width) in [1u8, 2, 4].into_iter().enumerate() {
+        let i = i as u8;
+        let n = usize::from(width);
+        forms.push(bytes(STR, fixed(0xd9 + i, n), Count::field(width)));
+        forms.push(bytes(BIN, fixed(0xc4 + i, n), Count::field(width)));
+        forms.push(bytes(EXT, fixed(0xc7 + i, n), Count::field(width).plus(1)));
+    }
+    for (i, width) in [2u8, 4].into_iter().enumerate() {
+        let i = i as u8;
+        let n = usize::from(width);
+        forms.push(items(ARRAY, fixed(0xdc + i, n), Count::field(width)));
+        forms.push(items(MAP, fixed(0xde + i, n), Count::field(width).times(2)));
+    }
+    if reserved_is_nil {
+        forms.push(plain(NIL, Re::sym(0xc1)));
+    }
+    CountedLexer::new(KINDS, forms).expect("MessagePack is a prefix code")
+}
+
+type G = Grammar<usize, usize, &'static str, &'static str, &'static str>;
+
+/// `value`, with a container as its opener, its items and the end.
+fn grammar() -> G {
+    use Sym::{Exact as E, NonTerm as N, Payload as P};
+    let rows = [
+        ("value", "nil", vec![P(NIL)]),
+        ("value", "bool", vec![P(BOOL)]),
+        ("value", "int", vec![P(INT)]),
+        ("value", "float", vec![P(FLOAT)]),
+        ("value", "str", vec![P(STR)]),
+        ("value", "bin", vec![P(BIN)]),
+        ("value", "ext", vec![P(EXT)]),
+        ("value", "array", vec![E(ARRAY), N("items"), E(END)]),
+        ("value", "map", vec![E(MAP), N("pairs"), E(END)]),
+        ("items", "none", vec![]),
+        ("items", "more", vec![N("value"), N("items")]),
+        ("pairs", "none", vec![]),
+        ("pairs", "more", vec![N("value"), N("value"), N("pairs")]),
+    ];
+    G::from_prods(rows.into_iter().map(|(nt, prod, syms)| (nt, nt, Some(prod), syms)))
+        .expect("the rows are a grammar")
+}
+
+type Leaf<'i> = (usize, &'i [u8]);
+type Tree<'i> = Ast<Leaf<'i>, &'static str, &'static str>;
+
+fn tokens<'i>(input: &'i [u8], spans: &[Spanned]) -> Vec<Tok<usize, Leaf<'i>>> {
+    spans
+        .iter()
+        .map(|s| match s.kind {
+            ARRAY | MAP | END => Tok::Exact(s.kind),
+            kind => Tok::Payload((kind, &input[s.start..s.start + s.len])),
+        })
+        .collect()
+}
+
+/// The value a tree spells. A leaf is one token, which `rmpv` decodes;
+/// the shape is the tree's.
+fn value_of(tree: &Tree<'_>) -> Value {
+    let Ast::NonTerminal { prod, children, .. } = tree else {
+        unreachable!("a value is a node")
+    };
+    match *prod {
+        "array" => Value::Array(listed(&children[0]).iter().map(|v| value_of(v)).collect()),
+        "map" => {
+            let flat = listed(&children[0]);
+            Value::Map(flat.chunks(2).map(|kv| (value_of(kv[0]), value_of(kv[1]))).collect())
+        }
+        _ => {
+            let Ast::Terminal((_, mut text)) = children[0] else {
+                unreachable!("a scalar holds its token")
+            };
+            rmpv::decode::read_value(&mut text).expect("a token is a value")
+        }
+    }
+}
+
+/// The values of `items` or `pairs`, in order.
+fn listed<'t, 'i>(mut list: &'t Tree<'i>) -> Vec<&'t Tree<'i>> {
+    let mut out = Vec::new();
+    while let Ast::NonTerminal { prod: "more", children, .. } = list {
+        let (rest, values) = children.split_last().expect("a list ends in its rest");
+        out.extend(values);
+        list = rest;
+    }
+    out
+}
+
+/// Lexes and parses: the value, or `None` where either refuses.
+fn read(lexer: &CountedLexer, g: &G, input: &[u8]) -> Option<Value> {
+    let spans = lexer.lex(input).ok()?;
+    let parser = g.compile(&"value").expect("valid");
+    let trees = parser.parse(|leaf: &Leaf<'_>| leaf.0, &tokens(input, &spans));
+    assert!(trees.len() <= 1, "LR(1) gives one tree");
+    trees.first().map(value_of)
+}
+
+/// What `rmpv` reads, if it reads all of the input.
+fn oracle(mut input: &[u8]) -> Option<Value> {
+    let value = rmpv::decode::read_value(&mut input).ok()?;
+    input.is_empty().then_some(value)
+}
+
+/// Writes a count in the narrowest form it fits, or one of the wider
+/// ones `wider` steps up, where the format has them.
+fn head(out: &mut Vec<u8>, n: usize, wider: u8, fix: Option<(u8, usize)>, tags: &[(u8, u8)]) {
+    let fits = |width: u8| width >= 4 || n < 1 << (8 * u32::from(width));
+    let mut forms: Vec<Option<(u8, u8)>> = Vec::new();
+    if fix.is_some_and(|(_, max)| n <= max) {
+        forms.push(None);
+    }
+    forms.extend(tags.iter().filter(|(_, width)| fits(*width)).map(|&f| Some(f)));
+    match forms[usize::from(wider).min(forms.len() - 1)] {
+        None => out.push(fix.expect("offered").0 + n as u8),
+        Some((tag, width)) => {
+            out.push(tag);
+            out.extend(&(n as u32).to_be_bytes()[4 - usize::from(width)..]);
+        }
+    }
+}
+
+/// Encodes with every count `wider` forms above the narrowest.
+fn encode(value: &Value, wider: u8, out: &mut Vec<u8>) {
+    match value {
+        Value::String(s) => {
+            let b = s.as_bytes();
+            head(out, b.len(), wider, Some((0xa0, 31)), &[(0xd9, 1), (0xda, 2), (0xdb, 4)]);
+            out.extend(b);
+        }
+        Value::Binary(b) => {
+            head(out, b.len(), wider, None, &[(0xc4, 1), (0xc5, 2), (0xc6, 4)]);
+            out.extend(b);
+        }
+        Value::Array(items) => {
+            head(out, items.len(), wider, Some((0x90, 15)), &[(0xdc, 2), (0xdd, 4)]);
+            items.iter().for_each(|v| encode(v, wider, out));
+        }
+        Value::Map(pairs) => {
+            head(out, pairs.len(), wider, Some((0x80, 15)), &[(0xde, 2), (0xdf, 4)]);
+            for (k, v) in pairs {
+                encode(k, wider, out);
+                encode(v, wider, out);
+            }
+        }
+        Value::Ext(ty, data) if wider > 0 || ![1, 2, 4, 8, 16].contains(&data.len()) => {
+            head(out, data.len(), wider - wider.min(1), None, &[(0xc7, 1), (0xc8, 2), (0xc9, 4)]);
+            out.push(*ty as u8);
+            out.extend(data);
+        }
+        scalar => rmpv::encode::write_value(out, scalar).expect("writes to a Vec"),
+    }
+}
+
+fn value() -> impl Strategy<Value = Value> {
+    let bytes = || proptest::collection::vec(any::<u8>(), 0..40);
+    let leaf = prop_oneof![
+        Just(Value::Nil),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        any::<u64>().prop_map(Value::from),
+        (-40i64..140).prop_map(Value::from),
+        any::<f32>().prop_filter("NaN is not itself", |f| !f.is_nan()).prop_map(Value::F32),
+        any::<f64>().prop_filter("NaN is not itself", |f| !f.is_nan()).prop_map(Value::F64),
+        ".{0,40}".prop_map(Value::from),
+        bytes().prop_map(Value::Binary),
+        (any::<i8>(), bytes()).prop_map(|(ty, data)| Value::Ext(ty, data)),
+        (any::<i8>(), prop_oneof![Just(1usize), Just(2), Just(4), Just(8), Just(16)])
+            .prop_map(|(ty, n)| Value::Ext(ty, vec![0xc1; n])),
+    ];
+    leaf.prop_recursive(5, 96, 20, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..20).prop_map(Value::Array),
+            proptest::collection::vec((inner.clone(), inner), 0..20).prop_map(Value::Map),
+        ]
+    })
+}
+
+fn cases() -> u32 {
+    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)
+}
+
+#[test]
+fn one_token_decides_the_grammar_and_the_tables_build() {
+    let g = grammar();
+    assert!(matches!(g.certify(&"value"), Certificate::Lr1));
+    let plan = g.parse_plan(&"value");
+    assert!(plan.is_ll1(), "{:?}", plan.conflicts());
+    assert!(g.compile(&"value").expect("valid").uses_lr());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    #[test]
+    fn a_value_reads_as_rmpv_reads_it(v in value(), wider in 0u8..3) {
+        let (lexer, g) = (msgpack(), grammar());
+        let mut bytes = Vec::new();
+        encode(&v, wider, &mut bytes);
+        let v = Some(v);
+        prop_assert_eq!(&oracle(&bytes), &v, "the test's own encoder");
+        prop_assert_eq!(read(lexer, &g, &bytes), v);
+    }
+
+    #[test]
+    fn damage_is_refused_where_rmpv_refuses_it(
+        v in value(),
+        wider in 0u8..3,
+        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 1..4),
+    ) {
+        let (lexer, g) = (msgpack_as_rmpv_reads(), grammar());
+        let mut bytes = Vec::new();
+        encode(&v, wider, &mut bytes);
+        for (at, byte, how) in hits {
+            let at = at.index(bytes.len());
+            match how {
+                0 => bytes[at] = byte,
+                1 => bytes.insert(at, byte),
+                _ => bytes.truncate(at),
+            }
+            if bytes.is_empty() {
+                break;
+            }
+        }
+        prop_assert_eq!(read(lexer, &g, &bytes), oracle(&bytes));
+    }
+
+    #[test]
+    fn tokens_print_back_to_their_bytes(v in value(), wider in 0u8..3) {
+        let lexer = msgpack();
+        let mut bytes = Vec::new();
+        encode(&v, wider, &mut bytes);
+        let spans = lexer.lex(&bytes).expect("lexes");
+        let texts: Vec<(usize, Vec<u8>)> =
+            spans.iter().map(|s| (s.kind, bytes[s.start..s.start + s.len].to_vec())).collect();
+        prop_assert_eq!(lexer.print(&texts), Some(bytes));
+    }
+}
+
+#[test]
+fn an_end_closes_each_container_where_its_last_item_stops() {
+    let lexer = msgpack();
+    // [1, [], {2: "a"}]
+    let bytes = [0x93, 0x01, 0x90, 0x81, 0x02, 0xa1, b'a'];
+    let kinds: Vec<(usize, usize, usize)> =
+        lexer.lex(&bytes).unwrap().iter().map(|s| (s.kind, s.start, s.len)).collect();
+    assert_eq!(
+        kinds,
+        [
+            (ARRAY, 0, 1),
+            (INT, 1, 1),
+            (ARRAY, 2, 1),
+            (END, 3, 0),
+            (MAP, 3, 1),
+            (INT, 4, 1),
+            (STR, 5, 2),
+            (END, 7, 0),
+            (END, 7, 0),
+        ]
+    );
+}
+
+#[test]
+fn a_count_the_input_cannot_hold_is_refused_at_its_token() {
+    let lexer = msgpack();
+    // array32 of four thousand million, and nothing.
+    assert_eq!(
+        lexer.lex(&[0xdd, 0xee, 0x6b, 0x28, 0x00]),
+        Err(CountedError::TruncatedItems { offset: 0, missing: 4_000_000_000 })
+    );
+    // str8 of five with three.
+    assert_eq!(
+        lexer.lex(&[0x01, 0xd9, 0x05, b'a', b'b', b'c']),
+        Err(CountedError::TruncatedBytes { offset: 1, missing: 2 })
+    );
+    // An array of two with one, at the array.
+    assert_eq!(
+        lexer.lex(&[0xc0, 0x92, 0x01]),
+        Err(CountedError::TruncatedItems { offset: 1, missing: 1 })
+    );
+    // The reserved byte, which `rmpv` reads as nil.
+    assert_eq!(lexer.lex(&[0x01, 0xc1]), Err(CountedError::Stuck { offset: 1 }));
+    assert_eq!(oracle(&[0xc1]), Some(Value::Nil));
+    let deep = vec![0x91; 600];
+    assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512 }));
+    assert_eq!(
+        lexer.lex(&[0xc1]).unwrap_err().to_string(),
+        "syntax error at byte 0: invalid token"
+    );
+}
+
+#[test]
+fn a_print_whose_count_is_not_its_items_is_refused() {
+    let lexer = msgpack();
+    let int = |n: u8| (INT, vec![n]);
+    let good = [(ARRAY, vec![0x92]), int(1), int(2), (END, vec![])];
+    assert_eq!(lexer.print(&good), Some(vec![0x92, 1, 2]));
+    let short = [(ARRAY, vec![0x92]), int(1), (END, vec![])];
+    assert_eq!(lexer.print(&short), None);
+    let long = [(ARRAY, vec![0x91]), int(1), int(2), (END, vec![])];
+    assert_eq!(lexer.print(&long), None);
+    let wrong_kind = [(STR, vec![0x01])];
+    assert_eq!(lexer.print(&wrong_kind), None);
+}
+
+#[test]
+fn what_is_not_a_prefix_code_is_refused() {
+    let plain = |kind, header| Form { kind, header, then: Then::Plain };
+    let new = |forms| CountedLexer::new(2, forms).unwrap_err();
+    assert_eq!(new(vec![plain(0, Re::sym(1).opt())]), CountedCtorError::Nullable(0));
+    assert_eq!(new(vec![plain(2, Re::sym(1))]), CountedCtorError::UnknownKind(0));
+    assert_eq!(
+        new(vec![plain(0, Re::set(1..=5)), plain(1, Re::set(5..=9))]),
+        CountedCtorError::Overlapping(0, 1)
+    );
+    // `1` and `1 2`: after a `1`, is a `2` its own token?
+    assert_eq!(
+        new(vec![plain(0, Re::sym(1)), plain(1, Re::string([1, 2]))]),
+        CountedCtorError::NotPrefixFree(0, 1)
+    );
+    // A run is the start of a longer run of itself.
+    assert_eq!(new(vec![plain(0, Re::sym(1).plus())]), CountedCtorError::NotPrefixFree(0, 0));
+    let counted = |count| vec![Form { kind: 0, header: Re::sym(7), then: Then::Bytes(count) }];
+    assert_eq!(new(counted(Count::field(2))), CountedCtorError::FieldOutsideHeader(0));
+    assert_eq!(new(counted(Count::field(3))), CountedCtorError::FieldOutsideHeader(0));
+    assert_eq!(new(counted(Count::tag(0x0f).times(0))), CountedCtorError::ZeroTimes(0));
+}

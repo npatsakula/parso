@@ -36,6 +36,8 @@ criterion = { version = "0.5", default-features = false }
 # Dev-only: the gperftools hook behind `--profile-time` in the benches.
 cpuprofiler = "0.0.4"
 mimalloc = "0.1"
+# Dev-only: the oracle the counted lexer's MessagePack is held to.
+rmpv = "1"
 
 [[example]]
 name = "calc"
