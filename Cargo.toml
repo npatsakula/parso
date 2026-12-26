@@ -32,3 +32,10 @@ required-features = ["serde"]
 [[example]]
 name = "profile"
 required-features = ["serde"]
+
+[[example]]
+name = "decompose"
+required-features = ["serde"]
+
+[profile.release]
+debug = 1

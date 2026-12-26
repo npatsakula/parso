@@ -1,8 +1,6 @@
 //! Profiling entry point: loops the typed parse over the bench document
 //! so `cargo flamegraph --example profile --features serde --release`
 //! attributes cycles without criterion in the way.
-#![cfg(feature = "serde")]
-
 fn main() {
     use serde::Deserialize;
 
@@ -27,7 +25,7 @@ fn main() {
     doc.push(']');
 
     let json = parso::json::Json::new().unwrap();
-    for _ in 0..100 {
+    for _ in 0..300 {
         let entries: Vec<Entry> = json.parse(&doc).unwrap();
         std::hint::black_box(entries.len());
     }

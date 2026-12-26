@@ -277,6 +277,13 @@ const MERGED_STATE_LIMIT: usize = 4096;
 /// byte-DFA states, so scanning is one table lookup per byte. Each
 /// state's accepting tag is the (unique) accepting component — unique
 /// because the token languages are pairwise disjoint (lexer check 2).
+/// Measured note: packing the accepting tag into the transition words
+/// (freeing the `accepting` side load) was tried twice and rejected —
+/// the mask lands on the load→state→address critical path (-11%), and
+/// a fixed-array row reference with `first_chunk` costs far more
+/// (-40%). The side table is small, L1-hot, and its load pipelines in
+/// parallel; one unmodified load per byte is the shape that wins in
+/// safe Rust.
 struct MergedByteDfa {
     transitions: Vec<u32>,
     accepting: Vec<Option<usize>>,
