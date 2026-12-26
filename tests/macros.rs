@@ -5,14 +5,6 @@
 
 use parso::lexer;
 
-/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
-fn by_ir(ir: &parso::ir::LexIr, input: &str) -> Result<Vec<parso::lex::Spanned>, parso::lex::LexError> {
-    ir.spans(input).map_err(|e| match e {
-        parso::modes::ModedLexError::Stuck(e) => e,
-        e => panic!("{e}"),
-    })
-}
-
 lexer! {
     Kind {
         ws     = [' ' '\n' '\t'];
@@ -86,14 +78,19 @@ fn second_lexer_coexists() {
 }
 
 // ---------------------------------------------------------------------
-// Phase 1 differential: the emitted specialized lexer against the
-// table engine over the same grammar.
+// The emitted lexer against the IR of its rules, built while the test
+// runs; its pull form (`next_token`, the same plan one token at a time)
+// and its structural pass against its `lex`. Tokens, verdicts, and the
+// whole error: offset, expected set and found byte.
 
+/// The rules of `Kind` written by hand: the one check that the DSL
+/// lowers to the regexes it should. The other lexers are held to the
+/// IR of `lexer()`, the rules the macro read.
 mod core_mirror {
-    use parso::lex::{LexError, Lexer};
+    use parso::lex::Lexer;
     use parso_core::re::Re;
 
-    pub fn build() -> (Lexer<char>, parso::ir::LexIr) {
+    pub fn build() -> Lexer<char> {
         let ident_first: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
             .chars()
             .collect();
@@ -119,48 +116,16 @@ mod core_mirror {
                 )
                 .concat(Re::sym('"')),
         ];
-        let lexer = Lexer::new(' ', Re::set([' ', '\n', '\t']), regexes).unwrap();
-        let bytes = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
-        (lexer, bytes)
-    }
-
-    pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-        let (_, bytes) = build();
-        crate::by_ir(&bytes, input).map(|spans| {
-            spans
-                .into_iter()
-                .map(|s| (s.kind, s.start..s.start + s.len))
-                .collect()
-        })
+        Lexer::new(' ', Re::set([' ', '\n', '\t']), regexes).unwrap()
     }
 }
 
 #[test]
-fn emitted_lexer_agrees_with_tables() {
-    let corpus = [
-        "let", "in", "letx", "inlet", "x1", "_a", "Z_9", "42", "0", "007", "==", "=",
-        "===", "\"\"", "\"a b\"", "\"a\\\"b\"", "\"unterminated", "let in", "a=b==c",
-        "  \n\t let x_1 == 42", "l", "i", "n", "le", "inn", "letter", "innn",
-        "let==in= x", "\"\"\"\"", "\\\\", "@", "a @", "@@", "é", "aé", "éa",
-        "", " ", "\t\n", "================",
-    ];
-    for doc in corpus {
-        let emitted = kind::lex(doc).map(|s| {
-            s.spans
-                .iter()
-                .zip(&s.kinds)
-                .map(|(&(start, end), &k)| {
-                    (k as usize, start as usize..end as usize)
-                })
-                .collect::<Vec<_>>()
-        });
-        let tables = core_mirror::lex(doc);
-        match (emitted, tables) {
-            (Ok(a), Ok(b)) => assert_eq!(a, b, "token divergence on {doc:?}"),
-            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "error divergence on {doc:?}"),
-            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
-        }
-    }
+fn emitted_lexer_equals_the_mirror() {
+    let (emitted, mirror) = (kind::lexer(), core_mirror::build());
+    // `Re: PartialEq` — rule for rule, order for order
+    assert_eq!(emitted.regexes(), mirror.regexes());
+    assert_eq!(emitted.whitespace(), mirror.whitespace());
 }
 
 // ---------------------------------------------------------------------
@@ -185,93 +150,58 @@ fn kind_abi_is_declaration_order() {
     assert_eq!(other::K_B, 1);
 }
 
-#[test]
-fn emitted_lexer_equals_the_mirror() {
-    let emitted = kind::lexer(); // built on the call
-    let (mirror, _) = core_mirror::build();
-    // `Re: PartialEq` — rule for rule, order for order
-    assert_eq!(emitted.regexes(), mirror.regexes());
-    assert_eq!(emitted.whitespace(), mirror.whitespace());
-    // and its compiled byte engine over the differential corpus
-    let ebytes = parso::ir::LexIr::of_text(&emitted).ok().expect("compiles");
-    for doc in [
-        "let x1 == 42 in", "a=b==c", "\"a b\" 007 ==", "@", "é", "",
-    ] {
-        let a = crate::by_ir(&ebytes, doc).map(|s| {
-            s.iter()
-                .map(|t| (t.kind, t.start, t.len))
-                .collect::<Vec<_>>()
-        });
-        let b = kind::lex(doc).map(|s| {
-            s.spans
-                .iter()
-                .zip(&s.kinds)
-                .map(|(&(start, end), &k)| {
-                    (k as usize, start as usize, (end - start) as usize)
-                })
-                .collect::<Vec<_>>()
-        });
-        match (a, b) {
-            (Ok(x), Ok(y)) => assert_eq!(x, y, "{doc}"),
-            (Err(x), Err(y)) => assert_eq!(x.offset, y.offset, "{doc}"),
-            (x, y) => panic!("verdict divergence on {doc}: {x:?} vs {y:?}"),
-        }
+use parso::ir::LexIr;
+use parso::lex::LexError;
+use std::ops::Range;
+use std::sync::LazyLock;
+
+type Tokens = Result<Vec<(usize, Range<usize>)>, LexError>;
+
+/// The kinds and ranges of an emitted `lex` or `structural`.
+macro_rules! tokens {
+    ($lexed:expr) => {
+        $lexed.map(|s| s.spans.iter().zip(&s.kinds).map(|(&(a, b), &k)| (k as usize, a as usize..b as usize)).collect::<Vec<_>>())
+    };
+}
+
+/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
+fn by_ir(ir: &LexIr, input: &str) -> Tokens {
+    match ir.spans(input) {
+        Ok(spans) => Ok(spans.into_iter().map(|s| (s.kind, s.start..s.start + s.len)).collect()),
+        Err(parso::modes::ModedLexError::Stuck(e)) => Err(e),
+        Err(e) => panic!("{e}"),
     }
 }
 
-
-
-#[cfg(test)]
-mod differential_props {
-    use super::core_mirror;
-    use super::kind;
-    use proptest::prelude::*;
-
-    fn as_indices(
-        r: &Result<kind::Structural, parso::lex::LexError>,
-    ) -> Result<Vec<(usize, std::ops::Range<usize>)>, usize> {
-        // The emitted `lex` carries the kind indices natively; only
-        // the span pairs widen into ranges here.
-        match r {
-            Ok(s) => Ok(s
-                .spans
-                .iter()
-                .zip(&s.kinds)
-                .map(|(&(start, end), &k)| {
-                    (k as usize, start as usize..end as usize)
-                })
-                .collect()),
-            Err(e) => Err(e.offset),
-        }
+fn pull_walk(doc: &str, pull: fn(&[u8], &mut usize) -> Result<Option<(u8, usize, usize)>, LexError>) -> Tokens {
+    let (bytes, mut out, mut pos) = (doc.as_bytes(), Vec::new(), 0usize);
+    while let Some((k, s, l)) = pull(bytes, &mut pos)? {
+        out.push((k as usize, s..s + l));
     }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
-
-        /// Random byte soup over the grammar's interesting bytes: the
-        /// emitted codegen and the table engine must agree exactly.
-        #[test]
-        fn emitted_agrees_with_tables(
-            input in proptest::collection::vec(
-                prop_oneof![
-                    Just('a'), Just('l'), Just('e'), Just('t'), Just('i'), Just('n'),
-                    Just('x'), Just('Z'), Just('_'), Just('0'), Just('9'),
-                    Just('='), Just('"'), Just('\\'), Just(' '), Just('\n'), Just('\t'),
-                    Just('é'),
-                ], 0..32)
-        ) {
-            let doc: String = input.into_iter().collect();
-            let emitted = as_indices(&kind::lex(&doc));
-            let tables = core_mirror::lex(&doc).map_err(|e| e.offset);
-            prop_assert_eq!(
-                emitted,
-                tables,
-                "divergence on {:?}",
-                doc
-            );
-        }
-    }
+    Ok(out)
 }
+
+/// `$lexer` on `$doc`: its `lex` is the IR's, and its `next_token` and
+/// `structural` are its `lex`.
+macro_rules! agrees {
+    ($lexer:ident, $ir:expr, $doc:expr) => {{
+        let doc: &str = $doc;
+        let lexed = tokens!($lexer::lex(doc));
+        assert_eq!(lexed, by_ir($ir, doc), "lex against the IR on {doc:?}");
+        assert_eq!(lexed, pull_walk(doc, $lexer::next_token), "next_token on {doc:?}");
+        assert_eq!(lexed, tokens!($lexer::structural(doc)), "structural on {doc:?}");
+    }};
+}
+
+fn ir_of(lexer: parso::lex::Lexer<char>) -> LexIr {
+    LexIr::of_text(&lexer).unwrap()
+}
+
+static KIND: LazyLock<LexIr> = LazyLock::new(|| ir_of(core_mirror::build()));
+static STRS: LazyLock<LexIr> = LazyLock::new(|| ir_of(strs::lexer()));
+static NUMS: LazyLock<LexIr> = LazyLock::new(|| ir_of(nums::lexer()));
+static DATA: LazyLock<LexIr> = LazyLock::new(|| ir_of(data::lexer()));
+static APART: LazyLock<LexIr> = LazyLock::new(|| ir_of(apart::lexer()));
 
 // ---------------------------------------------------------------------
 // Visibility: the emitted module respects the user's qualifier.
@@ -296,7 +226,9 @@ fn pub_visibility_controls_emission() {
 }
 
 // ---------------------------------------------------------------------
-// The Delimited template: strings with escapes, emitted vs tables.
+// Each part of the plan a lexer of its own: strings with escapes (the
+// delimited template), numbers (staged), every structural arm with
+// pairwise-disjoint first bytes, and one past the cap of states.
 
 parso::lexer! {
     Strs {
@@ -306,80 +238,95 @@ parso::lexer! {
     }
 }
 
-mod strs_mirror {
-    use parso::lex::{LexError, Lexer};
-    use parso_core::re::Re;
-
-    pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-        let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
-        let body = Re::not_set(['"', '\\']);
-        let simple = Re::sym('\\').concat(Re::set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']));
-        let uni = Re::sym('\\')
-            .concat(Re::sym('u'))
-            .concat(hex.clone())
-            .concat(hex.clone())
-            .concat(hex.clone())
-            .concat(hex);
-        let string = Re::sym('"')
-            .concat(body.union(simple).union(uni).star())
-            .concat(Re::sym('"'));
-        let lexer =
-            Lexer::new(' ', Re::set([' ']), vec![Re::set('a'..='z').plus(), string]).unwrap();
-        let bytes = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
-        crate::by_ir(&bytes, input).map(|spans| {
-            spans
-                .into_iter()
-                .map(|s| (s.kind, s.start..s.start + s.len))
-                .collect()
-        })
+parso::lexer! {
+    Nums {
+        ws    = [' '];
+        Num   = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+        Ident = ['a'..='z']+;
+        Comma = ',';
     }
 }
 
+parso::lexer! {
+    Data {
+        ws     = [' ' '\t' '\n' '\r'];
+        Str    = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
+        Num    = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+        Ident  = ['A'..='Z'] ['A'..='Z' '0'..='9']*;
+        LBrace = "{";
+        RBrace = "}";
+        Comma  = ",";
+        True   = "true";
+        Null   = "null";
+    }
+}
+
+// A lexer the emitted code cannot print: its tokens are small, but
+// merged they count `a`s modulo 5, 7, 11 and 13, 5005 states, past the
+// cap, so its IR keeps an automaton a token and the emitted `lex` and
+// `next_token` are the IR's `next_span` and `next_span_at`.
+parso::lexer! {
+    Apart {
+        ws = [' '];
+        Five = ("aaaaa")+ "v";
+        Seven = ("aaaaaaa")+ "w";
+        Eleven = ("aaaaaaaaaaa")+ "x";
+        Thirteen = ("aaaaaaaaaaaaa")+ "y";
+        Num = ['0'..='9']+;
+    }
+}
 #[test]
-fn strs_corpus_agrees() {
-    let corpus = [
-        r#""""#,
-        r#""abc""#,
-        r#""a b""#,
-        r#""a\nb""#,
-        r#""a\\b""#,
-        r#""\/""#,
-        r#""A""#,
-        r#""😀""#,
-        r#""\u00g4""#,
-        r#""\u004""#,
-        r#""\qb""#,
-        r#""unterminated"#,
-        r#""abc\"#,
-        "\"é中😀\"",
-        "a b",
-        r#" "a" "b" "#,
-        r#""a"a"#,
-        "@",
-        "\"",
-    ];
-    for doc in corpus {
-        let emitted = strs::lex(doc).map(|v| {
-            v.spans
-                    .iter()
-                    .zip(&v.kinds)
-                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                    .collect::<Vec<_>>()
-        });
-        let tables = strs_mirror::lex(doc);
-        match (emitted, tables) {
-            (Ok(a), Ok(b)) => assert_eq!(a, b, "tokens on {doc:?}"),
-            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "errors on {doc:?}"),
-            (a, b) => panic!("verdict on {doc:?}: {a:?} vs {b:?}"),
-        }
+fn written_documents_agree() {
+    for doc in [
+        "let", "in", "letx", "inlet", "x1", "_a", "Z_9", "42", "0", "007", "==", "=",
+        "===", "\"\"", "\"a b\"", "\"a\\\"b\"", "\"unterminated", "let in", "a=b==c",
+        "  \n\t let x_1 == 42", "l", "i", "n", "le", "inn", "letter", "innn",
+        "let==in= x", "\"\"\"\"", "\\\\", "@", "a @", "@@", "é", "aé", "éa",
+        "", " ", "\t\n", "================",
+    ] {
+        agrees!(kind, &KIND, doc);
     }
+    for doc in [
+        r#""""#, r#""abc""#, r#""a b""#, r#""a\nb""#, r#""a\\b""#,
+        r#""\/""#, r#""A""#, r#""😀""#, r#""\u00g4""#, r#""\u004""#,
+        r#""\qb""#, r#""unterminated"#, r#""abc\"#, "\"é中😀\"",
+        "a b", r#" "a" "b" "#, r#""a"a"#, "@", "\"",
+    ] {
+        agrees!(strs, &STRS, doc);
+    }
+    for doc in [
+        "0", "1", "123", "-0", "-17", "3.25", "-2.5e10", "1e-3", "0.1", "1E+3",
+        "007", "0 0 7", "1.", "1e", "1e+", "-.", ".5", "1.e3", "-", "--", "1-2",
+        "0.", "00.1", "1e00", "123abc", "a1", "abc", ",", "1, 2, 3", "- 1",
+        "1.2.3", "1e2e3", "9", "e3", "+1", "", " ", "@", "1a2b",
+    ] {
+        agrees!(nums, &NUMS, doc);
+    }
+    for doc in [
+        "0", "-17", "3.25", "-2.5e10", "1e-3", "1E+3", "1e00",
+        r#""\"q\"""#, r#""A\u00e9""#, r#""\u00e9\u4e2d""#, "\u{e9}\u{4e2d} \u{1f600}", r#""\ud83d\ude00""#, r#""Aé""#, r#""é中""#, r#""😀""#,
+        r#"{ "k" : 1 , "j" : [ true , null ] }"#, "ABC A12", "12ABC 0.5e3 -7", r#""a\qb""#,
+        "1e", "1e+", "1.", "0.5e", "01", "0x1", "-", "- 1", "1e5x",
+        "1.x", "tru", "truu", "nul", "t", "fals", r#""abc"#,
+        r#""abc\"#, r#"""#, "{ } extra", "@", "AB@", "{}@",
+    ] {
+        agrees!(data, &DATA, doc);
+    }
+    assert!(matches!(apart::IR.mode(0).tables(), parso::ir::Tables::Apart(all) if all.len() == 5));
+    let a = |n: usize| "a".repeat(n);
+    for doc in [
+        String::new(), " ".into(), "\u{3000}".into(), "@".into(), "12".into(), "1 2 3".into(),
+        format!("{}v", a(5)), format!("{}v", a(10)), format!("{}w", a(7)), format!("{}x 7", a(22)),
+        format!("{}y {}v", a(13), a(5)), format!("{}v", a(7)), a(5), format!("{}y", a(65)),
+        format!("{}z", a(5)), format!("{}y 9", a(65)),
+    ] {
+        agrees!(apart, &APART, &doc);
+    }
+    assert_eq!(apart::lex(&format!("{}y 9", a(65))).unwrap().kinds, [3, 4]);
 }
 
-
-#[cfg(test)]
-mod delimited_props {
-    use super::strs;
-    use super::strs_mirror;
+mod props {
+    use super::*;
     use proptest::collection;
     use proptest::prelude::*;
 
@@ -418,398 +365,12 @@ mod delimited_props {
     }
 
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(400))]
-
-        #[test]
-        fn emitted_agrees_sparse(doc in document(false)) {
-            check(&doc)?;
-        }
-
-        #[test]
-        fn emitted_agrees_dense(doc in document(true)) {
-            check(&doc)?;
-        }
-    }
-
-    fn check(doc: &str) -> proptest::test_runner::TestCaseResult {
-        let emitted = strs::lex(doc).map(|v| {
-            v.spans
-                    .iter()
-                    .zip(&v.kinds)
-                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                    .collect::<Vec<_>>()
-        });
-        let tables = strs_mirror::lex(doc);
-        proptest::prop_assert_eq!(emitted, tables, "divergence");
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------
-// The Staged template: numbers, emitted vs tables.
-
-parso::lexer! {
-    Nums {
-        ws    = [' '];
-        Num   = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
-        Ident = ['a'..='z']+;
-        Comma = ',';
-    }
-}
-
-mod nums_mirror {
-    use parso::lex::{LexError, Lexer};
-    use parso_core::re::Re;
-
-    fn num() -> Re<char> {
-        let d = Re::set('0'..='9');
-        let int = Re::sym('0').union(Re::set('1'..='9').concat(d.clone().star()));
-        let frac = Re::sym('.').concat(d.clone().plus()).opt();
-        let exp = Re::set(['e', 'E'])
-            .concat(Re::set(['+', '-']).opt())
-            .concat(d.plus())
-            .opt();
-        Re::sym('-').opt().concat(int).concat(frac).concat(exp)
-    }
-
-    pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-        let lexer = Lexer::new(
-            ' ',
-            Re::set([' ']),
-            vec![num(), Re::set('a'..='z').plus(), Re::sym(',')],
-        )
-        .unwrap();
-        let bytes = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
-        crate::by_ir(&bytes, input).map(|spans| {
-            spans
-                .into_iter()
-                .map(|s| (s.kind, s.start..s.start + s.len))
-                .collect()
-        })
-    }
-}
-
-#[test]
-fn nums_corpus_agrees() {
-    let corpus = [
-        "0", "1", "123", "-0", "-17", "3.25", "-2.5e10", "1e-3", "0.1", "1E+3",
-        "007", "0 0 7", "1.", "1e", "1e+", "-.", ".5", "1.e3", "-", "--", "1-2",
-        "0.", "00.1", "1e00", "123abc", "a1", "abc", ",", "1, 2, 3", "- 1",
-        "1.2.3", "1e2e3", "9", "e3", "+1", "", " ", "@", "1a2b",
-    ];
-    for doc in corpus {
-        let emitted = nums::lex(doc).map(|v| {
-            v.spans
-                    .iter()
-                    .zip(&v.kinds)
-                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                    .collect::<Vec<_>>()
-        });
-        let tables = nums_mirror::lex(doc);
-        match (emitted, tables) {
-            (Ok(a), Ok(b)) => assert_eq!(a, b, "tokens on {doc:?}"),
-            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "errors on {doc:?}"),
-            (a, b) => panic!("verdict on {doc:?}: {a:?} vs {b:?}"),
-        }
-    }
-}
-
-
-#[cfg(test)]
-mod staged_props {
-    use super::nums;
-    use super::nums_mirror;
-    use proptest::prelude::*;
-
-    proptest! {
         #![proptest_config(ProptestConfig::with_cases(800))]
 
-        /// Numeric soup: digits, signs, dots, exponents, letters — the
-        /// trial-commit and first-digit machinery gets every shape.
+        /// Soup over the bytes `Kind`'s tokens turn on.
         #[test]
-        fn emitted_agrees_on_numeric_soup(
-            input in proptest::collection::vec(
-                prop_oneof![
-                    Just('0'), Just('1'), Just('9'), Just('-'), Just('.'),
-                    Just('e'), Just('E'), Just('+'), Just('a'), Just(' '),
-                    Just(','),
-                ], 0..48)
-        ) {
-            let doc: String = input.into_iter().collect();
-            let emitted = nums::lex(&doc).map(|v| {
-                v.spans
-                        .iter()
-                        .zip(&v.kinds)
-                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                        .collect::<Vec<_>>()
-            });
-            let tables = nums_mirror::lex(&doc);
-            prop_assert_eq!(
-                emitted,
-                tables,
-                "divergence on {:?}",
-                doc
-            );
-        }
-    }
-}
-
-parso::lexer! {
-    Data {
-        ws     = [' ' '\t' '\n' '\r'];
-        Str    = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
-        Num    = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
-        Ident  = ['A'..='Z'] ['A'..='Z' '0'..='9']*;
-        LBrace = "{";
-        RBrace = "}";
-        Comma  = ",";
-        True   = "true";
-        Null   = "null";
-    }
-}
-
-#[test]
-fn structural_scan_matches_lex() {
-    // A grammar using every structural arm — delimited, staged, run,
-    // literals — with pairwise-disjoint first bytes. The emitted
-    // structural pass must agree with the emitted `lex` exactly:
-    // spans, kinds, verdicts and error offsets.
-
-    let docs = [
-        "0", "-17", "3.25", "-2.5e10", "1e-3", "1E+3", "1e00",
-        r#""\"q\"""#,
-        r#""A\u00e9""#,
-        r#""\u00e9\u4e2d""#,
-        "\u{e9}\u{4e2d} \u{1f600}",
-        r#""\ud83d\ude00""#,
-        r#"{ "k" : 1 , "j" : [ true , null ] }"#,
-        "ABC A12",
-        "12ABC 0.5e3 -7",
-        r#""a\qb""#,
-    ];
-    let traps = [
-        "1e", "1e+", "1.", "0.5e", "01", "0x1", "-", "- 1", "1e5x",
-        "1.x", "tru", "truu", "nul", "t", "fals", r#""abc"#,
-        r#""abc\"#, r#"""#, r#""a\qb""#, "{ } extra", "@", "AB@",
-        "{}@",
-    ];
-    for doc in docs.iter().chain(traps.iter()) {
-        match (data::structural(doc), data::lex(doc)) {
-            (Ok(a), Ok(b)) => {
-                assert_eq!(a.spans, b.spans, "spans on {doc:?}");
-                assert_eq!(a.kinds, b.kinds, "kinds on {doc:?}");
-            }
-            (Err(e1), Err(e2)) => {
-                assert_eq!(e1, e2, "error offset on {doc:?}");
-            }
-            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------
-// Rung (b): the compiled pull form — `next_token` walks the SAME plan
-// `lex` walks (dispatch, group arms, fallback), one token at a time.
-// Differential: tokens, verdicts, and FULL LexError equality (offset +
-// expected set + found byte) against the batch emission — the pull
-// form carries the batch's error guarantee by construction, and this
-// is what pins that.
-
-use parso::lex::LexError;
-
-fn pull_walk(
-    doc: &str,
-    pull: fn(&[u8], &mut usize) -> Result<Option<(u8, usize, usize)>, LexError>,
-) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-    let bytes = doc.as_bytes();
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        match pull(bytes, &mut pos) {
-            Ok(Some((k, s, l))) => out.push((k as usize, s..s + l)),
-            Ok(None) => return Ok(out),
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-fn pull_matches_lex(
-    docs: &[&str],
-    lex: impl Fn(&str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError>,
-    pull: fn(&[u8], &mut usize) -> Result<Option<(u8, usize, usize)>, LexError>,
-) {
-    for doc in docs {
-        let pulled = pull_walk(doc, pull);
-        match (lex(doc), pulled) {
-            (Ok(a), Ok(b)) => assert_eq!(a, b, "tokens on {doc:?}"),
-            (Err(e1), Err(e2)) => {
-                assert_eq!(e1, e2, "error on {doc:?}");
-            }
-            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
-        }
-    }
-}
-
-#[test]
-fn pull_matches_lex_kind() {
-    let docs = [
-        "let", "in", "letx", "inlet", "x1", "_a", "Z_9", "42", "0", "007", "==", "=",
-        "===", "\"\"", "\"a b\"", "\"a\\\"b\"", "\"unterminated", "let in", "a=b==c",
-        "  \n\t let x_1 == 42", "l", "i", "n", "le", "inn", "letter", "innn",
-        "let==in= x", "\"\"\"\"", "\\\\", "@", "a @", "@@", "é", "aé", "éa",
-        "", " ", "\t\n", "================",
-    ];
-    pull_matches_lex(
-        &docs,
-        |doc| {
-            kind::lex(doc).map(|v| {
-                v.spans
-                    .iter()
-                    .zip(&v.kinds)
-                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                    .collect::<Vec<_>>()
-            })
-        },
-        kind::next_token,
-    );
-}
-
-#[test]
-fn pull_matches_lex_strs() {
-    let docs = [
-        r#""""#, r#""abc""#, r#""a b""#, r#""a\nb""#, r#""a\\b""#,
-        r#""\/""#, r#""A""#, r#""😀""#, r#""\u00g4""#, r#""\u004""#,
-        r#""\qb""#, r#""unterminated"#, r#""abc\"#, "\"é中😀\"",
-        "a b", r#" "a" "b" "#, r#""a"a"#, "@", "\"",
-    ];
-    pull_matches_lex(
-        &docs,
-        |doc| {
-            strs::lex(doc).map(|v| {
-                v.spans
-                        .iter()
-                        .zip(&v.kinds)
-                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                        .collect::<Vec<_>>()
-            })
-        },
-        strs::next_token,
-    );
-}
-
-#[test]
-fn pull_matches_lex_nums() {
-    let docs = [
-        "0", "1", "123", "-0", "-17", "3.25", "-2.5e10", "1e-3", "0.1", "1E+3",
-        "007", "0 0 7", "1.", "1e", "1e+", "-.", ".5", "1.e3", "-", "--", "1-2",
-        "0.", "00.1", "1e00", "123abc", "a1", "abc", ",", "1, 2, 3", "- 1",
-        "1.2.3", "1e2e3", "9", "e3", "+1", "", " ", "@", "1a2b",
-    ];
-    pull_matches_lex(
-        &docs,
-        |doc| {
-            nums::lex(doc).map(|v| {
-                v.spans
-                        .iter()
-                        .zip(&v.kinds)
-                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                        .collect::<Vec<_>>()
-            })
-        },
-        nums::next_token,
-    );
-}
-
-#[test]
-fn pull_matches_lex_data() {
-    let docs = [
-        "0", "-17", "3.25", "-2.5e10", "1e-3", "1E+3", "1e00",
-        r#""\"q\"""#,
-        r#""Aé""#,
-        r#""é中""#,
-        "\u{e9}\u{4e2d} \u{1f600}",
-        r#""😀""#,
-        r#"{ "k" : 1 , "j" : [ true , null ] }"#,
-        "ABC A12",
-        "12ABC 0.5e3 -7",
-        r#""a\qb""#,
-        "1e", "1e+", "1.", "0.5e", "01", "0x1", "-", "- 1", "1e5x",
-        "1.x", "tru", "truu", "nul", "t", "fals", r#""abc"#,
-        r#""abc\"#, r#"""#, r#""a\qb""#, "{ } extra", "@", "AB@",
-        "{}@",
-    ];
-    pull_matches_lex(
-        &docs,
-        |doc| {
-            data::lex(doc).map(|v| {
-                v.spans
-                        .iter()
-                        .zip(&v.kinds)
-                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                        .collect::<Vec<_>>()
-            })
-        },
-        data::next_token,
-    );
-}
-
-
-// A lexer the emitted code cannot print: its tokens are small, but
-// merged they count `a`s modulo 5, 7, 11 and 13, 5005 states, past the
-// cap, so its IR keeps an automaton a token and the emitted `lex` and
-// `next_token` are the IR's `next_span` and `next_span_at`.
-parso::lexer! {
-    Apart {
-        ws = [' '];
-        Five = ("aaaaa")+ "v";
-        Seven = ("aaaaaaa")+ "w";
-        Eleven = ("aaaaaaaaaaa")+ "x";
-        Thirteen = ("aaaaaaaaaaaaa")+ "y";
-        Num = ['0'..='9']+;
-    }
-}
-
-#[test]
-fn pull_matches_lex_apart() {
-    assert!(matches!(apart::IR.mode(0).tables(), parso::ir::Tables::Apart(all) if all.len() == 5));
-    let a = |n: usize| "a".repeat(n);
-    let docs: Vec<String> = vec![
-        String::new(), " ".into(), "\u{3000}".into(), "@".into(), "12".into(), "1 2\u{3000}3".into(),
-        format!("{}v", a(5)), format!("{}v", a(10)), format!("{}w", a(7)), format!("{}x 7", a(22)),
-        format!("{}y\u{3000}{}v", a(13), a(5)), format!("{}v", a(7)), a(5), format!("{}y", a(65)),
-        format!("{}z", a(5)), "\u{3001}".into(),
-    ];
-    let docs: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
-    pull_matches_lex(
-        &docs,
-        |doc| {
-            apart::lex(doc).map(|v| {
-                v.spans
-                    .iter()
-                    .zip(&v.kinds)
-                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                    .collect::<Vec<_>>()
-            })
-        },
-        apart::next_token,
-    );
-    assert_eq!(apart::lex(&format!("{} 9", a(65) + "y")).unwrap().kinds, [3, 4]);
-}
-
-
-#[cfg(test)]
-mod pull_props {
-    use super::{kind, pull_walk};
-    use proptest::prelude::*;
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(500))]
-
-        /// Random byte soup: the compiled pull form and the batch
-        /// emission agree exactly — tokens, verdicts, full errors.
-        #[test]
-        fn pull_agrees_with_lex(
-            input in proptest::collection::vec(
+        fn kind_agrees_on_soup(
+            input in collection::vec(
                 prop_oneof![
                     Just('a'), Just('l'), Just('e'), Just('t'), Just('i'), Just('n'),
                     Just('x'), Just('Z'), Just('_'), Just('0'), Just('9'),
@@ -817,15 +378,27 @@ mod pull_props {
                     Just('é'),
                 ], 0..32)
         ) {
-            let doc: String = input.into_iter().collect();
-            let lex = kind::lex(&doc).map(|v| {
-                v.spans
-                    .iter()
-                    .zip(&v.kinds)
-                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                    .collect::<Vec<_>>()
-            });
-            prop_assert_eq!(lex, pull_walk(&doc, kind::next_token), "divergence on {:?}", doc);
+            agrees!(kind, &KIND, &input.into_iter().collect::<String>());
+        }
+
+        /// Strings, now and then thick with escapes good and bad.
+        #[test]
+        fn strs_agree(doc in prop_oneof![document(false), document(true)]) {
+            agrees!(strs, &STRS, &doc);
+        }
+
+        /// Numeric soup: digits, signs, dots, exponents, letters — the
+        /// trial-commit and first-digit machinery gets every shape.
+        #[test]
+        fn nums_agree_on_numeric_soup(
+            input in collection::vec(
+                prop_oneof![
+                    Just('0'), Just('1'), Just('9'), Just('-'), Just('.'),
+                    Just('e'), Just('E'), Just('+'), Just('a'), Just(' '),
+                    Just(','),
+                ], 0..48)
+        ) {
+            agrees!(nums, &NUMS, &input.into_iter().collect::<String>());
         }
     }
 }
