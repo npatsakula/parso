@@ -1,0 +1,935 @@
+//! A description read from text: what `lexer!`, `grammar!` and
+//! `parser!` are given between their braces, as a `&str` and while a
+//! program runs.
+//!
+//! Each reader here is the macro's own, statement for statement: what
+//! the macro takes this takes, to the same description, and what the
+//! macro refuses this refuses, at the same token and in the same words.
+//! A position is a byte of the text. `#[plan(…)]` and what a
+//! visibility says are the macro's alone: the first is refused and the
+//! second passed over.
+
+use parso_core::counted::{Count, CountFrom, Written};
+
+use crate::grammar::{Alt, Assoc, Grammar, Item, Named, Rule, Terminal, Tier};
+use crate::lexer::{Expr, ExprKind, Then};
+use crate::parser::{Parser, Tokens};
+use crate::tree::{self, Cursor, Delim, Kind, Lit, Tree, number};
+use crate::{Error, Pos, bytes, lexer};
+
+fn end(src: &str) -> Pos {
+    Pos(src.len() as u32)
+}
+
+/// `Name { ws = …; Token = …; mode m { … } }`, a lexer over text.
+pub fn lexer(src: &str) -> Result<lexer::Lexer, Error> {
+    let trees = tree::trees(src)?;
+    tree::read(&trees, end(src), |input| {
+        if input.peek("#") {
+            return Err(input.error("`#[plan(…)]` is the macro's: a description read from text has none"));
+        }
+        visibility(input)?;
+        let (name, at) = input.ident()?;
+        if name == "ws" {
+            return Err(Error::new(at, "`ws` is reserved"));
+        }
+        let (mut content, _) = input.group(Delim::Brace)?;
+        lexer_body(&mut content, name, at)
+    })
+}
+
+/// `bytes Name { Token = …; end End; }`, a lexer over bytes.
+pub fn bytes(src: &str) -> Result<bytes::Lexer, Error> {
+    let trees = tree::trees(src)?;
+    tree::read(&trees, end(src), |input| {
+        visibility(input)?;
+        let (marker, at) = input.ident()?;
+        if marker != "bytes" {
+            return Err(Error::new(at, "expected `bytes` and then the lexer's name"));
+        }
+        let (name, at) = input.ident()?;
+        let (mut content, _) = input.group(Delim::Brace)?;
+        bytes_body(&mut content, name, at)
+    })
+}
+
+/// `name { tokens …; start …; rule … { … } }`, a grammar.
+pub fn grammar(src: &str) -> Result<Grammar, Error> {
+    let trees = tree::trees(src)?;
+    tree::read(&trees, end(src), |input| {
+        let (name, at) = input.ident()?;
+        let (mut content, _) = input.group(Delim::Brace)?;
+        grammar_body(&mut content, name, at, false)
+    })
+}
+
+/// `name { … }` or `bytes name { … }`, a parser: the statements of a
+/// lexer and of a grammar in one body, a rule saying text as itself.
+pub fn parser(src: &str) -> Result<Parser, Error> {
+    let trees = tree::trees(src)?;
+    let whole = end(src);
+    let shape = || Error::new(whole, "expected `name { … }` or `pub name { … }`");
+    let at = trees.iter().position(|tree| matches!(tree.kind, Kind::Group(Delim::Brace, ..)));
+    let at = at.filter(|at| *at > 0 && *at + 1 == trees.len()).ok_or_else(shape)?;
+    let (Kind::Ident(name), Kind::Group(_, body, close)) = (&trees[at - 1].kind, &trees[at].kind) else { return Err(shape()) };
+    let name_at = trees[at - 1].at;
+    let is_bytes = at >= 2 && matches!(&trees[at - 2].kind, Kind::Ident(word) if word == "bytes");
+    // Before the name a visibility and nothing else.
+    tree::read(&trees[..at - 1 - usize::from(is_bytes)], whole, visibility).map_err(|_| shape())?;
+
+    // A statement ends at `;`, but a rule and a mode at their braces.
+    let (mut statements, mut current): (Vec<&[Tree]>, usize) = (Vec::new(), 0);
+    for (i, tree) in body.iter().enumerate() {
+        let first = |word: &str| matches!(&body[current].kind, Kind::Ident(kw) if kw == word);
+        let braced = first("rule") || (first("mode") && i - current == 2);
+        let ends = match &tree.kind {
+            Kind::Punct(';', _) => true,
+            Kind::Group(Delim::Brace, ..) => braced,
+            _ => false,
+        };
+        if ends {
+            statements.push(&body[current..=i]);
+            current = i + 1;
+        }
+    }
+    if let Some(stray) = body.get(current) {
+        return Err(Error::new(stray.at, "this statement has no `;` to end it"));
+    }
+
+    let (mut tokens, mut directives, mut rules) = (Vec::new(), Vec::new(), Vec::new());
+    for statement in statements {
+        let first = &statement[0];
+        let Kind::Ident(kw) = &first.kind else {
+            return Err(Error::new(first.at, "expected a token `Name = …;` or one of `start`, `rule`, `label`, `skip`, `choose`, `steps`"));
+        };
+        match kw.as_str() {
+            "mode" if !is_bytes => tokens.extend_from_slice(statement),
+            "terminal" | "tokens" => {
+                return Err(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
+            }
+            "rule" => rules.extend_from_slice(statement),
+            // Both are always on, and may be written.
+            "ast" | "reader" => {}
+            "start" | "label" | "skip" | "choose" | "ignore" | "nesting" | "tables" | "steps" => directives.extend_from_slice(statement),
+            _ => tokens.extend_from_slice(statement),
+        }
+    }
+    directives.extend(rules);
+    let tokens = tree::read(&tokens, *close, |content| {
+        Ok(match is_bytes {
+            true => Tokens::Bytes(bytes_body(content, "Token".to_string(), name_at)?),
+            false => Tokens::Text(lexer_body(content, "Token".to_string(), name_at)?),
+        })
+    })?;
+    let grammar = tree::read(&directives, *close, |content| grammar_body(content, name.clone(), name_at, true))?;
+    Ok(Parser { tokens, grammar })
+}
+
+/// `pub`, `pub(crate)`, `pub(in path)`, or nothing: passed over.
+fn visibility(input: &mut Cursor<'_>) -> Result<(), Error> {
+    if input.word(0) != Some("pub") {
+        return Ok(());
+    }
+    input.skip(1);
+    if let Some(inner) = input.inside(0, Delim::Paren) {
+        let restricted = match inner.first().map(|tree| &tree.kind) {
+            Some(Kind::Ident(word)) if matches!(word.as_str(), "crate" | "self" | "super") => inner.len() == 1,
+            Some(Kind::Ident(word)) => word == "in",
+            _ => false,
+        };
+        if restricted {
+            input.skip(1);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// A lexer over text.
+
+struct LexerReader {
+    lets: Vec<lexer::Let>,
+}
+
+fn lexer_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<lexer::Lexer, Error> {
+    let mut cx = LexerReader { lets: Vec::new() };
+    let mut ws: Option<Expr> = None;
+    let mut tokens: Vec<lexer::Token> = Vec::new();
+    let mut modes = Vec::new();
+    let mut keywords = false;
+    while !content.is_empty() {
+        if cx.named(content)? {
+            continue;
+        }
+        let (ident, ident_at) = content.ident()?;
+        if ident == "keywords" && content.peek(";") {
+            content.punct(";")?;
+            keywords = true;
+            continue;
+        }
+        if ident == "mode" && content.name(0).is_some() {
+            let (mode, mode_at) = content.ident()?;
+            let (mut body, _) = content.group(Delim::Brace)?;
+            modes.push(cx.mode_body(mode, mode_at, &mut body)?);
+            continue;
+        }
+        if ident != "ws" && tokens.iter().any(|token| ident == token.name) {
+            return Err(Error::new(ident_at, "duplicate token name"));
+        }
+        content.punct("=")?;
+        let expr = cx.top(content)?;
+        if ident == "ws" {
+            content.punct(";")?;
+            ws = Some(expr);
+        } else {
+            let then = cx.then(content)?;
+            content.punct(";")?;
+            tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
+        }
+    }
+    let Some(ws) = ws else {
+        return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
+    };
+    Ok(lexer::Lexer { name, pos: at, lets: cx.lets, ws, tokens, modes, keywords })
+}
+
+impl LexerReader {
+    /// The optional `=> push x` / `=> goto x` / `=> pop` after a token's expression.
+    fn then(&mut self, input: &mut Cursor<'_>) -> Result<Then, Error> {
+        if input.eat("=>").is_none() {
+            return Ok(Then::Stay);
+        }
+        let (word, at) = input.ident()?;
+        match word.as_str() {
+            "pop" => Ok(Then::Pop),
+            "push" => input.ident().map(|(mode, at)| Then::Push(mode, at)),
+            "goto" => input.ident().map(|(mode, at)| Then::Goto(mode, at)),
+            _ => Err(Error::new(at, "expected `push <mode>`, `goto <mode>` or `pop`")),
+        }
+    }
+
+    /// `let name = expr;`
+    fn named(&mut self, input: &mut Cursor<'_>) -> Result<bool, Error> {
+        if input.word(0) != Some("let") {
+            return Ok(false);
+        }
+        input.skip(1);
+        let (name, at) = input.ident()?;
+        input.punct("=")?;
+        let expr = self.top(input)?;
+        input.punct(";")?;
+        if self.lets.iter().any(|named| name == named.name) {
+            return Err(Error::new(at, lexer::named_twice(&name)));
+        }
+        self.lets.push(lexer::Let { name, pos: at, expr });
+        Ok(true)
+    }
+
+    /// A `mode` block's body, with its braces already open.
+    fn mode_body(&mut self, name: String, at: Pos, body: &mut Cursor<'_>) -> Result<lexer::Mode, Error> {
+        let mut ws = None;
+        let mut tokens = Vec::new();
+        while !body.is_empty() {
+            if self.named(body)? {
+                continue;
+            }
+            let (ident, ident_at) = body.ident()?;
+            body.punct("=")?;
+            let expr = self.top(body)?;
+            if ident == "ws" {
+                body.punct(";")?;
+                ws = Some(expr);
+            } else {
+                let then = self.then(body)?;
+                body.punct(";")?;
+                tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
+            }
+        }
+        Ok(lexer::Mode { name, pos: at, ws, tokens })
+    }
+
+    /// Alternation level: `diff | diff | …`.
+    fn top(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
+        let mut branches = vec![self.diff(input)?];
+        while input.eat("|").is_some() {
+            branches.push(self.diff(input)?);
+        }
+        Ok(match branches.len() {
+            1 => branches.remove(0),
+            _ => Expr { pos: branches[0].pos, kind: ExprKind::Alt(branches) },
+        })
+    }
+
+    /// Difference level: `seq - seq - …`.
+    fn diff(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
+        let first = self.seq(input)?;
+        if !input.peek("-") {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        while input.eat("-").is_some() {
+            terms.push(self.seq(input)?);
+        }
+        Ok(Expr { pos: terms[0].pos, kind: ExprKind::Diff(terms) })
+    }
+
+    /// Sequence level: juxtaposed postfix atoms.
+    fn seq(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
+        let mut parts = Vec::new();
+        while !(input.is_empty() || input.peek(";") || input.peek("|") || input.peek("-") || input.peek("=>")) {
+            parts.push(self.postfix(input)?);
+        }
+        match parts.len() {
+            0 => Err(input.error("expected an expression")),
+            1 => Ok(parts.remove(0)),
+            _ => Ok(Expr { pos: parts[0].pos, kind: ExprKind::Concat(parts) }),
+        }
+    }
+
+    fn postfix(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
+        let mut atom = self.atom(input)?;
+        loop {
+            let kind = if input.eat("*").is_some() {
+                ExprKind::Star
+            } else if input.eat("+").is_some() {
+                ExprKind::Plus
+            } else if input.eat("?").is_some() {
+                ExprKind::Opt
+            } else {
+                return Ok(atom);
+            };
+            atom = Expr { pos: atom.pos, kind: kind(Box::new(atom)) };
+        }
+    }
+
+    fn atom(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
+        if input.peek_group(Delim::Bracket) {
+            let (mut inner, at) = input.group(Delim::Bracket)?;
+            let mut expr = self.class(&mut inner)?;
+            expr.pos = at;
+            return Ok(expr);
+        }
+        if input.peek_group(Delim::Paren) {
+            let (mut inner, _) = input.group(Delim::Paren)?;
+            return self.top(&mut inner);
+        }
+        if input.name(0).is_some() {
+            let (name, at) = input.ident()?;
+            if !self.lets.iter().any(|named| name == named.name) {
+                return Err(Error::new(at, lexer::unnamed(&name)));
+            }
+            return Ok(Expr { pos: at, kind: ExprKind::Named(name) });
+        }
+        match input.lit()? {
+            (Lit::Str(text), at) => Ok(Expr { pos: at, kind: ExprKind::Str(text) }),
+            (Lit::Char(c), at) => Ok(Expr { pos: at, kind: ExprKind::Sym(c) }),
+            (_, at) => Err(Error::new(at, "expected a literal, class or group")),
+        }
+    }
+
+    fn class(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
+        let at = input.pos();
+        let negated = input.eat("^").is_some();
+        let mut ranges = Vec::new();
+        while !input.is_empty() {
+            let lo = match input.lit()? {
+                (Lit::Char(lo), _) => lo,
+                (_, at) => return Err(Error::new(at, "classes contain character literals")),
+            };
+            let hi = if input.eat("..=").is_some() || input.eat("..").is_some() {
+                let (hi, hi_at) = input.lit()?;
+                let Lit::Char(hi) = hi else { return Err(Error::new(hi_at, "range end must be a character")) };
+                if hi < lo {
+                    return Err(Error::new(hi_at, "range end precedes its start"));
+                }
+                hi
+            } else {
+                lo
+            };
+            ranges.push((lo, hi));
+        }
+        if ranges.is_empty() {
+            return Err(Error::new(at, "empty character class"));
+        }
+        Ok(Expr { pos: at, kind: ExprKind::Class(ranges, negated) })
+    }
+}
+
+// ---------------------------------------------------------------------
+// A lexer over bytes.
+
+struct BytesReader {
+    lets: Vec<bytes::Let>,
+}
+
+fn bytes_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<bytes::Lexer, Error> {
+    let mut cx = BytesReader { lets: Vec::new() };
+    let mut tokens: Vec<bytes::Token> = Vec::new();
+    let mut end: Option<bytes::End> = None;
+    let mut top = false;
+    while !content.is_empty() {
+        // `let name = …;`: a part of a token and no token.
+        if content.word(0) == Some("let") {
+            content.skip(1);
+            let (named, named_at) = content.ident()?;
+            content.punct("=")?;
+            let bytes = cx.alternatives(content)?;
+            content.punct(";")?;
+            if named == "any" || cx.lets.iter().any(|before| named == before.name) {
+                return Err(Error::new(named_at, bytes::named_twice(&named)));
+            }
+            cx.lets.push(bytes::Let { name: named, pos: named_at, bytes });
+            continue;
+        }
+        let (ident, ident_at) = content.ident()?;
+        let taken = |name: &str, tokens: &[bytes::Token], end: &Option<bytes::End>| {
+            tokens.iter().any(|token| name == token.name) || end.as_ref().is_some_and(|end| name == end.name)
+        };
+        if ident == "end" && content.name(0).is_some() {
+            let (named, named_at) = content.ident()?;
+            let mut close = None;
+            if content.eat("=").is_some() {
+                let at = content.pos();
+                close = Some((at, cx.sequence(content)?));
+            }
+            content.punct(";")?;
+            if end.is_some() {
+                return Err(Error::new(ident_at, "the end token is declared twice"));
+            }
+            if taken(&named, &tokens, &end) {
+                return Err(Error::new(named_at, "duplicate token name"));
+            }
+            end = Some(bytes::End { name: named, pos: named_at, close });
+            continue;
+        }
+        if ident == "top" && content.name(0).is_some() {
+            let (named, named_at) = content.ident()?;
+            content.punct("=")?;
+            let form = cx.form(content)?;
+            content.punct(";")?;
+            if top {
+                return Err(Error::new(ident_at, "the top token is declared twice"));
+            }
+            if taken(&named, &tokens, &end) {
+                return Err(Error::new(named_at, "duplicate token name"));
+            }
+            if !matches!(form.action, bytes::Action::Extent(..)) {
+                return Err(Error::new(
+                    form.pos,
+                    "the top token is a container that says its length in bytes: `top Doc = extent(u32le - 4);`",
+                ));
+            }
+            top = true;
+            tokens.push(bytes::Token { name: named, pos: named_at, forms: vec![form], top: true });
+            continue;
+        }
+        if ident == "ws" || ident == "mode" {
+            return Err(Error::new(
+                ident_at,
+                format!("a byte lexer has no `{ident}`: its tokens abut and nothing is skipped between them"),
+            ));
+        }
+        if taken(&ident, &tokens, &end) {
+            return Err(Error::new(ident_at, "duplicate token name"));
+        }
+        content.punct("=")?;
+        let mut forms = vec![cx.form(content)?];
+        while content.eat("|").is_some() {
+            forms.push(cx.form(content)?);
+        }
+        content.punct(";")?;
+        tokens.push(bytes::Token { name: ident, pos: ident_at, forms, top: false });
+    }
+    Ok(bytes::Lexer { name, pos: at, lets: cx.lets, tokens, end })
+}
+
+fn byte(input: &mut Cursor<'_>) -> Result<u8, Error> {
+    match input.lit()? {
+        (Lit::Byte(b), _) => Ok(b),
+        (Lit::Int(digits), at) => digits.parse().map_err(|_| Error::new(at, "a byte is 0 to 255")),
+        (_, at) => Err(Error::new(at, "expected a byte: `0xC0` or `b'a'`")),
+    }
+}
+
+fn is_action(input: &Cursor<'_>) -> bool {
+    matches!(input.name(0), Some("bytes" | "items" | "extent")) && input.inside(1, Delim::Paren).is_some()
+}
+
+/// `[k *] source [+ k]` or `[k *] source - k`, or a constant alone; and
+/// whether the field is still to be added to the header.
+fn count(input: &mut Cursor<'_>) -> Result<(Count, bool), Error> {
+    let small = |n: (String, Pos)| n.0.parse::<u8>().map_err(|_| Error::new(n.1, "a constant in a count is 0 to 255"));
+    let signed = |n: (String, Pos)| n.0.parse::<i8>().map_err(|_| Error::new(n.1, "a count has 0 to 127 added to it or taken off it"));
+    let times = if input.peek_int() {
+        let n = small(input.int()?)?;
+        if input.is_empty() {
+            let plus = i8::try_from(n).map_err(|_| Error::new(input.pos(), "a count that is a constant is 0 to 127"))?;
+            return Ok((Count { from: CountFrom::Tag(0), times: 1, plus }, false));
+        }
+        let star = input.punct("*")?;
+        if n == 0 {
+            return Err(Error::new(star, "a count is multiplied by zero"));
+        }
+        Some(n)
+    } else {
+        None
+    };
+    let source = |input: &mut Cursor<'_>| -> Result<(CountFrom, bool), Error> {
+        let (mut word, mut at) = input.ident()?;
+        let last = word == "last";
+        if last {
+            if input.name(0).is_none() {
+                return Ok((CountFrom::Field(1), false));
+            }
+            (word, at) = input.ident()?;
+            if word == "tag" || word == "varint" {
+                return Err(Error::new(at, "`last` is before a field, `last u16`, or alone for the header's last byte"));
+            }
+        }
+        let from = match word.as_str() {
+            "tag" => {
+                input.punct("&")?;
+                CountFrom::Tag(small(input.int()?)?)
+            }
+            "u8" => CountFrom::Field(1),
+            "varint" => CountFrom::VARINT,
+            field => {
+                let (bits, little) = match field.strip_suffix("le") {
+                    Some(bits) => (bits, true),
+                    None => (field, false),
+                };
+                let width = bits.strip_prefix('u').and_then(|bits| bits.parse::<u8>().ok());
+                match width {
+                    Some(bits) if bits % 8 == 0 && (16..=64).contains(&bits) => match little {
+                        true => CountFrom::little(bits / 8),
+                        false => CountFrom::Field(bits / 8),
+                    },
+                    _ => {
+                        return Err(Error::new(
+                            at,
+                            "a count is read from `tag & mask`, the header's first byte, from a field the header ends with, \
+                             `u8`, `u16`, `u24`, `u32` … `u64` big-endian or `u16le` … `u64le` little, from the `varint` it ends with, \
+                             or after `last` from such a field in the bytes the header already has",
+                        ));
+                    }
+                }
+            }
+        };
+        Ok((from, !last))
+    };
+    let (from, add) = if input.peek_group(Delim::Paren) {
+        let (mut inner, _) = input.group(Delim::Paren)?;
+        source(&mut inner)?
+    } else {
+        source(input)?
+    };
+    let plus = if input.eat("+").is_some() {
+        signed(input.int()?)?
+    } else if input.eat("-").is_some() {
+        -signed(input.int()?)?
+    } else {
+        0
+    };
+    Ok((Count { from, times: times.unwrap_or(1), plus }, add))
+}
+
+impl BytesReader {
+    fn atom(&self, input: &mut Cursor<'_>) -> Result<bytes::Bytes, Error> {
+        use bytes::Bytes;
+        if input.peek_group(Delim::Paren) {
+            let (mut inner, _) = input.group(Delim::Paren)?;
+            let expr = self.alternatives(&mut inner)?;
+            if !inner.is_empty() {
+                return Err(inner.error("unexpected input in the group"));
+            }
+            return Ok(expr);
+        }
+        if input.peek_group(Delim::Bracket) {
+            let (mut inner, _) = input.group(Delim::Bracket)?;
+            let negated = inner.eat("^").is_some();
+            let mut ranges = Vec::new();
+            while !inner.is_empty() {
+                let lo = byte(&mut inner)?;
+                let hi = match inner.eat("..=") {
+                    Some(dots) => {
+                        let hi = byte(&mut inner)?;
+                        if hi < lo {
+                            return Err(Error::new(dots, "the range is empty"));
+                        }
+                        hi
+                    }
+                    None => lo,
+                };
+                ranges.push((lo, hi));
+            }
+            if ranges.is_empty() {
+                return Err(Error::new(inner.pos(), "the class is empty"));
+            }
+            return Ok(Bytes::Class(ranges, negated));
+        }
+        if input.name(0).is_some() {
+            let (word, at) = input.ident()?;
+            if word == "any" {
+                return Ok(Bytes::Any);
+            }
+            if !self.lets.iter().any(|named| word == named.name) {
+                return Err(Error::new(at, bytes::unnamed(&word)));
+            }
+            return Ok(Bytes::Named(word));
+        }
+        match input.lit()? {
+            (Lit::Byte(b), _) => Ok(Bytes::Text(vec![b])),
+            (Lit::ByteStr(text), _) if !text.is_empty() => Ok(Bytes::Text(text)),
+            (Lit::Int(digits), at) => {
+                let b = digits.parse::<u8>().map_err(|_| Error::new(at, "a byte is 0 to 255"))?;
+                Ok(Bytes::Text(vec![b]))
+            }
+            (_, at) => Err(Error::new(
+                at,
+                "expected bytes: `0xC0`, `b'a'`, `b\"text\"`, a class in `[…]` or `any`; text in quotes is a char lexer's",
+            )),
+        }
+    }
+
+    fn postfixed(&self, input: &mut Cursor<'_>) -> Result<bytes::Bytes, Error> {
+        use bytes::Bytes;
+        let mut expr = self.atom(input)?;
+        loop {
+            if input.eat("*").is_some() {
+                expr = Bytes::Star(Box::new(expr));
+            } else if input.eat("+").is_some() {
+                expr = Bytes::Plus(Box::new(expr));
+            } else if input.eat("?").is_some() {
+                expr = Bytes::Opt(Box::new(expr));
+            } else if input.peek_group(Delim::Brace) {
+                let (mut inner, _) = input.group(Delim::Brace)?;
+                // `{n}` is that many, `{..n}` any number up to it.
+                let upto = inner.eat("..").is_some();
+                let n = number(&inner.int()?)?;
+                expr = match upto {
+                    true => Bytes::Upto(Box::new(expr), n),
+                    false => Bytes::Times(Box::new(expr), n),
+                };
+            } else {
+                return Ok(expr);
+            }
+        }
+    }
+
+    fn sequence(&self, input: &mut Cursor<'_>) -> Result<bytes::Bytes, Error> {
+        let mut parts = Vec::new();
+        while !input.is_empty() && !input.peek("|") && !input.peek(";") && !is_action(input) {
+            parts.push(self.postfixed(input)?);
+        }
+        match parts.len() {
+            0 => Err(input.error("expected bytes")),
+            1 => Ok(parts.remove(0)),
+            _ => Ok(bytes::Bytes::Concat(parts)),
+        }
+    }
+
+    fn alternatives(&self, input: &mut Cursor<'_>) -> Result<bytes::Bytes, Error> {
+        let mut parts = vec![self.sequence(input)?];
+        while input.eat("|").is_some() {
+            parts.push(self.sequence(input)?);
+        }
+        Ok(if parts.len() == 1 { parts.remove(0) } else { bytes::Bytes::Alt(parts) })
+    }
+
+    fn form(&mut self, input: &mut Cursor<'_>) -> Result<bytes::Form, Error> {
+        use bytes::{Action, Form};
+        let pos = input.pos();
+        // A header may be its count's field and nothing before it.
+        let header = if is_action(input) { bytes::Bytes::Concat(Vec::new()) } else { self.sequence(input)? };
+        let (mut action, mut action_pos) = (Action::Plain, pos);
+        if is_action(input) {
+            let (word, at) = input.ident()?;
+            action_pos = at;
+            let (mut inner, _) = input.group(Delim::Paren)?;
+            if let Some(dots) = inner.eat("..") {
+                if word != "items" || !inner.is_empty() {
+                    return Err(Error::new(dots, "`items(..)` is items up to the end token's own bytes; nothing else is uncounted"));
+                }
+                return Ok(Form { pos, header, action: Action::Open, action_pos });
+            }
+            let (count, add) = count(&mut inner)?;
+            if !inner.is_empty() {
+                return Err(inner.error("unexpected input after the count"));
+            }
+            // `last` is said of a field: a tag is in the header as it is.
+            let last = !add && !matches!(count.from.written(), Written::Tag(_));
+            action = match word.as_str() {
+                "bytes" => Action::Bytes(count, last),
+                "items" => Action::Items(count, last),
+                _ => Action::Extent(count, last),
+            };
+        }
+        let form = Form { pos, header, action, action_pos };
+        // What a form is refused for is said here, where it is read.
+        form.lowered(&self.lets)?;
+        Ok(form)
+    }
+}
+
+// ---------------------------------------------------------------------
+// A grammar.
+
+/// `left`, `right` or `none`, a name or none, and braces: a tier next.
+fn peek_tier(input: &Cursor<'_>) -> Option<Assoc> {
+    let assoc = match input.name(0)? {
+        "left" => Assoc::Left,
+        "right" => Assoc::Right,
+        "none" => Assoc::None,
+        _ => return None,
+    };
+    let named = usize::from(input.name(1).is_some());
+    input.inside(1 + named, Delim::Brace).is_some().then_some(assoc)
+}
+
+/// The productions of a rule's body or of a tier's: `seq = "label",`.
+fn alts(body: &mut Cursor<'_>, text: bool) -> Result<Vec<Alt>, Error> {
+    let mut alts = Vec::new();
+    while !body.is_empty() && peek_tier(body).is_none() {
+        let items = seq(body, text)?;
+        body.punct("=")?;
+        let (label, pos) = body.string()?;
+        body.eat(",");
+        alts.push(Alt { items, label, pos });
+    }
+    Ok(alts)
+}
+
+/// `sep(` or `sep1(` next: a separated list, and whether it needs an item.
+fn peek_sep(input: &Cursor<'_>) -> Option<bool> {
+    let word = input.name(0)?;
+    if input.inside(1, Delim::Paren).is_none() {
+        return None;
+    }
+    match word {
+        "sep" => Some(false),
+        "sep1" => Some(true),
+        _ => None,
+    }
+}
+
+/// One symbol with its postfix, if any: `x*`, `x+`, `x?`.
+fn postfix(input: &mut Cursor<'_>, item: Item) -> Item {
+    if input.eat("*").is_some() {
+        Item::Rep { items: vec![item], plus: false }
+    } else if input.eat("+").is_some() {
+        Item::Rep { items: vec![item], plus: true }
+    } else if input.eat("?").is_some() {
+        Item::Opt(vec![item])
+    } else {
+        item
+    }
+}
+
+fn seq(input: &mut Cursor<'_>, text: bool) -> Result<Vec<Item>, Error> {
+    let mut items = Vec::new();
+    while !(input.is_empty() || input.peek("=") || input.peek(",") || input.peek("|")) {
+        if input.peek_group(Delim::Bracket) {
+            let (mut content, _) = input.group(Delim::Bracket)?;
+            items.push(Item::Opt(seq(&mut content, text)?));
+        } else if input.peek_group(Delim::Paren) {
+            let (mut content, _) = input.group(Delim::Paren)?;
+            let mut alts: Vec<Vec<Item>> = vec![Vec::new()];
+            while !content.is_empty() {
+                if content.eat("|").is_some() {
+                    alts.push(Vec::new());
+                    continue;
+                }
+                let part = seq(&mut content, text)?;
+                if part.is_empty() {
+                    return Err(content.error("expected a symbol, `|` or `)`"));
+                }
+                alts.last_mut().expect("one at least").extend(part);
+            }
+            if input.peek("*") || input.peek("+") {
+                let plus = input.eat("+").is_some();
+                if !plus {
+                    input.punct("*")?;
+                }
+                if alts.len() > 1 {
+                    return Err(Error::new(input.pos(), "repetition groups cannot contain `|`"));
+                }
+                items.push(Item::Rep { items: alts.remove(0), plus });
+            } else if input.eat("?").is_some() {
+                items.push(Item::Opt(if alts.len() > 1 { vec![Item::Group(alts)] } else { alts.remove(0) }));
+            } else if alts.len() > 1 {
+                items.push(Item::Group(alts));
+            } else {
+                items.extend(alts.remove(0));
+            }
+        } else if text && (input.peek_char() || input.peek_str()) {
+            // A parser's rule says text as itself, in either quotes.
+            let (said, at) = match input.lit()? {
+                (Lit::Str(text), at) => (text, at),
+                (Lit::Char(c), at) => (c.to_string(), at),
+                _ => unreachable!("peeked"),
+            };
+            let item = postfix(input, Item::Text(said, at));
+            items.push(item);
+        } else if input.peek_char() {
+            let (c, _) = input.char()?;
+            let item = postfix(input, Item::Char(c));
+            items.push(item);
+        } else if let Some(plus) = peek_sep(input) {
+            input.skip(1);
+            let (mut content, _) = input.group(Delim::Paren)?;
+            let item = seq(&mut content, text)?;
+            if item.is_empty() {
+                return Err(content.error("a separated list needs an item before the `,`"));
+            }
+            if content.eat(",").is_none() {
+                return Err(content.error("expected `,` and then the separator"));
+            }
+            let sep = seq(&mut content, text)?;
+            if sep.is_empty() {
+                return Err(content.error("a separated list needs a separator; for none, write `x*` or `x+`"));
+            }
+            if !content.is_empty() {
+                return Err(content.error("expected `)` after the separator"));
+            }
+            items.push(Item::Sep { item, sep, plus });
+        } else {
+            let (name, at) = input.ident()?;
+            let item = postfix(input, Item::Ref(name, at));
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+/// `a::b::C`, as it is written with no blanks.
+fn path(input: &mut Cursor<'_>) -> Result<String, Error> {
+    let mut out = String::new();
+    if input.eat("::").is_some() {
+        out.push_str("::");
+    }
+    loop {
+        match input.word(0) {
+            Some(word @ ("super" | "self" | "crate" | "Self")) => {
+                out.push_str(word);
+                input.skip(1);
+            }
+            _ => out.push_str(&input.ident()?.0),
+        }
+        if input.eat("::").is_none() {
+            return Ok(out);
+        }
+        out.push_str("::");
+    }
+}
+
+fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool) -> Result<Grammar, Error> {
+    let mut out = Grammar {
+        name,
+        pos: at,
+        tokens: None,
+        start: None,
+        labels: Vec::new(),
+        token_labels: Vec::new(),
+        terminals: Vec::new(),
+        ignores: Vec::new(),
+        nesting: None,
+        rules: Vec::new(),
+        skips: Vec::new(),
+        chooses: Vec::new(),
+        tables: false,
+        ast: false,
+        steps: false,
+        reader: false,
+    };
+    let named = |input: &mut Cursor<'_>| input.ident().map(|(name, pos)| Named { name, pos });
+    while !content.is_empty() {
+        let (kw, kw_at) = content.ident()?;
+        match kw.as_str() {
+            "tokens" => out.tokens = Some(path(content)?),
+            "start" => out.start = Some(named(content)?),
+            "label" => {
+                if content.peek_char() {
+                    let (c, _) = content.char()?;
+                    content.punct("=")?;
+                    out.labels.push((c, content.string()?.0));
+                } else {
+                    let (token, _) = content.ident()?;
+                    content.punct("=")?;
+                    out.token_labels.push((token, content.string()?.0));
+                }
+            }
+            "rule" => {
+                let (rule, rule_at) = content.ident()?;
+                let (mut body, _) = content.group(Delim::Brace)?;
+                let mut tiers: Vec<Tier> = Vec::new();
+                while let Some(assoc) = peek_tier(&body) {
+                    body.skip(1);
+                    let name = match body.name(0) {
+                        Some(_) => Some(named(&mut body)?),
+                        None => None,
+                    };
+                    let (mut tier, brace) = body.group(Delim::Brace)?;
+                    let alts = alts(&mut tier, text)?;
+                    if alts.is_empty() || !tier.is_empty() {
+                        return Err(Error::new(brace, "a tier is productions, at least one, and no tier"));
+                    }
+                    tiers.push(Tier { assoc, name, alts });
+                }
+                let alts = alts(&mut body, text)?;
+                if !body.is_empty() {
+                    return Err(body.error("tiers stand before the productions that are in none"));
+                }
+                if alts.is_empty() {
+                    return Err(Error::new(
+                        rule_at,
+                        match tiers.is_empty() {
+                            true => "a rule needs at least one alternative",
+                            false => "after its tiers a rule needs the productions that are in none: what an operand is at its tightest",
+                        },
+                    ));
+                }
+                out.rules.push(Rule { name: rule, pos: rule_at, tiers, alts });
+                continue;
+            }
+            "terminal" => {
+                let (exact, _) = content.char()?;
+                content.punct("=")?;
+                out.terminals.push(Terminal { exact, token: named(content)? });
+            }
+            "skip" => out.skips.push(named(content)?),
+            "ast" | "steps" | "reader" => {
+                let flag = match kw.as_str() {
+                    "ast" => &mut out.ast,
+                    "steps" => &mut out.steps,
+                    _ => &mut out.reader,
+                };
+                if std::mem::replace(flag, true) {
+                    return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
+                }
+            }
+            "tables" => out.tables = true,
+            "nesting" => out.nesting = Some(number(&content.int()?)?),
+            "ignore" | "choose" => loop {
+                let name = named(content)?;
+                match kw.as_str() {
+                    "ignore" => out.ignores.push(name),
+                    _ => out.chooses.push(name),
+                }
+                if content.eat(",").is_none() {
+                    break;
+                }
+            },
+            other => {
+                return Err(Error::new(
+                    kw_at,
+                    format!(
+                        "expected `tokens`, `start`, `label`, \
+                         `terminal`, `skip`, `choose`, `ignore`, `nesting`, `tables`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
+                    ),
+                ));
+            }
+        }
+        content.punct(";")?;
+    }
+    Ok(out)
+}

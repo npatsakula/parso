@@ -114,11 +114,11 @@ struct LexerInput {
 }
 
 /// `DSL`, the item every expansion has: its own description, as text
-/// the macro reads back to the same description.
+/// `parso::dsl::text` reads back.
 fn dsl_const(what: &str, text: &str) -> TokenStream2 {
     let doc = format!(
-        " This {what} as it is written, comments and layout aside: what the macro was given, and text the \
-         macro takes for the same description."
+        " This {what} as it is written, comments and layout aside: what the macro was given, and what \
+         `parso::dsl::text` reads back to the same description."
     );
     quote! {
         #[doc = #doc]
@@ -2543,7 +2543,12 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
                 }
                 let mut inner = Vec::new();
                 while !content.is_empty() && !content.peek(Token![|]) {
-                    inner.extend(parse_seq(&content, spans)?);
+                    // At `=` or `,` nothing more is a symbol: said, and not gone round for ever.
+                    let part = parse_seq(&content, spans)?;
+                    if part.is_empty() {
+                        return Err(content.error("expected a symbol, `|` or `)`"));
+                    }
+                    inner.extend(part);
                 }
                 alts.last_mut().unwrap().extend(inner);
             }
@@ -4847,6 +4852,10 @@ mod expansion_digests {
             "grammar" => Described::Grammar(syn::parse2::<GrammarInput>(input)?.model),
             _ => {
                 let halves = parser::halves(input)?;
+                // What stands before the name is put before the module, where rustc reads it.
+                if syn::parse2::<syn::Visibility>(halves.vis.clone()).is_err() {
+                    return Err(syn::Error::new(Span::call_site(), "expected `name { … }` or `pub name { … }`"));
+                }
                 let (lexer, rules) = halves.sources();
                 let tokens = match halves.bytes {
                     true => Tokens::Bytes(syn::parse2::<bytes::ByteSource>(lexer)?.model),
@@ -4896,6 +4905,133 @@ mod expansion_digests {
             }
         }
         assert_eq!(seen, 78, "the 82 expansions less the four with `#[plan]`");
+    }
+
+    /// `text` read by `parso_dsl::text`, as the macro of `name` would be given it.
+    fn loaded(name: &str, text: &str) -> Result<Described, parso_dsl::Error> {
+        use parso_dsl::text;
+        let bytes = name == "lexer" && text.parse::<TokenStream2>().is_ok_and(|tokens| bytes::is_byte_lexer(&tokens));
+        match name {
+            "lexer" if bytes => text::bytes(text).map(Described::Bytes),
+            "lexer" => text::lexer(text).map(Described::Lexer),
+            "grammar" => text::grammar(text).map(Described::Grammar),
+            _ => text::parser(text).map(Described::Parser),
+        }
+    }
+
+    /// What the macros make of `text`: the description, or the message
+    /// and the byte it is at, the text's end where it is at no token.
+    fn by_syn(name: &str, text: &str) -> Option<Result<Described, (String, usize)>> {
+        let tokens = text.parse::<TokenStream2>().ok()?;
+        Some(read(name, tokens).map_err(|e| {
+            let at = e.span().byte_range();
+            (e.to_string(), if at.end == 0 { text.len() } else { at.start })
+        }))
+    }
+
+    /// One text, read both ways: the same description, or the same
+    /// refusal at the same byte; text that is no tokens is refused.
+    fn agree(name: &str, text: &str, of: &dyn std::fmt::Display) -> bool {
+        let ours = loaded(name, text).map_err(|e| (e.message, e.at.0 as usize));
+        match by_syn(name, text) {
+            None => {
+                assert!(ours.is_err(), "{of}: text that is no tokens is read\n{text}");
+                false
+            }
+            Some(theirs) => {
+                assert!(ours == theirs, "{of}: a {name}! is read from text as\n{ours:?}\nand by the macro as\n{theirs:?}\n{text}");
+                ours.is_ok()
+            }
+        }
+    }
+
+    /// Every lexer, grammar and parser in the repository, as it is
+    /// written in its file, comments and all, and as it is printed.
+    fn written() -> Vec<(String, String, String)> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut out = Vec::new();
+        for nix in [false, true] {
+            for file in sources(root, nix) {
+                let text = std::fs::read_to_string(&file).unwrap();
+                let Ok(tokens) = text.parse::<TokenStream2>() else { continue };
+                let mut found = Vec::new();
+                calls(tokens, &mut found);
+                for (name, input) in found {
+                    let trees: Vec<TokenTree> = input.clone().into_iter().collect();
+                    let (Some(first), Some(last)) = (trees.first(), trees.last()) else { continue };
+                    let raw = text[first.span().byte_range().start..last.span().byte_range().end].to_string();
+                    if read(&name, input).is_ok() {
+                        out.push((name, raw, file.strip_prefix(root).unwrap().display().to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What `parso_dsl::text` reads is what the macros read: of every
+    /// description in the repository as its file has it, and of what
+    /// is printed of it.
+    #[test]
+    fn text_is_read_as_the_macros_read_it() {
+        let all = written();
+        assert_eq!(all.len(), 78);
+        for (name, raw, file) in &all {
+            assert!(agree(name, raw, file), "{file}: refused");
+            let printed = printed(&loaded(name, raw).unwrap());
+            assert!(agree(name, &printed, file), "{file}: refused as printed");
+            assert_eq!(printed, self::printed(&loaded(name, &printed).unwrap()));
+        }
+    }
+
+    /// Text with a token taken out, said twice, or another in its
+    /// place is taken or refused as the macros do it, for the same
+    /// thing at the same byte.
+    #[test]
+    fn damaged_text_is_refused_as_the_macros_refuse_it() {
+        const JUNK: [&str; 24] = [
+            ";", "=", "|", ",", "*", "+", "?", "-", "=>", "..", "x", "let", "mode", "end", "'a'", "\"s\"", "b'a'", "7", "300", "( )", "[ ]",
+            "{ }", "(", "}",
+        ];
+        fn leaves(tokens: TokenStream2, out: &mut Vec<std::ops::Range<usize>>) {
+            for tree in tokens {
+                match tree {
+                    TokenTree::Group(group) => {
+                        out.push(group.span_open().byte_range());
+                        leaves(group.stream(), out);
+                        out.push(group.span_close().byte_range());
+                    }
+                    other => out.push(other.span().byte_range()),
+                }
+            }
+        }
+        let (mut seed, mut cases, mut taken) = (0x9E37_79B9_7F4A_7C15u64, 0, 0);
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % below
+        };
+        // `PARSO_DAMAGE=20`: that many times the cases.
+        let times = std::env::var("PARSO_DAMAGE").ok().and_then(|times| times.parse().ok()).unwrap_or(1);
+        for (name, raw, file) in &written() {
+            // The text as its tokens, so that each is at its own bytes.
+            let raw = raw.parse::<TokenStream2>().unwrap().to_string();
+            let mut at = Vec::new();
+            leaves(raw.parse().unwrap(), &mut at);
+            for _ in 0..(12_000 / at.len()).clamp(40, 200) * times {
+                let (here, other) = (at[random(at.len())].clone(), at[random(at.len())].clone());
+                let (before, token, after) = (&raw[..here.start], &raw[here.clone()], &raw[here.end..]);
+                let damaged = match random(4) {
+                    0 => format!("{before}{after}"),
+                    1 => format!("{before}{token} {token}{after}"),
+                    2 => format!("{before}{}{after}", &raw[other]),
+                    _ => format!("{before}{}{after}", JUNK[random(JUNK.len())]),
+                };
+                cases += 1;
+                taken += usize::from(agree(name, &damaged, file));
+            }
+        }
+        println!("{taken} taken of {cases}");
+        assert!(cases > 4_000 && taken > 0 && taken * 4 < cases, "{taken} taken of {cases}");
     }
 
     /// What a parser's text is: the tokens, then the rules, a part in

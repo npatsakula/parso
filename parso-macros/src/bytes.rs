@@ -405,7 +405,9 @@ impl ByteSource {
     pub(crate) fn read(input: ParseStream, spans: Spans) -> syn::Result<Self> {
         let vis: syn::Visibility = input.parse()?;
         let marker: Ident = input.parse()?;
-        debug_assert_eq!(marker, "bytes");
+        if marker != "bytes" {
+            return Err(syn::Error::new(marker.span(), "expected `bytes` and then the lexer's name"));
+        }
         let name: Ident = input.parse()?;
         let content;
         syn::braced!(content in input);

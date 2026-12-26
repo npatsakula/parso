@@ -105,4 +105,9 @@ fn a_parser_says_what_it_was_written_as() {
     // The halves say the tokens the split made, and no text.
     assert!(calc::token::DSL.contains("MinusGt = \"->\";"), "{}", calc::token::DSL);
     assert!(calc::grammar::DSL.contains("start expr;"), "{}", calc::grammar::DSL);
+    // Each is read back while the program runs, to what prints as itself.
+    use parso::dsl::{print, text};
+    assert_eq!(print::parser(&text::parser(calc::DSL).unwrap()), calc::DSL);
+    assert_eq!(print::lexer(&text::lexer(calc::token::DSL).unwrap()), calc::token::DSL);
+    assert_eq!(print::grammar(&text::grammar(calc::grammar::DSL).unwrap()), calc::grammar::DSL);
 }
