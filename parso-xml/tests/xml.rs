@@ -1113,3 +1113,61 @@ fn the_bridge_proves_at_construction() {
     assert_eq!(xml.bridge().exact_spelling('?'), Some("/>"));
     assert_eq!(xml.bridge().exact_spelling('W'), None);
 }
+
+/// The token tier beneath the events (json's source ladder, the xml
+/// instantiation): every source — the batch (the emitted scanner's
+/// whole-document pass) and the compiled pull core
+/// (`ScanSource<XmlLex>`) — must stream exactly what the emitted
+/// scanner streams: kinds and spans equal on every document, traps
+/// erroring with the same message on every tier. The scanner itself
+/// is the reference, three ways.
+#[test]
+fn token_sources_agree_with_the_scanner() {
+    use parso_core::source::{ScanSource, TokSource};
+    use parso_xml::BatchSource;
+
+    fn stream<'i, S: TokSource<'i, parso_xml::Error>>(
+        mut s: S,
+    ) -> Result<Vec<(usize, u32, u32)>, String> {
+        let mut out = Vec::new();
+        loop {
+            let t = s.next_tok();
+            if t.is_end() {
+                if let Some(e) = s.take_sticky() {
+                    return Err(e.to_string());
+                }
+                return Ok(out);
+            }
+            out.push((t.kind as usize, t.start, t.start + t.len));
+        }
+    }
+
+    let reference = |d: &str| -> Result<Vec<(usize, u32, u32)>, String> {
+        xmllex::lex(d)
+            .map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| {
+                        (k.kind_index() as usize, r.start as u32, r.end as u32)
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    };
+
+    let mut docs: Vec<&str> = DOCS.to_vec();
+    docs.extend(TRAPS.iter().copied());
+    docs.extend(crate::fixtures::FIXTURES.iter().copied());
+    for d in &docs {
+        let r = reference(d);
+        let batch = stream(BatchSource::new(d));
+        let scan = stream(ScanSource::<XmlLex>::new(d));
+        assert_eq!(
+            batch, r,
+            "the batch source must equal the scanner: {d}"
+        );
+        assert_eq!(
+            scan, r,
+            "the pull core must equal the scanner: {d}"
+        );
+    }
+}

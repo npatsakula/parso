@@ -103,21 +103,23 @@
 #![forbid(unsafe_code)]
 
 use std::borrow::Cow;
+use std::collections::VecDeque;
 
 use parso_core::cfg::Ast;
 use parso_core::cfg::Grammar;
 use parso_core::cfg::Tok;
 use parso_core::lex::ByteLexer;
-use parso_core::lex::LexCtorError;
 use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
 use parso_core::lex::Spanned;
-use parso_core::re::Re;
+use parso_core::source::TokSource;
 use parso_macros::grammar;
 use parso_macros::lexer;
 
+mod source;
 mod stream;
 mod typed;
+pub use source::{BatchSource, ScanTokSource};
 pub use stream::{EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed};
 // The derive shares the trait's name (serde's pattern — trait and
@@ -171,25 +173,6 @@ pub const K_PI: usize = xmllex::K_PI as usize;
 pub const WORD_EXCLUDED: &[char] = &[
     '<', '>', '/', '&', '=', '"', '\'', ' ', '\t', '\n', '\r',
 ];
-
-/// The batch producer for the event walk: the emitted scanner (baked
-/// tables, zero construction), mapped to spans. The enum's declaration
-/// order *is* the `K_*` index order — the differential suites pin the
-/// mapping, spans and errors both, against the handle's runtime
-/// tables.
-fn emitted_spans(input: &str) -> Result<Vec<Spanned>, Error> {
-    xmllex::lex(input)
-        .map(|v| {
-            v.into_iter()
-                .map(|(k, r)| Spanned {
-                    kind: k.kind_index() as usize,
-                    start: r.start,
-                    len: r.end - r.start,
-                })
-                .collect()
-        })
-        .map_err(Error::from_lex)
-}
 
 /// Constructs the XML lexer — the DSL's own emission, built from
 /// the same parsed rules the six reversible-lexer construction
@@ -603,7 +586,7 @@ pub fn events(input: &str) -> OwnedEvents<'_> {
 /// An events cursor owning its batch — the free [`events`] entry
 /// point. Same pull API as [`Events`].
 pub struct OwnedEvents<'a> {
-    cursor: EventCursor<'a>,
+    cursor: EventCursor<'a, BatchSource<'a>>,
 }
 
 impl<'a> OwnedEvents<'a> {
@@ -679,7 +662,7 @@ pub struct Attr<'a> {
 /// walk thrashes locality, batch beats interleaved. Construct via
 /// [`Xml::events`].
 pub struct Events<'a> {
-    cursor: EventCursor<'a>,
+    cursor: EventCursor<'a, BatchSource<'a>>,
 }
 
 impl<'a> Events<'a> {
@@ -696,24 +679,17 @@ impl<'a> Events<'a> {
     }
 }
 
-/// The token batch: lexed whole on the first pull, so construction
-/// stays infallible and lexing failures replay byte-exact from
-/// [`EventCursor::next_event`] instead of surfacing at construction.
-enum Batch {
-    /// Not yet materialized.
-    Pending,
-    /// The batch lex failed; the error replays on every pull.
-    Failed(Error),
-    Ready(Vec<Spanned>),
-}
-
-/// The walker's cursor state: the token batch, a cursor into it, the
-/// open-element stack, the document phase. Everything an [`Events`] or
-/// an [`OwnedEvents`] needs to drive one document.
-pub struct EventCursor<'a> {
+/// The walker's cursor state: the token SOURCE (the tier — batch or
+/// pull), a lookahead buffer over it, the open-element stack, the
+/// document phase. Everything an [`Events`] or an [`OwnedEvents`]
+/// needs to drive one document; any [`TokSource`] can feed it.
+pub struct EventCursor<'a, S: TokSource<'a, Error>> {
     input: &'a str,
-    batch: Batch,
-    i: usize,
+    src: S,
+    /// Tokens pulled but not yet consumed — `text_run`'s probes read
+    /// ahead without committing; a peeked span waits here for the
+    /// consuming pull.
+    pending: VecDeque<Spanned>,
     /// Open elements: (name, byte offset of the `<`).
     stack: Vec<(&'a str, usize)>,
     seen_root: bool,
@@ -721,28 +697,40 @@ pub struct EventCursor<'a> {
     max_depth: u32,
 }
 
-impl<'a> EventCursor<'a> {
+impl<'a> EventCursor<'a, BatchSource<'a>> {
     /// A cursor that lexes its own batch on the first pull.
-    pub fn new(input: &'a str, max_depth: u32) -> EventCursor<'a> {
-        EventCursor {
-            input,
-            batch: Batch::Pending,
-            i: 0,
-            stack: Vec::new(),
-            seen_root: false,
-            depth: 0,
-            max_depth,
-        }
+    pub fn new(input: &'a str, max_depth: u32) -> EventCursor<'a, BatchSource<'a>> {
+        EventCursor::over(input, BatchSource::new(input), max_depth)
     }
 
     /// A cursor over an already-lexed batch — for callers that lexed
     /// the document once and want the walk (or several walks) over the
     /// same spans.
-    pub fn from_spans(input: &'a str, spans: Vec<Spanned>, max_depth: u32) -> EventCursor<'a> {
+    pub fn from_spans(
+        input: &'a str,
+        spans: Vec<Spanned>,
+        max_depth: u32,
+    ) -> EventCursor<'a, BatchSource<'a>> {
+        EventCursor::over(input, BatchSource::from_spans(input, spans), max_depth)
+    }
+}
+
+impl<'a> EventCursor<'a, ScanTokSource<'a>> {
+    /// A cursor over the compiled pull core — one `scan_one` per
+    /// token, no batch, no allocation: the early-exit tier (a batch
+    /// lexes the whole document even when the consumer stops at the
+    /// first match; pulls stop when the walk stops).
+    pub fn new_scan(input: &'a str, max_depth: u32) -> EventCursor<'a, ScanTokSource<'a>> {
+        EventCursor::over(input, ScanTokSource::new(input), max_depth)
+    }
+}
+
+impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
+    fn over(input: &'a str, src: S, max_depth: u32) -> Self {
         EventCursor {
             input,
-            batch: Batch::Ready(spans),
-            i: 0,
+            src,
+            pending: VecDeque::new(),
             stack: Vec::new(),
             seen_root: false,
             depth: 0,
@@ -750,48 +738,55 @@ impl<'a> EventCursor<'a> {
         }
     }
 
-    /// Lexes the batch on first use; afterwards a no-op check.
-    fn materialize(&mut self) -> Result<(), Error> {
-        if matches!(self.batch, Batch::Pending) {
-            self.batch = match emitted_spans(self.input) {
-                Ok(v) => Batch::Ready(v),
-                Err(e) => Batch::Failed(e),
-            };
-        }
-        match &self.batch {
-            Batch::Ready(_) => Ok(()),
-            Batch::Failed(e) => Err(e.clone()),
-            Batch::Pending => unreachable!("just materialized"),
-        }
-    }
-
-    /// The materialized spans (only after [`materialize`]).
     /// The next token's byte offset (input end at the tail; 0 before
-    /// the first pull materializes the batch).
+    /// the first pull materializes the batch) — the source's offset
+    /// contract, the buffered span first.
     pub fn byte_offset(&self) -> usize {
-        match &self.batch {
-            Batch::Ready(v) => {
-                v.get(self.i).map(|s| s.start).unwrap_or(self.input.len())
-            }
-            _ => 0,
+        if let Some(s) = self.pending.front() {
+            return s.start;
         }
+        self.src.offset()
     }
 
-    fn spans_ref(&self) -> &[Spanned] {
-        match &self.batch {
-            Batch::Ready(v) => v,
-            _ => unreachable!("materialized before any span is read"),
+    /// Pulls one token from the source, surfacing a sticky failure
+    /// (the protocol's channel: `TK_END` + `take_sticky`).
+    fn pull(&mut self) -> Result<Option<Spanned>, Error> {
+        let t = self.src.next_tok();
+        if t.is_end() {
+            if let Some(e) = self.src.take_sticky() {
+                return Err(e);
+            }
+            return Ok(None);
         }
+        Ok(Some(Spanned {
+            kind: t.kind as usize,
+            start: t.start as usize,
+            len: t.len as usize,
+        }))
+    }
+
+    /// Peeks the next unconsumed token, pulling it into the buffer if
+    /// needed — the lookahead primitive (does not consume).
+    fn peek(&mut self) -> Result<Option<Spanned>, Error> {
+        if self.pending.is_empty() {
+            if let Some(s) = self.pull()? {
+                self.pending.push_back(s);
+            }
+        }
+        Ok(self.pending.front().copied())
+    }
+
+    /// Consumes one buffered token (after a peek).
+    fn consume(&mut self) {
+        self.pending.pop_front();
     }
 
     /// The next token, or `None` at end of input.
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        self.materialize()?;
-        let s = self.spans_ref().get(self.i).copied();
-        if s.is_some() {
-            self.i += 1;
+        if let Some(s) = self.pending.pop_front() {
+            return Ok(Some(s));
         }
-        Ok(s)
+        self.pull()
     }
 
     /// One step of the walk. Lexing failures pass through with the
@@ -990,7 +985,10 @@ impl<'a> EventCursor<'a> {
         // span. No span is walked twice. (The pin caught the first
         // draft breaking here without building — a borrowed half-run
         // and a split event.)
-        let mut j = self.i; // index of the span AFTER `first`
+        //
+        // The probe PEEKS — pulls into the lookahead buffer without
+        // consuming — so a violating span stays buffered for the
+        // build loop's first pull.
         let mut verbatim_end = first.start + first.len;
         // An entity as `first` leaves no verbatim prefix at all — the
         // entry guard matters: the streaming differential caught the
@@ -998,9 +996,10 @@ impl<'a> EventCursor<'a> {
         // into the "prefix" (an entity-first run rendered with its
         // first entity raw and the rest decoded).
         let mut verbatim = first.kind != K_ENTITY;
+        let mut have_prefix = false;
         if verbatim {
             'probe: loop {
-                let Some(s) = self.spans_ref().get(j).copied() else {
+                let Some(s) = self.peek()? else {
                     break 'probe; // batch end: run over — borrow ok
                 };
                 if !matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) {
@@ -1017,11 +1016,11 @@ impl<'a> EventCursor<'a> {
                     break 'probe;
                 }
                 verbatim_end = s.start + s.len;
-                j += 1;
+                have_prefix = true;
+                self.consume();
             }
         }
         if verbatim {
-            self.i = j;
             let text = Cow::Borrowed(&self.input[first.start..verbatim_end]);
             return Ok(Some(Event::Text(text)));
         }
@@ -1030,17 +1029,22 @@ impl<'a> EventCursor<'a> {
             Word(&'x str),
             Built(String),
         }
-        // Seed the builder with the verbatim prefix (empty when `first`
-        // itself was an entity) and continue at the violating span —
-        // or at `first` when there is no prefix at all. The loop's
-        // convention: `self.i` points PAST `span` at entry.
-        let (mut acc, mut prev_end, mut span) = if j == self.i {
+        // Seed the builder with the verbatim prefix (empty when
+        // `first` itself was an entity, or the probe's first peek
+        // violated) and continue at the violating span — it sits
+        // buffered (peeked, not consumed), so the seed consumes it.
+        // The loop's convention: `span` is already pulled.
+        let (mut acc, mut prev_end, mut span) = if !have_prefix {
             // The pre-scan rejected `first` itself.
             (Acc::None, first.start, first)
         } else {
             let prefix = &self.input[first.start..verbatim_end];
-            let next = self.spans_ref()[j];
-            self.i = j + 1; // the prefix spans plus the violating one
+            let next = self
+                .pending
+                .front()
+                .copied()
+                .expect("the violating peek stays buffered");
+            self.consume(); // the prefix spans plus the violating one
             (Acc::Built(prefix.to_string()), verbatim_end, next)
         };
         loop {
@@ -1096,13 +1100,13 @@ impl<'a> EventCursor<'a> {
                 }
             }
             prev_end = span.start + span.len;
-            // Lookahead on the batch: continue the run, or stop without
-            // consuming — the next pull reads the same span.
-            let next = self.spans_ref().get(self.i).copied();
-            match next {
+            // Lookahead: continue the run, or stop without consuming —
+            // a peeked non-run span stays buffered for the next
+            // event's pull.
+            match self.peek()? {
                 Some(s) if matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) => {
                     span = s;
-                    self.i += 1;
+                    self.consume();
                 }
                 _ => break,
             }

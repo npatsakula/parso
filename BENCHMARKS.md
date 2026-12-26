@@ -827,3 +827,18 @@ inline table load. The fused-native win rides the same boundary cleanup
 (the cursor's scanning core is the generic `ScanSource` now; sticky
 `LexError`s map at the take instead of the store). No group regressed —
 the generalization's tax was zero where it did not pay.
+
+## The xml token tier (2026-11-02) — receipts deferred
+
+The cursor refactor rides the events hot path, so the rung carries a
+before/after bar on `xml/{events,dom,typed}`. The first comparison was
+**discarded on the control**: all four groups "regressed" — including
+`xml/quick-xml/events`, the untouched external oracle, by the same
+factor — the baseline had been captured while the workspace compiled,
+and the re-run itself sat on a machine at load ~1.8 (`npm install`,
+editor, analyzer). The house rule applies: contaminated A/Bs are
+garbage, only idle pairs count. The acceptance that did land: the
+token-tier differential (batch and pull cores vs the emitted scanner,
+kinds/spans/verdicts, over DOCS + TRAPS + the deser-xml fixtures) and
+every unedited suite. The idle A/B re-runs when the CPU is; its receipt
+appends here.
