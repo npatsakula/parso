@@ -23,13 +23,20 @@ use std::borrow::Cow;
 
 /// A value as serde sees it: the shape every self-describing format
 /// reads, which none of the rest of the crate holds. Numbers are an
-/// integer as wide as one comes or a float; text and bytes borrow from
-/// the input where they were read from; a map's keys are values, which
-/// a format of text keys takes as the text or an integer's digits.
+/// integer as wide as one comes or a float, an `f32` its own width
+/// ([`Content::F32`]); text and bytes borrow from the input where they
+/// were read from; a map's keys are values, which a format of text
+/// keys takes as the text or an integer's digits.
 pub enum Content<'i> {
     Null,
     Bool(bool),
     Int(i128),
+    /// An `f32` as its own width, from serde's `serialize_f32` or a DOM
+    /// that keeps one (MessagePack's `F32`). A format that writes one
+    /// narrowly — JSON's shortest text, MessagePack's `f32` — writes
+    /// what its own `f32` write does; one whose float is an `f64`
+    /// alone (CBOR, BSON, TOML) widens, as its own `f32` write does.
+    F32(f32),
     Float(f64),
     Text(Cow<'i, str>),
     Bytes(Cow<'i, [u8]>),
@@ -131,6 +138,7 @@ impl<'de> Deserializer<'de> for ContentDe<'_, 'de> {
             Content::Null => visitor.visit_unit(),
             Content::Bool(b) => visitor.visit_bool(*b),
             Content::Int(n) => visit_int(*n, visitor),
+            Content::F32(f) => visitor.visit_f32(*f),
             Content::Float(f) => visitor.visit_f64(*f),
             Content::Text(cow) => visit_str(cow, visitor),
             Content::Bytes(cow) => match cow {
@@ -486,7 +494,7 @@ impl serde::Serializer for ToContent {
     }
 
     fn serialize_f32(self, v: f32) -> Result<Content<'static>> {
-        self.serialize_f64(f64::from(v))
+        Ok(Content::F32(v))
     }
     fn serialize_f64(self, v: f64) -> Result<Content<'static>> {
         Ok(Content::Float(v))
@@ -730,5 +738,24 @@ impl SerializeStructVariant for StructVariantTo {
 
     fn end(self) -> Result<Content<'static>> {
         Ok(one(self.name, Content::Map(self.fields)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An `f32` keeps its width through the bridge, where the parent
+    /// widened one to its `f64` spelling: `to_content` makes an `F32`
+    /// of it, the walk hands a visitor `visit_f32`, an `f64` of it is
+    /// the exact widening, and an `f32` of an `f64` the narrowing
+    /// serde's own visitor does.
+    #[test]
+    fn an_f32_keeps_its_width_through_the_bridge() {
+        assert!(matches!(to_content(&0.1f32), Ok(Content::F32(f)) if f == 0.1f32));
+        assert!(matches!(to_content(&0.1f64), Ok(Content::Float(f)) if f == 0.1f64));
+        assert_eq!(from_content::<f32>(&Content::F32(0.1)), Ok(0.1f32));
+        assert_eq!(from_content::<f64>(&Content::F32(0.1)), Ok(f64::from(0.1f32)));
+        assert_eq!(from_content::<f32>(&Content::Float(0.1)), Ok(0.1f32));
     }
 }

@@ -19,7 +19,7 @@
 use crate::grammar::json_grammar::spelling as sp;
 use std::borrow::Cow;
 
-use crate::number::{parse_f64, write_f64};
+use crate::number::{parse_f64, write_f32, write_f64};
 use crate::string::{unescape, write_json_string};
 use crate::write::room_unknown;
 use crate::{Error, Json, Read, Reader, Write};
@@ -462,6 +462,14 @@ impl Dynamic for Json {
             Content::Int(n) => Value::Number(
                 NumText::new(&n.to_string()).expect("an integer's decimal text is a number token"),
             ),
+            Content::F32(f) => {
+                let mut out = String::new();
+                // write_f32's output is grammar-valid by construction,
+                // and the f32's own shortest text — `0.1`, not the
+                // `f64` spelling of it
+                write_f32(&mut out, *f)?;
+                Value::Number(NumText::from_scanner(Cow::Owned(out)))
+            }
             Content::Float(f) => {
                 let mut out = String::new();
                 // write_f64's output is grammar-valid by construction

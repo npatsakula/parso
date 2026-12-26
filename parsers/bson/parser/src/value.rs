@@ -366,6 +366,9 @@ impl Dynamic for Bson {
                     Err(_) => return Err(Error::custom(format!("{n} is past what a BSON integer holds"))),
                 },
             },
+            // widened: BSON has a double alone, as its own `f32` write
+            // has
+            Content::F32(f) => Value::Double(f64::from(*f)),
             Content::Float(f) => Value::Double(*f),
             Content::Text(s) => Value::String(s.clone()),
             Content::Bytes(b) => Value::Binary(Binary { subtype: 0, bytes: b.clone() }),

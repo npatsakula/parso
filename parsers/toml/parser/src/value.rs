@@ -108,6 +108,9 @@ impl Dynamic for Toml {
                 Ok(n) => Value::Integer(n),
                 Err(_) => return Err(Error::custom(format!("{n} is past what a TOML integer holds"))),
             },
+            // widened: TOML's float is an `f64`, as its own `f32` write
+            // has it
+            Content::F32(f) => Value::Float(f64::from(*f)),
             Content::Float(f) => Value::Float(*f),
             Content::Text(s) => Value::String(s.clone()),
             Content::Bytes(_) => return Err(Error::custom("TOML has no bytes")),

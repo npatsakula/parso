@@ -135,6 +135,15 @@ mod json {
         assert_eq!(json::write(&Serde(&map)).unwrap(), serde_json::to_string(&map).unwrap());
         assert_eq!(json::write(&Serde(&map)).unwrap(), r#"{"1":2,"10":20}"#);
     }
+
+    /// An `f32` through the bridge is written by its own shortest text,
+    /// as the format's own `f32` write has it — the bridge once widened
+    /// one to its `f64` spelling.
+    #[test]
+    fn an_f32_is_written_as_the_format_writes_one() {
+        assert_eq!(json::write(&Serde(0.1f32)).unwrap(), "0.1");
+        assert_eq!(json::write(&Serde(0.1f32)).unwrap(), json::write(&0.1f32).unwrap());
+    }
 }
 
 mod msgpack {
@@ -245,6 +254,16 @@ mod msgpack {
         assert_eq!(msgpack::read::<Serde<&[u8]>>(b"\xc4\x03abc").unwrap().0, b"abc".to_vec());
         assert_eq!(msgpack::read::<Serde<Vec<u8>>>(b"\x93\x01\x02\x03").unwrap().0, vec![1, 2, 3]);
     }
+
+    /// An `f32` through the bridge is the `f32` code, as the format's
+    /// own write has it — the bridge once widened one to the `f64`
+    /// code — and reads back as one.
+    #[test]
+    fn an_f32_is_written_as_the_format_writes_one() {
+        assert_eq!(msgpack::write(&Serde(0.1f32)).unwrap(), vec![0xCA, 0x3D, 0xCC, 0xCC, 0xCD]);
+        assert_eq!(msgpack::write(&Serde(0.1f32)).unwrap(), msgpack::write(&0.1f32).unwrap());
+        assert_eq!(msgpack::read::<Serde<f32>>(&[0xCA, 0x3D, 0xCC, 0xCC, 0xCD]).unwrap().0, 0.1f32);
+    }
 }
 
 mod cbor {
@@ -352,6 +371,15 @@ mod cbor {
             (e.span(), e.to_string()),
             (Some(0..2), "a CBOR simple value has no serde form at byte 0".to_string()),
         );
+    }
+
+    /// An `f32` through the bridge is widened, as CBOR's own `f32`
+    /// write has it — the shortest width holding the value, five
+    /// bytes for `0.1f32`.
+    #[test]
+    fn an_f32_is_written_as_the_format_writes_one() {
+        assert_eq!(cbor::write(&Serde(0.1f32)).unwrap(), vec![0xFA, 0x3D, 0xCC, 0xCC, 0xCD]);
+        assert_eq!(cbor::write(&Serde(0.1f32)).unwrap(), cbor::write(&0.1f32).unwrap());
     }
 }
 
@@ -480,6 +508,22 @@ mod bson {
         let bytes = bson::write(&Raw { b: parso::bson::Binary { subtype: 2, bytes: Cow::Borrowed(&b"abcd"[..]) } }).unwrap();
         assert_eq!(bson::read::<Serde<Rec>>(&bytes).unwrap().0, Rec { b: "abcd".to_string() });
     }
+
+    /// An `f32` through the bridge is widened: BSON has a double alone,
+    /// as its own `f32` write has it. A document is a map, so the
+    /// comparison stands in one.
+    #[test]
+    fn an_f32_is_written_as_the_format_writes_one() {
+        let map = std::collections::BTreeMap::from([("x", 0.1f32)]);
+        let bytes = bson::write(&Serde(&map)).unwrap();
+        assert_eq!(bytes, bson::write(&map).unwrap());
+        // the double is `f64::from(0.1f32)`, as the typed write of that
+        assert_eq!(
+            bytes,
+            [0x10, 0x00, 0x00, 0x00, 0x01, b'x', 0x00, 0x00, 0x00, 0x00, 0xA0, 0x99, 0x99, 0xB9, 0x3F, 0x00]
+        );
+        assert_eq!(bytes, bson::write(&std::collections::BTreeMap::from([("x", f64::from(0.1f32))])).unwrap());
+    }
 }
 
 mod toml {
@@ -591,5 +635,18 @@ mod toml {
     fn null_is_refused() {
         let e = toml::write(&Serde(None::<u8>)).unwrap_err();
         assert_eq!(e.to_string(), "TOML has no null");
+    }
+
+    /// An `f32` through the bridge is widened: TOML's float is an
+    /// `f64`, as its own `f32` write has it — the `f64`'s text. A
+    /// document is a table, so the comparison stands in one.
+    #[test]
+    fn an_f32_is_written_as_the_format_writes_one() {
+        let map = std::collections::BTreeMap::from([("x", 0.1f32)]);
+        let text = toml::write(&Serde(&map)).unwrap();
+        assert_eq!(text, toml::write(&map).unwrap());
+        // the `f64`'s text, as the typed write of `f64::from(0.1f32)`
+        assert_eq!(text, "x = 0.10000000149011612\n");
+        assert_eq!(text, toml::write(&std::collections::BTreeMap::from([("x", f64::from(0.1f32))])).unwrap());
     }
 }

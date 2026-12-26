@@ -187,7 +187,7 @@ impl Dynamic for Msgpack {
             Value::Nil => Content::Null,
             Value::Bool(b) => Content::Bool(b),
             Value::Int(n) => Content::Int(n.to_i128()),
-            Value::F32(f) => Content::Float(f64::from(f)),
+            Value::F32(f) => Content::F32(f),
             Value::F64(f) => Content::Float(f),
             Value::Str(s) => Content::Text(Cow::Borrowed(s)),
             Value::Bin(b) => Content::Bytes(Cow::Borrowed(b)),
@@ -209,6 +209,7 @@ impl Dynamic for Msgpack {
             Content::Null => Value::Nil,
             Content::Bool(b) => Value::Bool(*b),
             Content::Int(n) => Value::Int(Integer::try_from(*n).map_err(|_| Error::custom(format!("{n} is past what a MessagePack integer holds")))?),
+            Content::F32(f) => Value::F32(*f),
             Content::Float(f) => Value::F64(*f),
             Content::Text(s) => Value::Str(match s {
                 Cow::Borrowed(b) => b,

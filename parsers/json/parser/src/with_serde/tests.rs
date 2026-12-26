@@ -36,11 +36,13 @@ fn lex_failures_carry_the_engine_expected_set() {
 /// The read is the bridge's now; the write still streams. This pins
 /// the two writers byte-for-byte on everything the suite holds them
 /// to — so that taking the bridge in `Json::to_string` (one line:
-/// `crate::write(&Serde(value))`) is a perf question alone once a
-/// `Content` keeps an `f32`'s own text, which today it does not: the
-/// bridge widens `0.1f32` to `0.10000000149011612`, and that row
-/// (`typed.rs`'s `an_f32_is_written_by_its_own_shortest_text`) is why
-/// the streaming path is the one in use.
+/// `crate::write(&Serde(value))`) is a perf question alone. A `Content`
+/// keeps an `f32`'s own width (`Content::F32`, `write_f32`'s text):
+/// the bridge once widened `0.1f32` to `0.10000000149011612`, and the
+/// `f32` rows below are what that cost; the streaming path stays the
+/// one in use by measurement — the bridge's two intermediate trees
+/// cost it 3.8-5.3× the streaming writer, which the two being
+/// byte-equal does not change.
 #[test]
 fn the_bridge_writes_what_the_streaming_path_writes() {
     fn both<T: ?Sized + Serialize>(v: &T) -> (String, String) {
@@ -61,6 +63,8 @@ fn the_bridge_writes_what_the_streaming_path_writes() {
         both(&Option::<String>::None),
         both(&(1i64, -2.5f64, true)),
         both(&serde_json::json!("é中😀")),
+        both(&0.1f32),
+        both(&vec![0.1f32, 2.0f32, -0.0f32, f32::MAX]),
     ] {
         assert_eq!(streaming, bridged);
     }

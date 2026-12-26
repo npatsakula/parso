@@ -314,6 +314,9 @@ impl Dynamic for Cbor {
             Content::Null => Value::Null,
             Content::Bool(b) => Value::Bool(*b),
             Content::Int(n) => Value::Int(*n),
+            // widened, as CBOR's own `f32` write is: the shortest width
+            // holding the value, a `0.1f32` the five-byte one
+            Content::F32(f) => Value::Float(f64::from(*f)),
             Content::Float(f) => Value::Float(*f),
             Content::Text(s) => Value::Text(s.clone()),
             Content::Bytes(b) => Value::Bytes(b.clone()),
