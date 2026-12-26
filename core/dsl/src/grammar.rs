@@ -548,6 +548,9 @@ impl Grammar {
                         Item::Named(_, inner) => **inner = tier,
                         other => *other = tier,
                     };
+                    if items.is_empty() {
+                        return Err(Error::new(rule.pos, "a production of a tier with nothing in it"));
+                    }
                     if items.len() == 1 && own(&items[0]) {
                         return Err(Error::new(
                             rule.pos,

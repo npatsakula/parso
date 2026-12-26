@@ -496,6 +496,9 @@ impl Said<'_> {
         let syms = self.row(nt, label)?;
         let rule = self.rule_of(nt);
         let own = |sym: Option<&S<'_>>| matches!(sym, Some(Sym::NonTerm(n)) if self.rule_of(n) == rule && self.sugar(n).is_none());
+        if syms.len() < 2 {
+            return None;
+        }
         let (first, last) = (own(syms.first()), own(syms.last()));
         // What stands between is the operator's own: the rule there is
         // a whole of its own, as in a dangling `else`, and no tier says
@@ -503,7 +506,7 @@ impl Said<'_> {
         let between = &syms[usize::from(first)..syms.len() - usize::from(last)];
         let inner = between.iter().any(|sym| matches!(sym, Sym::NonTerm(n) if self.rule_of(n) == rule));
         match (first, last) {
-            _ if syms.len() < 2 || inner => None,
+            _ if inner => None,
             (true, true) if syms.len() >= 3 => Some(Operator::Infix),
             (false, true) => Some(Operator::Prefix),
             (true, false) => Some(Operator::Postfix),

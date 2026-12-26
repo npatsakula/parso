@@ -221,11 +221,9 @@ fn raw_ws_bytes(ws: &Re<u8>) -> Option<Vec<u8>> {
 fn compile_byte_dfa(char_dfa: &Dfa<char>, leaves: &BTreeSet<char>) -> ByteDfa {
     let trie = LeafTrie::new(leaves);
     // Representative of the shared "other" class: a non-ASCII char that
-    // is not a leaf (always exists — the alphabet is vast).
-    let mut other_rep = '\u{80}';
-    while leaves.contains(&other_rep) {
-        other_rep = char::from_u32(other_rep as u32 + 1).expect("char space is vast");
-    }
+    // is not a leaf; the walk steps over the surrogates, and where every
+    // char is a leaf the class is empty and any stands for it.
+    let other_rep = ('\u{80}'..=char::MAX).find(|c| !leaves.contains(c)).unwrap_or('\u{80}');
 
     let dead = ByteStateKey {
         cs: 0,

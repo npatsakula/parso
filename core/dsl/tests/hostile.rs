@@ -89,3 +89,19 @@ fn grammar_text_is_bounded() {
         assert!(most < 150 << 20, "{what}: {} MB, {built:?}", most >> 20);
     }
 }
+
+/// Text that once panicked in the build: a rule that is itself in one
+/// production, a tier's empty production, a class that runs to the
+/// surrogates. Each is built or refused, and the thread lives.
+#[test]
+fn grammar_text_does_not_panic() {
+    let cases = [
+        (Of::Grammar, "g { ws = [' ']; N = ['0'..='9']+; start e; rule e { e = \"n\", N = \"m\", } }"),
+        (Of::Grammar, "g { ws = [' ']; N = ['0'..='9']+; start e; rule e { left a { = \"l\" } N = \"n\", } }"),
+        (Of::Lexer, "T { ws = [' ']; X = ['\\u{80}'..='\\u{d7ff}']; }"),
+    ];
+    for (of, src) in cases {
+        let (built, took, _) = build(of, src.to_string());
+        assert!(took < Duration::from_secs(1), "{src}: {took:?}, {built:?}");
+    }
+}
