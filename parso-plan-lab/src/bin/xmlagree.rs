@@ -1,7 +1,7 @@
 //! Does the XML event walk read the real documents, and read them right? Each file's
 //! events against quick-xml's, one by one, then the three walks that must agree with each
-//! other: resident, streaming and the grammar's verdict, on the documents and on seeded
-//! damage to them. The first disagreement on a document is printed.
+//! other: resident, streaming and the grammar's verdict. The first disagreement on a
+//! document is printed. Damage is parso-xml's tests', on generated documents.
 
 use parso_plan_lab::{MANIFEST, corpora};
 use parso_xml::{Event, Xml};
@@ -151,50 +151,6 @@ fn main() {
         };
         failed |= err.is_some();
         println!("{}: {verdict}, {against}, {stream}, {parse}", d.name);
-
-        let mut seed = 0x9E3779B97F4A7C15u64 ^ d.name.len() as u64;
-        let mut next = move |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % n as u64) as usize
-        };
-        let head: String = d.text.chars().take(32 * 1024).collect();
-        let (mut ok, mut bad, mut wrong) = (0, 0, 0);
-        for _ in 0..200 {
-            let mut t = head.clone();
-            let mut at = next(t.len() + 1);
-            while !t.is_char_boundary(at) {
-                at -= 1;
-            }
-            match next(3) {
-                0 => t.truncate(at),
-                1 => t.insert(at, ['<', '&', '"', '\'', '>', '-', '?', ']', 'é', '\\'][next(10)]),
-                _ => {
-                    if at < t.len() {
-                        t.remove(at);
-                    }
-                }
-            }
-            let r = resident(&xml, &t);
-            let s = streaming(&xml, &t, 1 + next(4096));
-            let g = by_grammar.validate(&t).is_ok();
-            if r.1.is_some() { bad += 1 } else { ok += 1 }
-            if r != s || g != r.1.is_none() {
-                wrong += 1;
-                if wrong == 1 {
-                    println!(
-                        "  damage disagrees at byte {at}: resident {:?}, streaming {:?}, grammar {g}",
-                        r.1, s.1
-                    );
-                    if r.0 != s.0 {
-                        println!("  {}", first_difference(&r.0, &s.0));
-                    }
-                }
-            }
-        }
-        failed |= wrong > 0;
-        println!("  damage: {ok} read, {bad} refused, {wrong} disagree");
     }
     std::process::exit(failed as i32);
 }
