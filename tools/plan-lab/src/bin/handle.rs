@@ -50,10 +50,10 @@ fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar),
         least(passes, || { black_box(lexer.lower().unwrap().build().is_ok()); }),
         match lowered.build().unwrap() {
             Built::Moded(moded) => least(passes, || {
-                black_box(moded.checked.compile_bytes().is_some());
+                black_box(parso_core::ir::LexIr::of_modes(&moded.checked).is_ok());
             }),
             Built::Plain(plain) => least(passes, || {
-                black_box(plain.checked.compile_bytes().is_some());
+                black_box(parso_core::ir::LexIr::of_text(&plain.checked).is_ok());
             }),
         },
         least(passes, || {

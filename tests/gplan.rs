@@ -1,6 +1,5 @@
 //! The parse plan against the LR(1) tables it must agree with: a grammar
-//! one token decides top-down is one the tables accept, and the plan run
-//! as a table writes the same reduce tape and fails the same way.
+//! one token decides top-down is one the tables accept.
 
 use parso_core::cfg::{Grammar, Sym, Tok};
 use parso_core::gplan::Conflict;
@@ -50,23 +49,15 @@ fn convert(c: &char) -> char {
     *c
 }
 
+/// Whether the LR tables take `tokens`.
+fn taken(g: &G, tokens: &[Tok<char, char>]) -> bool {
+    let lr = Lr::try_compile(&g.checked(&'S').unwrap()).expect("LL(1) grammars are LR(1)");
+    lr.parse_tape(&convert, tokens, &mut Vec::new()).is_ok()
+}
+
 /// `PROPTEST_CASES` for a long soak.
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(1024)
-}
-
-/// Both parsers on one input: the verdict, the tape, the error.
-fn same(g: &G, tokens: &[Tok<char, char>]) -> Result<bool, TestCaseError> {
-    let plan = g.checked(&'S').unwrap().plan();
-    let lr = Lr::try_compile(&g.checked(&'S').unwrap()).expect("LL(1) grammars are LR(1)");
-    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
-    let a = plan.parse_reference(&convert, tokens, &mut ours);
-    let b = lr.parse_tape(&convert, tokens, &mut theirs);
-    prop_assert_eq!(&a, &b);
-    if a.is_ok() {
-        prop_assert_eq!(ours, theirs);
-    }
-    Ok(a.is_ok())
 }
 
 proptest! {
@@ -78,15 +69,6 @@ proptest! {
     fn predictive_implies_lr1(g in grammar()) {
         if g.checked(&'S').unwrap().plan().is_ll1() && !g.language_is_empty(&'S') {
             prop_assert!(Lr::try_compile(&g.checked(&'S').unwrap()).is_some());
-        }
-    }
-
-    /// The plan as a table is the LR parse: same tape, rule numbers
-    /// included, and the same position and expected set on a failure.
-    #[test]
-    fn the_reference_parse_is_the_lr_parse(g in grammar(), tokens in sentence()) {
-        if g.checked(&'S').unwrap().plan().is_ll1() && !g.language_is_empty(&'S') {
-            same(&g, &tokens)?;
         }
     }
 
@@ -118,7 +100,7 @@ fn the_generator_is_not_vacuous() {
         predictive += 1;
         for _ in 0..8 {
             let tokens = sentence().new_tree(&mut runner).unwrap().current();
-            if same(&g, &tokens).unwrap() { accepted += 1 } else { refused += 1 }
+            if taken(&g, &tokens) { accepted += 1 } else { refused += 1 }
         }
     }
     eprintln!("predictive: {predictive}, accepted: {accepted}, refused: {refused}");

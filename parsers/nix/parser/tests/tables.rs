@@ -24,7 +24,7 @@ const TEXTS: &[&str] = &[
 #[test]
 fn the_emitted_tables_are_the_reference_tables() {
     let grammar = g::grammar();
-    let canonical = Lr::try_compile_canonical(&grammar.checked(&g::START).unwrap()).expect("LR(1)");
+    let canonical = grammar.checked(&g::START).unwrap().lr_canonical().expect("LR(1)");
     let lr = Lr::try_compile(&grammar.checked(&g::START).unwrap())
         .expect("LR(1)")
         .without_units(|prod| prod.is_some_and(|p| p.to_string() == "$next"));

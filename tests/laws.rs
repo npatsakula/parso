@@ -89,7 +89,7 @@ proptest! {
     /// Intersection with ∅ is ∅.
     #[test]
     fn intersection_empty_absorbs(r in re_strat()) {
-        assert!(r.inter(Re::Empty).denotes_empty_language());
+        prop_assert!(r.inter(Re::Empty).equivalent(&Re::Empty));
     }
 
     /// Double complement is identity.

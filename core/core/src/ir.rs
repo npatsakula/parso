@@ -958,7 +958,10 @@ impl LexIr {
     }
 
     /// The tokens of bytes as spans, which need not be UTF-8; an input
-    /// that ends inside a mode is an error.
+    /// that ends inside a mode is an error. Held by the crate's own
+    /// tests; a caller outside reads the same bytes a token at a time
+    /// by [`LexIr::next_span_at`] over [`LexIr::mode`]'s whitespace.
+    #[cfg(test)]
     pub fn spans_bytes(&self, bytes: &[u8]) -> Result<Vec<Spanned>, ModedLexError> {
         let mut out = Vec::with_capacity(bytes.len() / 8 + 1);
         match self.lex(bytes, false, |kind, start, end| out.push(Spanned { kind, start, len: end - start }))? {

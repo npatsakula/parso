@@ -21,8 +21,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::bytes::compile_without_ws;
+use crate::bytes::ByteLexer;
 use crate::lex::{
-    Advance, ByteLexer, LexCtorError, LexError, Lexed, Lexer, Scanner, Spanned, advance,
+    Advance, LexCtorError, LexError, Lexed, Lexer, Scanner, Spanned, advance,
     begins_like, crosses, crosses_through, disjoint, lang_empty, langs,
 };
 use crate::re::{Lang, Probe, Re};
@@ -498,7 +499,7 @@ impl<T: Probe> ModedLexer<T> {
 impl ModedLexer<char> {
     /// Compiles the byte engine, or `None` if an automaton exceeds the
     /// state limit.
-    pub fn compile_bytes(&self) -> Option<ModedByteLexer> {
+    pub(crate) fn compile_bytes(&self) -> Option<ModedByteLexer> {
         let mut modes = Vec::with_capacity(self.modes.len());
         for mode in &self.modes {
             let bytes = match mode.sep {
@@ -513,26 +514,9 @@ impl ModedLexer<char> {
     }
 }
 
-/// One mode's merged automaton as tables, for a scan emitted over them: the
-/// automaton [`ModedLexer::compile_bytes`] gives that mode. `None` past the
-/// state limit.
-pub fn mode_automaton(
-    ws: Option<&[char]>,
-    regexes: &[Re<char>],
-) -> Option<crate::bytes::MergedAutomatonData> {
-    let bytes = match ws {
-        Some(ws) => {
-            let sep = *ws.iter().min()?;
-            Lexer::new_unchecked(sep, Re::set(ws.iter().copied()), regexes.to_vec()).compile_bytes()
-        }
-        None => compile_without_ws(regexes),
-    }?;
-    bytes.merged_automaton_data()
-}
-
 /// The byte automata of a [`ModedLexer<char>`], one [`ByteLexer`] per mode,
 /// which [`LexIr::of_modes`](crate::ir::LexIr::of_modes) is made of.
-pub struct ModedByteLexer {
+pub(crate) struct ModedByteLexer {
     modes: Vec<(ByteLexer, usize)>,
     then: Vec<Transition>,
 }

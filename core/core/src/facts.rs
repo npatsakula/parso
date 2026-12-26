@@ -11,8 +11,7 @@
 //!   under `Complement` and `Inter`.
 //! * `runs` — the one run concept (`RunSkip`, pure table
 //!   reasoning: self-loop everywhere except the exit set) applied per
-//!   token, alongside the merged-table run detection the engine
-//!   already performs.
+//!   token.
 //!
 //! Construction shares `compile_bytes`' path: `analyze` returns `None`
 //! exactly when byte compilation fails (state caps).
@@ -49,14 +48,11 @@ pub struct TokenFacts {
 }
 
 impl TokenFacts {
-    /// The merged automaton's tables for inline emission — the same
-    /// view [`ByteLexer::merged_automaton_data`] gives, so the macro's
-    /// ONE analysis feeds the fallback consts, both plans, and the
-    /// scanner statics alike.
-    pub fn merged_automaton_data(
-        &self,
-    ) -> Option<crate::bytes::MergedAutomatonData> {
-        Some(self.merged.as_ref()?.automaton_data())
+    /// How many states the merged product automaton has, where it fit
+    /// the state cap; `None` where it did not (the same condition as
+    /// the runtime engine's fallback).
+    pub fn merged_states(&self) -> Option<usize> {
+        Some(self.merged.as_ref()?.accepting.len())
     }
 
     /// Analyzes a constructed lexer. `None` exactly when byte

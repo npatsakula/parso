@@ -130,7 +130,7 @@ fn mode(name: &str, names: Vec<String>, facts: Option<TokenFacts>, ascii_ws: boo
             TokenReport { name, run, states }
         })
         .collect();
-    let merged = facts.as_ref().and_then(|facts| facts.merged_automaton_data()).map(|merged| merged.accepting.len());
+    let merged = facts.as_ref().and_then(|facts| facts.merged_states());
     let emitted = match merged {
         _ if !ascii_ws => Err("its whitespace is no set of ASCII bytes".to_string()),
         None => Err("its automaton is over the cap of states".to_string()),

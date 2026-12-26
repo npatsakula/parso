@@ -47,14 +47,15 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::cfg::{Ambiguity, Checked, Grammar, Sym, Tok};
-use crate::lr::{Lowered, LrSym, Term, Lr, lower};
+use crate::lr::{Lowered, LrSym, Term, lower};
 use crate::re::spend;
 
 /// Cap on visited position pairs. Past it the answer is "not proven",
 /// never "proven".
 const PAIR_CAP: usize = 2_000_000;
 
-/// How long a counterexample [`Grammar::certify`] searches for once the
+/// How long a counterexample [`Checked::certify`](crate::cfg::Checked::certify)
+/// searches for once the
 /// proofs decline, in terminals.
 pub(crate) const CERTIFY_SEARCH_LIMIT: usize = 8;
 
@@ -105,7 +106,7 @@ pub enum NuVerdict<Ex, Pn, Nt> {
     OverBudget,
 }
 
-/// What [`Grammar::certify`] established about a grammar.
+/// What [`Checked::certify`](crate::cfg::Checked) established about a grammar.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Certificate<Ex, Pn, Nt> {
     /// `start` derives no terminal string.
@@ -158,11 +159,17 @@ where
     /// proofs. A clean search is not one, which is exactly the point:
     /// it is what makes a grammar ambiguous at nine tokens look fine at
     /// eight.
+    ///
+    /// The full proof as one call; the crate's own tests use it. A
+    /// caller that ran the LR(1) construction itself passes what it
+    /// found to
+    /// [`Checked::certify`](crate::cfg::Checked::certify).
+    #[cfg(test)]
     pub fn certify(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Certificate<Ex, Pn, Nt>
     where
         Pn: PartialEq,
     {
-        checked.certify(Lr::diagnose(checked).is_none())
+        checked.certify(crate::lr::Lr::diagnose(checked).is_none())
     }
 }
 
@@ -174,7 +181,7 @@ where
     Pr: Ord + Clone,
     Nd: Ord + Clone,
 {
-    /// [`Grammar::certify`] of a grammar whose LR(1) construction was
+    /// The certificate of a grammar whose LR(1) construction was
     /// run already, by the caller that keeps the tables: `lr1` is
     /// whether it gave them.
     pub fn certify(&self, lr1: bool) -> Certificate<Ex, Pn, Nt>
@@ -594,7 +601,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use crate::lr::Lr;
     type G = Grammar<&'static str, &'static str, &'static str, String, &'static str>;
 
     /// `S = a B | c` — an uppercase word is a nonterminal, anything else

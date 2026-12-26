@@ -4,7 +4,9 @@
 //! demand. These tests are the D1 variant for u8: the derivative
 //! oracle against the raw byte engine, plus the check-5 teaching pin.
 
+use parso::ir::{Failed, LexIr};
 use parso::lex::Lexer;
+use parso::lex::Spanned;
 use parso_core::re::Re;
 
 /// A MessagePack-flavored slice: fixed tags as classes, one counted
@@ -29,16 +31,35 @@ fn raw_lexer() -> Lexer<u8> {
     Lexer::new(0xC1, ws, msgpack_slice()).expect("the raw grammar constructs")
 }
 
+/// The IR's tokens of bytes, read the public way: the whitespace
+/// skipped, then one token at a time, `next_span_at` — what
+/// `spans_bytes` does, held from outside the crate.
+fn spans(ir: &LexIr, bytes: &[u8]) -> Result<Vec<Spanned>, parso::lex::LexError> {
+    let mut failed = Failed::default();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        pos = ir.mode(0).skip(bytes, pos);
+        match ir.next_span_at(bytes, pos, Some(&mut failed))? {
+            Some((kind, len)) => {
+                out.push(Spanned { kind, start: pos, len });
+                pos += len;
+            }
+            None => return Ok(out),
+        }
+    }
+}
+
 #[test]
 fn raw_grammar_compiles_to_the_byte_tier() {
-    let engine = parso::ir::LexIr::of_raw(&raw_lexer()).expect("has an IR");
-    assert!(engine.spans_bytes(&[0x01, 0xC1, 0xC1, 0xa1, 0x05]).is_ok());
-    let spans = engine.spans_bytes(&[0x01, 0xC1, 0xC1, 0xa1, 0x05]).unwrap();
+    let engine = LexIr::of_raw(&raw_lexer()).expect("has an IR");
+    assert!(spans(&engine, &[0x01, 0xC1, 0xC1, 0xa1, 0x05]).is_ok());
+    let got = spans(&engine, &[0x01, 0xC1, 0xC1, 0xa1, 0x05]).unwrap();
     assert_eq!(
-        spans,
+        got,
         vec![
-            parso::lex::Spanned { kind: 0, start: 0, len: 1 },
-            parso::lex::Spanned { kind: 4, start: 3, len: 2 },
+            Spanned { kind: 0, start: 0, len: 1 },
+            Spanned { kind: 4, start: 3, len: 2 },
         ]
     );
 }
@@ -69,7 +90,7 @@ mod differential {
         use parso::lex::LexCtorError;
         let _ = LexCtorError::Nullable; // import check
         let lexer = raw_lexer();
-        let engine = parso::ir::LexIr::of_raw(&lexer).expect("has an IR");
+        let engine = LexIr::of_raw(&lexer).expect("has an IR");
         // Deterministic corpus: separator runs, tag soup, traps.
         let corpus: Vec<Vec<u8>> = vec![
             vec![],
@@ -97,7 +118,7 @@ mod differential {
             inputs.push((0..len).map(|_| (next() & 0xff) as u8).collect());
         }
         for input in inputs {
-            let by_engine = engine.spans_bytes(&input);
+            let by_engine = spans(&engine, &input);
             let by_oracle = lexer.lex(input.iter().copied());
             match (&by_engine, &by_oracle) {
                 (Ok(a), Ok(b)) => {
@@ -123,8 +144,8 @@ mod differential {
                         assert_eq!((sa.kind, sa.start, sa.len), *sb, "{input:?}");
                     }
                 }
-                (Err(parso::modes::ModedLexError::Stuck(e1)), Err(e2)) => {
-                    assert_eq!(e1.offset, e2.offset, "{input:?}");
+                (Err(parso::lex::LexError { offset: e1, .. }), Err(e2)) => {
+                    assert_eq!(*e1, e2.offset, "{input:?}");
                 }
                 (a, b) => panic!("verdict divergence on {input:?}: {a:?} vs {b:?}"),
             }

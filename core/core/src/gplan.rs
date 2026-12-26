@@ -17,18 +17,15 @@
 //! have predictive lists and literals beside it, and the rest stays with
 //! the LR tier.
 //!
-//! [`ParsePlan::parse_reference`] is the plan run as a table. It produces
-//! the reduce tape [`crate::lr::Lr::parse_tape`] produces and fails where
-//! it fails with the same expected set, so it is the oracle for whatever
-//! gets emitted from the plan. `tests/gplan.rs` holds the two together on
-//! random grammars.
+//! A predictive grammar is inside LR(1) — one token deciding every
+//! choice top-down is one the tables accept — which `tests/gplan.rs`
+//! holds together on random grammars.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::cfg::{Checked, Tok};
-use crate::lr::{Col, ExpectedTerm, Lowered, LrSym, ParseError, RuleId, Term, lower};
-use crate::tape::Reduction;
+use crate::cfg::Checked;
+use crate::lr::{Col, ExpectedTerm, Lowered, LrSym, RuleId, Term, lower};
 
 /// No production: the lookahead can't start this nonterminal here.
 const NONE: u32 = u32::MAX;
@@ -280,93 +277,12 @@ where
         (0..self.cols as u32).filter(|&c| self.predicted(crate::lr::Nt(nt), Col(c)).is_some()).collect()
     }
 
-    fn col_of<Pl>(&self, tok: &Tok<Ex, Pl>, convert: &impl Fn(&Pl) -> Pn) -> Option<u32> {
-        let term = match tok {
-            Tok::Exact(e) => Term::Exact(e.clone()),
-            Tok::Payload(p) => Term::Payload(convert(p)),
-        };
-        self.lowered.terms.binary_search(&term).ok().map(|i| i as u32)
-    }
-
     fn expected(&self, col: u32) -> ExpectedTerm<Ex, Pn> {
         if col == self.lowered.eof_col {
             return ExpectedTerm::Eof;
         }
         ExpectedTerm::Term(self.lowered.terms[col as usize].clone())
     }
-
-    /// Runs `stack` against the lookahead `col` until it takes the token
-    /// (`true`) or can't (`false`). Reductions go to `tape` when given.
-    /// The stack is left where the run stopped.
-    fn advance(
-        &self,
-        stack: &mut Vec<Frame>,
-        col: u32,
-        pos: usize,
-        mut tape: Option<&mut Vec<Reduction>>,
-    ) -> bool {
-        loop {
-            match stack.pop() {
-                // Nothing left to read: only the end of input fits, and
-                // it is taken by stopping.
-                None => return col == self.lowered.eof_col,
-                Some(Frame::Done(rule)) => {
-                    if let Some(tape) = tape.as_deref_mut() {
-                        tape.push(Reduction { rule, end: pos as u32 });
-                    }
-                }
-                Some(Frame::Sym(LrSym::Term(t))) => return t == col,
-                Some(Frame::Sym(LrSym::Nt(a))) => {
-                    let Some(rule) = self.predicted(crate::lr::Nt(a), Col(col)) else { return false };
-                    stack.push(Frame::Done(rule));
-                    let syms = &self.lowered.rules[rule.0 as usize].syms;
-                    stack.extend(syms.iter().rev().cloned().map(Frame::Sym));
-                }
-            }
-        }
-    }
-
-    /// The plan run as a table: a predictive parse of `tokens` that writes
-    /// each rule to `tape` as its production completes. That is the order
-    /// an LR parser reduces in, so the tape is [`crate::lr::Lr::parse_tape`]'s,
-    /// rule numbers included, and a failure is the same position and
-    /// expected set.
-    ///
-    /// Panics unless the grammar is LL(1) ([`ParsePlan::is_ll1`]).
-    pub fn parse_reference<Pl>(
-        &self,
-        convert: &impl Fn(&Pl) -> Pn,
-        tokens: &[Tok<Ex, Pl>],
-        tape: &mut Vec<Reduction>,
-    ) -> Result<(), ParseError<Ex, Pn>> {
-        assert!(self.is_ll1(), "parse_reference needs a predictive start");
-        let mut stack = vec![Frame::Sym(LrSym::Nt(self.start))];
-        for pos in 0..=tokens.len() {
-            let col = match tokens.get(pos) {
-                Some(tok) => self.col_of(tok, convert),
-                None => Some(self.lowered.eof_col),
-            };
-            // One lookahead can expand several empty productions before
-            // it turns out not to fit, so the expected set is asked of the
-            // stack as it stood when the last token was taken.
-            let before = stack.clone();
-            if !col.is_some_and(|col| self.advance(&mut stack, col, pos, Some(tape))) {
-                let expected = (0..self.cols as u32)
-                    .filter(|&c| self.advance(&mut before.clone(), c, pos, None))
-                    .map(|c| self.expected(c))
-                    .collect();
-                return Err(ParseError { pos, expected });
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-enum Frame {
-    Sym(LrSym),
-    /// The production whose symbols were pushed above this is complete.
-    Done(RuleId),
 }
 
 /// Transitive closure of a relation over dense indices.

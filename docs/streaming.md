@@ -60,9 +60,9 @@ bytes that reach it with no end, is `ErrorKind::Limit` at the value's first
 byte, and no more is read for it. `bytes`, `more`, `consume` and `offset`
 do the same by hand, for a value that borrows from the buffer.
 
-With the `tokio` feature, `Buffered<R: AsyncRead + Unpin>` has `next_async`
-and `more_async`, the same loop with the source awaited. A future dropped
-between two reads loses nothing: what arrived stays in the buffer.
+With the `tokio` feature, `Buffered<R: AsyncRead + Unpin>` has `next_async`,
+the same loop with the source awaited. A future dropped between two reads
+loses nothing: what arrived stays in the buffer.
 
 **Cost.** The buffer grows by doubling what came, never to what a header
 says is coming, so a header that claims 64 MiB costs the bytes that came.

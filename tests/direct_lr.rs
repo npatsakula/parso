@@ -452,7 +452,7 @@ fn merged_tables_and_tables_without_units_are_the_canonical_ones() {
     let mut r = Rng(0x2545_F491_4F6C_DD1D);
     for _ in 0..200_000 {
         let Some(g) = random_grammar(&mut r) else { continue };
-        let Some(canonical) = Lr::try_compile_canonical(&g.checked(&0).unwrap()) else {
+        let Some(canonical) = g.checked(&0).unwrap().lr_canonical() else {
             assert!(Lr::try_compile(&g.checked(&0).unwrap()).is_none());
             continue;
         };
@@ -519,7 +519,7 @@ fn states_that_would_conflict_are_not_merged() {
         (2, 2, Some(5), vec![c.clone()]),
     ])
     .unwrap();
-    let canonical = Lr::try_compile_canonical(&g.checked(&0).unwrap()).expect("LR(1)");
+    let canonical = g.checked(&0).unwrap().lr_canonical().expect("LR(1)");
     let merged = Lr::try_compile(&g.checked(&0).unwrap()).expect("LR(1)");
     assert_eq!(merged.plan().states(), canonical.plan().states());
     let convert = |p: &(u32, u8)| p.1;

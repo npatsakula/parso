@@ -796,13 +796,6 @@ impl Headers for ByIr {
 }
 
 impl CountedEngine {
-    /// The same lexer with every header found by the automaton, the
-    /// tier a first byte doesn't settle: what the table is held to.
-    pub fn by_automaton(mut self) -> Self {
-        self.first = None;
-        self
-    }
-
     /// Lexes the whole input, as [`CountedLexer::lex`] does.
     pub fn lex(&self, input: &[u8]) -> Result<Vec<Spanned>, CountedError> {
         self.cursor(input).collect()

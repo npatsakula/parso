@@ -1088,7 +1088,7 @@ where
 
     /// The canonical tables, a state an item set: what [`Lr::try_compile`]
     /// decides on and is held to.
-    pub fn try_compile_canonical<Nt: Ord + Clone>(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+    pub(crate) fn try_compile_canonical<Nt: Ord + Clone>(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Option<Lr<Ex, Pn, Pr, Nd>> {
         Self::canonical(checked).ok().map(|(lr, _)| lr)
     }
 
@@ -1140,9 +1140,8 @@ where
         Lr::try_compile(self)
     }
 
-    /// The canonical tables, a state an item set
-    /// ([`Lr::try_compile_canonical`]): what [`Checked::lr`] decides
-    /// on and is held to.
+    /// The canonical tables, a state an item set: what [`Checked::lr`]
+    /// decides on and is held to.
     pub fn lr_canonical(&self) -> Option<Lr<Ex, Pn, Pr, Nd>> {
         Lr::try_compile_canonical(self)
     }

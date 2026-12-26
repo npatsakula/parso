@@ -87,7 +87,7 @@ impl<Pl, Nd, Pr> Ast<Pl, Nd, Pr> {
 
 /// Grammar validation and construction errors
 /// (`ContextFreeCtorError` in `Lex.hs`; ambiguity is reported apart,
-/// by [`Grammar::check_ambiguity`] and [`Grammar::certify`]).
+/// by [`Grammar::check_ambiguity`] and [`Checked::certify`](crate::cfg::Checked::certify)).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CfgError<Nt, Pr, Nd> {
     /// `ContextFreeCtorNTsAreNotUnique` — the same nonterminal name
@@ -800,7 +800,7 @@ where
     /// the walk completes clean, and [`Ambiguity::Inconclusive`] when
     /// the cap stops it first — running out of budget never looks like
     /// a clean result. For a proof rather than a search, see
-    /// [`Grammar::certify`].
+    /// [`Checked::certify`](crate::cfg::Checked::certify).
     ///
     /// Consistency guarantee: this reports ambiguity exactly where
     /// [`Grammar::parse`] would return two or more ASTs. One deliberate

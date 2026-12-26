@@ -4,7 +4,7 @@ use crate::{Error, At};
 use parso_core::ir::{LexIr, NoIr};
 use parso_core::lex::{LexCtorError, Lexer as Checked};
 use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedCtorError, ModedLexer, Transition};
-use parso_core::re::Re;
+use parso_core::re::{Re, REPEAT_LIMIT};
 
 /// The most tokens a lexer `lexer!` emits declares: an emitted kind is
 /// a byte, and 255 is none. A lexer built while a program runs (a
@@ -141,8 +141,6 @@ pub(crate) struct Budget(std::cell::Cell<u64>);
 const DEPTH: usize = 256;
 /// How many parts a lexer's expressions may come to.
 const PARTS: u64 = 1 << 18;
-/// The largest count, `{n}`.
-const COUNT: usize = 1024;
 
 impl Budget {
     pub(crate) fn new() -> Budget {
@@ -153,8 +151,8 @@ impl Budget {
     pub(crate) fn take(&self, at: At, size: Size) -> Result<Size, Error> {
         let what = if size.depth > DEPTH {
             format!("the expression nests past the limit of {DEPTH}, its names put in")
-        } else if size.count > COUNT {
-            format!("a count past the limit of {COUNT}")
+        } else if size.count > REPEAT_LIMIT {
+            format!("a count past the limit of {REPEAT_LIMIT}")
         } else if size.parts > self.0.get() {
             format!("the lexer's expressions come to more than {PARTS} parts, their names put in")
         } else {

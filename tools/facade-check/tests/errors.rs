@@ -182,7 +182,7 @@ Error[parso::duplicate]: table `server` given twice
 "
     );
 
-    let e = parso::Error::unknown_among(1, "field", "hots", &["host", "port"]);
+    let e = parso::Error::unknown_near(1, "field", "hots", &["host".to_string(), "port".to_string()]);
     assert_eq!(
         render(&e, "{hots = 1}", "in.toml", &Config::default()),
         "\

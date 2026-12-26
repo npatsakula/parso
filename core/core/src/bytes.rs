@@ -296,15 +296,6 @@ const MERGED_WORK: usize = 1 << 18;
 pub(crate) struct MergedByteDfa {
     pub(crate) transitions: Vec<u32>,
     pub(crate) accepting: Vec<Option<usize>>,
-    /// Per state: run-skip metadata where the row qualifies.
-    runs: Vec<Option<RunSkip>>,
-    /// Whether any state qualified — the hot loop is chosen once per
-    /// lexer, so run-free lexers pay nothing for the machinery.
-    any_runs: bool,
-    /// Run states are renumbered to form a suffix of the state ids, so
-    /// the hot loop gates on `state >= first_run` — one register
-    /// compare, no table load per byte.
-    first_run: u32,
     pub(crate) start: u32,
 }
 
@@ -319,10 +310,11 @@ pub(crate) struct MergedByteDfa {
 /// real documents are full of, and no compile-time signal separates
 /// short-run from long-run grammars.
 ///
-/// That measured this engine's run machinery engaged for a class. The
-/// scanners printed from the IR pass such a state by its way, a loop over
-/// the bytes of its set (`parso_core::ir::Way::Loop`); this engine's own
-/// walk does not.
+/// Nothing of the engine's own walk reads this: a run is a fact
+/// [`crate::facts::TokenFacts`] reports of a token's own automaton.
+/// The scanners printed from the IR pass such a state by its way, a
+/// loop over the bytes of its set (`parso_core::ir::Way::Loop`); the
+/// engine's walk does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunSkip {
     pub needles: [u8; 3],
@@ -437,7 +429,6 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
 
     let mut transitions: Vec<u32> = Vec::new();
     let mut accepting: Vec<Option<usize>> = Vec::new();
-    let mut runs: Vec<Option<RunSkip>> = Vec::new();
     let mut next: Vec<u32> = Vec::with_capacity(n);
     let mut cursor = 0usize;
     while cursor < states.len() {
@@ -452,8 +443,6 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
             }
         }
         accepting.push(tag);
-        // (runs are detected after the row is materialized, below)
-        runs.push(None);
         for byte in 0..=u8::MAX {
             next.clear();
             let mut all_dead = true;
@@ -474,61 +463,7 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
         cursor += 1;
     }
 
-    // Second pass: run-state detection over the materialized rows.
-    let n_states = transitions.len() / 256;
-    let mut any_runs = false;
-    for s in 0..n_states {
-        // State 0 is the dead sink: scanning never visits it, and it
-        // would vacuously qualify (self-loop on everything).
-        runs[s] = if s == 0 {
-            None
-        } else {
-            detect_run(&transitions, s * 256, s as u32)
-        };
-        any_runs |= runs[s].is_some();
-    }
-
-    // Third pass: renumber so the run states form a suffix (the dead
-    // sink stays 0 — the scan loops test `state == 0`). The hot loop
-    // then detects a run state with one register compare instead of a
-    // metadata load per byte.
-    let n_runs = runs.iter().filter(|r| r.is_some()).count();
-    let first_run = (n_states - n_runs) as u32;
-    let mut new_id = vec![0u32; n_states];
-    let mut plain = 1u32;
-    let mut run = first_run;
-    for s in 0..n_states {
-        if s == 0 {
-            continue;
-        }
-        if runs[s].is_some() {
-            new_id[s] = run;
-            run += 1;
-        } else {
-            new_id[s] = plain;
-            plain += 1;
-        }
-    }
-    let mut remapped = vec![0u32; transitions.len()];
-    let mut new_runs: Vec<Option<RunSkip>> = vec![None; n_states];
-    let mut new_accepting: Vec<Option<usize>> = vec![None; n_states];
-    for s in 0..n_states {
-        let dst = new_id[s] as usize;
-        new_runs[dst] = runs[s];
-        new_accepting[dst] = accepting[s];
-        for b in 0..256 {
-            remapped[dst * 256 + b] = new_id[transitions[s * 256 + b] as usize];
-        }
-    }
-
-    Some(MergedByteDfa {
-        transitions: remapped,
-        accepting: new_accepting,
-        runs: new_runs,
-        any_runs,
-        first_run,
-        start: new_id[start as usize],
-    })
+    Some(MergedByteDfa { transitions, accepting, start })
 }
 
 /// If the whitespace is structurally a union of single ASCII symbols,
@@ -555,26 +490,6 @@ fn single_char_ws(ws: &Re<char>) -> Option<Vec<u8>> {
     }
 }
 
-/// A read-only view of the merged automaton's tables, for
-/// compile-time emission (`lexer!` inlines these as consts).
-#[derive(Debug, Clone)]
-pub struct MergedAutomatonData {
-    /// Flat `[state][byte]` transition table; state 0 is the sink.
-    pub transitions: Vec<u32>,
-    /// Per state: `Some(kind)` when accepting.
-    pub accepting: Vec<Option<usize>>,
-    /// Per state: run-skip metadata where the row qualifies. A run
-    /// state's self-loop class is skipped with SWAR chunks — needles
-    /// when the exits are few (string bodies), ranges when the
-    /// continues are few (digit/identifier bodies).
-    pub runs: Vec<Option<RunSkip>>,
-    pub any_runs: bool,
-    /// Run states are a suffix of the state ids: the hot loop gates on
-    /// `state >= first_run`, one register compare.
-    pub first_run: u32,
-    pub start: u32,
-}
-
 /// One streaming step over a caller-owned chunk (docs/streaming.md):
 /// pure offsets, no borrowing — the event layer above adds per-call
 /// borrows with the lifetime in its signature. `kind` is the token
@@ -597,7 +512,7 @@ pub enum Step {
 /// A byte-level fast lexer compiled from a [`Lexer<char>`]; see the
 /// `bytes` module's comment for the construction. Construct via
 /// [`Lexer::compile_bytes`].
-pub struct ByteLexer {
+pub(crate) struct ByteLexer {
     /// Fast path: whitespace is a run over this byte set.
     pub(crate) ws_bytes: Option<Vec<u8>>,
     /// General path: whitespace as a byte DFA.
@@ -675,7 +590,7 @@ pub(crate) fn make_lexer_unchecked(
 
 /// The raw-alphabet twin of [`compile`]: `Re<u8>` token sets compile
 /// straight to byte automata (no trie, no decoder), the merged
-/// product and run detection are shared unchanged.
+/// product is shared unchanged.
 pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
     let ws = compile_raw_dfa(&lexer.whitespace().compile_dfa().ok()?);
     let mut tokens = Vec::with_capacity(lexer.regexes().len());
@@ -691,29 +606,6 @@ pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
     Some(ByteLexer::with(ws_bytes, ws, tokens, true))
 }
 
-impl MergedByteDfa {
-    /// The emission view of these tables (single-sourced here: the
-    /// engine accessor and the facts accessor both delegate, so the
-    /// `lexer!` fallback and the analysis can never drift).
-    pub(crate) fn automaton_data(&self) -> MergedAutomatonData {
-        MergedAutomatonData {
-            transitions: self.transitions.clone(),
-            accepting: self.accepting.clone(),
-            runs: self.runs.clone(),
-            any_runs: self.any_runs,
-            first_run: self.first_run,
-            start: self.start,
-        }
-    }
-}
-
-impl ByteLexer {
-    /// The merged automaton's tables, when it fit the state cap.
-    pub fn merged_automaton_data(&self) -> Option<MergedAutomatonData> {
-        Some(self.merged.as_ref()?.automaton_data())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::lex::Lexer;
@@ -725,8 +617,8 @@ mod tests {
 
     /// Keywords sharing prefixes with an identifier class, `<<`/`<`
     /// maximal munch, and a quote-delimited string whose content state
-    /// is a run state (two exit needles plus all high bytes): the
-    /// product automaton actually branches, and the SWAR skip fires.
+    /// the IR passes by needles (two exits plus all high bytes): the
+    /// product automaton actually branches.
     fn prefix_sharing_lexer() -> Lexer<char> {
         let ab = Re::set(['a', 'b']);
         let mut ident = ab.plus();
@@ -754,14 +646,13 @@ mod tests {
     }
 
     #[test]
-    fn digit_bodies_are_not_run_states() {
+    fn numbers_lex_by_the_ir_as_the_reference_does() {
         // A number's digit state self-loops on [0-9] and exits on
         // hundreds of bytes: the needle form cannot represent it, and
         // the ranges form (a compact continuation class) was measured a
         // net loss on the short runs real documents are full of — see
-        // the note on `RunSkip`. Detection must leave it a plain walked
-        // state; maximal munch through `.`, `e` and non-digits still
-        // holds below.
+        // the note on `RunSkip`. Maximal munch through `.`, `e` and
+        // non-digits still holds, by the IR.
         let d = Re::set('0'..='9');
         let num = d.clone()
             .plus()
@@ -773,29 +664,7 @@ mod tests {
             );
         let ident = Re::set('a'..='z').plus();
         let lexer =
-            Lexer::new(' ', Re::sym(' '), vec![num, ident.clone()]).unwrap();
-        let byte = lexer.compile_bytes().unwrap();
-        let data = byte.merged_automaton_data().unwrap();
-        assert!(
-            data.runs.iter().all(|r| r.is_none()),
-            "digit body states are deliberately not run states"
-        );
-        // The string-run shape must still be a run state.
-        let string = Re::sym('"')
-            .concat(Re::not_set(['"', '\\']).star())
-            .concat(Re::sym('"'));
-        let lexer2 =
-            Lexer::new(' ', Re::sym(' '), vec![string, ident]).unwrap();
-        let data2 = lexer2.compile_bytes().unwrap().merged_automaton_data().unwrap();
-        assert!(
-            data2.runs.iter().any(|r| r.is_some()),
-            "the string body state should stay a run state"
-        );
-        assert!(
-            data2.first_run > 0 && (data2.first_run as usize) < data2.runs.len(),
-            "run states form a non-empty suffix of the state ids"
-        );
-
+            Lexer::new(' ', Re::sym(' '), vec![num, ident]).unwrap();
         // Maximal munch through the digits, by the IR.
         let ir = crate::ir::LexIr::of_text(&lexer).unwrap();
         let inputs = [
@@ -831,11 +700,7 @@ mod tests {
     fn merged_scan_matches_the_reference() {
         let lexer = prefix_sharing_lexer();
         let byte = lexer.compile_bytes().unwrap();
-        let merged = byte.merged.as_ref().expect("the prefix-sharing set should fit the state cap");
-        assert!(
-            merged.runs.iter().any(|r| r.is_some()),
-            "the string token's content state should be a run state"
-        );
+        let _ = byte.merged.as_ref().expect("the prefix-sharing set should fit the state cap");
         // Exhaustive over the interesting alphabet: the IR of the merged
         // automaton agrees with the char-level engine.
         let ir = crate::ir::LexIr::of_text(&lexer).unwrap();

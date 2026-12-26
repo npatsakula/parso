@@ -18,6 +18,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::bytes::ByteLexer;
 use crate::re::{Lang, Re};
 
 /// A token lexed from input: index of the regex that matched, and the
@@ -294,8 +295,6 @@ pub struct Spanned {
     pub len: usize,
 }
 
-pub use crate::bytes::ByteLexer;
-pub use crate::bytes::MergedAutomatonData;
 pub use crate::bytes::RunSkip;
 pub use crate::bytes::Step;
 
@@ -525,7 +524,7 @@ impl Lexer<char> {
     /// symbols included (their UTF-8 encodings are baked into the
     /// automata). Returns `None` only if an automaton exceeds the
     /// state limit.
-    pub fn compile_bytes(&self) -> Option<ByteLexer> {
+    pub(crate) fn compile_bytes(&self) -> Option<ByteLexer> {
         crate::bytes::compile(self)
     }
 }
@@ -537,7 +536,7 @@ impl Lexer<u8> {
     /// MessagePack-style). The six construction checks applied at
     /// [`Lexer::new`] unchanged; `None` on state-cap overflow, same as
     /// the char side. Scan with [`LexIr::of_raw`](crate::ir::LexIr::of_raw).
-    pub fn compile_bytes(&self) -> Option<ByteLexer> {
+    pub(crate) fn compile_bytes(&self) -> Option<ByteLexer> {
         crate::bytes::compile_raw(self)
     }
 }

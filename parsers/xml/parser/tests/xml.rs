@@ -982,14 +982,15 @@ fn external_fixtures_walk_every_tier() {
 
 /// The scanner↔parser bridge runs at every `Xml::new` — this
 /// format's mapping is declared (`terminal '<' = Open; …`) and proved
-/// closed; the print spellings are derived from the rules, free
-/// vocabulary included (`\\`'s token is `Closing`, spelled `</`).
+/// closed, so construction succeeding IS the proof, and a document
+/// parses through it. (The print spellings are derived from the rules,
+/// free vocabulary included — `\\`'s token is `Closing`, spelled
+/// `</` — which core's compat tests hold.)
 #[test]
 fn the_bridge_proves_at_construction() {
     let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
-    assert_eq!(by_grammar.bridge().exact_spelling('\\'), Some("</"));
-    assert_eq!(by_grammar.bridge().exact_spelling('?'), Some("/>"));
-    assert_eq!(by_grammar.bridge().exact_spelling('W'), None);
+    by_grammar.validate("<e>text</e>").unwrap();
+    assert!(by_grammar.validate("<e").is_err(), "an unclosed element refuses");
 }
 
 /// The tokens beneath the events: the batch the emitted scanner fills and the one the

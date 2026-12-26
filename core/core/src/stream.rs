@@ -358,11 +358,6 @@ impl<R: tokio::io::AsyncRead + Unpin> Buffered<R> {
     }
 
     /// [`Buffered::more`], awaited.
-    pub async fn more_async(&mut self) -> io::Result<usize> {
-        let want = self.end - self.start + 1;
-        self.more_async_for(want).await
-    }
-
     async fn more_async_for(&mut self, want: usize) -> io::Result<usize> {
         use tokio::io::AsyncReadExt;
         if self.ended {

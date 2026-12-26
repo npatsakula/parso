@@ -768,26 +768,19 @@ fn golden_parse_plan() {
 }
 
 /// What the writers put out for a terminal is the lexer's text for its
-/// token, taken from the grammar's `spelling` at compile time; the bridge
-/// derives the same from the token's rule at run time, and the two agree.
+/// token, taken from the grammar's `spelling` at compile time: a
+/// document with every terminal in it, written and read back, round
+/// trips. (The bridge derives the same text from the rules at run
+/// time; that derivation is held in core, in compat's tests.)
 #[test]
 fn writers_spell_as_the_lexer_reads() {
-    let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
     use parso_json::grammar::json_grammar::spelling as sp;
-    let bridge = by_grammar.bridge();
-    for (terminal, text) in [
-        ('{', sp::LBrace),
-        ('}', sp::RBrace),
-        ('[', sp::LBracket),
-        (']', sp::RBracket),
-        (',', sp::Comma),
-        (':', sp::Colon),
-        ('t', sp::True),
-        ('f', sp::False),
-        ('n', sp::Null),
-    ] {
-        assert_eq!(bridge.exact_spelling(terminal), Some(text), "{terminal:?}");
-    }
+    let v = parso_json::read::<parso_json::Value>(
+        "{\"a\": [true, false, null], \"b\": {\"c\": []}}",
+    )
+    .unwrap();
+    let written = parso_json::write(&v).unwrap();
+    assert_eq!(parso_json::read::<parso_json::Value>(&written).unwrap(), v);
     assert_eq!((sp::True, sp::False, sp::Null), ("true", "false", "null"));
 }
 

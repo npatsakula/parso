@@ -288,7 +288,10 @@ fn damage(bytes: &mut Vec<u8>, hits: Vec<Hit>, mut each: impl FnMut(&[u8]) -> Re
 fn one_token_decides_the_grammar_and_the_tables_build() {
     let g = grammar();
     let checked = g.checked(&"value").unwrap();
-    assert!(matches!(Grammar::certify(&checked), Certificate::Lr1));
+    assert!(matches!(
+        checked.certify(parso::lr::Lr::diagnose(&checked).is_none()),
+        Certificate::Lr1
+    ));
     let plan = checked.plan();
     assert!(plan.is_ll1(), "{:?}", plan.conflicts());
     assert!(checked.lr().is_some());
@@ -332,21 +335,11 @@ proptest! {
     }
 }
 
-/// The same headers with each found by the automaton, a first byte
-/// settling every one of MessagePack's.
-fn automaton() -> &'static CountedEngine {
-    static ENGINE: LazyLock<CountedEngine> =
-        LazyLock::new(|| msgpack().compile().expect("fits").by_automaton());
-    &ENGINE
-}
-
 /// The tables against the derivatives: the same tokens, or the same
 /// error at the same place, the tables saying more only about which
-/// bytes a header could have gone on with; and the two tables, by first
-/// byte and by automaton, against each other in full.
+/// bytes a header could have gone on with.
 fn engines_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
     let by_first = engine().lex(bytes);
-    prop_assert_eq!(&by_first, &automaton().lex(bytes));
     match (by_first, msgpack().lex(bytes)) {
         (Err(CountedError::Stuck(by_table)), Err(CountedError::Stuck(by_derivative))) => {
             prop_assert_eq!(by_table.offset, by_derivative.offset)
@@ -618,7 +611,6 @@ fn a_container_of_no_count_runs_to_its_closing_token() {
     // The tables and the automaton read it the same, pulled a token at a time.
     let engine = lexer.compile().unwrap();
     assert_eq!(engine.lex(&bytes), lexer.lex(&bytes));
-    assert_eq!(engine.by_automaton().lex(&bytes), lexer.lex(&bytes));
     // It prints back, the end tokens as the bytes they were.
     let texts: Vec<(usize, Vec<u8>)> =
         tokens.iter().map(|&(kind, start, len)| (kind, bytes[start..start + len].to_vec())).collect();
@@ -782,8 +774,10 @@ mod emitted {
         assert_eq!(lexed.kinds, [pairs::K_Ab, pairs::K_Ac, pairs::K_Run, pairs::K_Ab]);
         assert_eq!(lexed.spans, [(0, 2), (2, 4), (4, 8), (8, 10)]);
         // Stuck where the engine built from the same rules is, with the same bytes owed.
+        // (A first byte doesn't settle Pairs, so the engine is the
+        // automaton tier already.)
         for input in [&b"ad"[..], b"a", b"abx", b"\x00", b"\x00\x05ab"] {
-            let engine = pairs::lexer().compile().unwrap().by_automaton();
+            let engine = pairs::lexer().compile().unwrap();
             assert_eq!(pairs::cursor(input).collect::<Result<Vec<_>, _>>(), engine.lex(input), "{input:?}");
         }
         assert_eq!(pairs::lex(b"ad").unwrap_err().offset(), 0);
@@ -805,9 +799,11 @@ mod emitted {
         let lexed = many::lex(b"\x00\x02\x7F\x03\x04\xFF\x01a\x05\x02").unwrap();
         assert_eq!(lexed.kinds, [many::K_Two, many::K_Three, many::K_Run, many::K_Two]);
         assert_eq!(lexed.spans, [(0, 2), (2, 5), (5, 8), (8, 10)]);
-        let engine = many::lexer().compile().unwrap().by_automaton();
+        let engine = many::lexer().compile().unwrap();
         // Every two bytes of a few, then three: stuck where the engine
         // built from the same rules is, with the same bytes owed.
+        // (No first byte settles Many, so the engine is the automaton
+        // tier already.)
         let alphabet = [0x00, 0x02, 0x03, 0x04, 0x7F, 0x80, 0xFF, 0x01];
         let mut inputs: Vec<Vec<u8>> = vec![vec![]];
         for _ in 0..4 {

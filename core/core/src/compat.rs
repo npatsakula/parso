@@ -134,7 +134,10 @@ pub struct Bridge<Pn> {
     kind_term: Vec<Term<char, Pn>>,
     /// The fixed print spelling per kind, where the terminal is
     /// `Exact` (`None` for payloads — they print their captured
-    /// text).
+    /// text). Kept for the crate's own tests, which hold what the
+    /// derivation says; the proof itself stays in [`Bridge::new`],
+    /// which refuses an `Exact` terminal with no fixed literal.
+    #[cfg(test)]
     spellings: Vec<Option<String>>,
 }
 
@@ -256,7 +259,11 @@ where
                 });
             }
         }
-        Ok(Bridge { kind_term, spellings })
+        Ok(Bridge {
+            kind_term,
+            #[cfg(test)]
+            spellings,
+        })
     }
 
     /// The terminal a lexer kind maps to (`None` past the rule
@@ -267,7 +274,9 @@ where
 
     /// The fixed print spelling of an exact terminal — derived from
     /// its rule ([`Bridge::new`] proved it exists). `None` for
-    /// payload terminals and unknown chars.
+    /// payload terminals and unknown chars. Held by the crate's own
+    /// tests; nothing in the crate reads it.
+    #[cfg(test)]
     pub fn exact_spelling(&self, c: char) -> Option<&str> {
         for (kind, term) in self.kind_term.iter().enumerate() {
             if let Term::Exact(e) = term
@@ -338,6 +347,19 @@ mod tests {
         assert_eq!(b.exact_spelling('{'), Some("{"));
         assert_eq!(b.exact_spelling('}'), Some("}"));
         assert_eq!(b.exact_spelling('x'), None);
+    }
+
+    /// A terminal's char is free vocabulary: its spelling is its rule's
+    /// text and need not contain the char (xml's `\\` terminal, whose
+    /// token is spelled `</`).
+    #[test]
+    fn a_free_vocabulary_terminal_spells_its_rule() {
+        let g: G = Grammar::from_prods([("n", "s", Some("close"), vec![Sym::Exact('x')])])
+            .expect("a well-formed grammar");
+        let b = Bridge::new(&g, &[Re::string("close".chars())], &[Term::Exact('x')], &[0])
+            .expect("closed");
+        assert_eq!(b.exact_spelling('x'), Some("close"));
+        assert_eq!(b.exact_spelling('c'), None);
     }
 
     #[test]

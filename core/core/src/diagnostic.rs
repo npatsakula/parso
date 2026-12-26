@@ -894,14 +894,10 @@ mod tests {
         assert_eq!(e.code(), Some("parso::syntax"));
         assert_eq!(Diagnostic::message(&e), "expected ')', found `;`");
         assert_eq!(e.primary(), Some(Label::new(9..10, "expected ')'")));
-        let d = Error::duplicate(12, "key", "a");
+        let d = Error::at(12, ErrorKind::Duplicate { what: "key", name: "a".into(), first: Some(1..2) });
         let ErrorKind::Duplicate { .. } = d.kind() else { unreachable!() };
-        let mut d = d;
-        if let ErrorKind::Duplicate { first, .. } = d.kind_mut() {
-            *first = Some(1..2);
-        }
         assert_eq!(d.labels(), [Label::new(1..2, "first given here")]);
-        let u = Error::unknown_among(0, "field", "hots", &["host", "port"]);
+        let u = Error::unknown_near(0, "field", "hots", &["host".to_string(), "port".to_string()]);
         assert_eq!(u.help().as_deref(), Some("did you mean `host`?"));
         let open = Error::new(ErrorKind::Eof {
             expected: Expected::Names(vec![]),
@@ -928,7 +924,7 @@ mod tests {
     #[test]
     fn a_long_name_is_quoted_clipped() {
         let name = "x".repeat(1 << 20);
-        let said = Error::unknown_among(0, "field", &name, &["a"]).to_string();
+        let said = Error::unknown_near(0, "field", &name, &["a".to_string()]).to_string();
         assert!(said.len() < 400, "{} bytes", said.len());
         assert!(said.contains(&format!("{}… (1048576 bytes)", "x".repeat(64))), "{said}");
         let ErrorKind::Unknown { name: kept, .. } = Error::unknown(0, "field", &name).kind().clone() else { unreachable!() };
@@ -960,10 +956,7 @@ Error[parso::syntax]: expected ',' or '}', found `]`
     #[test]
     fn labels_on_one_line_each_have_an_arrow() {
         let src = "a = 1, a = 2\n";
-        let mut e = Error::duplicate(7, "key", "a").with_span(7..8);
-        if let ErrorKind::Duplicate { first, .. } = e.kind_mut() {
-            *first = Some(0..1);
-        }
+        let e = Error::at(7, ErrorKind::Duplicate { what: "key", name: "a".into(), first: Some(0..1) }).with_span(7..8);
         assert_eq!(
             unicode(&e, src),
             "\
@@ -983,10 +976,9 @@ Error[parso::duplicate]: key `a` given twice
     fn a_label_of_many_lines_is_bracketed() {
         let src = "let x = (\n  1 +\n  2\n;\n";
         let at = src.find(';').unwrap();
-        let mut e = Error::syntax(at, Expected::Names(vec!["')'".into()]), Found::Text(";".into())).with_span(at..at + 1);
-        if let ErrorKind::Syntax { contexts, .. } = e.kind_mut() {
-            contexts.push(Context::new("call", None));
-        }
+        let e = Error::syntax(at, Expected::Names(vec!["')'".into()]), Found::Text(";".into()))
+            .with_contexts(vec![Context::new("call", None)])
+            .with_span(at..at + 1);
         struct Spanning(Error);
         impl Diagnostic for Spanning {
             fn message(&self) -> Cow<'_, str> {
@@ -1058,17 +1050,11 @@ Error[parso::unknown]: unknown key `x`
     #[test]
     fn far_lines_are_cut_and_near_ones_kept() {
         let src = "a\nb\nc\nd\ne\nf\n";
-        let mut e = Error::duplicate(10, "key", "f").with_span(10..11);
-        if let ErrorKind::Duplicate { first, .. } = e.kind_mut() {
-            *first = Some(0..1);
-        }
+        let e = Error::at(10, ErrorKind::Duplicate { what: "key", name: "f".into(), first: Some(0..1) }).with_span(10..11);
         let shown = unicode(&e, src);
         assert!(shown.contains(" 1 │ a\n"), "{shown}");
         assert!(shown.contains("   ┆\n 6 │ f\n"), "{shown}");
-        let mut near = Error::duplicate(4, "key", "c").with_span(4..5);
-        if let ErrorKind::Duplicate { first, .. } = near.kind_mut() {
-            *first = Some(0..1);
-        }
+        let near = Error::at(4, ErrorKind::Duplicate { what: "key", name: "c".into(), first: Some(0..1) }).with_span(4..5);
         let shown = unicode(&near, src);
         assert!(shown.contains(" 1 │ a\n   │ ┬\n   │ ╰── first given here\n 2 │ b\n 3 │ c\n"), "{shown}");
     }
@@ -1112,10 +1098,7 @@ Error[parso::unknown]: unknown key `x`
     #[test]
     fn ariadne_draws_the_same_labels() {
         let src = "a = 1, a = 2\n";
-        let mut e = Error::duplicate(7, "key", "a").with_span(7..8);
-        if let ErrorKind::Duplicate { first, .. } = e.kind_mut() {
-            *first = Some(0..1);
-        }
+        let e = Error::at(7, ErrorKind::Duplicate { what: "key", name: "a".into(), first: Some(0..1) }).with_span(7..8);
         let mut out = Vec::new();
         to_ariadne(&e, "in.txt")
             .write(("in.txt", ariadne::Source::from(src)), &mut out)
@@ -1130,7 +1113,7 @@ Error[parso::unknown]: unknown key `x`
     #[test]
     fn miette_has_the_code_labels_and_source() {
         use miette::Diagnostic as _;
-        let e = Error::unknown_among(4, "field", "hots", &["host"]).with_span(4..8).in_field("server");
+        let e = Error::unknown_near(4, "field", "hots", &["host".to_string()]).with_span(4..8).in_field("server");
         let m = to_miette(&e, "x = hots", "in.toml");
         assert_eq!(m.to_string(), "unknown field `hots`, perhaps `host`");
         assert_eq!(m.code().unwrap().to_string(), "parso::unknown");

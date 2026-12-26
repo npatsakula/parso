@@ -648,6 +648,9 @@ impl Re<char> {
     }
 
     /// Is the language of this expression empty (over all of `char`)?
+    /// The crate's own tests ask it; construction checks go by
+    /// `denotes_empty_language_over`.
+    #[cfg(test)]
     pub fn denotes_empty_language(&self) -> bool {
         self.equivalent(&Re::Empty)
     }
@@ -756,8 +759,9 @@ pub(crate) const DFA_STATE_LIMIT: usize = 1 << 16;
 /// spend 133k of their 1M at most (the largest copies 1.7M nodes).
 const COPIED_PER_WORK: u64 = 16;
 
-/// Cap for [`Re::repeat`] bounds — construction-time misuse.
-pub(crate) const REPEAT_LIMIT: usize = 1024;
+/// Cap for [`Re::repeat`] bounds — construction-time misuse. The dsl's
+/// budget of a description's counts refuses past it in its own words.
+pub const REPEAT_LIMIT: usize = 1024;
 
 thread_local! {
     /// What the derivative walks of construction checks may still do,

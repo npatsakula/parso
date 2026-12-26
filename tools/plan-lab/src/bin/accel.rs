@@ -22,8 +22,8 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
+use parso_core::ir::{LexIr, Tables};
 use parso_core::lex::Spanned;
-use parso_core::modes::mode_automaton;
 use parso_dsl::handle::Handle;
 use parso_dsl::lexer::{Built, Lexer};
 use parso_dsl::parser::{Tokens, split};
@@ -36,24 +36,31 @@ enum Probe {
     Moded(Moded),
 }
 
+/// One mode's automaton, as the IR holds it: the merged product, which
+/// is what a lexer within the cap of states has.
+fn automaton(ir: &LexIr, mode: usize) -> &parso_core::ir::Automaton {
+    match ir.mode(mode).tables() {
+        Tables::Merged(one) => one,
+        Tables::Apart(_) => panic!("mode {mode} is past the cap of states"),
+    }
+}
+
 impl Probe {
     fn new(lexer: &Lexer, opts: Opts) -> Probe {
         let lowered = lexer.lower().unwrap();
         let ascii = |chars: Vec<char>| chars.into_iter().map(|c| u8::try_from(c).expect("whitespace is ASCII")).collect::<Vec<u8>>();
         let built = lowered.build().unwrap();
         if let Built::Plain(plain) = built {
-            let data = plain.checked.compile_bytes().unwrap().merged_automaton_data().unwrap();
-            return Probe::Plain(Accel::new(&data, &ascii(plain.ws_chars), opts));
+            let ir = LexIr::of_text(&plain.checked).expect("has an IR");
+            return Probe::Plain(Accel::new(automaton(&ir, 0), &ascii(plain.ws_chars), opts));
         }
         let Built::Moded(moded) = built else { unreachable!() };
         let then = moded.transitions;
-        let (mut modes, mut first) = (Vec::new(), 0);
-        for mode in &lowered.modes {
+        let ir = LexIr::of_modes(&moded.checked).expect("has an IR");
+        let mut modes = Vec::new();
+        for (at, mode) in lowered.modes.iter().enumerate() {
             let ws = mode.ws.as_ref().map(|ws| ws.ws_chars().unwrap());
-            let regexes: Vec<_> = mode.tokens.iter().map(|token| token.expr.re()).collect();
-            let data = mode_automaton(ws.as_deref(), &regexes).unwrap();
-            modes.push((Accel::new(&data, &ascii(ws.unwrap_or_default()), opts), first));
-            first += mode.tokens.len();
+            modes.push((Accel::new(automaton(&ir, at), &ascii(ws.unwrap_or_default()), opts), ir.mode(at).first_kind()));
         }
         Probe::Moded(Moded { modes, then })
     }

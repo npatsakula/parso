@@ -349,13 +349,6 @@ impl Error {
         Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: None, of: None })
     }
 
-    /// As [`unknown`](Self::unknown), with the name of `among` nearest
-    /// to `name`, if one is near enough to be what was meant.
-    #[cold]
-    pub fn unknown_among(offset: usize, what: &'static str, name: &str, among: &[&'static str]) -> Error {
-        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: nearest(name, among).map(Cow::Borrowed), of: None })
-    }
-
     /// A variant of `name` the enum `of` has none of, `among` its
     /// variants': said with the one nearest, or else with every one.
     #[cold]
@@ -363,7 +356,7 @@ impl Error {
         Error::at(offset, ErrorKind::unknown_variant(name, of, among))
     }
 
-    /// As [`unknown_among`](Self::unknown_among), among names made
+    /// As [`unknown`](Self::unknown), among names made
     /// while reading: a flattened field's, after its prefix.
     #[cold]
     pub fn unknown_near(offset: usize, what: &'static str, name: &str, among: &[String]) -> Error {
@@ -484,12 +477,6 @@ impl Error {
     /// What went wrong, with what shows it.
     pub fn kind(&self) -> &ErrorKind {
         &self.0.kind
-    }
-
-    /// What went wrong, to change: a reader that knows more than the one
-    /// that made the error says it here, as where a duplicate's first is.
-    pub fn kind_mut(&mut self) -> &mut ErrorKind {
-        &mut self.0.kind
     }
 
     /// The bytes of the input the error is at, a point where `start ==
@@ -973,8 +960,14 @@ mod tests {
         assert_eq!(said(Error::missing(0, "host")), "missing field `host` at byte 0");
         assert_eq!(said(Error::range(5, 300, "u8")), "300 does not fit u8 at byte 5");
         assert_eq!(said(Error::unknown(1, "field", "hots")), "unknown field `hots` at byte 1");
-        assert_eq!(said(Error::unknown_among(1, "field", "hots", &["host", "port"])), "unknown field `hots`, perhaps `host` at byte 1");
-        assert_eq!(Error::unknown_among(1, "field", "zzzz", &["host", "port"]).kind(), &ErrorKind::Unknown { what: "field", name: "zzzz".into(), nearest: None, of: None });
+        assert_eq!(
+            said(Error::unknown_near(1, "field", "hots", &["host".to_string(), "port".to_string()])),
+            "unknown field `hots`, perhaps `host` at byte 1"
+        );
+        assert_eq!(
+            Error::unknown_near(1, "field", "zzzz", &["host".to_string(), "port".to_string()]).kind(),
+            &ErrorKind::Unknown { what: "field", name: "zzzz".into(), nearest: None, of: None }
+        );
         assert_eq!(said(Error::unknown_variant(0, "quic", "Listener", &["unix", "tcp", "stop"])), "unknown variant `quic` of `Listener`, expected `unix`, `tcp` or `stop` at byte 0");
         assert_eq!(said(Error::unknown_variant(0, "tpc", "Listener", &["unix", "tcp"])), "unknown variant `tpc` of `Listener`, perhaps `tcp` at byte 0");
         assert_eq!(said(Error::duplicate(9, "key", "id")), "key `id` given twice at byte 9");

@@ -1,14 +1,16 @@
 //! A probe, rung J1 of the IR plan: what a lexer built while a program
 //! runs reads at when each state of its merged automaton says how it is
-//! passed, and nothing else is known of the tokens. The states are
-//! numbered so that one compare tells a plain state from the rest: dead,
-//! then plain, then the ones with a way past them, then the final ones,
-//! which accept and lead nowhere, so a token ends there with no byte
-//! read after it.
+//! passed, and nothing else is known of the tokens. The automaton is
+//! read from the lexer's IR, the tables every back end runs, so what
+//! the probe measures is what the emitted scanners are printed from.
+//! The states are numbered so that one compare tells a plain state from
+//! the rest: dead, then plain, then the ones with a way past them, then
+//! the final ones, which accept and lead nowhere, so a token ends there
+//! with no byte read after it.
 //!
 //! The ways, each a fact of the state's own row:
 //! - needles: every byte but at most three stays, a string's body, passed
-//!   a word at a time (what `MergedByteDfa` does today);
+//!   a word at a time (the IR's `Way::Needles`);
 //! - a loop: some bytes stay, a number's digits or a name's body, passed
 //!   by a table of the row with no load that waits on the state;
 //! - a path: one set of bytes leads on, and so for the states after, a
@@ -16,7 +18,7 @@
 //!
 //! `Opts` turns each on, so the bin says what each is worth.
 
-use parso_core::lex::MergedAutomatonData;
+use parso_core::ir::Automaton;
 use parso_core::modes::{ModeStack, Transition};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -122,12 +124,19 @@ fn utf8_closed(trans: &[u32], accepting: &[Option<usize>], s: usize) -> bool {
 }
 
 impl Accel {
-    pub fn new(data: &MergedAutomatonData, ws: &[u8], opts: Opts) -> Accel {
-        let n = data.accepting.len();
-        let mut trans: Vec<u32> = data.transitions.clone();
+    pub fn new(a: &Automaton, ws: &[u8], opts: Opts) -> Accel {
+        let n = a.states();
+        // The IR's tables as the probe's own `u32` rows: the automaton is
+        // trimmed already, so the probe's trim is a no-op on them.
+        let mut trans: Vec<u32> = Vec::with_capacity(n * 256);
+        for s in 0..n {
+            trans.extend(a.row(s).iter().map(|&to| to as u32));
+        }
+        let accepting: Vec<Option<usize>> = (0..n).map(|s| a.accepts(s)).collect();
+        let start = a.start() as u32;
         if opts.trim {
             // What reaches an accepting state, by the edges backwards.
-            let mut reaches: Vec<bool> = data.accepting.iter().map(Option::is_some).collect();
+            let mut reaches: Vec<bool> = accepting.iter().map(Option::is_some).collect();
             loop {
                 let mut grew = false;
                 for s in 1..n {
@@ -157,7 +166,7 @@ impl Accel {
         // The one state a state's live bytes all lead to, if it is so
         // and the state is none a token ends in.
         let only = |s: usize| -> Option<u32> {
-            if data.accepting[s].is_some() || s == data.start as usize {
+            if accepting[s].is_some() || s == start as usize {
                 return None;
             }
             let mut live = row(s).iter().filter(|to| **to != 0);
@@ -169,14 +178,14 @@ impl Accel {
         let mut hows: Vec<Option<How>> = (0..n).map(|_| None).collect();
         for s in 1..n {
             let r = row(s);
-            if opts.finals && data.accepting[s].is_some() && r.iter().all(|to| *to == 0) {
+            if opts.finals && accepting[s].is_some() && r.iter().all(|to| *to == 0) {
                 sort[s] = 4;
                 continue;
             }
             let stays = |b: usize| r[b] as usize == s;
             let low_exits: Vec<u8> = (0..0x80).filter(|b| !stays(*b)).map(|b| b as u8).collect();
             let (high_stay, high_exit) = ((0x80..256).any(stays), (0x80..256).any(|b| !stays(b)));
-            let closed = opts.utf8 && low_exits.len() <= 3 && utf8_closed(&trans, &data.accepting, s);
+            let closed = opts.utf8 && low_exits.len() <= 3 && utf8_closed(&trans, &accepting, s);
             if opts.needles && low_exits.len() <= 3 && (closed || !(high_stay && high_exit)) {
                 let mut needles = [0u8; 3];
                 needles[..low_exits.len()].copy_from_slice(&low_exits);
@@ -234,7 +243,7 @@ impl Accel {
             for b in 0..256 {
                 out_trans[at * 256 + b] = new[trans[s * 256 + b] as usize];
             }
-            accept[at] = data.accepting[s].map_or(0, |kind| kind as u16 + 1);
+            accept[at] = accepting[s].map_or(0, |kind| kind as u16 + 1);
             match hows[s].take() {
                 Some(How::Path { sets, to }) => how.push(How::Path { sets, to: new[to as usize] }),
                 Some(other) => how.push(other),
@@ -246,7 +255,7 @@ impl Accel {
             ws_set[*b as usize] = true;
         }
         let census = [plain, count(&|k| k == 1), count(&|k| k == 2), count(&|k| k == 3), count(&|k| k == 4)];
-        Accel { trans: out_trans, accept, start: new[data.start as usize], plain, first_accel, first_final, how, ws: ws_set, census }
+        Accel { trans: out_trans, accept, start: new[start as usize], plain, first_accel, first_final, how, ws: ws_set, census }
     }
 
     /// The longest token at `from`: its kind and its length.
