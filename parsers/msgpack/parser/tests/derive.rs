@@ -526,3 +526,23 @@ fn a_struct_flattens_a_map_and_a_tagged_enum() {
     let job = Job { name: "j".to_string(), kind: Kind::B { b: 2, note: String::new() }, extra: [("x".to_string(), 7)].into() };
     assert_eq!(read::<Job>(&flat).unwrap(), job);
 }
+
+/// A tagged enum read from an array says the tag it wanted — before, the
+/// message was cut at the backtick: ``expected a map with the tag ` ``.
+#[test]
+fn a_tagged_enum_from_an_array_names_its_tag() {
+    #[derive(Debug, ReadMsgpack)]
+    #[parso(tag = "t")]
+    enum Internal {
+        A { n: u8 },
+    }
+    #[derive(Debug, ReadMsgpack)]
+    #[parso(tag = "t", content = "c")]
+    enum Adjacent {
+        A(u8),
+    }
+    let array = [0x91, 0x01];
+    for (e, tag) in [(refusal::<Internal>(&array), "t"), (refusal::<Adjacent>(&array), "t"), (refusal::<Versioned>(&array), "v")] {
+        assert!(e.contains(&format!("expected a map with the tag `{tag}`, found an array")), "{e}");
+    }
+}

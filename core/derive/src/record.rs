@@ -850,6 +850,7 @@ impl Gen<'_> {
     /// map, then the map read again from its start for the content, read
     /// as the variant holds it; a unit variant has none.
     fn read_adjacent(&self, vars: &[Var], tag: &str, content: &str) -> TokenStream2 {
+        let wanted = format!("a map with the tag `{tag}`");
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
         let (tag_pat, content_pat) = (self.text_keys(tag, &self.c.tag_aliases), self.text_keys(content, &self.c.content_aliases));
@@ -916,7 +917,7 @@ impl Gen<'_> {
                     }
                 }
                 (#krate::Record::Array, _) => {
-                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
+                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array"));
                 }
             }
             let (__name, __tag_at) = match __tag {
@@ -1158,6 +1159,7 @@ impl Gen<'_> {
     }
 
     fn read_internal(&self, vars: &[Var], tag: &str) -> TokenStream2 {
+        let wanted = format!("a map with the tag `{tag}`");
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
         let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
@@ -1220,7 +1222,7 @@ impl Gen<'_> {
                     }
                 }
                 (#krate::Record::Array, _) => {
-                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
+                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array"));
                 }
             }
             let (__name, __tag_at) = match __tag {
@@ -1239,6 +1241,7 @@ impl Gen<'_> {
     /// the tag's value read as a key is, text or an integer, and the
     /// variant chosen as it is read.
     fn read_internal_by_index(&self, vars: &[Var], tag: &str) -> TokenStream2 {
+        let wanted = format!("a map with the tag `{tag}`");
         if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
             return syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error();
         }
@@ -1297,7 +1300,7 @@ impl Gen<'_> {
                     }
                 }
                 (#krate::Record::Array, _) => {
-                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
+                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array"));
                 }
             }
             let __which = match __which {
