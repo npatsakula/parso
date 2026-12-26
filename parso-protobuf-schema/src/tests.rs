@@ -1,7 +1,7 @@
 //! What a `.proto` is read as, and what it is refused for, said at the
 //! file's line and column.
 
-use parso_protobuf_schema::schema::{Kind, Paths, Schema, Ty};
+use crate::schema::{Kind, Paths, Schema, Ty};
 use std::path::PathBuf;
 
 /// `text` as a file of its own under a directory of the test's.
@@ -88,9 +88,9 @@ fn what_a_message_is_made_into() {
         "syntax = \"proto3\";\npackage demo;\nmessage Pet {\n  string name = 1;\n  map<string, uint32> toys = 2;\n  oneof kind {\n    string breed = 3;\n    Pet parent = 4;\n  }\n}\n",
     )
     .unwrap();
-    let out = parso_protobuf_schema::emit::emit(
+    let out = crate::emit::emit(
         &schema,
-        &parso_protobuf_schema::emit::Options { owned: false, krate: quote::quote! { ::parso_protobuf }, well_known_here: false },
+        &crate::emit::Options { owned: false, krate: quote::quote! { ::parso_protobuf }, well_known_here: false },
     )
     .to_string();
     if std::env::var_os("SHOW").is_some() {

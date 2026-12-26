@@ -5,9 +5,11 @@
 //! say, every type a field names found; [`emit`] the structs and enums,
 //! which derive `parso_protobuf`'s `ReadProto` and `WriteProto`.
 
-pub mod emit;
-pub mod schema;
-pub mod syntax;
+mod emit;
+mod schema;
+mod syntax;
+#[cfg(test)]
+mod tests;
 
 use proc_macro2::{Span, TokenStream};
 use std::path::PathBuf;
@@ -71,9 +73,13 @@ pub fn include_proto(input: TokenStream, krate: TokenStream) -> TokenStream {
 }
 
 /// The well-known types, as `parso_protobuf::wkt` has them: `owned`
-/// for its module `owned`.
+/// for its module `owned`, nothing for its root.
 pub fn well_known(input: TokenStream, krate: TokenStream) -> TokenStream {
-    let owned = !input.is_empty();
+    let owned = match input.to_string().as_str() {
+        "" => false,
+        "owned" => true,
+        _ => return syn::Error::new(Span::call_site(), "the well-known types are made `owned` or as they are").to_compile_error(),
+    };
     match schema::Schema::well_known() {
         Ok(schema) => emit::emit(&schema, &emit::Options { owned, krate, well_known_here: true }),
         Err(e) => refused(&e, Span::call_site()),

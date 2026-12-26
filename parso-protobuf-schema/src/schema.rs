@@ -7,6 +7,7 @@
 
 use crate::syntax::proto as tree;
 use parso_core::error::Error as Said;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -338,28 +339,31 @@ impl Schema {
     /// Every name a field or an rpc says, looked up from where it is
     /// said; every field's number and name held to its message's.
     fn resolve(&mut self) -> Result<(), Error> {
-        // Two of one name.
+        // Every name once, the first of two of one name refused.
+        let mut names: HashMap<String, usize> = HashMap::with_capacity(self.defs.len());
         for (i, def) in self.defs.iter().enumerate() {
-            if let Some(first) = self.defs[..i].iter().find(|d| d.full == def.full) {
-                let message = format!("`{}` is defined twice, first in `{}`", &def.full[1..], self.files[first.file].name);
+            if let Some(&first) = names.get(&def.full) {
+                let message = format!("`{}` is defined twice, first in `{}`", &def.full[1..], self.files[self.defs[first].file].name);
                 return Err(self.error(def.file, Said::custom(message).with_span(def.at.clone())));
             }
+            names.insert(def.full.clone(), i);
         }
-        let names: Vec<(String, usize)> = self.defs.iter().enumerate().map(|(i, d)| (d.full.clone(), i)).collect();
         let lookup = |scope: &str, name: &str| -> Option<usize> {
-            if let Some(full) = name.strip_prefix('.') {
-                let full = format!(".{full}");
-                return names.iter().find(|(n, _)| *n == full).map(|(_, i)| *i);
+            if name.starts_with('.') {
+                return names.get(name).copied();
             }
             // Innermost scope first.
-            let mut scope = scope.to_string();
+            let mut full = String::with_capacity(scope.len() + 1 + name.len());
+            let mut scope = scope;
             loop {
-                let full = format!("{scope}.{name}");
-                if let Some((_, i)) = names.iter().find(|(n, _)| *n == full) {
-                    return Some(*i);
+                full.clear();
+                full.push_str(scope);
+                full.push('.');
+                full.push_str(name);
+                if let Some(&i) = names.get(&full) {
+                    return Some(i);
                 }
-                let dot = scope.rfind('.')?;
-                scope.truncate(dot);
+                scope = &scope[..scope.rfind('.')?];
             }
         };
         let resolve_ty = |ty: &mut Ty, scope: &str| -> Result<(), (String, Range<usize>)> {
