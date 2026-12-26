@@ -251,16 +251,16 @@ tree green at every commit.
 
 ## Agreed designs
 
-**parso-xml** — shipped (13 tokens; see the crate). The evolved set:
-`Word` (negated class; names *and* text), `Entity`, `Eq`, `Slash`,
-`Lt`, `LtSlash("</")`, `Gt`, `SlashGt("/>")`, both quoted
-attribute-value kinds (entities folded), `Comment`/`Cdata`/`PI` as
-derived delimited bodies. Bare `"`/`'`/`>` in text are
-`&quot;`/`&apos;`/`&gt;` — a lone-quote token is exactly what check 5
-rejects, so the checks choose reversible quoted values. Out of scope,
-documented in the crate: DOCTYPE, DTD entities beyond the five +
-numeric, namespaces, Name validation, encodings, byte-exact printing
-(value-normalizing).
+**parso-xml** — shipped; the crate's header is the reference. The
+lexer has modes (`main`, `tag`, `content`, `close`, `doc`, `subset`), so
+a name, a quoted value and a run of text are different tokens and
+content is raw: quotes and `>` are text there. The grammar is predictive
+throughout, and both event walks ask it what a token begins through one
+module, `syntax.rs` over `choose_*`; what a CFG can't say is `checks.rs`,
+shared with `validate`. A new format's walk should start that way: no
+match on token kinds in the walk. Out of scope, documented in the crate:
+DTD entities beyond the five + numeric, namespaces, Name validation,
+encodings, byte-exact printing.
 
 **parso-msgpack** (not yet built) — binary, so the runtime `Re<u8>`
 API (`lexer!` is char-based). The checks demand a **free separator

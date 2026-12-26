@@ -11,9 +11,9 @@ use parso_core::lex::Spanned;
 use parso_core::source::TokSource;
 
 use crate::source::{BatchSource, ScanTokSource};
-use crate::xmllex::kind_of;
-use crate::xmllex::XmlLex as K;
-use crate::{DEFAULT_MAX_DEPTH, Error, Result};
+use crate::syntax::{self, InTag, Next, Place};
+use crate::xmllex::{K_DocEnd, K_End, K_EndName, K_Eq, K_Name};
+use crate::{DEFAULT_MAX_DEPTH, Error, Result, checks};
 
 /// The streaming event walk over one document, no handle needed — the
 /// batch producer is the compile-time emitted scanner, so the free
@@ -266,10 +266,11 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     /// reference in it and stays.
     pub(crate) fn skip_blank(&mut self) -> Result<(), Error> {
         let Some(span) = self.peek()? else { return Ok(()) };
-        if kind_of(span.kind) != K::Text || !crate::typed::is_blank(self.text(span)) {
+        let k = span.kind as u8;
+        if !syntax::run_goes_on(k) || syntax::is_entity(k) || !crate::typed::is_blank(self.text(span)) {
             return Ok(());
         }
-        if !matches!(self.peek_after()?, Some(s) if kind_of(s.kind) == K::Entity) {
+        if !matches!(self.peek_after()?, Some(s) if syntax::is_entity(s.kind as u8)) {
             self.consume();
         }
         Ok(())
@@ -324,39 +325,39 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             Some(s) => s,
             None => return self.at_eof(),
         };
-        match kind_of(span.kind) {
-            K::Open | K::Child => self.start_tag(span),
-            K::Closing => self.end_tag(span),
-            K::Text | K::Entity => self.text_run(span),
-            K::Comment | K::TopComment => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
-            K::Cdata => self.cdata(span),
-            K::PI | K::TopPI => self.pi(span),
-            K::DocOpen => self.doctype(span),
-            // The modes keep these inside a tag or a DOCTYPE, so only a batch
-            // from elsewhere reaches this. Named, so a lexer-grown token
-            // lands here only after this match grew its arm.
-            K::Name | K::EndName | K::Eq | K::AttrDq | K::AttrSq | K::Enter | K::Empty | K::End
-            | K::DocText | K::DocDq | K::DocSq | K::Subset | K::DocEnd | K::SubText | K::SubGt
-            | K::SubDq | K::SubSq | K::SubComment | K::SubPI | K::SubEntity | K::SubElement
-            | K::SubAttlist | K::SubNotation | K::SubEnd => Err(self.out_of_place(span)),
+        let place = self.place();
+        match syntax::next(place, span.kind as u8) {
+            Some(Next::Start) => self.start_tag(span),
+            Some(Next::End) => self.end_tag(span),
+            Some(Next::Run) => self.text_run(span),
+            Some(Next::Comment) => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
+            Some(Next::Cdata) => Ok(Some(Event::Cdata(self.slice(span, 9, 3)))),
+            Some(Next::Pi) => self.pi(span),
+            Some(Next::Doctype) => self.doctype(span),
+            None => Err(Error::syntax(span.start, syntax::refused(place, span.kind as u8, self.text(span)))),
         }
     }
 
-    /// Skips a DOCTYPE, which the modes have already matched up, and goes on. It may
-    /// only come once, before the document element.
-    fn doctype(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        if self.seen_root || self.seen_doctype {
-            let what = if self.seen_root {
-                "a DOCTYPE after the document element"
-            } else {
-                "a second DOCTYPE"
-            };
-            return Err(Error::syntax(span.start, what));
+    /// Where in the document the next token stands.
+    #[inline(always)]
+    fn place(&self) -> Place {
+        if !self.stack.is_empty() {
+            Place::Inside
+        } else if self.seen_root {
+            Place::Epilog
+        } else if self.seen_doctype {
+            Place::Doctyped
+        } else {
+            Place::Prolog
         }
+    }
+
+    /// Skips a DOCTYPE, which the modes have already matched up, and goes on.
+    fn doctype(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
         self.seen_doctype = true;
         loop {
             match self.next_token()? {
-                Some(s) if kind_of(s.kind) == K::DocEnd => return self.next_event(),
+                Some(s) if s.kind as u8 == K_DocEnd => return self.next_event(),
                 Some(_) => {}
                 None => return Err(Error::syntax(span.start, "unclosed DOCTYPE")),
             }
@@ -375,24 +376,6 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         format!("found `{}`", self.text(span).escape_debug())
     }
 
-    /// An unexpected token where the document shape wanted something
-    /// else. The message depends on where in the document we are.
-    fn out_of_place(&self, span: Spanned) -> Error {
-        if self.stack.is_empty() && !self.seen_root {
-            Error::syntax(span.start, format!("expected an element, {}", self.found(span)))
-        } else if self.stack.is_empty() {
-            Error::syntax(
-                span.start,
-                format!("content after the document element, {}", self.found(span)),
-            )
-        } else {
-            Error::syntax(
-                span.start,
-                format!("expected text or '<', {}", self.found(span)),
-            )
-        }
-    }
-
     fn at_eof(&mut self) -> Result<Option<Event<'a>>, Error> {
         if !self.seen_root {
             return Err(Error::syntax(
@@ -406,9 +389,9 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         Ok(None)
     }
 
-    fn expect(&mut self, kind: K, what: &str) -> Result<Spanned, Error> {
+    fn expect(&mut self, kind: u8, what: &str) -> Result<Spanned, Error> {
         match self.next_token()? {
-            Some(s) if kind_of(s.kind) == kind => Ok(s),
+            Some(s) if s.kind as u8 == kind => Ok(s),
             Some(s) => Err(Error::syntax(s.start, format!("expected {what}, {}", self.found(s)))),
             None => Err(Error::syntax(
                 self.input.len(),
@@ -418,73 +401,54 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     }
 
     fn start_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        if self.seen_root && self.stack.is_empty() {
-            return Err(Error::syntax(
-                span.start,
-                "content after the document element",
-            ));
-        }
-        let name_span = self.expect(K::Name, "a name")?;
+        let name_span = self.expect(K_Name, "a name")?;
         let name = self.text(name_span);
         let mut attrs: Vec<Attr<'a>> = Vec::new();
         let self_closing;
         loop {
-            let s = match self.next_token()? {
-                Some(s) => s,
-                None => {
-                    return Err(Error::syntax(
-                        self.input.len(),
-                        "expected '>' or an attribute, found end of input",
-                    ))
-                }
+            let Some(s) = self.next_token()? else {
+                return Err(Error::syntax(
+                    self.input.len(),
+                    format!("expected {}, found end of input", syntax::tag_words()),
+                ));
             };
-            match kind_of(s.kind) {
-                K::Enter => {
+            match syntax::in_tag(s.kind as u8) {
+                Some(InTag::Enter) => {
                     self_closing = false;
                     break;
                 }
-                K::Empty => {
+                Some(InTag::Empty) => {
                     self_closing = true;
                     break;
                 }
-                K::Name => {
+                Some(InTag::Attr) => {
                     let attr_name = self.text(s);
                     if attrs.iter().any(|a| a.name == attr_name) {
-                        return Err(Error::syntax(
-                            s.start,
-                            format!("duplicate attribute `{attr_name}`"),
-                        ));
+                        return Err(Error::syntax(s.start, checks::duplicate(attr_name)));
                     }
-                    self.expect(K::Eq, "'=' after an attribute name")?;
+                    self.expect(K_Eq, "'=' after an attribute name")?;
                     let value = match self.next_token()? {
-                        Some(v)
-                            if matches!(
-                                kind_of(v.kind),
-                                K::AttrDq | K::AttrSq
-                            ) =>
-                        {
-                            v
-                        }
+                        Some(v) if syntax::is_value(v.kind as u8) => v,
                         Some(v) => {
                             return Err(Error::syntax(
                                 v.start,
-                                format!("expected a quoted value, {}", self.found(v)),
+                                format!("expected {}, {}", syntax::value_words(), self.found(v)),
                             ))
                         }
                         None => {
                             return Err(Error::syntax(
                                 self.input.len(),
-                                "expected a quoted value, found end of input",
+                                format!("expected {}, found end of input", syntax::value_words()),
                             ))
                         }
                     };
                     let value = attr_value(self.text(value), value.start)?;
                     attrs.push(Attr { name: attr_name, value });
                 }
-                _ => {
+                None => {
                     return Err(Error::syntax(
                         s.start,
-                        format!("expected '>' or an attribute, {}", self.found(s)),
+                        format!("expected {}, {}", syntax::tag_words(), self.found(s)),
                     ))
                 }
             }
@@ -501,24 +465,13 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     }
 
     fn end_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        if self.stack.is_empty() {
-            let what = if self.seen_root {
-                "content after the document element"
-            } else {
-                "expected an element"
-            };
-            return Err(Error::syntax(span.start, what));
-        }
-        let name_span = self.expect(K::EndName, "a name")?;
+        let name_span = self.expect(K_EndName, "a name")?;
         let name = self.text(name_span);
-        self.expect(K::End, "'>'")?;
+        self.expect(K_End, "'>'")?;
         let (open, _) = self.stack.pop().expect("stack is nonempty");
         self.depth -= 1;
         if open != name {
-            return Err(Error::syntax(
-                span.start,
-                format!("mismatched end tag: expected `</{open}>`, found `</{name}>`"),
-            ));
+            return Err(Error::syntax(span.start, checks::mismatched(open, name)));
         }
         Ok(Some(Event::EndTag { name }))
     }
@@ -527,20 +480,18 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     /// so the run is the input's bytes with its entities decoded. A run with no entity
     /// is one `Text` and borrows.
     fn text_run(&mut self, first: Spanned) -> Result<Option<Event<'a>>, Error> {
-        if self.stack.is_empty() {
-            return Err(self.out_of_place(first));
-        }
-        let is_run = |s: &Spanned| matches!(kind_of(s.kind), K::Text | K::Entity);
+        let is_run = |s: &Spanned| syntax::run_goes_on(s.kind as u8);
         let next = self.peek()?;
-        if kind_of(first.kind) == K::Text && !next.as_ref().is_some_and(is_run) {
+        if !syntax::is_entity(first.kind as u8) && !next.as_ref().is_some_and(is_run) {
             return Ok(Some(Event::Text(Cow::Borrowed(self.text(first)))));
         }
         let mut out = String::with_capacity(self.run_capacity(first.start));
         let mut span = first;
         loop {
-            match kind_of(span.kind) {
-                K::Entity => out.push(expand_entity(self.text(span), span.start)?),
-                _ => out.push_str(self.text(span)),
+            if syntax::is_entity(span.kind as u8) {
+                out.push(expand_entity(self.text(span), span.start)?);
+            } else {
+                out.push_str(self.text(span));
             }
             match self.peek()? {
                 Some(s) if is_run(&s) => {
@@ -565,35 +516,18 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         };
         let mut end = from;
         let mut i = self.raw_i;
-        while i < pairs.len() && matches!(kind_of(kinds[i] as usize), K::Text | K::Entity) {
+        while i < pairs.len() && syntax::run_goes_on(kinds[i]) {
             end = pairs[i].1 as usize;
             i += 1;
         }
         end.saturating_sub(from)
     }
 
-    fn cdata(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        if self.stack.is_empty() {
-            let what = if self.seen_root {
-                "CDATA after the document element"
-            } else {
-                "CDATA before the document element"
-            };
-            return Err(Error::syntax(span.start, what));
-        }
-        Ok(Some(Event::Cdata(self.slice(span, 9, 3))))
-    }
-
     fn pi(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let body = self.slice(span, 2, 2);
-        let (target, data) = match body.find(char::is_whitespace) {
-            Some(i) => (&body[..i], body[i..].trim()),
-            None => (body, ""),
-        };
-        if target.is_empty() {
-            return Err(Error::syntax(span.start, "expected a processing instruction target"));
+        match checks::pi_parts(self.slice(span, 2, 2)) {
+            Some((target, data)) => Ok(Some(Event::PI { target, data })),
+            None => Err(Error::syntax(span.start, checks::NO_PI_TARGET)),
         }
-        Ok(Some(Event::PI { target, data }))
     }
 }
 

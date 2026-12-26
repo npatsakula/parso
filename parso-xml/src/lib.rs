@@ -56,13 +56,13 @@
 //! * **`<` or `>` in attribute values.** `<` is XML's rule. `>` is legal XML and refused
 //!   here, a choice kept from before modes.
 //!
-//! Well-formedness is layered: the **walker** (its own stack, like
-//! json's Stream) is the authority — one document element, matching
-//! end-tag names, unique attributes, a nesting limit; the **grammar**
-//! decides structure (what may appear where) and a post-parse walk of
-//! its AST checks the two context-sensitive rules a CFG cannot (end
-//! tag name equality, attribute uniqueness), so both paths render the
-//! same verdict on every input.
+//! Well-formedness is in two places. The **grammar** says what may stand
+//! where, and the event walks ask it at every token (`syntax.rs`, through
+//! the `choose_*` functions `grammar!` emits), so they refuse what it
+//! refuses. What a CFG cannot say is in `checks.rs`, once, for the walks
+//! as they go and for [`Xml::validate`] over the parsed AST: matching
+//! end-tag names, unique attributes, a processing instruction's target,
+//! references that name a character, a nesting limit.
 
 #![forbid(unsafe_code)]
 
@@ -80,6 +80,7 @@ mod dom;
 mod events;
 mod source;
 mod stream;
+mod syntax;
 mod typed;
 pub use dom::{Document, Element, Node, dom};
 pub use events::{Attr, Event, EventCursor, Events, OwnedEvents, events};
@@ -202,10 +203,19 @@ grammar! {
         terminal 'l' = SubElement;
         terminal 't' = SubAttlist;
         terminal 'n' = SubNotation;
+        choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup;
+        label attrs = "'>' or an attribute";
+        label value = "a quoted value";
 
+        // One token decides every production: a DOCTYPE is an optional part of the
+        // prolog and not a second shape of the document, and a tag is its name and
+        // attributes before it is known to be empty or not.
         rule document {
-            misc element misc = "document",
-            misc doctype misc element misc = "doctyped",
+            misc prolog element misc = "document",
+        }
+        rule prolog {
+                         = "none",
+            doctype misc = "doctyped",
         }
         rule misc {
                      = "nil",
@@ -251,8 +261,11 @@ grammar! {
             '(' tag = "child",
         }
         rule tag {
-            Name attrs '>' content '\\' EndName ')' = "pair",
-            Name attrs '?'                          = "empty",
+            Name attrs close = "tag",
+        }
+        rule close {
+            '>' content '\\' EndName ')' = "pair",
+            '?'                           = "empty",
         }
         rule attrs {
                      = "nil",
@@ -265,14 +278,27 @@ grammar! {
             AttrDq = "dq",
             AttrSq = "sq",
         }
+        // Text and entities that touch are one run, which is one text event: a run
+        // is its first piece and `more`, and what comes `after` it is markup or the
+        // end tag, never another run. The pieces are written into the productions
+        // and not given a rule of their own, which would be a reduction for each.
         rule content {
-                      = "nil",
-            item content = "cons",
+                              = "nil",
+            Text more after   = "text",
+            Entity more after = "entity",
+            markup content    = "markup",
         }
-        rule item {
+        rule after {
+                           = "nil",
+            markup content = "markup",
+        }
+        rule more {
+                        = "nil",
+            Text more   = "text",
+            Entity more = "entity",
+        }
+        rule markup {
             child   = "elem",
-            Text    = "text",
-            Entity  = "entity",
             Comment = "comment",
             Cdata   = "cdata",
             PI      = "pi",

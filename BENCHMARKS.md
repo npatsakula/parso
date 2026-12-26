@@ -1865,3 +1865,73 @@ list, and the last was dead code, which is gone. `tree` checks on each document 
 the tree's leaves are the tokens and that it holds as many values as serde_json's. No
 floor was measured and nothing here is an alternated comparison of two builds. All one
 M4 Max.
+
+## XML walks on the grammar's choices (2026-11-12, M4 Max, parso-plan-lab)
+
+The two XML event walks, over a batch and over windows, each decided what a token
+begins with its own match on token kinds. Both now ask one module, `syntax.rs`, which
+asks the `choose_*` functions `grammar!` emits. For that the grammar was left-factored
+in two places and says a text run in so many words (docs/parser-plan.md, "XML's walks
+on the choices").
+
+`typed` in `parso-plan-lab`, MB/s, two binaries alternating, 5 rounds of 15 passes,
+medians. `before` is the last commit with the `grammar` row added to its lab binary and
+nothing else. `spread` is how far `before` moved between its own five rounds.
+
+| document | stage | before | after | change | spread |
+|---|---|---:|---:|---:|---:|
+| `rpm_primary.xml` | events | 541 | 565 | +4.4% | 2.4% |
+| | grammar | 103 | 110 | +6.8% | 5.1% |
+| | typed | 529 | 551 | +4.2% | 0.4% |
+| `rpm_other.xml` | events | 780 | 807 | +3.5% | 2.3% |
+| | grammar | 208 | 215 | +3.4% | 5.6% |
+| | typed | 557 | 571 | +2.5% | 2.0% |
+| `huge.xml` | events | 796 | 860 | +8.0% | 3.7% |
+| | grammar | 172 | 176 | +2.3% | 0.6% |
+| | any | 443 | 457 | +3.2% | 1.1% |
+| `medium.svg` | events | 1,187 | 1,184 | −0.3% | 1.4% |
+| | grammar | 218 | 252 | +15.6% | 2.3% |
+| | any | 1,009 | 1,003 | −0.6% | 1.6% |
+| `gigantic.svg` | events | 4,870 | 4,873 | +0.1% | 1.1% |
+| | grammar | 2,394 | 2,560 | +6.9% | 1.4% |
+| | any | 4,632 | 4,612 | −0.4% | 1.2% |
+| `libreoffice_document.fodt` | events | 735 | 762 | +3.7% | 2.1% |
+| | grammar | 144 | 154 | +6.9% | 2.1% |
+| | any | 513 | 525 | +2.3% | 1.6% |
+| `large.plist` | events | 507 | 546 | +7.7% | 2.4% |
+| | grammar | 109 | 113 | +3.7% | 3.8% |
+| | any | 249 | 252 | +1.2% | 7.8% |
+| `sample_rss.xml` | events | 1,313 | 1,435 | +9.3% | 1.5% |
+| | grammar | 292 | 300 | +2.7% | 4.6% |
+| | any | 762 | 790 | +3.7% | 6.1% |
+
+The scan, which nothing here touches, moved between −1.4% and +1.5%.
+
+**How to read it.** Events are not slower on any of the eight documents, which was the
+gate. The gains are another matter: each side is one link layout, and on the JSON
+readers four layouts of one source spread up to 6.6% ("Readers on the grammar's
+choices"). So +8.0% on `huge.xml`, +7.7% on `large.plist` and +9.3% on `sample_rss.xml`
+are past that and the rest are not, and no layouts were built here to say more. Where a
+gain would come from: the walk no longer tests whether an element is open inside each
+of the start tag, end tag, text and CDATA arms after dispatching on the kind; it finds
+the place once and dispatches on what the grammar says.
+
+**The grammar path.** `grammar` is `Xml::validate`: scan, LR tape, `Tree`, `Ast`, then
+the checks. It reads the reshaped grammar, so its work changed. The first reshaping
+gave a text run rules of its own (`run`, `piece`) and cost it 5% to 23% on the documents
+that are mostly text, 110 → 85 on `large.plist` and 171 → 140 on `huge.xml`, a reduction
+per rule per piece. Writing the pieces into the productions of `content` and `more`
+took the count back to what it was, and the table above is that grammar. `medium.svg`'s
++15.6% is attributes: a tag is one production now where an empty one and a pair each
+had their own.
+
+**Receipts:** `xmlagree` clean on 8 documents and 1,600 damages, events against
+quick-xml, streaming and the grammar path. 22 seeded mutants in `syntax.rs`, the two
+walks and `checks.rs`: 16 caught by the suite at first, 4 only by `xmlagree`, and 2
+survived, a processing instruction with no target and `validate` not checking
+attributes, both because the suite compared the paths with each other and nothing said
+a trap must be refused. With that assertion and six more traps the suite catches 21 and
+the table in `syntax.rs` the last, a second DOCTYPE read as an element, which is
+refused either way and only says something else. The assertion also found three
+documents filed as traps since before modes: `<a>></a>`, `<a>/></a>` and `<a>--></a>`
+read, content being raw. No floor was measured. All one M4 Max.

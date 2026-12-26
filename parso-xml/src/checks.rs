@@ -1,6 +1,6 @@
-//! The AST-side checks, walked over the parsed AST by
-//! [`Xml::validate`](crate::Xml::validate): what the event walk refuses
-//! and a CFG cannot say. End-tag name equality and attribute uniqueness
+//! What a CFG cannot say, in one place for the three paths that hold a
+//! document to it: the two event walks as they go, and
+//! [`Xml::validate`](crate::Xml::validate) over the parsed AST. End-tag name equality and attribute uniqueness
 //! are context-sensitive; character references in range, a processing
 //! instruction's target and the nesting limit are about values and
 //! resources. Each is the walk's own rule, so the two paths accept one
@@ -11,6 +11,29 @@ use parso_core::cfg::Ast;
 use crate::xml_grammar::{Node, Prod};
 use crate::events::{attr_value, expand_entity};
 use crate::{Error, ErrorKind, XmlTok};
+
+/// A processing instruction's target and data, from what stands between
+/// `<?` and `?>`: `None` where there is no target.
+pub(crate) fn pi_parts(body: &str) -> Option<(&str, &str)> {
+    let (target, data) = match body.find(char::is_whitespace) {
+        Some(i) => (&body[..i], body[i..].trim()),
+        None => (body, ""),
+    };
+    (!target.is_empty()).then_some((target, data))
+}
+
+pub(crate) const NO_PI_TARGET: &str = "expected a processing instruction target";
+pub(crate) const TOO_DEEP: &str = "nesting limit exceeded";
+
+/// An end tag that closes another element than the open one.
+pub(crate) fn mismatched(open: &str, found: &str) -> String {
+    format!("mismatched end tag: expected `</{open}>`, found `</{found}>`")
+}
+
+/// An attribute named twice in one tag.
+pub(crate) fn duplicate(name: &str) -> String {
+    format!("duplicate attribute `{name}`")
+}
 
 /// The walk's finding without its offset, which the AST can't give.
 fn contract(e: Error) -> Error {
@@ -43,17 +66,13 @@ fn check_values(
             attr_value(q, 0).map(drop).map_err(contract)
         }
         Ast::Terminal(XmlTok::PI(t) | XmlTok::TopPI(t)) => {
-            let body = &t[2..t.len() - 2];
-            if body.is_empty() || body.starts_with(char::is_whitespace) {
-                return Err(Error::custom("expected a processing instruction target"));
-            }
-            Ok(())
+            pi_parts(&t[2..t.len() - 2]).map(drop).ok_or_else(|| Error::custom(NO_PI_TARGET))
         }
         Ast::Terminal(_) => Ok(()),
         Ast::NonTerminal { node, prod, children } => {
-            let inner = depth + matches!((node, prod), (Node::tag, Prod::pair)) as u32;
+            let inner = depth + matches!((node, prod), (Node::close, Prod::pair)) as u32;
             if inner > max_depth {
-                return Err(Error::custom("nesting limit exceeded"));
+                return Err(Error::custom(TOO_DEEP));
             }
             for child in children {
                 check_values(child, inner, max_depth)?;
@@ -71,34 +90,29 @@ pub(crate) fn check_names(
     ast: &Ast<XmlTok<'_>, Node, Prod>,
 ) -> Result<(), Error> {
     match ast {
-        Ast::NonTerminal { node: Node::tag, prod: Prod::pair, children } => {
-            let name = children.first();
-            let end = children.last();
-            match (name, end) {
-                (
-                    Some(Ast::Terminal(XmlTok::Name(a))),
-                    Some(Ast::Terminal(XmlTok::EndName(b))),
-                ) => {
-                    if a != b {
-                        return Err(Error::custom(format!(
-                            "mismatched end tag: expected `</{a}>`, found `</{b}>`"
-                        )));
-                    }
+        // A tag is its name, its attributes and how it closes; a pair closes
+        // with content and the end tag's name.
+        Ast::NonTerminal { node: Node::tag, children, .. } => {
+            let [Ast::Terminal(XmlTok::Name(a)), attrs, close] = &children[..] else {
+                return Err(Error::custom("malformed element"));
+            };
+            check_names(attrs)?;
+            if let Ast::NonTerminal { prod: Prod::pair, children, .. } = close {
+                let [content, Ast::Terminal(XmlTok::EndName(b))] = &children[..] else {
+                    return Err(Error::custom("malformed element"));
+                };
+                if a != b {
+                    return Err(Error::custom(mismatched(a, b)));
                 }
-                _ => return Err(Error::custom("malformed element")),
-            }
-            for child in &children[1..children.len() - 1] {
-                check_names(child)?;
+                check_names(content)?;
             }
         }
         Ast::NonTerminal { node: Node::attrs, prod: Prod::cons, children } => {
             let mut names = Vec::new();
             collect_attr_names(ast, &mut names);
-            let mut sorted = names.clone();
-            sorted.sort_unstable();
-            sorted.dedup();
-            if sorted.len() != names.len() {
-                return Err(Error::custom("duplicate attribute"));
+            // The walk's own finding: the first name that was seen before.
+            if let Some(i) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
+                return Err(Error::custom(duplicate(names[i])));
             }
             for child in children {
                 check_names(child)?;

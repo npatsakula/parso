@@ -21,8 +21,9 @@ use parso_core::lex::Step;
 use parso_core::modes::{ModeStack, ModedByteLexer};
 use std::borrow::Cow;
 
-use crate::xmllex::kind_of;
-use crate::xmllex::XmlLex as K;
+use crate::syntax::{self, InTag, Next, Place};
+use crate::xmllex::{K_DocEnd, K_End, K_EndName, K_Eq, K_Name};
+use crate::checks;
 
 /// One streaming event pull: an event borrowing the window, the
 /// protocol's carry request, or the end of the stream.
@@ -165,52 +166,44 @@ impl StreamEvents {
             }
             Err(h) => return Err(h),
         };
-        match kind_of(first.kind) {
-            K::Open | K::Child => self.start_tag(first, window, base, last),
-            K::Closing => self.end_tag(first, window, base, last),
-            K::Text | K::Entity => self.text_run(first, window, base, last),
-            K::Comment | K::TopComment => {
+        let place = self.place();
+        match syntax::next(place, first.kind as u8) {
+            Some(Next::Start) => self.start_tag(first, window, base, last),
+            Some(Next::End) => self.end_tag(first, window, base, last),
+            Some(Next::Run) => self.text_run(first, window, base, last),
+            Some(Next::Comment) => {
                 let body = wstr(window, base, first.start + 4, first.end - 3);
                 Ok(EventStep::Event(Event::Comment(body)))
             }
-            K::Cdata => {
-                if self.stack.is_empty() {
-                    let what = if self.seen_root {
-                        "CDATA after the document element"
-                    } else {
-                        "CDATA before the document element"
-                    };
-                    return Err(Halt::Err(Error::syntax(
-                        first.start as usize,
-                        what,
-                    )));
-                }
+            Some(Next::Cdata) => {
                 let body = wstr(window, base, first.start + 9, first.end - 3);
                 Ok(EventStep::Event(Event::Cdata(body)))
             }
-            K::PI | K::TopPI => {
-                let body = wstr(window, base, first.start + 2, first.end - 2);
-                let (target, data) = match body.find(char::is_whitespace) {
-                    Some(i) => (&body[..i], body[i..].trim()),
-                    None => (body, ""),
-                };
-                if target.is_empty() {
-                    return Err(Halt::Err(Error::syntax(
-                        first.start as usize,
-                        "expected a processing instruction target",
-                    )));
-                }
-                Ok(EventStep::Event(Event::PI { target, data }))
+            Some(Next::Pi) => match checks::pi_parts(wstr(window, base, first.start + 2, first.end - 2)) {
+                Some((target, data)) => Ok(EventStep::Event(Event::PI { target, data })),
+                None => Err(Halt::Err(Error::syntax(first.start as usize, checks::NO_PI_TARGET))),
+            },
+            Some(Next::Doctype) => self.doctype(first, window, base, last),
+            None => {
+                let text = wstr(window, base, first.start, first.end);
+                Err(Halt::Err(Error::syntax(
+                    first.start as usize,
+                    syntax::refused(place, first.kind as u8, text),
+                )))
             }
-            K::DocOpen => self.doctype(first, window, base, last),
-            // The modes keep these inside a tag or a DOCTYPE — named (see the
-            // cursor's dispatch: a lexer-grown token is a compile error there first).
-            K::Name | K::EndName | K::Eq | K::AttrDq | K::AttrSq | K::Enter | K::Empty | K::End
-            | K::DocText | K::DocDq | K::DocSq | K::Subset | K::DocEnd | K::SubText | K::SubGt
-            | K::SubDq | K::SubSq | K::SubComment | K::SubPI | K::SubEntity | K::SubElement
-            | K::SubAttlist | K::SubNotation | K::SubEnd => {
-                Err(Halt::Err(self.out_of_place(first, window, base)))
-            }
+        }
+    }
+
+    /// Where in the document the next token stands.
+    fn place(&self) -> Place {
+        if !self.stack.is_empty() {
+            Place::Inside
+        } else if self.seen_root {
+            Place::Epilog
+        } else if self.seen_doctype {
+            Place::Doctyped
+        } else {
+            Place::Prolog
         }
     }
 
@@ -223,17 +216,9 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        if self.seen_root || self.seen_doctype {
-            let what = if self.seen_root {
-                "a DOCTYPE after the document element"
-            } else {
-                "a second DOCTYPE"
-            };
-            return Err(Halt::Err(Error::syntax(open.start as usize, what)));
-        }
         loop {
             match self.pull(window, base, last) {
-                Ok(t) if kind_of(t.kind) == K::DocEnd => break,
+                Ok(t) if t.kind as u8 == K_DocEnd => break,
                 Ok(_) => {}
                 Err(Halt::Done) => {
                     return Err(Halt::Err(Error::syntax(open.start as usize, "unclosed DOCTYPE")));
@@ -286,7 +271,7 @@ impl StreamEvents {
 
     fn expect(
         &mut self,
-        want: K,
+        want: u8,
         what: &str,
         window: &[u8],
         base: u64,
@@ -305,7 +290,7 @@ impl StreamEvents {
             }
             Err(h) => return Err(h),
         };
-        if kind_of(t.kind) != want {
+        if t.kind as u8 != want {
             let found = wstr(window, base, t.start, t.end);
             return Err(Halt::Err(Error::syntax(
                 t.start as usize,
@@ -324,13 +309,7 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        if self.seen_root && self.stack.is_empty() {
-            return Err(Halt::Err(Error::syntax(
-                lt.start as usize,
-                "content after the document element",
-            )));
-        }
-        let name_tok = self.expect(K::Name, "a name", window, base, last)?;
+        let name_tok = self.expect(K_Name, "a name", window, base, last)?;
         let name = wstr(window, base, name_tok.start, name_tok.end);
         let mut attrs: Vec<Attr<'b>> = Vec::new();
         loop {
@@ -339,13 +318,13 @@ impl StreamEvents {
                 Err(Halt::Done) => {
                     return Err(Halt::Err(Error::syntax(
                         self.pos as usize,
-                        "expected '>' or an attribute, found end of input",
+                        format!("expected {}, found end of input", syntax::tag_words()),
                     )));
                 }
                 Err(h) => return Err(h),
             };
-            match kind_of(t.kind) {
-                K::Enter => {
+            match syntax::in_tag(t.kind as u8) {
+                Some(InTag::Enter) => {
                     self.seen_root = true;
                     self.stack.push((name.to_string(), lt.start));
                     return Ok(EventStep::Event(Event::StartTag {
@@ -354,7 +333,7 @@ impl StreamEvents {
                         self_closing: false,
                     }));
                 }
-                K::Empty => {
+                Some(InTag::Empty) => {
                     self.seen_root = true;
                     return Ok(EventStep::Event(Event::StartTag {
                         name,
@@ -362,16 +341,16 @@ impl StreamEvents {
                         self_closing: true,
                     }));
                 }
-                K::Name => {
+                Some(InTag::Attr) => {
                     let aname = wstr(window, base, t.start, t.end);
                     if attrs.iter().any(|a| a.name == aname) {
                         return Err(Halt::Err(Error::syntax(
                             t.start as usize,
-                            format!("duplicate attribute `{aname}`"),
+                            checks::duplicate(aname),
                         )));
                     }
                     self.expect(
-                        K::Eq,
+                        K_Eq,
                         "'=' after an attribute name",
                         window,
                         base,
@@ -382,16 +361,16 @@ impl StreamEvents {
                         Err(Halt::Done) => {
                             return Err(Halt::Err(Error::syntax(
                                 self.pos as usize,
-                                "expected a quoted value, found end of input",
+                                format!("expected {}, found end of input", syntax::value_words()),
                             )));
                         }
                         Err(h) => return Err(h),
                     };
-                    if !matches!(kind_of(q.kind), K::AttrDq | K::AttrSq) {
+                    if !syntax::is_value(q.kind as u8) {
                         let found = wstr(window, base, q.start, q.end);
                         return Err(Halt::Err(Error::syntax(
                             q.start as usize,
-                            format!("expected a quoted value, found `{}`", found.escape_debug()),
+                            format!("expected {}, found `{}`", syntax::value_words(), found.escape_debug()),
                         )));
                     }
                     let quoted = wstr(window, base, q.start, q.end);
@@ -399,12 +378,13 @@ impl StreamEvents {
                         .map_err(Halt::Err)?;
                     attrs.push(Attr { name: aname, value });
                 }
-                _ => {
+                None => {
                     let found = wstr(window, base, t.start, t.end);
                     return Err(Halt::Err(Error::syntax(
                         t.start as usize,
                         format!(
-                            "expected '>' or an attribute, found `{}`",
+                            "expected {}, found `{}`",
+                            syntax::tag_words(),
                             found.escape_debug()
                         ),
                     )));
@@ -420,25 +400,14 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let name_tok = self.expect(K::EndName, "a name", window, base, last)?;
+        let name_tok = self.expect(K_EndName, "a name", window, base, last)?;
         let name = wstr(window, base, name_tok.start, name_tok.end);
-        self.expect(K::End, "'>'", window, base, last)?;
-        let Some((open, _open_at)) = self.stack.pop() else {
-            return Err(Halt::Err(Error::syntax(
-                ltslash.start as usize,
-                if self.seen_root {
-                    "content after the document element"
-                } else {
-                    "expected an element"
-                },
-            )));
-        };
+        self.expect(K_End, "'>'", window, base, last)?;
+        let (open, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
         if open != name {
             return Err(Halt::Err(Error::syntax(
                 ltslash.start as usize,
-                format!(
-                    "mismatched end tag: expected `</{open}>`, found `</{name}>`"
-                ),
+                checks::mismatched(&open, name),
             )));
         }
         Ok(EventStep::Event(Event::EndTag { name }))
@@ -453,27 +422,24 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        if self.stack.is_empty() {
-            return Err(Halt::Err(self.out_of_place(first, window, base)));
-        }
-        let is_run = |t: &Tok| matches!(kind_of(t.kind), K::Text | K::Entity);
+        let is_run = |t: &Option<Tok>| t.is_some_and(|t| syntax::run_goes_on(t.kind as u8));
         let mut out: Option<String> = None;
         let mut cur = first;
         loop {
             // The stream ending right after text is the caller's error to find next,
             // so it ends the run like any other token that isn't text.
             let next = match self.peek(window, base, last) {
-                Ok(t) => t,
-                Err(Halt::Done) => Tok { kind: crate::xmllex::K_Closing as usize, start: 0, end: 0 },
+                Ok(t) => Some(t),
+                Err(Halt::Done) => None,
                 Err(h) => return Err(h),
             };
-            if out.is_none() && kind_of(first.kind) == K::Text && !is_run(&next) {
+            if out.is_none() && !syntax::is_entity(first.kind as u8) && !is_run(&next) {
                 let text = wstr(window, base, first.start, first.end);
                 return Ok(EventStep::Event(Event::Text(Cow::Borrowed(text))));
             }
             let s = out.get_or_insert_with(String::new);
             let tok = wstr(window, base, cur.start, cur.end);
-            if kind_of(cur.kind) == K::Entity {
+            if syntax::is_entity(cur.kind as u8) {
                 s.push(
                     crate::events::expand_entity(tok, cur.start as usize).map_err(Halt::Err)?,
                 );
@@ -486,37 +452,6 @@ impl StreamEvents {
             cur = self.pull(window, base, last)?;
         }
         Ok(EventStep::Event(Event::Text(Cow::Owned(out.unwrap_or_default()))))
-    }
-
-    // --- shape bookkeeping -------------------------------------------
-
-    fn out_of_place(&self, span: Tok, window: &[u8], base: u64) -> Error {
-        let found = wstr(window, base, span.start, span.end);
-        if self.stack.is_empty() && !self.seen_root {
-            Error::syntax(
-                span.start as usize,
-                format!(
-                    "expected an element, found `{}`",
-                    found.escape_debug()
-                ),
-            )
-        } else if self.stack.is_empty() {
-            Error::syntax(
-                span.start as usize,
-                format!(
-                    "content after the document element, found `{}`",
-                    found.escape_debug()
-                ),
-            )
-        } else {
-            Error::syntax(
-                span.start as usize,
-                format!(
-                    "expected text or '<', found `{}`",
-                    found.escape_debug()
-                ),
-            )
-        }
     }
 }
 

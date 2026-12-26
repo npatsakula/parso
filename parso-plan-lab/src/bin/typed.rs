@@ -142,6 +142,7 @@ where
         while let Some(e) = ev.next_event().unwrap() { black_box(&e); c += 1; }
         black_box(c);
     });
+    b.row(name, "grammar", n, tokens, || { black_box(xml.validate(black_box(text)).unwrap()); });
     b.row(name, "typed", n, tokens, || {
         let mut cur = Typed::new(xml.events(black_box(text)));
         black_box(cur.element::<T>(root).unwrap());
@@ -194,6 +195,7 @@ fn event_rows(b: &Bench, name: &str, text: &str) {
         }
     };
     let xml_deep = parso_xml::Xml::with_max_depth(4096).unwrap();
+    b.row(name, "grammar", n, tokens, || { black_box(xml_deep.validate(black_box(text)).unwrap()); });
     b.row(name, "any", n, tokens, || {
         let mut cur = Typed::new(xml_deep.events(black_box(text)));
         black_box(cur.element::<parso_xml::Any>(root).unwrap());

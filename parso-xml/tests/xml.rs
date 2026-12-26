@@ -80,6 +80,11 @@ const DOCS: &[&str] = &[
     "<!DOCTYPE a SYSTEM \"x>y\" 'z'><a/>",
     "<!DOCTYPE a [<!ENTITY e \"]>\"><!-- ]> --><?p ]> ?><!ELEMENT a ANY>]><a/>",
     "<?xml version=\"1.0\"?>\n<!DOCTYPE a>\n<a/>\n",
+    // Content is raw, so what closes a tag or a comment is text there. These stood
+    // among the traps until a test asked that a trap be refused.
+    "<a>></a>",
+    "<a>/></a>",
+    "<a>--></a>",
 ];
 
 /// Malformed inputs: every failure site kind — lex traps (entity
@@ -145,10 +150,6 @@ const TRAPS: &[&str] = &[
     "<a><b>",
     "<a b=\"c\"",
     "<a></b",
-    // Punctuation in content where text cannot go.
-    "<a>></a>",
-    "<a>/></a>",
-    "<a>--></a>",
     // Shaped like a reference, but naming no character: a surrogate, past
     // the last scalar, in content and in a value.
     "<a>&#xD800;</a>",
@@ -159,6 +160,15 @@ const TRAPS: &[&str] = &[
     "<a><? x?></a>",
     "<a><??></a>",
     "<? x?><a/>",
+    // An attribute named twice, at the root and below it, and a value
+    // that is a name.
+    "<a b=\"1\" b=\"2\"/>",
+    "<a><b c='1' d='2' c='3'/></a>",
+    "<a b=cd>",
+    "<a><b c=de/></a>",
+    // An end tag that closes nothing open, with matching ones around it.
+    "<a><b></c></a>",
+    "<a><b><c/></d></a>",
 ];
 
 fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
@@ -799,6 +809,14 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
             walked, grammared,
             "accept/reject divergence on {input:?}: walk={walked}"
         );
+    }
+    // Agreeing is not enough, since what the paths share they get wrong
+    // together: a document reads and a trap doesn't.
+    for input in DOCS {
+        assert!(walk_all(&xml, input).is_ok(), "{input:?}");
+    }
+    for input in TRAPS {
+        assert!(walk_all(&xml, input).is_err(), "{input:?}");
     }
     // The nesting limit is the handle's, so both paths hold to it: at the
     // limit both read, one past it neither does.

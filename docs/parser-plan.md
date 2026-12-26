@@ -60,13 +60,13 @@ sentences and refuse 5,347.
 `parso-json/tests/plan_golden_parse.txt`: JSON is predictive throughout,
 as written, hand-rolled lists included.
 
-`parso-xml/tests/plan_golden_parse.txt`: XML is not, in two places, and
-both are a shared prefix and nothing deeper. `document` has two
-productions that both start with `misc`, and `tag` has two that both start
-with `Name attrs`. Everything that reaches `tag` inherits that
-(`element`, `child`, `content`, `item`); the prolog, the DOCTYPE and
-attributes are predictive already. Left-factoring the two rules is the
-whole distance.
+`parso-xml/tests/plan_golden_parse.txt`: XML is predictive throughout
+since its walks moved onto the plan. As first written it was not, in two
+places that were both a shared prefix: `document` had two productions
+starting with `misc`, and `tag` two starting with `Name attrs`, and
+everything that reaches `tag` inherited it. Now a DOCTYPE is an optional
+`prolog` and a tag is `Name attrs close`, with `close` either `/>` or the
+content and the end tag.
 
 ## What is emitted from it
 
@@ -196,6 +196,44 @@ What it doesn't do:
 - A grammar past the direct tier's 2,048 states gets no tree.
 
 Measured in `BENCHMARKS.md`, "A tree from the grammar".
+
+## XML's walks on the choices
+
+`parso-xml/src/syntax.rs` is the only place in the crate that says what a
+token begins, and it says it by asking: `next(place, kind)` is
+`choose_content`, `choose_markup`, `choose_misc`, `choose_mitem`,
+`choose_prolog` and `choose_element`, `in_tag` is `choose_attrs` and
+`choose_close`, a value is `choose_value`, and a text run goes on while
+`choose_more` says so. The walk over a batch (`events.rs`) and the one over
+windows (`stream.rs`) both call it, where each had its own match on token
+kinds and its own tests of whether an element was open.
+
+`place` is where in `document` the walk stands between two events: before
+the element with or without a DOCTYPE behind it, inside content, after the
+element. It is the one thing the walks keep that the grammar also knows,
+and it is derived from the element stack and two flags.
+
+The grammar changed for it in a third way besides the left-factoring. Text
+and entities that touch are one run and one event, so `content` now says a
+run is followed by markup or the end tag and never by another run, which
+the walks had as a loop of their own.
+
+What the walks still hold by hand:
+
+- The order a production is read in: a name after `<`, `=` after an
+  attribute's name, a name and `>` after `</`. As with JSON's `:`, a walk
+  that forgot one would compile, and the differential tests are what
+  catch it.
+- A DOCTYPE is passed over by looking for its closing token, the modes
+  having matched the brackets. `skip doctype;` would be the grammar's
+  version and needs the walks' cursors to be a `Kinds`.
+- Three messages are chosen by the token refused and not by the grammar's
+  words: a second DOCTYPE, a DOCTYPE after the element, a second element.
+- What no grammar says is in `checks.rs` once for the walks and for
+  `validate`: matching names, repeated attributes, a PI's target, the
+  nesting limit; references in range are `events::expand_entity`.
+
+Measured in `BENCHMARKS.md`, "XML walks on the grammar's choices".
 
 ## What it refuses
 

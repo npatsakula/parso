@@ -1,6 +1,8 @@
-parse plan: start document, not predictive
-  document: lr
-    '<' "TopComment" "TopPI" -> document
+parse plan: start document, predictive
+  document: predictive
+    '<' 'D' "TopComment" "TopPI" -> document
+  prolog: predictive
+    '<' -> none
     'D' -> doctyped
   misc: predictive
     '<' 'D' end -> nil
@@ -32,12 +34,15 @@ parse plan: start document, not predictive
     'l' -> element
     't' -> attlist
     'n' -> notation
-  element: lr
+  element: predictive
     '<' -> root
-  child: lr
+  child: predictive
     '(' -> child
-  tag: lr
-    "Name" -> pair
+  tag: predictive
+    "Name" -> tag
+  close: predictive
+    '>' -> pair
+    '?' -> empty
   attrs: predictive
     '>' '?' -> nil
     "Name" -> cons
@@ -46,17 +51,20 @@ parse plan: start document, not predictive
   value: predictive
     "AttrDq" -> dq
     "AttrSq" -> sq
-  content: lr
+  content: predictive
     '\\' -> nil
-    '(' "Cdata" "Comment" "Entity" "PI" "Text" -> cons
-  item: lr
-    "Comment" -> comment
-    "PI" -> pi
     "Text" -> text
     "Entity" -> entity
+    '(' "Cdata" "Comment" "PI" -> markup
+  after: predictive
+    '\\' -> nil
+    '(' "Cdata" "Comment" "PI" -> markup
+  more: predictive
+    '(' '\\' "Cdata" "Comment" "PI" -> nil
+    "Text" -> text
+    "Entity" -> entity
+  markup: predictive
+    "Comment" -> comment
+    "PI" -> pi
     '(' -> elem
     "Cdata" -> cdata
-  conflicts
-    document: "TopComment" starts both document and doctyped
-    document: "TopPI" starts both document and doctyped
-    tag: "Name" starts both pair and empty
