@@ -88,6 +88,8 @@ struct Ctx<'a, 'm, 'g> {
     follow_ty: TokenStream2,
     /// `true` if a rule needs a `began: u32` timestamp (only `Rule | Group | Action`).
     rule_needs_began: Vec<bool>,
+    /// `true` if a rule can derive the empty string (needs `(tok_idx, pos)` in cursor mode).
+    rule_nullable: Vec<bool>,
     /// `true` if a rule's close executes a `commit` pause in sessions.
     rule_is_commit: Vec<bool>,
     /// Unique `Cyclic` SCC IDs present in this grammar, in order.
@@ -457,6 +459,34 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let rule_needs_began: Vec<bool> = (0..n_rules as u32)
             .map(|r| r > 0 && model.is_enum(model.lhs(r)))
             .collect();
+        let mut nt_nullable = vec![false; n_nts];
+        let mut null_changed = true;
+        while null_changed {
+            null_changed = false;
+            for a in 0..n_nts {
+                if nt_nullable[a] {
+                    continue;
+                }
+                if model.rules_of[a].iter().any(|&r| {
+                    syms_of[r as usize].iter().all(|s| match *s {
+                        PlanSym::Nt(b) => nt_nullable[b as usize],
+                        _ => false,
+                    })
+                }) {
+                    nt_nullable[a] = true;
+                    null_changed = true;
+                }
+            }
+        }
+        let rule_nullable: Vec<bool> = (0..n_rules)
+            .map(|r| {
+                r > 0
+                    && syms_of[r].iter().all(|s| match *s {
+                        PlanSym::Nt(b) => nt_nullable[b as usize],
+                        _ => false,
+                    })
+            })
+            .collect();
         let rule_is_commit: Vec<bool> = (0..n_rules as u32)
             .map(|r| r > 0 && model.is_commit(r))
             .collect();
@@ -752,6 +782,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             frame_const_follow,
             follow_ty,
             rule_needs_began,
+            rule_nullable,
             rule_is_commit,
             cyclic_sccs,
             scc_frames,
@@ -1058,9 +1089,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 .is_some_and(|op| matches!(*op, Op::Close { rule, .. } if rule == last.rule))
     }
 
-    fn began_ty(&self) -> TokenStream2 {
+    fn began_ty_for_rule(&self, r: u32) -> TokenStream2 {
         match self.bi() {
             BatchInput::Tokens => quote! { u32 },
+            BatchInput::Cursor if !self.rule_nullable[r as usize] => quote! { u32 },
             BatchInput::Cursor => quote! { (u32, u32) },
         }
     }
@@ -1126,17 +1158,23 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
     }
 
-    fn batch_began_bind(&self, bv: &Ident) -> TokenStream2 {
+    fn batch_began_bind_for_rule(&self, r: u32, bv: &Ident) -> TokenStream2 {
         let rt = self.runtime;
         match self.bi() {
             BatchInput::Tokens => quote! { let #bv = *pos as u32; },
+            BatchInput::Cursor if !self.rule_nullable[r as usize] => {
+                quote! { let #bv: u32 = #rt::read::Lookahead::pos(ahead) as u32; }
+            }
             BatchInput::Cursor => quote! { let #bv: (u32, u32) = (*tok_idx, #rt::read::Lookahead::pos(ahead) as u32); },
         }
     }
 
-    fn batch_span_bind(&self, bv: &TokenStream2) -> TokenStream2 {
+    fn batch_span_bind_for_rule(&self, r: u32, bv: &TokenStream2) -> TokenStream2 {
         match self.bi() {
             BatchInput::Tokens => quote! { let span = __parso_walk_span_of(spans, #bv, *pos as u32); },
+            BatchInput::Cursor if !self.rule_nullable[r as usize] => {
+                quote! { let span = Span::new(#bv, *last_end); }
+            }
             BatchInput::Cursor => quote! {
                 let span = if #bv.0 < *tok_idx {
                     Span::new(#bv.1, *last_end)
@@ -1145,6 +1183,143 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 };
             },
         }
+    }
+
+    /// Returns `Some((col, payload))` if `r` is a direct 1-token eager rule in cursor mode:
+    /// `[Begin { slot: 0 }, Shift { col, payload }, Close { rule: r, slot: 0, parent_slot: None, .. }]`.
+    fn single_token_cursor_shift(&self, r: u32) -> Option<(u32, bool)> {
+        if self.bi() != BatchInput::Cursor || !self.is_direct_cyclic_rule(r) {
+            return None;
+        }
+        match self.rule_ops(r) {
+            [Op::Begin { slot: 0 }, Op::Shift { col, payload }, Op::Close { rule, slot: 0, parent_slot: None, .. }]
+                if *rule == r =>
+            {
+                Some((*col, *payload))
+            }
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::emit_nt_dispatch`], but in `BatchInput::Cursor` mode groups `>= 3`
+    /// single-token eager rules behind a single `Lookahead::bump()` call to prevent
+    /// duplicating `Cursor::next_plain` across dozens of match arms.
+    fn emit_grouped_single_token_cursor_dispatch(
+        &self,
+        nt: u32,
+        active_follow: &FollowExpr,
+        refuse_expr: TokenStream2,
+        mut finish_group_val: impl FnMut(TokenStream2) -> TokenStream2,
+        mut other_arm_fn: impl FnMut(u32, bool) -> syn::Result<TokenStream2>,
+    ) -> syn::Result<TokenStream2> {
+        let plan = &self.ir.nts[nt as usize];
+        let d0 = plan.dispatch_start as usize;
+        let dlen = plan.dispatch_len as usize;
+        let entries = &self.ir.dispatch[d0..d0 + dlen];
+
+        let mut by_rule: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for e in entries {
+            by_rule.entry(e.rule).or_default().push(e.col);
+        }
+
+        let mut grouped: Vec<(u32, u32, bool)> = Vec::new();
+        let mut others: Vec<(u32, Vec<u32>)> = Vec::new();
+        for (rule, cols) in by_rule {
+            if let [col] = cols.as_slice()
+                && let Some((scol, payload)) = self.single_token_cursor_shift(rule)
+                && scol == *col
+            {
+                grouped.push((rule, *col, payload));
+            } else {
+                others.push((rule, cols));
+            }
+        }
+        if grouped.len() < 3 {
+            return self.emit_nt_dispatch(nt, quote! { *la }, active_follow, refuse_expr, other_arm_fn);
+        }
+
+        let rt = self.runtime;
+        let any_payload = grouped.iter().any(|&(_, _, p)| p);
+        let any_began = grouped.iter().any(|&(r, _, _)| self.rule_needs_began[r as usize]);
+        let need_start = any_began || self.nesting.is_some();
+        let text_bind = any_payload.then(|| quote! { let __text: &'i Text = #rt::read::Lookahead::text(ahead, __tok); });
+        let start_bind = need_start.then(|| quote! { let __start = <__A as #rt::read::Lookahead<'i>>::start_of(__tok) as u32; });
+        let ls_upd = self.nesting.map(|_| quote! { *last_start = __start; });
+        let all_pats = grouped.iter().map(|&(_, col, _)| self.kind_pat(col));
+        let silent = self.is_silent_nt(nt);
+
+        let mut inner_arms = Vec::new();
+        for &(r, col, payload) in &grouped {
+            let pat = self.kind_pat(col);
+            let span_bind = self.rule_needs_began[r as usize].then(|| quote! { let span = Span::new(__start, __end); });
+            let taken = if payload { vec![quote! { __text }] } else { Vec::new() };
+            let call = self.emit_batch_value(r, &taken)?;
+            let (nest_stmt, deep_expr) = self.batch_nesting_check(r, quote! { 0u32 }, quote! { *tok_idx as usize });
+            let eval = if !silent {
+                quote! { let __out = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; }
+            } else {
+                quote! { let _ = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; }
+            };
+            let ret_val = match (self.nesting.is_some(), silent) {
+                (true, true) => quote! { #deep_expr },
+                (true, false) => quote! { (__out, #deep_expr) },
+                (false, true) => quote! { () },
+                (false, false) => quote! { __out },
+            };
+            inner_arms.push(quote! {
+                #pat => {
+                    #span_bind
+                    #eval
+                    #nest_stmt
+                    #ret_val
+                }
+            });
+        }
+
+        let group_expr = quote! {{
+            let __k = *la;
+            let __tok = #rt::read::Lookahead::token(ahead);
+            #text_bind
+            #start_bind
+            let __end = <__A as #rt::read::Lookahead<'i>>::end_of(__tok) as u32;
+            *last_end = __end;
+            #ls_upd
+            *tok_idx += 1;
+            #rt::read::Lookahead::bump(ahead);
+            *la = #rt::read::Lookahead::kind(ahead);
+            match __k {
+                #(#inner_arms)*
+                _ => ::core::unreachable!("grouped single-token dispatch"),
+            }
+        }};
+        let group_arm_body = finish_group_val(group_expr);
+        let mut arms = vec![quote! { #(#all_pats)|* => { #group_arm_body } }];
+        for (rule, cols) in others {
+            let pats = cols.iter().map(|&c| self.kind_pat(c));
+            let body = other_arm_fn(rule, false)?;
+            arms.push(quote! { #(#pats)|* => { #body } });
+        }
+        let fallback = if let Some(er) = plan.empty_rule {
+            let guard = self.follow_has_check(quote! { *la }, active_follow);
+            let body = other_arm_fn(er, true)?;
+            quote! {
+                if #guard { #body } else { #refuse_expr }
+            }
+        } else if let Some(nr) = plan.nullable_rule {
+            let guard = self.follow_has_check(quote! { *la }, active_follow);
+            let body = other_arm_fn(nr, false)?;
+            quote! {
+                if #guard { #body } else { #refuse_expr }
+            }
+        } else {
+            refuse_expr
+        };
+        Ok(quote! {
+            match *la {
+                #(#arms)*
+                _ => { #fallback }
+            }
+        })
     }
 
     fn batch_empty_span_bind(&self) -> TokenStream2 {
@@ -2453,7 +2628,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut code = TokenStream2::new();
         if self.rule_needs_began[r as usize] {
             let bv = Self::began_var(slot_base);
-            code.extend(self.batch_began_bind(&bv));
+            code.extend(self.batch_began_bind_for_rule(r, &bv));
         }
         if self.nesting.is_some() {
             let dv = Self::deep_var(slot_base);
@@ -2498,13 +2673,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut seen = BTreeSet::new();
         let mut saved_slots: Vec<(Ident, TokenStream2)> = Vec::new();
         let mut saved_follows: Vec<Ident> = Vec::new();
-        let began_ty = self.began_ty();
         for pr in all_pending {
             for ar in &pr.active {
                 if self.rule_needs_began[ar.rule as usize] {
                     let bv = Self::began_var(ar.slot);
                     if seen.insert(bv.to_string()) {
-                        saved_slots.push((bv, began_ty.clone()));
+                        saved_slots.push((bv, self.began_ty_for_rule(ar.rule)));
                     }
                 }
                 if self.nesting.is_some() {
@@ -2642,7 +2816,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let child_r = self.ir.nts[b as usize].single_prod.expect("single_prod");
                     if self.rule_needs_began[child_r as usize] {
                         let bv = Self::began_var(slot);
-                        code.extend(self.batch_began_bind(&bv));
+                        code.extend(self.batch_began_bind_for_rule(child_r, &bv));
                     }
                     if self.nesting.is_some() {
                         let dv = Self::deep_var(slot);
@@ -2896,7 +3070,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         .collect();
                     if self.rule_needs_began[rule as usize] {
                         let bv = Self::began_var(slot);
-                        code.extend(self.batch_span_bind(&quote! { #bv }));
+                        code.extend(self.batch_span_bind_for_rule(rule, &quote! { #bv }));
                     }
                     let call = if cyc_ctx.as_ref().is_some_and(|c| c.5 == Some((slot, rule))) {
                         let rest_var = Self::slot_var(slot, syms.len() - 1);
@@ -3052,7 +3226,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                 }
                 Op::TailJump { nt, follow } => match mode {
-                    BatchMode::Cyclic { in_resume, .. } => {
+                    BatchMode::Cyclic { in_resume, scc } => {
                         if let Some((_, pending, _, _, _, _)) = cyc_ctx.as_ref() {
                             debug_assert!(pending.is_empty(), "TailJump cannot run with pending inline resumes");
                         }
@@ -3087,6 +3261,44 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 &active_follow,
                                 quote! { return ::core::result::Result::Err(#terr); },
                                 |r, _is_empty| {
+                                    if self.is_direct_cyclic_rule(r) {
+                                        let direct_code = self.emit_batch_direct_rule(r, 0, Some(&active_follow))?;
+                                        let silent = self.is_silent_nt(nt);
+                                        let wrapped = self.batch_scc_val_wrap(scc, nt, quote! { __out });
+                                        let ret_stmt = if in_resume {
+                                            quote! { __res = __tail_res; continue 'resume; }
+                                        } else {
+                                            quote! { break 'enter __tail_res; }
+                                        };
+                                        return Ok(match (self.nesting.is_some(), silent) {
+                                            (true, true) => quote! {
+                                                let __td = #direct_code;
+                                                let __merged = cur_tail_deep.max(__td);
+                                                cur_tail_deep = 0;
+                                                let __out = ();
+                                                let __tail_res = (#wrapped, __merged);
+                                                #ret_stmt
+                                            },
+                                            (true, false) => quote! {
+                                                let (__out, __td) = #direct_code;
+                                                let __merged = cur_tail_deep.max(__td);
+                                                cur_tail_deep = 0;
+                                                let __tail_res = (#wrapped, __merged);
+                                                #ret_stmt
+                                            },
+                                            (false, true) => quote! {
+                                                #direct_code;
+                                                let __out = ();
+                                                let __tail_res = #wrapped;
+                                                #ret_stmt
+                                            },
+                                            (false, false) => quote! {
+                                                let __out = #direct_code;
+                                                let __tail_res = #wrapped;
+                                                #ret_stmt
+                                            },
+                                        });
+                                    }
                                     let rlit = Literal::u32_unsuffixed(r);
                                     Ok(quote! {
                                         todo = Todo::EnterRule(#rlit);
@@ -3202,7 +3414,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     let mut prefix = TokenStream2::new();
                                     if self.rule_needs_began[target_r as usize] {
                                         let bv = Self::began_var(child_slot_base);
-                                        prefix.extend(self.batch_began_bind(&bv));
+                                        prefix.extend(self.batch_began_bind_for_rule(target_r, &bv));
                                     }
                                     if self.nesting.is_some() {
                                         let dv = Self::deep_var(child_slot_base);
@@ -3270,11 +3482,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 *list_sink,
                                 *cyc,
                             );
-                            let disp = self.emit_nt_dispatch(
+                            let disp = self.emit_grouped_single_token_cursor_dispatch(
                                 target_nt,
-                                quote! { *la },
                                 &fe,
                                 quote! { return ::core::result::Result::Err(#perr); },
+                                |expr| expr,
                                 |target_r, _is_empty| {
                                     if self.is_direct_cyclic_rule(target_r) {
                                         self.emit_batch_direct_rule(target_r, child_slot_base, Some(&fe))
@@ -3359,11 +3571,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         // Returns (field_name, field_type, init_expr_none_for_default)
         let fslots = self.ir.frame_slots(frame_id);
         let mut fields = Vec::new();
-        let began_ty = self.began_ty();
         for (i, fs) in fslots.iter().enumerate() {
             let is_innermost = i + 1 == fslots.len();
             if self.rule_needs_began[fs.rule as usize] {
-                fields.push((Self::began_var(fs.slot), began_ty.clone(), None));
+                fields.push((Self::began_var(fs.slot), self.began_ty_for_rule(fs.rule), None));
             }
             if self.nesting.is_some() {
                 fields.push((Self::deep_var(fs.slot), quote! { u32 }, None));
@@ -3520,7 +3731,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 let mut code = TokenStream2::new();
                 if self.rule_needs_began[r as usize] {
                     let bv = format_ident!("began_0");
-                    code.extend(self.batch_began_bind(&bv));
+                    code.extend(self.batch_began_bind_for_rule(r, &bv));
                 }
                 if self.nesting.is_some() {
                     code.extend(quote! { let mut deep_0 = 0u32; });
@@ -3748,7 +3959,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         }
         let col_ty = format_ident!("Collect_{a}");
-        let began_ty = self.began_ty();
         let mut col_variants = Vec::new();
         let mut unwind_arms = Vec::new();
         for &r in &tail_rules {
@@ -3757,7 +3967,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let mut fdefs = Vec::new();
             let mut fnames = Vec::new();
             if self.rule_needs_began[r as usize] {
-                fdefs.push(quote! { began: #began_ty, });
+                let bty = self.began_ty_for_rule(r);
+                fdefs.push(quote! { began: #bty, });
                 fnames.push(quote! { began, });
             }
             if self.nesting.is_some() {
@@ -3790,7 +4001,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 TokenStream2::new()
             };
             let span_stmt = if self.rule_needs_began[r as usize] {
-                self.batch_span_bind(&quote! { began })
+                self.batch_span_bind_for_rule(r, &quote! { began })
             } else {
                 TokenStream2::new()
             };
@@ -3843,7 +4054,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let mut code = TokenStream2::new();
                     if self.rule_needs_began[r as usize] {
                         let bv = format_ident!("began_0");
-                        code.extend(self.batch_began_bind(&bv));
+                        code.extend(self.batch_began_bind_for_rule(r, &bv));
                     }
                     if self.nesting.is_some() {
                         code.extend(quote! { let mut deep_0 = 0u32; });
@@ -3883,7 +4094,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let mut code = TokenStream2::new();
                     if self.rule_needs_began[r as usize] {
                         let bv = format_ident!("began_0");
-                        code.extend(self.batch_began_bind(&bv));
+                        code.extend(self.batch_began_bind_for_rule(r, &bv));
                     }
                     if self.nesting.is_some() {
                         code.extend(quote! { let mut deep_0 = 0u32; });
@@ -3912,7 +4123,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         })
                         .collect();
                     if self.rule_needs_began[cr as usize] {
-                        code.extend(self.batch_span_bind(&quote! { began_0 }));
+                        code.extend(self.batch_span_bind_for_rule(cr, &quote! { began_0 }));
                     }
                     let call = self.emit_batch_value(cr, &taken)?;
                     let deep0 = if self.nesting.is_some() { quote! { deep_0 } } else { quote! { 0u32 } };
@@ -4216,7 +4427,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 let mut code = TokenStream2::new();
                 if self.rule_needs_began[item_r as usize] {
                     let bv = format_ident!("began_0");
-                    code.extend(self.batch_began_bind(&bv));
+                    code.extend(self.batch_began_bind_for_rule(item_r, &bv));
                 }
                 if self.nesting.is_some() {
                     code.extend(quote! { let mut deep_0 = 0u32; });
@@ -4254,11 +4465,29 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 code
             } else {
                 let item_err = self.batch_syntax_err_nt(item_nt);
-                self.emit_nt_dispatch(
+                self.emit_grouped_single_token_cursor_dispatch(
                     item_nt,
-                    quote! { *la },
                     &item_fe,
                     quote! { return ::core::result::Result::Err(#item_err); },
+                    |expr| {
+                        let push = if self.nesting.is_some() {
+                            quote! {
+                                let (__iv, __id) = #expr;
+                                __acc.push(__iv);
+                                __list_deep = __list_deep.max(__id);
+                            }
+                        } else {
+                            quote! {
+                                let __iv = #expr;
+                                __acc.push(__iv);
+                            }
+                        };
+                        quote! {
+                            #push
+                            #tail_f_upd
+                            continue 'list;
+                        }
+                    },
                     |item_r, _is_empty| {
                         if self.is_direct_cyclic_rule(item_r) {
                             let direct_code = self.emit_batch_direct_rule(item_r, 0, Some(&item_fe))?;
@@ -4300,7 +4529,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             }
                         {
                             let began_init = self.rule_needs_began[item_r as usize]
-                                .then(|| self.batch_began_bind(&format_ident!("began_0")));
+                                .then(|| self.batch_began_bind_for_rule(item_r, &format_ident!("began_0")));
                             let deep_init = self.nesting.map(|_| quote! { let mut deep_0 = 0u32; });
                             let item_takes = self.takes_follow[item_nt as usize];
                             let cf_init = item_takes.then(|| {
@@ -4450,7 +4679,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 let mut code = TokenStream2::new();
                 if self.rule_needs_began[r as usize] {
                     let bv = format_ident!("began_0");
-                    code.extend(self.batch_began_bind(&bv));
+                    code.extend(self.batch_began_bind_for_rule(r, &bv));
                 }
                 if self.nesting.is_some() {
                     code.extend(quote! { let mut deep_0 = 0u32; });
@@ -5913,12 +6142,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
 
         // 5b. Emit direct register-resident `scc_pull_{scc}` engines for eligible `Cyclic` SCCs.
+        let mut scc_ao_arms = Vec::new();
         for &scc in &fast_pull_sccs {
-            let (stypes, sfn, sfvar, sfarm) = self.emit_scc_pull(scc, &wrap_val)?;
+            let (stypes, sfn, sfvar, sfarm, ao_arm) = self.emit_scc_pull(scc, &wrap_val)?;
             scc_pull_types.push(stypes);
             scc_pull_fns.push(sfn);
             scc_pull_frame_variants.push(sfvar);
             scc_pull_frame_arms.push(sfarm);
+            scc_ao_arms.push(ao_arm);
         }
         frame_variants.extend(scc_pull_frame_variants);
         frame_arms.extend(scc_pull_frame_arms);
@@ -6013,6 +6244,20 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     ::core::option::Option::None => ::core::default::Default::default(),
                 }
             }
+        };
+        let scc_ao_dispatch = if !scc_ao_arms.is_empty() {
+            quote! {
+                if eof && told.is_none() && pending_ret.is_none() {
+                    #(#scc_ao_arms) else *
+                }
+            }
+        } else {
+            TokenStream2::new()
+        };
+        let b_bind = if !scc_ao_arms.is_empty() {
+            quote! { let mut __b = budget.max(1); }
+        } else {
+            quote! { let __b = budget.max(1); }
         };
         let session = quote! {
             #helpers
@@ -6360,15 +6605,18 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                     ::core::assert!(!self.walk.eof, "the owned buffer is past eof");
                     self.walk.pending = false;
-                    let __b = budget.max(1);
+                    #b_bind
                     let end = upto.min(self.walk.kinds.len());
                     let said = {
                         let Walk { input, spans, frames, pending_ret, #scc_cont_destr_ts #td_destr #sw_destr pos, kinds, root, first, pending, told, committed, .. } = &mut self.walk;
                         let slice = &kinds[..end];
-                        if told.is_some() {
-                            Walk::run_inner::<true>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
-                        } else {
-                            Walk::run_inner::<false>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
+                        'ao_fast: {
+                            #scc_ao_dispatch
+                            if told.is_some() {
+                                Walk::run_inner::<true>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
+                            } else {
+                                Walk::run_inner::<false>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
+                            }
                         }
                     };
                     match said {
@@ -10040,6 +10288,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         pending: &[PendingResume],
         next_slot: u16,
         chain_depth: usize,
+        emit_ctx: SccEmitCtx,
         st: &mut SccPullState,
     ) -> syn::Result<TokenStream2> {
         let rt = self.runtime;
@@ -10051,19 +10300,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             __pos += 1;
             __idx += 1;
             __la = if __idx < __len {
-                slice[__idx] as u16
+                slice[__idx]
             } else {
-                #rt::source::TK_END as u16
-            };
-        };
-        let fast_shift = quote! {
-            let __at = *pos;
-            *pos += 1;
-            *idx += 1;
-            *la = if *idx < __len {
-                slice[*idx] as u16
-            } else {
-                #rt::source::TK_END as u16
+                #rt::source::TK_END
             };
         };
         let mut code = TokenStream2::new();
@@ -10092,7 +10331,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let d = top.next_sym;
                     let pat = self.kind_pat(col);
                     code.extend(quote! {
-                        if (__la as u8) != #pat { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
+                        if __la != #pat { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
                         #adv
                     });
                     if payload {
@@ -10109,11 +10348,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let pat = self.kind_pat(col);
                     let need_span = self.rule_needs_began[rule as usize];
                     code.extend(quote! {
-                        if (__la as u8) != #pat { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
+                        if __la != #pat { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
                         #adv
                     });
                     if let ReduceSchedule::Lazy(m) = self.ir.rules[rule as usize].schedule {
-                        let check = self.bits_pat_check(quote! { (__la as u8) }, self.mask_bits(m));
+                        let check = self.bits_pat_check(quote! { __la }, self.mask_bits(m));
                         code.extend(quote! {
                             if !(#check) { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
                         });
@@ -10174,7 +10413,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let top = active.last_mut().expect("active rule");
                     let d = top.next_sym;
                     let fe = self.follow_expr(follow, caller_follow);
-                    let check = self.follow_has_check(quote! { (__la as u8) }, &fe);
+                    let check = self.follow_has_check(quote! { __la }, &fe);
                     code.extend(quote! {
                         if !(#check) { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
                     });
@@ -10253,7 +10492,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 #f_var_init
                                 #td_init
                                 let mut __no_told: ::core::option::Option<fn(&mut S, u8, u32)> = ::core::option::Option::None;
-                                match Self::#ffn::<false>(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la, state, first, &mut __no_told #out_pass #td_pass #f_pass) {
+                                let mut __la16 = __la as u16;
+                                let __tl_res = Self::#ffn::<false>(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la16, state, first, &mut __no_told #out_pass #td_pass #f_pass);
+                                __la = __la16 as u8;
+                                match __tl_res {
                                     ::core::result::Result::Ok(_done) => {}
                                     ::core::result::Result::Err(__is_find) => {
                                         *pos = __pos;
@@ -10282,7 +10524,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 let mixed_commit = any_commit && !all_commit;
                                 let disp = self.emit_nt_dispatch(
                                     nt,
-                                    quote! { (__la as u8) },
+                                    quote! { __la },
                                     &active_f,
                                     quote! { *pos = __pos; return #step_ty::Paused(Outcome::Refused); },
                                     |r, _is_empty| {
@@ -10335,7 +10577,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         })
                                     },
                                 )?;
-                                let _ = &fast_shift;
+                                let _ = &adv;
                                 if mixed_commit {
                                     code.extend(quote! { let mut __did_commit = false; });
                                 }
@@ -10381,9 +10623,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 };
                                 code.extend(quote! {
                                     let mut __no_told: ::core::option::Option<fn(&mut S, u8, u32)> = ::core::option::Option::None;
-                                    let __fv = match Self::#ffn::<false>(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la, state, first, &mut __no_told #f_pass) {
-                                        ::core::result::Result::Ok(v) => v,
+                                    let mut __la16 = __la as u16;
+                                    let __fv = match Self::#ffn::<false>(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la16, state, first, &mut __no_told #f_pass) {
+                                        ::core::result::Result::Ok(v) => { __la = __la16 as u8; v }
                                         ::core::result::Result::Err(__is_find) => {
+                                            __la = __la16 as u8;
                                             *pos = __pos;
                                             return #step_ty::Paused(if __is_find { Outcome::Finding } else { Outcome::Refused });
                                         }
@@ -10413,7 +10657,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 let f_set_target = self.follow_arg_for_callee(nt, follow, caller_follow);
                                 let disp = self.emit_nt_dispatch(
                                     nt,
-                                    quote! { (__la as u8) },
+                                    quote! { __la },
                                     &fe,
                                     quote! { *pos = __pos; return #step_ty::Paused(Outcome::Refused); },
                                     |target_r, _is_empty| {
@@ -10461,6 +10705,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                             &all_pending,
                                             rec_next,
                                             chain_depth,
+                                            emit_ctx,
                                             st,
                                         )?;
                                         prefix.extend(inner);
@@ -10477,7 +10722,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 Op::CallMachine { .. } => unreachable!("CallMachine excluded by compute_scc_fast_pull"),
                 Op::CallLrSubwalk { .. } => unreachable!("CallLrSubwalk excluded by compute_scc_fast_pull"),
                 Op::Need { mask_id } => {
-                    let check = self.bits_pat_check(quote! { (__la as u8) }, self.mask_bits(mask_id));
+                    let check = self.bits_pat_check(quote! { __la }, self.mask_bits(mask_id));
                     code.extend(quote! {
                         if !(#check) { *pos = __pos; return #step_ty::Paused(Outcome::Refused); }
                     });
@@ -10615,6 +10860,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 &next_pending,
                                 r_next,
                                 chain_depth,
+                                emit_ctx,
                                 st,
                             )?;
                             code.extend(tail_code);
@@ -10670,10 +10916,17 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     }
                                 });
                             }
-                            code.extend(quote! {
-                                __todo = #resume_todo;
-                                continue 'scc;
-                            });
+                            let res_expr = if self.nesting.is_some() {
+                                quote! { (#wrapped, __merged) }
+                            } else {
+                                wrapped
+                            };
+                            let done_stmt = match emit_ctx {
+                                SccEmitCtx::Entry => quote! { __res_opt = ::core::option::Option::Some(#res_expr); },
+                                SccEmitCtx::Enter => quote! { break 'enter #res_expr; },
+                                SccEmitCtx::Resume => quote! { __res = #res_expr; continue 'resume; },
+                            };
+                            code.extend(done_stmt);
                             return Ok(code);
                         }
                     }
@@ -10695,14 +10948,50 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     };
                     let disp = self.emit_nt_dispatch(
                         nt,
-                        quote! { (__la as u8) },
+                        quote! { __la },
                         &active_follow,
                         quote! { *pos = __pos; return #step_ty::Paused(Outcome::Refused); },
                         |r, _is_empty| {
+                            if self.is_direct_cyclic_rule(r) {
+                                let raw_ops = self.rule_ops(r);
+                                let mut prefix = TokenStream2::new();
+                                if self.rule_needs_began[r as usize] {
+                                    prefix.extend(quote! { let began_0 = __pos as u32; });
+                                }
+                                if self.nesting.is_some() {
+                                    prefix.extend(quote! { let mut deep_0 = 0u32; });
+                                }
+                                let nt_takes = self.takes_follow[nt as usize];
+                                let cf_var = nt_takes.then(|| format_ident!("__cf_0"));
+                                if nt_takes {
+                                    prefix.extend(quote! { let __cf_0 = __follow; });
+                                }
+                                let r_follow = if nt_takes {
+                                    Some(FollowExpr::Dyn(quote! { __cf_0 }))
+                                } else {
+                                    self.const_follow[nt as usize].clone().map(FollowExpr::Static)
+                                };
+                                let r_next = Self::max_slot_in_ops(&raw_ops[1..], 0) + 1;
+                                let inner = self.emit_scc_ops_inner(
+                                    &raw_ops[1..],
+                                    vec![ActiveRule { rule: r, next_sym: 0, slot: 0 }],
+                                    r_follow.as_ref(),
+                                    cf_var.as_ref(),
+                                    nt_takes,
+                                    &[],
+                                    r_next,
+                                    0,
+                                    emit_ctx,
+                                    st,
+                                )?;
+                                prefix.extend(inner);
+                                return Ok(quote! { { #prefix } });
+                            }
                             let rlit = Literal::u32_unsuffixed(r);
-                            Ok(quote! {
-                                __todo = #todo_ty::EnterRule(#rlit);
-                                continue 'scc;
+                            Ok(match emit_ctx {
+                                SccEmitCtx::Entry => quote! { __er = #rlit; },
+                                SccEmitCtx::Enter => quote! { __er = #rlit; continue 'enter; },
+                                SccEmitCtx::Resume => quote! { __er = #rlit; continue 'scc; },
                             })
                         },
                     )?;
@@ -10741,7 +11030,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let already_held = all_pending
                         .iter()
                         .any(|pr| pr.active.iter().any(|ar| self.model.lhs(ar.rule) == target_nt));
-                    let has_commits = self.rule_is_commit.iter().any(|&b| b);
+                    let has_commits = self.model.commits.is_some();
                     let can_chain = has_commits
                         && chain_depth < MAX_BATCH_CHAIN
                         && st.extra_conts.len() < 32
@@ -10752,7 +11041,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         let rec_r = rec_opt.expect("checked");
                         let disp = self.emit_nt_dispatch(
                             target_nt,
-                            quote! { (__la as u8) },
+                            quote! { __la },
                             &fe,
                             quote! { *pos = __pos; return #step_ty::Paused(Outcome::Refused); },
                             |target_r, _is_empty| {
@@ -10789,6 +11078,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         &all_pending,
                                         rec_next,
                                         chain_depth + 1,
+                                        emit_ctx,
                                         st,
                                     )?;
                                     prefix.extend(inner);
@@ -10803,6 +11093,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         &all_pending,
                                         rec_next,
                                         chain_depth,
+                                        emit_ctx,
                                         st,
                                     )?;
                                     prefix.extend(inner);
@@ -10813,9 +11104,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         code.extend(disp);
                     } else {
                         let cont_expr = self.make_scc_cont_push(scc, frame_id, caller_follow, &all_pending, child_slot_base, st);
+                        let jump_stmt = match emit_ctx {
+                            SccEmitCtx::Entry => quote! { __er = __target_er; },
+                            SccEmitCtx::Enter => quote! { __er = __target_er; continue 'enter; },
+                            SccEmitCtx::Resume => quote! { __er = __target_er; continue 'scc; },
+                        };
                         let disp = self.emit_nt_dispatch(
                             target_nt,
-                            quote! { (__la as u8) },
+                            quote! { __la },
                             &fe,
                             quote! { *pos = __pos; return #step_ty::Paused(Outcome::Refused); },
                             |target_r, _is_empty| {
@@ -10827,8 +11123,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     conts.push(__cf);
                                     #save_td
                                     #set_tf
-                                    __todo = #todo_ty::EnterRule(#tr_lit);
-                                    continue 'scc;
+                                    let __target_er = #tr_lit;
+                                    #jump_stmt
                                 })
                             },
                         )?;
@@ -10845,7 +11141,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         &self,
         scc: u32,
         wrap_sess_val: &dyn Fn(u32, TokenStream2) -> TokenStream2,
-    ) -> syn::Result<(TokenStream2, TokenStream2, TokenStream2, TokenStream2)> {
+    ) -> syn::Result<(TokenStream2, TokenStream2, TokenStream2, TokenStream2, TokenStream2)> {
         let sfn = format_ident!("scc_pull_{scc}");
         let cty = format_ident!("SccCont_{scc}");
         let vty_name = format_ident!("SccVal_{scc}");
@@ -10944,6 +11240,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 &[],
                 r_next,
                 0,
+                SccEmitCtx::Resume,
                 &mut st,
             )?;
             let restore_td = self.nesting.map(|_| quote! { __td = saved_tail_deep; });
@@ -10977,12 +11274,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             };
             let disp = self.emit_nt_dispatch(
                 a,
-                quote! { (__la as u8) },
+                quote! { __la },
                 &active_follow,
                 quote! { *pos = __pos; return #step_ty::Paused(Outcome::Refused); },
                 |r, _is_empty| {
                     let rlit = Literal::u32_unsuffixed(r);
-                    Ok(quote! { #todo_ty::EnterRule(#rlit) })
+                    Ok(quote! { #rlit })
                 },
             )?;
             enter_nt_arms.push(quote! { #alit => #disp, });
@@ -11020,6 +11317,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     &[],
                     r_next,
                     0,
+                    SccEmitCtx::Enter,
                     &mut st,
                 )?);
                 enter_rule_arms.push(quote! { #rlit => { #code } });
@@ -11088,6 +11386,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     &pending,
                     r_next,
                     0,
+                    SccEmitCtx::Resume,
                     &mut st,
                 )?;
                 resume_arms.push(quote! {
@@ -11129,6 +11428,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     &p.pending,
                     p.next_slot,
                     p.chain_depth,
+                    SccEmitCtx::Entry,
                     &mut st,
                 )?;
                 if p.saved_slots.is_empty() && p.saved_follows.is_empty() {
@@ -11154,7 +11454,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         }
 
-        let (todo_resume_var, step_done_var, resume_arm, init_td, f_param, f_init, f_frame_def, f_frame_pat, f_call_arg, td_param, td_init, td_frame_def, td_frame_pat, td_call_arg) = {
+        let (res_ty, res_pat, done_expr, todo_resume_var, step_done_var, resume_entry_arm, init_td, f_param, f_init, f_frame_def, f_frame_pat, f_call_arg, td_param, td_init, td_frame_def, td_frame_pat, td_call_arg) = {
             let fty = &self.follow_ty;
             let (f_param, f_init, f_frame_def, f_frame_pat, f_call_arg) = if any_follow {
                 (
@@ -11180,21 +11480,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             };
             if self.nesting.is_some() {
                 (
+                    quote! { (#vty, u32) },
+                    quote! { (__child_val, __child_deep) },
+                    quote! { #step_ty::Done(__child_val, __child_deep) },
                     quote! { Resume(#vty, u32), },
                     quote! { Done(#vty, u32), },
                     quote! {
                         #todo_ty::Resume(__child_val, __child_deep) => {
-                            let ::core::option::Option::Some(__frame) = conts.pop() else {
-                                *pos = __pos;
-                                *idx = __idx;
-                                *la = __la;
-                                *budget = __b;
-                                return #step_ty::Done(__child_val, __child_deep);
-                            };
-                            match __frame {
-                                #(#resume_arms)*
-                                #cty::__Never(n, _) => match n {},
-                            }
+                            __res_opt = ::core::option::Option::Some((__child_val, __child_deep));
                         }
                     },
                     td_init,
@@ -11211,21 +11504,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 )
             } else {
                 (
+                    vty.clone(),
+                    quote! { __child_val },
+                    quote! { #step_ty::Done(__child_val) },
                     quote! { Resume(#vty), },
                     quote! { Done(#vty), },
                     quote! {
                         #todo_ty::Resume(__child_val) => {
-                            let ::core::option::Option::Some(__frame) = conts.pop() else {
-                                *pos = __pos;
-                                *idx = __idx;
-                                *la = __la;
-                                *budget = __b;
-                                return #step_ty::Done(__child_val);
-                            };
-                            match __frame {
-                                #(#resume_arms)*
-                                #cty::__Never(n, _) => match n {},
-                            }
+                            __res_opt = ::core::option::Option::Some(__child_val);
                         }
                     },
                     TokenStream2::new(),
@@ -11270,13 +11556,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
         let sfn_toks = quote! {
             #[inline(never)]
+            #[allow(unused_assignments, unreachable_code)]
             fn #sfn(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 slice: &[u8],
                 pos: &mut usize,
                 idx: &mut usize,
-                la: &mut u16,
+                la: &mut u8,
                 conts: &mut ::std::vec::Vec<#cty<'i, S>>,
                 todo: &mut #todo_ty<'i, S>,
                 first: &mut ::core::option::Option<Error<S::Error>>,
@@ -11294,22 +11581,45 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 let mut __b = *budget;
                 #f_init
                 #init_td
-                let mut __todo = ::core::mem::replace(todo, #todo_ty::EnterNt(0));
+                let mut __er: u32 = 0;
+                let mut __res_opt: ::core::option::Option<#res_ty> = ::core::option::Option::None;
+                match ::core::mem::replace(todo, #todo_ty::EnterNt(0)) {
+                    #todo_ty::EnterNt(__ent) => {
+                        __er = match __ent {
+                            #(#enter_nt_arms)*
+                            _ => ::core::unreachable!("scc entry nt"),
+                        };
+                    }
+                    #todo_ty::EnterRule(__r) => {
+                        __er = __r;
+                    }
+                    #resume_entry_arm
+                    #(#pause_arms)*
+                    #todo_ty::__Never(n, _) => match n {},
+                }
                 'scc: loop {
-                    match __todo {
-                        #todo_ty::EnterNt(__ent) => {
-                            __todo = match __ent {
-                                #(#enter_nt_arms)*
-                                _ => ::core::unreachable!("scc entry nt"),
-                            };
-                        }
-                        #todo_ty::EnterRule(__er) => match __er {
-                            #(#enter_rule_arms)*
-                            _ => ::core::unreachable!("scc entry rule"),
+                    let mut __res: #res_ty = match __res_opt.take() {
+                        ::core::option::Option::Some(__r) => __r,
+                        ::core::option::Option::None => 'enter: loop {
+                            match __er {
+                                #(#enter_rule_arms)*
+                                _ => ::core::unreachable!("scc entry rule"),
+                            }
                         },
-                        #resume_arm
-                        #(#pause_arms)*
-                        #todo_ty::__Never(n, _) => match n {},
+                    };
+                    'resume: loop {
+                        let #res_pat = __res;
+                        let ::core::option::Option::Some(__frame) = conts.pop() else {
+                            *pos = __pos;
+                            *idx = __idx;
+                            *la = __la;
+                            *budget = __b;
+                            return #done_expr;
+                        };
+                        match __frame {
+                            #(#resume_arms)*
+                            #cty::__Never(n, _) => match n {},
+                        }
                     }
                 }
             }
@@ -11369,16 +11679,18 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         } else {
             quote! { __spans }
         };
+        let rt = self.runtime;
         let sfarm = quote! {
             SessFrame::#scc_var { entry_nt, todo, #f_frame_pat #td_frame_pat } => {
                 ::core::assert!(eof && !HAS_TOLD, "fast scc pull requires eof and no told");
+                let mut __la8 = __la as u8;
                 let __step = Self::#sfn(
                     *input,
                     #spans_arg,
                     slice,
                     &mut __pos,
                     &mut __idx,
-                    &mut __la,
+                    &mut __la8,
                     #cf_field,
                     todo,
                     first,
@@ -11389,6 +11701,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     #f_call_arg
                     #td_call_arg
                 );
+                __la = __la8 as u16;
                 match __step {
                     #step_ty::Paused(__out) => {
                         *pos = __pos;
@@ -11404,8 +11717,49 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             },
         };
-        Ok((stypes, sfn_toks, sfvar_def, sfarm))
+        let ao_arm = quote! {
+            if let ::core::option::Option::Some(SessFrame::#scc_var { entry_nt, todo, #f_frame_pat #td_frame_pat }) = frames.last_mut() {
+                let mut __pos = *pos;
+                let mut __idx = __pos;
+                let mut __la8: u8 = if __idx < slice.len() { slice[__idx] } else { #rt::source::TK_END };
+                let __step = Walk::#sfn(
+                    *input,
+                    spans.of(),
+                    slice,
+                    &mut __pos,
+                    &mut __idx,
+                    &mut __la8,
+                    #cf_field,
+                    todo,
+                    first,
+                    pending,
+                    &mut __b,
+                    committed,
+                    state
+                    #f_call_arg
+                    #td_call_arg
+                );
+                *pos = __pos;
+                match __step {
+                    #step_ty::Paused(__out) => break 'ao_fast __out,
+                    #done_pat => {
+                        let __ent = *entry_nt;
+                        frames.pop();
+                        #deliver_done
+                    }
+                    #step_ty::__Never(n, _) => match n {},
+                }
+            }
+        };
+        Ok((stypes, sfn_toks, sfvar_def, sfarm, ao_arm))
     }
+}
+
+#[derive(Clone, Copy)]
+enum SccEmitCtx {
+    Entry,
+    Enter,
+    Resume,
 }
 
 #[derive(Clone)]

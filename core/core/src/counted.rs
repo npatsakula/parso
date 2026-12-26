@@ -770,6 +770,16 @@ impl<const RICH: bool> Headers for Tabled<RICH> {
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
         header_by_first(self.first, input, at)
     }
+
+    #[inline(always)]
+    fn header_opt(&self, input: &[u8], at: usize) -> Option<(usize, Then, usize)> {
+        let row = self.first[usize::from(input[at])];
+        let len = usize::from(row.header);
+        if len == 0 || input.len() - at < len {
+            return None;
+        }
+        Some((usize::from(row.kind), row.then, len))
+    }
 }
 
 /// A counted lexer whose headers are found by their IR, a constant:
@@ -859,6 +869,13 @@ pub trait Headers {
     /// Kind, what follows and the header's length, for the form whose
     /// header starts `input[at..]`, which is not empty.
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError>;
+
+    /// Like [`Headers::header`], returning `None` on failure without
+    /// constructing a [`LexError`].
+    #[inline(always)]
+    fn header_opt(&self, input: &[u8], at: usize) -> Option<(usize, Then, usize)> {
+        self.header(input, at).ok()
+    }
 
     /// The same for the top form, [`CountedLexer::with_top`]: `None`
     /// for a lexer that has none, whose forms stand at the top too.
@@ -1341,17 +1358,17 @@ impl<'a, H: Headers> Cursor<'a, H> {
             (self.header, self.count) = (0, 0);
             return Some(Spanned { kind: self.headers.end(), start, len: 0 });
         }
-        if start == self.input.len() {
+        if start >= self.input.len() {
             return None;
         }
-        let (kind, then, header) = self.headers.header(self.input, start).ok()?;
+        let (kind, then, header) = self.headers.header_opt(self.input, start)?;
 
-        let left = (self.input.len() - start - header) as u64;
         let mut len = header;
         let (mut counted, mut ends) = (0, 0);
         match then {
             Then::Plain => {}
             Then::Bytes(count) => {
+                let left = (self.input.len() - start - header) as u64;
                 counted = H::count(count, &self.input[start..start + header]);
                 if counted > left {
                     return None;
@@ -1361,6 +1378,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
             // A container of bytes is opened where the errors are.
             Then::Items(count) if H::RICH && count.times == 0 => return None,
             Then::Items(count) => {
+                let left = (self.input.len() - start - header) as u64;
                 counted = H::count(count, &self.input[start..start + header]);
                 if counted == 0 {
                     // A container of no count and what closes one are the rare ones.
@@ -1383,20 +1401,21 @@ impl<'a, H: Headers> Cursor<'a, H> {
             }
         }
         if self.owed == 1 {
-            // The container fills: it is an item of the one around it.
-            match self.frames.last() {
-                Some(&(around, opened)) if around > 1 => {
-                    ends += usize::from(self.opened & WAIVED == 0);
-                    self.frames.pop();
-                    (self.owed, self.opened) = (around, opened);
-                }
-                _ => return None,
+            // The container fills (possibly closing outer containers with it).
+            let mut owed = 0u64;
+            while owed == 0 {
+                ends += usize::from(self.opened & WAIVED == 0);
+                let (around, opened) = self.frames.pop().expect("a container that filled was open");
+                self.opened = opened;
+                owed = around - 1;
             }
+            self.owed = owed;
+        } else {
+            self.owed -= 1;
         }
         self.ends = ends;
         (self.header, self.count) = (header, counted);
         self.pos = start + len;
-        self.owed -= 1;
         Some(Spanned { kind, start, len })
     }
 
@@ -1491,6 +1510,7 @@ impl<H: Headers + Sync> crate::stream::Ends for Walk<H> {
 impl<H: Headers> Iterator for Cursor<'_, H> {
     type Item = Result<Spanned, CountedError>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed {
             return None;
@@ -1665,7 +1685,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
     /// than that a level. More items than that grow as pushed.
     #[inline]
     pub fn room_for<T>(&self, count: usize) -> usize {
-        count.min(self.input.len() - self.cursor.pos()).min(ROOM / size_of::<T>().max(1))
+        count.min(self.input.len().saturating_sub(self.ahead.start())).min(ROOM / size_of::<T>().max(1))
     }
 
     /// Enters the token ahead, one of bytes: what is ahead is then the
@@ -1844,5 +1864,61 @@ impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
                 Some(CountedError::TruncatedBytes { .. } | CountedError::TruncatedItems { .. } | CountedError::Unclosed { .. }) => true,
                 Some(_) => false,
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_tabled() -> &'static FirstBytes {
+        // 0: single-byte plain item
+        // 1: 1-item array header (mask 0 => count = 1)
+        // 2: 0-item array header (mask 0 => count = 0)
+        // 3: end kind
+        static TABLE: FirstBytes = {
+            let mut t = [FirstByte::NONE; 256];
+            t[b'x' as usize] = FirstByte { kind: 0, header: 1, then: Then::Plain };
+            t[b'[' as usize] = FirstByte { kind: 1, header: 1, then: Then::Items(Count { from: CountFrom::Tag(0), times: 1, plus: 1 }) };
+            t[b'e' as usize] = FirstByte { kind: 1, header: 1, then: Then::Items(Count { from: CountFrom::Tag(0), times: 1, plus: 0 }) };
+            t
+        };
+        &TABLE
+    }
+
+    #[test]
+    fn next_plain_handles_nested_container_close() {
+        let tabled = Tabled::<false> { first: test_tabled(), end: 2 };
+        // Counted headers have no closing byte; ends are synthetic.
+        for input in [b"x".as_slice(), b"[x", b"[[x", b"[[[x", b"[[[e"] {
+            let mut c_plain = tabled.cursor(input);
+            c_plain.frames.reserve(8);
+            let mut c_ref = tabled.cursor(input);
+            let mut got_plain = Vec::new();
+            let mut got_ref = Vec::new();
+            while let Some(tok) = c_plain.next_plain() {
+                got_plain.push(tok);
+            }
+            while let Some(tok) = c_ref.next_token().unwrap() {
+                got_ref.push(tok);
+            }
+            assert_eq!(got_plain, got_ref, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn ahead_room_for_uses_ahead_start() {
+        let tabled = Tabled::<false> { first: test_tabled(), end: 2 };
+        // `[x]` has length 3; after creating `Ahead`, `ahead` is `[` at start 0
+        // while `cursor.pos()` has already advanced to 1.
+        let input = b"[x]";
+        let ahead = Ahead::new(&tabled, input);
+        assert_eq!(ahead.token().start(), 0);
+        assert_eq!(ahead.token().count(), 1);
+        assert_eq!(ahead.room_for::<u8>(1), 1);
+        // On `b"[x"` (len 2, `ahead.start() == 0`, `cursor.pos() == 1`),
+        // `room_for::<u8>(2)` must not clamp to `input.len() - cursor.pos() == 1`.
+        let ahead_short = Ahead::new(&tabled, b"[x");
+        assert_eq!(ahead_short.room_for::<u8>(2), 2);
     }
 }
