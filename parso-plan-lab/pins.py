@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""Two pins of the macros that no test in a crate can hold.
+"""The pin of the macros that no test in a crate can hold.
 
   pins.py spans [--bless]   what the macros say of the programs they refuse
                             (parso-refusals/examples/refuse_*.rs) and where:
                             message, line and columns, as rustc reports them.
-  pins.py dumps [--bless]   what PARSO_DUMP=1 prints as each format's crate is
-                            built: its plans and its expansion, a digest a crate.
 
-Each is held to a file in parso-plan-lab/pins/. `--bless` writes the file; a
-run without it exits 1 where the two differ and says how. The full text of
-what was seen is left in target/pins/ to be read or diffed.
+It is held to parso-plan-lab/pins/spans.txt. `--bless` writes the file; a run
+without it exits 1 where the two differ and says how.
 """
-import hashlib
 import json
 import os
 import subprocess
@@ -20,12 +16,10 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PINS = os.path.join(ROOT, "parso-plan-lab", "pins")
 TARGET = os.path.join(ROOT, "target", "pins")
-FORMATS = ["json", "xml", "toml", "msgpack", "cbor", "bson", "der", "protobuf", "http", "nix"]
 
 
-def cargo(args, env=None, target="spans"):
-    # A target directory each: the two build under different flags.
-    env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(TARGET, target), **(env or {}))
+def cargo(args):
+    env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(TARGET, "spans"))
     return subprocess.run(["cargo", *args], cwd=ROOT, env=env, capture_output=True, text=True)
 
 
@@ -53,30 +47,11 @@ def spans():
     return "".join(line + "\n" for line in sorted(seen))
 
 
-def dumps():
-    out = []
-    os.makedirs(os.path.join(TARGET, "dumps"), exist_ok=True)
-    for name in FORMATS:
-        crate = f"parso-{name}"
-        cargo(["clean", "-q", "-p", crate], target="build")
-        # Warnings off, so that what is left of stderr is the macros' own.
-        run = cargo(["check", "-q", "-p", crate], env={"PARSO_DUMP": "1", "RUSTFLAGS": "-C target-cpu=native -A warnings"},
-                    target="build")
-        if run.returncode != 0:
-            sys.exit(f"{crate} does not build:\n{run.stderr[-2000:]}")
-        text = run.stderr
-        with open(os.path.join(TARGET, "dumps", f"{name}.txt"), "w") as f:
-            f.write(text)
-        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
-        out.append(f"{crate} {len(text.splitlines())} lines {len(text)} bytes {digest}\n")
-    return "".join(out)
-
-
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("spans", "dumps"):
+    if len(sys.argv) < 2 or sys.argv[1] != "spans":
         sys.exit(__doc__)
     which = sys.argv[1]
-    seen = spans() if which == "spans" else dumps()
+    seen = spans()
     path = os.path.join(PINS, f"{which}.txt")
     if "--bless" in sys.argv:
         os.makedirs(PINS, exist_ok=True)

@@ -3801,10 +3801,18 @@ End    ::= "\""
         }
     }
 
+    /// The size and digest of each expansion in a library crate's
+    /// sources: what a user of the crate compiles. A test's, a bench's
+    /// or the lab's is held by what it runs.
     fn held(golden: &str, nix: bool) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let library = |file: &Path| {
+            let path = file.strip_prefix(root).unwrap();
+            let crate_name = path.iter().next().unwrap().to_string_lossy();
+            path.parent().is_some_and(|dir| dir.ends_with("src")) && !["parso-plan-lab", "parso-facade-check"].contains(&&*crate_name)
+        };
         let mut lines = String::new();
-        for file in sources(root, nix) {
+        for file in sources(root, nix).into_iter().filter(|file| library(file)) {
             let text = std::fs::read_to_string(&file).unwrap();
             let Ok(tokens) = text.parse::<TokenStream2>() else { continue };
             let mut found = Vec::new();
