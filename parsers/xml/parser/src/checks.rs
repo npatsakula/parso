@@ -43,21 +43,24 @@ pub(crate) fn mismatched(open: &str, found: &str) -> ErrorKind {
     }
 }
 
-/// The names of one tag's attributes read so far, kept as a set once
-/// there are more of them than a walk of them is quick for, and made
-/// only then.
-#[derive(Default)]
-pub(crate) struct Seen<'a>(Option<std::collections::HashSet<&'a str>>);
+/// How many of a tag's first names each name is looked for among as it
+/// is read: a few, compared as they are, at no cost to a tag of few.
+pub(crate) const FIRST: usize = 16;
 
-impl<'a> Seen<'a> {
-    /// Whether `name` is one of `before`, the `count` names before it
-    /// in its tag.
-    pub(crate) fn repeats(&mut self, mut before: impl Iterator<Item = &'a str>, count: usize, name: &'a str) -> bool {
-        if count < 16 {
-            return before.any(|b| b == name);
-        }
-        !self.0.get_or_insert_with(|| before.collect()).insert(name)
-    }
+/// Whether `name`, read after `before`, is one of the first [`FIRST`]
+/// of them.
+#[inline(always)]
+pub(crate) fn among_first(before: &[crate::Attr<'_>], name: &str) -> bool {
+    before[..before.len().min(FIRST)].iter().any(|a| a.name == name)
+}
+
+/// Of a tag of more than [`FIRST`] names, none of which is one of the
+/// first before it, the first past them that is one past them before
+/// it: looked for once the tag is read, by a set.
+#[cold]
+pub(crate) fn repeated_late<'n>(names: impl Iterator<Item = &'n str>) -> Option<(usize, &'n str)> {
+    let mut seen = std::collections::HashSet::new();
+    names.enumerate().skip(FIRST).find(|(_, name)| !seen.insert(*name))
 }
 
 /// An attribute named twice in one tag.
@@ -123,10 +126,18 @@ pub(crate) fn check_names(
             let [Ast::Terminal(XmlTok::Name(a)), attrs, close] = &children[..] else {
                 return Err(Error::custom("malformed element"));
             };
-            // The walk's own finding: the first name that was seen before.
-            let mut seen = Seen::default();
+            // The walks' own finding: the first name that is one of the
+            // first names before it, or else the first past those that is
+            // one past them before it.
+            let mut count = 0;
             for (i, name) in attr_names(attrs).enumerate() {
-                if seen.repeats(attr_names(attrs).take(i), i, name) {
+                if attr_names(attrs).take(i.min(FIRST)).any(|b| b == name) {
+                    return Err(Error::new(duplicate(name)));
+                }
+                count = i + 1;
+            }
+            if count > FIRST {
+                if let Some((_, name)) = repeated_late(attr_names(attrs)) {
                     return Err(Error::new(duplicate(name)));
                 }
             }

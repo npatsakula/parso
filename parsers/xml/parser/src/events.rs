@@ -284,7 +284,7 @@ impl<'a> Events<'a> {
                 Ok(st::Choice_attrs::cons(attr)) => {
                     let (s, (_, eq)) = accept!(self, attr.enter().only(), t);
                     let attr_name = self.text(s);
-                    if attrs.iter().any(|a| a.name == attr_name) {
+                    if checks::among_first(&attrs, attr_name) {
                         return Err(Error::at(s.start, checks::duplicate(attr_name)));
                     }
                     let (_, value) = accept!(self, eq, self.next_token()?);
@@ -309,6 +309,12 @@ impl<'a> Events<'a> {
                 Err(refused) => return Err(self.refused(refused.words, t)),
             }
         };
+        if attrs.len() > checks::FIRST {
+            if let Some((_, name)) = checks::repeated_late(attrs.iter().map(|a| a.name)) {
+                let at = name.as_ptr() as usize - self.input.as_ptr() as usize;
+                return Err(Error::at(at, checks::duplicate(name)));
+            }
+        }
         let self_closing = open.is_none();
         if let Some(open) = open {
             self.depth += 1;

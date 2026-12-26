@@ -356,7 +356,7 @@ impl StreamEvents {
                 Ok(st::Choice_attrs::cons(attr)) => {
                     let (t, (_, eq)) = accept!(self, attr.enter().only(), t, window, base);
                     let aname = wstr(window, base, t.start, t.end)?;
-                    if attrs.iter().any(|a| a.name == aname) {
+                    if checks::among_first(&attrs, aname) {
                         return Err(Halt::Err(Error::at(t.start as usize, checks::duplicate(aname))));
                     }
                     let (_, value) = accept!(self, eq, self.fetch(window, base, last)?, window, base);
@@ -382,6 +382,12 @@ impl StreamEvents {
                 Err(refused) => return Err(self.refused(refused.words, t, window, base)),
             }
         };
+        if attrs.len() > checks::FIRST {
+            if let Some((_, name)) = checks::repeated_late(attrs.iter().map(|a| a.name)) {
+                let at = base + (name.as_ptr() as usize - window.as_ptr() as usize) as u64;
+                return Err(Halt::Err(Error::at(at as usize, checks::duplicate(name))));
+            }
+        }
         self.seen_root = true;
         let self_closing = open.is_none();
         // The place inside the element isn't kept: this walk is copied

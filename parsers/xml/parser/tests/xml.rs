@@ -1292,3 +1292,22 @@ proptest::proptest! {
         }
     }
 }
+
+/// A tag of 160,000 attributes is read by both walks in time linear in
+/// them, each name looked for among those before it in a set past the
+/// sixteenth, and one named again at the end is refused.
+#[test]
+fn many_attributes_are_read_in_linear_time() {
+    let xml = Xml::new();
+    let attrs: String = (0..160_000).map(|i| format!(" a{i}='1'")).collect();
+    let doc = format!("<r{attrs}/>");
+    let again = format!("<r{attrs} a159999='2'/>");
+    let t = std::time::Instant::now();
+    assert_eq!(resident_all(&xml, &doc).unwrap().len(), 1);
+    assert_eq!(read_all(xml.events_reader(doc.as_bytes())).unwrap().len(), 1);
+    let (resident, streamed) = (resident_all(&xml, &again).unwrap_err(), read_all(xml.events_reader(again.as_bytes())).unwrap_err());
+    assert!(resident.to_string().contains("a159999"), "{resident}");
+    assert_eq!(resident.to_string(), streamed.to_string());
+    assert_eq!(resident.offset(), Some(again.rfind("a159999").unwrap()));
+    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+}
