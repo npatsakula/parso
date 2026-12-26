@@ -64,7 +64,8 @@
 //!   [`Timestamp`] the spec's, type -1, in the narrowest of its three
 //!   widths, and a `SystemTime` reads and writes as one. A newtype of
 //!   bytes under `#[msgpack(ext = 7)]` (or `#[parso(ext = 7)]`, which
-//!   the other formats' derives do not know) is an extension of its type:
+//!   the other formats' derives pass over, the newtype being its bytes
+//!   there) is an extension of its type:
 //!
 //! ```
 //! use parso_msgpack::{ReadMsgpack, WriteMsgpack};

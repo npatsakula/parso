@@ -34,6 +34,14 @@
 //!
 //! A key that is no attribute here, or one in the wrong place, is a
 //! compile error under the attribute that says it.
+//!
+//! A shared key that says how a value is encoded in one format alone
+//! (`ext = 7`, MessagePack's extension type of a newtype of bytes) is
+//! passed over by the other formats' derives where `#[parso(...)]` says
+//! it, so that one type derives every format from one attribute, and is
+//! an error in another format's own namespace (`#[json(ext = 7)]`). Every
+//! other key says what is read or written, and a derive that cannot do
+//! what it says refuses it.
 
 use crate::names::{convert_case, parse_case, Case};
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -372,7 +380,24 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("bytes", &[Place::Field], Kind::Flag),
     ("index", &[Place::Variant], Kind::Int),
     ("other", &[Place::Variant], Kind::Flag),
+    ("ext", &[Place::Container], Kind::Int),
 ];
+
+/// The shared keys that say how a value is encoded in one format alone,
+/// and that format: in `#[parso(...)]` another format's derive passes
+/// them over, the value being its own there (a newtype of bytes is its
+/// bytes); in another format's own namespace they are an error, said
+/// where nothing would read them.
+///
+/// Every other shared key says what is read or written, and a format
+/// that cannot do what it says refuses it: one dropped in silence would
+/// have two formats of one type disagree on its data.
+const ONE_FORMATS: &[(&str, Fmt)] = &[("ext", Fmt::Msgpack)];
+
+/// The format whose alone `key` is, where it is one of [`ONE_FORMATS`].
+fn one_format(key: &str) -> Option<Fmt> {
+    ONE_FORMATS.iter().find(|(k, _)| *k == key).map(|&(_, f)| f)
+}
 
 /// A key a format's derive reads in its own namespace beside these:
 /// XML's `attr`, `text`; DER's `explicit = 0`. Its value, where it has
@@ -437,6 +462,8 @@ pub fn said(attrs: &[syn::Attribute], fmt: Fmt, place: Place, own: &[OwnKey]) ->
             Ok(out)
         };
         let parsed = parser.parse2(list.tokens.clone())?;
+        // Another format's key in the shared namespace is passed over.
+        let parsed = parsed.into_iter().filter(|s| one_format(&s.key).is_none_or(|f| f == fmt));
         if ns { mine.extend(parsed) } else { shared.extend(parsed) }
     }
     shared.extend(mine);
@@ -473,7 +500,17 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
             format!("`{name}` is no attribute of {} here{near}; it may be one of: {}", place.shown(), known.join(", ")),
         ));
     };
-    let _ = fmt;
+    if ns && let Some(theirs) = one_format(&name).filter(|&f| f != fmt) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` is {}'s alone; `#[{}(...)]` has no such key: say it in `#[{}(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over",
+                theirs.shown(),
+                fmt.ns(),
+                theirs.ns()
+            ),
+        ));
+    }
     if !places.contains(&place) {
         return Err(misplaced(&name, span, place, places));
     }
@@ -936,6 +973,9 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 c.spans.array = Some(s.span)
             }
             "allow_undecided" => c.allow_undecided = true,
+            // MessagePack's derive takes a newtype under `ext` before it
+            // comes here; said with other keys, it is that derive's to refuse.
+            "ext" => {}
             _ => c.extras.0.push(Extra {
                 key: s.key,
                 value: match s.value {
@@ -1224,6 +1264,20 @@ mod tests {
             let got = refusal(src, Fmt::Toml);
             assert!(got.contains(want), "{src}: {got}");
         }
+    }
+
+    /// `ext` is MessagePack's: passed over in `#[parso(...)]` by every
+    /// other format, refused in another format's own namespace.
+    #[test]
+    fn a_key_of_one_format_is_passed_over_by_the_others() {
+        for fmt in [Fmt::Json, Fmt::Toml, Fmt::Cbor, Fmt::Bson, Fmt::Xml, Fmt::Der, Fmt::Proto] {
+            parsed("#[parso(ext = 7)] struct S(Vec<u8>);", fmt);
+        }
+        assert_eq!(
+            refusal("#[json(ext = 7)] struct S(Vec<u8>);", Fmt::Json),
+            "`ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over"
+        );
+        assert!(refusal("struct S { #[parso(ext = 7)] a: u8 }", Fmt::Json).starts_with("`ext` goes on a struct or an enum"));
     }
 
     #[test]

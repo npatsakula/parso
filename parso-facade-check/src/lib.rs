@@ -248,6 +248,33 @@ mod derive_tests {
 /// assert_eq!((s.port, s.db.host.as_str()), (8080, "h"));
 /// ```
 ///
+/// A key of one format's encoding alone, `ext`, said once in the shared
+/// namespace: MessagePack's derive reads the newtype as an extension of
+/// type 7, and the other formats' pass it over, the newtype being its
+/// bytes there:
+///
+/// ```
+/// #[derive(parso::json::ReadJson, parso::json::WriteJson, parso::msgpack::ReadMsgpack, parso::msgpack::WriteMsgpack,
+///          parso::cbor::ReadCbor, parso::cbor::WriteCbor, Debug, PartialEq)]
+/// #[parso(ext = 7)]
+/// struct Point(Vec<u8>);
+///
+/// let p = Point(vec![1, 2]);
+/// assert_eq!(parso::msgpack::write(&p).unwrap(), [0xD5, 7, 1, 2]);
+/// assert_eq!(parso::cbor::write(&p).unwrap(), [0x42, 1, 2]);
+/// assert_eq!(parso::json::write(&p).unwrap(), "[1,2]");
+/// assert_eq!(parso::msgpack::read::<Point>(&[0xD5, 7, 1, 2]).unwrap(), p);
+/// ```
+///
+/// In another format's own namespace it is refused, nothing there
+/// reading it:
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// #[json(ext = 7)]
+/// struct Point(Vec<u8>);
+/// ```
+///
 /// TOML has no null, so a `None` cannot be kept:
 ///
 /// ```compile_fail

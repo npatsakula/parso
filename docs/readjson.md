@@ -255,6 +255,16 @@ format's own winning. A derive ignores the other formats' namespaces;
 a key it does not read, or one said where it does not go, is a compile
 error at the key, with the nearest known key offered.
 
+Every derive accepts every shared key, and a key that has no meaning in
+a format is decided by what it says. One that says how a value is
+encoded in one format alone (`ext`, MessagePack's) is passed over by the
+others in `#[parso(...)]`, so one type derives every format from one
+attribute, and is an error in another format's own namespace
+(`#[json(ext = 7)]`), where nothing would read it. One that says what is
+read or written (`flatten`, `keep_none`, `rest`, ...) is an error in a
+format that cannot do it, as the table says: dropped in silence, it would
+have two formats of one type disagree on the data.
+
 | key | on | what it does | formats |
 |---|---|---|---|
 | `name = "…"` | field, variant | the name read and written, before every convention | all; XML's element or attribute name |
@@ -282,6 +292,7 @@ error at the key, with the nearest known key offered.
 | `untagged` | enum | the payload alone; read by trying the variants in order | map formats |
 | `allow_undecided` | enum | JSON's untagged ambiguity gate let be | JSON |
 | `index = n` | variant | an integer name of the variant | MessagePack, CBOR |
+| `ext = n` | newtype of bytes | an extension of type `n`, -128 to 127, said alone | MessagePack; passed over by the others |
 | `other` | variant | a unit variant read for a name no variant has | map formats |
 | `#[xml(attr)]`, `#[xml(text)]` | field | an attribute; the element's own text | XML |
 | `#[der(explicit = n)]`, `#[der(implicit = n)]` | field, variant | `[n] EXPLICIT`, `[n] IMPLICIT` | DER |
