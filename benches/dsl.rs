@@ -201,6 +201,9 @@ fn bench_dsl(c: &mut Criterion) {
     group.bench_function("strs/tables", |b| {
         b.iter(|| str_tables.lex_str(black_box(&str_text)).unwrap())
     });
+    group.bench_function("strs/structural", |b| {
+        b.iter(|| strs::structural(black_box(&str_text)).unwrap())
+    });
 
     // The Staged template: number-heavy documents.
     let num_text = num_doc(6_000); // ~50 KB, mostly numeric

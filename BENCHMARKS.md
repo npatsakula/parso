@@ -58,11 +58,28 @@ measured against a fresh denominator, not 1.43×. The
 honest ceiling of the approach: LLVM scalarizes find-first loops
 outside its idiom recognizer — zero `vpcmpeqb` in the binary — so
 friendly code plus native flags captures the branchless-scalar win
-but not the vector leap; explicit SIMD (`fearless_simd`) remains the
-only path to `vpcmpeqb` today, and the `if`-shaped mask build
+but not the vector leap; explicit SIMD was then measured and refused —
+see below — and the `if`-shaped mask build
 measured 2× *slower* than SWAR when unvectorized, which is why the
 portable path stays SWAR and the mask form is avx2-gated. A nums
 "regression" under native (89 → 102 µs) re-measured as drift.
+
+`fearless_simd` itself was then wired end-to-end (opt-in feature
+threaded through facade and core, the scan generic over the backend
+with one dispatch per document, genuinely vectorized — 142
+`vpcmpeqb` in the binary) and **measured a loss**: 591 µs against
+519 for the branchless-scalar emission on the json document, quiet
+machine, back-to-back, and a wash on the long-string corpus —
+vectorizing the string-body skip inside a branchy token loop attacks
+a component worth ~10% of the pass while the generic-backend
+codegen gives the rest back. Rejected and reverted per the bar set
+before the experiment. The door to vectors is not per-token loops
+but the branch-free reformulation: classify every byte into
+bitmasks with no early exit anywhere (the one shape autovec takes),
+derive string spans from quote parity alone (the close is where
+parity returns to zero — no per-byte needle scan at all), compact
+once per token, and scan only number/keyword extents at compaction.
+That design is the named next experiment.
 
 The structural template is now in the `lexer!` macro itself, emitted
 as code: any grammar whose tokens are all literal/delimited/staged/
