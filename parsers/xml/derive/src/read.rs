@@ -207,7 +207,8 @@ fn expand_struct(
         }
     }
     // What the names cannot say: a variant's tag that another field reads,
-    // checked once the types are known, at the later field.
+    // checked once the types are known, at the later field — the refusal
+    // `children_meet` builds, naming the two fields and the element.
     let sets = children.iter().map(|c| {
         let (ty, tag) = (&c.ty, &c.tag);
         let read = match &c.as_pair {
@@ -218,8 +219,8 @@ fn expand_struct(
     });
     let meets = children.iter().enumerate().skip(1).map(|(i, c)| {
         quote::quote_spanned! { c.field.span()=>
-            if let ::core::option::Option::Some(#i) = #krate::__private::children_meet(__SETS.split_at(#i + 1).0) {
-                ::core::panic!("an element this field reads is read by a field before it too, which would take its value")
+            if let ::core::option::Option::Some((#i, __m)) = #krate::__private::children_meet(__SETS.split_at(#i + 1).0) {
+                ::core::panic!("{}", __m.as_str())
             }
         }
     });

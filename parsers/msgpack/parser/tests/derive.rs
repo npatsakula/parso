@@ -798,3 +798,75 @@ fn an_untagged_pair_of_disjoint_text_adapters_is_told_apart_by_what_they_read() 
     // A text no variant reads is refused as one that none of them does.
     assert_eq!(refusal::<Word>(&[0xa1, b'c']), "expected a value of one of `Word`'s variants, found one that none of them reads at byte 0");
 }
+
+/// A unit-variant enum's text is its names: `Keyword`'s `Read::TEXT`
+/// is the trie of `auto` and `break`, exact, the derive emitting it — so
+/// beside a text adapter's language, a number and `px`, the untagged
+/// pair is told apart by name, where the keyword's text being every
+/// text's (the trait's default, `Lang::ANY`) the parent refused it,
+/// `may both read "0px"`. The enum compiles with no `allow_undecided` and
+/// round trips, the earlier variant's read refusing `12px`; a text
+/// neither reads is refused as one that none of them does.
+#[test]
+fn an_untagged_pair_of_a_unit_variant_enum_and_a_text_adapter_is_told_apart_by_name() {
+    use parso_format::lang::Lang;
+    use parso_msgpack::{Text, TextAdapter};
+
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(rename_all = "lowercase")]
+    enum Keyword {
+        Auto,
+        Break,
+    }
+    let text = <Keyword as Read<'_, Msgpack>>::TEXT;
+    assert!(text.exact && text.has("auto") && text.has("break") && !text.has("12px") && !text.has(""));
+
+    /// A number and `px`, and no more: the tables a `Lang` holds, by
+    /// hand — five states (one dead), the digit, `p` and `x` as classes.
+    const PX: Lang = {
+        const fn px() -> ([u8; 256], [u16; 20], [bool; 5]) {
+            let mut classes = [0u8; 256];
+            let mut d = b'0';
+            while d <= b'9' {
+                classes[d as usize] = 1;
+                d += 1;
+            }
+            classes[b'p' as usize] = 2;
+            classes[b'x' as usize] = 3;
+            let mut trans = [0u16; 20];
+            trans[4 + 1] = 2;
+            trans[8 + 1] = 2;
+            trans[8 + 2] = 3;
+            trans[12 + 3] = 4;
+            let mut accept = [false; 5];
+            accept[4] = true;
+            (classes, trans, accept)
+        }
+        const T: ([u8; 256], [u16; 20], [bool; 5]) = px();
+        Lang { classes: &T.0, trans: &T.1, width: 4, accept: &T.2, exact: true }
+    };
+
+    /// A number and `px`: the language by hand, a number taken of its
+    /// text before `px`, the text written back.
+    struct Px;
+    impl TextAdapter<u32> for Px {
+        const LANG: Lang = PX;
+        fn parse(text: &str) -> Result<u32, parso_msgpack::Error> {
+            text.strip_suffix("px").and_then(|n| n.parse().ok()).ok_or_else(|| parso_msgpack::Error::custom("a number and `px`"))
+        }
+        fn show(v: &u32) -> impl std::fmt::Display {
+            format!("{v}px")
+        }
+    }
+
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(untagged)]
+    enum Value {
+        Auto(Keyword),
+        Size(#[parso(as = Text<Px>)] u32),
+    }
+    let values = vec![Value::Auto(Keyword::Auto), Value::Size(12)];
+    let bytes = write(&values).unwrap();
+    assert_eq!(read::<Vec<Value>>(&bytes).unwrap(), values);
+    assert_eq!(refusal::<Value>(b"12em"), "expected a value of one of `Value`'s variants, found one that none of them reads at byte 0");
+}

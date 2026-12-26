@@ -22,6 +22,7 @@
 
 use crate::events::{attr_at, content_at, verbatim_at};
 use crate::{Attr, Error, ErrorKind, Event, Events, Found};
+use parso_format::lang::Message;
 use parso_format::{Got, TextAdapter, TextAt};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -469,10 +470,14 @@ pub fn tag_of<'p, T: ReadXml>(name: &str, place: &'p str) -> Option<&'p str> {
 }
 
 /// The first child field an element could be read as along with one
-/// before it, by its index: each field's set is its type's
+/// before it, by its index, with the refusal of it: the two fields in
+/// their order and the element both read — "`a` and `b` both read the
+/// element `<item>`: a field before this one reads it too, and would
+/// take its value" — as a [`Message`], built without a heap for the
+/// `const` that says it. Each field's set is its type's
 /// [`ReadXml::TAGS`], or else its name. A derived struct refuses, at
 /// compile time, the field this names.
-pub const fn children_meet(sets: &[(&str, Option<&[&str]>)]) -> Option<usize> {
+pub const fn children_meet(sets: &[(&str, Option<&[&str]>)]) -> Option<(usize, Message)> {
     const fn same(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
         if a.len() != b.len() {
@@ -504,7 +509,15 @@ pub const fn children_meet(sets: &[(&str, Option<&[&str]>)]) -> Option<usize> {
                 let mut j = 0;
                 while j < theirs.len() {
                     if same(mine[i], theirs[j]) {
-                        return Some(at);
+                        let m = Message::new()
+                            .text("`")
+                            .text(sets[before].0)
+                            .text("` and `")
+                            .text(sets[at].0)
+                            .text("` both read the element `<")
+                            .text(mine[i])
+                            .text(">`: a field before this one reads it too, and would take its value");
+                        return Some((at, m));
                     }
                     j += 1;
                 }

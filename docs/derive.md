@@ -243,7 +243,12 @@ the name, to its content. These attributes change that:
   enum says `allow_undecided`. A generic enum's pair holds its
   parameters' kinds, so the check is made where the parameters are
   known: a generic enum is checked under `cargo build` alone, `cargo
-  check` not monomorphizing it.
+  check` not monomorphizing it. Where the text kind is all a pair
+  shares, the language of text each reads tells it apart, or refuses
+  it saying the text both read (`` `At` and `Loose` both read "…" ``):
+  a `Text<P>` adapter's `LANG`, and an enum of unit variants alone its
+  names and aliases, exactly — a keyword beside a length in pixels is
+  told apart by name.
 - `other` on a unit variant: any name no variant has reads as it.
   Without one, such a name is an error that names the enum and the
   variant nearest, or else every variant: ``unknown variant `Nope` of

@@ -70,6 +70,14 @@ external bson true 3472 bytes 16fd8fa60e763c5e
 external bson false 1526 bytes edd97530c9319124
 external toml true 3472 bytes cd7dcbbfeadbff6a
 external toml false 1526 bytes d8fa2ec1c4a0d09a
+names msgpack true 17762 bytes 72e9a26a8bd226c1
+names msgpack false 627 bytes f9c08d1eb32018ec
+names cbor true 17699 bytes 2470caf942e621a7
+names cbor false 597 bytes 78797c37e6a6bbe2
+names bson true 17699 bytes a8265c8dfb17e129
+names bson false 597 bytes c92df37254df2976
+names toml true 17699 bytes 84849dc5cb449557
+names toml false 597 bytes b3b7772a658e1b0e
 tag msgpack true 15883 bytes 79c4b0c4e7d9f5cb
 tag msgpack false 7393 bytes eb901fb41200e857
 tag cbor true 15457 bytes 07cd697358e59271

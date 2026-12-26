@@ -9,7 +9,10 @@
 //! precedent). What a type reads by its own `Read` is every text,
 //! `Lang::ANY` a superset, so a `String` beside an adapter says `may
 //! both read`; two languages of more pairs of states than the walk's
-//! cap says they are too large to compare.
+//! cap says they are too large to compare. A unit-variant enum's text
+//! is its names, its `Read::TEXT` the trie of them, exact: beside an
+//! adapter whose language holds one of them the pair says `both read`
+//! the name.
 //!
 //! The languages are `lang;`'s — real ones, emitted of the parsers the
 //! adapters parse by — but for the too-large pair, two counting
@@ -177,6 +180,57 @@ impl TextAdapter<u64> for BigB {
 enum TooLarge {
     A(#[parso(as = Text<BigA>)] u64),
     B(#[parso(as = Text<BigB>)] u64),
+}
+
+// A keyword, read as its name: a unit-variant enum's text is its names,
+// its `Read::TEXT` the trie of `auto` and `break`, exact.
+#[derive(ReadMsgpack)]
+#[parso(rename_all = "lowercase")]
+enum Keyword {
+    Auto,
+    Break,
+}
+
+// A width's text: `auto`, or a number and `px` — `auto` a name of
+// `Keyword`'s, inside this language.
+parso::parser! {
+    fit {
+        ws   = [' '];
+        Num  = ['0'..='9']+;
+        Auto = "auto";
+        Px   = "px";
+        lang;
+        start fit;
+        rule fit {
+            Auto = "auto",
+            Num Px = "px",
+        }
+    }
+}
+
+/// The adapter `Size`'s field is read through: the parser's language,
+/// its parse of the text, the text itself shown back.
+struct FitP;
+
+impl TextAdapter<String> for FitP {
+    const LANG: Lang = fit::LANG;
+    fn parse(text: &str) -> Result<String, parso::error::Error> {
+        fit::parse(text)?;
+        Ok(text.to_owned())
+    }
+    fn show(v: &String) -> impl std::fmt::Display {
+        v
+    }
+}
+
+// `Auto` and `Size` both read "auto": the keyword's name is inside the
+// adapter's language, two exact languages sharing a text, so the second
+// stage refuses the pair at each variant.
+#[derive(ReadMsgpack)]
+#[parso(untagged)]
+enum NameInside {
+    Auto(Keyword),
+    Size(#[parso(as = Text<FitP>)] String),
 }
 
 fn main() {}

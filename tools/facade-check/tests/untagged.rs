@@ -11,8 +11,10 @@
 //! float kind, and the kinds say of each only what it reads. Where
 //! the text kind is all a pair shares, the second stage holds it: the
 //! language of text each leaf reads — a `Text<P>` adapter's, its `P`
-//! a `TextAdapter` whose `LANG` is `lang;` in a `parser!` — walked
-//! against the other's, two disjoint ones telling the pair apart.
+//! a `TextAdapter` whose `LANG` is `lang;` in a `parser!`, and an enum
+//! of unit variants alone its names, the trie of them the derive emits
+//! — walked against the other's, two disjoint ones telling the pair
+//! apart.
 
 use parso::error::ErrorKind;
 use parso::format::Text;
@@ -159,6 +161,25 @@ records! {
         At(#[parso(as = Text<StampP>)] Stamp),
         Addr(#[parso(as = Text<V4P>)] V4),
     }
+
+    /// A keyword, read as its name: a unit-variant enum's text is its
+    /// names, its `Read::TEXT` the trie of `auto` and `break`, exact.
+    #[parso(rename_all = "lowercase")]
+    enum Keyword {
+        Auto,
+        Break,
+    }
+
+    /// A keyword beside a length read through its text adapter: the text
+    /// kind is all the pair shares, and the names' trie and `Px`'s
+    /// language share no text, so the second stage tells the pair apart
+    /// by name — where the keyword's text being every text's, the
+    /// trait's default, refused the pair.
+    #[parso(untagged)]
+    enum Value {
+        Auto(Keyword),
+        Size(#[parso(as = Text<Px>)] u32),
+    }
 }
 
 // The languages the adapters name, as `lang;` says of each parser: a
@@ -228,6 +249,46 @@ impl parso::format::TextAdapter<V4> for V4P {
     }
     fn show(v: &V4) -> impl std::fmt::Display {
         v.0.as_str()
+    }
+}
+
+/// A number and `px`, and no more — a length's text — as the tables a
+/// `Lang` holds, built by hand: five states (one dead), four byte
+/// classes, the digit, `p` and `x`.
+const PX: Lang = {
+    const fn px() -> ([u8; 256], [u16; 20], [bool; 5]) {
+        let mut classes = [0u8; 256];
+        let mut d = b'0';
+        while d <= b'9' {
+            classes[d as usize] = 1;
+            d += 1;
+        }
+        classes[b'p' as usize] = 2;
+        classes[b'x' as usize] = 3;
+        let mut trans = [0u16; 20];
+        trans[4 + 1] = 2;
+        trans[8 + 1] = 2;
+        trans[8 + 2] = 3;
+        trans[12 + 3] = 4;
+        let mut accept = [false; 5];
+        accept[4] = true;
+        (classes, trans, accept)
+    }
+    const T: ([u8; 256], [u16; 20], [bool; 5]) = px();
+    Lang { classes: &T.0, trans: &T.1, width: 4, accept: &T.2, exact: true }
+};
+
+/// The adapter `Size`'s field is read through: the language by hand, a
+/// number taken of its text before `px`, the text written back.
+struct Px;
+
+impl parso::format::TextAdapter<u32> for Px {
+    const LANG: Lang = PX;
+    fn parse(text: &str) -> Result<u32, parso::error::Error> {
+        text.strip_suffix("px").and_then(|n| n.parse().ok()).ok_or_else(|| parso::error::Error::custom("a number and `px`"))
+    }
+    fn show(v: &u32) -> impl std::fmt::Display {
+        format!("{v}px")
     }
 }
 
@@ -351,6 +412,33 @@ fn two_disjoint_text_adapters_round_trip_in_every_record_format() {
     assert_eq!(parso::bson::read::<Wrap<When>>(&made).unwrap().vs, whens, "bson");
     let made = parso::toml::write(&Wrap { vs: whens.clone() }).unwrap();
     assert_eq!(parso::toml::read::<Wrap<When>>(&made).unwrap().vs, whens, "toml");
+}
+
+/// A unit-variant enum's text is its names: `Keyword`'s `Read::TEXT`
+/// is the trie of `auto` and `break`, exact — none of `12px` in it — so
+/// beside a text adapter's language, `Px`'s, the pair is told apart by
+/// name with no `allow_undecided`. The parent refused it, `Auto` and
+/// `Size` may both read "0px" (the keyword's text being every text's,
+/// the trait's default). Every record format round trips both, the earlier
+/// variant's read refusing `12px` and the read moving on to `Size`.
+#[test]
+fn a_unit_variant_enum_s_names_tell_it_apart_from_a_text_adapter() {
+    use parso::msgpack::{Msgpack, Read};
+
+    let text = <Keyword as Read<'_, Msgpack>>::TEXT;
+    assert!(text.exact && text.has("auto") && text.has("break") && !text.has("12px") && !text.has(""), "the names, and no more: exact {} auto {} break {} 12px {} empty {} states {} width {}", text.exact, text.has("auto"), text.has("break"), text.has("12px"), text.has(""), text.states(), text.width);
+    let values = vec![Value::Auto(Keyword::Auto), Value::Size(12)];
+    let made = parso::msgpack::write(&values).unwrap();
+    assert_eq!(parso::msgpack::read::<Vec<Value>>(&made).unwrap(), values, "msgpack");
+    let made = parso::cbor::write(&values).unwrap();
+    assert_eq!(parso::cbor::read::<Vec<Value>>(&made).unwrap(), values, "cbor");
+    let made = parso::bson::write(&Wrap { vs: values.clone() }).unwrap();
+    assert_eq!(parso::bson::read::<Wrap<Value>>(&made).unwrap().vs, values, "bson");
+    let made = parso::toml::write(&Wrap { vs: values.clone() }).unwrap();
+    assert_eq!(parso::toml::read::<Wrap<Value>>(&made).unwrap().vs, values, "toml");
+    // A text neither reads: no name, and no length in pixels.
+    let e = parso::msgpack::read::<Value>(b"12em").unwrap_err();
+    assert_eq!(e.to_string(), "expected a value of one of `Value`'s variants, found one that none of them reads at byte 0");
 }
 
 #[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]

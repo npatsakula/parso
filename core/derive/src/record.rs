@@ -36,7 +36,9 @@
 //! `Read::WRITTEN` against `Read::KINDS` — and, where the text kind is
 //! all a pair shares, by `Read::TEXT` against `Read::TEXT`, the
 //! languages of what they read. A name no variant has is
-//! the `other` variant where one is.
+//! the `other` variant where one is. An enum of unit variants alone says
+//! its `Read::TEXT`: the trie of its names and `alias`es, `exact`, so
+//! beside a text adapter's language it is told apart by name.
 //!
 //! What is emitted calls the crate that [`Format`] names, which is to
 //! have, `Marker` being its type that is the format,
@@ -54,8 +56,10 @@
 //! ```
 
 use crate::emit;
-use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Shape, Spec, Tagging, Var};
+use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Repr, Shape, Spec, Tagging, Var};
 use crate::untagged::{Leaf, Pair};
+use parso_core::re::Re;
+use parso_core::LangTables;
 use proc_macro2::{Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote, ToTokens as _};
 use syn::{DeriveInput, Ident};
@@ -133,6 +137,48 @@ struct Gen<'a> {
 /// The local a field's slot is bound to.
 fn slot(i: usize) -> Ident {
     format_ident!("__f{}", i)
+}
+
+/// The language of text a container reads, its `Read::TEXT` where the
+/// type says no less than the trait's every text: an enum of unit
+/// variants alone, read by their names, says its names and `alias`es —
+/// [`names_tables`], a trie of them — and every other type says
+/// nothing, `None`, every text being a superset of what it reads. What
+/// the second stage of an untagged enum's order check walks a leaf of
+/// the type against the other's, so a keyword beside a text adapter is
+/// told apart by name.
+fn names_text(c: &Container, krate: &TokenStream2) -> Option<TokenStream2> {
+    let tables = names_tables(c)?;
+    let (classes, trans, accept) = (&tables.classes[..], &tables.trans[..], &tables.accept[..]);
+    let (n_trans, n_accept, width) = (trans.len(), accept.len(), tables.width);
+    let lang = quote! { #krate::__private::lang };
+    // The rows are consts in the const's own block: a `Lang` is read in
+    // const evaluation — a leaf told apart by what it reads is checked
+    // there — and a constant cannot refer to a static.
+    Some(quote! {
+        const TEXT: #lang::Lang = {
+            const __PARSO_NAMES_CLASSES: [u8; 256] = [#(#classes),*];
+            const __PARSO_NAMES_TRANS: [u16; #n_trans] = [#(#trans),*];
+            const __PARSO_NAMES_ACCEPT: [bool; #n_accept] = [#(#accept),*];
+            #lang::Lang { classes: &__PARSO_NAMES_CLASSES, trans: &__PARSO_NAMES_TRANS, width: #width, accept: &__PARSO_NAMES_ACCEPT, exact: true }
+        };
+    })
+}
+
+/// The trie of an enum of unit variants alone, read by their names: its
+/// names and `alias`es as the tables a `Lang` holds, exactly the texts
+/// it reads — built as `lang;` builds a parser's. `None` for any other
+/// type: an `other` variant reads any name; a type read `from` or
+/// `try_from` another reads what that one reads, its own to say; and a
+/// trie past what the tables address — more states and classes together
+/// than a `u16` transition names — is left unsaid too.
+fn names_tables(c: &Container) -> Option<LangTables> {
+    let Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::External, .. }, .. } = &c.body else { return None };
+    if c.from.is_some() || c.try_from.is_some() || vars.is_empty() || !vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other) {
+        return None;
+    }
+    let names = vars.iter().flat_map(|v| v.read_names()).map(|n| Re::string(n.chars()));
+    LangTables::of(&Re::union_all(names))
 }
 
 impl Gen<'_> {
@@ -656,6 +702,9 @@ impl Gen<'_> {
             false,
         );
         let via = emit::read_via(c, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
+        // The language of text the type reads, where the type says no
+        // less than the trait's every text.
+        let text = names_text(c, krate);
         let body = if let Some(via) = via {
             via
         } else {
@@ -726,6 +775,7 @@ impl Gen<'_> {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
                 const WRITTEN: u16 = #written;
+                #text
                 #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
                 fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                     #vheld
@@ -2136,6 +2186,7 @@ mod tests {
                 },
             ),
             ("external", quote! { enum E { A, B, N(u64), T(u8, bool), V { x: u8 } } }),
+            ("names", quote! { #[parso(rename_all = "kebab-case")] enum E { Auto, #[parso(alias = "quit")] BreakWay, Nothing } }),
             (
                 "tag",
                 quote! {
@@ -2364,6 +2415,56 @@ mod tests {
         let said: String = out.split_whitespace().collect();
         assert!(said.contains("impl<'i,T>G<T>where") && said.contains("#[doc(hidden)]constTOLD_APART"), "the inherent impl carries the parameters: {out}");
         assert!(said.contains("matchSelf::TOLD_APART"), "named in the read: {out}");
+    }
+
+    /// Whether the tables of a `Lang` hold `text`, walked as `Lang::has`
+    /// walks one: from the start, a byte at a time.
+    fn holds(t: &LangTables, text: &str) -> bool {
+        let mut state = 1;
+        for byte in text.bytes() {
+            state = t.trans[state * t.width + t.classes[byte as usize] as usize] as usize;
+        }
+        t.accept[state]
+    }
+
+    /// A unit-variant enum's text is its names: its `Read` impl says
+    /// `const TEXT`, the trie of its names and `alias`es as the tables a
+    /// `Lang` holds, `exact` — the names as `rename_all` spells them —
+    /// and every other type says nothing, the trait's every text. The
+    /// parent said nothing of any enum's names, so an untagged pair of
+    /// one beside a text adapter was refused, `may both read`.
+    #[test]
+    fn a_unit_variant_enum_s_text_is_the_trie_of_its_names() {
+        let src = quote! { #[parso(rename_all = "kebab-case")] enum E { Auto, #[parso(alias = "quit")] BreakWay, Nothing } };
+        let c = parse(src.clone(), &msgpack(), Direction::Read).unwrap();
+        let trie = names_tables(&c).expect("the trie of the names");
+        for name in ["auto", "break-way", "quit", "nothing"] {
+            assert!(holds(&trie, name), "{name}");
+        }
+        for text in ["", "aut", "auto2", "Auto", "break_way", "breakway", "qui"] {
+            assert!(!holds(&trie, text), "{text}");
+        }
+        // The const in the impl, its rows beside it in the const's own block.
+        let out = expand_read(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("constWRITTEN:u16=") && said.contains("constTEXT:::parso_msgpack::__private::lang::Lang={const__PARSO_NAMES_CLASSES:[u8;256]="), "the const beside the kinds: {out}");
+        assert!(said.contains("exact:true}"), "exact: {out}");
+        // Nothing of the names for any other shape: a variant that holds
+        // a value is a map, an `other` reads any name, `repr` and a tag
+        // read no name at all, a struct has none, and a type read
+        // `from` another reads what that one reads.
+        for src in [
+            quote! { enum E { A, N(u64) } },
+            quote! { enum E { A, #[parso(other)] Other } },
+            quote! { #[parso(repr)] enum E { A, B } },
+            quote! { #[parso(untagged)] enum E { A, B } },
+            quote! { #[parso(tag = "t")] enum E { A, B } },
+            quote! { #[parso(from = Under)] enum E { A, B } },
+            quote! { struct S { a: u8 } },
+        ] {
+            let out = expand_read(src, &msgpack()).to_string();
+            assert!(!out.contains("const TEXT"), "no names to say: {out}");
+        }
     }
 
     /// A write's keys are checked as a read's: `WriteFields::KEYS`,
