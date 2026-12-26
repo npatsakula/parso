@@ -1196,7 +1196,7 @@ impl<'a, 'g> Model<'a, 'g> {
                     /// on by one with every shift. The token to give next
                     /// is `kinds[position()]`, or the end of input past
                     /// the last.
-                    #[inline(always)]
+                    #[inline]
                     pub fn position(&self) -> usize {
                         self.lr.position()
                     }
@@ -1205,7 +1205,7 @@ impl<'a, 'g> Model<'a, 'g> {
                     /// it: its start and end in the input, [`new`](Parser::new)'s
                     /// as the caller gave them and [`owned`](Parser::owned)'s
                     /// as the session keeps them. `None` past the last.
-                    #[inline(always)]
+                    #[inline]
                     pub fn span_at(&self, pos: usize) -> ::core::option::Option<(u32, u32)> {
                         self.build.spans.of().get(pos).copied()
                     }
@@ -1760,7 +1760,7 @@ impl<'a, 'g> Model<'a, 'g> {
                 }
 
                 impl<'s> Spans<'s> {
-                    #[inline(always)]
+                    #[inline]
                     fn of(&self) -> &[(u32, u32)] {
                         match self {
                             Spans::Given(spans) => spans,
@@ -1859,7 +1859,7 @@ impl<'a, 'g> Model<'a, 'g> {
 
                 /// Whether a reduction is a positioned action's, whose
                 /// completion a [`Parser`] stops after.
-                #[inline(always)]
+                #[inline]
                 fn __parso_is_action(rule: #runtime::lr::RuleId) -> bool {
                     #is_action
                 }
@@ -1903,6 +1903,8 @@ impl<'a, 'g> Model<'a, 'g> {
 
                 /// The LR tier's error over the tokens it was found in,
                 /// said as the grammar's `parse` says one.
+                #[cold]
+                #[inline(never)]
                 fn __parso_syntax<E>(
                     input: &Text,
                     spans: &[(u32, u32)],

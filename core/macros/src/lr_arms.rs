@@ -277,7 +277,7 @@ pub(super) fn direct_lr(
                 }
             }
         }
-        let inline = (states <= 256 || by_landing.len() <= 2).then(|| quote! { #[inline(always)] });
+        let inline = (by_landing.len() <= 2).then(|| quote! { #[inline] });
         let body = if by_landing.len() == 1 {
             let (landing, _) = by_landing.into_iter().next().unwrap();
             let land = landed(landing, false);
@@ -488,7 +488,7 @@ pub(super) fn direct_lr(
                 /// kept in the cursor, said first by the step after; the
                 /// state it goes on from is on top of the stack, where the
                 /// step put it. A kind no rule names is refused there.
-                #[inline(always)]
+                #[inline]
                 fn __parso_run<R>(cursor: &mut Cursor, stack: &mut ::std::vec::Vec<u32>, kind: u16, reduce: &mut R) -> Outcome
                 where
                     R: Reduce,
@@ -665,7 +665,7 @@ pub(super) fn direct_lr(
                 /// (`__PARSO_EOF` for the end of input), factored through the
                 /// non-generic `__parso_dispatch` table so large grammars stay
                 /// small and compile fast.
-                #[inline(always)]
+                #[inline]
                 fn __parso_run<R>(cursor: &mut Cursor, stack: &mut ::std::vec::Vec<u16>, kind: u16, reduce: &mut R) -> Outcome
                 where
                     R: Reduce,
@@ -733,7 +733,7 @@ pub(super) fn direct_lr(
                 /// [`Parser::advance`] and for the batch fold, which keeps
                 /// the cursor and the stack in hand and gives the token
                 /// itself.
-                #[inline(always)]
+                #[inline]
                 fn __parso_run<R>(cursor: &mut Cursor, stack: &mut ::std::vec::Vec<u16>, kind: u16, reduce: &mut R) -> Outcome
                 where
                     R: Reduce,
@@ -932,7 +932,7 @@ pub(super) fn direct_lr(
             /// Where the parser is: the index, among the tokens it has
             /// been given, of the one it looks at, which moves on by one
             /// with every shift. An error's `pos` is this.
-            #[inline(always)]
+            #[inline]
             pub fn position(&self) -> usize {
                 self.cursor.pos
             }
@@ -962,7 +962,7 @@ pub(super) fn direct_lr(
             /// this panics. Once the parser is finished or has refused, it
             /// takes nothing and says [`Progress::Finished`] or the same
             /// [`Progress::Error`] again.
-            #[inline(always)]
+            #[inline]
             pub fn advance<R>(&mut self, input: Input, reduce: &mut R) -> Progress
             where
                 R: ::core::ops::FnMut(#runtime::lr::RuleId, u32) -> Control,
@@ -1015,7 +1015,7 @@ pub(super) fn direct_lr(
         /// trait so that the batch's adapter is inlined into the walk, as
         /// a closure shim would not be, and each reduction is one call.
         trait Reduce {
-            #[inline(always)]
+            #[inline]
             fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control;
         }
 
@@ -1026,7 +1026,7 @@ pub(super) fn direct_lr(
         where
             R: ::core::ops::FnMut(#runtime::lr::RuleId, u32) + ?::core::marker::Sized,
         {
-            #[inline(always)]
+            #[inline]
             fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control {
                 (**self)(rule, end);
                 Control::Continue
@@ -1041,7 +1041,7 @@ pub(super) fn direct_lr(
         where
             R: ::core::ops::FnMut(#runtime::lr::RuleId, u32) -> Control,
         {
-            #[inline(always)]
+            #[inline]
             fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control {
                 (self.0)(rule, end)
             }
@@ -1049,7 +1049,7 @@ pub(super) fn direct_lr(
 
         /// Says the rules of a landing, each as the walk would; `Some` of
         /// the rest where `reduce` says pause.
-        #[inline(always)]
+        #[inline]
         fn say<R>(rules: &'static [u16], pos: usize, reduce: &mut R) -> ::core::option::Option<&'static [u16]>
         where
             R: Reduce,

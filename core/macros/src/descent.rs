@@ -97,7 +97,7 @@ pub(super) fn choose_fn(
     );
     quote! {
         #[doc = #doc]
-        #[inline(always)]
+        #[inline]
         pub fn #choose(kind: u8) -> ::core::option::Option<Prod> {
             match kind {
                 #(#arms)*
@@ -114,7 +114,7 @@ pub(super) fn choose_fn(
 
         /// The same in words for a message: the rule's `label` where it
         /// has one, and the terminals' own otherwise.
-        #[inline(always)]
+        #[inline]
         pub fn #choose_text() -> &'static str {
             #text
         }
@@ -303,15 +303,16 @@ fn machine(
         quote! { &[#(#terms),*], }
     };
     let cx = Cx { plan, runtime, entry_state: &entry_state, pos_state: &pos_state, done };
-    let run = |r: u32, d: usize, known: Option<u32>| cx.run(r, d, known, Vec::new(), INLINE_READS, INLINE_ARMS);
 
     let mut arms = Vec::new();
     let mut expected: BTreeMap<u16, TokenStream2> = BTreeMap::new();
     for &a in &nts {
         let s = entry_state[&a];
-        let choices = plan.starts(a).into_iter().map(|col| {
+        let starts = plan.starts(a);
+        let each = INLINE_ARMS / starts.len().max(1) as u32;
+        let choices = starts.into_iter().map(|col| {
             let rule = plan.predicted(Nt(a), Col(col)).expect("a start selects a production");
-            let (pat, body) = (cx.pattern(col), run(rule.0 as u32, 0, Some(col)));
+            let (pat, body) = (cx.pattern(col), cx.run(rule.0 as u32, 0, Some(col), Vec::new(), INLINE_READS, each));
             quote! { #pat => { #body } }
         });
         let otherwise = cx.fail(s);
@@ -328,12 +329,12 @@ fn machine(
             // The end of a production, come back to: what is done there,
             // and on to whoever is waiting.
             None => {
-                let then = run(r, d, None);
+                let then = cx.run(r, d, None, Vec::new(), INLINE_READS, INLINE_ARMS);
                 arms.push(quote! { #s => { #then } });
                 expected.insert(s, expected_row(&[]));
             }
             Some(PlanSym::Term(col)) => {
-                let (pat, then, otherwise) = (cx.pattern(col), run(r, d + 1, None), cx.fail(s));
+                let (pat, then, otherwise) = (cx.pattern(col), cx.run(r, d + 1, None, Vec::new(), INLINE_READS, INLINE_ARMS), cx.fail(s));
                 arms.push(quote! {
                     #s => if s.peek_kind() == #pat {
                         s.advance();
@@ -345,7 +346,7 @@ fn machine(
                 expected.insert(s, expected_row(&[col]));
             }
             Some(PlanSym::Nt(b)) => {
-                let then = run(r, d, None);
+                let then = cx.run(r, d, None, Vec::new(), INLINE_READS, INLINE_ARMS);
                 arms.push(quote! { #s => { #then } });
                 expected.insert(s, expected_row(&plan.starts(b)));
             }
@@ -365,7 +366,7 @@ const INLINE_READS: u8 = 2;
 /// reaches it: 49 for JSON's seven values, and 441 for the twenty-one
 /// of MessagePack, which no compiler finishes. Past this a read yields
 /// to the dispatch loop as it does when the reads run out.
-const INLINE_ARMS: u32 = 256;
+const INLINE_ARMS: u32 = 64;
 
 struct Cx<'a, 'g> {
     plan: &'a MacroPlan<'g>,

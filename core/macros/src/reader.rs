@@ -87,7 +87,7 @@ pub(super) fn reader(
         );
         let next = takes.then(|| quote! {
             #[doc = #next_doc]
-            #[inline(always)]
+            #[inline]
             pub fn #next(&mut self, what: &str) -> ::core::result::Result<(Prod, Token), #syntax_error> {
                 let token = self.0.lexer().token();
                 match #choose(self.0.lexer().kind()) {
@@ -101,7 +101,7 @@ pub(super) fn reader(
         });
         quote! {
             #[doc = #peek_doc]
-            #[inline(always)]
+            #[inline]
             pub fn #peek(&self) -> ::core::option::Option<Prod> {
                 #choose(self.0.lexer().kind())
             }
@@ -254,14 +254,14 @@ pub(super) fn reader(
         impl<'i> ::core::ops::Deref for Reader<'i> {
             type Target = #read::Reader<'i, read_lexed::Ahead<'i>>;
 
-            #[inline(always)]
+            #[inline]
             fn deref(&self) -> &Self::Target {
                 &self.0
             }
         }
 
         impl<'i> ::core::ops::DerefMut for Reader<'i> {
-            #[inline(always)]
+            #[inline]
             fn deref_mut(&mut self) -> &mut Self::Target {
                 &mut self.0
             }

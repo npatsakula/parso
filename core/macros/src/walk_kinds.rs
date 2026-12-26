@@ -542,7 +542,7 @@ pub(super) fn emit_walk_kinds(wir: &WalkIr, runtime: &TokenStream2) -> TokenStre
 
     if any_needs_follow {
         fns.push(quote! {
-            #[inline(always)]
+            #[inline]
             fn __wir_in_mask(la: u16, mask: u64) -> bool {
                 let col = if la == __PARSO_EOF { #eof_col } else { __PARSO_COL[la as usize] as usize };
                 col <= #eof_col && ((mask >> col) & 1) != 0
@@ -602,7 +602,7 @@ pub(super) fn emit_walk_kinds(wir: &WalkIr, runtime: &TokenStream2) -> TokenStre
             quote! { #(#pats)|* => { #body } }
         });
         fns.push(quote! {
-            #[inline(always)]
+            #[inline]
             #[allow(dead_code, unused_variables, unreachable_patterns)]
             fn #enter_fn(
                 kinds: &[u8],
@@ -649,7 +649,7 @@ pub(super) fn emit_walk_kinds(wir: &WalkIr, runtime: &TokenStream2) -> TokenStre
                     quote! { _ => return false, }
                 };
                 fns.push(quote! {
-                    #[inline(always)]
+                    #[inline]
                     #[allow(dead_code, unused_variables, unreachable_patterns)]
                     fn #fn_name(
                         kinds: &[u8],
@@ -799,7 +799,6 @@ pub(super) fn emit_walk_kinds(wir: &WalkIr, runtime: &TokenStream2) -> TokenStre
                     )
                 };
                 fns.push(quote! {
-                    #[inline(always)]
                     #[allow(dead_code, unused_variables, unreachable_patterns)]
                     fn #fn_name(
                         kinds: &[u8],

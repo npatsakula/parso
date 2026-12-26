@@ -4,7 +4,7 @@
 //! generator backed by [`parso_core::walk_ir::WalkIr`]:
 //!
 //! - **Batch engine (`__parso_walk_batch`)**: hot state in direct local refs,
-//!   `#[inline(always)]` functions for acyclic NTs, direct left-to-right loops
+//!   `#[inline]` functions for acyclic NTs, direct left-to-right loops
 //!   for `TailLoop` lists and silent rules, local collect-and-unwind loops for
 //!   `CollectLoop`, and a single iterative typed continuation machine per
 //!   `Cyclic` SCC with inline empty-child closing.
@@ -989,7 +989,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             };
             quote! {
-                #[inline(always)]
+                #[inline]
                 fn __parso_mask_has(mask: #follow_ty, k: u8) -> bool {
                     #has_body
                 }
@@ -998,7 +998,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             TokenStream2::new()
         };
         quote! {
-            #[inline(always)]
+            #[inline]
             fn __parso_col_of(k: u8) -> u32 {
                 match k {
                     #(#col_arms)*
@@ -1013,6 +1013,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     fn is_silent_nt(&self, a: u32) -> bool {
         self.model.class[a as usize] == Class::Silent
+    }
+
+    fn nt_total_ops(&self, a: u32) -> usize {
+        self.model.rules_of[a as usize]
+            .iter()
+            .map(|&r| self.ir.rules[r as usize].ops_len as usize)
+            .sum()
     }
 
     fn rule_ops(&self, r: u32) -> &[Op] {
@@ -1698,7 +1705,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     fn span_of_fn(&self) -> TokenStream2 {
         quote! {
-            #[inline(always)]
+            #[inline]
             fn __parso_walk_span_of(spans: &[(u32, u32)], began: u32, end: u32) -> Span {
                 let after = if end == 0 { 0 } else { spans.get(end as usize - 1).map_or(0, |s| s.1) };
                 if began < end {
@@ -1785,6 +1792,22 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
     }
 
+    fn nesting_err_fn(&self) -> TokenStream2 {
+        let Some(limit) = self.nesting else {
+            return TokenStream2::new();
+        };
+        let rt = self.runtime;
+        let limit_us = limit as usize;
+        quote! {
+            #[cold]
+            #[inline(never)]
+            #[allow(dead_code)]
+            fn __parso_nesting_err<E>(off: usize) -> Error<E> {
+                Error::Syntax(#rt::error::Error::limit(off, "nesting", #limit_us))
+            }
+        }
+    }
+
     /// Generates nesting check code for closing `rule` given `deep0_expr` and
     /// `end_expr`. Returns `(deep_binding_stmts, deep_val_expr)`.
     fn batch_nesting_check(&self, rule: u32, deep0: TokenStream2, end_expr: TokenStream2) -> (TokenStream2, TokenStream2) {
@@ -1796,7 +1819,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             return (TokenStream2::new(), deep0);
         }
         let rt = self.runtime;
-        let limit_us = limit as usize;
         let off_expr = match self.bi() {
             BatchInput::Tokens => quote! { spans.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize) },
             BatchInput::Cursor => quote! { if *tok_idx == 0 { #rt::read::Lookahead::pos(ahead) } else { *last_start as usize } },
@@ -1805,13 +1827,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let __deep = match (#deep0).checked_add(1u32) {
                 ::core::option::Option::Some(d) => d,
                 ::core::option::Option::None => {
-                    let __off = #off_expr;
-                    return ::core::result::Result::Err(BatchErr::Finding(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us))));
+                    return ::core::result::Result::Err(BatchErr::Finding(__parso_nesting_err(#off_expr)));
                 }
             };
             if __deep > #limit {
-                let __off = #off_expr;
-                return ::core::result::Result::Err(BatchErr::Finding(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us))));
+                return ::core::result::Result::Err(BatchErr::Finding(__parso_nesting_err(#off_expr)));
             }
         };
         (stmt, quote! { __deep })
@@ -1825,20 +1845,18 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         if !rp.bumps_depth {
             return (TokenStream2::new(), deep0);
         }
-        let rt = self.runtime;
-        let limit_us = limit as usize;
         let stmt = quote! {
             let __deep = match (#deep0).checked_add(1u32) {
                 ::core::option::Option::Some(d) => d,
                 ::core::option::Option::None => {
                     let __off = #spans_expr.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
-                    *first = ::core::option::Option::Some(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us)));
+                    *first = ::core::option::Option::Some(__parso_nesting_err(__off));
                     return Outcome::Finding;
                 }
             };
             if __deep > #limit {
                 let __off = #spans_expr.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
-                *first = ::core::option::Option::Some(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us)));
+                *first = ::core::option::Option::Some(__parso_nesting_err(__off));
                 return Outcome::Finding;
             }
         };
@@ -1853,20 +1871,18 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         if !rp.bumps_depth {
             return (TokenStream2::new(), deep0);
         }
-        let rt = self.runtime;
-        let limit_us = limit as usize;
         let stmt = quote! {
             let __deep = match (#deep0).checked_add(1u32) {
                 ::core::option::Option::Some(d) => d,
                 ::core::option::Option::None => {
                     let __off = spans.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
-                    *first = ::core::option::Option::Some(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us)));
+                    *first = ::core::option::Option::Some(__parso_nesting_err(__off));
                     return ::core::result::Result::Err(true);
                 }
             };
             if __deep > #limit {
                 let __off = spans.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
-                *first = ::core::option::Option::Some(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us)));
+                *first = ::core::option::Option::Some(__parso_nesting_err(__off));
                 return ::core::result::Result::Err(true);
             }
         };
@@ -1950,6 +1966,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let start_ty = self.nt_ret_ty(start);
         let rt = self.runtime;
         let span_of = self.span_of_fn();
+        let nesting_err = self.nesting_err_fn();
 
         let mut fns = Vec::new();
         // Emit Acyclic, TailLoop, CollectLoop per NT.
@@ -2103,6 +2120,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 use __BatchErr as BatchErr;
                 #helpers
                 #span_of
+                #nesting_err
                 let mut pos = 0usize;
                 let mut la = kinds.first().copied().unwrap_or(#rt::source::TK_END);
                 #sw_init
@@ -2172,6 +2190,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let start = self.start;
         let start_ty = self.nt_ret_ty(start);
         let rt = self.runtime;
+        let nesting_err = self.nesting_err_fn();
         let mut fns = Vec::new();
         for a in 0..self.model.n as u32 {
             match self.ir.nts[a as usize].scc_kind {
@@ -2282,6 +2301,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
 
             #[cold]
+            #[inline(never)]
             #[allow(unreachable_patterns)]
             fn __parso_cursor_syntax<'i, __A, E>(
                 ahead: &__A,
@@ -2338,6 +2358,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             {
                 use __CursorErr as BatchErr;
                 #helpers
+                #nesting_err
                 let mut tok_idx: u32 = 0;
                 let mut last_end: u32 = #rt::read::Lookahead::pos(ahead) as u32;
                 #ls_init
@@ -3709,8 +3730,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                 },
             )?;
+            let inline_attr = if self.nt_total_ops(a) <= 16 {
+                quote! { #[inline(always)] }
+            } else {
+                quote! { #[inline] }
+            };
             return Ok(quote! {
-                #[inline(always)]
+                #inline_attr
                 fn #fn_name #batch_generics(
                     #batch_params
                     #f_param
@@ -3746,8 +3772,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 Ok(code)
             },
         )?;
+        let inline_attr = if self.nt_total_ops(a) <= 16 {
+            quote! { #[inline(always)] }
+        } else {
+            quote! { #[inline] }
+        };
         Ok(quote! {
-            #[inline(always)]
+            #inline_attr
             fn #fn_name #batch_generics(
                 #batch_params
                 #f_param
@@ -3775,7 +3806,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let ret_ty = self.batch_ret_ty(quote! { () });
             let ret_body = self.emit_batch_tail_loop_raw(a, false)?;
             Ok(quote! {
-                #[inline(always)]
+                #[inline]
                 fn #fn_name #batch_generics(
                     #batch_params
                     #f_param_mut
@@ -3811,7 +3842,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             };
             Ok(quote! {
-                #[inline(always)]
+                #[inline]
                 fn #into_name #batch_generics(
                     #batch_params,
                     out: &mut ::std::vec::Vec<#item_ty>
@@ -3820,7 +3851,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     #into_body
                 }
 
-                #[inline(always)]
+                #[inline]
                 fn #fn_name #batch_generics(
                     #batch_params
                     #f_param
@@ -4161,7 +4192,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let batch_generics = self.batch_sig_generics();
         let batch_params = self.batch_sig_params();
         Ok(quote! {
-            #[inline(always)]
+            #[inline]
             fn #fn_name #batch_generics(
                 #batch_params
                 #f_param_mut
@@ -4863,7 +4894,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         };
         let hoist_spans = (!has_sw).then(|| quote! { let __spans = spans.of(); });
 
-        // Helper tokens for inline lookahead register + shift + HAS_TOLD.
+        // Helper tokens for inline lookahead register + shift + told callback.
         let la_init = quote! {
             const __NEED: u16 = 256;
             let mut __pos = *pos;
@@ -4889,10 +4920,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     __NEED
                 };
-                if HAS_TOLD {
-                    if let ::core::option::Option::Some(__told) = *told {
-                        __told(&mut *state, #k_expr, #spans_expr[__at].0);
-                    }
+                if let ::core::option::Option::Some(__told) = *told {
+                    __parso_call_told(__told, &mut *state, #k_expr, #spans_expr, __at);
                 }
             }
         };
@@ -4965,7 +4994,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let scc_cont_params_ts = quote! { #(#scc_cont_params)* };
         let scc_cont_args_ts = quote! { #(#scc_cont_args)* };
 
-        // Emit `#[inline(always)]` fast helpers for commit-free bounded `Acyclic` NTs
+        // Emit fast helpers for commit-free bounded `Acyclic` NTs
         // and single-iteration commit-free `TailLoop` NTs.
         let fast_helpers = self.emit_sess_fast_helpers(&spans_expr)?;
 
@@ -5164,7 +5193,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         Ok(quote! {
                             if __la == __NEED { *pos = __pos; #on_pause return Outcome::NeedInput; }
                             #bind_nf
-                            if eof && !HAS_TOLD {
+                            if eof && told.is_none() {
                                 #before_push
                                 frames.push(SessFrame::#scc_var {
                                     entry_nt: #nt_lit,
@@ -5321,7 +5350,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 return Ok(Some(quote! {
                     if #local_pc == #cur_pc {
                         if eof || __len - __idx > #max_c {
-                            match Self::#ffn::<HAS_TOLD>(input, #spans_expr, slice, eof, &mut __pos, &mut __idx, &mut __la, state, first, told #f_pass) {
+                            match Self::#ffn(input, #spans_expr, slice, eof, &mut __pos, &mut __idx, &mut __la, state, first, told #f_pass) {
                                 ::core::result::Result::Ok(__fv) => {
                                     #store_fast
                                     #local_pc = #next_pc;
@@ -5392,7 +5421,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         #out_init
                         #f_var_init
                         #td_init
-                        match Self::#ffn::<HAS_TOLD>(input, #spans_expr, slice, eof, &mut __pos, &mut __idx, &mut __la, state, first, told #out_pass #td_pass #f_pass) {
+                        match Self::#ffn(input, #spans_expr, slice, eof, &mut __pos, &mut __idx, &mut __la, state, first, told #out_pass #td_pass #f_pass) {
                             ::core::result::Result::Ok(true) => {
                                 #store_fast
                                 #merge_fast
@@ -5562,7 +5591,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                 }).collect();
                 sc_mk_fns.push(quote! {
-                    #[inline(always)]
+                    #[inline]
                     fn #mk_name(__began: u32 #f_param) -> Self {
                         SessFrame::#fvar { #(#inits)* }
                     }
@@ -5823,7 +5852,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             }).collect();
             sc_mk_fns.push(quote! {
-                #[inline(always)]
+                #[inline]
                 fn #mk_name(#(#params),*) -> Self {
                     SessFrame::#fvar { #(#inits)* }
                 }
@@ -5881,7 +5910,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
             }).collect();
             sc_mk_fns.push(quote! {
-                #[inline(always)]
+                #[inline]
                 fn #mk_name(#(#params),*) -> Self {
                     SessFrame::#fvar { #(#inits)* }
                 }
@@ -6233,8 +6262,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         };
         let _ = make_init_rule_frame_with_follow;
 
+        let nesting_err = self.nesting_err_fn();
         let text_at = quote! {
-            #[inline(always)]
+            #[inline]
             fn __parso_text_at<'i>(input: &'i Text, spans: &[(u32, u32)], at: usize) -> &'i Text {
                 match spans.get(at) {
                     ::core::option::Option::Some(&(s, e)) => match input.get(s as usize..e as usize) {
@@ -6243,6 +6273,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     },
                     ::core::option::Option::None => ::core::default::Default::default(),
                 }
+            }
+
+            #[cold]
+            #[inline(never)]
+            #[allow(dead_code)]
+            fn __parso_call_told<S>(f: fn(&mut S, u8, u32), state: &mut S, k: u8, spans: &[(u32, u32)], at: usize) {
+                f(state, k, spans[at].0);
             }
         };
         let scc_ao_dispatch = if !scc_ao_arms.is_empty() {
@@ -6262,6 +6299,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let session = quote! {
             #helpers
             #span_of
+            #nesting_err
             #text_at
 
             /// How a step of the walk ended.
@@ -6431,27 +6469,19 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let Self { input, spans, frames, pending_ret, #scc_cont_destr_ts #td_destr #sw_destr pos, kinds, eof, root, first, pending, told, committed } = self;
                     let slice: &[u8] = kinds;
                     let eof_v = *eof;
-                    if told.is_some() {
-                        Self::run_inner::<true>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof_v, root, first, pending, told, 1u32, committed, state)
-                    } else {
-                        Self::run_inner::<false>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof_v, root, first, pending, told, 1u32, committed, state)
-                    }
+                    Self::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof_v, root, first, pending, told, 1u32, committed, state)
                 }
 
-                #[inline(always)]
+                #[inline]
                 fn run_slice(&mut self, slice: &[u8], base: usize, eof: bool, budget: u32, state: &mut S) -> Outcome {
                     let Self { input, spans, frames, pending_ret, #scc_cont_destr_ts #td_destr #sw_destr pos, root, first, pending, told, committed, .. } = self;
-                    if told.is_some() {
-                        Self::run_inner::<true>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, base, eof, root, first, pending, told, budget, committed, state)
-                    } else {
-                        Self::run_inner::<false>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, base, eof, root, first, pending, told, budget, committed, state)
-                    }
+                    Self::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, base, eof, root, first, pending, told, budget, committed, state)
                 }
 
                 #(#scc_pull_fns)*
 
                 #[inline(never)]
-                fn run_inner<const HAS_TOLD: bool>(
+                fn run_inner(
                     input: &mut &'i Text,
                     spans: &mut Spans<'s>,
                     frames: &mut ::std::vec::Vec<SessFrame<'i, S>>,
@@ -6548,22 +6578,22 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                 }
 
-                #[inline(always)]
+                #[inline]
                 pub fn position(&self) -> usize {
                     self.walk.pos
                 }
 
-                #[inline(always)]
+                #[inline]
                 pub fn span_at(&self, pos: usize) -> ::core::option::Option<(u32, u32)> {
                     self.walk.spans.of().get(pos).copied()
                 }
 
-                #[inline(always)]
+                #[inline]
                 pub fn kind_at(&self, pos: usize) -> ::core::option::Option<u8> {
                     self.walk.kinds.get(pos).copied()
                 }
 
-                #[inline(always)]
+                #[inline]
                 pub fn kinds_len(&self) -> usize {
                     self.walk.kinds.len()
                 }
@@ -6612,11 +6642,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         let slice = &kinds[..end];
                         'ao_fast: {
                             #scc_ao_dispatch
-                            if told.is_some() {
-                                Walk::run_inner::<true>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
-                            } else {
-                                Walk::run_inner::<false>(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
-                            }
+                            Walk::run_inner(input, spans, frames, pending_ret, #scc_cont_args_ts #td_args #sw_args pos, slice, 0, eof, root, first, pending, told, __b, committed, state)
                         }
                     };
                     match said {
@@ -6763,25 +6789,25 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
 
                 #[doc(hidden)]
-                #[inline(always)]
+                #[inline]
                 pub fn committed_slice(&self) -> &[u32] {
                     &self.walk.committed
                 }
 
                 #[doc(hidden)]
-                #[inline(always)]
+                #[inline]
                 pub fn clear_committed(&mut self) {
                     self.walk.committed.clear();
                 }
 
                 #[doc(hidden)]
-                #[inline(always)]
+                #[inline]
                 pub fn push_committed(&mut self, pos: u32) {
                     self.walk.committed.push(pos);
                 }
 
                 #[doc(hidden)]
-                #[inline(always)]
+                #[inline]
                 pub fn pop_committed(&mut self) {
                     self.walk.committed.pop();
                 }
@@ -7254,10 +7280,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             } else {
                 256
             };
-            if HAS_TOLD {
-                if let ::core::option::Option::Some(__told) = *told {
-                    __told(&mut *state, __k, spans[__at].0);
-                }
+            if let ::core::option::Option::Some(__told) = *told {
+                __parso_call_told(__told, &mut *state, __k, spans, __at);
             }
         };
 
@@ -7308,8 +7332,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 },
             )?;
             fns.push(quote! {
-                #[inline(always)]
-                fn #fn_name<const HAS_TOLD: bool>(
+                #[inline]
+                fn #fn_name(
                     input: &'i Text,
                     spans: &[(u32, u32)],
                     slice: &[u8],
@@ -7436,8 +7460,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 },
             )?;
             fns.push(quote! {
-                #[inline(always)]
-                fn #fn_name<const HAS_TOLD: bool>(
+                fn #fn_name(
                     input: &'i Text,
                     spans: &[(u32, u32)],
                     slice: &[u8],
@@ -7644,7 +7667,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     } else {
                         let ffn = format_ident!("__parso_fast_nt_{nt}");
                         let f_pass = self.follow_arg_for_callee(nt, follow, caller_follow).map(|e| quote! { , #e });
-                        let call = quote! { Self::#ffn::<HAS_TOLD>(input, spans, slice, eof, pos, idx, la, state, first, told #f_pass)? };
+                        let call = quote! { Self::#ffn(input, spans, slice, eof, pos, idx, la, state, first, told #f_pass)? };
                         if self.nesting.is_some() {
                             let pdv = Self::deep_var(parent_slot);
                             if carries {
@@ -7831,10 +7854,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     __NEED
                 };
-                if HAS_TOLD {
-                    if let ::core::option::Option::Some(__told) = *told {
-                        __told(&mut *state, #k_expr, #spans_expr[__at].0);
-                    }
+                if let ::core::option::Option::Some(__told) = *told {
+                    __parso_call_told(__told, &mut *state, #k_expr, #spans_expr, __at);
                 }
             }
         };
@@ -10493,7 +10514,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 #td_init
                                 let mut __no_told: ::core::option::Option<fn(&mut S, u8, u32)> = ::core::option::Option::None;
                                 let mut __la16 = __la as u16;
-                                let __tl_res = Self::#ffn::<false>(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la16, state, first, &mut __no_told #out_pass #td_pass #f_pass);
+                                let __tl_res = Self::#ffn(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la16, state, first, &mut __no_told #out_pass #td_pass #f_pass);
                                 __la = __la16 as u8;
                                 match __tl_res {
                                     ::core::result::Result::Ok(_done) => {}
@@ -10624,7 +10645,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 code.extend(quote! {
                                     let mut __no_told: ::core::option::Option<fn(&mut S, u8, u32)> = ::core::option::Option::None;
                                     let mut __la16 = __la as u16;
-                                    let __fv = match Self::#ffn::<false>(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la16, state, first, &mut __no_told #f_pass) {
+                                    let __fv = match Self::#ffn(input, spans, slice, true, &mut __pos, &mut __idx, &mut __la16, state, first, &mut __no_told #f_pass) {
                                         ::core::result::Result::Ok(v) => { __la = __la16 as u8; v }
                                         ::core::result::Result::Err(__is_find) => {
                                             __la = __la16 as u8;
@@ -11682,7 +11703,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let rt = self.runtime;
         let sfarm = quote! {
             SessFrame::#scc_var { entry_nt, todo, #f_frame_pat #td_frame_pat } => {
-                ::core::assert!(eof && !HAS_TOLD, "fast scc pull requires eof and no told");
+                ::core::assert!(eof && told.is_none(), "fast scc pull requires eof and no told");
                 let mut __la8 = __la as u8;
                 let __step = Self::#sfn(
                     *input,

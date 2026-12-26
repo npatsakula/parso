@@ -178,7 +178,7 @@ pub(super) fn steps_mod(
                     /// The rule's one production, at its first position.
                     /// Nothing is looked at: the step that reads its first
                     /// token is what refuses another.
-                    #[inline(always)]
+                    #[inline]
                     pub fn only(self) -> #first_ty {
                         #first
                     }
@@ -207,7 +207,7 @@ pub(super) fn steps_mod(
                     /// other the one production there is, whose own first
                     /// step refuses a token that doesn't start it. One
                     /// compare where `choose` asks about every kind.
-                    #[inline(always)]
+                    #[inline]
                     pub fn unless_empty(self, kind: u8) -> #choice<K> {
                         match kind {
                             #(#pats)|* => #choice::#nil_prod(self.0),
@@ -239,7 +239,7 @@ pub(super) fn steps_mod(
             impl<K> #enter<K> {
                 /// The production a token of this kind selects: the one it
                 /// begins, or an empty one it may follow. Nothing is read.
-                #[inline(always)]
+                #[inline]
                 pub fn choose(self, kind: u8) -> ::core::result::Result<#choice<K>, &'static Refused> {
                     match kind {
                         #(#arms)*
@@ -253,7 +253,7 @@ pub(super) fn steps_mod(
             }
 
             #[doc = #begin_doc]
-            #[inline(always)]
+            #[inline]
             pub fn #begin() -> #enter<Root> {
                 #enter(Root(()))
             }
@@ -278,7 +278,7 @@ pub(super) fn steps_mod(
                             ExpectedTerm::Term(Term::Payload(_)) => quote! {
                                 /// Reads the token that stands here and hands it over
                                 /// with the position after it.
-                                #[inline(always)]
+                                #[inline]
                                 pub fn take<S: #runtime::source::Toks>(
                                     self,
                                     cur: &mut S,
@@ -293,7 +293,7 @@ pub(super) fn steps_mod(
                                 /// Reads a token already pulled, if it is the one
                                 /// that stands here, and hands it over with the
                                 /// position after it.
-                                #[inline(always)]
+                                #[inline]
                                 pub fn accept(
                                     self,
                                     held: Held,
@@ -307,7 +307,7 @@ pub(super) fn steps_mod(
                             },
                             _ => quote! {
                                 /// Reads the token that stands here.
-                                #[inline(always)]
+                                #[inline]
                                 pub fn take<S: #runtime::source::Kinds>(
                                     self,
                                     cur: &mut S,
@@ -322,7 +322,7 @@ pub(super) fn steps_mod(
 
                                 /// Reads a token already pulled, if it is the one
                                 /// that stands here.
-                                #[inline(always)]
+                                #[inline]
                                 pub fn accept(
                                     self,
                                     held: Held,
@@ -346,13 +346,13 @@ pub(super) fn steps_mod(
                         quote! {
                             /// Goes into the rule that stands here; reading it
                             /// to its end gives the position after it.
-                            #[inline(always)]
+                            #[inline]
                             pub fn enter(self) -> #enter_b<#next_ty> {
                                 #enter_b(#next)
                             }
 
                             #[doc = #delegated_doc]
-                            #[inline(always)]
+                            #[inline]
                             pub fn delegated(self) -> #next_ty {
                                 #next
                             }
@@ -379,7 +379,7 @@ pub(super) fn steps_mod(
                         quote! {
                             impl #at<Root> {
                                 #[doc = #resumed_doc]
-                                #[inline(always)]
+                                #[inline]
                                 pub fn resumed() -> Self {
                                     #at(Root(()))
                                 }
@@ -436,20 +436,20 @@ pub(super) fn steps_mod(
 
             impl Held {
                 /// The token's kind, for `choose`.
-                #[inline(always)]
+                #[inline]
                 pub fn kind(&self) -> u8 {
                     self.0.kind
                 }
 
                 /// The token, for an error about it.
-                #[inline(always)]
+                #[inline]
                 pub fn tok(&self) -> #runtime::source::Tok {
                     self.0
                 }
             }
 
             /// Takes the next token off the cursor, to be read by a step.
-            #[inline(always)]
+            #[inline]
             pub fn pull<S: #runtime::source::Toks>(cur: &mut S) -> Held {
                 Held(#runtime::source::Toks::take(cur))
             }
@@ -459,14 +459,14 @@ pub(super) fn steps_mod(
                 /// was made of it. A reader that ends in this can't stop
                 /// short of its rule's end: it would have no `Root` to
                 /// spend.
-                #[inline(always)]
+                #[inline]
                 pub fn give<T>(self, value: T) -> T {
                     value
                 }
             }
 
             /// Before the start rule.
-            #[inline(always)]
+            #[inline]
             pub fn begin() -> #enter_start<Root> {
                 #begin_start()
             }

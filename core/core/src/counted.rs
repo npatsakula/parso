@@ -1350,7 +1350,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     /// container opened where the frames have room. The item may fill its container, not the
     /// one around that. `None`, with nothing changed, for any other,
     /// an error among them, which `next_token` then gives.
-    #[inline(always)]
+    #[inline]
     pub fn next_plain(&mut self) -> Option<Spanned> {
         let start = self.pos;
         if self.ends > 0 {
@@ -1612,7 +1612,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
 
     /// The cursor's last token, kept ahead: a header past what a token
     /// holds is the lexer's failure there.
-    #[inline(always)]
+    #[inline]
     fn lexed(&mut self, span: Spanned) -> Token {
         if H::LONG && self.cursor.header() > HEADER_MOST {
             return self.too_long(span.start);
@@ -1741,7 +1741,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
 
     /// [`Lookahead::bump`] where what is ahead is not what was lexed
     /// last: after an entering and a leaving.
-    #[inline(always)]
+    #[inline]
     fn bump_past(&mut self) {
         match self.cursor.next_plain() {
             Some(span) => self.ahead = self.lexed(span),
@@ -1757,7 +1757,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
     /// Only for a token that opens counted items. Any other is taken as
     /// it is and the token after it too: a container of no count is
     /// read to its end token, there being no count to read it by.
-    #[inline(always)]
+    #[inline]
     pub fn open(&mut self) -> usize {
         let count = self.ahead.count();
         if !self.cursor.waive_end() {
@@ -1799,7 +1799,7 @@ impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
     }
 
     /// In place for the tokens there are most of, by one call for the rest.
-    #[inline(always)]
+    #[inline]
     fn bump(&mut self) {
         match self.cursor.next_plain() {
             Some(span) => self.ahead = self.lexed(span),
