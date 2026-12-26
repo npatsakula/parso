@@ -532,11 +532,13 @@ fn a_struct_flattens_a_map_and_a_tagged_enum() {
 #[test]
 fn a_tagged_enum_from_an_array_names_its_tag() {
     #[derive(Debug, ReadMsgpack)]
+    #[allow(dead_code)]
     #[parso(tag = "t")]
     enum Internal {
         A { n: u8 },
     }
     #[derive(Debug, ReadMsgpack)]
+    #[allow(dead_code)]
     #[parso(tag = "t", content = "c")]
     enum Adjacent {
         A(u8),
