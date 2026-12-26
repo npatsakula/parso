@@ -6035,7 +6035,78 @@ proof fn lemma_lr_machine_step_shift_preserves(
     };
 }
 
-#[verifier::rlimit(400)]
+/// Isolated stack-matching obligation for an LR reduce + goto step.
+/// Kept separate from `derives_rightmost` so Z3 does not mix derivation
+/// rewriting quantifiers with `lr1_reverse_advance_ok` / stack quantifiers.
+proof fn lemma_lr_machine_step_reduce_stack_preserves(
+    items: Seq<bool>,
+    actions: Seq<Action>,
+    gotos: Seq<Option<u32>>,
+    rule_offsets: Seq<usize>,
+    rule_syms: Seq<u32>,
+    n_states: usize,
+    n_items: usize,
+    cols: usize,
+    nts: usize,
+    n_rules: usize,
+    initial: u32,
+    states1: Seq<u32>,
+    syms1: Seq<u32>,
+    states2: Seq<u32>,
+    syms2: Seq<u32>,
+    rhs_len: int,
+    lhs: int,
+    t: u32,
+)
+    requires
+        rule_offsets.len() == n_rules + 1,
+        lr1_reverse_advance_ok(items, actions, gotos, rule_offsets, rule_syms, n_states, n_items, cols, nts, n_rules, initial),
+        forall|ri: int| 0 <= ri < n_rules ==>
+            0 <= #[trigger] rule_offsets[ri] <= rule_offsets[ri + 1] <= rule_syms.len(),
+        stack_items_match_syms(items, rule_offsets, rule_syms, n_states, n_items, cols, n_rules, states1, syms1),
+        0 <= lhs < nts,
+        0 <= rhs_len <= syms1.len(),
+        ({
+            let new_len = states1.len() - rhs_len;
+            let under = states1[new_len - 1] as int;
+            gotos[under * (nts as int) + lhs] == Some(t)
+                && (t as int) < n_states
+                && states2 == states1.subrange(0, new_len).push(t)
+                && syms2 == syms1.subrange(0, new_len - 1).push(((cols as int) + lhs) as u32)
+        }),
+    ensures
+        stack_items_match_syms(items, rule_offsets, rule_syms, n_states, n_items, cols, n_rules, states2, syms2),
+{
+    let new_len = states1.len() - rhs_len;
+    let under = states1[new_len - 1] as int;
+    assert forall|k: int, r2: int, dot: int|
+        #![trigger states2[k], core_has_item(items, states2[k] as int, rule_offsets[r2] as int + r2 + dot, n_items, cols)]
+        0 <= k < states2.len() && 0 <= r2 < n_rules
+            && 0 <= dot <= (rule_offsets[r2 + 1] as int) - (rule_offsets[r2] as int)
+            && core_has_item(items, states2[k] as int, rule_offsets[r2] as int + r2 + dot, n_items, cols)
+    implies dot <= k && syms2.subrange(k - dot, k) =~= rule_syms.subrange(rule_offsets[r2] as int, rule_offsets[r2] as int + dot)
+    by {
+        if k < new_len {
+            assert(states2[k] == states1[k]);
+            if dot > 0 {
+                assert(dot <= k && syms1.subrange(k - dot, k) =~= rule_syms.subrange(rule_offsets[r2] as int, rule_offsets[r2] as int + dot));
+                assert(syms2.subrange(k - dot, k) =~= syms1.subrange(k - dot, k));
+            }
+        } else {
+            assert(k == new_len && states2[k] == t);
+            if dot > 0 {
+                assert(gotos[under * (nts as int) + lhs] == Some(t));
+                assert((rule_syms[rule_offsets[r2] as int + dot - 1] as int) == (cols as int) + lhs);
+                assert(core_has_item(items, under, rule_offsets[r2] as int + r2 + dot - 1, n_items, cols));
+                assert(states1[new_len - 1] as int == under);
+                assert(core_has_item(items, states1[new_len - 1] as int, rule_offsets[r2] as int + r2 + (dot - 1), n_items, cols));
+                assert(dot - 1 <= new_len - 1 && syms1.subrange((new_len - 1) - (dot - 1), new_len - 1) =~= rule_syms.subrange(rule_offsets[r2] as int, rule_offsets[r2] as int + dot - 1));
+                assert(syms2.subrange(k - dot, k) =~= syms1.subrange(k - dot, k - 1).push(((cols as int) + lhs) as u32));
+            }
+        }
+    };
+}
+
 proof fn lemma_lr_machine_step_reduce_preserves(
     items: Seq<bool>,
     actions: Seq<Action>,
@@ -6088,37 +6159,17 @@ proof fn lemma_lr_machine_step_reduce_preserves(
     let n_rules = rule_lhs.len() as usize;
     let k_top = states1.len() - 1;
     let rhs_len = (rule_offsets[ru + 1] as int) - (rule_offsets[ru] as int);
+    let lhs = rule_lhs[ru] as int;
     assert(core_has_item(items, states1[k_top] as int, rule_offsets[ru] as int + ru + rhs_len, n_items, cols));
     assert(syms1.subrange(k_top - rhs_len, k_top) =~= rule_syms.subrange(rule_offsets[ru] as int, rule_offsets[ru] as int + rhs_len));
     assert(syms1.subrange(syms1.len() - rhs_len, syms1.len() as int) =~= rule_syms.subrange(rule_offsets[ru] as int, rule_offsets[ru + 1] as int));
     lemma_lr_reduce_extends_derivation(rule_lhs, rule_offsets, rule_syms, cols, ru, syms1, rem1, input, dsteps);
-    let new_len = states1.len() - rhs_len;
-    assert(syms2 + rem2 =~= syms1.subrange(0, syms1.len() - rhs_len) + seq![((cols as int) + (rule_lhs[ru] as int)) as u32] + rem1);
-    let under = states1[new_len - 1] as int;
-    let lhs = rule_lhs[ru] as int;
-    assert forall|k: int, r2: int, dot: int|
-        #![trigger states2[k], core_has_item(items, states2[k] as int, rule_offsets[r2] as int + r2 + dot, n_items, cols)]
-        0 <= k < states2.len() && 0 <= r2 < n_rules
-            && 0 <= dot <= (rule_offsets[r2 + 1] as int) - (rule_offsets[r2] as int)
-            && core_has_item(items, states2[k] as int, rule_offsets[r2] as int + r2 + dot, n_items, cols)
-    implies dot <= k && syms2.subrange(k - dot, k) =~= rule_syms.subrange(rule_offsets[r2] as int, rule_offsets[r2] as int + dot)
-    by {
-        if k < new_len {
-            assert(states2[k] == states1[k]);
-            assert(syms2.subrange(k - dot, k) =~= syms1.subrange(k - dot, k));
-        } else {
-            assert(k == new_len && states2[k] == t);
-            if dot > 0 {
-                assert(gotos[under * (nts as int) + lhs] == Some(t));
-                assert((rule_syms[rule_offsets[r2] as int + dot - 1] as int) == (cols as int) + lhs);
-                assert(core_has_item(items, under, rule_offsets[r2] as int + r2 + dot - 1, n_items, cols));
-                assert(states1[new_len - 1] as int == under);
-                assert(core_has_item(items, states1[new_len - 1] as int, rule_offsets[r2] as int + r2 + (dot - 1), n_items, cols));
-                assert(dot - 1 <= new_len - 1 && syms1.subrange((new_len - 1) - (dot - 1), new_len - 1) =~= rule_syms.subrange(rule_offsets[r2] as int, rule_offsets[r2] as int + dot - 1));
-                assert(syms2.subrange(k - dot, k) =~= syms1.subrange(k - dot, k - 1).push((cols as int + lhs) as u32));
-            }
-        }
-    };
+    assert(syms2 + rem2 =~= syms1.subrange(0, syms1.len() - rhs_len) + seq![((cols as int) + lhs) as u32] + rem1);
+    lemma_lr_machine_step_reduce_stack_preserves(
+        items, actions, gotos, rule_offsets, rule_syms,
+        n_states, n_items, cols, nts, n_rules, initial,
+        states1, syms1, states2, syms2, rhs_len, lhs, t,
+    );
 }
 
 /// End-to-end single-step preservation: any `lr_machine_step` on a certified
