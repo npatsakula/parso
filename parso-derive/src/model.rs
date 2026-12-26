@@ -10,7 +10,7 @@ use syn::spanned::Spanned as _;
 use syn::{Fields, Ident, Variant};
 
 /// One field of a struct or struct variant.
-pub(crate) struct Field {
+pub struct Field {
     pub ident: Ident,
     /// The name it is written by and read by.
     pub name: String,
@@ -25,14 +25,14 @@ pub(crate) struct Field {
     pub inner_ty: Option<syn::Type>,
 }
 
-pub(crate) enum VarKind {
+pub enum VarKind {
     Unit,
     Newtype(syn::Type),
     Tuple(Vec<syn::Type>),
     Struct(Vec<Field>),
 }
 
-pub(crate) struct Var {
+pub struct Var {
     pub name: String,
     pub ident: Ident,
     pub kind: VarKind,
@@ -50,7 +50,7 @@ fn string_of(a: &syn::Attribute) -> Option<String> {
 }
 
 /// The `#[field = "…"]` rename of a field or a variant.
-pub(crate) fn field_rename(attrs: &[syn::Attribute]) -> Result<Option<String>, syn::Error> {
+pub fn field_rename(attrs: &[syn::Attribute]) -> Result<Option<String>, syn::Error> {
     let mut rename = None;
     for a in attrs.iter().filter(|a| a.path().is_ident("field")) {
         rename = Some(
@@ -85,7 +85,7 @@ fn spelled(
 }
 
 /// `Option<T>` → `(true, Some(T))`; everything else `(false, None)`.
-pub(crate) fn option_inner(ty: &syn::Type) -> (bool, Option<syn::Type>) {
+pub fn option_inner(ty: &syn::Type) -> (bool, Option<syn::Type>) {
     if let syn::Type::Path(p) = ty
         && let Some(seg) = p.path.segments.last()
         && seg.ident == "Option"
@@ -99,7 +99,7 @@ pub(crate) fn option_inner(ty: &syn::Type) -> (bool, Option<syn::Type>) {
     }
 }
 
-pub(crate) fn parse_field(f: &syn::Field, case: Option<Case>) -> Result<Field, syn::Error> {
+pub fn parse_field(f: &syn::Field, case: Option<Case>) -> Result<Field, syn::Error> {
     let ident = f.ident.clone().expect("named fields have idents");
     let name = spelled(&ident, &f.attrs, case, "field")?;
     let mut aliases = Vec::new();
@@ -121,14 +121,14 @@ pub(crate) fn parse_field(f: &syn::Field, case: Option<Case>) -> Result<Field, s
     Ok(Field { ident, name, aliases, default, ty: f.ty.clone(), optional, inner_ty })
 }
 
-pub(crate) fn parse_fields(
+pub fn parse_fields(
     named: &syn::FieldsNamed,
     case: Option<Case>,
 ) -> Result<Vec<Field>, syn::Error> {
     named.named.iter().map(|f| parse_field(f, case)).collect()
 }
 
-pub(crate) fn parse_variant(v: &Variant, case: Option<Case>) -> Result<Var, syn::Error> {
+pub fn parse_variant(v: &Variant, case: Option<Case>) -> Result<Var, syn::Error> {
     let name = spelled(&v.ident, &v.attrs, case, "variant")?;
     let kind = match &v.fields {
         Fields::Unit => VarKind::Unit,
@@ -141,18 +141,18 @@ pub(crate) fn parse_variant(v: &Variant, case: Option<Case>) -> Result<Var, syn:
     Ok(Var { name, ident: v.ident.clone(), kind })
 }
 
-pub(crate) fn has_deny_unknown(attrs: &[syn::Attribute]) -> bool {
+pub fn has_deny_unknown(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("deny_unknown"))
 }
 
-pub(crate) fn is_untagged(attrs: &[syn::Attribute]) -> bool {
+pub fn is_untagged(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("untagged"))
 }
 
 /// `#[tag = "key"]`, the container attribute of an internally tagged
 /// enum. A malformed or empty key is an error, and so is `#[untagged]`
 /// beside it.
-pub(crate) fn parse_tag(attrs: &[syn::Attribute]) -> Result<Option<String>, syn::Error> {
+pub fn parse_tag(attrs: &[syn::Attribute]) -> Result<Option<String>, syn::Error> {
     let mut tag = None;
     for a in attrs.iter().filter(|a| a.path().is_ident("tag")) {
         let value = string_of(a).ok_or_else(|| {
@@ -180,7 +180,7 @@ pub(crate) fn parse_tag(attrs: &[syn::Attribute]) -> Result<Option<String>, syn:
 
 /// The lifetime a reading trait takes, the input's: the type's own
 /// when it has exactly one, so its fields may borrow, and `'i` otherwise.
-pub(crate) fn trait_lifetime(generics: &syn::Generics) -> syn::Lifetime {
+pub fn trait_lifetime(generics: &syn::Generics) -> syn::Lifetime {
     match generics.lifetimes().collect::<Vec<_>>().as_slice() {
         [only] => only.lifetime.clone(),
         _ => syn::Lifetime::new("'i", proc_macro2::Span::call_site()),
@@ -189,7 +189,7 @@ pub(crate) fn trait_lifetime(generics: &syn::Generics) -> syn::Lifetime {
 
 /// The type's own parameters but its lifetimes, each as an `impl`
 /// header declares it.
-pub(crate) fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
+pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
     generics
         .params
         .iter()

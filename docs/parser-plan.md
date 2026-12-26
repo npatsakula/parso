@@ -228,7 +228,7 @@ lower to have entries and choices like any rule, named `rule_sep1`,
 `rule_opt1`.
 
 JSON's readers are on it (`parso-json/src/typed.rs`, `value.rs`, the
-derive in `parso-macros/src/derive_read_json.rs`): an object is
+derive in `parso-json-derive/src/read.rs`): an object is
 `'{' members '}'` read from `begin_value()`, each member a key accepted,
 the colon accepted, the value `delegated()` to the field's reader, and
 the struct given back for the `Root`. No reader compares a kind to a

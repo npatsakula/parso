@@ -40,11 +40,11 @@
 //! cross-derive opacity the untagged gate records), so those are
 //! derive-time errors, never silent.
 
-use crate::derive_model::{
+use parso_derive::model::{
     echoed_params, has_deny_unknown, is_untagged, parse_field, parse_tag, parse_variant, trait_lifetime, Field, Var,
     VarKind,
 };
-use crate::names::parse_rename_all;
+use parso_derive::names::parse_rename_all;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -1791,7 +1791,7 @@ mod untagged_gate_tests {
 
 #[cfg(test)]
 mod rename_gate_tests {
-    use crate::names::{convert_case, parse_rename_all, Case};
+    use parso_derive::names::{convert_case, parse_rename_all, Case};
     use quote::quote;
 
     /// The conventions are deterministic segment arithmetic; the

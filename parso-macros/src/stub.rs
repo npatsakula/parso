@@ -11,15 +11,7 @@
 use proc_macro2::{Delimiter, Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 
-/// Whether `out` is nothing but a `compile_error!`, as every refusal of
-/// the two macros is.
-pub(crate) fn is_only_error(out: &TokenStream2) -> bool {
-    let mut names = out.clone().into_iter().filter_map(|t| match t {
-        TokenTree::Ident(i) => Some(i.to_string()),
-        _ => None,
-    });
-    matches!((names.next().as_deref(), names.next().as_deref()), (Some("core"), Some("compile_error")) | (Some("compile_error"), _))
-}
+pub(crate) use parso_derive::is_only_error;
 
 /// The visibility written before the name, the name, and the body in
 /// braces: `pub Name { … }` or `name { … }`, attributes passed over.
@@ -151,89 +143,12 @@ fn variant(label: &str, span: Span) -> Option<Ident> {
     Some(id)
 }
 
-/// Which trait a refused derive still implements, with a body that is
-/// never reached: the error stands, and the uses of the type as a
-/// `ReadJson` or a `WriteJson` elsewhere are not errors of their own.
-pub(crate) enum Derive {
-    ReadJson,
-    WriteJson,
-    ReadXml,
-    ReadMsgpack,
-    WriteMsgpack,
-}
-
-pub(crate) fn derive(which: Derive, input: TokenStream2) -> TokenStream2 {
-    let Ok(input) = syn::parse2::<syn::DeriveInput>(input) else { return TokenStream2::new() };
-    let name = &input.ident;
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    match which {
-        Derive::ReadJson => {
-            let params = &input.generics.params;
-            quote! {
-                impl<'__parso_i, #params> ::parso_json::ReadJson<'__parso_i> for #name #ty_generics #where_clause {
-                    fn read(_: &mut ::parso_json::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_json::Error> {
-                        ::core::unimplemented!()
-                    }
-                }
-            }
-        }
-        Derive::WriteJson => quote! {
-            impl #impl_generics ::parso_json::WriteJson for #name #ty_generics #where_clause {
-                fn write(&self, _: &mut ::std::string::String) -> ::core::result::Result<(), ::parso_json::Error> {
-                    ::core::unimplemented!()
-                }
-            }
-        },
-        Derive::ReadMsgpack => {
-            let params = &input.generics.params;
-            quote! {
-                impl<'__parso_i, #params> ::parso_msgpack::ReadMsgpack<'__parso_i> for #name #ty_generics #where_clause {
-                    fn read(_: &mut ::parso_msgpack::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_msgpack::Error> {
-                        ::core::unimplemented!()
-                    }
-                }
-            }
-        }
-        Derive::WriteMsgpack => quote! {
-            impl #impl_generics ::parso_msgpack::WriteMsgpack for #name #ty_generics #where_clause {
-                fn write(&self, _: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), ::parso_msgpack::Error> {
-                    ::core::unimplemented!()
-                }
-            }
-        },
-        Derive::ReadXml => quote! {
-            impl #impl_generics ::parso_xml::ReadXml for #name #ty_generics #where_clause {
-                type State = ();
-                fn head(_: &::parso_xml::ElementHead<'_>) -> ::core::result::Result<(), ::parso_xml::Error> {
-                    ::core::unimplemented!()
-                }
-                fn body<S: ::parso_xml::EventSource>(
-                    _: &mut ::parso_xml::Typed<S>,
-                    _: (),
-                    _: bool,
-                ) -> ::core::result::Result<Self, ::parso_xml::Error> {
-                    ::core::unimplemented!()
-                }
-            }
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn flat(ts: TokenStream2) -> String {
         ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
-    #[test]
-    fn a_refusal_is_told_from_an_emission() {
-        let refusal = syn::Error::new(Span::call_site(), "no").to_compile_error();
-        assert!(is_only_error(&refusal));
-        assert!(is_only_error(&quote! { compile_error!("no"); }));
-        assert!(!is_only_error(&quote! { pub mod m { ::core::compile_error!("inside"); } }));
-        assert!(!is_only_error(&TokenStream2::new()));
     }
 
     /// The names survive what the parse refuses: here an alternative with
@@ -310,21 +225,5 @@ mod tests {
         for ts in [quote! {}, quote! { pub }, quote! { 1 + 2 }, quote! { Name }] {
             assert!(lexer(ts.clone(), None).is_empty() && grammar(ts).is_empty());
         }
-        assert!(derive(Derive::ReadJson, quote! { not a type }).is_empty());
-    }
-
-    #[test]
-    fn a_refused_derive_still_implements_its_trait() {
-        let ty = quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } };
-        let r = flat(derive(Derive::ReadJson, ty.clone()));
-        assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_json :: ReadJson < '__parso_i > for P < 'a , T > where T : Copy"), "{r}");
-        let w = flat(derive(Derive::WriteJson, ty.clone()));
-        assert!(w.contains("impl < 'a , T : Clone > :: parso_json :: WriteJson for P < 'a , T > where T : Copy"), "{w}");
-        let m = flat(derive(Derive::ReadMsgpack, ty.clone()));
-        assert!(m.contains("impl < '__parso_i , 'a , T : Clone > :: parso_msgpack :: ReadMsgpack < '__parso_i > for P < 'a , T > where T : Copy"), "{m}");
-        let m = flat(derive(Derive::WriteMsgpack, ty.clone()));
-        assert!(m.contains("impl < 'a , T : Clone > :: parso_msgpack :: WriteMsgpack for P < 'a , T > where T : Copy"), "{m}");
-        let x = flat(derive(Derive::ReadXml, ty));
-        assert!(x.contains(":: parso_xml :: ReadXml for P < 'a , T > where T : Copy { type State = () ;"), "{x}");
     }
 }

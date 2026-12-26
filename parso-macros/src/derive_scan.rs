@@ -54,7 +54,7 @@
 //! Nothing here decides what a type's bytes are: `FIRST` and `CONTINUE`
 //! are asked of the type.
 
-use crate::derive_model::trait_lifetime;
+use parso_derive::model::trait_lifetime;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;

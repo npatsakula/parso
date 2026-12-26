@@ -8,6 +8,7 @@ proc-macro = true
 
 [dependencies]
 parso-core = { path = "../parso-core", version = "0.1.0" }
+parso-derive = { path = "../parso-derive", version = "0.1.0" }
 syn = { version = "2", features = ["parsing"] }
 quote = "1"
 proc-macro2 = "1"

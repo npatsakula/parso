@@ -7,9 +7,13 @@ edition = "2024"
 members = [
     "parso-core",
     "parso-macros",
+    "parso-derive",
     "parso-json",
+    "parso-json-derive",
     "parso-xml",
+    "parso-xml-derive",
     "parso-msgpack",
+    "parso-msgpack-derive",
     "parso-facade-check",
     "parso-plan-lab",
 ]

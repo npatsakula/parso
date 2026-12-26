@@ -95,7 +95,7 @@ not have it.)
 3. **Mixed content + `Any`**: span-preserving capture, the lossless
    rule applied; errors keep positions through the buffer.
 4. **`#[derive(ReadXml)]`** — on a struct or an enum
-   (`parso-macros/src/derive_read_xml.rs`). A struct's children are
+   (`parso-xml-derive/src/read.rs`). A struct's children are
    read **by name in whatever order they come**: `Vec<T>` is every
    child of that name wherever it stands, `Option<T>` one that may be
    missing, anything else one that must be there; `#[attr]` is an

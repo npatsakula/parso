@@ -11,7 +11,16 @@ the tokens and rules, `events.rs` for the event walk, `dom.rs`) and
 `reader.rs` the format's words over the reader `parser!` emits,
 `read.rs`/`write.rs` the traits);
 read the nearer one first. `parso-json` for the structured `Error` and
-the derives' shared model (`parso-macros/src/derive_model.rs`).
+the derives' shared model (`parso-derive/src/model.rs`).
+
+A format's derives are a proc-macro crate of their own beside it,
+`parso-<format>-derive`, re-exported by the format crate next to its
+traits; `parso-macros` has `lexer!`, `grammar!`, `parser!` and the
+record derives and nothing of any format. A derive crate depends on
+`parso-derive`, an ordinary library: `model` for fields, variants and
+attributes, `names` for `#[rename_all]`, `with_stand_in` so a refused
+derive is one error. It emits absolute paths into its format crate,
+`::parso_json::…`. `parso-msgpack-derive` is the small one to read.
 
 ## Work in this order
 

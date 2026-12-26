@@ -599,6 +599,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-derive"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "parso-facade-check"
 version = "0.0.0"
 dependencies = [
@@ -613,6 +622,7 @@ dependencies = [
  "criterion",
  "mimalloc",
  "parso-core",
+ "parso-json-derive",
  "parso-macros",
  "proptest",
  "serde",
@@ -620,10 +630,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-json-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "parso-macros"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-derive",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
@@ -636,10 +657,21 @@ version = "0.1.0"
 dependencies = [
  "parso-core",
  "parso-macros",
+ "parso-msgpack-derive",
  "proptest",
  "rmp-serde",
  "rmpv",
  "serde",
+]
+
+[[package]]
+name = "parso-msgpack-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -673,7 +705,18 @@ dependencies = [
  "mimalloc",
  "parso-core",
  "parso-macros",
+ "parso-xml-derive",
  "quick-xml",
+]
+
+[[package]]
+name = "parso-xml-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

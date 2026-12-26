@@ -67,7 +67,7 @@
 
 pub use error::{Error, Result};
 pub use read::{read, ReadMsgpack};
-pub use parso_macros::{ReadMsgpack, WriteMsgpack};
+pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
 pub use reader::{Reader, Record, Token};
 pub use value::Value;
 pub use write::{write, WriteMsgpack};

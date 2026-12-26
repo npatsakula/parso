@@ -106,7 +106,7 @@ pub use stream::{EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, read};
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
-pub use parso_macros::ReadXml;
+pub use parso_xml_derive::ReadXml;
 
 use grammar::{print_tokens, xmllex};
 

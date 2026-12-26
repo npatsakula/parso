@@ -12,15 +12,15 @@
 //! variant as a struct is.
 //!
 //! The field and variant model, `#[field]`, `#[alias]`, `#[default]`
-//! and `#[rename_all]`, is `derive_model`'s, shared with the JSON
+//! and `#[rename_all]`, is `parso_derive::model`'s, shared with the JSON
 //! derives. Nothing here knows a tag: what is emitted calls the crate's
 //! `Reader` and `put`.
 
-use crate::derive_model::{
+use parso_derive::model::{
     echoed_params, has_deny_unknown, is_untagged, parse_fields, parse_tag, parse_variant,
     trait_lifetime, Field, Var, VarKind,
 };
-use crate::names::parse_rename_all;
+use parso_derive::names::parse_rename_all;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};

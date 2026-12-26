@@ -36,7 +36,7 @@
 
 pub use error::{Error, Result};
 pub use inline::Inline;
-pub use parso_macros::{ReadJson, WriteJson};
+pub use parso_json_derive::{ReadJson, WriteJson};
 pub use read::{read, ReadJson};
 pub use reader::Reader;
 pub use value::{NumText, Value};

@@ -26,10 +26,10 @@
 //! the tag rides the same object body as one more leading field
 //! block, so the braces and comma discipline stay in one place.
 
-use crate::derive_model::{
+use parso_derive::model::{
     echoed_params, is_untagged, parse_fields, parse_tag, parse_variant, Field, Var, VarKind,
 };
-use crate::names::parse_rename_all;
+use parso_derive::names::parse_rename_all;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};

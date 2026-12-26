@@ -1,0 +1,48 @@
+//! `#[derive(ReadXml)]`, which `parso_xml` re-exports beside its trait:
+//! depend on that crate and not on this.
+
+use proc_macro::TokenStream;
+use quote::quote;
+
+mod read;
+
+/// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
+/// generating straight-line monomorphized reads on the `Typed`
+/// cursor (attribute syntax in `read.rs`).
+#[proc_macro_derive(ReadXml, attributes(attr, tag, text, deny_unknown))]
+pub fn derive_read_xml(input: TokenStream) -> TokenStream {
+    parso_derive::with_stand_in(input.into(), |input| read::expand(input.into()).into(), stand_in).into()
+}
+
+/// What a refused `ReadXml` still implements, by bodies never reached.
+fn stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl #impl_generics ::parso_xml::ReadXml for #name #ty_generics #where_clause {
+            type State = ();
+            fn head(_: &::parso_xml::ElementHead<'_>) -> ::core::result::Result<(), ::parso_xml::Error> {
+                ::core::unimplemented!()
+            }
+            fn body<S: ::parso_xml::EventSource>(
+                _: &mut ::parso_xml::Typed<S>,
+                _: (),
+                _: bool,
+            ) -> ::core::result::Result<Self, ::parso_xml::Error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_derive_still_implements_its_trait() {
+        let ty: syn::DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
+        let x = stand_in(&ty).to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(x.contains(":: parso_xml :: ReadXml for P < 'a , T > where T : Copy { type State = () ;"), "{x}");
+    }
+}
