@@ -171,7 +171,7 @@ fn operators_group_as_nix_has_them() {
 
 #[test]
 fn the_tree_keeps_what_was_written() {
-    use parso_nix::{Attr, Attrpath, Bind, Part, String as Str};
+    use parso_nix::syntax::{Attr, Attrpath, Bind, Part, String as Str};
     let tree = parse("{ a.b = \"x${y}\"; }").unwrap();
     let Expr::Set(binds) = tree else { panic!("{tree:?}") };
     let [Bind::Set(Attrpath::Path(path), value)] = &binds[..] else { panic!("{binds:?}") };
@@ -201,4 +201,19 @@ fn nesting_has_a_limit_and_no_stack_to_overflow() {
     }
     // A list is as long as it likes.
     assert!(parse(&format!("[{}]", " 1".repeat(200_000))).is_ok());
+}
+
+/// The crate's root is what a user names, and a glob of it shadows
+/// nothing of `std`: the tree's types are in `syntax`. They were at the
+/// root, and `use parso_nix::*` made `String` the rule's.
+mod a_glob_of_the_root {
+    use parso_nix::*;
+
+    #[test]
+    fn shadows_nothing_of_std() {
+        let text: String = String::from("a.b");
+        let tree: Expr = parse(&text).unwrap();
+        assert!(matches!(tree, Expr::Select(..)), "{tree:?}");
+        let _: Option<SyntaxError> = parse("{").err();
+    }
 }

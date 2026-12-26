@@ -1,7 +1,8 @@
 //! Nix, the expression language, read into a tree. Nothing is evaluated.
 //!
 //! ```
-//! use parso_nix::{Bind, Expr, parse};
+//! use parso_nix::{Expr, parse};
+//! use parso_nix::syntax::Bind;
 //!
 //! let tree = parse("{ pkgs, ... }: { name = \"hello-${pkgs.version}\"; }").unwrap();
 //! let Expr::LambdaSet(_, body) = tree else { panic!() };
@@ -17,8 +18,9 @@
 //! leaves and `}` comes back to, and the rules. An expression is one
 //! rule, [`Expr`], its operators in tiers from the loosest, a function, to
 //! the tightest, a selection, each tier `left`, `right` or `none` by how
-//! its operators group; every other rule is an enum of its own, [`Bind`],
-//! [`Attr`], [`Part`]. Text is kept as it is written, an escape as its two
+//! its operators group; every other rule is an enum of its own, in
+//! [`syntax`]: [`Bind`](syntax::Bind), [`Attr`](syntax::Attr),
+//! [`Part`](syntax::Part). Text is kept as it is written, an escape as its two
 //! characters and an indented string's lines with their indentation:
 //! what they mean is for whoever evaluates.
 //!
@@ -40,5 +42,13 @@
 
 pub mod grammar;
 
-pub use grammar::nix::*;
+/// The tree, a type a rule: [`Expr`], [`Bind`](syntax::Bind),
+/// [`Attr`](syntax::Attr), [`Part`](syntax::Part), a [`String`](syntax::String)
+/// and the rest, as [`grammar`]'s `parser!` makes them. A module of its
+/// own, as the rule `string` gives a type `String` that is no `std`'s.
+pub mod syntax {
+    pub use crate::grammar::nix::*;
+}
+
 pub use parso_core::syntax::SyntaxError;
+pub use syntax::{parse, Expr};
