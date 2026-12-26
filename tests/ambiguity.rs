@@ -110,12 +110,13 @@ proptest! {
         }
     }
 
-    /// The first trees are found without the rest, the parser's first
-    /// in its order, on every string of up to four terminals, of a
-    /// grammar where no nonterminal derives itself without a token. (Where
-    /// one does, the walk cuts the cycle where it meets it, what is met
-    /// first moves with where the walk stops, and the whole forest the
-    /// reference makes can be past what a test waits for.)
+    /// The first trees are found without the rest, the first of more
+    /// (all of them, where there are fewer than 64), on every string of up
+    /// to four terminals, of a grammar where no nonterminal derives itself
+    /// without a token. (Where one does, the walk cuts the cycle where it
+    /// meets it, and what is met first moves with where the walk stops.
+    /// All the trees are not the reference: `S → A S | ε | ε`, `A → S S a`
+    /// gives `aaaa` more than a test waits for.)
     #[test]
     fn the_first_trees_are_the_parsers_first(g in grammar()) {
         if !cycles_without_a_token(&g) {
@@ -123,7 +124,7 @@ proptest! {
                 (0..len).map(|i| Tok::Exact(if bits >> i & 1 == 0 { 'a' } else { 'b' })).collect::<Vec<Tok<char, char>>>()
             }));
             for string in strings {
-                let all = g.parse(&'S', |c: &char| *c, &string);
+                let all = g.parse_up_to(&'S', |c: &char| *c, &string, 64);
                 for limit in [1, 2, 3] {
                     let first = g.parse_up_to(&'S', |c: &char| *c, &string, limit);
                     prop_assert_eq!(&first[..], &all[..all.len().min(limit)], "{:?} up to {}", string, limit);
