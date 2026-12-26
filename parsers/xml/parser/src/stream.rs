@@ -617,7 +617,7 @@ impl<R: std::io::Read> ReaderEvents<R> {
     /// cannot run the pump loop and the borrow in one scope under
     /// NLL: the loop's back edge would flow the window borrow into
     /// the next fill. So the pump probes the cursor and rewinds it to a
-    /// [`Mark`] (`#![forbid(unsafe_code)]` holds; a clone would copy the
+    /// `Mark` (`#![forbid(unsafe_code)]` holds; a clone would copy the
     /// open names, quadratic in a deep document), and the
     /// validated step re-runs on the real cursor as the tail —
     /// deterministic, because a `NeedInput` rewinds the cursor to
