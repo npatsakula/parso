@@ -35,6 +35,38 @@ pub trait Scanner {
         &[]
     }
 
+    /// Past the whitespace at `p`. The default is the byte loop of
+    /// [`Self::is_ws`], the kernel of [`Self::ws_bytes`] past eight
+    /// bytes; whitespace that is no set of bytes (a character of more
+    /// than one) is skipped here and not by `is_ws`.
+    #[inline(always)]
+    fn skip_ws(b: &[u8], mut p: usize) -> usize {
+        // The hoisted countdown the emission rides: near the end the
+        // plain loop; past eight whitespace bytes, the kernel (a
+        // per-gap call for the 2–6 byte indents measurably loses — the
+        // countdown rides the old bounds-check train and the kernel
+        // engages only where vector width pays). An empty `ws_bytes`
+        // never passes the first check.
+        if p < b.len() && Self::is_ws(b[p]) {
+            if b.len() - p >= 9 {
+                p += 1;
+                let mut n = 7usize;
+                while n > 0 && Self::is_ws(b[p]) {
+                    p += 1;
+                    n -= 1;
+                }
+                if n == 0 {
+                    p = crate::scan::first_not_in_set(b, p, Self::ws_bytes());
+                }
+            } else {
+                while p < b.len() && Self::is_ws(b[p]) {
+                    p += 1;
+                }
+            }
+        }
+        p
+    }
+
     /// Scans one token starting at `from`: first-kind dispatch, then
     /// the token's matcher to its longest accepting prefix — maximal
     /// munch with grammar validation in the single walk. Returns the

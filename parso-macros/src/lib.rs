@@ -718,8 +718,21 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         Vec::new()
     };
     let ws_set_len = ws_set.len();
-    let pull_ws_skip =
-        ws_skip_code(quote! { *pos });
+    // Whitespace of characters past ASCII is no set of bytes: the pull
+    // and the scanner pass it by the IR's automaton, as `lex` does.
+    let (pull_ws_skip, scanner_ws_skip) = if ws_all_ascii {
+        (ws_skip_code(quote! { *pos }), quote! {})
+    } else {
+        (
+            quote! { *pos = IR.mode(0).skip(bytes, *pos); },
+            quote! {
+                #[inline]
+                fn skip_ws(b: &[u8], p: usize) -> usize {
+                    IR.mode(0).skip(b, p)
+                }
+            },
+        )
+    };
     let structural_ws_skip =
         ws_skip_code(quote! { i });
 
@@ -973,6 +986,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 fn ws_bytes() -> &'static [u8] {
                     &WS_SET
                 }
+                #scanner_ws_skip
                 fn scan_one(
                     b: &[u8],
                     from: usize,
@@ -2954,7 +2968,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 88, "the 92 expansions less the four templates");
+        assert_eq!(seen, 89, "the 93 expansions less the four templates");
     }
 
     /// What a parser's text is: the tokens, then the rules, a part in

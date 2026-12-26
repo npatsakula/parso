@@ -1107,9 +1107,10 @@ impl ModeIr {
         &self.automaton
     }
 
-    /// Past the whitespace at `pos`.
+    /// Past the whitespace at `pos`: its bytes, or its automaton where
+    /// it is no set of them.
     #[inline(always)]
-    fn skip(&self, bytes: &[u8], mut pos: usize) -> usize {
+    pub fn skip(&self, bytes: &[u8], mut pos: usize) -> usize {
         match &self.gap {
             None => {
                 while pos < bytes.len() && self.skips[bytes[pos] as usize] {

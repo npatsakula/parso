@@ -323,6 +323,35 @@ fn written_documents_agree() {
         agrees!(apart, &APART, &doc);
     }
     assert_eq!(apart::lex(&format!("{}y 9", a(65))).unwrap().kinds, [3, 4]);
+    for doc in ["", " ", "\u{3000}", "a\u{3000}b", " a \u{3000} bc\u{3000}", "a\u{3001}", "\u{3000}\u{3000}é"] {
+        agrees!(wide, &WIDE, doc);
+        assert_eq!(by_ir(&WIDE, doc).map_err(|e| e.offset), ahead_walk(wide::ahead(doc)), "ahead on {doc:?}");
+    }
+}
+
+// Whitespace that is no set of bytes: `lex` passes it by the IR, and
+// so must the pull and the lookahead.
+parso::lexer! {
+    Wide {
+        ws = [' ' '\u{3000}'];
+        Word = ['a'..='z']+;
+    }
+}
+static WIDE: LazyLock<LexIr> = LazyLock::new(|| ir_of(wide::lexer()));
+
+fn ahead_walk(mut ahead: wide::Ahead<'_>) -> Result<Vec<(usize, Range<usize>)>, usize> {
+    use parso::read::Lookahead;
+    let mut out = Vec::new();
+    while ahead.kind() != 255 {
+        let token = ahead.token();
+        let start = wide::Ahead::start_of(token);
+        out.push((ahead.kind() as usize, start..start + ahead.text(token).len()));
+        ahead.bump();
+    }
+    match ahead.failure() {
+        Some(_) => Err(ahead.pos()),
+        None => Ok(out),
+    }
 }
 
 mod props {
