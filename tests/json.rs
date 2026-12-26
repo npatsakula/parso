@@ -179,3 +179,30 @@ fn streaming_agrees_with_the_ast_path() {
         );
     }
 }
+
+#[test]
+fn nesting_limit_guards_untrusted_input() {
+    let json = parso::json::Json::new().unwrap();
+    // 100 deep parses; 200 exceeds the default limit of 128 — an
+    // error, not a stack overflow.
+    let ok = format!("{}{}", "[".repeat(100), "]".repeat(100));
+    assert!(json.parse::<serde_json::Value>(&ok).is_ok());
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let err = json.parse::<serde_json::Value>(&deep).unwrap_err();
+    assert!(err.to_string().contains("nesting limit"), "got: {err}");
+
+    // Object-form enums nest through deserialize_enum too.
+    let mut enum_deep = String::new();
+    for _ in 0..200 {
+        enum_deep.push_str("{ \"V\" : ");
+    }
+    enum_deep.push('1');
+    for _ in 0..200 {
+        enum_deep.push('}');
+    }
+    assert!(json.parse::<serde_json::Value>(&enum_deep).is_err());
+
+    // Configurable.
+    let generous = parso::json::Json::with_max_depth(300).unwrap();
+    assert!(generous.parse::<serde_json::Value>(&deep).is_ok());
+}

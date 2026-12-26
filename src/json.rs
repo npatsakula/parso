@@ -164,11 +164,24 @@ pub struct Json {
     byte_lexer: crate::lex::ByteLexer,
     grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
     lr: Option<crate::lr::Lr<char, &'static str, &'static str, &'static str>>,
+    /// Nesting limit: the streaming recursion goes through serde
+    /// visitors, so unbounded depth would overflow the stack — the
+    /// same reason serde_json caps at 128.
+    max_depth: u32,
 }
 
+/// The default nesting limit, matching serde_json.
+pub const DEFAULT_MAX_DEPTH: u32 = 128;
+
 impl Json {
-    /// Builds and validates everything once.
+    /// Builds and validates everything once, with
+    /// [`DEFAULT_MAX_DEPTH`] nesting.
     pub fn new() -> Result<Json, Error> {
+        Json::with_max_depth(DEFAULT_MAX_DEPTH)
+    }
+
+    /// Like [`Json::new`], with an explicit nesting limit.
+    pub fn with_max_depth(max_depth: u32) -> Result<Json, Error> {
         let lexer = lexer().map_err(|e| Error::custom(format!("lexer construction failed: {e}")))?;
         let byte_lexer = lexer
             .compile_bytes()
@@ -183,6 +196,7 @@ impl Json {
             byte_lexer,
             grammar,
             lr,
+            max_depth,
         })
     }
 
@@ -225,6 +239,8 @@ impl Json {
             input,
             spans,
             pos: 0,
+            depth: 0,
+            max_depth: self.max_depth,
             pending_variant_name: None,
         };
         let value = T::deserialize(&mut stream)?;
@@ -478,6 +494,10 @@ struct Stream<'de> {
     input: &'de str,
     spans: Vec<Spanned>,
     pos: usize,
+    /// Current container nesting; `deserialize_any` on `[`/`{` is the
+    /// recursion point (visitors recurse through the accessors).
+    depth: u32,
+    max_depth: u32,
     /// The variant name of an object-form enum, stashed between
     /// `deserialize_enum` and `variant_seed`.
     pending_variant_name: Option<String>,
@@ -554,17 +574,29 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
             }
             K_LBRACKET => {
                 self.bump();
-                visitor.visit_seq(SeqStream {
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return self.err("nesting limit exceeded");
+                }
+                let value = visitor.visit_seq(SeqStream {
                     stream: self,
                     at_start: true,
-                })
+                });
+                self.depth -= 1;
+                value
             }
             K_LBRACE => {
                 self.bump();
-                visitor.visit_map(MapStream {
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return self.err("nesting limit exceeded");
+                }
+                let value = visitor.visit_map(MapStream {
                     stream: self,
                     at_start: true,
-                })
+                });
+                self.depth -= 1;
+                value
             }
             _ => self.err("expected a value"),
         }
@@ -605,7 +637,13 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
                 };
                 self.expect_kind(K_COLON, "expected ':' after variant name")?;
                 self.pending_variant_name = Some(name);
-                visitor.visit_enum(NewtypeVariantAccess { stream: self })
+                self.depth += 1;
+                if self.depth > self.max_depth {
+                    return self.err("nesting limit exceeded");
+                }
+                let value = visitor.visit_enum(NewtypeVariantAccess { stream: self });
+                self.depth -= 1;
+                value
             }
             _ => self.err("expected an enum"),
         }
