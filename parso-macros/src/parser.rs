@@ -385,7 +385,12 @@ impl Rewrite<'_> {
         } else {
             text.chars().map(punct_name).collect()
         };
-        let base = if base.is_empty() { "Lit".to_string() } else { base };
+        // A name is no number: `1` is `N1`.
+        let base = match base.chars().next() {
+            None => "Lit".to_string(),
+            Some(digit) if digit.is_ascii_digit() => format!("N{base}"),
+            Some(_) => base,
+        };
         let free = |n: &str| !self.taken.iter().any(|t| t == n) && !self.lits.iter().any(|l| l.token == n);
         let name = (0..).map(|i| if i == 0 { base.clone() } else { format!("{base}{i}") }).find(|n| free(n)).expect("some number is free");
         Ident::new(&name, span)
@@ -414,7 +419,9 @@ pub(crate) fn wrap(
     grammar: TokenStream2,
     whole: bool,
     reader: bool,
+    dsl: Option<&str>,
 ) -> TokenStream2 {
+    let dsl = dsl.map(|text| crate::dsl_const("parser", text));
     let module = Ident::new(&name.to_string(), name.span());
     let uses = if whole {
         let reader = reader.then(|| quote_spanned! { name.span() =>
@@ -433,6 +440,7 @@ pub(crate) fn wrap(
     };
     quote! {
         #vis mod #module {
+            #dsl
             #lexer
             #grammar
             #uses

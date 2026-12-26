@@ -109,6 +109,21 @@ struct LexerInput {
     /// lowers it, which the checks are run on.
     lowered: parso_dsl::lexer::Lowered,
     spans: Spans,
+    /// The lexer as it is written, for `DSL`.
+    model: parso_dsl::lexer::Lexer,
+}
+
+/// `DSL`, the item every expansion has: its own description, as text
+/// the macro reads back to the same description.
+fn dsl_const(what: &str, text: &str) -> TokenStream2 {
+    let doc = format!(
+        " This {what} as it is written, comments and layout aside: what the macro was given, and text the \
+         macro takes for the same description."
+    );
+    quote! {
+        #[doc = #doc]
+        pub const DSL: &str = #text;
+    }
 }
 
 /// A `mode x { … }` block.
@@ -410,7 +425,7 @@ impl LexerSource {
             .map(|mode| ModeInput { ws: mode.ws.clone(), tokens: named(&mode.tokens) })
             .collect();
         let ws = main.ws.clone().expect("the top level has whitespace");
-        Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes, lowered, spans })
+        Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes, lowered, spans, model })
     }
 }
 
@@ -1632,8 +1647,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         decls
     };
 
+    let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
     let expanded = quote! {
         #vis mod #module {
+            #dsl
+
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]
             pub enum #name {
@@ -2288,8 +2306,11 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         }
     });
     let kind_count = variants.len();
+    let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
     let expanded = quote! {
         #vis mod #module {
+            #dsl
+
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]
             pub enum #name {
@@ -2950,7 +2971,7 @@ fn parser_tokens(input: TokenStream2) -> TokenStream2 {
     if grammar_refused {
         grammar.extend(stub::grammar(lowered.grammar));
     }
-    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused, lowered.reader)
+    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused, lowered.reader, None)
 }
 
 /// `parser!` by its description: both halves read into one table of
@@ -2974,7 +2995,9 @@ fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
         Source::Bytes(source) => (Tokens::Bytes(source.model.clone()), std::mem::take(&mut source.spans)),
     };
     let mut grammar = (|input: ParseStream<'_>| GrammarInput::read(input, true, spans)).parse2(rules).ok()?;
-    let Split { tokens, grammar: split, spelling } = parso_dsl::parser::split(&Parser { tokens, grammar: grammar.model }).ok()?;
+    let written = Parser { tokens, grammar: parso_dsl::grammar::Grammar { name: halves.name.to_string(), ..grammar.model.clone() } };
+    let Split { tokens, grammar: split, spelling } = parso_dsl::parser::split(&written).ok()?;
+    let dsl = parso_dsl::print::parser(&written);
 
     // The grammar: what `split` made of it, said again for the emission.
     let here = Span::call_site();
@@ -3000,7 +3023,7 @@ fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
     if stub::is_only_error(&lexer) || stub::is_only_error(&grammar) {
         return None;
     }
-    Some(parser::wrap(&halves.vis, &halves.name, lexer, grammar, true, reader))
+    Some(parser::wrap(&halves.vis, &halves.name, lexer, grammar, true, reader, Some(&dsl)))
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
@@ -3541,8 +3564,11 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             }
         }
     };
+    let dsl = dsl_const("grammar", &parso_dsl::print::grammar(&parsed.model));
     quote! {
         pub mod #module {
+            #dsl
+
             #spelling_tier
 
             /// The grammar's node vocabulary — also its nonterminal
@@ -4468,7 +4494,11 @@ mod plan_attr_tests {
                 mode tag { ws = [' ']; Code = '#' (['0'..='9'] | ['a'..='f']) (['0'..='9'] | ['a'..='f']); Close = '>' => pop; }
             }
         });
+        // All but `DSL`, which says what was written: the names.
+        let item = |out: &str| out[out.find("pub const DSL").unwrap()..].split_once(" ; ").map(|(dsl, rest)| (dsl.to_string(), rest.to_string())).unwrap();
+        let ((named_dsl, named), (written_dsl, written)) = (item(&named), item(&written));
         assert_eq!(named, written);
+        assert!(named_dsl.contains("let hex = digit | ['a'..='f'];") && !written_dsl.contains("let "), "{named_dsl}");
         assert!(!named.contains("compile_error") && !named.contains("K_digit"), "{named}");
         let refused = |src: TokenStream2| syn::parse2::<LexerInput>(src).err().expect("refused").to_string();
         assert_eq!(
@@ -4776,6 +4806,219 @@ mod expansion_digests {
         }
     }
 
+    /// `tokens` without each `DSL` item: `#[doc = …] pub const DSL: &str = "…";`.
+    fn without_dsl(tokens: TokenStream2) -> TokenStream2 {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        let (mut out, mut at) = (Vec::new(), 0);
+        while at < trees.len() {
+            let is = |k: usize, word: &str| matches!(trees.get(at + k), Some(TokenTree::Ident(id)) if id == word);
+            if matches!(&trees[at], TokenTree::Punct(p) if p.as_char() == '#') && is(2, "pub") && is(3, "const") && is(4, "DSL") {
+                at += 11;
+                continue;
+            }
+            out.push(match &trees[at] {
+                TokenTree::Group(group) => TokenTree::Group(proc_macro2::Group::new(group.delimiter(), without_dsl(group.stream()))),
+                other => other.clone(),
+            });
+            at += 1;
+        }
+        out.into_iter().collect()
+    }
+
+    /// What a macro call describes, by the macros' own readers.
+    #[derive(Debug, PartialEq)]
+    enum Described {
+        Lexer(parso_dsl::lexer::Lexer),
+        Bytes(parso_dsl::bytes::Lexer),
+        Grammar(parso_dsl::grammar::Grammar),
+        Parser(parso_dsl::parser::Parser),
+    }
+
+    fn described(name: &str, input: TokenStream2) -> Described {
+        read(name, input).unwrap()
+    }
+
+    fn read(name: &str, input: TokenStream2) -> syn::Result<Described> {
+        use parso_dsl::parser::{Parser, Tokens};
+        use syn::parse::Parser as _;
+        Ok(match name {
+            "lexer" if bytes::is_byte_lexer(&input) => Described::Bytes(syn::parse2::<bytes::ByteSource>(input)?.model),
+            "lexer" => Described::Lexer(syn::parse2::<LexerSource>(input)?.model),
+            "grammar" => Described::Grammar(syn::parse2::<GrammarInput>(input)?.model),
+            _ => {
+                let halves = parser::halves(input)?;
+                let (lexer, rules) = halves.sources();
+                let tokens = match halves.bytes {
+                    true => Tokens::Bytes(syn::parse2::<bytes::ByteSource>(lexer)?.model),
+                    false => Tokens::Text(syn::parse2::<LexerSource>(lexer)?.model),
+                };
+                let grammar = (|input: ParseStream<'_>| GrammarInput::read(input, true, Spans::default())).parse2(rules)?.model;
+                Described::Parser(Parser { tokens, grammar: parso_dsl::grammar::Grammar { name: halves.name.to_string(), ..grammar } })
+            }
+        })
+    }
+
+    fn printed(described: &Described) -> String {
+        match described {
+            Described::Lexer(lexer) => parso_dsl::print::lexer(lexer),
+            Described::Bytes(lexer) => parso_dsl::print::bytes(lexer),
+            Described::Grammar(grammar) => parso_dsl::print::grammar(grammar),
+            Described::Parser(parser) => parso_dsl::print::parser(parser),
+        }
+    }
+
+    /// Every lexer, grammar and parser in the repository is printed to
+    /// text that the macros read back to the same description.
+    #[test]
+    fn what_is_printed_reads_back_the_same() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut seen = 0;
+        for nix in [false, true] {
+            for file in sources(root, nix) {
+                let text = std::fs::read_to_string(&file).unwrap();
+                let Ok(tokens) = text.parse::<TokenStream2>() else { continue };
+                let mut found = Vec::new();
+                calls(tokens, &mut found);
+                for (name, input) in found {
+                    // `#[plan]` is the macro's and no part of a description:
+                    // the four lexers that have it are passed by.
+                    let Ok(first) = read(&name, input) else {
+                        assert!(file.ends_with("tests/plan_forced.rs"), "{}: a {name}! is not read", file.display());
+                        continue;
+                    };
+                    let text = printed(&first);
+                    let tokens: TokenStream2 = text.parse().unwrap_or_else(|e| panic!("{}: {e}\n{text}", file.display()));
+                    let again = read(&name, tokens).unwrap_or_else(|e| panic!("{}: a {name}! is not read back, {e}\n{text}", file.display()));
+                    assert!(first == again, "{}: a {name}! is not what its text reads as\n{text}", file.display());
+                    assert_eq!(text, printed(&again));
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 78, "the 82 expansions less the four with `#[plan]`");
+    }
+
+    /// What a parser's text is: the tokens, then the rules, a part in
+    /// parentheses only where it must be.
+    #[test]
+    fn a_parser_is_printed_as_it_would_be_written() {
+        let calc = described("parser", quote! {
+            pub calc {
+                // The tokens.
+                Num = ['0'..='9']+ ('.' ['0'..='9']+)?;
+                let letter = ['a'..='z' 'A'..='Z' '_'];
+                Id = letter (letter | ['0'..='9'])* - "let";
+                ws = [' ' '\n'];
+                Quote = '"' => push string;
+                mode string { Chars = [^'"']+; End = '"' => pop; }
+                start expr;
+                label Num = "a number";
+                nesting 64;
+                rule expr {
+                    left { expr "+" expr = "add", expr "-" expr = "sub" }
+                    right pow { expr "^" expr = "pow" }
+                    Num = "num",
+                    Id "(" sep(expr, ",") ")" = "call",
+                    Quote Chars* End = "text",
+                    ("(" expr ")" | "[" pow "]")? [ "!" ] = "paren",
+                    = "nothing",
+                }
+            }
+        });
+        assert_eq!(
+            printed(&calc),
+            r#"calc {
+    let letter = ['a'..='z' 'A'..='Z' '_'];
+    ws = [' ' '\n'];
+    Num = ['0'..='9']+ ('.' ['0'..='9']+)?;
+    Id = letter (letter | ['0'..='9'])* - "let";
+    Quote = '"' => push string;
+    mode string {
+        Chars = [^'"']+;
+        End = '"' => pop;
+    }
+    start expr;
+    label Num = "a number";
+    nesting 64;
+    rule expr {
+        left {
+            expr "+" expr = "add",
+            expr "-" expr = "sub",
+        }
+        right pow {
+            expr "^" expr = "pow",
+        }
+        Num = "num",
+        Id "(" sep(expr, ",") ")" = "call",
+        Quote (Chars)* End = "text",
+        [("(" expr ")" | "[" pow "]")] ["!"] = "paren",
+        = "nothing",
+    }
+}
+"#
+        );
+        let Described::Parser(parser) = &calc else { unreachable!() };
+        assert_eq!(
+            parso_dsl::ebnf::parser(parser),
+            r#"expr   ::= expr "+" pow
+         | expr "-" pow
+         | pow
+pow    ::= expr_2 "^" pow
+         | expr_2
+expr_2 ::= Num
+         | Id "(" (expr ("," expr)*)? ")"
+         | Quote Chars* End
+         | ("(" expr ")" | "[" pow "]")? "!"?
+         | /* nothing */
+
+/* tokens; `ws` is passed over between them */
+Num    ::= [0-9]+ ("." [0-9]+)?
+Id     ::= letter (letter | [0-9])* - "let"
+Quote  ::= "\""
+letter ::= [a-zA-Z_]
+ws     ::= [\s\n]
+
+/* tokens in mode `string` */
+Chars  ::= [^"]+
+End    ::= "\""
+"#
+        );
+    }
+
+    /// The EBNF of a grammar and of a parser a crate has, each held to
+    /// a file beside this one.
+    #[test]
+    fn ebnf_is_what_it_was() {
+        use parso_dsl::parser::{Parser, Tokens};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let of = |file: &str, which: &str| {
+            let text = std::fs::read_to_string(root.join(file)).unwrap();
+            let mut found = Vec::new();
+            calls(text.parse().unwrap(), &mut found);
+            let lexer = found.iter().find(|(name, _)| name == "lexer").map(|(name, input)| described(name, input.clone()));
+            let (name, input) = found.into_iter().find(|(name, _)| name == which).unwrap();
+            // A grammar beside its lexer is shown with it, as a parser is.
+            match (described(&name, input), lexer) {
+                (Described::Parser(parser), _) => parso_dsl::ebnf::parser(&parser),
+                (Described::Grammar(grammar), Some(Described::Lexer(lexer))) => parso_dsl::ebnf::parser(&Parser { tokens: Tokens::Text(lexer), grammar }),
+                (Described::Grammar(grammar), _) => parso_dsl::ebnf::grammar(&grammar),
+                _ => unreachable!("a grammar or a parser"),
+            }
+        };
+        for (golden, file, which) in [
+            ("ebnf_json.txt", "parso-json/src/grammar.rs", "grammar"),
+            ("ebnf_nix.txt", "parso-nix/src/grammar.rs", "parser"),
+            ("ebnf_msgpack.txt", "parso-msgpack/src/grammar.rs", "parser"),
+        ] {
+            let text = of(file, which);
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(golden);
+            if std::env::var_os("PARSO_BLESS").is_some() {
+                std::fs::write(&path, &text).unwrap();
+            }
+            assert_eq!(text, std::fs::read_to_string(&path).unwrap_or_default(), "{golden}");
+        }
+    }
+
     fn held(golden: &str, nix: bool) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut lines = String::new();
@@ -4789,8 +5032,9 @@ mod expansion_digests {
                     "lexer" => lexer_tokens(input),
                     "grammar" => grammar_tokens(input),
                     _ => parser_tokens(input),
-                }
-                .to_string();
+                };
+                // The goldens are of before an expansion had its `DSL`.
+                let out = without_dsl(out).to_string();
                 let path = file.strip_prefix(root).unwrap().display();
                 writeln!(lines, "{path} {nth} {name}! {} bytes {:016x}", out.len(), digest(&out)).unwrap();
             }

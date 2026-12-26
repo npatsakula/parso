@@ -1,0 +1,142 @@
+expr       ::= Id ":" expr
+             | pattern ":" expr
+             | pattern "@" Id ":" expr
+             | Id "@" pattern ":" expr
+             | "assert" expr ";" expr
+             | "with" expr ";" expr
+             | "let" bind* "in" expr
+             | "if" expr "then" expr "else" expr
+             | expr_1
+expr_1     ::= expr_1 "|>" expr_2
+             | expr_2
+expr_2     ::= expr_3 "<|" expr_2
+             | expr_3
+expr_3     ::= expr_4 "->" expr_3
+             | expr_4
+expr_4     ::= expr_4 "||" expr_5
+             | expr_5
+expr_5     ::= expr_5 "&&" expr_6
+             | expr_6
+expr_6     ::= expr_7 "==" expr_7
+             | expr_7 "!=" expr_7
+             | expr_7
+expr_7     ::= expr_8 "<" expr_8
+             | expr_8 "<=" expr_8
+             | expr_8 ">" expr_8
+             | expr_8 ">=" expr_8
+             | expr_8
+expr_8     ::= expr_9 "//" expr_8
+             | expr_9
+expr_9     ::= "!" expr_9
+             | expr_10
+expr_10    ::= expr_10 "+" expr_11
+             | expr_10 "-" expr_11
+             | expr_11
+expr_11    ::= expr_11 "*" expr_12
+             | expr_11 "/" expr_12
+             | expr_12
+expr_12    ::= expr_13 "++" expr_12
+             | expr_13
+expr_13    ::= expr_14 "?" attrpath
+             | expr_14
+expr_14    ::= "-" expr_14
+             | expr_15
+expr_15    ::= expr_15 select
+             | select
+select     ::= expr_17 "." attrpath
+             | expr_17 "." attrpath "or" select
+             | expr_17 "or"
+             | expr_17
+expr_17    ::= Id
+             | Int
+             | Float
+             | Path
+             | Home
+             | Search
+             | Uri
+             | PathOpen expr Close
+             | string
+             | Quotes line* EndQuotes
+             | "(" expr ")"
+             | Open Close
+             | Open bind+ Close
+             | "rec" Open bind* Close
+             | "let" Open bind* Close
+             | "[" select* "]"
+pattern    ::= Open Close
+             | Open formals Close
+formals    ::= "..."
+             | formal
+             | formal ","
+             | formal "," formals
+formal     ::= Id
+             | Id "?" expr
+bind       ::= attrpath "=" expr ";"
+             | "inherit" attr* ";"
+             | "inherit" "(" expr ")" attr* ";"
+attrpath   ::= attr ("." attr)*
+attr       ::= Id
+             | "or"
+             | string
+             | Splice expr Close
+string     ::= Quote part* EndQuote
+part       ::= Chars
+             | Escape
+             | Dollar
+             | Dollars
+             | Interp expr Close
+line       ::= LChars
+             | LQuote
+             | LQuoted
+             | LDollar
+             | LDollars
+             | LTwo
+             | LEscDollar
+             | LEscape
+             | LInterp expr Close
+
+/* tokens; `ws` is passed over between them */
+Id         ::= (alpha | "_") (alpha | digit | [_'\-])*
+Int        ::= digit+
+Float      ::= ([1-9] digit* "." digit* | "0"? "." digit+) ([eE] [+\-]? digit+)?
+Path       ::= [a-zA-Z0-9._\-+]* ("/" seg)+
+Home       ::= "~" ("/" seg)+
+Slashed    ::= ([a-zA-Z0-9._\-+]* | "~") ("/" seg)+ "/"
+Search     ::= "<" seg ("/" seg)* ">"
+Uri        ::= alpha (alpha | digit | [+\-.])* ":" (alpha | digit | [%/?:@&=+$,\-_.!~*'])+
+PathOpen   ::= ([a-zA-Z0-9._\-+]* | "~") ("/" [a-zA-Z0-9._\-+]*)+ "${"
+Open       ::= "{"
+Close      ::= "}"
+Splice     ::= "${"
+Quote      ::= "\""
+Quotes     ::= "''"
+Hash       ::= "#"
+Block      ::= "/*" ([^*] | "*"+ [^*/])* "*"+ "/"
+digit      ::= [0-9]
+alpha      ::= [a-zA-Z]
+seg        ::= [a-zA-Z0-9._\-+]+
+ws         ::= [\s\t\n\r]
+
+/* tokens in mode `text` */
+Chars      ::= [^"$\\]+
+Escape     ::= "\\" ([^\u{0}] | "\u{0}")
+Dollar     ::= "$"
+Dollars    ::= "$" [^{"\\]
+Interp     ::= "${"
+EndQuote   ::= "\""
+
+/* tokens in mode `lines` */
+LChars     ::= [^'$]+
+LQuote     ::= "'"
+LQuoted    ::= "'" [^'$]
+LDollar    ::= "$"
+LDollars   ::= "$" [^{']
+LTwo       ::= "'''"
+LEscDollar ::= "''$"
+LEscape    ::= "''\\" ([^\u{0}] | "\u{0}")
+LInterp    ::= "${"
+EndQuotes  ::= "''"
+
+/* tokens in mode `comment` */
+Words      ::= [^\n]+
+EndLine    ::= "\n"

@@ -1,0 +1,61 @@
+value  ::= Nil
+         | False
+         | True
+         | PosFix
+         | NegFix
+         | U8
+         | U16
+         | U32
+         | U64
+         | I8
+         | I16
+         | I32
+         | I64
+         | F32
+         | F64
+         | Str
+         | Bin
+         | FixExt
+         | Ext
+         | Array value* End
+         | Map pair* End
+pair   ::= value value
+
+/* tokens, as bytes */
+Nil    ::= 0xC0
+False  ::= 0xC2
+True   ::= 0xC3
+PosFix ::= [0x00..=0x7F]
+NegFix ::= [0xE0..=0xFF]
+U8     ::= 0xCC any
+U16    ::= 0xCD any{2}
+U32    ::= 0xCE any{4}
+U64    ::= 0xCF any{8}
+I8     ::= 0xD0 any
+I16    ::= 0xD1 any{2}
+I32    ::= 0xD2 any{4}
+I64    ::= 0xD3 any{8}
+F32    ::= 0xCA any{4}
+F64    ::= 0xCB any{8}
+Str    ::= [0xA0..=0xBF] bytes(tag & 0x1F)
+         | 0xD9 bytes(u8)
+         | 0xDA bytes(u16)
+         | 0xDB bytes(u32)
+Bin    ::= 0xC4 bytes(u8)
+         | 0xC5 bytes(u16)
+         | 0xC6 bytes(u32)
+FixExt ::= 0xD4 any{2}
+         | 0xD5 any{3}
+         | 0xD6 any{5}
+         | 0xD7 any{9}
+         | 0xD8 any{17}
+Ext    ::= 0xC7 bytes(u8 + 1)
+         | 0xC8 bytes(u16 + 1)
+         | 0xC9 bytes(u32 + 1)
+Array  ::= [0x90..=0x9F] items(tag & 0x0F)
+         | 0xDC items(u16)
+         | 0xDD items(u32)
+Map    ::= [0x80..=0x8F] items(2 * tag & 0x0F)
+         | 0xDE items(2 * u16)
+         | 0xDF items(2 * u32)
+End    ::= /* no bytes: where a container's last item stops */

@@ -95,3 +95,14 @@ fn the_tree_is_one_type() {
     calc::grammar::ast::leaves(&calc::parse("f (1 + 2)").unwrap(), &mut |leaf| leaves.push(format!("{leaf:?}")));
     assert_eq!(leaves.len(), 6, "{leaves:?}");
 }
+
+/// A parser has its own description as text, and its halves theirs.
+#[test]
+fn a_parser_says_what_it_was_written_as() {
+    assert!(calc::DSL.starts_with("calc {\n    ws = [' ' '\\n'];\n    Num = ['0'..='9']+;\n"), "{}", calc::DSL);
+    assert!(calc::DSL.contains("        left call {\n            expr atom = \"apply\",\n        }\n"), "{}", calc::DSL);
+    assert!(calc::DSL.contains("        \"[\" (atom)* \"]\" = \"list\",\n"), "{}", calc::DSL);
+    // The halves say the tokens the split made, and no text.
+    assert!(calc::token::DSL.contains("MinusGt = \"->\";"), "{}", calc::token::DSL);
+    assert!(calc::grammar::DSL.contains("start expr;"), "{}", calc::grammar::DSL);
+}

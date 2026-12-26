@@ -1,0 +1,32 @@
+value         ::= "{" members "}"
+                | "[" elements "]"
+                | Str
+                | Num
+                | "t"
+                | "f"
+                | "n"
+members       ::= /* nothing */
+                | pair members_rest
+members_rest  ::= /* nothing */
+                | "," members1
+members1      ::= pair members_rest
+pair          ::= Str ":" value
+elements      ::= /* nothing */
+                | value elements_rest
+elements_rest ::= /* nothing */
+                | "," elements1
+elements1     ::= value elements_rest
+
+/* tokens; `ws` is passed over between them */
+Str           ::= "\"" ([^"\\] | "\\" ["\\/bfnrt] | "\\" "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F])* "\""
+Num           ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? (("e" | "E") ("+" | "-")? [0-9]+)?
+LBrace        ::= "{"
+RBrace        ::= "}"
+LBracket      ::= "["
+RBracket      ::= "]"
+Comma         ::= ","
+Colon         ::= ":"
+True          ::= "true"
+False         ::= "false"
+Null          ::= "null"
+ws            ::= [\s\t\n\r]

@@ -78,6 +78,8 @@ pub(crate) struct ByteLexerInput {
     /// lowers it, which the checks are run on.
     lowered: parso_dsl::bytes::Lowered,
     spans: Spans,
+    /// The lexer as it is written, for `DSL`.
+    model: parso_dsl::bytes::Lexer,
 }
 
 /// The same expression built at run time.
@@ -503,6 +505,7 @@ impl ByteSource {
             top: lowered.top.as_ref().map(|(kind, top)| (*kind, form(top))),
             lowered,
             spans,
+            model,
         })
     }
 }
@@ -819,9 +822,12 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         },
     };
 
+    let dsl = crate::dsl_const("lexer", &parso_dsl::print::bytes(&parsed.model));
     quote! {
         #[allow(non_camel_case_types, non_upper_case_globals)]
         #vis mod #module {
+            #dsl
+
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]
             pub enum #name {
