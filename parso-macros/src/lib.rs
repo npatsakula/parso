@@ -3994,6 +3994,12 @@ mod rejection_tests {
         assert_eq!(out.matches("pub fn only (self)").count(), 0, "{out}");
         assert!(out.contains("pub fn give < T > (self , value : T) -> T"), "{out}");
         assert!(!out.contains("whole_"), "{out}");
+        // A reader called again can say it is back where a rule was read
+        // up to: after the list in `'(' sep(e, ',') ')'`, after `Id t`'s
+        // `Id` nowhere, that being a token.
+        assert!(out.contains("impl At_e_list_2 < Root > {"), "{out}");
+        assert!(!out.contains("impl At_e_e_1 < Root > {"), "{out}");
+        assert_eq!(out.matches("pub fn resumed () -> Self").count(), 2, "{out}");
     }
 
     /// `ast` goes where the direct LR tier goes and says so elsewhere, and

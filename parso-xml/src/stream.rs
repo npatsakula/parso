@@ -21,9 +21,29 @@ use parso_core::lex::Step;
 use parso_core::modes::{ModeStack, ModedByteLexer};
 use std::borrow::Cow;
 
-use crate::syntax::{self, InTag, Next, Place};
-use crate::xmllex::{K_DocEnd, K_End, K_EndName, K_Eq, K_Name};
+use crate::syntax::{self, st, Next, Place};
 use crate::checks;
+
+/// The kind of a fetched token, for a choice; the end of input is the
+/// kind no production has.
+#[inline(always)]
+fn kind(t: Option<Tok>) -> u8 {
+    t.map_or(parso_core::source::TK_END, |t| t.kind as u8)
+}
+
+/// Reads the fetched token `$t` at the position `$at`: the token with
+/// what the step gives, or the walk's error for a token the position
+/// refuses, the end of input being one.
+macro_rules! accept {
+    ($self:ident, $at:expr, $t:expr, $window:expr, $base:expr) => {{
+        let at = $at;
+        let t: Option<Tok> = $t;
+        match at.accept(syntax::held(t.map(|t| t.kind as u8))) {
+            Ok(next) => (t.expect("no position accepts the end of input"), next),
+            Err((refused, _)) => return Err($self.refused(refused.words, t, $window, $base)),
+        }
+    }};
+}
 
 /// One streaming event pull: an event borrowing the window, the
 /// protocol's carry request, or the end of the stream.
@@ -216,15 +236,10 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        loop {
-            match self.pull(window, base, last) {
-                Ok(t) if t.kind as u8 == K_DocEnd => break,
-                Ok(_) => {}
-                Err(Halt::Done) => {
-                    return Err(Halt::Err(Error::syntax(open.start as usize, "unclosed DOCTYPE")));
-                }
-                Err(h) => return Err(h),
-            }
+        match syntax::doctype(open, |t| t.kind as u8, || self.fetch(window, base, last))? {
+            Ok(_whole) => {}
+            Err((_, None)) => return Err(Halt::Err(Error::syntax(open.start as usize, "unclosed DOCTYPE"))),
+            Err((words, found)) => return Err(self.refused(words, found, window, base)),
         }
         self.seen_doctype = true;
         match self.step(window, base, last) {
@@ -269,39 +284,39 @@ impl StreamEvents {
         Ok(t)
     }
 
-    fn expect(
-        &mut self,
-        want: u8,
-        what: &str,
-        window: &[u8],
-        base: u64,
-        last: bool,
-    ) -> PResult<Tok> {
-        // EOF inside an unfinished event is not a clean stream end —
-        // the differential caught Done escaping as `EventStep::Done`
-        // from a truncated tag.
-        let t = match self.pull(window, base, last) {
-            Ok(t) => t,
-            Err(Halt::Done) => {
-                return Err(Halt::Err(Error::syntax(
-                    self.pos as usize,
-                    format!("expected {what}, found end of input"),
-                )));
-            }
-            Err(h) => return Err(h),
-        };
-        if t.kind as u8 != want {
-            let found = wstr(window, base, t.start, t.end);
-            return Err(Halt::Err(Error::syntax(
-                t.start as usize,
-                format!("expected {what}, found `{}`", found.escape_debug()),
-            )));
+    /// A fetch inside an event: the token, or `None` where the input
+    /// ends, which no event in progress survives but the step that reads
+    /// there is the one to say so.
+    fn fetch(&mut self, window: &[u8], base: u64, last: bool) -> PResult<Option<Tok>> {
+        match self.pull(window, base, last) {
+            Ok(t) => Ok(Some(t)),
+            // EOF inside an unfinished event is not a clean stream end —
+            // the differential caught Done escaping as `EventStep::Done`
+            // from a truncated tag.
+            Err(Halt::Done) => Ok(None),
+            Err(h) => Err(h),
         }
-        Ok(t)
+    }
+
+    /// The error for a token a step refused: what the grammar wanted
+    /// there, and what stood there.
+    #[cold]
+    fn refused(&self, words: &str, found: Option<Tok>, window: &[u8], base: u64) -> Halt {
+        Halt::Err(match found {
+            Some(t) => Error::syntax(
+                t.start as usize,
+                format!("expected {words}, found `{}`", wstr(window, base, t.start, t.end).escape_debug()),
+            ),
+            None => Error::syntax(self.pos as usize, format!("expected {words}, found end of input")),
+        })
     }
 
     // --- the events --------------------------------------------------
 
+    /// `'<' tag` from after the `<`: `Name attrs close`, up to the `>` that
+    /// opens the content or the `/>` that ends the element. Nothing of the
+    /// walk changes until the tag is whole, so a tag cut by the window is
+    /// read again from its `<`.
     fn start_tag<'b>(
         &mut self,
         lt: Tok,
@@ -309,90 +324,57 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let name_tok = self.expect(K_Name, "a name", window, base, last)?;
+        let (name_tok, (_, after_name)) =
+            accept!(self, st::begin_tag().only(), self.fetch(window, base, last)?, window, base);
         let name = wstr(window, base, name_tok.start, name_tok.end);
         let mut attrs: Vec<Attr<'b>> = Vec::new();
-        loop {
-            let t = match self.pull(window, base, last) {
-                Ok(t) => t,
-                Err(Halt::Done) => {
-                    return Err(Halt::Err(Error::syntax(
-                        self.pos as usize,
-                        format!("expected {}, found end of input", syntax::tag_words()),
-                    )));
-                }
-                Err(h) => return Err(h),
-            };
-            match syntax::in_tag(t.kind as u8) {
-                Some(InTag::Enter) => {
-                    self.seen_root = true;
-                    self.stack.push((name.to_string(), lt.start));
-                    return Ok(EventStep::Event(Event::StartTag {
-                        name,
-                        attrs,
-                        self_closing: false,
-                    }));
-                }
-                Some(InTag::Empty) => {
-                    self.seen_root = true;
-                    return Ok(EventStep::Event(Event::StartTag {
-                        name,
-                        attrs,
-                        self_closing: true,
-                    }));
-                }
-                Some(InTag::Attr) => {
+        let mut before = after_name.enter();
+        let open = loop {
+            let t = self.fetch(window, base, last)?;
+            match before.choose(kind(t)) {
+                Ok(st::Choice_attrs::cons(attr)) => {
+                    let (t, (_, eq)) = accept!(self, attr.enter().only(), t, window, base);
                     let aname = wstr(window, base, t.start, t.end);
                     if attrs.iter().any(|a| a.name == aname) {
-                        return Err(Halt::Err(Error::syntax(
-                            t.start as usize,
-                            checks::duplicate(aname),
-                        )));
+                        return Err(Halt::Err(Error::syntax(t.start as usize, checks::duplicate(aname))));
                     }
-                    self.expect(
-                        K_Eq,
-                        "'=' after an attribute name",
-                        window,
-                        base,
-                        last,
-                    )?;
-                    let q = match self.pull(window, base, last) {
-                        Ok(q) => q,
-                        Err(Halt::Done) => {
-                            return Err(Halt::Err(Error::syntax(
-                                self.pos as usize,
-                                format!("expected {}, found end of input", syntax::value_words()),
-                            )));
-                        }
-                        Err(h) => return Err(h),
+                    let (_, value) = accept!(self, eq, self.fetch(window, base, last)?, window, base);
+                    let q = self.fetch(window, base, last)?;
+                    let (q, (_, rest)) = match value.enter().choose(kind(q)) {
+                        Ok(st::Choice_value::dq(quoted)) => accept!(self, quoted, q, window, base),
+                        Ok(st::Choice_value::sq(quoted)) => accept!(self, quoted, q, window, base),
+                        Err(refused) => return Err(self.refused(refused.words, q, window, base)),
                     };
-                    if !syntax::is_value(q.kind as u8) {
-                        let found = wstr(window, base, q.start, q.end);
-                        return Err(Halt::Err(Error::syntax(
-                            q.start as usize,
-                            format!("expected {}, found `{}`", syntax::value_words(), found.escape_debug()),
-                        )));
-                    }
                     let quoted = wstr(window, base, q.start, q.end);
-                    let value = crate::events::attr_value(quoted, q.start as usize)
-                        .map_err(Halt::Err)?;
+                    let value = crate::events::attr_value(quoted, q.start as usize).map_err(Halt::Err)?;
                     attrs.push(Attr { name: aname, value });
+                    before = rest.enter();
                 }
-                None => {
-                    let found = wstr(window, base, t.start, t.end);
-                    return Err(Halt::Err(Error::syntax(
-                        t.start as usize,
-                        format!(
-                            "expected {}, found `{}`",
-                            syntax::tag_words(),
-                            found.escape_debug()
-                        ),
-                    )));
-                }
+                Ok(st::Choice_attrs::nil(close)) => match close.enter().choose(kind(t)) {
+                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt, t, window, base).1),
+                    Ok(st::Choice_close::empty(slash)) => {
+                        let _whole: st::Root = accept!(self, slash, t, window, base).1;
+                        break None;
+                    }
+                    Err(refused) => return Err(self.refused(refused.words, t, window, base)),
+                },
+                Err(refused) => return Err(self.refused(refused.words, t, window, base)),
             }
+        };
+        self.seen_root = true;
+        let self_closing = open.is_none();
+        // The place inside the element isn't kept: this walk is copied
+        // to look an event ahead, and a place can't be.
+        if let Some(_inside) = open {
+            self.stack.push((name.to_string(), lt.start));
         }
+        Ok(EventStep::Event(Event::StartTag { name, attrs, self_closing }))
     }
 
+    /// The end of the innermost open element: `'</' EndName '>'` from the
+    /// place after the element's content, which this walk says it is at.
+    /// The batch walk is handed that place by the start tag; this one is
+    /// copied to look an event ahead and can keep no place.
     fn end_tag<'b>(
         &mut self,
         ltslash: Tok,
@@ -400,9 +382,10 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let name_tok = self.expect(K_EndName, "a name", window, base, last)?;
+        let (_, at) = accept!(self, syntax::Closing::resumed(), Some(ltslash), window, base);
+        let (name_tok, (_, at)) = accept!(self, at, self.fetch(window, base, last)?, window, base);
         let name = wstr(window, base, name_tok.start, name_tok.end);
-        self.expect(K_End, "'>'", window, base, last)?;
+        let _whole: st::Root = accept!(self, at, self.fetch(window, base, last)?, window, base).1;
         let (open, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
         if open != name {
             return Err(Halt::Err(Error::syntax(

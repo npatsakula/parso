@@ -172,3 +172,16 @@ case! {
     let (_value, done) = at.take(cur)?;
     Ok(done)"
 }
+
+case! {
+    /// A reader saying it is back in the middle of the pair, after the
+    /// key. Only the place a rule was read up to can be resumed at, since
+    /// that is where a reader hands control to whoever reads the rule, and
+    /// a key is a token: E0599, no function or associated item named
+    /// `resumed` found for struct `At_pair_pair_1`.
+    ResumedAfterAToken, "compile_fail",
+    "    let _ = at;
+    let at = At_pair_pair_1::resumed().take(cur)?;
+    let (_value, _) = at.take(cur)?;
+    Err(begin_pair().choose(TK_END).err().unwrap())"
+}

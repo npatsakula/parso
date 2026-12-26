@@ -838,8 +838,10 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
 fn grammar_errors_name_what_was_expected() {
     let xml = xml();
     let err = xml.validate("<a b>").unwrap_err().to_string();
+    // The `=` has a label now, the words the walks' steps say, so the
+    // grammar path and the walks name it alike.
     assert!(
-        err.contains("expected '=', found `>`"),
+        err.contains("expected '=' after an attribute name, found `>`"),
         "got: {err}"
     );
     let err = xml.validate("<a b=>").unwrap_err().to_string();

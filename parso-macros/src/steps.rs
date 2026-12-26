@@ -367,6 +367,27 @@ pub(super) fn steps_mod(
                         n => format!(", and the {n} other places with the same symbols left to read"),
                     }
                 );
+                // A place a rule was read up to is where a reader that
+                // hands control back between tokens is when it is called
+                // again, and no value can carry it there.
+                let resumed = match d.checked_sub(1).map(|before| syms[before]) {
+                    Some(PlanSym::Nt(b)) => {
+                        let inner = plan.nonterminals()[b as usize];
+                        let resumed_doc = format!(
+                            "Says that the reader is back here: that calls before this one read                              `{prod}` up to its `{inner}` and that `{inner}` since. It is for a                              reader whose caller comes back between tokens, which can keep no                              position across the calls, or copies itself to look ahead. Like                              [`delegated`](Self::delegated) on the place before, nothing checks it."
+                        );
+                        quote! {
+                            impl #at<Root> {
+                                #[doc = #resumed_doc]
+                                #[inline(always)]
+                                pub fn resumed() -> Self {
+                                    #at(Root(()))
+                                }
+                            }
+                        }
+                    }
+                    _ => TokenStream2::new(),
+                };
                 items.push(quote! {
                     #[doc = #doc]
                     #[must_use = "a position that isn't moved on from is a token that isn't read"]
@@ -375,6 +396,8 @@ pub(super) fn steps_mod(
                     impl<K> #at<K> {
                         #method
                     }
+
+                    #resumed
                 });
             }
         }

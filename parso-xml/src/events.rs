@@ -11,9 +11,29 @@ use parso_core::lex::Spanned;
 use parso_core::source::TokSource;
 
 use crate::source::{BatchSource, ScanTokSource};
-use crate::syntax::{self, InTag, Next, Place};
-use crate::xmllex::{K_DocEnd, K_End, K_EndName, K_Eq, K_Name};
+use crate::syntax::{self, st, Next, Place};
 use crate::{DEFAULT_MAX_DEPTH, Error, Result, checks};
+
+/// The kind of a fetched token, for a choice; the end of input is the
+/// kind no production has.
+#[inline(always)]
+fn kind(t: Option<Spanned>) -> u8 {
+    t.map_or(parso_core::source::TK_END, |s| s.kind as u8)
+}
+
+/// Reads the fetched token `$t` at the position `$at`: the token's span
+/// with what the step gives, or the walk's error for a token the
+/// position refuses, the end of input being one.
+macro_rules! accept {
+    ($self:ident, $at:expr, $t:expr) => {{
+        let at = $at;
+        let t: Option<Spanned> = $t;
+        match at.accept(syntax::held(t.map(|s| s.kind as u8))) {
+            Ok(next) => (t.expect("no position accepts the end of input"), next),
+            Err((refused, _)) => return Err($self.refused(refused.words, t)),
+        }
+    }};
+}
 
 /// The streaming event walk over one document, no handle needed — the
 /// batch producer is the compile-time emitted scanner, so the free
@@ -129,7 +149,7 @@ pub struct EventCursor<'a, S: TokSource<'a, Error>> {
     in_raw: bool,
     raw_i: usize,
     /// Open elements: (name, byte offset of the `<`).
-    stack: Vec<(&'a str, usize)>,
+    stack: Vec<(&'a str, usize, syntax::Open)>,
     seen_root: bool,
     seen_doctype: bool,
     depth: u32,
@@ -355,12 +375,10 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     /// Skips a DOCTYPE, which the modes have already matched up, and goes on.
     fn doctype(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
         self.seen_doctype = true;
-        loop {
-            match self.next_token()? {
-                Some(s) if s.kind as u8 == K_DocEnd => return self.next_event(),
-                Some(_) => {}
-                None => return Err(Error::syntax(span.start, "unclosed DOCTYPE")),
-            }
+        match syntax::doctype(span, |s| s.kind as u8, || self.next_token())? {
+            Ok(_whole) => self.next_event(),
+            Err((_, None)) => Err(Error::syntax(span.start, "unclosed DOCTYPE")),
+            Err((words, found)) => Err(self.refused(words, found)),
         }
     }
 
@@ -383,93 +401,84 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 "expected an element, found end of input",
             ));
         }
-        if let Some(&(name, offset)) = self.stack.last() {
+        if let Some(&(name, offset, _)) = self.stack.last() {
             return Err(Error::syntax(offset, format!("unclosed element `{name}`")));
         }
         Ok(None)
     }
 
-    fn expect(&mut self, kind: u8, what: &str) -> Result<Spanned, Error> {
-        match self.next_token()? {
-            Some(s) if s.kind as u8 == kind => Ok(s),
-            Some(s) => Err(Error::syntax(s.start, format!("expected {what}, {}", self.found(s)))),
-            None => Err(Error::syntax(
-                self.input.len(),
-                format!("expected {what}, found end of input"),
-            )),
+    /// The error for a token a step refused: what the grammar wanted
+    /// there, and what stood there.
+    #[cold]
+    fn refused(&self, words: &str, found: Option<Spanned>) -> Error {
+        match found {
+            Some(s) => Error::syntax(s.start, format!("expected {words}, {}", self.found(s))),
+            None => Error::syntax(self.input.len(), format!("expected {words}, found end of input")),
         }
     }
 
+    /// `'<' tag` from after the `<`: `Name attrs close`, up to the `>` that
+    /// opens the content or the `/>` that ends the element.
     fn start_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let name_span = self.expect(K_Name, "a name")?;
+        let (name_span, (_, after_name)) = accept!(self, st::begin_tag().only(), self.next_token()?);
         let name = self.text(name_span);
         let mut attrs: Vec<Attr<'a>> = Vec::new();
-        let self_closing;
-        loop {
-            let Some(s) = self.next_token()? else {
-                return Err(Error::syntax(
-                    self.input.len(),
-                    format!("expected {}, found end of input", syntax::tag_words()),
-                ));
-            };
-            match syntax::in_tag(s.kind as u8) {
-                Some(InTag::Enter) => {
-                    self_closing = false;
-                    break;
-                }
-                Some(InTag::Empty) => {
-                    self_closing = true;
-                    break;
-                }
-                Some(InTag::Attr) => {
+        // Before the attributes that are left, which is where each one
+        // read leaves the walk again.
+        let mut before = after_name.enter();
+        let open = loop {
+            let t = self.next_token()?;
+            match before.choose(kind(t)) {
+                Ok(st::Choice_attrs::cons(attr)) => {
+                    let (s, (_, eq)) = accept!(self, attr.enter().only(), t);
                     let attr_name = self.text(s);
                     if attrs.iter().any(|a| a.name == attr_name) {
                         return Err(Error::syntax(s.start, checks::duplicate(attr_name)));
                     }
-                    self.expect(K_Eq, "'=' after an attribute name")?;
-                    let value = match self.next_token()? {
-                        Some(v) if syntax::is_value(v.kind as u8) => v,
-                        Some(v) => {
-                            return Err(Error::syntax(
-                                v.start,
-                                format!("expected {}, {}", syntax::value_words(), self.found(v)),
-                            ))
-                        }
-                        None => {
-                            return Err(Error::syntax(
-                                self.input.len(),
-                                format!("expected {}, found end of input", syntax::value_words()),
-                            ))
-                        }
+                    let (_, value) = accept!(self, eq, self.next_token()?);
+                    let v = self.next_token()?;
+                    let (v, (_, rest)) = match value.enter().choose(kind(v)) {
+                        Ok(st::Choice_value::dq(quoted)) => accept!(self, quoted, v),
+                        Ok(st::Choice_value::sq(quoted)) => accept!(self, quoted, v),
+                        Err(refused) => return Err(self.refused(refused.words, v)),
                     };
-                    let value = attr_value(self.text(value), value.start)?;
+                    let value = attr_value(self.text(v), v.start)?;
                     attrs.push(Attr { name: attr_name, value });
+                    before = rest.enter();
                 }
-                None => {
-                    return Err(Error::syntax(
-                        s.start,
-                        format!("expected {}, {}", syntax::tag_words(), self.found(s)),
-                    ))
-                }
+                Ok(st::Choice_attrs::nil(close)) => match close.enter().choose(kind(t)) {
+                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt, t).1),
+                    Ok(st::Choice_close::empty(slash)) => {
+                        let _whole: st::Root = accept!(self, slash, t).1;
+                        break None;
+                    }
+                    Err(refused) => return Err(self.refused(refused.words, t)),
+                },
+                Err(refused) => return Err(self.refused(refused.words, t)),
             }
-        }
-        if !self_closing {
+        };
+        let self_closing = open.is_none();
+        if let Some(open) = open {
             self.depth += 1;
             if self.depth > self.max_depth {
                 return Err(Error::syntax(span.start, "nesting limit exceeded"));
             }
-            self.stack.push((name, span.start));
+            self.stack.push((name, span.start, open));
         }
         self.seen_root = true;
         Ok(Some(Event::StartTag { name, attrs, self_closing }))
     }
 
+    /// The end of the innermost open element from after its `</`, read
+    /// from the place its start tag left: the content between was the
+    /// events since.
     fn end_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let name_span = self.expect(K_EndName, "a name")?;
-        let name = self.text(name_span);
-        self.expect(K_End, "'>'")?;
-        let (open, _) = self.stack.pop().expect("stack is nonempty");
+        let (open, _, at) = self.stack.pop().expect("an end tag is content, so an element is open");
         self.depth -= 1;
+        let (_, at) = accept!(self, at.delegated(), Some(span));
+        let (name_span, (_, at)) = accept!(self, at, self.next_token()?);
+        let name = self.text(name_span);
+        let _whole: st::Root = accept!(self, at, self.next_token()?).1;
         if open != name {
             return Err(Error::syntax(span.start, checks::mismatched(open, name)));
         }

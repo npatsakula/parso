@@ -2081,3 +2081,48 @@ nobody a position, an element said read that wasn't, a `]` read from the token p
 in the DOM and in a derived `Vec`, a token pulled after a comma and dropped. `jsonagree`
 is clean on 9 documents and 1,800 damages, and every message pinned in
 `parso-json/tests/typed.rs` is as it was. All one M4 Max.
+
+## XML tags on steps (2026-11-12, M4 Max, parso-plan-lab)
+
+The two event walks asked the grammar what a token begins and read the inside of a tag
+in an order of their own: `expect(K_Name)`, `expect(K_Eq)`, `expect(K_EndName)`,
+`expect(K_End)`, and a loop looking for a DOCTYPE's `>`. They now read a start tag, an
+end tag and a DOCTYPE on the positions of `xml_grammar::steps`
+(docs/parser-plan.md, "XML's walks on the choices"), and neither compares a kind to a
+constant. The batch walk keeps, for each open element, the position its `>` left, a
+type of no bytes on the stack beside the name, and the end tag spends it.
+
+`python3 parso-plan-lab/ab.py 77518a8 . --docs 'xml$|svg$|plist$|fodt$'`: four link
+layouts a side, 3 rounds of 15 passes, MB/s at the median layout, `spread` the base's
+own four layouts.
+
+| events | 77518a8 | this commit | median | best | spread |
+|---|---:|---:|---:|---:|---:|
+| `rpm_primary.xml` | 572 | 564 | −1.2% | −1.7% | 2.1% |
+| `rpm_other.xml` | 804 | 804 | −0.1% | +0.4% | 1.3% |
+| `sample_rss.xml` | 1450 | 1450 | +0.0% | −0.3% | 1.0% |
+| `large.plist` | 560 | 584 | +4.5% | +5.1% | 2.0% |
+| `gigantic.svg` | 4889 | 4856 | −0.7% | −1.0% | 0.6% |
+| `huge.xml` | 864 | 882 | +2.1% | +2.3% | 1.9% |
+| `medium.svg` | 1186 | 1180 | −0.4% | −0.9% | 2.0% |
+| `libreoffice_document.fodt` | 768 | 756 | −1.7% | −2.1% | 2.0% |
+
+Six documents are within the spread, `large.plist` and `huge.xml` are faster past it,
+and `gigantic.svg` is 0.7% slower at a spread of 0.6%, which is past it by a tenth of a
+point on one run and is recorded as that. The readers above the events move with them
+or less: derived structs −0.6% to +2.0%, all within their spreads, and `Any` −0.2% to
++1.7%, within on all six but `sample_rss`, +1.7% at 1.7%. `validate` reads the same
+grammar as before, the only change to it being a label, and wasn't timed.
+
+**Receipts:** eighteen mutants seeded in the two walks, the DOCTYPE reader and the
+emission of `resumed`. Eight don't compile: an attribute's `=` not read, in either
+walk (E0599), its value not read (E0599), an end tag's name not read (E0308), an empty
+element kept as open (E0308), the streaming end tag resuming before the content
+(E0599, no `resumed` there), a subset's `]` and a DOCTYPE's `>` not read (E0308). Ten
+compile and are caught, nine by `parso-xml`'s suite and one by the macro tests: the `=`
+read from the name's token, an end tag's `>` not read or fetched twice, which nothing
+owes a position for at the end of a call, a token fetched and dropped, an element left
+open or pushed when empty, a subset token fetched twice, a fetched token held as the
+end of input, `resumed` emitted after a token. `xmlagree` is clean on 8 documents and
+1,600 damages: events against quick-xml, streaming, and the grammar path. All one M4
+Max.

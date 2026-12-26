@@ -608,6 +608,26 @@ fn a_whole_rule_buys_the_value() {
     assert_eq!(stars(&mut Cur::new(&kinds)).map_err(|r| r.words), Err("'!', '(', '*' or Id"));
 }
 
+/// A reader whose caller comes back between tokens says where it is when
+/// it is called again: the place a rule was read up to has `resumed`, and
+/// from there the order is typed again.
+#[test]
+fn a_reader_called_again_says_where_it_is() {
+    use lines::steps::*;
+    let kinds = kinds_of("( * ! )");
+    let mut cur = Cur::new(&kinds);
+    // One call reads the `(` and hands control back with the block open.
+    let Ok(Choice_line::block(open)) = begin_line().choose(cur.peek_kind()) else { panic!("`(` is a block") };
+    let _before_doc = open.take(&mut cur).unwrap();
+    // The caller reads the `doc` inside, and the next call is after it.
+    read_lines::doc(&mut cur).unwrap();
+    let _whole: Root = At_line_block_2::resumed().take(&mut cur).unwrap();
+    assert_eq!(cur.at, kinds.len());
+    // What it resumes at still refuses what doesn't stand there.
+    let mut cur = Cur::new(&kinds);
+    assert_eq!(At_line_block_2::resumed().take(&mut cur).err().map(|r| r.words), Some("')'"));
+}
+
 /// Positions are nothing at run time: a reader carries no state for
 /// them, whatever it is owed.
 #[test]

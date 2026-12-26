@@ -196,6 +196,10 @@ What types don't hold, and tests still do:
   own, `K` growing with each level, so recursion goes through a function
   that begins at `Root` and a `delegated()` in the caller. Typed order is
   inside each reader, not across them.
+- `resumed()`, on the place after a rule, says a reader called again is
+  back there. Nothing checks that either. It is there for a reader that
+  can keep no position between calls; one that can, keeps it, as XML's
+  batch walk does on its element stack.
 - `choose` and the `take` or `accept` after it test the same kind twice.
   That folds: the JSON readers' loops are the same instructions on steps
   as they were on bare compares, compared in the binaries.
@@ -208,7 +212,8 @@ What types don't hold, and tests still do:
   starting at `begin_<rule>()` for what the call is in the middle of: the
   key and its colon are one call and typed, the `}` after the last member
   is seen by one call and belongs to a production no call holds, so it is
-  taken on `choose`'s word. The derive and the DOM read a whole object in
+  taken on `choose`'s word, where `resumed()`, which came with XML's
+  walks, would now read it. The derive and the DOM read a whole object in
   one function and have no such seam.
 - A position can be dropped: the reader then has no `K` and can't
   return, but a function that returns nothing owed, an error path, drops
@@ -318,8 +323,7 @@ Measured in `BENCHMARKS.md`, "A tree from the grammar".
 `parso-xml/src/syntax.rs` is the only place in the crate that says what a
 token begins, and it says it by asking: `next(place, kind)` is
 `choose_content`, `choose_markup`, `choose_misc`, `choose_mitem`,
-`choose_prolog` and `choose_element`, `in_tag` is `choose_attrs` and
-`choose_close`, a value is `choose_value`, and a text run goes on while
+`choose_prolog` and `choose_element`, and a text run goes on while
 `choose_more` says so. The walk over a batch (`events.rs`) and the one over
 windows (`stream.rs`) both call it, where each had its own match on token
 kinds and its own tests of whether an element was open.
@@ -334,15 +338,35 @@ and entities that touch are one run and one event, so `content` now says a
 run is followed by markup or the end tag and never by another run, which
 the walks had as a loop of their own.
 
+Inside one event the order is typed, on `xml_grammar::steps`. A start tag
+is `Name attrs close` read from `begin_tag()`: the name accepted, each
+attribute its name, its `=` and a value chosen and accepted, then `>` or
+`/>`. The walks fetch for themselves, a fetch being able to fail or to
+want more input, and hand each token to the step through
+`syntax::held`, so no walk compares a kind to a constant. A DOCTYPE is
+read the same way by `syntax::doctype`, item by item with its subset,
+where the walks had a loop looking for the `>`; `skip doctype;` would
+have needed their cursors to be a `Kinds`, and the steps need only a
+token at a time.
+
+The end tag is where the two walks differ, and why `resumed()` exists.
+`close` is `'>' content '\\' EndName ')'`, and the content is the events
+between: the walk returns to its caller after the `>` and is called again
+at the `</`. The batch walk keeps the position the `>` left,
+`At_close_pair_1<Root>`, beside the element's name on its stack, where it
+is no bytes, and the end tag spends it: an end tag can't be read but from
+an open start tag's place. The streaming walk can't keep it. Its reader
+copies the whole cursor to look one event ahead, and a position is not
+`Clone`, since a copy is a token read twice. So the place after a rule,
+where a reader hands control to whoever reads that rule, has
+`resumed()`, which says the reader is back there. It is an assertion as
+`delegated()` is, emitted only for those places and only at `Root`, and
+the streaming end tag begins with it.
+
 What the walks still hold by hand:
 
-- The order a production is read in: a name after `<`, `=` after an
-  attribute's name, a name and `>` after `</`. As with JSON's `:`, a walk
-  that forgot one would compile, and the differential tests are what
-  catch it.
-- A DOCTYPE is passed over by looking for its closing token, the modes
-  having matched the brackets. `skip doctype;` would be the grammar's
-  version and needs the walks' cursors to be a `Kinds`.
+- Where the walk stands between two events, `place`. Positions order the
+  tokens of one call.
 - Three messages are chosen by the token refused and not by the grammar's
   words: a second DOCTYPE, a DOCTYPE after the element, a second element.
 - What no grammar says is in `checks.rs` once for the walks and for

@@ -7,13 +7,63 @@
 //! allow somewhere is refused there by both walks, and a production added
 //! to the grammar is a compile error here until it has an arm.
 //!
-//! What stays with the walks is the order a production is read in (a name
-//! after `<`, `=` after an attribute's name, a name and `>` after `</`),
-//! and what no grammar says: names that match, attributes that don't
-//! repeat, references in range, the nesting limit ([`crate::checks`]).
+//! Inside one event the order is the grammar's too: a tag's name, its
+//! attributes and how it closes, and an end tag's name and `>`, are read
+//! on the positions of `xml_grammar::steps`, so a walk that forgot the
+//! `=` of an attribute wouldn't compile. An end tag is read from the
+//! position its start tag left ([`Open`]), which the walks keep with the
+//! element's name. Between events the walk stands at a [`Place`], which
+//! no type holds: a position can't outlive the call that returns an
+//! event.
+//!
+//! What stays with the walks is what no grammar says: names that match,
+//! attributes that don't repeat, references in range, the nesting limit
+//! ([`crate::checks`]).
 
 use crate::xml_grammar::{self as g, Prod};
 use crate::xmllex;
+use parso_core::source::{Kinds, Tok, Toks, TK_END};
+
+pub(crate) use crate::xml_grammar::steps as st;
+
+/// Inside an open element, before its content: what a start tag that
+/// isn't empty leaves and what the element's end tag has to be given to
+/// be read at all. The walks keep one for each open element beside its
+/// name, and it is no bytes.
+pub(crate) type Open = st::At_close_pair_1<st::Root>;
+
+/// After an open element's content, before its `</`: where [`Open`]
+/// leads once the content is read.
+pub(crate) type Closing = st::At_close_pair_2<st::Root>;
+
+/// One token a walk fetched, as the cursor a step pulls it from. The
+/// walks fetch for themselves, since a fetch can fail or want more input,
+/// and hand each token over through this, so a token is still held once
+/// and accepted once.
+struct Fetched(u8);
+
+impl Kinds for Fetched {
+    #[inline(always)]
+    fn peek_kind(&mut self) -> u8 {
+        self.0
+    }
+    #[inline(always)]
+    fn advance(&mut self) {}
+}
+
+impl Toks for Fetched {
+    #[inline(always)]
+    fn take(&mut self) -> Tok {
+        Tok { kind: self.0, start: 0, len: 0 }
+    }
+}
+
+/// A fetched token of `kind`, or the end of input, held for the step
+/// that reads it.
+#[inline(always)]
+pub(crate) fn held(kind: Option<u8>) -> st::Held {
+    st::pull(&mut Fetched(kind.unwrap_or(TK_END)))
+}
 
 /// Where in `document` the walk stands between two events.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,30 +129,75 @@ fn markup(kind: u8) -> Option<Next> {
     })
 }
 
-/// What a token after a tag's name is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InTag {
-    Attr,
-    Enter,
-    Empty,
-}
+/// Why a DOCTYPE didn't read: the words for what the grammar wanted and
+/// the token that stood there, or none where the input ended.
+pub(crate) type NotDoctype<T> = (&'static str, Option<T>);
 
-/// The token of `kind` after a tag's name or one of its attributes.
-#[inline(always)]
-pub(crate) fn in_tag(kind: u8) -> Option<InTag> {
-    match g::choose_attrs(kind)? {
-        Prod::cons => Some(InTag::Attr),
-        _ => match g::choose_close(kind)? {
-            Prod::pair => Some(InTag::Enter),
-            _ => Some(InTag::Empty),
-        },
+/// Reads a DOCTYPE the walk passes over, from its `<!DOCTYPE`, `open`, to
+/// its `>`: `'D' docitems '!'` with an internal subset as the grammar has
+/// it, each token fetched by the walk and read by the position it stands
+/// at. Nothing is kept. The modes have matched the brackets up before a
+/// token gets here; this is the grammar agreeing, and what the walks had
+/// in its place was a loop looking for the `>`.
+pub(crate) fn doctype<T: Copy, E>(
+    open: T,
+    kind: impl Fn(T) -> u8,
+    mut fetch: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<Result<st::Root, NotDoctype<T>>, E> {
+    macro_rules! read {
+        ($at:expr, $t:expr) => {{
+            let t: Option<T> = $t;
+            match $at.accept(held(t.map(&kind))) {
+                Ok(next) => next,
+                Err((refused, _)) => return Ok(Err((refused.words, t))),
+            }
+        }};
     }
-}
-
-/// Whether a token of `kind` is an attribute's value.
-#[inline(always)]
-pub(crate) fn is_value(kind: u8) -> bool {
-    g::choose_value(kind).is_some()
+    macro_rules! chosen {
+        ($at:expr, $t:expr) => {
+            match $at.choose($t.map_or(TK_END, &kind)) {
+                Ok(choice) => choice,
+                Err(refused) => return Ok(Err((refused.words, $t))),
+            }
+        };
+    }
+    let mut items = read!(st::begin_doctype().only(), Some(open)).enter();
+    loop {
+        let t = fetch()?;
+        let item = match chosen!(items, t) {
+            st::Choice_docitems::nil(end) => return Ok(Ok(read!(end, t))),
+            st::Choice_docitems::cons(item) => item,
+        };
+        items = match chosen!(item.enter(), t) {
+            st::Choice_docitem::text(text) => read!(text, t).1,
+            st::Choice_docitem::dq(quoted) => read!(quoted, t).1,
+            st::Choice_docitem::sq(quoted) => read!(quoted, t).1,
+            st::Choice_docitem::subset(bracket) => {
+                let mut inside = read!(bracket, t).enter();
+                loop {
+                    let t = fetch()?;
+                    let item = match chosen!(inside, t) {
+                        st::Choice_subitems::nil(close) => break read!(close, t),
+                        st::Choice_subitems::cons(item) => item,
+                    };
+                    inside = match chosen!(item.enter(), t) {
+                        st::Choice_subitem::text(at) => read!(at, t).1,
+                        st::Choice_subitem::gt(at) => read!(at, t),
+                        st::Choice_subitem::dq(at) => read!(at, t).1,
+                        st::Choice_subitem::sq(at) => read!(at, t).1,
+                        st::Choice_subitem::comment(at) => read!(at, t).1,
+                        st::Choice_subitem::pi(at) => read!(at, t).1,
+                        st::Choice_subitem::entity(at) => read!(at, t),
+                        st::Choice_subitem::element(at) => read!(at, t),
+                        st::Choice_subitem::attlist(at) => read!(at, t),
+                        st::Choice_subitem::notation(at) => read!(at, t),
+                    }
+                    .enter();
+                }
+            }
+        }
+        .enter();
+    }
 }
 
 /// Whether a token of `kind` carries a text run on.
@@ -115,16 +210,6 @@ pub(crate) fn run_goes_on(kind: u8) -> bool {
 #[inline(always)]
 pub(crate) fn is_entity(kind: u8) -> bool {
     g::choose_more(kind) == Some(Prod::entity)
-}
-
-/// What a tag wanted where an attribute, `>` or `/>` didn't come.
-pub(crate) fn tag_words() -> &'static str {
-    g::choose_attrs_expected_text()
-}
-
-/// What an attribute wanted after its `=`.
-pub(crate) fn value_words() -> &'static str {
-    g::choose_value_expected_text()
 }
 
 /// The message for a token [`next`] refused. A DOCTYPE and a second
@@ -182,18 +267,56 @@ mod tests {
                 _ => None,
             };
             assert_eq!(next(Place::Inside, k), inside, "kind {k}");
-            let tag = match k {
-                K_Name => Some(InTag::Attr),
-                K_Enter => Some(InTag::Enter),
-                K_Empty => Some(InTag::Empty),
-                _ => None,
-            };
-            assert_eq!(in_tag(k), tag, "kind {k}");
-            assert_eq!(is_value(k), matches!(k, K_AttrDq | K_AttrSq), "kind {k}");
+            // Inside a tag, on the steps: after the name an attribute's
+            // name, `>` or `/>`; in an attribute `=` and a quoted value;
+            // in an end tag a name and `>`. Each refusal is the grammar's
+            // words for the place.
+            let after_name = || st::begin_tag().only().accept(held(Some(K_Name))).expect("a name").1.enter();
+            match (k, after_name().choose(k)) {
+                (K_Name, Ok(st::Choice_attrs::cons(_))) => {}
+                (K_Enter | K_Empty, Ok(st::Choice_attrs::nil(close))) => match (k, close.enter().choose(k)) {
+                    (K_Enter, Ok(st::Choice_close::pair(gt))) => {
+                        let _inside: Open = gt.accept(held(Some(k))).expect("`>`");
+                    }
+                    (K_Empty, Ok(st::Choice_close::empty(slash))) => {
+                        let _whole: st::Root = slash.accept(held(Some(k))).expect("`/>`");
+                    }
+                    _ => panic!("kind {k} closes a tag as something else"),
+                },
+                (_, Err(refused)) if !matches!(k, K_Name | K_Enter | K_Empty) => {
+                    assert_eq!(refused.words, "'>' or an attribute", "kind {k}")
+                }
+                _ => panic!("kind {k} after a tag's name"),
+            }
+            let name = st::begin_tag().only().accept(held(Some(k)));
+            assert_eq!(name.as_ref().err().map(|(refused, _)| refused.words), (k != K_Name).then_some("a name"), "kind {k}");
+            let attr = || st::begin_attr().only().accept(held(Some(K_Name))).expect("a name").1;
+            let eq = attr().accept(held(Some(k)));
+            assert_eq!(
+                eq.as_ref().err().map(|(refused, _)| refused.words),
+                (k != K_Eq).then_some("'=' after an attribute name"),
+                "kind {k}"
+            );
+            let value = attr().accept(held(Some(K_Eq))).expect("`=`").enter().choose(k);
+            match (k, value) {
+                (K_AttrDq, Ok(st::Choice_value::dq(_))) | (K_AttrSq, Ok(st::Choice_value::sq(_))) => {}
+                (_, Err(refused)) if !matches!(k, K_AttrDq | K_AttrSq) => {
+                    assert_eq!(refused.words, "a quoted value", "kind {k}")
+                }
+                _ => panic!("kind {k} as an attribute's value"),
+            }
+            let closing = Closing::resumed().accept(held(Some(k)));
+            assert_eq!(closing.as_ref().err().map(|(refused, _)| refused.words), (k != K_Closing).then_some("</"), "kind {k}");
+            let end_name = || Closing::resumed().accept(held(Some(K_Closing))).expect("`</`");
+            let named = end_name().accept(held(Some(k)));
+            assert_eq!(named.as_ref().err().map(|(refused, _)| refused.words), (k != K_EndName).then_some("a name"), "kind {k}");
+            let end = end_name().accept(held(Some(K_EndName))).expect("a name").1.accept(held(Some(k)));
+            assert_eq!(end.as_ref().err().map(|(refused, _)| refused.words), (k != K_End).then_some(">"), "kind {k}");
             assert_eq!(run_goes_on(k), matches!(k, K_Text | K_Entity), "kind {k}");
             assert_eq!(is_entity(k), k == K_Entity, "kind {k}");
         }
-        assert_eq!(tag_words(), "'>' or an attribute");
-        assert_eq!(value_words(), "a quoted value");
+        // The end of input is a token no position reads.
+        let (refused, _) = st::begin_tag().only().accept(held(None)).err().expect("the end is no name");
+        assert_eq!(refused.words, "a name");
     }
 }

@@ -204,6 +204,10 @@ grammar! {
         terminal 't' = SubAttlist;
         terminal 'n' = SubNotation;
         choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup;
+        // The same rules as positions, for what a walk reads inside one event: a
+        // tag's name, its attributes and how it closes, and an end tag.
+        steps;
+        label '=' = "'=' after an attribute name";
         label attrs = "'>' or an attribute";
         label value = "a quoted value";
 

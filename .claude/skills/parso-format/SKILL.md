@@ -200,7 +200,11 @@ parso::lexer! {                       // parso_macros::lexer! in members
   `steps;` emits `steps`, a type per place inside a production whose
   one method reads what stands there, so a hand-written reader that
   skips a token or reads one twice doesn't compile; write new readers
-  on it and not on bare kind compares.
+  on it and not on bare kind compares. A cursor that pulls uses
+  `pull`/`accept`; a walk that fetches fallibly wraps each token as
+  xml's `syntax::held` does; a walk that returns between tokens keeps
+  the position (xml's element stack) or, if it must be `Clone`, says
+  `resumed()` at the place after the rule (docs/parser-plan.md).
   `ast;` emits `ast::parse_tokens` and an enum per rule, sugar as
   `Option`/`Vec`, boxed only where a rule holds itself; use it before
   writing any walk from `Tree` to types of your own. **Multi-char punctuation needs a single-char `Exact`
