@@ -70,7 +70,7 @@ fn bench_simd(c: &mut Criterion) {
     assert_eq!(table_walk(&run, &table), expect);
     assert_eq!(autovec_contains(&run), expect);
     assert_eq!(
-        parso_core::simd::class_run_end(&run, 0, EXITS, true),
+        parso_core::scan::class_run_end(&run, 0, &table, EXITS, true),
         expect
     );
 
@@ -84,9 +84,10 @@ fn bench_simd(c: &mut Criterion) {
     });
     g.bench_function("simd-compare-or", |b| {
         b.iter(|| {
-            parso_core::simd::class_run_end(
+            parso_core::scan::class_run_end(
                 black_box(&run),
                 0,
+                black_box(&table),
                 black_box(EXITS),
                 true,
             )

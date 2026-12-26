@@ -301,14 +301,17 @@ pub(super) fn simd_enabled() -> bool {
 }
 
 /// The kernel call for a run scan starting at `from` (an expression),
-/// when the exit set fits the compare-OR cap. The cap mirrors
-/// parso-core's `simd::MAX_EXITS` (16) — one vector compare per exit
-/// — which this crate cannot name without the feature, so it is
-/// spelled here.
+/// when the exit set fits the compare-OR cap. `class` is the run's
+/// baked 256-entry continuation table (high bytes already folded in —
+/// the kernel's sub-width layers walk it one load per byte; `exits`
+/// drives the vector compares). The cap mirrors parso-core's
+/// `scan::MAX_EXITS` (16) — one vector compare per exit — spelled
+/// here because the check runs in this crate at expansion time.
 fn simd_run_scan(
     runtime: &TokenStream2,
     run: &parso_core::shape::Run,
     from: TokenStream2,
+    class: TokenStream2,
 ) -> Option<(TokenStream2, TokenStream2)> {
     if !simd_enabled() {
         return None;
@@ -326,9 +329,10 @@ fn simd_run_scan(
             const __PARSO_EXITS: [u8; #n] = [#(#exits),*];
         },
         quote! {
-            #from = #runtime::simd::class_run_end(
+            #from = #runtime::scan::class_run_end(
                 bytes,
                 #from,
+                &#class,
                 &__PARSO_EXITS,
                 #high,
             )
@@ -666,10 +670,27 @@ pub(super) fn structural_arm_code(
             } else {
                 m
             };
+            // The kernel wants the run's table form — the structural
+            // arms carry only the `matches!` predicate, so the table
+            // bakes here (high bytes folded in, same as the group
+            // arms' `__PARSO_CLASS_*`).
+            let table: Vec<bool> = (0..256u32)
+                .map(|b| {
+                    *high_continues && b >= 128
+                        || b < 128 && class.contains(&char::from_u32(b).expect("ascii"))
+                })
+                .collect();
+            let table_lit =
+                quote! { [#(#table),*] };
             // The SIMD tier replaces the whole walk (the kernel owns
             // the first byte too — the dispatch arm already proved it
             // a class member, and it is no exit).
-            let simd = simd_run_scan(runtime, run_shape, quote! { i });
+            let simd = simd_run_scan(
+                runtime,
+                run_shape,
+                quote! { i },
+                table_lit,
+            );
             let cases: Vec<(usize, TokenStream2)> = excluded
                 .iter()
                 .map(|e| {
@@ -1169,7 +1190,12 @@ pub(super) fn emit_group_member(
             // The SIMD tier replaces the table walk; the kernel owns
             // the first byte (a zero-length run leaves `best` alone,
             // same as the walk).
-            let scan = match simd_run_scan(runtime, run, quote! { start }) {
+            let scan = match simd_run_scan(
+                runtime,
+                run,
+                quote! { start },
+                quote! { #table_name },
+            ) {
                 Some((decls, call)) => quote! {
                     #decls
                     let i = #call;

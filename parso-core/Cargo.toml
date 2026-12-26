@@ -4,18 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-# The SIMD tier of the run-scan ladder (docs/middle-end.md, R7):
-# OFF by default — the default build stays zero-dependency and its
-# emission byte-identical. Format crates forward their own `simd`
-# feature to this one so the lexer! macro can see it (via
-# CARGO_FEATURE_SIMD) at expansion time.
-simd = ["dep:fearless_simd"]
+# The mask/classify tier (docs/middle-end.md): the lazy mask source
+# and the simdjson-shaped classifier. fearless_simd itself is now a
+# REQUIRED dependency — the scan primitives (src/scan.rs) always
+# carry the vector tier; the positioning fallout of dropping the
+# zero-dep default is a recorded open item.
+simd = []
 
 [dependencies]
-fearless_simd = { version = "1", optional = true }
+fearless_simd = "1"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
+proptest = "1"
 
 [[bench]]
 name = "simd"

@@ -999,3 +999,36 @@ the internal control, flat): **walk-only 3.62 → 2.98 ms (−17.5%)**,
 the two rungs: events 5.99 → 4.83 ms (**−19.4%**), walk 4.12 → 2.98 ms
 (−28%), events now 3.7× quick-xml (from 4.4× this morning, caveat
 unchanged: 102004 vs 144008 events — granularity differs).
+
+## The scan primitives stratum (2026-11-03, rung 1 of the simd-default arc)
+
+`parso-core/src/scan.rs`: the three byte-loop shapes every emitted
+scanner walks — `class_run_end` (moved from simd.rs, now with the
+run's baked class table beside the exits), `find_any_of` (the body
+skip), `first_not_in_set` (the ws skip) — as one stratum: fearless
+vector chunks, then the 8-byte SWAR (or the class walk where the exit
+set is too wide for SWAR to pay), then a ≤7-byte scalar tail. The
+layered interior is the width-cliff lesson: a vector-then-scalar
+kernel is slower than the old inline SWAR-8 for 8..width-byte bodies,
+and the old kernel's 16-deep `exits.contains` tail had the same
+disease. fearless_simd is now a REQUIRED dependency (the user's call —
+the zero-dep-default positioning is a recorded open item; the `simd`
+feature remains as the mask/classify tier's gate).
+
+The proptests caught a real SWAR bug on first run: the classic
+`(v - ONES) & !v & HIGH` zero-detect is sound only as a word-level
+boolean — borrow chains mark spurious lanes above a true zero (why
+the emission's `__PARSO_HAS_ZERO` is correct: it only decides a
+needle is IN the chunk, never where). Lane-exact member marks need
+the low-bit-masked add (`(x & 0x7F7F..) + 0x7F7F..` carries cannot
+cross lanes). Recorded for the next time someone reaches for the
+borrow form.
+
+Receipts: the R7 microbench on the moved kernel — 66 µs vs the table
+walk's 264 µs on the 1 MiB ideal run (≈15.9 GiB/s, the R7 number
+holds through the new layered tail); 512-case proptests per kernel
+against scalar references (fearless ≡ reference on this build);
+102/104 core tests and all 28 workspace suites green both feature
+sets; the feature-build emission re-path (`scan::class_run_end` with
+the class table, the structural Run arm baking its own) smoke-checked
+on xml/events 5.01 ms — in family, formal pairs at rung 2.
