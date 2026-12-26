@@ -94,6 +94,11 @@ about a grammar and not an input: `LexCtorError`, `CfgError`,
 
 ## A grammar refused
 
+Each refusal of a description is one of the laws in `docs/dsl.md` ("The
+laws") failing, shown on an input: two tokens that read one text, a token
+printed before whitespace that lexes back as another, a text with two
+trees, a place where the LR(1) tables stop.
+
 `grammar!` and `parser!` take only a grammar they prove unambiguous,
 and say why they refuse one in the words it is written in: a tier is its
 rule, `x*`, `sep(x, ",")` and a group `( … )` are what they are, a

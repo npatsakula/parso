@@ -389,6 +389,42 @@ Comments and whitespace belong to the token after them as leading trivia;
 whatever follows the last token is the tree's trailing trivia.
 `parso::recover` and `parso::lossless` describe both in detail.
 
+## The laws
+
+What the checks buy is three round trips. Each holds of every description
+that builds: a description that could break one is refused, and the refusal
+shows an input it would break on.
+
+1. **Tokens print back.** Printing tokens with the separator between them
+   and lexing the text gives the same tokens. `print` returns `None` for
+   tokens it cannot print so, a text not of its token's kind among them:
+   - `parso::lex::Lexer::print`, a lexer of one mode;
+   - `parso::modes::ModedLexer::print`, a mode's separator after each token
+     lexed in it, the tokens of a mode with no whitespace abutting;
+   - `parso::ir::LexIr::print`, the IR an emitted lexer and a handle run;
+   - `parso::counted::CountedLexer::print`, a lexer over bytes, whose counts
+     must be the items after them.
+
+   The other way round is not the identity: text lexed and printed has each
+   run of whitespace made one separator. The lossless tree keeps the text.
+2. **A text has at most one tree.** Every grammar is proven unambiguous:
+   by LR(1) tables, or, for a `grammar!` without `ast`, by the noncanonical
+   test, served by the forest engine.
+3. **Trees print back.** The lossless tree of a `parser!` or of a
+   `grammar!` with `ast` prints the input byte for byte:
+   `lossless(input)?.print() == input`. `parso_core::cfg::Grammar::print`
+   prints a core `Ast` to the tokens that parse to it, with the fewest
+   parentheses: the tree parsed from what it prints is the tree.
+
+   A `parser!`'s typed tree has no printer: it keeps what a production
+   names, not the tokens a rule only matches. Print the lossless tree, or
+   build the text from the typed tree by hand.
+
+`parso_core::cfg::Grammar::compile` is the tier that checks nothing of
+the kind: it validates a grammar's shape and parses by LR(1) tables where
+they build and by the forest engine where not, and it does not prove the
+grammar unambiguous. A parse there returns every tree.
+
 ## Readers written by hand
 
 A tree is not always what is wanted: a format's typed reader decides what
