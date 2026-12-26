@@ -10,11 +10,10 @@
 //! `ReadJson` (a type deriving both reads one rename in both
 //! directions).
 //!
-//! **The section law's one forced decision**: read's `Option` fields
-//! are absent-tolerant and null-rejecting, so `None` fields write
-//! **absent** (emitting `null` would make `read(write(v))` error);
-//! `Option<T>` at value positions writes `null` (the impl in
-//! parso-json mirrors read).
+//! **`None`**: a `None` field is written **absent**, which read takes
+//! as `None` as it takes `null`; `Option<T>` at value positions, in an
+//! array or a map, writes `null` (the impl in parso-json), there being
+//! no absence there.
 //!
 //! Enums: externally tagged, the four forms byte-identical to the
 //! serde `Ser` — unit `"Unit"`, newtype `{"Circle":2.5}`, tuple
@@ -39,7 +38,7 @@ use syn::{Data, DeriveInput, Fields, Ident};
 /// Lowers one field of a struct or struct variant to its COMPLETE
 /// emission block (self-contained: comma, key through the shared
 /// escaper, `:`, value — plain fields in place; `Option` fields only
-/// under `Some`, absent for `None`, per the section law). Uses the
+/// under `Some`, absent for `None`). Uses the
 /// caller's `first` flag.
 fn field_block(
     json_name: &str,

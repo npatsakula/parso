@@ -360,7 +360,7 @@ fn the_traps() {
     let string = |length: u8, body: &[u8]| [&[(11 + body.len()) as u8, 0, 0, 0, 0x02][..], b"a\0", &[length, 0, 0, 0], body, &[0]].concat();
     let traps: Vec<(Vec<u8>, &str)> = vec![
         (vec![], "0: expected a value, found end of input"),
-        (vec![5, 0, 0, 0], "0: the input ends 1 bytes short of this token's length"),
+        (vec![5, 0, 0, 0], "0: the input ends 1 byte short of this token's length"),
         (vec![4, 0, 0, 0, 0], "4: expected an element, found the end of a document's bytes"),
         (vec![3, 0, 0, 0, 0], "0: says a length less than the bytes that say it"),
         (vec![6, 0, 0, 0, 0, 0], "5: expected the end of a document's bytes, found the end of a document"),

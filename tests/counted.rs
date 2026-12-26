@@ -984,7 +984,7 @@ mod parsed {
         );
         assert_eq!(
             say(&[0x92, 0x01]),
-            "syntax error at byte 0: the input ends 1 items short of this container's count"
+            "syntax error at byte 0: the input ends 1 item short of this container's count"
         );
     }
 
@@ -1239,7 +1239,7 @@ fn what_a_container_of_bytes_cannot_hold_is_refused_where_it_stands() {
     assert_eq!(lexed(&[0x02, 3, 0x01, 0]), Err(CountedError::TruncatedBytes { offset: 0, missing: 1 }));
     assert_eq!(
         extents().lex(&[0x02, 3, 0x01, 0]).unwrap_err().to_string(),
-        "syntax error at byte 0: the input ends 1 bytes short of this token's length"
+        "syntax error at byte 0: the input ends 1 byte short of this token's length"
     );
     // A length that counts its own four bytes and says fewer.
     assert_eq!(lexed(&[0x03, 3, 0, 0, 0]), Err(CountedError::TooShort { offset: 0 }));

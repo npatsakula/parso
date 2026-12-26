@@ -448,7 +448,7 @@ no exception in the damage test. Traits are three: a message
 whose error is `Infallible`), a field as declared (`ReadField`: `Option`, `Vec`, a
 map, how an occurrence merges into what is held) and one value
 (`ReadValue`: its kind, whether it packs); the derive numbers fields in
-order or by `#[tag = n]` and emits a `match` on the number. Lengths are
+order or each by `#[tag = n]`, never some of each, and emits a `match` on the number. Lengths are
 written by keeping a byte and moving the rest if it is 128 or more.
 Held to `prost`, one struct under both derives: the same bytes out, and
 on damage the same value or the same refusal, with no exceptions.
@@ -472,7 +472,7 @@ limit of memory and time.
 **Reading from a stream**: docs/streaming.md, the last section. A format
 whose values end in their own bytes gets `read_prefix` in five lines,
 `Reader::new`, the read, `cur.ran_out()` turning its error into `None`, and
-`parso_stream::Buffered` is the loop over a `Read`. Write no parser
+`parso::stream::Buffered` is the loop over a `Read`. Write no parser
 that keeps state. Test it by cutting a written value at every byte.
 
 **parso-http**: shipped, HTTP/1 heads and the model for a text protocol

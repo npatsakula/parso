@@ -30,13 +30,12 @@ the serde `Ser` on the shared surface; three-way through the
 in-crate `Ser == grammar-reference` pin, which rides
 `Grammar::print` — the original's own print, alive as the oracle).
 
-## The one forced asymmetry
+## The one asymmetry
 
-Read's `Option` **fields** are absent-tolerant and null-rejecting;
-so the derive writes `None` fields **absent** — emitting `null`
-would make `read(write(v))` error, breaking the law. `Option<T>` at
-**value** positions writes `null` (read mirrors: null reads as
-`None` inside arrays and nested values). The serde path
+Read's `Option` **fields** are `None` where absent and where `null`;
+the derive writes `None` fields **absent**. `Option<T>` at **value**
+positions, where nothing can be absent, writes `null` (read mirrors:
+null reads as `None` inside arrays and nested values). The serde path
 (`Json::to_string<T: Serialize>`) keeps `null` and is unchanged —
 both behaviors pinned byte-level.
 

@@ -1,0 +1,73 @@
+# parso
+
+Lexers and LR parsers built from a grammar, at compile time by a macro or
+while a program runs, and checked as they are built: a lexer whose tokens
+could be read two ways, or a grammar that is ambiguous, is refused with the
+text that shows it. On that engine, readers and writers of data formats
+whose types are Rust types, by a derive.
+
+```rust
+parso::parser! {
+    list {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        start list;
+        rule list {
+            "[" sep(item, ",") "]" = "list",
+        }
+        rule item {
+            Num  = "num",
+            list = "nested",
+        }
+    }
+}
+
+let list::List::List(items) = list::parse("[1, [2, 3]]").unwrap();
+assert_eq!(items[0], list::Item::Num("1"));
+```
+
+## Crates
+
+Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
+`cbor`, `bson`, `der`, `protobuf`, `http`, `nix`) and name it as
+`parso::json` and so on, or on the format's crate alone.
+
+| crate | what | in one line |
+|---|---|---|
+| `parso` | the facade: `lexer!`, `grammar!`, `parser!` (feature `macros`) and the formats | `parso::parser! { … }` |
+| `parso-core` | the engine: lexers, LR tables, the IR and its walks | `parso_core::lr::Lr` |
+| `parso-json` | JSON, by derive or serde | `parso_json::read::<Point>(r#"{"x":1,"y":2}"#)?` |
+| `parso-toml` | TOML | `parso_toml::read::<Config>(text)?` |
+| `parso-msgpack` | MessagePack | `parso_msgpack::write(&point)?` |
+| `parso-cbor` | CBOR | `parso_cbor::read::<Point>(&bytes)?` |
+| `parso-bson` | BSON | `parso_bson::read::<Doc>(&bytes)?` |
+| `parso-der` | ASN.1 DER | `parso_der::read::<Certificate>(&der)?` |
+| `parso-protobuf` | the protobuf wire format, a message a struct | `parso_protobuf::read::<Person>(&bytes)?` |
+| `parso-xml` | XML events, a DOM, typed reads, streaming | `parso_xml::read::<Item>(text, "item")?` |
+| `parso-http` | HTTP/1 request and response heads | `parso_http::request(bytes)?` |
+| `parso-nix` | the Nix language, read into a tree | `parso_nix::parse("{ a = 1; }")?` |
+
+A type is read and written by deriving the format's pair:
+
+```rust
+use parso_json::{ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+struct Point { x: i32, y: i32 }
+
+let p: Point = parso_json::read(r#"{"x": 1, "y": 2}"#)?;
+assert_eq!(parso_json::write(&p)?, r#"{"x":1,"y":2}"#);
+```
+
+`parso-derive` is what the derives are built from, for a format of your
+own. `parso-plan-lab` holds the benchmarks and the agreement runs against
+other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,
+`toml`, `prost`, `httparse`, `rnix`).
+
+## More
+
+`docs/` says how each part works: `runtime.md` the engine, `lexer-modes.md`
+modes, `ir.md` the IR and its back ends, `streaming.md` reading from a
+stream, `readjson.md` and `writejson.md` the JSON derive, `typed.md` the
+typed tree. Each format crate's own documentation says what it reads and
+what it refuses.

@@ -127,8 +127,8 @@ impl<'i> Read<'i, Json> for String {
     }
 }
 
-/// `null` reads `None` at value positions (inside arrays); object
-/// fields are absent-tolerant and null-rejecting through the derive.
+/// `null` reads `None` at value positions (inside arrays); a derived
+/// struct's `Option` field is `None` where absent and where `null`.
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for Option<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {

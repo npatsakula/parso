@@ -14,9 +14,9 @@
 //! first element. A reader of one token, a number or a string, asks
 //! `choose_value` and says what its own type wanted.
 //!
-//! Attribute syntax: `#[field = "jsonName"]` renames. `Option<T>`
-//! fields are absent-tolerant and null-rejecting; `Vec<T>` fields
-//! read repeated elements. Escaped key spellings dispatch through a
+//! Attribute syntax: `#[field = "jsonName"]` renames. An `Option<T>`
+//! field is `None` where it is absent and where it is `null`; `Vec<T>`
+//! fields read repeated elements. Escaped key spellings dispatch through a
 //! cold decoded match (pull mode cannot restart an object — the
 //! decoded arms are generated alongside the signature arms).
 //!

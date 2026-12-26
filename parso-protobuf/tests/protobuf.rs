@@ -209,7 +209,7 @@ fn the_traps() {
     at(&[0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01], 0, "expected '\\x00'..='\\x01', found `\\xff`");
     at(&[0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02], 0, "expected '\\x00'..='\\x01', found `\\x02`");
     // Bytes the input has not.
-    at(&[0x0D, 1, 2, 3], 0, "the input ends 1 bytes short of this token's length");
+    at(&[0x0D, 1, 2, 3], 0, "the input ends 1 byte short of this token's length");
     at(&[0x09, 1, 2, 3], 0, "the input ends 5 bytes short of this token's length");
     at(&[0x12, 0x05, b'a'], 0, "the input ends 4 bytes short of this token's length");
     at(&[0x12, 0x80], 0, "expected any byte, found end of input");

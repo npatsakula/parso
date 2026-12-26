@@ -44,9 +44,11 @@ impl Json {
         Json { max_depth }
     }
 
-    /// Deserializes any serde type from JSON, parso underneath —
-    /// streaming: no AST is materialized (see the deserialization
-    /// section), and structural errors carry byte offsets.
+    /// Deserializes any serde type from JSON, parso underneath: the
+    /// document is read whole into a [`Value`] tree first, every byte
+    /// decision the native reader's and its errors at their byte, and
+    /// the type is then deserialized from the tree. A type that derives
+    /// `ReadJson` is read with no tree at all, by [`crate::read`].
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
         // The native DOM first (the pinned read tier — every byte
         // decision there), then the pure adapter (no JSON knowledge).

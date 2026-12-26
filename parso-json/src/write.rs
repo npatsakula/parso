@@ -2,11 +2,10 @@
 //! emission, no serde dispatch and no tree (docs/writejson.md).
 //!
 //! **The reversibility contract** (the original's `print`):
-//! `read::<T>(write(v)) == v` for every `v: T` this tier reads. Its one
-//! forced consequence: `Option` *fields* in the derive write `None` as
-//! **absent** (read's `Option` fields refuse null, so writing `null`
-//! would break the law); `Option<T>` at *value* positions writes `null`,
-//! mirroring read.
+//! `read::<T>(write(v)) == v` for every `v: T` this tier reads. `Option`
+//! *fields* in the derive write `None` as **absent**, which reads back
+//! as `None` as `null` does; `Option<T>` at *value* positions, where
+//! nothing can be absent, writes `null`.
 
 use crate::grammar::json_grammar::spelling as sp;
 use crate::number::{write_f64, write_i64, write_u64};

@@ -253,7 +253,7 @@ fn the_traps() {
     let traps: Vec<(Vec<u8>, &str)> = vec![
         (vec![], "0: expected a value, found end of input"),
         (vec![0x02], "0: expected '\\x00'..='\\x7f' or '\\x81'..='\\x84', found end of input"),
-        (vec![0x02, 0x01], "0: the input ends 1 bytes short of this token's length"),
+        (vec![0x02, 0x01], "0: the input ends 1 byte short of this token's length"),
         // A length is written one way: no long form of what a short one
         // holds, no length left open, no zero byte before one, none in
         // more than four bytes.
@@ -268,7 +268,7 @@ fn the_traps() {
         // Nor one past 32 bits.
         (vec![0x7F, 0x90, 0x80, 0x80, 0x80, 0x00, 0x00], "0: expected '\\x00'..='\\x7f', found `\\x80`"),
         // A value past the one it is in, and a header cut by it.
-        (vec![0x30, 0x03, 0x02, 0x02, 0x00], "2: the input ends 1 bytes short of this token's length"),
+        (vec![0x30, 0x03, 0x02, 0x02, 0x00], "2: the input ends 1 byte short of this token's length"),
         (vec![0x30, 0x01, 0x02, 0x01, 0x00], "2: runs past the end of the container it is in"),
         (vec![0x30, 0x00, 0x00], "2: trailing bytes after the value"),
         (vec![0x30, 0x05, 0x02, 0x01, 0x00], "0: the input ends 2 bytes short of this token's length"),

@@ -586,7 +586,7 @@ fn a_tag_is_passed_over_or_asked_for() {
     // A tag of nothing, and of a break.
     assert_eq!(
         refusal::<Value<'_>>(&[0xc1]),
-        "syntax error at byte 0: the input ends 1 items short of this container's count"
+        "syntax error at byte 0: the input ends 1 item short of this container's count"
     );
     assert_eq!(refusal::<Value<'_>>(&[0x9f, 0xc1, 0xff]), "syntax error at byte 2: closes nothing that is open");
     // Skipped with what it is of.

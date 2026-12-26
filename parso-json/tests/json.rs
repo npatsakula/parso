@@ -497,9 +497,8 @@ fn writejson_derive_matches_the_serde_path() {
     );
 
     // The Option-field asymmetry, byte-level: None writes ABSENT
-    // (read's Option fields are null-rejecting — emitting null would
-    // break the section law; the serde path keeps null and is pinned
-    // equal above on Some).
+    // (read takes absent and null alike as None; the serde path keeps
+    // null and is pinned equal above on Some).
     let none = parso_json::write(&recs(None)).unwrap();
     assert!(!none.contains("null"), "None fields write absent: {none}");
     assert!(!none.contains("note"), "None fields write absent: {none}");

@@ -332,16 +332,21 @@ impl CountedError {
     }
 }
 
+/// `n` of `what`, the word plural but for one: `1 byte`, `2 bytes`.
+fn count(n: u64, what: &str) -> String {
+    if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
+}
+
 impl CountedError {
     /// The message without its `syntax error at byte N: `.
     pub(crate) fn detail(&self) -> String {
         match self {
             Self::Stuck(error) => error.detail(),
             Self::TruncatedBytes { missing, .. } => {
-                format!("the input ends {missing} bytes short of this token's length")
+                format!("the input ends {} short of this token's length", count(*missing, "byte"))
             }
             Self::TruncatedItems { missing, .. } => {
-                format!("the input ends {missing} items short of this container's count")
+                format!("the input ends {} short of this container's count", count(*missing, "item"))
             }
             Self::Unclosed { .. } => "the input ends before this container is closed".to_string(),
             Self::StrayClose { .. } => "closes nothing that is open".to_string(),
