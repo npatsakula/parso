@@ -1,13 +1,9 @@
 //! The derives: a struct is a `SEQUENCE` of its fields in order and an
 //! enum a `CHOICE`, held to the `der` crate's derives of the same
-//! shapes, and to a certificate, read into types and written back as
-//! the bytes it was.
+//! shapes; a certificate's, the crate's own `x509`, is tests/x509.rs.
 
 use der::{Decode, Encode};
-use parso_der::{
-    read, write, BitString, GeneralizedTime, Implicit, Integer, Der, OctetString, Oid, Raw, Read, ReadDer, SetOf, UtcTime,
-    WriteDer,
-};
+use parso_der::{read, write, Der, GeneralizedTime, Read, ReadDer, UtcTime, WriteDer};
 use proptest::prelude::*;
 
 fn cases() -> u32 {
@@ -138,126 +134,11 @@ proptest! {
     }
 }
 
-// A certificate, as RFC 5280 has it.
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Certificate<'a> {
-    /// What the signature is over, whole.
-    tbs: Raw<'a>,
-    algorithm: Algorithm<'a>,
-    signature: BitString<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Tbs<'a> {
-    #[der(explicit = 0)]
-    version: Option<u8>,
-    serial: Integer<'a>,
-    signature: Algorithm<'a>,
-    issuer: Vec<SetOf<Attribute<'a>>>,
-    validity: Validity<'a>,
-    subject: Vec<SetOf<Attribute<'a>>>,
-    key: PublicKey<'a>,
-    #[der(implicit = 1)]
-    issuer_id: Option<BitString<'a>>,
-    #[der(implicit = 2)]
-    subject_id: Option<BitString<'a>>,
-    #[der(explicit = 3)]
-    extensions: Option<Vec<Extension<'a>>>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Algorithm<'a> {
-    id: Oid<'a>,
-    parameters: Option<Raw<'a>>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Attribute<'a> {
-    kind: Oid<'a>,
-    /// A string of one kind or another: kept whole, to be written back.
-    value: Raw<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Validity<'a> {
-    not_before: Time<'a>,
-    not_after: Time<'a>,
-}
-
+/// A choice of two times, as RFC 5280's `Time`.
 #[derive(Debug, PartialEq, ReadDer, WriteDer)]
 enum Time<'a> {
     Utc(UtcTime<'a>),
     General(GeneralizedTime<'a>),
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct PublicKey<'a> {
-    algorithm: Algorithm<'a>,
-    key: BitString<'a>,
-}
-
-#[derive(Debug, PartialEq, ReadDer, WriteDer)]
-struct Extension<'a> {
-    id: Oid<'a>,
-    critical: Option<bool>,
-    value: OctetString<'a>,
-}
-
-#[test]
-fn a_certificate_is_read_and_written_back() {
-    let bytes = include_bytes!("fixtures/cert.der");
-    let cert: Certificate<'_> = read(bytes).unwrap();
-    assert_eq!(write(&cert).unwrap(), bytes);
-    assert_eq!(cert.algorithm.id.to_string(), "1.2.840.113549.1.1.11");
-    assert_eq!((cert.signature.unused(), cert.signature.bytes().len()), (0, 256));
-
-    let tbs: Tbs<'_> = read(cert.tbs.0).unwrap();
-    assert_eq!(write(&tbs).unwrap(), cert.tbs.0);
-    assert_eq!(tbs.version, Some(2));
-    assert_eq!(tbs.serial.as_bytes(), [0x00, 0x95, 0x30, 0xB3, 0x5E, 0x7C, 0x25, 0x22, 0xDA]);
-    assert_eq!(tbs.signature, cert.algorithm);
-    assert_eq!(tbs.issuer, tbs.subject);
-    // Each name is a set of one attribute, its value text of some kind.
-    let subject: Vec<(String, &str)> = tbs
-        .subject
-        .iter()
-        .map(|set| (set.0[0].kind.to_string(), read::<&str>(set.0[0].value.0).unwrap()))
-        .collect();
-    assert_eq!(
-        subject,
-        [("2.5.4.6".to_string(), "NL"), ("2.5.4.10".to_string(), "parso tests"), ("2.5.4.3".to_string(), "parso.example")]
-    );
-    assert_eq!(tbs.validity.not_before, Time::Utc(UtcTime::new("261114230538Z").unwrap()));
-    assert_eq!(tbs.validity.not_after, Time::Utc(UtcTime::new("361111230538Z").unwrap()));
-    assert_eq!(tbs.key.algorithm.id.to_string(), "1.2.840.113549.1.1.1");
-    // An RSA key is a sequence of two integers in the bits.
-    let (modulus, exponent): (Integer<'_>, u32) = read(tbs.key.key.bytes()).unwrap();
-    assert_eq!((modulus.as_bytes().len(), exponent), (257, 65537));
-    assert_eq!((tbs.issuer_id, tbs.subject_id), (None, None));
-
-    let extensions = tbs.extensions.unwrap();
-    let said: Vec<(String, Option<bool>)> = extensions.iter().map(|e| (e.id.to_string(), e.critical)).collect();
-    assert_eq!(
-        said,
-        [
-            ("2.5.29.19".to_string(), Some(true)),
-            ("2.5.29.15".to_string(), Some(true)),
-            ("2.5.29.14".to_string(), None),
-            ("2.5.29.17".to_string(), None),
-        ]
-    );
-    // What an extension holds is a value of its own in the bytes.
-    assert_eq!(read::<(bool,)>(&extensions[0].value.0).unwrap(), (true,));
-    assert_eq!(read::<BitString<'_>>(&extensions[1].value.0).unwrap(), BitString::new(1, &[0x06][..]).unwrap());
-    assert_eq!(read::<OctetString<'_>>(&extensions[2].value.0).unwrap().0.len(), 20);
-    let names: Vec<Implicit<2, &str>> = read(&extensions[3].value.0).unwrap();
-    assert_eq!(names.iter().map(|name| name.0).collect::<Vec<_>>(), ["parso.example", "www.parso.example"]);
-
-    // And every cut of it is refused.
-    for cut in 0..bytes.len() {
-        assert!(read::<Certificate<'_>>(&bytes[..cut]).is_err(), "cut at {cut}");
-    }
 }
 
 /// Where an error is and what it says, its path first: "at `id`: 2: …".

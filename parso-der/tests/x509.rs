@@ -196,6 +196,10 @@ fn the_test_certificate_said() {
     let bytes = write(&v1).unwrap();
     assert_eq!(read::<Certificate<'_>>(&bytes).unwrap(), v1);
     assert!(x509_cert::Certificate::from_der(&bytes).is_ok());
+    // Every cut of it is refused.
+    for cut in 0..der.len() {
+        assert!(read::<Certificate<'_>>(&der[..cut]).is_err(), "cut at {cut}");
+    }
 }
 
 #[test]
