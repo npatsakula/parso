@@ -76,7 +76,7 @@ fn second_lexer_coexists() {
 // table engine over the same grammar.
 
 mod core_mirror {
-    use parso::lex::{ByteLexer, LexError, Lexer, Spanned};
+    use parso::lex::{ByteLexer, LexError, Lexer};
     use parso::re::Re;
 
     fn build() -> (Lexer<char>, ByteLexer) {
@@ -155,11 +155,6 @@ fn emitted_lexer_agrees_with_tables() {
     }
 }
 
-#[cfg(test)]
-mod differential_props {
-    use super::kind;
-    use super::core_mirror;
-    use proptest::prelude::*;
 
 
 #[cfg(test)]
@@ -220,7 +215,6 @@ mod differential_props {
         }
     }
 }
-}
 
 // ---------------------------------------------------------------------
 // Visibility: the emitted module respects the user's qualifier.
@@ -256,7 +250,7 @@ parso::lexer! {
 }
 
 mod strs_mirror {
-    use parso::lex::{ByteLexer, LexError, Lexer, Spanned};
+    use parso::lex::{ByteLexer, LexError, Lexer};
     use parso::re::Re;
 
     pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
@@ -410,7 +404,7 @@ parso::lexer! {
 }
 
 mod nums_mirror {
-    use parso::lex::{ByteLexer, LexError, Lexer, Spanned};
+    use parso::lex::{ByteLexer, LexError, Lexer};
     use parso::re::Re;
 
     fn num() -> Re<char> {
