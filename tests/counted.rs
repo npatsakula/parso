@@ -261,6 +261,30 @@ fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)
 }
 
+/// Damage: where, the byte, and how, an overwrite, an insert or a cut.
+type Hit = (prop::sample::Index, u8, u8);
+
+fn hits(n: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Hit>> {
+    proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), n)
+}
+
+/// Damages `bytes` a hit at a time, `each` shown them after every hit.
+fn damage(bytes: &mut Vec<u8>, hits: Vec<Hit>, mut each: impl FnMut(&[u8]) -> Result<(), TestCaseError>) -> Result<(), TestCaseError> {
+    for (at, byte, how) in hits {
+        if bytes.is_empty() {
+            break;
+        }
+        let at = at.index(bytes.len());
+        match how {
+            0 => bytes[at] = byte,
+            1 => bytes.insert(at, byte),
+            _ => bytes.truncate(at),
+        }
+        each(bytes)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn one_token_decides_the_grammar_and_the_tables_build() {
     let g = grammar();
@@ -287,22 +311,12 @@ proptest! {
     fn damage_is_refused_where_rmpv_refuses_it(
         v in value(),
         wider in 0u8..3,
-        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 1..4),
+        hits in hits(1..4),
     ) {
         let (lexer, g) = (msgpack_as_rmpv_reads(), grammar());
         let mut bytes = Vec::new();
         encode(&v, wider, &mut bytes);
-        for (at, byte, how) in hits {
-            let at = at.index(bytes.len());
-            match how {
-                0 => bytes[at] = byte,
-                1 => bytes.insert(at, byte),
-                _ => bytes.truncate(at),
-            }
-            if bytes.is_empty() {
-                break;
-            }
-        }
+        damage(&mut bytes, hits, |_| Ok(()))?;
         prop_assert_eq!(shown(&read(lexer, &g, &bytes)), shown(&oracle(&bytes)));
     }
 
@@ -349,31 +363,17 @@ proptest! {
     fn the_tables_lex_as_the_derivatives_do(
         v in value(),
         wider in 0u8..3,
-        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+        hits in hits(0..4),
+        soup in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
         let mut bytes = Vec::new();
         encode(&v, wider, &mut bytes);
         engines_agree(&bytes)?;
-        for (at, byte, how) in hits {
-            if bytes.is_empty() {
-                break;
-            }
-            let at = at.index(bytes.len());
-            match how {
-                0 => bytes[at] = byte,
-                1 => bytes.insert(at, byte),
-                _ => bytes.truncate(at),
-            }
-            engines_agree(&bytes)?;
-        }
+        damage(&mut bytes, hits, engines_agree)?;
+        // And bytes no encoder wrote.
+        engines_agree(&soup)?;
     }
 
-    #[test]
-    fn the_tables_lex_any_bytes_as_the_derivatives_do(
-        bytes in proptest::collection::vec(any::<u8>(), 0..64),
-    ) {
-        engines_agree(&bytes)?;
-    }
 }
 
 /// The tokens up to the end or the error, with each container's end
@@ -444,33 +444,17 @@ proptest! {
         v in value(),
         wider in 0u8..3,
         mask in proptest::collection::vec(any::<bool>(), 1..6),
-        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+        hits in hits(0..4),
+        soup in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
         let mut bytes = Vec::new();
         encode(&v, wider, &mut bytes);
         waiving_takes_only_the_ends(&bytes, &mask)?;
         waiving_takes_only_the_ends(&bytes, &[true])?;
-        for (at, byte, how) in hits {
-            if bytes.is_empty() {
-                break;
-            }
-            let at = at.index(bytes.len());
-            match how {
-                0 => bytes[at] = byte,
-                1 => bytes.insert(at, byte),
-                _ => bytes.truncate(at),
-            }
-            waiving_takes_only_the_ends(&bytes, &mask)?;
-        }
+        damage(&mut bytes, hits, |bytes| waiving_takes_only_the_ends(bytes, &mask))?;
+        waiving_takes_only_the_ends(&soup, &mask)?;
     }
 
-    #[test]
-    fn waiving_in_any_bytes_takes_only_the_ends(
-        bytes in proptest::collection::vec(any::<u8>(), 0..64),
-        mask in proptest::collection::vec(any::<bool>(), 1..6),
-    ) {
-        waiving_takes_only_the_ends(&bytes, &mask)?;
-    }
 }
 
 #[test]
@@ -769,31 +753,16 @@ mod emitted {
         fn the_emitted_tables_lex_as_the_engine_does(
             v in value(),
             wider in 0u8..3,
-            hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+            hits in hits(0..4),
+            soup in proptest::collection::vec(any::<u8>(), 0..64),
         ) {
             let mut bytes = Vec::new();
             encode(&v, wider, &mut bytes);
             same(&bytes)?;
-            for (at, byte, how) in hits {
-                if bytes.is_empty() {
-                    break;
-                }
-                let at = at.index(bytes.len());
-                match how {
-                    0 => bytes[at] = byte,
-                    1 => bytes.insert(at, byte),
-                    _ => bytes.truncate(at),
-                }
-                same(&bytes)?;
-            }
+            damage(&mut bytes, hits, same)?;
+            same(&soup)?;
         }
 
-        #[test]
-        fn the_emitted_tables_lex_any_bytes_as_the_engine_does(
-            bytes in proptest::collection::vec(any::<u8>(), 0..64),
-        ) {
-            same(&bytes)?;
-        }
     }
 
     // A lexer a first byte doesn't settle is the automaton, its tables
@@ -938,22 +907,12 @@ mod parsed {
         fn damage_is_an_error_where_the_runtime_grammar_refuses(
             v in value(),
             wider in 0u8..3,
-            hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 1..4),
+            hits in hits(1..4),
         ) {
             let g = grammar();
             let mut bytes = Vec::new();
             encode(&v, wider, &mut bytes);
-            for (at, byte, how) in hits {
-                if bytes.is_empty() {
-                    break;
-                }
-                let at = at.index(bytes.len());
-                match how {
-                    0 => bytes[at] = byte,
-                    1 => bytes.insert(at, byte),
-                    _ => bytes.truncate(at),
-                }
-            }
+            damage(&mut bytes, hits, |_| Ok(()))?;
             let by_macro = mp::parse(&bytes).ok().map(|tree| value_of(&tree));
             prop_assert_eq!(shown(&by_macro), shown(&read(msgpack(), &g, &bytes)));
             // What is skipped is what parses: the recognizer over the
@@ -1165,7 +1124,8 @@ proptest! {
     #[test]
     fn a_container_of_bytes_closes_where_they_stop(
         top in proptest::collection::vec(nested(), 0..3),
-        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+        hits in hits(0..4),
+        soup in proptest::collection::vec(prop_oneof![0u8..8, any::<u8>()], 0..48),
     ) {
         let (mut bytes, mut tokens) = (Vec::new(), Vec::new());
         for item in &top {
@@ -1179,26 +1139,10 @@ proptest! {
         let texts: Vec<(usize, Vec<u8>)> =
             tokens.iter().map(|&(kind, start, len)| (kind, bytes[start..start + len].to_vec())).collect();
         prop_assert_eq!(extents().print(&texts), Some(bytes.clone()));
-        for (at, byte, how) in hits {
-            if bytes.is_empty() {
-                break;
-            }
-            let at = at.index(bytes.len());
-            match how {
-                0 => bytes[at] = byte,
-                1 => bytes.insert(at, byte),
-                _ => bytes.truncate(at),
-            }
-            extent_engines_agree(&bytes)?;
-        }
+        damage(&mut bytes, hits, extent_engines_agree)?;
+        extent_engines_agree(&soup)?;
     }
 
-    #[test]
-    fn any_bytes_lex_alike_where_containers_say_their_bytes(
-        bytes in proptest::collection::vec(prop_oneof![0u8..8, any::<u8>()], 0..48),
-    ) {
-        extent_engines_agree(&bytes)?;
-    }
 }
 
 #[test]
