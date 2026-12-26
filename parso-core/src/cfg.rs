@@ -22,7 +22,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::VecDeque;
 use std::fmt;
 
 /// A symbol on the right-hand side of a production.
@@ -59,8 +58,8 @@ pub enum Ast<Pl, Nd, Pr> {
 }
 
 /// Grammar validation and construction errors
-/// (`ContextFreeCtorError` in `Lex.hs`; ambiguity-related errors join
-/// when the ambiguity checker lands).
+/// (`ContextFreeCtorError` in `Lex.hs`; ambiguity is reported apart,
+/// by [`Grammar::check_ambiguity`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CfgError<Nt, Pr, Nd> {
     /// `ContextFreeCtorNTsAreNotUnique` — the same nonterminal name
@@ -154,15 +153,22 @@ where
 /// `contextFree`'s construction contract (`Lex.hs:378–386`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ambiguity<Ex, Pn> {
-    /// `ContextFreeCtorEmptyLang` — nothing is derivable from `start`
-    /// within the bound.
+    /// `ContextFreeCtorEmptyLang` — `start` derives no terminal string
+    /// at all (exact: [`Grammar::language_is_empty`], not "none within
+    /// the bound").
     EmptyLang,
     /// `ContextFreeCtorAmbiguous` — this string parses to two or more
     /// distinct ASTs (the shortest witness found).
     Ambiguous(Vec<Tok<Ex, Pn>>),
-    /// Nothing found up to the limit. Ambiguity is undecidable in
-    /// general, so acquittal is only up to the bound.
+    /// The search COMPLETED up to the limit and found nothing.
+    /// Ambiguity is undecidable in general, so acquittal is only up to
+    /// the bound — a longer string may still be ambiguous (and the
+    /// language may have no string within the bound at all).
     SeemsUnambiguous,
+    /// The work cap hit before the limit: every string of at most
+    /// `reached` terminals was checked clean, longer ones were not
+    /// looked at. Not an acquittal even up to the bound.
+    Inconclusive { reached: usize },
 }
 
 /// [`Grammar::check_ambiguity`] construction errors.
@@ -631,23 +637,6 @@ where
         self.forest(&convert, tokens, 0, tokens.len(), start, &mut memo, &mut in_progress)
     }
 
-    /// Heuristically checks the language for non-emptiness and
-    /// unambiguity — the `CheckCFGAmbiguity.checkAmbiguity` stage of
-    /// `contextFree` (`Lex.hs:378–386`).
-    ///
-    /// Enumerates every string derivable from `start` up to `count`
-    /// terminals (a budgeted search: ambiguity is undecidable, so this
-    /// is sound when it *finds* ambiguity and merely
-    /// [`Ambiguity::SeemsUnambiguous`] when it does not), then parses
-    /// each string and counts distinct ASTs.
-    ///
-    /// Consistency guarantee: this reports ambiguity exactly where
-    /// [`Grammar::parse`] would return two or more ASTs. One deliberate
-    /// deviation from derivation-counting checkers: grammars with
-    /// token-less cycles (`a → a a | ε`) are infinitely ambiguous as
-    /// derivation trees, but `parse` computes the least fixed point and
-    /// returns a finite AST set — this check mirrors that, rather than
-    /// rejecting.
     /// Whether `start` derives any terminal string at all — the
     /// productivity fixed point (exact, no enumeration budget): a
     /// nonterminal is productive when some production of it has every
@@ -683,106 +672,118 @@ where
         !productive.contains(start)
     }
 
+    /// Heuristically checks the language for non-emptiness and
+    /// unambiguity — the `CheckCFGAmbiguity.checkAmbiguity` stage of
+    /// `contextFree` (`Lex.hs:378–386`).
+    ///
+    /// Walks the language by increasing string length up to `count`
+    /// terminals and parses each string, counting distinct ASTs. Each
+    /// length is finished before the next starts, so the verdict is
+    /// monotonic: a witness of length L is found for every limit ≥ L
+    /// the work cap admits. Ambiguity is undecidable, so this is sound
+    /// when it *finds* ambiguity, [`Ambiguity::SeemsUnambiguous`] when
+    /// the walk completes clean, and [`Ambiguity::Inconclusive`] when
+    /// the cap stops it first — running out of budget never looks like
+    /// a clean result.
+    ///
+    /// Consistency guarantee: this reports ambiguity exactly where
+    /// [`Grammar::parse`] would return two or more ASTs. One deliberate
+    /// deviation from derivation-counting checkers: grammars with
+    /// token-less cycles (`a → a a | ε`) are infinitely ambiguous as
+    /// derivation trees, but `parse` computes the least fixed point and
+    /// returns a finite AST set — this check mirrors that, rather than
+    /// rejecting.
     pub fn check_ambiguity(
         &self,
         start: &Nt,
         count: usize,
     ) -> Result<Ambiguity<Ex, Pn>, AmbiguityError> {
+        self.check_ambiguity_capped(start, count, SEARCH_WORK_CAP)
+    }
+
+    /// [`Grammar::check_ambiguity`] with an explicit work cap.
+    pub(crate) fn check_ambiguity_capped(
+        &self,
+        start: &Nt,
+        count: usize,
+        cap: usize,
+    ) -> Result<Ambiguity<Ex, Pn>, AmbiguityError> {
         if count == 0 {
             return Err(AmbiguityError::WrongCount);
         }
-        let mut strings: Vec<Vec<Tok<Ex, Pn>>> =
-            self.derivable_strings(start, count).into_iter().collect();
-        if strings.is_empty() {
+        if self.language_is_empty(start) {
             return Ok(Ambiguity::EmptyLang);
         }
-        strings.sort_by_key(|s| s.len());
-        for string in strings {
-            if self.parse::<Pn>(start, |x: &Pn| x.clone(), &string).len() >= 2 {
-                return Ok(Ambiguity::Ambiguous(string));
+        let rules: Vec<(&Nt, &[Sym<Ex, Pn, Nt>])> = self
+            .nodes
+            .values()
+            .flat_map(|nts| nts.iter())
+            .flat_map(|(nt, prods)| {
+                prods.values().map(move |syms| (nt, syms.as_slice()))
+            })
+            .collect();
+        let shortest = self.shortest_lengths(&rules);
+        let mut walk = LanguageWalk {
+            rules: &rules,
+            shortest: &shortest,
+            langs: BTreeMap::new(),
+            work: 0,
+            cap,
+        };
+        for len in 0..=count {
+            if walk.extend_to(len).is_err() {
+                return Ok(Ambiguity::Inconclusive {
+                    reached: len.saturating_sub(1),
+                });
+            }
+            let strings: Vec<Vec<Tok<Ex, Pn>>> = walk
+                .langs
+                .get(&(start, len))
+                .map(|set| set.iter().cloned().collect())
+                .unwrap_or_default();
+            for string in strings {
+                // A parse is cubic in the string; charge for it, or a
+                // cheap-to-enumerate language could run unbounded here.
+                walk.work += (len + 1) * (len + 1);
+                if walk.work > walk.cap {
+                    return Ok(Ambiguity::Inconclusive {
+                        reached: len.saturating_sub(1),
+                    });
+                }
+                if self.parse::<Pn>(start, |x: &Pn| x.clone(), &string).len() >= 2 {
+                    return Ok(Ambiguity::Ambiguous(string));
+                }
             }
         }
         Ok(Ambiguity::SeemsUnambiguous)
     }
 
-    /// Every string of ≤ `limit` terminals derivable from `start` —
-    /// bounded breadth over sentential forms: states are deduplicated,
-    /// over-long terminal projections are pruned, and a generous
-    /// expansion budget guarantees termination on pathological
-    /// (token-less-cycle) grammars.
-    fn derivable_strings(&self, start: &Nt, limit: usize) -> BTreeSet<Vec<Tok<Ex, Pn>>> {
-        let max_prod_len = self
-            .nodes
-            .values()
-            .flat_map(|nts| nts.values())
-            .flat_map(|prods| prods.values())
-            .map(|syms| syms.len())
-            .max()
-            .unwrap_or(0);
-        let total_prods: usize = self
-            .nodes
-            .values()
-            .flat_map(|nts| nts.values())
-            .map(|prods| prods.len())
-            .sum();
-        let budget = limit * (max_prod_len + 1) + 2 * total_prods + 8;
-
-        let mut visited: BTreeSet<(Vec<Tok<Ex, Pn>>, Vec<Sym<Ex, Pn, Nt>>)> = BTreeSet::new();
-        let mut found: BTreeSet<Vec<Tok<Ex, Pn>>> = BTreeSet::new();
-        let mut expansions = 0usize;
-        let mut queue: VecDeque<(Vec<Tok<Ex, Pn>>, Vec<Sym<Ex, Pn, Nt>>)> =
-            VecDeque::from([(Vec::new(), vec![Sym::NonTerm(start.clone())])]);
-
-        while let Some((string, tail)) = queue.pop_front() {
-            match tail.first() {
-                None => {
-                    found.insert(string);
+    /// The length of each productive nonterminal's shortest string —
+    /// the fixed point the walk prunes with (an absent nonterminal
+    /// derives nothing).
+    fn shortest_lengths<'g>(
+        &self,
+        rules: &[(&'g Nt, &'g [Sym<Ex, Pn, Nt>])],
+    ) -> BTreeMap<&'g Nt, usize> {
+        let mut shortest: BTreeMap<&'g Nt, usize> = BTreeMap::new();
+        loop {
+            let mut grew = false;
+            for (nt, syms) in rules {
+                let total = syms.iter().try_fold(0usize, |acc, sym| match sym {
+                    Sym::NonTerm(n) => shortest.get(n).map(|l| acc + l),
+                    _ => Some(acc + 1),
+                });
+                if let Some(total) = total
+                    && shortest.get(nt).is_none_or(|l| total < *l)
+                {
+                    shortest.insert(nt, total);
+                    grew = true;
                 }
-                Some(Sym::NonTerm(nt)) => {
-                    expansions += 1;
-                    if expansions > budget {
-                        break;
-                    }
-                    let (_, prods) = self.node_and_prods_of(nt);
-                    let rest = tail[1..].to_vec();
-                    for syms in prods.values() {
-                        let mut new_tail: Vec<Sym<Ex, Pn, Nt>> = syms.clone();
-                        new_tail.extend(rest.iter().cloned());
-                        // Fold leading terminals into the string so states
-                        // are canonical for deduplication.
-                        let mut new_string = string.clone();
-                        while let Some(sym) = new_tail.first() {
-                            match sym {
-                                Sym::Exact(ex) => {
-                                    new_string.push(Tok::Exact(ex.clone()));
-                                    new_tail.remove(0);
-                                }
-                                Sym::Payload(pn) => {
-                                    new_string.push(Tok::Payload(pn.clone()));
-                                    new_tail.remove(0);
-                                }
-                                Sym::NonTerm(_) => break,
-                            }
-                        }
-                        // Prune on the full terminal projection: anything
-                        // already over the limit can never shrink.
-                        let terminal_projection = new_string.len()
-                            + new_tail
-                                .iter()
-                                .filter(|s| !matches!(s, Sym::NonTerm(_)))
-                                .count();
-                        if terminal_projection > limit {
-                            continue;
-                        }
-                        if visited.insert((new_string.clone(), new_tail.clone())) {
-                            queue.push_back((new_string, new_tail));
-                        }
-                    }
-                }
-                Some(_) => unreachable!("terminals are folded before enqueueing"),
+            }
+            if !grew {
+                return shortest;
             }
         }
-        found
     }
 
     /// All distinct ASTs of `nt` spanning `tokens[start..end]`.
@@ -913,6 +914,120 @@ where
             .iter()
             .find_map(|(nd, nts)| nts.get(nt).map(|prods| (nd, prods)))
             .expect("nonterminal not in grammar (validate first)")
+    }
+}
+
+/// The default work cap of [`Grammar::check_ambiguity`]: one unit per
+/// string generated (duplicates included), `(len + 1)²` per parse.
+const SEARCH_WORK_CAP: usize = 2_000_000;
+
+/// The cap ran out mid-walk.
+struct CapHit;
+
+/// Each nonterminal's language, one exact length at a time. A string of
+/// length L is built only from parts of length ≤ L, so finishing L
+/// needs the shorter sets plus a fixed point over L itself (a unit or
+/// nullable-context production feeds one nonterminal's length-L strings
+/// into another's). Sets, not lists, so token-less cycles terminate.
+struct LanguageWalk<'g, Ex, Pn, Nt> {
+    rules: &'g [(&'g Nt, &'g [Sym<Ex, Pn, Nt>])],
+    shortest: &'g BTreeMap<&'g Nt, usize>,
+    langs: BTreeMap<(&'g Nt, usize), BTreeSet<Vec<Tok<Ex, Pn>>>>,
+    work: usize,
+    cap: usize,
+}
+
+impl<'g, Ex, Pn, Nt> LanguageWalk<'g, Ex, Pn, Nt>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord,
+{
+    fn extend_to(&mut self, len: usize) -> Result<(), CapHit> {
+        loop {
+            let mut grew = false;
+            for (nt, syms) in self.rules {
+                let mut out = Vec::new();
+                self.spell(syms, len, &mut Vec::new(), &mut out)?;
+                for string in out {
+                    grew |= self.langs.entry((*nt, len)).or_default().insert(string);
+                }
+            }
+            if !grew {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Every spelling of `syms` of exactly `left` more terminals, each
+    /// appended to `prefix`.
+    fn spell(
+        &mut self,
+        syms: &[Sym<Ex, Pn, Nt>],
+        left: usize,
+        prefix: &mut Vec<Tok<Ex, Pn>>,
+        out: &mut Vec<Vec<Tok<Ex, Pn>>>,
+    ) -> Result<(), CapHit> {
+        let Some((sym, rest)) = syms.split_first() else {
+            if left == 0 {
+                self.work += 1;
+                if self.work > self.cap {
+                    return Err(CapHit);
+                }
+                out.push(prefix.clone());
+            }
+            return Ok(());
+        };
+        let Some(rest_min) = self.min_of(rest) else {
+            return Ok(());
+        };
+        match sym {
+            Sym::Exact(_) | Sym::Payload(_) => {
+                if left < 1 + rest_min {
+                    return Ok(());
+                }
+                prefix.push(match sym {
+                    Sym::Exact(e) => Tok::Exact(e.clone()),
+                    Sym::Payload(p) => Tok::Payload(p.clone()),
+                    Sym::NonTerm(_) => unreachable!("matched a terminal"),
+                });
+                let done = self.spell(rest, left - 1, prefix, out);
+                prefix.pop();
+                done
+            }
+            Sym::NonTerm(n) => {
+                let Some(&own_min) = self.shortest.get(n) else {
+                    return Ok(());
+                };
+                let Some(most) = left.checked_sub(rest_min) else {
+                    return Ok(());
+                };
+                for part in own_min..=most {
+                    let parts: Vec<Vec<Tok<Ex, Pn>>> = self
+                        .langs
+                        .get(&(n, part))
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    for spelled in parts {
+                        let mark = prefix.len();
+                        prefix.extend(spelled);
+                        let done = self.spell(rest, left - part, prefix, out);
+                        prefix.truncate(mark);
+                        done?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The shortest spelling of `syms`, `None` if some symbol derives
+    /// nothing.
+    fn min_of(&self, syms: &[Sym<Ex, Pn, Nt>]) -> Option<usize> {
+        syms.iter().try_fold(0usize, |acc, sym| match sym {
+            Sym::NonTerm(n) => self.shortest.get(n).map(|l| acc + l),
+            _ => Some(acc + 1),
+        })
     }
 }
 
@@ -1545,6 +1660,100 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(g.check_ambiguity(&"A0", 4), Ok(Ambiguity::SeemsUnambiguous));
+    }
+
+    /// The grammar of Safin's post ("this is why you should never use
+    /// parser combinators and PEG"), with `t3 → t4 :: t0` the ambiguous
+    /// original and `t3 → t4 :: t3` the unambiguous fix. Every
+    /// nonterminal is its own node.
+    fn pts(ann_tail: &'static str) -> G {
+        G::from_prods([
+            ("t0", "t0", Some("up"), vec![n("t1")]),
+            (
+                "t0",
+                "t0",
+                Some("pi"),
+                vec![e("!!"), p("id"), e("::"), n("t0"), e("."), n("t0")],
+            ),
+            ("t1", "t1", Some("up"), vec![n("t2")]),
+            ("t1", "t1", Some("imp"), vec![n("t2"), e("==>"), n("t1")]),
+            ("t2", "t2", Some("up"), vec![n("t3")]),
+            ("t3", "t3", Some("up"), vec![n("t4")]),
+            ("t3", "t3", Some("ann"), vec![n("t4"), e("::"), n(ann_tail)]),
+            (
+                "t3",
+                "t3",
+                Some("lam"),
+                vec![e("%"), p("id"), e("::"), n("t0"), e("."), n("t3")],
+            ),
+            ("t4", "t4", Some("up"), vec![n("t999")]),
+            ("t999", "t999", Some("up"), vec![n("t1000")]),
+            ("t999", "t999", Some("app"), vec![n("t999"), n("t1000")]),
+            ("t1000", "t1000", Some("id"), vec![p("id")]),
+            ("t1000", "t1000", Some("par"), vec![e("("), n("t0"), e(")")]),
+        ])
+        .unwrap()
+    }
+
+    /// The bug: the old expansion budget ran out and looked clean.
+    /// The witness now holds at every limit: lengthening the search can
+    /// never lose what a shorter one found.
+    #[test]
+    fn the_posts_grammar_is_ambiguous_at_every_limit() {
+        let g = pts("t0");
+        let witness = vec![
+            Tok::Payload("id"),
+            Tok::Exact("::"),
+            Tok::Payload("id"),
+            Tok::Exact("==>"),
+            Tok::Payload("id"),
+        ];
+        assert_eq!(
+            g.parse(&"t0", |x: &&'static str| *x, &witness).len(),
+            2,
+            "the post's two trees"
+        );
+        assert_eq!(g.check_ambiguity(&"t0", 4), Ok(Ambiguity::SeemsUnambiguous));
+        for limit in 5..=12 {
+            assert_eq!(
+                g.check_ambiguity(&"t0", limit),
+                Ok(Ambiguity::Ambiguous(witness.clone())),
+                "limit {limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_posts_fixed_grammar_is_clean() {
+        let g = pts("t3");
+        assert!(g.compile(&"t0").unwrap().uses_lr());
+        assert_eq!(g.check_ambiguity(&"t0", 8), Ok(Ambiguity::SeemsUnambiguous));
+    }
+
+    /// The bug's twin: a language whose shortest string is past the
+    /// limit is not empty, it just has nothing to check.
+    #[test]
+    fn a_long_shortest_string_is_not_an_empty_language() {
+        let body: Vec<_> = (0..10).map(|_| e("a")).collect();
+        let g = G::from_prods([("s", "s", Some("p"), body)]).unwrap();
+        assert_eq!(g.check_ambiguity(&"s", 3), Ok(Ambiguity::SeemsUnambiguous));
+        assert_eq!(g.check_ambiguity(&"s", 10), Ok(Ambiguity::SeemsUnambiguous));
+    }
+
+    /// Running out of budget says so, and says how far it got.
+    #[test]
+    fn a_spent_cap_is_inconclusive_not_clean() {
+        let g = expr_grammar();
+        let Ok(Ambiguity::Inconclusive { reached }) =
+            g.check_ambiguity_capped(&"expr", 12, 40)
+        else {
+            panic!("40 units cannot walk this language to 12");
+        };
+        assert!(reached < 12);
+        assert_eq!(
+            g.check_ambiguity_capped(&"expr", 3, 2_000_000),
+            Ok(Ambiguity::SeemsUnambiguous)
+        );
     }
 
     #[test]

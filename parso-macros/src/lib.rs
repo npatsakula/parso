@@ -2260,6 +2260,17 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                     )
                     .to_compile_error();
                 }
+                parso_core::cfg::Ambiguity::Inconclusive { reached } => {
+                    return syn::Error::new(
+                        parsed.name.span(),
+                        format!(
+                            "cannot check the grammar for ambiguity: the \
+                             search stopped after strings of {reached} \
+                             tokens (LR(1) promotion declined)"
+                        ),
+                    )
+                    .to_compile_error();
+                }
                 parso_core::cfg::Ambiguity::SeemsUnambiguous => {
                     if dump {
                         eprintln!(
