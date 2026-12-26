@@ -477,6 +477,7 @@ impl Parser {
             ast_spans: false,
             steps: None,
             reader: None,
+            lang: None,
         };
         for (token, words) in &inner.grammar.token_labels {
             // A rule's words, or a token's: this parser's own of a token it shares.

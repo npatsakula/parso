@@ -216,6 +216,7 @@ label Token = "a number";        how an error names a token, or a rule
 ignore Comment, Space;           tokens no rule sees
 nesting 512;                     how deep a tree may nest
 tables;                          LR tables as data rather than code
+lang;                            the language it reads, as `LANG`
 ```
 
 A rule is a list of productions, each `symbols = "label",`. The label names
@@ -426,6 +427,41 @@ proved unambiguous. What builds anything of a grammar — the LR(1)
 tables, the proofs, the parse plan — is `Grammar::checked`, a grammar
 and its start that `validate` passed: a type that carries the check, so
 the rest is built only of what was checked.
+
+## The language it reads
+
+`lang;` in a `lexer!` or a `parser!` also emits `LANG`, the language it
+reads as a constant: a `parso::format::lang::Lang`, a byte automaton a
+const can hold, with `has` to ask of a text and `shared` for the
+shortest text two of them share — a check that runs in const
+evaluation, what tells an untagged enum's variants apart by what they
+read.
+
+```rust
+parso::parser! {
+    stamp {
+        ws    = [' '];
+        Num   = ['0'..='9'];
+        Minus = "-";
+        T     = "T";
+        lang;
+        start stamp;
+        rule stamp { Num Num Num Num Minus Num Num Minus Num Num = "date", }
+    }
+}
+
+use parso::format::lang::{Verdict, shared};
+assert!(stamp::LANG.has("2026-11-22"));
+assert!(matches!(shared(&stamp::LANG, &stamp::LANG), Verdict::Shared(_)));
+```
+
+A `lexer!`'s `LANG` is the texts it scans, its tokens and its
+whitespace in any order — exactly, a lexer of one mode scanning any
+such text whole. A `parser!`'s is the texts its rules accept: exactly
+them — its terminals' texts, the whitespace and the ignored tokens
+between them and around the whole — where its rules are not recursive
+and its lexer is of one mode, and where either is not, the star of its
+tokens, a superset `LANG.exact` is `false` of.
 
 ## Readers written by hand
 

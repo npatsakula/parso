@@ -18,6 +18,7 @@ mod handle;
 mod head;
 mod include;
 mod ir_arms;
+mod lang;
 mod lexer;
 mod lexer_moded;
 mod lr_arms;

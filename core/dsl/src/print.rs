@@ -60,6 +60,9 @@ fn text_statements(lexer: &crate::lexer::Lexer, out: &mut String) {
     if lexer.keywords {
         writeln!(out, "{INDENT}keywords;").unwrap();
     }
+    if lexer.lang.is_some() {
+        writeln!(out, "{INDENT}lang;").unwrap();
+    }
     for named in &lexer.lets {
         write!(out, "{INDENT}let {} = ", named.name).unwrap();
         expr_top(&named.expr, out);
@@ -395,7 +398,7 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
     }
     names("choose", &grammar.chooses, out);
     let ast = if grammar.ast_spans { "ast spans" } else { "ast" };
-    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps.is_some(), true), (ast, grammar.ast.is_some(), whole), ("reader", grammar.reader.is_some(), whole)];
+    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps.is_some(), true), (ast, grammar.ast.is_some(), whole), ("reader", grammar.reader.is_some(), whole), ("lang", grammar.lang.is_some(), true)];
     for (word, set, said) in flags {
         if set && said {
             writeln!(out, "{INDENT}{word};").unwrap();

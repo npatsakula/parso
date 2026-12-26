@@ -376,6 +376,16 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     let (k_consts, kind_count, text, kind_index) = (&abi.consts, &abi.count, &abi.text, &abi.index);
     let s_consts = spelling_consts(tokens.iter().map(|(n, e, _)| (n, e)));
 
+    // `lang;`: the lexer's language as the tables and the `LANG` over
+    // them (see `lang`).
+    let lang = match parsed.model.lang.is_some() {
+        true => {
+            let lang = parso_dsl::lang::of_lexer(&parsed.lowered).map_err(|e| Refused::from(parsed.spans.error(&e)))?;
+            crate::lang::items(&lang, "lexer")?
+        }
+        false => TokenStream2::new(),
+    };
+
     let ws_all_ascii = ws_chars.iter().all(|c| (*c as u32) < 128);
     let ws_table: Vec<bool> = (0..256u32)
         .map(|b| {
@@ -571,6 +581,8 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
             #kind_index
 
             #literals
+
+            #lang
 
             /// The lexer over characters, the reference: built on the
             /// call and held to the construction checks again, which

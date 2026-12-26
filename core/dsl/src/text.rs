@@ -141,7 +141,7 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
         if let (true, Some(first)) = (is_bytes, tokens.first()) {
             return Err(Error::new(first.at, "a lexer over bytes is not extended: an extension of one is rules alone"));
         }
-        let LexerParts { lets, ws, tokens, modes, keywords, comments } = tree::read(tokens, close, lexer_parts)?;
+        let LexerParts { lets, ws, tokens, modes, keywords, comments, .. } = tree::read(tokens, close, lexer_parts)?;
         if let Some(ws) = ws {
             return Err(Error::new(ws.pos, "an extension says no `ws`: it is the parser's"));
         }
@@ -244,6 +244,10 @@ fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree
             "mode" if !is_bytes => tokens.extend_from_slice(statement),
             "use" if !is_bytes => uses.push(said_use(statement)?),
             "rule" => rules.extend_from_slice(statement),
+            // A language of text, which a lexer over bytes does not read.
+            "lang" if is_bytes => {
+                return Err(Error::new(first.at, "`lang;` says a language of text: a lexer over bytes has none"));
+            }
             // Both are always on, and may be written.
             _ => match Directive::of(kw) {
                 Some(Directive::Ast | Directive::Reader) => {}
@@ -286,22 +290,23 @@ struct LexerReader {
 }
 
 fn lexer_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<lexer::Lexer, Error> {
-    let LexerParts { lets, ws, tokens, modes, keywords, comments } = lexer_parts(content)?;
+    let LexerParts { lets, ws, tokens, modes, keywords, lang, comments } = lexer_parts(content)?;
     let Some(ws) = ws else {
         return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
     };
-    Ok(lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords, comments })
+    Ok(lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords, lang, comments })
 }
 
 /// The statements of a lexer: its `let`s, `ws` if it is said, the
-/// tokens of the top level, the modes, whether `keywords` is said, and
-/// the comments.
+/// tokens of the top level, the modes, whether `keywords` is said,
+/// whether `lang` is said, and the comments.
 struct LexerParts {
     lets: Vec<lexer::Let>,
     ws: Option<Expr>,
     tokens: Vec<lexer::Token>,
     modes: Vec<lexer::Mode>,
     keywords: bool,
+    lang: Option<At>,
     comments: Vec<lexer::Comment>,
 }
 
@@ -311,12 +316,20 @@ fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
     let mut tokens: Vec<lexer::Token> = Vec::new();
     let mut modes = Vec::new();
     let mut keywords = false;
+    let mut lang: Option<At> = None;
     let mut comments = Vec::new();
     while !content.is_empty() {
         if cx.named(content)? {
             continue;
         }
         let (ident, ident_at) = content.ident()?;
+        if ident == "lang" && content.peek(";") {
+            content.punct(";")?;
+            if lang.replace(ident_at).is_some() {
+                return Err(Error::new(ident_at, "`lang` is declared twice"));
+            }
+            continue;
+        }
         if ident == "keywords" && content.peek(";") {
             content.punct(";")?;
             keywords = true;
@@ -353,7 +366,7 @@ fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
             tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
         }
     }
-    Ok(LexerParts { lets: cx.lets, ws, tokens, modes, keywords, comments })
+    Ok(LexerParts { lets: cx.lets, ws, tokens, modes, keywords, lang, comments })
 }
 
 impl LexerReader {
@@ -547,6 +560,9 @@ fn bytes_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<bytes::L
             continue;
         }
         let (ident, ident_at) = content.ident()?;
+        if ident == "lang" && content.peek(";") {
+            return Err(Error::new(ident_at, "`lang;` says a language of text: a lexer over bytes has none"));
+        }
         let taken = |name: &str, tokens: &[bytes::Token], end: &Option<bytes::End>| {
             tokens.iter().any(|token| name == token.name) || end.as_ref().is_some_and(|end| name == end.name)
         };
@@ -1075,11 +1091,12 @@ enum Directive {
     Steps,
     Reader,
     Ast,
+    Lang,
 }
 
 impl Directive {
     /// Every directive, in the order the body's refusal says them.
-    const ALL: [Directive; 12] = [
+    const ALL: [Directive; 13] = [
         Directive::Tokens,
         Directive::Start,
         Directive::Label,
@@ -1092,6 +1109,7 @@ impl Directive {
         Directive::Steps,
         Directive::Reader,
         Directive::Ast,
+        Directive::Lang,
     ];
 
     /// The word it is said by.
@@ -1109,6 +1127,7 @@ impl Directive {
             Directive::Steps => "steps",
             Directive::Reader => "reader",
             Directive::Ast => "ast",
+            Directive::Lang => "lang",
         }
     }
 
@@ -1144,6 +1163,7 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
         ast_spans: false,
         steps: None,
         reader: None,
+        lang: None,
     };
     let named = |input: &mut Cursor<'_>| input.ident().map(|(name, pos)| Named { name, pos });
     while !content.is_empty() {
@@ -1227,6 +1247,18 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                     }
                     content.skip(1);
                     out.ast_spans = true;
+                }
+            }
+            Directive::Lang => {
+                if !text || partial {
+                    let whose = match body {
+                        Body::Grammar => "a `grammar!`'s tokens are a `lexer!`'s, whose languages it does not have",
+                        _ => "an extension adds rules to a parser whose `lang;` is its own",
+                    };
+                    return Err(Error::new(kw_at, format!("`lang;` is a `lexer!`'s and a `parser!`'s: {whose}")));
+                }
+                if out.lang.replace(kw_at).is_some() {
+                    return Err(Error::new(kw_at, "`lang` is declared twice"));
                 }
             }
             Directive::Tables => out.tables = true,

@@ -552,6 +552,155 @@ lexer! {
     }
 }
 
+// ---------------------------------------------------------------------
+// `lang;`: the language a description reads, emitted as `LANG` — the
+// byte DFA a const holds, for the check that walks two of them. Held
+// here against what the descriptions say: a stamp and an IPv4 address
+// are told apart by what they read, in a const; a recursive grammar's
+// language is the regular superset of what it reads; a lexer's is the
+// texts it scans.
+
+use parso::format::lang::{Lang, Verdict, shared};
+
+parso::parser! {
+    stamp {
+        ws    = [' '];
+        Num   = ['0'..='9'];
+        Minus = "-";
+        T     = "T";
+        Colon = ":";
+        Z     = "Z";
+        lang;
+        start stamp;
+        rule stamp {
+            Num Num Num Num Minus Num Num Minus Num Num
+            T Num Num Colon Num Num Colon Num Num Z = "stamp",
+        }
+    }
+}
+
+parso::parser! {
+    v4 {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        Dot = ".";
+        lang;
+        start v4;
+        rule v4 {
+            a: Num Dot b: Num Dot c: Num Dot d: Num = "v4",
+        }
+    }
+}
+
+// A grammar that is recursive: its language is context-free, and what
+// `lang;` says of it is the star of its tokens — a superset, `exact`
+// false.
+parso::parser! {
+    list {
+        ws    = [' '];
+        Num   = ['0'..='9']+;
+        Comma = ",";
+        lang;
+        start list;
+        rule list {
+            Num = "one",
+            list Comma Num = "more",
+        }
+    }
+}
+
+// The walk of two languages runs in const evaluation, as a check a
+// derive spells: a stamp and an IPv4 address are told apart by what
+// they read.
+const _: () = match shared(&stamp::LANG, &v4::LANG) {
+    Verdict::Disjoint => (),
+    Verdict::Shared(_) => panic!("a stamp and an IPv4 address share a text"),
+    Verdict::TooLarge => panic!("a stamp and an IPv4 address are too large to compare"),
+};
+
+// The exact language of a parser that is not recursive: the texts it
+// reads, the whitespace allowed around them and between its tokens.
+const _: () = assert!(stamp::LANG.has("2026-11-22T10:00:00Z"));
+
+#[test]
+fn lang_of_a_parser_holds_what_it_reads() {
+    // The exact concatenation, with the gaps: leading and trailing
+    // whitespace, and any between two tokens.
+    assert!(stamp::LANG.exact);
+    assert!(stamp::LANG.has("2026-11-22T10:00:00Z"));
+    assert!(stamp::LANG.has(" 2026-11-22T10:00:00Z "));
+    assert!(stamp::LANG.has("2026- 11-22T10: 00:00Z"));
+    assert!(!stamp::LANG.has("2026-11-22T10:00:00"));
+    assert!(!stamp::LANG.has("0000-00-00"));
+    assert!(!stamp::LANG.has(""));
+    assert!(v4::LANG.exact);
+    assert!(v4::LANG.has("127.0.0.1"));
+    assert!(v4::LANG.has(" 1.2.3.4 "));
+    assert!(!v4::LANG.has("1.2.3"));
+    // A recursive grammar: the star of its tokens, no more exact.
+    assert!(!list::LANG.exact);
+    assert!(list::LANG.has("1, 2, 3"));
+    assert!(list::LANG.has(""));
+    assert!(!list::LANG.has("1;"));
+    // And the two are told apart, as the const above holds too.
+    assert!(matches!(shared(&stamp::LANG, &v4::LANG), Verdict::Disjoint));
+    // The shortest text two languages share, against what any text is:
+    // an IPv4 address of one digit each.
+    match shared(&Lang::ANY, &v4::LANG) {
+        Verdict::Shared(w) => assert_eq!(&w.bytes[..w.len as usize], b"0.0.0.0"),
+        _ => panic!("an IPv4 address is a text"),
+    }
+    // The LANG the macros emit is the Lang of the format runtime.
+    let _: &Lang = &stamp::LANG;
+}
+
+// A lexer's language: the texts it scans, its tokens and its
+// whitespace in any order — exactly, a lexer of one mode scanning any
+// such text whole.
+parso::lexer! {
+    Words {
+        ws   = [' '];
+        Word = ['a'..='z']+;
+        Semi = ";";
+        lang;
+    }
+}
+
+#[test]
+fn lang_of_a_lexer_is_what_it_scans() {
+    assert!(words::LANG.exact);
+    assert!(words::LANG.has(""));
+    assert!(words::LANG.has("abc"));
+    assert!(words::LANG.has("abc ; def"));
+    assert!(words::LANG.has("abc;def;"));
+    assert!(!words::LANG.has("1"));
+    // The texts the lexer scans as tokens, the same verdict.
+    assert_eq!(words::LANG.has("abc ; def"), words::lex("abc ; def").is_ok());
+    assert_eq!(words::LANG.has("abc;def;"), words::lex("abc;def;").is_ok());
+    assert_eq!(words::LANG.has("1"), words::lex("1").is_ok());
+}
+
+// A lexer of modes: the star of the tokens of every mode is a superset
+// of what its mode stack allows, `exact` false.
+parso::lexer! {
+    Quoted {
+        ws    = [' '];
+        Word  = ['a'..='z']+;
+        Quote = '"' => push text;
+        mode text { Chars = ['a'..='z' '0'..='9']+; End = '"' => pop; }
+        lang;
+    }
+}
+
+#[test]
+fn lang_of_a_lexer_of_modes_is_a_superset() {
+    assert!(!quoted::LANG.exact);
+    assert!(quoted::LANG.has("word \"ab\""));
+    assert!(quoted::LANG.has(""));
+    assert!(!quoted::LANG.has("1;"));
+}
+
+
 /// A token that must end in `/` after names and dots, beside names and a
 /// dot: in `a.a.a…` the walk of a path from each name reads to the end
 /// and backs up. Each scan gives the tokens the IR built on the call

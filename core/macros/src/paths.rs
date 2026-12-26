@@ -63,6 +63,20 @@ pub(crate) fn resolve_dsl() -> Option<TokenStream2> {
     (neither("parso-dsl").is_none()).then(|| parso_derive::runtime("parso-dsl", "dsl"))
 }
 
+/// Where `Lang` is, for what `lang;` emits: the format runtime's own
+/// crate — `parso-format` where the crate depends on it, the facade's
+/// `format` where it depends on `parso` alone.
+pub(crate) fn resolve_format() -> Result<TokenStream2, syn::Error> {
+    let krate = parso_derive::runtime("parso-format", "format");
+    match neither("parso-format") {
+        Some(neither) => Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("parso: `lang;` says a `Lang` of the format runtime, and this crate depends on neither `parso` nor `parso-format` {neither}"),
+        )),
+        None => Ok(quote! { #krate::lang }),
+    }
+}
+
 /// Where `parser!` is for the include lane's fetch round: the callback
 /// a `description!` is invoked with, which the export feeds the
 /// description it fetched back into. `parso-macros` where the crate

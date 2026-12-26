@@ -208,6 +208,9 @@ pub struct Lexer {
     /// `keywords;`: a token that is one piece of text is taken out of
     /// every other token of its mode that matches it.
     pub keywords: bool,
+    /// `lang;`: the lexer's language as a `pub const LANG` — where it
+    /// is said.
+    pub lang: Option<At>,
     /// `comment …;`, in the order written: tokens of the top level after
     /// its own, and a mode after the others.
     pub comments: Vec<Comment>,

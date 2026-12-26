@@ -156,6 +156,10 @@ pub struct Grammar {
     pub ast_spans: bool,
     pub steps: Option<At>,
     pub reader: Option<At>,
+    /// `lang;`: the parser's language as a `pub const LANG` — where it
+    /// is said. A `parser!`'s alone: a `grammar!`'s tokens are
+    /// another's, whose languages it does not have.
+    pub lang: Option<At>,
 }
 
 /// A lowering row: `(node, nt, prod, symbols)` with symbols over the

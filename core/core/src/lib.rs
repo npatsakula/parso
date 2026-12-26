@@ -52,6 +52,10 @@ pub mod read;
 pub mod stream;
 pub mod syntax;
 
+/// The tables of a language of text as a DFA over bytes — what `lang;`
+/// in a `lexer!`/`parser!` is emitted from ([`LangTables::of`]).
+pub use bytes::LangTables;
+
 /// Every module, under the one path the macros' expansions name:
 /// `::parso::__private::…` through the facade, `::parso_core::__private::…`
 /// in a crate of this workspace. Not an API.

@@ -78,6 +78,12 @@ fn what_is_refused_is_said() {
         (lexer(quote! { Bad { ws = [' ']; Let = "let"; Id = ['a'..='z']+; } }), "tokens `Let` and `Id` both match `let`"),
         (lexer(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } }), "token `A` with whitespace after it can be read as the start of token `B`: `a b` is read as one `B`"),
         (lexer(quote! { Bad { ws = [' ']; A = "a" => push x; mode x { B = "b" => pop; C = "b"; } } }), "in mode `x`, tokens `B` and `C` both match `b`"),
+        // `lang;`: whose it is, said twice, and of what it is not.
+        (grammar(quote! { g { tokens toks; start e; lang; rule e { Id = "id", } } }), "`lang;` is a `lexer!`'s and a `parser!`'s: a `grammar!`'s tokens are a `lexer!`'s"),
+        (lexer(quote! { Twice { ws = [' ']; A = "a"; lang; lang; } }), "`lang` is declared twice"),
+        (parser(quote! { p { ws = [' ']; A = "a"; lang; lang; start s; rule s { A = "one", } } }), "`lang` is declared twice"),
+        (parser(quote! { bytes p { lang; } }), "`lang;` says a language of text: a lexer over bytes has none"),
+        (lexer_stayed(quote! { bytes B { A = 0x00; end End; lang; } }).unwrap_or_else(|refused| refused.out).to_string(), "`lang;` says a language of text: a lexer over bytes has none"),
     ] {
         assert!(out.contains(want), "{want}: {out}");
     }

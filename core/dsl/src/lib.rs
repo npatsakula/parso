@@ -22,6 +22,7 @@ pub mod bytes;
 pub mod ebnf;
 pub mod grammar;
 pub mod handle;
+pub mod lang;
 pub mod lexer;
 pub mod parser;
 pub mod print;

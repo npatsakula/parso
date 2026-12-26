@@ -332,6 +332,15 @@ pub(crate) fn expand_moded_lexer(
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
     let ir_item = ir_static(ir.as_ref(), runtime);
     let literals = literals_static(&parsed.lowered);
+    // `lang;`: the lexer's language as the tables and the `LANG` over
+    // them (see `lang`).
+    let lang = match parsed.model.lang.is_some() {
+        true => {
+            let lang = parso_dsl::lang::of_lexer(&parsed.lowered).map_err(|e| Refused::from(parsed.spans.error(&e)))?;
+            crate::lang::items(&lang, "lexer")?
+        }
+        false => TokenStream2::new(),
+    };
     let expanded = quote! {
         #vis mod #module {
             #dsl
@@ -365,6 +374,8 @@ pub(crate) fn expand_moded_lexer(
             #kind_index
 
             #literals
+
+            #lang
 
             /// The moded lexer over characters, the reference: built
             /// on the call and held to the construction checks again,

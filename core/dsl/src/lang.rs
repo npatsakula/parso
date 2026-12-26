@@ -1,0 +1,440 @@
+//! The language a description reads, as a regular expression over its
+//! text and as the byte tables a `pub const LANG` holds: what `lang;`
+//! in a `lexer!` or a `parser!` asks for.
+//!
+//! A lexer's language is the texts it scans: its tokens and its
+//! whitespace in any order. A parser's rules read a context-free
+//! language where they are recursive, and its lexer's modes allow fewer
+//! texts than its tokens spell; the language said of such a parser is
+//! the regular superset of what it reads, the star of its tokens with
+//! the whitespace among them. A parser of neither reads exactly what
+//! its rules spell: the concatenation of its terminals, the gaps
+//! between them filled with the whitespace and the tokens it ignores —
+//! a parser skips its whitespace between two tokens and allows it
+//! around the whole input, which the concatenation says exactly.
+
+use crate::grammar::{Alt, Grammar, Item, Rule};
+use crate::lexer::{Lowered, Then};
+use crate::{Error, At};
+use parso_core::LangTables;
+use parso_core::re::Re;
+use std::collections::BTreeMap;
+
+/// The language of a description, as `lang;` emits it: the tables of
+/// its language over bytes — the shape a `parso_format::lang::Lang`
+/// holds — and whether they are exactly what the description reads.
+pub struct Lang {
+    /// The tables: state 0 dead, 1 the start.
+    pub tables: LangTables,
+    /// Whether the tables hold what the description reads and no more;
+    /// `false` where they are a superset and no more is known.
+    pub exact: bool,
+}
+
+/// Why a language cannot be said: its automaton is past what the tables
+/// hold, or past the work of compiling it.
+fn too_large(at: At) -> Error {
+    Error::new(
+        at,
+        "`lang;` cannot say this language: its automaton is too large for the tables a `LANG` holds",
+    )
+}
+
+/// The tables of `re`'s language, under the work a description is
+/// given: `None` where the automaton is too large or the work past.
+fn compiled(at: At, re: &Re<char>) -> Option<LangTables> {
+    crate::lexer::bounded(at, || Ok(LangTables::of(re))).ok().flatten()
+}
+
+/// Every token and every `ws` of a lowered lexer, as the expressions
+/// they are.
+fn parts(lowered: &Lowered) -> Vec<Re<char>> {
+    let mut parts = Vec::new();
+    for mode in &lowered.modes {
+        if let Some(ws) = &mode.ws {
+            parts.push(ws.re());
+        }
+        for token in &mode.tokens {
+            parts.push(token.expr.re());
+        }
+    }
+    parts
+}
+
+/// Whether a lowered lexer is of one mode whose tokens stay in it: a
+/// parser of such a lexer is served its tokens the one way, and a
+/// lexer of one mode scans the texts its tokens spell.
+fn plain(lowered: &Lowered) -> bool {
+    lowered.modes.len() == 1 && lowered.modes[0].tokens.iter().all(|token| token.then == Then::Stay)
+}
+
+/// The language of a lexer: every text its tokens and its whitespace
+/// spell, in any order. A lexer of one mode scans exactly them — the
+/// scan never sticks where a token matches, and every text it scans is
+/// such a spelling — and one of modes a superset of them, its mode
+/// stack allowing fewer texts than its tokens spell together.
+pub fn of_lexer(lowered: &Lowered) -> Result<Lang, Error> {
+    let at = lowered.pos;
+    let (re, exact) = lexer_language(lowered);
+    let tables = compiled(at, &re).ok_or_else(|| too_large(at))?;
+    Ok(Lang { tables, exact })
+}
+
+/// The language of a lexer and whether it is exact: the star of its
+/// tokens and its whitespace.
+fn lexer_language(lowered: &Lowered) -> (Re<char>, bool) {
+    (Re::union_all(parts(lowered)).star(), plain(lowered))
+}
+
+/// The language of a parser, of its split grammar and the lowered lexer
+/// that split made of its tokens. Its rules map to a regular superset
+/// of what the parser reads: without recursion — and over a lexer of
+/// one mode — the exact concatenation its rules spell, the gaps between
+/// the symbols of every production and around the start filled with the
+/// whitespace and the tokens it ignores; with recursion, or over modes,
+/// the star of its tokens and its whitespace, `Lang::exact` false.
+///
+/// The grammar's `lang` says where the language is asked of it; every
+/// name its rules say is a rule, a named tier or a token of the lexer,
+/// as the halves are checked to hold before this runs.
+pub fn of_parser(grammar: &Grammar, lowered: &Lowered) -> Result<Lang, Error> {
+    let at = grammar.lang.expect("`lang;` is said of this grammar");
+    let (re, exact) = parser_language(grammar, lowered);
+    let tables = compiled(at, &re).ok_or_else(|| too_large(at))?;
+    Ok(Lang { tables, exact })
+}
+
+/// The language of a parser and whether it is exact: the star of its
+/// tokens where recursion, or its lexer's modes, keep the exact
+/// language from being regular; the concatenation its rules spell,
+/// with the gaps, where neither does.
+fn parser_language(grammar: &Grammar, lowered: &Lowered) -> (Re<char>, bool) {
+    // Recursion, or a lexer of modes: the star of its tokens, the exact
+    // language past saying.
+    let superset = recursive(grammar) || !plain(lowered);
+    let re = match superset {
+        true => lexer_language(lowered).0,
+        false => Walk::new(grammar, lowered).language(),
+    };
+    (re, !superset)
+}
+
+/// Whether any rule of the grammar names itself, directly or through
+/// another rule or one of its named tiers.
+fn recursive(grammar: &Grammar) -> bool {
+    // The rule a name stands for: a rule by its name, or the rule whose
+    // named tier it is.
+    let owner = |name: &str| {
+        grammar.rules.iter().find_map(|rule| {
+            (rule.name == name || rule.tiers.iter().any(|tier| tier.name.as_ref().is_some_and(|named| named.name == name)))
+                .then(|| rule.name.as_str())
+        })
+    };
+    for rule in &grammar.rules {
+        let mut names = Vec::new();
+        for alt in alts(rule) {
+            said(&alt.items, &mut names);
+        }
+        // The rules those names stand for, and the rules theirs stand
+        // for: the rule is recursive where it is one of them.
+        let mut seen: Vec<&str> = names.iter().filter_map(|name| owner(name)).collect();
+        let mut at = 0;
+        while let Some(&name) = seen.get(at) {
+            at += 1;
+            if name == rule.name {
+                return true;
+            }
+            let other = grammar.rules.iter().find(|r| r.name == name).expect("the name is a rule's");
+            let mut deeper = Vec::new();
+            for alt in alts(other) {
+                said(&alt.items, &mut deeper);
+            }
+            for name in deeper.drain(..).filter_map(|name| owner(&name)) {
+                if !seen.contains(&name) {
+                    seen.push(name);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Every production of a rule: its tiers' and its own.
+fn alts(rule: &Rule) -> impl Iterator<Item = &Alt> {
+    rule.tiers.iter().flat_map(|tier| tier.alts.iter()).chain(rule.alts.iter())
+}
+
+/// The names the items say, sugar looked into.
+fn said(items: &[Item], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            Item::Ref(name, _) | Item::Tier(name) => out.push(name.clone()),
+            Item::Char(_) | Item::Text(..) => {}
+            Item::Opt(inner) | Item::Rep { items: inner, .. } => said(inner, out),
+            Item::Group(choices) => choices.iter().for_each(|choice| said(&choice.items, out)),
+            Item::Named(_, inner) => said(std::slice::from_ref(&**inner), out),
+            Item::Sep { item, sep, .. } => {
+                said(item, out);
+                said(sep, out);
+            }
+        }
+    }
+}
+
+/// The walk of a grammar that is not recursive: the language of its
+/// start rule as the concatenation its productions spell, the gap
+/// between the symbols of every production and around the start.
+struct Walk<'a> {
+    grammar: &'a Grammar,
+    /// The language of every token of the lexer, by its name.
+    tokens: BTreeMap<String, Re<char>>,
+    /// What may stand between two tokens: the whitespace, and the
+    /// tokens no rule sees.
+    gap: Re<char>,
+    /// The language of each rule, by its name.
+    memo: BTreeMap<String, Re<char>>,
+}
+
+impl<'a> Walk<'a> {
+    fn new(grammar: &'a Grammar, lowered: &Lowered) -> Walk<'a> {
+        let mut tokens = BTreeMap::new();
+        for mode in &lowered.modes {
+            for token in &mode.tokens {
+                tokens.insert(token.name.clone(), token.expr.re());
+            }
+        }
+        let mut gaps = Vec::new();
+        if let Some(ws) = &lowered.modes[0].ws {
+            gaps.push(ws.re());
+        }
+        for ignored in &grammar.ignores {
+            if let Some(re) = tokens.get(&ignored.name) {
+                gaps.push(re.clone());
+            }
+        }
+        Walk { grammar, tokens, gap: Re::union_all(gaps).star(), memo: BTreeMap::new() }
+    }
+
+    /// The language of the grammar: the start rule's, the gap around it.
+    fn language(&mut self) -> Re<char> {
+        let start = self.grammar.start.as_ref().expect("a checked grammar has a start");
+        let rule = self
+            .grammar
+            .rules
+            .iter()
+            .find(|rule| rule.name == start.name)
+            .expect("the start names a rule");
+        let re = self.rule(rule);
+        self.gap.clone().concat(re).concat(self.gap.clone())
+    }
+
+    /// The rule a name stands for, where it is a rule by its name.
+    fn rule_of(&self, name: &str) -> Option<&'a Rule> {
+        self.grammar.rules.iter().find(|rule| rule.name == name)
+    }
+
+    /// Where a named tier stands among its rule's tiers.
+    fn tier_at(&self, name: &str) -> Option<(&'a Rule, usize)> {
+        self.grammar.rules.iter().find_map(|rule| {
+            rule.tiers
+                .iter()
+                .position(|tier| tier.name.as_ref().is_some_and(|named| named.name == name))
+                .map(|at| (rule, at))
+        })
+    }
+
+    /// The language of a name: a named tier's — that tier and
+    /// everything tighter of its rule — a rule's, or a token's.
+    fn named(&mut self, name: &str) -> Option<Re<char>> {
+        if let Some((rule, from)) = self.tier_at(name) {
+            let alts: Vec<Alt> = rule.tiers[from..].iter().flat_map(|tier| tier.alts.iter().cloned()).chain(rule.alts.iter().cloned()).collect();
+            return Some(self.alts(&alts));
+        }
+        self.rule_of(name).map(|rule| self.rule(rule)).or_else(|| self.tokens.get(name).cloned())
+    }
+
+    /// The language of a rule: every production of its tiers and of
+    /// itself. No rule is recursive, so every name a production says is
+    /// worked out before this one is asked of.
+    fn rule(&mut self, rule: &'a Rule) -> Re<char> {
+        if let Some(re) = self.memo.get(&rule.name) {
+            return re.clone();
+        }
+        let mut language = Vec::new();
+        for alt in alts(rule) {
+            language.push(self.items(&alt.items));
+        }
+        let re = Re::union_all(language);
+        self.memo.insert(rule.name.clone(), re.clone());
+        re
+    }
+
+    /// The language of a row of symbols: the symbols', the gap between
+    /// them.
+    fn alts(&mut self, alts: &[Alt]) -> Re<char> {
+        let mut language = Vec::with_capacity(alts.len());
+        for alt in alts {
+            language.push(self.items(&alt.items));
+        }
+        Re::union_all(language)
+    }
+
+    fn items(&mut self, items: &[Item]) -> Re<char> {
+        let mut parts: Vec<Re<char>> = Vec::with_capacity(2 * items.len());
+        for item in items {
+            if !parts.is_empty() {
+                parts.push(self.gap.clone());
+            }
+            parts.push(self.item(item));
+        }
+        Re::concat_all(parts)
+    }
+
+    fn item(&mut self, item: &Item) -> Re<char> {
+        match item {
+            // An exact terminal is its token: the text a rule wrote, as
+            // the lexer reads it.
+            Item::Char(c) => match self.grammar.terminals.iter().find(|t| t.exact == *c) {
+                Some(terminal) => self.tokens.get(&terminal.token.name).cloned().unwrap_or_else(|| Re::sym(*c)),
+                None => Re::sym(*c),
+            },
+            Item::Ref(name, _) => self.named(name).unwrap_or_else(|| Re::Empty),
+            // A tier of a lowered grammar: its rule's language stands
+            // for it, a superset of the tier's and what is tighter.
+            Item::Tier(name) => self.named(name.split('$').next().unwrap_or(name)).unwrap_or_else(|| Re::Empty),
+            Item::Text(text, _) => Re::string(text.chars()),
+            Item::Opt(inner) => self.items(inner).opt(),
+            Item::Rep { items: inner, plus } => match *plus {
+                true => self.items(inner).plus(),
+                false => self.items(inner).star(),
+            },
+            Item::Group(choices) => {
+                let mut language = Vec::with_capacity(choices.len());
+                for choice in choices {
+                    language.push(self.items(&choice.items));
+                }
+                Re::union_all(language)
+            }
+            Item::Named(_, inner) => self.item(inner),
+            // `x s x s …` — and an `s` after the last x where one may
+            // trail — the gap standing between an item and a separator
+            // as between two symbols.
+            Item::Sep { item, sep, plus, trailing } => {
+                let (body, between) = (self.items(item), self.items(sep));
+                let more = Re::concat_all([self.gap.clone(), between.clone(), self.gap.clone(), body.clone()]).star();
+                let mut re = body.concat(more);
+                if *trailing {
+                    re = re.concat(Re::concat_all([self.gap.clone(), between]).opt());
+                }
+                match *plus {
+                    true => re,
+                    false => re.opt(),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::{Tokens, split};
+    use crate::text;
+
+    /// A parser's split and the lowered lexer the split made of its
+    /// tokens.
+    fn parser(src: &str) -> (crate::parser::Split, crate::lexer::Lowered) {
+        let parser = text::parser(src).expect("the parser is read");
+        let split = split(&parser).expect("the parser splits");
+        let Tokens::Text(model) = &split.tokens else { panic!("a lexer of text") };
+        let lowered = model.lower().expect("the lexer lowers");
+        (split, lowered)
+    }
+
+    /// The language of a parser's text, as an expression, with whether
+    /// it is exact.
+    fn language(src: &str) -> (Re<char>, bool) {
+        let (split, lowered) = parser(src);
+        parser_language(&split.grammar, &lowered)
+    }
+
+    #[test]
+    fn the_rules_of_no_recursion_spell_the_exact_language() {
+        let (re, exact) = language(
+            "stamp { \
+                 ws = [' ']; \
+                 Num = ['0'..='9']; Minus = \"-\"; T = \"T\"; Colon = \":\"; Z = \"Z\"; \
+                 comment \"/*\" \"*/\"; \
+                 lang; \
+                 start stamp; \
+                 rule stamp { \
+                     Num Num Num Num Minus Num Num Minus Num Num T Num Num Colon Num Num Colon Num Num Z = \"stamp\", \
+                 } \
+             }",
+        );
+        assert!(exact);
+        assert!(re.matches("0000-00-00T00:00:00Z".chars()));
+        assert!(re.matches("2026-11-22T10:00:00Z".chars()));
+        // The gap: whitespace around the whole and between the tokens,
+        // and the comment no rule sees.
+        assert!(re.matches(" 0000-00-00T00:00:00Z ".chars()));
+        assert!(re.matches("0000-00-00 /* a comment */ T00:00:00Z".chars()));
+        assert!(re.matches("00 00-00-00T00:00:00Z".chars()));
+        assert!(!re.matches("0000-00-00T00:00:00".chars()));
+        assert!(!re.matches("0000-00-00".chars()));
+        assert!(!re.matches("".chars()));
+    }
+
+    #[test]
+    fn a_recursive_rule_is_the_star_of_its_tokens() {
+        let (re, exact) = language(
+            "list { \
+                 ws = [' ']; \
+                 Num = ['0'..='9']+; Comma = \",\"; \
+                 lang; \
+                 start list; \
+                 rule list { Num = \"one\", list Comma Num = \"more\", } \
+             }",
+        );
+        assert!(!exact);
+        // The star holds the empty text and the whitespace alone: it is
+        // a superset of what the parser reads, which needs a `Num`.
+        assert!(re.matches("1".chars()));
+        assert!(re.matches("1, 2 ,3".chars()));
+        assert!(re.matches("".chars()));
+        assert!(!re.matches("1;".chars()));
+    }
+
+    #[test]
+    fn a_lexer_of_modes_is_a_superset() {
+        let (re, exact) = language(
+            "str { \
+                 ws = [' ']; \
+                 Word = ['a'..='z']+; Quote = '\"' => push text; \
+                 mode text { Chars = ['a'..='z' '0'..='9']+; End = '\"' => pop; } \
+                 lang; \
+                 start all; \
+                 rule all { Word = \"word\", Quote Chars* End = \"text\", } \
+             }",
+        );
+        assert!(!exact);
+        // The tokens of every mode, the whitespace among them: what
+        // the mode stack allows is less, and only that is known.
+        assert!(re.matches("word \"a b\" word".chars()));
+        assert!(re.matches("word\"ab\"word".chars()));
+        assert!(re.matches("".chars()));
+        assert!(!re.matches("1;".chars()));
+    }
+
+    #[test]
+    fn the_language_of_a_lexer_is_the_texts_it_scans() {
+        let lexer = text::lexer("L { ws = [' ']; A = ['a' 'b']+; C = 'c'; }").expect("the lexer is read");
+        let lowered = lexer.lower().expect("the lexer lowers");
+        let (re, exact) = lexer_language(&lowered);
+        assert!(exact);
+        assert!(re.matches("ab ba c".chars()));
+        assert!(re.matches("".chars()));
+        assert!(re.matches("c abab".chars()));
+        assert!(!re.matches("d".chars()));
+    }
+}

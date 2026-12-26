@@ -235,6 +235,21 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
     // not, for nothing includes one.
     let export = (!bytes).then(|| description(&name, &vis, &dsl));
 
+    // `lang;`: the split's grammar and the spans of its places kept for
+    // the language, said once both halves stand and the names it walks
+    // are checked; and the split's lexer lowered once more, for the
+    // tokens' languages, the half lowering it again for its own. A
+    // lexer half that does not lower refuses the parser before the
+    // language is asked of it.
+    let (lang_split, lang_spans) = match split.lang {
+        Some(_) => (Some(split.clone()), Some(spans.clone())),
+        None => (None, None),
+    };
+    let lowered_of_tokens = match &tokens {
+        Tokens::Text(model) => model.lower().ok(),
+        Tokens::Bytes(_) => None,
+    };
+
     // The grammar: what `split` made of it, said again for the emission.
     let here = Span::call_site();
     let mut grammar = GrammarInput::of(split, spans.clone());
@@ -288,8 +303,34 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
                 (Some(path), Some(tables)) if bytes || ir => handle::emit(&path, &tables, ir),
                 _ => TokenStream2::new(),
             };
+            // `lang;`: the parser's language, now that both halves stand.
+            // A language that cannot be said refuses the whole parser,
+            // its names standing beside the refusal as a refused
+            // half's do.
+            let lang = match (lang_split, &lowered_of_tokens) {
+                (Some(split), Some(lowered)) => {
+                    match parso_dsl::lang::of_parser(&split, lowered)
+                        .map_err(|e| Refused::from(lang_spans.expect("kept for the language").error(&e)))
+                        .and_then(|lang| crate::lang::items(&lang, "parser"))
+                    {
+                        Ok(items) => items,
+                        Err(mut refused) => {
+                            let names: Vec<Ident> = known.iter().map(|name| Ident::new(name, here)).collect();
+                            let token_names = || stub::lexer_module(&quote! { pub }, &token_enum, &names, resolve_runtime().ok());
+                            let grammar_names = || stub::grammar_module(&Ident::new("grammar", here), &nodes, &prods);
+                            refused.stayed = wrap(&vis, &name, token_names(), grammar_names(), false, false, None, export.clone());
+                            refused.out.extend(refused.stayed.clone());
+                            return Err(refused);
+                        }
+                    }
+                }
+                // `lang;` in a parser over bytes is refused where it is
+                // said, and a lexer half that did not lower has refused
+                // the parser before here.
+                _ => TokenStream2::new(),
+            };
             let grammar = grammar.module;
-            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle }, true, reader, Some(&dsl), export))
+            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle #lang }, true, reader, Some(&dsl), export))
         }
         (lexer, grammar) => {
             // A half refused keeps its names, and the other, whole, would

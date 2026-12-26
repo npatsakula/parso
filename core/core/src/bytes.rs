@@ -272,6 +272,82 @@ fn compile_byte_dfa(char_dfa: &Dfa<char>, leaves: &BTreeSet<char>) -> ByteDfa {
     }
 }
 
+/// The tables of a language of text as a DFA over bytes: what `lang;`
+/// in a `lexer!`/`parser!` emits, and what the `Lang` of
+/// `parso-format` holds. The class of each byte — bytes of one class go
+/// the same way from every state — the transitions at
+/// `[state * width + class]`, and the accepting states. State 0 is
+/// dead, 1 the start, as a `Lang` takes them.
+#[derive(Clone, Debug)]
+pub struct LangTables {
+    /// The class of each byte.
+    pub classes: [u8; 256],
+    /// `[state * width + class]`: the state a byte of that class leads
+    /// to.
+    pub trans: Vec<u16>,
+    /// How many classes there are: the width of a state's row.
+    pub width: usize,
+    /// Whether a state's language holds the empty text.
+    pub accept: Vec<bool>,
+}
+
+impl LangTables {
+    /// The tables of `re`'s language: its char DFA re-compiled over
+    /// UTF-8 bytes ([`compile_byte_dfa`]), the states put in a `Lang`'s
+    /// order — the dead sink 0, the start 1 — and the bytes gathered
+    /// into classes by going the same way from every state. `None`
+    /// where the automaton is past what the tables hold: more states
+    /// and classes together than a `u16` transition addresses.
+    pub fn of(re: &Re<char>) -> Option<LangTables> {
+        let leaves = re.leaves();
+        let dfa = re.compile_dfa().ok()?;
+        let byte = compile_byte_dfa(&dfa, &leaves);
+        let states = byte.accepting.len();
+        // The class of a byte is its column of the table: two bytes of
+        // one class go the same way from every state.
+        let mut classes = [0u8; 256];
+        let mut columns: HashMap<Vec<u32>, u8> = HashMap::new();
+        let mut reps: Vec<u8> = Vec::new();
+        for byte_value in 0..=u8::MAX {
+            let column: Vec<u32> = (0..states).map(|s| byte.transitions[s * 256 + byte_value as usize]).collect();
+            let class = match columns.get(&column) {
+                Some(&class) => class,
+                None => {
+                    let class = reps.len() as u8;
+                    columns.insert(column, class);
+                    reps.push(byte_value);
+                    class
+                }
+            };
+            classes[byte_value as usize] = class;
+        }
+        // The states in their new order: the dead sink, the start, the
+        // rest as the byte automaton numbered them. A start that is
+        // dead — the empty language — is a clone of the sink at 1, no
+        // other state being reachable.
+        let start = byte.start as usize;
+        let mut order: Vec<usize> = vec![0, start];
+        order.extend((0..states).filter(|&s| s != 0 && s != start));
+        let mut new_of = vec![0u16; states];
+        for (new, &old) in order.iter().enumerate() {
+            if !(new == 1 && old == 0) {
+                new_of[old] = new as u16;
+            }
+        }
+        let width = reps.len();
+        let mut trans = vec![0u16; order.len() * width];
+        let mut accept = vec![false; order.len()];
+        for (new, &old) in order.iter().enumerate() {
+            accept[new] = byte.accepting[old];
+            for (class, &rep) in reps.iter().enumerate() {
+                let to = byte.transitions[old * 256 + rep as usize];
+                trans[new * width + class] = new_of[to as usize];
+            }
+        }
+        (order.len() * width <= u16::MAX as usize).then_some(LangTables { classes, trans, width, accept })
+    }
+}
+
 /// Cap on the merged product automaton; past this the lexer falls back
 /// to the per-token scan (adversarial token sets are exponential).
 const MERGED_STATE_LIMIT: usize = 4096;
@@ -728,5 +804,141 @@ mod tests {
         let lexer = Lexer::new(' ', Re::sym(' '), vec![]).unwrap();
         let byte = lexer.compile_bytes().unwrap();
         assert!(byte.merged.is_none());
+    }
+
+    // ------------------------------------------------------------------
+    // `lang;`: the tables of a `Re<char>`'s language over bytes, held to
+    // the engine's own automata — the check the plan says to write
+    // first, that what the macros emit agrees with what `re` says.
+
+    /// One state's step on a byte, by the tables' class of it.
+    fn step(t: &super::LangTables, state: usize, byte: u8) -> usize {
+        t.trans[state * t.width + t.classes[byte as usize] as usize] as usize
+    }
+
+    /// Whether the tables hold `text`: the walk `Lang::has` runs, as a
+    /// function here so the tables' shape is what runs it.
+    fn has(t: &super::LangTables, text: &str) -> bool {
+        let (mut state, bytes) = (1usize, text.as_bytes());
+        for &byte in bytes {
+            state = step(t, state, byte);
+        }
+        t.accept[state]
+    }
+
+    /// The shortest text two table languages hold, by a breadth-first
+    /// walk of their pairs of states: `Lang::shared` as a function, the
+    /// dead states left out as it leaves them.
+    fn shared(a: &super::LangTables, b: &super::LangTables) -> Option<Vec<u8>> {
+        use std::collections::VecDeque;
+        let (mut from, mut queue) = (std::collections::HashMap::new(), VecDeque::new());
+        from.insert((1usize, 1usize), None);
+        queue.push_back((1, 1));
+        if a.accept[1] && b.accept[1] {
+            return Some(Vec::new());
+        }
+        while let Some(pair) = queue.pop_front() {
+            for byte in 0..=u8::MAX {
+                let (ta, tb) = (step(a, pair.0, byte), step(b, pair.1, byte));
+                if ta == 0 || tb == 0 || from.contains_key(&(ta, tb)) {
+                    continue;
+                }
+                from.insert((ta, tb), Some((pair, byte)));
+                if a.accept[ta] && b.accept[tb] {
+                    let (mut text, mut at) = (Vec::new(), (ta, tb));
+                    while let Some((was, byte)) = from[&at] {
+                        text.push(byte);
+                        at = was;
+                    }
+                    text.reverse();
+                    return Some(text);
+                }
+                queue.push_back((ta, tb));
+            }
+        }
+        None
+    }
+
+    /// Whether two `Re<char>` share a text, by the engine's own
+    /// `re::Lang::meets`, both accepting being the pair it is asked of.
+    fn meets(a: &Re<char>, b: &Re<char>) -> bool {
+        let (la, lb) = (crate::re::Lang::of(a).unwrap(), crate::re::Lang::of(b).unwrap());
+        la.meets(&lb, |sa, sb| la.accepts(sa) && lb.accepts(sb))
+    }
+
+    #[test]
+    fn lang_tables_agree_with_the_re_engine() {
+        let digits = |n: usize| Re::set('0'..='9').repeat(n, n);
+        let stamp = Re::concat_all([
+            digits(4),
+            Re::sym('-'),
+            digits(2),
+            Re::sym('-'),
+            digits(2),
+            Re::sym('T'),
+            digits(2),
+            Re::sym(':'),
+            digits(2),
+            Re::sym(':'),
+            digits(2),
+            Re::sym('Z'),
+        ]);
+        // The stamp, or the date alone: what shares the shortest stamp.
+        let date_time = stamp.clone().union(Re::concat_all([digits(4), Re::sym('-'), digits(2), Re::sym('-'), digits(2)]));
+        let num = Re::set('0'..='9').plus();
+        let ipv4 = Re::concat_all([num.clone(), Re::sym('.'), num.clone(), Re::sym('.'), num.clone(), Re::sym('.'), num]);
+        let word = Re::set('a'..='z').plus();
+        // Bytes past ASCII, in the leaves and out of them: the UTF-8
+        // half of `compile_byte_dfa` is what tells these apart.
+        let accented = s("é").concat(Re::not_set(['\0']));
+        let quoted = s("\"").concat(Re::any().star()).concat(s("\""));
+
+        // `has` is what the engine matches, whole input.
+        for (re, texts) in [
+            (&stamp, vec!["0000-00-00T00:00:00Z", "2026-11-22T10:00:00Z", "0000-00-00", "x", ""]),
+            (&date_time, vec!["0000-00-00T00:00:00Z", "0000-00-00", "0000-00-0", ""]),
+            (&ipv4, vec!["0.0.0.0", "127.0.0.1", "1.2.3", "1.2.3.4.5", ""]),
+            (&word, vec!["a", "abc", "", "ab1"]),
+            (&accented, vec!["éa", "éé", "é", ""]),
+            (&quoted, vec![r#""""#, r#""ab""#, r#""é""#, "ab", "\""]),
+            (&Re::Empty, vec!["", "a"]),
+        ] {
+            let tables = super::LangTables::of(re).expect("the automaton fits");
+            for text in texts {
+                assert_eq!(has(&tables, text), re.matches(text.chars()), "{text:?} of {re:?}");
+            }
+        }
+
+        // The walk of the tables against `meets`, and the witness it
+        // finds matched by both.
+        for (a, b) in [
+            (&stamp, &date_time),
+            (&stamp, &ipv4),
+            (&date_time, &ipv4),
+            (&word, &ipv4),
+            (&word, &quoted),
+            (&accented, &quoted),
+            (&s("é"), &s("中")),
+            (&s("é").star(), &Re::Empty),
+            (&Re::any().star(), &Re::Empty),
+        ] {
+            let (ta, tb) = (super::LangTables::of(a).expect("fits"), super::LangTables::of(b).expect("fits"));
+            let walked = shared(&ta, &tb);
+            let engine = meets(a, b);
+            assert_eq!(walked.is_some(), engine, "{:?} and {:?}", a, b);
+            if let Some(text) = walked {
+                let text = String::from_utf8(text).expect("the walk finds a text");
+                assert!(a.matches(text.chars()), "the witness {text:?} of {:?}", a);
+                assert!(b.matches(text.chars()), "the witness {text:?} of {:?}", b);
+            }
+        }
+
+        // The shortest shared text is what the walk finds.
+        let (ta, tb) = (super::LangTables::of(&stamp).unwrap(), super::LangTables::of(&date_time).unwrap());
+        assert_eq!(shared(&ta, &tb).unwrap(), b"0000-00-00T00:00:00Z");
+        // The empty language holds nothing but its two dead states.
+        let empty = super::LangTables::of(&Re::Empty).unwrap();
+        assert_eq!((empty.width, empty.accept.len()), (1, 2));
+        assert!(!has(&empty, ""));
     }
 }
