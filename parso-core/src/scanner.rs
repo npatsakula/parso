@@ -24,12 +24,6 @@ use crate::lex::LexError;
 /// over static data — monomorphized and inlined, the layout behind
 /// them free per implementation.
 pub trait Scanner {
-    /// The kind that can start at `b`, or `None` when no token can.
-    /// (Implementations back this with a table — a `[u8; 256]` with
-    /// the 255 sentinel is the natural baked form: the construction
-    /// gate caps kinds at 254, so 255 is a total "none".)
-    fn first_kind(b: u8) -> Option<u8>;
-
     /// Whitespace membership.
     fn is_ws(b: u8) -> bool;
 

@@ -140,8 +140,8 @@ fn explaining() -> bool {
 /// `IR`, the item a lexer of text has where it has an IR: the tables a
 /// lexer built while a program runs is run by, as a constant, held to
 /// `verify` here.
-fn ir_static(lowered: &parso_dsl::lexer::Lowered, runtime: &TokenStream2) -> TokenStream2 {
-    let Ok(Ok(ir)) = lowered.ir() else { return quote! {} };
+fn ir_static(ir: Option<&parso_core::ir::LexIr>, runtime: &TokenStream2) -> TokenStream2 {
+    let Some(ir) = ir else { return quote! {} };
     if let Err(why) = ir.verify() {
         panic!("the lexer's IR is not its automaton: {why}");
     }
@@ -907,24 +907,14 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     {
         return expand_moded_lexer(parsed, &runtime);
     }
-    // Compile-time checking: the real construction checks, run on the
-    // lowered expressions; and the kind ABI's cap, a kind being a byte
-    // and 255 the none sentinel (FIRST_KIND/TK_END).
     // The checked lexer, built once: the construction checks run here,
-    // and the same instance feeds the facts the scanner statics read.
+    // and its IR is of the same instance.
     let parso_dsl::lexer::Plain { ws_chars, checked, .. } = match parsed.lowered.plain() {
         Ok(plain) => plain,
         Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
     let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
-    // The ONE analysis: the canonical TokenFacts from the checked
-    // lexer — both plans, the merged fallback tables, and the scanner
-    // statics all read this instance. The grammar compiles a single
-    // time at expansion (the merged automaton for inline emission when
-    // it fit the state cap — the fallback becomes const tables and the
-    // runtime engine is not built at all; otherwise the runtime
-    // fallback stays).
-    let facts = parso_core::facts::TokenFacts::analyze(&checked);
+    let ir = parso_core::ir::LexIr::of_text(&checked).ok();
 
     // -----------------------------------------------------------------
     // Emission.
@@ -995,7 +985,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // it ends pushed or returned. A lexer with no automaton of all its
     // tokens, past the cap of states, or with whitespace that is no set
     // of bytes, is lexed by its `IR`.
-    let ir = parsed.lowered.ir().ok().and_then(::core::result::Result::ok);
     let budget = parsed.overrides.unwrap_or(ir_arms::CODED_STATES);
     let printed = ir.as_ref().and_then(|ir| {
         let mode = ir.mode(0);
@@ -1084,36 +1073,8 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     });
 
 
-    // -----------------------------------------------------------------
-    // The scanner static: the first-kind dispatch table, baked from
-    // the SAME analysis the plans and the fallback read (the grammar
-    // compiled once, above). The alphabet layout is this emission's
-    // business: 255 = the none sentinel (the gate caps kinds at 254).
-    // (The interpreted per-token DFA statics are gone — rung (b) made
-    // `scan_one` compiled; `scan_flat` stays in core as the
-    // hand-written default.)
-    let scanner_decls: Vec<TokenStream2> = {
-        let mut decls = Vec::new();
-        if let Some(facts) = &facts {
-            // FIRST_KIND: smallest kind whose exact firsts contain b
-            let mut table: Vec<u8> = vec![255u8; 256];
-            for (kind, set) in facts.firsts.iter().enumerate() {
-                for b in 0..=255u8 {
-                    if set.contains(b) && table[b as usize] == 255 {
-                        table[b as usize] = kind as u8;
-                    }
-                }
-            }
-            decls.push(quote! {
-                #[doc(hidden)]
-                pub const FIRST_KIND: [u8; 256] = [#(#table),*];
-            });
-        }
-        decls
-    };
-
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
-    let ir = ir_static(&parsed.lowered, &runtime);
+    let ir = ir_static(ir.as_ref(), &runtime);
     let literals = literals_static(&parsed.lowered);
     let expanded = quote! {
         #vis mod #module {
@@ -1137,7 +1098,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             #[allow(non_upper_case_globals)]
             const WS_SET: [u8; #ws_set_len] = [#(#ws_set),*];
             #(#escape_needle_decls)*
-            #(#scanner_decls)*
 
             /// Token index → variant (the index form `lex`'s and
             /// `structural`'s `kinds` carry).
@@ -1264,12 +1224,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             /// scan, the engine's own error data (expected set, found
             /// byte) riding the trait.
             impl #runtime::scanner::Scanner for #name {
-                fn first_kind(b: u8) -> ::core::option::Option<u8> {
-                    match FIRST_KIND[b as usize] {
-                        255 => ::core::option::Option::None,
-                        k => ::core::option::Option::Some(k),
-                    }
-                }
                 fn is_ws(b: u8) -> bool {
                     WS[b as usize]
                 }
@@ -1606,6 +1560,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         Ok(moded) => moded,
         Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
+    let ir = parso_core::ir::LexIr::of_modes(&moded.checked).ok();
     let variants: Vec<&Ident> =
         modes.iter().flat_map(|m| m.tokens.iter().map(|t| t.0)).collect();
 
@@ -1653,12 +1608,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             .map(|m| m.tokens.iter().map(|t| !matches!(t.2, Then::Stay)).collect())
             .collect();
         let budget = parsed.overrides.unwrap_or(ir_arms::CODED_STATES);
-        let code = parsed
-            .lowered
-            .ir()
-            .ok()
-            .and_then(::core::result::Result::ok)
-            .and_then(|ir| moded_structural_code(&ir, &mode_thens, &transition_codes, runtime, budget));
+        let code = ir.as_ref().and_then(|ir| moded_structural_code(ir, &mode_thens, &transition_codes, runtime, budget));
         if parsed.overrides.is_some() && code.is_none() {
             return syn::Error::new(parsed.name.span(), "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`")
                 .to_compile_error();
@@ -1698,7 +1648,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
     });
     let kind_count = variants.len();
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
-    let ir = ir_static(&parsed.lowered, &runtime);
+    let ir = ir_static(ir.as_ref(), runtime);
     let literals = literals_static(&parsed.lowered);
     let expanded = quote! {
         #vis mod #module {

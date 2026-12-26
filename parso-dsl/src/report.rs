@@ -11,6 +11,7 @@ use std::fmt;
 
 use parso_core::cfg::Sym;
 use parso_core::facts::TokenFacts;
+use parso_core::ir::LexIr;
 use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal};
 use parso_core::nu::Certificate;
 use parso_core::re::Re;
@@ -137,12 +138,14 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
     let lowered = lexer.lower()?;
     let names = |mode: &lexer::LoweredMode| mode.tokens.iter().map(|token| token.name.clone()).collect::<Vec<_>>();
     let mut modes = Vec::new();
-    if !lowered.is_moded() {
+    // The lexer held to its checks once, and its IR of what they built.
+    let ir = if !lowered.is_moded() {
         let plain = lowered.plain()?;
         let facts = TokenFacts::analyze(&plain.checked);
         modes.push(mode("main", names(&lowered.modes[0]), facts, plain.ws_chars.iter().all(char::is_ascii)));
+        LexIr::of_text(&plain.checked)
     } else {
-        lowered.moded()?;
+        let moded = lowered.moded()?;
         for each in &lowered.modes {
             let regexes: Vec<Re<char>> = each.tokens.iter().map(|token| token.expr.re()).collect();
             let chars = match &each.ws {
@@ -155,13 +158,14 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
             };
             modes.push(mode(&each.name, names(each), facts, chars.iter().all(char::is_ascii)));
         }
-    }
+        LexIr::of_modes(&moded.checked)
+    };
     // A lexer with modes has a scanner of all of them or of none.
     if let Some(why) = modes.iter().find_map(|mode| mode.emitted.clone().err()) {
         let lexed = Err(format!("a mode's scanner is not emitted: {why}"));
         modes.iter_mut().filter(|mode| mode.emitted.is_ok()).for_each(|mode| mode.emitted = lexed.clone());
     }
-    let ir = lowered.ir()?.map(|ir| ir.census()).map_err(|e| e.to_string());
+    let ir = ir.map(|ir| ir.census()).map_err(|e| e.to_string());
     Ok(LexerReport { name: lowered.name.clone(), modes, ir })
 }
 
