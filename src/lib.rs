@@ -234,6 +234,14 @@ pub use parso_jit_cranelift as jit;
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};
 
+/// Guides to the macros' language and to the derives, each example in
+/// them compiled and run as a test of this crate.
+#[cfg(feature = "macros")]
+pub mod guide {
+    #[doc = include_str!("../docs/dsl.md")]
+    pub mod language {}
+}
+
 // What `steps;` refuses at compile time, kept as doctests that must fail.
 #[cfg(all(doctest, feature = "macros"))]
 mod steps_refusals;

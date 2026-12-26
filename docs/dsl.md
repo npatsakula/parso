@@ -1,0 +1,476 @@
+# The language of `lexer!`, `grammar!` and `parser!`
+
+parso builds a lexer and an LR(1) parser from a description. The same
+description language is read by three macros and, as text, while a program
+runs:
+
+- `lexer!` takes tokens and gives a lexer;
+- `grammar!` takes rules over the tokens of a `lexer!` and gives a parser;
+- `parser!` takes both in one body, with rules that write punctuation and
+  keywords as the text they are, and gives a typed tree. It is what most
+  users want.
+- `parso::dsl::text::parser` reads the body of a `parser!` from a string and
+  `parso::dsl::handle::Handle` runs it (see "At run time" below and
+  `docs/runtime.md`).
+
+Every description is checked as it is built. A lexer whose tokens could be
+read two ways, or a grammar that is ambiguous or not LR(1), is a compile
+error (or an `Err` at run time) that shows the input where it goes wrong.
+
+This page is also `parso::guide::language` in the API documentation, where
+every example is compiled and run as a test.
+
+## A first parser
+
+```rust
+parso::parser! {
+    calc {
+        ws  = [' ' '\n'];
+        Num = ['0'..='9']+;
+        start expr;
+        rule expr {
+            left { expr "+" expr = "add", expr "-" expr = "sub" }
+            left { expr "*" expr = "mul" }
+            Num          = "num",
+            "(" expr ")" = "paren",
+        }
+    }
+}
+
+use calc::{Expr, ExprKind};
+
+fn eval(e: &Expr) -> i64 {
+    match &e.kind {
+        ExprKind::Add(a, b) => eval(a) + eval(b),
+        ExprKind::Sub(a, b) => eval(a) - eval(b),
+        ExprKind::Mul(a, b) => eval(a) * eval(b),
+        ExprKind::Num(text) => text.parse().unwrap(),
+        ExprKind::Paren(inner) => eval(inner),
+    }
+}
+
+let tree = calc::parse("2 * (3 + 4) - 1").unwrap();
+assert_eq!(eval(&tree), 13);
+assert_eq!(tree.span().range(), 0..15);
+
+let error = calc::parse("2 * (3 +").unwrap_err();
+assert_eq!(error.offset(), Some(8));
+```
+
+`parse` returns the tree or a `parso::Error` (`docs/errors.md`). The module
+`calc` holds the tree's types, `parse`, and the parts it is made of:
+`calc::token` (the lexer) and `calc::grammar` (the parser).
+
+## Tokens
+
+A lexer is a name, then statements ending in `;`:
+
+```text
+ws    = [' ' '\t' '\n'];         whitespace between tokens (required at the top level)
+Name  = expression;              a token; its kind is its declaration order
+let n = expression;              a named piece of a token, not a token itself
+keywords;                        a one-text token is removed from every other token
+comment "#";                     a line comment
+comment "/*" "*/";               a block comment, not nested
+mode name { … }                  a mode: tokens of its own (below)
+```
+
+Expressions, from loosest to tightest:
+
+| syntax | meaning |
+|---|---|
+| `a \| b` | either |
+| `a - b` | what `a` matches and `b` does not |
+| `a b` | `a` then `b` |
+| `a*`, `a+`, `a?` | repetition, one or more, optional |
+| `"let"` | that text; `"select"i` matches it in any ASCII case |
+| `'x'` | one character |
+| `['a'..='z' '_']` | a class of characters and ranges; `[^'"' '\\']` its complement |
+| `( … )` | a group |
+| `digit` | a piece named by an earlier `let` |
+
+Each token is the longest match at the input's position. No order between
+tokens decides anything: the lexer is checked, as it is built, to be
+*reversible*, so that printing its tokens with the separator between them
+lexes back to the same tokens. The checks refuse:
+
+1. a token or whitespace that matches the empty string;
+2. two tokens that match the same text (use `-` or `keywords;`);
+3. a token and whitespace where one can begin the other;
+4. whitespace that does not match the separator, its smallest character,
+   which printing puts between tokens;
+5. a token that, followed by the separator, can be extended into the start
+   of another token, so that two printed tokens would lex back as one;
+6. whitespace that matches the separator followed by more characters.
+
+The refusal names the tokens involved and a text that shows the problem.
+
+```rust
+parso::lexer! {
+    Words {
+        ws = [' ' '\n'];
+        keywords;
+        let digit = ['0'..='9'];
+        Let   = "let";
+        Ident = ['a'..='z'] ['a'..='z' '0'..='9']*;
+        Int   = digit+;
+        Float = digit+ '.' digit+;
+        Eq    = "=";
+    }
+}
+
+use words::Words;
+let tokens = words::lex("let x1 = 2.5").unwrap();
+let kinds: Vec<_> = tokens.kinds.iter().map(|&k| words::kind_of(k as usize)).collect();
+assert_eq!(kinds, [Words::Let, Words::Ident, Words::Eq, Words::Float]);
+assert_eq!(tokens.spans[1], (4, 6));
+```
+
+`lexer! { Words { … } }` emits the module `words` with the enum `Words`, a
+variant a token, and `lex(&str)`, which returns every token at once as kinds
+and byte spans (a lexer with modes has `structural` instead), `next_token` and `ahead` for reading one token at a time,
+`K_<Token>` constants (the kind of each token as a `u8`), `S_<Token>` (the
+text of a token that is one text) and the lexer's IR (`IR`, see
+`docs/ir.md`). A kind fits a byte: an emitted lexer has at most 254 tokens.
+
+With `keywords;`, a token that is a single text, such as `Let = "let"`, is
+taken out of every other token that matches it, so `Ident` above means
+`['a'..='z'] ['a'..='z' '0'..='9']* - "let"`. `"let1"` is still an `Ident`.
+
+`comment "#";` is a line comment: the token `Comment`, which opens a mode
+with the comment's text up to the end of the line. `comment "/*" "*/";` is a
+block comment, one token. `parser!` ignores both kinds; with `lexer!` they
+are ordinary tokens.
+
+## Modes
+
+Some tokens depend on what came before: a string with interpolations, a
+nested comment, XML's text between tags. A mode is a set of tokens with its
+own whitespace; a token can enter or leave one.
+
+```rust
+parso::lexer! {
+    pub Tpl {
+        ws = [' ' '\n'];
+        Ident  = ['a'..='z']+;
+        LBrace = "{" => push main;
+        RBrace = "}" => pop;
+        Tick   = "`" => push text;
+
+        mode text {
+            End    = "`" => pop;
+            Interp = "${" => push main;
+            Dollar = "$";
+            Chars  = [^'`' '$']+;
+        }
+    }
+}
+
+use tpl::Tpl;
+let tokens = tpl::structural("`a ${ b } c`").unwrap();
+let kinds: Vec<_> = tokens.kinds.iter().map(|&k| tpl::kind_of(k as usize)).collect();
+assert_eq!(kinds, [Tpl::Tick, Tpl::Chars, Tpl::Interp, Tpl::Ident, Tpl::RBrace, Tpl::Chars, Tpl::End]);
+```
+
+- `main` is the top level, where lexing starts.
+- `=> push m` enters mode `m`; `=> pop` returns to the mode that pushed the
+  current one, so `}` closes both `{` and `${`; `=> goto m` replaces the
+  current mode, so a sequence of modes (tag, content, end tag) holds one
+  stack slot.
+- A mode with its own `ws` skips that whitespace. A mode without `ws` is
+  *raw*: nothing is skipped, and its tokens touch, as in a string body.
+- An input that pops at the top level, or ends inside a mode, is refused.
+- Kinds are numbered across all modes in declaration order.
+
+The checks above hold per mode, and check 5 also follows the tokens that
+can come next through raw modes. The mode stack is on the heap, so deep
+nesting costs memory, not the call stack.
+
+## Lexers over bytes
+
+`bytes` before the name makes a lexer of a binary format: tokens are byte
+patterns, nothing is skipped, and a token's header can say how many bytes
+or tokens follow it (`bytes(n)`, `items(n)`, `extent(n)`), with `n` read
+from the header. The containers' ends are tokens of no bytes, so the
+grammar over them is an ordinary one. MessagePack, CBOR, BSON, DER and
+protobuf are written this way; `docs/counted.md` describes the syntax.
+
+## Rules
+
+```text
+start rule;                      the rule the input is
+rule name { productions }        a rule
+label Token = "a number";        how an error names a token, or a rule
+ignore Comment, Space;           tokens no rule sees
+nesting 512;                     how deep a tree may nest
+tables;                          LR tables as data rather than code
+```
+
+A rule is a list of productions, each `symbols = "label",`. The label names
+the production in the tree and in errors. A rule with one production may
+leave out its label.
+
+Symbols:
+
+| syntax | meaning |
+|---|---|
+| `Num` | a token, by its name |
+| `"+"`, `'+'` | in `parser!`, the token whose text this is |
+| `expr` | a rule |
+| `x?`, `[ x y ]` | optional |
+| `x*`, `x+` | repetition |
+| `sep(x, ",")`, `sep1(x, ",")` | `x` separated by `","`, possibly empty or at least one |
+| `sep_trailing(x, ",")`, `sep1_trailing(x, ",")` | the same, a separator after the last allowed |
+| `( a \| b )` | a choice; `( a = "plus" \| b = "minus" )` names its alternatives |
+| `name:x` | a named field in the tree |
+
+### Operators
+
+A rule may start with *tiers*, `left { … }`, `right { … }` or
+`none { … }`, from the loosest binding to the tightest, followed by the
+productions that are in no tier (the operands):
+
+```rust
+parso::parser! {
+    ops {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        start expr;
+        rule expr {
+            right { expr "->" expr = "implies" }
+            none  { expr "==" expr = "eq" }
+            left  { expr "+" expr = "add" }
+            right { "-" expr = "neg" }
+            Num = "num",
+        }
+    }
+}
+
+use ops::ExprKind;
+let tree = ops::parse("1 -> 2 -> 3").unwrap();
+// `right`: 1 -> (2 -> 3)
+let ExprKind::Implies(_, rhs) = &tree.kind else { panic!() };
+assert!(matches!(rhs.kind, ExprKind::Implies(..)));
+// `none`: `a == b == c` is refused.
+assert!(ops::parse("1 == 2 == 3").is_err());
+```
+
+In a `left` tier, the rule's name on the left of an operator means "this
+tier" and on the right "the next, tighter tier": `a + b + c` is
+`(a + b) + c`. `right` is the mirror image, and `none` uses the tighter
+tier on both sides. A prefix operator belongs in a `right` tier and a
+postfix one in a `left` tier. Anywhere else, the rule's name means the
+whole rule. A named tier, `left sum { … }`, can be used as a symbol by
+other rules: that tier and everything tighter. The tiers do not show in the
+tree: every production is a variant of the rule's enum.
+
+### Ambiguity
+
+A grammar that is ambiguous, or not LR(1), does not compile. The error
+shows an input with two parses, or the state where the tables stop being
+LR(1), at the productions involved:
+
+```rust,compile_fail
+parso::parser! {
+    sum {
+        ws = [' '];
+        Id = ['a'..='z']+;
+        start e;
+        rule e {
+            e "+" e = "add",
+            Id      = "id",
+        }
+    }
+}
+fn main() {}
+```
+
+## The tree
+
+`parser!` always emits a tree; `grammar!` emits one with `ast;`. Each rule
+is a struct with its `span` and its `kind`, an enum with a variant per
+production (`Expr` and `ExprKind` for `expr`). A rule of one production with
+no label is a struct of its named fields.
+
+| in the grammar | in the tree |
+|---|---|
+| a token with fixed text (`"+"`, `"let"`) | nothing |
+| any other token | `&str`, its text |
+| a rule | that rule's type |
+| `x?`, `[ … ]` | `Option<…>`, or `bool` if nothing inside is kept |
+| `x*`, `x+`, `sep(…)` and the other lists | `Vec<…>`, or `usize` if nothing inside is kept |
+| `( a \| b )` | an enum `<Rule>Group<n>`, variants `Alt0`, `Alt1`, … |
+| `( a = "plus" \| b = "minus" )` | variants `Plus`, `Minus` |
+| `name:x` | a field: the variant is `Variant { name, … }` |
+| several kept symbols in one place | a tuple |
+
+Names are converted to Rust's case (`members_rest` is `MembersRest`); a
+field named like a keyword is raw (`else:expr` is `r#else`). A production
+names all of its kept symbols or none. Boxes are added where types would
+otherwise contain themselves.
+
+```rust
+parso::parser! {
+    list {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        label Num = "a number";
+        start list;
+        rule list {
+            "[" items:sep(item, ",") "]"
+        }
+        rule item {
+            Num  = "num",
+            list = "nested",
+        }
+    }
+}
+
+use list::ItemKind;
+let text = "[1, [2, 3]]";
+let tree = list::parse(text).unwrap();
+assert_eq!(tree.items[0].kind, ItemKind::Num("1"));
+assert!(matches!(tree.items[1].kind, ItemKind::Nested(_)));
+assert_eq!(&text[tree.items[1].span().range()], "[2, 3]");
+
+let error = list::parse("[1, ]").unwrap_err();
+assert_eq!(error.to_string(), "syntax error at byte 4: expected `item`, found `]`");
+```
+
+A node's span covers its first token to its last; trees compare by shape,
+not by position. `parse_as::<()>` builds the same tree without spans.
+The tree is built without recursion, but dropping, comparing or printing a
+very deep tree recurses; `nesting N;` refuses an input nested deeper than
+`N` with an `ErrorKind::Limit` error.
+
+## Recovery and the lossless tree
+
+Every `parser!` (and every `grammar!` with `ast;`) also has:
+
+- `parse_recovering(input)`: parses past errors, repairing each by the
+  fewest tokens inserted or deleted where it was found, and returns the
+  repaired tree, its lossless tree and every error;
+- `lossless(input)`: a tree that keeps every token, comment and space, and
+  prints back to the input byte for byte.
+
+```rust
+parso::parser! {
+    args {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        comment "#";
+        start args;
+        rule args { "(" items:sep(Num, ",") ")" }
+    }
+}
+
+let text = "(1, 2 # two\n, 3)";
+let tree = args::lossless(text).unwrap();
+assert_eq!(tree.print(), text.as_bytes());
+
+let repaired = args::parse_recovering("(1 2, 3)");
+assert_eq!(repaired.errors.len(), 1);
+assert_eq!(repaired.tree.unwrap().items, ["1", "2", "3"]);
+```
+
+Comments and whitespace belong to the token after them as leading trivia;
+whatever follows the last token is the tree's trailing trivia.
+`parso::recover` and `parso::lossless` describe both in detail.
+
+## Readers written by hand
+
+A tree is not always what is wanted: a format's typed reader decides what
+to read next itself. For those, the grammar can emit pieces of a top-down
+reader, checked against the LR tables:
+
+- `skip rule;` emits `skip_<rule>`, which passes over one `rule` without
+  building anything;
+- `choose rule;` emits `choose_<rule>(kind)`, the production a token of that
+  kind starts, and `next_<rule>`/`peek_<rule>` on the `Reader`;
+- `steps;` emits `steps`, types for every position inside every production,
+  so that a reader that forgets a token, or reads one twice, does not
+  compile.
+
+They need the rule to be decided by one token of lookahead (LL(1)); the
+macro refuses otherwise and prints the conflict. `docs/readers.md` describes
+them, and the facade's crate documentation has a reader written with
+`choose` and `skip`.
+
+## `grammar!` with a separate lexer
+
+`grammar!` takes rules over a `lexer!`'s tokens. `tokens path;` names the
+lexer's module, and since a rule cannot write text, each punctuation token
+used in a rule gets a character: `terminal '+' = Plus;`. Every token the
+grammar uses must be declared and every declared one used; the macro checks
+both.
+
+```rust
+parso::lexer! {
+    Words {
+        ws    = [' '];
+        Id    = ['a'..='z']+;
+        Comma = ",";
+    }
+}
+
+parso::grammar! {
+    names {
+        tokens words;
+        start list;
+        terminal ',' = Comma;
+        ast;
+        rule list { items:sep1(Id, ',') }
+    }
+}
+
+fn main() {
+    let text = "a, bc, d";
+    let tokens = words::lex(text).unwrap();
+    let tree = names::ast::parse_tokens(text, &tokens.spans, &tokens.kinds).unwrap();
+    assert_eq!(tree.items, ["a", "bc", "d"]);
+}
+```
+
+Without `ast;`, a grammar gives `parse_kinds`, which writes the reductions
+to a tape, for a reader that builds its own values.
+
+## A description in a file
+
+`parser!(pub file = "src/calc.parso")` reads the description from a file
+relative to the crate's `CARGO_MANIFEST_DIR`; `lexer!` and `grammar!` take
+`file = …` the same way. The file holds what the braces would. Cargo
+rebuilds when it changes, and an error is reported as `file:line:column`
+with the file's text.
+
+## At run time
+
+The same text, read while a program runs, gives a `Handle` that lexes and
+parses as the emitted code does, with a tree of named nodes instead of
+types:
+
+```rust
+use parso::dsl::{handle::Handle, text};
+
+let description = text::parser(r#"calc {
+    ws  = [' '];
+    Num = ['0'..='9']+;
+    start expr;
+    rule expr {
+        left { expr "+" expr = "add" }
+        Num = "num",
+    }
+}"#).unwrap();
+let calc = Handle::build(&description).unwrap();
+
+let tree = calc.parse("1 + 2").unwrap();
+assert_eq!(tree.rule(tree.root()), "expr");
+assert_eq!(tree.label(tree.root()), "add");
+assert_eq!(calc.parse("1 +").err().unwrap().offset(), Some(3));
+```
+
+`Handle::build` refuses what `parser!` refuses, with the same messages, and
+`Handle::extend` adds tokens and rules to a handle. Every `parser!` also
+carries its own text as `DSL`, and, in a crate that sees `parso::dsl` (any
+crate using the `parso` facade), a `handle()` built from the tables the
+macro already made.
+`docs/runtime.md` covers handles, back ends and the `parso` command.

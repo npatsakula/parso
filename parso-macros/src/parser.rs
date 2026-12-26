@@ -25,7 +25,7 @@
 //! belongs to expands it, so every check and every tier is theirs. `ast;`
 //! is always on, and with it `parse`.
 //!
-//! A language is written the same way (docs/languages.md): `mode`s for
+//! A language is written the same way (docs/dsl.md): `mode`s for
 //! strings with expressions in them, `ignore` for comments, a keyword as
 //! the word it is beside the token for names, and a rule's operators in
 //! `left`, `right` and `none` tiers.
