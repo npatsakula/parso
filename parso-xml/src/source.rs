@@ -207,18 +207,13 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
 }
 
 /// The batch producer: the emitted scanner (baked tables, zero
-/// construction), in the raw protocol's own arrays.
+/// construction) — now natively in the raw protocol's own arrays (the
+/// emitted `lex` returns `Structural`), so this is a pass-through; the
+/// array-of-structs intermediate it used to remap profiled at a tenth
+/// of the events walk.
 fn emitted_batch(input: &str) -> Result<(Vec<(u32, u32)>, Vec<u8>), Error> {
     crate::xmllex::lex(input)
-        .map(|v| {
-            let mut spans = Vec::with_capacity(v.len());
-            let mut kinds = Vec::with_capacity(v.len());
-            for (k, r) in v {
-                kinds.push(k.kind_index());
-                spans.push((r.start as u32, r.end as u32));
-            }
-            (spans, kinds)
-        })
+        .map(|s| (s.spans, s.kinds))
         .map_err(Error::from_lex)
 }
 

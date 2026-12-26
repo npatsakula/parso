@@ -16,7 +16,9 @@
 //! ```
 //!
 //! Emits: an enum with one variant per token (declaration order) and
-//! `fn lex(&str) -> Result<Vec<(Kind, Range<usize>)>, LexError>` over
+//! `fn lex(&str) -> Result<Structural, LexError>` — the
+//! struct-of-arrays scan result (`spans: Vec<(u32, u32)>` beside one
+//! kind byte per token, index form; `kind_of` maps back) — over
 //! **byte** spans, using the byte-level UTF-8 automata. The whitespace
 //! must be a plain character set; its smallest character becomes the
 //! separator the checks require.
@@ -435,12 +437,11 @@ fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
 
 /// The `lex` dispatch's group arms — run scans + literal comparisons +
 /// the walk-back, exactly the algorithm of `shape::scan`, unrolled per
-/// group. The tail picks `best`'s type (the enum variant for the batch
-/// loop, the kind index for the pull core) and the completion (push +
-/// `continue 'outer` vs `return`); the trials are shared verbatim.
+/// group. The tail picks only the completion (the SoA push + `continue
+/// 'outer` vs `return`); the trials and `best`'s index type are shared
+/// verbatim.
 fn group_arms_code(
     plan: &parso_core::shape::Plan,
-    name: &Ident,
     variants: &[&Ident],
     runtime: &TokenStream2,
     tail: Tail,
@@ -453,17 +454,18 @@ fn group_arms_code(
             let member_code: Vec<TokenStream2> = group
                 .members
                 .iter()
-                .map(|m| emit_group_member(m, name, variants, runtime, tail))
+                .map(|m| emit_group_member(m, variants, runtime, tail))
                 .collect();
             match tail {
                 Tail::Batch => quote! {
                     #slot => {
-                        let mut best: ::core::option::Option<#name> =
+                        let mut best: ::core::option::Option<usize> =
                             ::core::option::Option::None;
                         let mut best_len = 0usize;
                         #(#member_code)*
                         if let Some(kind) = best {
-                            out.push((kind, start..start + best_len));
+                            out.push((start as u32, (start + best_len) as u32));
+                            kinds.push(kind as u8);
                             pos = start + best_len;
                             continue 'outer;
                         }
@@ -622,7 +624,8 @@ fn fallback_code(
                 Tail::Batch => quote! {
                     match best {
                         ::core::option::Option::Some((kind, len)) => {
-                            out.push((kind_of(kind), start..start + len));
+                            out.push((start as u32, (start + len) as u32));
+                            kinds.push(kind as u8);
                             pos = start + len;
                             continue 'outer;
                         }
@@ -710,10 +713,14 @@ fn fallback_code(
                 let (_, engine) = #lexers_ident.get_or_init(#once_init);
                 match engine.next_span(input, &mut pos) {
                     ::core::result::Result::Ok(Some(s)) => {
-                        out.push((kind_of(s.kind), s.start..s.start + s.len));
+                        out.push((s.start as u32, (s.start + s.len) as u32));
+                        kinds.push(s.kind as u8);
                     }
                     ::core::result::Result::Ok(None) => {
-                        return ::core::result::Result::Ok(out);
+                        return ::core::result::Result::Ok(Structural {
+                            spans: out,
+                            kinds,
+                        });
                     }
                     ::core::result::Result::Err(e) => {
                         return ::core::result::Result::Err(e);
@@ -1135,19 +1142,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                             kinds,
                         })
                     }
-
-                    /// The stage-1 result: byte spans with each
-                    /// token's kind beside it (struct-of-arrays —
-                    /// `kinds` is one byte per token, the gate caps
-                    /// tokens at 254; map through [`kind_of`]).
-                    #[derive(Clone, Debug)]
-                    pub struct Structural {
-                        /// `(start, end)` byte pairs, eight bytes
-                        /// each.
-                        pub spans: ::std::vec::Vec<(u32, u32)>,
-                        /// The kind of every span, index form.
-                        pub kinds: ::std::vec::Vec<u8>,
-                    }
                 }
             },
         )
@@ -1157,9 +1151,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // exactly the algorithm of `shape::scan`, unrolled per group —
     // once per tail over the same plan.
     let group_arms =
-        group_arms_code(&plan, name, &variants, &runtime, Tail::Batch);
+        group_arms_code(&plan, &variants, &runtime, Tail::Batch);
     let pull_group_arms =
-        group_arms_code(&plan, name, &variants, &runtime, Tail::Pull);
+        group_arms_code(&plan, &variants, &runtime, Tail::Pull);
 
     // Class-table consts for every run member, escape tables for every
     // delimited member, and the SWAR helper when any delimited exists.
@@ -1383,14 +1377,31 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 
             #swar_helper
 
-            /// Token index → variant (the index form `structural`'s
-            /// `kinds` carries).
+            /// Token index → variant (the index form `lex`'s and
+            /// `structural`'s `kinds` carry).
             #[inline]
             pub fn kind_of(kind: usize) -> #name {
                 match kind {
                     #(#kind_arms)*
                     _ => ::core::unreachable!("kind indices come from the macro"),
                 }
+            }
+
+            /// The whole-document scan result: byte spans with each
+            /// token's kind beside it (struct-of-arrays — `kinds` is
+            /// one byte per token, which caps a grammar at 255 token
+            /// kinds; map through [`kind_of`]). [`lex`] and — when
+            /// the shape gate admits the grammar — `structural` both
+            /// return it; struct-of-arrays is what every consumer
+            /// walks (the batch token tier serves it verbatim, and an
+            /// array-of-structs intermediate cost a remap pass that
+            /// profiled at a tenth of the events walk).
+            #[derive(Clone, Debug)]
+            pub struct Structural {
+                /// `(start, end)` byte pairs, eight bytes each.
+                pub spans: ::std::vec::Vec<(u32, u32)>,
+                /// The kind of every span, index form.
+                pub kinds: ::std::vec::Vec<u8>,
             }
 
             #(#k_consts)*
@@ -1578,22 +1589,39 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 }
             }
 
+            /// The whole-document scan, in the same struct-of-arrays
+            /// shape `structural` returns: `(start, end)` span pairs
+            /// beside one kind byte per token (index form — map
+            /// through [`kind_of`]). Struct-of-arrays is what every
+            /// consumer walks: the batch token tier serves it
+            /// verbatim, and an array-of-structs intermediate cost a
+            /// remap pass that profiled at a tenth of the events
+            /// walk.
             pub fn lex(
                 input: &str,
             ) -> ::core::result::Result<
-                ::std::vec::Vec<(#name, ::core::ops::Range<usize>)>,
+                Structural,
                 #runtime::lex::LexError,
             > {
                 let bytes = input.as_bytes();
                 let mut out =
                     ::std::vec::Vec::with_capacity(bytes.len() / 4 + 1);
+                // Same full-length reserve as `structural`: the dense
+                // grammars pay a mid-scan grow otherwise, and one byte
+                // per input byte never grows past the input's own
+                // footprint.
+                let mut kinds =
+                    ::std::vec::Vec::with_capacity(bytes.len());
                 let mut pos = 0usize;
                 'outer: loop {
                     while pos < bytes.len() && WS[bytes[pos] as usize] {
                         pos += 1;
                     }
                     if pos == bytes.len() {
-                        return ::core::result::Result::Ok(out);
+                        return ::core::result::Result::Ok(Structural {
+                            spans: out,
+                            kinds,
+                        });
                     }
                     let start = pos;
                     match DISPATCH[bytes[pos] as usize] {

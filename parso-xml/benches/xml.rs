@@ -261,8 +261,9 @@ fn bench_xml(c: &mut Criterion) {
         let spans = |v: Vec<(usize, usize)>| v;
         let mine: Vec<(usize, usize)> = parso_xml::xmllex::lex(&text)
             .unwrap()
-            .into_iter()
-            .map(|(_, r)| (r.start, r.end))
+            .spans
+            .iter()
+            .map(|&(s, e)| (s as usize, e as usize))
             .collect();
         let dense = oracle::build_dense();
         let lazy = oracle::build_lazy();

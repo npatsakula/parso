@@ -470,15 +470,19 @@ impl Xml {
 
     /// The token stream: spans and offsets are bytes, from the
     /// EMITTED scanner (the runtime tables' equal, pinned by the
-    /// differential; the handle carries no engine of its own).
+    /// differential; the handle carries no engine of its own — the
+    /// emitted `lex` returns the struct-of-arrays shape, zipped here
+    /// for the public `Spanned` list).
     pub fn lex(&self, input: &str) -> Result<Vec<Spanned>, Error> {
         xmllex::lex(input)
-            .map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| Spanned {
-                        kind: k.kind_index() as usize,
-                        start: r.start,
-                        len: r.end - r.start,
+            .map(|s| {
+                s.spans
+                    .iter()
+                    .zip(&s.kinds)
+                    .map(|(&(start, end), &k)| Spanned {
+                        kind: k as usize,
+                        start: start as usize,
+                        len: (end - start) as usize,
                     })
                     .collect()
             })

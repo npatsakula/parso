@@ -82,15 +82,17 @@ lexer! {
 
 /// The generated scanner's kinds, mapped through the emitted kind
 /// ABI (`kind_index` — the declaration-order indices, single-sourced
-/// from the DSL).
+/// from the DSL; the emitted `lex` carries them natively in its
+/// struct-of-arrays shape, zipped here into `Spanned`s).
 pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
-    jsontoken::lex(input).map(|spans| {
-        spans
-            .into_iter()
-            .map(|(k, range)| Spanned {
-                kind: k.kind_index() as usize,
-                start: range.start,
-                len: range.end - range.start,
+    jsontoken::lex(input).map(|s| {
+        s.spans
+            .iter()
+            .zip(&s.kinds)
+            .map(|(&(start, end), &k)| Spanned {
+                kind: k as usize,
+                start: start as usize,
+                len: (end - start) as usize,
             })
             .collect()
     })

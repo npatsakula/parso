@@ -22,24 +22,30 @@ lexer! {
 #[test]
 fn dsl_lexer_lexes() {
     let toks = kind::lex("let x1 == 42 in").expect("lexes");
-    assert_eq!(toks.len(), 5);
-    assert_eq!(toks[0].0, kind::Kind::Let);
-    assert_eq!(&"let x1 == 42 in"[toks[0].1.clone()], "let");
-    assert_eq!(toks[1].0, kind::Kind::Ident);
-    assert_eq!(toks[2].0, kind::Kind::Eq);
-    assert_eq!(toks[3].0, kind::Kind::Int);
-    assert_eq!(toks[4].0, kind::Kind::In);
+    let kinds: Vec<kind::Kind> =
+        toks.kinds.iter().map(|&k| kind::kind_of(k as usize)).collect();
+    let text = |i: usize| {
+        let (s, e) = toks.spans[i];
+        &"let x1 == 42 in"[s as usize..e as usize]
+    };
+    assert_eq!(toks.spans.len(), 5);
+    assert_eq!(kinds[0], kind::Kind::Let);
+    assert_eq!(text(0), "let");
+    assert_eq!(kinds[1], kind::Kind::Ident);
+    assert_eq!(kinds[2], kind::Kind::Eq);
+    assert_eq!(kinds[3], kind::Kind::Int);
+    assert_eq!(kinds[4], kind::Kind::In);
 }
 
 #[test]
 fn dsl_lexer_string_and_word() {
     let toks = kind::lex(r#" "a b" word "#).unwrap();
-    assert_eq!(toks[0].0, kind::Kind::Str);
-    assert_eq!(toks[1].0, kind::Kind::Ident);
+    assert_eq!(kind::kind_of(toks.kinds[0] as usize), kind::Kind::Str);
+    assert_eq!(kind::kind_of(toks.kinds[1] as usize), kind::Kind::Ident);
 
     // `let` alone is the keyword, not a Word.
     let toks = kind::lex("let").unwrap();
-    assert_eq!(toks[0].0, kind::Kind::Let);
+    assert_eq!(kind::kind_of(toks.kinds[0] as usize), kind::Kind::Let);
 }
 
 #[test]
@@ -67,8 +73,8 @@ lexer! {
 #[test]
 fn second_lexer_coexists() {
     let toks = other::lex("a bb").unwrap();
-    assert_eq!(toks[0].0, other::Other::A);
-    assert_eq!(toks[1].0, other::Other::B);
+    assert_eq!(other::kind_of(toks.kinds[0] as usize), other::Other::A);
+    assert_eq!(other::kind_of(toks.kinds[1] as usize), other::Other::B);
 }
 
 // ---------------------------------------------------------------------
@@ -131,9 +137,13 @@ fn emitted_lexer_agrees_with_tables() {
         "", " ", "\t\n", "================",
     ];
     for doc in corpus {
-        let emitted = kind::lex(doc).map(|v| {
-            v.into_iter()
-                .map(|(k, r)| (k.kind_index() as usize, r))
+        let emitted = kind::lex(doc).map(|s| {
+            s.spans
+                .iter()
+                .zip(&s.kinds)
+                .map(|(&(start, end), &k)| {
+                    (k as usize, start as usize..end as usize)
+                })
                 .collect::<Vec<_>>()
         });
         let tables = core_mirror::lex(doc);
@@ -184,9 +194,13 @@ fn emitted_lexer_equals_the_mirror() {
                 .map(|t| (t.kind, t.start, t.len))
                 .collect::<Vec<_>>()
         });
-        let b = kind::lex(doc).map(|v| {
-            v.into_iter()
-                .map(|(k, r)| (k.kind_index() as usize, r.start, r.len()))
+        let b = kind::lex(doc).map(|s| {
+            s.spans
+                .iter()
+                .zip(&s.kinds)
+                .map(|(&(start, end), &k)| {
+                    (k as usize, start as usize, (end - start) as usize)
+                })
                 .collect::<Vec<_>>()
         });
         match (a, b) {
@@ -206,27 +220,20 @@ mod differential_props {
     use proptest::prelude::*;
 
     fn as_indices(
-        r: &Result<Vec<(kind::Kind, std::ops::Range<usize>)>, parso::lex::LexError>,
+        r: &Result<kind::Structural, parso::lex::LexError>,
     ) -> Result<Vec<(usize, std::ops::Range<usize>)>, usize> {
+        // The emitted `lex` carries the kind indices natively; only
+        // the span pairs widen into ranges here.
         match r {
-            Ok(v) => Ok(v
+            Ok(s) => Ok(s
+                .spans
                 .iter()
-                .map(|(k, range)| (index_of(*k), range.clone()))
+                .zip(&s.kinds)
+                .map(|(&(start, end), &k)| {
+                    (k as usize, start as usize..end as usize)
+                })
                 .collect()),
             Err(e) => Err(e.offset),
-        }
-    }
-
-    fn index_of(k: kind::Kind) -> usize {
-        use kind::Kind::*;
-        match k {
-            Ident => 0,
-            Int => 1,
-            Let => 2,
-            In => 3,
-            Eq => 4,
-            Assign => 5,
-            Str => 6,
         }
     }
 
@@ -273,10 +280,10 @@ mod outer {
 #[test]
 fn pub_visibility_controls_emission() {
     let toks = outer::vis::lex("abc ab").unwrap();
-    assert_eq!(toks.len(), 2);
-    assert_eq!(toks[0].0, outer::vis::Vis::Tok);
+    assert_eq!(toks.spans.len(), 2);
+    assert_eq!(outer::vis::kind_of(toks.kinds[0] as usize), outer::vis::Vis::Tok);
     // `pub(crate)` on the module makes these reachable from here.
-    let v: outer::vis::Vis = toks[0].0;
+    let v: outer::vis::Vis = outer::vis::kind_of(toks.kinds[0] as usize);
     assert_eq!(v, outer::vis::Vis::Tok);
 }
 
@@ -345,9 +352,11 @@ fn strs_corpus_agrees() {
     ];
     for doc in corpus {
         let emitted = strs::lex(doc).map(|v| {
-            v.into_iter()
-                .map(|(k, r)| (strs_index(k), r))
-                .collect::<Vec<_>>()
+            v.spans
+                    .iter()
+                    .zip(&v.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                    .collect::<Vec<_>>()
         });
         let tables = strs_mirror::lex(doc);
         match (emitted, tables) {
@@ -358,10 +367,6 @@ fn strs_corpus_agrees() {
     }
 }
 
-fn strs_index(k: strs::Strs) -> usize {
-    // the emitted ABI — never a hand index map
-    k.kind_index() as usize
-}
 
 #[cfg(test)]
 mod delimited_props {
@@ -420,9 +425,11 @@ mod delimited_props {
 
     fn check(doc: &str) -> proptest::test_runner::TestCaseResult {
         let emitted = strs::lex(doc).map(|v| {
-            v.into_iter()
-                .map(|(k, r)| (super::strs_index(k), r))
-                .collect::<Vec<_>>()
+            v.spans
+                    .iter()
+                    .zip(&v.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                    .collect::<Vec<_>>()
         });
         let tables = strs_mirror::lex(doc);
         proptest::prop_assert_eq!(emitted, tables, "divergence");
@@ -484,9 +491,11 @@ fn nums_corpus_agrees() {
     ];
     for doc in corpus {
         let emitted = nums::lex(doc).map(|v| {
-            v.into_iter()
-                .map(|(k, r)| (nums_index(k), r))
-                .collect::<Vec<_>>()
+            v.spans
+                    .iter()
+                    .zip(&v.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                    .collect::<Vec<_>>()
         });
         let tables = nums_mirror::lex(doc);
         match (emitted, tables) {
@@ -497,10 +506,6 @@ fn nums_corpus_agrees() {
     }
 }
 
-fn nums_index(k: nums::Nums) -> usize {
-    // the emitted ABI — never a hand index map
-    k.kind_index() as usize
-}
 
 #[cfg(test)]
 mod staged_props {
@@ -524,9 +529,11 @@ mod staged_props {
         ) {
             let doc: String = input.into_iter().collect();
             let emitted = nums::lex(&doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| (super::nums_index(k), r))
-                    .collect::<Vec<_>>()
+                v.spans
+                        .iter()
+                        .zip(&v.kinds)
+                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                        .collect::<Vec<_>>()
             });
             let tables = nums_mirror::lex(&doc);
             prop_assert_eq!(
@@ -581,19 +588,8 @@ fn structural_scan_matches_lex() {
     for doc in docs.iter().chain(traps.iter()) {
         match (data::structural(doc), data::lex(doc)) {
             (Ok(a), Ok(b)) => {
-                assert_eq!(a.spans.len(), b.len(), "count on {doc:?}");
-                assert_eq!(a.kinds.len(), b.len(), "kinds count on {doc:?}");
-                for (i, ((s, e), (k, r))) in
-                    a.spans.iter().zip(b.iter()).enumerate()
-                {
-                    assert_eq!(*s as usize, r.start, "start on {doc:?}");
-                    assert_eq!(*e as usize, r.end, "end on {doc:?}");
-                    assert_eq!(
-                        data::kind_of(a.kinds[i] as usize),
-                        *k,
-                        "kind on {doc:?}"
-                    );
-                }
+                assert_eq!(a.spans, b.spans, "spans on {doc:?}");
+                assert_eq!(a.kinds, b.kinds, "kinds on {doc:?}");
             }
             (Err(e1), Err(e2)) => {
                 assert_eq!(e1, e2, "error offset on {doc:?}");
@@ -659,15 +655,10 @@ fn pull_matches_lex_kind() {
         &docs,
         |doc| {
             kind::lex(doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| {
-                        use kind::Kind::*;
-                        let i = match k {
-                            Ident => 0, Int => 1, Let => 2, In => 3,
-                            Eq => 4, Assign => 5, Str => 6,
-                        };
-                        (i, r)
-                    })
+                v.spans
+                    .iter()
+                    .zip(&v.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
                     .collect::<Vec<_>>()
             })
         },
@@ -687,9 +678,11 @@ fn pull_matches_lex_strs() {
         &docs,
         |doc| {
             strs::lex(doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| (strs_index(k), r))
-                    .collect::<Vec<_>>()
+                v.spans
+                        .iter()
+                        .zip(&v.kinds)
+                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                        .collect::<Vec<_>>()
             })
         },
         strs::next_token,
@@ -708,9 +701,11 @@ fn pull_matches_lex_nums() {
         &docs,
         |doc| {
             nums::lex(doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| (nums_index(k), r))
-                    .collect::<Vec<_>>()
+                v.spans
+                        .iter()
+                        .zip(&v.kinds)
+                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                        .collect::<Vec<_>>()
             })
         },
         nums::next_token,
@@ -739,28 +734,17 @@ fn pull_matches_lex_data() {
         &docs,
         |doc| {
             data::lex(doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| (data_index(k), r))
-                    .collect::<Vec<_>>()
+                v.spans
+                        .iter()
+                        .zip(&v.kinds)
+                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                        .collect::<Vec<_>>()
             })
         },
         data::next_token,
     );
 }
 
-fn data_index(k: data::Data) -> usize {
-    use data::Data::*;
-    match k {
-        Str => 0,
-        Num => 1,
-        Ident => 2,
-        LBrace => 3,
-        RBrace => 4,
-        Comma => 5,
-        True => 6,
-        Null => 7,
-    }
-}
 
 // The tier-2 grammar: eight ~600-byte literals with distinct first
 // bytes blow the merged-state cap (~4800 > 4096), so the fallback is
@@ -806,30 +790,17 @@ fn pull_matches_lex_big() {
         &docs,
         |doc| {
             big::lex(doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| (big_index(k), r))
-                    .collect::<Vec<_>>()
+                v.spans
+                        .iter()
+                        .zip(&v.kinds)
+                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                        .collect::<Vec<_>>()
             })
         },
         big::next_token,
     );
 }
 
-fn big_index(k: big::Big) -> usize {
-    use big::Big::*;
-    match k {
-        A => 0,
-        B => 1,
-        C => 2,
-        D => 3,
-        E => 4,
-        F => 5,
-        G => 6,
-        H => 7,
-        Num => 8,
-        Ident => 9,
-    }
-}
 
 #[cfg(test)]
 mod pull_props {
@@ -853,15 +824,10 @@ mod pull_props {
         ) {
             let doc: String = input.into_iter().collect();
             let lex = kind::lex(&doc).map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| {
-                        use kind::Kind::*;
-                        let i = match k {
-                            Ident => 0, Int => 1, Let => 2, In => 3,
-                            Eq => 4, Assign => 5, Str => 6,
-                        };
-                        (i, r)
-                    })
+                v.spans
+                    .iter()
+                    .zip(&v.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
                     .collect::<Vec<_>>()
             });
             prop_assert_eq!(lex, pull_walk(&doc, kind::next_token), "divergence on {:?}", doc);
@@ -965,13 +931,15 @@ fn sql_quote_escapes_agree_across_paths() {
         let b = sql::lex(doc);
         let c = sql::structural(doc);
         match (&a, &b) {
-            (Ok(x), Ok(y)) => assert_eq!(x.len(), y.len(), "verdict on {doc:?}"),
+            (Ok(x), Ok(y)) => {
+                assert_eq!(x.len(), y.spans.len(), "verdict on {doc:?}")
+            }
             (Err(e1), Err(e2)) => assert_eq!(e1, e2, "lex vs engine on {doc:?}"),
             (x, y) => panic!("verdict divergence on {doc:?}: {x:?} vs {y:?}"),
         }
         match (&b, &c) {
             (Ok(x), Ok(y)) => {
-                assert_eq!(x.len(), y.spans.len(), "count on {doc:?}")
+                assert_eq!(x.spans.len(), y.spans.len(), "count on {doc:?}")
             }
             (Err(e1), Err(e2)) => {
                 assert_eq!(e1, e2, "lex vs structural on {doc:?}")

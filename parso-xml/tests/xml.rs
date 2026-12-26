@@ -267,29 +267,15 @@ fn first_drafts_are_rejected_by_the_checks() {
 // ---------------------------------------------------------------------
 // Differentials
 
-fn index_of(k: XmlLex) -> usize {
-    use XmlLex::*;
-    match k {
-        Word => 0,
-        Entity => 1,
-        Eq => 2,
-        Slash => 3,
-        Lt => 4,
-        LtSlash => 5,
-        Gt => 6,
-        SlashGt => 7,
-        AttrDq => 8,
-        AttrSq => 9,
-        Comment => 10,
-        Cdata => 11,
-        PI => 12,
-    }
-}
-
 fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-    xmllex::lex(input).map(|v| {
-        v.into_iter()
-            .map(|(k, r)| (index_of(k), r))
+    // The emitted `lex` carries the kind indices natively (its
+    // struct-of-arrays `kinds`) — the index form the runtime tables
+    // produce too, so the differential compares them directly.
+    xmllex::lex(input).map(|s| {
+        s.spans
+            .iter()
+            .zip(&s.kinds)
+            .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
             .collect()
     })
 }
@@ -807,25 +793,14 @@ fn text_borrowing_tiers() {
 #[test]
 fn structural_matches_lex() {
     // The family-gate structural pass vs the emitted lex (group +
-    // inline tables): spans, kinds via kind_at, verdicts and full
-    // error equality (expected sets included) over the corpus and
-    // traps.
+    // inline tables): spans, kinds, verdicts and full error equality
+    // (expected sets included) over the corpus and traps. Both return
+    // the same struct-of-arrays shape now — the compare is direct.
     for doc in DOCS.iter().chain(TRAPS.iter()) {
         match (xmllex::structural(doc), xmllex::lex(doc)) {
             (Ok(a), Ok(b)) => {
-                assert_eq!(a.spans.len(), b.len(), "count on {doc:?}");
-                assert_eq!(a.kinds.len(), b.len(), "kinds count on {doc:?}");
-                for (i, ((s, e), (k, r))) in
-                    a.spans.iter().zip(b.iter()).enumerate()
-                {
-                    assert_eq!(*s as usize, r.start, "start on {doc:?}");
-                    assert_eq!(*e as usize, r.end, "end on {doc:?}");
-                    assert_eq!(
-                        xmllex::kind_of(a.kinds[i] as usize),
-                        *k,
-                        "kind on {doc:?}"
-                    );
-                }
+                assert_eq!(a.spans, b.spans, "spans on {doc:?}");
+                assert_eq!(a.kinds, b.kinds, "kinds on {doc:?}");
             }
             (Err(e1), Err(e2)) => {
                 assert_eq!(e1, e2, "error on {doc:?}");
@@ -1034,33 +1009,14 @@ fn external_fixtures_walk_every_tier() {
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     for doc in FIXTURES {
-        let lexed = xmllex::lex(doc).map(|spans| {
-            spans
-                .into_iter()
-                .map(|(k, r)| {
-                    let idx = [
-                        xmllex::XmlLex::Word,
-                        xmllex::XmlLex::Entity,
-                        xmllex::XmlLex::Eq,
-                        xmllex::XmlLex::Slash,
-                        xmllex::XmlLex::Lt,
-                        xmllex::XmlLex::LtSlash,
-                        xmllex::XmlLex::Gt,
-                        xmllex::XmlLex::SlashGt,
-                        xmllex::XmlLex::AttrDq,
-                        xmllex::XmlLex::AttrSq,
-                        xmllex::XmlLex::Comment,
-                        xmllex::XmlLex::Cdata,
-                        xmllex::XmlLex::PI,
-                    ]
-                    .iter()
-                    .position(|v| v == &k)
-                    .expect("variant of this lexer");
-                    parso_core::lex::Spanned {
-                        kind: idx,
-                        start: r.start,
-                        len: r.len(),
-                    }
+        let lexed = xmllex::lex(doc).map(|s| {
+            s.spans
+                .iter()
+                .zip(&s.kinds)
+                .map(|(&(start, end), &k)| parso_core::lex::Spanned {
+                    kind: k as usize,
+                    start: start as usize,
+                    len: (end - start) as usize,
                 })
                 .collect::<Vec<_>>()
         });
@@ -1149,11 +1105,11 @@ fn token_sources_agree_with_the_scanner() {
 
     let reference = |d: &str| -> Result<Vec<(usize, u32, u32)>, String> {
         xmllex::lex(d)
-            .map(|v| {
-                v.into_iter()
-                    .map(|(k, r)| {
-                        (k.kind_index() as usize, r.start as u32, r.end as u32)
-                    })
+            .map(|s| {
+                s.spans
+                    .iter()
+                    .zip(&s.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start, end))
                     .collect()
             })
             .map_err(|e| e.to_string())

@@ -934,3 +934,46 @@ controls; the change% columns were against stale cross-day baselines)
   510 µs no-simd paired (+13%, beyond drift) — contrary to R7's
   "within noise". Internal stage, needs an idle pair before anyone
   believes it.
+
+## The SoA lex emission (2026-11-03, ~65% idle — the profile-driven cut)
+
+The gperftools profile of `xml/events` (10.10 s, `--profile-time` on the
+criterion hook): lex 30.5%, **`emitted_batch`'s remap 9.7%** — the emitted
+`lex` built a `Vec<(Kind, Range)>` (24 B/token) that existed only to be
+copied into the batch tier's parallel arrays; 0.95 s of the 10.10 was
+literally `Vec::push`. The walk side measured for the record: `text_run`
+28.7% (push_str 0.72 s + per-char push 0.54 s — the growth ladder:
+`grow_amortized` 0.82 s cum, mimalloc realloc 0.52 s), `start_tag` 10.6%,
+`end_tag` 8.2%, try-`branch` 6.4%, and a libc `memcmp` behind the 1-byte
+gap check (`input[a..b] != b" "`) at 1.5%. Disasm: lex's inner loop is
+two data-dependent indirect branches per token (960 ms on the jump-table
+resolve + 930 ms on the ws-exit — misprediction, not fixable without
+re-specializing the walk); `text_run`'s build loop pays a PLT `memcpy`
+per fragment and an out-of-line `do_reserve_and_handle` per grow.
+
+The cut: `lexer!`'s `lex` returns `Structural` natively (the same SoA
+shape `structural` returns — the type hoisted out of the shape-gated
+block, one ABI for both scans), the three batch push sites write the two
+arrays directly, `Tail::best_value` collapses (both tails store the kind
+index), and `emitted_batch` becomes a by-value pass-through — the batch
+tier now MOVES lex's arrays, zero copies. `Structural`'s doc carries the
+why.
+
+Receipts (alternated old/new, three passes each, diag min-of-200):
+**walk-only 4.12 → 3.67 ms (−11%)**, **events 5.99 → 5.55 ms (−7.3%)**,
+lex and structural flat — the internal structural phase is the control
+(same binary, untouched phase); quick-xml wandered +5% the WRONG
+direction (ambient noise understates the gain). Criterion pair agrees:
+`xml/events` 5.87 → 5.54 ms (−5.6%, disjunct intervals). The profile's
+9.7% prediction: the remap's shares included allocator accounting that
+overlaps elsewhere — −7.3% on events is what materialized.
+
+json, the changed path is flat: `stages/scan` 860 vs 875 µs (within
+wander — the SoA zip-remap into `Spanned`s costs nothing against the old
+tuple-move). The composites moved anyway — `parso-native` +8%,
+`stages/structural` +13% on BYTE-IDENTICAL emitted code (the module
+grew, the linker moved everything after it: the layout tax caught
+red-handed with a perfect control; profiles show the same functions
+with shifted shares). Recorded as the phenomenon it is — it will reshuffle
+with the next commit that touches the module; the causal instrument
+(scan flat, xml diag self-controlled) is the receipt that counts.

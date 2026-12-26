@@ -105,13 +105,13 @@ fn main() {
     let mut ws = 0u64;
     let mut entities = 0u64;
     let mut markup = 0u64;
-    for (k, r) in &spans {
-        match k {
+    for (&(start, end), &k) in spans.spans.iter().zip(&spans.kinds) {
+        match parso_xml::xmllex::kind_of(k as usize) {
             parso_xml::xmllex::XmlLex::Word => words += 1,
             parso_xml::xmllex::XmlLex::Entity => entities += 1,
             _ => {
-                if r.len() == 1 {
-                    let b = text.as_bytes()[r.start];
+                if end - start == 1 {
+                    let b = text.as_bytes()[start as usize];
                     if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
                         ws += 1;
                         continue;
@@ -123,7 +123,7 @@ fn main() {
     }
     println!(
         "tokens: {} total = {} Words + {} ws + {} entities + {} markup",
-        spans.len(),
+        spans.spans.len(),
         words,
         ws,
         entities,
@@ -169,17 +169,11 @@ fn main() {
             }
         }
     }
-    // Whitespace inside text runs: the bytes the rejoin re-emits.
-    for (_k, r) in &spans {
-        if false {
-            continue;
-        }
-        let _ = r;
-    }
     let ws_total = text.len() as u64
         - spans
+            .spans
             .iter()
-            .map(|(_, r)| r.len() as u64)
+            .map(|&(s, e)| (e - s) as u64)
             .sum::<u64>()
         - 0; // leftover estimate below
     println!(
@@ -195,7 +189,7 @@ fn main() {
 
     // ---- Phase timings (min of `iters`) ----
     let n = iters;
-    let lex = min_of(n, || parso_xml::xmllex::lex(&text).unwrap().len());
+    let lex = min_of(n, || parso_xml::xmllex::lex(&text).unwrap().spans.len());
     let structural = min_of(
         n,
         || parso_xml::xmllex::structural(&text).unwrap().spans.len(),
@@ -276,7 +270,7 @@ fn main() {
         "  text: {borrowed} borrowed ({} B), {owned} owned ({} B)",
         borrowed_b, owned_b
     );
-    let plain_lex = min_of(n, || parso_xml::xmllex::lex(&plain).unwrap().len());
+    let plain_lex = min_of(n, || parso_xml::xmllex::lex(&plain).unwrap().spans.len());
     let plain_events = min_of(n, || {
         let mut ev = xml.events(&plain);
         let mut c = 0usize;

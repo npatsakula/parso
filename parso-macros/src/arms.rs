@@ -27,18 +27,12 @@ pub(super) enum Tail {
 }
 
 impl Tail {
-    /// The value a winning trial stores in `best`: the enum variant
-    /// for the batch loop, the kind index for the pull core.
-    fn best_value(
-        self,
-        name: &Ident,
-        variant: &Ident,
-        kind: usize,
-    ) -> TokenStream2 {
-        match self {
-            Tail::Batch => quote! { #name::#variant },
-            Tail::Pull => quote! { #kind },
-        }
+    /// The value a winning trial stores in `best`: the kind index
+    /// either way — the batch loop pushes it into `kinds` beside the
+    /// span, the pull core returns it (`kind_of` maps at the
+    /// consumer).
+    fn best_value(&self, kind: usize) -> TokenStream2 {
+        quote! { #kind }
     }
 }
 
@@ -1136,12 +1130,11 @@ pub(super) fn structural_arm_code(
 /// class-run scan with its exclusion walk-back, a literal compare, or
 /// a delimited body skip. Members never error — a failed trial leaves
 /// `best` untouched and the group falls through to the tables, which
-/// are always right. The [`Tail`] selects what a win stores in `best`
-/// (the enum variant for the batch loop, the kind index for the pull
-/// core); the trial code itself is shared verbatim.
+/// are always right. A win stores the kind index in `best` either way
+/// — the batch loop pushes it into `kinds` beside the span, the pull
+/// core returns it; the trial code itself is shared verbatim.
 pub(super) fn emit_group_member(
     m: &parso_core::shape::Member,
-    name: &Ident,
     variants: &[&Ident],
     runtime: &TokenStream2,
     tail: Tail,
@@ -1149,8 +1142,7 @@ pub(super) fn emit_group_member(
     use parso_core::shape::Member;
     match m {
         Member::Run { kind, run } => {
-            let variant = &variants[*kind];
-            let win = tail.best_value(name, variant, *kind);
+            let win = tail.best_value(*kind);
             let table_name = format_ident!("__PARSO_CLASS_{}", variants[*kind]);
             // Walk-back as a loop over the exclusion lengths.
             let cases: Vec<(usize, TokenStream2)> = run
@@ -1202,8 +1194,7 @@ pub(super) fn emit_group_member(
             }}
         }
         Member::Lit { kind, lit } => {
-            let variant = &variants[*kind];
-            let win = tail.best_value(name, variant, *kind);
+            let win = tail.best_value(*kind);
             let text: String = lit.iter().collect();
             let len = lit.len();
             quote! {{
@@ -1219,7 +1210,7 @@ pub(super) fn emit_group_member(
         }
         Member::Delimited { kind, d } => {
             let variant = &variants[*kind];
-            let win = tail.best_value(name, variant, *kind);
+            let win = tail.best_value(*kind);
             let open_s: String = d.open.iter().collect();
             let close_s: String = d.close.iter().collect();
             let open_len = d.open.len();
