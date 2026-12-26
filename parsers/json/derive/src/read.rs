@@ -28,7 +28,7 @@
 
 use parso_derive::emit;
 use parso_derive::model::{
-    self, echoed_params, trait_lifetime, Body, Container, Direction, Field, Fmt, Layout,
+    self, echoed_params, trait_lifetime, Body, Container, Direction, Field, Layout,
     Shape as MShape, Tagging, Var,
 };
 use parso_derive::untagged::{Leaf, Pair};
@@ -561,7 +561,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let c = match model::parse(&input, Fmt::Json, &[], Direction::Read) {
+    let c = match model::parse(&input, &crate::SPEC, Direction::Read) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
     };
@@ -2342,7 +2342,7 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
 #[cfg(test)]
 mod untagged_gate_tests {
     use super::untagged_body;
-    use parso_derive::model::{self, Body, Fmt};
+    use parso_derive::model::{self, Body};
     use quote::quote;
 
     /// Runs the lowering directly (the proc-macro entry is
@@ -2350,7 +2350,7 @@ mod untagged_gate_tests {
     /// pattern).
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Read) {
+        let c = match model::parse(&input, &crate::SPEC, model::Direction::Read) {
             Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
@@ -2581,14 +2581,14 @@ mod untagged_gate_tests {
 #[cfg(test)]
 mod tag_gate_tests {
     use super::tagged_body;
-    use parso_derive::model::{self, Body, Fmt, Tagging};
+    use parso_derive::model::{self, Body, Tagging};
     use quote::quote;
 
     /// Runs the tagged lowering directly (the bridge-locked pattern);
     /// what the model refuses is said as the lowering's error.
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Read) {
+        let c = match model::parse(&input, &crate::SPEC, model::Direction::Read) {
             Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
@@ -2633,7 +2633,7 @@ mod tag_gate_tests {
 #[cfg(test)]
 mod digest_tests {
     use super::expand_container;
-    use parso_derive::model::{self, Fmt};
+    use parso_derive::model::{self};
     use quote::quote;
 
     /// FNV-1a, 64 bits: a digest with no dependency, as the macros'
@@ -2747,7 +2747,7 @@ mod digest_tests {
             true => model::Direction::Read,
             false => model::Direction::Write,
         };
-        let c = model::parse(&input, Fmt::Json, &[], dir)
+        let c = model::parse(&input, &crate::SPEC, dir)
             .unwrap_or_else(|e| panic!("a fixture is refused: {e}"));
         let krate = c.krate("parso-json", "json");
         let out = match read {
@@ -2792,12 +2792,12 @@ mod digest_tests {
 mod keys_tests {
     use super::expand_container;
     use parso_derive::emit;
-    use parso_derive::model::{self, Fmt};
+    use parso_derive::model::{self};
     use quote::quote;
 
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Read) {
+        let c = match model::parse(&input, &crate::SPEC, model::Direction::Read) {
             Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
@@ -2847,7 +2847,7 @@ mod keys_tests {
             }
         };
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = model::parse(&input, Fmt::Json, &[], model::Direction::Read).unwrap();
+        let c = model::parse(&input, &crate::SPEC, model::Direction::Read).unwrap();
         let parso_derive::model::Body::Enum { vars, .. } = &c.body else { panic!("test inputs are enums") };
         let all: Vec<parso_derive::model::Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
         let (keys, _, _) = emit::keys(

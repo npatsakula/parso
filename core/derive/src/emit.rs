@@ -513,9 +513,9 @@ mod tests {
 
     #[test]
     fn bounds_are_added_or_said() {
-        let c = crate::model::parse(&syn::parse_str("struct S<T> { a: T }").unwrap(), crate::model::Fmt::Json, &[], crate::model::Direction::Read).unwrap();
+        let c = crate::model::parse(&syn::parse_str("struct S<T> { a: T }").unwrap(), &crate::model::fixtures::JSON, crate::model::Direction::Read).unwrap();
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : X ,");
-        let c = crate::model::parse(&syn::parse_str("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }").unwrap(), crate::model::Fmt::Json, &[], crate::model::Direction::Read).unwrap();
+        let c = crate::model::parse(&syn::parse_str("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }").unwrap(), &crate::model::fixtures::JSON, crate::model::Direction::Read).unwrap();
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : Y ,");
     }
 }

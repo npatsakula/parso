@@ -13,7 +13,7 @@
 //! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
 //! tag on it is on the value it may hold.
 
-use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Direction, Fmt, Keys, OwnKey, Place, Value};
+use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place, Spec, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
@@ -27,13 +27,51 @@ enum Tagged {
     Implicit(u32),
 }
 
-/// DER's own keys: `#[der(explicit = 0)]`, `#[der(implicit = 0)]`, and
-/// on a variant `#[der(oid = "1.2.840.113549.1.1.11")]`.
-const OWN: &[OwnKey] = &[
-    OwnKey { key: "explicit", places: &[Place::Field, Place::Variant], valued: true },
-    OwnKey { key: "implicit", places: &[Place::Field, Place::Variant], valued: true },
-    OwnKey { key: "oid", places: &[Place::Variant], valued: true },
-];
+/// DER, as its derive says it: every question the model asks of the
+/// format answered here, so that the model names no format by name.
+/// Its fields by place, no null and no fields kept as their bytes.
+const SPEC: Spec = Spec {
+    ns: "der",
+    shown: "DER",
+    null: false,
+    int_keys: false,
+    int_tag: false,
+    sorted_keys: false,
+    bytes: false,
+    keeps_rest: false,
+    nests_on_thread: false,
+    by_name: false,
+    empty_enum: false,
+    // DER's own keys: `#[der(explicit = 0)]`, `#[der(implicit = 0)]`,
+    // and on a variant `#[der(oid = "1.2.840.113549.1.1.11")]`.
+    own_keys: &[
+        OwnKey { key: "explicit", places: &[Place::Field, Place::Variant], valued: true },
+        OwnKey { key: "implicit", places: &[Place::Field, Place::Variant], valued: true },
+        OwnKey { key: "oid", places: &[Place::Variant], valued: true },
+    ],
+    // Of the shared namespace, `default` on a field alone: every other
+    // key, where it may stand, refused.
+    refuses: &[
+        (
+            &[Place::Container],
+            &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"],
+            ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
+        ),
+        (
+            &[Place::Field],
+            &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"],
+            ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
+        ),
+        (
+            &[Place::Variant],
+            &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"],
+            ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
+        ),
+    ],
+    // `ext = N` is MessagePack's alone: passed over where
+    // `#[parso(...)]` says it, refused here.
+    passes: &[("ext", "MessagePack", "msgpack")],
+};
 
 /// What a field or a variant says beside its tag.
 struct Marks {
@@ -165,7 +203,7 @@ fn write_of(
 /// The type read off `input` for DER, every attribute parsed, in one
 /// direction.
 fn parse(input: TokenStream2, dir: Direction) -> syn::Result<Container> {
-    model::parse(&syn::parse2(input)?, Fmt::Der, OWN, dir)
+    model::parse(&syn::parse2(input)?, &SPEC, dir)
 }
 
 fn expand_read(input: TokenStream2) -> TokenStream2 {

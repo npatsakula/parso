@@ -51,7 +51,7 @@
 //! ```
 
 use crate::emit;
-use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Fmt, Layout, Shape, Tagging, Var};
+use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Shape, Spec, Tagging, Var};
 use crate::untagged::{Leaf, Pair};
 use proc_macro2::{Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote, ToTokens as _};
@@ -71,8 +71,9 @@ pub struct Format {
     /// `parso_format::Format`, as `Msgpack`; and the derives' after
     /// `Read` and `Write`, `ReadMsgpack` and `WriteMsgpack`.
     pub name: &'static str,
-    /// Which of the formats it is, for its attributes and what it can say.
-    pub fmt: Fmt,
+    /// The format, as the crate that derives it says it: what the model
+    /// and this emission ask of the format, its attributes among them.
+    pub spec: &'static Spec,
 }
 
 impl Format {
@@ -116,7 +117,7 @@ pub fn derive_write(input: TokenStream2, format: &Format) -> TokenStream2 {
 
 fn parse(input: TokenStream2, format: &Format, dir: Direction) -> syn::Result<Container> {
     let input: DeriveInput = syn::parse2(input)?;
-    model::parse(&input, format.fmt, &[], dir)
+    model::parse(&input, format.spec, dir)
 }
 
 /// What the emission of one derive works with.
@@ -154,7 +155,7 @@ impl Gen<'_> {
             |from| quote! { cur.value::<#krate::Spanned<#from>>() },
             false,
         ) {
-            match (f.optional(), self.f.fmt.has_null()) {
+            match (f.optional(), self.f.spec.null) {
                 // What the `Option` holds is read so; a null is `None`.
                 (true, true) => quote! {
                     if cur.value_kind() == #krate::__private::kind::NULL {
@@ -202,7 +203,7 @@ impl Gen<'_> {
         // format's `Write` of it.
         let custom = |v: &TokenStream2| emit::custom_write(f, v, |_, held| quote! { #write(&#held, out)?; });
         if let Some(one) = custom(&quote! { __v }) {
-            match (f.optional(), self.f.fmt.has_null()) {
+            match (f.optional(), self.f.spec.null) {
                 (true, true) => quote! {
                     match #access {
                         ::core::option::Option::Some(__v) => { #one }
@@ -621,7 +622,7 @@ impl Gen<'_> {
         let header = quote! { impl<#life #(, #echoed)*> };
         let mut fields_impl = quote! {};
         let (mut vchecks, mut vheld) = (quote! {}, quote! {});
-        let (ints, marker) = (matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor), self.f.marker());
+        let (ints, marker) = (self.f.spec.int_keys, self.f.marker());
         let kind = quote! { #krate::__private::kind };
         let kinds = emit::container_kinds(
             c,
@@ -719,7 +720,7 @@ impl Gen<'_> {
         let offer = self.offer_block(fields);
         let build = self.build(quote! { Self }, fields);
         let all = self.names(fields);
-        let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
+        let ints = self.f.spec.int_keys;
         let (keys, checks, held) = emit::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints, None, model::Names::Read);
         let fields_impl = quote! {
             #checks
@@ -820,7 +821,7 @@ impl Gen<'_> {
             })
             .collect();
         if let Some(i) = v.index
-            && self.f.fmt.int_keys()
+            && self.f.spec.int_keys
         {
             let i = Literal::i64_unsuffixed(i);
             pats.push(quote! { #krate::Key::Int(#i) });
@@ -988,7 +989,7 @@ impl Gen<'_> {
     /// ([`emit::index_tag`]); `__value_at` where it stands.
     fn tag_name(&self, vars: &[Var]) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
-        match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
+        match self.f.spec.int_keys && vars.iter().any(|v| v.index.is_some()) {
             false => quote! { cur.value::<::std::borrow::Cow<#life, str>>()? },
             true => emit::index_tag(
                 vars,
@@ -1019,7 +1020,7 @@ impl Gen<'_> {
         let tag_pat = self.text_keys(tag, self.c.tag_aliases());
         let tag_name = self.tag_name(vars);
         let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
-        let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
+        let ints = self.f.spec.int_keys;
         let of = |ty: &syn::Type, life: &TokenStream2| quote! { <#ty as #krate::__private::Fields<#life, #marker>> };
         // Two variants may read one key: only one is read, so the keys'
         // checks are each variant's, made where it is read.
@@ -1210,7 +1211,7 @@ impl Gen<'_> {
                 }
             }
         };
-        if self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
+        if self.f.spec.int_keys && vars.iter().any(|v| v.index.is_some()) {
             return self.read_internal_by_index(vars, tag);
         }
         quote! {{
@@ -1482,7 +1483,7 @@ impl Gen<'_> {
                 stmts.push((Some(bytes), quote! { if #(#cond)&&* { #key #value } }));
             }
         }
-        if self.f.fmt.sorts_keys() {
+        if self.f.spec.sorted_keys {
             // Stable: the unknown keys after the known, in their places.
             stmts.sort_by(|a, b| match (&a.0, &b.0) {
                 (Some(a), Some(b)) => a.cmp(b),
@@ -1563,7 +1564,7 @@ impl Gen<'_> {
         let mut fields_impl = quote! {};
         // A write names no lifetime: the lifetime argument of the keys'
         // helpers, which the write's `of` ignores, is `'static`.
-        let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
+        let ints = self.f.spec.int_keys;
         let (mut vchecks, mut vheld) = (quote! {}, quote! {});
         let body = if let Some(repr) = emit::repr_write(c, &write, &quote! { #krate::Error }) {
             repr
@@ -1683,7 +1684,7 @@ impl Gen<'_> {
         // A type that holds itself is written a level deeper, as deep as
         // the reader reads: built deeper by hand it is refused, not the
         // stack's end. Any other pays nothing.
-        let body = match self.f.fmt.nests_on_thread() && c.holds_itself() {
+        let body = match self.f.spec.nests_on_thread && c.holds_itself() {
             true => quote! {
                 #krate::__private::nest::deeper(<#marker as #krate::Format>::LIMITS.depth, || {
                     #body
@@ -1725,7 +1726,7 @@ impl Gen<'_> {
                 ),
                 false => {
                     let named = match v.index {
-                        Some(i) if self.f.fmt.int_keys() => {
+                        Some(i) if self.f.spec.int_keys => {
                             let i = Literal::i64_suffixed(i);
                             quote! { #write(&#i, out)?; }
                         }
@@ -1764,7 +1765,7 @@ impl Gen<'_> {
             }
             let pat = emit::bind(v);
             let named = match v.index {
-                Some(i) if self.f.fmt.int_keys() => {
+                Some(i) if self.f.spec.int_keys => {
                     let i = Literal::i64_suffixed(i);
                     quote! { #write(&#i, out)?; }
                 }
@@ -1792,7 +1793,7 @@ impl Gen<'_> {
                         }
                         shape => {
                             // CBOR's keys in the order of their encodings: by length, then bytes.
-                            let content_first = self.f.fmt.sorts_keys() && (content.len(), content.as_str()) < (tag.len(), tag.as_str());
+                            let content_first = self.f.spec.sorted_keys && (content.len(), content.as_str()) < (tag.len(), tag.as_str());
                             let (named, held) = (pair(tag, &named), pair(content, &self.write_shape(shape, by_bind)));
                             let (a, b) = if content_first { (held, named) } else { (named, held) };
                             quote! { #krate::grammar::put::map(out, 2)?; #a #b }
@@ -1863,7 +1864,7 @@ pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
         package: format.package,
         module: format.module,
         name: format.name,
-        fmt: format.fmt,
+        spec: format.spec,
     };
     let format = &own;
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.read_impl();
@@ -1878,7 +1879,7 @@ pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
         package: format.package,
         module: format.module,
         name: format.name,
-        fmt: format.fmt,
+        spec: format.spec,
     };
     let format = &own;
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.write_impl();
@@ -1902,7 +1903,7 @@ mod tests {
     use super::*;
 
     fn msgpack() -> Format {
-        Format { package: "parso-msgpack", module: "msgpack", krate: quote! { ::parso_msgpack }, name: "Msgpack", fmt: Fmt::Msgpack }
+        Format { package: "parso-msgpack", module: "msgpack", krate: quote! { ::parso_msgpack }, name: "Msgpack", spec: &model::fixtures::MSGPACK }
     }
 
     /// FNV-1a, 64 bits: a digest with no dependency, as the macros'
@@ -1915,13 +1916,13 @@ mod tests {
     /// the digest per derive of each.
     fn formats() -> Vec<Format> {
         [
-            ("parso-msgpack", "msgpack", "Msgpack", Fmt::Msgpack),
-            ("parso-cbor", "cbor", "Cbor", Fmt::Cbor),
-            ("parso-bson", "bson", "Bson", Fmt::Bson),
-            ("parso-toml", "toml", "Toml", Fmt::Toml),
+            ("parso-msgpack", "msgpack", "Msgpack", &model::fixtures::MSGPACK),
+            ("parso-cbor", "cbor", "Cbor", &model::fixtures::CBOR),
+            ("parso-bson", "bson", "Bson", &model::fixtures::BSON),
+            ("parso-toml", "toml", "Toml", &model::fixtures::TOML),
         ]
         .into_iter()
-        .map(|(package, module, name, fmt)| Format {
+        .map(|(package, module, name, spec)| Format {
             package,
             module,
             // Unused by `expand_read`/`expand_write`: the container's
@@ -1932,7 +1933,7 @@ mod tests {
                 quote! { ::#id }
             },
             name,
-            fmt,
+            spec,
         })
         .collect()
     }

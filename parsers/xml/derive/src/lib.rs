@@ -7,6 +7,52 @@ use quote::quote;
 mod read;
 mod write;
 
+/// XML, as its derive says it: every question the model asks of the
+/// format answered here, so that the model names no format by name.
+/// Its fields by place, no null and no fields kept as their bytes.
+const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
+    ns: "xml",
+    shown: "XML",
+    null: false,
+    int_keys: false,
+    int_tag: false,
+    sorted_keys: false,
+    bytes: false,
+    keeps_rest: false,
+    nests_on_thread: false,
+    by_name: false,
+    empty_enum: false,
+    // The keys of `#[xml(...)]` that are XML's alone.
+    own_keys: &[
+        parso_derive::model::OwnKey { key: "attr", places: &[parso_derive::model::Place::Field], valued: false },
+        parso_derive::model::OwnKey { key: "text", places: &[parso_derive::model::Place::Field], valued: false },
+        parso_derive::model::OwnKey { key: "ns", places: &[parso_derive::model::Place::Container], valued: true },
+    ],
+    // Of the shared namespace, `deny_unknown` and `rename_all` on the
+    // type and `name` on a field: every other key, where it may stand,
+    // refused.
+    refuses: &[
+        (
+            &[parso_derive::model::Place::Container],
+            &["rename_all_fields", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"],
+            "; `deny_unknown`, `rename_all` and `ns` are",
+        ),
+        (
+            &[parso_derive::model::Place::Field],
+            &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"],
+            ": a field is named, an attribute or the text",
+        ),
+        (
+            &[parso_derive::model::Place::Variant],
+            &["rename_all", "alias_all", "alias", "skip", "default", "index", "other"],
+            ": a field is named, an attribute or the text",
+        ),
+    ],
+    // `ext = N` is MessagePack's alone: passed over where
+    // `#[parso(...)]` says it, refused here.
+    passes: &[("ext", "MessagePack", "msgpack")],
+};
+
 /// Where emitted code finds `parso_xml`: by its name where the user
 /// depends on it, as `parso::xml` through the facade otherwise — or
 /// the type's own `#[xml(crate = path)]`, which `read` and `write`

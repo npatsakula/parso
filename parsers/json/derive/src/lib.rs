@@ -10,6 +10,33 @@ use quote::quote;
 mod read;
 mod write;
 
+/// JSON, as its derive says it: every question the model asks of the
+/// format answered here, so that the model names no format by name.
+/// A format whose keys are text but whose tag is a number where a
+/// variant has an `index`.
+const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
+    ns: "json",
+    shown: "JSON",
+    null: true,
+    int_keys: false,
+    int_tag: true,
+    sorted_keys: false,
+    bytes: false,
+    keeps_rest: true,
+    nests_on_thread: true,
+    by_name: true,
+    empty_enum: false,
+    own_keys: &[],
+    refuses: &[(
+        &[parso_derive::model::Place::Field],
+        &["bytes"],
+        ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON",
+    )],
+    // `ext = N` is MessagePack's alone: passed over where
+    // `#[parso(...)]` says it, refused here.
+    passes: &[("ext", "MessagePack", "msgpack")],
+};
+
 /// Where emitted code finds `parso_json`: by its name where the user
 /// depends on it, as `parso::json` through the facade otherwise — or
 /// the type's own `#[json(crate = path)]`, which `read` and `write`

@@ -42,123 +42,73 @@ use syn::parse::{ParseStream, Parser as _};
 use syn::spanned::Spanned as _;
 use syn::{Data, DeriveInput, Fields, Ident, Token};
 
-/// The formats a derive here is for, by the namespace of their
-/// attributes, and what each can say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fmt {
-    Json,
-    Toml,
-    Msgpack,
-    Cbor,
-    Bson,
-    Xml,
-    Der,
-    Proto,
-}
-
-impl Fmt {
-    /// The namespace of the format's own attributes.
-    pub fn ns(self) -> &'static str {
-        match self {
-            Fmt::Json => "json",
-            Fmt::Toml => "toml",
-            Fmt::Msgpack => "msgpack",
-            Fmt::Cbor => "cbor",
-            Fmt::Bson => "bson",
-            Fmt::Xml => "xml",
-            Fmt::Der => "der",
-            Fmt::Proto => "proto",
-        }
-    }
-
-    /// The format's name as a message says it.
-    pub fn shown(self) -> &'static str {
-        match self {
-            Fmt::Json => "JSON",
-            Fmt::Toml => "TOML",
-            Fmt::Msgpack => "MessagePack",
-            Fmt::Cbor => "CBOR",
-            Fmt::Bson => "BSON",
-            Fmt::Xml => "XML",
-            Fmt::Der => "DER",
-            Fmt::Proto => "protobuf",
-        }
-    }
-
+/// A format, as the crate that derives it says it: every question the
+/// model asks of a format answered here, so that the model names no
+/// format by name — a format's derive owns its `SPEC`, a format no
+/// crate here is one of its own.
+///
+/// What the fields say is what the model reads of the format; the
+/// emission's questions — which crate it calls, how its values are
+/// written — the format's derive answers itself.
+pub struct Spec {
+    /// The format's own attribute namespace, `#[json(...)]`,
+    /// `#[xml(...)]`: what it says of a key wins the shared
+    /// namespace's.
+    pub ns: &'static str,
+    /// The format's name as a message says it: "JSON", "DER".
+    pub shown: &'static str,
     /// Whether the format has a null to write a `None` as.
-    pub fn has_null(self) -> bool {
-        matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)
-    }
-
+    pub null: bool,
     /// Whether a map's key may be an integer.
-    pub fn int_keys(self) -> bool {
-        matches!(self, Fmt::Msgpack | Fmt::Cbor | Fmt::Proto)
-    }
-
+    pub int_keys: bool,
+    /// Whether a variant's `index` is the value of the `tag`, a
+    /// number: a format whose keys are text but whose tag is a number
+    /// where a variant has an `index` (JSON's). There every variant
+    /// has an `index` or none does, and an `other` that holds the
+    /// name is refused beside one.
+    pub int_tag: bool,
     /// Whether a struct's keys are written in the order of their
     /// encodings' bytes, fixed at expansion: CBOR's deterministic order
     /// (RFC 8949 §4.2.1), what a map whose fields are known costs nothing
     /// to be in.
-    pub fn sorts_keys(self) -> bool {
-        matches!(self, Fmt::Cbor)
-    }
-
+    pub sorted_keys: bool,
+    /// Whether a type spelt as bytes, `Vec<u8>` and the like, is written
+    /// as the format's byte string.
+    pub bytes: bool,
+    /// Whether unknown fields can be kept as their bytes and written back.
+    pub keeps_rest: bool,
     /// Whether a derived write counts its nesting on the thread
     /// (`parso_format::nest`): a format whose writer is a bare
     /// buffer. The others' writers count what they have open, and
     /// protobuf's write cannot fail.
-    pub fn nests_on_thread(self) -> bool {
-        matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor)
-    }
-
-    /// Whether a type spelt as bytes, `Vec<u8>` and the like, is written
-    /// as the format's byte string.
-    pub fn has_bytes(self) -> bool {
-        matches!(self, Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)
-    }
-
-    /// Whether unknown fields can be kept as their bytes and written back.
-    pub fn keeps_rest(self) -> bool {
-        matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)
-    }
-
+    pub nests_on_thread: bool,
     /// Whether a struct is a record of its fields by name or key, and an
     /// enum's variants are told apart by their names, as the model has
     /// them: not XML's elements and attributes, DER's sequences and
-    /// choices, or protobuf's numbered fields, whose derives say their own.
-    fn by_name(self) -> bool {
-        !matches!(self, Fmt::Xml | Fmt::Der | Fmt::Proto)
-    }
-
-    /// Whether the format's derive reads a shared key where it stands;
-    /// one it does not is refused, said with what the format reads.
-    /// `crate` is excepted: every format's own key, refused only in the
-    /// shared namespace (see `one`), never its own.
-    fn reads(self, key: &str, place: Place) -> Result<(), &'static str> {
-        if key == "crate" {
-            return Ok(());
-        }
-        let (read, instead) = match self {
-            Fmt::Xml if place == Place::Container => {
-                (matches!(key, "deny_unknown" | "rename_all"), "; `deny_unknown`, `rename_all` and `ns` are")
-            }
-            Fmt::Xml => (key == "name", ": a field is named, an attribute or the text"),
-            Fmt::Der => (
-                place == Place::Field && key == "default",
-                ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
-            ),
-            Fmt::Proto => (place == Place::Field && key == "key", ": a field is numbered, `key = n`, a `oneof`, or `unpacked`"),
-            _ => match key {
-                "index" => (
-                    self.int_keys() || self == Fmt::Json,
-                    ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON",
-                ),
-                "bytes" => (self.has_bytes(), ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON"),
-                _ => (true, ""),
-            },
-        };
-        if read { Ok(()) } else { Err(instead) }
-    }
+    /// choices, or protobuf's numbered fields, whose derives say their
+    /// own.
+    pub by_name: bool,
+    /// Whether an enum with no variants is accepted, the format having
+    /// an empty one to read and write (protobuf's).
+    pub empty_enum: bool,
+    /// The keys of the format's own namespace, where each may stand and
+    /// whether it takes `= value`: XML's `attr`, DER's `explicit = n`.
+    /// A key both own and shared is the shared one where the own is not
+    /// said.
+    pub own_keys: &'static [OwnKey],
+    /// The keys of the shared namespace the format's derive refuses
+    /// where they stand, and why: one entry the keys refused at its
+    /// places, its reason said after "`key` is not read from {shown}".
+    /// A key refused at no place is read where it stands — so JSON's
+    /// and the record family's refuse little, and XML's, DER's and
+    /// protobuf's refuse all but the few they read.
+    pub refuses: &'static [(&'static [Place], &'static [&'static str], &'static str)],
+    /// The shared keys that are one format's alone — MessagePack's
+    /// `ext` — as (key, that format's name as a message says it, its
+    /// namespace). Passed over in `#[parso(...)]`, so that one type
+    /// derives every format from one attribute; refused in this
+    /// format's own namespace, said with whose they are.
+    pub passes: &'static [(&'static str, &'static str, &'static str)],
 }
 
 /// Every key said of a container, a field or a variant, shared or the
@@ -471,7 +421,9 @@ const EXTERNAL: Tagging = Tagging::External;
 #[derive(Clone)]
 pub struct Container {
     pub input: DeriveInput,
-    pub fmt: Fmt,
+    /// The format the container is read for, as its derive's crate
+    /// owns it: every question the model asks of the format here.
+    pub spec: &'static Spec,
     pub ident: Ident,
     pub rename_all: Option<Case>,
     pub deny_unknown: bool,
@@ -824,22 +776,6 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("ext", &[Place::Container], Kind::Int),
 ];
 
-/// The shared keys that say how a value is encoded in one format alone,
-/// and that format: in `#[parso(...)]` another format's derive passes
-/// them over, the value being its own there (a newtype of bytes is its
-/// bytes); in another format's own namespace they are an error, said
-/// where nothing would read them.
-///
-/// Every other shared key says what is read or written, and a format
-/// that cannot do what it says refuses it: one dropped in silence would
-/// have two formats of one type disagree on its data.
-const ONE_FORMATS: &[(&str, Fmt)] = &[("ext", Fmt::Msgpack)];
-
-/// The format whose alone `key` is, where it is one of [`ONE_FORMATS`].
-fn one_format(key: &str) -> Option<Fmt> {
-    ONE_FORMATS.iter().find(|(k, _)| *k == key).map(|&(_, f)| f)
-}
-
 /// A key a format's derive reads in its own namespace beside these:
 /// XML's `attr`, `text`; DER's `explicit = 0`. Its value, where it has
 /// one, is an expression.
@@ -873,16 +809,17 @@ pub enum Value {
     Split(Option<syn::LitStr>, Option<syn::LitStr>),
 }
 
-/// The keys of the shared namespace and of `fmt`'s on `attrs`, in the
-/// order they are to be applied: the shared first, the format's after,
-/// so that the format's win.
-pub fn said(attrs: &[syn::Attribute], fmt: Fmt, place: Place, own: &[OwnKey]) -> syn::Result<Vec<Said>> {
+/// The keys of the shared namespace and of the format's on `attrs`, in
+/// the order they are to be applied: the shared first, the format's
+/// after, so that the format's win. The format is its [`Spec`], its
+/// own namespace and keys among what it says.
+pub fn said(attrs: &[syn::Attribute], spec: &'static Spec, place: Place) -> syn::Result<Vec<Said>> {
     let mut shared = Vec::new();
     let mut mine = Vec::new();
     for a in attrs {
         let ns = if a.path().is_ident("parso") {
             false
-        } else if a.path().is_ident(fmt.ns()) {
+        } else if a.path().is_ident(spec.ns) {
             true
         } else {
             continue;
@@ -892,14 +829,14 @@ pub fn said(attrs: &[syn::Attribute], fmt: Fmt, place: Place, own: &[OwnKey]) ->
             _ => {
                 return Err(syn::Error::new_spanned(
                     a,
-                    format!("write it as `#[{}(...)]`, a list of what it says", if ns { fmt.ns() } else { "parso" }),
+                    format!("write it as `#[{}(...)]`, a list of what it says", if ns { spec.ns } else { "parso" }),
                 ));
             }
         };
         let parser = |input: ParseStream| -> syn::Result<Vec<Said>> {
             let mut out = Vec::new();
             while !input.is_empty() {
-                out.push(one(input, fmt, place, own, ns)?);
+                out.push(one(input, spec, place, ns)?);
                 if input.is_empty() {
                     break;
                 }
@@ -908,15 +845,16 @@ pub fn said(attrs: &[syn::Attribute], fmt: Fmt, place: Place, own: &[OwnKey]) ->
             Ok(out)
         };
         let parsed = parser.parse2(list.tokens.clone())?;
-        // Another format's key in the shared namespace is passed over.
-        let parsed = parsed.into_iter().filter(|s| one_format(&s.key).is_none_or(|f| f == fmt));
+        // Another format's alone key in the shared namespace is passed
+        // over; in the format's own it is an error, made in `one`.
+        let parsed = parsed.into_iter().filter(|s| ns || !spec.passes.iter().any(|(k, _, _)| *k == s.key));
         if ns { mine.extend(parsed) } else { shared.extend(parsed) }
     }
     shared.extend(mine);
     Ok(shared)
 }
 
-fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> syn::Result<Said> {
+fn one(input: ParseStream, spec: &'static Spec, place: Place, ns: bool) -> syn::Result<Said> {
     let key = Ident::parse_any(input)?;
     let name = key.unraw().to_string();
     let span = key.span();
@@ -930,14 +868,14 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
             format!(
                 "`crate` names one format's crate, so it goes in that format's own \
                  namespace, `#[{}(...)]`, and not in `#[parso(...)]`, which every format reads",
-                fmt.ns()
+                spec.ns
             ),
         ));
     }
     let valued = input.peek(Token![=]);
     // A key both own and shared is the shared one where the own is not said.
     let shared = KEYS.iter().any(|(k, _, _)| *k == name);
-    if ns && let Some(o) = own.iter().find(|o| o.key == name && (o.places.contains(&place) || !shared)) {
+    if ns && let Some(o) = spec.own_keys.iter().find(|o| o.key == name && (o.places.contains(&place) || !shared)) {
         if !o.places.contains(&place) {
             return Err(misplaced(&name, span, place, o.places));
         }
@@ -954,7 +892,7 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
     let Some(&(_, places, kind)) = KEYS.iter().find(|(k, _, _)| *k == name) else {
         let mut known: Vec<&str> = KEYS.iter().filter(|(_, p, _)| p.contains(&place)).map(|(k, _, _)| *k).collect();
         if ns {
-            known.extend(own.iter().filter(|o| o.places.contains(&place)).map(|o| o.key));
+            known.extend(spec.own_keys.iter().filter(|o| o.places.contains(&place)).map(|o| o.key));
         }
         let near = parso_core::error::nearest(&name, &known).map(|n| format!(" (did you mean `{n}`?)")).unwrap_or_default();
         return Err(syn::Error::new(
@@ -962,14 +900,15 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
             format!("`{name}` is no attribute of {} here{near}; it may be one of: {}", place.shown(), known.join(", ")),
         ));
     };
-    if ns && let Some(theirs) = one_format(&name).filter(|&f| f != fmt) {
+    // A shared key that is another format's alone is that format's, in
+    // its own namespace or the shared one: here it is refused, said
+    // with whose it is.
+    if ns && let Some(&(_, owner, owner_ns)) = spec.passes.iter().find(|(k, _, _)| *k == name) {
         return Err(syn::Error::new(
             span,
             format!(
-                "`{name}` is {}'s alone; `#[{}(...)]` has no such key: say it in `#[{}(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over",
-                theirs.shown(),
-                fmt.ns(),
-                theirs.ns()
+                "`{name}` is {owner}'s alone; `#[{}(...)]` has no such key: say it in `#[{owner_ns}(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over",
+                spec.ns
             ),
         ));
     }
@@ -993,8 +932,8 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
                 inner.parse::<Token![,]>()?;
             }
         }
-        if !fmt.by_name() {
-            return Err(syn::Error::new(span, format!("{} reads and writes one name: `{name} = \"…\"`", fmt.shown())));
+        if !spec.by_name {
+            return Err(syn::Error::new(span, format!("{} reads and writes one name: `{name} = \"…\"`", spec.shown)));
         }
         return Ok(Said { key: name, span, value: Value::Split(read, write), own: ns });
     }
@@ -1041,10 +980,8 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
             }
         }
     };
-    if one_format(&name).is_none()
-        && let Err(instead) = fmt.reads(&name, place)
-    {
-        return Err(syn::Error::new(span, format!("`{name}` is not read from {}{instead}", fmt.shown())));
+    if let Some((_, _, reason)) = spec.refuses.iter().find(|(at, keys, _)| at.contains(&place) && keys.contains(&name.as_str())) {
+        return Err(syn::Error::new(span, format!("`{name}` is not read from {}{reason}", spec.shown)));
     }
     Ok(Said { key: name, span, value, own: ns })
 }
@@ -1197,8 +1134,7 @@ fn parse_field(
     f: &syn::Field,
     place: usize,
     naming: Naming,
-    fmt: Fmt,
-    own: &[OwnKey],
+    spec: &'static Spec,
 ) -> syn::Result<Field> {
     let (member, ident) = match &f.ident {
         Some(id) => (syn::Member::Named(id.clone()), id.clone()),
@@ -1238,7 +1174,7 @@ fn parse_field(
     let mut prefix = None;
     let (mut keep_none_at, mut validate_at) = (None, None);
     let (mut skip, mut flatten, mut rest) = (false, false, false);
-    field.said = Keys(said(&f.attrs, fmt, Place::Field, own)?);
+    field.said = Keys(said(&f.attrs, spec, Place::Field)?);
     for s in field.said.0.clone() {
         match s.key.as_str() {
             "name" => {
@@ -1282,8 +1218,8 @@ fn parse_field(
                 if !field.optional() {
                     return Err(syn::Error::new(s.span, "`required` is said of an `Option` field, which is otherwise `None` when absent"));
                 }
-                if !fmt.has_null() {
-                    return Err(syn::Error::new(s.span, format!("{} has no null to write a required `None` as", fmt.shown())));
+                if !spec.null {
+                    return Err(syn::Error::new(s.span, format!("{} has no null to write a required `None` as", spec.shown)));
                 }
                 // Written as null when `None`, so that it is there to read.
                 field.required = true;
@@ -1329,7 +1265,7 @@ fn parse_field(
     field.aliases = own_aliases.unwrap_or(aliases);
     if let Some(n) = key {
         write_name = None;
-        if fmt.int_keys() {
+        if spec.int_keys {
             field.key = Some(n);
         } else {
             // A format whose keys are text says the integer's digits.
@@ -1341,7 +1277,7 @@ fn parse_field(
     }
     field.name = name;
     field.write_name = write_name;
-    if fmt.has_bytes() && (is_bytes(&field.ty) || field.inner_ty.as_ref().is_some_and(is_bytes)) {
+    if spec.bytes && (is_bytes(&field.ty) || field.inner_ty.as_ref().is_some_and(is_bytes)) {
         field.bytes = true;
     }
     if let Some((_, span)) = &prefix
@@ -1369,7 +1305,7 @@ fn parse_field(
     if field.with.is_some() && (field.from.is_some() || field.into.is_some()) {
         return Err(syn::Error::new_spanned(&field.ty, "a field is read and written by its `with` module, or `from` and `into` another type, not both"));
     }
-    if fmt.by_name() && f.ident.is_none() && field.default.is_some() && !skip {
+    if spec.by_name && f.ident.is_none() && field.default.is_some() && !skip {
         let span = field.said.get("default").map(|s| s.span).unwrap_or(field.span);
         return Err(syn::Error::new(
             span,
@@ -1377,8 +1313,8 @@ fn parse_field(
         ));
     }
     if field.nested() && field.with.is_none() {
-        if !fmt.has_null() {
-            let shown = fmt.shown();
+        if !spec.null {
+            let shown = spec.shown;
             return Err(syn::Error::new_spanned(&field.ty, format!("{shown} has no null to tell `Some(None)` from a field left out")));
         }
         if let Some(span) = keep_none_at {
@@ -1389,20 +1325,20 @@ fn parse_field(
         if !field.optional() {
             return Err(syn::Error::new(span, "`keep_none` is said of an `Option` field"));
         }
-        if !fmt.has_null() {
-            return Err(syn::Error::new(span, format!("{} has no null to write a `None` as", fmt.shown())));
+        if !spec.null {
+            return Err(syn::Error::new(span, format!("{} has no null to write a `None` as", spec.shown)));
         }
     }
     // An `Option` field with a `default` keeps its `None`, written as
     // null and not left out: a `None` left out is an absent field, and
     // an absent field reads back as the default. A format with no null
     // to write it as refuses the combination at the `default` key.
-    if fmt.by_name() && field.optional() && field.default.is_some() && !(skip || flatten || rest) {
-        if !fmt.has_null() {
+    if spec.by_name && field.optional() && field.default.is_some() && !(skip || flatten || rest) {
+        if !spec.null {
             let span = field.said.get("default").map(|s| s.span).unwrap_or(field.span);
             return Err(syn::Error::new(
                 span,
-                format!("{} has no null: `None` beside a `default` would read back as the default", fmt.shown()),
+                format!("{} has no null: `None` beside a `default` would read back as the default", spec.shown),
             ));
         }
         field.keep_none = true;
@@ -1414,19 +1350,19 @@ fn parse_field(
         (false, false, true) => Role::Rest,
         _ => return Err(syn::Error::new(field.span, "a field is one of `flatten`, `rest` and `skip`, not more")),
     };
-    if rest && !fmt.keeps_rest() {
-        return Err(syn::Error::new(field.span, format!("{} keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON", fmt.shown())));
+    if rest && !spec.keeps_rest {
+        return Err(syn::Error::new(field.span, format!("{} keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON", spec.shown)));
     }
     Ok(field)
 }
 
-fn parse_fields(fields: &Fields, naming: Naming, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Shape> {
+fn parse_fields(fields: &Fields, naming: Naming, spec: &'static Spec) -> syn::Result<Shape> {
     Ok(match fields {
         Fields::Named(n) => Shape::Named(
-            n.named.iter().enumerate().map(|(i, f)| parse_field(f, i, naming, fmt, own)).collect::<syn::Result<_>>()?,
+            n.named.iter().enumerate().map(|(i, f)| parse_field(f, i, naming, spec)).collect::<syn::Result<_>>()?,
         ),
         Fields::Unnamed(u) => Shape::Tuple(
-            u.unnamed.iter().enumerate().map(|(i, f)| parse_field(f, i, Naming::default(), fmt, own)).collect::<syn::Result<_>>()?,
+            u.unnamed.iter().enumerate().map(|(i, f)| parse_field(f, i, Naming::default(), spec)).collect::<syn::Result<_>>()?,
         ),
         Fields::Unit => Shape::Unit,
     })
@@ -1438,8 +1374,7 @@ fn parse_variant(
     v: &syn::Variant,
     naming: Naming,
     mut fields_naming: Naming,
-    fmt: Fmt,
-    own: &[OwnKey],
+    spec: &'static Spec,
 ) -> syn::Result<Var> {
     let (mut name, mut write_name, all_alias) = naming.names(&v.ident, "variant")?;
     let mut aliases = Vec::new();
@@ -1448,7 +1383,7 @@ fn parse_variant(
     let mut other = false;
     let mut skip = false;
     let mut default = false;
-    let said = Keys(said(&v.attrs, fmt, Place::Variant, own)?);
+    let said = Keys(said(&v.attrs, spec, Place::Variant)?);
     for s in said.0.iter().cloned() {
         match s.key.as_str() {
             "name" => {
@@ -1492,7 +1427,7 @@ fn parse_variant(
             _ => {}
         }
     }
-    let shape = parse_fields(&v.fields, fields_naming, fmt, own)?;
+    let shape = parse_fields(&v.fields, fields_naming, spec)?;
     // A variant's `rename_all` names its fields; one of fields by place
     // has none.
     if let (Shape::Tuple(_), Some(s)) = (&shape, said.get("rename_all")) {
@@ -1513,13 +1448,13 @@ fn parse_variant(
 /// The container read off `input` for `fmt`, in the direction `dir`:
 /// every attribute parsed, what cannot be read back refused, and the
 /// direction applied — a field `skip_read` or `skip_write` in it
-/// alone a `skip`, the write names the names a write sees. `own` are
-/// the keys of the format's own namespace that are its alone.
-pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> syn::Result<Container> {
+/// alone a `skip`, the write names the names a write sees. The format
+/// is its [`Spec`], as the crate that derives it owns it.
+pub fn parse(input: &DeriveInput, spec: &'static Spec, dir: Direction) -> syn::Result<Container> {
     let (mut rename_all, mut rename_all_fields, mut alias_all) = ((None, None), None, None);
     let mut c = Container {
         input: input.clone(),
-        fmt,
+        spec,
         ident: input.ident.clone(),
         rename_all: None,
         deny_unknown: false,
@@ -1540,7 +1475,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> s
     let (mut tag, mut untagged, mut content) = (None, None, None::<(String, proc_macro2::Span)>);
     let (mut tag_aliases, mut content_aliases, mut default) = (Vec::new(), Vec::new(), None);
     let mut alias_at: Option<(String, Span)> = None;
-    c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
+    c.said = Keys(said(&input.attrs, spec, Place::Container)?);
     for s in c.said.0.clone() {
         match s.key.as_str() {
             "rename_all" => rename_all = cases_of(&s.value)?,
@@ -1646,14 +1581,14 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> s
                 return Err(syn::Error::new(span, "`tag`, `untagged` and `rename_all_fields` are said of an enum"));
             }
             Body::Struct {
-                shape: parse_fields(&s.fields, Naming::of(rename_all, alias_all), fmt, own)?,
+                shape: parse_fields(&s.fields, Naming::of(rename_all, alias_all), spec)?,
                 // `direct`, of the direction's skips, computes it.
                 layout: Layout::Map,
                 default,
             }
         }
         Data::Enum(e) => {
-            if e.variants.is_empty() && fmt != Fmt::Proto {
+            if e.variants.is_empty() && !spec.empty_enum {
                 return Err(syn::Error::new(input.ident.span(), "an enum of no variants has no value to read or write"));
             }
             if let Some(s) = c.said.get("transparent") {
@@ -1679,7 +1614,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> s
             let vars = e
                 .variants
                 .iter()
-                .map(|v| parse_variant(v, Naming::of(rename_all, alias_all), fields_naming, fmt, own))
+                .map(|v| parse_variant(v, Naming::of(rename_all, alias_all), fields_naming, spec))
                 .collect::<syn::Result<_>>()?;
             let repr = match c.said.get("repr") {
                 // The units-only and no-tag check below is of it.
@@ -1692,7 +1627,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> s
     };
     // Under a `tag`, a variant that holds one value has that value's
     // fields beside the tag: its one field is flattened.
-    if fmt.by_name()
+    if spec.by_name
         && let Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::Internal(_), .. }, .. } = &mut c.body
     {
         for v in vars.iter_mut().filter(|v| !v.other) {
@@ -1711,7 +1646,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> s
             return Err(syn::Error::new(s.span, "`repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion"));
         }
     }
-    if fmt.by_name() {
+    if spec.by_name {
         check(&mut c)?;
     }
     Ok(c.direct(dir))
@@ -1729,11 +1664,11 @@ fn check(c: &mut Container) -> syn::Result<()> {
     if let Body::Struct { default: Some(_), shape, .. } = &mut c.body
         && shape.fields().iter().any(|f| f.optional() && f.is_keyed())
     {
-        if !c.fmt.has_null() {
+        if !c.spec.null {
             let span = c.said.get("default").map(|s| s.span).unwrap_or_else(|| c.ident.span());
             return Err(syn::Error::new(
                 span,
-                format!("{} has no null: `None` beside a `default` would read back as the default", c.fmt.shown()),
+                format!("{} has no null: `None` beside a `default` would read back as the default", c.spec.shown),
             ));
         }
         for f in shape.fields_mut().iter_mut().filter(|f| f.optional() && f.is_keyed()) {
@@ -1797,10 +1732,10 @@ fn check(c: &mut Container) -> syn::Result<()> {
                 // The one value is the variant's: its `None` would be written
                 // as nothing. Under a `tag` it was flattened beside the tag.
                 let mut kept = v.shape.fields().iter().filter(|f| !f.skip());
-                if let (Shape::Tuple(_), Some(one), None, false) = (&v.shape, kept.next(), kept.next(), c.fmt.has_null())
+                if let (Shape::Tuple(_), Some(one), None, false) = (&v.shape, kept.next(), kept.next(), c.spec.null)
                     && one.optional()
                 {
-                    return Err(syn::Error::new_spanned(&one.ty, format!("{} has no null to write this variant's `None` as", c.fmt.shown())));
+                    return Err(syn::Error::new_spanned(&one.ty, format!("{} has no null to write this variant's `None` as", c.spec.shown)));
                 }
             }
             let mut idx = std::collections::BTreeMap::new();
@@ -1811,24 +1746,27 @@ fn check(c: &mut Container) -> syn::Result<()> {
                     return Err(syn::Error::new(v.span, format!("`{prev}` and `{}` have one index, {i}", v.ident)));
                 }
             }
-            // JSON has no integer keys: there an `index` is the value of a
-            // tag, and of every variant's or none's, so the tag is a number.
-            if c.fmt == Fmt::Json
+            // Where a variant's `index` is the value of the tag
+            // (`Spec::int_tag`), the format's keys no integers, the
+            // tag is a number and of every variant's `index` or
+            // none's.
+            if c.spec.int_tag
                 && let Some(v) = vars.iter().find(|v| v.index.is_some())
             {
                 if !matches!(c.tagging(), Tagging::Internal(_) | Tagging::Adjacent(..)) {
-                    return Err(syn::Error::new(v.span, "in JSON a variant's `index` is the value of its `tag`: it is of an enum with `tag = \"…\"`"));
+                    return Err(syn::Error::new(v.span, format!("in {} a variant's `index` is the value of its `tag`: it is of an enum with `tag = \"…\"`", c.spec.shown)));
                 }
                 if let Some(w) = vars.iter().find(|w| !w.other && w.index.is_none()) {
-                    return Err(syn::Error::new(w.span, format!("in JSON the tag is a number where a variant has an `index`, so each has one: `{}` has none", w.ident)));
+                    return Err(syn::Error::new(w.span, format!("in {} the tag is a number where a variant has an `index`, so each has one: `{}` has none", c.spec.shown, w.ident)));
                 }
             }
             // An `other` that holds the name is read where the tag is
-            // text: an `index` — an integer key, or in JSON the tag's
-            // value — names a variant by no text it could hold. The
-            // model refuses it, the write derive's check as the read's.
+            // text: an `index` — an integer key, or where `int_tag`,
+            // the tag's value — names a variant by no text it could
+            // hold. The model refuses it, the write derive's check as
+            // the read's.
             if matches!(c.tagging(), Tagging::Internal(_) | Tagging::Adjacent(..))
-                && (c.fmt == Fmt::Json || c.fmt.int_keys())
+                && (c.spec.int_tag || c.spec.int_keys)
                 && vars.iter().any(|v| v.index.is_some())
                 && let Some(o) = vars.iter().find(|o| Container::holds_name(o))
             {
@@ -2013,30 +1951,211 @@ pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
         .collect()
 }
 
+/// The eight formats' specs, as their crates own them: copies, held
+/// by this crate's tests — the crates themselves are its dependents,
+/// so their specs cannot be imported here. The refusal table runs
+/// against these, the same texts their crates' suites hold theirs to.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::{OwnKey, Place, Spec};
+
+    pub(crate) const JSON: Spec = Spec {
+        ns: "json",
+        shown: "JSON",
+        null: true,
+        int_keys: false,
+        int_tag: true,
+        sorted_keys: false,
+        bytes: false,
+        keeps_rest: true,
+        nests_on_thread: true,
+        by_name: true,
+        empty_enum: false,
+        own_keys: &[],
+        refuses: &[(&[Place::Field], &["bytes"], ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON")],
+        passes: &[("ext", "MessagePack", "msgpack")],
+    };
+
+    pub(crate) const MSGPACK: Spec = Spec {
+        ns: "msgpack",
+        shown: "MessagePack",
+        null: true,
+        int_keys: true,
+        int_tag: false,
+        sorted_keys: false,
+        bytes: true,
+        keeps_rest: true,
+        nests_on_thread: true,
+        by_name: true,
+        empty_enum: false,
+        own_keys: &[],
+        refuses: &[],
+        passes: &[],
+    };
+
+    pub(crate) const CBOR: Spec = Spec {
+        ns: "cbor",
+        shown: "CBOR",
+        null: true,
+        int_keys: true,
+        int_tag: false,
+        sorted_keys: true,
+        bytes: true,
+        keeps_rest: true,
+        nests_on_thread: true,
+        by_name: true,
+        empty_enum: false,
+        own_keys: &[],
+        refuses: &[],
+        passes: &[],
+    };
+
+    pub(crate) const BSON: Spec = Spec {
+        ns: "bson",
+        shown: "BSON",
+        null: true,
+        int_keys: false,
+        int_tag: false,
+        sorted_keys: false,
+        bytes: true,
+        keeps_rest: true,
+        nests_on_thread: false,
+        by_name: true,
+        empty_enum: false,
+        own_keys: &[],
+        refuses: &[(&[Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON")],
+        passes: &[("ext", "MessagePack", "msgpack")],
+    };
+
+    pub(crate) const TOML: Spec = Spec {
+        ns: "toml",
+        shown: "TOML",
+        null: false,
+        int_keys: false,
+        int_tag: false,
+        sorted_keys: false,
+        bytes: false,
+        keeps_rest: false,
+        nests_on_thread: false,
+        by_name: true,
+        empty_enum: false,
+        own_keys: &[],
+        refuses: &[
+            (&[Place::Field], &["bytes"], ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON"),
+            (&[Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON"),
+        ],
+        passes: &[("ext", "MessagePack", "msgpack")],
+    };
+
+    pub(crate) const XML: Spec = Spec {
+        ns: "xml",
+        shown: "XML",
+        null: false,
+        int_keys: false,
+        int_tag: false,
+        sorted_keys: false,
+        bytes: false,
+        keeps_rest: false,
+        nests_on_thread: false,
+        by_name: false,
+        empty_enum: false,
+        own_keys: &[
+            OwnKey { key: "attr", places: &[Place::Field], valued: false },
+            OwnKey { key: "text", places: &[Place::Field], valued: false },
+            OwnKey { key: "ns", places: &[Place::Container], valued: true },
+        ],
+        refuses: &[
+            (&[Place::Container], &["rename_all_fields", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], "; `deny_unknown`, `rename_all` and `ns` are"),
+            (&[Place::Field], &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"], ": a field is named, an attribute or the text"),
+            (&[Place::Variant], &["rename_all", "alias_all", "alias", "skip", "default", "index", "other"], ": a field is named, an attribute or the text"),
+        ],
+        passes: &[("ext", "MessagePack", "msgpack")],
+    };
+
+    pub(crate) const DER: Spec = Spec {
+        ns: "der",
+        shown: "DER",
+        null: false,
+        int_keys: false,
+        int_tag: false,
+        sorted_keys: false,
+        bytes: false,
+        keeps_rest: false,
+        nests_on_thread: false,
+        by_name: false,
+        empty_enum: false,
+        own_keys: &[
+            OwnKey { key: "explicit", places: &[Place::Field, Place::Variant], valued: true },
+            OwnKey { key: "implicit", places: &[Place::Field, Place::Variant], valued: true },
+            OwnKey { key: "oid", places: &[Place::Variant], valued: true },
+        ],
+        refuses: &[
+            (&[Place::Container], &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], DER_READS_NOTHING),
+            (&[Place::Field], &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "key", "rest", "bytes"], DER_READS_NOTHING),
+            (&[Place::Variant], &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"], DER_READS_NOTHING),
+        ],
+        passes: &[("ext", "MessagePack", "msgpack")],
+    };
+
+    /// Why a shared key DER does not read is refused: it reads one,
+    /// `default` on a field.
+    const DER_READS_NOTHING: &str = ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`";
+
+    pub(crate) const PROTO: Spec = Spec {
+        ns: "proto",
+        shown: "protobuf",
+        null: false,
+        int_keys: true,
+        int_tag: false,
+        sorted_keys: false,
+        bytes: false,
+        keeps_rest: false,
+        nests_on_thread: false,
+        by_name: false,
+        empty_enum: true,
+        own_keys: &[
+            OwnKey { key: "oneof", places: &[Place::Field], valued: false },
+            OwnKey { key: "unpacked", places: &[Place::Field], valued: false },
+            OwnKey { key: "key", places: &[Place::Variant], valued: true },
+        ],
+        refuses: &[
+            (&[Place::Container], &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], PROTO_READS_A_KEY),
+            (&[Place::Field], &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "rest", "bytes"], PROTO_READS_A_KEY),
+            (&[Place::Variant], &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"], PROTO_READS_A_KEY),
+        ],
+        passes: &[("ext", "MessagePack", "msgpack")],
+    };
+
+    /// Why a shared key protobuf does not read is refused: it reads
+    /// one, `key` on a field.
+    const PROTO_READS_A_KEY: &str = ": a field is numbered, `key = n`, a `oneof`, or `unpacked`";
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{BSON, CBOR, DER, JSON, MSGPACK, PROTO, TOML, XML};
     use super::*;
 
-    fn refusal(src: &str, fmt: Fmt) -> String {
-        match parse(&syn::parse_str(src).unwrap(), fmt, &[], Direction::Read) {
+    fn refusal(src: &str, spec: &'static Spec) -> String {
+        match parse(&syn::parse_str(src).unwrap(), spec, Direction::Read) {
             Ok(_) => panic!("accepted: {src}"),
             Err(e) => e.to_string(),
         }
     }
 
-    fn parsed(src: &str, fmt: Fmt) -> Container {
-        parse(&syn::parse_str(src).unwrap(), fmt, &[], Direction::Read).unwrap_or_else(|e| panic!("{src}: {e}"))
+    fn parsed(src: &str, spec: &'static Spec) -> Container {
+        parse(&syn::parse_str(src).unwrap(), spec, Direction::Read).unwrap_or_else(|e| panic!("{src}: {e}"))
     }
 
     #[test]
     fn the_format_s_own_namespace_wins() {
-        let c = parsed("struct S { #[parso(name = \"a\")] #[json(name = \"b\")] #[cbor(key = 1)] x: u8 }", Fmt::Json);
+        let c = parsed("struct S { #[parso(name = \"a\")] #[json(name = \"b\")] #[cbor(key = 1)] x: u8 }", &JSON);
         assert_eq!(c.fields()[0].name, "b");
         assert_eq!(c.fields()[0].key, None);
-        let c = parsed("struct S { #[parso(name = \"a\")] #[json(name = \"b\")] #[cbor(key = 1)] x: u8 }", Fmt::Cbor);
+        let c = parsed("struct S { #[parso(name = \"a\")] #[json(name = \"b\")] #[cbor(key = 1)] x: u8 }", &CBOR);
         assert_eq!((c.fields()[0].name.as_str(), c.fields()[0].key), ("a", Some(1)));
         // The shared integer key is its digits where keys are text.
-        let c = parsed("struct S { #[parso(key = 7)] x: u8 }", Fmt::Toml);
+        let c = parsed("struct S { #[parso(key = 7)] x: u8 }", &TOML);
         assert_eq!(c.fields()[0].name, "7");
     }
 
@@ -2046,9 +2165,9 @@ mod tests {
     #[test]
     fn a_container_is_one_direction_s_from_parse() {
         let src = "#[parso(rename_all(write = \"camelCase\"))] struct S { a_b: u8 }";
-        let c = parse(&syn::parse_str(src).unwrap(), Fmt::Json, &[], Direction::Write).unwrap();
+        let c = parse(&syn::parse_str(src).unwrap(), &JSON, Direction::Write).unwrap();
         assert_eq!(c.fields()[0].name, "aB");
-        let c = parse(&syn::parse_str(src).unwrap(), Fmt::Json, &[], Direction::Read).unwrap();
+        let c = parse(&syn::parse_str(src).unwrap(), &JSON, Direction::Read).unwrap();
         assert_eq!(c.fields()[0].name, "a_b");
     }
 
@@ -2060,7 +2179,7 @@ mod tests {
     #[test]
     fn a_by_place_skip_one_way_alone_is_placed() {
         let field = |src: &str, dir: Direction| {
-            let c = parse(&syn::parse_str(src).unwrap(), Fmt::Json, &[], dir).unwrap();
+            let c = parse(&syn::parse_str(src).unwrap(), &JSON, dir).unwrap();
             let f = &c.fields()[0];
             (f.skip(), f.placed())
         };
@@ -2074,7 +2193,7 @@ mod tests {
 
     #[test]
     fn defaults_are_expressions() {
-        let c = parsed("struct S { #[parso(default)] a: u8, #[parso(default = 8080)] b: u16, #[parso(default = Self::port())] c: u16 }", Fmt::Json);
+        let c = parsed("struct S { #[parso(default)] a: u8, #[parso(default = 8080)] b: u16, #[parso(default = Self::port())] c: u16 }", &JSON);
         let shown: Vec<String> = c.fields().iter().map(|f| f.absent(false).unwrap().to_string()).collect();
         assert_eq!(shown, [":: core :: default :: Default :: default ()", "8080", "Self :: port ()"]);
     }
@@ -2149,15 +2268,15 @@ mod tests {
             ("struct S { #[parso(default = 1)] a: Option<u8> }", "TOML has no null: `None` beside a `default` would read back as the default"),
             ("#[parso(default)] struct S { a: Option<u8> }", "TOML has no null: `None` beside a `default` would read back as the default"),
         ] {
-            let got = refusal(src, Fmt::Toml);
+            let got = refusal(src, &TOML);
             assert!(got.contains(want), "{src}: {got}");
         }
         // An `other` that holds the name, where a variant's `index` is
         // the tag: the model refuses it, the write derive's check as
         // the read's.
         for (src, fmt) in [
-            ("#[parso(tag = \"t\")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) }", Fmt::Json),
-            ("#[parso(tag = \"t\")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) }", Fmt::Msgpack),
+            ("#[parso(tag = \"t\")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) }", &JSON),
+            ("#[parso(tag = \"t\")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) }", &MSGPACK),
         ] {
             let got = refusal(src, fmt);
             assert!(got.contains("an `other` that holds the name is read where the tag is text, not an `index`"), "{src}: {got}");
@@ -2165,8 +2284,8 @@ mod tests {
         // A `rest` field is JSON's, MessagePack's, CBOR's and BSON's:
         // `skip_if` beside one is refused where one can stand.
         for (src, fmt, want) in [
-            ("struct S { #[parso(skip_if = f, rest)] a: Rest }", Fmt::Json, "`skip_if` is not said of a `flatten` or `rest` field"),
-            ("struct S { #[parso(with = w, flatten)] a: Flat }", Fmt::Json, "a field is read and written by its `with` module, or flattened into its parent's keys, not both"),
+            ("struct S { #[parso(skip_if = f, rest)] a: Rest }", &JSON, "`skip_if` is not said of a `flatten` or `rest` field"),
+            ("struct S { #[parso(with = w, flatten)] a: Flat }", &JSON, "a field is read and written by its `with` module, or flattened into its parent's keys, not both"),
         ] {
             let got = refusal(src, fmt);
             assert!(got.contains(want), "{src}: {got}");
@@ -2178,59 +2297,59 @@ mod tests {
     /// where the value's fields stand beside the tag.
     #[test]
     fn a_variant_of_an_option_is_written_where_there_is_null() {
-        parsed("enum E { V(Option<u8>) }", Fmt::Msgpack);
-        parsed("#[parso(tag = \"t\")] enum E { V(Option<I>) }", Fmt::Toml);
+        parsed("enum E { V(Option<u8>) }", &MSGPACK);
+        parsed("#[parso(tag = \"t\")] enum E { V(Option<I>) }", &TOML);
     }
 
     /// A type that holds itself beside another field ends where that
     /// field's value is read; a newtype of itself never would.
     #[test]
     fn a_type_holds_itself_beside_another_field() {
-        parsed("struct N { next: Option<Box<N>>, v: u8 }", Fmt::Toml);
-        parsed("struct S(Vec<S>);", Fmt::Toml);
+        parsed("struct N { next: Option<Box<N>>, v: u8 }", &TOML);
+        parsed("struct S(Vec<S>);", &TOML);
     }
 
     /// `ext` is MessagePack's: passed over in `#[parso(...)]` by every
     /// other format, refused in another format's own namespace.
     #[test]
     fn a_key_of_one_format_is_passed_over_by_the_others() {
-        for fmt in [Fmt::Json, Fmt::Toml, Fmt::Cbor, Fmt::Bson, Fmt::Xml, Fmt::Der, Fmt::Proto] {
-            parsed("#[parso(ext = 7)] struct S(Vec<u8>);", fmt);
+        for spec in [&JSON, &TOML, &CBOR, &BSON, &XML, &DER, &PROTO] {
+            parsed("#[parso(ext = 7)] struct S(Vec<u8>);", spec);
         }
         assert_eq!(
-            refusal("#[json(ext = 7)] struct S(Vec<u8>);", Fmt::Json),
+            refusal("#[json(ext = 7)] struct S(Vec<u8>);", &JSON),
             "`ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over"
         );
-        assert!(refusal("struct S { #[parso(ext = 7)] a: u8 }", Fmt::Json).starts_with("`ext` goes on a struct or an enum"));
+        assert!(refusal("struct S { #[parso(ext = 7)] a: u8 }", &JSON).starts_with("`ext` goes on a struct or an enum"));
     }
 
     /// XML, DER and protobuf read few of the shared keys, and refuse
     /// the others where they stand, on a type as on a field.
     #[test]
     fn a_shared_key_a_format_does_not_read_is_refused() {
-        let refused = |src: &str, fmt| match parse(&syn::parse_str(src).unwrap(), fmt, &[], Direction::Read) {
+        let refused = |src: &str, fmt| match parse(&syn::parse_str(src).unwrap(), fmt, Direction::Read) {
             Ok(_) => panic!("accepted: {src}"),
             Err(e) => e.to_string(),
         };
         for (src, fmt, want) in [
-            ("#[parso(transparent)] struct S(u64);", Fmt::Der, "`transparent` is not read from DER: a field is under its own tag"),
-            ("#[parso(rename_all = \"camelCase\")] struct S { a_b: u8 }", Fmt::Proto, "`rename_all` is not read from protobuf"),
-            ("#[parso(deny_unknown)] struct S { a: u8 }", Fmt::Der, "`deny_unknown` is not read from DER"),
-            ("#[parso(tag = \"t\")] enum E { A }", Fmt::Xml, "`tag` is not read from XML; `deny_unknown`, `rename_all` and `ns` are"),
-            ("struct S { #[parso(alias = \"b\")] a: u8 }", Fmt::Xml, "`alias` is not read from XML: a field is named"),
-            ("struct S { #[parso(name = \"b\")] a: u8 }", Fmt::Der, "`name` is not read from DER"),
-            ("enum E { #[parso(index = 1)] A }", Fmt::Json, "in JSON a variant's `index` is the value of its `tag`"),
-            ("enum E { #[bson(index = 1)] A }", Fmt::Bson, "`index` is not read from BSON: a variant is named by an integer"),
-            ("struct S { #[parso(bytes)] a: Vec<u8> }", Fmt::Json, "`bytes` is not read from JSON, which has no byte string"),
-            ("struct S { #[toml(bytes)] a: Vec<u8> }", Fmt::Toml, "`bytes` is not read from TOML, which has no byte string"),
-            ("#[parso(untagged)] enum E { A(u8), B(String), C(u8) }", Fmt::Msgpack, "untagged variant `C` is unreachable: it holds what `A` holds"),
-            ("#[parso(untagged)] enum E { A { x: u8, #[parso(skip)] y: u8 }, B { x: u8 } }", Fmt::Bson, "untagged variant `B` is unreachable"),
-            ("#[parso(untagged)] enum E { A, B }", Fmt::Toml, "untagged variant `B` is unreachable"),
+            ("#[parso(transparent)] struct S(u64);", &DER, "`transparent` is not read from DER: a field is under its own tag"),
+            ("#[parso(rename_all = \"camelCase\")] struct S { a_b: u8 }", &PROTO, "`rename_all` is not read from protobuf"),
+            ("#[parso(deny_unknown)] struct S { a: u8 }", &DER, "`deny_unknown` is not read from DER"),
+            ("#[parso(tag = \"t\")] enum E { A }", &XML, "`tag` is not read from XML; `deny_unknown`, `rename_all` and `ns` are"),
+            ("struct S { #[parso(alias = \"b\")] a: u8 }", &XML, "`alias` is not read from XML: a field is named"),
+            ("struct S { #[parso(name = \"b\")] a: u8 }", &DER, "`name` is not read from DER"),
+            ("enum E { #[parso(index = 1)] A }", &JSON, "in JSON a variant's `index` is the value of its `tag`"),
+            ("enum E { #[bson(index = 1)] A }", &BSON, "`index` is not read from BSON: a variant is named by an integer"),
+            ("struct S { #[parso(bytes)] a: Vec<u8> }", &JSON, "`bytes` is not read from JSON, which has no byte string"),
+            ("struct S { #[toml(bytes)] a: Vec<u8> }", &TOML, "`bytes` is not read from TOML, which has no byte string"),
+            ("#[parso(untagged)] enum E { A(u8), B(String), C(u8) }", &MSGPACK, "untagged variant `C` is unreachable: it holds what `A` holds"),
+            ("#[parso(untagged)] enum E { A { x: u8, #[parso(skip)] y: u8 }, B { x: u8 } }", &BSON, "untagged variant `B` is unreachable"),
+            ("#[parso(untagged)] enum E { A, B }", &TOML, "untagged variant `B` is unreachable"),
         ] {
             let got = refused(src, fmt);
             assert!(got.starts_with(want), "{src}: {got}");
         }
-        let c = parsed("#[parso(rename_all = \"kebab-case\", deny_unknown)] struct S { a_b: u8 }", Fmt::Xml);
+        let c = parsed("#[parso(rename_all = \"kebab-case\", deny_unknown)] struct S { a_b: u8 }", &XML);
         assert_eq!(c.fields()[0].name, "a-b");
     }
 
@@ -2244,7 +2363,7 @@ mod tests {
     fn the_untagged_pairs_and_where_the_payloads_meet() {
         // Two struct variants that share no key both always have: their
         // objects may be empty, one leaf of two maps.
-        let c = parsed("#[parso(untagged)] enum E { A { a: Option<u8> }, B { b: u8 } }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { A { a: Option<u8> }, B { b: u8 } }", &MSGPACK);
         assert_eq!(c.untagged.len(), 1);
         let p = &c.untagged[0];
         assert!(p.earlier == "A" && p.later == "B", "the pair's variants, in order");
@@ -2254,7 +2373,7 @@ mod tests {
             p.leaves.len()
         );
         // A key both have, as what each holds there.
-        let c = parsed("#[parso(untagged)] enum E { A { a: Option<u8> }, B { a: u8 } }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { A { a: Option<u8> }, B { a: u8 } }", &MSGPACK);
         let leaves = &c.untagged[0].leaves;
         assert!(matches!(&leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key == "a"));
         // A field the later variant does not write is not one of its
@@ -2262,34 +2381,34 @@ mod tests {
         // later's writes leaves no pair at all.
         let c = parsed(
             "#[parso(untagged, deny_unknown)] enum E { A { a: u8 }, B { a: u8, #[parso(skip_write)] b: u8 } }",
-            Fmt::Msgpack,
+            &MSGPACK,
         );
         assert!(!c.untagged.iter().any(|p| p.leaves.is_empty()), "B writes only `a`, which A reads");
-        let c = parsed("#[parso(untagged)] enum E { A { x: u8 }, B { y: u8 } }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { A { x: u8 }, B { y: u8 } }", &MSGPACK);
         assert!(c.untagged.is_empty(), "A requires `x`, which B does not write");
         // The write name, not the read one.
         let c = parsed(
             "#[parso(untagged, rename_all_fields(read = \"lowercase\", write = \"UPPERCASE\"))] enum E { A { x: u8 }, B { x: u8, y: u8 } }",
-            Fmt::Msgpack,
+            &MSGPACK,
         );
         assert!(c.untagged.is_empty(), "B writes `X` and `Y`, and A reads `x`");
         // Values meet as one leaf, or place by place; a `flatten` field
         // leaves the pair undecided; a `skip`ped variant is no pair's.
-        let c = parsed("#[parso(untagged)] enum E { U(u64), F(f64) }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { U(u64), F(f64) }", &MSGPACK);
         assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key.is_empty()));
-        let c = parsed("#[parso(untagged)] enum E { P(u8, bool), Q(u8, i64) }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { P(u8, bool), Q(u8, i64) }", &MSGPACK);
         assert_eq!(c.untagged[0].leaves.len(), 2, "place by place");
-        let c = parsed("#[parso(untagged)] enum E { P(u8, u8), Q(u8) }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { P(u8, u8), Q(u8) }", &MSGPACK);
         assert!(
             matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Array, key)] if key.is_empty()),
             "a value against an array of two: {:?}",
             c.untagged[0].leaves.len()
         );
-        let c = parsed("#[parso(untagged)] enum E { P(u8, u8, u8), Q(u8, i64) }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { P(u8, u8, u8), Q(u8, i64) }", &MSGPACK);
         assert!(c.untagged.is_empty(), "an array of three is never one of two");
-        let c = parsed("#[parso(untagged)] enum E { A { #[parso(flatten)] a: Flat }, B(u8) }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { A { #[parso(flatten)] a: Flat }, B(u8) }", &MSGPACK);
         assert!(c.untagged.len() == 1 && c.untagged[0].leaves.is_empty(), "a flatten field is undecided");
-        let c = parsed("#[parso(untagged)] enum E { A(u8), #[parso(skip)] B(i64), C(String) }", Fmt::Msgpack);
+        let c = parsed("#[parso(untagged)] enum E { A(u8), #[parso(skip)] B(i64), C(String) }", &MSGPACK);
         assert_eq!(c.untagged.len(), 1, "the skipped variant is no pair's");
     }
 
@@ -2299,7 +2418,7 @@ mod tests {
     #[test]
     fn an_enum_s_rename_all_names_its_variants_alone() {
         let names = |src: &str| {
-            let Body::Enum { vars, .. } = parsed(src, Fmt::Json).body else { unreachable!() };
+            let Body::Enum { vars, .. } = parsed(src, &JSON).body else { unreachable!() };
             vars.iter().map(|v| (v.name.clone(), v.shape.fields().iter().map(|f| f.name.clone()).collect())).collect::<Vec<(String, Vec<String>)>>()
         };
         let pair = |v: &str, f: &str| (v.to_string(), vec![f.to_string()]);
@@ -2311,13 +2430,13 @@ mod tests {
             names("#[parso(rename_all_fields = \"kebab-case\")] enum E { ButtonPress { button_id: u8 }, #[parso(rename_all = \"UPPERCASE\")] Key { key_code: u8 } }"),
             [pair("ButtonPress", "button-id"), pair("Key", "KEY_CODE")]
         );
-        assert!(refusal("#[parso(rename_all_fields = \"camelCase\")] struct S { a_b: u8 }", Fmt::Json)
+        assert!(refusal("#[parso(rename_all_fields = \"camelCase\")] struct S { a_b: u8 }", &JSON)
             .starts_with("`tag`, `untagged` and `rename_all_fields` are said of an enum"));
     }
 
     #[test]
     fn another_format_s_namespace_is_not_read() {
-        let c = parsed("struct S { #[xml(nonsense)] #[cbor(key = 1)] a: u8 }", Fmt::Json);
+        let c = parsed("struct S { #[xml(nonsense)] #[cbor(key = 1)] a: u8 }", &JSON);
         assert_eq!(c.fields()[0].name, "a");
     }
 
@@ -2326,6 +2445,91 @@ mod tests {
         for (ty, b) in [("Vec<u8>", true), ("[u8; 4]", true), ("&'a [u8]", true), ("Cow<'a, [u8]>", true), ("Vec<u16>", false), ("String", false)] {
             assert_eq!(is_bytes(&syn::parse_str(ty).unwrap()), b, "{ty}");
         }
+    }
+
+
+    /// The model names no format: every source of the crate, before its
+    /// `#[cfg(test)]` modules, holds no `Fmt::` — a format's derive
+    /// says what its format is in the `Spec` it owns, and the model
+    /// reads only that.
+    #[test]
+    fn the_model_names_no_format() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&src)
+            .expect("the crate's src")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .collect();
+        files.sort();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            // What stands before the first `#[cfg(test)]` is the
+            // crate's own, not its tests'.
+            let before = text.split("#[cfg(test)]").next().unwrap();
+            let said = path.file_name().unwrap().to_string_lossy();
+            assert_eq!(
+                before.matches("Fmt::").count(),
+                0,
+                "{said} names a format the model does not read a `Spec` for",
+            );
+        }
+    }
+
+    /// A format no crate here is, said as a `Spec` alone: the model
+    /// reads the spec's fields and nothing else, so a ninth format —
+    /// no null, its fields by place, no rest — parses and refuses as
+    /// its fields say, with no edit to the model.
+    #[test]
+    fn a_ninth_format_is_its_spec_alone() {
+        const NINTH: Spec = Spec {
+            ns: "yaml",
+            shown: "YAML",
+            null: false,
+            int_keys: false,
+            int_tag: false,
+            sorted_keys: false,
+            bytes: false,
+            keeps_rest: false,
+            nests_on_thread: false,
+            by_name: false,
+            empty_enum: false,
+            own_keys: &[OwnKey { key: "anchor", places: &[Place::Field], valued: false }],
+            refuses: &[(&[Place::Container], &["tag"], ": YAML's variants are told apart by what they hold")],
+            passes: &[("ext", "MessagePack", "msgpack")],
+        };
+        let ninth = |src: &str| parse(&syn::parse_str(src).unwrap(), &NINTH, Direction::Read);
+        // A field by place takes a `default`; a field of the format's
+        // own namespace is said and read; two of one name are the
+        // derive's to tell apart, not the model's, its fields by place.
+        let c = ninth("struct S(#[yaml(anchor)] u8, #[parso(default)] u8);").unwrap();
+        assert_eq!((c.fields()[0].name.as_str(), c.fields()[0].said.has("anchor"), c.fields()[1].default.is_some()), ("0", true, true));
+        ninth("struct S { #[parso(name = \"a\")] x: u8, #[parso(name = \"a\")] y: u8 }").unwrap();
+        // What the spec says the model refuses, in the spec's words.
+        for (src, want) in [
+            ("struct S { #[parso(keep_none)] a: Option<u8> }", "YAML has no null to write a `None` as"),
+            ("struct S { #[parso(rest)] a: Rest }", "YAML keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON"),
+            ("#[parso(tag = \"t\")] enum E { A }", "`tag` is not read from YAML: YAML's variants are told apart by what they hold"),
+            ("enum E {}", "an enum of no variants has no value to read or write"),
+            ("#[parso(rename_all(read = \"camelCase\"))] struct S { a_b: u8 }", "YAML reads and writes one name"),
+        ] {
+            let got = match ninth(src) {
+                Ok(_) => panic!("accepted: {src}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(got.contains(want), "{src}: {got}");
+        }
+        // What another format alone owns: passed over where shared,
+        // refused where this format's own.
+        ninth("#[parso(ext = 7)] struct S(Vec<u8>);").unwrap();
+        let got = match ninth("#[yaml(ext = 7)] struct S(Vec<u8>);") {
+            Ok(_) => panic!("accepted"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(
+            got,
+            "`ext` is MessagePack's alone; `#[yaml(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over"
+        );
     }
 
 }

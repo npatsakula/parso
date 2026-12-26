@@ -8,7 +8,7 @@
 //! body, so the braces and commas are written in one place.
 
 use parso_derive::emit;
-use parso_derive::model::{self, Body, Container, Direction, Field, Fmt, Layout, Shape as MShape, Tagging, Var};
+use parso_derive::model::{self, Body, Container, Direction, Field, Layout, Shape as MShape, Tagging, Var};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -221,7 +221,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let c = match model::parse(&input, Fmt::Json, &[], Direction::Write) {
+    let c = match model::parse(&input, &crate::SPEC, Direction::Write) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
     };
@@ -735,12 +735,12 @@ fn enum_body(
 #[cfg(test)]
 mod keys_tests {
     use super::expand_container;
-    use parso_derive::model::{self, Fmt};
+    use parso_derive::model::{self};
     use quote::quote;
 
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Write) {
+        let c = match model::parse(&input, &crate::SPEC, model::Direction::Write) {
             Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };

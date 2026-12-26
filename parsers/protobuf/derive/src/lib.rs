@@ -16,19 +16,58 @@
 //! whose variants hold a value each is a `oneof`, every variant under
 //! its `#[proto(key = n)]`.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Direction, Fmt, Keys, OwnKey, Place as MPlace, Value};
+use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place as MPlace, Spec, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields};
 
-/// What protobuf reads in its own namespace: a field under `oneof`,
-/// and a `oneof` variant's number, `key`, as a field's.
-const OWN: &[OwnKey] = &[
-    OwnKey { key: "oneof", places: &[MPlace::Field], valued: false },
-    OwnKey { key: "unpacked", places: &[MPlace::Field], valued: false },
-    OwnKey { key: "key", places: &[MPlace::Variant], valued: true },
-];
+/// Protobuf, as its derive says it: every question the model asks of
+/// the format answered here, so that the model names no format by
+/// name. Its fields by place, an enum of no variants accepted — the
+/// format has an empty one — and a write that cannot fail.
+const SPEC: Spec = Spec {
+    ns: "proto",
+    shown: "protobuf",
+    null: false,
+    int_keys: true,
+    int_tag: false,
+    sorted_keys: false,
+    bytes: false,
+    keeps_rest: false,
+    nests_on_thread: false,
+    by_name: false,
+    empty_enum: true,
+    // What protobuf reads in its own namespace: a field under `oneof`,
+    // and a `oneof` variant's number, `key`, as a field's.
+    own_keys: &[
+        OwnKey { key: "oneof", places: &[MPlace::Field], valued: false },
+        OwnKey { key: "unpacked", places: &[MPlace::Field], valued: false },
+        OwnKey { key: "key", places: &[MPlace::Variant], valued: true },
+    ],
+    // Of the shared namespace, `key` on a field alone: every other
+    // key, where it may stand, refused.
+    refuses: &[
+        (
+            &[MPlace::Container],
+            &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"],
+            ": a field is numbered, `key = n`, a `oneof`, or `unpacked`",
+        ),
+        (
+            &[MPlace::Field],
+            &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "with", "validate", "flatten", "prefix", "rest", "bytes"],
+            ": a field is numbered, `key = n`, a `oneof`, or `unpacked`",
+        ),
+        (
+            &[MPlace::Variant],
+            &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"],
+            ": a field is numbered, `key = n`, a `oneof`, or `unpacked`",
+        ),
+    ],
+    // `ext = N` is MessagePack's alone: passed over where
+    // `#[parso(...)]` says it, refused here.
+    passes: &[("ext", "MessagePack", "msgpack")],
+};
 
 /// What a field or a variant says in protobuf's terms.
 struct Said {
@@ -533,7 +572,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
 /// The type read off `input` for protobuf, every attribute parsed, in
 /// one direction.
 fn parse(input: TokenStream2, dir: Direction) -> syn::Result<Container> {
-    model::parse(&syn::parse2(input)?, Fmt::Proto, OWN, dir)
+    model::parse(&syn::parse2(input)?, &SPEC, dir)
 }
 
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {

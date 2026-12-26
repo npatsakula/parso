@@ -8,7 +8,7 @@
 //! `const _` block (serde's hygiene pattern); paths are absolute,
 //! `::parso_xml::` or `::parso::xml::` through the facade, or the type's own `#[xml(crate = path)]`.
 
-use parso_derive::model::{self, Body, Direction, Fmt, OwnKey, Place, Shape, Value, Var, inside};
+use parso_derive::model::{self, Body, Direction, Shape, Value, Var, inside};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -53,13 +53,6 @@ fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Result<TokenS
     }
 }
 
-/// The keys of `#[xml(...)]` that are XML's alone.
-const OWN: &[OwnKey] = &[
-    OwnKey { key: "attr", places: &[Place::Field], valued: false },
-    OwnKey { key: "text", places: &[Place::Field], valued: false },
-    OwnKey { key: "ns", places: &[Place::Container], valued: true },
-];
-
 /// The type as the model reads it for XML, with what its container says
 /// beside: `deny_unknown`, where it is said, and the namespace its
 /// element is in.
@@ -70,7 +63,7 @@ pub(crate) struct Container {
 }
 
 pub(crate) fn container(input: &DeriveInput, dir: Direction) -> syn::Result<Container> {
-    let model = model::parse(input, Fmt::Xml, OWN, dir)?;
+    let model = model::parse(input, &crate::SPEC, dir)?;
     let deny = model.said.get("deny_unknown").map(|s| s.span);
     let ns = match model.said.get("ns") {
         None => None,

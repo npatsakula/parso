@@ -25,17 +25,37 @@
 //! A format's derive crate is then its emission and little else:
 //!
 //! ```
-//! use parso_derive::model::{self, Direction, Fmt};
+//! use parso_derive::model::{self, Direction, Spec};
 //! use quote::quote;
 //!
-//! // What `#[proc_macro_derive(ReadIni, attributes(parso, toml))]`
-//! // would call with its input, a format reusing TOML's namespace.
+//! // The format, said as its derive owns it: what the model asks of
+//! // it, answered here, so that the model names no format by name —
+//! // a format no crate here is, one of its own. What
+//! // `#[proc_macro_derive(ReadIni, attributes(parso, ini))]` would
+//! // call with its input.
+//! const INI: Spec = Spec {
+//!     ns: "ini",
+//!     shown: "INI",
+//!     null: false,
+//!     int_keys: false,
+//!     int_tag: false,
+//!     sorted_keys: false,
+//!     bytes: false,
+//!     keeps_rest: false,
+//!     nests_on_thread: false,
+//!     by_name: true,
+//!     empty_enum: false,
+//!     own_keys: &[],
+//!     refuses: &[],
+//!     passes: &[],
+//! };
+//!
 //! fn expand(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
 //!     let input: syn::DeriveInput = match syn::parse2(input) {
 //!         Ok(input) => input,
 //!         Err(e) => return e.to_compile_error(),
 //!     };
-//!     let c = match model::parse(&input, Fmt::Toml, &[], Direction::Read) {
+//!     let c = match model::parse(&input, &INI, Direction::Read) {
 //!         Ok(c) => c,
 //!         Err(e) => return e.to_compile_error(),
 //!     };
@@ -52,7 +72,7 @@
 //!
 //! let out = expand(quote! {
 //!     #[parso(rename_all = "kebab-case")]
-//!     struct Server { listen_on: String, #[toml(name = "max")] max_clients: u32 }
+//!     struct Server { listen_on: String, #[ini(name = "max")] max_clients: u32 }
 //! });
 //! let out = out.to_string();
 //! assert!(out.contains("\"listen-on\"") && out.contains("\"max\""));
