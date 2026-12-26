@@ -5,7 +5,7 @@ parso-http/src/grammar.rs 0 parser! 125723 bytes 7fc7fdc6635cf201
 parso-http/src/grammar.rs 1 parser! 140974 bytes 6faa6d71cc638953
 parso-http/src/grammar.rs 2 parser! 153264 bytes 0f80cd5baaf4975d
 parso-http/src/grammar.rs 3 parser! 125917 bytes 0dec69effe3394b0
-parso-json/src/grammar.rs 0 lexer! 81965 bytes f268e16460fd344d
+parso-json/src/grammar.rs 0 lexer! 81959 bytes 743eb8a420e0129d
 parso-json/src/grammar.rs 1 grammar! 162048 bytes 0f3c5e602aa2e285
 parso-json/src/jsonc.rs 0 lexer! 108753 bytes 01d612519dd5baba
 parso-msgpack/src/grammar.rs 0 parser! 693817 bytes 501b39f2a85e1ac3
