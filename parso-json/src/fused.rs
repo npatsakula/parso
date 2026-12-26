@@ -22,10 +22,12 @@ use crate::jsontok::JsonTok as Sc;
 /// The path stack the walk maintains: per-container frames (keys and
 /// array indices), pushed and popped as the walk opens them — cheaper
 /// than the batch sources' reconstruct-on-error walk, and sound
-/// because the walk knows its frames as it goes.
+/// because the walk knows its frames as it goes. Keys are the
+/// lowering's field-name literals (`&'static str`), so maintaining
+/// the path allocates nothing per field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub key: String,
+    pub key: &'static str,
     pub index: Option<usize>,
 }
 
@@ -67,7 +69,9 @@ impl<'i> FusedCursor<'i> {
 
     /// Scans the next token from the cursor: first-kind dispatch,
     /// then the token's DFA to longest accepting. Advances the
-    /// cursor past it.
+    /// cursor past it. Inlined into the walk's pulls (the compiled
+    /// scan rides inside).
+    #[inline]
     pub fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
         if let Some(t) = self.pending.take() {
             return Ok(Some(t));
@@ -103,7 +107,7 @@ impl<'i> FusedCursor<'i> {
     }
 
     /// Container bookkeeping (a frame per container, not per token).
-    pub fn enter(&mut self, key: &str) -> Result<(), Error> {
+    pub fn enter(&mut self, key: &'static str) -> Result<(), Error> {
         self.depth += 1;
         if self.depth > self.max_depth {
             return Err(Error::syntax(
@@ -112,7 +116,7 @@ impl<'i> FusedCursor<'i> {
             ));
         }
         self.frames.push(Frame {
-            key: key.to_string(),
+            key,
             index: None,
         });
         Ok(())
@@ -223,6 +227,7 @@ impl<'i> FusedSource<'i> {
 }
 
 impl<'a> JsonSource<'a> for FusedSource<'a> {
+    #[inline]
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
         self.cursor.next_token()
     }
@@ -252,9 +257,9 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         self.cursor.pos = i;
         self.cursor.pending = None;
     }
-    fn push_frame(&mut self, key: &str) {
+    fn push_frame(&mut self, key: &'static str) {
         self.cursor.frames.push(Frame {
-            key: key.to_string(),
+            key,
             index: None,
         });
         self.cursor.depth += 1;
@@ -263,9 +268,9 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         self.cursor.frames.pop();
         self.cursor.depth -= 1;
     }
-    fn set_frame_key(&mut self, key: &str) {
+    fn set_frame_key(&mut self, key: &'static str) {
         if let Some(last) = self.cursor.frames.last_mut() {
-            last.key = key.to_string();
+            last.key = key;
         }
     }
     fn bump_frame(&mut self) {
@@ -279,7 +284,7 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         self.cursor
             .frames
             .iter()
-            .map(|f| (f.key.clone(), f.index))
+            .map(|f| (f.key.to_string(), f.index))
             .collect()
     }
 }

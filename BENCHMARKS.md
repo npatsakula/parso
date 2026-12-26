@@ -615,3 +615,32 @@ measurably (json/xml touch-rebuild mins unchanged within noise); if it
 ever does, hoisting the tables to module scope shared by both fns is
 the lever — deliberately not taken now to keep the batch emission
 byte-identical.
+
+### PB3, first cuts: the profile-verified trims (2026-11-01)
+
+The gperftools hook (`--profile-time`, the criterion Profiler impl) on
+fused-native + parso-native, plus `nm`/objdump on the bench binary:
+
+- **Frame keys were `String`**: the derive passes `&'static str`
+  literals, the trait boundary erased it (`set_frame_key(&str)`), and
+  FusedSource re-allocated per field hit — ~50k allocs on the bench
+  doc, fused-only. `Frame.key` is `&'static str` now; the maintained
+  path allocates nothing (the trait hooks take `&'static str` — every
+  call site is a literal by construction).
+- **`pull_value` was an outlined frame** (10% flat): #[inline] + the
+  EOF error split cold; `pull_opt`, the FusedSource adapter and
+  `FusedCursor::next_token` marked inline too.
+
+Receipts (idle machine, same session): fused-native 4.81 → 3.83 →
+**3.75 ms** (−22%), parso-native 3.53 → **3.00/3.04 ms** (−15%, the
+inline chain serves both pairings), fused-tokens 1.364 → **0.977 ms**
+(−27%), parso-native-cow → 2.63 ms, parso-reader 1.469–1.51 ms (the
+floor, unmoved beyond noise/layout). After the cuts the profile's
+allocation cluster fell from ~13% to ~4% and the remaining flat mass
+is the walk protocol itself: `Try::branch` 27.5% + the derive body
+24% + the pull chain ~10%.
+
+**The 8% gate fails honestly**: fused 3.75 vs the reader's 1.47.
+objdump shows why analytically — see the next entry (the ABI of a
+pull). PB4 (the read() switch) stays blocked until the protocol rung
+lands.

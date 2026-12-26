@@ -49,10 +49,13 @@ pub trait JsonSource<'i> {
         Vec::new()
     }
     // --- frame hooks (the fused walk's maintained path; batch
-    // sources reconstruct instead and take the no-ops) ---
-    fn push_frame(&mut self, _key: &str) {}
+    // sources reconstruct instead and take the no-ops). The keys are
+    // `&'static str` by construction — the lowering's every call site
+    // is a field-name literal — so the maintained path is
+    // allocation-free. ---
+    fn push_frame(&mut self, _key: &'static str) {}
     fn pop_frame(&mut self) {}
-    fn set_frame_key(&mut self, _key: &str) {}
+    fn set_frame_key(&mut self, _key: &'static str) {}
     fn bump_frame(&mut self) {}
 }
 
@@ -635,14 +638,22 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         T::read(self)
     }
 
-    /// Pulls one token for a scalar read — consumed on success.
+    /// Pulls one token for a scalar read — consumed on success. The
+    /// hot body is the pending check + one source pull; the EOF error
+    /// is split cold so this inlines into the walk (the profiler
+    /// caught the outlined frame costing 10% of the fused read).
+    #[inline]
     pub fn pull_value(&mut self) -> Result<Spanned, Error> {
-        match self.pull_opt()? {
-            Some(t) => Ok(t),
-            None => Err(
-                self.error_here("expected a value, found end of input")
-            ),
+        match self.pull_opt() {
+            Ok(Some(t)) => Ok(t),
+            Ok(None) => Err(self.value_eof_err()),
+            Err(e) => Err(e),
         }
+    }
+
+    #[cold]
+    fn value_eof_err(&self) -> Error {
+        self.error_here("expected a value, found end of input")
     }
 
     /// Peeks the next token's kind and span WITHOUT consuming it.
