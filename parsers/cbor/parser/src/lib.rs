@@ -128,7 +128,7 @@
 struct Readme;
 
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_record_derive::{ReadCbor, WriteCbor};
+pub use parso_keyed_derive::{ReadCbor, WriteCbor};
 pub use parso_format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
 pub use parso_format::{As, ByFromStr, Got, Parsed, ReadAs, Text, TextAdapter, TextAt, WriteAs};
 #[cfg(feature = "serde")]

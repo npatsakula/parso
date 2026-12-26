@@ -115,7 +115,7 @@ pub use parso_format::{Format, Key, Record, Limits, Read, Spanned, Write};
 pub use parso_format::{As, ByFromStr, Got, Parsed, ReadAs, Text, TextAdapter, TextAt, WriteAs};
 #[cfg(feature = "serde")]
 pub use parso_format::serde::{Content, Dynamic, Serde, from_content, to_content};
-pub use parso_record_derive::{ReadToml, WriteToml};
+pub use parso_keyed_derive::{ReadToml, WriteToml};
 pub use read::{read, read_with, Document};
 pub use reader::{Items, Reader};
 pub use value::Value;

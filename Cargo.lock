@@ -1178,8 +1178,8 @@ dependencies = [
  "parso-core",
  "parso-format",
  "parso-json",
+ "parso-keyed-derive",
  "parso-macros",
- "parso-record-derive",
  "proptest",
  "serde",
  "serde_json",
@@ -1192,8 +1192,8 @@ dependencies = [
  "ciborium",
  "parso-core",
  "parso-format",
+ "parso-keyed-derive",
  "parso-macros",
- "parso-record-derive",
  "proptest",
  "serde",
 ]
@@ -1336,6 +1336,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-keyed-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+ "parso-derive",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "parso-macros"
 version = "0.1.0"
 dependencies = [
@@ -1354,8 +1365,8 @@ version = "0.1.0"
 dependencies = [
  "parso-core",
  "parso-format",
+ "parso-keyed-derive",
  "parso-macros",
- "parso-record-derive",
  "proptest",
  "rmp-serde",
  "rmpv",
@@ -1456,23 +1467,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "parso-record-derive"
-version = "0.1.0"
-dependencies = [
- "parso-derive",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "parso-toml"
 version = "0.1.0"
 dependencies = [
  "parso-core",
  "parso-format",
+ "parso-keyed-derive",
  "parso-macros",
- "parso-record-derive",
  "proptest",
  "serde",
  "serde_json",

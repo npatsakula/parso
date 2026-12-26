@@ -7,7 +7,7 @@ edition = "2024"
 parso-core = { path = "../../../core/core", version = "0.1.0" }
 parso-format = { path = "../../../core/format", version = "0.1.0" }
 parso-macros = { path = "../../../core/macros", version = "0.1.0" }
-parso-record-derive = { path = "../../../core/record-derive", version = "0.1.0" }
+parso-keyed-derive = { path = "../../../core/keyed-derive", version = "0.1.0" }
 
 [features]
 # The serde bridge: `Dynamic` for MessagePack in `value.rs`, which

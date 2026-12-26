@@ -97,7 +97,6 @@ pub mod emit;
 pub mod fields;
 pub mod model;
 pub mod names;
-pub mod record;
 pub mod untagged;
 
 use proc_macro2::{TokenStream, TokenTree};

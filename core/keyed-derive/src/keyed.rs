@@ -1,6 +1,6 @@
 //! A derive for a format whose structs are maps or arrays: what
 //! `#[derive(ReadMsgpack)]`, `ReadCbor`, `ReadBson` and `ReadToml` are,
-//! and their `Write` twins. The attributes are [`crate::model`]'s.
+//! and their `Write` twins. The attributes are [`parso_derive::model`]'s.
 //!
 //! A struct of named fields is written as a map from its fields' names
 //! (or integer `key`s) to their values, or under `array` as an array of
@@ -20,7 +20,7 @@
 //! the key loop of a struct it is flattened into offers it each key its
 //! own fields do not take, one at a time, the value read where it
 //! stands, and writes its pairs into its own map. Nothing is buffered.
-//! Both are [`crate::fields`]'s, emitted once for this derive and JSON's.
+//! Both are [`parso_derive::fields`]'s, emitted once for this derive and JSON's.
 //!
 //! A tuple struct of one field is that field's value, of more an array
 //! of them, a unit struct the format's null; `transparent` makes a
@@ -67,9 +67,9 @@
 //! what becomes of every other key — and the record is walked again
 //! from its start for the variant's fields.
 
-use crate::emit;
-use crate::fields::{self, Dialect, Pending};
-use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Shape, Spec, Tagging, Var, Via};
+use parso_derive::emit;
+use parso_derive::fields::{self, Dialect, Pending};
+use parso_derive::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Shape, Spec, Tagging, Var, Via};
 use parso_core::re::Re;
 use parso_core::LangTables;
 use proc_macro2::{Literal, TokenStream as TokenStream2};
@@ -133,12 +133,12 @@ pub type Before = fn(&Container, &Format) -> syn::Result<Option<TokenStream2>>;
 /// `#[derive(Read…)]` of `format` whole, the error beside a stand-in
 /// where it refuses the type; [`Before`] asked first.
 pub fn derive_read(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
-    crate::with_stand_in(input, |input| expand_read(input, format, before), |input| read_stand_in(input, format))
+    parso_derive::with_stand_in(input, |input| expand_read(input, format, before), |input| read_stand_in(input, format))
 }
 
 /// `#[derive(Write…)]` of `format` whole, as [`derive_read`].
 pub fn derive_write(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
-    crate::with_stand_in(input, |input| expand_write(input, format, before), |input| write_stand_in(input, format))
+    parso_derive::with_stand_in(input, |input| expand_write(input, format, before), |input| write_stand_in(input, format))
 }
 
 fn parse(input: TokenStream2, format: &Format, dir: Direction) -> syn::Result<Container> {
@@ -1584,15 +1584,15 @@ pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
 }
 
 /// What a refused `Read` derive still implements, by a body never
-/// reached: for [`crate::with_stand_in`].
+/// reached: for [`parso_derive::with_stand_in`].
 pub fn read_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
-    crate::read_stand_in(input, &format.krate, format.name)
+    parso_derive::read_stand_in(input, &format.krate, format.name)
 }
 
 /// [`read_stand_in`] for the `Write` derive.
 pub fn write_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
     let krate = &format.krate;
-    crate::write_stand_in(input, krate, format.name, format.out(), quote! { #krate::Error })
+    parso_derive::write_stand_in(input, krate, format.name, format.out(), quote! { #krate::Error })
 }
 
 #[cfg(test)]
@@ -1600,7 +1600,7 @@ mod tests {
     use super::*;
 
     fn msgpack() -> Format {
-        Format { package: "parso-msgpack", module: "msgpack", krate: quote! { ::parso_msgpack }, name: "Msgpack", spec: &model::fixtures::MSGPACK }
+        Format { package: "parso-msgpack", module: "msgpack", krate: quote! { ::parso_msgpack }, name: "Msgpack", spec: &crate::MSGPACK }
     }
 
     /// No [`Before`]: the record's emission alone, what every format's
@@ -1627,10 +1627,10 @@ mod tests {
     /// the digest per derive of each.
     fn formats() -> Vec<Format> {
         [
-            ("parso-msgpack", "msgpack", "Msgpack", &model::fixtures::MSGPACK),
-            ("parso-cbor", "cbor", "Cbor", &model::fixtures::CBOR),
-            ("parso-bson", "bson", "Bson", &model::fixtures::BSON),
-            ("parso-toml", "toml", "Toml", &model::fixtures::TOML),
+            ("parso-msgpack", "msgpack", "Msgpack", &crate::MSGPACK),
+            ("parso-cbor", "cbor", "Cbor", &crate::CBOR),
+            ("parso-bson", "bson", "Bson", &crate::BSON),
+            ("parso-toml", "toml", "Toml", &crate::TOML),
         ]
         .into_iter()
         .map(|(package, module, name, spec)| Format {

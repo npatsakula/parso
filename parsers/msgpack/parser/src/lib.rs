@@ -96,7 +96,7 @@ pub use parso_format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw,
 pub use parso_format::{As, ByFromStr, Got, Parsed, ReadAs, Text, TextAdapter, TextAt, WriteAs};
 #[cfg(feature = "serde")]
 pub use parso_format::serde::{Content, Dynamic, Serde, from_content, to_content};
-pub use parso_record_derive::{ReadMsgpack, WriteMsgpack};
+pub use parso_keyed_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Ends, Prefix};
 
