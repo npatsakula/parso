@@ -899,3 +899,18 @@ handle's `Vec<Spanned>` mapping (kind + span construction per token)
 the raw module call skips. The runtime engine remains core's product
 for non-macro users and the emitted-vs-runtime differentials' other
 half.
+
+## Enum dispatch in the xml walks (2026-11-03)
+
+The cursor and the streaming walk now dispatch on the emitted kind
+ENUM (`kind_of` + thirteen named arms) instead of usize `K_*` aliases.
+The perf bar: measured **neutral within the day's noise** — three A/B
+pairs, one with a baseline contaminated by concurrent compiles (the
+recorded lesson, caught by the quick-xml control), two on a machine
+that drifted ±5-10% mid-day (the control moved −7.6%/+4.5% across
+them, dom bounds ±10%); no group shows a consistent directional move
+beyond the control's wander, and the morning idle snapshot's
+absolutes (events 5.78 ms, typed 6.85) overlap the post-change ones
+(5.73–6.05, 6.83–7.15). The mechanism predicts it: the usize→enum
+translation folds into the same jump table. The bar was "no walk
+regression" — cleared.

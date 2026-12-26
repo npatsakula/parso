@@ -105,7 +105,6 @@
 use parso_core::cfg::Ast;
 use parso_core::cfg::Grammar;
 use parso_core::cfg::Tok;
-use parso_core::lex::ByteLexer;
 use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
 use parso_core::lex::Spanned;
@@ -149,23 +148,6 @@ lexer! {
         PI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
     }
 }
-
-// Token-kind indices: the emitted ABI (xmllex's named consts, rung
-// 1) — patterns need const paths so the cast lives in each item;
-// the declaration order is pinned by the differential suites.
-pub const K_WORD: usize = xmllex::K_Word as usize;
-pub const K_ENTITY: usize = xmllex::K_Entity as usize;
-pub const K_EQ: usize = xmllex::K_Eq as usize;
-pub const K_SLASH: usize = xmllex::K_Slash as usize;
-pub const K_LT: usize = xmllex::K_Lt as usize;
-pub const K_LTSLASH: usize = xmllex::K_LtSlash as usize;
-pub const K_GT: usize = xmllex::K_Gt as usize;
-pub const K_SLASHGT: usize = xmllex::K_SlashGt as usize;
-pub const K_ATTRDQ: usize = xmllex::K_AttrDq as usize;
-pub const K_ATTRSQ: usize = xmllex::K_AttrSq as usize;
-pub const K_COMMENT: usize = xmllex::K_Comment as usize;
-pub const K_CDATA: usize = xmllex::K_Cdata as usize;
-pub const K_PI: usize = xmllex::K_PI as usize;
 
 /// The characters excluded from `Word` — tag punctuation (`<`, `>`,
 /// `/` — a Word containing `/` would eat the `/>` of a self-closing

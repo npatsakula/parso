@@ -11,10 +11,9 @@ use parso_core::lex::Spanned;
 use parso_core::source::TokSource;
 
 use crate::source::{BatchSource, ScanTokSource};
-use crate::{
-    DEFAULT_MAX_DEPTH, Error, Result, K_ATTRDQ, K_ATTRSQ, K_CDATA, K_COMMENT,
-    K_ENTITY, K_EQ, K_GT, K_LT, K_LTSLASH, K_PI, K_SLASH, K_SLASHGT, K_WORD,
-};
+use crate::xmllex::kind_of;
+use crate::xmllex::XmlLex as K;
+use crate::{DEFAULT_MAX_DEPTH, Error, Result};
 
 /// The streaming event walk over one document, no handle needed — the
 /// batch producer is the compile-time emitted scanner, so the free
@@ -278,14 +277,20 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             Some(s) => s,
             None => return self.at_eof(),
         };
-        match span.kind {
-            K_LT => self.start_tag(span),
-            K_LTSLASH => self.end_tag(span),
-            K_WORD | K_ENTITY | K_EQ | K_SLASH => self.text_run(span),
-            K_COMMENT => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
-            K_CDATA => self.cdata(span),
-            K_PI => self.pi(span),
-            _ => Err(self.out_of_place(span)),
+        match kind_of(span.kind) {
+            K::Lt => self.start_tag(span),
+            K::LtSlash => self.end_tag(span),
+            K::Word | K::Entity | K::Eq | K::Slash => self.text_run(span),
+            K::Comment => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
+            K::Cdata => self.cdata(span),
+            K::PI => self.pi(span),
+            // The four that never open an event: a `>` or `/>` with no
+            // open tag, a quoted value outside an attribute. Named —
+            // a lexer-grown token lands here only after this match
+            // grew its arm (a decision, never a silent fall-through).
+            K::Gt | K::SlashGt | K::AttrDq | K::AttrSq => {
+                Err(self.out_of_place(span))
+            }
         }
     }
 
@@ -332,9 +337,9 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         Ok(None)
     }
 
-    fn expect(&mut self, kind: usize, what: &str) -> Result<Spanned, Error> {
+    fn expect(&mut self, kind: K, what: &str) -> Result<Spanned, Error> {
         match self.next_token()? {
-            Some(s) if s.kind == kind => Ok(s),
+            Some(s) if kind_of(s.kind) == kind => Ok(s),
             Some(s) => Err(Error::syntax(s.start, format!("expected {what}, {}", self.found(s)))),
             None => Err(Error::syntax(
                 self.input.len(),
@@ -350,7 +355,7 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 "content after the document element",
             ));
         }
-        let name_span = self.expect(K_WORD, "a name")?;
+        let name_span = self.expect(K::Word, "a name")?;
         let name = self.text(name_span);
         let mut attrs: Vec<Attr<'a>> = Vec::new();
         let self_closing;
@@ -364,16 +369,16 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                     ))
                 }
             };
-            match s.kind {
-                K_GT => {
+            match kind_of(s.kind) {
+                K::Gt => {
                     self_closing = false;
                     break;
                 }
-                K_SLASHGT => {
+                K::SlashGt => {
                     self_closing = true;
                     break;
                 }
-                K_WORD => {
+                K::Word => {
                     let attr_name = self.text(s);
                     if attrs.iter().any(|a| a.name == attr_name) {
                         return Err(Error::syntax(
@@ -381,9 +386,16 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                             format!("duplicate attribute `{attr_name}`"),
                         ));
                     }
-                    self.expect(K_EQ, "'=' after an attribute name")?;
+                    self.expect(K::Eq, "'=' after an attribute name")?;
                     let value = match self.next_token()? {
-                        Some(v) if v.kind == K_ATTRDQ || v.kind == K_ATTRSQ => v,
+                        Some(v)
+                            if matches!(
+                                kind_of(v.kind),
+                                K::AttrDq | K::AttrSq
+                            ) =>
+                        {
+                            v
+                        }
                         Some(v) => {
                             return Err(Error::syntax(
                                 v.start,
@@ -428,9 +440,9 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             };
             return Err(Error::syntax(span.start, what));
         }
-        let name_span = self.expect(K_WORD, "a name")?;
+        let name_span = self.expect(K::Word, "a name")?;
         let name = self.text(name_span);
-        self.expect(K_GT, "'>'")?;
+        self.expect(K::Gt, "'>'")?;
         let (open, _) = self.stack.pop().expect("stack is nonempty");
         self.depth -= 1;
         if open != name {
@@ -476,17 +488,20 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         // probe walking past a leading entity and swallowing it raw
         // into the "prefix" (an entity-first run rendered with its
         // first entity raw and the rest decoded).
-        let mut verbatim = first.kind != K_ENTITY;
+        let mut verbatim = kind_of(first.kind) != K::Entity;
         let mut have_prefix = false;
         if verbatim {
             'probe: loop {
                 let Some(s) = self.peek()? else {
                     break 'probe; // batch end: run over — borrow ok
                 };
-                if !matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) {
+                if !matches!(
+                    kind_of(s.kind),
+                    K::Word | K::Entity | K::Eq | K::Slash
+                ) {
                     break 'probe; // markup: run over — borrow ok
                 }
-                if s.kind == K_ENTITY {
+                if kind_of(s.kind) == K::Entity {
                     verbatim = false; // decodes: the slice would be raw
                     break 'probe;
                 }
@@ -542,8 +557,8 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                     Acc::Built(s) => s.push(' '),
                 }
             }
-            match span.kind {
-                K_WORD => {
+            match kind_of(span.kind) {
+                K::Word => {
                     let t = self.text(span);
                     match acc {
                         Acc::None => acc = Acc::Word(t),
@@ -553,7 +568,7 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                         Acc::Built(ref mut s) => s.push_str(t),
                     }
                 }
-                K_ENTITY => {
+                K::Entity => {
                     let c = expand_entity(self.text(span), span.start)?;
                     match acc {
                         Acc::None => acc = Acc::Built(c.to_string()),
@@ -568,7 +583,11 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
                 }
                 // Eq and the bare Slash: one character of text each.
                 _ => {
-                    let c = if span.kind == K_EQ { '=' } else { '/' };
+                    let c = if kind_of(span.kind) == K::Eq {
+                        '='
+                    } else {
+                        '/'
+                    };
                     match acc {
                         Acc::None => acc = Acc::Built(c.to_string()),
                         Acc::Word(w) => {
@@ -586,7 +605,12 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
             // a peeked non-run span stays buffered for the next
             // event's pull.
             match self.peek()? {
-                Some(s) if matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) => {
+                Some(s)
+                    if matches!(
+                        kind_of(s.kind),
+                        K::Word | K::Entity | K::Eq | K::Slash
+                    ) =>
+                {
                     span = s;
                     self.consume();
                 }

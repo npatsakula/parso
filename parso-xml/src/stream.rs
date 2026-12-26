@@ -20,10 +20,8 @@ use crate::{Attr, Error, Event, Xml};
 use parso_core::lex::{ByteLexer, Step};
 use std::borrow::Cow;
 
-use crate::{
-    K_ATTRDQ, K_ATTRSQ, K_CDATA, K_COMMENT, K_ENTITY, K_EQ, K_GT, K_LT,
-    K_LTSLASH, K_PI, K_SLASH, K_SLASHGT, K_WORD,
-};
+use crate::xmllex::kind_of;
+use crate::xmllex::XmlLex as K;
 
 /// One streaming event pull: an event borrowing the window, the
 /// protocol's carry request, or the end of the stream.
@@ -155,17 +153,17 @@ impl StreamEvents {
             }
             Err(h) => return Err(h),
         };
-        match first.kind {
-            K_LT => self.start_tag(first, window, base, last),
-            K_LTSLASH => self.end_tag(first, window, base, last),
-            K_WORD | K_ENTITY | K_EQ | K_SLASH => {
+        match kind_of(first.kind) {
+            K::Lt => self.start_tag(first, window, base, last),
+            K::LtSlash => self.end_tag(first, window, base, last),
+            K::Word | K::Entity | K::Eq | K::Slash => {
                 self.text_run(first, window, base, last)
             }
-            K_COMMENT => {
+            K::Comment => {
                 let body = wstr(window, base, first.start + 4, first.end - 3);
                 Ok(EventStep::Event(Event::Comment(body)))
             }
-            K_CDATA => {
+            K::Cdata => {
                 if self.stack.is_empty() {
                     let what = if self.seen_root {
                         "CDATA after the document element"
@@ -180,7 +178,7 @@ impl StreamEvents {
                 let body = wstr(window, base, first.start + 9, first.end - 3);
                 Ok(EventStep::Event(Event::Cdata(body)))
             }
-            K_PI => {
+            K::PI => {
                 let body = wstr(window, base, first.start + 2, first.end - 2);
                 let (target, data) = match body.find(char::is_whitespace) {
                     Some(i) => (&body[..i], body[i..].trim()),
@@ -194,7 +192,12 @@ impl StreamEvents {
                 }
                 Ok(EventStep::Event(Event::PI { target, data }))
             }
-            _ => Err(Halt::Err(self.out_of_place(first, window, base))),
+            // The four that never open an event — named (see the
+            // cursor's dispatch: a lexer-grown token is a compile
+            // error there first).
+            K::Gt | K::SlashGt | K::AttrDq | K::AttrSq => {
+                Err(Halt::Err(self.out_of_place(first, window, base)))
+            }
         }
     }
 
@@ -222,7 +225,7 @@ impl StreamEvents {
 
     fn expect(
         &mut self,
-        want: usize,
+        want: K,
         what: &str,
         window: &[u8],
         base: u64,
@@ -241,7 +244,7 @@ impl StreamEvents {
             }
             Err(h) => return Err(h),
         };
-        if t.kind != want {
+        if kind_of(t.kind) != want {
             let found = wstr(window, base, t.start, t.end);
             return Err(Halt::Err(Error::syntax(
                 t.start as usize,
@@ -266,7 +269,7 @@ impl StreamEvents {
                 "content after the document element",
             )));
         }
-        let name_tok = self.expect(K_WORD, "a name", window, base, last)?;
+        let name_tok = self.expect(K::Word, "a name", window, base, last)?;
         let name = wstr(window, base, name_tok.start, name_tok.end);
         let mut attrs: Vec<Attr<'b>> = Vec::new();
         loop {
@@ -281,8 +284,8 @@ impl StreamEvents {
                 }
                 Err(h) => return Err(h),
             };
-            match t.kind {
-                K_GT => {
+            match kind_of(t.kind) {
+                K::Gt => {
                     self.seen_root = true;
                     self.stack.push((name.to_string(), lt.start));
                     return Ok(EventStep::Event(Event::StartTag {
@@ -291,7 +294,7 @@ impl StreamEvents {
                         self_closing: false,
                     }));
                 }
-                K_SLASHGT => {
+                K::SlashGt => {
                     self.seen_root = true;
                     return Ok(EventStep::Event(Event::StartTag {
                         name,
@@ -299,7 +302,7 @@ impl StreamEvents {
                         self_closing: true,
                     }));
                 }
-                K_WORD => {
+                K::Word => {
                     let aname = wstr(window, base, t.start, t.end);
                     if attrs.iter().any(|a| a.name == aname) {
                         return Err(Halt::Err(Error::syntax(
@@ -308,14 +311,14 @@ impl StreamEvents {
                         )));
                     }
                     self.expect(
-                        K_EQ,
+                        K::Eq,
                         "'=' between an attribute name and value",
                         window,
                         base,
                         last,
                     )?;
                     let q = self.pull(window, base, last)?;
-                    if !matches!(q.kind, K_ATTRDQ | K_ATTRSQ) {
+                    if !matches!(kind_of(q.kind), K::AttrDq | K::AttrSq) {
                         return Err(Halt::Err(Error::syntax(
                             q.start as usize,
                             "expected a quoted attribute value",
@@ -348,9 +351,9 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let name_tok = self.expect(K_WORD, "a name", window, base, last)?;
+        let name_tok = self.expect(K::Word, "a name", window, base, last)?;
         let name = wstr(window, base, name_tok.start, name_tok.end);
-        self.expect(K_GT, "'>'", window, base, last)?;
+        self.expect(K::Gt, "'>'", window, base, last)?;
         let Some((open, _open_at)) = self.stack.pop() else {
             return Err(Halt::Err(Error::syntax(
                 ltslash.start as usize,
@@ -388,7 +391,7 @@ impl StreamEvents {
             return Err(Halt::Err(self.out_of_place(first, window, base)));
         }
         let run_start = first.start;
-        let mut verbatim = first.kind != K_ENTITY;
+        let mut verbatim = kind_of(first.kind) != K::Entity;
         let mut v_end = first.end;
         let mut acc: Option<String> = None;
         let mut cur = first;
@@ -401,7 +404,7 @@ impl StreamEvents {
                 if prev_end < cur.start {
                     s.push(' '); // a whitespace gap: one space
                 }
-                if cur.kind == K_ENTITY {
+                if kind_of(cur.kind) == K::Entity {
                     let tok = wstr(window, base, cur.start, cur.end);
                     s.push(
                         crate::events::expand_entity(tok, cur.start as usize)
@@ -414,7 +417,10 @@ impl StreamEvents {
             }
             prev_end = cur.end;
             let next = self.pull(window, base, last)?;
-            if !matches!(next.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) {
+            if !matches!(
+                kind_of(next.kind),
+                K::Word | K::Entity | K::Eq | K::Slash
+            ) {
                 self.pending = Some(next);
                 break;
             }
@@ -424,7 +430,7 @@ impl StreamEvents {
                         &window[(prev_end - base) as usize..(next.start - base) as usize];
                     gap != b" "
                 };
-                if next.kind == K_ENTITY || wide_gap {
+                if kind_of(next.kind) == K::Entity || wide_gap {
                     // The prefix borrows until here; from here, build.
                     let prefix = wstr(window, base, run_start, v_end);
                     let mut s =
