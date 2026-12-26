@@ -2163,6 +2163,19 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         Vec::new()
     };
 
+    // A terminal's kind, the lexer's constant of its token: what every
+    // tier below names it by.
+    let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
+        let id = match t {
+            parso_core::lr::ExpectedTerm::Exact(c) => {
+                parsed.terminals.iter().find(|(x, _)| x == c).expect("strict: every exact terminal is declared").1.to_string()
+            }
+            parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
+            parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
+        };
+        token_kind(&id, token_span(&id))
+    };
+
     // ---- the direct-coded tier: the LR(1) tables as code, over the
     // lexer's dense kinds. Needs the strict bridge for those kinds; other
     // grammars stay on `Lr::parse` or the forest.
@@ -2174,23 +2187,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             if dump {
                 eprintln!("grammar {}: {}", parsed.name, lr.plan().dump());
             }
-            let exact_ids = &parsed.terminals;
-            let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
-                let id = match t {
-                    parso_core::lr::ExpectedTerm::Exact(c) => {
-                        let (_, id) = exact_ids
-                            .iter()
-                            .find(|(x, _)| x == c)
-                            .expect("strict: every exact terminal is declared");
-                        id.to_string()
-                    }
-                    parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
-                    parso_core::lr::ExpectedTerm::Eof => {
-                        unreachable!("the end of input has no kind")
-                    }
-                };
-                token_kind(&id, token_span(&id))
-            };
             let prod_of = |p: &str| {
                 prod_vocab
                     .iter()
@@ -2220,20 +2216,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             .to_compile_error();
         };
         let plan = plan();
-        let exact_ids = &parsed.terminals;
-        let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
-            let id = match t {
-                parso_core::lr::ExpectedTerm::Exact(c) => exact_ids
-                    .iter()
-                    .find(|(x, _)| x == c)
-                    .expect("strict: every exact terminal is declared")
-                    .1
-                    .to_string(),
-                parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
-                parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
-            };
-            token_kind(&id, token_span(&id))
-        };
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
         let prod_ident = |p: &str| {
             prod_vocab
@@ -2353,20 +2335,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             // names the descent tier gave them, or gives them here.
             let one_pass = plan.is_ll1();
             if one_pass && first_descent.is_none() {
-                let exact_ids = &parsed.terminals;
-                let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
-                    let id = match t {
-                        parso_core::lr::ExpectedTerm::Exact(c) => exact_ids
-                            .iter()
-                            .find(|(x, _)| x == c)
-                            .expect("strict: every exact terminal is declared")
-                            .1
-                            .to_string(),
-                        parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
-                        parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
-                    };
-                    token_kind(&id, token_span(&id))
-                };
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
             let tokens = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
