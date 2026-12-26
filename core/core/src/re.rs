@@ -424,6 +424,43 @@ impl Re<char> {
         self.equivalent(&Re::Empty)
     }
 
+    /// A shortest text of the language, `None` where it is empty or the
+    /// walk is past its work: breadth first over the derivatives, the
+    /// characters the expression names tried before one it does not, so
+    /// a text an error shows is one the author wrote.
+    pub fn shortest(&self) -> Option<String> {
+        let leaves = leaves(self);
+        let mut tried: Vec<char> = leaves.iter().copied().collect();
+        tried.push(fresh_char(&leaves));
+        // Each state reached, from which one and by what character.
+        let mut reached: Vec<(Re<char>, usize, char)> = vec![(self.clone(), usize::MAX, '\0')];
+        let mut seen: BTreeSet<Re<char>> = BTreeSet::from([self.clone()]);
+        let mut next = 0;
+        while let Some((state, ..)) = reached.get(next) {
+            if state.nullable() {
+                let mut text = Vec::new();
+                let mut at = next;
+                while reached[at].1 != usize::MAX {
+                    text.push(reached[at].2);
+                    at = reached[at].1;
+                }
+                return Some(text.into_iter().rev().collect());
+            }
+            if !spend(state.weight()) {
+                return None;
+            }
+            let state = state.clone();
+            for &c in &tried {
+                let after = state.derive(&c);
+                if after != Re::Empty && seen.insert(after.clone()) {
+                    reached.push((after, next, c));
+                }
+            }
+            next += 1;
+        }
+        None
+    }
+
     /// Text matched without regard to ASCII case: each ASCII letter a
     /// class of its two cases, every other character itself (no folding
     /// past ASCII, `é` stays `é`, and none of one character to two).

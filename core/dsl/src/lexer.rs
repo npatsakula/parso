@@ -3,7 +3,7 @@
 use crate::{Error, At};
 use parso_core::ir::{LexIr, NoIr};
 use parso_core::lex::{LexCtorError, Lexer as Checked};
-use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedLexer, Transition};
+use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedCtorError, ModedLexer, Transition};
 use parso_core::re::Re;
 
 /// The most tokens a lexer `lexer!` emits declares: an emitted kind is
@@ -597,25 +597,46 @@ impl Lowered {
         let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
         match Checked::new(ws_out, ws.re(), regexes) {
             Ok(checked) => Ok(Plain { ws_chars, checked }),
-            Err(e) => Err(self.ctor_error(&e)),
+            Err(e) => Err(self.ctor_error(&e, None)),
         }
     }
 
-    /// Why a lexer without modes was refused, with the tokens by their
-    /// names.
-    fn ctor_error(&self, e: &LexCtorError) -> Error {
+    /// Why the lexer was refused, in mode `mode` (`None` for one
+    /// without modes): the tokens by their names, a text that shows it
+    /// where one is found, under the later of two tokens. A check's
+    /// kinds count across the modes in the order they are written.
+    fn ctor_error(&self, e: &LexCtorError, mode: Option<usize>) -> Error {
         use LexCtorError as E;
-        let token = |i: usize| self.modes[0].tokens.get(i);
+        let all: Vec<(&Token, usize)> =
+            self.modes.iter().enumerate().flat_map(|(m, mode)| mode.tokens.iter().map(move |t| (t, m))).collect();
+        let token = |i: usize| all.get(i).map(|&(t, _)| t);
+        let within = match mode {
+            Some(m) if m > 0 => format!("in mode `{}`, ", self.modes[m].name),
+            _ => String::new(),
+        };
+        // The separator a mode's printing puts after a token.
+        let sep = |m: usize| self.modes[m].ws.as_ref().and_then(|ws| ws.ws_chars().ok()).and_then(|c| c.into_iter().min());
+        let shown = |text: Option<String>| text.map(|t| format!("`{}`", t.escape_debug()));
         let (at, what) = match e {
+            E::Nullable => {
+                let m = mode.unwrap_or(0);
+                match self.modes[m].tokens.iter().find(|t| t.expr.re().nullable()) {
+                    Some(t) => (t.pos, format!("token `{}` matches the empty text, so a lexer reading it would not move on", t.name)),
+                    None => (self.modes[m].pos, "whitespace matches the empty text, so a lexer reading it would not move on".to_string()),
+                }
+            }
             E::OverlappingTokens(i, j) => match (token(*i), token(*j)) {
-                (Some(a), Some(b)) => (
-                    b.pos,
-                    format!(
-                        "tokens `{}` and `{}` both match some text, and no order decides between tokens: \
-                         make them disjoint (a keyword that is also a name is read as the name and told apart after)",
-                        a.name, b.name
-                    ),
-                ),
+                (Some(a), Some(b)) => {
+                    let both = shown(a.expr.re().inter(b.expr.re()).shortest()).unwrap_or_else(|| "some text".to_string());
+                    (
+                        b.pos,
+                        format!(
+                            "tokens `{}` and `{}` both match {both}, and no order decides between tokens: \
+                             make them disjoint (a keyword that is also a name is read as the name and told apart after)",
+                            a.name, b.name
+                        ),
+                    )
+                }
                 _ => (self.pos, e.to_string()),
             },
             E::TokenWhitespaceOverlap(i) => match token(*i) {
@@ -623,15 +644,21 @@ impl Lowered {
                 None => (self.pos, e.to_string()),
             },
             E::AdjacentTokensConflict(i, j) => match (token(*i), token(*j)) {
-                (Some(a), Some(b)) => (
-                    b.pos,
-                    format!("token `{}` with whitespace after it can be read as the start of token `{}`", a.name, b.name),
-                ),
+                (Some(a), Some(b)) => {
+                    // A text of the longer token that is the shorter, the
+                    // separator, and more.
+                    let text = sep(all[*j].1).and_then(|sep| {
+                        let printed = a.expr.re().concat(Re::sym(sep)).concat(Re::any().star());
+                        b.expr.re().inter(printed).shortest()
+                    });
+                    let read = shown(text).map(|t| format!(": {t} is read as one `{}`", b.name)).unwrap_or_default();
+                    (b.pos, format!("token `{}` with whitespace after it can be read as the start of token `{}`{read}", a.name, b.name))
+                }
                 _ => (self.pos, e.to_string()),
             },
             _ => (self.pos, e.to_string()),
         };
-        Error::new(at, format!("the lexer fails construction: {what}"))
+        Error::new(at, format!("the lexer fails construction: {within}{what}"))
     }
 
     fn moded(&self) -> Result<Moded, Error> {
@@ -677,13 +704,11 @@ impl Lowered {
         }
         match ModedLexer::new(modes) {
             Ok(checked) => Ok(Moded { seps, transitions, checked }),
-            Err(e) => Err(Error::new(
-                self.pos,
-                format!(
-                    "the lexer fails construction: {e} (modes count from 0, the top level; \
-                     tokens count across modes in declaration order)"
-                ),
-            )),
+            Err(ModedCtorError::Check { mode, error }) => Err(self.ctor_error(&error, Some(mode))),
+            Err(ModedCtorError::EmptyMode { mode }) => {
+                Err(Error::new(self.modes[mode].pos, format!("the lexer fails construction: mode `{}` has no tokens", self.modes[mode].name)))
+            }
+            Err(e) => Err(Error::new(self.pos, format!("the lexer fails construction: {e}"))),
         }
     }
 }

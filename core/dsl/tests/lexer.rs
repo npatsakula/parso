@@ -54,7 +54,7 @@ fn a_name_is_known_from_its_line_on() {
 #[test]
 fn keywords_are_taken_out_of_the_tokens_that_match_them() {
     let tokens = r#"Let = "let"; Id = ['a'..='z']+; Plus = '+';"#;
-    assert!(said(&format!("T {{ ws = [' ']; {tokens} }}")).1.contains("both match some text"));
+    assert!(said(&format!("T {{ ws = [' ']; {tokens} }}")).1.contains("both match `let`"));
     let lowered = read(&format!("T {{ ws = [' ']; keywords; {tokens} }}")).lower().unwrap();
     let written = read(r#"T { ws = [' ']; Let = "let"; Id = ['a'..='z']+ - "let"; Plus = '+'; }"#).lower().unwrap();
     assert_eq!(lowered.modes[0].tokens, written.modes[0].tokens);
@@ -68,7 +68,19 @@ fn keywords_are_taken_out_of_the_tokens_that_match_them() {
 fn a_refusal_names_its_tokens_and_stands_at_the_later() {
     let (at, message) = said(r#"T { ws = [' ']; Let = "let"; Id = ['a'..='z']+; }"#);
     assert!(at.starts_with("Id = "), "{at}");
-    assert!(message.starts_with("the lexer fails construction: tokens `Let` and `Id` both match some text"), "{message}");
+    assert!(message.starts_with("the lexer fails construction: tokens `Let` and `Id` both match `let`"), "{message}");
+    // In a mode, by the mode's name and the tokens' — before, by numbers
+    // counted across the modes, at the lexer's name.
+    let (at, message) = said(r#"T { ws = [' ']; Open = "{" => push inner; mode inner { ws = [' ']; Word = ['a'..='z']+; Kw = "if"; Close = "}" => pop; } }"#);
+    assert!(at.starts_with("Kw = "), "{at}");
+    assert!(message.contains("in mode `inner`, tokens `Word` and `Kw` both match `if`"), "{message}");
+    // A token that reads nothing, by its name and where it is.
+    let (at, message) = said(r#"T { ws = [' ']; Id = ['a'..='z']+; Pad = '-'*; }"#);
+    assert!(at.starts_with("Pad = "), "{at}");
+    assert!(message.contains("token `Pad` matches the empty text"), "{message}");
+    // The text a token printed and whitespace become, read as another.
+    let (_, message) = said(r#"T { ws = [' ']; A = "a"; Ab = "a b"; }"#);
+    assert!(message.ends_with(": `a b` is read as one `Ab`"), "{message}");
     let (at, message) = said(r#"T { ws = "  "; Id = ['a'..='z']+; }"#);
     assert!(at.starts_with(r#""  ";"#), "{at}");
     assert_eq!(message, "`ws` must be a plain character set (literals, classes, `|`)");

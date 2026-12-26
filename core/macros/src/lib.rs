@@ -2547,9 +2547,9 @@ mod expansion_tests {
             (grammar(quote! { g { start s; rule s { ( Id? )* = "s", } } }), "may be two trees of one sentence"),
             (grammar(quote! { g { start s; rule s { 'a' s 'a' = "aa", 'b' s 'b' = "bb", 'a' = "a", 'b' = "b", = "empty", } } }), "no ambiguous string of up to 8 tokens was found, which is not a proof"),
             (grammar(quote! { g { start s; rule s { 'a' s = "more", } } }), "derives no terminal string"),
-            (lexer(quote! { Bad { ws = [' ']; Let = "let"; Id = ['a'..='z']+; } }), "tokens `Let` and `Id` both match some text"),
-            (lexer(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } }), "token `A` with whitespace after it can be read as the start of token `B`"),
-            (lexer(quote! { Bad { ws = [' ']; A = "a" => push x; mode x { B = "b" => pop; C = "b"; } } }), "in mode 1"),
+            (lexer(quote! { Bad { ws = [' ']; Let = "let"; Id = ['a'..='z']+; } }), "tokens `Let` and `Id` both match `let`"),
+            (lexer(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } }), "token `A` with whitespace after it can be read as the start of token `B`: `a b` is read as one `B`"),
+            (lexer(quote! { Bad { ws = [' ']; A = "a" => push x; mode x { B = "b" => pop; C = "b"; } } }), "in mode `x`, tokens `B` and `C` both match `b`"),
         ] {
             assert!(out.contains(want), "{want}: {out}");
         }

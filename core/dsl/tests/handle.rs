@@ -314,7 +314,7 @@ fn an_extension_is_refused() {
         (
             "more { Oct = ['0'..='7']+; rule expr { Oct = \"oct\" } }",
             "Oct = ",
-            "the lexer fails construction: tokens `Num` and `Oct` both match some text",
+            "the lexer fails construction: tokens `Num` and `Oct` both match `0`",
         ),
         ("more { rule expr { Num = \"num\" } }", "more {", "the grammar fails construction: production `num` used twice"),
         ("more { rule other { Id = \"id\" } }", "other ", "unreachable rule"),
