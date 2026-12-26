@@ -439,3 +439,34 @@ fn a_map_without_the_tag_is_the_default_variant() {
     let tls = Listener::Tls { address: "b".to_string() };
     assert_eq!(read::<Listener>(&write(&tls).unwrap()).unwrap(), tls);
 }
+
+/// `tag = "t", content = "c"`: the variant's name at one key and what
+/// it holds at the other, in either order — before, `content` was not a
+/// key the derive took (the review's j10).
+#[test]
+fn an_adjacently_tagged_enum_holds_its_value_beside_the_tag() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(tag = "t", content = "c")]
+    enum Msg {
+        Ping,
+        Count(u32),
+        Pair(u8, String),
+        Move { x: i32, y: i32 },
+    }
+    for m in [Msg::Ping, Msg::Count(7), Msg::Pair(1, "a".to_string()), Msg::Move { x: -1, y: 2 }] {
+        assert_eq!(read::<Msg>(&write(&m).unwrap()).unwrap(), m);
+    }
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct ContentFirst {
+        c: u32,
+        t: String,
+    }
+    let swapped = write(&ContentFirst { c: 9, t: "Count".to_string() }).unwrap();
+    assert_eq!(read::<Msg>(&swapped).unwrap(), Msg::Count(9));
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct NoContent {
+        t: String,
+    }
+    let e = read::<Msg>(&write(&NoContent { t: "Count".to_string() }).unwrap()).unwrap_err();
+    assert!(e.to_string().contains("`c`"), "{e}");
+}

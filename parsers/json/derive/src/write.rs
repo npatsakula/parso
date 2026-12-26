@@ -288,6 +288,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                 match &c.tagging {
                     Tagging::Untagged => untagged_body(name, vars, &by_bind, &skipped)?,
                     Tagging::Internal(tag) => tagged_write_body(name, vars, tag, &by_bind, &skipped),
+                    Tagging::Adjacent(tag, content) => adjacent_write_body(name, vars, tag, content, &by_bind, &skipped),
                     Tagging::External => enum_body(name, vars, &by_bind, &skipped),
                 }
             }
@@ -389,6 +390,57 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
 
 /// The externally tagged four-form `match`; struct variants use the
 /// shared `object_body`.
+/// `tag = "t", content = "c"`: `{"t": name, "c": what it holds}`, a
+/// unit variant's the tag alone.
+fn adjacent_write_body(name: &Ident, vars: &[Var], tag: &str, content: &str, by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> TokenStream2 {
+    let sp = quote! { #KRATE::__private::json_grammar::spelling };
+    let arms = vars.iter().map(|v| {
+        let (vident, vname) = (&v.ident, &v.name);
+        let (pat, named) = match Container::holds_name(v) {
+            true => (quote! { (__n) }, quote! { ::core::convert::AsRef::<str>::as_ref(__n) }),
+            false => (bind(v), quote! { #vname }),
+        };
+        let held = match &v.shape {
+            _ if Container::holds_name(v) => quote! {},
+            MShape::Unit => quote! {},
+            MShape::Tuple(fields) => {
+                let inner = tuple_body(fields, by_bind);
+                quote! {
+                    #KRATE::spell!(out, #sp::Comma);
+                    #KRATE::__private::write_json_string(#content, out);
+                    #KRATE::spell!(out, #sp::Colon);
+                    #inner
+                }
+            }
+            MShape::Named(fields) => {
+                let inner = object_body(fields.iter().map(|f| field_block(f, by_bind(f))).collect());
+                quote! {
+                    #KRATE::spell!(out, #sp::Comma);
+                    #KRATE::__private::write_json_string(#content, out);
+                    #KRATE::spell!(out, #sp::Colon);
+                    #inner
+                }
+            }
+        };
+        quote! {
+            #name::#vident #pat => {
+                #KRATE::spell!(out, #sp::LBrace);
+                #KRATE::__private::write_json_string(#tag, out);
+                #KRATE::spell!(out, #sp::Colon);
+                #KRATE::__private::write_json_string(#named, out);
+                #held
+                #KRATE::spell!(out, #sp::RBrace);
+            }
+        }
+    });
+    quote! {
+        match self {
+            #(#arms)*
+            #skipped
+        }
+    }
+}
+
 fn enum_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
         let (vname, vident, pat) = (&v.name, &v.ident, bind(v));

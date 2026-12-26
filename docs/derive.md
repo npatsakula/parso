@@ -58,7 +58,7 @@ the key, with the nearest valid key suggested.
 | `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
 | `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds (each type parameter a field read or written names) |
 | `array` | struct | written as an array of its fields in order |
-| `tag = "…"`, `untagged` | enum | how variants are told apart, below |
+| `tag = "…"`, `content = "…"`, `untagged` | enum | how variants are told apart, below |
 | `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |
 | `index = n` | variant | an integer that names the variant (MessagePack, CBOR) |
 | `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
@@ -161,7 +161,7 @@ assert_eq!(parso::json::write(&s).unwrap(), r#"{"name":"api","db_host":"pg","db_
 
 By default an enum is externally tagged, as serde writes it: a unit
 variant is its name as a string, any other variant a map of one key,
-the name, to its content. Three attributes change that:
+the name, to its content. These attributes change that:
 
 - `tag = "type"` (internally tagged): the variant's name is written
   under the key `type`, beside the variant's fields. It applies to unit
@@ -170,6 +170,10 @@ the name, to its content. Three attributes change that:
   `flatten`ed, as a struct's is). The reader finds the tag anywhere in the
   map, then reads the map again from its start; a missing or repeated
   tag is an error, and a field named like the tag is a compile error.
+- `tag = "t", content = "c"` (adjacently tagged): a map of two keys,
+  the name under `t` and the variant's content under `c`; a unit
+  variant's map has the tag alone. The keys may come in either order:
+  the reader finds the tag, then reads the map again for the content.
 - `untagged`: only the content is written. The reader tries each
   variant, in order, whose content could start with the kind of value
   ahead, and returns the first that reads. Each untagged enum counts as

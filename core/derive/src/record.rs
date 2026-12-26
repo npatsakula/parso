@@ -627,7 +627,7 @@ impl Gen<'_> {
                 Body::Enum(vars) => match &c.tagging {
                     _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
                     Tagging::External => quote! { #kind::TEXT | #kind::NUMBER | #kind::MAP },
-                    Tagging::Internal(_) => quote! { #kind::MAP },
+                    Tagging::Internal(_) | Tagging::Adjacent(..) => quote! { #kind::MAP },
                     Tagging::Untagged => {
                         let each = vars.iter().map(|v| self.shape_kinds(&v.shape));
                         quote! { 0 #(| #each)* }
@@ -663,6 +663,7 @@ impl Gen<'_> {
                     let v = match &c.tagging {
                         Tagging::External => self.read_external(vars),
                         Tagging::Internal(tag) => self.read_internal(vars, tag),
+                        Tagging::Adjacent(tag, content) => self.read_adjacent(vars, tag, content),
                         Tagging::Untagged => self.read_untagged(vars),
                     };
                     quote! { ::core::result::Result::Ok(#v) }
@@ -823,6 +824,112 @@ impl Gen<'_> {
                 #krate::Error::unknown_among(__at, "variant", &__other.shown(), &[#(#names),*]),
             ),
         }
+    }
+
+    /// `tag = "t", content = "c"`: the tag found first, anywhere in the
+    /// map, then the map read again from its start for the content, read
+    /// as the variant holds it; a unit variant has none.
+    fn read_adjacent(&self, vars: &[Var], tag: &str, content: &str) -> TokenStream2 {
+        let (krate, life) = (self.krate(), &self.life);
+        let name = &self.c.ident;
+        let (tag_bytes, content_bytes) = (Literal::byte_string(tag.as_bytes()), Literal::byte_string(content.as_bytes()));
+        let missing = match vars.iter().find(|v| v.default) {
+            Some(v) => {
+                let vname = &v.name;
+                quote! { (::std::borrow::Cow::Borrowed(#vname), __at) }
+            }
+            None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
+        };
+        let held = vars.iter().filter(|v| !matches!(v.shape, Shape::Unit) && !v.other).map(|v| {
+            let vident = &v.ident;
+            let value = self.read_shape(quote! { #name::#vident }, &v.shape, &format!("{name}::{vident}"), &[]);
+            let pats = v.read_names().map(|n| Literal::byte_string(n.as_bytes()));
+            quote! { #(#pats)|* => #value, }
+        });
+        let units = vars.iter().filter(|v| matches!(v.shape, Shape::Unit) && !v.other).map(|v| {
+            let vident = &v.ident;
+            let pats = v.read_names().map(|n| Literal::byte_string(n.as_bytes()));
+            quote! { (::core::option::Option::None, #(#pats)|*) => #name::#vident, }
+        });
+        let known = vars.iter().filter(|v| !v.other).flat_map(|v| v.read_names().map(|n| Literal::byte_string(n.as_bytes())).collect::<Vec<_>>());
+        let unknown = match vars.iter().find(|v| v.other) {
+            Some(o) => {
+                let id = &o.ident;
+                let value = match Container::holds_name(o) {
+                    true => quote! { #name::#id(::core::convert::From::from(::std::string::String::from_utf8_lossy(__other).into_owned())) },
+                    false => quote! { #name::#id },
+                };
+                quote! { __other => { *cur = __mark; cur.skip_value()?; return ::core::result::Result::Ok(#value); } }
+            }
+            None => {
+                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                quote! {
+                    __other => return ::core::result::Result::Err(
+                        #krate::Error::unknown_among(__tag_at, "variant", &::std::string::String::from_utf8_lossy(__other), &[#(#names),*]),
+                    ),
+                }
+            }
+        };
+        quote! {{
+            let __mark = ::core::clone::Clone::clone(&*cur);
+            let __at = cur.pos();
+            let mut __tag: ::core::option::Option<(::std::borrow::Cow<#life, str>, usize)> = ::core::option::Option::None;
+            match cur.begin_record()? {
+                (#krate::Record::Map, mut __items) => {
+                    while cur.more(&mut __items)? {
+                        let __key_at = cur.pos();
+                        match cur.key()? {
+                            #krate::Key::Text(#tag_bytes) => {
+                                if __tag.is_some() {
+                                    return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
+                                }
+                                let __value_at = cur.pos();
+                                __tag = ::core::option::Option::Some((cur.value::<::std::borrow::Cow<#life, str>>()?, __value_at));
+                            }
+                            _ => cur.skip_value()?,
+                        }
+                    }
+                }
+                (#krate::Record::Array, _) => {
+                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
+                }
+            }
+            let (__name, __tag_at) = match __tag {
+                ::core::option::Option::Some(__found) => __found,
+                ::core::option::Option::None => #missing,
+            };
+            match __name.as_bytes() {
+                #(#known)|* => {}
+                #unknown
+            }
+            *cur = __mark;
+            let mut __held = ::core::option::Option::None;
+            if let (#krate::Record::Map, mut __items) = cur.begin_record()? {
+                while cur.more(&mut __items)? {
+                    let __key_at = cur.pos();
+                    match cur.key()? {
+                        #krate::Key::Text(#content_bytes) => {
+                            if __held.is_some() {
+                                return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #content));
+                            }
+                            __held = ::core::option::Option::Some(match __name.as_bytes() {
+                                #(#held)*
+                                _ => {
+                                    cur.skip_value()?;
+                                    continue;
+                                }
+                            });
+                        }
+                        _ => cur.skip_value()?,
+                    }
+                }
+            }
+            match (__held, __name.as_bytes()) {
+                (::core::option::Option::Some(__v), _) => __v,
+                #(#units)*
+                (::core::option::Option::None, _) => return ::core::result::Result::Err(#krate::Error::missing(__at, #content)),
+            }
+        }}
     }
 
     fn read_external(&self, vars: &[Var]) -> TokenStream2 {
@@ -1267,7 +1374,7 @@ impl Gen<'_> {
                 // The name it holds, where a variant's name is written.
                 let named = quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; };
                 let body = match &self.c.tagging {
-                    Tagging::Internal(tag) => self.write_record(&[], by_bind, Some((tag, &named))),
+                    Tagging::Internal(tag) | Tagging::Adjacent(tag, _) => self.write_record(&[], by_bind, Some((tag, &named))),
                     _ => named,
                 };
                 return quote! { #name::#vident(__n) => { #body } };
@@ -1293,6 +1400,22 @@ impl Gen<'_> {
                     }
                 },
                 Tagging::Internal(tag) => self.write_record(v.shape.fields(), by_bind, Some((tag, &named))),
+                Tagging::Adjacent(tag, content) => {
+                    let pair = |key: &str, value: &TokenStream2| quote! { #krate::grammar::put::str(out, #key)?; #value };
+                    match &v.shape {
+                        Shape::Unit => {
+                            let tag = pair(tag, &named);
+                            quote! { #krate::grammar::put::map(out, 1)?; #tag }
+                        }
+                        shape => {
+                            // CBOR's keys in the order of their encodings: by length, then bytes.
+                            let content_first = self.f.fmt.sorts_keys() && (content.len(), content.as_str()) < (tag.len(), tag.as_str());
+                            let (named, held) = (pair(tag, &named), pair(content, &self.write_shape(shape, by_bind)));
+                            let (a, b) = if content_first { (held, named) } else { (named, held) };
+                            quote! { #krate::grammar::put::map(out, 2)?; #a #b }
+                        }
+                    }
+                }
                 Tagging::Untagged => self.write_shape(&v.shape, by_bind),
             };
             quote! { #name::#vident #pat => { #body } }

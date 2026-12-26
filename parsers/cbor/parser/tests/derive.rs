@@ -286,3 +286,19 @@ fn a_null_is_some_none_and_a_field_left_out_none() {
     let bytes = write(&Without { name: None }).unwrap();
     assert!(read::<Patch>(&bytes).unwrap_err().to_string().contains("age"));
 }
+
+/// An adjacently tagged enum is written with its two keys in canonical
+/// order, and read back by the canonical reader (the review's j10).
+#[test]
+fn an_adjacently_tagged_enum_is_canonical() {
+    #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+    #[parso(tag = "type", content = "c")]
+    enum Msg {
+        Ping,
+        Count(u32),
+    }
+    for m in [Msg::Ping, Msg::Count(7)] {
+        assert_eq!(read_canonical::<Msg>(&write_canonical(&m).unwrap()).unwrap(), m);
+        assert_eq!(read::<Msg>(&write(&m).unwrap()).unwrap(), m);
+    }
+}

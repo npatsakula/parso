@@ -631,6 +631,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
             Body::Enum(vars) => match &c.tagging {
                 Tagging::Untagged => untagged_body(&life, name, vars, c.allow_undecided)?,
                 Tagging::Internal(tag) => tagged_body(&life, name, vars, c.deny_unknown, tag)?,
+                Tagging::Adjacent(tag, content) => adjacent_body(&life, name, vars, c.deny_unknown, tag, content),
                 Tagging::External => enum_body(&life, name, vars, c.deny_unknown)?,
             },
         }
@@ -687,7 +688,7 @@ fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
                 });
                 quote! { 0 #(| #each)* }
             }
-            Tagging::Internal(_) => quote! { #kind::MAP },
+            Tagging::Internal(_) | Tagging::Adjacent(..) => quote! { #kind::MAP },
             Tagging::External => quote! { #kind::TEXT | #kind::MAP },
         },
     }
@@ -1315,6 +1316,135 @@ fn enum_body(
 /// field, never an unknown-field error. serde buffers the whole
 /// object into a `Content` tree to do this; the walk scans twice
 /// and allocates nothing.
+/// `tag = "t", content = "c"`: the tag found first, anywhere in the
+/// object, then the object read again from its start for the content,
+/// read as the variant holds it; a unit variant has none. Any other key
+/// is skipped, or under `deny_unknown` refused.
+fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, tag: &str, content: &str) -> TokenStream2 {
+    let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
+    let missing = match vars.iter().find(|v| v.default) {
+        Some(v) => {
+            let vname = &v.name;
+            quote! { ::std::string::String::from(#vname) }
+        }
+        None => quote! {
+            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#tag) }))
+        },
+    };
+    let held = vars.iter().filter(|v| !matches!(v.shape, MShape::Unit) && !v.other).map(|v| {
+        let vident = &v.ident;
+        let path = quote! { #name::#vident };
+        let value = match &v.shape {
+            MShape::Tuple(fields) if fields.len() == 1 => {
+                let expr = field_read(life, &fields[0]);
+                quote! { #path(#expr) }
+            }
+            MShape::Tuple(fields) => tuple_read(life, path, fields, &format!("variant `{}`", v.name)),
+            _ => {
+                let walk = object_walk(life, path, v.shape.fields(), deny, &[], None);
+                quote! { (|| -> ::core::result::Result<_, #KRATE::Error> { #walk })()? }
+            }
+        };
+        let names = v.read_names();
+        quote! { #(#names)|* => #value, }
+    });
+    let units = vars.iter().filter(|v| matches!(v.shape, MShape::Unit) && !v.other).map(|v| {
+        let vident = &v.ident;
+        let names = v.read_names();
+        quote! { (::core::option::Option::None, #(#names)|*) => #name::#vident, }
+    });
+    let known = vars.iter().filter(|v| !v.other).flat_map(|v| v.read_names().map(str::to_owned).collect::<Vec<_>>());
+    let unknown = match vars.iter().find(|v| v.other) {
+        Some(o) => {
+            let id = &o.ident;
+            let value = match Container::holds_name(o) {
+                true => quote! { #name::#id(::core::convert::From::from(__name)) },
+                false => quote! { #name::#id },
+            };
+            quote! { _ => { cur.rewind(__mark); cur.skip_value()?; return ::core::result::Result::Ok(#value); } }
+        }
+        None => quote! {
+            _ => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                what: "variant",
+                nearest: #KRATE::__private::nearest(&__name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
+                name: __name,
+            })),
+        },
+    };
+    let other_key = match deny {
+        true => quote! {
+            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                what: "field",
+                nearest: ::core::option::Option::None,
+                name: __key,
+            }))
+        },
+        false => quote! { cur.skip_value()? },
+    };
+    quote! {
+        let __mark = cur.checkpoint();
+        let mut __tag: ::core::option::Option<::std::string::String> = ::core::option::Option::None;
+        if cur.begin_object()? {
+            while let ::core::option::Option::Some(__k) = cur.next_key()? {
+                if cur.decode_key(__k)? == #tag {
+                    if __tag.is_some() {
+                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
+                            what: "field",
+                            name: ::std::string::String::from(#tag),
+                            first: ::core::option::Option::None,
+                        }));
+                    }
+                    __tag = ::core::option::Option::Some(cur.value::<::std::string::String>()?);
+                } else {
+                    cur.skip_value()?;
+                }
+            }
+        }
+        let __name = match __tag {
+            ::core::option::Option::Some(__found) => __found,
+            ::core::option::Option::None => { #missing }
+        };
+        match __name.as_str() {
+            #(#known)|* => {}
+            #unknown
+        }
+        cur.rewind(__mark);
+        let mut __held = ::core::option::Option::None;
+        if cur.begin_object()? {
+            while let ::core::option::Option::Some(__k) = cur.next_key()? {
+                let __key = cur.decode_key(__k)?;
+                if __key == #content {
+                    if __held.is_some() {
+                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
+                            what: "field",
+                            name: ::std::string::String::from(#content),
+                            first: ::core::option::Option::None,
+                        }));
+                    }
+                    __held = ::core::option::Option::Some(match __name.as_str() {
+                        #(#held)*
+                        _ => {
+                            cur.skip_value()?;
+                            continue;
+                        }
+                    });
+                } else if __key == #tag {
+                    cur.skip_value()?;
+                } else {
+                    #other_key;
+                }
+            }
+        }
+        ::core::result::Result::Ok(match (__held, __name.as_str()) {
+            (::core::option::Option::Some(__v), _) => __v,
+            #(#units)*
+            (::core::option::Option::None, _) => {
+                return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#content) }));
+            }
+        })
+    }
+}
+
 fn tagged_body(
     life: &syn::Lifetime,
     name: &Ident,

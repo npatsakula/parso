@@ -359,6 +359,9 @@ pub enum Tagging {
     Internal(String),
     /// No name: the variant whose payload reads.
     Untagged,
+    /// The variant's name at the key `tag`, what it holds at the key
+    /// `content`, a map of the two (a unit variant's of the tag alone).
+    Adjacent(String, String),
 }
 
 #[derive(Clone)]
@@ -510,6 +513,7 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("into", &[Place::Container, Place::Field], Kind::Type),
     ("bound", &[Place::Container], Kind::Str),
     ("tag", &[Place::Container], Kind::Str),
+    ("content", &[Place::Container], Kind::Str),
     ("untagged", &[Place::Container], Kind::Flag),
     ("array", &[Place::Container], Kind::Flag),
     ("allow_undecided", &[Place::Container], Kind::Flag),
@@ -1134,7 +1138,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         body: Body::Struct(Shape::Unit),
         skipped: Vec::new(),
     };
-    let (mut tag, mut untagged) = (None, None);
+    let (mut tag, mut untagged, mut content) = (None, None, None::<(String, proc_macro2::Span)>);
     c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
     for s in c.said.0.clone() {
         match s.key.as_str() {
@@ -1166,6 +1170,13 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 tag = Some((lit.value(), s.span));
             }
             "untagged" => untagged = Some(s.span),
+            "content" => {
+                let lit = str_lit(&s.value);
+                if lit.value().is_empty() {
+                    return Err(syn::Error::new_spanned(lit, "the content key cannot be empty"));
+                }
+                content = Some((lit.value(), s.span));
+            }
             "array" => c.array = Some(s.span),
             "allow_undecided" => c.allow_undecided = true,
             // MessagePack's `ext`, and the format's own keys, are the
@@ -1182,7 +1193,15 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 "an enum cannot be both `untagged` and `tag = \"…\"`: untagged dispatches on the payload's shape, `tag` on a key",
             ));
         }
-        (Some((t, _)), None) => Tagging::Internal(t),
+        (Some((t, _)), None) => match content {
+            Some((c, span)) if c == t => return Err(syn::Error::new(span, "the content key is the tag's: the two are keys of one map")),
+            Some((c, _)) => Tagging::Adjacent(t, c),
+            None => Tagging::Internal(t),
+        },
+        (None, Some(_)) | (None, None) if content.is_some() => {
+            let span = content.map(|(_, span)| span).expect("said");
+            return Err(syn::Error::new(span, "`content` is the key of what a variant holds beside its `tag = \"…\"`: say the tag too"));
+        }
         (None, Some(_)) => Tagging::Untagged,
         (None, None) => Tagging::External,
     };
@@ -1277,7 +1296,7 @@ fn check(c: &Container) -> syn::Result<()> {
             }
             let defaults: Vec<&Var> = vars.iter().filter(|v| v.default).collect();
             if let Some(v) = defaults.first()
-                && !matches!(c.tagging, Tagging::Internal(_))
+                && !matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..))
             {
                 return Err(syn::Error::new(v.span, "a `default` variant is what a map without the `tag` reads as: it is of an enum with `tag`"));
             }
