@@ -85,5 +85,6 @@ lexer Token
 grammar grammar
   38 nonterminals, 117 productions
   LR(1): 3324 states canonical, 206 merged, 719 walked; 70 columns, 77652 cells
+  at run time, by the IR: 9202 shifts and gotos, 1376 on through a rule with nothing read
   one token does not decide from the top, at attr, attrpath, attrpath$sep4, attrpath$tail4 and 34 more: parsed by the tables
   unambiguous, being LR(1); parsed in one pass

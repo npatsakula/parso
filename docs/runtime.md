@@ -106,16 +106,24 @@ that accepts and leads nowhere ending its token at once. A way is a fact
 of its state's row and is held to it, `LexIr::verify`; `PARSO_DUMP=ir`
 prints a lexer's as it is built. By cycles it lexes at a half to seven
 tenths of the emitted scanner on JSON and nine tenths on TOML and Nix;
-its parse is slower than that, the walk of the tables being most of it
 (BENCHMARKS.md, "A handle lexes by the lexer's IR").
+
+It walks the grammar's tables by `parso_core::ir_walk::ParseIr`: a cell
+says a whole step, and a rule of one symbol that a state is left by
+whatever comes next is written with the shift or the goto before it,
+nothing read. Where the input is refused the walk says only at which
+token, and the tables say what could have stood there. A parse is at
+two and a half to three and a half times the emitted scanner and walk
+on JSON (BENCHMARKS.md, "A handle walks the tables by cells that say a
+whole step").
 
 ## Not here
 
 - Typed results: a handle gives names, the macros types.
 - A grammar that is not LR(1), which the forest engine of
   `parso_core::cfg` takes.
-- An IR of the grammar's tables, the Rust the macros emit printed from
-  the IR, and a JIT: the next rungs of the plan.
+- The Rust the macros emit printed from the IRs, and a JIT: the next
+  rungs of the plan.
 - An IR of a lexer over bytes that counts, or of one whose whitespace
   is no set of ASCII: those are run by the engines that walk a state a
   byte.

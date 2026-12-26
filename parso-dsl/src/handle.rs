@@ -17,6 +17,7 @@
 
 use parso_core::counted::CountedEngine;
 use parso_core::ir::{LexIr, NoIr};
+use parso_core::ir_walk::ParseIr;
 use parso_core::lex::{ByteLexer, Spanned};
 use parso_core::lr::{ExpectedTerm, Lr};
 use parso_core::modes::{ModedByteLexer, ModedLexError};
@@ -55,6 +56,8 @@ pub struct Handle {
     scanner: Arc<Scanner>,
     ignored: Vec<bool>,
     lr: Lr<char, String, String, String>,
+    /// The tables as the walk reads them, where their cells hold them.
+    walk: Option<ParseIr>,
     /// A kind's column of the tables, `u32::MAX` for a token no rule names.
     cols: Vec<u32>,
     /// A column as an error says it, by the grammar's `label`s.
@@ -232,7 +235,8 @@ impl Handle {
                 Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
             })
             .collect();
-        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr, cols, said, rules, nesting: grammar.nesting })
+        let walk = ParseIr::of(&lr);
+        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr, walk, cols, said, rules, nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -307,6 +311,12 @@ impl Handle {
     /// The reductions of `kinds`, a lexer's kinds with the ignored ones
     /// taken out, as the emitted `parse_kinds` gives them.
     pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
+        let from = tape.len();
+        if self.walk.as_ref().is_some_and(|walk| walk.walk(kinds, &self.cols, tape).is_ok()) {
+            return Ok(());
+        }
+        // Refused: what could have stood there is the tables' to say, cold.
+        tape.truncate(from);
         let cols: Vec<u32> = kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
         self.lr.parse_cols(&cols, tape)
     }

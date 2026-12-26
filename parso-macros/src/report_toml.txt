@@ -56,5 +56,6 @@ lexer TomlLex
 grammar toml_grammar
   27 nonterminals, 72 productions
   LR(1): 143 states canonical, 98 merged, 98 walked; 46 columns, 7154 cells
+  at run time, by the IR: 178 shifts and gotos, 84 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass

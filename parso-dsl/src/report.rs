@@ -103,6 +103,10 @@ pub struct Tables {
     pub columns: usize,
     /// The cells of the walked tables, a state by a terminal or a nonterminal.
     pub cells: usize,
+    /// What a parser built at run time walks, its IR: the shifts and
+    /// gotos, and those of them that go on through a rule of one symbol
+    /// with nothing read; `None` where a cell has no bits for the tables.
+    pub ir: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,8 +250,9 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
             let merged = Lr::try_compile(&built, &start).expect("no refusal");
             let (merged, columns) = (merged.plan().states(), merged.plan().cols());
             let walked = Lr::try_compile(&built, &start).expect("no refusal").without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+            let ir = parso_core::ir_walk::ParseIr::of(&walked).map(|ir| ir.census());
             let walked = walked.plan().states();
-            Ok(Tables { canonical, merged, walked, columns, cells: walked * (columns + nonterminals) })
+            Ok(Tables { canonical, merged, walked, columns, cells: walked * (columns + nonterminals), ir })
         }
         Some(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
         Some(Refusal::Conflict(conflict)) => {
@@ -369,11 +374,16 @@ impl fmt::Display for GrammarReport {
         writeln!(f, "grammar {}", self.name)?;
         writeln!(f, "  {} nonterminals, {} productions", self.nonterminals, self.productions)?;
         match &self.tables {
-            Ok(tables) => writeln!(
-                f,
-                "  LR(1): {} states canonical, {} merged, {} walked; {} columns, {} cells",
-                tables.canonical, tables.merged, tables.walked, tables.columns, tables.cells
-            )?,
+            Ok(tables) => {
+                writeln!(
+                    f,
+                    "  LR(1): {} states canonical, {} merged, {} walked; {} columns, {} cells",
+                    tables.canonical, tables.merged, tables.walked, tables.columns, tables.cells
+                )?;
+                if let Some((steps, on)) = tables.ir {
+                    writeln!(f, "  at run time, by the IR: {steps} shifts and gotos, {on} on through a rule with nothing read")?;
+                }
+            }
             Err(why) => writeln!(f, "  not LR(1): {why}")?,
         }
         match self.undecided.is_empty() {

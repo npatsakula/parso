@@ -16,5 +16,6 @@ lexer JsonToken
 grammar json_grammar
   8 nonterminals, 18 productions
   LR(1): 50 states canonical, 28 merged, 28 walked; 12 columns, 560 cells
+  at run time, by the IR: 51 shifts and gotos, 20 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass

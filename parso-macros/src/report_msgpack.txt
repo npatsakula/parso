@@ -3,5 +3,6 @@ byte lexer Token
 grammar grammar
   4 nonterminals, 26 productions
   LR(1): 83 states canonical, 33 merged, 33 walked; 23 columns, 891 cells
+  at run time, by the IR: 140 shifts and gotos, 114 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass

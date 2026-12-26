@@ -3551,3 +3551,36 @@ The walk of the tables is now more than half of a parse, and is the parser IR's.
 Not done: a lexer over bytes that counts and one whose whitespace is no set of ASCII
 have no IR and are run as before; a mode over the cap of states has none and a handle
 of it is refused, as it was; the edge of a buffer is `ByteLexer::scan_step`'s still.
+
+## A handle walks the tables by cells that say a whole step (2026-11-16, M4 Max, parso-plan-lab)
+
+The interpreter's half of rung J7: `parso_core::ir_walk::ParseIr`, the tables a handle
+walks. The walk of `Lr::parse_cols` ran as many instructions as the emitted one and
+four to five times its cycles: it waits on loads, the state read from a cell and the
+cell from the state, a rule's length and nonterminal from the rule, the state under it
+from the stack. A cell is now a word that says all of its step, a row is a power of
+two wide, and a state left by one rule of one symbol, whatever comes next, is gone
+through with no load, the rule written with the shift or the goto before it. Bin
+`accel`, cycles a byte on a performance core, the least of 5 passes; instructions a
+byte of the walk beside, which are as they were:
+
+| document | walk before | walk | ins before | ins | parse before | parse | emitted |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `canada.json` | 9.52 | 4.80 | 16.22 | 14.65 | 15.39 | 10.56 | 3.08 |
+| `citm_catalog.json` | 4.05 | 2.32 | 7.00 | 6.57 | 7.29 | 5.61 | 2.28 |
+| `twitter.json` | 4.38 | 2.33 | 7.51 | 6.86 | 7.51 | 5.51 | 2.17 |
+| `mesh.json` | 8.58 | 5.19 | 23.29 | 20.37 | 16.83 | 13.11 | 4.51 |
+| `random.json` | 7.53 | 4.72 | 15.11 | 13.81 | 13.38 | 10.00 | 3.36 |
+| nixpkgs | 10.81 | 5.45 | 17.89 | 15.91 | 21.18 | 15.89 | 17.53 |
+
+The emitted walk alone, its figure less the emitted scanner's, is 1.7 cycles a byte on
+`canada.json` and 0.9 on `twitter.json`: a state that is code is predicted, a state
+that is a number is waited for, and the walk of cells is at two and a half times it. A
+handle of Nix parses to its tree in fewer cycles than the emitted parser to typed
+nodes, which are not the same work. Of the shifts and gotos, those that go on through
+a rule: JSON 20 of 51, XML 84 of 178, TOML 114 of 140, MessagePack 57 of 133, Nix
+1,376 of 9,202; `dsl::report` says it of a grammar.
+
+Not done: the emitted walk does not read this IR, `lr_arms.rs` being as it was; the
+fold, a quarter to a third of a parse, is untouched; a state left by one rule of two
+symbols or more reads the stack.

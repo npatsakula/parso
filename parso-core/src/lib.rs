@@ -13,6 +13,7 @@ pub mod escape;
 pub mod facts;
 pub mod gplan;
 pub mod ir;
+pub mod ir_walk;
 pub mod planner;
 pub mod re;
 pub mod shape;

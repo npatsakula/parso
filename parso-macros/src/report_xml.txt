@@ -50,5 +50,6 @@ lexer XmlLex
 grammar xml_grammar
   20 nonterminals, 49 productions
   LR(1): 90 states canonical, 73 merged, 73 walked; 36 columns, 4088 cells
+  at run time, by the IR: 133 shifts and gotos, 57 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass
