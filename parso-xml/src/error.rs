@@ -61,6 +61,15 @@ impl Error {
         }
     }
 
+    /// The same error of a text `by` bytes further on, for an input
+    /// that was read from past its start.
+    pub(crate) fn shifted(mut self, by: usize) -> Error {
+        if let ErrorKind::Syntax { offset, .. } = &mut self.kind {
+            *offset += by;
+        }
+        self
+    }
+
     /// The byte offset this error points at, when it has one.
     pub fn offset(&self) -> Option<usize> {
         match &self.kind {

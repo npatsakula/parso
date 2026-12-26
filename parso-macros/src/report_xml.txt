@@ -9,8 +9,8 @@ lexer XmlLex
     emitted: the automaton as code, a state a block
     Name    alone a byte a step, 9 states
     Eq      alone a byte a step, 9 states
-    AttrDq  alone a byte a step, 65 states
-    AttrSq  alone a byte a step, 65 states
+    AttrDq  alone a run passed over by words, 65 states
+    AttrSq  alone a run passed over by words, 65 states
     Enter   alone a byte a step, 9 states
     Empty   alone a byte a step, 13 states
   mode content: 7 tokens; one automaton of 153 states

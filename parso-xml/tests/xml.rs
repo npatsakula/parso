@@ -421,10 +421,12 @@ fn lex_traps_pin_exact_expectations() {
         assert!(bytes(&e).contains(b'<') && !bytes(&e).contains(trap.as_bytes()[0]), "{trap:?}");
     }
 
-    // An unterminated value: the complaint points at the quote, with the found byte
-    // that could have continued (`>` kills).
+    // An unterminated value: the complaint points at the quote, and a `>` is the
+    // value's, so it is the input's end that is found; a `<` kills.
     let e = stuck("<a b=\"c>");
-    assert_eq!((e.offset, e.found), (5, Some(b'>')));
+    assert_eq!((e.offset, e.found), (5, None));
+    let e = stuck("<a b=\"c<");
+    assert_eq!((e.offset, e.found), (5, Some(b'<')));
 
     // An unterminated comment: `<` opens a tag, and a name can't hold `!`.
     let e = stuck("<!-- unterminated");
@@ -1263,4 +1265,91 @@ fn golden_parse_plan() {
         return;
     }
     assert_eq!(dump, include_str!("plan_golden_parse.txt"));
+}
+
+// ---------------------------------------------------------------------
+// What the walks once refused or let through
+
+/// Every event of `doc` as the reader driver gives it, and its error.
+fn read_all(events: parso_xml::ReaderEvents<&[u8]>) -> Result<Vec<String>, parso_xml::Error> {
+    let mut events = events;
+    let mut out = Vec::new();
+    while let Some(e) = events.next_event()? {
+        out.push(format!("{e:?}"));
+    }
+    Ok(out)
+}
+
+fn resident_all(xml: &Xml, doc: &str) -> Result<Vec<String>, parso_xml::Error> {
+    let mut events = xml.events(doc);
+    let mut out = Vec::new();
+    while let Some(e) = events.next_event()? {
+        out.push(format!("{e:?}"));
+    }
+    Ok(out)
+}
+
+/// A UTF-8 byte order mark before the document is passed over by every
+/// path, and an error after it is at its byte of the whole input; it
+/// was refused at byte 0.
+#[test]
+fn a_byte_order_mark_is_passed_over() {
+    let xml = xml();
+    let doc = "\u{FEFF}<?xml version=\"1.0\"?><a b=\"1\">t</a>";
+    let plain = resident_all(&xml, &doc[3..]).unwrap();
+    assert_eq!(resident_all(&xml, doc).unwrap(), plain);
+    assert_eq!(read_all(xml.events_reader(doc.as_bytes()).with_window(64)).unwrap(), plain);
+    assert!(xml.dom(doc).is_ok());
+    assert!(parso_xml::grammar::XmlGrammar::new().unwrap().validate(doc).is_ok());
+    // A window that holds less than the mark waits for the rest of it.
+    let mut cur = xml.events_stream();
+    assert!(matches!(cur.next_event_step(&doc.as_bytes()[..2], 0, false), Ok(parso_xml::EventStep::NeedInput { carry_from: 0 })));
+    let bad = "\u{FEFF}<a></b>";
+    let at = |e: parso_xml::Error| e.offset();
+    assert_eq!(at(resident_all(&xml, bad).unwrap_err()), Some(6));
+    assert_eq!(at(read_all(xml.events_reader(bad.as_bytes())).unwrap_err()), Some(6));
+    // A mark that is not at the start is no whitespace.
+    assert!(resident_all(&xml, "<a/>\u{FEFF}").is_err());
+}
+
+/// `>` is legal in an attribute's value, and was refused.
+#[test]
+fn a_greater_than_sign_reads_in_an_attribute_value() {
+    let xml = xml();
+    for doc in ["<a b=\"x>y\" c='>'/>", "<a b=\"->\"><c d='a>b'>t</c></a>"] {
+        let resident = resident_all(&xml, doc).unwrap();
+        assert_eq!(read_all(xml.events_reader(doc.as_bytes()).with_window(64)).unwrap(), resident, "{doc}");
+        assert!(parso_xml::grammar::XmlGrammar::new().unwrap().validate(doc).is_ok(), "{doc}");
+    }
+    let root = xml.dom("<a b=\"x>y\"/>").unwrap().root;
+    assert_eq!(root.attrs[0].value, "x>y");
+    // `<` stays refused, as XML says.
+    assert!(resident_all(&xml, "<a b=\"x<y\"/>").is_err());
+}
+
+/// The reader driver holds to the handle's nesting limit, as the
+/// resident walk does; it did not.
+#[test]
+fn the_streaming_walk_holds_to_the_nesting_limit() {
+    for (limit, depth) in [(3u32, 3usize), (3, 4), (1, 2)] {
+        let xml = Xml::with_max_depth(limit);
+        let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        let resident = resident_all(&xml, &doc);
+        let streamed = read_all(xml.events_reader(doc.as_bytes()));
+        assert_eq!(streamed, resident, "limit {limit}, depth {depth}");
+        assert_eq!(streamed.is_ok(), depth <= limit as usize);
+    }
+    let err = read_all(Xml::with_max_depth(2).events_reader(b"<a><b><c>".as_slice())).unwrap_err();
+    assert_eq!(err.to_string(), "syntax error at byte 6: nesting limit exceeded");
+}
+
+/// The reader driver's window grows only to its limit, and an event
+/// longer than that is refused; it grew without end.
+#[test]
+fn the_reader_window_grows_to_its_limit_and_no_further() {
+    let xml = xml();
+    let doc = format!("<a>{}</a>", "x".repeat(1000));
+    assert!(read_all(xml.events_reader(doc.as_bytes()).with_window(64).with_max_window(2048)).is_ok());
+    let err = read_all(xml.events_reader(doc.as_bytes()).with_window(64).with_max_window(512)).unwrap_err();
+    assert_eq!(err.to_string(), "syntax error at byte 3: an event longer than the window's limit of 512 bytes");
 }

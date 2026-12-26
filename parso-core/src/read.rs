@@ -326,8 +326,16 @@ impl<'i> Batch<'i> {
     /// refused whole.
     #[cold]
     pub fn lexed_by(input: &'i str, engine: &crate::ir::LexIr) -> Self {
+        Batch::lexed_from(input, engine, 0)
+    }
+
+    /// [`Batch::lexed_by`] from the byte `from` on, what is before it
+    /// not lexed: a mark the format passes over, as XML's byte order
+    /// mark.
+    #[cold]
+    pub fn lexed_from(input: &'i str, engine: &crate::ir::LexIr, from: usize) -> Self {
         let (mut spans, mut kinds) = (Vec::new(), Vec::new());
-        let (mut modes, mut pos) = (ModeStack::new(), 0u64);
+        let (mut modes, mut pos) = (ModeStack::new(), from as u64);
         let failure = loop {
             match engine.scan_step(modes.current(), input.as_bytes(), 0, &mut pos, true) {
                 Step::Token { kind, start, end } => {

@@ -76,6 +76,26 @@ impl<'i> Read<'i, Json> for f64 {
     }
 }
 
+/// The `f32` nearest the number's text, rounded once from the text and
+/// not by way of an `f64`, as `f64`'s is the `f64` nearest it.
+impl<'i> Read<'i, Json> for f32 {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let t = cur.pull_value()?;
+        if g::choose_value(t.kind as u8) != Some(Prod::number) {
+            let found = cur.span_text(t);
+            let msg = format!("expected a number, found `{}`", found.escape_debug());
+            return Err(cur.error_here(msg));
+        }
+        match cur.span_text(t).parse::<f32>() {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                let msg = format!("invalid number `{}`", cur.span_text(t));
+                Err(cur.error_here(msg))
+            }
+        }
+    }
+}
+
 impl<'i> Read<'i, Json> for bool {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;

@@ -138,13 +138,45 @@ fn value_err(value: &str, what: &str) -> Error {
     Error::custom(format!("invalid value `{value}`: {what}"))
 }
 
+/// A number or a boolean as XML Schema spells one: whitespace about it
+/// passed over, as `xs:integer` and the rest collapse it, and a boolean
+/// `true`, `false`, `1` or `0`.
+trait Lexical: Sized {
+    fn lexical(text: &str) -> Option<Self>;
+}
+
+/// The whitespace of XML, which a value's text is trimmed of.
+fn xml_trim(text: &str) -> &str {
+    text.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+macro_rules! lexical_via_from_str {
+    ($($t:ty),*) => {$(
+        impl Lexical for $t {
+            #[inline]
+            fn lexical(text: &str) -> Option<Self> {
+                xml_trim(text).parse().ok()
+            }
+        }
+    )*};
+}
+lexical_via_from_str!(u8, u16, u32, u64, usize, i8, i16, i32, i64, f32, f64);
+
+impl Lexical for bool {
+    fn lexical(text: &str) -> Option<Self> {
+        match xml_trim(text) {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        }
+    }
+}
+
 macro_rules! head_value_via_from_str {
     ($($t:ty),*) => {$(
         impl HeadValue for $t {
             fn parse_attr(value: &str) -> Result<Self, Error> {
-                value
-                    .parse::<$t>()
-                    .map_err(|_| value_err(value, "cannot parse"))
+                <$t as Lexical>::lexical(value).ok_or_else(|| value_err(value, "cannot parse"))
             }
         }
     )*};
@@ -599,10 +631,9 @@ macro_rules! text_element_via_from_str {
                     return Err(cur.error_here("expected text, element was self-closing"));
                 }
                 let t = cur.text()?;
-                let parsed: Result<$t, _> = t.parse();
-                match parsed {
-                    Ok(v) => Ok(v),
-                    Err(_) => {
+                match <$t as Lexical>::lexical(&t) {
+                    Some(v) => Ok(v),
+                    None => {
                         // the message while `t` still borrows; the
                         // error after its last use
                         let msg =

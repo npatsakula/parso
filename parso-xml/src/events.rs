@@ -97,9 +97,35 @@ pub struct Events<'a> {
 /// says which element was left open, where the scan could only count
 /// them.
 fn tokens(input: &str) -> Batch<'_> {
-    match xmllex::structural_open(input) {
-        Ok((scan, _open)) => Batch::new(input, scan.spans, scan.kinds),
-        Err(_) => Batch::lexed_by(input, &xmllex::IR),
+    let Some(bom) = bom_len(input.as_bytes()).filter(|&len| len > 0) else {
+        return match xmllex::structural_open(input) {
+            Ok((scan, _open)) => Batch::new(input, scan.spans, scan.kinds),
+            Err(_) => Batch::lexed_by(input, &xmllex::IR),
+        };
+    };
+    // Lexed after the mark, and its spans put back where they are.
+    match xmllex::structural_open(&input[bom..]) {
+        Ok((mut scan, _open)) => {
+            for span in &mut scan.spans {
+                *span = (span.0 + bom as u32, span.1 + bom as u32);
+            }
+            Batch::new(input, scan.spans, scan.kinds)
+        }
+        Err(_) => Batch::lexed_from(input, &xmllex::IR, bom),
+    }
+}
+
+/// The UTF-8 byte order mark's length where `bytes` begins with one, 0
+/// where they begin with anything else, and `None` where they are too
+/// short to say.
+pub(crate) fn bom_len(bytes: &[u8]) -> Option<usize> {
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
+    if bytes.starts_with(BOM) {
+        Some(BOM.len())
+    } else if BOM.starts_with(bytes) {
+        None
+    } else {
+        Some(0)
     }
 }
 

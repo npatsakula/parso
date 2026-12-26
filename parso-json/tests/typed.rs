@@ -1383,3 +1383,13 @@ fn write_alone_takes_the_read_attributes() {
     }
     assert_eq!(parso_json::write(&OnlyWritten { name: "a".into() }).unwrap(), r#"{"name":"a"}"#);
 }
+
+/// `f32` reads where it is not a derived field, in a `Vec` or alone:
+/// there was no `Read<'_, Json>` for it.
+#[test]
+fn an_f32_reads_alone_and_in_containers() {
+    assert_eq!(read::<f32>("1.5").unwrap(), 1.5);
+    assert_eq!(read::<Vec<f32>>("[0.1, -2, 3e2]").unwrap(), vec![0.1f32, -2.0, 300.0]);
+    assert_eq!(read::<Option<f32>>("null").unwrap(), None);
+    assert!(read::<f32>("\"x\"").is_err());
+}

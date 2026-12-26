@@ -95,6 +95,8 @@ pub struct StreamEvents {
     stack: Vec<(String, u64)>,
     seen_root: bool,
     seen_doctype: bool,
+    /// The handle's nesting limit, as the resident walk keeps it.
+    max_depth: u32,
 }
 
 impl Xml {
@@ -111,6 +113,7 @@ impl Xml {
             stack: Vec::new(),
             seen_root: false,
             seen_doctype: false,
+            max_depth: self.max_depth,
         }
     }
 }
@@ -140,6 +143,15 @@ impl StreamEvents {
         // held — the differential caught the first draft rewinding
         // PAST it (pos sat after the pending `</`, the reset dropped
         // it, and `</a>` re-derived as a text run).
+        if self.pos == 0 && self.pending.is_none() {
+            // A UTF-8 byte order mark before the document is passed
+            // over, as the resident walk passes it.
+            match crate::events::bom_len(window) {
+                Some(len) => self.pos = len as u64,
+                None if !last => return Ok(EventStep::NeedInput { carry_from: 0 }),
+                None => {}
+            }
+        }
         let event_start =
             self.pending.map_or(self.pos, |t| t.start).min(self.pos);
         self.event_modes.copy_from(&self.modes);
@@ -366,6 +378,9 @@ impl StreamEvents {
         // The place inside the element isn't kept: this walk is copied
         // to look an event ahead, and a place can't be.
         if let Some(_inside) = open {
+            if self.stack.len() >= self.max_depth as usize {
+                return Err(Halt::Err(Error::syntax(lt.start as usize, "nesting limit exceeded")));
+            }
             self.stack.push((name.to_string(), lt.start));
         }
         Ok(EventStep::Event(Event::StartTag { name, attrs, self_closing }))
@@ -467,7 +482,13 @@ pub struct ReaderEvents<R> {
     /// Valid bytes in `buf`.
     filled: usize,
     eof: bool,
+    /// The most the window may grow to, [`ReaderEvents::with_max_window`].
+    max_window: usize,
 }
+
+/// What [`ReaderEvents`] grows its window to at most by default: a
+/// token longer than this, a text run or a comment, is refused.
+pub const DEFAULT_MAX_WINDOW: usize = 64 * 1024 * 1024;
 
 impl Xml {
     /// Streaming events over a byte source: the library window driver
@@ -480,6 +501,7 @@ impl Xml {
             base: 0,
             filled: 0,
             eof: false,
+            max_window: DEFAULT_MAX_WINDOW,
         }
     }
 }
@@ -496,6 +518,14 @@ impl<R: std::io::Read> ReaderEvents<R> {
     /// window, or the growth path pays).
     pub fn with_window(mut self, bytes: usize) -> Self {
         self.buf = vec![0u8; bytes.max(64)];
+        self
+    }
+
+    /// The most the window grows to when an event outruns it, by
+    /// default [`DEFAULT_MAX_WINDOW`]: an event that needs more is
+    /// refused, where it would hold the whole of an endless token.
+    pub fn with_max_window(mut self, bytes: usize) -> Self {
+        self.max_window = bytes;
         self
     }
 
@@ -573,7 +603,14 @@ impl<R: std::io::Read> ReaderEvents<R> {
                     if (self.eof && self.filled < self.buf.len())
                         || (keep == 0 && self.filled == self.buf.len())
                     {
-                        self.buf.resize(self.buf.len() * 2, 0);
+                        if self.buf.len() >= self.max_window {
+                            return Err(Error::syntax(
+                                carry_from as usize,
+                                format!("an event longer than the window's limit of {} bytes", self.max_window),
+                            ));
+                        }
+                        let grown = (self.buf.len() * 2).min(self.max_window);
+                        self.buf.resize(grown, 0);
                     }
                 }
                 Err(e) => return Err(e),

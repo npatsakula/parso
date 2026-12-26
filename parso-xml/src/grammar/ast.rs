@@ -94,14 +94,18 @@ impl XmlGrammar {
         input: &'a str,
     ) -> Result<Ast<XmlTok<'a>, xml_grammar::Node, xml_grammar::Prod>, Error> {
         // Ending inside a mode is left to the parser, which can say what it expected.
-        let scanned = xmllex::structural_open(input).map_err(Error::from_moded)?.0;
+        // A byte order mark is passed over, as the event walks pass it.
+        let bom = crate::events::bom_len(input.as_bytes()).unwrap_or(0);
+        let scanned = xmllex::structural_open(&input[bom..])
+            .map_err(|e| Error::from_moded(e).shifted(bom))?
+            .0;
         let spans: Vec<Spanned> = scanned
             .spans
             .iter()
             .zip(&scanned.kinds)
             .map(|(&(start, end), &k)| Spanned {
                 kind: k as usize,
-                start: start as usize,
+                start: bom + start as usize,
                 len: (end - start) as usize,
             })
             .collect();

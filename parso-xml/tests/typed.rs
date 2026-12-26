@@ -875,3 +875,26 @@ fn strict_is_lax_where_nothing_is_unasked() {
     }
     assert!(clean > 1_000 && refused > 1_000, "{clean} {refused}");
 }
+
+/// A number's text is trimmed of XML's whitespace, and a boolean is
+/// `true`, `false`, `1` or `0`, as XML Schema spells them, in an
+/// element's text and in an attribute; they were refused.
+#[test]
+fn numbers_and_booleans_read_as_xml_schema_spells_them() {
+    assert_eq!(parso_xml::read::<u32>("<n>\n  5\t</n>", "n").unwrap(), 5);
+    assert_eq!(parso_xml::read::<f64>("<n> 1.5 </n>", "n").unwrap(), 1.5);
+    assert!(parso_xml::read::<bool>("<b>1</b>", "b").unwrap());
+    assert!(!parso_xml::read::<bool>("<b> 0 </b>", "b").unwrap());
+    assert!(parso_xml::read::<bool>("<b>true</b>", "b").unwrap());
+    assert!(parso_xml::read::<bool>("<b>yes</b>", "b").is_err());
+    assert!(parso_xml::read::<u32>("<n>5 5</n>", "n").is_err());
+
+    #[derive(Debug, PartialEq, ReadXml)]
+    struct Item {
+        #[attr]
+        id: u32,
+        #[attr]
+        on: bool,
+    }
+    assert_eq!(parso_xml::read::<Item>("<item id=' 7 ' on='1'/>", "item").unwrap(), Item { id: 7, on: true });
+}

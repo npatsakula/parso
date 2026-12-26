@@ -17,3 +17,8 @@ quick-xml = "0.37"
 [[bench]]
 name = "xml"
 harness = false
+
+# Built by `cargo test` as a test, so that its driver's test runs.
+[[example]]
+name = "stream_file"
+test = true

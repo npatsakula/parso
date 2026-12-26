@@ -75,8 +75,7 @@
 //! * **Line-ending normalization.** `\r\n` in text stays `\r\n`.
 //! * **`]]>` in text.** XML forbids it. The lexer can't see it, since longest match would
 //!   only split the run, and the walk doesn't look, so it reads as text, as in quick-xml.
-//! * **`<` or `>` in attribute values.** `<` is XML's rule. `>` is legal XML and refused
-//!   here, a choice kept from before modes.
+//! * **`<` in attribute values**, XML's rule; `>` is read there, as XML has it.
 //!
 //! Well-formedness is in two places. The **grammar** says what may stand
 //! where, and the event walks ask it at every token (`syntax.rs`, through
@@ -102,7 +101,7 @@ mod typed;
 pub use dom::{Document, Element, Node, dom};
 pub use error::{Error, Result};
 pub use events::{Attr, Event, Events, events};
-pub use stream::{EventStep, ReaderEvents, StreamEvents};
+pub use stream::{DEFAULT_MAX_WINDOW, EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, read};
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).

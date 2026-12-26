@@ -21,7 +21,7 @@ parso-plan-lab/src/bin/tree.rs 1 grammar! 114112 bytes 38191e5ba92a4edd
 parso-protobuf/src/grammar.rs 0 parser! 615172 bytes dee6b9a493e4a229
 parso-toml/src/grammar.rs 0 lexer! 613503 bytes 9b152e7ee3eefd3a
 parso-toml/src/grammar.rs 1 grammar! 1103571 bytes bf22773e5e0184dd
-parso-xml/src/grammar.rs 0 lexer! 392196 bytes 9302f63a6cbce038
+parso-xml/src/grammar.rs 0 lexer! 391412 bytes 926c8437d49765a9
 parso-xml/src/grammar.rs 1 grammar! 275077 bytes df906cf45b566575
 tests/ast.rs 0 lexer! 41832 bytes 750655c1a286ec20
 tests/ast.rs 1 grammar! 42820 bytes b49b9b8f0eac429e
