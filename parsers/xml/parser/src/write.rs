@@ -44,12 +44,20 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// What an XML document is written into: the text so far, and whether a
-/// start tag is still open for attributes.
+/// start tag is still open for attributes. The name of each element
+/// open it holds as a range of that text, and [`Writer::end`] closes by
+/// it: a close that names another element, or none, is unrepresentable.
 #[derive(Default, Debug)]
 pub struct Writer {
     out: String,
     /// A start tag written up to its attributes, its `>` or `/>` still to come.
     open: bool,
+    /// The name of each element open, innermost last, as its range in
+    /// `out`: what [`Writer::end`] closes the element with.
+    names: Vec<(u32, u32)>,
+    /// The names the start tag being written has taken as attributes,
+    /// as their ranges in `out`: a name twice on one element is no XML.
+    attrs: Vec<(u32, u32)>,
     /// The default namespace of each element open, innermost last, and
     /// of the one whose start tag is being written: one text for an
     /// element and those in it, made where it is declared.
@@ -85,7 +93,9 @@ impl Writer {
         name(tag)?;
         self.content();
         self.out.push('<');
+        let from = self.out.len() as u32;
         self.out.push_str(tag);
+        self.names.push((from, self.out.len() as u32));
         self.open = true;
         self.pending_default = None;
         if let Some(uri) = self.next_ns.take() {
@@ -118,14 +128,23 @@ impl Writer {
         Ok(())
     }
 
-    /// An attribute of the element just started, its value escaped.
+    /// An attribute of the element just started, its value escaped: a
+    /// name the element has taken already is refused, a name twice on
+    /// one element being no XML.
     pub fn attr(&mut self, name_: &str, value: &str) -> Result<(), Error> {
         if !self.open {
             return Err(Error::custom(format!("the attribute `{name_}` is written where no start tag is open")));
         }
         name(name_)?;
+        // Said before anything of it is written: a caller that catches
+        // the refusal finds the writer as it was.
+        if self.attrs.iter().any(|&(from, to)| &self.out[from as usize..to as usize] == name_) {
+            return Err(Error::custom(format!("the attribute `{name_}` is written twice on the element")));
+        }
         self.out.push(' ');
+        let from = self.out.len() as u32;
         self.out.push_str(name_);
+        self.attrs.push((from, self.out.len() as u32));
         self.out.push_str("=\"");
         escape(&mut self.out, value, true)?;
         self.out.push('"');
@@ -175,15 +194,30 @@ impl Writer {
         Ok(())
     }
 
-    /// The end of the element `tag`: `/>` where nothing was written in
-    /// it since its start, `</tag>` else.
-    pub fn end(&mut self, tag: &str) -> Result<(), Error> {
+    /// The end of the innermost element [`Writer::start`] started: `/>`
+    /// where nothing was written in it since its start, `</name>` else,
+    /// the name the writer's own stack holds for the element — there is
+    /// no tag to name, so a mismatched or forgotten close is
+    /// unrepresentable.
+    pub fn end(&mut self) -> Result<(), Error> {
+        let (from, to) = self
+            .names
+            .pop()
+            .ok_or_else(|| Error::custom("an element is ended where none is open"))?;
         match std::mem::take(&mut self.open) {
             true => self.out.push_str("/>"),
             false => {
                 self.defaults.pop();
                 self.out.push_str("</");
-                self.out.push_str(tag);
+                // The name again, from where `start` wrote it: the
+                // ranges are into `out` itself, so it is copied a char
+                // at a time, `out` borrowed for but the one.
+                let mut at = from as usize;
+                while at < to as usize {
+                    let c = self.out[at..].chars().next().expect("the range is of a name written");
+                    self.out.push(c);
+                    at += c.len_utf8();
+                }
                 self.out.push('>');
             }
         }
@@ -194,11 +228,12 @@ impl Writer {
     pub fn text_element(&mut self, tag: &str, text: &str) -> Result<(), Error> {
         self.start(tag)?;
         self.text(text)?;
-        self.end(tag)
+        self.end()
     }
 
     /// Content is to be written: the open start tag is closed first.
     fn content(&mut self) {
+        self.attrs.clear();
         if std::mem::take(&mut self.open) {
             self.out.push('>');
             let inherited = self.defaults.last().cloned().flatten();
@@ -367,7 +402,7 @@ impl WriteXml for Cdata {
     fn write(&self, tag: &str, out: &mut Writer) -> Result<(), Error> {
         out.start(tag)?;
         out.cdata(&self.0)?;
-        out.end(tag)
+        out.end()
     }
 }
 
@@ -385,7 +420,7 @@ impl WriteXml for Any {
                 for child in children {
                     child.write("", out)?;
                 }
-                out.end(name)
+                out.end()
             }
         }
     }

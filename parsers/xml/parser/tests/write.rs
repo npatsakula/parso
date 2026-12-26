@@ -116,6 +116,33 @@ fn what_the_writer_refuses() {
     assert!(w.comment("a--b").is_err());
 }
 
+/// An attribute name the element has taken already is refused — the
+/// parent wrote `<r id="1" id="2"/>` — and the writer as it was: the
+/// element closes over the first alone.
+#[test]
+fn an_attribute_written_twice_is_refused() {
+    let mut w = Writer::new();
+    w.start("r").unwrap();
+    w.attr("id", "1").unwrap();
+    assert!(w.attr("id", "2").is_err());
+    w.end().unwrap();
+    assert_eq!(w.into_string(), "<r id=\"1\"/>");
+}
+
+/// `end` takes no tag: it closes by the writer's own stack of the
+/// elements open. With nothing open, or one past a close, it is
+/// refused — the parent took any tag and wrote it.
+#[test]
+fn an_end_past_the_stack_is_refused() {
+    let mut w = Writer::new();
+    assert!(w.end().is_err());
+    w.start("r").unwrap();
+    w.attr("id", "1").unwrap();
+    w.end().unwrap();
+    assert!(w.end().is_err());
+    assert_eq!(w.into_string(), "<r id=\"1\"/>");
+}
+
 // --- trees, both ways ----------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,7 +179,7 @@ fn ours_write(n: &Node, w: &mut Writer) {
             for k in kids {
                 ours_write(k, w);
             }
-            w.end(name).unwrap();
+            w.end().unwrap();
         }
         Node::Text(t) => w.text(t).unwrap(),
         Node::Cdata(t) => w.cdata(t).unwrap(),

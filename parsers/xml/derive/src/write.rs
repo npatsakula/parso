@@ -82,7 +82,7 @@ fn write_struct(fields: &[model::Field], ns: &TokenStream2) -> syn::Result<Token
         #( #attrs )*
         #text
         #( #children )*
-        out.end(tag)
+        out.end()
     })
 }
 
@@ -102,7 +102,7 @@ fn write_enum(c: &Container, vars: &[model::Var], ns: &TokenStream2) -> syn::Res
                 #name::#ident => {
                     #ns
                     out.start(#tag)?;
-                    out.end(#tag)
+                    out.end()
                 }
             },
             Shape::Tuple(f) if f.len() == 1 => quote! {
@@ -163,6 +163,7 @@ mod tests {
             "if let :: core :: option :: Option :: Some (v) = & self . a",
             "out . attr (\"x:b\" ,",
             ":: parso_xml :: WriteXml :: write (& self . c , \"c\" , out) ?",
+            "out . end ()",
         ] {
             assert!(s.contains(part), "{part}\n{s}");
         }

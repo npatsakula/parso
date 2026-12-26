@@ -45,7 +45,7 @@ fn a_refused_start_leaves_the_writer_as_it_was() {
         assert!(w.start("a").is_err());
         w.attr("x", "1").expect("the innermost start tag is still open");
         for _ in 0..limit {
-            w.end("a").unwrap();
+            w.end().unwrap();
         }
         let text = w.into_string();
         assert!(text.ends_with("</a>"), "{text}");
