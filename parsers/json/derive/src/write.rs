@@ -7,6 +7,7 @@
 //! `tag = "key"` the tag pair is one more leading field block of that
 //! body, so the braces and commas are written in one place.
 
+use parso_derive::emit;
 use parso_derive::model::{self, Body, Container, Field, Fmt, Shape as MShape, Tagging, Var};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -16,7 +17,10 @@ use syn::{DeriveInput, Ident};
 /// A field's value written, `access` a reference to it: by its `with`
 /// module, or as its type is.
 fn value_of(krate: &TokenStream2, f: &Field, access: TokenStream2, ty: &syn::Type) -> TokenStream2 {
-    match custom_write(krate, f, &quote! { __v }) {
+    // The write of a value of the type a field is `into`: the write
+    // this derive says of the type.
+    let custom = |v: &TokenStream2| emit::custom_write(f, v, |into, held| write_expr(krate, quote! { &#held }, into));
+    match custom(&quote! { __v }) {
         // What the `Option` holds is written so.
         Some(one) if f.optional() => quote! {
             match #access {
@@ -24,22 +28,9 @@ fn value_of(krate: &TokenStream2, f: &Field, access: TokenStream2, ty: &syn::Typ
                 ::core::option::Option::None => #krate::spell!(out, #krate::__private::json_grammar::spelling::Null),
             }
         },
-        Some(_) => custom_write(krate, f, &access).expect("one"),
+        Some(_) => custom(&access).expect("one"),
         None => write_expr(krate, access, ty),
     }
-}
-
-/// `v`, a reference, written by the field's `with` module or as the type
-/// it is `into`, where it says one.
-fn custom_write(krate: &TokenStream2, f: &Field, v: &TokenStream2) -> Option<TokenStream2> {
-    Some(match (&f.with, &f.into) {
-        (Some(with), _) => quote! { #with::write(#v, out)?; },
-        (None, Some(into)) => write_expr( krate,
-            quote! { &::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)) },
-            into,
-        ),
-        (None, None) => return None,
-    })
 }
 
 /// One pair of an object, whole: the comma it is owed, the key after
@@ -85,7 +76,7 @@ fn field_block(krate: &TokenStream2, f: &Field, access: TokenStream2) -> TokenSt
         None => inner,
     };
     if f.optional() && !f.keep_none {
-        let value = custom_write(krate, f, &quote! { v }).unwrap_or_else(|| {
+        let value = emit::custom_write(f, &quote! { v }, |into, held| write_expr(krate, quote! { &#held }, into)).unwrap_or_else(|| {
             write_expr( krate,
                 quote! { v },
                 f.inner_ty.as_ref().expect("an Option's type"),
@@ -246,7 +237,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
     let name = &c.ident;
     let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
     let write_trait = quote! { #krate::Write<#krate::Json> };
-    let where_clause = model::where_clause(c, |_| write_trait.clone());
+    let where_clause = emit::where_clause(c, |_| write_trait.clone());
     let by_self = |f: &Field| {
         let m = &f.member;
         quote! { &self.#m }
@@ -260,7 +251,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
     // helpers, which the write's `of` ignores, is `'static`.
     let life = quote! { 'static };
     let (mut vchecks, mut vheld) = (quote! {}, quote! {});
-    let body = if let Some(repr) = model::repr_write(
+    let body = if let Some(repr) = emit::repr_write(
         c,
         &quote! { #krate::Write::<#krate::Json>::write },
         &quote! { #krate::Error },
@@ -293,7 +284,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
                         // check that no field before it writes one of
                         // its too: what a write refuses before writing
                         // a key twice.
-                        let (keys, checks, held) = model::keys(
+                        let (keys, checks, held) = emit::keys(
                             c,
                             fields,
                             &quote! { #krate::__private },
@@ -397,18 +388,6 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
     })
 }
 
-/// The pattern binding a variant's fields by reference.
-fn bind(v: &Var) -> TokenStream2 {
-    let binds = v.shape.fields().iter().map(|f| {
-        let (member, ident) = (&f.member, &f.ident);
-        match member {
-            syn::Member::Named(_) => quote! { #ident },
-            syn::Member::Unnamed(_) => quote! { #member: #ident },
-        }
-    });
-    quote! { { #(#binds),* } }
-}
-
 /// The untagged write: the payload alone, no tag (the read side's
 /// mirror — a format property, json's self-delimiting values).
 fn untagged_body(
@@ -419,7 +398,7 @@ fn untagged_body(
     skipped: &TokenStream2,
 ) -> Result<TokenStream2, syn::Error> {
     let arms = vars.iter().map(|v| {
-        let (vident, pat) = (&v.ident, bind(v));
+        let (vident, pat) = (&v.ident, emit::bind(v));
         let code = match &v.shape {
             MShape::Tuple(f) if f.len() == 1 => value_of(krate, &f[0], by_bind(&f[0]), &f[0].ty),
             MShape::Unit => {
@@ -456,7 +435,7 @@ fn tagged_write_body(
     skipped: &TokenStream2,
 ) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
-        let (vident, pat) = (&v.ident, bind(v));
+        let (vident, pat) = (&v.ident, emit::bind(v));
         let (guard, vname, pat) = match Container::holds_name(v) {
             // The name it holds is the tag's value: refused where a
             // variant is read by it.
@@ -531,13 +510,13 @@ fn tagged_write_fields(
 ) -> TokenStream2 {
     let name = &c.ident;
     let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
-    let where_clause = model::where_clause(c, |_| quote! { #krate::Write<#krate::Json> });
+    let where_clause = emit::where_clause(c, |_| quote! { #krate::Write<#krate::Json> });
     // The keys every variant writes beside the tag — the union, as the
     // read's `Fields` holds it: only one variant is written, so no
     // field of another's is a key this writes twice. The checks are
     // each variant's, in `variant_keys`.
     let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
-    let (keys, _, _) = model::keys(
+    let (keys, _, _) = emit::keys(
         c,
         &all,
         &quote! { #krate::__private },
@@ -561,7 +540,7 @@ fn tagged_write_fields(
             ),
             false => {
                 let vname = &v.name;
-                (quote! {}, bind(v), quote! { #vname }, v.shape.fields())
+                (quote! {}, emit::bind(v), quote! { #vname }, v.shape.fields())
             }
         };
         let named = tag_value(krate, v, &text);
@@ -645,7 +624,7 @@ fn adjacent_write_body(
                 quote! { (__n) },
                 quote! { ::core::convert::AsRef::<str>::as_ref(__n) },
             ),
-            false => (quote! {}, bind(v), quote! { #vname }),
+            false => (quote! {}, emit::bind(v), quote! { #vname }),
         };
         let named = tag_value(krate, v, &named);
         let held = match &v.shape {
@@ -704,7 +683,7 @@ fn enum_body(
     skipped: &TokenStream2,
 ) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
-        let (vname, vident, pat) = (&v.name, &v.ident, bind(v));
+        let (vname, vident, pat) = (&v.name, &v.ident, emit::bind(v));
         let path = quote! { #name::#vident };
         if Container::holds_name(v) {
             // The name it holds is written where a variant's name is:

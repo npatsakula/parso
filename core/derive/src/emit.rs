@@ -1,0 +1,516 @@
+//! What a derive emits from a model, the pieces the record derive
+//! ([`crate::record`]) and a format's own derive — JSON's, XML's, one
+//! of your own — both say, said once: the half moved out of
+//! [`crate::model`], which reads a type and what its attributes say
+//! of it and emits nothing, and the twins the record derive and
+//! JSON's each had a copy of, merged into one that emits byte for
+//! byte what each did, a parameter saying where they differ — how a
+//! type is read, what a unit's kinds are, the message of a field that
+//! is missing.
+
+use crate::model::{Body, Container, Field, Names, Shape, Tagging, Var};
+use proc_macro2::TokenStream as TokenStream2;
+use quote::quote;
+use syn::spanned::Spanned as _;
+use syn::Ident;
+
+/// The body of a `Read` impl's `read` for a type read `from` or
+/// `try_from` another, or `None` for one read as itself: `at` is the
+/// reader's position in the format's spelling, `span` the span from
+/// `__at` to where the other type's read ended.
+pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> Option<TokenStream2> {
+    if let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) {
+        let (name, ids) = (&c.ident, vars.iter().map(|v| &v.ident));
+        return Some(quote! {
+            let __at = #at;
+            let __n = <i64 as #read_trait>::read(cur)?;
+            #(if __n == Self::#ids as i64 { return ::core::result::Result::Ok(Self::#ids); })*
+            ::core::result::Result::Err(#error::custom(::std::format!("{__n} is the discriminant of no variant of `{}`", ::core::stringify!(#name))).with_span(#span))
+        });
+    }
+    if let Some(from) = &c.from {
+        return Some(quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) });
+    }
+    let from = c.try_from.as_ref()?;
+    Some(quote! {
+        let __at = #at;
+        let __v = <#from as #read_trait>::read(cur)?;
+        ::core::convert::TryFrom::try_from(__v).map_err(|e| #error::custom(e).with_span(#span))
+    })
+}
+
+/// The body of a `Write` impl's `write` for a `repr` enum, `write` the
+/// format's write of a value: its discriminant written. `None` for
+/// another.
+pub fn repr_write(c: &Container, write: &TokenStream2, error: &TokenStream2) -> Option<TokenStream2> {
+    let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) else { return None };
+    let ids = vars.iter().map(|v| &v.ident);
+    let skipped = c.skipped_arms(error);
+    Some(quote! {
+        match self {
+            #(Self::#ids => #write(&(Self::#ids as i64), out)?,)*
+            #skipped
+        }
+    })
+}
+
+/// The body of a `Read` impl's `read`, `body`, its error said by the
+/// container's `expecting` and its value checked by its `validate`,
+/// where it says them: `at` and `span` as [`read_via`]'s.
+pub fn read_validated(c: &Container, body: TokenStream2, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> TokenStream2 {
+    // `expecting`: an error of a value of a kind the type does not read
+    // says what it does.
+    let body = match &c.expecting {
+        None => body,
+        Some(what) => quote! {
+            let __other = cur.value_kind() & <Self as #read_trait>::KINDS == 0;
+            (|| -> ::core::result::Result<Self, #error> { #body })().map_err(|e| if __other { e.expecting(#what) } else { e })
+        },
+    };
+    let Some(check) = &c.validate else { return body };
+    quote! {
+        let __at = #at;
+        let __v: Self = (|| -> ::core::result::Result<Self, #error> { #body })()?;
+        #check(&__v).map_err(|e| #error::custom(e).with_span(#span))?;
+        ::core::result::Result::Ok(__v)
+    }
+}
+
+/// A field's value read by its `validate`, where it says one: read as
+/// `Spanned` of its type, or of the type it is `from` or `try_from`,
+/// converted, checked, a refusal said at its span. `read` makes the
+/// read of a type, a `Result`; the expression is a `Result` of the
+/// field's type, of what an `Option` holds.
+pub fn validated_read(f: &Field, krate: &TokenStream2, read: impl Fn(&syn::Type) -> TokenStream2) -> Option<TokenStream2> {
+    let check = f.validate.as_ref()?;
+    let held = f.inner_ty.as_ref().unwrap_or(&f.ty);
+    let (read_ty, make) = match &f.from {
+        None => (held.clone(), quote! { __s.value }),
+        Some((from, false)) => (from.clone(), quote! { ::core::convert::From::from(__s.value) }),
+        Some((from, true)) => (
+            from.clone(),
+            quote! { ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__span.clone()))? },
+        ),
+    };
+    let read = read(&syn::parse_quote! { #krate::Spanned<#read_ty> });
+    Some(quote! {
+        #read.and_then(|__s| {
+            let __span = __s.span;
+            let __v: #held = #make;
+            #check(&__v).map_err(|e| #krate::Error::custom(e).with_span(__span))?;
+            ::core::result::Result::Ok(__v)
+        })
+    })
+}
+
+/// A newtype read (`Container::newtype`): `only` by `read`, an expression
+/// of its type, the others their `place_default`.
+pub fn newtype_read(c: &Container, only: &Field, read: impl Fn(&Field) -> TokenStream2) -> TokenStream2 {
+    let members = c.fields().iter().map(|f| {
+        let member = &f.member;
+        let value = if f.member == only.member { read(f) } else { f.place_default() };
+        quote! { #member: #value }
+    });
+    quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
+}
+
+/// The `where` clause of an impl: the type's own, and for each of its
+/// type parameters `bound` of it (`T: Read<'i, Json>`), or in place of
+/// those the container's `bound = "…"`.
+/// Whether `id` stands in `tt`, at any depth of its groups.
+fn named_in(tt: &proc_macro2::TokenTree, id: &Ident) -> bool {
+    match tt {
+        proc_macro2::TokenTree::Ident(i) => i == id,
+        proc_macro2::TokenTree::Group(g) => g.stream().into_iter().any(|tt| named_in(&tt, id)),
+        _ => false,
+    }
+}
+
+pub fn where_clause(c: &Container, bound: impl Fn(&Ident) -> TokenStream2) -> TokenStream2 {
+    let own = c.input.generics.where_clause.as_ref().map(|w| {
+        let p = &w.predicates;
+        quote! { #p }
+    });
+    let added: Vec<TokenStream2> = match &c.bound {
+        Some(preds) => preds.iter().map(|p| quote! { #p }).collect(),
+        // A parameter only skipped fields name is bound by nothing here:
+        // `PhantomData<T>` skipped asks nothing of `T`.
+        None => c
+            .input
+            .generics
+            .type_params()
+            .filter(|t| {
+                let named = |f: &&Field| {
+                    let ty = &f.ty;
+                    quote! { #ty }.into_iter().any(|tt| named_in(&tt, &t.ident))
+                };
+                c.every_field().iter().filter(|f| !f.skip()).any(|f| named(f)) || c.every_field().is_empty()
+            })
+            .map(|t| {
+                let id = &t.ident;
+                let b = bound(id);
+                quote! { #id: #b }
+            })
+            .collect(),
+    };
+    if own.is_none() && added.is_empty() {
+        return quote! {};
+    }
+    let own = own.into_iter();
+    quote! { where #(#own,)* #(#added,)* }
+}
+
+/// A struct's `Fields::KEYS` or its `WriteFields::KEYS` — `names`
+/// saying which — and for each field it flattens a check at compile
+/// time that the field keeps no `rest` and takes no key another field
+/// before it takes (`Keys::refused`). `private` is the format crate's
+/// `__private`, `of` names a type's impl over `life`; `ints` says the
+/// format's keys may be integers.
+///
+/// The checks of a struct are constants beside its impl, and those of a
+/// struct with type parameters, which no constant outside can name, a
+/// statement for the struct's `read`, held where the type is built with its
+/// parameters said (`cargo build`, not `cargo check`). Returned are the
+/// constant `KEYS`, the checks beside the impl, and the statement.
+#[allow(clippy::too_many_arguments)]
+pub fn keys(
+    c: &Container,
+    fields: &[Field],
+    private: &TokenStream2,
+    life: &TokenStream2,
+    of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
+    ints: bool,
+    tag: Option<&str>,
+    names: Names,
+) -> (TokenStream2, TokenStream2, TokenStream2) {
+    // The keys the tag itself is read or written by, for an enum whose
+    // impl is a variant's: the tag and its aliases read, the tag alone
+    // written. The fields of a write's container are already its write
+    // names, and no alias is written.
+    let tag_own: Vec<String> = match (tag, names) {
+        (Some(t), Names::Read) => std::iter::once(t.to_owned()).chain(c.tag_aliases.iter().cloned()).collect(),
+        (Some(t), Names::Write) => vec![t.to_owned()],
+        (None, _) => Vec::new(),
+    };
+    let read = fields.iter().filter(|f| f.is_keyed());
+    let own: Vec<String> = tag_own.into_iter().chain(read
+        .flat_map(|f| {
+            let first = match (ints, f.key) {
+                (true, Some(n)) => format!("\0{n}"),
+                _ => f.name.clone(),
+            };
+            match names {
+                Names::Read => std::iter::once(first).chain(f.aliases.iter().cloned()).collect::<Vec<_>>(),
+                Names::Write => vec![first],
+            }
+        }))
+        .collect();
+    let flat: Vec<(&Field, &str)> = fields.iter().filter_map(|f| Some((f, f.flatten()?))).collect();
+    let pairs = flat.iter().map(|(f, prefix)| {
+        let of = of(&f.ty, life);
+        quote! { (#prefix, &#of::KEYS) }
+    });
+    let rest = fields.iter().any(Field::rest);
+    let konst = quote! {
+        const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest, all: false };
+    };
+    if flat.is_empty() {
+        return (konst, quote! {}, quote! {});
+    }
+    let generics = &c.input.generics;
+    let written = names == Names::Write;
+    let check = |outer: &TokenStream2, i: usize, f: &Field| {
+        quote::quote_spanned! { f.member.span()=>
+            if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i, #written) {
+                ::core::panic!("{}", __m.as_str())
+            }
+        }
+    };
+    if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
+        let outer = of(&syn::parse_quote! { Self }, life);
+        let checks = flat.iter().enumerate().map(|(i, (f, _))| check(&outer, i, f));
+        return (konst, quote! {}, quote! { const { #(#checks)* }; });
+    }
+    let name = &c.ident;
+    let statics = generics.lifetimes().map(|_| quote! { 'static });
+    let outer = of(&syn::parse_quote! { #name<#(#statics),*> }, &quote! { 'static });
+    let checks = flat.iter().enumerate().map(|(i, (f, _))| {
+        let check = check(&outer, i, f);
+        quote::quote_spanned! { f.member.span()=> const _: () = #check; }
+    });
+    (konst, quote! { #(#checks)* }, quote! {})
+}
+
+/// The struct put together by `build`, given whether the container's
+/// default `__d` is at hand, which is made only when a field that takes
+/// from it is missing: a `skip`ped one, or one whose slot of those
+/// [`Field::read_alone`] in order, `slots`, is `None`. The default runs
+/// no code a document does not ask for.
+pub fn with_default(
+    default: Option<&syn::Expr>,
+    fields: &[Field],
+    slots: &[TokenStream2],
+    build: impl Fn(bool) -> TokenStream2,
+) -> TokenStream2 {
+    let Some(e) = default else { return build(false) };
+    let mut slots = slots.iter();
+    let mut missing = Vec::new();
+    for f in fields {
+        let slot = f.read_alone().then(|| slots.next().expect("a slot of each field read alone"));
+        match (f.default.is_some() || f.rest() || f.flatten().is_some(), slot) {
+            (true, _) => {}
+            (false, Some(s)) => missing.push(quote! { #s.is_none() }),
+            (false, None) => {
+                let with = build(true);
+                return quote! {{ let __d: Self = #e; #with }};
+            }
+        }
+    }
+    if missing.is_empty() {
+        return build(false);
+    }
+    let (with, without) = (build(true), build(false));
+    quote! {
+        if #(#missing)||* {
+            let __d: Self = #e;
+            #with
+        } else {
+            #without
+        }
+    }
+}
+
+// ---- the twins, one of each ------------------------------------------
+//
+// The record derive and JSON's each had a copy of these; the merged one
+// emits what each did, a parameter saying where they differ.
+
+/// The pattern binding a variant's fields by reference.
+pub fn bind(v: &Var) -> TokenStream2 {
+    let binds = v.shape.fields().iter().map(|f| {
+        let (member, ident) = (&f.member, &f.ident);
+        match member {
+            syn::Member::Named(_) => quote! { #ident },
+            syn::Member::Unnamed(_) => quote! { #member: #ident },
+        }
+    });
+    quote! { { #(#binds),* } }
+}
+
+/// The kinds of value the field's read takes, `Read::KINDS`'s bits.
+pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
+    let ty = &f.ty;
+    match f.with.is_some() || f.from.is_some() || f.bytes {
+        true => quote! { #krate::__private::kind::ANY },
+        false => quote! { <#ty as #read>::KINDS },
+    }
+}
+
+/// The kinds of value a shape is read from, one variant of an untagged
+/// enum's or a struct's own: `unit` what a unit's are — `<() as
+/// #read>::KINDS` where the format reads a unit through the trait, the
+/// format's `kind::NULL` where it is the literal — and `raw` whether a
+/// tuple of one field is the value even where the field is `skip`ped
+/// (JSON's untagged read says so of the variant it tries; the record
+/// formats' kinds are the fields they read, a `skip`ped one left out).
+pub fn shape_kinds(krate: &TokenStream2, c: &Container, read: &TokenStream2, unit: &TokenStream2, raw: bool, shape: &Shape) -> TokenStream2 {
+    let kind = quote! { #krate::__private::kind };
+    match shape {
+        Shape::Unit => unit.clone(),
+        Shape::Tuple(fields) => {
+            let held: Vec<&Field> = match raw {
+                true => fields.iter().collect(),
+                false => fields.iter().filter(|f| !f.skip()).collect(),
+            };
+            match &held[..] {
+                [one] => field_kinds(krate, one, read),
+                _ => quote! { #kind::ARRAY },
+            }
+        }
+        // A named shape is a map's, an array's only under `array`.
+        Shape::Named(_) => match c.array.is_some() {
+            true => quote! { #kind::MAP | #kind::ARRAY },
+            false => quote! { #kind::MAP },
+        },
+    }
+}
+
+/// The kinds of value a container's read takes, its `Read::KINDS`'s
+/// bits: what an untagged enum that holds it tries its variants by.
+/// `unit`, `raw` and `external` as [`shape_kinds`] takes the first two
+/// and the formats say of the third — an externally tagged enum whose
+/// variants may be named by integers takes a number too.
+pub fn container_kinds(c: &Container, krate: &TokenStream2, read: &TokenStream2, unit: &TokenStream2, external: &TokenStream2, raw: bool) -> TokenStream2 {
+    let kind = quote! { #krate::__private::kind };
+    if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
+        return quote! { <#from as #read>::KINDS };
+    }
+    if c.repr.is_some() {
+        return quote! { #kind::NUMBER };
+    }
+    match &c.body {
+        Body::Struct(shape) => match c.newtype() {
+            Some(only) => field_kinds(krate, only, read),
+            None => shape_kinds(krate, c, read, unit, false, shape),
+        },
+        Body::Enum(vars) => match &c.tagging {
+            _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
+            Tagging::Untagged => {
+                let each = vars.iter().map(|v| shape_kinds(krate, c, read, unit, raw, &v.shape));
+                quote! { 0 #(| #each)* }
+            }
+            Tagging::Internal(_) | Tagging::Adjacent(..) => quote! { #kind::MAP },
+            Tagging::External => external.clone(),
+        },
+    }
+}
+
+/// A field's value read by its `with` module, or as the type it is
+/// `from` or `try_from`, where it says one. `read` makes the read of a
+/// type as the format's derive emits it — a `Result` of it, or an
+/// expression of it where the walk returns its errors early (`?`),
+/// which `early` says — and `spanned` the read of the `Spanned` a
+/// `try_from` conversion reads, spelled as the format spells it; what
+/// the arms make of a read follows `early`: the `Result` mapped, or
+/// the value taken with the error already returned. A `validate` the
+/// field says is [`validated_read`]'s, which wants the read as a
+/// `Result` whatever the walk does, so an early one is wrapped to a
+/// `Result` and unwrapped after.
+pub fn custom_read(
+    f: &Field,
+    krate: &TokenStream2,
+    read: impl Fn(&syn::Type) -> TokenStream2,
+    spanned: impl Fn(&syn::Type) -> TokenStream2,
+    early: bool,
+) -> Option<TokenStream2> {
+    let validated = |ty: &syn::Type| match early {
+        true => {
+            let held = read(ty);
+            quote! { (|| -> ::core::result::Result<_, #krate::Error> { ::core::result::Result::Ok(#held) })() }
+        }
+        false => read(ty),
+    };
+    if let Some(read) = validated_read(f, krate, validated) {
+        return Some(match early {
+            true => quote! { #read? },
+            false => read,
+        });
+    }
+    Some(match (&f.with, &f.from) {
+        (Some(with), _) => match early {
+            true => quote! { #with::read(cur)? },
+            false => quote! { #with::read(cur) },
+        },
+        (None, Some((from, false))) => {
+            let held = read(from);
+            match early {
+                true => quote! { ::core::convert::From::from(#held) },
+                false => quote! { #held.map(::core::convert::From::from) },
+            }
+        }
+        (None, Some((from, true))) => {
+            let held = spanned(from);
+            match early {
+                true => quote! {{
+                    let __s = #held;
+                    ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__s.span))?
+                }},
+                false => quote! {
+                    #held.and_then(|__s| {
+                        ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__s.span))
+                    })
+                },
+            }
+        }
+        (None, None) => return None,
+    })
+}
+
+/// The write of `v`, a reference to a field's value or to what an
+/// `Option` holds, by its `with` module or as the type it is `into`,
+/// where it says one: a statement. `as_into` writes a value of the
+/// `into` type — the format's `Write` of it, or the write the format's
+/// own derive says of the type — given the value made of `v` and the
+/// type it is made into.
+pub fn custom_write(f: &Field, v: &TokenStream2, as_into: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2) -> Option<TokenStream2> {
+    Some(match (&f.with, &f.into) {
+        (Some(with), _) => quote! { #with::write(#v, out)?; },
+        (None, Some(into)) => {
+            let held = quote! { ::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)) };
+            as_into(into, &held)
+        }
+        (None, None) => return None,
+    })
+}
+
+/// What a field absent from the input is, where nothing named it:
+/// [`Field::absent`]'s where the field has one, `missing`'s error —
+/// which each format words — where not. `default` says whether the
+/// container's default `__d` is at hand.
+pub fn absent(f: &Field, default: bool, missing: impl FnOnce(&str) -> TokenStream2) -> TokenStream2 {
+    if let Some(absent) = f.absent(default) {
+        return absent;
+    }
+    missing(&f.name)
+}
+
+/// The refusal of a variant's name no variant has, where none is
+/// `other`: the error, `#krate::Error::unknown_variant(at, shown, …)`
+/// with every variant's name — `at` where the name stands (`__at`,
+/// `__tag_at` or `__value_at`), `shown` how it is said in the error.
+/// The arm around it — what the name is matched by, where the error is
+/// returned — each read's site says, the six of them differing in more
+/// than their words.
+pub fn unknown_variant(c: &Container, krate: &TokenStream2, at: &TokenStream2, shown: &TokenStream2) -> TokenStream2 {
+    let names: Vec<&str> = match &c.body {
+        Body::Enum(vars) => vars.iter().map(|v| v.name.as_str()).collect(),
+        Body::Struct(_) => Vec::new(),
+    };
+    let enum_name = c.ident.to_string();
+    quote! { #krate::Error::unknown_variant(#at, #shown, #enum_name, &[#(#names),*]) }
+}
+
+/// The tag's value where a variant's `index` is the tag: read as the
+/// format reads it — a key, where its keys may be integers, or a
+/// number — and made the variant's name. `pat` is what a variant is
+/// matched by (its `index`'s pattern, or its names), `name` how a
+/// variant's name is made of the value it matched, and `unknown` the
+/// arm for a value no variant has, where none is `other`. `None` where
+/// no variant has an `index`.
+pub fn index_tag(
+    vars: &[Var],
+    read: &TokenStream2,
+    pat: impl Fn(&Var) -> Vec<TokenStream2>,
+    name: impl Fn(&str) -> TokenStream2,
+    unknown: TokenStream2,
+) -> Option<TokenStream2> {
+    vars.iter().find(|v| v.index.is_some())?;
+    let each = vars.iter().filter(|v| !v.other).map(|v| {
+        let (pats, vname) = (pat(v), v.name.as_str());
+        let named = name(vname);
+        quote! { #(#pats)|* => #named, }
+    });
+    let tail = match vars.iter().find(|v| v.other) {
+        Some(o) => {
+            let oname = o.name.as_str();
+            let named = name(oname);
+            quote! { _ => #named, }
+        }
+        None => unknown,
+    };
+    Some(quote! { match #read { #(#each)* #tail } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quote::quote;
+
+    #[test]
+    fn bounds_are_added_or_said() {
+        let c = crate::model::parse(&syn::parse_str("struct S<T> { a: T }").unwrap(), crate::model::Fmt::Json, &[]).unwrap();
+        assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : X ,");
+        let c = crate::model::parse(&syn::parse_str("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }").unwrap(), crate::model::Fmt::Json, &[]).unwrap();
+        assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : Y ,");
+    }
+}

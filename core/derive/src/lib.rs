@@ -10,6 +10,9 @@
 //!   `#[cbor(...)]` … say of each, in one shape. A derive emits from
 //!   that and parses nothing; a mistake in an attribute is a compile
 //!   error under it, in the same words for every format.
+//! - [`emit`] is what every derive emits from a model, the pieces the
+//!   record derive and a format's own derive both say: said once,
+//!   with a parameter where the formats' emissions differ.
 //! - [`names`] is `rename_all = "camelCase"` and its conventions.
 //! - [`untagged`] is the untagged order check's structure: the pairs of
 //!   an untagged enum's variants a format must tell apart, and where
@@ -64,6 +67,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod emit;
 pub mod model;
 pub mod names;
 pub mod record;

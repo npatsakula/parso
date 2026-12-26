@@ -1248,6 +1248,7 @@ dependencies = [
 name = "parso-derive"
 version = "0.1.0"
 dependencies = [
+ "parso-core",
  "proc-macro-crate",
  "proc-macro2",
  "quote",

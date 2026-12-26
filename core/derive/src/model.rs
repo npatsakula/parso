@@ -527,7 +527,7 @@ impl Container {
     }
 
     /// Every field of the struct or of each variant.
-    fn every_field(&self) -> Vec<&Field> {
+    pub(crate) fn every_field(&self) -> Vec<&Field> {
         match &self.body {
             Body::Struct(s) => s.fields().iter().collect(),
             Body::Enum(vars) => vars.iter().flat_map(|v| v.shape.fields()).collect(),
@@ -786,7 +786,7 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
         if ns {
             known.extend(own.iter().filter(|o| o.places.contains(&place)).map(|o| o.key));
         }
-        let near = nearest(&name, &known).map(|n| format!(" (did you mean `{n}`?)")).unwrap_or_default();
+        let near = parso_core::error::nearest(&name, &known).map(|n| format!(" (did you mean `{n}`?)")).unwrap_or_default();
         return Err(syn::Error::new(
             span,
             format!("`{name}` is no attribute of {} here{near}; it may be one of: {}", place.shown(), known.join(", ")),
@@ -890,38 +890,6 @@ fn path_or_str(input: ParseStream) -> syn::Result<syn::Path> {
 fn misplaced(name: &str, span: Span, place: Place, places: &[Place]) -> syn::Error {
     let goes: Vec<&str> = places.iter().map(|p| p.shown()).collect();
     syn::Error::new(span, format!("`{name}` goes on {}, not on {}", goes.join(" or "), place.shown()))
-}
-
-/// The closest of `among` to `name`, where one is close: what a "did
-/// you mean" says. The same measure as the readers' own.
-pub fn nearest<'a>(name: &str, among: &[&'a str]) -> Option<&'a str> {
-    // Edits in characters, two side by side swapped being one.
-    let distance = |a: &str, b: &str| -> usize {
-        let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-        let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-        for (i, row) in d.iter_mut().enumerate() {
-            row[0] = i;
-        }
-        for j in 0..=b.len() {
-            d[0][j] = j;
-        }
-        for i in 1..=a.len() {
-            for j in 1..=b.len() {
-                let cost = usize::from(a[i - 1] != b[j - 1]);
-                d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
-                if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                    d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
-                }
-            }
-        }
-        d[a.len()][b.len()]
-    };
-    among
-        .iter()
-        .map(|c| (distance(name, c), *c))
-        .filter(|(d, c)| *d <= (c.len().max(name.len()) / 3).max(1))
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, c)| c)
 }
 
 fn str_of(v: &Value) -> String {
@@ -1875,152 +1843,6 @@ pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
         .collect()
 }
 
-/// The body of a `Read` impl's `read` for a type read `from` or
-/// `try_from` another, or `None` for one read as itself: `at` is the
-/// reader's position in the format's spelling, `span` the span from
-/// `__at` to where the other type's read ended.
-pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> Option<TokenStream2> {
-    if let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) {
-        let (name, ids) = (&c.ident, vars.iter().map(|v| &v.ident));
-        return Some(quote! {
-            let __at = #at;
-            let __n = <i64 as #read_trait>::read(cur)?;
-            #(if __n == Self::#ids as i64 { return ::core::result::Result::Ok(Self::#ids); })*
-            ::core::result::Result::Err(#error::custom(::std::format!("{__n} is the discriminant of no variant of `{}`", ::core::stringify!(#name))).with_span(#span))
-        });
-    }
-    if let Some(from) = &c.from {
-        return Some(quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) });
-    }
-    let from = c.try_from.as_ref()?;
-    Some(quote! {
-        let __at = #at;
-        let __v = <#from as #read_trait>::read(cur)?;
-        ::core::convert::TryFrom::try_from(__v).map_err(|e| #error::custom(e).with_span(#span))
-    })
-}
-
-/// The body of a `Write` impl's `write` for a `repr` enum, `write` the
-/// format's write of a value: its discriminant written. `None` for
-/// another.
-pub fn repr_write(c: &Container, write: &TokenStream2, error: &TokenStream2) -> Option<TokenStream2> {
-    let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) else { return None };
-    let ids = vars.iter().map(|v| &v.ident);
-    let skipped = c.skipped_arms(error);
-    Some(quote! {
-        match self {
-            #(Self::#ids => #write(&(Self::#ids as i64), out)?,)*
-            #skipped
-        }
-    })
-}
-
-/// The body of a `Read` impl's `read`, `body`, its error said by the
-/// container's `expecting` and its value checked by its `validate`,
-/// where it says them: `at` and `span` as [`read_via`]'s.
-pub fn read_validated(c: &Container, body: TokenStream2, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> TokenStream2 {
-    // `expecting`: an error of a value of a kind the type does not read
-    // says what it does.
-    let body = match &c.expecting {
-        None => body,
-        Some(what) => quote! {
-            let __other = cur.value_kind() & <Self as #read_trait>::KINDS == 0;
-            (|| -> ::core::result::Result<Self, #error> { #body })().map_err(|e| if __other { e.expecting(#what) } else { e })
-        },
-    };
-    let Some(check) = &c.validate else { return body };
-    quote! {
-        let __at = #at;
-        let __v: Self = (|| -> ::core::result::Result<Self, #error> { #body })()?;
-        #check(&__v).map_err(|e| #error::custom(e).with_span(#span))?;
-        ::core::result::Result::Ok(__v)
-    }
-}
-
-/// A field's value read by its `validate`, where it says one: read as
-/// `Spanned` of its type, or of the type it is `from` or `try_from`,
-/// converted, checked, a refusal said at its span. `read` makes the
-/// read of a type, a `Result`; the expression is a `Result` of the
-/// field's type, of what an `Option` holds.
-pub fn validated_read(f: &Field, krate: &TokenStream2, read: impl Fn(&syn::Type) -> TokenStream2) -> Option<TokenStream2> {
-    let check = f.validate.as_ref()?;
-    let held = f.inner_ty.as_ref().unwrap_or(&f.ty);
-    let (read_ty, make) = match &f.from {
-        None => (held.clone(), quote! { __s.value }),
-        Some((from, false)) => (from.clone(), quote! { ::core::convert::From::from(__s.value) }),
-        Some((from, true)) => (
-            from.clone(),
-            quote! { ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__span.clone()))? },
-        ),
-    };
-    let read = read(&syn::parse_quote! { #krate::Spanned<#read_ty> });
-    Some(quote! {
-        #read.and_then(|__s| {
-            let __span = __s.span;
-            let __v: #held = #make;
-            #check(&__v).map_err(|e| #krate::Error::custom(e).with_span(__span))?;
-            ::core::result::Result::Ok(__v)
-        })
-    })
-}
-
-/// A newtype read (`Container::newtype`): `only` by `read`, an expression
-/// of its type, the others their `place_default`.
-pub fn newtype_read(c: &Container, only: &Field, read: impl Fn(&Field) -> TokenStream2) -> TokenStream2 {
-    let members = c.fields().iter().map(|f| {
-        let member = &f.member;
-        let value = if f.member == only.member { read(f) } else { f.place_default() };
-        quote! { #member: #value }
-    });
-    quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
-}
-
-/// The `where` clause of an impl: the type's own, and for each of its
-/// type parameters `bound` of it (`T: Read<'i, Json>`), or in place of
-/// those the container's `bound = "…"`.
-/// Whether `id` stands in `tt`, at any depth of its groups.
-fn named_in(tt: &proc_macro2::TokenTree, id: &Ident) -> bool {
-    match tt {
-        proc_macro2::TokenTree::Ident(i) => i == id,
-        proc_macro2::TokenTree::Group(g) => g.stream().into_iter().any(|tt| named_in(&tt, id)),
-        _ => false,
-    }
-}
-
-pub fn where_clause(c: &Container, bound: impl Fn(&Ident) -> TokenStream2) -> TokenStream2 {
-    let own = c.input.generics.where_clause.as_ref().map(|w| {
-        let p = &w.predicates;
-        quote! { #p }
-    });
-    let added: Vec<TokenStream2> = match &c.bound {
-        Some(preds) => preds.iter().map(|p| quote! { #p }).collect(),
-        // A parameter only skipped fields name is bound by nothing here:
-        // `PhantomData<T>` skipped asks nothing of `T`.
-        None => c
-            .input
-            .generics
-            .type_params()
-            .filter(|t| {
-                let named = |f: &&Field| {
-                    let ty = &f.ty;
-                    quote! { #ty }.into_iter().any(|tt| named_in(&tt, &t.ident))
-                };
-                c.every_field().iter().filter(|f| !f.skip()).any(|f| named(f)) || c.every_field().is_empty()
-            })
-            .map(|t| {
-                let id = &t.ident;
-                let b = bound(id);
-                quote! { #id: #b }
-            })
-            .collect(),
-    };
-    if own.is_none() && added.is_empty() {
-        return quote! {};
-    }
-    let own = own.into_iter();
-    quote! { where #(#own,)* #(#added,)* }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2307,16 +2129,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounds_are_added_or_said() {
-        let c = parsed("struct S<T> { a: T }", Fmt::Json);
-        assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : X ,");
-        let c = parsed("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }", Fmt::Json);
-        assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : Y ,");
-    }
 }
 
-/// Which names a [`keys`] call is of: the names a struct's fields are
+/// Which names a [`crate::emit::keys`] call is of: the names a struct's fields are
 /// read by, with their aliases — a read offers each — or the one name
 /// each is written by, no alias among them, so what is written reads
 /// back. The tag is read by its aliases and written by itself alone.
@@ -2324,87 +2139,6 @@ mod tests {
 pub enum Names {
     Read,
     Write,
-}
-
-/// A struct's `Fields::KEYS` or its `WriteFields::KEYS` — `names`
-/// saying which — and for each field it flattens a check at compile
-/// time that the field keeps no `rest` and takes no key another field
-/// before it takes (`Keys::refused`). `private` is the format crate's
-/// `__private`, `of` names a type's impl over `life`; `ints` says the
-/// format's keys may be integers.
-///
-/// The checks of a struct are constants beside its impl, and those of a
-/// struct with type parameters, which no constant outside can name, a
-/// statement for the struct's `read`, held where the type is built with its
-/// parameters said (`cargo build`, not `cargo check`). Returned are the
-/// constant `KEYS`, the checks beside the impl, and the statement.
-#[allow(clippy::too_many_arguments)]
-pub fn keys(
-    c: &Container,
-    fields: &[Field],
-    private: &TokenStream2,
-    life: &TokenStream2,
-    of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
-    ints: bool,
-    tag: Option<&str>,
-    names: Names,
-) -> (TokenStream2, TokenStream2, TokenStream2) {
-    // The keys the tag itself is read or written by, for an enum whose
-    // impl is a variant's: the tag and its aliases read, the tag alone
-    // written. The fields of a write's container are already its write
-    // names, and no alias is written.
-    let tag_own: Vec<String> = match (tag, names) {
-        (Some(t), Names::Read) => std::iter::once(t.to_owned()).chain(c.tag_aliases.iter().cloned()).collect(),
-        (Some(t), Names::Write) => vec![t.to_owned()],
-        (None, _) => Vec::new(),
-    };
-    let read = fields.iter().filter(|f| f.is_keyed());
-    let own: Vec<String> = tag_own.into_iter().chain(read
-        .flat_map(|f| {
-            let first = match (ints, f.key) {
-                (true, Some(n)) => format!("\0{n}"),
-                _ => f.name.clone(),
-            };
-            match names {
-                Names::Read => std::iter::once(first).chain(f.aliases.iter().cloned()).collect::<Vec<_>>(),
-                Names::Write => vec![first],
-            }
-        }))
-        .collect();
-    let flat: Vec<(&Field, &str)> = fields.iter().filter_map(|f| Some((f, f.flatten()?))).collect();
-    let pairs = flat.iter().map(|(f, prefix)| {
-        let of = of(&f.ty, life);
-        quote! { (#prefix, &#of::KEYS) }
-    });
-    let rest = fields.iter().any(Field::rest);
-    let konst = quote! {
-        const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest, all: false };
-    };
-    if flat.is_empty() {
-        return (konst, quote! {}, quote! {});
-    }
-    let generics = &c.input.generics;
-    let written = names == Names::Write;
-    let check = |outer: &TokenStream2, i: usize, f: &Field| {
-        quote::quote_spanned! { f.member.span()=>
-            if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i, #written) {
-                ::core::panic!("{}", __m.as_str())
-            }
-        }
-    };
-    if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
-        let outer = of(&syn::parse_quote! { Self }, life);
-        let checks = flat.iter().enumerate().map(|(i, (f, _))| check(&outer, i, f));
-        return (konst, quote! {}, quote! { const { #(#checks)* }; });
-    }
-    let name = &c.ident;
-    let statics = generics.lifetimes().map(|_| quote! { 'static });
-    let outer = of(&syn::parse_quote! { #name<#(#statics),*> }, &quote! { 'static });
-    let checks = flat.iter().enumerate().map(|(i, (f, _))| {
-        let check = check(&outer, i, f);
-        quote::quote_spanned! { f.member.span()=> const _: () = #check; }
-    });
-    (konst, quote! { #(#checks)* }, quote! {})
 }
 
 /// The checks of an enum's struct variants that have a `flatten` field,
@@ -2416,7 +2150,7 @@ pub fn keys(
 /// of one value under a `tag` is its one value's fields beside the tag,
 /// so a key of theirs that is the tag's would be read where the tag is
 /// and written twice. `tag` is the enum's under internal tagging, else
-/// `None`; the rest of the arguments are [`keys`]'.
+/// `None`; the rest of the arguments are [`crate::emit::keys`]'.
 ///
 /// A variant is no type, so no impl holds its keys: they are said
 /// where they are checked, the checks of an enum with no parameters at
@@ -2515,44 +2249,5 @@ pub fn variant_keys(
             (quote! { #(#items)* }, quote! {})
         }
         false => (quote! {}, quote! { const { #(#checks)* }; }),
-    }
-}
-
-/// The struct put together by `build`, given whether the container's
-/// default `__d` is at hand, which is made only when a field that takes
-/// from it is missing: a `skip`ped one, or one whose slot of those
-/// [`Field::read_alone`] in order, `slots`, is `None`. The default runs
-/// no code a document does not ask for.
-pub fn with_default(
-    default: Option<&syn::Expr>,
-    fields: &[Field],
-    slots: &[TokenStream2],
-    build: impl Fn(bool) -> TokenStream2,
-) -> TokenStream2 {
-    let Some(e) = default else { return build(false) };
-    let mut slots = slots.iter();
-    let mut missing = Vec::new();
-    for f in fields {
-        let slot = f.read_alone().then(|| slots.next().expect("a slot of each field read alone"));
-        match (f.default.is_some() || f.rest() || f.flatten().is_some(), slot) {
-            (true, _) => {}
-            (false, Some(s)) => missing.push(quote! { #s.is_none() }),
-            (false, None) => {
-                let with = build(true);
-                return quote! {{ let __d: Self = #e; #with }};
-            }
-        }
-    }
-    if missing.is_empty() {
-        return build(false);
-    }
-    let (with, without) = (build(true), build(false));
-    quote! {
-        if #(#missing)||* {
-            let __d: Self = #e;
-            #with
-        } else {
-            #without
-        }
     }
 }

@@ -50,6 +50,7 @@
 //! krate::grammar::put::{map, array}(out, len), krate::grammar::put::str(out, text)
 //! ```
 
+use crate::emit;
 use crate::model::{self, trait_lifetime, Body, Container, Field, Fmt, Shape, Tagging, Var};
 use crate::untagged::{Leaf, Pair};
 use proc_macro2::{Literal, TokenStream as TokenStream2};
@@ -144,7 +145,15 @@ impl Gen<'_> {
     /// An expression, a `Result`, reading the field's value at the cursor.
     fn read_value(&self, f: &Field) -> TokenStream2 {
         let (krate, ty) = (self.krate(), &f.ty);
-        if let Some(read) = self.read_custom(f) {
+        // The read of a type as this format emits it: a `Result` of it.
+        let read = |ty: &syn::Type| quote! { cur.value::<#ty>() };
+        if let Some(read) = emit::custom_read(
+            f,
+            krate,
+            read,
+            |from| quote! { cur.value::<#krate::Spanned<#from>>() },
+            false,
+        ) {
             match (f.optional(), self.f.fmt.has_null()) {
                 // What the `Option` holds is read so; a null is `None`.
                 (true, true) => quote! {
@@ -167,83 +176,32 @@ impl Gen<'_> {
         }
     }
 
-    /// The read of a field's value, of what an `Option` holds, by its
-    /// `with` module or as the type it is `from` or `try_from`, where it
-    /// says one: a `Result`.
-    fn read_custom(&self, f: &Field) -> Option<TokenStream2> {
-        let krate = self.krate();
-        if let Some(read) = model::validated_read(f, krate, |ty| quote! { cur.value::<#ty>() }) {
-            return Some(read);
-        }
-        Some(match (&f.with, &f.from) {
-            (Some(with), _) => quote! { #with::read(cur) },
-            (None, Some((from, false))) => quote! { cur.value::<#from>().map(::core::convert::From::from) },
-            (None, Some((from, true))) => quote! {
-                cur.value::<#krate::Spanned<#from>>().and_then(|__s| {
-                    ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__s.span))
-                })
-            },
-            (None, None) => return None,
-        })
-    }
-
-    /// The write of `v`, a reference to a field's value or to what an
-    /// `Option` holds, by its `with` module or as the type it is `into`,
-    /// where it says one: a statement.
-    fn write_custom(&self, f: &Field, v: &TokenStream2) -> Option<TokenStream2> {
-        let write = self.f.write_fn();
-        Some(match (&f.with, &f.into) {
-            (Some(with), _) => quote! { #with::write(#v, out)?; },
-            (None, Some(into)) => quote! { #write(&::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)), out)?; },
-            (None, None) => return None,
-        })
-    }
-
     /// The field's value read, an error said in it.
     fn read_in_field(&self, f: &Field) -> TokenStream2 {
         let (read, name) = (self.read_value(f), &f.name);
         quote! { #read.map_err(|e| e.in_field(#name))? }
     }
 
-    /// The kinds of value the field's read takes, `Read::KINDS`'s bits.
-    fn field_kinds(&self, f: &Field) -> TokenStream2 {
-        let (krate, ty, read) = (self.krate(), &f.ty, self.f.read(&{
-            let life = &self.life;
-            quote! { #life }
-        }));
-        match f.with.is_some() || f.from.is_some() || f.bytes {
-            true => quote! { #krate::__private::kind::ANY },
-            false => quote! { <#ty as #read>::KINDS },
-        }
+    /// The kinds of value a `()` is read as, `<() as Read>::KINDS`:
+    /// what [`emit::shape_kinds`] is told a unit's are.
+    fn unit_kinds(&self) -> TokenStream2 {
+        let read = self.read_trait();
+        quote! { <() as #read>::KINDS }
     }
 
-    /// The kinds of value a shape is read from, [`Gen::read_shape`]'s.
-    fn shape_kinds(&self, shape: &Shape) -> TokenStream2 {
-        let krate = self.krate();
-        match shape {
-            Shape::Unit => {
-                let read = self.f.read(&{
-                    let life = &self.life;
-                    quote! { #life }
-                });
-                quote! { <() as #read>::KINDS }
-            }
-            Shape::Tuple(fields) => match fields.iter().filter(|f| !f.skip()).collect::<Vec<_>>()[..] {
-                [one] => self.field_kinds(one),
-                _ => quote! { #krate::__private::kind::ARRAY },
-            },
-            // A named shape is a map's, an array's only under `array`.
-            Shape::Named(_) => match self.c.array.is_some() {
-                true => quote! { #krate::__private::kind::MAP | #krate::__private::kind::ARRAY },
-                false => quote! { #krate::__private::kind::MAP },
-            },
-        }
+    /// `<#ty as Read<'i, Marker>>`, the trait the kinds helpers take.
+    fn read_trait(&self) -> TokenStream2 {
+        let life = &self.life;
+        self.f.read(&quote! { #life })
     }
 
     /// A statement writing the value `access`, a reference, is.
     fn write_value(&self, f: &Field, access: &TokenStream2) -> TokenStream2 {
         let (krate, write) = (self.krate(), self.f.write_fn());
-        if let Some(one) = self.write_custom(f, &quote! { __v }) {
+        // The write of a value of the type a field is `into`: this
+        // format's `Write` of it.
+        let custom = |v: &TokenStream2| emit::custom_write(f, v, |_, held| quote! { #write(&#held, out)?; });
+        if let Some(one) = custom(&quote! { __v }) {
             match (f.optional(), self.f.fmt.has_null()) {
                 (true, true) => quote! {
                     match #access {
@@ -256,7 +214,7 @@ impl Gen<'_> {
                         #one
                     }
                 },
-                (false, _) => self.write_custom(f, access).expect("one"),
+                (false, _) => custom(access).expect("one"),
             }
         } else if f.bytes {
             quote! { #krate::__private::write_bytes(out, #krate::__private::ToBytes::to_bytes(#access))?; }
@@ -287,18 +245,15 @@ impl Gen<'_> {
         }
     }
 
-    /// What a field absent from the input is, where nothing named it.
-    /// What an absent field is, `default` saying whether the container's
-    /// default `__d` is at hand.
+    /// What a field absent from the input is, where nothing named it:
+    /// this format's error, `missing_after` at `__at`, under `__prefix`.
     fn absent(&self, f: &Field, default: bool) -> TokenStream2 {
         let krate = self.krate();
-        if let Some(absent) = f.absent(default) {
-            return absent;
-        }
-        let name = &f.name;
-        quote! {
-            return ::core::result::Result::Err(#krate::Error::missing_after(__at, __prefix, #name))
-        }
+        emit::absent(f, default, |name| {
+            quote! {
+                return ::core::result::Result::Err(#krate::Error::missing_after(__at, __prefix, #name))
+            }
+        })
     }
 
     // ---- read: the key loop's pieces --------------------------------
@@ -441,7 +396,7 @@ impl Gen<'_> {
         let default = self.c.default.as_ref().filter(|_| matches!(self.c.body, Body::Struct(_)));
         let slots: Vec<TokenStream2> =
             fields.iter().filter(|f| f.slotted()).enumerate().filter(|(_, f)| f.read_alone()).map(|(k, _)| slot(k).into_token_stream()).collect();
-        let built = model::with_default(default, fields, &slots, members);
+        let built = emit::with_default(default, fields, &slots, members);
         quote! {{ #built }}
     }
 
@@ -599,10 +554,7 @@ impl Gen<'_> {
     fn read_shape(&self, path: TokenStream2, shape: &Shape, shown: &str, skip_keys: &[String]) -> TokenStream2 {
         match shape {
             Shape::Unit => {
-                let read = self.f.read(&{
-                    let life = &self.life;
-                    quote! { #life }
-                });
+                let read = self.read_trait();
                 quote! {{
                 <() as #read>::read(cur)?;
                 #path {}
@@ -642,37 +594,26 @@ impl Gen<'_> {
         let c = self.c;
         let (krate, life) = (self.krate(), &self.life);
         let name = &c.ident;
-        let read_trait = self.f.read(&quote! { #life });
+        let read_trait = self.read_trait();
         let echoed = model::echoed_params(&c.input.generics);
         let (_, ty_generics, _) = c.input.generics.split_for_impl();
-        let where_clause = model::where_clause(c, |_| quote! { #read_trait });
+        let where_clause = emit::where_clause(c, |_| quote! { #read_trait });
         let header = quote! { impl<#life #(, #echoed)*> };
         let mut fields_impl = quote! {};
         let (mut vchecks, mut vheld) = (quote! {}, quote! {});
         let (ints, marker) = (matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor), self.f.marker());
         let kind = quote! { #krate::__private::kind };
-        let kinds = if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
-            quote! { <#from as #read_trait>::KINDS }
-        } else if c.repr.is_some() {
-            quote! { #kind::NUMBER }
-        } else {
-            match &c.body {
-                Body::Struct(shape) => match c.transparent.is_some().then(|| c.only_field()).flatten() {
-                    Some(only) => self.field_kinds(only),
-                    None => self.shape_kinds(shape),
-                },
-                Body::Enum(vars) => match &c.tagging {
-                    _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
-                    Tagging::External => quote! { #kind::TEXT | #kind::NUMBER | #kind::MAP },
-                    Tagging::Internal(_) | Tagging::Adjacent(..) => quote! { #kind::MAP },
-                    Tagging::Untagged => {
-                        let each = vars.iter().map(|v| self.shape_kinds(&v.shape));
-                        quote! { 0 #(| #each)* }
-                    }
-                },
-            }
-        };
-        let via = model::read_via(c, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
+        let kinds = emit::container_kinds(
+            c,
+            krate,
+            &read_trait,
+            &self.unit_kinds(),
+            // A variant of no fields may be named by an integer, where
+            // the format's keys may be one: a number names it too.
+            &quote! { #kind::TEXT | #kind::NUMBER | #kind::MAP },
+            false,
+        );
+        let via = emit::read_via(c, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
         let body = if let Some(via) = via {
             via
         } else {
@@ -680,7 +621,7 @@ impl Gen<'_> {
                 Body::Struct(shape) => {
                     let one = c.newtype();
                     match (one, shape) {
-                        (Some(only), _) => model::newtype_read(c, only, |f| {
+                        (Some(only), _) => emit::newtype_read(c, only, |f| {
                             let r = self.read_value(f);
                             quote! { #r? }
                         }),
@@ -726,7 +667,7 @@ impl Gen<'_> {
                 }
             }
         };
-        let body = model::read_validated(c, body, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
+        let body = emit::read_validated(c, body, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
         quote! {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
@@ -742,7 +683,7 @@ impl Gen<'_> {
     }
 
     /// `Fields` for a struct of named fields, and a statement its read
-    /// begins with (`model::keys`).
+    /// begins with (`emit::keys`).
     fn fields_impl(&self, fields: &[Field], header: &TokenStream2, ty_generics: &syn::TypeGenerics, where_clause: &TokenStream2) -> (TokenStream2, TokenStream2) {
         let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
         let name = &self.c.ident;
@@ -753,7 +694,7 @@ impl Gen<'_> {
         let build = self.build(quote! { Self }, fields);
         let all = self.names(fields);
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
-        let (keys, checks, held) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints, None, model::Names::Read);
+        let (keys, checks, held) = emit::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints, None, model::Names::Read);
         let fields_impl = quote! {
             #checks
             #header #krate::__private::Fields<#life, #marker> for #name #ty_generics #where_clause {
@@ -871,7 +812,8 @@ impl Gen<'_> {
         quote! { #(#each)|* }
     }
 
-    /// The arm for a name no variant has: the `other` variant, or an error.
+    /// The arm for a name no variant has: the `other` variant, or
+    /// [`emit::unknown_variant`]'s refusal.
     fn unknown_variant(&self, vars: &[Var], held: bool) -> TokenStream2 {
         let krate = self.krate();
         let name = &self.c.ident;
@@ -884,11 +826,10 @@ impl Gen<'_> {
             };
             return quote! { __other => { #skip #value } };
         }
-        let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-        let enum_name = self.c.ident.to_string();
+        let error = emit::unknown_variant(self.c, krate, &quote! { __at }, &quote! { &__other.shown() });
         quote! {
             __other => return ::core::result::Result::Err(
-                #krate::Error::unknown_variant(__at, &__other.shown(), #enum_name, &[#(#names),*]),
+                #error,
             ),
         }
     }
@@ -939,11 +880,15 @@ impl Gen<'_> {
                 quote! { __other => { *cur = __mark; cur.skip_value()?; return ::core::result::Result::Ok(#value); } }
             }
             None => {
-                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-                let enum_name = self.c.ident.to_string();
+                let error = emit::unknown_variant(
+                    self.c,
+                    krate,
+                    &quote! { __tag_at },
+                    &quote! { &::std::string::String::from_utf8_lossy(__other) },
+                );
                 quote! {
                     __other => return ::core::result::Result::Err(
-                        #krate::Error::unknown_variant(__tag_at, &::std::string::String::from_utf8_lossy(__other), #enum_name, &[#(#names),*]),
+                        #error,
                     ),
                 }
             }
@@ -1013,34 +958,27 @@ impl Gen<'_> {
     }
 
     /// The tag's value, the variant's name: text, or, where a variant has
-    /// an `index`, a key, an integer or text, made the name either way;
-    /// `__value_at` where it stands.
+    /// an `index`, a key, an integer or text, made the name either way
+    /// ([`emit::index_tag`]); `__value_at` where it stands.
     fn tag_name(&self, vars: &[Var]) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
             false => quote! { cur.value::<::std::borrow::Cow<#life, str>>()? },
-            true => {
-                let each = vars.iter().filter(|v| !v.other).map(|v| {
-                    let (pats, vname) = (self.var_pats(v), &v.name);
-                    quote! { #(#pats)|* => ::std::borrow::Cow::Borrowed(#vname), }
-                });
-                let unknown = match vars.iter().find(|v| v.other) {
-                    Some(o) => {
-                        let oname = &o.name;
-                        quote! { _ => ::std::borrow::Cow::Borrowed(#oname), }
+            true => emit::index_tag(
+                vars,
+                &quote! { cur.key()? },
+                |v| self.var_pats(v),
+                |n| quote! { ::std::borrow::Cow::Borrowed(#n) },
+                {
+                    let error = emit::unknown_variant(self.c, krate, &quote! { __value_at }, &quote! { &__other.shown() });
+                    quote! {
+                        __other => return ::core::result::Result::Err(
+                            #error,
+                        ),
                     }
-                    None => {
-                        let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-                        let enum_name = self.c.ident.to_string();
-                        quote! {
-                            __other => return ::core::result::Result::Err(
-                                #krate::Error::unknown_variant(__value_at, &__other.shown(), #enum_name, &[#(#names),*]),
-                            ),
-                        }
-                    }
-                };
-                quote! { match cur.key()? { #(#each)* #unknown } }
-            }
+                },
+            )
+            .expect("`int_keys` with a variant's `index`: some variant is indexed"),
         }
     }
 
@@ -1059,7 +997,7 @@ impl Gen<'_> {
         let of = |ty: &syn::Type, life: &TokenStream2| quote! { <#ty as #krate::__private::Fields<#life, #marker>> };
         // Two variants may read one key: only one is read, so the keys'
         // checks are each variant's, made where it is read.
-        let (keys, _, _) = model::keys(self.c, &all, &quote! { #krate::__private }, &quote! { #life }, of, ints, Some(tag), model::Names::Read);
+        let (keys, _, _) = emit::keys(self.c, &all, &quote! { #krate::__private }, &quote! { #life }, of, ints, Some(tag), model::Names::Read);
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
                 let vname = &v.name;
@@ -1102,11 +1040,8 @@ impl Gen<'_> {
                 }
             }
             None => {
-                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-                let enum_name = self.c.ident.to_string();
-                quote! {
-                    _ => return ::core::result::Result::Err(#krate::Error::unknown_variant(__at, &__name, #enum_name, &[#(#names),*])),
-                }
+                let error = emit::unknown_variant(self.c, krate, &quote! { __at }, &quote! { &__name });
+                quote! { _ => return ::core::result::Result::Err(#error), }
             }
         };
         quote! {
@@ -1236,11 +1171,15 @@ impl Gen<'_> {
                 quote! { __other => { cur.skip_value()?; #value } }
             }
             None => {
-                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-                let enum_name = self.c.ident.to_string();
+                let error = emit::unknown_variant(
+                    self.c,
+                    krate,
+                    &quote! { __tag_at },
+                    &quote! { &::std::string::String::from_utf8_lossy(__other) },
+                );
                 quote! {
                     __other => return ::core::result::Result::Err(
-                        #krate::Error::unknown_variant(__tag_at, &::std::string::String::from_utf8_lossy(__other), #enum_name, &[#(#names),*]),
+                        #error,
                     ),
                 }
             }
@@ -1304,11 +1243,10 @@ impl Gen<'_> {
         let unknown = match vars.iter().position(|v| v.other) {
             Some(k) => quote! { _ => #k, },
             None => {
-                let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
-                let enum_name = self.c.ident.to_string();
+                let error = emit::unknown_variant(self.c, krate, &quote! { __value_at }, &quote! { &__other.shown() });
                 quote! {
                     __other => return ::core::result::Result::Err(
-                        #krate::Error::unknown_variant(__value_at, &__other.shown(), #enum_name, &[#(#names),*]),
+                        #error,
                     ),
                 }
             }
@@ -1382,7 +1320,7 @@ impl Gen<'_> {
         let tries = vars.iter().map(|v| {
             let vident = &v.ident;
             let value = self.read_shape(quote! { #name::#vident }, &v.shape, &format!("{name}::{vident}"), &[]);
-            let kinds = self.shape_kinds(&v.shape);
+            let kinds = emit::shape_kinds(self.krate(), self.c, &self.read_trait(), &self.unit_kinds(), false, &v.shape);
             quote! {
                 if (#kinds) & __kind != 0 {
                     match (|cur: &mut #krate::Reader<#life>| -> ::core::result::Result<Self, #krate::Error> {
@@ -1437,7 +1375,7 @@ impl Gen<'_> {
     /// The kinds of value a leaf of an untagged pair is: a type's
     /// `Read::KINDS`, `ANY` for one the derive cannot see into, and a
     /// shape's own — a map's, an array's, a unit's — as
-    /// [`Gen::shape_kinds`] says them.
+    /// [`emit::shape_kinds`] says them.
     fn leaf_kinds(&self, leaf: &Leaf) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let read = self.f.read(&quote! { #life });
@@ -1580,18 +1518,6 @@ impl Gen<'_> {
         }
     }
 
-    /// The pattern binding a variant's fields by reference.
-    fn bind(v: &Var) -> TokenStream2 {
-        let binds = v.shape.fields().iter().map(|f| {
-            let (member, ident) = (&f.member, &f.ident);
-            match member {
-                syn::Member::Named(_) => quote! { #ident },
-                syn::Member::Unnamed(_) => quote! { #member: #ident },
-            }
-        });
-        quote! { { #(#binds),* } }
-    }
-
     fn write_impl(&self) -> TokenStream2 {
         let c = self.c;
         let (krate, write_trait, out) = (self.krate(), self.f.write(), self.f.out());
@@ -1599,7 +1525,7 @@ impl Gen<'_> {
         let marker = self.f.marker();
         let name = &c.ident;
         let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
-        let where_clause = model::where_clause(c, |_| quote! { #write_trait });
+        let where_clause = emit::where_clause(c, |_| quote! { #write_trait });
         let by_self = |f: &Field| {
             let m = &f.member;
             quote! { &self.#m }
@@ -1613,7 +1539,7 @@ impl Gen<'_> {
         // helpers, which the write's `of` ignores, is `'static`.
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
         let (mut vchecks, mut vheld) = (quote! {}, quote! {});
-        let body = if let Some(repr) = model::repr_write(c, &write, &quote! { #krate::Error }) {
+        let body = if let Some(repr) = emit::repr_write(c, &write, &quote! { #krate::Error }) {
             repr
         } else if let Some(into) = &c.into {
             quote! {
@@ -1632,7 +1558,7 @@ impl Gen<'_> {
                             // field's check that no field before it
                             // writes one of its too: what a write
                             // refuses before writing a key twice.
-                            let (keys, checks, held) = model::keys(
+                            let (keys, checks, held) = emit::keys(
                                 c,
                                 fields,
                                 &quote! { #krate::__private },
@@ -1697,7 +1623,7 @@ impl Gen<'_> {
                         // only one variant is written, so no field of
                         // another's is a key this writes twice.
                         let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
-                        let (keys, _, _) = model::keys(
+                        let (keys, _, _) = emit::keys(
                             c,
                             &all,
                             &quote! { #krate::__private },
@@ -1777,7 +1703,7 @@ impl Gen<'_> {
                         }
                         _ => quote! { #krate::grammar::put::str(out, #vname)?; },
                     };
-                    (quote! {}, Self::bind(v), named, v.shape.fields())
+                    (quote! {}, emit::bind(v), named, v.shape.fields())
                 }
             };
             let (count, stmts) = self.write_map(fields, by_bind, Some((tag, &named)));
@@ -1808,7 +1734,7 @@ impl Gen<'_> {
                 };
                 return quote! { #name::#vident(__n) => { #guard #body } };
             }
-            let pat = Self::bind(v);
+            let pat = emit::bind(v);
             let named = match v.index {
                 Some(i) if self.f.fmt.int_keys() => {
                     let i = Literal::i64_suffixed(i);
