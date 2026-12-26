@@ -50,8 +50,9 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Lit, Token};
 
-use parso_core::lex::Lexer;
 use parso_core::re::Re;
+use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
+use parso_dsl::Pos;
 
 mod arms;
 mod ast;
@@ -103,91 +104,123 @@ struct LexerInput {
     /// `mode x { … }` blocks, in declaration order. A lexer with none,
     /// and no `=>` either, takes the plain path untouched.
     modes: Vec<ModeInput>,
+    /// What all of the above was read off: the lexer as `parso-dsl`
+    /// lowers it, which the checks are run on.
+    lowered: parso_dsl::lexer::Lowered,
+    spans: Spans,
 }
 
 /// A `mode x { … }` block.
 struct ModeInput {
-    name: Ident,
     /// `None` is a raw mode: nothing is skipped, its tokens abut.
     ws: Option<Expr>,
     tokens: Vec<(Ident, Expr, Then)>,
 }
 
-/// A token's `=> push x`, `=> goto x` or `=> pop`.
-#[derive(Clone)]
-enum Then {
-    Stay,
-    Push(Ident),
-    Goto(Ident),
-    Pop,
-}
+/// The spans of what a macro read, a [`Pos`] of the description being
+/// the place of one: `parso-dsl` knows no span, and says where an error
+/// is by the position it was given.
+#[derive(Default)]
+struct Spans(Vec<Span>);
 
-/// The optional `=> push x` / `=> goto x` / `=> pop` after a token's expression.
-fn parse_then(input: ParseStream) -> syn::Result<Then> {
-    if !input.peek(Token![=>]) {
-        return Ok(Then::Stay);
+impl Spans {
+    fn at(&mut self, span: Span) -> Pos {
+        self.0.push(span);
+        Pos(self.0.len() as u32 - 1)
     }
-    input.parse::<Token![=>]>()?;
-    let word: Ident = input.parse()?;
-    if word == "pop" {
-        Ok(Then::Pop)
-    } else if word == "push" {
-        Ok(Then::Push(input.parse()?))
-    } else if word == "goto" {
-        Ok(Then::Goto(input.parse()?))
-    } else {
-        Err(syn::Error::new(word.span(), "expected `push <mode>`, `goto <mode>` or `pop`"))
-    }
-}
 
-thread_local! {
-    /// What `let name = …;` has named so far in the lexer being parsed.
-    static NAMED: std::cell::RefCell<Vec<(String, Expr)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// `let name = expr;`: a name for a part of a token, which a later
-/// expression says in place of writing the part out. It is no token, and
-/// is known from its line on, in every mode.
-fn parse_let(input: ParseStream) -> syn::Result<bool> {
-    if !input.peek(Token![let]) {
-        return Ok(false);
+    fn span(&self, pos: Pos) -> Span {
+        self.0[pos.0 as usize]
     }
-    input.parse::<Token![let]>()?;
-    let name: Ident = input.parse()?;
-    input.parse::<Token![=]>()?;
-    let expr = Expr::parse_top(input)?;
-    input.parse::<Token![;]>()?;
-    NAMED.with(|named| {
-        let mut named = named.borrow_mut();
-        if named.iter().any(|(n, _)| name == n) {
-            return Err(syn::Error::new(name.span(), format!("`{name}` is named twice")));
+
+    fn error(&self, e: &parso_dsl::Error) -> syn::Error {
+        syn::Error::new(self.span(e.at), &e.message)
+    }
+
+    /// The identifier a description kept as its text.
+    fn ident(&self, name: &str, pos: Pos) -> Ident {
+        match name.strip_prefix("r#") {
+            Some(raw) => Ident::new_raw(raw, self.span(pos)),
+            None => Ident::new(name, self.span(pos)),
         }
-        named.push((name.to_string(), expr));
-        Ok(true)
-    })
+    }
 }
 
-/// A `mode` block's body, with its braces already open.
-fn parse_mode_body(name: Ident, body: ParseStream) -> syn::Result<ModeInput> {
-    let mut ws = None;
-    let mut tokens = Vec::new();
-    while !body.is_empty() {
-        if parse_let(body)? {
-            continue;
+/// What reading a lexer keeps as it goes: the spans, and what `let` has
+/// named so far.
+#[derive(Default)]
+struct LexerParser {
+    spans: Spans,
+    lets: Vec<parso_dsl::lexer::Let>,
+}
+
+impl LexerParser {
+    /// The optional `=> push x` / `=> goto x` / `=> pop` after a token's expression.
+    fn then(&mut self, input: ParseStream) -> syn::Result<Then> {
+        if !input.peek(Token![=>]) {
+            return Ok(Then::Stay);
         }
-        let ident: Ident = body.parse()?;
-        body.parse::<Token![=]>()?;
-        let expr = Expr::parse_top(body)?;
-        if ident == "ws" {
-            body.parse::<Token![;]>()?;
-            ws = Some(expr);
+        input.parse::<Token![=>]>()?;
+        let word: Ident = input.parse()?;
+        if word == "pop" {
+            Ok(Then::Pop)
+        } else if word == "push" {
+            let mode: Ident = input.parse()?;
+            Ok(Then::Push(mode.to_string(), self.spans.at(mode.span())))
+        } else if word == "goto" {
+            let mode: Ident = input.parse()?;
+            Ok(Then::Goto(mode.to_string(), self.spans.at(mode.span())))
         } else {
-            let then = parse_then(body)?;
-            body.parse::<Token![;]>()?;
-            tokens.push((ident, expr, then));
+            Err(syn::Error::new(word.span(), "expected `push <mode>`, `goto <mode>` or `pop`"))
         }
     }
-    Ok(ModeInput { name, ws, tokens })
+
+    /// `let name = expr;`: a name for a part of a token, which a later
+    /// expression says in place of writing the part out. It is no token, and
+    /// is known from its line on, in every mode.
+    fn named(&mut self, input: ParseStream) -> syn::Result<bool> {
+        if !input.peek(Token![let]) {
+            return Ok(false);
+        }
+        input.parse::<Token![let]>()?;
+        let name: Ident = input.parse()?;
+        input.parse::<Token![=]>()?;
+        let expr = self.top(input)?;
+        input.parse::<Token![;]>()?;
+        if self.lets.iter().any(|named| name == named.name) {
+            return Err(syn::Error::new(name.span(), parso_dsl::lexer::named_twice(&name.to_string())));
+        }
+        let pos = self.spans.at(name.span());
+        self.lets.push(parso_dsl::lexer::Let { name: name.to_string(), pos, expr });
+        Ok(true)
+    }
+
+    fn token(&mut self, name: &Ident, expr: Expr, then: Then) -> parso_dsl::lexer::Token {
+        parso_dsl::lexer::Token { name: name.to_string(), pos: self.spans.at(name.span()), expr, then }
+    }
+
+    /// A `mode` block's body, with its braces already open.
+    fn mode_body(&mut self, name: Ident, body: ParseStream) -> syn::Result<parso_dsl::lexer::Mode> {
+        let mut ws = None;
+        let mut tokens = Vec::new();
+        while !body.is_empty() {
+            if self.named(body)? {
+                continue;
+            }
+            let ident: Ident = body.parse()?;
+            body.parse::<Token![=]>()?;
+            let expr = self.top(body)?;
+            if ident == "ws" {
+                body.parse::<Token![;]>()?;
+                ws = Some(expr);
+            } else {
+                let then = self.then(body)?;
+                body.parse::<Token![;]>()?;
+                tokens.push(self.token(&ident, expr, then));
+            }
+        }
+        Ok(parso_dsl::lexer::Mode { name: name.to_string(), pos: self.spans.at(name.span()), ws, tokens })
+    }
 }
 
 /// `#[plan(key = shape, key(site) = shape, …)]` before a lexer: forces speed
@@ -280,14 +313,13 @@ impl Parse for LexerInput {
         }
         let content;
         syn::braced!(content in input);
+        let mut cx = LexerParser::default();
         let mut ws: Option<Expr> = None;
-        let mut tokens = Vec::new();
-        let mut thens = Vec::new();
-        let mut modes: Vec<ModeInput> = Vec::new();
+        let mut tokens: Vec<parso_dsl::lexer::Token> = Vec::new();
+        let mut modes = Vec::new();
         let mut keywords = false;
-        NAMED.with(|named| named.borrow_mut().clear());
         while !content.is_empty() {
-            if parse_let(&content)? {
+            if cx.named(&content)? {
                 continue;
             }
             let ident: Ident = content.parse()?;
@@ -300,21 +332,21 @@ impl Parse for LexerInput {
                 let mode_name: Ident = content.parse()?;
                 let body;
                 syn::braced!(body in content);
-                modes.push(parse_mode_body(mode_name, &body)?);
+                modes.push(cx.mode_body(mode_name, &body)?);
                 continue;
             }
-            if ident != "ws" && tokens.iter().any(|(n, _)| *n == ident) {
+            if ident != "ws" && tokens.iter().any(|t| ident == t.name) {
                 return Err(syn::Error::new(ident.span(), "duplicate token name"));
             }
             content.parse::<Token![=]>()?;
-            let expr = Expr::parse_top(&content)?;
+            let expr = cx.top(&content)?;
             if ident == "ws" {
                 content.parse::<Token![;]>()?;
                 ws = Some(expr);
             } else {
-                thens.push(parse_then(&content)?);
+                let then = cx.then(&content)?;
                 content.parse::<Token![;]>()?;
-                tokens.push((ident, expr));
+                tokens.push(cx.token(&ident, expr, then));
             }
         }
         let Some(ws) = ws else {
@@ -326,44 +358,26 @@ impl Parse for LexerInput {
         if tokens.is_empty() {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
-        if keywords {
-            let mut exprs: Vec<&mut Expr> = tokens.iter_mut().map(|(_, e)| e).collect();
-            without_keywords(&mut exprs);
-            for mode in &mut modes {
-                let mut exprs: Vec<&mut Expr> = mode.tokens.iter_mut().map(|(_, e, _)| e).collect();
-                without_keywords(&mut exprs);
-            }
+        let LexerParser { mut spans, lets } = cx;
+        let model =
+            parso_dsl::lexer::Lexer { name: name.to_string(), pos: spans.at(name.span()), lets, ws, tokens, modes, keywords };
+        let lowered = model.lower().map_err(|e| spans.error(&e))?;
+        let named = |tokens: &[parso_dsl::lexer::Token]| -> Vec<(Ident, Expr, Then)> {
+            tokens.iter().map(|t| (spans.ident(&t.name, t.pos), t.expr.clone(), t.then.clone())).collect()
+        };
+        let (main, rest) = lowered.modes.split_first().expect("the top level is a mode");
+        let (mut tokens, mut thens) = (Vec::new(), Vec::new());
+        for (ident, expr, then) in named(&main.tokens) {
+            tokens.push((ident, expr));
+            thens.push(then);
         }
-        Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes })
+        let modes = rest
+            .iter()
+            .map(|mode| ModeInput { ws: mode.ws.clone(), tokens: named(&mode.tokens) })
+            .collect();
+        let ws = main.ws.clone().expect("the top level has whitespace");
+        Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes, lowered, spans })
     }
-}
-
-/// `keywords;`: a token that is one piece of text is taken out of every
-/// other token of its mode that matches it, `Name = ['a'..='z']+` beside
-/// `Let = "let"` being `['a'..='z']+ - "let"`. The tokens are then
-/// disjoint as the checks want them, and no order decides anything.
-fn without_keywords(tokens: &mut [&mut Expr]) {
-    let text = |e: &Expr| match &e.kind {
-        ExprKind::Sym(c) => Some(c.to_string()),
-        ExprKind::Str(s) => Some(s.clone()),
-        _ => None,
-    };
-    let words: Vec<(String, Expr)> = tokens.iter().filter_map(|e| Some((text(e)?, (**e).clone()))).collect();
-    for token in tokens.iter_mut().filter(|e| text(e).is_none()) {
-        let re = to_re(token);
-        let taken: Vec<Expr> = words.iter().filter(|(word, _)| re.matches(word.chars())).map(|(_, e)| e.clone()).collect();
-        if !taken.is_empty() {
-            let mut terms = vec![(**token).clone()];
-            terms.extend(taken);
-            **token = Expr { span: token.span, kind: ExprKind::Diff(terms) };
-        }
-    }
-}
-
-#[derive(Clone)]
-struct Expr {
-    span: Span,
-    kind: ExprKind,
 }
 
 /// `S_<Token>` for every token that is one literal: the text a writer
@@ -388,55 +402,40 @@ fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a Expr)>) -> T
     quote! { #(#consts)* }
 }
 
-#[derive(Clone)]
-enum ExprKind {
-    Sym(char),
-    Str(String),
-    /// Character class: ranges, negated or not.
-    Class(Vec<(char, char)>, bool),
-    Concat(Vec<Expr>),
-    Alt(Vec<Expr>),
-    /// Language subtraction, left-associated: `a - b - c`.
-    Diff(Vec<Expr>),
-    Star(Box<Expr>),
-    Plus(Box<Expr>),
-    Opt(Box<Expr>),
-}
-
-impl Expr {
+impl LexerParser {
     /// Alternation level: `diff | diff | …`.
-    fn parse_top(input: ParseStream) -> syn::Result<Expr> {
-        let mut branches = vec![Self::parse_diff(input)?];
+    fn top(&mut self, input: ParseStream) -> syn::Result<Expr> {
+        let mut branches = vec![self.diff(input)?];
         while input.peek(Token![|]) {
             input.parse::<Token![|]>()?;
-            branches.push(Self::parse_diff(input)?);
+            branches.push(self.diff(input)?);
         }
         Ok(if branches.len() == 1 {
             branches.pop().expect("one branch")
         } else {
-            let span = branches.first().expect("nonempty").span;
-            Expr { span, kind: ExprKind::Alt(branches) }
+            let pos = branches.first().expect("nonempty").pos;
+            Expr { pos, kind: ExprKind::Alt(branches) }
         })
     }
 
     /// Difference level: `seq - seq - …` — language subtraction, the
     /// keyword-versus-identifier pattern (`Ident = ['a'..='z']+ - "let"`).
-    fn parse_diff(input: ParseStream) -> syn::Result<Expr> {
-        let first = Self::parse_seq(input)?;
+    fn diff(&mut self, input: ParseStream) -> syn::Result<Expr> {
+        let first = self.seq(input)?;
         if !input.peek(Token![-]) {
             return Ok(first);
         }
         let mut terms = vec![first];
         while input.peek(Token![-]) {
             input.parse::<Token![-]>()?;
-            terms.push(Self::parse_seq(input)?);
+            terms.push(self.seq(input)?);
         }
-        let span = terms.first().expect("nonempty").span;
-        Ok(Expr { span, kind: ExprKind::Diff(terms) })
+        let pos = terms.first().expect("nonempty").pos;
+        Ok(Expr { pos, kind: ExprKind::Diff(terms) })
     }
 
     /// Sequence level: juxtaposed postfix atoms.
-    fn parse_seq(input: ParseStream) -> syn::Result<Expr> {
+    fn seq(&mut self, input: ParseStream) -> syn::Result<Expr> {
         let mut parts = Vec::new();
         while !(input.is_empty()
             || input.peek(Token![;])
@@ -444,7 +443,7 @@ impl Expr {
             || input.peek(Token![-])
             || input.peek(Token![=>]))
         {
-            parts.push(Self::parse_postfix(input)?);
+            parts.push(self.postfix(input)?);
         }
         if parts.is_empty() {
             return Err(input.error("expected an expression"));
@@ -452,13 +451,13 @@ impl Expr {
         Ok(if parts.len() == 1 {
             parts.pop().expect("one part")
         } else {
-            let span = parts.first().expect("nonempty").span;
-            Expr { span, kind: ExprKind::Concat(parts) }
+            let pos = parts.first().expect("nonempty").pos;
+            Expr { pos, kind: ExprKind::Concat(parts) }
         })
     }
 
-    fn parse_postfix(input: ParseStream) -> syn::Result<Expr> {
-        let mut atom = Self::parse_atom(input)?;
+    fn postfix(&mut self, input: ParseStream) -> syn::Result<Expr> {
+        let mut atom = self.atom(input)?;
         loop {
             let kind = if input.peek(Token![*]) {
                 input.parse::<Token![*]>()?;
@@ -472,46 +471,44 @@ impl Expr {
             } else {
                 return Ok(atom);
             };
-            let span = atom.span;
-            atom = Expr { span, kind: kind(Box::new(atom)) };
+            let pos = atom.pos;
+            atom = Expr { pos, kind: kind(Box::new(atom)) };
         }
     }
 
-    fn parse_atom(input: ParseStream) -> syn::Result<Expr> {
+    fn atom(&mut self, input: ParseStream) -> syn::Result<Expr> {
         let span = input.span();
         if input.peek(syn::token::Bracket) {
             let inner;
             let group = syn::bracketed!(inner in input);
             let _ = group;
-            let mut expr = Self::parse_class(&inner)?;
-            expr.span = span;
+            let mut expr = self.class(&inner)?;
+            expr.pos = self.spans.at(span);
             return Ok(expr);
         }
         if input.peek(syn::token::Paren) {
             let inner;
             syn::parenthesized!(inner in input);
-            return Self::parse_top(&inner);
+            return self.top(&inner);
         }
         if input.peek(Ident) {
             let name: Ident = input.parse()?;
-            let named = NAMED.with(|named| named.borrow().iter().find(|(n, _)| name == n).map(|(_, e)| e.clone()));
-            return match named {
-                Some(expr) => Ok(Expr { span: name.span(), kind: expr.kind }),
-                None => Err(syn::Error::new(
-                    name.span(),
-                    format!("nothing is named `{name}`: say `let {name} = …;` on a line before this one"),
-                )),
-            };
+            // The name is kept: what it stands for is put in its place
+            // where the lexer is lowered.
+            if !self.lets.iter().any(|named| name == named.name) {
+                return Err(syn::Error::new(name.span(), parso_dsl::lexer::unnamed(&name.to_string())));
+            }
+            return Ok(Expr { pos: self.spans.at(name.span()), kind: ExprKind::Named(name.to_string()) });
         }
         let lit: Lit = input.parse()?;
         match lit {
-            Lit::Str(s) => Ok(Expr { span: s.span(), kind: ExprKind::Str(s.value()) }),
-            Lit::Char(c) => Ok(Expr { span: c.span(), kind: ExprKind::Sym(c.value()) }),
+            Lit::Str(s) => Ok(Expr { pos: self.spans.at(s.span()), kind: ExprKind::Str(s.value()) }),
+            Lit::Char(c) => Ok(Expr { pos: self.spans.at(c.span()), kind: ExprKind::Sym(c.value()) }),
             other => Err(syn::Error::new(other.span(), "expected a literal, class or group")),
         }
     }
 
-    fn parse_class(input: ParseStream) -> syn::Result<Expr> {
+    fn class(&mut self, input: ParseStream) -> syn::Result<Expr> {
         let span = input.span();
         let negated = if input.peek(Token![^]) {
             input.parse::<Token![^]>()?;
@@ -558,49 +555,12 @@ impl Expr {
         if ranges.is_empty() {
             return Err(syn::Error::new(span, "empty character class"));
         }
-        Ok(Expr { span, kind: ExprKind::Class(ranges, negated) })
+        Ok(Expr { pos: self.spans.at(span), kind: ExprKind::Class(ranges, negated) })
     }
 }
 
 // ---------------------------------------------------------------------
 // Lowering: to runtime values (compile-time checking) and to code.
-
-fn expand_ranges(ranges: &[(char, char)]) -> Vec<char> {
-    let mut out = Vec::new();
-    for &(lo, hi) in ranges {
-        let mut c = lo as u32;
-        while c <= hi as u32 {
-            if let Some(ch) = char::from_u32(c) {
-                out.push(ch);
-            }
-            c += 1;
-        }
-    }
-    out
-}
-
-fn to_re(expr: &Expr) -> Re<char> {
-    match &expr.kind {
-        ExprKind::Sym(c) => Re::sym(*c),
-        ExprKind::Str(s) => Re::string(s.chars()),
-        ExprKind::Class(ranges, false) => Re::set(expand_ranges(ranges)),
-        ExprKind::Class(ranges, true) => Re::not_set(expand_ranges(ranges)),
-        ExprKind::Concat(parts) => Re::concat_all(parts.iter().map(to_re)),
-        ExprKind::Alt(parts) => Re::union_all(parts.iter().map(to_re)),
-        ExprKind::Diff(parts) => {
-            let mut iter = parts.iter().map(to_re);
-            let mut acc = iter.next().expect("nonempty");
-            for sub in iter {
-                acc = acc.inter(sub.complement());
-            }
-            acc
-        }
-        ExprKind::Star(inner) => to_re(inner).star(),
-        ExprKind::Plus(inner) => to_re(inner).plus(),
-        ExprKind::Opt(inner) => to_re(inner).opt(),
-    }
-}
-
 
 fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     match &expr.kind {
@@ -645,6 +605,7 @@ fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
             let inner = to_tokens(inner, runtime);
             quote! { #inner.opt() }
         }
+        ExprKind::Named(name) => unreachable!("`{name}` in a lowered expression"),
     }
 }
 
@@ -670,33 +631,6 @@ fn ws_skip_code(
             #pos += 1;
         }
     }
-}
-
-/// The whitespace must be a plain character set; its smallest character
-/// is the separator the construction checks need.
-fn ws_chars(expr: &Expr) -> syn::Result<Vec<char>> {
-    fn collect(expr: &Expr, out: &mut Vec<char>) -> bool {
-        match &expr.kind {
-            ExprKind::Sym(c) => {
-                out.push(*c);
-                true
-            }
-            ExprKind::Class(ranges, false) => {
-                out.extend(expand_ranges(ranges));
-                true
-            }
-            ExprKind::Alt(parts) => parts.iter().all(|p| collect(p, out)),
-            _ => false,
-        }
-    }
-    let mut chars = Vec::new();
-    if !collect(expr, &mut chars) || chars.is_empty() {
-        return Err(syn::Error::new(
-            expr.span,
-            "`ws` must be a plain character set (literals, classes, `|`)",
-        ));
-    }
-    Ok(chars)
 }
 
 // ---------------------------------------------------------------------
@@ -1124,38 +1058,6 @@ fn lexer_tokens(raw: TokenStream2) -> TokenStream2 {
     out
 }
 
-/// Why a lexer without modes was refused, with the tokens by their names
-/// and the error under the later of the two it is about.
-fn ctor_error(e: &parso_core::lex::LexCtorError, parsed: &LexerInput) -> syn::Error {
-    use parso_core::lex::LexCtorError as E;
-    let token = |i: usize| parsed.tokens.get(i).map(|(name, _)| name);
-    let (at, what) = match e {
-        E::OverlappingTokens(i, j) => match (token(*i), token(*j)) {
-            (Some(a), Some(b)) => (
-                b.span(),
-                format!(
-                    "tokens `{a}` and `{b}` both match some text, and no order decides between tokens: \
-                     make them disjoint (a keyword that is also a name is read as the name and told apart after)"
-                ),
-            ),
-            _ => (parsed.name.span(), e.to_string()),
-        },
-        E::TokenWhitespaceOverlap(i) => match token(*i) {
-            Some(a) => (a.span(), format!("token `{a}` and whitespace can each be read as the start of the other")),
-            None => (parsed.name.span(), e.to_string()),
-        },
-        E::AdjacentTokensConflict(i, j) => match (token(*i), token(*j)) {
-            (Some(a), Some(b)) => (
-                b.span(),
-                format!("token `{a}` with whitespace after it can be read as the start of token `{b}`"),
-            ),
-            _ => (parsed.name.span(), e.to_string()),
-        },
-        _ => (parsed.name.span(), e.to_string()),
-    };
-    syn::Error::new(at, format!("the lexer fails construction: {what}"))
-}
-
 /// The lexer! lowering (the `expand_grammar` shape — the proc-macro
 /// entry is bridge-locked outside an invocation, so the emission is
 /// unit-testable through this fn).
@@ -1176,37 +1078,17 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         }
         return expand_moded_lexer(parsed, &runtime);
     }
-    // The kind ABI's cap: a kind is a byte and 255 is the none
-    // sentinel (FIRST_KIND/TK_END) — the structural gate enforces
-    // this for the emission; the named consts make it lexical.
-    if parsed.tokens.len() > 254 {
-        return syn::Error::new(
-            parsed.name.span(),
-            "a lexer declares at most 254 tokens — kind 255 is the \
-             none sentinel (FIRST_KIND/TK_END)",
-        )
-        .to_compile_error();
-    }
-
-    // Compile-time checking: run the real construction checks on the
-    // lowered expressions.
-    let ws_re = to_re(&parsed.ws);
-    let lowered: Vec<Re<char>> = parsed.tokens.iter().map(|(_, e)| to_re(e)).collect();
-    let regexes = lowered.clone();
-    let ws_chars = match ws_chars(&parsed.ws) {
-        Ok(c) => c,
-        Err(e) => return e.to_compile_error(),
-    };
-    let mut sorted = ws_chars.clone();
-    sorted.sort_unstable();
-    let ws_out = sorted[0];
+    // Compile-time checking: the real construction checks, run on the
+    // lowered expressions; and the kind ABI's cap, a kind being a byte
+    // and 255 the none sentinel (FIRST_KIND/TK_END).
     // The checked lexer, built once: the construction checks run here,
     // and the same instance feeds the merged-automaton emission and
     // the verified planner (exact firsts from the canonical analysis).
-    let checked = match Lexer::new(ws_out, ws_re, regexes) {
-        Ok(l) => l,
-        Err(e) => return ctor_error(&e, &parsed).to_compile_error(),
+    let parso_dsl::lexer::Plain { ws_chars, regexes: lowered, checked } = match parsed.lowered.plain() {
+        Ok(plain) => plain,
+        Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
+    let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
     // The ONE analysis: the canonical TokenFacts from the checked
     // lexer — both plans, the merged fallback tables, and the scanner
     // statics all read this instance. The grammar compiles a single
@@ -2274,128 +2156,55 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             .map(|((n, e), t)| (n, e, t))
             .collect(),
     }];
-    let mut names: Vec<String> = vec!["main".to_string()];
     for mode in &parsed.modes {
-        let name = mode.name.to_string();
-        if names.contains(&name) {
-            return syn::Error::new(
-                mode.name.span(),
-                format!("mode `{name}` is declared twice (`main` is the top level)"),
-            )
-            .to_compile_error();
-        }
-        names.push(name);
         modes.push(Lowered {
             ws: mode.ws.as_ref(),
             tokens: mode.tokens.iter().map(|(n, e, t)| (n, e, t)).collect(),
         });
     }
-
+    // Compile-time checking: the modes' names, a token in one mode only,
+    // the kind ABI's cap, and the real construction checks.
+    let moded = match parsed.lowered.moded() {
+        Ok(moded) => moded,
+        Err(e) => return parsed.spans.error(&e).to_compile_error(),
+    };
     let variants: Vec<&Ident> =
         modes.iter().flat_map(|m| m.tokens.iter().map(|t| t.0)).collect();
-    for (i, v) in variants.iter().enumerate() {
-        if variants[..i].contains(v) {
-            return syn::Error::new(
-                v.span(),
-                "duplicate token name: a token belongs to exactly one mode",
-            )
-            .to_compile_error();
-        }
-    }
-    if variants.len() > 254 {
-        return syn::Error::new(
-            parsed.name.span(),
-            "a lexer declares at most 254 tokens across its modes — kind \
-             255 is the none sentinel (FIRST_KIND/TK_END)",
-        )
-        .to_compile_error();
-    }
 
-    use parso_core::modes::{Mode, ModeToken, ModedLexer, Transition};
-    let mut transition_codes: Vec<TokenStream2> = Vec::new();
-    let mut checked_modes = Vec::with_capacity(modes.len());
+    use parso_core::modes::Transition;
+    let transition_codes: Vec<TokenStream2> = moded
+        .transitions
+        .iter()
+        .map(|then| match then {
+            Transition::Stay => quote! { #runtime::modes::Transition::Stay },
+            Transition::Pop => quote! { #runtime::modes::Transition::Pop },
+            Transition::Goto(index) => quote! { #runtime::modes::Transition::Goto(#index) },
+            Transition::Push(index) => quote! { #runtime::modes::Transition::Push(#index) },
+        })
+        .collect();
     let mut mode_code = Vec::with_capacity(modes.len());
-    for mode in &modes {
-        let ws = match mode.ws {
-            None => None,
-            Some(expr) => {
-                let chars = match ws_chars(expr) {
-                    Ok(c) => c,
-                    Err(e) => return e.to_compile_error(),
-                };
-                let sep = chars.into_iter().min().expect("ws_chars is nonempty");
-                Some((sep, expr))
-            }
-        };
-        let mut tokens = Vec::with_capacity(mode.tokens.len());
-        let mut token_code = Vec::with_capacity(mode.tokens.len());
-        for (_, expr, then) in &mode.tokens {
-            let (transition, transition_code) = match then {
-                Then::Stay => (
-                    Transition::Stay,
-                    quote! { #runtime::modes::Transition::Stay },
-                ),
-                Then::Pop => (
-                    Transition::Pop,
-                    quote! { #runtime::modes::Transition::Pop },
-                ),
-                Then::Push(target) | Then::Goto(target) => {
-                    let Some(index) =
-                        names.iter().position(|n| target == n)
-                    else {
-                        return syn::Error::new(
-                            target.span(),
-                            format!("no mode is named `{target}`"),
-                        )
-                        .to_compile_error();
-                    };
-                    if matches!(then, Then::Goto(_)) {
-                        (
-                            Transition::Goto(index),
-                            quote! { #runtime::modes::Transition::Goto(#index) },
-                        )
-                    } else {
-                        (
-                            Transition::Push(index),
-                            quote! { #runtime::modes::Transition::Push(#index) },
-                        )
-                    }
-                }
-            };
-            tokens.push(ModeToken { re: to_re(expr), then: transition });
-            transition_codes.push(transition_code.clone());
+    let mut thens = transition_codes.iter();
+    for (mode, sep) in modes.iter().zip(&moded.seps) {
+        let token_code = mode.tokens.iter().zip(thens.by_ref()).map(|((_, expr, _), transition_code)| {
             let re = to_tokens(expr, runtime);
-            token_code.push(quote! {
+            quote! {
                 #runtime::modes::ModeToken { re: #re, then: #transition_code }
-            });
-        }
-        let ws_code = match &ws {
-            None => quote! { ::core::option::Option::None },
-            Some((sep, expr)) => {
+            }
+        });
+        let token_code: Vec<TokenStream2> = token_code.collect();
+        let ws_code = match (sep, mode.ws) {
+            (Some(sep), Some(expr)) => {
                 let re = to_tokens(expr, runtime);
                 quote! { ::core::option::Option::Some((#sep, #re)) }
             }
+            _ => quote! { ::core::option::Option::None },
         };
-        checked_modes.push(Mode {
-            ws: ws.map(|(sep, expr)| (sep, to_re(expr))),
-            tokens,
-        });
         mode_code.push(quote! {
             #runtime::modes::Mode {
                 ws: #ws_code,
                 tokens: ::std::vec![#(#token_code),*],
             }
         });
-    }
-    if let Err(e) = ModedLexer::new(checked_modes) {
-        return syn::Error::new(
-            parsed.name.span(),
-            format!(
-                "the lexer fails construction: {e} (modes count from 0, the \
-                 top level; tokens count across modes in declaration order)"
-            ),
-        )
-        .to_compile_error();
     }
 
     // The scan tier, when every mode plans: each mode is a plain structural scan that
@@ -2404,8 +2213,8 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         let mode_inputs: Vec<(Option<Vec<char>>, Vec<Re<char>>)> = modes
             .iter()
             .map(|m| {
-                let ws = m.ws.map(|e| ws_chars(e).unwrap_or_default());
-                (ws, m.tokens.iter().map(|t| to_re(t.1)).collect())
+                let ws = m.ws.map(|e| e.ws_chars().unwrap_or_default());
+                (ws, m.tokens.iter().map(|t| t.1.re()).collect())
             })
             .collect();
         let mode_thens: Vec<Vec<bool>> = modes

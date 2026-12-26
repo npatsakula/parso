@@ -1,0 +1,402 @@
+//! A lexer over text: its tokens as expressions, whitespace, modes.
+
+use crate::{Error, Pos};
+use parso_core::lex::{LexCtorError, Lexer as Checked};
+use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedLexer, Transition};
+use parso_core::re::Re;
+
+/// The most tokens a lexer declares: a kind is a byte, and 255 is none.
+pub const MAX_TOKENS: usize = 254;
+
+/// A token's expression, or a part of one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expr {
+    pub pos: Pos,
+    pub kind: ExprKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExprKind {
+    Sym(char),
+    Str(String),
+    /// Character class: ranges, negated or not.
+    Class(Vec<(char, char)>, bool),
+    Concat(Vec<Expr>),
+    Alt(Vec<Expr>),
+    /// Language subtraction, left-associated: `a - b - c`.
+    Diff(Vec<Expr>),
+    Star(Box<Expr>),
+    Plus(Box<Expr>),
+    Opt(Box<Expr>),
+    /// What a `let` named, by its name. Only a model has these: lowering
+    /// puts what was named in their place.
+    Named(String),
+}
+
+/// A token's `=> push x`, `=> goto x` or `=> pop`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Then {
+    Stay,
+    Push(String, Pos),
+    Goto(String, Pos),
+    Pop,
+}
+
+/// `Name = expr => then;`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub name: String,
+    pub pos: Pos,
+    pub expr: Expr,
+    pub then: Then,
+}
+
+/// `let name = expr;`: a name for a part of a token, known from its line
+/// on, in every mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Let {
+    pub name: String,
+    pub pos: Pos,
+    pub expr: Expr,
+}
+
+/// A `mode x { … }` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mode {
+    pub name: String,
+    pub pos: Pos,
+    /// `None` is a raw mode: nothing is skipped, its tokens abut.
+    pub ws: Option<Expr>,
+    pub tokens: Vec<Token>,
+}
+
+/// A lexer as it is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lexer {
+    pub name: String,
+    pub pos: Pos,
+    /// Every `let`, in the order written, wherever it stands.
+    pub lets: Vec<Let>,
+    pub ws: Expr,
+    /// The tokens of the top level, which is the mode `main`.
+    pub tokens: Vec<Token>,
+    pub modes: Vec<Mode>,
+    /// `keywords;`: a token that is one piece of text is taken out of
+    /// every other token of its mode that matches it.
+    pub keywords: bool,
+}
+
+/// What is said of a name no `let` gave.
+pub fn unnamed(name: &str) -> String {
+    format!("nothing is named `{name}`: say `let {name} = …;` on a line before this one")
+}
+
+/// What is said of a second `let` of one name.
+pub fn named_twice(name: &str) -> String {
+    format!("`{name}` is named twice")
+}
+
+impl Expr {
+    /// The expression with what each name stands for in the name's
+    /// place, at the name's position.
+    fn resolved(&self, lets: &[Let]) -> Result<Expr, Error> {
+        let all = |parts: &[Expr]| parts.iter().map(|part| part.resolved(lets)).collect::<Result<Vec<_>, _>>();
+        let one = |inner: &Expr| inner.resolved(lets).map(Box::new);
+        let kind = match &self.kind {
+            ExprKind::Named(name) => match lets.iter().find(|named| named.name == *name) {
+                Some(named) => named.expr.kind.clone(),
+                None => return Err(Error::new(self.pos, unnamed(name))),
+            },
+            ExprKind::Concat(parts) => ExprKind::Concat(all(parts)?),
+            ExprKind::Alt(parts) => ExprKind::Alt(all(parts)?),
+            ExprKind::Diff(parts) => ExprKind::Diff(all(parts)?),
+            ExprKind::Star(inner) => ExprKind::Star(one(inner)?),
+            ExprKind::Plus(inner) => ExprKind::Plus(one(inner)?),
+            ExprKind::Opt(inner) => ExprKind::Opt(one(inner)?),
+            leaf @ (ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Class(..)) => leaf.clone(),
+        };
+        Ok(Expr { pos: self.pos, kind })
+    }
+
+    /// The text of an expression that is one piece of text.
+    pub fn text(&self) -> Option<String> {
+        match &self.kind {
+            ExprKind::Sym(c) => Some(c.to_string()),
+            ExprKind::Str(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// The language of a lowered expression.
+    pub fn re(&self) -> Re<char> {
+        match &self.kind {
+            ExprKind::Sym(c) => Re::sym(*c),
+            ExprKind::Str(s) => Re::string(s.chars()),
+            ExprKind::Class(ranges, false) => Re::set(expand_ranges(ranges)),
+            ExprKind::Class(ranges, true) => Re::not_set(expand_ranges(ranges)),
+            ExprKind::Concat(parts) => Re::concat_all(parts.iter().map(Expr::re)),
+            ExprKind::Alt(parts) => Re::union_all(parts.iter().map(Expr::re)),
+            ExprKind::Diff(parts) => {
+                let mut iter = parts.iter().map(Expr::re);
+                let mut acc = iter.next().expect("nonempty");
+                for sub in iter {
+                    acc = acc.inter(sub.complement());
+                }
+                acc
+            }
+            ExprKind::Star(inner) => inner.re().star(),
+            ExprKind::Plus(inner) => inner.re().plus(),
+            ExprKind::Opt(inner) => inner.re().opt(),
+            ExprKind::Named(name) => unreachable!("`{name}` in a lowered expression"),
+        }
+    }
+
+    /// The characters of whitespace, which must be a plain set of them;
+    /// the smallest is the separator the construction checks need.
+    pub fn ws_chars(&self) -> Result<Vec<char>, Error> {
+        fn collect(expr: &Expr, out: &mut Vec<char>) -> bool {
+            match &expr.kind {
+                ExprKind::Sym(c) => {
+                    out.push(*c);
+                    true
+                }
+                ExprKind::Class(ranges, false) => {
+                    out.extend(expand_ranges(ranges));
+                    true
+                }
+                ExprKind::Alt(parts) => parts.iter().all(|p| collect(p, out)),
+                _ => false,
+            }
+        }
+        let mut chars = Vec::new();
+        if !collect(self, &mut chars) || chars.is_empty() {
+            return Err(Error::new(self.pos, "`ws` must be a plain character set (literals, classes, `|`)"));
+        }
+        Ok(chars)
+    }
+}
+
+/// Every character of the ranges, in their order.
+pub fn expand_ranges(ranges: &[(char, char)]) -> Vec<char> {
+    let mut out = Vec::new();
+    for &(lo, hi) in ranges {
+        let mut c = lo as u32;
+        while c <= hi as u32 {
+            if let Some(ch) = char::from_u32(c) {
+                out.push(ch);
+            }
+            c += 1;
+        }
+    }
+    out
+}
+
+/// `keywords;`: a token that is one piece of text is taken out of every
+/// other token of its mode that matches it, `Name = ['a'..='z']+` beside
+/// `Let = "let"` being `['a'..='z']+ - "let"`. The tokens are then
+/// disjoint as the checks want them, and no order decides anything.
+fn without_keywords(tokens: &mut [Token]) {
+    let words: Vec<(String, Expr)> = tokens.iter().filter_map(|t| Some((t.expr.text()?, t.expr.clone()))).collect();
+    for token in tokens.iter_mut().filter(|t| t.expr.text().is_none()) {
+        let re = token.expr.re();
+        let taken: Vec<Expr> = words.iter().filter(|(word, _)| re.matches(word.chars())).map(|(_, e)| e.clone()).collect();
+        if !taken.is_empty() {
+            let mut terms = vec![token.expr.clone()];
+            terms.extend(taken);
+            token.expr = Expr { pos: token.expr.pos, kind: ExprKind::Diff(terms) };
+        }
+    }
+}
+
+/// A mode of a lowered lexer: no name stands for anything any more, and
+/// the keywords are taken out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoweredMode {
+    pub name: String,
+    pub pos: Pos,
+    pub ws: Option<Expr>,
+    pub tokens: Vec<Token>,
+}
+
+/// A lexer as the engine is built from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lowered {
+    pub name: String,
+    pub pos: Pos,
+    /// The top level first, named `main`, then the modes as declared.
+    pub modes: Vec<LoweredMode>,
+}
+
+/// A lexer with no modes, checked.
+pub struct Plain {
+    /// The characters of whitespace, as written.
+    pub ws_chars: Vec<char>,
+    /// The tokens' languages, in their order.
+    pub regexes: Vec<Re<char>>,
+    pub checked: Checked<char>,
+}
+
+/// A lexer with modes, checked.
+pub struct Moded {
+    /// The separator of each mode that skips whitespace.
+    pub seps: Vec<Option<char>>,
+    /// What each token does, the tokens counted across the modes.
+    pub transitions: Vec<Transition>,
+    pub checked: ModedLexer<char>,
+}
+
+impl Lexer {
+    pub fn lower(&self) -> Result<Lowered, Error> {
+        // A name is known from its line on, so to no `let` before it.
+        let mut lets: Vec<Let> = Vec::with_capacity(self.lets.len());
+        for named in &self.lets {
+            if lets.iter().any(|before| before.name == named.name) {
+                return Err(Error::new(named.pos, named_twice(&named.name)));
+            }
+            let expr = named.expr.resolved(&lets)?;
+            lets.push(Let { name: named.name.clone(), pos: named.pos, expr });
+        }
+        let tokens = |tokens: &[Token]| -> Result<Vec<Token>, Error> {
+            let mut out = Vec::with_capacity(tokens.len());
+            for token in tokens {
+                out.push(Token { expr: token.expr.resolved(&lets)?, ..token.clone() });
+            }
+            if self.keywords {
+                without_keywords(&mut out);
+            }
+            Ok(out)
+        };
+        let mut modes = vec![LoweredMode {
+            name: "main".to_string(),
+            pos: self.pos,
+            ws: Some(self.ws.resolved(&lets)?),
+            tokens: tokens(&self.tokens)?,
+        }];
+        for mode in &self.modes {
+            let ws = mode.ws.as_ref().map(|ws| ws.resolved(&lets)).transpose()?;
+            modes.push(LoweredMode { name: mode.name.clone(), pos: mode.pos, ws, tokens: tokens(&mode.tokens)? });
+        }
+        Ok(Lowered { name: self.name.clone(), pos: self.pos, modes })
+    }
+}
+
+impl Lowered {
+    /// Whether the lexer has modes, or a token that changes one.
+    pub fn is_moded(&self) -> bool {
+        self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay)
+    }
+
+    /// The lexer with no modes, built and so held to the construction
+    /// checks, an error under the later of the two tokens it is about.
+    pub fn plain(&self) -> Result<Plain, Error> {
+        let main = &self.modes[0];
+        if main.tokens.len() > MAX_TOKENS {
+            return Err(Error::new(
+                self.pos,
+                "a lexer declares at most 254 tokens — kind 255 is the none sentinel (FIRST_KIND/TK_END)",
+            ));
+        }
+        let ws = main.ws.as_ref().expect("the top level has whitespace");
+        let regexes: Vec<Re<char>> = main.tokens.iter().map(|t| t.expr.re()).collect();
+        let ws_chars = ws.ws_chars()?;
+        let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
+        match Checked::new(ws_out, ws.re(), regexes.clone()) {
+            Ok(checked) => Ok(Plain { ws_chars, regexes, checked }),
+            Err(e) => Err(self.ctor_error(&e)),
+        }
+    }
+
+    /// Why a lexer without modes was refused, with the tokens by their
+    /// names.
+    fn ctor_error(&self, e: &LexCtorError) -> Error {
+        use LexCtorError as E;
+        let token = |i: usize| self.modes[0].tokens.get(i);
+        let (at, what) = match e {
+            E::OverlappingTokens(i, j) => match (token(*i), token(*j)) {
+                (Some(a), Some(b)) => (
+                    b.pos,
+                    format!(
+                        "tokens `{}` and `{}` both match some text, and no order decides between tokens: \
+                         make them disjoint (a keyword that is also a name is read as the name and told apart after)",
+                        a.name, b.name
+                    ),
+                ),
+                _ => (self.pos, e.to_string()),
+            },
+            E::TokenWhitespaceOverlap(i) => match token(*i) {
+                Some(a) => (a.pos, format!("token `{}` and whitespace can each be read as the start of the other", a.name)),
+                None => (self.pos, e.to_string()),
+            },
+            E::AdjacentTokensConflict(i, j) => match (token(*i), token(*j)) {
+                (Some(a), Some(b)) => (
+                    b.pos,
+                    format!("token `{}` with whitespace after it can be read as the start of token `{}`", a.name, b.name),
+                ),
+                _ => (self.pos, e.to_string()),
+            },
+            _ => (self.pos, e.to_string()),
+        };
+        Error::new(at, format!("the lexer fails construction: {what}"))
+    }
+
+    /// The lexer with modes, built and so held to the construction
+    /// checks.
+    pub fn moded(&self) -> Result<Moded, Error> {
+        for (i, mode) in self.modes.iter().enumerate().skip(1) {
+            if self.modes[..i].iter().any(|before| before.name == mode.name) {
+                return Err(Error::new(
+                    mode.pos,
+                    format!("mode `{}` is declared twice (`main` is the top level)", mode.name),
+                ));
+            }
+        }
+        let all: Vec<&Token> = self.modes.iter().flat_map(|m| &m.tokens).collect();
+        for (i, token) in all.iter().enumerate() {
+            if all[..i].iter().any(|before| before.name == token.name) {
+                return Err(Error::new(token.pos, "duplicate token name: a token belongs to exactly one mode"));
+            }
+        }
+        if all.len() > MAX_TOKENS {
+            return Err(Error::new(
+                self.pos,
+                "a lexer declares at most 254 tokens across its modes — kind 255 is the none sentinel (FIRST_KIND/TK_END)",
+            ));
+        }
+        let (mut seps, mut transitions, mut modes) = (Vec::new(), Vec::new(), Vec::new());
+        for mode in &self.modes {
+            let ws = match &mode.ws {
+                None => None,
+                Some(expr) => Some((expr.ws_chars()?.into_iter().min().expect("ws_chars is nonempty"), expr)),
+            };
+            let mut tokens = Vec::with_capacity(mode.tokens.len());
+            for token in &mode.tokens {
+                let index = |target: &str, at: Pos| {
+                    self.modes
+                        .iter()
+                        .position(|m| m.name == target)
+                        .ok_or_else(|| Error::new(at, format!("no mode is named `{target}`")))
+                };
+                let then = match &token.then {
+                    Then::Stay => Transition::Stay,
+                    Then::Pop => Transition::Pop,
+                    Then::Push(target, at) => Transition::Push(index(target, *at)?),
+                    Then::Goto(target, at) => Transition::Goto(index(target, *at)?),
+                };
+                transitions.push(then);
+                tokens.push(ModeToken { re: token.expr.re(), then });
+            }
+            seps.push(ws.map(|(sep, _)| sep));
+            modes.push(CheckedMode { ws: ws.map(|(sep, expr)| (sep, expr.re())), tokens });
+        }
+        match ModedLexer::new(modes) {
+            Ok(checked) => Ok(Moded { seps, transitions, checked }),
+            Err(e) => Err(Error::new(
+                self.pos,
+                format!(
+                    "the lexer fails construction: {e} (modes count from 0, the top level; \
+                     tokens count across modes in declaration order)"
+                ),
+            )),
+        }
+    }
+}
