@@ -211,10 +211,8 @@ fn bench_xml(c: &mut Criterion) {
     group.bench_function("dom", |b| {
         b.iter(|| xml.dom(black_box(&text)).unwrap().root.name)
     });
-    // `lex` now rides the emitted scanner (the handle dropped its
-    // runtime engine — the retired `lex-emitted` twin WAS the
-    // comparison; the emitted≡runtime equality is the test
-    // differential's job, self-constructed there).
+    // `lex` is the emitted scanner; that it agrees with the runtime
+    // engine is the tests' job.
     // The token-tier pull: the byte engine, one step per token. The batch's number is
     // `structural` itself.
     group.bench_function("scan-tokens", |b| {

@@ -142,8 +142,8 @@ impl XmlGrammar {
     /// variant per token, total by macro construction — so a token
     /// added to the lexer is a COMPILE ERROR here until this facade
     /// grows its arm (never a string match on payload names, never
-    /// a catch-all: the old `_ => Tok::Exact('?')` folded `SlashGt`
-    /// and any lexer-grown kind into `/>`'s stand-in). Payload arms
+    /// a catch-all, which would fold any lexer-grown kind into a
+    /// stand-in). Payload arms
     /// build this facade's own exhaustive `XmlTok`; the exact arms
     /// take their char from the BRIDGE's proved kind→terminal data —
     /// the grammar's free vocabulary (`</` is its `\`, `/>` its

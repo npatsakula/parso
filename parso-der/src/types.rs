@@ -509,8 +509,7 @@ pub enum Value<'i> {
 impl<'i> Read<'i, Der> for Value<'i> {
     // Inlined into the reader's crate, where the lexer it calls is: in
     // this one, with `x509`'s code beside it, the two fell into different
-    // codegen units and the lexer was not inlined (+4% instructions on
-    // the lab's `dom` row).
+    // codegen units and the lexer was not inlined (measured slower).
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.peek_tag() {

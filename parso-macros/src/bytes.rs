@@ -220,10 +220,9 @@ impl crate::ir_arms::Site for HeaderSite<'_> {
 /// Headers that are a prefix code with no way in them walked by a table
 /// a byte: a state that is not final is its row's place, a final one
 /// the number past the rows plus its kind, no state the last byte.
-/// Printed as code instead, DER's certificates were scanned 7% faster
-/// and protobuf's `events.pb` read 2.6% slower past its layouts' spread,
-/// so such headers are walked as they were (BENCHMARKS.md); `None` for
-/// headers that are not so.
+/// Printed as code instead, they measured faster on one format and
+/// slower on another, so they stay a table; `None` for headers that
+/// are not so.
 fn by_table(a: &parso_core::ir::Automaton) -> Option<TokenStream2> {
     let (states, finals) = (a.states(), a.first_final());
     let kinds = (finals..states).filter_map(|s| a.accepts(s)).max().map_or(0, |most| most + 1);

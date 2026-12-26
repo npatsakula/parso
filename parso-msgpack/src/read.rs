@@ -64,10 +64,8 @@ pub(crate) fn integer(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<Int
 }
 
 /// [`integer`] always inlined, for `Value::read`, which asks it of every
-/// value first: left to itself the inliner took it out of that read as
-/// the crate's other code grew, a call a value (`instruments.msgpack`
-/// DOM 38.16 instructions a byte to 39.56), and inlined everywhere it
-/// costs the typed reads (`github_events.msgpack` 7.11 to 7.28).
+/// value first. Measured: left to the inliner it became a call a value
+/// in that read, and inlined everywhere it slows the typed reads.
 #[inline(always)]
 pub(crate) fn integer_inline(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<Int> {
     let body = cur.lexer().after_tag(token);

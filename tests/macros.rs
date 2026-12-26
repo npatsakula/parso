@@ -129,7 +129,7 @@ fn emitted_lexer_equals_the_mirror() {
 }
 
 // ---------------------------------------------------------------------
-// The named kind ABI (the scanner↔parser bridge, rung 1): the
+// The named kind ABI (the scanner↔parser bridge): the
 // declaration-order indices `structural`'s kinds carry, spelled as
 // consts — and the runtime `Lexer<char>` emitted from the same
 // parsed rules (one source for the rule list, never a hand mirror).
@@ -498,7 +498,7 @@ fn expected_sets_are_exact() {
 
 #[test]
 fn sql_quote_escapes_agree_across_paths() {
-    // The R1 trap: esc0 == close0 (SQL `''`). Whatever paths the shape
+    // The escape is the closing quote doubled (SQL `''`). Whatever paths the shape
     // machinery picks, every consumer of the input must produce the
     // identical error — engine, emitted lex, emitted structural.
     parso::lexer! {

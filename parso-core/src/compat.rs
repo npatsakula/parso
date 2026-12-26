@@ -61,8 +61,8 @@ pub enum CompatError<Ex, Pn> {
     /// the lexer lost a variant.
     KindOutOfRange { kind: u8, rules: usize },
     /// The distinct declared kinds do not cover the lexer's rules —
-    /// the lexer grew a variant no terminal names (the failure the
-    /// retired `_ => …` catch-all arms silently absorbed).
+    /// the lexer grew a variant no terminal names (the failure a
+    /// `_ => …` catch-all arm would silently absorb).
     KindCountMismatch { kinds: usize, rules: usize },
     /// The grammar uses a terminal the bridge does not carry.
     CfgTerminalAbsent(Term<Ex, Pn>),
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn the_lexer_growing_a_variant_fails_loudly() {
-        // 4 rules, 3 terminals — the retired catch-all's silent case
+        // 4 rules, 3 terminals — what a catch-all arm would hide
         let mut rx = regexes();
         rx.push(Re::string("new".chars()));
         let err = Bridge::new(

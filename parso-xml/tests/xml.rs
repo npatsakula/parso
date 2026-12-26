@@ -840,9 +840,10 @@ fn drive(xml: &Xml, doc: &str, cs: usize) -> (Vec<String>, Option<usize>) {
 
 #[test]
 fn streaming_events_match_resident() {
-    // The window-driven event pull (docs/streaming.md) must reproduce the resident events exactly — event
-    // sequences (rendered Cow-insensitively), verdicts, and error
-    // offsets — at every chunk size, traps included.
+    // The window-driven event pull (docs/streaming.md) must reproduce
+    // the resident events exactly — event sequences (rendered
+    // Cow-insensitively), verdicts, and error offsets — at every chunk
+    // size, traps included.
     let xml = Xml::new();
     for doc in DOCS.iter().chain(TRAPS.iter()) {
         let (resident, resident_err) = resident(&xml, doc);
