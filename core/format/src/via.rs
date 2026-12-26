@@ -375,9 +375,17 @@ impl<'i> FromTextKey<'i> for Cow<'i, str> {
     }
 }
 
-impl TextKey for &str {
+impl TextKey for str {
     fn to_text(&self) -> Cow<'_, str> {
         Cow::Borrowed(self)
+    }
+}
+
+/// A reference to a key is the key's text: what a map of `&K` writes,
+/// as the adapter of a map does, its pairs borrowed.
+impl<T: TextKey + ?Sized> TextKey for &T {
+    fn to_text(&self) -> Cow<'_, str> {
+        (**self).to_text()
     }
 }
 

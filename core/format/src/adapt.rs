@@ -1,11 +1,98 @@
-//! A text with where it stood: [`TextAt`], read by a format's own
-//! string read, saying where in the input each byte of the text
-//! stands — the escape that made it where the format read one — so an
-//! error of the text, parsed further, is put back where the value is.
+//! Adapters: a field read and written as another type says, `as = A`,
+//! where its own type has no `Read` and `Write` and may be given none,
+//! being another crate's. An adapter is a type, [`ReadAs`] and
+//! [`WriteAs`] of the field's, generic over the format, so one is
+//! written once; and `Option`, `Vec`, `Box` and the maps of an adapter
+//! are the adapters of those of its type, `as = Vec<Option<Text<Rfc3339>>>`.
+//!
+//! What most adapters are is a text parsed: [`Text<P>`] of a
+//! [`TextAdapter`], whose error is said where in the input the text's
+//! byte it is about stands, escapes and all, by [`TextAt`].
 
 use crate::error::Error;
+use crate::{Format, Read, Write};
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Display;
+use std::hash::{BuildHasher, Hash};
+use std::marker::PhantomData;
 use std::ops::Range;
+
+/// The adapter `Self` reading a `T` in the format `F`.
+#[diagnostic::on_unimplemented(message = "`{Self}` is no adapter that reads a `{T}` as {F}", note = "`as = A` takes a type `A: ReadAs<'_, F, T>` of the field's type `T`: `Text<P>`, `Parsed`, or `Option`, `Vec`, `Box` or a map of one")]
+pub trait ReadAs<'i, F: Format, T> {
+    fn read_as(cur: &mut F::Reader<'i>) -> Result<T, Error>;
+}
+
+/// The adapter `Self` writing a `T` in the format `F`.
+#[diagnostic::on_unimplemented(message = "`{Self}` is no adapter that writes a `{T}` as {F}", note = "`as = A` takes a type `A: WriteAs<F, T>` of the field's type `T`")]
+pub trait WriteAs<F: Format, T: ?Sized> {
+    fn write_as(v: &T, out: &mut F::Writer) -> Result<(), F::WriteError>;
+}
+
+/// A `T` read by `A`, as a type the format's own `Option` and `Vec` hold.
+#[doc(hidden)]
+pub struct Got<A, T>(pub T, pub PhantomData<A>);
+
+/// A `&T` written by `A`, likewise.
+#[doc(hidden)]
+pub struct As<'a, A, T: ?Sized>(&'a T, PhantomData<A>);
+
+impl<'i, F: Format, A: ReadAs<'i, F, T>, T> Read<'i, F> for Got<A, T> {
+    #[inline]
+    fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
+        A::read_as(cur).map(|v| Got(v, PhantomData))
+    }
+}
+
+/// What it holds: the adapter is a marker, not printed.
+impl<A, T: std::fmt::Debug> std::fmt::Debug for Got<A, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Got").field(&self.0).finish()
+    }
+}
+
+impl<F: Format, A: WriteAs<F, T>, T: ?Sized> Write<F> for As<'_, A, T> {
+    #[inline]
+    fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
+        A::write_as(self.0, out)
+    }
+}
+
+/// A container of an adapter is the adapter of the container: read as
+/// the format reads `$got` and unwrapped, written as it writes `$sent`.
+macro_rules! composed {
+    ($([$($g:tt)*] $of:ty, $to:ty, $got:ty, |$r:ident| $unwrap:expr, $sent:ty, |$v:ident| $wrap:expr;)*) => {$(
+        impl<'i, F: Format, A: ReadAs<'i, F, T>, T, $($g)*> ReadAs<'i, F, $to> for $of
+        where
+            $got: Read<'i, F>,
+        {
+            fn read_as(cur: &mut F::Reader<'i>) -> Result<$to, Error> {
+                let $r = <$got>::read(cur)?;
+                Ok($unwrap)
+            }
+        }
+
+        impl<F: Format, A: WriteAs<F, T>, T, $($g)*> WriteAs<F, $to> for $of
+        where
+            for<'a> $sent: Write<F>,
+        {
+            fn write_as<'a>($v: &'a $to, out: &mut F::Writer) -> Result<(), F::WriteError> {
+                let sent: $sent = $wrap;
+                sent.write(out)
+            }
+        }
+    )*};
+}
+composed! {
+    [] Option<A>, Option<T>, Option<Got<A, T>>, |r| r.map(|g| g.0), Option<As<'a, A, T>>, |v| v.as_ref().map(|v| As(v, PhantomData));
+    [] Box<A>, Box<T>, Got<A, T>, |r| Box::new(r.0), As<'a, A, T>, |v| As(&**v, PhantomData);
+    [] Vec<A>, Vec<T>, Vec<Got<A, T>>, |r| r.into_iter().map(|g| g.0).collect(), Vec<As<'a, A, T>>, |v| v.iter().map(|v| As(v, PhantomData)).collect();
+    [K: Ord] BTreeMap<K, A>, BTreeMap<K, T>, BTreeMap<K, Got<A, T>>, |r| r.into_iter().map(|(k, g)| (k, g.0)).collect(),
+        BTreeMap<&'a K, As<'a, A, T>>, |v| v.iter().map(|(k, v)| (k, As(v, PhantomData))).collect();
+    [K: Eq + Hash, S: BuildHasher + Default] HashMap<K, A, S>, HashMap<K, T, S>, HashMap<K, Got<A, T>, S>, |r| r.into_iter().map(|(k, g)| (k, g.0)).collect(),
+        HashMap<&'a K, As<'a, A, T>>, |v| v.iter().map(|(k, v)| (k, As(v, PhantomData))).collect();
+}
 
 /// A text value and where it stood: what a type that parses a value's
 /// text reads, to say where in the input a byte of the text is.
@@ -73,6 +160,63 @@ impl<'i> TextAt<'i> {
 /// `escaped` counts by.
 pub fn utf8_len(code: u32) -> usize {
     char::from_u32(code).map_or(3, char::len_utf8)
+}
+
+/// A type as text: `parse` makes it of a text and `show` says its text.
+/// An error of `parse` with a span is of those bytes of the text, and is
+/// said where they stand in the input; one without is of the value whole.
+pub trait TextAdapter<T> {
+    fn parse(text: &str) -> Result<T, Error>;
+    fn show(v: &T) -> impl Display;
+}
+
+/// The adapter that reads and writes a text as `P` parses and shows it:
+/// `as = Text<Rfc3339>`.
+pub struct Text<P>(PhantomData<P>);
+
+/// It is the text adapter `P` is too, where a format takes one: an XML
+/// attribute's `as = Text<P>`.
+impl<T, P: TextAdapter<T>> TextAdapter<T> for Text<P> {
+    fn parse(text: &str) -> Result<T, Error> {
+        P::parse(text)
+    }
+    fn show(v: &T) -> impl Display {
+        P::show(v)
+    }
+}
+
+impl<'i, F: Format, T, P: TextAdapter<T>> ReadAs<'i, F, T> for Text<P>
+where
+    TextAt<'i>: Read<'i, F>,
+{
+    #[inline]
+    fn read_as(cur: &mut F::Reader<'i>) -> Result<T, Error> {
+        let text = TextAt::read(cur)?;
+        P::parse(&text.text).map_err(|e| text.place(e))
+    }
+}
+
+impl<F: Format, T, P: TextAdapter<T>> WriteAs<F, T> for Text<P>
+where
+    str: Write<F>,
+{
+    fn write_as(v: &T, out: &mut F::Writer) -> Result<(), F::WriteError> {
+        P::show(v).to_string().as_str().write(out)
+    }
+}
+
+/// Any type of `FromStr` and `Display` as its text: `as = Parsed` on a
+/// `Uuid`, a `Url`, an `IpAddr`.
+pub struct ByFromStr;
+pub type Parsed = Text<ByFromStr>;
+
+impl<T: std::str::FromStr<Err: Display> + Display> TextAdapter<T> for ByFromStr {
+    fn parse(text: &str) -> Result<T, Error> {
+        text.parse().map_err(Error::custom)
+    }
+    fn show(v: &T) -> impl Display {
+        v
+    }
 }
 
 /// [`TextAt`] of a binary format, whose text has no escapes: over its

@@ -254,6 +254,11 @@ impl<'i> Reader<'i> {
     pub(crate) fn placed(&self, e: Error) -> Error {
         match e.offset() {
             Some(at) if e.path().is_empty() && matches!(e.kind(), ErrorKind::Custom { .. }) => Self::in_path(e, self.path_to(self.tok_index(at))),
+            // One of a string's text, an adapter's: past the token's first byte.
+            Some(at) if e.path().is_empty() => match self.tok_index(at).checked_sub(1) {
+                Some(i) if at < self.src.spans()[i].1 as usize => Self::in_path(e, self.path_to(i)),
+                _ => e,
+            },
             _ => e,
         }
     }

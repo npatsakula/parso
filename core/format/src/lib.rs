@@ -1176,5 +1176,10 @@ mod tests {
 /// [`TextAt`].
 pub use crate::adapt::TextAt;
 
+/// An adapter, what a field is read and written as in a format:
+/// [`ReadAs`] and [`WriteAs`], [`Text`] of a [`TextAdapter`], and
+/// [`Parsed`], the `FromStr` and `Display` of a type as its text.
+pub use crate::adapt::{As, ByFromStr, Got, Parsed, ReadAs, Text, TextAdapter, WriteAs};
+
 /// A map key written and read as text, where a format's keys are.
 pub use crate::via::{FromTextKey, TextKey};

@@ -2955,7 +2955,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 90, "the 94 expansions less the four templates");
+        assert_eq!(seen, 91, "the 95 expansions less the four templates");
     }
 
     /// What a parser's text is: the tokens, then the rules, a part in
