@@ -17,6 +17,7 @@
 
 pub use parso_core::cfg;
 pub use parso_core::lex;
+pub use parso_core::lr;
 pub use parso_core::re;
 pub use parso_core::shape;
 
@@ -25,6 +26,3 @@ pub mod json;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::lexer;
-
-#[cfg(feature = "serde")]
-pub use parso_core::lr;

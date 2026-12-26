@@ -956,14 +956,17 @@ where
     }
 
     /// Parses `tokens` from the compiled start symbol — same results as
-    /// [`Grammar::parse`].
+    /// [`Grammar::parse`]. The LR engine's failures carry position and
+    /// expected terminals internally; this surface keeps the
+    /// forest-compatible `Vec` (empty = no parse) — use
+    /// [`Grammar::compile`] + [`crate::lr::Lr::parse`] for the errors.
     pub fn parse<Pl: Clone + PartialEq>(
         &self,
         convert: impl Fn(&Pl) -> Pn,
         tokens: &[Tok<Ex, Pl>],
     ) -> Vec<Ast<Pl, Nd, Pr>> {
         match &self.engine {
-            ParserEngine::Lr(lr) => lr.parse(&convert, tokens),
+            ParserEngine::Lr(lr) => lr.parse(&convert, tokens).into_iter().collect(),
             ParserEngine::Forest => self.grammar.parse(&self.start, convert, tokens),
         }
     }

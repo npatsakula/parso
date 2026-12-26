@@ -158,6 +158,33 @@ fn syntax_errors_carry_byte_offsets() {
 }
 
 #[test]
+fn ast_path_names_what_was_expected() {
+    // The LR failures render from the action-table row: friendly names
+    // for the JSON vocabulary, the offending byte, capped lists.
+    let json = json();
+    let err = json.parse_ast("[1,]").unwrap_err().to_string();
+    assert!(
+        err.contains("syntax error at byte 3: expected") && err.contains("found `]`"),
+        "got: {err}"
+    );
+    let err = json.parse_ast("[1] 2").unwrap_err().to_string();
+    assert!(
+        err.contains("expected end of input, found `2`"),
+        "got: {err}"
+    );
+    let err = json.parse_ast("{\"a\" 1}").unwrap_err().to_string();
+    assert!(
+        err.contains("byte 5: expected ':', found `1`"),
+        "got: {err}"
+    );
+    let err = json.parse_ast("[1,2").unwrap_err().to_string();
+    assert!(
+        err.contains("expected ',' or ']', found end of input"),
+        "got: {err}"
+    );
+}
+
+#[test]
 fn serialization_rejects_non_json() {
     assert!(json().to_string(&f64::NAN).is_err());
     assert!(json().to_string(&f64::INFINITY).is_err());

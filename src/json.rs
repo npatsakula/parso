@@ -227,6 +227,62 @@ fn convert(t: &JsonTok<'_>) -> &'static str {
     }
 }
 
+/// Renders an LR failure in the house format: the byte offset of the
+/// offending token (input end when the grammar wanted more), the
+/// expected-terminal row — friendly names for the JSON vocabulary,
+/// capped at six — and what was found.
+fn lr_error(
+    input: &str,
+    spans: &[Spanned],
+    pe: &crate::lr::ParseError<char, &'static str>,
+) -> Error {
+    use crate::lr::ExpectedTerm;
+    let offset = spans
+        .get(pe.pos)
+        .map(|s| s.start)
+        .unwrap_or(input.len());
+    let found = spans
+        .get(pe.pos)
+        .map(|s| {
+            let text = &input[s.start..s.start + s.len];
+            format!("found `{}`", text.escape_debug())
+        })
+        .unwrap_or_else(|| "found end of input".to_string());
+    let mut parts: Vec<String> = pe
+        .expected
+        .iter()
+        .map(|t| match t {
+            ExpectedTerm::Exact('t') => "true".to_string(),
+            ExpectedTerm::Exact('f') => "false".to_string(),
+            ExpectedTerm::Exact('n') => "null".to_string(),
+            ExpectedTerm::Exact(c) => format!("'{c}'"),
+            ExpectedTerm::Payload(p) => match *p {
+                "str" => "a string".to_string(),
+                "num" => "a number".to_string(),
+                other => other.to_string(),
+            },
+            ExpectedTerm::Eof => "end of input".to_string(),
+        })
+        .collect();
+    if parts.len() > 6 {
+        parts.truncate(6);
+        parts.push("...".to_string());
+    }
+    let list = parts
+        .iter()
+        .enumerate()
+        .fold(String::new(), |acc, (i, p)| {
+            if i == 0 {
+                p.clone()
+            } else if i + 1 == parts.len() {
+                format!("{acc} or {p}")
+            } else {
+                format!("{acc}, {p}")
+            }
+        });
+    Error::custom(format!("syntax error at byte {offset}: expected {list}, {found}"))
+}
+
 /// A reusable JSON parser: all construction — the six lexer checks, the
 /// byte-level tables, grammar validation, LR(1) compilation — happens
 /// once in [`Json::new`]; [`Json::parse`] and [`Json::to_string`] reuse
@@ -290,7 +346,10 @@ impl Json {
             })?;
         let tokens: Vec<Tok<char, JsonTok<'_>>> = map_tokens(input, &spans);
         let mut asts = match &self.lr {
-            Some(lr) => lr.parse(&convert, &tokens),
+            Some(lr) => match lr.parse(&convert, &tokens) {
+                Ok(ast) => vec![ast],
+                Err(pe) => return Err(lr_error(input, &spans, &pe)),
+            },
             None => self.grammar.parse(&"value", convert, &tokens),
         };
         if asts.len() != 1 {
