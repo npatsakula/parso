@@ -1,56 +1,23 @@
-//! A grammar described as a value, with no macro: what its tiers and
-//! its sugar lower to, what it is refused for and where.
+//! A grammar read from text: what its tiers and its sugar lower to, what
+//! it is refused for and where.
 
 use parso_core::cfg::Sym;
 use parso_core::nu::Certificate;
-use parso_dsl::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Rule, Terminal, Tier, NEXT_TIER};
-use parso_dsl::At;
+use parso_dsl::grammar::{Alt, Lowered, NEXT_TIER};
+use parso_dsl::{text, At};
 
-fn name(name: &str, pos: u32) -> Named {
-    Named { name: name.to_string(), pos: At(pos) }
+fn lowered(src: &str) -> Lowered {
+    text::grammar(src).unwrap().lower().unwrap()
 }
 
-fn r(name: &str) -> Item {
-    Item::Ref(name.to_string(), At(0))
-}
-
-fn alt(items: Vec<Item>, label: &str) -> Alt {
-    Alt { items, label: label.to_string(), pos: At(0) }
-}
-
-fn rule(name: &str, pos: u32, alts: Vec<Alt>) -> Rule {
-    Rule { name: name.to_string(), pos: At(pos), tiers: Vec::new(), alts }
-}
-
-fn grammar(start: &str, rules: Vec<Rule>) -> Grammar {
-    Grammar {
-        name: "g".to_string(),
-        pos: At(100),
-        tokens: None,
-        start: Some(name(start, 101)),
-        labels: Vec::new(),
-        token_labels: Vec::new(),
-        terminals: Vec::new(),
-        ignores: Vec::new(),
-        nesting: None,
-        rules,
-        skips: Vec::new(),
-        chooses: Vec::new(),
-        tables: false,
-        ast: None,
-        ast_spans: false,
-        steps: None,
-        reader: None,
-    }
-}
-
-fn said(grammar: &Grammar) -> (u32, String) {
-    let e = grammar.lower().unwrap_err();
-    (e.at.0, e.message)
+/// What a grammar is refused for, and the text from where it says so.
+fn said(src: &str) -> (&str, String) {
+    let e = text::grammar(src).and_then(|g| g.lower()).unwrap_err();
+    (&src[e.at.0 as usize..], e.message)
 }
 
 /// The rows of a nonterminal, each as its label and its symbols.
-fn rows(lowered: &parso_dsl::grammar::Lowered, nt: &str) -> Vec<(String, String)> {
+fn rows(lowered: &Lowered, nt: &str) -> Vec<(String, String)> {
     let sym = |sym: &Sym<char, String, String>| match sym {
         Sym::Exact(c) => format!("'{c}'"),
         Sym::Payload(p) | Sym::NonTerm(p) => p.clone(),
@@ -72,14 +39,15 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 /// and the next tier on the other.
 #[test]
 fn tiers_are_nonterminals() {
-    let binary = |op: char, label: &str| alt(vec![r("e"), Item::Char(op), r("e")], label);
-    let mut e = rule("e", 1, vec![alt(vec![r("Num")], "num"), alt(vec![Item::Char('('), r("pow"), Item::Char(')')], "paren")]);
-    e.tiers = vec![
-        Tier { assoc: Assoc::Left, name: None, alts: vec![binary('+', "add")] },
-        Tier { assoc: Assoc::Right, name: Some(name("pow", 2)), alts: vec![binary('^', "pow")] },
-        Tier { assoc: Assoc::None, name: None, alts: vec![binary('<', "less")] },
-    ];
-    let lowered = grammar("e", vec![e]).lower().unwrap();
+    let lowered = lowered(
+        r#"g { start e; rule e {
+            left { e '+' e = "add" }
+            right pow { e '^' e = "pow" }
+            none { e '<' e = "less" }
+            Num = "num",
+            '(' pow ')' = "paren",
+        } }"#,
+    );
     assert_eq!(rows(&lowered, "e"), pairs(&[("add", "e '+' e$lvl1"), (NEXT_TIER, "e$lvl1")]));
     assert_eq!(rows(&lowered, "e$lvl1"), pairs(&[("pow", "e$lvl2 '^' e$lvl1"), (NEXT_TIER, "e$lvl2")]));
     assert_eq!(rows(&lowered, "e$lvl2"), pairs(&[("less", "e$lvl3 '<' e$lvl3"), (NEXT_TIER, "e$lvl3")]));
@@ -96,14 +64,7 @@ fn tiers_are_nonterminals() {
 /// after their rule, numbered as they are met.
 #[test]
 fn sugar_is_rows_named_after_the_rule() {
-    let items = vec![
-        Item::Opt(vec![r("A")]),
-        Item::Rep { items: vec![r("B")], plus: false },
-        Item::Rep { items: vec![r("C")], plus: true },
-        Item::Group(vec![Choice::new(vec![r("D")]), Choice::new(vec![r("E")])]),
-        Item::Sep { item: vec![r("F")], sep: vec![Item::Char(',')], plus: false, trailing: false },
-    ];
-    let lowered = grammar("s", vec![rule("s", 1, vec![alt(items, "all")])]).lower().unwrap();
+    let lowered = lowered(r#"g { start s; rule s { A? B* C+ (D | E) sep(F, ',') = "all", } }"#);
     assert_eq!(rows(&lowered, "s"), pairs(&[("all", "s$opt1 s$rep2 s$rep3 s$grp4 s$sep5")]));
     assert_eq!(rows(&lowered, "s$opt1"), pairs(&[("empty", ""), ("some", "A")]));
     assert_eq!(rows(&lowered, "s$rep2"), pairs(&[("empty", ""), ("more", "B s$rep2")]));
@@ -117,34 +78,34 @@ fn sugar_is_rows_named_after_the_rule() {
 /// it is about.
 #[test]
 fn a_refusal_stands_where_it_was_said() {
-    let one = |name: &str, pos: u32| rule(name, pos, vec![alt(vec![r("Id")], "one")]);
+    let one = r#"{ Id = "one", }"#;
+    let refused = |src: String| {
+        let (at, message) = said(&src);
+        (at.split_whitespace().next().unwrap().to_string(), message)
+    };
+    let is = |at: &str, message: &str| (at.to_string(), message.to_string());
+    assert_eq!(refused(format!("g {{ rule a {one} }}")), is("g", "grammar! needs `start <rule>;`"));
+    assert_eq!(refused(format!("g {{ start b; rule a {one} }}")), is("b;", "start names no rule"));
+    assert_eq!(refused(format!("g {{ start a; rule a {one} rule a {one} }}")), is("a", "duplicate rule"));
+    assert_eq!(refused(format!("g {{ start a; rule a {one} rule b {one} }}")), is("b", "unreachable rule"));
+    assert_eq!(refused("g { start a; rule a { } }".to_string()), is("a", "a rule needs at least one alternative"));
+    assert_eq!(
+        refused(r#"g { start a; rule a { Id = "one", Id Id = "one", } }"#.to_string()),
+        is("a", "duplicate production `one` in rule `a`")
+    );
+    assert_eq!(refused(r#"g { start a; rule a { left { a = "same" } Id = "one", } }"#.to_string()).0, "a");
 
-    let mut none = grammar("a", vec![one("a", 1)]);
-    none.start = None;
-    assert_eq!(said(&none), (100, "grammar! needs `start <rule>;`".to_string()));
-    assert_eq!(said(&grammar("b", vec![one("a", 1)])), (101, "start names no rule".to_string()));
-    assert_eq!(said(&grammar("a", vec![one("a", 1), one("a", 2)])), (1, "duplicate rule".to_string()));
-    assert_eq!(said(&grammar("a", vec![one("a", 1), one("b", 2)])), (2, "unreachable rule".to_string()));
-    assert_eq!(said(&grammar("a", vec![rule("a", 1, Vec::new())])), (1, "a rule needs at least one alternative".to_string()));
-
-    let twice = rule("a", 1, vec![alt(vec![r("Id")], "one"), alt(vec![r("Id"), r("Id")], "one")]);
-    assert_eq!(said(&grammar("a", vec![twice])), (1, "duplicate production `one` in rule `a`".to_string()));
-
-    let mut alone = one("a", 1);
-    alone.tiers = vec![Tier { assoc: Assoc::Left, name: None, alts: vec![alt(vec![r("a")], "same")] }];
-    assert_eq!(said(&grammar("a", vec![alone])).0, 1);
-
-    let plus = Terminal { exact: '+', token: name("Plus", 7) };
-    let sum = || rule("a", 1, vec![alt(vec![r("Id"), Item::Char('+'), r("Id")], "add")]);
-    let mut bridge = grammar("a", vec![sum()]);
-    bridge.terminals = vec![plus.clone()];
-    assert_eq!(said(&bridge).0, 100);
-    bridge.tokens = Some(Named { name: "vocab".to_string(), pos: At(0) });
-    assert!(bridge.lower().unwrap().strict_bridge);
-    bridge.terminals.push(Terminal { exact: '+', token: name("Add", 8) });
-    assert_eq!(said(&bridge), (8, "terminal '+' is declared twice — one char, one token".to_string()));
-    bridge.terminals[1].exact = '-';
-    assert_eq!(said(&bridge), (8, "terminal '-' (`Add`) is declared but no rule uses it — dead vocabulary".to_string()));
+    let sum = r#"rule a { Id '+' Id = "add", }"#;
+    assert_eq!(refused(format!("g {{ start a; terminal '+' = Plus; {sum} }}")).0, "g");
+    assert!(lowered(&format!("g {{ tokens vocab; start a; terminal '+' = Plus; {sum} }}")).strict_bridge);
+    assert_eq!(
+        refused(format!("g {{ tokens vocab; start a; terminal '+' = Plus; terminal '+' = Add; {sum} }}")),
+        is("Add;", "terminal '+' is declared twice — one char, one token")
+    );
+    assert_eq!(
+        refused(format!("g {{ tokens vocab; start a; terminal '+' = Plus; terminal '-' = Add; {sum} }}")),
+        is("Add;", "terminal '-' (`Add`) is declared but no rule uses it — dead vocabulary")
+    );
 }
 
 /// An ambiguous grammar is built, and refused by its certificate with
@@ -152,17 +113,18 @@ fn a_refusal_stands_where_it_was_said() {
 /// at the production, and the tier that says how it groups.
 #[test]
 fn an_ambiguous_grammar_is_refused_with_its_witness() {
-    let add = Alt { pos: At(7), ..alt(vec![r("e"), Item::Char('+'), r("e")], "add") };
-    let e = rule("e", 1, vec![add, alt(vec![r("Id")], "one")]);
-    let lowered = grammar("e", vec![e]).lower().unwrap();
+    let src = r#"g { start e; rule e { e '+' e = "add", Id = "one", } }"#;
+    let lowered = lowered(src);
     let built = lowered.built().unwrap();
     let refusal = lowered.refusal(&built, &built.certify(&"e"), &[]).unwrap();
-    assert_eq!(refusal.at, parso_dsl::Pos(7));
+    // At the production, which stands where its label does.
+    assert!(src[refusal.at.0 as usize..].starts_with("\"add\""));
     // A refusal's place is compared: the same words elsewhere are another.
     assert_ne!(parso_dsl::Error::new(parso_dsl::Pos(7), "x"), parso_dsl::Error::new(parso_dsl::Pos(8), "x"));
     // A description's are not: two parts alike but for where they stand
     // are equal.
-    assert_eq!(Alt { pos: At(1), ..alt(vec![r("e")], "one") }, Alt { pos: At(2), ..alt(vec![r("e")], "one") });
+    let alt = |at| Alt { items: Vec::new(), label: "one".to_string(), pos: At(at) };
+    assert_eq!(alt(1), alt(2));
     assert_eq!(refusal.message, "the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees");
     assert_eq!(refusal.label, "a production of a tree of it: `e → e '+' e` (\"add\")");
     assert!(refusal.labels.is_empty(), "{refusal:?}");
@@ -178,14 +140,9 @@ fn an_ambiguous_grammar_is_refused_with_its_witness() {
 /// nonterminal the lowering makes.
 #[test]
 fn a_conflict_is_said_in_the_grammars_words() {
-    let list = Item::Rep { items: vec![r("Id")], plus: false };
-    let one = Alt { pos: At(3), ..alt(vec![list.clone(), r("Id")], "one") };
-    let two = Alt { pos: At(4), ..alt(vec![list, r("Id"), r("Id")], "two") };
-    let s = rule("s", 1, vec![one, two]);
-    let lowered = grammar("s", vec![s]).lower().unwrap();
+    let lowered = lowered(r#"g { start s; rule s { Id* Id = "one", Id* Id Id = "two", } }"#);
     let built = lowered.built().unwrap();
-    let refusal = lowered.refusal(&built, &built.certify(&"s"), &[]).unwrap();
-    let all = refusal.to_string();
+    let all = lowered.refusal(&built, &built.certify(&"s"), &[]).unwrap().to_string();
     assert!(!all.contains('$'), "{all}");
     assert!(all.contains("Id*"), "{all}");
 }
