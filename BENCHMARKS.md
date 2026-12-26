@@ -3751,3 +3751,41 @@ Not done: a refused input is walked twice, by the code and then by the tables fo
 could have stood there; a walk that fills a buffer starts over where it could go on;
 the jump by a table keeps Cranelift's guard against speculation, `csdb`, which no flag
 of 0.137 takes off; a lexer is not compiled; only aarch64 macOS.
+
+## The emitted walk asks for its tape's room before it starts (2026-11-16, M4 Max, parso-plan-lab)
+
+`parse_kinds` of a grammar's expansion pushed to the vector it was handed and let it
+grow. It now asks for two reductions a token first, as the compiled walk does; the
+tables, the decisions and the tape are as they were. Bin `accel`, the emitted walk
+alone, its figure less the emitted scanner's, a byte of the document; instructions of
+3 passes, and cycles on a performance core of 7 passes, each side run twice on a
+machine with other work:
+
+| document | instructions before | after | cycles before | after |
+|---|---|---|---|---|
+| `canada.json` | 13.00 | 12.81 | 1.75, 1.72 | 1.71, 1.69 |
+| `marine_ik.json` | 18.34 | 17.64 | 2.84, 2.73 | 2.57, 2.62 |
+| `mesh.json` | 18.79 | 18.46 | 2.58, 2.59 | 2.59, 2.50 |
+| `github_events.json` | 5.19 | 4.85 | 0.81, 0.82 | 0.74, 0.76 |
+| `citm_catalog.json` | 5.58 | 5.44 | 0.80, 0.83 | 0.83, 0.79 |
+| `twitter.json` | 5.94 | 5.90 | 0.88, 0.95 | 0.92, 0.91 |
+| `random.json` | 11.90 | 11.76 | 1.62, 1.63 | 1.78, 1.72 |
+| `twitterescaped.json` | 6.68 | 6.63 | 0.97, 0.94 | 1.01, 1.04 |
+| `update-center.json` | 8.11 | 8.07 | 1.18, 1.19 | 1.22, 1.25 |
+
+Instructions are down on each of the fourteen documents, by 0.5% to 7%. Cycles
+are down on most and up by 0.03 to 0.1 on three, `random.json`, `twitterescaped.json`
+and `update-center.json`, each figure being the difference of two measured apart.
+nixpkgs, 34,232 files, scanner and walk together: 80.02 instructions to 77.98, 17.4
+cycles to 16.8.
+
+`ab.py 46d81a1 . --bin tree`, the stage `tape`, MB/s: `github_events.json` 2,250 to
+2,335, +3.8% where the base's layouts stand 1.9% apart; `numbers.json` +2.0%,
+`random.json` +1.7%, `canada.json` +1.3%, `citm_catalog.json` +0.7%, `mesh.json` +0.5%
+and `twitter.json` 0.0%, each inside its spread, none slower. `--bin typed`, which
+reads by the one pass and calls no `parse_kinds`: no row of JSON, TOML or XML past its
+spread. One row is slower past it in both of two runs and is not explained:
+`apache_builds.bson` `dom`, 772 to 760, -1.5% and -2.0%, in a reader that never calls
+the walk, its code moved by the two lines only as the linker lays it out; rows of
+`serde_json`, `rmp` and `ciborium`, which no line here touches, moved past their
+spreads by as much in the same runs.

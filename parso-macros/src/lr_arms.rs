@@ -303,6 +303,8 @@ pub(super) fn direct_lr(
                 tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>,
             ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>> {
                 ::core::assert!(kinds.len() <= u32::MAX as usize);
+                // Room for two reductions a token, so the walk seldom grows it.
+                tape.reserve(kinds.len() * 2);
                 // The rows of gotos of the states under the one the walk is in.
                 let mut stack: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(64);
                 // The state the walk is in: its row of actions, and of gotos above it.
@@ -356,6 +358,8 @@ pub(super) fn direct_lr(
             tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>,
         ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>> {
             ::core::assert!(kinds.len() <= u32::MAX as usize);
+            // Room for two reductions a token, so the walk seldom grows it.
+            tape.reserve(kinds.len() * 2);
             let mut stack: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(64);
             let mut state: u16 = #initial;
             let mut pos = 0usize;
