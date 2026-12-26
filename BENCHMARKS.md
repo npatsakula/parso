@@ -1032,3 +1032,44 @@ against scalar references (fearless ≡ reference on this build);
 sets; the feature-build emission re-path (`scan::class_run_end` with
 the class table, the structural Run arm baking its own) smoke-checked
 on xml/events 5.01 ms — in family, formal pairs at rung 2.
+
+## The emission rides the primitives — and where it measurably must not (2026-11-03, rung 2)
+
+The `CARGO_FEATURE_SIMD` expansion gate is gone: `PARSO_DUMP` is now
+provably feature-independent (sorted dumps byte-identical across
+feature sets), the body scans (`find_any_of`) are the emission's
+unconditional shape (the CfgAvx2 auto-vec bait and the inline SWAR
+retire — asm confirms the fearless avx-512 kernel inlined into both
+facades' hot loops, `vmovdqu64` + `vpcmpeqb` over 64-byte chunks),
+`Scanner` gains `ws_bytes()`, and the facade re-exports `scan`.
+
+**Two guarded-kernel shapes were measured OUT, with the disasm to say
+why** — the honest core of this rung:
+
+1. **ws skip**: a 2-byte probe + kernel call (first cut) cost +9% lex /
+   +13% structural — a call per 2–6 byte indent loses outright. A
+   hoisted countdown (the minimal possible guard: one predictable
+   branch per gap) still cost ~5% lex, and the disasm shows why: LLVM
+   compiled the nested guards to an unrolled byte-chain with
+   duplicated bounds checks — two compares and two branches per byte
+   where the old loop had one check and a shared bound. The kernels
+   never engage on real gap shapes anyway (json 0–1 bytes, xml 2–6:
+   both under every vector width). The plain table loop stays; this is
+   the survey's regime boundary verbatim — the ws skip's win is
+   architectural (classify-once, where the skip stops existing), and
+   `first_not_in_set` waits in the stratum for exactly that rung.
+2. **class runs**: same disease — real runs (names 3–10 bytes; digit
+   classes are past the kernel's exit cap from the start) live under
+   vector width, and the R7 kernel's ideal-run receipt (15.9 GiB/s on
+   a 1 MiB single word) was an ideal-input artifact. The plain walk
+   stays; `class_run_end` keeps its proptests for the rung where run
+   boundaries come from a bitmask shift instead of a walk.
+
+Receipts (alternated diag pairs, three passes): lex 1.83–1.89 vs
+1.83–1.88 ms (flat), structural 2.06 flat (the same-binary control),
+events within the quick-xml control's wander; `json/stages/scan` flat
+(865 vs 860 µs); `json/stages/structural` reads 651 µs (+8% on its
+baseline — the bench that wandered 524→601→651 across the day's
+emission changes: layout-suspect, the inlined zmm kernels are visible
+in its asm; the formal idle pair lands with rung 3). All 28 suites
+green both feature sets.

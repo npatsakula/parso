@@ -373,6 +373,28 @@ fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     }
 }
 
+/// The whitespace-skip emission: the plain table loop. Two guarded
+/// kernel shapes were MEASURED OUT on real documents (the receipts in
+/// BENCHMARKS.md): a per-gap call for the 2–6 byte indents loses to
+/// the loop it replaces, and even one hoisted guard branch per gap —
+/// the minimal possible guard — costs ~5% of lex, because the kernels
+/// never engage on real gap shapes (json 0–1 bytes, xml 2–6: both
+/// under every vector width). This is the survey's regime boundary
+/// verbatim: the ws skip's win is architectural (classify-once, where
+/// the skip stops existing), not a guarded kernel. `first_not_in_set`
+/// stays in the scan stratum for that rung.
+fn ws_skip_code(
+    _runtime: &TokenStream2,
+    _ws_all_ascii: bool,
+    pos: TokenStream2,
+) -> TokenStream2 {
+    quote! {
+        while #pos < bytes.len() && WS[bytes[#pos] as usize] {
+            #pos += 1;
+        }
+    }
+}
+
 /// The whitespace must be a plain character set; its smallest character
 /// is the separator the construction checks need.
 fn ws_chars(expr: &Expr) -> syn::Result<Vec<char>> {
@@ -1026,6 +1048,22 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         .collect();
     let dispatch: Vec<u8> = plan.dispatch.clone();
 
+    // The kernel form of the ws set and the three skip emissions (the
+    // batch loop, the pull wrapper, the structural pass) — see
+    // [`ws_skip_code`].
+    let ws_set: Vec<u8> = if ws_all_ascii {
+        ws_chars.iter().map(|c| *c as u32 as u8).collect()
+    } else {
+        Vec::new()
+    };
+    let ws_set_len = ws_set.len();
+    let lex_ws_skip =
+        ws_skip_code(&runtime, ws_all_ascii, quote! { pos });
+    let pull_ws_skip =
+        ws_skip_code(&runtime, ws_all_ascii, quote! { *pos });
+    let structural_ws_skip =
+        ws_skip_code(&runtime, ws_all_ascii, quote! { i });
+
     // -----------------------------------------------------------------
     // The structural template: when the whole grammar is strictly
     // first-byte dispatchable — every token a literal, delimited,
@@ -1113,11 +1151,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         );
                         let mut i = 0usize;
                         'outer: while i < bytes.len() {
-                            while i < bytes.len()
-                                && WS[bytes[i] as usize]
-                            {
-                                i += 1;
-                            }
+                            #structural_ws_skip
                             if i >= bytes.len() {
                                 break;
                             }
@@ -1367,6 +1401,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 
             #[allow(non_upper_case_globals)]
             const WS: [bool; 256] = [#(#ws_table),*];
+            /// The ws byte set — the kernel form of `WS` (the scan
+            /// primitives compare vector-wide over exactly these
+            /// members); empty when the ws names non-ASCII bytes.
+            #[allow(non_upper_case_globals)]
+            const WS_SET: [u8; #ws_set_len] = [#(#ws_set),*];
             #[allow(non_upper_case_globals)]
             const DISPATCH: [u8; 256] = [#(#dispatch),*];
             #(#class_tables)*
@@ -1528,9 +1567,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 ::core::option::Option<(u8, usize, usize)>,
                 #runtime::lex::LexError,
             > {
-                while *pos < bytes.len() && WS[bytes[*pos] as usize] {
-                    *pos += 1;
-                }
+                #pull_ws_skip
                 let start = *pos;
                 match __parso_scan_at(bytes, start)? {
                     ::core::option::Option::Some((kind, len)) => {
@@ -1563,6 +1600,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 }
                 fn is_ws(b: u8) -> bool {
                     WS[b as usize]
+                }
+                fn ws_bytes() -> &'static [u8] {
+                    &WS_SET
                 }
                 fn scan_one(
                     b: &[u8],
@@ -1614,9 +1654,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                     ::std::vec::Vec::with_capacity(bytes.len());
                 let mut pos = 0usize;
                 'outer: loop {
-                    while pos < bytes.len() && WS[bytes[pos] as usize] {
-                        pos += 1;
-                    }
+                    #lex_ws_skip
                     if pos == bytes.len() {
                         return ::core::result::Result::Ok(Structural {
                             spans: out,

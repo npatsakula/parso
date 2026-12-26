@@ -25,6 +25,7 @@ pub use parso_core::lex;
 pub use parso_core::lr;
 pub use parso_core::planner;
 pub use parso_core::re;
+pub use parso_core::scan;
 pub use parso_core::shape;
 
 #[cfg(feature = "json")]

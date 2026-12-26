@@ -33,6 +33,14 @@ pub trait Scanner {
     /// Whitespace membership.
     fn is_ws(b: u8) -> bool;
 
+    /// The whitespace byte set — the kernel form of `is_ws` (the
+    /// scan primitives compare vector-wide over exactly these
+    /// members). Empty (the default) means the byte set cannot be
+    /// named (non-ASCII whitespace): consumers keep the `is_ws` loop.
+    fn ws_bytes() -> &'static [u8] {
+        &[]
+    }
+
     /// Scans one token starting at `from`: first-kind dispatch, then
     /// the token's matcher to its longest accepting prefix — maximal
     /// munch with grammar validation in the single walk. Returns the

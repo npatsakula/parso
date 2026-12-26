@@ -153,8 +153,33 @@ impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
     pub fn next_tok(&mut self) -> Tok {
         let b = self.input.as_bytes();
         let mut p = self.pos;
-        while p < b.len() && Sc::is_ws(b[p]) {
-            p += 1;
+        // The same hoisted-countdown shape the emission rides: near
+        // the end the plain loop; past eight whitespace bytes, the
+        // kernel (a per-gap call for the 2–6 byte indents measurably
+        // loses — the countdown rides the old bounds-check train and
+        // the kernel engages only where vector width pays). An empty
+        // `ws_bytes` (non-ASCII whitespace) never passes the first
+        // check.
+        if p < b.len() && Sc::is_ws(b[p]) {
+            if b.len() - p >= 9 {
+                p += 1;
+                let mut n = 7usize;
+                while n > 0 && Sc::is_ws(b[p]) {
+                    p += 1;
+                    n -= 1;
+                }
+                if n == 0 {
+                    p = crate::scan::first_not_in_set(
+                        b,
+                        p,
+                        Sc::ws_bytes(),
+                    );
+                }
+            } else {
+                while p < b.len() && Sc::is_ws(b[p]) {
+                    p += 1;
+                }
+            }
         }
         self.pos = p;
         if p >= b.len() {

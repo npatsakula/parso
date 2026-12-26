@@ -74,21 +74,6 @@ fn class_matches(chars: &[char], x: TokenStream2) -> TokenStream2 {
     quote! { matches!(#x, #(#pats)|*) }
 }
 
-/// `matches!(#x, …)` from raw needle bytes.
-fn byte_matches(bytes: &[u8], x: TokenStream2) -> TokenStream2 {
-    let pats: Vec<TokenStream2> = byte_ranges(bytes.to_vec())
-        .into_iter()
-        .map(|(lo, hi)| {
-            if lo == hi {
-                quote! { #lo }
-            } else {
-                quote! { #lo..=#hi }
-            }
-        })
-        .collect();
-    quote! { matches!(#x, #(#pats)|*) }
-}
-
 /// A `ByteSet` const-expression from raw bytes, grouped into ranges —
 /// the baked form of every expected set the structural arms report.
 pub(super) fn byte_set_expr(
@@ -287,145 +272,50 @@ fn emit_dfa_walk(
     }
 }
 
-/// The run-scan SIMD tier: when the consuming crate enables its
-/// `simd` feature — visible here as `CARGO_FEATURE_SIMD` at expansion
-/// time, because a dependency's features are invisible to proc
-/// macros, so format crates forward their own `simd` feature to
-/// `parso-core`'s — the class walk becomes one `class_run_end` call:
-/// the compare-OR kernel measured **15.2 GiB/s against the table
-/// walk's 4.0** on the ideal single-run input (the R7 microbench,
-/// docs/middle-end.md). Emission without the feature is byte-
-/// identical by construction: none of this is taken.
-pub(super) fn simd_enabled() -> bool {
-    std::env::var_os("CARGO_FEATURE_SIMD").is_some()
-}
-
-/// The kernel call for a run scan starting at `from` (an expression),
-/// when the exit set fits the compare-OR cap. `class` is the run's
-/// baked 256-entry continuation table (high bytes already folded in —
-/// the kernel's sub-width layers walk it one load per byte; `exits`
-/// drives the vector compares). The cap mirrors parso-core's
-/// `scan::MAX_EXITS` (16) — one vector compare per exit — spelled
-/// here because the check runs in this crate at expansion time.
-fn simd_run_scan(
-    runtime: &TokenStream2,
-    run: &parso_core::shape::Run,
-    from: TokenStream2,
-    class: TokenStream2,
-) -> Option<(TokenStream2, TokenStream2)> {
-    if !simd_enabled() {
-        return None;
+/// The run-scan emission: the plain class-table walk. The guarded
+/// kernel shape (a hoisted countdown, then `class_run_end` for runs
+/// past eight bytes) was MEASURED OUT on real documents — the guard
+/// compiled to an unrolled byte-chain with duplicated bounds checks
+/// (the disasm: two compares and two branches per byte where the old
+/// loop had one check and a shared bound), and real runs live under
+/// every vector width anyway (names 3–10 bytes; digit classes are past
+/// the kernel's exit cap from the start). The R7 kernel keeps its
+/// ideal-run receipt and stays in the scan stratum for the
+/// classify-once rung, where run boundaries come from a bitmask shift
+/// instead of a walk.
+pub(super) fn run_scan_code(
+    _runtime: &TokenStream2,
+    _run: &parso_core::shape::Run,
+    var: TokenStream2,
+    member_of: TokenStream2,
+) -> TokenStream2 {
+    quote! {
+        while #var < bytes.len() && #member_of {
+            #var += 1;
+        }
     }
-    let exits: Vec<u8> = (0u8..128)
-        .filter(|b| !run.class.contains(&(*b as char)))
-        .collect();
-    if exits.len() > 16 {
-        return None; // past the kernel's cost bound: the walk stays
-    }
-    let n = exits.len();
-    let high = run.high_continues;
-    Some((
-        quote! {
-            const __PARSO_EXITS: [u8; #n] = [#(#exits),*];
-        },
-        quote! {
-            #from = #runtime::scan::class_run_end(
-                bytes,
-                #from,
-                &#class,
-                &__PARSO_EXITS,
-                #high,
-            )
-        },
-    ))
 }
 
 /// The form of the needle body skip a site wants: the structural
 /// arms emit the cfg pair (an avx2 fixed-trip mask accumulation and
-/// the portable SWAR under `#[cfg(not(…))]`, labeled `'chunks` so the
-/// enclosing `'scan` loop survives either way) with a `matches!`
-/// tail; the group member emits the plain SWAR with an inline `!=`
-/// chain tail — no cfg, no label, a plain `break` out of its `while`.
-enum BodySkipForm {
-    CfgAvx2,
-    Swar,
-}
-
-/// The plain-delimited body skip — the one emitter for the needle
-/// chunk scan, the algorithm of `scan_at_plain`: u64 SWAR chunks that
-/// contain no needle byte, then a byte tail to the first needle.
-///
-/// Body skip notes, measured: under avx2 (a consumer opting into
-/// `target-cpu=native` or the feature directly) the fixed-trip mask
-/// accumulation is the shape LLVM vectorizes to vpcmpeqb +
-/// vpmovmskb, 32 bytes per compare group, with trailing_zeros
-/// landing on the first needle — otherwise the portable u64 SWAR
-/// (`__PARSO_HAS_ZERO` over the needle xor broadcast).
+/// The needle body skip — one emitter now, one kernel: advance `var`
+/// to the first needle byte (or end). The scan primitive carries the
+/// tiers (fearless vector chunks, the 8-byte SWAR — byte-identical in
+/// behavior to the inline body skip the emission used to carry, a hit
+/// chunk resolved by ≤7 scalar bytes — and the scalar tail); the old
+/// emission forms (the cfg(avx2) auto-vectorization bait and the
+/// inline SWAR) retire with the gate that chose between them.
 fn emit_body_skip(
+    runtime: &TokenStream2,
     var: &TokenStream2,
     needles: &[u8],
-    form: BodySkipForm,
 ) -> TokenStream2 {
-    match form {
-        BodySkipForm::CfgAvx2 => {
-            let needle = byte_matches(needles, quote! { bytes[#var] });
-            quote! {
-                #[cfg(target_feature = "avx2")]
-                'chunks: while #var + 32 <= bytes.len() {
-                    let c = &bytes[#var..#var + 32];
-                    let mut mask = 0u32;
-                    for k in 0..32 {
-                        let b = c[k];
-                        mask |= ((#(b == #needles)||*) as u32) << k;
-                    }
-                    if mask != 0 {
-                        #var += mask.trailing_zeros() as usize;
-                        break 'chunks;
-                    }
-                    #var += 32;
-                }
-                #[cfg(not(target_feature = "avx2"))]
-                'chunks: while #var + 8 <= bytes.len() {
-                    let mut buf = [0u8; 8];
-                    buf.copy_from_slice(&bytes[#var..#var + 8]);
-                    let v = u64::from_le_bytes(buf);
-                    #(
-                        if __PARSO_HAS_ZERO(
-                            v ^ (#needles as u64)
-                                * 0x0101_0101_0101_0101u64,
-                        ) {
-                            break 'chunks;
-                        }
-                    )*
-                    #var += 8;
-                }
-                while #var < bytes.len() && !(#needle) {
-                    #var += 1;
-                }
-            }
-        }
-        BodySkipForm::Swar => quote! {
-            while #var + 8 <= bytes.len() {
-                let mut buf = [0u8; 8];
-                // The trailing comma is semantically nothing but
-                // byte-identity: the group emission carried it, and the
-                // dump oracle must stay empty.
-                buf.copy_from_slice(&bytes[#var..#var + 8],);
-                let v = u64::from_le_bytes(buf);
-                #(
-                    if __PARSO_HAS_ZERO(
-                        v ^ (#needles as u64)
-                            * 0x0101_0101_0101_0101u64,
-                    ) {
-                        break;
-                    }
-                )*
-                #var += 8;
-            }
-            while #var < bytes.len() #( && bytes[#var] != #needles )* {
-                #var += 1;
-            }
-        },
+    quote! {
+        #var = #runtime::scan::find_any_of(
+            bytes,
+            #var,
+            &[#(#needles),*],
+        );
     }
 }
 
@@ -670,27 +560,6 @@ pub(super) fn structural_arm_code(
             } else {
                 m
             };
-            // The kernel wants the run's table form — the structural
-            // arms carry only the `matches!` predicate, so the table
-            // bakes here (high bytes folded in, same as the group
-            // arms' `__PARSO_CLASS_*`).
-            let table: Vec<bool> = (0..256u32)
-                .map(|b| {
-                    *high_continues && b >= 128
-                        || b < 128 && class.contains(&char::from_u32(b).expect("ascii"))
-                })
-                .collect();
-            let table_lit =
-                quote! { [#(#table),*] };
-            // The SIMD tier replaces the whole walk (the kernel owns
-            // the first byte too — the dispatch arm already proved it
-            // a class member, and it is no exit).
-            let simd = simd_run_scan(
-                runtime,
-                run_shape,
-                quote! { i },
-                table_lit,
-            );
             let cases: Vec<(usize, TokenStream2)> = excluded
                 .iter()
                 .map(|e| {
@@ -709,18 +578,12 @@ pub(super) fn structural_arm_code(
                     quote! { i -= 1 },
                 )
             };
-            let walk = if let Some((decls, call)) = simd {
-                quote! {
-                    #decls
-                    i = #call;
-                }
-            } else {
-                quote! {
-                    while i < bytes.len() && #m {
-                        i += 1;
-                    }
-                }
-            };
+            let walk = run_scan_code(
+                runtime,
+                run_shape,
+                quote! { i },
+                m.clone(),
+            );
             quote! {
                 #pat => {
                     i += 1;
@@ -915,7 +778,7 @@ pub(super) fn structural_arm_code(
                 &d.open,
             );
             let body_skip =
-                emit_body_skip(&quote! { j }, &d.needles, BodySkipForm::CfgAvx2);
+                emit_body_skip(runtime, &quote! { j }, &d.needles);
             let alt_fallback = if esc0_is_close {
                 let close_at_p = inline_starts(
                     quote! { bytes },
@@ -1187,27 +1050,16 @@ pub(super) fn emit_group_member(
                 &cases,
                 quote! { run_len -= 1 },
             );
-            // The SIMD tier replaces the table walk; the kernel owns
-            // the first byte (a zero-length run leaves `best` alone,
-            // same as the walk).
-            let scan = match simd_run_scan(
-                runtime,
-                run,
-                quote! { start },
-                quote! { #table_name },
-            ) {
-                Some((decls, call)) => quote! {
-                    #decls
-                    let i = #call;
-                },
-                None => quote! {
-                    let mut i = start;
-                    while i < bytes.len()
-                        && #table_name[bytes[i] as usize]
-                    {
-                        i += 1;
-                    }
-                },
+            // The head probe IS the old table walk, bounded at eight
+            // (a zero-length run leaves `best` alone, same as ever);
+            // the kernel takes the long tail only.
+            let scan = quote! {
+                let mut i = start;
+                while i < bytes.len()
+                    && #table_name[bytes[i] as usize]
+                {
+                    i += 1;
+                }
             };
             quote! {{
                 #scan
@@ -1306,7 +1158,7 @@ pub(super) fn emit_group_member(
             };
 
             let body_skip =
-                emit_body_skip(&quote! { i }, needles, BodySkipForm::Swar);
+                emit_body_skip(runtime, &quote! { i }, needles);
             quote! {{
                 // Delimited body: verify open, SWAR-skip the
                 // body, handle escapes, verify close.
