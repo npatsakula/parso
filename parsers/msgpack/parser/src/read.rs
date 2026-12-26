@@ -138,6 +138,7 @@ parso_format::std_reads! {
     |cur: &mut Reader<'_>| cur.peek_value() == Some(Prod::nil),
     |cur: &mut Reader<'_>| cur.next("nil"),
     counted,
+    bytes_of,
 }
 
 /// Out of line, so that a float read is small where it is inlined.
@@ -173,8 +174,16 @@ fn borrowed<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, str>, Error> {
     text_of(cur).map(Cow::Borrowed)
 }
 
-/// A `bin` token's bytes, borrowed. A `Vec<u8>` is an array of
-/// integers, as every `Vec` is an array.
+/// A `bin` token's bytes, borrowed: what a `Vec<u8>` reads by its
+/// type, its `OF_BYTES` hook, as a `Cow<[u8]>` is.
+fn bytes_of<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, [u8]>, Error> {
+    match cur.next_value("bytes")? {
+        (Prod::bin, token) => Ok(Cow::Borrowed(cur.lexer().body(token))),
+        (_, token) => Err(cur.mismatch(token, "bytes")),
+    }
+}
+
+/// A byte string's bytes, borrowed.
 impl<'i> Read<'i, Msgpack> for &'i [u8] {
     const KINDS: u16 = kind::BYTES;
     #[inline]
@@ -183,6 +192,15 @@ impl<'i> Read<'i, Msgpack> for &'i [u8] {
             (Prod::bin, token) => Ok(cur.lexer().body(token)),
             (_, token) => Err(cur.mismatch(token, "bytes")),
         }
+    }
+}
+
+/// A byte string, borrowed.
+impl<'i> Read<'i, Msgpack> for Cow<'i, [u8]> {
+    const KINDS: u16 = kind::BYTES;
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        bytes_of(cur)
     }
 }
 

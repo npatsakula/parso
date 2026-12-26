@@ -292,13 +292,13 @@ fn the_traps() {
         placed::<BTreeMap<&str, (u8, u8, u8, u8)>>(&three),
         "at `t`: 32: expected an integer, found the end of a document"
     );
-    assert_eq!(placed::<Vec<u8>>(&three), "0: expected an array, found a document");
+    assert_eq!(placed::<Vec<u8>>(&three), "0: expected bytes, found a document");
     assert_eq!(placed::<u8>(&three), "0: expected an integer, found a document");
 
     // What is no document, and what the format has no place for.
     let unwritten = |made: parso_bson::Result<Vec<u8>>| made.unwrap_err().to_string();
     assert_eq!(unwritten(write(&5u8)), "a document is a struct or a map, and this is an integer");
-    assert_eq!(unwritten(write(&vec![1u8])), "a document is a struct or a map, and this is an array");
+    assert_eq!(unwritten(write(&vec![1u8])), "a document is a struct or a map, and this is bytes");
     assert_eq!(
         unwritten(write(&BTreeMap::from([("a", u64::MAX)]))),
         "18446744073709551615 does not fit a 64-bit integer with a sign, the format's widest"

@@ -287,7 +287,7 @@ fn a_value_of_the_wrong_kind_is_said_by_both_names() {
     assert_eq!(refusal::<u8>(b"\xa1a"), "expected an integer, found a string at byte 0");
     assert_eq!(refusal::<&str>(&[0x01]), "expected a string, found an integer at byte 0");
     assert_eq!(refusal::<bool>(&[0xc0]), "expected a boolean, found nil at byte 0");
-    assert_eq!(refusal::<Vec<u8>>(&[0x81, 1, 2]), "expected an array, found a map at byte 0");
+    assert_eq!(refusal::<Vec<u8>>(&[0x81, 1, 2]), "expected bytes, found a map at byte 0");
     assert_eq!(refusal::<&[u8]>(&[0x90]), "expected bytes, found an array at byte 0");
     assert_eq!(refusal::<f64>(&[0x92, 0xc3, 0x01]), "expected a number, found an array at byte 0");
     assert_eq!(
@@ -321,7 +321,7 @@ fn the_traps() {
     assert_eq!(refusal::<Value<'_>>(&[0x91, 0xa1, 0x80]), "syntax error at byte 2: expected UTF-8 text, found bytes that are not UTF-8");
     // Wide forms of short things.
     assert_eq!(read::<&str>(&[0xdb, 0, 0, 0, 2, b'h', b'i']).unwrap(), "hi");
-    assert_eq!(read::<Vec<u8>>(&[0xdd, 0, 0, 0, 2, 1, 2]).unwrap(), [1, 2]);
+    assert_eq!(read::<Vec<u16>>(&[0xdd, 0, 0, 0, 2, 1, 2]).unwrap(), [1, 2]);
     assert_eq!(read::<BTreeMap<u8, u8>>(&[0xde, 0, 1, 1, 2]).unwrap(), BTreeMap::from([(1, 2)]));
     // More after the value, and nothing where one is wanted.
     assert_eq!(refusal::<u8>(&[0x01, 0x02]), "syntax error at byte 1: expected the end of the input, found more bytes");

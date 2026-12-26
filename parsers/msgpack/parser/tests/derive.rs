@@ -655,3 +655,73 @@ fn a_field_by_place_is_skipped_both_ways() {
     assert_eq!(bytes, [0x92, 0x01, 0x03]);
     assert_eq!(read::<S>(&bytes).unwrap(), S { a: 1, b: 0, c: 3 });
 }
+
+/// A sequence of `u8` is a byte string by its type (the wire break):
+/// every spelling — `Vec<u8>`, `Cow<'_, [u8]>`, `[u8; N]`, `&[u8]`, a
+/// `Box<[u8]>`, an `Option` of one, and a derived field of one with no
+/// `bytes` key, which is gone — writes `c4 03 01 02 03`, the `bin8` of
+/// the bytes `[1, 2, 3]`, and reads it back. Before, only the key made
+/// one, every bare spelling an array of integers.
+#[test]
+fn a_sequence_of_bytes_is_a_byte_string_by_its_type() {
+    use std::borrow::Cow;
+    let bin: &[u8] = &[0xc4, 0x03, 0x01, 0x02, 0x03];
+    assert_eq!(write(&vec![1u8, 2, 3]).unwrap(), bin);
+    assert_eq!(write(&Cow::<[u8]>::Borrowed(&[1u8, 2, 3])).unwrap(), bin);
+    assert_eq!(write(&[1u8, 2, 3]).unwrap(), bin);
+    assert_eq!(write(&&[1u8, 2, 3][..]).unwrap(), bin);
+    assert_eq!(write(&Box::<[u8]>::from(&[1u8, 2, 3][..])).unwrap(), bin);
+    assert_eq!(write(&Some(vec![1u8, 2, 3])).unwrap(), bin);
+    assert_eq!(write(&Option::<Vec<u8>>::None).unwrap(), b"\xc0");
+    assert_eq!(read::<Vec<u8>>(bin).unwrap(), vec![1, 2, 3]);
+    assert_eq!(read::<Cow<'_, [u8]>>(bin).unwrap(), Cow::Borrowed(&[1u8, 2, 3][..]));
+    assert_eq!(read::<[u8; 3]>(bin).unwrap(), [1, 2, 3]);
+    assert_eq!(read::<&[u8]>(bin).unwrap(), &[1u8, 2, 3][..]);
+    assert_eq!(read::<Box<[u8]>>(bin).unwrap(), Box::<[u8]>::from(&[1u8, 2, 3][..]));
+    assert_eq!(read::<Option<Vec<u8>>>(bin).unwrap(), Some(vec![1, 2, 3]));
+    assert_eq!(read::<Option<Vec<u8>>>(b"\xc0").unwrap(), None);
+    // An array of integers is no longer one, and the `bytes` key is no
+    // longer said: the type says it.
+    assert_eq!(refusal::<Vec<u8>>(&[0x93, 0x01, 0x02, 0x03]), "expected bytes, found an array at byte 0");
+
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Blob<'a> {
+        raw: &'a [u8],
+        more: Vec<u8>,
+        held: Cow<'a, [u8]>,
+        three: [u8; 3],
+        maybe: Option<Vec<u8>>,
+    }
+    let blob = Blob { raw: &[1, 2, 3], more: vec![4, 5], held: Cow::Borrowed(&[6]), three: [7, 8, 9], maybe: Some(vec![10]) };
+    let bytes = write(&blob).unwrap();
+    assert_eq!(
+        bytes,
+        [
+            0x85, 0xa3, b'r', b'a', b'w', 0xc4, 0x03, 0x01, 0x02, 0x03,
+            0xa4, b'm', b'o', b'r', b'e', 0xc4, 0x02, 0x04, 0x05,
+            0xa4, b'h', b'e', b'l', b'd', 0xc4, 0x01, 0x06,
+            0xa5, b't', b'h', b'r', b'e', b'e', 0xc4, 0x03, 0x07, 0x08, 0x09,
+            0xa5, b'm', b'a', b'y', b'b', b'e', 0xc4, 0x01, 0x0a,
+        ]
+    );
+    assert_eq!(read::<Blob<'_>>(&bytes).unwrap(), blob);
+    // A `None` is left out of a map, as every `None` is.
+    let without = Blob { maybe: None, ..blob };
+    let bytes = write(&without).unwrap();
+    assert_eq!(bytes[0], 0x84);
+    assert_eq!(read::<Blob<'_>>(&bytes).unwrap(), without);
+
+    // An untagged enum's order check goes by the kinds the types say:
+    // a `Vec<u8>`'s are the bytes kind, an integer's the integer one.
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(untagged)]
+    enum Held {
+        N(u64),
+        B(Vec<u8>),
+    }
+    let held = write(&Held::B(vec![1, 2, 3])).unwrap();
+    assert_eq!(held, bin);
+    assert_eq!(read::<Held>(&held).unwrap(), Held::B(vec![1, 2, 3]));
+    let n = write(&Held::N(7)).unwrap();
+    assert_eq!(read::<Held>(&n).unwrap(), Held::N(7));
+}

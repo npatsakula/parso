@@ -72,9 +72,6 @@ pub struct Spec {
     /// (RFC 8949 §4.2.1), what a map whose fields are known costs nothing
     /// to be in.
     pub sorted_keys: bool,
-    /// Whether a type spelt as bytes, `Vec<u8>` and the like, is written
-    /// as the format's byte string.
-    pub bytes: bool,
     /// Whether unknown fields can be kept as their bytes and written back.
     pub keeps_rest: bool,
     /// Whether a derived write counts its nesting on the thread
@@ -173,8 +170,6 @@ pub struct Field {
     pub into: Option<syn::Type>,
     /// Checked once read, `path(&value)`, an `Err` refusing it at its span.
     pub validate: Option<syn::Path>,
-    /// A byte string, where the format has them.
-    pub bytes: bool,
     pub ty: syn::Type,
     /// What the type is an `Option` of, where it is one.
     pub inner_ty: Option<syn::Type>,
@@ -787,7 +782,6 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("prefix", &[Place::Field], Kind::Str),
     ("key", &[Place::Field], Kind::Int),
     ("rest", &[Place::Field], Kind::Flag),
-    ("bytes", &[Place::Field], Kind::Flag),
     ("index", &[Place::Variant], Kind::Int),
     ("other", &[Place::Variant], Kind::Flag),
     ("ext", &[Place::Container], Kind::Int),
@@ -1061,33 +1055,6 @@ pub fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
     None
 }
 
-/// Whether `ty` is `u8`.
-fn is_u8(ty: &syn::Type) -> bool {
-    matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("u8"))
-}
-
-/// Whether a type is a byte string by its spelling: `Vec<u8>`, `[u8; N]`,
-/// `&[u8]`, `Cow<[u8]>`, `Box<[u8]>`.
-pub fn is_bytes(ty: &syn::Type) -> bool {
-    match ty {
-        syn::Type::Array(a) => is_u8(&a.elem),
-        syn::Type::Reference(r) => matches!(&*r.elem, syn::Type::Slice(s) if is_u8(&s.elem)),
-        syn::Type::Path(p) => {
-            let Some(seg) = p.path.segments.last() else { return false };
-            let syn::PathArguments::AngleBracketed(args) = &seg.arguments else { return false };
-            let Some(syn::GenericArgument::Type(arg)) = args.args.iter().rev().find(|a| matches!(a, syn::GenericArgument::Type(_))) else {
-                return false;
-            };
-            match seg.ident.to_string().as_str() {
-                "Vec" => is_u8(arg),
-                "Cow" | "Box" => matches!(arg, syn::Type::Slice(s) if is_u8(&s.elem)),
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
 /// The conventions a `rename_all` or `rename_all_fields` says, as read
 /// and as written.
 fn cases_of(value: &Value) -> syn::Result<(Option<Case>, Option<Case>)> {
@@ -1189,7 +1156,6 @@ fn parse_field(
         into: None,
         validate: None,
         write_name: None,
-        bytes: false,
         ty: f.ty.clone(),
         inner_ty: inside(&f.ty, "Option").cloned(),
         span: f.span(),
@@ -1285,7 +1251,6 @@ fn parse_field(
                 }
             }
             "rest" => rest = true,
-            "bytes" => field.bytes = true,
             _ => {}
         }
     }
@@ -1304,16 +1269,13 @@ fn parse_field(
     }
     field.name = name;
     field.write_name = write_name;
-    if spec.bytes && (is_bytes(&field.ty) || field.inner_ty.as_ref().is_some_and(is_bytes)) {
-        field.bytes = true;
-    }
     if let Some((_, span)) = &prefix
         && !flatten
     {
         return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
     }
-    if let Some(span) = validate_at.filter(|_| field.bytes || flatten || rest || skip) {
-        return Err(syn::Error::new(span, "`validate` checks a value read by its type, `from` or `try_from`: a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
+    if let Some(span) = validate_at.filter(|_| flatten || rest || skip) {
+        return Err(syn::Error::new(span, "`validate` checks a value read by its type, `from` or `try_from`: a `flatten`, `rest` or `skip` field is not read so"));
     }
     if field.skip_if.is_some() && (flatten || rest) {
         let span = field.said.get("skip_if").map(|s| s.span).unwrap_or(field.span);
@@ -1895,7 +1857,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
 fn written_as(shape: &Shape) -> String {
     let fields = shape.fields().iter().filter(|f| !f.skip()).map(|f| {
         let (as_ty, ty) = (f.as_ty.as_ref().map(|t| quote! { #t }.to_string()), &f.ty);
-        format!("{:?} {:?} {as_ty:?} {} {}", f.name, f.key, f.bytes, quote! { #ty })
+        format!("{:?} {:?} {as_ty:?} {}", f.name, f.key, quote! { #ty })
     });
     let fields = fields.collect::<Vec<_>>().join(", ");
     match shape {
@@ -2002,13 +1964,12 @@ pub(crate) mod fixtures {
         int_keys: false,
         int_tag: true,
         sorted_keys: false,
-        bytes: false,
         keeps_rest: true,
         nests_on_thread: true,
         by_name: true,
         empty_enum: false,
         own_keys: &[],
-        refuses: &[(&[Place::Field], &["bytes"], ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON")],
+        refuses: &[],
         passes: &[("ext", "MessagePack", "msgpack")],
     };
 
@@ -2019,7 +1980,6 @@ pub(crate) mod fixtures {
         int_keys: true,
         int_tag: false,
         sorted_keys: false,
-        bytes: true,
         keeps_rest: true,
         nests_on_thread: true,
         by_name: true,
@@ -2036,7 +1996,6 @@ pub(crate) mod fixtures {
         int_keys: true,
         int_tag: false,
         sorted_keys: true,
-        bytes: true,
         keeps_rest: true,
         nests_on_thread: true,
         by_name: true,
@@ -2053,7 +2012,6 @@ pub(crate) mod fixtures {
         int_keys: false,
         int_tag: false,
         sorted_keys: false,
-        bytes: true,
         keeps_rest: true,
         nests_on_thread: false,
         by_name: true,
@@ -2070,14 +2028,12 @@ pub(crate) mod fixtures {
         int_keys: false,
         int_tag: false,
         sorted_keys: false,
-        bytes: false,
         keeps_rest: false,
         nests_on_thread: false,
         by_name: true,
         empty_enum: false,
         own_keys: &[],
         refuses: &[
-            (&[Place::Field], &["bytes"], ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON"),
             (&[Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON"),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
@@ -2090,7 +2046,6 @@ pub(crate) mod fixtures {
         int_keys: false,
         int_tag: false,
         sorted_keys: false,
-        bytes: false,
         keeps_rest: false,
         nests_on_thread: false,
         by_name: false,
@@ -2102,7 +2057,7 @@ pub(crate) mod fixtures {
         ],
         refuses: &[
             (&[Place::Container], &["rename_all_fields", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], "; `deny_unknown`, `rename_all` and `ns` are"),
-            (&[Place::Field], &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "key", "rest", "bytes"], ": a field is named, an attribute or the text"),
+            (&[Place::Field], &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "key", "rest"], ": a field is named, an attribute or the text"),
             (&[Place::Variant], &["rename_all", "alias_all", "alias", "skip", "default", "index", "other"], ": a field is named, an attribute or the text"),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
@@ -2115,7 +2070,6 @@ pub(crate) mod fixtures {
         int_keys: false,
         int_tag: false,
         sorted_keys: false,
-        bytes: false,
         keeps_rest: false,
         nests_on_thread: false,
         by_name: false,
@@ -2127,7 +2081,7 @@ pub(crate) mod fixtures {
         ],
         refuses: &[
             (&[Place::Container], &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], DER_READS_NOTHING),
-            (&[Place::Field], &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest", "bytes"], DER_READS_NOTHING),
+            (&[Place::Field], &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest"], DER_READS_NOTHING),
             (&[Place::Variant], &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"], DER_READS_NOTHING),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
@@ -2145,7 +2099,6 @@ pub(crate) mod fixtures {
         int_keys: true,
         int_tag: false,
         sorted_keys: false,
-        bytes: false,
         keeps_rest: false,
         nests_on_thread: false,
         by_name: false,
@@ -2157,7 +2110,7 @@ pub(crate) mod fixtures {
         ],
         refuses: &[
             (&[Place::Container], &["rename_all", "rename_all_fields", "deny_unknown", "default", "transparent", "from", "try_from", "into", "bound", "read_bound", "write_bound", "alias_all", "tag", "content", "tag_alias", "content_alias", "untagged", "array", "repr", "expecting", "allow_undecided", "validate"], PROTO_READS_A_KEY),
-            (&[Place::Field], &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "rest", "bytes"], PROTO_READS_A_KEY),
+            (&[Place::Field], &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "rest"], PROTO_READS_A_KEY),
             (&[Place::Variant], &["rename_all", "alias_all", "name", "alias", "skip", "default", "index", "other"], PROTO_READS_A_KEY),
         ],
         passes: &[("ext", "MessagePack", "msgpack")],
@@ -2424,8 +2377,8 @@ mod tests {
             ("struct S { #[parso(name = \"b\")] a: u8 }", &DER, "`name` is not read from DER"),
             ("enum E { #[parso(index = 1)] A }", &JSON, "in JSON a variant's `index` is the value of its `tag`"),
             ("enum E { #[bson(index = 1)] A }", &BSON, "`index` is not read from BSON: a variant is named by an integer"),
-            ("struct S { #[parso(bytes)] a: Vec<u8> }", &JSON, "`bytes` is not read from JSON, which has no byte string"),
-            ("struct S { #[toml(bytes)] a: Vec<u8> }", &TOML, "`bytes` is not read from TOML, which has no byte string"),
+            ("struct S { #[parso(bytes)] a: Vec<u8> }", &JSON, "`bytes` is no attribute of a field here; it may be one of"),
+            ("struct S { #[toml(bytes)] a: Vec<u8> }", &TOML, "`bytes` is no attribute of a field here; it may be one of"),
             ("#[parso(untagged)] enum E { A(u8), B(String), C(u8) }", &MSGPACK, "untagged variant `C` is unreachable: it holds what `A` holds"),
             ("#[parso(untagged)] enum E { A { x: u8, #[parso(skip)] y: u8 }, B { x: u8 } }", &BSON, "untagged variant `B` is unreachable"),
             ("#[parso(untagged)] enum E { A, B }", &TOML, "untagged variant `B` is unreachable"),
@@ -2480,16 +2433,16 @@ mod tests {
         // leaves the pair undecided; a `skip`ped variant is no pair's.
         let c = parsed("#[parso(untagged)] enum E { U(u64), F(f64) }", &MSGPACK);
         assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key.is_empty()));
-        // A field the format reads as its byte string meets as one,
-        // the kind of it the format's: an `Option` of one a null too.
+        // A `Vec<u8>` field meets as one leaf, its kinds the format's
+        // by its type — the bytes kind, an `Option` of one a null too.
         let c = parsed("#[parso(untagged)] enum E { A(u8), B(Vec<u8>) }", &MSGPACK);
         assert!(
-            matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Bytes { .. }, crate::untagged::Leaf::Ty(_), key)] if key.is_empty()),
-            "a byte string is the format's own kind: {:?}",
+            matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key.is_empty()),
+            "a byte string is one value: {:?}",
             c.untagged[0].leaves.len()
         );
         let c = parsed("#[parso(untagged)] enum E { A(u8), B(Option<Vec<u8>>) }", &MSGPACK);
-        assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Bytes { null: true }, _, _)]));
+        assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), _, _)]));
         let c = parsed("#[parso(untagged)] enum E { P(u8, bool), Q(u8, i64) }", &MSGPACK);
         assert_eq!(c.untagged[0].leaves.len(), 2, "place by place");
         let c = parsed("#[parso(untagged)] enum E { P(u8, u8), Q(u8) }", &MSGPACK);
@@ -2534,14 +2487,6 @@ mod tests {
         assert_eq!(c.fields()[0].name, "a");
     }
 
-    #[test]
-    fn byte_strings_are_known_by_their_spelling() {
-        for (ty, b) in [("Vec<u8>", true), ("[u8; 4]", true), ("&'a [u8]", true), ("Cow<'a, [u8]>", true), ("Vec<u16>", false), ("String", false)] {
-            assert_eq!(is_bytes(&syn::parse_str(ty).unwrap()), b, "{ty}");
-        }
-    }
-
-
     /// The model names no format: every source of the crate, before its
     /// `#[cfg(test)]` modules, holds no `Fmt::` — a format's derive
     /// says what its format is in the `Spec` it owns, and the model
@@ -2583,7 +2528,6 @@ mod tests {
             int_keys: false,
             int_tag: false,
             sorted_keys: false,
-            bytes: false,
             keeps_rest: false,
             nests_on_thread: false,
             by_name: false,

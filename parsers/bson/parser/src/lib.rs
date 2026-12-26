@@ -99,32 +99,10 @@ impl Format for Bson {
 #[doc(hidden)]
 pub mod __private {
     pub use parso_format::{kind, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
-    use crate::{Error, Reader};
-
-    /// A byte string, binary of the generic subtype, or a null where
-    /// the type has one.
-    pub fn read_bytes<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
-        let at = cur.pos();
-        let bin: Option<crate::Binary<'i>> = match T::from_null() {
-            Some(_) => cur.value()?,
-            None => Some(cur.value()?),
-        };
-        match bin {
-            None => Ok(T::from_null().expect("a null read where the type has one")),
-            Some(b) => T::from_bytes(b.bytes).ok_or_else(|| Error::mismatch(at, T::wanted(), "bytes of another length")),
-        }
-    }
-
-    pub fn write_bytes(out: &mut crate::Writer, bytes: Option<&[u8]>) -> Result<(), Error> {
-        match bytes {
-            Some(b) => crate::grammar::put::binary(out, 0, b),
-            None => crate::Write::<crate::Bson>::write(&(), out),
-        }
-    }
 
     /// A kept element's bytes, written back as they were.
     #[inline]
-    pub fn write_raw(out: &mut crate::Writer, raw: &[u8]) -> Result<(), Error> {
+    pub fn write_raw(out: &mut crate::Writer, raw: &[u8]) -> Result<(), crate::Error> {
         out.raw_element(raw)
     }
 }

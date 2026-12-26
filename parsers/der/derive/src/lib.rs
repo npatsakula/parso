@@ -39,7 +39,6 @@ const SPEC: Spec = Spec {
     int_keys: false,
     int_tag: false,
     sorted_keys: false,
-    bytes: false,
     keeps_rest: false,
     nests_on_thread: false,
     by_name: false,
@@ -65,7 +64,7 @@ const SPEC: Spec = Spec {
         ),
         (
             &[Place::Field],
-            &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest", "bytes"],
+            &["from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest"],
             ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
         ),
         (

@@ -73,6 +73,7 @@ parso_format::std_reads! {
     |cur: &mut Reader<'_>| matches!(cur.peek_value(), Some(Prod::null | Prod::undefined)),
     |cur: &mut Reader<'_>| cur.next("null"),
     (cap |items: &Items| items.count().unwrap_or(0)),
+    Reader::bytes_next,
 }
 
 /// Out of line, so that a float read is small where it is inlined.
@@ -108,15 +109,15 @@ fn borrowed<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, str>, Error> {
     cur.text()
 }
 
-/// A byte string's bytes, borrowed: one that says its length. A
-/// `Vec<u8>` is an array of integers, as every `Vec` is an array.
+/// A byte string's bytes, borrowed: one that says its length. One in
+/// chunks is joined by a `Cow<[u8]>` or a `Vec<u8>`, which read both.
 impl<'i> Read<'i, Cbor> for &'i [u8] {
     const KINDS: u16 = kind::BYTES;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("bytes")? {
             (Prod::bytes, token) => Ok(cur.lexer().body(token)),
-            (Prod::bytes_chunks, token) => Err(Error::custom("bytes in chunks, which are borrowed: make the field a `Cow<[u8]>`").with_span(token.start()..token.start())),
+            (Prod::bytes_chunks, token) => Err(Error::custom("bytes in chunks, which are borrowed: make the field a `Cow<[u8]>` or a `Vec<u8>`").with_span(token.start()..token.start())),
             (_, token) => Err(cur.mismatch(token, "bytes")),
         }
     }

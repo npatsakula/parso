@@ -151,9 +151,10 @@ fn shared_text_slices_and_moments_round_trip() {
         boxed: Box<str>,
         at: SystemTime,
     }
-    /// MessagePack's and CBOR's slices of bytes are byte strings, so a
-    /// slice of other items is written where `[T]` is.
-    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    /// A slice is an array of its items, a slice of `u8` the byte
+    /// string it is where the format has one.
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, msgpack::ReadMsgpack,
+        msgpack::WriteMsgpack, cbor::ReadCbor, cbor::WriteCbor, bson::ReadBson, bson::WriteBson)]
     struct Slices {
         boxed: Box<[i32]>,
         shared: Rc<[i32]>,
@@ -182,6 +183,8 @@ fn shared_text_slices_and_moments_round_trip() {
     assert_eq!(json::write(&s).unwrap(), r#"{"boxed":[1,2],"shared":[3],"names":["a"]}"#);
     assert_eq!(json::read::<Slices>(&json::write(&s).unwrap()).unwrap(), s);
     assert_eq!(toml::read::<Slices>(&toml::write(&s).unwrap()).unwrap(), s);
+    assert_eq!(msgpack::read::<Slices>(&msgpack::write(&s).unwrap()).unwrap(), s);
+    assert_eq!(cbor::read::<Slices>(&cbor::write(&s).unwrap()).unwrap(), s);
     assert_eq!(bson::read::<Slices>(&bson::write(&s).unwrap()).unwrap(), s);
 }
 

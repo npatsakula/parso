@@ -303,3 +303,67 @@ fn an_adjacently_tagged_enum_is_canonical() {
         assert_eq!(read::<Msg>(&write(&m).unwrap()).unwrap(), m);
     }
 }
+
+/// A sequence of `u8` is a byte string by its type (the wire break):
+/// every spelling — `Vec<u8>`, `Cow<'_, [u8]>`, `[u8; N]`, `&[u8]`, a
+/// `Box<[u8]>`, an `Option` of one, and a derived field of one with no
+/// `bytes` key, which is gone — writes `43 01 02 03`, the byte string
+/// of the bytes `[1, 2, 3]`, and reads it back, whole or in chunks.
+/// Before, only the key made one, every bare spelling an array of
+/// integers.
+#[test]
+fn a_sequence_of_bytes_is_a_byte_string_by_its_type() {
+    use std::borrow::Cow;
+    let whole: &[u8] = &[0x43, 0x01, 0x02, 0x03];
+    assert_eq!(write(&vec![1u8, 2, 3]).unwrap(), whole);
+    assert_eq!(write(&Cow::<[u8]>::Borrowed(&[1u8, 2, 3])).unwrap(), whole);
+    assert_eq!(write(&[1u8, 2, 3]).unwrap(), whole);
+    assert_eq!(write(&&[1u8, 2, 3][..]).unwrap(), whole);
+    assert_eq!(write(&Box::<[u8]>::from(&[1u8, 2, 3][..])).unwrap(), whole);
+    assert_eq!(write(&Some(vec![1u8, 2, 3])).unwrap(), whole);
+    assert_eq!(write(&Option::<Vec<u8>>::None).unwrap(), b"\xf6");
+    assert_eq!(read::<Vec<u8>>(whole).unwrap(), vec![1, 2, 3]);
+    assert_eq!(read::<Cow<'_, [u8]>>(whole).unwrap(), Cow::Borrowed(&[1u8, 2, 3][..]));
+    assert_eq!(read::<[u8; 3]>(whole).unwrap(), [1, 2, 3]);
+    assert_eq!(read::<&[u8]>(whole).unwrap(), &[1u8, 2, 3][..]);
+    assert_eq!(read::<Box<[u8]>>(whole).unwrap(), Box::<[u8]>::from(&[1u8, 2, 3][..]));
+    assert_eq!(read::<Option<Vec<u8>>>(whole).unwrap(), Some(vec![1, 2, 3]));
+    assert_eq!(read::<Option<Vec<u8>>>(b"\xf6").unwrap(), None);
+    // The same bytes in chunks: `[_ 1, 2, 3]`, joined by what reads
+    // whole bytes, borrowed only by a `Cow`.
+    let chunks: &[u8] = &[0x5f, 0x41, 0x01, 0x42, 0x02, 0x03, 0xff];
+    assert_eq!(read::<Vec<u8>>(chunks).unwrap(), vec![1, 2, 3]);
+    assert_eq!(read::<Cow<'_, [u8]>>(chunks).unwrap(), Cow::<[u8]>::Owned(vec![1, 2, 3]));
+    assert!(read::<&[u8]>(chunks).unwrap_err().to_string().contains("in chunks"));
+    // An array of integers is no longer one, and the `bytes` key is no
+    // longer said: the type says it.
+    assert_eq!(refusal::<Vec<u8>>(&[0x83, 0x01, 0x02, 0x03]), "expected bytes, found an array at byte 0");
+
+    #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+    struct Blob<'a> {
+        raw: &'a [u8],
+        more: Vec<u8>,
+        held: Cow<'a, [u8]>,
+        three: [u8; 3],
+        maybe: Option<Vec<u8>>,
+    }
+    let blob = Blob { raw: &[1, 2, 3], more: vec![4, 5], held: Cow::Borrowed(&[6]), three: [7, 8, 9], maybe: Some(vec![10]) };
+    // The keys in CBOR's deterministic order: `raw`, three bytes,
+    // before the four of `held` and `more`, before the five.
+    let bytes = write(&blob).unwrap();
+    assert_eq!(
+        bytes,
+        [
+            0xa5, 0x63, b'r', b'a', b'w', 0x43, 0x01, 0x02, 0x03,
+            0x64, b'h', b'e', b'l', b'd', 0x41, 0x06,
+            0x64, b'm', b'o', b'r', b'e', 0x42, 0x04, 0x05,
+            0x65, b'm', b'a', b'y', b'b', b'e', 0x41, 0x0a,
+            0x65, b't', b'h', b'r', b'e', b'e', 0x43, 0x07, 0x08, 0x09,
+        ]
+    );
+    assert_eq!(read::<Blob<'_>>(&bytes).unwrap(), blob);
+    let without = Blob { maybe: None, ..blob };
+    let bytes = write(&without).unwrap();
+    assert_eq!(bytes[0], 0xa4);
+    assert_eq!(read::<Blob<'_>>(&bytes).unwrap(), without);
+}

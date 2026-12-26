@@ -229,6 +229,14 @@ impl<'i> Reader<'i> {
         }
     }
 
+    /// [`Reader::bytes`] as a function, what a `Vec<u8>` reads by its
+    /// type through its `OF_BYTES` hook: the input's lifetime is what
+    /// the bytes hold, which a closure cannot say of what it returns.
+    #[inline]
+    pub fn bytes_next<'a>(cur: &mut Reader<'a>) -> Result<Cow<'a, [u8]>, Error> {
+        cur.bytes()
+    }
+
     /// The chunks of a string whose opening is taken, up to its break:
     /// strings of the production `whole`, and nothing else.
     #[cold]

@@ -136,26 +136,6 @@ pub mod __private {
     pub use parso_format::{kind, nest, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
     use crate::{Error, Reader};
 
-    /// A byte string, or a null where the type has one.
-    pub fn read_bytes<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
-        let at = cur.pos();
-        let bytes: Option<&'i [u8]> = match T::from_null() {
-            Some(_) => cur.value()?,
-            None => Some(cur.value()?),
-        };
-        match bytes {
-            None => Ok(T::from_null().expect("a null read where the type has one")),
-            Some(b) => T::from_bytes(std::borrow::Cow::Borrowed(b)).ok_or_else(|| Error::mismatch(at, T::wanted(), "bytes of another length")),
-        }
-    }
-
-    pub fn write_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<(), Error> {
-        match bytes {
-            Some(b) => crate::grammar::put::bytes(out, b),
-            None => crate::Write::<crate::Msgpack>::write(&(), out),
-        }
-    }
-
     /// The data of an extension of type `kind`, as a newtype under
     /// `ext = kind` holds it.
     pub fn read_ext<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>, kind: i8) -> Result<T, Error> {

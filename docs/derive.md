@@ -54,7 +54,6 @@ the key, with the nearest valid key suggested.
 | `as = A` | field | read and written by the adapter `A`, a type of your own implementing `ReadAs` and `WriteAs` of the field's type ([Adapters](#adapters), below); of an `Option`, an adapter of one; not beside `from`, `into`, `validate`, `flatten` or `rest` |
 | `validate = path` | struct, enum, field | once read, `path(&value)` checks it, and its `Err(e)` refuses it at its span, under its path (``at `listeners[1].port`: …``); of a field `from` or `try_from` another type, the converted value; of an `Option`, what it holds |
 | `key = n` | field | an integer key; in protobuf, the field number |
-| `bytes` | field | written as a byte string, not an array of numbers (MessagePack, CBOR, BSON) |
 | `deny_unknown` | struct | an unknown key is an error naming the nearest field |
 | `transparent` | struct | a struct of one field is read and written as that field; said alone: `array`, `rename_all`, `deny_unknown` and `default` are refused beside it |
 | `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
@@ -73,15 +72,19 @@ the key, with the nearest valid key suggested.
 | `default` | variant | under `tag`, what a map without the tag reads as |
 | `ext = n` | newtype of bytes | a MessagePack extension of type `n` |
 
-In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,
-`Cow<[u8]>` and `Box<[u8]>` are byte strings without `bytes`.
+In MessagePack, CBOR and BSON, a sequence of `u8` is a byte string
+by its type — `Vec<u8>`, `[u8; N]`, `&[u8]`, `Cow<[u8]>` and
+`Box<[u8]>` are read from one and written as one (CBOR's in chunks
+only by a `Vec<u8>` or a `Cow<[u8]>`); in JSON and TOML they are
+arrays of numbers.
 
 In JSON, TOML, MessagePack, CBOR and BSON, the standard library's types
 are read and written as another type the format has: `Box`, `Rc` and
-`Arc` as what they hold, of a `str` as text and of a slice as an array
-(written where `[T]` is: not in MessagePack and CBOR, whose slice of
-bytes is a byte string); `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]`
-as an array; `char` as a string of one character; `NonZeroU32` and the
+`Arc` as what they hold, of a `str` as text and of a slice as an
+array — a slice of `u8` the byte string it is where the format has
+one — `VecDeque`, `BTreeSet` and `HashSet` as an array of their items
+(a `VecDeque<u8>` reads a byte string and writes an array) and
+`[T; N]` by its slice; `char` as a string of one character; `NonZeroU32` and the
 other `NonZero` integers as their integer; `Wrapping`, `Saturating`,
 `Reverse` and a `Cell` as what they hold; `PhantomData` as `()`;
 `Duration` as the array `[secs, nanos]`, a `Range` or `RangeInclusive`
@@ -105,8 +108,7 @@ MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`
 is an error). Keys that change what data is read or written are refused
 where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a `default` beside an `Option`, which would read a left-out `None` back as it, nor a variant whose one value is an `Option` but under a `tag`), `rest`
-in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
-string), `index` outside MessagePack, CBOR and a tagged JSON enum, `as` in
+in TOML, XML, DER and protobuf, `index` outside MessagePack, CBOR and a tagged JSON enum, `as` in
 protobuf; say such a key in the namespace of the format that reads
 it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`,
 `as` on a field, `rename_all`, `deny_unknown` and its own keys; DER only `default` and `as` on a field,
@@ -506,9 +508,8 @@ and unknown variants listed. Where they differ:
   variant tried by its payload where no name matches: an enum is
   tagged or untagged as a whole. serde's `skip_serializing` and
   `skip_deserializing` are `skip_write` and `skip_read` here.
-- **Types:** a `Box<[T]>`, `Rc<[T]>` or `Arc<[T]>` of other than
-  bytes is not written in MessagePack and CBOR; a `u128` past 64 bits
-  is refused there. Not read or written: `Result` and `Bound` (an enum
+- **Types:** a `u128` past 64 bits is refused in MessagePack and
+  CBOR. Not read or written: `Result` and `Bound` (an enum
   of your own, derived, holds them), `RangeFrom`/`RangeTo`,
   `ManuallyDrop`, the atomics, `CString`; nor `OsString`, `OnceLock`,
   which deser lacks too.

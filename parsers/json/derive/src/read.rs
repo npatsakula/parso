@@ -1374,9 +1374,6 @@ fn leaf_gate(write: &Leaf, read: &Leaf) -> Gate {
         Leaf::Unit => Shape::Null,
         // The shape arms below meet a map or an array as the shape.
         Leaf::Map | Leaf::Array => Shape::Unknown,
-        // A byte string is a format's own that JSON does not have: the
-        // model refuses such a field before a leaf is made of it.
-        Leaf::Bytes { .. } => Shape::Unknown,
     };
     match (write, read) {
         // The model's leaf for two objects whose keys are all they

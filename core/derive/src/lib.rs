@@ -40,7 +40,6 @@
 //!     int_keys: false,
 //!     int_tag: false,
 //!     sorted_keys: false,
-//!     bytes: false,
 //!     keeps_rest: false,
 //!     nests_on_thread: false,
 //!     by_name: true,

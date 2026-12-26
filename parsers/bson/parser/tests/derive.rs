@@ -231,3 +231,47 @@ fn a_null_is_some_none_and_a_field_left_out_none() {
     let bytes = write(&Without { name: None }).unwrap();
     assert!(read::<Patch>(&bytes).unwrap_err().to_string().contains("age"));
 }
+
+/// A sequence of `u8` is a byte string by its type (the wire break):
+/// every spelling — `Vec<u8>`, `&[u8]`, `Cow<[u8]>`, `[u8; N]`, an
+/// `Option` of one, and a derived field of one with no `bytes` key,
+/// which is gone — is binary of the generic subtype, and reads back.
+/// Before, only the key made one, every bare spelling an array of
+/// integers.
+#[test]
+fn a_sequence_of_bytes_is_a_byte_string_by_its_type() {
+    use parso_bson::Binary;
+    use std::borrow::Cow;
+    #[derive(Debug, PartialEq, ReadBson, WriteBson)]
+    struct Blob<'a> {
+        raw: &'a [u8],
+        more: Vec<u8>,
+        held: Cow<'a, [u8]>,
+        three: [u8; 3],
+        maybe: Option<Vec<u8>>,
+    }
+    let bin = |bytes: &'static [u8]| Value::Binary(Binary { subtype: 0, bytes: Cow::Borrowed(bytes) });
+    let blob = Blob { raw: &[1, 2, 3], more: vec![4, 5], held: Cow::Borrowed(&[6]), three: [7, 8, 9], maybe: Some(vec![10]) };
+    // What a document of binary elements is, written the same by the
+    // `Value` of them.
+    let bytes = write(&blob).unwrap();
+    assert_eq!(
+        bytes,
+        doc(&[
+            ("raw", bin(&[1, 2, 3])),
+            ("more", bin(&[4, 5])),
+            ("held", bin(&[6])),
+            ("three", bin(&[7, 8, 9])),
+            ("maybe", bin(&[10])),
+        ])
+    );
+    assert_eq!(read::<Blob<'_>>(&bytes).unwrap(), blob);
+    // A `None` is left out of a document, and a null element of one
+    // reads back `None`.
+    let without = Blob { maybe: None, ..blob };
+    let bytes = write(&without).unwrap();
+    assert_eq!(bytes, doc(&[("raw", bin(&[1, 2, 3])), ("more", bin(&[4, 5])), ("held", bin(&[6])), ("three", bin(&[7, 8, 9]))]));
+    assert_eq!(read::<Blob<'_>>(&bytes).unwrap(), without);
+    let nulled = doc(&[("raw", bin(&[1, 2, 3])), ("more", bin(&[4, 5])), ("held", bin(&[6])), ("three", bin(&[7, 8, 9])), ("maybe", Value::Null)]);
+    assert_eq!(read::<Blob<'_>>(&nulled).unwrap(), without);
+}

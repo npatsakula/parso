@@ -483,7 +483,9 @@ fn too_deep(e: &parso::Error, limit: usize) -> bool {
     matches!(e.kind(), ErrorKind::Limit { what: "nesting", limit: l } if *l == limit)
 }
 
-type Deep = Vec<Vec<Vec<Vec<u8>>>>;
+/// Four arrays deep: of `u32`, for a `Vec<u8>` is a byte string in the
+/// binary formats, which nests no deeper.
+type Deep = Vec<Vec<Vec<Vec<u32>>>>;
 
 fn deep() -> Deep {
     vec![vec![vec![vec![1, 2]], vec![]]]

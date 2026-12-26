@@ -33,7 +33,6 @@ const SPEC: Spec = Spec {
     int_keys: true,
     int_tag: false,
     sorted_keys: false,
-    bytes: false,
     keeps_rest: false,
     nests_on_thread: false,
     by_name: false,
@@ -55,7 +54,7 @@ const SPEC: Spec = Spec {
         ),
         (
             &[MPlace::Field],
-            &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "rest", "bytes"],
+            &["default", "from", "try_from", "into", "name", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "rest"],
             ": a field is numbered, `key = n`, a `oneof`, or `unpacked`",
         ),
         (

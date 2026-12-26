@@ -1,7 +1,7 @@
 //! [`read`], and `Read<'_, Bson>` for the std types.
 
 use crate::grammar::bson::grammar::Prod;
-use crate::grammar::{fixed, string};
+use crate::grammar::{binary, fixed, string};
 use crate::reader::{Reader, Token};
 use crate::{Bson, Error};
 use parso_format::{kind, Read};
@@ -60,6 +60,7 @@ parso_format::std_reads! {
     |cur: &mut Reader<'_>| cur.peek_element() == Some(Prod::null),
     |cur: &mut Reader<'_>| cur.next_element("null"),
     bare,
+    bytes_of,
 }
 
 /// The text of the string element ahead.
@@ -72,6 +73,40 @@ fn text_of<'i>(cur: &mut Reader<'i>) -> Result<&'i str, Error> {
 
 fn borrowed<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, str>, Error> {
     text_of(cur).map(Cow::Borrowed)
+}
+
+/// A binary element's bytes, borrowed, whatever its subtype: what a
+/// `Vec<u8>` reads by its type, its `OF_BYTES` hook, as a `Cow<[u8]>`
+/// is.
+fn bytes_of<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, [u8]>, Error> {
+    match cur.next_element("bytes")? {
+        (Prod::binary, token) => {
+            let (_, bytes) = binary(cur.lexer().body(token));
+            Ok(Cow::Borrowed(bytes))
+        }
+        (_, token) => Err(cur.mismatch(token, "bytes")),
+    }
+}
+
+/// A binary element's bytes, borrowed, whatever its subtype.
+impl<'i> Read<'i, Bson> for &'i [u8] {
+    const KINDS: u16 = kind::BYTES;
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        match cur.next_element("bytes")? {
+            (Prod::binary, token) => Ok(binary(cur.lexer().body(token)).1),
+            (_, token) => Err(cur.mismatch(token, "bytes")),
+        }
+    }
+}
+
+/// A binary element's bytes, whatever its subtype.
+impl<'i> Read<'i, Bson> for Cow<'i, [u8]> {
+    const KINDS: u16 = kind::BYTES;
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        bytes_of(cur)
+    }
 }
 
 /// A document, its names the keys.

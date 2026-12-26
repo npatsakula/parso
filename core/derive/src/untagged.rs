@@ -33,13 +33,7 @@ pub enum Leaf {
     Ty(syn::Type),
     /// A field read and written another way — `as`, `from`,
     /// `try_from` or `into` — whose payload is not the model's to
-    /// know. A field the format reads and writes as its own byte
-    /// string is [`Leaf::Bytes`]: the kind of it is the format's.
-    Bytes {
-        /// Whether a null meets it too, an `Option` of a byte string
-        /// reading one as `None` and writing it.
-        null: bool,
-    },
+    /// know.
     Any,
     /// The payload of a unit variant.
     Unit,
@@ -198,15 +192,11 @@ fn tuple_fields(fields: &[Field], writing: bool) -> Vec<&Field> {
         .collect()
 }
 
-/// What a field is to the meeting: its type, the format's byte string
-/// where the field is read as one, or a type the derive cannot see
-/// into — `as`, `from`, `try_from` or `into`.
+/// What a field is to the meeting: its type, or a type the derive
+/// cannot see into — `as`, `from`, `try_from` or `into`.
 fn leaf_of(f: &Field) -> Leaf {
     if f.adapted().is_some() || f.from.is_some() || f.into.is_some() {
         return Leaf::Any;
-    }
-    if f.bytes {
-        return Leaf::Bytes { null: f.optional() };
     }
     Leaf::Ty(f.ty.clone())
 }

@@ -170,29 +170,10 @@ impl Format for Cbor {
 #[doc(hidden)]
 pub mod __private {
     pub use parso_format::{kind, nest, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
-    use crate::{Error, Reader};
-
-    /// A byte string, or a null where the type has one.
-    pub fn read_bytes<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
-        let at = cur.pos();
-        if T::from_null().is_some() && cur.null_next() {
-            cur.value::<Option<()>>()?;
-            return Ok(T::from_null().expect("checked"));
-        }
-        let b = cur.bytes()?;
-        T::from_bytes(b).ok_or_else(|| Error::mismatch(at, T::wanted(), "bytes of another length, or in chunks"))
-    }
-
-    pub fn write_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<(), Error> {
-        match bytes {
-            Some(b) => crate::grammar::put::bytes(out, b),
-            None => crate::Write::<crate::Cbor>::write(&(), out),
-        }
-    }
 
     /// A kept pair's bytes, written back as they were.
     #[inline]
-    pub fn write_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), Error> {
+    pub fn write_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), crate::Error> {
         out.extend_from_slice(raw);
         Ok(())
     }

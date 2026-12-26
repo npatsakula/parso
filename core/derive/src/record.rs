@@ -43,7 +43,7 @@
 //!
 //! ```text
 //! krate::{Format, Key, Read, ReadAs, Write, WriteAs, Marker, Error, Reader, Record}, Key and Record parso-core's
-//! krate::__private::{kind, Fields, WriteFields, Rest, FromBytes, ToBytes, read_bytes, write_bytes, write_raw}
+//! krate::__private::{kind, Fields, WriteFields, Rest, FromBytes, ToBytes, write_raw}
 //! Reader: Clone
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,
 //!          begin_array_of, end_array_of, begin_variant -> (Key, bool), end_variant,
@@ -172,8 +172,6 @@ impl Gen<'_> {
                 (true, false) => quote! { #read.map(::core::option::Option::Some) },
                 (false, _) => read,
             }
-        } else if f.bytes {
-            quote! { #krate::__private::read_bytes::<#ty>(cur) }
         } else if let Some(inner) = f.inner_ty.as_ref().filter(|_| f.nested()) {
             // A key there is `Some`, its null the inner `None`.
             quote! { cur.value::<#inner>().map(::core::option::Option::Some) }
@@ -229,8 +227,6 @@ impl Gen<'_> {
                 },
                 (false, _) => custom(access).expect("one"),
             }
-        } else if f.bytes {
-            quote! { #krate::__private::write_bytes(out, #krate::__private::ToBytes::to_bytes(#access))?; }
         } else {
             quote! { #write(#access, out)?; }
         }
@@ -1436,10 +1432,6 @@ impl Gen<'_> {
         let kind = quote! { #krate::__private::kind };
         match leaf {
             Leaf::Ty(ty) => quote! { <#ty as #read>::KINDS },
-            Leaf::Bytes { null } => match null {
-                true => quote! { #kind::BYTES | #kind::NULL },
-                false => quote! { #kind::BYTES },
-            },
             Leaf::Any => quote! { #kind::ANY },
             Leaf::Unit => quote! { <() as #read>::KINDS },
             // A named shape is a map's, an array's only under `array`.
@@ -1461,10 +1453,6 @@ impl Gen<'_> {
         let kind = quote! { #krate::__private::kind };
         match leaf {
             Leaf::Ty(ty) => quote! { <#ty as #read>::WRITTEN },
-            Leaf::Bytes { null } => match null {
-                true => quote! { #kind::BYTES | #kind::NULL },
-                false => quote! { #kind::BYTES },
-            },
             Leaf::Any => quote! { #kind::ANY },
             Leaf::Unit => quote! { <() as #read>::WRITTEN },
             // Written, a named shape is a map, an array only under
@@ -2037,7 +2025,7 @@ mod tests {
                         a: u8,
                         #[parso(keep_none)] c: Option<String>,
                         #[parso(required)] d: Option<u8>,
-                        #[parso(bytes)] b: Vec<u8>,
+                        b: Vec<u8>,
                         #[parso(rest)] rest: Rest,
                     }
                 },

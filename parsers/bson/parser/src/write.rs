@@ -221,7 +221,18 @@ macro_rules! narrow {
         }
     )*};
 }
-narrow!(i8, i16, i32, u8, u16);
+narrow!(i8, i16, i32, u16);
+
+/// The byte: an integer, and a sequence of it BSON's binary of the
+/// generic subtype, by its type.
+impl Write<Bson> for u8 {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::int32(out, i32::from(*self))
+    }
+    fn as_bytes(bytes: &[Self]) -> Option<&[u8]> {
+        Some(bytes)
+    }
+}
 
 macro_rules! wide {
     ($($t:ty),*) => {$(
@@ -285,10 +296,19 @@ impl<T: Write<Bson>> Write<Bson> for Option<T> {
     }
 }
 
+/// A slice is an array of its items — a sequence of `u8` binary of the
+/// generic subtype, `as_bytes` saying the bytes a sequence of it is —
+/// and a `Vec` is written by its slice, a `&[u8]` and a `Cow<[u8]>`
+/// by what is behind them.
 impl<T: Write<Bson>> Write<Bson> for [T] {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        put::array(out, self.len())?;
-        self.iter().try_for_each(|item| item.write(out))
+        match T::as_bytes(self) {
+            Some(bytes) => put::binary(out, 0, bytes),
+            None => {
+                put::array(out, self.len())?;
+                self.iter().try_for_each(|item| item.write(out))
+            }
+        }
     }
 }
 

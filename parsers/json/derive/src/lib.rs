@@ -21,17 +21,12 @@ const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
     int_keys: false,
     int_tag: true,
     sorted_keys: false,
-    bytes: false,
     keeps_rest: true,
     nests_on_thread: true,
     by_name: true,
     empty_enum: false,
     own_keys: &[],
-    refuses: &[(
-        &[parso_derive::model::Place::Field],
-        &["bytes"],
-        ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON",
-    )],
+    refuses: &[],
     // `ext = N` is MessagePack's alone: passed over where
     // `#[parso(...)]` says it, refused here.
     passes: &[("ext", "MessagePack", "msgpack")],

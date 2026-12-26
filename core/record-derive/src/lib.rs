@@ -22,7 +22,6 @@ const MSGPACK: Spec = Spec {
     int_keys: true,
     int_tag: false,
     sorted_keys: false,
-    bytes: true,
     keeps_rest: true,
     nests_on_thread: true,
     by_name: true,
@@ -43,7 +42,6 @@ const CBOR: Spec = Spec {
     int_keys: true,
     int_tag: false,
     sorted_keys: true,
-    bytes: true,
     keeps_rest: true,
     nests_on_thread: true,
     by_name: true,
@@ -62,7 +60,6 @@ const BSON: Spec = Spec {
     int_keys: false,
     int_tag: false,
     sorted_keys: false,
-    bytes: true,
     keeps_rest: true,
     nests_on_thread: false,
     by_name: true,
@@ -72,8 +69,8 @@ const BSON: Spec = Spec {
     passes: &[("ext", "MessagePack", "msgpack")],
 };
 
-/// TOML, as `MSGPACK` says MessagePack: no null, no byte string, no
-/// fields kept as their bytes.
+/// TOML, as `MSGPACK` says MessagePack: no null and no fields kept
+/// as their bytes.
 const TOML: Spec = Spec {
     ns: "toml",
     shown: "TOML",
@@ -81,14 +78,12 @@ const TOML: Spec = Spec {
     int_keys: false,
     int_tag: false,
     sorted_keys: false,
-    bytes: false,
     keeps_rest: false,
     nests_on_thread: false,
     by_name: true,
     empty_enum: false,
     own_keys: &[],
     refuses: &[
-        (&[model::Place::Field], &["bytes"], ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON"),
         (&[model::Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON"),
     ],
     passes: &[("ext", "MessagePack", "msgpack")],

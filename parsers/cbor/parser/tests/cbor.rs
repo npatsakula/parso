@@ -313,8 +313,8 @@ fn a_value_of_the_wrong_kind_is_said_by_both_names() {
     assert_eq!(refusal::<u8>(b"\x61a"), "expected an integer, found a string at byte 0");
     assert_eq!(refusal::<&str>(&[0x01]), "expected a string, found an integer at byte 0");
     assert_eq!(refusal::<bool>(&[0xf6]), "expected a boolean, found null at byte 0");
-    assert_eq!(refusal::<Vec<u8>>(&[0xa1, 1, 2]), "expected an array, found a map at byte 0");
-    assert_eq!(refusal::<Vec<u8>>(&[0xbf, 0xff]), "expected an array, found a map at byte 0");
+    assert_eq!(refusal::<Vec<u8>>(&[0xa1, 1, 2]), "expected bytes, found a map at byte 0");
+    assert_eq!(refusal::<Vec<u8>>(&[0xbf, 0xff]), "expected bytes, found a map at byte 0");
     assert_eq!(refusal::<&[u8]>(&[0x80]), "expected bytes, found an array at byte 0");
     assert_eq!(refusal::<f64>(&[0x82, 0xf5, 0x01]), "expected a number, found an array at byte 0");
     assert_eq!(
@@ -366,10 +366,10 @@ fn a_number_that_does_not_fit_is_refused_with_the_number() {
 fn a_container_of_no_count_is_read_to_its_break() {
     // [_ 1, [2, 3], [_ 4, 5]] and {_ "a": 1, "b": [_ 2, 3]}, the RFC's.
     assert_eq!(
-        read::<(u8, Vec<u8>, Vec<u8>)>(&[0x83, 0x01, 0x82, 0x02, 0x03, 0x9f, 0x04, 0x05, 0xff]).unwrap(),
+        read::<(u8, Vec<u16>, Vec<u16>)>(&[0x83, 0x01, 0x82, 0x02, 0x03, 0x9f, 0x04, 0x05, 0xff]).unwrap(),
         (1, vec![2, 3], vec![4, 5])
     );
-    assert_eq!(read::<Vec<Vec<u8>>>(&[0x9f, 0x9f, 0xff, 0x81, 0x02, 0x9f, 0x03, 0xff, 0xff]).unwrap(), [vec![], vec![2], vec![3]]);
+    assert_eq!(read::<Vec<Vec<u16>>>(&[0x9f, 0x9f, 0xff, 0x81, 0x02, 0x9f, 0x03, 0xff, 0xff]).unwrap(), [vec![], vec![2], vec![3]]);
     let map = b"\xbf\x61a\x01\x61b\x9f\x02\x03\xff\xff";
     assert_eq!(
         read::<Value<'_>>(map).unwrap(),
@@ -392,10 +392,10 @@ fn a_container_of_no_count_is_read_to_its_break() {
         "syntax error at byte 2: expected a value, found the end of a container"
     );
     // A break where a count is running, where nothing is open, and none at all.
-    assert_eq!(refusal::<Vec<u8>>(&[0x82, 1, 0xff]), "at `[1]`: syntax error at byte 2: expected a value, found a close of nothing open");
+    assert_eq!(refusal::<Vec<u16>>(&[0x82, 1, 0xff]), "at `[1]`: syntax error at byte 2: expected a value, found a close of nothing open");
     assert_eq!(refusal::<Value<'_>>(&[0xff]), "syntax error at byte 0: expected a value, found a close of nothing open");
     assert_eq!(
-        refusal::<Vec<u8>>(&[0x9f, 1, 2]),
+        refusal::<Vec<u16>>(&[0x9f, 1, 2]),
         "the input ends inside this container at byte 3"
     );
     // A tuple and a variant say their counts.
@@ -421,7 +421,7 @@ fn a_string_in_chunks_is_joined_and_cannot_be_borrowed() {
     assert_eq!(read::<Cow<'_, [u8]>>(&bytes).unwrap(), &[1u8, 2, 3][..]);
     assert_eq!(
         refusal::<&[u8]>(&bytes),
-        "bytes in chunks, which are borrowed: make the field a `Cow<[u8]>` at byte 0"
+        "bytes in chunks, which are borrowed: make the field a `Cow<[u8]>` or a `Vec<u8>` at byte 0"
     );
     assert_eq!(read::<String>(&[0x7f, 0xff]).unwrap(), "");
     // A chunk is a string of the same kind that says its length.
@@ -454,7 +454,7 @@ fn a_tag_is_passed_over_or_asked_for() {
     assert_eq!(write(&Tagged(1, 1_363_896_240u32)).unwrap(), time);
     assert_eq!(read::<&str>(b"\xd8\x20\x68http://a").unwrap(), "http://a");
     assert_eq!(read::<Vec<bool>>(&[0xc5, 0xd9, 0x01, 0x00, 0x82, 0xc6, 0xf5, 0xf4]).unwrap(), [true, false]);
-    assert_eq!(read::<Tagged<Tagged<Vec<u8>>>>(&[0xc5, 0xd9, 0x01, 0x00, 0x80]).unwrap(), Tagged(5, Tagged(256, vec![])));
+    assert_eq!(read::<Tagged<Tagged<Vec<u16>>>>(&[0xc5, 0xd9, 0x01, 0x00, 0x80]).unwrap(), Tagged(5, Tagged(256, vec![])));
     assert_eq!(read::<BTreeMap<u8, String>>(&[0xc0, 0xbf, 0xc0, 1, 0xc0, 0x60, 0xff]).unwrap(), BTreeMap::from([(1, String::new())]));
     assert_eq!(read::<Tagged<u8>>(&[0xdb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 7]).unwrap(), Tagged(u64::MAX, 7));
     // A tag of nothing, and of a break.
@@ -478,7 +478,7 @@ fn the_traps() {
     assert_eq!(refusal::<Value<'_>>(&[0x81, 0x61, 0x80]), "syntax error at byte 2: expected UTF-8 text, found bytes that are not UTF-8");
     // Wide forms of short things.
     assert_eq!(read::<&str>(&[0x7b, 0, 0, 0, 0, 0, 0, 0, 2, b'h', b'i']).unwrap(), "hi");
-    assert_eq!(read::<Vec<u8>>(&[0x9b, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2]).unwrap(), [1, 2]);
+    assert_eq!(read::<Vec<u32>>(&[0x9b, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2]).unwrap(), [1, 2]);
     assert_eq!(read::<BTreeMap<u8, u8>>(&[0xb9, 0, 1, 1, 2]).unwrap(), BTreeMap::from([(1, 2)]));
     // More after the value, and nothing where one is wanted.
     assert_eq!(refusal::<u8>(&[0x01, 0x02]), "syntax error at byte 1: expected the end of the input, found more bytes");

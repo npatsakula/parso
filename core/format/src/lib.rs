@@ -516,18 +516,15 @@ impl<'i> Rest<'i> {
     }
 }
 
-/// A byte string a derived field is, read from the format's bytes:
-/// `Vec<u8>`, `[u8; N]`, `&[u8]`, `Cow<[u8]>`, `Box<[u8]>`, and an
-/// `Option` of one, which null is `None` of.
+/// A byte string a MessagePack extension's newtype holds, read from
+/// its data: `Vec<u8>`, `[u8; N]`, `&[u8]`, `Cow<[u8]>`, `Box<[u8]>`.
+/// Every other byte-string spelling is the format's own `Read` of it,
+/// by its type.
 #[doc(hidden)]
 pub trait FromBytes<'i>: Sized {
     /// The value from the bytes, or `None` where they are of another
     /// length than the type's.
     fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self>;
-    /// What a null is, where the type has one.
-    fn from_null() -> Option<Self> {
-        None
-    }
     /// The length the type takes, for a message.
     fn wanted() -> &'static str {
         "bytes"
@@ -573,17 +570,6 @@ impl<'i, const N: usize> FromBytes<'i> for [u8; N] {
     }
     fn wanted() -> &'static str {
         "bytes of the array's length"
-    }
-}
-impl<'i, T: FromBytes<'i>> FromBytes<'i> for Option<T> {
-    fn from_bytes(bytes: Cow<'i, [u8]>) -> Option<Self> {
-        T::from_bytes(bytes).map(Some)
-    }
-    fn from_null() -> Option<Self> {
-        Some(None)
-    }
-    fn wanted() -> &'static str {
-        T::wanted()
     }
 }
 impl ToBytes for Vec<u8> {
@@ -886,8 +872,23 @@ pub trait Read<'i, F: Format>: Sized {
     /// reads. The kinds it reads, where the type says no less: what a
     /// type writes it can itself read.
     const WRITTEN: u16 = Self::KINDS;
+    /// What a sequence of the type — a `Vec` of it, an array — is read
+    /// as, where the format has byte strings (MessagePack, CBOR,
+    /// BSON): `u8` sets it, a sequence of it the format's byte string
+    /// by its type. `None` where a sequence of the type is an array,
+    /// which every other type's is.
+    const OF_BYTES: Option<fn(&[u8]) -> Vec<Self>> = None;
 
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, parso_core::error::Error>;
+}
+
+/// The kinds of value a sequence of `T` — a `Vec`, an array, a set —
+/// is read from and written as in `F`: [`kind::BYTES`] where `T` is
+/// `u8` and the format has byte strings ([`Read::OF_BYTES`] set), the
+/// kind it is read and written as by its type; [`kind::ARRAY`] where
+/// not. What a `Vec<T>`'s [`Read::KINDS`] is.
+pub const fn seq_kinds<'i, F: Format, T: Read<'i, F>>() -> u16 {
+    if <T as Read<'i, F>>::OF_BYTES.is_some() { kind::BYTES } else { kind::ARRAY }
 }
 
 /// The kinds of value a format's reader tells apart before it reads
@@ -923,6 +924,18 @@ pub mod kind {
 )]
 pub trait Write<F: Format> {
     fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError>;
+
+    /// The bytes a sequence of the type — a slice of it, what a `Vec`
+    /// writes — is, where the format has byte strings (MessagePack,
+    /// CBOR, BSON): `u8` sets it, a sequence of it written as the
+    /// format's byte string by its type. `None` where a sequence of
+    /// the type is an array, which every other type's is.
+    fn as_bytes(_: &[Self]) -> Option<&[u8]>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 impl<'i, F: Format, T: Read<'i, F>> Read<'i, F> for Box<T> {
@@ -1074,12 +1087,24 @@ macro_rules! write_entry_points {
 #[macro_export]
 macro_rules! std_writes {
     ($fmt:ident) => {
-        $crate::std_writes!(@each $fmt, u8 u16 u32 u64 usize => |out, n| put::uint(out, n as u64));
+        $crate::std_writes!(@each $fmt, u16 u32 u64 usize => |out, n| put::uint(out, n as u64));
         $crate::std_writes!(@each $fmt, i8 i16 i32 i64 isize => |out, n| put::int(out, n as i64));
         $crate::std_writes!(@each $fmt, f32 => put::f32);
         $crate::std_writes!(@each $fmt, f64 => put::f64);
         $crate::std_writes!(@each $fmt, bool => put::bool);
         $crate::std_writes!(@each $fmt, () => |out, ()| put::null(out));
+
+        /// The byte: an integer, and a sequence of it the format's byte
+        /// string, by its type.
+        impl $crate::Write<$fmt> for u8 {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::uint(out, u64::from(*self));
+                Ok(())
+            }
+            fn as_bytes(bytes: &[Self]) -> Option<&[u8]> {
+                Some(bytes)
+            }
+        }
 
         impl $crate::Write<$fmt> for str {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
@@ -1093,12 +1118,19 @@ macro_rules! std_writes {
             }
         }
 
-        /// A slice of bytes is a byte string, as `&[u8]` is read from one;
-        /// so are a `&[u8]` and a `Cow<[u8]>`, by what it is behind them.
-        /// A `Vec<u8>` is an array of integers.
-        impl $crate::Write<$fmt> for [u8] {
+        /// A slice is an array of its items — a sequence of `u8` the
+        /// format's byte string, `as_bytes` saying the bytes a sequence
+        /// of it is — and a `Vec` is written by its slice, a `&[u8]`
+        /// and a `Cow<[u8]>` by what is behind them.
+        impl<T: $crate::Write<$fmt>> $crate::Write<$fmt> for [T] {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
-                put::bytes(out, self)
+                match T::as_bytes(self) {
+                    Some(bytes) => put::bytes(out, bytes),
+                    None => {
+                        put::array(out, self.len())?;
+                        self.iter().try_for_each(|item| item.write(out))
+                    }
+                }
             }
         }
 
@@ -1116,8 +1148,7 @@ macro_rules! std_writes {
 
         impl<T: $crate::Write<$fmt>> $crate::Write<$fmt> for Vec<T> {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
-                put::array(out, self.len())?;
-                self.iter().try_for_each(|item| item.write(out))
+                self[..].write(out)
             }
         }
 
@@ -1180,20 +1211,31 @@ macro_rules! std_writes {
 /// an `&'i str`, a function (a closure cannot return the lifetime of
 /// what it is given); `$owned` a `String`; `$borrowed` a `Cow<'i,
 /// str>`, a function too; `$is_null` whether the value ahead is the
-/// null `$null`, which `$take_null` then takes; and `$count` how the
+/// null `$null`, which `$take_null` then takes; `$count` how the
 /// array just opened is read, as its items were: `counted`, its count
 /// driving a `for` over as many; `(cap $closure)`, how many it says it
-/// holds at most, the room made for them; or `bare`, no room made.
-/// `$(#[$spare])*` is what the unit and tuple reads take, which not
-/// every format's own had.
+/// holds at most, the room made for them; or `bare`, no room made; and
+/// `$bytes` a byte string's bytes, borrowed where they stand in the
+/// input in one piece and joined where they are in chunks — a function
+/// too, which a `Vec<u8>` reads by its `OF_BYTES`, a sequence of `u8`
+/// the format's byte string by its type. `$(#[$spare])*` is what the
+/// unit and tuple reads take, which not every format's own had.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! std_reads {
     ($(#[$spare:meta])* $fmt:ident, $reader:ident, $next:ident, $integer:tt, $number:expr,
      $narrow:expr, $boolean:expr, $null:path, $word:literal, $text:expr, $owned:expr,
-     $borrowed:expr, $is_null:expr, $take_null:expr, $count:tt $(,)?) => {
+     $borrowed:expr, $is_null:expr, $take_null:expr, $count:tt, $bytes:expr $(,)?) => {
+        /// One `Vec` of the bytes, what `u8`'s `OF_BYTES` holds: a
+        /// sequence of it the format's byte string, by its type.
+        fn u8_of_bytes(bytes: &[u8]) -> Vec<u8> {
+            bytes.to_vec()
+        }
+
+        $crate::std_reads!(@int $fmt, $reader, $next, $integer, u8,
+            ::core::option::Option::Some(u8_of_bytes));
         $crate::std_reads!(@ints $fmt, $reader, $next, $integer,
-            u8 u16 u32 u64 usize u128 i8 i16 i32 i64 isize i128);
+            u16 u32 u64 usize u128 i8 i16 i32 i64 isize i128);
 
         /// A float, or an integer as the float nearest it.
         impl<'i> $crate::Read<'i, $fmt> for f64 {
@@ -1273,7 +1315,7 @@ macro_rules! std_reads {
             }
         }
 
-        $crate::std_reads!(@vec $fmt, $reader, $count);
+        $crate::std_reads!(@vec $fmt, $reader, $count, $bytes);
 
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 1: A 0);
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 2: A 0, B 1);
@@ -1281,8 +1323,17 @@ macro_rules! std_reads {
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 4: A 0, B 1, C 2, D 3);
     };
     (@ints $fmt:ident, $reader:ident, $next:ident, (arms $unsigned:path, $negative:path, $integer:ident), $($t:ty)+) => {$(
+        $crate::std_reads!(@int $fmt, $reader, $next, (arms $unsigned, $negative, $integer), $t,
+            ::core::option::Option::None);
+    )+};
+    (@ints $fmt:ident, $reader:ident, $next:ident, $integer:ident, $($t:ty)+) => {$(
+        $crate::std_reads!(@int $fmt, $reader, $next, $integer, $t,
+            ::core::option::Option::None);
+    )+};
+    (@int $fmt:ident, $reader:ident, $next:ident, (arms $unsigned:path, $negative:path, $integer:ident), $t:ty, $of_bytes:expr) => {
         impl<'i> $crate::Read<'i, $fmt> for $t {
             const KINDS: u16 = $crate::kind::INT;
+            const OF_BYTES: ::core::option::Option<fn(&[u8]) -> Vec<Self>> = $of_bytes;
             #[inline]
             fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
                 let (prod, token) = cur.$next("an integer")?;
@@ -1299,10 +1350,11 @@ macro_rules! std_reads {
                 }
             }
         }
-    )+};
-    (@ints $fmt:ident, $reader:ident, $next:ident, $integer:ident, $($t:ty)+) => {$(
+    };
+    (@int $fmt:ident, $reader:ident, $next:ident, $integer:ident, $t:ty, $of_bytes:expr) => {
         impl<'i> $crate::Read<'i, $fmt> for $t {
             const KINDS: u16 = $crate::kind::INT;
+            const OF_BYTES: ::core::option::Option<fn(&[u8]) -> Vec<Self>> = $of_bytes;
             #[inline]
             fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
                 let (prod, token) = cur.$next("an integer")?;
@@ -1315,12 +1367,15 @@ macro_rules! std_reads {
                 }
             }
         }
-    )+};
-    (@vec $fmt:ident, $reader:ident, counted) => {
+    };
+    (@vec $fmt:ident, $reader:ident, counted, $bytes:expr) => {
         impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Vec<T> {
-            const KINDS: u16 = $crate::kind::ARRAY;
+            const KINDS: u16 = $crate::seq_kinds::<'i, $fmt, T>();
             #[inline]
             fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                if let Some(of_bytes) = <T as $crate::Read<'i, $fmt>>::OF_BYTES {
+                    return ($bytes)(cur).map(|b| of_bytes(&b));
+                }
                 let len = cur.begin_array()?;
                 let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(len));
                 for _ in 0..len {
@@ -1333,11 +1388,14 @@ macro_rules! std_reads {
             }
         }
     };
-    (@vec $fmt:ident, $reader:ident, (cap $count:expr)) => {
+    (@vec $fmt:ident, $reader:ident, (cap $count:expr), $bytes:expr) => {
         impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Vec<T> {
-            const KINDS: u16 = $crate::kind::ARRAY;
+            const KINDS: u16 = $crate::seq_kinds::<'i, $fmt, T>();
             #[inline]
             fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                if let Some(of_bytes) = <T as $crate::Read<'i, $fmt>>::OF_BYTES {
+                    return ($bytes)(cur).map(|b| of_bytes(&b));
+                }
                 let mut items = cur.begin_array()?;
                 let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(($count)(&items)));
                 while cur.more(&mut items)? {
@@ -1350,11 +1408,14 @@ macro_rules! std_reads {
             }
         }
     };
-    (@vec $fmt:ident, $reader:ident, bare) => {
+    (@vec $fmt:ident, $reader:ident, bare, $bytes:expr) => {
         impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Vec<T> {
-            const KINDS: u16 = $crate::kind::ARRAY;
+            const KINDS: u16 = $crate::seq_kinds::<'i, $fmt, T>();
             #[inline]
             fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                if let Some(of_bytes) = <T as $crate::Read<'i, $fmt>>::OF_BYTES {
+                    return ($bytes)(cur).map(|b| of_bytes(&b));
+                }
                 let mut items = cur.begin_array()?;
                 let mut out = Vec::new();
                 while cur.more(&mut items)? {
@@ -1471,8 +1532,9 @@ mod tests {
 
     /// A test format for [`std_reads`]: one byte, one value. `[` and a
     /// digit open an array of that many values, a digit is an integer,
-    /// `-` is null, `t` and `f` are a boolean, and any other byte is a
-    /// string's one character.
+    /// `-` is null, `t` and `f` are a boolean, `b` is a byte string of
+    /// the digits after it, and any other byte is a string's one
+    /// character.
     struct Bytes;
 
     impl Format for Bytes {
@@ -1488,6 +1550,7 @@ mod tests {
         Null,
         Bool,
         Text,
+        Bytes,
     }
 
     /// A value's byte, by its place: the token a reader of [`Bytes`]
@@ -1521,6 +1584,7 @@ mod tests {
                 b'-' => Prod::Null,
                 b't' | b'f' => Prod::Bool,
                 b'0'..=b'9' => Prod::Int,
+                b'b' => Prod::Bytes,
                 _ => Prod::Text,
             };
             Ok((prod, Tok(self.at - 1)))
@@ -1594,6 +1658,22 @@ mod tests {
         text_of(cur).map(Cow::Borrowed)
     }
 
+    /// A byte string's bytes: the digits after the `b`, each its value,
+    /// which a `Vec<u8>` reads by its type.
+    fn bytes_of<'i>(cur: &mut Cursor<'i>) -> Result<Cow<'i, [u8]>, parso_core::error::Error> {
+        match cur.next_value("bytes")? {
+            (Prod::Bytes, _) => {
+                let mut out = Vec::new();
+                while cur.input.get(cur.at).is_some_and(|b| b.is_ascii_digit()) {
+                    out.push(cur.input[cur.at] - b'0');
+                    cur.at += 1;
+                }
+                Ok(Cow::Owned(out))
+            }
+            (_, token) => Err(cur.mismatch(token, "bytes")),
+        }
+    }
+
     crate::std_reads! {
         #[inline]
         Bytes, Cursor, next_value,
@@ -1614,6 +1694,7 @@ mod tests {
         |cur: &mut Cursor<'_>| cur.input.get(cur.at) == Some(&b'-'),
         |cur: &mut Cursor<'_>| cur.next_value("null").map(|_| ()),
         (cap |count: &usize| *count),
+        bytes_of,
     }
 
     /// One value of [`Bytes`] read as `T`.
@@ -1633,7 +1714,8 @@ mod tests {
         assert_eq!(of::<Option<u8>>("5"), Ok(Some(5)));
         assert_eq!(of::<String>("x"), Ok("x".to_owned()));
         assert_eq!(of::<Cow<str>>("x"), Ok(Cow::Borrowed("x")));
-        assert_eq!(of::<Vec<u8>>("[3123"), Ok(vec![1, 2, 3]));
+        assert_eq!(of::<Vec<u8>>("b123"), Ok(vec![1, 2, 3]));
+        assert_eq!(of::<Vec<i8>>("[3123"), Ok(vec![1, 2, 3]));
         assert_eq!(of::<(u8, u8)>("[227"), Ok((2, 7)));
         assert_eq!(of::<(u8, Option<u8>, bool)>("[39-f"), Ok((9, None, false)));
         // A value of another kind is refused, and so is a tuple's

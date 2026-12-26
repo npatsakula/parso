@@ -118,6 +118,10 @@ macro_rules! array_of {
             Vec<T>: Read<'i, F>,
         {
             const KINDS: u16 = <Vec<T> as Read<'i, F>>::KINDS;
+            /// Its write is an array of its items, references to them,
+            /// which no byte string is: not what it reads, where a
+            /// sequence of `u8` is one by its type.
+            const WRITTEN: u16 = kind::ARRAY;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 Vec::<T>::read(cur).map(|items| items.into_iter().collect())
             }
@@ -144,18 +148,20 @@ where
     Vec<T>: Read<'i, F>,
     Spanned<Vec<T>>: Read<'i, F>,
 {
-    const KINDS: u16 = kind::ARRAY;
+    const KINDS: u16 = <Vec<T> as Read<'i, F>>::KINDS;
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
         via::<F, Vec<T>, _>(cur, |items| items.try_into().map_err(|items: Vec<T>| format!("expected {N} items, found {}", items.len())))
     }
 }
 
+/// An array is written by its slice: a sequence of `u8` the format's
+/// byte string, as its `Read` is by its `Vec`.
 impl<F: Format, T, const N: usize> Write<F> for [T; N]
 where
-    for<'a> Vec<&'a T>: Write<F>,
+    [T]: Write<F>,
 {
     fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
-        self.iter().collect::<Vec<&T>>().write(out)
+        self[..].write(out)
     }
 }
 

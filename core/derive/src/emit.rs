@@ -300,43 +300,25 @@ pub fn bind(v: &Var) -> TokenStream2 {
 /// The kinds of value the field's read takes, `Read::KINDS`'s bits: any
 /// value, where the field is read another way — its `as` adapter, `from`
 /// or `try_from`, or skipped in this direction alone by its place, its
-/// value read and dropped. A field the format reads as its byte string
-/// takes the bytes kind, an `Option` of one a null too.
+/// value read and dropped.
 pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
     if f.placed() || f.adapted().is_some() || f.from.is_some() {
         return quote! { #kind::ANY };
-    }
-    if f.bytes {
-        return bytes_kinds(&kind, f);
     }
     quote! { <#ty as #read>::KINDS }
 }
 
 /// The kinds of value the field's write makes, `Read::WRITTEN`'s bits:
 /// any value, where the field is written another way — its `as`
-/// adapter, `from`, `try_from` or `into`. A field the format writes as
-/// its byte string makes the bytes kind, an `Option` of one a null
-/// too. A field skipped for reading alone is written as any other.
+/// adapter, `from`, `try_from` or `into`. A field skipped for reading
+/// alone is written as any other.
 pub fn field_written(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
     if f.adapted().is_some() || f.from.is_some() || f.into.is_some() {
         return quote! { #kind::ANY };
     }
-    if f.bytes {
-        return bytes_kinds(&kind, f);
-    }
     quote! { <#ty as #read>::WRITTEN }
-}
-
-/// The kinds of a field the format reads and writes as its own byte
-/// string, `null` where an `Option` of one reads a null as `None` and
-/// writes it.
-fn bytes_kinds(kind: &TokenStream2, f: &Field) -> TokenStream2 {
-    match f.optional() {
-        true => quote! { #kind::BYTES | #kind::NULL },
-        false => quote! { #kind::BYTES },
-    }
 }
 
 /// The kinds of value a shape is read from, one variant of an untagged
