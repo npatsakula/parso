@@ -357,7 +357,12 @@ fn main() {
         if !docs.is_empty() {
             let all = [(format!("nix, {} files", docs.len()), docs.iter().map(|(_, doc)| doc.as_str()).collect::<Vec<_>>())];
             rows("nix", &lexer, &handle, &|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &all, passes, mode);
-            parts("nix", &handle, [&|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &|doc| usize::from(nix::grammar::ast::parse(doc).is_ok())], &all, passes, mode);
+            parts("nix", &handle, [&|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &|doc| {
+                // The emitted scanner and the emitted walk, as JSON's column is.
+                let (scan, _) = token::structural_open(doc).unwrap();
+                let mut tape = Vec::new();
+                nix::grammar::parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+            }], &all, passes, mode);
         }
     }
 }

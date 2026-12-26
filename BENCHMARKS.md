@@ -3790,6 +3790,65 @@ the walk, its code moved by the two lines only as the linker lays it out; rows o
 `serde_json`, `rmp` and `ciborium`, which no line here touches, moved past their
 spreads by as much in the same runs.
 
+## The emitted walk is printed from the IR (2026-11-16, M4 Max, parso-plan-lab)
+
+The direct-coded `parse_kinds` of a grammar's expansion, a `match` a state, is printed
+from `ParseIr`, the cells a handle walks and the Cranelift back end compiles, where it
+was printed from the LR plan: a shift and a goto write the rules of one symbol that
+follow of themselves and land past them, so such a rule is a store and no step. The
+tape is the walk's own while it walks, taken from the vector it is handed and put
+back, so its length and room are not read back through the caller's reference at each
+push. The tapes of what is taken and the errors of what is refused are as they were;
+what a refused walk leaves in the tape is not held to be what it was, a folded rule
+being written before the token after it is asked; no caller reads it.
+Bin `accel`, the emitted walk alone, its figure less the emitted scanner's, a byte of
+the document; instructions the least of 3 passes, cycles on a performance core of 5,
+on a machine with other work; the compiled walk beside:
+
+| document | instructions before | folded | and the tape its own | compiled | cycles before | after | compiled |
+|---|---|---|---|---|---|---|---|
+| `apache_builds.json` | 6.73 | 6.12 | 5.82 | 3.80 | 0.95 | 0.82 | 0.40 |
+| `canada.json` | 12.81 | 11.42 | 10.86 | 7.11 | 1.67 | 1.34 | 0.73 |
+| `citm_catalog.json` | 5.45 | 5.23 | 4.98 | 3.16 | 0.76 | 0.72 | 0.36 |
+| `github_events.json` | 4.85 | 4.42 | 4.21 | 2.77 | 0.71 | 0.65 | 0.33 |
+| `marine_ik.json` | 17.64 | 15.37 | 14.57 | 9.68 | 2.49 | 1.96 | 0.99 |
+| `mesh.json` | 18.46 | 15.64 | 14.81 | 9.99 | 2.51 | 1.89 | 1.00 |
+| `numbers.json` | 11.75 | 9.89 | 9.35 | 6.33 | 1.62 | 1.19 | 0.64 |
+| `random.json` | 11.75 | 10.70 | 10.17 | 6.52 | 1.66 | 1.40 | 0.68 |
+| `twitter.json` | 5.90 | 5.39 | 5.13 | 3.26 | 0.88 | 0.75 | 0.37 |
+| `twitterescaped.json` | 6.63 | 6.06 | 5.77 | 3.66 | 0.99 | 0.85 | 0.42 |
+| `update-center.json` | 8.07 | 7.38 | 7.02 | 4.47 | 1.20 | 1.04 | 0.51 |
+| nixpkgs, 34,232 files | 8.14 | | 7.12 | 9.27 | 2.30 | 2.14 | 1.89 |
+
+Instructions are down by 9% to 20% on the fourteen JSON documents and 12.5% on Nix,
+whose column in `accel` is now the emitted scanner and walk as JSON's is, where it was
+the whole parse to a tree. The compiled walk is still at 0.65 of the emitted walk's
+instructions on JSON and about a half of its cycles; on Nix the emitted walk is under
+the compiled one's instructions and over its cycles.
+
+`ab.py 66b3aa5 . --bin tree`, MB/s, median and best of four layouts beside the base's
+spread: the stage `tape` `mesh.json` 1,009 to 1,147, +13.7%, `numbers.json` +12.8%,
+`canada.json` +11.9%, `github_events.json` +6.0%, `random.json` +5.7%, `twitter.json`
++5.2%, `citm_catalog.json` +1.5% inside its 3.5%; the stage `fold`, which walks and
+then folds, +3.6% to +8.8% on six and +0.4% on `citm_catalog.json`; no row slower past
+its spread. `--bin typed`: one row was slower past its spread, `rpm_primary.xml`
+`grammar`, 108 to 105, -3.2% where the layouts stand 1.9% apart; its instructions a
+byte are 216.77 to 215.17, and run again it is -1.8% inside a spread of 6.8%, with
+`events` of the same document, which no line here touches, moving as much, so it is
+taken for the machine's other work.
+
+Two things were tried and are not kept. One `match` of the state and the column
+together, a state being where its row starts, for one jump a step where there were
+two: 11.97 instructions on `canada.json` for the 11.42 of the fold alone, and
+the lab's `accel` built in 61 s for 34. The token read only as one is taken, kept in a
+variable: the same instructions to the hundredth, the compiler having done it.
+
+What it costs: parso-nix builds in 30.1 s where it built in 26.6, the least of two
+each, its library 12,061,344 bytes for 11,993,736, and its expansion 3,426,680 bytes
+for 3,264,629, a goto's arm having the rules after it. `MAX_DIRECT_STATES` is as it
+was. Not done: the tabled form, which no grammar of the repository takes, walks its
+own rows as before and folds nothing; the errors are said from those rows by both.
+
 ## A handle's lexer compiled by Cranelift (2026-11-16, M4 Max, parso-plan-lab)
 
 The lexer of the IR plan's back end: `parso-jit-cranelift` compiles a `LexIr` as it

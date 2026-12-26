@@ -4,6 +4,7 @@
 //! the reference tier. The tables are written out as data beside it, for
 //! what an error says and for a grammar of too many states to be code.
 
+use parso_core::ir_walk::{Cell, Landing, ParseIr};
 use parso_core::lr::{Action, ExpectedTerm, Lr};
 use parso_core::tape::RuleSym;
 use proc_macro2::TokenStream as TokenStream2;
@@ -35,7 +36,20 @@ pub(super) fn direct_lr(
     if states >= 0x8000 || plan.rules() >= 0x7FFF || plan.cols() >= 255 {
         return None;
     }
+    // What the `match` of the states is printed from: the IR a handle
+    // walks and a JIT compiles, a shift and a goto with the rules of one
+    // symbol that follow of themselves.
+    let ir = ParseIr::of(lr)?;
     let goto_fn = |nt: usize| format_ident!("__parso_goto_{}", nt);
+    // The rules written on the way to a landing, each ending where the
+    // walk is, and the state it ends in.
+    let landed = |landing: Landing<'_>| -> TokenStream2 {
+        let (rules, next) = (landing.rules, landing.state as u16);
+        quote! {
+            #(tape.push(#runtime::tape::Reduction { rule: #rules, end: pos as u32 });)*
+            #next
+        }
+    };
     let kind_const = |col: usize| format_ident!("__PARSO_KIND_{}", col);
     // Kinds are named through the parent's scope, and only here: a glob
     // import inside `parse_kinds` would let a consumer's own `fn kinds`
@@ -61,30 +75,33 @@ pub(super) fn direct_lr(
         let id = rule as u16;
         let n = plan.rule_len(rule);
         let goto = goto_fn(plan.rule_lhs(rule));
+        // The stack is the states under the one the walk is in.
         let pop = if n == 0 {
-            quote! { let top = state; }
+            quote! {
+                stack.push(state);
+                let top = state;
+            }
         } else {
             quote! {
                 let at = stack.len() - #n;
                 let top = stack[at];
-                stack.truncate(at);
+                stack.truncate(at + 1);
             }
         };
         quote! {
             tape.push(#runtime::tape::Reduction { rule: #id, end: pos as u32 });
             #pop
-            stack.push(top);
-            state = #goto(top);
+            state = #goto(top, pos, tape);
         }
     };
 
     let state_arms = (0..states).map(|s| {
         let sid = s as u16;
-        // One arm an action: a state reduces by one rule on many tokens.
-        let mut by_action: Vec<(Action, Vec<TokenStream2>)> = Vec::new();
+        // One arm a step: a state reduces by one rule on many tokens.
+        let mut by_cell: Vec<(Cell<'_>, Vec<TokenStream2>)> = Vec::new();
         for c in 0..plan.cols() {
-            let action = plan.action(s, c);
-            if action == Action::Error {
+            let cell = ir.cell(s, c);
+            if cell == Cell::Refuse {
                 continue;
             }
             let pat = if matches!(plan.term(c), ExpectedTerm::Eof) {
@@ -93,33 +110,33 @@ pub(super) fn direct_lr(
                 let k = kind_const(c);
                 quote! { ::core::option::Option::Some(#k) }
             };
-            match by_action.iter_mut().find(|(a, _)| *a == action) {
+            match by_cell.iter_mut().find(|(a, _)| *a == cell) {
                 Some((_, pats)) => pats.push(pat),
-                None => by_action.push((action, vec![pat])),
+                None => by_cell.push((cell, vec![pat])),
             }
         }
-        let arms = by_action.into_iter().map(|(action, pats)| match action {
-            Action::Error => unreachable!("an error is no arm"),
-            Action::Shift(next) => {
-                let next = next as u16;
+        let arms = by_cell.into_iter().map(|(cell, pats)| match cell {
+            Cell::Refuse => unreachable!("a refusal is no arm"),
+            Cell::Shift(landing) => {
+                let land = landed(landing);
                 quote! {
                     #(#pats)|* => {
                         stack.push(state);
-                        state = #next;
                         pos += 1;
+                        state = { #land };
                     }
                 }
             }
-            Action::Reduce(r) => {
-                let code = reduce(r as usize);
+            Cell::Reduce { rule, .. } => {
+                let code = reduce(rule as usize);
                 quote! { #(#pats)|* => { #code } }
             }
-            Action::Accept => quote! { #(#pats)|* => return ::core::result::Result::Ok(()), },
+            Cell::Accept => quote! { #(#pats)|* => break 'walk ::core::result::Result::Ok(()), },
         });
         quote! {
             #sid => match kind {
                 #(#arms)*
-                _ => return ::core::result::Result::Err(__parso_error(kinds, pos)),
+                _ => break 'walk ::core::result::Result::Err(__parso_error(kinds, pos)),
             },
         }
     });
@@ -131,15 +148,15 @@ pub(super) fn direct_lr(
     let goto_fns = (0..plan.nonterminals()).map(|nt| {
         let name = goto_fn(nt);
         let arms = (0..states).filter_map(|s| {
-            plan.goto(s, nt).map(|next| {
-                let (s, next) = (s as u16, next as u16);
-                quote! { #s => #next, }
+            ir.goto(s, nt).map(|landing| {
+                let (s, land) = (s as u16, landed(landing));
+                quote! { #s => { #land } }
             })
         });
         quote! {
             #inline
-            #[allow(dead_code)]
-            fn #name(top: u16) -> u16 {
+            #[allow(dead_code, unused_variables)]
+            fn #name(top: u16, pos: usize, tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>) -> u16 {
                 match top {
                     #(#arms)*
                     _ => ::core::unreachable!("goto exists for reachable reduction"),
@@ -363,14 +380,21 @@ pub(super) fn direct_lr(
             let mut stack: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(64);
             let mut state: u16 = #initial;
             let mut pos = 0usize;
-            loop {
+            // The tape is the walk's own while it walks, its length and
+            // its room in the walk's hands and not behind the caller's.
+            let out = tape;
+            let mut own = ::core::mem::take(out);
+            let tape = &mut own;
+            let walked = 'walk: loop {
                 let kind = kinds.get(pos).copied();
                 #[allow(unreachable_patterns)]
                 match state {
                     #(#state_arms)*
                     _ => ::core::unreachable!("states are closed under the tables"),
                 }
-            }
+            };
+            *out = own;
+            walked
         }
         }
     };
