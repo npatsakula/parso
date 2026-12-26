@@ -38,13 +38,14 @@
 //! header the scanner is one table by that byte; otherwise it is the
 //! headers' automaton, its tables written out. Nothing is built at run time.
 
-use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Lit, LitInt, Token};
 
-use parso_core::counted::{Count, CountFrom, CountedCtorError, CountedLexer, Form, Then, Written};
-use parso_core::re::Re;
+use crate::Spans;
+use parso_core::counted::{Count, CountFrom, Then, Written};
+use parso_dsl::bytes::{Action, Bytes, End, Form, Let, LoweredForm, Token};
 
 /// Whether the macro's input is `[pub] bytes Name { … }`.
 pub(crate) fn is_byte_lexer(input: &TokenStream2) -> bool {
@@ -56,112 +57,8 @@ pub(crate) fn is_byte_lexer(input: &TokenStream2) -> bool {
     })
 }
 
-thread_local! {
-    /// `let name = …;`: the parts named so far in the lexer being parsed.
-    static NAMED: std::cell::RefCell<Vec<(String, Bytes)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// A regular expression over bytes, as written.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Bytes {
-    /// One of these ranges, or with `true` none of them.
-    Class(Vec<(u8, u8)>, bool),
-    Text(Vec<u8>),
-    Any,
-    Concat(Vec<Bytes>),
-    Alt(Vec<Bytes>),
-    Star(Box<Bytes>),
-    Plus(Box<Bytes>),
-    Opt(Box<Bytes>),
-    Times(Box<Bytes>, usize),
-    /// From none to that many.
-    Upto(Box<Bytes>, usize),
-}
-
-impl Bytes {
-    fn re(&self) -> Re<u8> {
-        match self {
-            Bytes::Class(ranges, negated) => {
-                let members = ranges.iter().flat_map(|&(lo, hi)| lo..=hi);
-                if *negated { Re::not_set(members) } else { Re::set(members) }
-            }
-            Bytes::Text(text) => Re::string(text.iter().copied()),
-            Bytes::Any => Re::any(),
-            Bytes::Concat(parts) => Re::concat_all(parts.iter().map(Bytes::re)),
-            Bytes::Alt(parts) => Re::union_all(parts.iter().map(Bytes::re)),
-            Bytes::Star(inner) => inner.re().star(),
-            Bytes::Plus(inner) => inner.re().plus(),
-            Bytes::Opt(inner) => inner.re().opt(),
-            Bytes::Times(inner, n) => inner.re().repeat(*n, *n),
-            Bytes::Upto(inner, n) => inner.re().repeat(0, *n),
-        }
-    }
-
-    /// The same expression built at run time.
-    fn tokens(&self, re: &TokenStream2) -> TokenStream2 {
-        let all = |parts: &[Bytes]| parts.iter().map(|p| p.tokens(re)).collect::<Vec<_>>();
-        match self {
-            Bytes::Class(ranges, negated) => {
-                let (lo, hi): (Vec<u8>, Vec<u8>) = ranges.iter().copied().unzip();
-                let members = quote! { [#((#lo, #hi)),*].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi) };
-                if *negated { quote! { #re::not_set(#members) } } else { quote! { #re::set(#members) } }
-            }
-            Bytes::Text(text) => quote! { #re::string([#(#text),*]) },
-            Bytes::Any => quote! { #re::any() },
-            Bytes::Concat(parts) => {
-                let parts = all(parts);
-                quote! { #re::concat_all([#(#parts),*]) }
-            }
-            Bytes::Alt(parts) => {
-                let parts = all(parts);
-                quote! { #re::union_all([#(#parts),*]) }
-            }
-            Bytes::Star(inner) => {
-                let inner = inner.tokens(re);
-                quote! { #inner.star() }
-            }
-            Bytes::Plus(inner) => {
-                let inner = inner.tokens(re);
-                quote! { #inner.plus() }
-            }
-            Bytes::Opt(inner) => {
-                let inner = inner.tokens(re);
-                quote! { #inner.opt() }
-            }
-            Bytes::Times(inner, n) => {
-                let inner = inner.tokens(re);
-                quote! { #inner.repeat(#n, #n) }
-            }
-            Bytes::Upto(inner, n) => {
-                let inner = inner.tokens(re);
-                quote! { #inner.repeat(0, #n) }
-            }
-        }
-    }
-
-    /// The bytes, if the expression is one string of them.
-    fn literal(&self) -> Option<Vec<u8>> {
-        match self {
-            Bytes::Text(text) => Some(text.clone()),
-            Bytes::Class(ranges, false) => match ranges[..] {
-                [(lo, hi)] if lo == hi => Some(vec![lo]),
-                _ => None,
-            },
-            Bytes::Concat(parts) => {
-                let mut out = Vec::new();
-                for part in parts {
-                    out.extend(part.literal()?);
-                }
-                Some(out)
-            }
-            _ => None,
-        }
-    }
-}
-
-/// One form of a token: `header [bytes(…) | items(…)]`.
+/// One form of a token: `header [bytes(…) | items(…)]`, as lowered.
 pub(crate) struct FormInput {
-    pub(crate) span: Span,
     pub(crate) header: Bytes,
     pub(crate) then: Then,
 }
@@ -177,7 +74,55 @@ pub(crate) struct ByteLexerInput {
     /// `top Doc = …;`: the token that stands outside every container,
     /// by its place among `tokens`, where it has no forms.
     pub(crate) top: Option<(usize, FormInput)>,
+    /// What all of the above was read off: the lexer as `parso-dsl`
+    /// lowers it, which the checks are run on.
+    lowered: parso_dsl::bytes::Lowered,
+    spans: Spans,
 }
+
+/// The same expression built at run time.
+fn header_tokens(bytes: &Bytes, re: &TokenStream2) -> TokenStream2 {
+    let all = |parts: &[Bytes]| parts.iter().map(|p| header_tokens(p, re)).collect::<Vec<_>>();
+    match bytes {
+        Bytes::Class(ranges, negated) => {
+            let (lo, hi): (Vec<u8>, Vec<u8>) = ranges.iter().copied().unzip();
+            let members = quote! { [#((#lo, #hi)),*].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi) };
+            if *negated { quote! { #re::not_set(#members) } } else { quote! { #re::set(#members) } }
+        }
+        Bytes::Text(text) => quote! { #re::string([#(#text),*]) },
+        Bytes::Any => quote! { #re::any() },
+        Bytes::Concat(parts) => {
+            let parts = all(parts);
+            quote! { #re::concat_all([#(#parts),*]) }
+        }
+        Bytes::Alt(parts) => {
+            let parts = all(parts);
+            quote! { #re::union_all([#(#parts),*]) }
+        }
+        Bytes::Star(inner) => {
+            let inner = header_tokens(inner, re);
+            quote! { #inner.star() }
+        }
+        Bytes::Plus(inner) => {
+            let inner = header_tokens(inner, re);
+            quote! { #inner.plus() }
+        }
+        Bytes::Opt(inner) => {
+            let inner = header_tokens(inner, re);
+            quote! { #inner.opt() }
+        }
+        Bytes::Times(inner, n) => {
+            let inner = header_tokens(inner, re);
+            quote! { #inner.repeat(#n, #n) }
+        }
+        Bytes::Upto(inner, n) => {
+            let inner = header_tokens(inner, re);
+            quote! { #inner.repeat(0, #n) }
+        }
+        Bytes::Named(name) => unreachable!("`{name}` in a lowered expression"),
+    }
+}
+
 
 fn byte(input: ParseStream) -> syn::Result<u8> {
     match input.parse::<Lit>()? {
@@ -187,119 +132,10 @@ fn byte(input: ParseStream) -> syn::Result<u8> {
     }
 }
 
-fn atom(input: ParseStream) -> syn::Result<Bytes> {
-    if input.peek(syn::token::Paren) {
-        let inner;
-        syn::parenthesized!(inner in input);
-        let expr = alternatives(&inner)?;
-        if !inner.is_empty() {
-            return Err(inner.error("unexpected input in the group"));
-        }
-        return Ok(expr);
-    }
-    if input.peek(syn::token::Bracket) {
-        let inner;
-        syn::bracketed!(inner in input);
-        let negated = inner.parse::<Option<Token![^]>>()?.is_some();
-        let mut ranges = Vec::new();
-        while !inner.is_empty() {
-            let lo = byte(&inner)?;
-            let hi = if inner.peek(Token![..=]) {
-                let dots = inner.parse::<Token![..=]>()?;
-                let hi = byte(&inner)?;
-                if hi < lo {
-                    return Err(syn::Error::new(dots.spans[0], "the range is empty"));
-                }
-                hi
-            } else {
-                lo
-            };
-            ranges.push((lo, hi));
-        }
-        if ranges.is_empty() {
-            return Err(syn::Error::new(inner.span(), "the class is empty"));
-        }
-        return Ok(Bytes::Class(ranges, negated));
-    }
-    if input.peek(Ident) {
-        let word: Ident = input.parse()?;
-        if word == "any" {
-            return Ok(Bytes::Any);
-        }
-        let named = NAMED.with(|named| named.borrow().iter().find(|(name, _)| word == name).map(|(_, part)| part.clone()));
-        return named.ok_or_else(|| {
-            syn::Error::new(
-                word.span(),
-                format!(
-                    "expected bytes, found `{word}`: a byte lexer's tokens are `0xC0`, `b\"text\"`, `[0x00..=0x7F]`, `any` \
-                     and a part named on a line before this one, `let {word} = …;`"
-                ),
-            )
-        });
-    }
-    match input.parse::<Lit>()? {
-        Lit::Byte(b) => Ok(Bytes::Text(vec![b.value()])),
-        Lit::ByteStr(s) if !s.value().is_empty() => Ok(Bytes::Text(s.value())),
-        Lit::Int(n) => {
-            let b = n.base10_parse::<u8>().map_err(|_| syn::Error::new(n.span(), "a byte is 0 to 255"))?;
-            Ok(Bytes::Text(vec![b]))
-        }
-        other => Err(syn::Error::new(
-            other.span(),
-            "expected bytes: `0xC0`, `b'a'`, `b\"text\"`, a class in `[…]` or `any`; text in quotes is a char lexer's",
-        )),
-    }
-}
-
-fn postfixed(input: ParseStream) -> syn::Result<Bytes> {
-    let mut expr = atom(input)?;
-    loop {
-        if input.parse::<Option<Token![*]>>()?.is_some() {
-            expr = Bytes::Star(Box::new(expr));
-        } else if input.parse::<Option<Token![+]>>()?.is_some() {
-            expr = Bytes::Plus(Box::new(expr));
-        } else if input.parse::<Option<Token![?]>>()?.is_some() {
-            expr = Bytes::Opt(Box::new(expr));
-        } else if input.peek(syn::token::Brace) {
-            let inner;
-            syn::braced!(inner in input);
-            // `{n}` is that many, `{..n}` any number up to it.
-            let upto = inner.parse::<Option<Token![..]>>()?.is_some();
-            let n: LitInt = inner.parse()?;
-            expr = match upto {
-                true => Bytes::Upto(Box::new(expr), n.base10_parse()?),
-                false => Bytes::Times(Box::new(expr), n.base10_parse()?),
-            };
-        } else {
-            return Ok(expr);
-        }
-    }
-}
-
 fn is_action(input: ParseStream) -> bool {
     let fork = input.fork();
     matches!(fork.parse::<Ident>(), Ok(word) if word == "bytes" || word == "items" || word == "extent")
         && fork.peek(syn::token::Paren)
-}
-
-fn sequence(input: ParseStream) -> syn::Result<Bytes> {
-    let mut parts = Vec::new();
-    while !input.is_empty() && !input.peek(Token![|]) && !input.peek(Token![;]) && !is_action(input) {
-        parts.push(postfixed(input)?);
-    }
-    match parts.len() {
-        0 => Err(input.error("expected bytes")),
-        1 => Ok(parts.remove(0)),
-        _ => Ok(Bytes::Concat(parts)),
-    }
-}
-
-fn alternatives(input: ParseStream) -> syn::Result<Bytes> {
-    let mut parts = vec![sequence(input)?];
-    while input.parse::<Option<Token![|]>>()?.is_some() {
-        parts.push(sequence(input)?);
-    }
-    Ok(if parts.len() == 1 { parts.remove(0) } else { Bytes::Alt(parts) })
 }
 
 /// `[k *] source [+ k]` or `[k *] source - k`, the source being
@@ -393,61 +229,154 @@ fn count(input: ParseStream) -> syn::Result<(Count, bool)> {
     Ok((Count { from, times: times.unwrap_or(1), plus }, add))
 }
 
-fn form(input: ParseStream) -> syn::Result<FormInput> {
-    let span = input.span();
-    // A header may be its count's field and nothing before it.
-    let mut header = if is_action(input) { Bytes::Concat(Vec::new()) } else { sequence(input)? };
-    let mut then = Then::Plain;
-    if is_action(input) {
-        let word: Ident = input.parse()?;
-        let inner;
-        syn::parenthesized!(inner in input);
-        if inner.peek(Token![..]) {
-            let dots = inner.parse::<Token![..]>()?;
-            if word != "items" || !inner.is_empty() {
-                return Err(syn::Error::new(dots.spans[0], "`items(..)` is items up to the end token's own bytes; nothing else is uncounted"));
+/// What reading a byte lexer keeps as it goes: the spans, and what
+/// `let` has named so far.
+#[derive(Default)]
+struct ByteParser {
+    spans: Spans,
+    lets: Vec<Let>,
+}
+
+impl ByteParser {
+    fn atom(&self, input: ParseStream) -> syn::Result<Bytes> {
+        if input.peek(syn::token::Paren) {
+            let inner;
+            syn::parenthesized!(inner in input);
+            let expr = self.alternatives(&inner)?;
+            if !inner.is_empty() {
+                return Err(inner.error("unexpected input in the group"));
             }
-            return Ok(FormInput { span, header, then: Then::OPEN });
+            return Ok(expr);
         }
-        let (count, add) = count(&inner)?;
-        if !inner.is_empty() {
-            return Err(inner.error("unexpected input after the count"));
-        }
-        // A field is the bytes the header ends with, and so is a varint.
-        let field = match count.from.written() {
-            _ if !add => None,
-            Written::Tag(_) => None,
-            Written::Big(width) | Written::Little(width) => {
-                Some(Bytes::Times(Box::new(Bytes::Any), usize::from(width)))
+        if input.peek(syn::token::Bracket) {
+            let inner;
+            syn::bracketed!(inner in input);
+            let negated = inner.parse::<Option<Token![^]>>()?.is_some();
+            let mut ranges = Vec::new();
+            while !inner.is_empty() {
+                let lo = byte(&inner)?;
+                let hi = if inner.peek(Token![..=]) {
+                    let dots = inner.parse::<Token![..=]>()?;
+                    let hi = byte(&inner)?;
+                    if hi < lo {
+                        return Err(syn::Error::new(dots.spans[0], "the range is empty"));
+                    }
+                    hi
+                } else {
+                    lo
+                };
+                ranges.push((lo, hi));
             }
-            // At most ten bytes, the last with no high bit.
-            Written::Varint => Some(Bytes::Concat(vec![
-                Bytes::Upto(Box::new(Bytes::Class(vec![(0x80, 0xFF)], false)), 9),
-                Bytes::Class(vec![(0x00, 0x7F)], false),
-            ])),
-        };
-        if let Some(field) = field {
-            header = match header {
-                Bytes::Concat(mut parts) => {
-                    parts.push(field);
-                    Bytes::Concat(parts)
+            if ranges.is_empty() {
+                return Err(syn::Error::new(inner.span(), "the class is empty"));
+            }
+            return Ok(Bytes::Class(ranges, negated));
+        }
+        if input.peek(Ident) {
+            let word: Ident = input.parse()?;
+            if word == "any" {
+                return Ok(Bytes::Any);
+            }
+            // The name is kept: what it stands for is put in its place
+            // where the lexer is lowered.
+            if !self.lets.iter().any(|named| word == named.name) {
+                return Err(syn::Error::new(word.span(), parso_dsl::bytes::unnamed(&word.to_string())));
+            }
+            return Ok(Bytes::Named(word.to_string()));
+        }
+        match input.parse::<Lit>()? {
+            Lit::Byte(b) => Ok(Bytes::Text(vec![b.value()])),
+            Lit::ByteStr(s) if !s.value().is_empty() => Ok(Bytes::Text(s.value())),
+            Lit::Int(n) => {
+                let b = n.base10_parse::<u8>().map_err(|_| syn::Error::new(n.span(), "a byte is 0 to 255"))?;
+                Ok(Bytes::Text(vec![b]))
+            }
+            other => Err(syn::Error::new(
+                other.span(),
+                "expected bytes: `0xC0`, `b'a'`, `b\"text\"`, a class in `[…]` or `any`; text in quotes is a char lexer's",
+            )),
+        }
+    }
+
+    fn postfixed(&self, input: ParseStream) -> syn::Result<Bytes> {
+        let mut expr = self.atom(input)?;
+        loop {
+            if input.parse::<Option<Token![*]>>()?.is_some() {
+                expr = Bytes::Star(Box::new(expr));
+            } else if input.parse::<Option<Token![+]>>()?.is_some() {
+                expr = Bytes::Plus(Box::new(expr));
+            } else if input.parse::<Option<Token![?]>>()?.is_some() {
+                expr = Bytes::Opt(Box::new(expr));
+            } else if input.peek(syn::token::Brace) {
+                let inner;
+                syn::braced!(inner in input);
+                // `{n}` is that many, `{..n}` any number up to it.
+                let upto = inner.parse::<Option<Token![..]>>()?.is_some();
+                let n: LitInt = inner.parse()?;
+                expr = match upto {
+                    true => Bytes::Upto(Box::new(expr), n.base10_parse()?),
+                    false => Bytes::Times(Box::new(expr), n.base10_parse()?),
+                };
+            } else {
+                return Ok(expr);
+            }
+        }
+    }
+
+    fn sequence(&self, input: ParseStream) -> syn::Result<Bytes> {
+        let mut parts = Vec::new();
+        while !input.is_empty() && !input.peek(Token![|]) && !input.peek(Token![;]) && !is_action(input) {
+            parts.push(self.postfixed(input)?);
+        }
+        match parts.len() {
+            0 => Err(input.error("expected bytes")),
+            1 => Ok(parts.remove(0)),
+            _ => Ok(Bytes::Concat(parts)),
+        }
+    }
+
+    fn alternatives(&self, input: ParseStream) -> syn::Result<Bytes> {
+        let mut parts = vec![self.sequence(input)?];
+        while input.parse::<Option<Token![|]>>()?.is_some() {
+            parts.push(self.sequence(input)?);
+        }
+        Ok(if parts.len() == 1 { parts.remove(0) } else { Bytes::Alt(parts) })
+    }
+
+    fn form(&mut self, input: ParseStream) -> syn::Result<Form> {
+        let pos = self.spans.at(input.span());
+        // A header may be its count's field and nothing before it.
+        let header = if is_action(input) { Bytes::Concat(Vec::new()) } else { self.sequence(input)? };
+        let (mut action, mut action_pos) = (Action::Plain, pos);
+        if is_action(input) {
+            let word: Ident = input.parse()?;
+            action_pos = self.spans.at(word.span());
+            let inner;
+            syn::parenthesized!(inner in input);
+            if inner.peek(Token![..]) {
+                let dots = inner.parse::<Token![..]>()?;
+                if word != "items" || !inner.is_empty() {
+                    return Err(syn::Error::new(dots.spans[0], "`items(..)` is items up to the end token's own bytes; nothing else is uncounted"));
                 }
-                one => Bytes::Concat(vec![one, field]),
+                return Ok(Form { pos, header, action: Action::Open, action_pos });
+            }
+            let (count, add) = count(&inner)?;
+            if !inner.is_empty() {
+                return Err(inner.error("unexpected input after the count"));
+            }
+            // `last` is said of a field: a tag is in the header as it is.
+            let last = !add && !matches!(count.from.written(), Written::Tag(_));
+            action = match word.to_string().as_str() {
+                "bytes" => Action::Bytes(count, last),
+                "items" => Action::Items(count, last),
+                _ => Action::Extent(count, last),
             };
         }
-        then = match word.to_string().as_str() {
-            "bytes" => Then::Bytes(count),
-            "items" => Then::Items(count),
-            _ if count.times != 1 => {
-                return Err(syn::Error::new(word.span(), "a length in bytes is not multiplied"));
-            }
-            _ if count == (Count { from: CountFrom::Tag(0), times: 1, plus: 0 }) => {
-                return Err(syn::Error::new(word.span(), "a container of no bytes holds nothing"));
-            }
-            _ => Then::extent(count),
-        };
+        let form = Form { pos, header, action, action_pos };
+        // What a form is refused for is said here, where it is read.
+        form.lowered(&self.lets).map_err(|e| self.spans.error(&e))?;
+        Ok(form)
     }
-    Ok(FormInput { span, header, then })
 }
 
 impl Parse for ByteLexerInput {
@@ -458,36 +387,32 @@ impl Parse for ByteLexerInput {
         let name: Ident = input.parse()?;
         let content;
         syn::braced!(content in input);
-        let mut tokens: Vec<(Ident, Vec<FormInput>)> = Vec::new();
-        let mut end: Option<Ident> = None;
-        let mut close: Option<FormInput> = None;
-        let mut top: Option<(usize, FormInput)> = None;
-        NAMED.with(|named| named.borrow_mut().clear());
+        let mut cx = ByteParser::default();
+        let mut tokens: Vec<Token> = Vec::new();
+        let mut end: Option<End> = None;
+        let mut top = false;
         while !content.is_empty() {
             // `let name = …;`: a part of a token and no token.
             if content.parse::<Option<Token![let]>>()?.is_some() {
                 let named: Ident = content.parse()?;
                 content.parse::<Token![=]>()?;
-                let part = alternatives(&content)?;
+                let bytes = cx.alternatives(&content)?;
                 content.parse::<Token![;]>()?;
-                let twice = NAMED.with(|parts| {
-                    let mut parts = parts.borrow_mut();
-                    let twice = parts.iter().any(|(name, _)| named == name);
-                    parts.push((named.to_string(), part));
-                    twice
-                });
-                if twice || named == "any" {
-                    return Err(syn::Error::new(named.span(), format!("`{named}` is named twice")));
+                if named == "any" || cx.lets.iter().any(|before| named == before.name) {
+                    return Err(syn::Error::new(named.span(), parso_dsl::bytes::named_twice(&named.to_string())));
                 }
+                let pos = cx.spans.at(named.span());
+                cx.lets.push(Let { name: named.to_string(), pos, bytes });
                 continue;
             }
             let ident: Ident = content.parse()?;
-            let taken = |name: &Ident| tokens.iter().any(|(n, _)| n == name) || end.as_ref() == Some(name);
+            let taken = |name: &Ident| tokens.iter().any(|t| name == &t.name) || end.as_ref().is_some_and(|end| name == &end.name);
             if ident == "end" && content.peek(Ident) {
                 let named: Ident = content.parse()?;
+                let mut close = None;
                 if content.parse::<Option<Token![=]>>()?.is_some() {
-                    let span = content.span();
-                    close = Some(FormInput { span, header: sequence(&content)?, then: Then::CLOSE });
+                    let pos = cx.spans.at(content.span());
+                    close = Some((pos, cx.sequence(&content)?));
                 }
                 content.parse::<Token![;]>()?;
                 if end.is_some() {
@@ -496,28 +421,28 @@ impl Parse for ByteLexerInput {
                 if taken(&named) {
                     return Err(syn::Error::new(named.span(), "duplicate token name"));
                 }
-                end = Some(named);
+                end = Some(End { name: named.to_string(), pos: cx.spans.at(named.span()), close });
                 continue;
             }
             if ident == "top" && content.peek(Ident) {
                 let named: Ident = content.parse()?;
                 content.parse::<Token![=]>()?;
-                let form = form(&content)?;
+                let form = cx.form(&content)?;
                 content.parse::<Token![;]>()?;
-                if top.is_some() {
+                if top {
                     return Err(syn::Error::new(ident.span(), "the top token is declared twice"));
                 }
                 if taken(&named) {
                     return Err(syn::Error::new(named.span(), "duplicate token name"));
                 }
-                if form.then.as_extent().is_none() {
+                if !matches!(form.action, Action::Extent(..)) {
                     return Err(syn::Error::new(
-                        form.span,
+                        cx.spans.span(form.pos),
                         "the top token is a container that says its length in bytes: `top Doc = extent(u32le - 4);`",
                     ));
                 }
-                top = Some((tokens.len(), form));
-                tokens.push((named, Vec::new()));
+                top = true;
+                tokens.push(Token { name: named.to_string(), pos: cx.spans.at(named.span()), forms: vec![form], top: true });
                 continue;
             }
             if ident == "ws" || ident == "mode" {
@@ -530,42 +455,27 @@ impl Parse for ByteLexerInput {
                 return Err(syn::Error::new(ident.span(), "duplicate token name"));
             }
             content.parse::<Token![=]>()?;
-            let mut forms = vec![form(&content)?];
+            let mut forms = vec![cx.form(&content)?];
             while content.parse::<Option<Token![|]>>()?.is_some() {
-                forms.push(form(&content)?);
+                forms.push(cx.form(&content)?);
             }
             content.parse::<Token![;]>()?;
-            tokens.push((ident, forms));
+            tokens.push(Token { name: ident.to_string(), pos: cx.spans.at(ident.span()), forms, top: false });
         }
-        if tokens.iter().all(|(_, forms)| forms.is_empty()) {
-            return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
-        }
-        let has = |then: fn(&Then) -> bool| {
-            tokens.iter().flat_map(|(_, forms)| forms).chain(top.iter().map(|(_, form)| form)).find(|f| then(&f.then))
-        };
-        let uncounted = has(|then| *then == Then::OPEN);
-        match (has(|then| matches!(then, Then::Items(_))), &end) {
-            (Some(form), None) => {
-                return Err(syn::Error::new(
-                    form.span,
-                    "a container closes with an end token: name it with `end End;`",
-                ));
-            }
-            (None, Some(end)) => {
-                return Err(syn::Error::new(end.span(), "no token has `items(…)` or `extent(…)`, so nothing ends"));
-            }
-            _ => {}
-        }
-        match (uncounted, &close) {
-            (Some(form), None) => Err(syn::Error::new(
-                form.span,
-                "`items(..)` runs to the end token's own bytes: say them, `end End = 0xFF;`",
-            )),
-            (None, Some(close)) => {
-                Err(syn::Error::new(close.span, "no token has `items(..)`, so the end token is no bytes"))
-            }
-            _ => Ok(ByteLexerInput { vis, name, tokens, end, close, top }),
-        }
+        let ByteParser { mut spans, lets } = cx;
+        let model = parso_dsl::bytes::Lexer { name: name.to_string(), pos: spans.at(name.span()), lets, tokens, end };
+        let lowered = model.lower().map_err(|e| spans.error(&e))?;
+        let form = |form: &LoweredForm| FormInput { header: form.header.clone(), then: form.then };
+        Ok(ByteLexerInput {
+            vis,
+            name,
+            tokens: lowered.tokens.iter().map(|t| (spans.ident(&t.name, t.pos), t.forms.iter().map(form).collect())).collect(),
+            end: lowered.end.as_ref().map(|(name, pos)| spans.ident(name, *pos)),
+            close: lowered.close.as_ref().map(form),
+            top: lowered.top.as_ref().map(|(kind, top)| (*kind, form(top))),
+            lowered,
+            spans,
+        })
     }
 }
 
@@ -578,43 +488,6 @@ fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &FormInput)> {
         .flat_map(|(kind, (_, forms))| forms.iter().map(move |form| (kind, form)))
         .chain(parsed.close.iter().map(|form| (parsed.tokens.len(), form)))
         .collect()
-}
-
-/// A refusal of the counted lexer's checks, by the tokens' names and
-/// under the later form of the two.
-fn ctor_error(e: &CountedCtorError, parsed: &ByteLexerInput) -> syn::Error {
-    use CountedCtorError as E;
-    // The top form is said as the form one past the last.
-    let mut forms = forms(parsed);
-    forms.extend(parsed.top.iter().map(|(kind, form)| (*kind, form)));
-    let name = |form: usize| match parsed.tokens.get(forms[form].0) {
-        Some((name, _)) => name,
-        None => parsed.end.as_ref().expect("a form past the tokens is the end's"),
-    };
-    if *e == E::TopIsNoContainer {
-        let (_, form) = parsed.top.as_ref().expect("an error of the top form");
-        return syn::Error::new(form.span, format!("the lexer fails construction: {e}"));
-    }
-    let (at, what) = match *e {
-        E::Nullable(i) => (i, format!("token `{}` can be no bytes at all", name(i))),
-        E::Overlapping(i, j) if forms[i].0 == forms[j].0 => {
-            (j, format!("two forms of `{}` match the same bytes", name(i)))
-        }
-        E::Overlapping(i, j) => (j, format!("tokens `{}` and `{}` both match some bytes", name(i), name(j))),
-        E::NotPrefixFree(i, j) => (
-            i.max(j),
-            format!(
-                "a `{}` can be the start of a `{}`, and nothing stands between a byte lexer's tokens, \
-                 so where the first ends would depend on what follows it",
-                name(i),
-                name(j)
-            ),
-        ),
-        E::FieldOutsideHeader(i) | E::UnknownKind(i) | E::NothingCloses(i) => (i, e.to_string()),
-        E::TopIsNoContainer => unreachable!("said above"),
-        E::ZeroTimes(i) => (i, format!("a count of `{}` is multiplied by zero", name(i))),
-    };
-    syn::Error::new(forms[at].1.span, format!("the lexer fails construction: {what}"))
 }
 
 fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
@@ -644,22 +517,10 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
 
 pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStream2 {
     let ByteLexerInput { vis, name, tokens, end, top, .. } = &parsed;
-    if tokens.len() > 253 {
-        return syn::Error::new(name.span(), "a byte lexer declares at most 253 tokens: a kind is a byte, and 255 is none")
-            .to_compile_error();
-    }
     let listed = forms(&parsed);
-    let checked = CountedLexer::new(
-        tokens.len(),
-        listed.iter().map(|&(kind, form)| Form { kind, header: form.header.re(), then: form.then }).collect(),
-    );
-    let checked = checked.and_then(|lexer| match top {
-        Some((kind, form)) => lexer.with_top(Form { kind: *kind, header: form.header.re(), then: form.then }),
-        None => Ok(lexer),
-    });
-    let lexer = match checked {
+    let lexer = match parsed.lowered.checked() {
         Ok(lexer) => lexer,
-        Err(e) => return ctor_error(&e, &parsed).to_compile_error(),
+        Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
 
     let module = Ident::new(&name.to_string().to_lowercase(), name.span());
@@ -698,7 +559,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     let end_spelling = quote! { #(#end_spelling)* };
 
     let form_kinds: Vec<usize> = listed.iter().map(|(kind, _)| *kind).collect();
-    let form_headers: Vec<TokenStream2> = listed.iter().map(|(_, form)| form.header.tokens(&re)).collect();
+    let form_headers: Vec<TokenStream2> = listed.iter().map(|(_, form)| header_tokens(&form.header, &re)).collect();
     let form_thens: Vec<TokenStream2> = listed.iter().map(|(_, form)| then_tokens(form.then, &counted)).collect();
 
     // The scanner: a table where a first byte settles a header, the
@@ -710,7 +571,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         Then::Plain => false,
     });
     let with_top = top.as_ref().map(|(kind, form)| {
-        let (header, then) = (form.header.tokens(&re), then_tokens(form.then, &counted));
+        let (header, then) = (header_tokens(&form.header, &re), then_tokens(form.then, &counted));
         quote! { .and_then(|lexer| lexer.with_top(#counted::Form { kind: #kind, header: #header, then: #then })) }
     });
 
