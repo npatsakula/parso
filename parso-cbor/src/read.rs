@@ -95,16 +95,34 @@ impl<'i> Read<'i, Cbor> for f64 {
 #[inline(never)]
 fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Error> {
     match integer(cur, &prod, token) {
-        Some(n) => Ok(n as f64),
+        // An integer past 2^53 has no f64 of its own; it is refused, not
+        // read as a neighbour.
+        Some(n) if n as f64 as i128 == n => Ok(n as f64),
+        Some(n) => Err(Error::at(token.start(), format!("{n} is not exactly an f64"))),
         None => Err(cur.unexpected(token, "a number")),
     }
 }
 
+/// A float or an integer that an `f32` holds exactly; one it would
+/// round, or take to infinity, is refused, as an integer is that does
+/// not fit.
 impl<'i> Read<'i, Cbor> for f32 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        f64::read(cur).map(|f| f as f32)
+        let at = cur.pos();
+        let wide = f64::read(cur)?;
+        let narrow = wide as f32;
+        if f64::from(narrow) == wide || wide.is_nan() {
+            Ok(narrow)
+        } else {
+            Err(not_f32(at, wide))
+        }
     }
+}
+
+#[cold]
+fn not_f32(at: usize, wide: f64) -> Error {
+    Error::at(at, format!("{wide} is not exactly an f32"))
 }
 
 impl<'i> Read<'i, Cbor> for bool {
@@ -208,18 +226,27 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
     }
 }
 
-/// A later pair of the same key replaces an earlier one.
+/// A key the map has twice is refused, as the format says a map with
+/// one is not valid.
 impl<'i, K: Read<'i, Cbor> + Ord, V: Read<'i, Cbor>> Read<'i, Cbor> for BTreeMap<K, V> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut out = BTreeMap::new();
         let mut pairs = cur.begin_map()?;
         while cur.more(&mut pairs)? {
+            let at = cur.pos();
             let key = K::read(cur)?;
-            out.insert(key, V::read(cur)?);
+            if out.insert(key, V::read(cur)?).is_some() {
+                return Err(twice(at));
+            }
         }
         Ok(out)
     }
+}
+
+#[cold]
+fn twice(at: usize) -> Error {
+    Error::at(at, "the map has this key twice")
 }
 
 impl<'i, K, V, S> Read<'i, Cbor> for HashMap<K, V, S>
@@ -234,8 +261,11 @@ where
         let room = cur.lexer().room_for(pairs.count().unwrap_or(0));
         let mut out = HashMap::with_capacity_and_hasher(room, S::default());
         while cur.more(&mut pairs)? {
+            let at = cur.pos();
             let key = K::read(cur)?;
-            out.insert(key, V::read(cur)?);
+            if out.insert(key, V::read(cur)?).is_some() {
+                return Err(twice(at));
+            }
         }
         Ok(out)
     }

@@ -476,6 +476,16 @@ fn a_number_that_does_not_fit_is_refused_with_the_number() {
     assert_eq!(read::<f64>(&[0xf9, 0x3e, 0x00]).unwrap(), 1.5);
     assert_eq!(read::<f32>(&[0xfa, 0x3f, 0xc0, 0, 0]).unwrap(), 1.5);
     assert_eq!(read::<f64>(&[0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]).unwrap(), 1.5);
+    // A number an `f32` would round is refused, not truncated, and so
+    // is an integer past 2^53 into an `f64`; one held exactly reads.
+    assert_eq!(read::<f32>(&[0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0]).unwrap(), 1.5);
+    assert_eq!(refusal::<f32>(&[0xfb, 0x3f, 0xb9, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a]), "syntax error at byte 0: 0.1 is not exactly an f32");
+    assert!(refusal::<f32>(&[0xfb, 0x7f, 0xef, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).ends_with("is not exactly an f32"));
+    assert_eq!(refusal::<f32>(&[0x1a, 0x01, 0, 0, 1]), "syntax error at byte 0: 16777217 is not exactly an f32");
+    assert!(read::<f32>(&[0xf9, 0x7e, 0x00]).unwrap().is_nan());
+    assert_eq!(read::<f64>(&[0x1b, 0, 0x20, 0, 0, 0, 0, 0, 0]).unwrap(), 9007199254740992.0);
+    assert_eq!(refusal::<f64>(&[0x1b, 0, 0x20, 0, 0, 0, 0, 0, 1]), "syntax error at byte 0: 9007199254740993 is not exactly an f64");
+    assert_eq!(refusal::<f64>(&[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]), "syntax error at byte 0: 18446744073709551615 is not exactly an f64");
 }
 
 #[test]
@@ -606,9 +616,10 @@ fn the_traps() {
     // A tuple is an array of its length, no shorter and no longer.
     assert_eq!(read::<(u8, bool)>(&[0x82, 1, 0xf5]).unwrap(), (1, true));
     assert_eq!(refusal::<(u8, bool)>(&[0x81, 1]), "syntax error at byte 0: expected an array of 2, found one of 1");
-    // A later pair of a key replaces an earlier; `Value` keeps both.
+    // A key a map has twice is refused, at the later; `Value` keeps both.
     let twice = [0xa2, 1, 2, 1, 3];
-    assert_eq!(read::<BTreeMap<u8, u8>>(&twice).unwrap(), BTreeMap::from([(1, 3)]));
+    assert_eq!(refusal::<BTreeMap<u8, u8>>(&twice), "syntax error at byte 3: the map has this key twice");
+    assert_eq!(refusal::<HashMap<u8, u8>>(&twice), "syntax error at byte 3: the map has this key twice");
     assert_eq!(
         read::<Value<'_>>(&twice).unwrap(),
         Value::Map(vec![(Value::Int(1), Value::Int(2)), (Value::Int(1), Value::Int(3))])
