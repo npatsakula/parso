@@ -72,6 +72,7 @@ mod derive_model;
 mod derive_msgpack;
 mod derive_read_json;
 mod derive_read_xml;
+mod derive_scan;
 mod derive_write_json;
 
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
@@ -112,6 +113,23 @@ pub fn derive_read_msgpack(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(WriteMsgpack, attributes(field, rename_all, array))]
 pub fn derive_write_msgpack(input: TokenStream) -> TokenStream {
     with_skeleton(stub::Derive::WriteMsgpack, input, derive_msgpack::expand_write)
+}
+
+/// `#[derive(Scan)]`: a record, a line of fields, read by the pattern
+/// in `#[scan("{ip} - {user} [{time}] {status}")]` on the type. A field
+/// that is text is ended by what follows it; any other type ends itself
+/// and is a `Scan`; what would let a record be read two ways is refused
+/// where the type is compiled (attribute syntax in `derive_scan.rs`).
+#[proc_macro_derive(Scan, attributes(scan))]
+pub fn derive_scan(input: TokenStream) -> TokenStream {
+    derive_scan::expand_scan(input.into()).into()
+}
+
+/// `#[derive(Print)]`: a record written by the pattern `#[derive(Scan)]`
+/// reads it by, a space of the pattern as one space.
+#[proc_macro_derive(Print, attributes(scan))]
+pub fn derive_print(input: TokenStream) -> TokenStream {
+    derive_scan::expand_print(input.into()).into()
 }
 
 /// A derive, and beside its error the trait implemented by a body never

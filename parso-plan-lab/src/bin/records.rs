@@ -1,7 +1,8 @@
-//! `parso_core::record` against `regex` captures on generated logs: MB/s,
-//! instructions a byte and cycles a byte on performance cores, the best of
-//! the passes. Each pair reads the same fields, converts the same ones, and
-//! is held to the same sum first.
+//! `parso_core::record` on generated logs against `regex` captures, and on
+//! the access log against `split_once` by hand, `nom` and `combine` too:
+//! MB/s, instructions a byte and cycles a byte on performance cores, the
+//! best of the passes. Each reads the same fields, converts the same ones,
+//! and is held to the same sum first.
 //!
 //! `records [LINES] [PASSES]`
 
@@ -31,6 +32,114 @@ fn row(name: &str, stage: &str, bytes: usize, passes: usize, mut run: impl FnMut
     let cycles = if cycles == u64::MAX { "     E".to_string() } else { format!("{:6.2}", per(cycles)) };
     println!("{name:10}{stage:10}{:8.0} MB/s {:7.2} in/B {cycles} cy/B", bytes as f64 / best / 1e6, per(ins));
     sum
+}
+
+/// The access log read three other ways, each into the fields `Access`
+/// has and as one would write it: no control is tuned.
+mod controls {
+    use std::net::Ipv4Addr;
+
+    pub struct Access<'a> {
+        pub ip: Ipv4Addr,
+        pub user: &'a str,
+        pub time: &'a str,
+        pub method: &'a str,
+        pub path: &'a [u8],
+        pub proto: &'a str,
+        pub status: u16,
+        pub bytes: Option<u64>,
+        pub referer: &'a str,
+        pub agent: &'a str,
+    }
+
+    /// `split_once`, a field at a time. It takes one space where the
+    /// record takes one or more, and checks nothing it doesn't convert.
+    pub fn by_hand(line: &str) -> Option<Access<'_>> {
+        let (ip, rest) = line.split_once(" - ")?;
+        let (user, rest) = rest.split_once(" [")?;
+        let (time, rest) = rest.split_once("] \"")?;
+        let (method, rest) = rest.split_once(' ')?;
+        let (path, rest) = rest.split_once(' ')?;
+        let (proto, rest) = rest.split_once("\" ")?;
+        let (status, rest) = rest.split_once(' ')?;
+        let (bytes, rest) = rest.split_once(" \"")?;
+        let (referer, rest) = rest.split_once("\" \"")?;
+        let agent = rest.strip_suffix('"')?;
+        Some(Access {
+            ip: ip.parse().ok()?,
+            user,
+            time,
+            method,
+            path: path.as_bytes(),
+            proto,
+            status: status.parse().ok()?,
+            bytes: match bytes {
+                "-" => None,
+                bytes => Some(bytes.parse().ok()?),
+            },
+            referer,
+            agent,
+        })
+    }
+
+    pub fn nom(input: &[u8]) -> nom::IResult<&[u8], Access<'_>> {
+        use nom::branch::alt;
+        use nom::bytes::complete::{tag, take_till, take_till1};
+        use nom::character::complete::{digit1, line_ending, space1};
+        use nom::combinator::{map, map_res};
+        use nom::sequence::{delimited, preceded, terminated};
+        use std::str::from_utf8;
+
+        let word = |i| map_res(take_till1(|b| b == b' ' || b == b'\n'), from_utf8)(i);
+        let quoted = |i| map_res(terminated(take_till(|b| b == b'"' || b == b'\n'), tag("\"")), from_utf8)(i);
+        let (i, ip) = map_res(word, str::parse)(input)?;
+        let (i, user) = preceded(delimited(space1, tag("-"), space1), word)(i)?;
+        let (i, time) = preceded(space1, delimited(tag("["), map_res(take_till(|b| b == b']'), from_utf8), tag("]")))(i)?;
+        let (i, method) = preceded(preceded(space1, tag("\"")), word)(i)?;
+        let (i, path) = preceded(space1, take_till1(|b| b == b' '))(i)?;
+        let (i, proto) = preceded(space1, quoted)(i)?;
+        let (i, status) = preceded(space1, map_res(map_res(digit1, from_utf8), str::parse))(i)?;
+        let (i, bytes) =
+            preceded(space1, alt((map(tag("-"), |_| None), map(map_res(map_res(digit1, from_utf8), str::parse), Some))))(i)?;
+        let (i, referer) = preceded(preceded(space1, tag("\"")), quoted)(i)?;
+        let (i, agent) = preceded(preceded(space1, tag("\"")), quoted)(i)?;
+        let (i, _) = line_ending(i)?;
+        Ok((i, Access { ip, user, time, method, path, proto, status, bytes, referer, agent }))
+    }
+
+    pub fn combine(input: &[u8]) -> Result<(Access<'_>, &[u8]), combine::error::UnexpectedParse> {
+        use combine::error::UnexpectedParse;
+        use combine::parser::byte::byte;
+        use combine::parser::range::{take_while, take_while1};
+        use combine::Parser;
+
+        fn utf8(bytes: &[u8]) -> Result<&str, UnexpectedParse> {
+            std::str::from_utf8(bytes).map_err(|_| UnexpectedParse::Unexpected)
+        }
+        fn parsed<T: std::str::FromStr>(bytes: &[u8]) -> Result<T, UnexpectedParse> {
+            utf8(bytes)?.parse().map_err(|_| UnexpectedParse::Unexpected)
+        }
+        let space = || take_while1(|b: u8| b == b' ' || b == b'\t');
+        let word = || take_while1(|b: u8| b != b' ' && b != b'\n');
+        let digits = || take_while1(|b: u8| b.is_ascii_digit());
+        let quoted = || take_while(|b: u8| b != b'"' && b != b'\n').skip(byte(b'"')).and_then(utf8);
+        let head = (
+            word().and_then(parsed::<Ipv4Addr>),
+            space().with(byte(b'-')).with(space()).with(word().and_then(utf8)),
+            space().with(byte(b'[')).with(take_while(|b: u8| b != b']')).skip(byte(b']')).and_then(utf8),
+            space().with(byte(b'"')).with(word().and_then(utf8)),
+            space().with(word()),
+        );
+        let tail = (
+            space().with(quoted()),
+            space().with(digits().and_then(parsed::<u16>)),
+            space().with(byte(b'-').map(|_| None).or(digits().and_then(parsed::<u64>).map(Some))),
+            space().with(byte(b'"')).with(quoted()),
+            space().with(byte(b'"')).with(quoted()).skip(byte(b'\n')),
+        );
+        let (((ip, user, time, method, path), (proto, status, bytes, referer, agent)), rest) = (head, tail).parse(input)?;
+        Ok((Access { ip, user, time, method, path, proto, status, bytes, referer, agent }, rest))
+    }
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -66,6 +175,38 @@ fn main() {
         sum
     });
     assert_eq!(ours, theirs, "access: the two read different things");
+    let theirs = row("access", "by hand", log.len(), passes, || {
+        let mut sum = 0u64;
+        for line in text(black_box(log.as_bytes())).lines() {
+            let a = controls::by_hand(line).unwrap();
+            black_box((a.user, a.time, a.method, a.proto, a.referer));
+            sum += u64::from(a.status) + a.bytes.unwrap_or(0) + u64::from(u32::from(a.ip)) + (a.agent.len() + a.path.len()) as u64;
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "access: by hand reads something else");
+    let theirs = row("access", "nom", log.len(), passes, || {
+        let (mut sum, mut input) = (0u64, black_box(log.as_bytes()));
+        while !input.is_empty() {
+            let (rest, a) = controls::nom(input).unwrap();
+            input = rest;
+            black_box((a.user, a.time, a.method, a.proto, a.referer));
+            sum += u64::from(a.status) + a.bytes.unwrap_or(0) + u64::from(u32::from(a.ip)) + (a.agent.len() + a.path.len()) as u64;
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "access: nom reads something else");
+    let theirs = row("access", "combine", log.len(), passes, || {
+        let (mut sum, mut input) = (0u64, black_box(log.as_bytes()));
+        while !input.is_empty() {
+            let (a, rest) = controls::combine(input).unwrap();
+            input = rest;
+            black_box((a.user, a.time, a.method, a.proto, a.referer));
+            sum += u64::from(a.status) + a.bytes.unwrap_or(0) + u64::from(u32::from(a.ip)) + (a.agent.len() + a.path.len()) as u64;
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "access: combine reads something else");
 
     let log = make.syslog(lines);
     let ours = row("syslog", "record", log.len(), passes, || {

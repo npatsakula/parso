@@ -145,3 +145,21 @@ pub fn frames_kinds(input: &[u8]) -> Vec<u8> {
     let _ = (frames::K_Nil, frames::Frames::Text, frames::Frames::End);
     frames::lex(input).map(|s| s.kinds).unwrap_or_default()
 }
+
+// A record by its pattern: what the two derives emit names `parso::record`.
+#[derive(parso::record::Scan, parso::record::Print, Debug, PartialEq)]
+#[scan("{name}={count}")]
+pub struct Count<'a> {
+    pub name: &'a str,
+    pub count: u32,
+}
+
+#[test]
+fn a_derived_record_reads_and_writes() {
+    use parso::record::Print as _;
+    let count: Count = parso::record::scan(b"lines=42").unwrap();
+    assert_eq!(count, Count { name: "lines", count: 42 });
+    let mut out = Vec::new();
+    count.print(&mut out);
+    assert_eq!(out, b"lines=42");
+}

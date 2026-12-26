@@ -33,12 +33,21 @@
 //! A record is itself a [`Scan`], so records nest, and [`Records`]
 //! reads a buffer of them one at a time, keeping nothing: a file
 //! mapped into memory is read as it lies.
+//!
+//! Nobody writes a record's `Scan` by hand: `#[derive(Scan)]` writes it
+//! from a pattern, with the assertions, and `#[derive(Print)]` the
+//! writer. The facade's `parso::record` has them and their examples.
 
 use crate::lex::ByteSet;
 use crate::syntax::SyntaxError;
 use std::marker::PhantomData;
 
 /// A value that knows where it ends.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no `Scan`: nothing says where one ends",
+    label = "a field of a type that can't be read by itself",
+    note = "implement `Scan` for it, derive it, or have what follows the field end it: `#[scan(with = path)]`, `path` a function of the field's text"
+)]
 pub trait Scan<'i>: Sized {
     /// The bytes one can begin with.
     const FIRST: ByteSet;
@@ -50,9 +59,46 @@ pub trait Scan<'i>: Sized {
     /// Reads one at `at` and moves `at` past it. On an error `at` is
     /// where it was.
     fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError>;
+}
 
-    /// Writes it as it is read.
+/// A value written as it is read: what a record's [`Scan`] takes back.
+/// Apart from `Scan`, so that a field made by a function of its bytes
+/// asks for no writer where nothing is written.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is no `Print`: nothing says how one is written",
+    note = "implement `Print` for it, or don't derive `Print` for the record that holds it"
+)]
+pub trait Print {
+    /// Appends it to `out`.
     fn print(&self, out: &mut Vec<u8>);
+}
+
+impl<T: Print + ?Sized> Print for &T {
+    #[inline]
+    fn print(&self, out: &mut Vec<u8>) {
+        (**self).print(out)
+    }
+}
+
+impl Print for str {
+    #[inline]
+    fn print(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.as_bytes())
+    }
+}
+
+impl Print for [u8] {
+    #[inline]
+    fn print(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self)
+    }
+}
+
+impl Print for String {
+    #[inline]
+    fn print(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.as_bytes())
+    }
 }
 
 /// A space in a record's pattern: one or more of these.
@@ -185,34 +231,33 @@ pub fn rest<'i>(input: &'i [u8], at: &mut usize) -> &'i [u8] {
 
 /// A field's bytes as text. `offset` is where they stand, for the error.
 #[inline(always)]
-pub fn text<'i>(bytes: &'i [u8], input: &'i [u8], name: &str) -> Result<&'i str, SyntaxError> {
+pub fn text<'i>(bytes: &'i [u8], offset: usize, name: &str) -> Result<&'i str, SyntaxError> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Ok(text),
-        Err(e) => Err(not_text(bytes, input, e.valid_up_to(), name)),
+        Err(e) => Err(not_text(offset + e.valid_up_to(), name)),
     }
 }
 
 #[cold]
-fn not_text(bytes: &[u8], input: &[u8], bad: usize, name: &str) -> SyntaxError {
-    let offset = bytes.as_ptr() as usize - input.as_ptr() as usize + bad;
+fn not_text(offset: usize, name: &str) -> SyntaxError {
     SyntaxError { offset, message: format!("bytes that are not UTF-8 in `{name}`") }
 }
 
 /// A field's bytes, handed to a parser of all of them: `with` is
 /// `str::parse`, a `read` of another format, a grammar's `parse`. Its
-/// error is placed where the field stands.
+/// error is placed at `offset`, where the field stands.
 #[inline(always)]
 pub fn with<'i, T, E: std::fmt::Display>(
     bytes: &'i [u8],
-    input: &'i [u8],
+    offset: usize,
     name: &str,
     with: impl FnOnce(&'i str) -> Result<T, E>,
 ) -> Result<T, SyntaxError> {
-    let text = text(bytes, input, name)?;
-    with(text).map_err(|e| {
-        let offset = bytes.as_ptr() as usize - input.as_ptr() as usize;
-        SyntaxError { offset, message: format!("{e} in `{name}`") }
-    })
+    let text = text(bytes, offset, name)?;
+    match with(text) {
+        Ok(value) => Ok(value),
+        Err(e) => Err(SyntaxError { offset, message: format!("{e} in `{name}`") }),
+    }
 }
 
 /// A field that is `T` or the literal `none`: `-` for a size not known.
@@ -256,7 +301,9 @@ macro_rules! unsigned {
                 *at = i;
                 Ok(n)
             }
+        }
 
+        impl Print for $t {
             fn print(&self, out: &mut Vec<u8>) {
                 out.extend_from_slice(self.to_string().as_bytes());
             }
@@ -264,6 +311,18 @@ macro_rules! unsigned {
     )*};
 }
 unsigned!(u8, u16, u32, u64, usize);
+
+macro_rules! floats {
+    ($($t:ty),*) => {$(
+        /// As `Display` writes one, which reads back to the same value.
+        impl Print for $t {
+            fn print(&self, out: &mut Vec<u8>) {
+                out.extend_from_slice(self.to_string().as_bytes());
+            }
+        }
+    )*};
+}
+floats!(f32, f64);
 
 #[cold]
 fn too_large(offset: usize, ty: &str) -> SyntaxError {
@@ -298,7 +357,9 @@ macro_rules! signed {
                     None => Err(too_large(from, stringify!($t))),
                 }
             }
+        }
 
+        impl Print for $t {
             fn print(&self, out: &mut Vec<u8>) {
                 out.extend_from_slice(self.to_string().as_bytes());
             }
@@ -329,7 +390,9 @@ impl Scan<'_> for std::net::Ipv4Addr {
         *at = i;
         Ok(std::net::Ipv4Addr::from(parts))
     }
+}
 
+impl Print for std::net::Ipv4Addr {
     fn print(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self.to_string().as_bytes());
     }

@@ -7,12 +7,14 @@
 //! is JSON.
 
 use parso_core::lex::ByteSet;
-use parso_core::record::{self as r, apart, first_of, Scan, SPACE};
+use parso_core::record::{self as r, apart, Print, Scan, SPACE};
+use parso_macros::{Print, Scan};
 use parso_core::syntax::SyntaxError;
 use std::net::Ipv4Addr;
 
-/// `{ip} - {user} [{time}] "{method} {path} {proto}" {status} {bytes} "{referer}" "{agent}"`
-#[derive(Debug, PartialEq)]
+/// A web server's combined access log.
+#[derive(Scan, Print, Debug, PartialEq)]
+#[scan("{ip} - {user} [{time}] \"{method} {path} {proto}\" {status} {bytes} \"{referer}\" \"{agent}\"", what = "an access record")]
 pub struct Access<'a> {
     pub ip: Ipv4Addr,
     pub user: &'a str,
@@ -22,83 +24,14 @@ pub struct Access<'a> {
     pub proto: &'a str,
     pub status: u16,
     /// `-` where the server didn't say.
+    #[scan(none = "-")]
     pub bytes: Option<u64>,
     pub referer: &'a str,
     pub agent: &'a str,
 }
 
-// What follows each field that ends itself can't be more of it.
-const _: () = assert!(apart(<Ipv4Addr as Scan>::CONTINUE, SPACE), "`ip` can run into what follows it");
-const _: () = assert!(apart(<u16 as Scan>::CONTINUE, SPACE), "`status` can run into what follows it");
-const _: () = assert!(apart(<u64 as Scan>::CONTINUE, SPACE), "`bytes` can run into what follows it");
-const _: () = assert!(apart(<u64 as Scan>::FIRST, first_of(b"-")), "`bytes` can't be told from its `none`");
-
-impl<'i> Scan<'i> for Access<'i> {
-    const FIRST: ByteSet = <Ipv4Addr as Scan>::FIRST;
-    const CONTINUE: ByteSet = ByteSet::empty();
-    const WHAT: &'static str = "an access record";
-
-    #[inline]
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let mut p = *at;
-        let ip = r::field(input, &mut p, "ip")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"-")?;
-        r::space(input, &mut p)?;
-        let user = r::text(r::word(input, &mut p, "user")?, input, "user")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"[")?;
-        let time = r::text(r::until(input, &mut p, b"]")?, input, "time")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"\"")?;
-        let method = r::text(r::word(input, &mut p, "method")?, input, "method")?;
-        r::space(input, &mut p)?;
-        let path = r::word(input, &mut p, "path")?;
-        r::space(input, &mut p)?;
-        let proto = r::text(r::until(input, &mut p, b"\"")?, input, "proto")?;
-        r::space(input, &mut p)?;
-        let status = r::field(input, &mut p, "status")?;
-        r::space(input, &mut p)?;
-        let bytes = r::or_none(input, &mut p, b"-", "bytes")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"\"")?;
-        let referer = r::text(r::until(input, &mut p, b"\"")?, input, "referer")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"\"")?;
-        let agent = r::text(r::until(input, &mut p, b"\"")?, input, "agent")?;
-        *at = p;
-        Ok(Access { ip, user, time, method, path, proto, status, bytes, referer, agent })
-    }
-
-    fn print(&self, out: &mut Vec<u8>) {
-        self.ip.print(out);
-        out.extend_from_slice(b" - ");
-        out.extend_from_slice(self.user.as_bytes());
-        out.extend_from_slice(b" [");
-        out.extend_from_slice(self.time.as_bytes());
-        out.extend_from_slice(b"] \"");
-        out.extend_from_slice(self.method.as_bytes());
-        out.push(b' ');
-        out.extend_from_slice(self.path);
-        out.push(b' ');
-        out.extend_from_slice(self.proto.as_bytes());
-        out.extend_from_slice(b"\" ");
-        self.status.print(out);
-        out.push(b' ');
-        match &self.bytes {
-            Some(bytes) => bytes.print(out),
-            None => out.push(b'-'),
-        }
-        out.extend_from_slice(b" \"");
-        out.extend_from_slice(self.referer.as_bytes());
-        out.extend_from_slice(b"\" \"");
-        out.extend_from_slice(self.agent.as_bytes());
-        out.push(b'"');
-    }
-}
-
-/// `{month} {day} {time} {host} {process}[{pid}]: {message}`
-#[derive(Debug, PartialEq)]
+#[derive(Scan, Print, Debug, PartialEq)]
+#[scan("{month} {day} {time} {host} {process}[{pid}]: {message}")]
 pub struct Syslog<'a> {
     pub month: &'a str,
     pub day: u8,
@@ -107,42 +40,6 @@ pub struct Syslog<'a> {
     pub process: &'a str,
     pub pid: u32,
     pub message: &'a str,
-}
-
-const _: () = assert!(apart(<u8 as Scan>::CONTINUE, SPACE), "`day` can run into what follows it");
-const _: () = assert!(apart(<u32 as Scan>::CONTINUE, first_of(b"]:")), "`pid` can run into what follows it");
-
-impl<'i> Scan<'i> for Syslog<'i> {
-    const FIRST: ByteSet = ByteSet::full();
-    const CONTINUE: ByteSet = ByteSet::full();
-    const WHAT: &'static str = "a syslog record";
-
-    #[inline]
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let mut p = *at;
-        let month = r::text(r::word(input, &mut p, "month")?, input, "month")?;
-        r::space(input, &mut p)?;
-        let day = r::field(input, &mut p, "day")?;
-        r::space(input, &mut p)?;
-        let time = r::text(r::word(input, &mut p, "time")?, input, "time")?;
-        r::space(input, &mut p)?;
-        let host = r::text(r::word(input, &mut p, "host")?, input, "host")?;
-        r::space(input, &mut p)?;
-        let process = r::text(r::until(input, &mut p, b"[")?, input, "process")?;
-        let pid = r::field(input, &mut p, "pid")?;
-        r::literal(input, &mut p, b"]:")?;
-        r::space(input, &mut p)?;
-        let message = r::text(r::rest(input, &mut p), input, "message")?;
-        *at = p;
-        Ok(Syslog { month, day, time, host, process, pid, message })
-    }
-
-    fn print(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(
-            format!("{} {} {} {} {}[{}]: {}", self.month, self.day, self.time, self.host, self.process, self.pid, self.message)
-                .as_bytes(),
-        );
-    }
 }
 
 /// A keyword, one of four.
@@ -174,7 +71,9 @@ impl Scan<'_> for Level {
         *at += len;
         Ok(level)
     }
+}
 
+impl Print for Level {
     fn print(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(match self {
             Level::Debug => b"DEBUG",
@@ -203,20 +102,20 @@ impl<'i> App<'i> {
     #[inline]
     fn entry(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
         let mut p = *at;
-        let date = r::text(r::word(input, &mut p, "date")?, input, "date")?;
+        let date = { let from = p; r::text(r::word(input, &mut p, "date")?, from, "date") }?;
         r::space(input, &mut p)?;
-        let time = r::text(r::word(input, &mut p, "time")?, input, "time")?;
+        let time = { let from = p; r::text(r::word(input, &mut p, "time")?, from, "time") }?;
         r::space(input, &mut p)?;
         let level = r::field(input, &mut p, "level")?;
         r::space(input, &mut p)?;
         r::literal(input, &mut p, b"[")?;
-        let thread = r::text(r::until(input, &mut p, b"]")?, input, "thread")?;
+        let thread = { let from = p; r::text(r::until(input, &mut p, b"]")?, from, "thread") }?;
         r::space(input, &mut p)?;
-        let logger = r::text(r::word(input, &mut p, "logger")?, input, "logger")?;
+        let logger = { let from = p; r::text(r::word(input, &mut p, "logger")?, from, "logger") }?;
         r::space(input, &mut p)?;
         r::literal(input, &mut p, b"-")?;
         r::space(input, &mut p)?;
-        let message = r::text(r::rest(input, &mut p), input, "message")?;
+        let message = { let from = p; r::text(r::rest(input, &mut p), from, "message") }?;
         *at = p;
         Ok(App::Entry { date, time, level, thread, logger, message })
     }
@@ -259,11 +158,13 @@ impl<'i> Scan<'i> for App<'i> {
             return Ok(restart);
         }
         let mut p = *at;
-        let other = r::text(r::rest(input, &mut p), input, "the line")?;
+        let other = { let from = p; r::text(r::rest(input, &mut p), from, "the line") }?;
         *at = p;
         Ok(App::Other(other))
     }
+}
 
+impl Print for App<'_> {
     fn print(&self, out: &mut Vec<u8>) {
         match self {
             App::Entry { date, time, level, thread, logger, message } => {
@@ -285,36 +186,15 @@ pub struct Payload<'a> {
     pub ms: f64,
 }
 
-/// `{time} {level} {payload}`, the payload a JSON object to the end of
-/// the line: another format's reader, handed the bytes the record
-/// found the extent of.
-#[derive(Debug, PartialEq)]
+/// The payload a JSON object to the end of the line: another format's
+/// reader, handed the bytes the record found the extent of.
+#[derive(Scan, Debug, PartialEq)]
+#[scan("{time} {level} {payload}", what = "an event")]
 pub struct Event<'a> {
     pub time: &'a str,
     pub level: Level,
+    #[scan(with = parso_json::read::<Payload>)]
     pub payload: Payload<'a>,
-}
-
-impl<'i> Scan<'i> for Event<'i> {
-    const FIRST: ByteSet = ByteSet::full();
-    const CONTINUE: ByteSet = ByteSet::full();
-    const WHAT: &'static str = "an event";
-
-    #[inline]
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let mut p = *at;
-        let time = r::text(r::word(input, &mut p, "time")?, input, "time")?;
-        r::space(input, &mut p)?;
-        let level = r::field(input, &mut p, "level")?;
-        r::space(input, &mut p)?;
-        let payload = r::with(r::rest(input, &mut p), input, "payload", parso_json::read::<Payload>)?;
-        *at = p;
-        Ok(Event { time, level, payload })
-    }
-
-    fn print(&self, _out: &mut Vec<u8>) {
-        unimplemented!("the experiment writes no JSON")
-    }
 }
 
 /// A generator of lines, the same for a seed.
