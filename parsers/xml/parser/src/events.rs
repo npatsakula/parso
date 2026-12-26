@@ -6,34 +6,10 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use parso_core::lex::Spanned;
-use parso_core::read::{Batch, Reader};
-use parso_core::source::Tok;
+use parso_core::read::Batch;
 
 use crate::grammar::xmllex;
-use crate::syntax::{self, st, Next, Place};
-use crate::{Error, Found, Limits, Result, checks};
-
-/// The kind of a fetched token, for a choice; the end of input is the
-/// kind no production has.
-#[inline(always)]
-fn kind(t: Option<Spanned>) -> u8 {
-    t.map_or(parso_core::source::TK_END, |s| s.kind as u8)
-}
-
-/// Reads the fetched token `$t` at the position `$at`: the token's span
-/// with what the step gives, or the walk's error for a token the
-/// position refuses, the end of input being one.
-macro_rules! accept {
-    ($self:ident, $at:expr, $t:expr) => {{
-        let at = $at;
-        let t: Option<Spanned> = $t;
-        match at.accept(syntax::held(t.map(|s| s.kind as u8))) {
-            Ok(next) => (t.expect("no position accepts the end of input"), next),
-            Err((refused, _)) => return Err($self.refused(refused.words, t)),
-        }
-    }};
-}
+use crate::{Error, Found, Limits, Result};
 
 /// The event walk over one document with the default nesting limit:
 /// [`Xml::events`](crate::Xml::events) without a handle.
@@ -97,6 +73,7 @@ impl<'a> SemanticEvents<'a> {
     }
 
     /// One event, [`Events::next_event`]; a refusal once made is said again.
+    #[inline]
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
         self.session.next_event()
     }
@@ -135,20 +112,11 @@ pub struct Attr<'a> {
     pub value: Cow<'a, str>,
 }
 
-/// The event walk: a pull API over the document's tokens, lexed whole
-/// before the first event, with its own stack of open elements.
-/// Lexing everything first is the faster way for a walk that reads to
-/// the end: interleaving the scanner's branches with the walk's cost
-/// more than the batch does. Construct via [`Xml::events`](crate::Xml::events).
+/// The event walk: a pull API backed by the grammar-generated `WalkIr`
+/// session ([`crate::grammar::events::Session`]). Construct via
+/// [`Xml::events`](crate::Xml::events).
 pub struct Events<'a> {
-    input: &'a str,
-    cur: Reader<'a, Batch<'a>>,
-    /// Open elements: (name, byte offset of the `<`).
-    stack: Vec<(&'a str, usize, syntax::Open)>,
-    seen_root: bool,
-    seen_doctype: bool,
-    depth: u32,
-    max_depth: u32,
+    session: crate::grammar::events::Session<'a>,
 }
 
 /// The document's tokens: the emitted scanner's, and where it refuses
@@ -192,269 +160,37 @@ pub(crate) fn bom_len(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-#[inline(always)]
-fn spanned(t: Tok) -> Spanned {
-    Spanned { kind: t.kind as usize, start: t.start as usize, len: t.len as usize }
-}
-
 impl<'a> Events<'a> {
     pub(crate) fn new(input: &'a str, max_depth: u32) -> Self {
-        Events {
-            input,
-            cur: Reader::over(tokens(input)),
-            stack: Vec::new(),
-            seen_root: false,
-            seen_doctype: false,
-            depth: 0,
-            max_depth,
-        }
+        Events { session: crate::grammar::events::Session::new(input, max_depth) }
     }
 
     /// The next token's byte offset: the input's end after the last,
     /// and where the lexer failed.
     pub fn byte_offset(&self) -> usize {
-        self.cur.pos()
-    }
-
-    /// The next token, not taken; `None` at the end of the input, and
-    /// the lexer's error where it failed there.
-    #[inline(always)]
-    fn peek(&mut self) -> Result<Option<Spanned>, Error> {
-        match self.cur.peek() {
-            Some(t) => Ok(Some(spanned(t))),
-            None => self.cur.is_done().map(|_| None),
-        }
-    }
-
-    /// Takes the token [`Events::peek`] gave.
-    #[inline(always)]
-    fn consume(&mut self) {
-        self.cur.bump();
+        self.session.byte_offset()
     }
 
     /// Moves past a text run that's only literal whitespace. `Text` is maximal, so one
     /// token is the whole run unless an entity follows it, and then the run has a
     /// reference in it and stays.
     pub(crate) fn skip_blank(&mut self) -> Result<(), Error> {
-        let Some(span) = self.peek()? else { return Ok(()) };
-        let k = span.kind as u8;
-        if !syntax::run_goes_on(k) || syntax::is_entity(k) || !crate::typed::is_blank(self.text(span)) {
-            return Ok(());
-        }
-        if !matches!(self.cur.lexer().after(1), Some(t) if syntax::is_entity(t.kind)) {
-            self.consume();
-        }
-        Ok(())
-    }
-
-    /// The next token, or `None` at end of input.
-    #[inline(always)]
-    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        let t = self.peek()?;
-        self.consume();
-        Ok(t)
+        self.session.skip_blank()
     }
 
     /// The document's bytes from `at` on, the walk holding them whole:
     /// what [`EventSource::source_from`](crate::EventSource::source_from)
     /// answers for this walk, `None` where `at` is past the end.
     pub(crate) fn source_from(&self, at: usize) -> Option<&str> {
-        self.input.get(at..)
+        self.session.source_from(at)
     }
 
     /// One step of the walk. Lexing failures pass through with the
     /// engine's expected set; structural failures carry the offending
     /// token's byte offset.
+    #[inline]
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
-        let span = match self.next_token()? {
-            Some(s) => s,
-            None => return self.at_eof(),
-        };
-        let place = self.place();
-        match syntax::next(place, span.kind as u8) {
-            Some(Next::Start) => self.start_tag(span),
-            Some(Next::End) => self.end_tag(span),
-            Some(Next::Run) => self.text_run(span),
-            Some(Next::Comment) => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
-            Some(Next::Cdata) => Ok(Some(Event::Cdata(self.slice(span, 9, 3)))),
-            Some(Next::Pi) => self.pi(span),
-            Some(Next::Doctype) => self.doctype(span),
-            None => Err(Error::at(span.start, syntax::refused(place, span.kind as u8, self.text(span)))),
-        }
-    }
-
-    /// Where in the document the next token stands.
-    #[inline(always)]
-    fn place(&self) -> Place {
-        if !self.stack.is_empty() {
-            Place::Inside
-        } else if self.seen_root {
-            Place::Epilog
-        } else if self.seen_doctype {
-            Place::Doctyped
-        } else {
-            Place::Prolog
-        }
-    }
-
-    /// Skips a DOCTYPE, which the modes have already matched up, and goes on.
-    fn doctype(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        self.seen_doctype = true;
-        match syntax::doctype(span, |s| s.kind as u8, || self.next_token())? {
-            Ok(_whole) => self.next_event(),
-            Err((_, None)) => Err(Error::unclosed(self.input.len(), "a DOCTYPE", Some(span.start..span.start + 9))),
-            Err((words, found)) => Err(self.refused(words, found)),
-        }
-    }
-
-    fn text(&self, span: Spanned) -> &'a str {
-        &self.input[span.start..span.start + span.len]
-    }
-
-    fn slice(&self, span: Spanned, open: usize, close: usize) -> &'a str {
-        &self.input[span.start + open..span.start + span.len - close]
-    }
-
-    fn found(&self, span: Spanned) -> Found {
-        Found::Text(self.text(span).escape_debug().to_string())
-    }
-
-    fn at_eof(&mut self) -> Result<Option<Event<'a>>, Error> {
-        if !self.seen_root {
-            return Err(Error::unexpected(self.input.len(), ["an element"], None));
-        }
-        if let Some(&(name, offset, _)) = self.stack.last() {
-            return Err(Error::unclosed(self.input.len(), format!("element `{name}`"), Some(offset..offset + 1 + name.len())));
-        }
-        Ok(None)
-    }
-
-    /// The error for a token a step refused: what the grammar wanted
-    /// there, and what stood there.
-    #[cold]
-    fn refused(&self, words: &str, found: Option<Spanned>) -> Error {
-        match found {
-            Some(s) => Error::unexpected(s.start, [words.to_string()], Some(self.found(s))),
-            None => Error::unexpected(self.input.len(), [words.to_string()], None),
-        }
-    }
-
-    /// `'<' tag` from after the `<`: `Name attrs close`, up to the `>` that
-    /// opens the content or the `/>` that ends the element. The grammar's
-    /// `@opened` stands over the name and the attributes and `@start`/`@empty`
-    /// over the close: the walk enters `@opened`'s rule to read them itself.
-    fn start_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let (name_span, (_, after_name)) = accept!(self, st::begin_tag().only().enter().only(), self.next_token()?);
-        let name = self.text(name_span);
-        let mut attrs: Vec<Attr<'a>> = Vec::new();
-        // Before the attributes that are left, which is where each one
-        // read leaves the walk again.
-        let mut before = after_name.enter();
-        let open = loop {
-            let t = self.next_token()?;
-            match before.choose(kind(t)) {
-                Ok(st::Choice_attrs::cons(attr)) => {
-                    let (s, (_, eq)) = accept!(self, attr.enter().only().enter().only(), t);
-                    let attr_name = self.text(s);
-                    if checks::among_first(&attrs, attr_name) {
-                        return Err(Error::at(s.start, checks::duplicate(attr_name)));
-                    }
-                    let (_, value) = accept!(self, eq, self.next_token()?);
-                    let v = self.next_token()?;
-                    let (v, (_, rest)) = match value.enter().choose(kind(v)) {
-                        Ok(st::Choice_value::dq(quoted)) => accept!(self, quoted, v),
-                        Ok(st::Choice_value::sq(quoted)) => accept!(self, quoted, v),
-                        Err(refused) => return Err(self.refused(refused.words, v)),
-                    };
-                    let value = attr_value(self.text(v), v.start)?;
-                    attrs.push(Attr { name: attr_name, value });
-                    before = rest.enter();
-                }
-                Ok(st::Choice_attrs::nil(close)) => match close.enter().choose(kind(t)) {
-                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt.enter().only().enter().only(), t).1),
-                    Ok(st::Choice_close::empty(slash)) => {
-                        let _whole: st::Root = accept!(self, slash.enter().only(), t).1;
-                        break None;
-                    }
-                    Err(refused) => return Err(self.refused(refused.words, t)),
-                },
-                Err(refused) => return Err(self.refused(refused.words, t)),
-            }
-        };
-        if attrs.len() > checks::FIRST {
-            if let Some((_, name)) = checks::repeated_late(attrs.iter().map(|a| a.name)) {
-                let at = name.as_ptr() as usize - self.input.as_ptr() as usize;
-                return Err(Error::at(at, checks::duplicate(name)));
-            }
-        }
-        let self_closing = open.is_none();
-        if let Some(open) = open {
-            self.depth += 1;
-            if self.depth > self.max_depth {
-                return Err(Error::at(span.start, checks::too_deep(self.max_depth)));
-            }
-            self.stack.push((name, span.start, open));
-        }
-        self.seen_root = true;
-        Ok(Some(Event::StartTag { name, attrs, self_closing }))
-    }
-
-    /// The end of the innermost open element from after its `</`, read
-    /// from the place its start tag left: the content between was the
-    /// events since.
-    fn end_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let (open, _, at) = self.stack.pop().expect("an end tag is content, so an element is open");
-        self.depth -= 1;
-        let (_, at) = accept!(self, at.delegated(), Some(span));
-        let (name_span, (_, at)) = accept!(self, at, self.next_token()?);
-        let name = self.text(name_span);
-        let _whole: st::Root = accept!(self, at, self.next_token()?).1;
-        if open != name {
-            return Err(Error::at(span.start, checks::mismatched(open, name)));
-        }
-        Ok(Some(Event::EndTag { name }))
-    }
-
-    /// One text event per run of `Text` and `Entity` tokens, which abut in the raw mode,
-    /// so the run is the input's bytes with its entities decoded. A run with no entity
-    /// is one `Text` and borrows.
-    fn text_run(&mut self, first: Spanned) -> Result<Option<Event<'a>>, Error> {
-        let is_run = |s: &Spanned| syntax::run_goes_on(s.kind as u8);
-        let next = self.peek()?;
-        if !syntax::is_entity(first.kind as u8) && !next.as_ref().is_some_and(is_run) {
-            return Ok(Some(Event::Text(Cow::Borrowed(self.text(first)))));
-        }
-        let mut out = String::with_capacity(self.run_capacity(first.start));
-        let mut span = first;
-        loop {
-            if syntax::is_entity(span.kind as u8) {
-                out.push(expand_entity(self.text(span), span.start)?);
-            } else {
-                out.push_str(self.text(span));
-            }
-            match self.peek()? {
-                Some(s) if is_run(&s) => {
-                    span = s;
-                    self.consume();
-                }
-                _ => break,
-            }
-        }
-        Ok(Some(Event::Text(Cow::Owned(out))))
-    }
-
-    /// The byte extent from `from` through the last run token at or after the cursor,
-    /// an exact upper bound since entities decode shorter.
-    fn run_capacity(&self, from: usize) -> usize {
-        let run = self.cur.lexer().upcoming().take_while(|t| syntax::run_goes_on(t.kind));
-        run.last().map_or(0, |t| ((t.start + t.len) as usize).saturating_sub(from))
-    }
-
-    fn pi(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
-        match checks::pi_parts(self.slice(span, 2, 2)) {
-            Some((target, data)) => Ok(Some(Event::PI { target, data })),
-            None => Err(Error::at(span.start, checks::no_pi_target())),
-        }
+        self.session.next_event()
     }
 }
 

@@ -2109,8 +2109,8 @@ mod tests {
             "pub fn owned_told (input : & 'i Text , spans : :: std :: vec :: Vec < (u32 , u32) > , told : fn (& mut S , u8 , u32))",
             "pub fn advance_kinds (& mut self , kinds : & [u8] , eof : bool , budget : u32 , state : & mut S) -> Progress",
             "pub fn committed (& mut self) -> :: std :: vec :: Drain < '_ , u32 >",
-            "committed . push (* pos as u32) ;",
-            "* budget = (* budget) . saturating_sub (1) ;",
+            "committed . push (__pos as u32) ;",
+            "__budget -= 1 ;",
         ] {
             assert!(out.contains(said), "{said}");
         }

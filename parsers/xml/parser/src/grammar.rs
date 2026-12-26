@@ -117,10 +117,7 @@ grammar! {
         terminal 'l' = SubElement;
         terminal 't' = SubAttlist;
         terminal 'n' = SubNotation;
-        choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup;
-        // The same rules as positions, for what a walk reads inside one event: a
-        // tag's name, its attributes and how it closes, and an end tag.
-        steps;
+        choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup, docitems, docitem, subitems, subitem;
         // The same rules as the semantics `validate` folds: a method per
         // production, run by the direct LR walk as the production reduces,
         // over the scanner's raw spans and kinds.
@@ -131,7 +128,7 @@ grammar! {
         // instruction at either level. `@opened` and `@dup` are the walk's
         // own: they find, they emit nothing, and run inside the walk.
         output start, empty, end, run_text, run_entity, mitem_comment, mitem_pi, markup_comment, markup_cdata, markup_pi;
-        silent prolog, misc, doctype, docitems, docitem, subitems, subitem, element, child, tag, close, attrs, content, after;
+        silent prolog, misc, doctype, docitems, docitem, subitems, subitem, element, child, tag, close, attrs, content, after, more;
         label '=' = "'=' after an attribute name";
         label attrs = "'>' or an attribute";
         label value = "a quoted value";
@@ -234,9 +231,9 @@ grammar! {
             markup content = "markup",
         }
         rule more {
-                        = "nil",
-            Text more   = "text",
-            Entity more = "entity",
+                                      = "nil",
+            Text @piece_text more     = "text",
+            Entity @piece_entity more = "entity",
         }
         rule markup {
             child   = "elem",

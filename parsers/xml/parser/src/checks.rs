@@ -222,7 +222,8 @@ impl<'i> semantics::Semantics<'i> for Checker<'i> {
     type Attr = ();
     type Dup = ();
     type Value = ();
-    type More = ();
+    type PieceText = ();
+    type PieceEntity = ();
     type RunText = ();
     type RunEntity = ();
     type Markup = ();
@@ -290,24 +291,20 @@ impl<'i> semantics::Semantics<'i> for Checker<'i> {
         Ok(())
     }
 
-    fn more_nil(&mut self, _span: Span) -> Result<(), Infallible> {
+    fn piece_text(&mut self, _span: Span, _text: &str) -> Result<(), Infallible> {
         Ok(())
     }
 
-    fn more_text(&mut self, _span: Span, _text: &str, _more: ()) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    fn more_entity(&mut self, _span: Span, text: &str, _more: ()) -> Result<(), Infallible> {
+    fn piece_entity(&mut self, _span: Span, text: &str) -> Result<(), Infallible> {
         self.record_val(entity_finding(text));
         Ok(())
     }
 
-    fn run_text(&mut self, _span: Span, _text: &str, _more: ()) -> Result<(), Infallible> {
+    fn run_text(&mut self, _span: Span, _text: &str) -> Result<(), Infallible> {
         Ok(())
     }
 
-    fn run_entity(&mut self, _span: Span, text: &str, _more: ()) -> Result<(), Infallible> {
+    fn run_entity(&mut self, _span: Span, text: &str) -> Result<(), Infallible> {
         self.record_val(entity_finding(text));
         Ok(())
     }

@@ -22,7 +22,9 @@ use parso_core::ir::LexIr;
 use parso_core::modes::{ModeStack, Transition};
 use std::borrow::Cow;
 
-use crate::syntax::{self, st, Next, Place};
+use crate::grammar::xml_grammar::{self as g, Prod};
+use crate::grammar::xmllex;
+use crate::syntax::{self, Next, Place};
 use crate::checks;
 
 /// The kind of a fetched token, for a choice; the end of input is the
@@ -30,20 +32,6 @@ use crate::checks;
 #[inline(always)]
 fn kind(t: Option<Tok>) -> u8 {
     t.map_or(parso_core::source::TK_END, |t| t.kind as u8)
-}
-
-/// Reads the fetched token `$t` at the position `$at`: the token with
-/// what the step gives, or the walk's error for a token the position
-/// refuses, the end of input being one.
-macro_rules! accept {
-    ($self:ident, $at:expr, $t:expr, $window:expr, $base:expr) => {{
-        let at = $at;
-        let t: Option<Tok> = $t;
-        match at.accept(syntax::held(t.map(|t| t.kind as u8))) {
-            Ok(next) => (t.expect("no position accepts the end of input"), next),
-            Err((refused, _)) => return Err($self.refused(refused.words, t, $window, $base)),
-        }
-    }};
 }
 
 /// What [`StreamEvents::next_event_step`] returns: an event borrowing
@@ -395,41 +383,43 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let (name_tok, (_, after_name)) =
-            accept!(self, st::begin_tag().only().enter().only(), self.fetch(window, base, last)?, window, base);
+        let name_tok = match self.fetch(window, base, last)? {
+            Some(t) if t.kind as u8 == xmllex::K_Name => t,
+            other => return Err(self.refused("a name", other, window, base)),
+        };
         let name = wstr(window, base, name_tok.start, name_tok.end)?;
         let mut attrs: Vec<Attr<'b>> = Vec::new();
-        let mut before = after_name.enter();
-        let open = loop {
+        let opened = loop {
             let t = self.fetch(window, base, last)?;
-            match before.choose(kind(t)) {
-                Ok(st::Choice_attrs::cons(attr)) => {
-                    let (t, (_, eq)) = accept!(self, attr.enter().only().enter().only(), t, window, base);
+            match g::choose_attrs(kind(t)) {
+                Some(Prod::cons) => {
+                    let t = t.expect("choose_attrs only matches real tokens");
+                    if t.kind as u8 != xmllex::K_Name {
+                        return Err(self.refused("a name", Some(t), window, base));
+                    }
                     let aname = wstr(window, base, t.start, t.end)?;
                     if checks::among_first(&attrs, aname) {
                         return Err(Halt::Err(Error::at(t.start as usize, checks::duplicate(aname))));
                     }
-                    let (_, value) = accept!(self, eq, self.fetch(window, base, last)?, window, base);
+                    match self.fetch(window, base, last)? {
+                        Some(eq) if eq.kind as u8 == xmllex::K_Eq => {}
+                        other => return Err(self.refused("'=' after an attribute name", other, window, base)),
+                    }
                     let q = self.fetch(window, base, last)?;
-                    let (q, (_, rest)) = match value.enter().choose(kind(q)) {
-                        Ok(st::Choice_value::dq(quoted)) => accept!(self, quoted, q, window, base),
-                        Ok(st::Choice_value::sq(quoted)) => accept!(self, quoted, q, window, base),
-                        Err(refused) => return Err(self.refused(refused.words, q, window, base)),
+                    let q = match g::choose_value(kind(q)) {
+                        Some(Prod::dq | Prod::sq) => q.expect("choose_value only matches real tokens"),
+                        _ => return Err(self.refused("a quoted value", q, window, base)),
                     };
                     let quoted = wstr(window, base, q.start, q.end)?;
                     let value = crate::events::attr_value(quoted, q.start as usize).map_err(Halt::Err)?;
                     attrs.push(Attr { name: aname, value });
-                    before = rest.enter();
                 }
-                Ok(st::Choice_attrs::nil(close)) => match close.enter().choose(kind(t)) {
-                    Ok(st::Choice_close::pair(gt)) => break Some(accept!(self, gt.enter().only().enter().only(), t, window, base).1),
-                    Ok(st::Choice_close::empty(slash)) => {
-                        let _whole: st::Root = accept!(self, slash.enter().only(), t, window, base).1;
-                        break None;
-                    }
-                    Err(refused) => return Err(self.refused(refused.words, t, window, base)),
+                Some(Prod::nil) => match g::choose_close(kind(t)) {
+                    Some(Prod::pair) => break true,
+                    Some(Prod::empty) => break false,
+                    _ => return Err(self.refused("'>' or an attribute", t, window, base)),
                 },
-                Err(refused) => return Err(self.refused(refused.words, t, window, base)),
+                _ => return Err(self.refused("'>' or an attribute", t, window, base)),
             }
         };
         if attrs.len() > checks::FIRST {
@@ -439,10 +429,8 @@ impl StreamEvents {
             }
         }
         self.seen_root = true;
-        let self_closing = open.is_none();
-        // The place inside the element isn't kept: this walk is copied
-        // to look an event ahead, and a place can't be.
-        if let Some(_inside) = open {
+        let self_closing = !opened;
+        if opened {
             if self.stack.len() >= self.max_depth as usize {
                 return Err(Halt::Err(Error::at(lt.start as usize, checks::too_deep(self.max_depth))));
             }
@@ -454,10 +442,7 @@ impl StreamEvents {
         Ok(EventStep::Event(Event::StartTag { name, attrs, self_closing }))
     }
 
-    /// The end of the innermost open element: `'</' EndName '>'` from the
-    /// place after the element's content, which this walk says it is at.
-    /// The batch walk is handed that place by the start tag; this one is
-    /// copied to look an event ahead and can keep no place.
+    /// The end of the innermost open element: `'</' EndName '>'`.
     fn end_tag<'b>(
         &mut self,
         ltslash: Tok,
@@ -465,10 +450,15 @@ impl StreamEvents {
         base: u64,
         last: bool,
     ) -> PResult<EventStep<'b>> {
-        let (_, at) = accept!(self, syntax::Closing::resumed(), Some(ltslash), window, base);
-        let (name_tok, (_, at)) = accept!(self, at, self.fetch(window, base, last)?, window, base);
+        let name_tok = match self.fetch(window, base, last)? {
+            Some(t) if t.kind as u8 == xmllex::K_EndName => t,
+            other => return Err(self.refused("a name", other, window, base)),
+        };
         let name = wstr(window, base, name_tok.start, name_tok.end)?;
-        let _whole: st::Root = accept!(self, at, self.fetch(window, base, last)?, window, base).1;
+        match self.fetch(window, base, last)? {
+            Some(end) if end.kind as u8 == xmllex::K_End => {}
+            other => return Err(self.refused(">", other, window, base)),
+        }
         let (from, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
         let open = &self.names[from..self.names_len];
         if open != name {

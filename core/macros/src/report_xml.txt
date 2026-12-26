@@ -48,8 +48,8 @@ lexer XmlLex
     SubEnd       alone a byte a step, 9 states
   at run time, by the IR: 243 states, 28 passed by a way of their own, 28 final
 grammar xml_grammar
-  27 nonterminals, 56 productions
-  LR(1): 98 states canonical, 80 merged, 80 walked; 36 columns, 5040 cells
-  at run time, by the IR: 146 shifts and gotos, 62 on through a rule with nothing read
+  29 nonterminals, 58 productions
+  LR(1): 100 states canonical, 82 merged, 82 walked; 36 columns, 5330 cells
+  at run time, by the IR: 154 shifts and gotos, 70 on through a rule with nothing read
   one token decides from the top: the tree is built as the tokens are read
   unambiguous, being LR(1); parsed in one pass

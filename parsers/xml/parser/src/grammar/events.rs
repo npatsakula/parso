@@ -59,12 +59,11 @@
 //!   that token's place there, and the refusal said as the walk says it.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 
 use parso_core::read::Reader;
 use parso_core::span::Span;
 
-use super::xml_grammar::semantics::{self, Progress};
+use super::xml_grammar::semantics::{self, Progress, Semantics};
 use super::xmllex::{self, XmlLex as K};
 use crate::events::{attr_value, expand_entity, tokens};
 use crate::{Attr, Error, Event, checks};
@@ -97,7 +96,7 @@ pub fn build<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
 /// which the batches cannot be given. One span per kind.
 #[doc(hidden)]
 pub fn batch_tokens(input: &str) -> (Vec<(u32, u32)>, Vec<u8>) {
-    let (mut spans, kinds, _) = tokens_of(input);
+    let (mut spans, kinds, _, _) = tokens_of(input);
     spans.truncate(kinds.len());
     (spans, kinds)
 }
@@ -123,7 +122,7 @@ pub fn batch_walk<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
 pub fn batch_walk_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
     let mut builder = Builder::new(input, max_depth);
     let result = semantics::parse_tokens(input, spans, kinds, &mut builder).map_err(error);
-    Built { events: builder.events.into(), result }
+    Built { events: builder.events, result }
 }
 
 /// [`batch_walk`] over the reference LR batch (`semantics::__parso_parse_tokens_lr`):
@@ -140,7 +139,7 @@ pub fn batch_lr<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
 pub fn batch_lr_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
     let mut builder = Builder::new(input, max_depth);
     let result = semantics::__parso_parse_tokens_lr(input, spans, kinds, &mut builder).map_err(error);
-    Built { events: builder.events.into(), result }
+    Built { events: builder.events, result }
 }
 
 /// Where the session stands once its tokens are given.
@@ -160,10 +159,8 @@ enum Phase {
 /// The commits a step of the walk makes before it stops, and the events
 /// [`next_event`](Session::next_event) then hands over one a call: the
 /// walk's re-entry is paid once for this many events, and each keeps the
-/// cursor it was made at. One is a stop an event. Measured on the corpora,
-/// two saves half the re-entry, a fortieth of an event's time, and more
-/// saves no more: the rest is the walk's own work an event.
-pub(crate) const COMMIT_BUDGET: u32 = 2;
+/// cursor it was made at. One is a stop an event.
+pub(crate) const COMMIT_BUDGET: u32 = 16;
 
 /// The event walk as a pull reader over the grammar's semantics: the
 /// session keeps the walk's tokens (their kinds its own, their spans the
@@ -180,43 +177,26 @@ pub(crate) const COMMIT_BUDGET: u32 = 2;
 /// tag being read are the builder's, kept from one call to the next.
 pub(crate) struct Session<'i> {
     input: &'i str,
-    /// The tokens' kinds, the session's to give.
-    kinds: Vec<u8>,
-    /// Where each token starts, the kinds' own: the reader's next token is
-    /// the first to start at or after its cursor, wherever the walk stands.
-    starts: Vec<usize>,
+    /// Number of real tokens (excluding any synthetic `</` span appended for EOF flush).
+    kinds_len: usize,
     /// The commits a step makes before it stops.
     budget: u32,
-    /// The cursor of each event the builder holds, in its order: where the
-    /// walk stood as the event was committed.
-    cursors: VecDeque<usize>,
-    /// The last step's commits' positions, read off the walk before their
-    /// cursors are placed: its buffer, kept.
-    taken: Vec<u32>,
-    /// The cursor of the event handed over last, while no verdict was.
-    event_cursor: Option<usize>,
+    /// Next event index to yield from `self.builder.events`.
+    head: usize,
+    /// True when the scanner finished with all modes closed and no lex error.
+    eof_tokens: bool,
     /// The end or the refusal was handed over: the cursor is the walk's at it.
     verdict_returned: bool,
-    /// The root's end tag's `>`, where there is one: the walk is given up to
-    /// it and no further before the token after it is looked at, which is
-    /// no epilog's where the root is closed.
-    root_end: Option<usize>,
     /// The scanner's refusal where it made one.
     lexing: Option<Error>,
     /// A run is the last token and the scanner refused after it: the walk
     /// looked past the run to the refusal and made no event of it.
     run_at_scanner: bool,
-    /// An action waits for a token after the last one.
-    flush: bool,
     phase: Phase,
     /// The refusal once made: said after the events before it, and again
     /// whatever is asked after.
     error: Option<Error>,
-    /// The epilog's refusal stands in for the grammar's until the end tag's
-    /// own finding is made, where it has one.
-    epilog: bool,
-    /// Where the cursor stood when the walk refused, or was accepted: the
-    /// walk's, since the session's own position is a lookahead's.
+    /// Where the cursor stood when the walk refused, or was accepted.
     cursor: Option<usize>,
     builder: Builder<'i>,
     parser: semantics::Parser<'i, 'static, Builder<'i>>,
@@ -231,75 +211,56 @@ impl<'i> Session<'i> {
     /// [`new`](Self::new), a step stopping after `budget` commits: one, an
     /// event a step; the tests' and the benches' to measure the budget.
     pub(crate) fn with_budget(input: &'i str, max_depth: u32, budget: u32) -> Session<'i> {
-        // The walk's tokens, and the scanner's refusal where it made one.
-        let (mut spans, kinds, lexing) = tokens_of(input);
-        // The last token, if any, says whether the walk would end between
-        // events with an event made that waits for a token here: a child's
-        // end tag, or a run. Each is an action of more than one symbol,
-        // which reduces on the token after it; the one-symbol ones
-        // (`@start` on its `>`, `@empty` on its `/>`, a comment, CDATA or a
-        // processing instruction) the walk reduces as their token is
-        // shifted, whatever stands after it.
+        let (mut spans, kinds, lexing, eof_tokens) = tokens_of(input);
+        let kinds_len = kinds.len();
         let last = kinds.last().copied();
         let run_at_scanner = last.is_some_and(run_piece) && lexing.is_some();
-        if last.is_some_and(|k| matches!(xmllex::kind_of(k as usize), K::End | K::Text | K::Entity)) {
-            // The synthetic `</`'s span, empty at the end: a reduction over
-            // it finds the input's end, and the grammar's refusal names no
-            // byte of its own.
+        if !eof_tokens
+            && last.is_some_and(|k| matches!(xmllex::kind_of(k as usize), K::End | K::Text | K::Entity))
+        {
             spans.push((input.len() as u32, input.len() as u32));
         }
-        // The root's `>`: the end tag that brings the depth back to nothing.
-        let mut depth = 0usize;
-        let mut root_end = None;
-        for (at, &kind) in kinds.iter().enumerate() {
-            match xmllex::kind_of(kind as usize) {
-                K::Open => depth = 1,
-                K::Child => depth += 1,
-                K::Empty => depth = depth.saturating_sub(1),
-                K::End => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        root_end = Some(at);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let starts = spans.iter().take(kinds.len()).map(|&(from, _)| from as usize).collect();
         Session {
             input,
-            kinds,
-            starts,
+            kinds_len,
             budget: budget.max(1),
-            cursors: VecDeque::new(),
-            taken: Vec::new(),
-            event_cursor: None,
+            head: 0,
+            eof_tokens,
             verdict_returned: false,
-            root_end,
             lexing,
             run_at_scanner,
-            flush: false,
             phase: Phase::Tokens,
             error: None,
-            epilog: false,
             cursor: None,
             builder: Builder::new(input, max_depth),
-            parser: semantics::Parser::owned_told(input, spans, |b: &mut Builder<'i>, kind, start| b.shifted(kind, start as usize)),
+            parser: semantics::Parser::with_tokens(input, spans, kinds),
         }
     }
 
     /// The next event; `None` once the document is read; the walk's refusal
-    /// once made, said again whatever is asked after it. The events made
-    /// before a refusal come first, one a call, each with the cursor it was
-    /// made at.
+    /// once made, said again whatever is asked after it.
+    #[inline(always)]
     pub(crate) fn next_event(&mut self) -> Result<Option<Event<'i>>, Error> {
+        if self.head < self.builder.events.len() {
+            let idx = self.head;
+            self.head = idx + 1;
+            let ev = std::mem::replace(&mut self.builder.events[idx], Event::Comment(""));
+            return Ok(Some(ev));
+        }
+        self.next_event_slow()
+    }
+
+    #[inline(never)]
+    fn next_event_slow(&mut self) -> Result<Option<Event<'i>>, Error> {
+        self.builder.events.clear();
+        self.parser.clear_committed();
+        self.head = 0;
         loop {
-            if let Some(e) = self.builder.events.pop_front() {
-                if let Some(at) = self.cursors.pop_front() {
-                    self.event_cursor = Some(at);
-                }
-                return Ok(Some(e));
+            if self.head < self.builder.events.len() {
+                let idx = self.head;
+                self.head = idx + 1;
+                let ev = std::mem::replace(&mut self.builder.events[idx], Event::Comment(""));
+                return Ok(Some(ev));
             }
             if self.phase == Phase::Done {
                 self.verdict_returned = true;
@@ -312,44 +273,33 @@ impl<'i> Session<'i> {
         }
     }
 
-    /// Where the reader's cursor stands: after an event, where the walk
-    /// stood as it was committed; the next token's start before any, the
-    /// input's end after the last, where the scanner refused once it did;
-    /// once the end or a refusal was said, where the walk stood at it. The
-    /// walk's own position is a lookahead's, a batch of events past the one
-    /// handed over; this is the reader's, and what a reader's errors are
-    /// placed by.
+    #[inline]
+    fn last_event_pos(&self) -> Option<u32> {
+        self.head.checked_sub(1).and_then(|i| self.parser.committed_slice().get(i).copied())
+    }
+
+    /// Where the reader's cursor stands.
     pub(crate) fn byte_offset(&self) -> usize {
-        match (self.verdict_returned, self.event_cursor) {
-            (true, _) => self.cursor.unwrap_or_else(|| self.cursor_now()),
-            (false, Some(at)) => at,
-            (false, None) => self.cursor_now(),
+        if self.verdict_returned {
+            self.cursor.unwrap_or_else(|| self.cursor_now())
+        } else if let Some(p) = self.last_event_pos() {
+            self.at_or_end(p as usize)
+        } else {
+            self.cursor_now()
         }
     }
 
-    /// The document's bytes from `at` on, the walk holding them whole:
-    /// what [`EventSource::source_from`](crate::EventSource::source_from)
-    /// answers for this walk, `None` where `at` is past the end.
+    /// The document's bytes from `at` on, `None` where `at` is past the end.
     pub(crate) fn source_from(&self, at: usize) -> Option<&str> {
         self.input.get(at..)
     }
 
-    /// Moves past a text run that's only literal whitespace: the run's
-    /// event is pulled and dropped. `&#32;` was written on purpose, so a
-    /// run with a reference in it stays, as one that says anything.
+    /// Moves past a text run that's only literal whitespace.
     pub(crate) fn skip_blank(&mut self) -> Result<(), Error> {
-        // The run may be made already, held with its cursor ahead of the
-        // walk's position: a run of one literal blank piece is the walk's
-        // blank run, dropped as the walk drops it, its cursor the reader's;
-        // one with a reference in it stays, as it does there; any other
-        // event held is left for the next call, a refusal with it said after.
-        if let Some(event) = self.builder.events.front() {
+        if let Some(event) = self.builder.events.get(self.head) {
             if let Event::Text(Cow::Borrowed(text)) = event {
                 if crate::typed::is_blank(text) {
-                    self.builder.events.pop_front();
-                    if let Some(at) = self.cursors.pop_front() {
-                        self.event_cursor = Some(at);
-                    }
+                    self.head += 1;
                 }
             }
             return Ok(());
@@ -360,14 +310,14 @@ impl<'i> Session<'i> {
                 None => Ok(()),
             };
         }
-        // The reader's next token: the walk stands at it where it stopped at
-        // the event's commit, and ahead of it where the step went on to ask
-        // for more tokens; the cursor of the event handed over last says it.
-        let at = match self.event_cursor {
-            Some(cursor) => self.starts.partition_point(|&start| start < cursor),
-            None => self.parser.position(),
-        };
-        let Some(&kind) = self.kinds.get(at) else {
+        let at = self.last_event_pos().map_or_else(|| self.parser.position(), |p| p as usize);
+        if at >= self.kinds_len {
+            return match &self.lexing {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            };
+        }
+        let Some(kind) = self.parser.kind_at(at) else {
             return match &self.lexing {
                 Some(e) => Err(e.clone()),
                 None => Ok(()),
@@ -380,21 +330,16 @@ impl<'i> Session<'i> {
         if !crate::typed::is_blank(&self.input[from as usize..to as usize]) {
             return Ok(());
         }
-        // A reference after the blank text is part of the same run.
-        if matches!(self.kinds.get(at + 1), Some(&k) if matches!(xmllex::kind_of(k as usize), K::Entity)) {
+        if at + 1 < self.kinds_len
+            && matches!(self.parser.kind_at(at + 1), Some(k) if matches!(xmllex::kind_of(k as usize), K::Entity))
+        {
             return Ok(());
         }
-        // The run's event is the next one, pulled and dropped. The walk
-        // takes the run without a look past it, so a refusal at that look —
-        // the scanner's, where the run ends the tokens — is the next
-        // pull's to say, kept as it is.
         match self.next_event() {
             Ok(Some(Event::Text(_))) | Ok(Some(_)) | Ok(None) | Err(_) => Ok(()),
         }
     }
 
-    /// The walk's cursor from the session's position: the token it looks
-    /// at, or where the tokens end.
     fn cursor_now(&self) -> usize {
         self.at_or_end(self.parser.position())
     }
@@ -403,107 +348,126 @@ impl<'i> Session<'i> {
         self.parser.span_at(at).map(|(from, _)| from as usize)
     }
 
-    /// A token's start, or where the tokens end: the scanner's refusal
-    /// where it made one, the input's end elsewhere. The synthetic `</`'s
-    /// span is no token's, so past the last kind is the end, whatever the
-    /// spans hold there.
     fn at_or_end(&self, at: usize) -> usize {
-        if at >= self.kinds.len() {
+        if at >= self.kinds_len {
             return self.end_offset();
         }
         self.span_start(at).unwrap_or_else(|| self.end_offset())
     }
 
-    /// Where the tokens end: the scanner's refusal where it made one, the
-    /// input's end elsewhere.
     fn end_offset(&self) -> usize {
         self.lexing.as_ref().and_then(|e| e.offset()).unwrap_or(self.input.len())
     }
 
-    /// One step of the walk: the tokens from where it stands given as a
-    /// slice, the end after them, or the walk gone on from a stop.
+    fn last_kind(&self) -> Option<u8> {
+        self.parser
+            .position()
+            .min(self.kinds_len)
+            .checked_sub(1)
+            .and_then(|i| self.parser.kind_at(i))
+    }
+
+    /// One step of the walk.
     fn step(&mut self) {
         let at = self.parser.position();
+        let before_len = self.parser.committed_slice().len();
         let closing = [xmllex::K_Closing];
-        let (given, eof) = match self.phase {
-            Phase::Tokens if at < self.kinds.len() => {
-                // The root's `>` is taken and the token after it is no
-                // epilog's: refused before the walk is given it.
-                if Some(at) == self.root_end.map(|r| r + 1)
-                    && root_closed(&self.builder, self.builder.last, self.kinds[at])
-                {
-                    self.root_closed(self.kinds[at]);
-                    return;
+        let said = match self.phase {
+            Phase::Tokens if at < self.kinds_len => {
+                match self.parser.advance_owned(self.kinds_len, self.eof_tokens, self.budget, &mut self.builder) {
+                    Progress::NeedInput => Ok(Progress::NeedInput),
+                    Progress::Output => Ok(Progress::Output),
+                    Progress::Finished => Ok(Progress::Finished),
+                    Progress::Error => Err(self.parser.take_error()),
                 }
-                let upto = self.root_end.filter(|r| at <= *r).map_or(self.kinds.len(), |r| r + 1);
-                (&self.kinds[at..upto], false)
             }
             Phase::Tokens => {
-                {
-                    // `@end` reduces on what follows the element: at the
-                    // root that is the end, in content it is not, so a
-                    // child's end tag at the end waits for a token where the
-                    // walk, which emitted the end tag on its `>`, looks no
-                    // further. A run's action waits for what ends the run;
-                    // the walk looks past the run before it emits, so at a
-                    // clean end the run is its event, and at the scanner's
-                    // refusal it is not, though its finding is made.
-                    self.flush = match self.builder.last.map(|k| xmllex::kind_of(k as usize)) {
-                        Some(K::End) => self.builder.stack.len() >= 2,
-                        Some(K::Text | K::Entity) => true,
-                        _ => false,
-                    };
-                    self.phase = if self.flush { Phase::Flush } else { Phase::End };
-                    return;
-                }
+                let last = self.last_kind();
+                let flush = match last.map(|k| xmllex::kind_of(k as usize)) {
+                    Some(K::End) => self.builder.stack.len() >= 2,
+                    Some(K::Text | K::Entity) => true,
+                    _ => false,
+                };
+                self.phase = if flush { Phase::Flush } else { Phase::End };
+                return;
             }
-            // The synthetic `</`, its span empty at the end of the input.
-            Phase::Flush => (&closing[..], false),
-            Phase::End => (&self.kinds[self.kinds.len()..], true),
+            Phase::Flush => match self.parser.advance_kinds(&closing, false, self.budget, &mut self.builder) {
+                Progress::NeedInput => Ok(Progress::NeedInput),
+                Progress::Output => Ok(Progress::Output),
+                Progress::Finished => Ok(Progress::Finished),
+                Progress::Error => Err(self.parser.take_error()),
+            },
+            Phase::End => match self.parser.advance_kinds(&[], true, self.budget, &mut self.builder) {
+                Progress::NeedInput => Ok(Progress::NeedInput),
+                Progress::Output => Ok(Progress::Output),
+                Progress::Finished => Ok(Progress::Finished),
+                Progress::Error => Err(self.parser.take_error()),
+            },
             Phase::Done => return,
         };
-        // The synthetic `</` is no token of the input: the last token read
-        // stays the one before it, and no end tag is being read.
-        let before = (self.builder.last, self.builder.closing_at);
-        let said = match self.parser.advance_kinds(given, eof, self.budget, &mut self.builder) {
-            Progress::NeedInput => Ok(Progress::NeedInput),
-            Progress::Output => Ok(Progress::Output),
-            Progress::Finished => Ok(Progress::Finished),
-            Progress::Error => Err(self.parser.take_error()),
-        };
-        if self.phase == Phase::Flush {
-            (self.builder.last, self.builder.closing_at) = before;
-        }
-        // Each commit of the step, where the walk stood as it was made: the
-        // cursor of the event it made, in the builder's order.
-        self.taken.clear();
-        self.taken.extend(self.parser.committed());
-        for &at in &self.taken {
-            self.cursors.push_back(self.at_or_end(at as usize));
-        }
-        let committed = self.taken.len();
+        let committed = self.parser.committed_slice().len() - before_len;
         match self.phase {
             Phase::Tokens => match said {
                 Ok(Progress::Finished) => self.accepted(),
                 Ok(_) => {}
-                // The grammar refused the token at its position, which the
-                // walk had taken as it read the event: its cursor is past it.
                 Err(e @ semantics::Error::Syntax(_)) => {
-                    let cursor = self.at_or_end(self.parser.position() + 1);
+                    let pos = self.parser.position();
+                    if pos >= self.kinds_len {
+                        self.settle(Err(e));
+                        return;
+                    }
+                    // Cold check: root end tag followed by junk in the epilog.
+                    if self.builder.stack.len() == 1
+                        && pos >= 2
+                        && pos < self.kinds_len
+                        && self.parser.kind_at(pos - 1) == Some(xmllex::K_End)
+                        && self.parser.kind_at(pos - 2) == Some(xmllex::K_EndName)
+                        && let Some(kind) = self.parser.kind_at(pos)
+                        && !matches!(xmllex::kind_of(kind as usize), K::TopComment | K::TopPI)
+                    {
+                        let (nfrom, nto) = self.parser.span_at(pos - 2).expect("end name span");
+                        let end_name = &self.input[nfrom as usize..nto as usize];
+                        let (from, to) = self.parser.span_at(pos).expect("epilog token span");
+                        let text = &self.input[from as usize..to as usize];
+                        let epilog_err = Error::at(
+                            from as usize,
+                            crate::syntax::refused(crate::syntax::Place::Epilog, kind, text),
+                        );
+                        match self.builder.end(Span::new(0, 0), (), end_name) {
+                            Ok(()) => {
+                                self.parser.push_committed(pos as u32);
+                                self.refused(epilog_err, self.at_or_end(pos + 1));
+                            }
+                            Err(mismatch) => {
+                                self.refused(mismatch, self.at_or_end(pos));
+                            }
+                        }
+                        return;
+                    }
+                    // Cold check: self-closing root tag followed by junk in the epilog.
+                    if self.builder.seen_root
+                        && self.builder.stack.is_empty()
+                        && let Some(kind) = self.parser.kind_at(pos)
+                        && !matches!(xmllex::kind_of(kind as usize), K::TopComment | K::TopPI)
+                    {
+                        let (from, to) = self.parser.span_at(pos).expect("epilog token span");
+                        let text = &self.input[from as usize..to as usize];
+                        let epilog_err = Error::at(
+                            from as usize,
+                            crate::syntax::refused(crate::syntax::Place::Epilog, kind, text),
+                        );
+                        self.refused(epilog_err, self.at_or_end(pos + 1));
+                        return;
+                    }
+                    let cursor = self.at_or_end(pos + 1);
                     self.refused(error(e), cursor);
                 }
-                // An action's finding: the walk had read up to the token
-                // before the one at the position, which is its cursor.
                 Err(e @ semantics::Error::Semantic(_)) => {
                     let cursor = self.walk_cursor();
                     self.refused(error(e), cursor);
                 }
             },
             Phase::Flush => {
-                // The run's text before the scanner's refusal is no event of
-                // the walk's, though the end let the action run over it:
-                // its finding is kept, what it made is dropped — the run's
-                // event alone, whatever the step went on to say.
                 if self.run_at_scanner && committed > 0 {
                     self.drop_run();
                 }
@@ -511,8 +475,6 @@ impl<'i> Session<'i> {
                     Ok(Progress::Output) => {}
                     Ok(Progress::NeedInput) => self.phase = Phase::End,
                     Ok(_) => self.settle(said),
-                    // An action's own refusal is the walk's; the grammar's
-                    // refusal of the `</` is not what the walk says.
                     Err(semantics::Error::Semantic(e)) => {
                         let cursor = self.walk_cursor();
                         self.refused(e, cursor);
@@ -529,88 +491,47 @@ impl<'i> Session<'i> {
         }
     }
 
-    /// The run the scanner's refusal cut off: the event its action made at
-    /// the synthetic `</`, the last made, with its cursor.
     fn drop_run(&mut self) {
-        self.builder.events.pop_back();
-        self.cursors.pop_back();
+        self.builder.events.pop();
+        self.parser.pop_committed();
     }
 
-    /// The root's end tag is read and the token of `kind` after it is no
-    /// epilog's: the walk emitted the end tag on the `>` — or refused its
-    /// name there, which is the end tag's own finding — and refuses the
-    /// token. `@end` reduces on what follows the element, which at the root
-    /// is the epilog's or the end, so the end is fed in the token's place to
-    /// let it run; the walk's word for the epilog stands as the refusal
-    /// unless the end tag's own finding is made.
-    fn root_closed(&mut self, kind: u8) {
-        let (from, to) = self.parser.span_at(self.parser.position()).expect("a kind has a span");
-        let text = &self.input[from as usize..to as usize];
-        self.error = Some(Error::at(from as usize, crate::syntax::refused(crate::syntax::Place::Epilog, kind, text)));
-        self.epilog = true;
-        self.phase = Phase::End;
-    }
-
-    /// The walk's cursor where an action's finding was made: the token the
-    /// action's production ended before, which the walk had read up to —
-    /// save `@opened`, whose finding the walk made after the `>` too.
     fn walk_cursor(&self) -> usize {
         self.at_or_end(self.parser.position() + usize::from(self.builder.opened_refused))
     }
 
-    /// The walk refused, its cursor the walk's own at that; the refusal is
-    /// said after the events before it, and again whatever is asked after.
     fn refused(&mut self, e: Error, cursor: usize) {
         self.cursor = Some(cursor);
         self.error = Some(e);
         self.phase = Phase::Done;
     }
 
-    /// The walk stood at the input's end, its cursor there.
     fn accepted(&mut self) {
         self.cursor = Some(self.input.len());
         self.phase = Phase::Done;
     }
 
-    /// The end given and every stop gone on from: the walk's verdict, which
-    /// is the epilog's refusal where it stands, else the scanner's refusal
-    /// once the scanner made one (an action's own finding before it kept),
-    /// else the grammar's — said as the walk says the end between events,
-    /// the element left open or the end before any element.
     fn settle(&mut self, said: Result<Progress, semantics::Error<Error>>) {
         let finding = match &said {
             Err(semantics::Error::Semantic(e)) => Some(e.clone()),
             _ => None,
         };
-        let last = self.builder.last;
+        let last = self.last_kind();
         let found = finding.is_some();
-        let refused = if self.epilog {
-            finding.or_else(|| self.error.take())
-        } else {
-            match &self.lexing {
-                Some(lex) => finding.or_else(|| Some(lex.clone())),
-                None => match said {
-                    Ok(_) => None,
-                    Err(semantics::Error::Semantic(e)) => Some(e),
-                    Err(semantics::Error::Syntax(e)) => {
-                        let at = self.input.len();
-                        Some(if between(last) { self.builder.at_eof(at).unwrap_or(e) } else { e })
-                    }
-                },
-            }
+        let refused = match &self.lexing {
+            Some(lex) => finding.or_else(|| Some(lex.clone())),
+            None => match said {
+                Ok(_) => None,
+                Err(semantics::Error::Semantic(e)) => Some(e),
+                Err(semantics::Error::Syntax(e)) => {
+                    let at = self.input.len();
+                    Some(if between(last) { self.builder.at_eof(at).unwrap_or(e) } else { e })
+                }
+            },
         };
-        // The walk's cursor at its end. An action's finding: the walk had
-        // read up to the token the action's production ended before, which
-        // is its cursor ([`Self::walk_cursor`]). The epilog's refusal: the
-        // walk took the junk token as it read the event, so its cursor is
-        // past it; where the end tag's own finding was made instead, that
-        // is the finding's cursor. The scanner's refusal: its offset. The
-        // grammar's at the end: the input's end.
-        self.cursor = Some(match (&refused, self.epilog) {
-            (Some(_), true) if found => self.at_or_end(self.parser.position()),
-            (Some(_), true) => self.at_or_end(self.parser.position() + 1),
-            (Some(e), false) if self.lexing.as_ref().is_some_and(|l| l == e) => self.end_offset(),
-            (Some(_), false) if found => self.walk_cursor(),
+        self.cursor = Some(match &refused {
+            Some(e) if self.lexing.as_ref().is_some_and(|l| l == e) => self.end_offset(),
+            Some(_) if found => self.walk_cursor(),
             _ => self.input.len(),
         });
         self.phase = Phase::Done;
@@ -620,9 +541,21 @@ impl<'i> Session<'i> {
     }
 }
 
-/// The walk's tokens: the emitted scanner's, or the byte engine's up to where
-/// it refused, with that refusal; the end's marker left off both buffers.
-fn tokens_of(input: &str) -> (Vec<(u32, u32)>, Vec<u8>, Option<Error>) {
+/// The walk's tokens: the emitted scanner's directly on success, or the byte
+/// engine's up to where it refused (cold path), with that refusal.
+fn tokens_of(input: &str) -> (Vec<(u32, u32)>, Vec<u8>, Option<Error>, bool) {
+    let bom = crate::events::bom_len(input.as_bytes()).unwrap_or(0);
+    if bom == 0 {
+        if let Ok((scan, open)) = xmllex::structural_open(input) {
+            return (scan.spans, scan.kinds, None, open == 0);
+        }
+    } else if let Ok((mut scan, open)) = xmllex::structural_open(&input[bom..]) {
+        let b = bom as u32;
+        for span in &mut scan.spans {
+            *span = (span.0 + b, span.1 + b);
+        }
+        return (scan.spans, scan.kinds, None, open == 0);
+    }
     let batch = tokens(input);
     let mut cur = Reader::over(batch);
     while cur.peek().is_some() {
@@ -632,37 +565,19 @@ fn tokens_of(input: &str) -> (Vec<(u32, u32)>, Vec<u8>, Option<Error>) {
     let (mut spans, mut kinds) = cur.lexer_mut().take_buffers();
     spans.pop();
     kinds.pop();
-    (spans, kinds, lexing)
+    (spans, kinds, lexing, false)
 }
 
-/// The session's word for a refusal as the walk's error type.
 fn error(e: semantics::Error<Error>) -> Error {
     match e {
         semantics::Error::Semantic(e) | semantics::Error::Syntax(e) => e,
     }
 }
 
-/// Whether the root element's end tag is the last thing read, its `>` the
-/// last token shifted, and the token of `kind` after it is no epilog's:
-/// the walk read the end tag on that `>` — its event made, or its name
-/// refused, which is the end tag's own finding — and refuses the next
-/// token, where `@end` reduces on what follows the element, and at the
-/// root that is the epilog's or the end. The root is still on the stack
-/// after its end tag's `>`, `@end` being what pops it.
-fn root_closed(state: &Builder<'_>, last: Option<u8>, kind: u8) -> bool {
-    last.is_some_and(|k| matches!(xmllex::kind_of(k as usize), K::End))
-        && state.stack.len() == 1
-        && !matches!(xmllex::kind_of(kind as usize), K::TopComment | K::TopPI)
-}
-
-/// Whether a kind is a piece of a run, whose event the walk makes only
-/// once it has looked at what follows it.
 fn run_piece(kind: u8) -> bool {
     matches!(xmllex::kind_of(kind as usize), K::Text | K::Entity)
 }
 
-/// Whether the walk, its last token of `kind`, stands between events: the
-/// token completed an event, and the end of the input is its `at_eof`'s.
 fn between(kind: Option<u8>) -> bool {
     kind.is_none_or(|k| {
         matches!(
@@ -676,26 +591,14 @@ fn between(kind: Option<u8>) -> bool {
 struct Builder<'i> {
     input: &'i str,
     max_depth: u32,
-    /// The events made and not yet taken: one a call takes, so at most
-    /// the one an action just made stands here.
-    events: VecDeque<Event<'i>>,
-    /// Open elements: the name, and where its `<` stands.
-    stack: Vec<(&'i str, usize)>,
+    events: Vec<Event<'i>>,
+    stack: Vec<&'i str>,
     depth: u32,
-    /// The attributes of the tag being read, in document order.
     attrs: Vec<Attr<'i>>,
-    /// What `@opened` read, for `@start` or `@empty` to emit.
-    opened: Option<(&'i str, Vec<Attr<'i>>)>,
-    /// `@opened` refused: its finding the walk made after the `>`, where
-    /// the others it made at the token before.
+    opened_name: &'i str,
     opened_refused: bool,
     seen_root: bool,
-    /// Where the `<` of the tag being read and the `</` of the end tag
-    /// being read stand: the driver's, a span omitting both.
-    open_at: usize,
-    closing_at: usize,
-    /// The kind of the last token the walk took.
-    last: Option<u8>,
+    run_pieces: Vec<(&'i str, bool)>,
 }
 
 impl<'i> Builder<'i> {
@@ -703,72 +606,103 @@ impl<'i> Builder<'i> {
         Builder {
             input,
             max_depth,
-            events: VecDeque::new(),
+            events: Vec::new(),
             stack: Vec::new(),
             depth: 0,
             attrs: Vec::new(),
-            opened: None,
+            opened_name: "",
             opened_refused: false,
             seen_root: false,
-            open_at: 0,
-            closing_at: 0,
-            last: None,
+            run_pieces: Vec::new(),
         }
     }
 
-    /// A token shifted, where its span is one a check's offset needs.
-    fn shifted(&mut self, kind: u8, start: usize) {
-        self.last = Some(kind);
-        match xmllex::kind_of(kind as usize) {
-            K::Open | K::Child => self.open_at = start,
-            K::Closing => self.closing_at = start,
-            _ => {}
-        }
+    #[cold]
+    fn open_at_of(&self, name: &'i str) -> usize {
+        let off = name.as_ptr() as usize - self.input.as_ptr() as usize;
+        self.input[..off].rfind('<').expect("start tag opens with `<`")
     }
 
-    /// The walk's word for the end of the input, between events.
+    #[cold]
+    fn closing_at_of(&self, end_name: &'i str) -> usize {
+        let off = end_name.as_ptr() as usize - self.input.as_ptr() as usize;
+        self.input[..off].rfind("</").expect("end tag opens with `</`")
+    }
+
     fn at_eof(&self, at: usize) -> Option<Error> {
-        if let Some(&(name, open_at)) = self.stack.last() {
+        if let Some(&name) = self.stack.last() {
+            let open_at = self.open_at_of(name);
             return Some(Error::unclosed(at, format!("element `{name}`"), Some(open_at..open_at + 1 + name.len())));
         }
         (!self.seen_root).then(|| Error::unexpected(at, ["an element"], None))
     }
 
-    /// A processing instruction's event, or the walk's refusal of one of no target.
     fn pi(&mut self, span: Span, text: &'i str) -> Result<(), Error> {
         match checks::pi_parts(&text[2..text.len() - 2]) {
             Some((target, data)) => {
-                self.events.push_back(Event::PI { target, data });
+                self.events.push(Event::PI { target, data });
                 Ok(())
             }
             None => Err(Error::at(span.range().start, checks::no_pi_target())),
         }
     }
 
-    /// A run's text: its first piece, then the rest in input order (the
-    /// list is back to front, as the reductions come), a reference decoded
-    /// and text as it is. One literal piece and no more is the input's bytes.
-    fn text_of(&self, first: &'i str, entity: bool, more: Vec<(&'i str, bool)>) -> Result<Cow<'i, str>, Error> {
-        if !entity && more.is_empty() {
-            return Ok(Cow::Borrowed(first));
-        }
-        let mut out = String::with_capacity(first.len() + more.iter().map(|piece| piece.0.len()).sum::<usize>());
-        self.piece(&mut out, first, entity)?;
-        for &(text, entity) in more.iter().rev() {
-            self.piece(&mut out, text, entity)?;
-        }
-        Ok(Cow::Owned(out))
+    #[cold]
+    #[inline(never)]
+    fn dup_late_err(&mut self) -> Error {
+        let (_, again) = checks::repeated_late(self.attrs.iter().map(|a| a.name)).expect("late duplicate");
+        let at = again.as_ptr() as usize - self.input.as_ptr() as usize;
+        self.opened_refused = true;
+        Error::at(at, checks::duplicate(again))
     }
 
-    fn piece(&self, out: &mut String, text: &'i str, entity: bool) -> Result<(), Error> {
-        if entity {
-            let at = text.as_ptr() as usize - self.input.as_ptr() as usize;
-            out.push(expand_entity(text, at)?);
-        } else {
-            out.push_str(text);
-        }
-        Ok(())
+    #[cold]
+    #[inline(never)]
+    fn too_deep_err(&self, name: &'i str) -> Error {
+        Error::at(self.open_at_of(name), checks::too_deep(self.max_depth))
     }
+
+    #[cold]
+    #[inline(never)]
+    fn mismatched_err(&self, open: &'i str, end_name: &'i str) -> Error {
+        Error::at(self.closing_at_of(end_name), checks::mismatched(open, end_name))
+    }
+
+    #[inline(always)]
+    fn text_of(&mut self, first: &'i str, entity: bool) -> Result<Cow<'i, str>, Error> {
+        if !entity && self.run_pieces.is_empty() {
+            return Ok(Cow::Borrowed(first));
+        }
+        self.text_of_slow(first, entity)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn text_of_slow(&mut self, first: &'i str, entity: bool) -> Result<Cow<'i, str>, Error> {
+        let extra: usize = self.run_pieces.iter().map(|p| p.0.len()).sum();
+        let mut out = String::with_capacity(first.len() + extra);
+        let mut res = push_piece(self.input, &mut out, first, entity);
+        if res.is_ok() {
+            for &(text, ent) in &self.run_pieces {
+                if let Err(e) = push_piece(self.input, &mut out, text, ent) {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        self.run_pieces.clear();
+        res.map(|()| Cow::Owned(out))
+    }
+}
+
+fn push_piece(input: &str, out: &mut String, text: &str, entity: bool) -> Result<(), Error> {
+    if entity {
+        let at = text.as_ptr() as usize - input.as_ptr() as usize;
+        out.push(expand_entity(text, at)?);
+    } else {
+        out.push_str(text);
+    }
+    Ok(())
 }
 
 impl<'i> semantics::Semantics<'i> for Builder<'i> {
@@ -780,12 +714,10 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
     type Empty = ();
     type End = ();
     type Attr = ();
-    /// The attribute's name, which `@dup` looked at, for `attr` to pair with its value.
     type Dup = &'i str;
-    /// The value decoded, as the walk decodes it once the name is read.
     type Value = Cow<'i, str>;
-    /// A run's pieces after its first, back to front, each with whether it is a reference.
-    type More = Vec<(&'i str, bool)>;
+    type PieceText = ();
+    type PieceEntity = ();
     type RunText = ();
     type RunEntity = ();
     type Markup = ();
@@ -795,7 +727,7 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
     }
 
     fn mitem_comment(&mut self, _span: Span, text: &'i str) -> Result<(), Error> {
-        self.events.push_back(Event::Comment(&text[4..text.len() - 3]));
+        self.events.push(Event::Comment(&text[4..text.len() - 3]));
         Ok(())
     }
 
@@ -803,53 +735,52 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
         self.pi(span, text)
     }
 
-    /// The tag's late duplicates are the walk's, found once the tag is read; then the tag waits for its close to say which event it is.
+    #[inline]
     fn opened(&mut self, _span: Span, name: &'i str) -> Result<(), Error> {
-        let attrs = std::mem::take(&mut self.attrs);
-        if attrs.len() > checks::FIRST {
-            if let Some((_, again)) = checks::repeated_late(attrs.iter().map(|a| a.name)) {
-                let at = again.as_ptr() as usize - self.input.as_ptr() as usize;
-                self.opened_refused = true;
-                return Err(Error::at(at, checks::duplicate(again)));
-            }
+        if self.attrs.len() > checks::FIRST
+            && checks::repeated_late(self.attrs.iter().map(|a| a.name)).is_some()
+        {
+            return Err(self.dup_late_err());
         }
-        self.opened = Some((name, attrs));
+        self.opened_name = name;
         Ok(())
     }
 
-    /// The `>` opened the element: the start tag is the walk's, the nesting limit at its `<`, and the element is open.
+    #[inline]
     fn start(&mut self, _span: Span) -> Result<(), Error> {
-        let (name, attrs) = self.opened.take().expect("`@start` follows `@opened`");
+        let name = self.opened_name;
+        let attrs = std::mem::take(&mut self.attrs);
         self.depth += 1;
         if self.depth > self.max_depth {
-            return Err(Error::at(self.open_at, checks::too_deep(self.max_depth)));
+            return Err(self.too_deep_err(name));
         }
-        self.stack.push((name, self.open_at));
+        self.stack.push(name);
         self.seen_root = true;
-        self.events.push_back(Event::StartTag { name, attrs, self_closing: false });
+        self.events.push(Event::StartTag { name, attrs, self_closing: false });
         Ok(())
     }
 
-    /// The `/>` ended the element as it began: a start tag that closes, opening nothing.
+    #[inline]
     fn empty(&mut self, _span: Span) -> Result<(), Error> {
-        let (name, attrs) = self.opened.take().expect("`@empty` follows `@opened`");
+        let name = self.opened_name;
+        let attrs = std::mem::take(&mut self.attrs);
         self.seen_root = true;
-        self.events.push_back(Event::StartTag { name, attrs, self_closing: true });
+        self.events.push(Event::StartTag { name, attrs, self_closing: true });
         Ok(())
     }
 
-    /// The end tag's `>` is read: the innermost element closes, its name held to the end tag's, at the `</`.
+    #[inline]
     fn end(&mut self, _span: Span, _start: (), end_name: &'i str) -> Result<(), Error> {
-        let (open, _) = self.stack.pop().expect("an end tag is content, so an element is open");
+        let open = self.stack.pop().expect("an end tag is content, so an element is open");
         self.depth -= 1;
         if open != end_name {
-            return Err(Error::at(self.closing_at, checks::mismatched(open, end_name)));
+            return Err(self.mismatched_err(open, end_name));
         }
-        self.events.push_back(Event::EndTag { name: end_name });
+        self.events.push(Event::EndTag { name: end_name });
         Ok(())
     }
 
-    /// The attribute's name is looked for among those before it, before its value is read.
+    #[inline]
     fn dup(&mut self, span: Span, name: &'i str) -> Result<&'i str, Error> {
         if checks::among_first(&self.attrs, name) {
             return Err(Error::at(span.range().start, checks::duplicate(name)));
@@ -857,6 +788,7 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
         Ok(name)
     }
 
+    #[inline]
     fn attr_attr(&mut self, _span: Span, name: &'i str, value: Cow<'i, str>) -> Result<(), Error> {
         self.attrs.push(Attr { name, value });
         Ok(())
@@ -870,42 +802,44 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
         attr_value(text, span.range().start)
     }
 
-    fn more_nil(&mut self, _span: Span) -> Result<Vec<(&'i str, bool)>, Error> {
-        Ok(Vec::new())
-    }
-
-    fn more_text(&mut self, _span: Span, text: &'i str, mut more: Vec<(&'i str, bool)>) -> Result<Vec<(&'i str, bool)>, Error> {
-        more.push((text, false));
-        Ok(more)
-    }
-
-    fn more_entity(&mut self, _span: Span, text: &'i str, mut more: Vec<(&'i str, bool)>) -> Result<Vec<(&'i str, bool)>, Error> {
-        more.push((text, true));
-        Ok(more)
-    }
-
-    /// The run is whole: its text is one event.
-    fn run_text(&mut self, _span: Span, text: &'i str, more: Vec<(&'i str, bool)>) -> Result<(), Error> {
-        self.events.push_back(Event::Text(self.text_of(text, false, more)?));
+    #[inline]
+    fn piece_text(&mut self, _span: Span, text: &'i str) -> Result<(), Error> {
+        self.run_pieces.push((text, false));
         Ok(())
     }
 
-    fn run_entity(&mut self, _span: Span, entity: &'i str, more: Vec<(&'i str, bool)>) -> Result<(), Error> {
-        self.events.push_back(Event::Text(self.text_of(entity, true, more)?));
+    #[inline]
+    fn piece_entity(&mut self, _span: Span, text: &'i str) -> Result<(), Error> {
+        self.run_pieces.push((text, true));
         Ok(())
     }
 
+    #[inline]
+    fn run_text(&mut self, _span: Span, text: &'i str) -> Result<(), Error> {
+        let cow = self.text_of(text, false)?;
+        self.events.push(Event::Text(cow));
+        Ok(())
+    }
+
+    #[inline]
+    fn run_entity(&mut self, _span: Span, entity: &'i str) -> Result<(), Error> {
+        let cow = self.text_of(entity, true)?;
+        self.events.push(Event::Text(cow));
+        Ok(())
+    }
+
+    #[inline]
     fn markup_elem(&mut self, _span: Span) -> Result<(), Error> {
         Ok(())
     }
 
     fn markup_comment(&mut self, _span: Span, text: &'i str) -> Result<(), Error> {
-        self.events.push_back(Event::Comment(&text[4..text.len() - 3]));
+        self.events.push(Event::Comment(&text[4..text.len() - 3]));
         Ok(())
     }
 
     fn markup_cdata(&mut self, _span: Span, text: &'i str) -> Result<(), Error> {
-        self.events.push_back(Event::Cdata(&text[9..text.len() - 3]));
+        self.events.push(Event::Cdata(&text[9..text.len() - 3]));
         Ok(())
     }
 

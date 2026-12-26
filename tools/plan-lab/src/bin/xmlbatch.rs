@@ -37,7 +37,8 @@ impl<'i> Semantics<'i> for Noop {
     type Attr = ();
     type Dup = &'i str;
     type Value = Cow<'i, str>;
-    type More = Vec<(&'i str, bool)>;
+    type PieceText = ();
+    type PieceEntity = ();
     type RunText = ();
     type RunEntity = ();
     type Markup = ();
@@ -53,11 +54,10 @@ impl<'i> Semantics<'i> for Noop {
     fn attr_attr(&mut self, _: Span, _: &'i str, _: Cow<'i, str>) -> Result<(), parso_xml::Error> { Ok(()) }
     fn value_dq(&mut self, _: Span, text: &'i str) -> Result<Cow<'i, str>, parso_xml::Error> { Ok(Cow::Borrowed(text)) }
     fn value_sq(&mut self, _: Span, text: &'i str) -> Result<Cow<'i, str>, parso_xml::Error> { Ok(Cow::Borrowed(text)) }
-    fn more_nil(&mut self, _: Span) -> Result<Vec<(&'i str, bool)>, parso_xml::Error> { Ok(Vec::new()) }
-    fn more_text(&mut self, _: Span, _: &'i str, more: Vec<(&'i str, bool)>) -> Result<Vec<(&'i str, bool)>, parso_xml::Error> { Ok(more) }
-    fn more_entity(&mut self, _: Span, _: &'i str, more: Vec<(&'i str, bool)>) -> Result<Vec<(&'i str, bool)>, parso_xml::Error> { Ok(more) }
-    fn run_text(&mut self, _: Span, _: &'i str, _: Vec<(&'i str, bool)>) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn run_entity(&mut self, _: Span, _: &'i str, _: Vec<(&'i str, bool)>) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn piece_text(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn piece_entity(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn run_text(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn run_entity(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn markup_elem(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
     fn markup_comment(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn markup_cdata(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }

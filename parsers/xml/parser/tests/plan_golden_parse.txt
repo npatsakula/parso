@@ -77,6 +77,10 @@ parse plan: start document, predictive
     '(' '\\' "Cdata" "Comment" "PI" -> nil
     "Text" -> text
     "Entity" -> entity
+  more_act8: predictive
+    "Text" -> _action
+  more_act9: predictive
+    "Entity" -> _action
   markup: predictive
     "Comment" -> comment
     "PI" -> pi
