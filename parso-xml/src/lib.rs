@@ -116,6 +116,9 @@ use parso_core::re::Re;
 use parso_macros::grammar;
 use parso_macros::lexer;
 
+mod stream;
+pub use stream::{EventStep, StreamEvents};
+
 lexer! {
     pub XmlLex {
         ws      = [' ' '\t' '\n' '\r'];
@@ -979,27 +982,33 @@ impl<'a> EventCursor<'a> {
         // and a split event.)
         let mut j = self.i; // index of the span AFTER `first`
         let mut verbatim_end = first.start + first.len;
-        // An entity as `first` leaves no verbatim prefix at all.
+        // An entity as `first` leaves no verbatim prefix at all — the
+        // entry guard matters: the streaming differential caught the
+        // probe walking past a leading entity and swallowing it raw
+        // into the "prefix" (an entity-first run rendered with its
+        // first entity raw and the rest decoded).
         let mut verbatim = first.kind != K_ENTITY;
-        'probe: loop {
-            let Some(s) = self.spans_ref().get(j).copied() else {
-                break 'probe; // batch end: the run is over — borrow ok
-            };
-            if !matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) {
-                break 'probe; // markup: the run is over — borrow ok
+        if verbatim {
+            'probe: loop {
+                let Some(s) = self.spans_ref().get(j).copied() else {
+                    break 'probe; // batch end: run over — borrow ok
+                };
+                if !matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) {
+                    break 'probe; // markup: run over — borrow ok
+                }
+                if s.kind == K_ENTITY {
+                    verbatim = false; // decodes: the slice would be raw
+                    break 'probe;
+                }
+                if verbatim_end < s.start
+                    && &self.input.as_bytes()[verbatim_end..s.start] != b" "
+                {
+                    verbatim = false; // a wider gap normalizes
+                    break 'probe;
+                }
+                verbatim_end = s.start + s.len;
+                j += 1;
             }
-            if s.kind == K_ENTITY {
-                verbatim = false; // decodes: the slice would be raw
-                break 'probe;
-            }
-            if verbatim_end < s.start
-                && &self.input.as_bytes()[verbatim_end..s.start] != b" "
-            {
-                verbatim = false; // a wider gap normalizes
-                break 'probe;
-            }
-            verbatim_end = s.start + s.len;
-            j += 1;
         }
         if verbatim {
             self.i = j;

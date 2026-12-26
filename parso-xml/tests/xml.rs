@@ -791,6 +791,11 @@ fn text_borrowing_tiers() {
     let t = first_text(&xml, "<a>hello &amp; brave</a>");
     assert!(matches!(t, Cow::Owned(_)), "entity builds");
     assert_eq!(t, "hello & brave");
+    // Entity-FIRST runs decode too (the streaming differential caught
+    // the probe swallowing a leading entity raw into the prefix).
+    let t = first_text(&xml, "<a>&lt;tag&gt;</a>");
+    assert!(matches!(t, Cow::Owned(_)), "entity-first run builds");
+    assert_eq!(t, "<tag>");
 }
 
 #[test]
@@ -820,6 +825,100 @@ fn structural_matches_lex() {
                 assert_eq!(e1, e2, "error on {doc:?}");
             }
             (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+#[test]
+fn streaming_events_match_resident() {
+    // docs/streaming.md rung 2b's acceptance bar: the window-driven
+    // event pull must reproduce the resident events exactly — event
+    // sequences (rendered Cow-insensitively), verdicts, and error
+    // offsets — at every chunk size, traps included.
+    use parso_xml::EventStep;
+
+    fn render(ev: &Event<'_>) -> String {
+        match ev {
+            Event::StartTag { name, attrs, self_closing } => format!(
+                "start {name} [{}] {:?}",
+                attrs
+                    .iter()
+                    .map(|a| format!("{}={}", a.name, a.value))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self_closing
+            ),
+            Event::EndTag { name } => format!("end {name}"),
+            Event::Text(t) => format!("text {t}"),
+            Event::Comment(c) => format!("comment {c}"),
+            Event::Cdata(c) => format!("cdata {c}"),
+            Event::PI { target, data } => format!("pi {target}|{data}"),
+        }
+    }
+
+    fn drive(xml: &Xml, doc: &str, cs: usize) -> (Vec<String>, Option<usize>) {
+        let bytes = doc.as_bytes();
+        let mut cur = xml.events_stream();
+        let mut win_start = 0usize;
+        let mut win_end = cs.min(bytes.len());
+        let mut out = Vec::new();
+        loop {
+            let last = win_end == bytes.len();
+            match cur.next_event_step(
+                &bytes[win_start..win_end],
+                win_start as u64,
+                last,
+            ) {
+                Ok(EventStep::Event(e)) => out.push(render(&e)),
+                Ok(EventStep::NeedInput { carry_from }) => {
+                    let grew = carry_from as usize == win_start;
+                    win_start = carry_from as usize;
+                    if grew {
+                        win_end = (win_end + cs).min(bytes.len());
+                    } else {
+                        win_end = (win_start + cs).max(win_end).min(bytes.len());
+                    }
+                }
+                Ok(EventStep::Done) => return (out, None),
+                Err(e) => return (out, e.offset()),
+            }
+        }
+    }
+
+    let xml = Xml::new().unwrap();
+    for doc in DOCS.iter().chain(TRAPS.iter()) {
+        let mut resident = Vec::new();
+        let mut resident_err = None;
+        {
+            let mut ev = xml.events(doc);
+            loop {
+                match ev.next_event() {
+                    Ok(Some(e)) => resident.push(render(&e)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        resident_err = e.offset();
+                        break;
+                    }
+                }
+            }
+        }
+        for cs in [1usize, 2, 3, 7, 8, 9, 16, 64, 4096] {
+            let streamed = drive(&xml, doc, cs);
+            if resident_err.is_some() || streamed.1.is_some() {
+                // Lazy vs batch error surfacing: the resident lexes
+                // the whole document before its first event, the
+                // stream emits until the stuck position — the parity
+                // is the verdict and the offset.
+                assert_eq!(
+                    streamed.1, resident_err,
+                    "{doc:?} at chunk {cs}"
+                );
+            } else {
+                assert_eq!(
+                    streamed.0, resident,
+                    "{doc:?} at chunk {cs}"
+                );
+            }
         }
     }
 }
