@@ -755,3 +755,31 @@ fn grammar_errors_name_what_was_expected() {
         assert_eq!(xml.dom(doc).is_ok(), xml.validate(doc).is_ok(), "on {doc:?}");
     }
 }
+
+#[test]
+fn structural_matches_lex() {
+    // The family-gate structural pass vs the emitted lex (group +
+    // inline tables): spans, kinds via kind_at, verdicts and full
+    // error equality (expected sets included) over the corpus and
+    // traps.
+    for doc in DOCS.iter().chain(TRAPS.iter()) {
+        match (xmllex::structural(doc), xmllex::lex(doc)) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.len(), b.len(), "count on {doc:?}");
+                for ((s, e), (k, r)) in a.iter().zip(b.iter()) {
+                    assert_eq!(*s as usize, r.start, "start on {doc:?}");
+                    assert_eq!(*e as usize, r.end, "end on {doc:?}");
+                    assert_eq!(
+                        xmllex::kind_at(doc, *s as usize),
+                        *k,
+                        "kind on {doc:?}"
+                    );
+                }
+            }
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1, e2, "error on {doc:?}");
+            }
+            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}

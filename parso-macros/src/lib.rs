@@ -394,7 +394,7 @@ fn lit_bytes(chars: &[char]) -> syn::LitByteStr {
 
 /// The match-arm pattern for a token's first bytes.
 fn arm_pattern(dispatch: &[u8; 256], k: usize) -> TokenStream2 {
-    let bs: Vec<u8> = (0..128u32)
+    let bs: Vec<u8> = (0..256u32)
         .filter(|&b| dispatch[b as usize] == (k + 1) as u8)
         .map(|b| b as u8)
         .collect();
@@ -413,6 +413,381 @@ fn arm_pattern(dispatch: &[u8; 256], k: usize) -> TokenStream2 {
 
 /// One `structural` match arm: push the extent and advance, or fail
 /// with the token-start offset.
+
+/// Bakes a delimited token's exact body automaton: const declarations
+/// (byte-transition table with dead = 0, accepting flags) plus the
+/// idents referencing them; the start state is a plain literal.
+fn dfa_consts(
+    d: &parso_core::shape::Delimited,
+    tag: &str,
+    runtime_lex: &TokenStream2,
+) -> (TokenStream2, TokenStream2, TokenStream2, u32) {
+    use parso_core::shape::BodyScan;
+    let BodyScan::Dfa(dfa) = &d.body else {
+        unreachable!("family branches are gated to DFA bodies")
+    };
+    // The DFA is char-classed; byte-safety was checked at the gate,
+    // so per-byte class lookup is exact.
+    let probe = char::REPLACEMENT_CHARACTER;
+    let n = dfa.state_count();
+    let mut table = vec![0u32; n * 256];
+    for st in 0..n {
+        for b in 0..256u32 {
+            let ch = char::from_u32(b).unwrap_or(probe);
+            table[st * 256 + b as usize] = dfa.step_sym(st as u32, &ch);
+        }
+    }
+    let acc: Vec<bool> = (0..n).map(|st| dfa.is_accepting(st as u32)).collect();
+    // Per-state expected set: bytes whose transition is live and can
+    // still reach acceptance — the same productive-row computation
+    // `stuck_error` performs on the merged tables, so a failed walk
+    // errors identically to the lex path.
+    let reaches = |from: u32| -> bool {
+        if dfa.is_accepting(from) {
+            return true;
+        }
+        let mut seen = vec![false; n];
+        seen[from as usize] = true;
+        let mut stack = vec![from];
+        while let Some(st) = stack.pop() {
+            for b in 0..256u32 {
+                let ch = char::from_u32(b).unwrap_or(probe);
+                let nx = dfa.step_sym(st, &ch);
+                if nx != 0 && !seen[nx as usize] {
+                    if dfa.is_accepting(nx) {
+                        return true;
+                    }
+                    seen[nx as usize] = true;
+                    stack.push(nx);
+                }
+            }
+        }
+        false
+    };
+    let expected: Vec<TokenStream2> = (0..n)
+        .map(|st| {
+            // Expected bytes at a scan position: high bytes count
+            // only as UTF-8 leads (input is `&str`-backed; a scan
+            // position always starts a char).
+            let live: Vec<u8> = (0..256u32)
+                .filter(|&b| {
+                    if (0x80..0xc2).contains(&b) || b > 0xf4 {
+                        return false;
+                    }
+                    let ch = char::from_u32(b).unwrap_or(probe);
+                    let nx = dfa.step_sym(st as u32, &ch);
+                    nx != 0 && reaches(nx)
+                })
+                .map(|b| b as u8)
+                .collect();
+            byte_set_expr(&quote! { ::parso_core }, live)
+        })
+        .collect();
+    let tname = format_ident!("__PARSO_FAM_T_{tag}");
+    let aname = format_ident!("__PARSO_FAM_A_{tag}");
+    let ename = format_ident!("__PARSO_FAM_E_{tag}");
+    let decls = quote! {
+        #[allow(non_upper_case_globals)]
+        const #tname: [u32; #n * 256] = [#(#table),*];
+        #[allow(non_upper_case_globals)]
+        const #aname: [bool; #n] = [#(#acc),*];
+        #[allow(non_upper_case_globals)]
+        const #ename: [#runtime_lex::ByteSet; #n] = [#(#expected),*];
+    };
+    (decls, quote! { #tname }, quote! { #aname }, dfa.start())
+}
+
+/// Emits one family arm: the flat match already consumed
+/// `prefix[0]`; the body dispatches on the byte after the prefix —
+/// literal completions, exact-DFA delimited walks, nested families —
+/// with the prefix-alone token as the maximal-munch fallback.
+fn family_arm_code(
+    f: &parso_core::shape::Family,
+    pat: &TokenStream2,
+    runtime: &TokenStream2,
+) -> TokenStream2 {
+    use parso_core::shape::{BodyScan, Family, FamilyBranch};
+    let plen = f.prefix.len();
+    let bare: TokenStream2 = match f.bare {
+        Some(kind) => {
+            let end = plen;
+            quote! {
+                out.push((start as u32, (start + #end) as u32));
+                i += #end;
+                continue 'outer;
+            }
+        }
+        None => quote! {
+            return ::core::result::Result::Err(
+                #runtime::lex::LexError {
+                    offset: start,
+                    expected: #runtime::lex::Expected::Unknown,
+                    found: ::core::option::Option::Some(bytes[start + #plen - 1]),
+                },
+            )
+        },
+    };
+    let mut arms: Vec<TokenStream2> = Vec::new();
+    for b in &f.branches {
+        let lead = Family::branch_lead(b) as u32 as u8;
+        let body = match b {
+            FamilyBranch::Lit { kind, lit } => {
+                let lb = lit_bytes(lit);
+                let len = lit.len();
+                let total = plen + len;
+                quote! {
+                    if bytes.len() - (start + #plen) >= #len
+                        && bytes[start + #plen..start + #total] == *#lb
+                    {
+                        out.push((start as u32, (start + #total) as u32));
+                        i += #total;
+                        continue 'outer;
+                    }
+                    #bare
+                }
+            }
+            FamilyBranch::Delimited { kind, d } => {
+                let (decls, table, acc, dstart) =
+                    dfa_consts(d, &format!("{kind}"), &quote! { #runtime :: lex });
+                let open_b = lit_bytes(&d.open);
+                let open_len = d.open.len();
+                let open_end = plen + open_len;
+                quote! {
+                    #decls
+                    if bytes.len() - (start + #plen) >= #open_len
+                        && bytes[start + #plen..start + #open_end] == *#open_b
+                    {
+                        // Exact body·close automaton: walk to the last
+                        // accepting position — maximal munch.
+                        let mut st: u32 = #dstart;
+                        let mut j = start + #open_end;
+                        let mut last = ::core::option::Option::None::<usize>;
+                        while j < bytes.len() {
+                            let ns = #table[st as usize * 256 + bytes[j] as usize];
+                            if ns == 0 { break; }
+                            st = ns;
+                            j += 1;
+                            if #acc[st as usize] {
+                                last = ::core::option::Option::Some(j);
+                            }
+                        }
+                        if let ::core::option::Option::Some(end) = last {
+                            out.push((start as u32, end as u32));
+                            i = end;
+                            continue 'outer;
+                        }
+                    }
+                    #bare
+                }
+            }
+            FamilyBranch::Nested(inner) => {
+                nested_dispatch(inner, runtime, &bare)
+            }
+        };
+        arms.push(quote! { #lead => { #body } });
+    }
+    let guard = if f.branches.is_empty() {
+        quote! { if false { match 0u8 { _ => {} } } }
+    } else {
+        quote! {}
+    };
+    let _ = guard;
+    quote! {
+        #pat => {
+            if start + #plen < bytes.len() {
+                match bytes[start + #plen] {
+                    #(#arms)*
+                    _ => { #bare }
+                }
+            } else {
+                #bare
+            }
+        }
+    }
+}
+
+/// The nested-family inner dispatch: the parent consumed its prefix;
+/// this match walks the bytes from the nested prefix's end.
+fn nested_dispatch(
+    f: &parso_core::shape::Family,
+    runtime: &TokenStream2,
+    outer_bare: &TokenStream2,
+) -> TokenStream2 {
+    use parso_core::shape::{Family, FamilyBranch};
+    let plen = f.prefix.len();
+    // A nested family without its own bare token inherits the
+    // ancestor's: maximal munch falls all the way back (`<!-- x` at
+    // EOF degrades to `<` plus words, exactly like the tables).
+    let bare: TokenStream2 = match f.bare {
+        Some(_) => quote! {
+            out.push((start as u32, (start + #plen) as u32));
+            i += #plen;
+            continue 'outer;
+        },
+        None => outer_bare.clone(),
+    };
+    let mut arms: Vec<TokenStream2> = Vec::new();
+    for b in &f.branches {
+        let lead = Family::branch_lead(b) as u32 as u8;
+        let body = match b {
+            FamilyBranch::Lit { kind, lit } => {
+                let lb = lit_bytes(lit);
+                let len = lit.len();
+                let total = plen + len;
+                quote! {
+                    if bytes.len() - (start + #plen) >= #len
+                        && bytes[start + #plen..start + #total] == *#lb
+                    {
+                        out.push((start as u32, (start + #total) as u32));
+                        i += #total;
+                        continue 'outer;
+                    }
+                    #bare
+                }
+            }
+            FamilyBranch::Delimited { kind, d } => {
+                let (decls, table, acc, dstart) =
+                    dfa_consts(d, &format!("{kind}"), &quote! { #runtime :: lex });
+                let open_b = lit_bytes(&d.open);
+                let open_len = d.open.len();
+                let open_end = plen + open_len;
+                quote! {
+                    #decls
+                    if bytes.len() - (start + #plen) >= #open_len
+                        && bytes[start + #plen..start + #open_end] == *#open_b
+                    {
+                        let mut st: u32 = #dstart;
+                        let mut j = start + #open_end;
+                        let mut last = ::core::option::Option::None::<usize>;
+                        while j < bytes.len() {
+                            let ns = #table[st as usize * 256 + bytes[j] as usize];
+                            if ns == 0 { break; }
+                            st = ns;
+                            j += 1;
+                            if #acc[st as usize] { last = ::core::option::Option::Some(j); }
+                        }
+                        if let ::core::option::Option::Some(end) = last {
+                            out.push((start as u32, end as u32));
+                            i = end;
+                            continue 'outer;
+                        }
+                    }
+                    #bare
+                }
+            }
+            FamilyBranch::Nested(inner) => {
+                nested_dispatch(inner, runtime, &bare)
+            }
+        };
+        arms.push(quote! { #lead => { #body } });
+    }
+    quote! {
+        if start + #plen < bytes.len() {
+            match bytes[start + #plen] {
+                #(#arms)*
+                _ => { #bare }
+            }
+        } else {
+            #bare
+        }
+    }
+}
+
+
+/// Emits `kind_at` match arms for family-dispatched first bytes: a
+/// trie walk over the input bytes, kinds at every completion point.
+fn family_kind_arms(
+    arms: &[parso_core::shape::StructuralArm],
+) -> Vec<TokenStream2> {
+    use parso_core::shape::{Family, FamilyBranch, StructuralArm};
+    // The walk runs the SAME trials as the scan: literals compare,
+    // delimited branches walk their baked automaton, failures fall
+    // back to the bare token — a degraded `<!--` position is `Lt`,
+    // not `Comment`. Variants resolve through `kind_of`.
+    fn walk(f: &Family, outer_bare: Option<usize>) -> TokenStream2 {
+        use parso_core::shape::{Family, FamilyBranch};
+        let plen = f.prefix.len();
+        let bare_kind = f.bare.or(outer_bare).unwrap_or(0);
+        let bare = quote! { kind_of(#bare_kind) };
+        let mut arms: Vec<TokenStream2> = Vec::new();
+        for br in &f.branches {
+            let lead = Family::branch_lead(br) as u32 as u8;
+            let body = match br {
+                FamilyBranch::Lit { kind, lit } => {
+                    let len = lit.len();
+                    let lb = lit_bytes(lit);
+                    let total = plen + len;
+                    quote! {
+                        if b.len() - (start + #plen) >= #len
+                            && b[start + #plen..start + #total] == *#lb
+                        {
+                            kind_of(#kind)
+                        } else {
+                            #bare
+                        }
+                    }
+                }
+                FamilyBranch::Delimited { kind, d } => {
+                    let (decls, table, acc, dstart) =
+                        dfa_consts(d, &format!("k{kind}"), &quote! { ::parso_core :: lex });
+                    let open_b = lit_bytes(&d.open);
+                    let open_len = d.open.len();
+                    let open_end = plen + open_len;
+                    quote! {
+                        #decls
+                        if b.len() - (start + #plen) >= #open_len
+                            && b[start + #plen..start + #open_end] == *#open_b
+                        {
+                            let mut st: u32 = #dstart;
+                            let mut j = start + #open_end;
+                            let mut last = ::core::option::Option::None::<usize>;
+                            while j < b.len() {
+                                let ns = #table[st as usize * 256 + b[j] as usize];
+                                if ns == 0 { break; }
+                                st = ns;
+                                j += 1;
+                                if #acc[st as usize] {
+                                    last = ::core::option::Option::Some(j);
+                                }
+                            }
+                            if last.is_some() {
+                                kind_of(#kind)
+                            } else {
+                                #bare
+                            }
+                        } else {
+                            #bare
+                        }
+                    }
+                }
+                FamilyBranch::Nested(inner) => {
+                    walk(inner, f.bare.or(outer_bare))
+                }
+            };
+            arms.push(quote! { #lead => { #body } });
+        }
+        quote! {
+            if start + #plen < b.len() {
+                match b[start + #plen] {
+                    #(#arms)*
+                    _ => { #bare }
+                }
+            } else {
+                #bare
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for arm in arms {
+        if let StructuralArm::Family(f) = arm {
+            let first = f.prefix[0] as u32 as u8;
+            let body = walk(f, None);
+            out.push(quote! { #first => { #body } });
+        }
+    }
+    out
+}
+
 fn structural_arm_code(
     arm: &parso_core::shape::StructuralArm,
     dispatch: &[u8; 256],
@@ -465,8 +840,13 @@ fn structural_arm_code(
                 }
             }
         }
-        StructuralArm::Run(RunShape { class, excluded, .. }) => {
+        StructuralArm::Run(RunShape { class, excluded, high_continues }) => {
             let m = class_matches(class, quote! { bytes[i] });
+            let m = if *high_continues {
+                quote! { (#m || bytes[i] >= 128u8) }
+            } else {
+                m
+            };
             let mut shrink = quote! {};
             for e in excluded {
                 let eb = lit_bytes(e);
@@ -503,6 +883,53 @@ fn structural_arm_code(
             }
         }
         StructuralArm::Delimited(d) => {
+            use parso_core::shape::BodyScan;
+            if let BodyScan::Dfa(_) = d.body {
+                // Exact-body standalone (entities and other derived
+                // shapes): walk the baked automaton to the last
+                // accepting position; a failure errors with the
+                // death state's productive row — the same set the
+                // tables' stuck_error computes.
+                let (decls, table, acc, dstart) =
+                    dfa_consts(d, "std", &quote! { #runtime :: lex });
+                let open_b = lit_bytes(&d.open);
+                let open_n = d.open.len();
+                return quote! {
+                    #pat => {
+                        #decls
+                        let mut st: u32 = #dstart;
+                        let mut j = start + #open_n;
+                        let mut last = ::core::option::Option::None::<usize>;
+                        if bytes.len() - start >= #open_n
+                            && bytes[start..start + #open_n] == *#open_b
+                        {
+                            while j < bytes.len() {
+                                let ns = #table[st as usize * 256 + bytes[j] as usize];
+                                if ns == 0 { break; }
+                                st = ns;
+                                j += 1;
+                                if #acc[st as usize] {
+                                    last = ::core::option::Option::Some(j);
+                                }
+                            }
+                            if let ::core::option::Option::Some(end) = last {
+                                out.push((start as u32, end as u32));
+                                i = end;
+                                continue 'outer;
+                            }
+                        }
+                        return ::core::result::Result::Err(
+                            #runtime::lex::LexError {
+                                offset: start,
+                                expected: #runtime::lex::Expected::Bytes(
+                                    __PARSO_FAM_E_std[st as usize],
+                                ),
+                                found: bytes.get(j).copied(),
+                            },
+                        );
+                    }
+                };
+            }
             let open_n = d.open.len();
             let close_n = d.close.len();
             // Baked error data: the open/close literals for lcp walks,
@@ -742,13 +1169,7 @@ fn structural_arm_code(
                 }
             }
         }
-        // The trie gate that constructs families is the next rung;
-        // until a grammar qualifies, this arm is unreachable.
-        StructuralArm::Family(_) => {
-            quote! {
-                #pat => ::core::unreachable!("family arms await the trie gate"),
-            }
-        }
+        StructuralArm::Family(f) => family_arm_code(f, &pat, &runtime),
         StructuralArm::Staged(st) => {
             let mut body: Vec<TokenStream2> = Vec::new();
             for stage in &st.stages {
@@ -1076,35 +1497,21 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     let structural_code = {
         let ws_bytes: Vec<u8> =
             ws_chars.iter().map(|c| *c as u32 as u8).collect();
-        parso_core::shape::structural_arms(&lowered, &ws_bytes).and_then(
-            |(arms, dispatch)| {
-                // Family arms await the nested emission (rung 3 of
-                // docs/family-gate.md): the trie gate now builds them,
-                // but the flat structural emission cannot run them —
-                // suppress rather than mis-emit.
-                if arms
-                    .iter()
-                    .any(|a| matches!(a, parso_core::shape::StructuralArm::Family(_)))
-                {
-                    return None;
-                }
-                Some((arms, dispatch))
-            },
-        )
-        .map(
+        parso_core::shape::structural_arms(&lowered, &ws_bytes).map(
             |(arms, dispatch)| {
                 let kind_table: Vec<u8> = (0..256usize)
-                    .map(|b| {
-                        if b < 128 && dispatch[b] != 0 {
-                            dispatch[b] - 1
-                        } else {
-                            0
-                        }
-                    })
+                    .map(|b| if dispatch[b] != 0 { dispatch[b] - 1 } else { 0 })
                     .collect();
                 let arm_code: Vec<TokenStream2> = arms
                     .iter()
                     .enumerate()
+                    .filter(|(k, _)| {
+                        // Kinds claimed by a family arm have no
+                        // dispatch byte of their own (the family
+                        // carries them); their standalone arms are
+                        // unreachable and would emit an empty pattern.
+                        (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
+                    })
                     .map(|(k, arm)| {
                         structural_arm_code(arm, &dispatch, k, &runtime)
                     })
@@ -1117,6 +1524,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     .map(|b| b as u8)
                     .collect();
                 let starts_set = byte_set_expr(&runtime, starts);
+                let family_kind_arms =
+                    family_kind_arms(&arms);
                 quote! {
                     /// simdjson-style stage 1 for this grammar (the
                     /// shape gate ran at compile time), emitted as
@@ -1165,21 +1574,24 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                         ::core::result::Result::Ok(out)
                     }
 
-                    /// First byte → token index; first bytes are
-                    /// pairwise disjoint (the compile-time gate), so
-                    /// one lookup decides the kind of the token at
-                    /// any start.
+                    /// First byte → token index for singleton
+                    /// bytes; a family byte carries the family's arm
+                    /// index (the kind needs the trie walk below).
                     #[allow(non_upper_case_globals)]
                     pub const STRUCTURAL_KIND: [u8; 256] =
                         [#(#kind_table),*];
 
                     /// The kind of the token starting at `start`.
+                    /// Family bytes walk the trie on the input;
+                    /// everything else is one table lookup.
                     pub fn kind_at(input: &str, start: usize) -> #name {
-                        kind_of(
-                            STRUCTURAL_KIND
-                                [input.as_bytes()[start] as usize]
-                                as usize,
-                        )
+                        let b = input.as_bytes();
+                        match b[start] {
+                            #(#family_kind_arms)*
+                            _ => kind_of(
+                                STRUCTURAL_KIND[b[start] as usize] as usize,
+                            ),
+                        }
                     }
                 }
             },
@@ -2023,6 +2435,9 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             #structural_code
         }
     };
+    if std::env::var_os("PARSO_DUMP").is_some() {
+        eprintln!("{expanded}");
+    }
     expanded.into()
 }
 

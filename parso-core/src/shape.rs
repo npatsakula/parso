@@ -73,6 +73,28 @@ pub struct Delimited {
     pub body: BodyScan,
 }
 
+/// Is per-`u8` stepping of this char-DFA sound? True when every
+/// state's "other"-class target absorbs further "other" steps
+/// (multi-byte UTF-8 chars are a run of other-bytes; one char step
+/// may then be replayed as several byte steps without divergence).
+/// The derived bodies (comments, CDATA, PIs) qualify: body states
+/// self-loop on other.
+pub fn dfa_byte_safe(d: &crate::re::Dfa<char>) -> bool {
+    let probe = char::REPLACEMENT_CHARACTER; // any char in no leaf set
+    let n = d.state_count();
+    for s in 0..n {
+        let t = d.step_sym(s as u32, &probe);
+        if t == 0 {
+            continue;
+        }
+        let t2 = d.step_sym(t, &probe);
+        if t2 != t {
+            return false;
+        }
+    }
+    true
+}
+
 /// The body scan strategy of a [`Delimited`] token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodyScan {
@@ -385,10 +407,15 @@ pub fn delimited(re: &Re<char>) -> Option<Delimited> {
     // and routes the whole token to the exact DFA path.
     for (_, m) in &escapes {
         let Re::Concat(esc) = *m else { continue };
-        if !esc[1..]
-            .iter()
-            .all(|p| matches!(p, Re::Sym(_) | Re::Set(_) | Re::Complement(_)))
-        {
+        // Escape-shaped tails: Syms/Sets, and multi-char literals
+        // (a Concat of Syms — `& "lt"`); class-negated tails
+        // (`- [^-]`) are derived-run continuations, not escapes.
+        let escape_shaped = esc[1..].iter().all(|p| {
+            matches!(p, Re::Sym(_) | Re::Set(_) | Re::Complement(_))
+                || matches!(p, Re::Concat(cs)
+                    if cs.iter().all(|c| matches!(c, Re::Sym(_))))
+        });
+        if !escape_shaped {
             derived = true;
         }
     }
@@ -411,6 +438,10 @@ pub fn delimited(re: &Re<char>) -> Option<Delimited> {
         // suffix (`(…)* '-'?` starred allows `a--b`).
         let tail = middle.clone().concat(close_re);
         let dfa = tail.compile_dfa().ok()?;
+        // Emitted scans step bytes; only byte-safe automata qualify.
+        if !dfa_byte_safe(&dfa) {
+            return None;
+        }
         return Some(Delimited {
             open,
             close,
@@ -1007,7 +1038,13 @@ fn family(prefix: &[char], members: &[(usize, Re<char>)]) -> Option<Family> {
             if let Some(lit) = literal(&residue) {
                 FamilyBranch::Lit { kind, lit }
             } else if let Some(d) = delimited(&residue) {
-                FamilyBranch::Delimited { kind, d }
+                // v1 family emission walks exact DFA bodies (escapes
+                // folded in); plain-complement branches keep the SWAR
+                // machinery that lives in the standalone arm.
+                match d.body {
+                    BodyScan::Dfa(_) => FamilyBranch::Delimited { kind, d },
+                    BodyScan::Plain => return None,
+                }
             } else {
                 // Run/Staged continuations: v1 of the family gate
                 // declines (wildcard-ladder semantics — see
@@ -1058,6 +1095,23 @@ pub fn structural_arms(
         arms.push(arm);
     }
     let mut dispatch = [0u8; 256];
+    // Bytes ≥ 0x80 belong to the (at most one, by check 2) run that
+    // continues on high bytes: a negated-class token like XML's Word
+    // starts on UTF-8 lead bytes as surely as on letters.
+    let high_kinds: Vec<usize> = arms
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            matches!(a, StructuralArm::Run(r) if r.high_continues)
+        })
+        .map(|(k, _)| k)
+        .collect();
+    if high_kinds.len() > 1 {
+        return None;
+    }
+    for b in 0xc2..=0xf4usize {
+        dispatch[b] = high_kinds.first().map(|&k| (k + 1) as u8).unwrap_or(0);
+    }
     for b in 0..128usize {
         let owners: Vec<usize> = (0..regexes.len())
             .filter(|&k| firsts[k][b])

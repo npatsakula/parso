@@ -132,6 +132,9 @@ fn bench_xml(c: &mut Criterion) {
     group.bench_function("lex-emitted", |b| {
         b.iter(|| parso_xml::xmllex::lex(black_box(&text)).unwrap().len())
     });
+    group.bench_function("structural", |b| {
+        b.iter(|| parso_xml::xmllex::structural(black_box(&text)).unwrap().len())
+    });
     group.bench_function("ast", |b| {
         b.iter(|| xml.parse_ast(black_box(&text)).is_ok())
     });
