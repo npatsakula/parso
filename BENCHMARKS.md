@@ -256,3 +256,36 @@ story is that there is almost none, by construction:
   runtime `grammar()` delegate rebuilds the same checked rows in
   ~microseconds (the whole `Json::new` handle costs 2.78 ms, dominated
   by lexer DFAs, not grammar rows).
+
+## parso-xml, first numbers (2026-10-30)
+
+~1.1 MB mixed-content catalog (6k book elements, attributes, entities,
+CDATA, comments), quick-xml 0.37 as the oracle:
+
+| path | time | vs quick-xml events (1.23 ms) |
+|---|---|---|
+| events (streaming walk) | 8.83 ms | 7.2× |
+| dom | 10.04 ms | 8.2× |
+| lex (tables, pull) | 4.19 ms | — |
+| lex (emitted) | 3.29 ms | — |
+| ast (grammar path) | 37.1 ms | — |
+| construct (handle) | 5.94 ms | — |
+
+Profile of `events` (gperftools): 65% tokenization — `next_span` /
+`scan_at_runs`, the merged automaton stepping per byte (XML's `Word`
+has ten exit bytes, over the run-state three-needle cap, so the SWAR
+run skip never engages on the document's bulk); 17% the tag/attr
+`expect` walk; ~7% allocation noise (per-tag attr Vec growth, text
+rejoin Strings). The walker also interleaves scanning with walking —
+the fused-walk shape the json round measured and rejected (2.57 →
+3.01 ms): batch beats interleaved there and there is no reason XML is
+different. Construct at 5.9 ms (json: 2.78) is the 13-DFA compile plus
+grammar/LR promotion — build-once, amortized.
+
+Ranked path: (a) batch-lex walker over materialized spans — json's
+proven architecture, expected ~1.6×; (b) engine work — extend the
+structural gate to shared-first-byte families with second-byte
+dispatch, which is where json-class scan speeds (2 GB/s vs our 266
+MB/s tables) come from; (c) walker micro (attr Vec pre-size, text
+rejoin). (a)+(c) are mechanical; (b) is a design decision on the
+engine, not a fix.
