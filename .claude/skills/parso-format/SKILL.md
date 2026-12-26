@@ -213,7 +213,10 @@ parso::lexer! {                       // parso_macros::lexer! in members
   `cargo bench --no-run --workspace --all-features`. Perf claims need
   same-session A/B; this machine wobbles ±5–9% between identical-code
   runs on the scan/structural groups — single-run deltas inside that
-  band are noise; say so.
+  band are noise; say so. Measured anti-result (parso-xml): pre-sizing
+  per-item Vecs (`attrs` `with_capacity(4)`, rejoin Strings) is a LOSS
+  when the common case is empty — most tags carry zero attributes and
+  the empty Vec skips the allocation the pre-size pays.
 
 ## Commits
 
