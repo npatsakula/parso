@@ -4,6 +4,7 @@
 //! the walk calls.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use parso_core::lex::Spanned;
 use parso_core::read::{Batch, Reader};
@@ -190,6 +191,13 @@ impl<'a> Events<'a> {
         let t = self.peek()?;
         self.consume();
         Ok(t)
+    }
+
+    /// The document's bytes from `at` on, the walk holding them whole:
+    /// what [`EventSource::source_from`](crate::EventSource::source_from)
+    /// answers for this walk, `None` where `at` is past the end.
+    pub(crate) fn source_from(&self, at: usize) -> Option<&str> {
+        self.input.get(at..)
     }
 
     /// One step of the walk. Lexing failures pass through with the
@@ -467,6 +475,81 @@ pub(crate) fn attr_value<'a>(quoted: &'a str, offset: usize) -> Result<Cow<'a, s
         }
     }
     Ok(Cow::Owned(out))
+}
+
+// ---------------------------------------------------------------------
+// Where a byte of a decoded text stood: an attribute's value, a text
+// run — what a placed error of a text parsed further asks, the
+// text's bytes against the document's.
+
+/// One step of a value's raw bytes at `i`: how many bytes of raw, and
+/// how many bytes of the value's text they make — a reference whole,
+/// however many bytes it writes, or one byte for one written as it is
+/// (a tab, a line feed or a carriage return the one space each became,
+/// which is a byte for a byte all the same). The text was decoded once
+/// already, and decoded without error; this walks it back, for an
+/// error alone, so a reference that does not name a character counts
+/// one byte rather than fail.
+fn step(raw: &[u8], i: usize) -> (usize, usize) {
+    let wide = match raw[i..].iter().position(|&b| b == b';') {
+        Some(end) if raw[i] == b'&' => end + 1,
+        _ => return (1, 1),
+    };
+    let made = match std::str::from_utf8(&raw[i..i + wide])
+        .ok()
+        .and_then(|tok| expand_entity(tok, i).ok())
+    {
+        Some(c) => c.len_utf8(),
+        None => 1,
+    };
+    (wide, made)
+}
+
+/// Where byte `n` of an attribute's value stands in `raw`, the
+/// document's bytes from the attribute's name: `name="` walked past (a
+/// name holds no quote), then the value's bytes to the quote that
+/// closes it — a reference whole, one byte for one written as it is —
+/// which is where `n` the value's length stands. Called for an error
+/// alone.
+pub(crate) fn attr_at(raw: &[u8], mut n: usize) -> Range<usize> {
+    let Some(open) = raw.iter().position(|&b| b == b'"') else {
+        return raw.len()..raw.len();
+    };
+    let mut i = open + 1;
+    while i < raw.len() && raw[i] != b'"' {
+        let (wide, made) = step(raw, i);
+        if n < made {
+            return i..i + wide;
+        }
+        n -= made;
+        i += wide;
+    }
+    i..i
+}
+
+/// Where byte `n` of a text run's text stands in `raw`, the document's
+/// bytes from the run's first: a reference whole, however many bytes it
+/// writes, or one byte for one written as it is — to the markup the run
+/// ends at, every run ending at a `<` or the input's end, which is
+/// where `n` the run's length stands. Called for an error alone.
+pub(crate) fn content_at(raw: &[u8], mut n: usize) -> Range<usize> {
+    let mut i = 0;
+    while i < raw.len() && raw[i] != b'<' {
+        let (wide, made) = step(raw, i);
+        if n < made {
+            return i..i + wide;
+        }
+        n -= made;
+        i += wide;
+    }
+    i..i
+}
+
+/// Where byte `n` of a CDATA section's content stands in `raw`, its
+/// bytes: the content verbatim, `raw` being it and no more. Called for
+/// an error alone.
+pub(crate) fn verbatim_at(raw: &[u8], n: usize) -> Range<usize> {
+    n..n + usize::from(n < raw.len())
 }
 
 #[cfg(test)]

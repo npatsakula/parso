@@ -63,6 +63,19 @@ pub(crate) fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Re
     })
 }
 
+/// A field's `as = A`, the adapter the field is written through: the
+/// pair the emission shows a value with, `A` of the field's own type
+/// with the `Option` and `Vec` of the field stripped from both — an
+/// `Option` field's adapter is one of an `Option`, a `Vec` one's of a
+/// `Vec` (the model's checks) — so what is left is one value `A` shows.
+fn adapted(f: &model::Field) -> Option<(syn::Type, syn::Type)> {
+    let (a, t) = f.adapted()?;
+    if inside(&f.ty, "Vec").is_some() {
+        return Some((inside(a, "Vec")?.clone(), inside(t, "Vec")?.clone()));
+    }
+    Some((a.clone(), t.clone()))
+}
+
 fn write_struct(
     krate: &TokenStream2,
     fields: &[model::Field],
@@ -81,22 +94,50 @@ fn write_struct(
             }
             Role::Attr => {
                 names.push(n);
-                attrs.push(match inside(&f.ty, "Option") {
-                    Some(_) => quote! {
+                attrs.push(match (inside(&f.ty, "Option"), adapted(f)) {
+                    (Some(_), Some((a, t))) => quote! {
+                        if let ::core::option::Option::Some(v) = &self.#field {
+                            out.attr(#n, &#krate::__private::shown::<#a, #t>(v))?;
+                        }
+                    },
+                    (Some(_), None) => quote! {
                         if let ::core::option::Option::Some(v) = &self.#field {
                             out.attr(#n, &#krate::WriteValue::value_text(v))?;
                         }
                     },
-                    None => {
+                    (None, Some((a, t))) => {
+                        quote! { out.attr(#n, &#krate::__private::shown::<#a, #t>(&self.#field))?; }
+                    }
+                    (None, None) => {
                         quote! { out.attr(#n, &#krate::WriteValue::value_text(&self.#field))?; }
                     }
                 })
             }
             Role::Text => {
-                text = Some(quote! { out.text(&#krate::WriteValue::value_text(&self.#field))?; })
+                text = Some(match f.adapted() {
+                    Some((a, t)) => {
+                        quote! { out.text(&#krate::__private::shown::<#a, #t>(&self.#field))?; }
+                    }
+                    None => quote! { out.text(&#krate::WriteValue::value_text(&self.#field))?; },
+                })
             }
             Role::Child => {
-                children.push(quote! { #krate::WriteXml::write(&self.#field, #n, out)?; })
+                children.push(match (adapted(f), inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
+                    (None, _, _) => quote! { #krate::WriteXml::write(&self.#field, #n, out)?; },
+                    (Some((a, t)), Some(_), _) => quote! {
+                        for v in &self.#field {
+                            out.text_element(#n, &#krate::__private::shown::<#a, #t>(v))?;
+                        }
+                    },
+                    (Some((a, t)), _, Some(_)) => quote! {
+                        if let ::core::option::Option::Some(v) = &self.#field {
+                            out.text_element(#n, &#krate::__private::shown::<#a, #t>(v))?;
+                        }
+                    },
+                    (Some((a, t)), _, _) => {
+                        quote! { out.text_element(#n, &#krate::__private::shown::<#a, #t>(&self.#field))?; }
+                    }
+                })
             }
         }
     }
@@ -182,6 +223,29 @@ mod tests {
             ("struct A { #[xml(attr)] #[parso(name = \"b\")] a: u8, #[xml(attr)] b: Option<u8> }", "two fields read the attribute `b`"),
         ] {
             assert_eq!(expand(src).expect_err(src), why, "{src}");
+        }
+    }
+
+    /// An `as` field on each of the three places a field can be: the
+    /// adapter's text of the value written as the attribute, as the
+    /// text and as the child — the optional one only where it is there,
+    /// the `Vec` one a child each.
+    #[test]
+    fn an_as_field_on_each_place() {
+        let s = expand(
+            "struct S { #[xml(attr)] #[parso(as = P)] a: u8, #[xml(attr)] #[parso(as = Option<P>)] o: Option<u8>, \
+             #[xml(text)] #[parso(as = P)] t: u8, #[parso(as = P)] c: u8, #[parso(as = Vec<P>)] m: Vec<u8> }",
+        )
+        .unwrap();
+        for part in [
+            "out . attr (\"a\" , & :: parso_xml :: __private :: shown :: < P , u8 > (& self . a)) ?",
+            "if let :: core :: option :: Option :: Some (v) = & self . o",
+            "out . attr (\"o\" , & :: parso_xml :: __private :: shown :: < P , u8 > (v)) ?",
+            "out . text (& :: parso_xml :: __private :: shown :: < P , u8 > (& self . t)) ?",
+            "out . text_element (\"c\" , & :: parso_xml :: __private :: shown :: < P , u8 > (& self . c)) ?",
+            "for v in & self . m",
+        ] {
+            assert!(s.contains(part), "{part}\n{s}");
         }
     }
 

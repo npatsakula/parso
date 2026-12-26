@@ -134,37 +134,65 @@ fn expand_struct(
     deny: bool,
     ns: &Option<String>,
 ) -> syn::Result<TokenStream2> {
+    /// A field's `as = A`, the adapter the field is read through: the
+    /// pair the emission reads, `A` of the field's own type with the
+    /// `Option` and `Vec` of the field stripped from both — an `Option`
+    /// field's adapter is one of an `Option`, a `Vec` one's of a `Vec`
+    /// (the model's checks) — so what is left is one value `A` reads.
+    fn adapted(f: &model::Field, ty: &syn::Type) -> Option<(syn::Type, syn::Type)> {
+        f.adapted().map(|(a, _)| {
+            let a = match inside(&f.ty, "Vec").is_some() && inside(a, "Vec").is_some() {
+                true => inside(a, "Vec").expect("checked"),
+                false => a,
+            };
+            (a.clone(), ty.clone())
+        })
+    }
     struct Head {
         field: Ident,
         ty: syn::Type,
         name: String,
         optional: bool,
+        /// `as = A`: the adapter of the value this attribute holds.
+        as_pair: Option<(syn::Type, syn::Type)>,
     }
     struct Child {
         field: Ident,
         ty: syn::Type,
         tag: String,
         many: Many,
+        /// `as = A`: the adapter the child's text is read through, as
+        /// [`Got`](parso_xml::Got).
+        as_pair: Option<(syn::Type, syn::Type)>,
     }
     let mut heads: Vec<Head> = Vec::new();
     let mut children: Vec<Child> = Vec::new();
-    let mut text: Option<(Ident, syn::Type)> = None;
+    let mut text: Option<(Ident, syn::Type, Option<(syn::Type, syn::Type)>)> = None;
 
     for f in fields {
         let field = f.ident.clone();
         match role(f, text.is_some())? {
             Role::Attr => {
                 let inner = inside(&f.ty, "Option");
-                heads.push(Head { field, ty: inner.unwrap_or(&f.ty).clone(), name: f.name.clone(), optional: inner.is_some() });
+                let ty = inner.unwrap_or(&f.ty).clone();
+                heads.push(Head {
+                    field,
+                    as_pair: f.adapted().map(|(a, t)| (a.clone(), t.clone())),
+                    ty,
+                    name: f.name.clone(),
+                    optional: inner.is_some(),
+                });
             }
-            Role::Text => text = Some((field, f.ty.clone())),
+            Role::Text => {
+                text = Some((field, f.ty.clone(), f.adapted().map(|(a, t)| (a.clone(), t.clone()))));
+            }
             Role::Child => {
                 let (ty, many) = match (inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
                     (Some(t), _) => (t, Many::All),
                     (_, Some(t)) => (t, Many::Maybe),
                     _ => (&f.ty, Many::One),
                 };
-                children.push(Child { field, ty: ty.clone(), tag: f.name.clone(), many });
+                children.push(Child { field, ty: ty.clone(), tag: f.name.clone(), many, as_pair: adapted(f, ty) });
             }
         }
     }
@@ -182,7 +210,11 @@ fn expand_struct(
     // checked once the types are known, at the later field.
     let sets = children.iter().map(|c| {
         let (ty, tag) = (&c.ty, &c.tag);
-        quote! { (#tag, <#ty as #krate::ReadXml>::TAGS) }
+        let read = match &c.as_pair {
+            Some((a, t)) => quote! { #krate::Got<#a, #t> },
+            None => quote! { #ty },
+        };
+        quote! { (#tag, <#read as #krate::ReadXml>::TAGS) }
     });
     let meets = children.iter().enumerate().skip(1).map(|(i, c)| {
         quote::quote_spanned! { c.field.span()=>
@@ -204,18 +236,24 @@ fn expand_struct(
     let state_name = format_ident!("__ParsoReadXmlState_{}", name);
     let head_fields = heads.iter().map(|h| {
         let (f, ty) = (&h.field, &h.ty);
-        if h.optional {
-            quote! { pub #f: ::core::option::Option<#ty>, }
-        } else {
-            quote! { pub #f: #ty, }
+        match (h.optional, &h.as_pair) {
+            // An `as` field's parse is refused in the head with the
+            // text and the attribute's name, for the body to place.
+            (false, None) => quote! { pub #f: #ty, },
+            (true, None) => quote! { pub #f: ::core::option::Option<#ty>, },
+            (false, Some(_)) => quote! { pub #f: ::core::result::Result<#ty, #krate::InAttr>, },
+            (true, Some(_)) => {
+                quote! { pub #f: ::core::result::Result<::core::option::Option<#ty>, #krate::InAttr>, }
+            }
         }
     });
     let head_reads = heads.iter().map(|h| {
         let (f, n) = (&h.field, &h.name);
-        if h.optional {
-            quote! { #f: head.optional(#n)?, }
-        } else {
-            quote! { #f: head.require(#n)?, }
+        match (&h.as_pair, h.optional) {
+            (None, false) => quote! { #f: head.require(#n)?, },
+            (None, true) => quote! { #f: head.optional(#n)?, },
+            (Some((a, t)), false) => quote! { #f: head.attr_as::<#a, #t>(#n), },
+            (Some((a, t)), true) => quote! { #f: head.attr_opt::<#a, #t>(#n), },
         }
     });
     // Strict: every attribute the tag has is one a field reads.
@@ -252,29 +290,44 @@ fn expand_struct(
     };
     let state_destructure = heads.iter().map(|h| {
         let f = &h.field;
-        quote! { #f: state.#f, }
+        match h.as_pair {
+            // An attribute read through an adapter: its parse, refused
+            // in the head, placed now that the source is at hand.
+            Some(_) => quote! { #f: cur.attr_as(state.#f)?, },
+            None => quote! { #f: state.#f, },
+        }
     });
 
     let slot: Vec<Ident> = (0..children.len()).map(|i| format_ident!("__c{}", i)).collect();
     let variant: Vec<Ident> = (0..children.len()).map(|i| format_ident!("C{}", i)).collect();
+    // What a child is read as: its type, or — an `as = A` field — `Got`
+    // of the adapter and the type it reads, the element's text through
+    // `A`.
+    let read_ty = |c: &Child| match &c.as_pair {
+        Some((a, t)) => quote! { #krate::Got<#a, #t> },
+        None => {
+            let ty = &c.ty;
+            quote! { #ty }
+        }
+    };
     let pending_variants = children.iter().zip(&variant).map(|(c, v)| {
-        let ty = &c.ty;
-        quote! { #v(<#ty as #krate::ReadXml>::State, &'static str), }
+        let read = read_ty(c);
+        quote! { #v(<#read as #krate::ReadXml>::State, &'static str), }
     });
     let slots = children.iter().zip(&slot).map(|(c, s)| {
-        let ty = &c.ty;
+        let read = read_ty(c);
         match c.many {
-            Many::All => quote! { let mut #s: ::std::vec::Vec<#ty> = ::std::vec::Vec::new(); },
-            _ => quote! { let mut #s: ::core::option::Option<#ty> = ::core::option::Option::None; },
+            Many::All => quote! { let mut #s: ::std::vec::Vec<#read> = ::std::vec::Vec::new(); },
+            _ => quote! { let mut #s: ::core::option::Option<#read> = ::core::option::Option::None; },
         }
     });
     let routes = children.iter().zip(&variant).zip(&slot).map(|((c, v), s)| {
-        let (ty, tag) = (&c.ty, &c.tag);
+        let (read, tag) = (read_ty(c), &c.tag);
         // Where no namespace is said here, the name as written, as it was
         // before namespaces; the child's own type may still say one.
         let route = match ns {
-            Some(_) => quote! { #krate::__private::tag_in::<#ty>(head, #tag, <#name as #krate::ReadXml>::NS) },
-            None => quote! { #krate::__private::tag_in::<#ty>(head, #tag, ::core::option::Option::None) },
+            Some(_) => quote! { #krate::__private::tag_in::<#read>(head, #tag, <#name as #krate::ReadXml>::NS) },
+            None => quote! { #krate::__private::tag_in::<#read>(head, #tag, ::core::option::Option::None) },
         };
         let index = match c.many {
             Many::All => quote! { ::core::option::Option::Some(#s.len()) },
@@ -282,7 +335,7 @@ fn expand_struct(
         };
         quote! {
             if let ::core::option::Option::Some(tag) = #route.map_err(|e| (e, #tag, #index))? {
-                return match <#ty as #krate::ReadXml>::head(head) {
+                return match <#read as #krate::ReadXml>::head(head) {
                     Ok(st) => Ok(__Pending::#v(st, tag)),
                     Err(e) => Err((e, tag, #index)),
                 };
@@ -290,12 +343,12 @@ fn expand_struct(
         }
     });
     let takes = children.iter().zip(&variant).zip(&slot).map(|((c, v), s)| {
-        let (ty, tag) = (&c.ty, &c.tag);
+        let (read, tag) = (read_ty(c), &c.tag);
         match c.many {
             Many::All => quote! {
                 __Pending::#v(st, tag) => {
                     let at = #s.len();
-                    #s.push(cur.child_body::<#ty>(st, closed, tag, ::core::option::Option::Some(at))?);
+                    #s.push(cur.child_body::<#read>(st, closed, tag, ::core::option::Option::Some(at))?);
                 }
             },
             _ => quote! {
@@ -308,7 +361,7 @@ fn expand_struct(
                         }));
                     }
                     #s = ::core::option::Option::Some(
-                        cur.child_body::<#ty>(st, closed, tag, ::core::option::Option::None)?,
+                        cur.child_body::<#read>(st, closed, tag, ::core::option::Option::None)?,
                     );
                 }
             },
@@ -316,8 +369,9 @@ fn expand_struct(
     });
     let gives = children.iter().zip(&slot).map(|(c, s)| {
         let (f, tag) = (&c.field, &c.tag);
-        match c.many {
-            Many::One => quote! {
+        match (c.many, &c.as_pair) {
+            // An `as` child holds a `Got`: what it read is its `0`.
+            (Many::One, None) => quote! {
                 #f: match #s {
                     ::core::option::Option::Some(v) => v,
                     ::core::option::Option::None => {
@@ -327,11 +381,41 @@ fn expand_struct(
                     }
                 },
             },
-            _ => quote! { #f: #s, },
+            (Many::One, Some(_)) => quote! {
+                #f: match #s {
+                    ::core::option::Option::Some(v) => v.0,
+                    ::core::option::Option::None => {
+                        return Err(cur.error_in_element(#krate::ErrorKind::Missing {
+                            field: ::std::borrow::Cow::Borrowed(concat!("<", #tag, ">")),
+                        }));
+                    }
+                },
+            },
+            (Many::All, Some(_)) => quote! {
+                #f: #s.into_iter().map(|g| g.0).collect(),
+            },
+            (_, Some(_)) => quote! { #f: #s.map(|g| g.0), },
+            (_, None) => quote! { #f: #s, },
         }
     });
     let (text_slot, text_arg, text_give) = match &text {
-        Some((f, ty)) => (
+        Some((f, _ty, Some((a, t)))) => (
+            // Gathered with where each piece of the text stood, for the
+            // give to place the parse's error at the byte of the
+            // document it is about.
+            quote! {
+                let mut __text = ::std::string::String::new();
+                let mut __places = ::std::vec::Vec::new();
+            },
+            quote! { ::core::option::Option::Some(&mut __text) },
+            quote! {
+                #f: match <#a as #krate::TextAdapter<#t>>::parse(&__text) {
+                    Ok(v) => v,
+                    Err(e) => return Err(cur.text_as(e, &__text, &__places)),
+                },
+            },
+        ),
+        Some((f, ty, None)) => (
             quote! { let mut __text = ::std::string::String::new(); },
             quote! { ::core::option::Option::Some(&mut __text) },
             quote! {
@@ -343,9 +427,18 @@ fn expand_struct(
         ),
         None => (quote! {}, quote! { ::core::option::Option::None }, quote! {}),
     };
+    // The gather the body's text is collected through: `child_at`,
+    // which keeps where each piece of the text stood for the give to
+    // place the parse's error by, where the text field is read through
+    // an adapter; the plain `child`, verbatim, where it is not or there
+    // is no text field.
+    let (child_fn, places_arg) = match text.as_ref().map(|t| t.2.is_some()) {
+        Some(true) => (quote! { child_at }, quote! { &mut __places, }),
+        _ => (quote! { child }, quote! {}),
+    };
 
     let ns_const = ns_const(ns);
-    let (ns_node, namespaced) = ns_walk(krate, ns, children.iter().map(|c| &c.ty));
+    let (ns_node, namespaced) = ns_walk(krate, ns, children.iter().map(read_ty));
     Ok(quote! {
         const _: () = {
             #meet
@@ -380,8 +473,9 @@ fn expand_struct(
                     #( #slots )*
                     #text_slot
                     if !closed {
-                        while let ::core::option::Option::Some((pending, closed)) = cur.child(
+                        while let ::core::option::Option::Some((pending, closed)) = cur.#child_fn(
                             #text_arg,
+                            #places_arg
                             |head: &#krate::ElementHead<'_>| {
                                 #( #routes )*
                                 #unknown_route
@@ -407,18 +501,20 @@ fn expand_struct(
 /// `namespaced` and the walk it is found by (`ReadXml::namespaced`): a
 /// `static` keeping the answer, which is also the type's identity in the
 /// walk, and `__ns_walk`, the type's own namespace or its fields' types'
-/// walks, each type once. Returns the `static` (beside the impl) and the
-/// impl's two functions; nothing where the type says a namespace or holds
-/// no type, the trait's defaults (`NS.is_some()`) being the answer.
-fn ns_walk<'t>(
+/// walks, each type once. `types` are what the fields are read as —
+/// their types, or `Got` of an `as` field's adapter. Returns the
+/// `static` (beside the impl) and the impl's two functions; nothing
+/// where the type says a namespace or holds no type, the trait's
+/// defaults (`NS.is_some()`) being the answer.
+fn ns_walk(
     krate: &TokenStream2,
     ns: &Option<String>,
-    types: impl Iterator<Item = &'t syn::Type>,
+    types: impl Iterator<Item = TokenStream2>,
 ) -> (TokenStream2, TokenStream2) {
     let mut seen: Vec<String> = Vec::new();
-    let types: Vec<&syn::Type> = types
+    let types: Vec<TokenStream2> = types
         .filter(|t| {
-            let k = quote!(#t).to_string();
+            let k = t.to_string();
             let new = !seen.contains(&k);
             seen.push(k);
             new
@@ -478,7 +574,7 @@ fn expand_enum(krate: &TokenStream2, c: &Container, vars: &[Var]) -> syn::Result
         None => quote! { #s, },
     });
     let ns_const = ns_const(ns);
-    let (ns_node, namespaced) = ns_walk(krate, ns, variants.iter().filter_map(|v| v.ty.as_ref()));
+    let (ns_node, namespaced) = ns_walk(krate, ns, variants.iter().filter_map(|v| v.ty.as_ref().map(|ty| quote! { #ty })));
     let heads: Vec<TokenStream2> = variants
         .iter()
         .zip(&slot)
@@ -618,6 +714,36 @@ mod tests {
         assert!(s.contains(part), "{part}\n{s}");
         let s = expand("#[xml(ns = \"urn:a\")] enum E { B(u8) }").unwrap();
         assert!(s.contains("match head . local_name ()"), "{s}");
+    }
+
+    /// An `as` field on each of the three places a field can be: the
+    /// attribute parsed in the head with its error kept — the text and
+    /// the attribute's name — for the body to place now that the source
+    /// is at hand; the text parsed where it is gathered, its error
+    /// placed at the byte of the document its byte stood at; the child
+    /// read as `Got` of the adapter and unwrapped.
+    #[test]
+    fn an_as_field_on_each_place() {
+        let s = expand(
+            "struct S { #[xml(attr)] #[parso(as = P)] a: u8, #[xml(attr)] #[parso(as = Option<P>)] o: Option<u8>, \
+             #[xml(text)] #[parso(as = P)] t: u8, #[parso(as = P)] c: u8, #[parso(as = Vec<P>)] m: Vec<u8> }",
+        )
+        .unwrap();
+        for part in [
+            "pub a : :: core :: result :: Result < u8 , :: parso_xml :: InAttr > ,",
+            "a : head . attr_as :: < P , u8 > (\"a\") ,",
+            "pub o : :: core :: result :: Result < :: core :: option :: Option < u8 > , :: parso_xml :: InAttr > ,",
+            "o : head . attr_opt :: < P , u8 > (\"o\") ,",
+            "a : cur . attr_as (state . a) ? ,",
+            "< P as :: parso_xml :: TextAdapter < u8 >> :: parse (& __text)",
+            "cur . child_at (:: core :: option :: Option :: Some (& mut __text) , & mut __places , | head",
+            "cur . text_as (e , & __text , & __places)",
+            "__private :: tag_in :: < :: parso_xml :: Got < P , u8 > > (head , \"c\" ,",
+            "c : match __c0 { :: core :: option :: Option :: Some (v) => v . 0 ,",
+            "m : __c1 . into_iter () . map (| g | g . 0) . collect () ,",
+        ] {
+            assert!(s.contains(part), "{part}\n{s}");
+        }
     }
 
     #[test]

@@ -29,8 +29,9 @@ const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
         parso_derive::model::OwnKey { key: "ns", places: &[parso_derive::model::Place::Container], valued: true },
     ],
     // Of the shared namespace, `deny_unknown` and `rename_all` on the
-    // type and `name` on a field: every other key, where it may stand,
-    // refused.
+    // type and `name` — and `as`, an adapter the field is read and
+    // written through — on a field: every other key, where it may
+    // stand, refused.
     refuses: &[
         (
             &[parso_derive::model::Place::Container],
@@ -39,7 +40,7 @@ const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
         ),
         (
             &[parso_derive::model::Place::Field],
-            &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "as", "validate", "flatten", "prefix", "key", "rest", "bytes"],
+            &["default", "from", "try_from", "into", "alias", "skip", "skip_read", "skip_write", "skip_if", "keep_none", "required", "validate", "flatten", "prefix", "key", "rest", "bytes"],
             ": a field is named, an attribute or the text",
         ),
         (

@@ -20,9 +20,13 @@
 //!   `child_body` and `skip_child`, and a `Vec<Book>` field is a slot
 //!   it pushes to, not a `ReadXml for Vec`.
 
+use crate::events::{attr_at, content_at, verbatim_at};
 use crate::{Attr, Error, ErrorKind, Event, Events, Found};
+use parso_format::{Got, TextAdapter, TextAt};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 // ---------------------------------------------------------------------
@@ -38,6 +42,17 @@ pub trait EventSource {
     /// A stream-absolute position for errors (the next token's start,
     /// or the end of input).
     fn offset(&self) -> usize;
+    /// The document's bytes from `at` on, where the walk holds them
+    /// whole: a resident one does, and an error of a text a value
+    /// parsed further — an attribute's value, an element's text — is
+    /// said at the byte of the document the byte it is about stood at.
+    /// A streaming one does not (its window is past, or was never the
+    /// document's), and such an error is said where the attribute or
+    /// the element is instead. `None` also where `at` is past the end.
+    fn source_from(&self, at: usize) -> Option<&str> {
+        let _ = at;
+        None
+    }
 }
 
 pub(crate) fn is_blank(text: &str) -> bool {
@@ -53,6 +68,9 @@ impl<'a> EventSource for Events<'a> {
     }
     fn offset(&self) -> usize {
         self.byte_offset()
+    }
+    fn source_from(&self, at: usize) -> Option<&str> {
+        Events::source_from(self, at)
     }
 }
 
@@ -217,7 +235,46 @@ impl<'e> ElementHead<'e> {
             Some(a) => T::parse_attr(&a.value).map(Some),
         }
     }
+
+    /// A required attribute's value through the text adapter `A` —
+    /// `#[parso(as = …)]` on an `#[xml(attr)]` field — which parses the
+    /// value's text: its error, kept with the text and the attribute's
+    /// name in [`InAttr`], is the body's to place by
+    /// [`Typed::attr_as`], the head having no source to place it with.
+    /// A missing attribute is kept the same way, its error at the
+    /// element.
+    pub fn attr_as<A: TextAdapter<T>, T>(&self, name: &str) -> Result<T, InAttr> {
+        self.attr_read::<A, T>(name).unwrap_or_else(|| Err(self.missing(name)))
+    }
+
+    /// An optional attribute's value likewise: `Ok(None)` where the
+    /// attribute is absent.
+    pub fn attr_opt<A: TextAdapter<T>, T>(&self, name: &str) -> Result<Option<T>, InAttr> {
+        self.attr_read::<A, T>(name).transpose()
+    }
+
+    fn attr_read<A: TextAdapter<T>, T>(&self, name: &str) -> Option<Result<T, InAttr>> {
+        let a = self.attr(name)?;
+        Some(A::parse(&a.value).map_err(|e| InAttr(e, a.value.to_string(), self.offset_of(a))))
+    }
+
+    fn missing(&self, name: &str) -> InAttr {
+        InAttr(
+            Error::new(ErrorKind::Missing { field: format!("@{name}").into() }),
+            String::new(),
+            self.at,
+        )
+    }
 }
+
+/// An attribute's value parsed by its [`TextAdapter`] and refused: the
+/// parse's own error — whose span is in bytes of the *text*, which says
+/// nothing of the document — with the text and where the attribute's
+/// name stands in the document, for the body to place it with (the
+/// head, where the attribute is read, holds no source). Made by
+/// [`ElementHead::attr_as`]; placed by [`Typed::attr_as`].
+#[derive(Debug)]
+pub struct InAttr(pub Error, pub String, pub usize);
 
 /// Attribute-value parsing — the primitive side of the head phase.
 pub trait HeadValue: Sized {
@@ -514,6 +571,64 @@ struct PathSeg<'p> {
     at: usize,
 }
 
+/// One piece of the text a body gathers: where it stood in the
+/// document, how many bytes of the gathered text it is, and whether it
+/// is a CDATA section — verbatim in the document, not walked as a
+/// text run's references are. Kept by the gathers that record
+/// ([`Typed::child_at`], [`Typed::text_content_at`]), for
+/// [`Typed::text_as`] to say where in the document a byte of the text
+/// an error is about stood. Not an API: those gathers and `text_as`
+/// name it, the code a derive emits holds it without spelling it.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub(crate) at: usize,
+    pub(crate) len: usize,
+    pub(crate) cdata: bool,
+}
+
+/// What the text a body gathers is gathered into: the text alone, or
+/// the text with where each piece of it stood. The plain one is the
+/// read's own path — nothing of it is kept, and the walk over it is
+/// the walk a read without an adapter takes; the recording one is made
+/// of the caller's text and places by [`Typed::child_at`] and
+/// [`Typed::text_content_at`], a text parsed through an adapter asking
+/// for its error to be placed. Each is its own instantiation of the
+/// one walk, so one costs the other nothing.
+trait Gather {
+    /// The text gathered into.
+    fn text(&mut self) -> &mut String;
+    /// One piece of the text, `at` the document's offset of its first
+    /// byte: kept, where the gather records.
+    #[inline]
+    fn place(&mut self, at: usize, len: usize, cdata: bool) {
+        let _ = (at, len, cdata);
+    }
+}
+
+/// The text alone.
+impl Gather for String {
+    fn text(&mut self) -> &mut String {
+        self
+    }
+}
+
+/// The text with its places.
+struct At<'t> {
+    text: &'t mut String,
+    places: &'t mut Vec<Piece>,
+}
+
+impl Gather for At<'_> {
+    fn text(&mut self) -> &mut String {
+        self.text
+    }
+    fn place(&mut self, at: usize, len: usize, cdata: bool) {
+        // A CDATA section's content is nine bytes past its `<!`.
+        self.places.push(Piece { at: at + if cdata { 9 } else { 0 }, len, cdata });
+    }
+}
+
 /// The typed driver over any [`EventSource`].
 pub struct Typed<'p, S> {
     src: S,
@@ -721,6 +836,98 @@ impl<'p, S: EventSource> Typed<'p, S> {
         Ok(v)
     }
 
+    /// An attribute's text parsed and refused — [`InAttr`], from
+    /// [`ElementHead::attr_as`] — placed: the byte it is about at where
+    /// it stood in the document, the value's references walked, where
+    /// the source holds the document's bytes; at the attribute's name
+    /// where it does not (a streaming source) or the error says no byte
+    /// of the text. In the element's path either way.
+    pub fn attr_as<T>(&self, read: Result<T, InAttr>) -> Result<T, Error> {
+        read.map_err(|InAttr(error, text, name_offset)| {
+            within(&self.path, self.place_attr(error, &text, name_offset))
+        })
+    }
+
+    /// The placement of an attribute's parse, its error's span in bytes
+    /// of the value's text: through the document's bytes from the
+    /// attribute's name — `name="` walked past, the value's references
+    /// walked — where the source holds them; at the name where not.
+    fn place_attr(&self, e: Error, text: &str, name_offset: usize) -> Error {
+        match (e.span(), self.src.source_from(name_offset)) {
+            (Some(_), Some(raw)) => TextAt::new(
+                Cow::Borrowed(text),
+                name_offset..name_offset + text.len(),
+                raw.as_bytes(),
+                attr_at,
+            )
+            .place(e),
+            _ => e.with_span(name_offset..name_offset),
+        }
+    }
+
+    /// `e`, an error of a text the element's body gathered — its own
+    /// `#[xml(text)]` field's, or a child's through [`Got`] — with
+    /// `text` the text and `places` where each piece of it stood (the
+    /// recording gathers, [`Typed::child_at`] and
+    /// [`Typed::text_content_at`]), placed: the byte it is about at
+    /// where it stood in the document, each piece of the text through
+    /// the source's bytes — a run's references walked, a CDATA
+    /// section's content as it is — where the source holds the document
+    /// whole; at the element's `<`, in its path, where it does not (a
+    /// streaming source), where the error says no byte of the text, or
+    /// where the text is not the source's.
+    pub fn text_as(&self, e: Error, text: &str, places: &[Piece]) -> Error {
+        let at = self.path.last().map_or_else(|| self.src.offset(), |seg| seg.at);
+        within(&self.path, self.place_text(e, text, places).unwrap_or_else(|e| e.with_span(at..at)))
+    }
+
+    /// The placement of an error of a gathered text, its span in bytes
+    /// of the text: the piece the byte it is about is in — the last
+    /// where it is the text's end — through the document's bytes from
+    /// where the piece stood, which is the piece's own placement; the
+    /// error back, for the element's, where the source holds no bytes
+    /// or the text no piece.
+    fn place_text(&self, e: Error, text: &str, places: &[Piece]) -> Result<Error, Error> {
+        let Some(inner) = e.span() else { return Err(e) };
+        let Some((p, from, raw, piece_text)) = self.piece_of(inner.start, text, places) else {
+            return Err(e);
+        };
+        // A CDATA section's content is the document's bytes as they
+        // are; a text run's, its references walked.
+        let escaped: fn(&[u8], usize) -> Range<usize> = if p.cdata { verbatim_at } else { content_at };
+        let at = TextAt::new(Cow::Borrowed(piece_text), p.at..p.at + p.len, raw.as_bytes(), escaped);
+        // The error's span, said in the piece's bytes, placed by the
+        // text's own machinery: each place it has, where it is in the
+        // document.
+        Ok(at.place(e.with_span(inner.start - from..inner.end - from)))
+    }
+
+    /// The piece of the gathered `text` that byte `at` of it is in —
+    /// the last, where it is the text's end — with where the piece
+    /// began in the text and its bytes in the document: a CDATA
+    /// section's content as it is, and no more of the document's bytes;
+    /// a text run's from where it stood, for its references to be
+    /// walked.
+    fn piece_of<'s, 't>(&'s self, at: usize, text: &'t str, places: &[Piece]) -> Option<(Piece, usize, &'s str, &'t str)> {
+        let mut from = 0;
+        let mut hit = None;
+        for &p in places {
+            if at < from + p.len {
+                hit = Some((p, from));
+                break;
+            }
+            from += p.len;
+        }
+        let (p, from) = hit.or_else(|| {
+            places.last().map(|&last| (last, text.len().saturating_sub(last.len)))
+        })?;
+        let raw = match p.cdata {
+            true => self.src.source_from(p.at)?.get(..p.len)?,
+            false => self.src.source_from(p.at)?,
+        };
+        Some((p, from, raw, text.get(from..from + p.len)?))
+    }
+
     /// The raw next event with its stream-absolute offset (lending)
     /// — the escape hatch for content the typed methods do not shape:
     /// CDATA adapters, and the span-preserving `Any` capture.
@@ -842,7 +1049,31 @@ impl<'p, S: EventSource> Typed<'p, S> {
     /// dropped either way, and so are comments and processing instructions.
     pub fn child<P>(
         &mut self,
-        mut text: Option<&mut String>,
+        text: Option<&mut String>,
+        head: impl FnOnce(&ElementHead<'_>) -> Result<P, (Error, &'p str, Option<usize>)>,
+    ) -> Result<Option<(P, bool)>, Error> {
+        self.child_gather(text, head)
+    }
+
+    /// [`Typed::child`] with where each piece of the text gathered
+    /// stood kept: what a body with a `#[xml(text)]` field read through
+    /// an adapter gathers with, for [`Typed::text_as`] to place the
+    /// parse's error at the byte of the document the byte it is about
+    /// stood at. `places` is the caller's, gathered across the calls of
+    /// a body as the text is.
+    pub fn child_at<P>(
+        &mut self,
+        text: Option<&mut String>,
+        places: &mut Vec<Piece>,
+        head: impl FnOnce(&ElementHead<'_>) -> Result<P, (Error, &'p str, Option<usize>)>,
+    ) -> Result<Option<(P, bool)>, Error> {
+        let mut gathered = text.map(|text| At { text, places });
+        self.child_gather(gathered.as_mut(), head)
+    }
+
+    fn child_gather<G: Gather, P>(
+        &mut self,
+        mut text: Option<&mut G>,
         head: impl FnOnce(&ElementHead<'_>) -> Result<P, (Error, &'p str, Option<usize>)>,
     ) -> Result<Option<(P, bool)>, Error> {
         loop {
@@ -867,12 +1098,18 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     *end_consumed = true;
                     return Ok(None);
                 }
-                Some(Event::Text(t)) => match text.as_deref_mut() {
-                    Some(out) => out.push_str(&t),
+                Some(Event::Text(t)) => match text.as_mut() {
+                    Some(g) => {
+                        g.place(at, t.len(), false);
+                        g.text().push_str(&t);
+                    }
                     None => return Err(err_at(path, at, wanted(format!("an element or the end tag"), Found::Named("text".into())))),
                 },
-                Some(Event::Cdata(t)) => match text.as_deref_mut() {
-                    Some(out) => out.push_str(t),
+                Some(Event::Cdata(t)) => match text.as_mut() {
+                    Some(g) => {
+                        g.place(at, t.len(), true);
+                        g.text().push_str(t);
+                    }
                     None => return Err(err_at(path, at, wanted(format!("an element or the end tag"), Found::Named("CDATA".into())))),
                 },
                 Some(Event::Comment(_) | Event::PI { .. }) => {}
@@ -902,24 +1139,45 @@ impl<'p, S: EventSource> Typed<'p, S> {
     /// end tag, taken here. An element with nothing in it is the empty
     /// string. A child element is an error.
     pub fn text_content(&mut self) -> Result<String, Error> {
+        let mut out = String::new();
+        self.gather_content(&mut out)?;
+        Ok(out)
+    }
+
+    /// [`Typed::text_content`] with where each piece of the text stood
+    /// kept in `places`: what a `Got` gathers with, for
+    /// [`Typed::text_as`] to place the parse's error at the byte of the
+    /// document the byte it is about stood at.
+    pub fn text_content_at(&mut self, places: &mut Vec<Piece>) -> Result<String, Error> {
+        let mut out = String::new();
+        let mut gathered = At { text: &mut out, places };
+        self.gather_content(&mut gathered)?;
+        Ok(out)
+    }
+
+    fn gather_content<G: Gather>(&mut self, g: &mut G) -> Result<(), Error> {
         let Typed { src, path, end_consumed, .. } = self;
         src.skip_blank()?;
-        let mut out = String::new();
         loop {
             let at = src.offset();
             match src.next_event()? {
                 Some(Event::Text(t)) => {
+                    g.place(at, t.len(), false);
+                    let out = g.text();
                     if out.is_empty() {
-                        out = t.into_owned();
+                        *out = t.into_owned();
                     } else {
                         out.push_str(&t);
                     }
                 }
-                Some(Event::Cdata(t)) => out.push_str(t),
+                Some(Event::Cdata(t)) => {
+                    g.place(at, t.len(), true);
+                    g.text().push_str(t);
+                }
                 Some(Event::Comment(_) | Event::PI { .. }) => {}
                 Some(Event::EndTag { .. }) => {
                     *end_consumed = true;
-                    return Ok(out);
+                    return Ok(());
                 }
                 Some(other) => return Err(err_at(path, at, wanted(format!("text"), Found::Named(format!("{other:?}").into())))),
                 None => return Err(err_at(path, at, wanted(format!("text"), Found::End))),
@@ -1122,6 +1380,35 @@ impl ReadXml for String {
             return Ok(String::new());
         }
         cur.text_content()
+    }
+}
+
+/// A `T` the text adapter `P` reads from one element's text: the
+/// element's runs and CDATA sections joined, `P` parsing them — the
+/// runtime half of an `as = Text<P>` field of a derive, which reads
+/// the child through this — its error placed at the byte of the
+/// document the byte it is about stood at ([`Typed::text_as`]), the
+/// element's `<` over a streaming source. `Got` is a marker, not
+/// printed.
+impl<P: TextAdapter<T>, T> ReadXml for Got<P, T> {
+    type State = ();
+    fn head(_: &ElementHead<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn body<S: EventSource>(
+        cur: &mut Typed<S>,
+        (): (),
+        closed: bool,
+    ) -> Result<Got<P, T>, Error> {
+        if closed {
+            return Err(cur.error_here(ErrorKind::Type { expected: "text".into(), found: "a self-closing element".into() }));
+        }
+        let mut places = Vec::new();
+        let text = cur.text_content_at(&mut places)?;
+        match P::parse(&text) {
+            Ok(v) => Ok(Got(v, PhantomData)),
+            Err(e) => Err(cur.text_as(e, &text, &places)),
+        }
     }
 }
 

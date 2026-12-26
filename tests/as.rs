@@ -12,7 +12,7 @@
 // The adapter the rows read through, the plan's prototype `D/p-l1`: a
 // third-party-style stamp parsed by a `parser!` grammar, its adapter
 // naming `parso::format` alone — no format crate, no offsets.
-#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson", feature = "xml"))]
 parso::parser! {
     pub stamp {
         ws = [' '];
@@ -25,7 +25,7 @@ parso::parser! {
 }
 
 /// A foreign crate's timestamp: knows nothing of parso.
-#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson", feature = "xml"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Stamp {
     y: i32,
@@ -36,7 +36,7 @@ struct Stamp {
     s: u8,
 }
 
-#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson", feature = "xml"))]
 impl Stamp {
     /// `2026-11-{d}T10:00:00Z`.
     fn of(d: u8) -> Stamp {
@@ -44,7 +44,7 @@ impl Stamp {
     }
 }
 
-#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson", feature = "xml"))]
 impl std::fmt::Display for Stamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", self.y, self.mo, self.d, self.h, self.mi, self.s)
@@ -53,10 +53,10 @@ impl std::fmt::Display for Stamp {
 
 /// The adapter `Text<Rfc3339>` is of: the grammar's error, and its own
 /// refusal at bytes of the text.
-#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson", feature = "xml"))]
 struct Rfc3339;
 
-#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson"))]
+#[cfg(any(feature = "json", feature = "toml", feature = "msgpack", feature = "cbor", feature = "bson", feature = "xml"))]
 impl parso::format::TextAdapter<Stamp> for Rfc3339 {
     fn parse(text: &str) -> Result<Stamp, parso::error::Error> {
         let t = stamp::parse(text)?;
@@ -533,5 +533,90 @@ mod bson {
         let deep = RawDeep { m: BTreeMap::from([("a".to_string(), vec![Some("2026-11-22T10:00:00Z".to_string()), None, Some("2026-11-22T10:0X:00Z".to_string())])]) };
         let e = bson::read::<Deep>(&bson::write(&deep).unwrap()).unwrap_err();
         assert_eq!((e.span(), e.to_string()), (Some(70..70), "at `m.a[2]`: syntax error at byte 70: expected '0'..='9', found `X`".to_string()));
+    }
+}
+
+#[cfg(feature = "xml")]
+mod xml {
+    use crate::{Rfc3339, Stamp};
+    use parso::xml::{self, Text, Xml};
+
+    /// A field read and written through its adapter, on an attribute,
+    /// the element's text and a text child — the same stamp through
+    /// `Text<Rfc3339>` each way — the round trip the runtime `Got` rows
+    /// make and the error each places at the byte of the document the
+    /// byte it is about stood at: an attribute's value through
+    /// references, the element's text through one, a child's in a CDATA
+    /// section (the prototype's e03 rows, now said by the derive).
+    #[test]
+    fn a_derived_field_is_read_and_written_by_its_adapter() {
+        #[derive(Debug, PartialEq, xml::ReadXml, xml::WriteXml)]
+        struct E {
+            #[xml(attr)]
+            #[parso(as = Text<Rfc3339>)]
+            at: Stamp,
+            #[xml(text)]
+            #[parso(as = Text<Rfc3339>)]
+            when: Stamp,
+            #[parso(as = Text<Rfc3339>)]
+            made: Stamp,
+        }
+
+        let e = E { at: Stamp::of(22), when: Stamp::of(22), made: Stamp::of(22) };
+        assert_eq!(xml::read::<E>(&xml::write(&e, "e").unwrap(), "e").unwrap(), e);
+
+        // An attribute through references: `&#x32;` and `&#x30;` are
+        // `2` and `0`, so the `X` of `2026-11-22X10:00:00Z` stands six
+        // bytes past where the text says it is.
+        let doc = r#"<e at="&#x32;&#x30;26-11-22X10:00:00Z"/>"#;
+        let e = xml::read::<E>(doc, "e").unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(27..27), "at `e`: syntax error at byte 27: expected '-', '0'..=':', 'T' or 'Z', found `X`".to_string()));
+
+        // The element's text, a run with a reference in it.
+        let doc = r#"<e at="2026-11-22T10:00:00Z">2026&#45;11-22X10:00:00Z<made>2026-11-22T10:00:00Z</made></e>"#;
+        let e = xml::read::<E>(doc, "e").unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(43..43), "at `e`: syntax error at byte 43: expected '-', '0'..=':', 'T' or 'Z', found `X`".to_string()));
+
+        // A text child whose content is a CDATA section: verbatim, a
+        // byte of the text a byte of the document, the grammar's error
+        // one byte into the seconds as the JSON row's is.
+        let doc = r#"<eve>2026-11-22T10:00:00Z<made><![CDATA[2026-11-22T10:0X:00Z]]></made></eve>"#;
+        let e = xml::read::<E>(doc, "eve").unwrap_err();
+        assert_eq!((e.span(), e.to_string()), (Some(54..54), "at `eve.made`: syntax error at byte 54: expected '0'..='9', found `X`".to_string()));
+
+        // The end of a short text: at where the text ends, the markup
+        // that follows it.
+        let doc = r#"<e at="2026-11-22T10:00:00Z">2026-11-22T10:00<made>2026-11-22T10:00:00Z</made></e>"#;
+        let e = xml::read::<E>(doc, "e").unwrap_err();
+        assert_eq!((e.span(), e.message()), (Some(45..45), "expected ':', found end of input inside `stamp`".to_string()));
+    }
+
+    /// A streaming source holds no bytes of the document: the error at
+    /// the attribute's name, or at the element's `<` — the child's own
+    /// element for a child, the reader's own for the text.
+    #[test]
+    fn a_streaming_source_places_at_the_name_or_the_element() {
+        #[derive(Debug, xml::ReadXml)]
+        #[allow(dead_code, reason = "the rows read the errors, not the values")]
+        struct E {
+            #[xml(attr)]
+            #[parso(as = Text<Rfc3339>)]
+            at: Stamp,
+            #[xml(text)]
+            #[parso(as = Text<Rfc3339>)]
+            when: Stamp,
+            #[parso(as = Text<Rfc3339>)]
+            made: Stamp,
+        }
+
+        let read = |doc: &str, root: &str| {
+            parso::xml::Typed::new(Xml::new().events_reader(doc.as_bytes())).element::<E>(root)
+        };
+        let e = read(r#"<e at="&#x32;&#x30;26-11-22X10:00:00Z"/>"#, "e").unwrap_err();
+        assert_eq!(e.span(), Some(3..3));
+        let e = read(r#"<e at="2026-11-22T10:00:00Z">2026&#45;11-22X10:00:00Z<made>2026-11-22T10:00:00Z</made></e>"#, "e").unwrap_err();
+        assert_eq!(e.span(), Some(0..0));
+        let e = read(r#"<eve>2026-11-22T10:00:00Z<made><![CDATA[2026-11-22T10:0X:00Z]]></made></eve>"#, "eve").unwrap_err();
+        assert_eq!(e.span(), Some(25..25));
     }
 }

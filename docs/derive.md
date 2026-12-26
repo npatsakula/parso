@@ -107,9 +107,9 @@ is an error). Keys that change what data is read or written are refused
 where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a `default` beside an `Option`, which would read a left-out `None` back as it, nor a variant whose one value is an `Option` but under a `tag`), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
 string), `index` outside MessagePack, CBOR and a tagged JSON enum, `as` in
-XML and protobuf; say such a key in the namespace of the format that reads
-it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
-`deny_unknown` and its own keys; DER only `default` and `as` on a field,
+protobuf; say such a key in the namespace of the format that reads
+it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`,
+`as` on a field, `rename_all`, `deny_unknown` and its own keys; DER only `default` and `as` on a field,
 `as` reading and writing the field through the adapter, a text one's
 value a `UTF8String` (read from a `PrintableString` and an `IA5String`
 too) and an adapter of another shape saying its tags by implementing
@@ -337,7 +337,10 @@ are is a text parsed: `Text<P>` of a `TextAdapter`, whose error is said
 where in the input the byte it is about stands; `Parsed` is
 `Text<ByFromStr>`, any `FromStr` and `Display` type. An `Option`
 field's adapter is one of an `Option` (a null is `None`), a `Vec`
-field's one of a `Vec`. Each format crate re-exports the set beside its
+field's one of a `Vec`. XML takes one of the text kind — its fields are
+an attribute's value, an element's text or a child, each a text the
+adapter parses and shows — so there `A` is a `TextAdapter` of the
+field's type. Each format crate re-exports the set beside its
 traits.
 
 ```rust
@@ -381,6 +384,15 @@ document element: `parso::xml::read(text, "feed")`,
   in document order; an `Option<T>` is a child that may be missing; any
   other type is a required child that may appear once. `Box<T>` reads
   as `T`, which lets a type contain itself (`Option<Box<Node>>`).
+- `#[parso(as = A)]` on any of the three reads and writes the field
+  through the text adapter `A` of its type — `Text<P>`, `Parsed` — the
+  value's text parsed by `A` on the read, `A`'s text of it written. An
+  error of the parse is said at the byte of the document the byte it is
+  about stood at, the attribute's value, the text and the child's each
+  with its references walked; at the attribute's name or the element's
+  `<` over a streaming source, which holds no bytes of the document.
+  An `Option` field's adapter is one of an `Option`, a `Vec` one's of
+  a `Vec`.
 - Children are read by name in any order. A child or attribute no field
   names is skipped, unless the struct is `deny_unknown`; `xmlns` and
   `xmlns:…` declarations are always accepted.

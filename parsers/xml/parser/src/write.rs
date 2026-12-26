@@ -39,6 +39,7 @@
 //! name is.
 
 use crate::{Any, Cdata, Error};
+use parso_format::TextAdapter;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -296,6 +297,13 @@ fn escape(out: &mut String, text: &str, attribute: bool) -> Result<(), Error> {
 /// [`HeadValue`](crate::HeadValue): what it writes, that reads.
 pub trait WriteValue {
     fn value_text(&self) -> Cow<'_, str>;
+}
+
+/// The text the adapter `A` shows a `T` as: what an `as = A` field
+/// writes — an attribute's value, the element's text, a child's — the
+/// same `A` the field is read through. For the derive; not an API.
+pub fn shown<A: TextAdapter<T>, T>(v: &T) -> String {
+    A::show(v).to_string()
 }
 
 macro_rules! write_value_display {

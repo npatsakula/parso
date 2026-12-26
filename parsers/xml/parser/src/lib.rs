@@ -116,7 +116,11 @@ pub use dom::{Document, Element, Node, dom};
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use events::{Attr, Event, Events, events};
 pub use stream::{DEFAULT_MAX_WINDOW, EventStep, ReaderEvents, StreamEvents};
-pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, XML_NAMESPACE, each, read, read_with};
+pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, InAttr, ReadXml, Typed, XML_NAMESPACE, each, read, read_with};
+// What an `as = …` field of a derive reads and writes through: a text
+// adapter and the types of one (`Text<ByFromStr>` is `Parsed`), with
+// the `Got` a field of one is read as.
+pub use parso_format::{ByFromStr, Got, Parsed, Text, TextAdapter};
 pub use parso_format::Limits;
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
@@ -129,6 +133,7 @@ pub use write::{write, write_into, WriteValue, WriteXml, Writer};
 #[doc(hidden)]
 pub mod __private {
     pub use crate::typed::{NsFound, NsWalk, children_meet, tag_in, tag_of};
+    pub use crate::write::shown;
 }
 
 /// The XML reader: [`Xml::events`] walks a document as events,
