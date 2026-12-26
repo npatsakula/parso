@@ -94,7 +94,7 @@ fn a_byte_lexer_and_a_grammar_are_read_from_text() {
              rule list { '(' item* ')' = \"list\" } rule item { Word = \"word\", list = \"nested\" } }",
     )
     .unwrap();
-    assert_eq!(grammar.tokens.as_deref(), Some("crate::lex::Tok"));
+    assert_eq!(grammar.tokens.as_ref().map(|path| path.name.as_str()), Some("crate::lex::Tok"));
     assert_eq!(grammar.ignores.len(), 2);
     assert_eq!(text::grammar(&print::grammar(&grammar)).unwrap(), grammar);
 }

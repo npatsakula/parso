@@ -412,7 +412,7 @@ fn names(word: &str, named: &[crate::grammar::Named], out: &mut String) {
 /// says no `tokens`, `terminal`, `ast` or `reader`.
 fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
     if let (true, Some(path)) = (whole, &grammar.tokens) {
-        writeln!(out, "{INDENT}tokens {path};").unwrap();
+        writeln!(out, "{INDENT}tokens {};", path.name).unwrap();
     }
     if let Some(start) = &grammar.start {
         writeln!(out, "{INDENT}start {};", start.name).unwrap();
@@ -437,7 +437,7 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
     }
     names("choose", &grammar.chooses, out);
     let ast = if grammar.ast_spans { "ast spans" } else { "ast" };
-    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps, true), (ast, grammar.ast, whole), ("reader", grammar.reader, whole)];
+    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps.is_some(), true), (ast, grammar.ast.is_some(), whole), ("reader", grammar.reader.is_some(), whole)];
     for (word, set, said) in flags {
         if set && said {
             writeln!(out, "{INDENT}{word};").unwrap();

@@ -24,7 +24,8 @@ pub mod print;
 mod refusal;
 pub mod report;
 pub mod text;
-mod tree;
+#[doc(hidden)]
+pub mod tree;
 
 /// Where in its source something stands. What the number means is its
 /// maker's: a byte of the text for a description loaded from text, the

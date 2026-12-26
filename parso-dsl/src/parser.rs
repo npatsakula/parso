@@ -377,12 +377,12 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     }
     let grammar = Grammar {
         name: GRAMMAR.to_string(),
-        tokens: Some("token".to_string()),
-        ast: true,
+        tokens: Some(Named { name: "token".to_string(), pos: source.pos }),
+        ast: Some(source.pos),
         ast_spans: true,
         // A reader goes by the lexer's kinds, which a grammar is tied
         // to by its tokens: it has one where none of them is a literal.
-        reader: !moded,
+        reader: (!moded).then_some(source.pos),
         terminals: lits.iter().map(|l| Terminal { exact: l.ch, token: l.token.clone() }).collect(),
         labels,
         token_labels: source.token_labels.iter().filter(|(token, _)| !is_lit(token)).cloned().collect(),

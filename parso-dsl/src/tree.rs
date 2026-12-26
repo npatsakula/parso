@@ -1,22 +1,22 @@
-//! Text as the trees a macro is given: identifiers, punctuation,
-//! literals, and what stands between a pair of brackets as one tree;
-//! and a cursor over them that reads as `syn` does, with its words for
-//! what it expected, so that a description is refused in text for what
-//! it is refused for in a macro, at the same token.
+//! A description as trees, the shape a macro is given its tokens in:
+//! identifiers, punctuation, literals, and what stands between a pair of
+//! brackets as one tree; made of text here, and of a macro's tokens by
+//! the macros, whose places are spans of theirs. A cursor over them
+//! reads as `syn` does, with its words for what it expected.
 
 use std::cell::Cell;
 
 use crate::{Error, At};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Delim {
+pub enum Delim {
     Paren,
     Bracket,
     Brace,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Lit {
+pub enum Lit {
     Str(String),
     Char(char),
     /// `"select"i` or `'s'i`: text in any case, what a lexer's token
@@ -31,7 +31,7 @@ pub(crate) enum Lit {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum Kind {
+pub enum Kind {
     Ident(String),
     /// The character, and whether punctuation follows it with nothing between.
     Punct(char, bool),
@@ -41,7 +41,7 @@ pub(crate) enum Kind {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Tree {
+pub struct Tree {
     pub at: At,
     pub kind: Kind,
 }

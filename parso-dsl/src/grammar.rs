@@ -118,8 +118,8 @@ pub struct Terminal {
 pub struct Grammar {
     pub name: String,
     pub pos: At,
-    /// `tokens path;`: the lexer's module, as written.
-    pub tokens: Option<String>,
+    /// `tokens path;`: the lexer's module, as written, and where.
+    pub tokens: Option<Named>,
     pub start: Option<Named>,
     /// `label '+' = "plus";`
     pub labels: Vec<(char, String)>,
@@ -134,15 +134,16 @@ pub struct Grammar {
     /// What the macros are asked to emit, which changes nothing of the
     /// language: `skip rule;`, `choose rule, rule;`, `tables;`, `ast;`,
     /// `steps;`, `reader;`.
+    /// `ast`, `steps` and `reader` are where each is said.
     pub skips: Vec<Named>,
     pub chooses: Vec<Named>,
     pub tables: bool,
-    pub ast: bool,
+    pub ast: Option<At>,
     /// `ast spans;`: each node of the tree with where it stood, as a
     /// parser's always has.
     pub ast_spans: bool,
-    pub steps: bool,
-    pub reader: bool,
+    pub steps: Option<At>,
+    pub reader: Option<At>,
 }
 
 /// A lowering row: `(node, nt, prod, symbols)` with symbols over the
@@ -578,7 +579,7 @@ impl Grammar {
         // A grammar that asks for a reader over a lexer is tied to its
         // kinds by its payloads alone where it has no exact terminal: a
         // format whose every token carries something, protobuf's.
-        let strict_bridge = !self.terminals.is_empty() || (self.reader && self.tokens.is_some());
+        let strict_bridge = !self.terminals.is_empty() || (self.reader.is_some() && self.tokens.is_some());
         if strict_bridge && self.tokens.is_none() {
             return Err(Error::new(
                 self.pos,

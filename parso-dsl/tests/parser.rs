@@ -49,10 +49,10 @@ fn parser(tokens: Vec<Token>, alts: Vec<(Vec<Item>, &str)>) -> Parser {
             skips: Vec::new(),
             chooses: Vec::new(),
             tables: false,
-            ast: false,
+            ast: None,
             ast_spans: false,
-            steps: false,
-            reader: false,
+            steps: None,
+            reader: None,
         },
     }
 }
@@ -84,7 +84,8 @@ fn text_is_a_token_a_terminal_and_a_label() {
     assert_eq!(lexer.tokens[1].expr.kind, ExprKind::Str("true".to_string()));
 
     let grammar = &halves.grammar;
-    assert_eq!((grammar.name.as_str(), grammar.tokens.as_deref(), grammar.ast, grammar.reader), ("grammar", Some("token"), true, true));
+    let path = grammar.tokens.as_ref().map(|path| path.name.as_str());
+    assert_eq!((grammar.name.as_str(), path, grammar.ast.is_some(), grammar.reader.is_some()), ("grammar", Some("token"), true, true));
     let terminals: Vec<(char, &str, u32)> = grammar.terminals.iter().map(|t| (t.exact, t.token.name.as_str(), t.token.pos.0)).collect();
     assert_eq!(terminals, [('+', "Plus", 20), ('-', "Minus", 11), ('\u{e002}', "True", 21), ('1', "N1", 24)]);
     // A token that is text is called by its `label`'s words, or by its text.
@@ -113,7 +114,7 @@ fn what_a_split_decides() {
     if let Tokens::Text(lexer) = &mut moded.tokens {
         lexer.tokens[0].then = Then::Pop;
     }
-    assert!(!split(&moded).unwrap().grammar.reader);
+    assert!(split(&moded).unwrap().grammar.reader.is_none());
 
     let e = taken.grammar.lower().unwrap_err();
     assert_eq!(e.at.0, 20);

@@ -15,7 +15,7 @@ pub(crate) use parso_derive::is_only_error;
 
 /// The visibility written before the name, the name, and the body in
 /// braces: `pub Name { … }` or `name { … }`, attributes passed over.
-fn head(input: TokenStream2) -> Option<(TokenStream2, Ident, TokenStream2)> {
+pub(crate) fn head(input: TokenStream2) -> Option<(TokenStream2, Ident, TokenStream2)> {
     let tokens: Vec<TokenTree> = input.into_iter().collect();
     let at = tokens.windows(2).position(|w| {
         matches!(&w[0], TokenTree::Ident(i) if i != "pub")
@@ -80,28 +80,25 @@ fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
     }
 }
 
-/// The tokens a lexer's description names, read from its raw tokens.
-pub(crate) fn lexer_tokens(input: TokenStream2) -> Vec<String> {
-    let Some((_, _, body)) = head(input) else { return Vec::new() };
-    let mut names = Vec::new();
-    token_names(body, &mut names);
-    names.iter().map(Ident::to_string).collect()
-}
-
 /// The module of a `lexer!` that was refused: the token enum, a kind and
 /// a marker a token, as the real one names them.
 pub(crate) fn lexer(input: TokenStream2, runtime: Option<TokenStream2>) -> TokenStream2 {
     let Some((vis, name, body)) = head(input) else { return TokenStream2::new() };
     let mut variants = Vec::new();
     token_names(body, &mut variants);
+    lexer_module(&vis, &name, &variants, runtime)
+}
+
+/// The module of a lexer named `name` with the tokens `variants`.
+pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident], runtime: Option<TokenStream2>) -> TokenStream2 {
     if variants.len() > 254 {
         return TokenStream2::new();
     }
-    let module = module_of(&name);
+    let module = module_of(name);
     let kinds = variants.iter().map(|v| Ident::new(&format!("K_{v}"), v.span()));
     let spellings = variants.iter().map(|v| Ident::new(&format!("S_{v}"), v.span()));
     let markers = variants.iter().map(|v| Ident::new(&format!("__token_{v}"), v.span()));
-    let token_trait = super::token_trait(&name, &variants.iter().collect::<Vec<_>>());
+    let token_trait = super::token_trait(name, &variants.iter().collect::<Vec<_>>());
     // What a grammar's `reader` stands on, so that it has no error of
     // its own to add to the lexer's.
     let ahead = runtime.map(|runtime| {
@@ -128,7 +125,8 @@ pub(crate) fn lexer(input: TokenStream2, runtime: Option<TokenStream2>) -> Token
 }
 
 /// The module of a `grammar!` that was refused: `Node` with a variant a
-/// rule and `Prod` with a variant a label.
+/// rule and `Prod` with a variant a label, a label being a string after
+/// `=`.
 pub(crate) fn grammar(input: TokenStream2) -> TokenStream2 {
     let Some((_, name, body)) = head(input) else { return TokenStream2::new() };
     let tokens: Vec<TokenTree> = body.into_iter().collect();
@@ -139,16 +137,36 @@ pub(crate) fn grammar(input: TokenStream2) -> TokenStream2 {
             continue;
         }
         nodes.push(rule.clone());
-        for t in alts.stream() {
-            let TokenTree::Literal(lit) = &t else { continue };
-            let Ok(label) = syn::parse2::<syn::LitStr>(t.clone().into()) else { continue };
+        let alts: Vec<TokenTree> = alts.stream().into_iter().collect();
+        for w in alts.windows(2) {
+            let (TokenTree::Punct(eq), TokenTree::Literal(lit)) = (&w[0], &w[1]) else { continue };
+            let Ok(label) = syn::parse2::<syn::LitStr>(w[1].clone().into()) else { continue };
             let Some(v) = variant(&label.value(), lit.span()) else { continue };
-            if !prods.iter().any(|p| *p == v) {
+            if eq.as_char() == '=' && !prods.iter().any(|p| *p == v) {
                 prods.push(v);
             }
         }
     }
-    let module = module_of(&name);
+    grammar_module(&name, &nodes, &prods)
+}
+
+/// The rules and the labels of a grammar as it was read, as the
+/// variants of its `Node` and its `Prod`.
+pub(crate) fn grammar_names(grammar: &parso_dsl::grammar::Grammar) -> (Vec<Ident>, Vec<Ident>) {
+    let here = Span::call_site();
+    let nodes = grammar.rules.iter().filter_map(|rule| variant(&rule.name, here)).collect();
+    let mut prods: Vec<Ident> = Vec::new();
+    for alt in grammar.rules.iter().flat_map(|rule| rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts)) {
+        if let Some(v) = variant(&alt.label, here).filter(|v| !prods.contains(v)) {
+            prods.push(v);
+        }
+    }
+    (nodes, prods)
+}
+
+/// The module `name` with `Node` and `Prod` of these variants.
+pub(crate) fn grammar_module(name: &Ident, nodes: &[Ident], prods: &[Ident]) -> TokenStream2 {
+    let module = module_of(name);
     quote! {
         #[allow(non_camel_case_types, non_snake_case, dead_code, missing_docs)]
         pub mod #module {

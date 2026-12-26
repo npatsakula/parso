@@ -2,10 +2,10 @@
 //! `parser!` are given between their braces, as a `&str` and while a
 //! program runs.
 //!
-//! Each reader here is the macro's own, statement for statement: what
-//! the macro takes this takes, to the same description, and what the
-//! macro refuses this refuses, at the same token and in the same words.
-//! A position is a byte of the text. `#[plan(…)]` and what a
+//! The macros read their tokens here too, made [`Tree`]s: a reader of
+//! trees, `lexer_in` and the others, is what a macro calls, its places
+//! the spans of its tokens; one of text is the same over the trees of
+//! the text, a position being a byte of it. `#[plan(…)]` and what a
 //! visibility says are the macro's alone: the first is refused and the
 //! second passed over.
 
@@ -14,7 +14,8 @@ use parso_core::counted::{Count, CountFrom, Written};
 use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Rule, Terminal, Tier};
 use crate::lexer::{Expr, ExprKind, Then};
 use crate::parser::{Extension, Parser, Tokens};
-use crate::tree::{self, Cursor, Delim, Kind, Lit, Tree, number};
+use crate::tree::{self, Cursor, Delim, Kind, Lit, number};
+pub use crate::tree::Tree;
 use crate::{Error, At, bytes, lexer};
 
 fn end(src: &str) -> At {
@@ -23,8 +24,13 @@ fn end(src: &str) -> At {
 
 /// `Name { ws = …; Token = …; mode m { … } }`, a lexer over text.
 pub fn lexer(src: &str) -> Result<lexer::Lexer, Error> {
-    let trees = tree::trees(src)?;
-    tree::read(&trees, end(src), |input| {
+    lexer_in(&tree::trees(src)?, end(src))
+}
+
+/// [`lexer`] of trees that end at `end`.
+#[doc(hidden)]
+pub fn lexer_in(trees: &[Tree], end: At) -> Result<lexer::Lexer, Error> {
+    tree::read(trees, end, |input| {
         if input.peek("#") {
             return Err(input.error("`#[plan(…)]` is the macro's: a description read from text has none"));
         }
@@ -40,8 +46,13 @@ pub fn lexer(src: &str) -> Result<lexer::Lexer, Error> {
 
 /// `bytes Name { Token = …; end End; }`, a lexer over bytes.
 pub fn bytes(src: &str) -> Result<bytes::Lexer, Error> {
-    let trees = tree::trees(src)?;
-    tree::read(&trees, end(src), |input| {
+    bytes_in(&tree::trees(src)?, end(src))
+}
+
+/// [`bytes`] of trees that end at `end`.
+#[doc(hidden)]
+pub fn bytes_in(trees: &[Tree], end: At) -> Result<bytes::Lexer, Error> {
+    tree::read(trees, end, |input| {
         visibility(input)?;
         let (marker, at) = input.ident()?;
         if marker != "bytes" {
@@ -55,8 +66,13 @@ pub fn bytes(src: &str) -> Result<bytes::Lexer, Error> {
 
 /// `name { tokens …; start …; rule … { … } }`, a grammar.
 pub fn grammar(src: &str) -> Result<Grammar, Error> {
-    let trees = tree::trees(src)?;
-    tree::read(&trees, end(src), |input| {
+    grammar_in(&tree::trees(src)?, end(src))
+}
+
+/// [`grammar`] of trees that end at `end`.
+#[doc(hidden)]
+pub fn grammar_in(trees: &[Tree], end: At) -> Result<Grammar, Error> {
+    tree::read(trees, end, |input| {
         let (name, at) = input.ident()?;
         let (mut content, _) = input.group(Delim::Brace)?;
         grammar_body(&mut content, name, at, false, false)
@@ -66,7 +82,13 @@ pub fn grammar(src: &str) -> Result<Grammar, Error> {
 /// `name { … }` or `bytes name { … }`, a parser: the statements of a
 /// lexer and of a grammar in one body, a rule saying text as itself.
 pub fn parser(src: &str) -> Result<Parser, Error> {
-    halves(src, 0, |is_bytes, name, name_at, tokens, directives, close| {
+    parser_in(&tree::trees(src)?, end(src))
+}
+
+/// [`parser`] of trees that end at `end`.
+#[doc(hidden)]
+pub fn parser_in(trees: &[Tree], end: At) -> Result<Parser, Error> {
+    halves(trees, end, |is_bytes, name, name_at, tokens, directives, close| {
         let tokens = tree::read(tokens, close, |content| {
             Ok(match is_bytes {
                 true => Tokens::Bytes(bytes_body(content, "Token".to_string(), name_at)?),
@@ -87,7 +109,8 @@ pub const EXTENSION: u32 = 1 << 31;
 /// `keywords`, labels, `ignore`, and rules, as [`parser`] reads them.
 /// It says no `ws` and no `start`, which are the parser's.
 pub fn extension(src: &str) -> Result<Extension, Error> {
-    halves(src, EXTENSION, |is_bytes, name, name_at, tokens, directives, close| {
+    let trees = tree::trees_from(src, EXTENSION)?;
+    halves(&trees, At(EXTENSION + src.len() as u32), |is_bytes, name, name_at, tokens, directives, close| {
         if let (true, Some(first)) = (is_bytes, tokens.first()) {
             return Err(Error::new(first.at, "a lexer over bytes is not extended: an extension of one is rules alone"));
         }
@@ -103,9 +126,7 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
 /// A parser's body by its halves: whether it is over bytes, its name
 /// and where, the statements of the lexer and those of the grammar, the
 /// rules last, and where the body closes.
-fn halves<T>(src: &str, origin: u32, read: impl FnOnce(bool, &str, At, &[Tree], &[Tree], At) -> Result<T, Error>) -> Result<T, Error> {
-    let trees = tree::trees_from(src, origin)?;
-    let whole = At(origin + src.len() as u32);
+fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree], &[Tree], At) -> Result<T, Error>) -> Result<T, Error> {
     let shape = || Error::new(whole, "expected `name { … }` or `pub name { … }`");
     let at = trees.iter().position(|tree| matches!(tree.kind, Kind::Group(Delim::Brace, ..)));
     let at = at.filter(|at| *at > 0 && *at + 1 == trees.len()).ok_or_else(shape)?;
@@ -943,16 +964,19 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, text: bool, part
         skips: Vec::new(),
         chooses: Vec::new(),
         tables: false,
-        ast: false,
+        ast: None,
         ast_spans: false,
-        steps: false,
-        reader: false,
+        steps: None,
+        reader: None,
     };
     let named = |input: &mut Cursor<'_>| input.ident().map(|(name, pos)| Named { name, pos });
     while !content.is_empty() {
         let (kw, kw_at) = content.ident()?;
         match kw.as_str() {
-            "tokens" => out.tokens = Some(path(content)?),
+            "tokens" => {
+                let pos = content.pos();
+                out.tokens = Some(Named { name: path(content)?, pos });
+            }
             "start" => out.start = Some(named(content)?),
             "label" => {
                 if content.peek_char() {
@@ -1010,7 +1034,7 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, text: bool, part
                     "steps" => &mut out.steps,
                     _ => &mut out.reader,
                 };
-                if std::mem::replace(flag, true) {
+                if flag.replace(kw_at).is_some() {
                     return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
                 }
                 if kw == "ast" && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos())) {

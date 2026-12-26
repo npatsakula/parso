@@ -37,10 +37,10 @@ fn grammar(start: &str, rules: Vec<Rule>) -> Grammar {
         skips: Vec::new(),
         chooses: Vec::new(),
         tables: false,
-        ast: false,
+        ast: None,
         ast_spans: false,
-        steps: false,
-        reader: false,
+        steps: None,
+        reader: None,
     }
 }
 
@@ -139,7 +139,7 @@ fn a_refusal_stands_where_it_was_said() {
     let mut bridge = grammar("a", vec![sum()]);
     bridge.terminals = vec![plus.clone()];
     assert_eq!(said(&bridge).0, 100);
-    bridge.tokens = Some("vocab".to_string());
+    bridge.tokens = Some(Named { name: "vocab".to_string(), pos: At(0) });
     assert!(bridge.lower().unwrap().strict_bridge);
     bridge.terminals.push(Terminal { exact: '+', token: name("Add", 8) });
     assert_eq!(said(&bridge), (8, "terminal '+' is declared twice — one char, one token".to_string()));
