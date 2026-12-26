@@ -129,6 +129,19 @@ pub fn runtime(package: &str, module: &str) -> TokenStream {
     quote::quote! { #(::#path)* }
 }
 
+thread_local! {
+    /// `crate = path` of the type being derived, as text (a token stream
+    /// does not outlive its macro's call), which [`Runtime`] names in
+    /// place of the crate found, until the next type's attributes are read.
+    static OWN_CRATE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The path [`Runtime`] names from here, the type's `crate = path`, or
+/// none, the crate found.
+pub fn name_runtime(path: Option<String>) {
+    OWN_CRATE.with_borrow_mut(|own| *own = path);
+}
+
 /// A format's crate as emitted code names it, [`runtime`]'s path: a
 /// constant a derive interpolates where it needs the crate.
 #[derive(Clone, Copy)]
@@ -141,6 +154,9 @@ pub struct Runtime {
 
 impl quote::ToTokens for Runtime {
     fn to_tokens(&self, tokens: &mut TokenStream) {
+        if let Some(Ok(own)) = OWN_CRATE.with_borrow(|own| own.as_deref().map(str::parse::<TokenStream>)) {
+            return tokens.extend(own);
+        }
         tokens.extend(runtime(self.package, self.module));
     }
 }

@@ -71,3 +71,25 @@ enum Others {
 }
 
 fn main() {}
+
+// `repr` is of an enum of unit variants, each its discriminant.
+#[derive(ReadJson)]
+#[parso(repr)]
+enum ReprOfFields {
+    A(i64),
+}
+
+// An alias of the tag is said beside the tag.
+#[derive(ReadJson)]
+#[parso(tag_alias = "kind")]
+enum AliasNoTag {
+    A { x: i64 },
+}
+
+// `validate` checks what a field's type reads, which a `with` module
+// does by itself.
+#[derive(ReadJson)]
+struct ValidateWith {
+    #[parso(with = m, validate = m::check)]
+    a: i64,
+}

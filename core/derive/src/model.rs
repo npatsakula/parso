@@ -184,6 +184,10 @@ pub struct Field {
     pub key: Option<i64>,
     /// Other names it is read by.
     pub aliases: Vec<String>,
+    /// The name it is written by where that is not `name`, which it is
+    /// read by: `rename_all(read = …, write = …)`. A write's
+    /// [`Container::directed`] makes it the name.
+    pub write_name: Option<String>,
     /// What an absent field is: `default` alone is `Default::default()`.
     pub default: Option<syn::Expr>,
     /// Whether it is read by a key of its own, and if not what it is.
@@ -331,6 +335,8 @@ impl Shape {
 pub struct Var {
     pub ident: Ident,
     pub name: String,
+    /// As [`Field::write_name`].
+    pub write_name: Option<String>,
     pub aliases: Vec<String>,
     /// `index = n`: the integer that names it where a format has them.
     pub index: Option<i64>,
@@ -392,9 +398,25 @@ pub struct Container {
     pub validate: Option<syn::Path>,
     /// `bound = "…"`: the bounds the impl has, in place of the derive's.
     pub bound: Option<Vec<syn::WherePredicate>>,
+    /// `read_bound`, `write_bound`: `bound` of one direction, which
+    /// [`Container::directed`] makes it.
+    pub read_bound: Option<Vec<syn::WherePredicate>>,
+    pub write_bound: Option<Vec<syn::WherePredicate>>,
+    /// `crate = path`: the format's crate as the emitted code names it.
+    pub krate: Option<syn::Path>,
     pub tagging: Tagging,
+    /// Other keys the tag, and the content, are read by: `tag_alias`,
+    /// `content_alias`.
+    pub tag_aliases: Vec<String>,
+    pub content_aliases: Vec<String>,
     /// Where `array` was said.
     pub array: Option<Span>,
+    /// Where `repr` was said: an enum of unit variants read and written
+    /// as their discriminants, `E::A as i64`.
+    pub repr: Option<Span>,
+    /// `expecting = "…"`: what an error says was expected where the value
+    /// is of a kind the type does not read.
+    pub expecting: Option<String>,
     pub allow_undecided: bool,
     pub said: Keys,
     pub body: Body,
@@ -420,6 +442,19 @@ impl Container {
             if (read && f.skip_read) || (!read && f.skip_write) {
                 f.role = Role::Skip;
             }
+            if let Some(w) = f.write_name.take().filter(|_| !read) {
+                f.name = w;
+            }
+        }
+        if let (Body::Enum(vars), false) = (&mut self.body, read) {
+            for v in vars {
+                if let Some(w) = v.write_name.take() {
+                    v.name = w;
+                }
+            }
+        }
+        if let Some(b) = if read { self.read_bound.take() } else { self.write_bound.take() } {
+            self.bound = Some(b);
         }
         self
     }
@@ -516,10 +551,18 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("try_from", &[Place::Container, Place::Field], Kind::Type),
     ("into", &[Place::Container, Place::Field], Kind::Type),
     ("bound", &[Place::Container], Kind::Str),
+    ("read_bound", &[Place::Container], Kind::Str),
+    ("write_bound", &[Place::Container], Kind::Str),
+    ("alias_all", &[Place::Container, Place::Variant], Kind::Str),
+    ("crate", &[Place::Container], Kind::Path),
     ("tag", &[Place::Container], Kind::Str),
     ("content", &[Place::Container], Kind::Str),
+    ("tag_alias", &[Place::Container], Kind::Str),
+    ("content_alias", &[Place::Container], Kind::Str),
     ("untagged", &[Place::Container], Kind::Flag),
     ("array", &[Place::Container], Kind::Flag),
+    ("repr", &[Place::Container], Kind::Flag),
+    ("expecting", &[Place::Container], Kind::Str),
     ("allow_undecided", &[Place::Container], Kind::Flag),
     ("name", &[Place::Field, Place::Variant], Kind::Str),
     ("alias", &[Place::Field, Place::Variant], Kind::Str),
@@ -586,6 +629,8 @@ pub enum Value {
     Path(syn::Path),
     Type(syn::Type),
     Expr(syn::Expr),
+    /// `rename_all(read = "…", write = "…")`: a convention each way.
+    Split(Option<syn::LitStr>, Option<syn::LitStr>),
 }
 
 /// The keys of the shared namespace and of `fmt`'s on `attrs`, in the
@@ -676,6 +721,28 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
     }
     if !places.contains(&place) {
         return Err(misplaced(&name, span, place, places));
+    }
+    if matches!(name.as_str(), "rename_all" | "rename_all_fields") && input.peek(syn::token::Paren) {
+        let inner;
+        syn::parenthesized!(inner in input);
+        let (mut read, mut write) = (None, None);
+        while !inner.is_empty() {
+            let way = Ident::parse_any(&inner)?;
+            inner.parse::<Token![=]>()?;
+            let lit: syn::LitStr = inner.parse()?;
+            match way.to_string().as_str() {
+                "read" => read = Some(lit),
+                "write" => write = Some(lit),
+                _ => return Err(syn::Error::new(way.span(), format!("`{name}(read = \"…\", write = \"…\")` says a convention each way"))),
+            }
+            if !inner.is_empty() {
+                inner.parse::<Token![,]>()?;
+            }
+        }
+        if !fmt.by_name() {
+            return Err(syn::Error::new(span, format!("{} reads and writes one name: `{name} = \"…\"`", fmt.shown())));
+        }
+        return Ok(Said { key: name, span, value: Value::Split(read, write), own: ns });
     }
     let value = match (kind, valued) {
         (Kind::Flag, false) | (Kind::FlagOrExpr, false) => Value::None,
@@ -835,9 +902,24 @@ pub fn is_bytes(ty: &syn::Type) -> bool {
     }
 }
 
-/// The convention a `rename_all` or `rename_all_fields` says.
+/// The conventions a `rename_all` or `rename_all_fields` says, as read
+/// and as written.
+fn cases_of(value: &Value) -> syn::Result<(Option<Case>, Option<Case>)> {
+    Ok(match value {
+        Value::Split(read, write) => (read.as_ref().map(case_of_lit).transpose()?, write.as_ref().map(case_of_lit).transpose()?),
+        v => {
+            let c = case_of(v)?;
+            (Some(c), Some(c))
+        }
+    })
+}
+
+/// The convention an `alias_all`, `rename_all` or `rename_all_fields` says.
 fn case_of(value: &Value) -> syn::Result<Case> {
-    let lit = str_lit(value);
+    case_of_lit(str_lit(value))
+}
+
+fn case_of_lit(lit: &syn::LitStr) -> syn::Result<Case> {
     parse_case(&lit.value()).ok_or_else(|| {
         syn::Error::new_spanned(
             lit,
@@ -865,10 +947,34 @@ fn spelled(ident: &Ident, case: Option<Case>, what: &str) -> syn::Result<String>
     }
 }
 
+/// The conventions a field's or a variant's name is spelt by: as read,
+/// as written, and one more name read beside them (`alias_all`).
+#[derive(Clone, Copy, Default)]
+struct Naming {
+    read: Option<Case>,
+    write: Option<Case>,
+    alias: Option<Case>,
+}
+
+impl Naming {
+    fn of((read, write): (Option<Case>, Option<Case>), alias: Option<Case>) -> Naming {
+        Naming { read, write, alias }
+    }
+
+    /// `ident`'s name as read, as written where that is another, and
+    /// its alias where that is another.
+    fn names(self, ident: &Ident, what: &str) -> syn::Result<(String, Option<String>, Option<String>)> {
+        let name = spelled(ident, self.read, what)?;
+        let write = Some(spelled(ident, self.write, what)?).filter(|w| *w != name);
+        let alias = self.alias.map(|a| spelled(ident, Some(a), what)).transpose()?.filter(|a| *a != name);
+        Ok((name, write, alias))
+    }
+}
+
 fn parse_field(
     f: &syn::Field,
     place: usize,
-    case: Option<Case>,
+    naming: Naming,
     fmt: Fmt,
     own: &[OwnKey],
 ) -> syn::Result<Field> {
@@ -876,9 +982,9 @@ fn parse_field(
         Some(id) => (syn::Member::Named(id.clone()), id.clone()),
         None => (syn::Member::Unnamed(syn::Index::from(place)), quote::format_ident!("__{}", place)),
     };
-    let mut name = match &f.ident {
-        Some(id) => spelled(id, case, "field")?,
-        None => place.to_string(),
+    let (mut name, mut write_name, all_alias) = match &f.ident {
+        Some(id) => naming.names(id, "field")?,
+        None => (place.to_string(), None, None),
     };
     let mut field = Field {
         member,
@@ -897,6 +1003,7 @@ fn parse_field(
         from: None,
         into: None,
         validate: None,
+        write_name: None,
         bytes: false,
         ty: f.ty.clone(),
         inner_ty: inside(&f.ty, "Option").cloned(),
@@ -907,7 +1014,7 @@ fn parse_field(
     let mut aliases = Vec::new();
     let mut key = None;
     let mut prefix = None;
-    let mut keep_none_at = None;
+    let (mut keep_none_at, mut validate_at) = (None, None);
     let (mut skip, mut flatten, mut rest) = (false, false, false);
     field.said = Keys(said(&f.attrs, fmt, Place::Field, own)?);
     for s in field.said.0.clone() {
@@ -918,6 +1025,7 @@ fn parse_field(
                     return Err(syn::Error::new_spanned(str_lit(&s.value), "a name cannot be empty"));
                 }
                 name = v;
+                write_name = None;
             }
             "alias" => {
                 let v = str_of(&s.value);
@@ -979,6 +1087,7 @@ fn parse_field(
                 }
             }
             "validate" => {
+                validate_at = Some(s.span);
                 if let Value::Path(p) = s.value {
                     field.validate = Some(p);
                 }
@@ -997,6 +1106,7 @@ fn parse_field(
     }
     field.aliases = own_aliases.unwrap_or(aliases);
     if let Some(n) = key {
+        write_name = None;
         if fmt.int_keys() {
             field.key = Some(n);
         } else {
@@ -1004,7 +1114,11 @@ fn parse_field(
             name = n.to_string();
         }
     }
+    if let Some(a) = all_alias.filter(|a| *a != name && !field.aliases.contains(a)) {
+        field.aliases.push(a);
+    }
     field.name = name;
+    field.write_name = write_name;
     if fmt.has_bytes() && (is_bytes(&field.ty) || field.inner_ty.as_ref().is_some_and(is_bytes)) {
         field.bytes = true;
     }
@@ -1013,8 +1127,8 @@ fn parse_field(
     {
         return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
     }
-    if field.validate.is_some() && (field.with.is_some() || field.bytes || flatten || rest || skip) {
-        return Err(syn::Error::new_spanned(&field.ty, "`validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
+    if let Some(span) = validate_at.filter(|_| field.with.is_some() || field.bytes || flatten || rest || skip) {
+        return Err(syn::Error::new(span, "`validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
     }
     if field.with.is_some() && (field.from.is_some() || field.into.is_some()) {
         return Err(syn::Error::new_spanned(&field.ty, "a field is read and written by its `with` module, or `from` and `into` another type, not both"));
@@ -1049,13 +1163,13 @@ fn parse_field(
     Ok(field)
 }
 
-fn parse_fields(fields: &Fields, case: Option<Case>, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Shape> {
+fn parse_fields(fields: &Fields, naming: Naming, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Shape> {
     Ok(match fields {
         Fields::Named(n) => Shape::Named(
-            n.named.iter().enumerate().map(|(i, f)| parse_field(f, i, case, fmt, own)).collect::<syn::Result<_>>()?,
+            n.named.iter().enumerate().map(|(i, f)| parse_field(f, i, naming, fmt, own)).collect::<syn::Result<_>>()?,
         ),
         Fields::Unnamed(u) => Shape::Tuple(
-            u.unnamed.iter().enumerate().map(|(i, f)| parse_field(f, i, None, fmt, own)).collect::<syn::Result<_>>()?,
+            u.unnamed.iter().enumerate().map(|(i, f)| parse_field(f, i, Naming::default(), fmt, own)).collect::<syn::Result<_>>()?,
         ),
         Fields::Unit => Shape::Unit,
     })
@@ -1065,12 +1179,12 @@ fn parse_fields(fields: &Fields, case: Option<Case>, fmt: Fmt, own: &[OwnKey]) -
 /// own `rename_all`, or else the enum's `rename_all_fields`, as serde's.
 fn parse_variant(
     v: &syn::Variant,
-    case: Option<Case>,
-    mut fields_case: Option<Case>,
+    naming: Naming,
+    mut fields_naming: Naming,
     fmt: Fmt,
     own: &[OwnKey],
 ) -> syn::Result<Var> {
-    let mut name = spelled(&v.ident, case, "variant")?;
+    let (mut name, mut write_name, all_alias) = naming.names(&v.ident, "variant")?;
     let mut aliases = Vec::new();
     let mut own_aliases: Option<Vec<String>> = None;
     let mut index = None;
@@ -1085,7 +1199,8 @@ fn parse_variant(
                 if n.is_empty() {
                     return Err(syn::Error::new_spanned(str_lit(&s.value), "a name cannot be empty"));
                 }
-                name = n
+                name = n;
+                write_name = None;
             }
             "alias" => {
                 let n = str_of(&s.value);
@@ -1099,7 +1214,8 @@ fn parse_variant(
                     index = Some(n)
                 }
             }
-            "rename_all" => fields_case = Some(case_of(&s.value)?),
+            "rename_all" => (fields_naming.read, fields_naming.write) = cases_of(&s.value)?,
+            "alias_all" => fields_naming.alias = Some(case_of(&s.value)?),
             "skip" => skip = true,
             "default" => {
                 if matches!(s.value, Value::Expr(_)) {
@@ -1119,20 +1235,25 @@ fn parse_variant(
             _ => {}
         }
     }
-    let shape = parse_fields(&v.fields, fields_case, fmt, own)?;
+    let shape = parse_fields(&v.fields, fields_naming, fmt, own)?;
     for f in shape.fields() {
         if f.rest() {
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
         }
     }
-    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, skip, default, shape, span: v.span(), said })
+    let mut aliases = own_aliases.unwrap_or(aliases);
+    if let Some(a) = all_alias.filter(|a| *a != name && !aliases.contains(a)) {
+        aliases.push(a);
+    }
+    Ok(Var { ident: v.ident.clone(), name, write_name, aliases, index, other, skip, default, shape, span: v.span(), said })
 }
 
 /// The container read off `input` for `fmt`: every attribute parsed,
 /// and what cannot be read back refused. `own` are the keys of the
 /// format's own namespace that are its alone.
 pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Container> {
-    let (mut rename_all, mut rename_all_fields) = (None, None);
+    crate::name_runtime(None);
+    let (mut rename_all, mut rename_all_fields, mut alias_all) = ((None, None), None, None);
     let mut c = Container {
         input: input.clone(),
         fmt,
@@ -1146,19 +1267,37 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         into: None,
         validate: None,
         bound: None,
+        read_bound: None,
+        write_bound: None,
+        krate: None,
         tagging: Tagging::External,
+        tag_aliases: Vec::new(),
+        content_aliases: Vec::new(),
         array: None,
+        repr: None,
+        expecting: None,
         allow_undecided: false,
         said: Keys::default(),
         body: Body::Struct(Shape::Unit),
         skipped: Vec::new(),
     };
     let (mut tag, mut untagged, mut content) = (None, None, None::<(String, proc_macro2::Span)>);
+    let mut alias_at: Option<(String, Span)> = None;
     c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
     for s in c.said.0.clone() {
         match s.key.as_str() {
-            "rename_all" => rename_all = Some(case_of(&s.value)?),
-            "rename_all_fields" => rename_all_fields = Some((case_of(&s.value)?, s.span)),
+            "rename_all" => rename_all = cases_of(&s.value)?,
+            "rename_all_fields" => rename_all_fields = Some((cases_of(&s.value)?, s.span)),
+            "alias_all" => alias_all = Some(case_of(&s.value)?),
+            "read_bound" | "write_bound" => {
+                let lit = str_lit(&s.value);
+                let preds = syn::punctuated::Punctuated::<syn::WherePredicate, Token![,]>::parse_terminated
+                    .parse_str(&lit.value())
+                    .map_err(|e| syn::Error::new_spanned(lit, format!("`{}` is where-clause bounds, `\"T: Clone\"`: {e}", s.key)))?;
+                let preds = Some(preds.into_iter().collect());
+                if s.key == "read_bound" { c.read_bound = preds } else { c.write_bound = preds }
+            }
+            "crate" => c.krate = if let Value::Path(p) = s.value { Some(p) } else { None },
             "deny_unknown" => c.deny_unknown = true,
             "default" => {
                 c.default = Some(match s.value {
@@ -1193,14 +1332,31 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 }
                 content = Some((lit.value(), s.span));
             }
+            "tag_alias" | "content_alias" => {
+                let lit = str_lit(&s.value);
+                if lit.value().is_empty() {
+                    return Err(syn::Error::new_spanned(lit, "a key cannot be empty"));
+                }
+                if s.key == "tag_alias" { c.tag_aliases.push(lit.value()) } else { c.content_aliases.push(lit.value()) }
+                alias_at.get_or_insert((s.key.clone(), s.span));
+            }
             "array" => c.array = Some(s.span),
+            "repr" => c.repr = Some(s.span),
+            "expecting" => c.expecting = Some(str_of(&s.value)),
             "allow_undecided" => c.allow_undecided = true,
             // MessagePack's `ext`, and the format's own keys, are the
             // derive's to read from `said`.
             _ => {}
         }
     }
-    c.rename_all = rename_all;
+    crate::name_runtime(c.krate.as_ref().map(|p| quote! { #p }.to_string()));
+    c.rename_all = rename_all.0;
+    for (aliases, of, what) in [(&c.tag_aliases, tag.is_some(), "tag"), (&c.content_aliases, content.is_some(), "content")] {
+        if !aliases.is_empty() && !of {
+            let span = alias_at.as_ref().map_or(input.ident.span(), |(_, span)| *span);
+            return Err(syn::Error::new(span, format!("`{what}_alias` is another key of the {what}: say `{what} = \"…\"` too")));
+        }
+    }
     let tagged_at = tag.as_ref().map(|(_, span)| *span).or(untagged);
     c.tagging = match (tag, untagged) {
         (Some(_), Some(span)) => {
@@ -1229,7 +1385,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             if let Some(span) = tagged_at.or(rename_all_fields.map(|(_, span)| span)) {
                 return Err(syn::Error::new(span, "`tag`, `untagged` and `rename_all_fields` are said of an enum"));
             }
-            Body::Struct(parse_fields(&s.fields, rename_all, fmt, own)?)
+            Body::Struct(parse_fields(&s.fields, Naming::of(rename_all, alias_all), fmt, own)?)
         }
         Data::Enum(e) => {
             if e.variants.is_empty() && fmt != Fmt::Proto {
@@ -1238,7 +1394,8 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             if let Some(span) = c.transparent {
                 return Err(syn::Error::new(span, "`transparent` is said of a struct of one field"));
             }
-            Body::Enum(e.variants.iter().map(|v| parse_variant(v, rename_all, rename_all_fields.map(|(c, _)| c), fmt, own)).collect::<syn::Result<_>>()?)
+            let fields_naming = Naming::of(rename_all_fields.map_or((None, None), |(c, _)| c), None);
+            Body::Enum(e.variants.iter().map(|v| parse_variant(v, Naming::of(rename_all, alias_all), fields_naming, fmt, own)).collect::<syn::Result<_>>()?)
         }
         Data::Union(_) => return Err(syn::Error::new(input.ident.span(), "a union is not derived: a struct or an enum is")),
     };
@@ -1255,6 +1412,12 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 one.role = Role::Flatten(String::new());
                 v.shape = Shape::Named(std::mem::take(fields));
             }
+        }
+    }
+    if let Some(span) = c.repr {
+        let units = matches!(&c.body, Body::Enum(vars) if vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other));
+        if !units || c.tagging != Tagging::External || c.from.is_some() || c.try_from.is_some() || c.into.is_some() {
+            return Err(syn::Error::new(span, "`repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion"));
         }
     }
     if fmt.by_name() {
@@ -1350,7 +1513,7 @@ fn check(c: &Container) -> syn::Result<()> {
                         ));
                     }
                     for f in v.shape.fields() {
-                        if f.read_names().any(|n| n == tag) {
+                        if f.read_names().any(|n| n == tag || c.tag_aliases.iter().any(|a| a == n)) {
                             return Err(syn::Error::new(
                                 f.span,
                                 format!(
@@ -1460,6 +1623,15 @@ pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
 /// reader's position in the format's spelling, `span` the span from
 /// `__at` to where the other type's read ended.
 pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> Option<TokenStream2> {
+    if let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) {
+        let (name, ids) = (&c.ident, vars.iter().map(|v| &v.ident));
+        return Some(quote! {
+            let __at = #at;
+            let __n = <i64 as #read_trait>::read(cur)?;
+            #(if __n == Self::#ids as i64 { return ::core::result::Result::Ok(Self::#ids); })*
+            ::core::result::Result::Err(#error::custom(::std::format!("{__n} is the discriminant of no variant of `{}`", ::core::stringify!(#name))).with_span(#span))
+        });
+    }
     if let Some(from) = &c.from {
         return Some(quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) });
     }
@@ -1471,10 +1643,34 @@ pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, 
     })
 }
 
-/// The body of a `Read` impl's `read`, `body`, its value checked by the
-/// container's `validate` where it says one: `at` and `span` as
-/// [`read_via`]'s.
-pub fn read_validated(c: &Container, body: TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> TokenStream2 {
+/// The body of a `Write` impl's `write` for a `repr` enum, `write` the
+/// format's write of a value: its discriminant written. `None` for
+/// another.
+pub fn repr_write(c: &Container, write: &TokenStream2, error: &TokenStream2) -> Option<TokenStream2> {
+    let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) else { return None };
+    let ids = vars.iter().map(|v| &v.ident);
+    let skipped = c.skipped_arms(error);
+    Some(quote! {
+        match self {
+            #(Self::#ids => #write(&(Self::#ids as i64), out)?,)*
+            #skipped
+        }
+    })
+}
+
+/// The body of a `Read` impl's `read`, `body`, its error said by the
+/// container's `expecting` and its value checked by its `validate`,
+/// where it says them: `at` and `span` as [`read_via`]'s.
+pub fn read_validated(c: &Container, body: TokenStream2, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> TokenStream2 {
+    // `expecting`: an error of a value of a kind the type does not read
+    // says what it does.
+    let body = match &c.expecting {
+        None => body,
+        Some(what) => quote! {
+            let __other = cur.value_kind() & <Self as #read_trait>::KINDS == 0;
+            (|| -> ::core::result::Result<Self, #error> { #body })().map_err(|e| if __other { e.expecting(#what) } else { e })
+        },
+    };
     let Some(check) = &c.validate else { return body };
     quote! {
         let __at = #at;

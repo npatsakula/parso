@@ -234,7 +234,9 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
         quote! { #id }
     };
     let mut fields_impl = quote! {};
-    let body = if let Some(into) = &c.into {
+    let body = if let Some(repr) = model::repr_write(c, &quote! { #KRATE::Write::<#KRATE::Json>::write }, &quote! { #KRATE::Error }) {
+        repr
+    } else if let Some(into) = &c.into {
         quote! {
             let __v: #into = ::core::convert::Into::into(::core::clone::Clone::clone(self));
             #KRATE::Write::<#KRATE::Json>::write(&__v, out)?;

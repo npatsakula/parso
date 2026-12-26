@@ -39,8 +39,9 @@ the key, with the nearest valid key suggested.
 |---|---|---|
 | `name = "…"` | field, variant | the name read and written |
 | `alias = "…"` | field, variant | one more name accepted on read; repeatable |
-| `rename_all = "…"` | struct, enum, variant | a naming convention, below |
-| `rename_all_fields = "…"` | enum | the convention for the fields of every struct variant |
+| `rename_all = "…"` | struct, enum, variant | a naming convention, below; `rename_all(read = "…", write = "…")` one each way |
+| `rename_all_fields = "…"` | enum | the convention for the fields of every struct variant; or one each way |
+| `alias_all = "…"` | struct, enum, variant | each field (of an enum, each variant) is read by its name in this convention too |
 | `default`, `default = expr` | field | an absent field is `Default::default()` or `expr` |
 | `default` | struct | absent fields are taken from the type's `Default` value |
 | `skip` | field | neither read nor written; it gets its default |
@@ -58,8 +59,13 @@ the key, with the nearest valid key suggested.
 | `transparent` | struct | a struct of one field is read and written as that field |
 | `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
 | `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds (each type parameter a field read or written names) |
+| `read_bound = "…"`, `write_bound = "…"` | struct, enum | `bound` of the `Read` impl alone, or of the `Write` impl |
+| `crate = path` | struct, enum | the format's crate as the emitted code reaches it, `crate = "my::json"`, where it is a re-export |
+| `expecting = "…"` | struct, enum | what an error says was expected where the value is of a kind the type does not read: ``expected a point, found `[` `` |
 | `array` | struct | written as an array of its fields in order |
 | `tag = "…"`, `content = "…"`, `untagged` | enum | how variants are told apart, below |
+| `tag_alias = "…"`, `content_alias = "…"` | enum | one more key the tag, or the content, is read by; repeatable |
+| `repr` | enum of unit variants | read and written as its discriminant, `Level::High as i64` |
 | `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |
 | `index = n` | variant | an integer that names the variant (MessagePack, CBOR; in JSON the `tag`'s value) |
 | `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
@@ -400,14 +406,16 @@ the same text as `serde_json::to_string_pretty`.
 Armin Ronacher's deser follows serde's attributes and was the floor
 these derives were measured against: 61 small programs, one per deser
 attribute or type and per format, run on 2026-11-22. What deser has
-and these derives do too: renaming, aliases, `default` (on a field, a
-struct and a variant), `skip` in either direction, `skip_if`,
+and these derives do too: renaming (one convention each way too),
+aliases (`alias_all`, `tag_alias`, `content_alias`), `default` (on a
+field, a struct and a variant), `skip` in either direction, `skip_if`,
 `required`, `flatten` (of a struct, an `Option`, a map, a tagged enum,
 and inside a struct variant), `deny_unknown`, `transparent`,
-`from`/`try_from`/`into`, `bound`, all four enum representations,
-`other` (holding the name or not), variant `skip`, integer variant
-tags, missing against null, and errors at a path (``at
-`listeners[1].port` ``). Where they differ:
+`from`/`try_from`/`into`, `validate`, `bound` (and of one direction),
+`crate`, `expecting`, `repr`, all four enum representations, `other`
+(holding the name or not), variant `skip`, integer variant tags,
+missing against null, errors at a path (``at `listeners[1].port` ``)
+and unknown variants listed. Where they differ:
 
 - **Not buffered.** deser buffers an internally tagged or untagged
   value to read it; these derives read it again from where it stands.
@@ -419,12 +427,12 @@ tags, missing against null, and errors at a path (``at
   `deserialize_as`; there is no adapter of one direction only, and a
   field's `try_from` needs `TryFrom` (an `IpAddr` from a `String` takes
   `with`).
-- **Not taken:** `alias_all`, `tag_alias`, `content_alias`, `repr`
-  (an enum by its discriminant), `expecting`, `crate`, a name given as a
-  constant or macro (`name = ID`), a variant's `untagged`,
-  `rename_all(serialize = …, deserialize = …)` and separate read and
-  write bounds. serde's `skip_serializing` and `skip_deserializing` are
-  `skip_write` and `skip_read` here.
+- **Not taken:** a name given as a constant or macro (`name = ID`):
+  names are known at expansion, where CBOR's key order and the checks
+  of two names alike are worked out; and a variant's `untagged`, a
+  variant tried by its payload where no name matches: an enum is
+  tagged or untagged as a whole. serde's `skip_serializing` and
+  `skip_deserializing` are `skip_write` and `skip_read` here.
 - **Types:** a `Box<[T]>`, `Rc<[T]>` or `Arc<[T]>` of other than
   bytes is not written in MessagePack and CBOR; a `u128` past 64 bits
   is refused there.

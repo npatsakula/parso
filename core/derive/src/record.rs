@@ -621,6 +621,8 @@ impl Gen<'_> {
         let kind = quote! { #krate::__private::kind };
         let kinds = if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
             quote! { <#from as #read_trait>::KINDS }
+        } else if c.repr.is_some() {
+            quote! { #kind::NUMBER }
         } else {
             match &c.body {
                 Body::Struct(shape) => match c.transparent.is_some().then(|| c.only_field()).flatten() {
@@ -676,7 +678,7 @@ impl Gen<'_> {
                 }
             }
         };
-        let body = model::read_validated(c, body, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
+        let body = model::read_validated(c, body, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
         quote! {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
@@ -812,6 +814,16 @@ impl Gen<'_> {
         pats
     }
 
+    /// The patterns of the text key `key` and of its `aliases`.
+    fn text_keys(&self, key: &str, aliases: &[String]) -> TokenStream2 {
+        let krate = self.krate();
+        let each = std::iter::once(key).chain(aliases.iter().map(String::as_str)).map(|k| {
+            let k = Literal::byte_string(k.as_bytes());
+            quote! { #krate::Key::Text(#k) }
+        });
+        quote! { #(#each)|* }
+    }
+
     /// The arm for a name no variant has: the `other` variant, or an error.
     fn unknown_variant(&self, vars: &[Var], held: bool) -> TokenStream2 {
         let krate = self.krate();
@@ -840,7 +852,7 @@ impl Gen<'_> {
     fn read_adjacent(&self, vars: &[Var], tag: &str, content: &str) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
-        let (tag_bytes, content_bytes) = (Literal::byte_string(tag.as_bytes()), Literal::byte_string(content.as_bytes()));
+        let (tag_pat, content_pat) = (self.text_keys(tag, &self.c.tag_aliases), self.text_keys(content, &self.c.content_aliases));
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
                 let vname = &v.name;
@@ -892,7 +904,7 @@ impl Gen<'_> {
                     while cur.more(&mut __items)? {
                         let __key_at = cur.pos();
                         match cur.key()? {
-                            #krate::Key::Text(#tag_bytes) => {
+                            #tag_pat => {
                                 if __tag.is_some() {
                                     return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
                                 }
@@ -921,7 +933,7 @@ impl Gen<'_> {
                 while cur.more(&mut __items)? {
                     let __key_at = cur.pos();
                     match cur.key()? {
-                        #krate::Key::Text(#content_bytes) => {
+                        #content_pat => {
                             if __held.is_some() {
                                 return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #content));
                             }
@@ -988,7 +1000,7 @@ impl Gen<'_> {
     fn tagged_fields_impl(&self, vars: &[Var], tag: &str, header: &TokenStream2, ty_generics: &syn::TypeGenerics, where_clause: &TokenStream2) -> TokenStream2 {
         let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
         let name = &self.c.ident;
-        let tag_bytes = Literal::byte_string(tag.as_bytes());
+        let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
         let tag_name = match self.tag_name(vars) {
             Ok(read) => read,
             Err(refused) => return refused,
@@ -1065,7 +1077,7 @@ impl Gen<'_> {
                     __key_at: usize,
                     cur: &mut #krate::Reader<#life>,
                 ) -> ::core::result::Result<bool, #krate::Error> {
-                    if __key == #krate::Key::Text(#tag_bytes) {
+                    if ::core::matches!(__key, #tag_pat) {
                         if __slots.0.is_some() {
                             return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
                         }
@@ -1148,7 +1160,7 @@ impl Gen<'_> {
     fn read_internal(&self, vars: &[Var], tag: &str) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
-        let tag_bytes = Literal::byte_string(tag.as_bytes());
+        let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
         // A map without the tag is the `default` variant, where one is.
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
@@ -1196,7 +1208,7 @@ impl Gen<'_> {
                     while cur.more(&mut __items)? {
                         let __key_at = cur.pos();
                         match cur.key()? {
-                            #krate::Key::Text(#tag_bytes) => {
+                            #tag_pat => {
                                 if __tag.is_some() {
                                     return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
                                 }
@@ -1236,7 +1248,7 @@ impl Gen<'_> {
             None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
         };
         let name = &self.c.ident;
-        let tag_bytes = Literal::byte_string(tag.as_bytes());
+        let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
         let which = vars.iter().enumerate().filter(|(_, v)| !v.other).map(|(k, v)| {
             let pats = self.var_pats(v);
             quote! { #(#pats)|* => #k, }
@@ -1270,7 +1282,7 @@ impl Gen<'_> {
                     while cur.more(&mut __items)? {
                         let __key_at = cur.pos();
                         match cur.key()? {
-                            #krate::Key::Text(#tag_bytes) => {
+                            #tag_pat => {
                                 if __which.is_some() {
                                     return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
                                 }
@@ -1491,7 +1503,9 @@ impl Gen<'_> {
             quote! { #id }
         };
         let mut fields_impl = quote! {};
-        let body = if let Some(into) = &c.into {
+        let body = if let Some(repr) = model::repr_write(c, &write, &quote! { #krate::Error }) {
+            repr
+        } else if let Some(into) = &c.into {
             quote! {
                 let __v: #into = ::core::convert::Into::into(::core::clone::Clone::clone(self));
                 #write(&__v, out)?;
@@ -1705,6 +1719,8 @@ pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
 /// derive that looks at it first, as MessagePack's for `ext`.
 pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
     let c = &c.clone().directed(true);
+    let own = c.krate.as_ref().map(|p| Format { krate: quote! { #p }, name: format.name, fmt: format.fmt });
+    let format = own.as_ref().unwrap_or(format);
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.read_impl();
     quote! { const _: () = { #out }; }
 }
@@ -1712,6 +1728,8 @@ pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
 /// [`read_of`] for the `Write` derive.
 pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
     let c = &c.clone().directed(false);
+    let own = c.krate.as_ref().map(|p| Format { krate: quote! { #p }, name: format.name, fmt: format.fmt });
+    let format = own.as_ref().unwrap_or(format);
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.write_impl();
     quote! { const _: () = { #out }; }
 }

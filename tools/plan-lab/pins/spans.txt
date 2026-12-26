@@ -37,6 +37,9 @@ refuse_derive_shared.rs:50:13-50:16 `ext` goes on a struct or an enum, not on a 
 refuse_derive_shared.rs:55:9-55:20 `transparent` is said of a struct of one field (others `skip`ped)
 refuse_derive_shared.rs:63:8-63:12 a type is read `from` one type or `try_from` one, not both
 refuse_derive_shared.rs:69:5-69:6 one variant is `other`, what an unknown name reads as
+refuse_derive_shared.rs:77:9-77:13 `repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion
+refuse_derive_shared.rs:84:9-84:18 `tag_alias` is another key of the tag: say `tag = "…"` too
+refuse_derive_shared.rs:93:23-93:31 `validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so
 refuse_flatten.rs:19:5-19:9 evaluation panicked: a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there
 refuse_flatten.rs:32:5-32:6 evaluation panicked: a key of this flattened field is read by another field too
 refuse_flatten.rs:40:5-40:6 evaluation panicked: a key of this flattened field is read by another flattened field too

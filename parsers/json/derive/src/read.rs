@@ -641,14 +641,14 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                 Tagging::Untagged => untagged_body(&life, name, vars, c.allow_undecided, c.deny_unknown)?,
                 Tagging::Internal(tag) => {
                     fields_impl = tagged_fields_impl(c, &life, vars, tag, &header, &ty_generics, &where_clause);
-                    tagged_body(&life, name, vars, c.deny_unknown, tag)?
+                    tagged_body(&life, name, vars, c.deny_unknown, tag, &c.tag_aliases)?
                 }
-                Tagging::Adjacent(tag, content) => adjacent_body(&life, name, vars, c.deny_unknown, tag, content),
+                Tagging::Adjacent(tag, content) => adjacent_body(&life, name, vars, c.deny_unknown, (tag, &c.tag_aliases), (content, &c.content_aliases)),
                 Tagging::External => enum_body(&life, name, vars, c.deny_unknown)?,
             },
         }
     };
-    let body = model::read_validated(c, body, &quote! { #KRATE::Error }, &quote! { cur.byte_pos() }, &quote! { __at as usize..cur.byte_pos() as usize });
+    let body = model::read_validated(c, body, &read_trait, &quote! { #KRATE::Error }, &quote! { cur.byte_pos() }, &quote! { __at as usize..cur.byte_pos() as usize });
     Ok(quote! {
         const _: () = {
             #header #read_trait for #name #ty_generics #where_clause {
@@ -680,6 +680,9 @@ fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
     let kind = quote! { #KRATE::__private::kind };
     if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
         return quote! { <#from as #read_trait>::KINDS };
+    }
+    if c.repr.is_some() {
+        return quote! { #kind::NUMBER };
     }
     match &c.body {
         Body::Struct(shape) => {
@@ -870,7 +873,10 @@ fn tagged_fields_impl(
     where_clause: &TokenStream2,
 ) -> TokenStream2 {
     let name = &c.ident;
-    let tag_bytes = proc_macro2::Literal::byte_string(tag.as_bytes());
+    let tag_keys = std::iter::once(tag).chain(c.tag_aliases.iter().map(String::as_str)).map(|k| {
+        let k = proc_macro2::Literal::byte_string(k.as_bytes());
+        quote! { #KRATE::__private::Key::Text(#k) }
+    });
     let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
     // Two variants may read one key: only one is read, so the keys'
     // checks are each variant's, made where it is read.
@@ -938,7 +944,7 @@ fn tagged_fields_impl(
                 __key_at: usize,
                 cur: &mut #KRATE::Reader<#life>,
             ) -> ::core::result::Result<bool, #KRATE::Error> {
-                if __key == #KRATE::__private::Key::Text(#tag_bytes) {
+                if ::core::matches!(__key, #(#tag_keys)|*) {
                     if __slots.0.is_some() {
                         return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
                             what: "field",
@@ -1618,7 +1624,9 @@ fn index_tag(vars: &[Var]) -> Option<TokenStream2> {
 /// object, then the object read again from its start for the content,
 /// read as the variant holds it; a unit variant has none. Any other key
 /// is skipped, or under `deny_unknown` refused.
-fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, tag: &str, content: &str) -> TokenStream2 {
+fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, (tag, tag_aliases): (&str, &[String]), (content, content_aliases): (&str, &[String])) -> TokenStream2 {
+    let tags: Vec<&str> = std::iter::once(tag).chain(tag_aliases.iter().map(String::as_str)).collect();
+    let contents: Vec<&str> = std::iter::once(content).chain(content_aliases.iter().map(String::as_str)).collect();
     let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
     let missing = match vars.iter().find(|v| v.default) {
         Some(v) => {
@@ -1685,7 +1693,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
         let mut __tag: ::core::option::Option<::std::string::String> = ::core::option::Option::None;
         if cur.begin_object()? {
             while let ::core::option::Option::Some(__k) = cur.next_key()? {
-                if cur.decode_key(__k)? == #tag {
+                if ::core::matches!(&*cur.decode_key(__k)?, #(#tags)|*) {
                     if __tag.is_some() {
                         return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
                             what: "field",
@@ -1712,7 +1720,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
         if cur.begin_object()? {
             while let ::core::option::Option::Some(__k) = cur.next_key()? {
                 let __key = cur.decode_key(__k)?;
-                if __key == #content {
+                if ::core::matches!(&*__key, #(#contents)|*) {
                     if __held.is_some() {
                         return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
                             what: "field",
@@ -1727,7 +1735,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
                             continue;
                         }
                     });
-                } else if __key == #tag {
+                } else if ::core::matches!(&*__key, #(#tags)|*) {
                     cur.skip_value()?;
                 } else {
                     #other_key;
@@ -1750,12 +1758,24 @@ fn tagged_body(
     vars: &[Var],
     deny: bool,
     tag: &str,
+    tag_aliases: &[String],
 ) -> Result<TokenStream2, syn::Error> {
     // The model has refused a variant of fields by place and a field
     // named as the tag.
     let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
-    let tag_first = tag.as_bytes()[0];
-    let tag_len = tag.len() as u32;
+    // The tag's key, or one of its aliases: by its bytes where it has no
+    // escape, as it mostly has not, else decoded.
+    let tags: Vec<&str> = std::iter::once(tag).chain(tag_aliases.iter().map(String::as_str)).collect();
+    let by_bytes = tags.iter().map(|t| {
+        let (first, len) = (t.as_bytes()[0], t.len() as u32);
+        quote! { (cur.byte_at(ks), ke - ks) == (#first, #len) && cur.key_content_is(ks, ke, #t) }
+    });
+    let tag_hit = quote! {
+        #(#by_bytes)||* || {
+            let raw = cur.borrow_range(ks, ke);
+            raw.as_bytes().contains(&b'\\') && ::core::matches!(&*#KRATE::__private::unescape(raw)?, #(#tags)|*)
+        }
+    };
 
     // pass 1's validation dispatch: record the matched name (the
     // sig machinery over the tag VALUE's content bounds)
@@ -1891,15 +1911,7 @@ fn tagged_body(
                 let ks = t.start + 1;
                 let ke = t.start + t.len - 1;
                 let value = #colon;
-                let __hit = (cur.byte_at(ks), ke - ks)
-                    == (#tag_first, #tag_len)
-                    && cur.key_content_is(ks, ke, #tag)
-                    || {
-                        let raw = cur.borrow_range(ks, ke);
-                        raw.as_bytes().contains(&b'\\')
-                            && &*#KRATE::__private::unescape(raw)?
-                                == #tag
-                    };
+                let __hit = #tag_hit;
                 if __hit {
                     if __tag.is_some() {
                         return ::core::result::Result::Err(
@@ -2352,7 +2364,7 @@ mod tag_gate_tests {
         };
         let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
         let (Body::Enum(vars), Tagging::Internal(tag)) = (&c.body, &c.tagging) else { panic!("tagged enums") };
-        tagged_body(&life, &c.ident, vars, c.deny_unknown, tag)
+        tagged_body(&life, &c.ident, vars, c.deny_unknown, tag, &c.tag_aliases)
             .map(|t| t.to_string())
             .unwrap_or_else(|err| format!("error: {}", err))
     }

@@ -405,6 +405,19 @@ impl Error {
         self.0.help.as_deref()
     }
 
+    /// The error said with `what` as what was expected, where it is of
+    /// a value of another kind or another syntax than the type reads:
+    /// a derived type's `expecting = "a point"`. Others are as they were.
+    #[cold]
+    pub fn expecting(mut self, what: &'static str) -> Error {
+        match &mut self.0.kind {
+            ErrorKind::Type { expected, .. } => *expected = Cow::Borrowed(what),
+            ErrorKind::Syntax { expected, .. } => *expected = Expected::Rule(Cow::Borrowed(what)),
+            _ => {}
+        }
+        self
+    }
+
     /// The same error with `span` for where it is.
     #[cold]
     pub fn with_span(mut self, span: Range<usize>) -> Error {
