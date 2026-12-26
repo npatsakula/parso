@@ -2793,6 +2793,24 @@ The other formats, against `regex` captures only:
 | an enum of three shapes | 13.33 | 3.06 | 1,405 | 132.54 | 112 |
 | a JSON payload a line | 34.05 | 6.06 | 683 | 148.04 | 106 |
 
+**CSV.** 200,000 generated orders under a header, seven columns, a row about 45 bytes: two
+numbers, a price, three of text and one that may be empty, one customer in six in quotes for
+a comma and one note in forty with a quote written twice. Against the `csv` crate three
+ways, all held to one sum: its rows as bytes with the cells converted by hand, `serde` into
+a tuple by place, and `serde` into a struct by the header's names.
+
+| reader | in/B | cy/B | MB/s |
+|---|---|---|---|
+| `#[derive(Scan)]`, `#[scan(csv)]` | 28.39 | 5.72 | 740 |
+| `csv`, `ByteRecord` and by hand | 34.74 | 7.10 | 580 |
+| `csv` and `serde`, by place | 39.02 | 7.55 | 541 |
+| `csv` and `serde`, by name | 42.62 | 7.47 | 546 |
+
+A row is dearer a byte than a log's line because it is seven fields in 45 bytes: about 180
+instructions a cell, most of it the conversions. A number is passed over twice, once for
+where its cell ends and once to read it, which is not looked into. The record reads by
+place and refuses a header in another order, where the last control would read it.
+
 **A variant that isn't the line builds no error.** The enum's log was 20.09 instructions a
 byte and 4.06 cycles when its variants were tried by the readers that say what is wrong, one
 line in seventeen being no `Entry` and building an error for it that nobody read. Tried by

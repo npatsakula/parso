@@ -54,6 +54,8 @@
 //! Nothing here decides what a type's bytes are: `FIRST` and `CONTINUE`
 //! are asked of the type.
 
+mod csv;
+
 use parso_derive::model::trait_lifetime;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote, quote_spanned};
@@ -160,6 +162,9 @@ struct Field {
     none: Option<Vec<u8>>,
     /// `#[scan(print = path)]`: what writes it, where `Print` doesn't.
     print: Option<syn::Expr>,
+    /// `#[scan(column = "…")]`: a CSV column's name where it is not the
+    /// field's.
+    column: Option<LitStr>,
 }
 
 fn option_inner(ty: &Type) -> Option<&Type> {
@@ -184,12 +189,14 @@ fn kind_of(ty: &Type) -> Kind {
     }
 }
 
-fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
+/// A field and what its `#[scan(…)]` says. In a CSV row, `csv`, a cell
+/// of no bytes is what stands for `None` where nothing else is said.
+fn field(place: usize, f: &syn::Field, csv: bool) -> syn::Result<Field> {
     let (bind, name) = match &f.ident {
         Some(ident) => (ident.clone(), ident.to_string().trim_start_matches("r#").to_string()),
         None => (format_ident!("__{}", place), place.to_string()),
     };
-    let (mut none, mut with, mut with_bytes, mut print) = (None, None, None, None);
+    let (mut none, mut with, mut with_bytes, mut print, mut column) = (None, None, None, None, None);
     for attr in f.attrs.iter().filter(|a| a.path().is_ident("scan")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("none") {
@@ -205,12 +212,21 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
             } else if meta.path.is_ident("print") {
                 print = Some(meta.value()?.parse::<syn::Expr>()?);
                 Ok(())
+            } else if meta.path.is_ident("column") {
+                if !csv {
+                    return Err(meta.error("`column` names a CSV row's column: this record is read by a pattern"));
+                }
+                column = Some(meta.value()?.parse::<LitStr>()?);
+                Ok(())
             } else {
                 Err(meta.error(
-                    "a field's `#[scan(…)]` is `none = \"…\"`, `with = path`, `with_bytes = path` or `print = path`",
+                    "a field's `#[scan(…)]` is `none = \"…\"`, `with = path`, `with_bytes = path`, `print = path` or in a CSV row `column = \"…\"`",
                 ))
             }
         })?;
+    }
+    if csv && none.is_none() && option_inner(&f.ty).is_some() {
+        none = Some((Vec::new(), f.ty.span()));
     }
     let value = match (&none, option_inner(&f.ty)) {
         (Some(_), Some(inner)) => inner.clone(),
@@ -235,12 +251,12 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
     };
     // Text of no bytes is a thing to find; a value that ends itself is never of none.
     let none = match none {
-        Some((none, at)) if none.is_empty() && !kind.ended() => {
+        Some((none, at)) if none.is_empty() && !kind.ended() && !csv => {
             return Err(syn::Error::new(at, format!("a `none` of no bytes: nothing would stand where `{name}` is `None`")));
         }
         none => none.map(|(none, _)| none),
     };
-    Ok(Field { bind, name, ty: f.ty.clone(), value, kind, none, print })
+    Ok(Field { bind, name, ty: f.ty.clone(), value, kind, none, print, column })
 }
 
 /// What `#[scan(…)]` says on a type or a variant.
@@ -250,6 +266,8 @@ struct Said {
     what: Option<String>,
     ordered: bool,
     other: bool,
+    /// `csv`, or `csv = ";"`: a CSV row, and what stands between cells.
+    csv: Option<u8>,
 }
 
 fn said(attrs: &[syn::Attribute]) -> syn::Result<Said> {
@@ -268,10 +286,19 @@ fn said(attrs: &[syn::Attribute]) -> syn::Result<Said> {
                         said.ordered = true;
                     } else if key == "other" {
                         said.other = true;
+                    } else if key == "csv" {
+                        said.csv = Some(b',');
+                        if input.parse::<Option<syn::Token![=]>>()?.is_some() {
+                            let lit: LitStr = input.parse()?;
+                            match lit.value().as_bytes() {
+                                [b] if !matches!(b, b'"' | b'\n' | b'\r') => said.csv = Some(*b),
+                                _ => return Err(syn::Error::new(lit.span(), "what stands between cells is one byte: `csv = \";\"`, `csv = \"\\t\"`")),
+                            }
+                        }
                     } else {
                         return Err(syn::Error::new(
                             key.span(),
-                            "`#[scan(…)]` here is a pattern, `what = \"…\"`, `ordered` on an enum or `other` on a variant",
+                            "`#[scan(…)]` here is a pattern, `csv`, `what = \"…\"`, `ordered` on an enum or `other` on a variant",
                         ));
                     }
                 }
@@ -304,7 +331,7 @@ impl Record {
 /// The record of `path`, a struct or a variant, with `fields` and the
 /// pattern `pattern`; `owner` is what an error calls it.
 fn record(path: TokenStream2, owner: &Ident, fields: &Fields, pattern: &LitStr) -> syn::Result<Record> {
-    let read = fields.iter().enumerate().map(|(place, f)| field(place, f)).collect::<syn::Result<Vec<_>>>()?;
+    let read = fields.iter().enumerate().map(|(place, f)| field(place, f, false)).collect::<syn::Result<Vec<_>>>()?;
     let binds = read.iter().map(|f| &f.bind);
     let made = match fields {
         Fields::Named(_) => quote! { #path { #(#binds),* } },
@@ -868,6 +895,9 @@ fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2, inside: bool) ->
 }
 
 fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
+    if let Some(row) = csv::row(input)? {
+        return Ok(csv::scan_impl(input, &row, rt));
+    }
     let model = model(input)?;
     let (r, set) = (quote! { #rt::record }, quote! { #rt::lex::ByteSet });
     let life = trait_lifetime(&input.generics);
@@ -1029,6 +1059,9 @@ fn print_header<'a>(input: &'a DeriveInput, rt: &TokenStream2) -> (TokenStream2,
 }
 
 fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
+    if let Some(row) = csv::row(input)? {
+        return Ok(csv::print_impl(input, &row, rt));
+    }
     let model = model(input)?;
     let r = quote! { #rt::record };
     let (impl_generics, ty, where_clause) = print_header(input, rt);

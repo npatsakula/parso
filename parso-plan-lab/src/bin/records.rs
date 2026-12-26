@@ -8,7 +8,7 @@
 
 use parso_core::record::records;
 use parso_plan_lab::counters::retired;
-use parso_plan_lab::logs::{Access, App, Event, Lines, Syslog};
+use parso_plan_lab::logs::{Access, App, Event, Lines, Order, Syslog};
 use regex::bytes::Regex;
 use std::hint::black_box;
 use std::net::Ipv4Addr;
@@ -262,6 +262,71 @@ fn main() {
         sum
     });
     assert_eq!(ours, theirs, "app: the two read different things");
+
+    // CSV against the `csv` crate three ways: its rows as bytes with the cells converted by
+    // hand, `serde` into a struct by place, and by the header's names.
+    let file = make.orders(lines);
+    let sum_of = |id: u64, customer: &str, country: &str, items: u32, total: f64, coupon: Option<&str>, note: &str| {
+        id + u64::from(items) + total as u64 + (customer.len() + country.len() + coupon.map_or(0, str::len) + note.len()) as u64
+    };
+    let ours = row("orders", "record", file.len(), passes, || {
+        let mut sum = 0u64;
+        for order in parso_core::record::csv::rows::<Order>(black_box(file.as_bytes())).unwrap() {
+            let o = order.unwrap();
+            sum += sum_of(o.id, &o.customer, o.country, o.items, o.total, o.coupon, &o.note);
+        }
+        sum
+    });
+    let theirs = row("orders", "csv bytes", file.len(), passes, || {
+        let mut reader = csv::ReaderBuilder::new().from_reader(black_box(file.as_bytes()));
+        let (mut sum, mut record) = (0u64, csv::ByteRecord::new());
+        while reader.read_byte_record(&mut record).unwrap() {
+            let coupon = Some(text(&record[5])).filter(|c| !c.is_empty());
+            sum += sum_of(
+                text(&record[0]).parse().unwrap(),
+                text(&record[1]),
+                text(&record[2]),
+                text(&record[3]).parse().unwrap(),
+                text(&record[4]).parse().unwrap(),
+                coupon,
+                text(&record[6]),
+            );
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "orders: the two read different things");
+    type Placed<'a> = (u64, &'a str, &'a str, u32, f64, Option<&'a str>, &'a str);
+    let theirs = row("orders", "csv place", file.len(), passes, || {
+        let mut reader = csv::ReaderBuilder::new().from_reader(black_box(file.as_bytes()));
+        let (mut sum, mut record) = (0u64, csv::StringRecord::new());
+        while reader.read_record(&mut record).unwrap() {
+            let (id, customer, country, items, total, coupon, note): Placed = record.deserialize(None).unwrap();
+            sum += sum_of(id, customer, country, items, total, coupon, note);
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "orders: the two read different things");
+    #[derive(serde::Deserialize)]
+    struct Named<'a> {
+        id: u64,
+        customer: &'a str,
+        country: &'a str,
+        items: u32,
+        total: f64,
+        coupon: Option<&'a str>,
+        note: &'a str,
+    }
+    let theirs = row("orders", "csv names", file.len(), passes, || {
+        let mut reader = csv::ReaderBuilder::new().from_reader(black_box(file.as_bytes()));
+        let headers = reader.headers().unwrap().clone();
+        let (mut sum, mut record) = (0u64, csv::StringRecord::new());
+        while reader.read_record(&mut record).unwrap() {
+            let o: Named = record.deserialize(Some(&headers)).unwrap();
+            sum += sum_of(o.id, o.customer, o.country, o.items, o.total, o.coupon, o.note);
+        }
+        sum
+    });
+    assert_eq!(ours, theirs, "orders: the two read different things");
 
     let log = make.events(lines);
     let ours = row("events", "record", log.len(), passes, || {

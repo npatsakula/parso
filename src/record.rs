@@ -204,6 +204,53 @@
 //! and where none read a byte, the enum's: `expected INFO, WARN or
 //! ERROR`, or what `#[scan(what = "a level")]` on it says.
 //!
+//! # CSV
+//!
+//! A CSV row is a record with no pattern: `#[scan(csv)]` on a struct,
+//! its fields the columns in order, `#[scan(csv = ";")]` for another
+//! delimiter. Any cell may be in quotes, and in quotes may hold the
+//! delimiter, a newline, and a quote written twice. Text is the cell as
+//! it stands, a `Cow<str>` or a `String` where a quote may be written
+//! twice in it and a `&str` where not; any other type is read from the
+//! whole cell as it is in a pattern, or made by `with`. An `Option` is
+//! `None` for a cell of nothing, or for its `none = "NA"`.
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! use parso::record::{csv, Print, Scan};
+//! use std::borrow::Cow;
+//!
+//! #[derive(Scan, Print, Debug, PartialEq)]
+//! #[scan(csv)]
+//! struct City<'a> {
+//!     name: Cow<'a, str>,
+//!     #[scan(column = "Country code")]
+//!     country: &'a str,
+//!     population: u64,
+//!     note: Option<&'a str>,
+//! }
+//!
+//! let file = "name,Country code,population,note\n\
+//!             Oslo,NO,709037,capital\n\
+//!             \"Washington, D.C.\",US,689545,\n";
+//! let cities: Vec<City> = csv::rows(file.as_bytes()).unwrap().map(Result::unwrap).collect();
+//! assert_eq!(cities[1], City { name: "Washington, D.C.".into(), country: "US", population: 689545, note: None });
+//!
+//! let mut out = Vec::new();
+//! csv::header::<City>(&mut out);
+//! for city in &cities {
+//!     city.print(&mut out);
+//!     out.push(b'\n');
+//! }
+//! assert_eq!(out, file.as_bytes());
+//! # }
+//! ```
+//!
+//! [`csv::rows`] reads the rows after a header, which must name the
+//! columns in the struct's order; a file with none is [`records`]. The
+//! columns are read by place: a file with more columns, or the same in
+//! another order, is refused at its header and not read by name.
+//!
 //! # Reading
 //!
 //! - [`scan`] reads one record, a line.

@@ -82,6 +82,20 @@ pub struct Event<'a> {
     pub payload: Payload<'a>,
 }
 
+/// A row of a CSV file: text that may be quoted, numbers, a cell that
+/// may be empty.
+#[derive(Scan, Debug, PartialEq)]
+#[scan(csv)]
+pub struct Order<'a> {
+    pub id: u64,
+    pub customer: std::borrow::Cow<'a, str>,
+    pub country: &'a str,
+    pub items: u32,
+    pub total: f64,
+    pub coupon: Option<&'a str>,
+    pub note: std::borrow::Cow<'a, str>,
+}
+
 /// A generator of lines, the same for a seed.
 pub struct Lines(u64);
 
@@ -99,6 +113,33 @@ impl Lines {
 
     fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
         of[(self.next() % of.len() as u64) as usize]
+    }
+
+    /// Orders under their header: one customer in six is in quotes for
+    /// a comma, one note in forty has a quote written twice.
+    pub fn orders(&mut self, lines: usize) -> String {
+        let mut out = String::from("id,customer,country,items,total,coupon,note\n");
+        for _ in 0..lines {
+            let n = self.next();
+            let customer = self.pick(&["Ada Lovelace", "Grace Hopper", "Linus T.", "\"Knuth, Donald\"", "Margaret Hamilton", "B. Liskov"]);
+            let note = match n >> 50 & 63 {
+                0 => "\"said \"\"leave at the door\"\"\"",
+                1..=20 => "",
+                _ => self.pick(&["gift", "fragile", "second delivery attempt", "call before delivery"]),
+            };
+            out.push_str(&format!(
+                "{},{},{},{},{}.{:02},{},{}\n",
+                n >> 8 & 0xFFF_FFFF,
+                customer,
+                self.pick(&["NO", "SE", "DE", "US", "JP"]),
+                1 + (n >> 36 & 7),
+                n >> 40 & 1023,
+                n >> 12 & 63,
+                self.pick(&["", "", "SPRING10", "WELCOME"]),
+                note,
+            ));
+        }
+        out
     }
 
     pub fn access(&mut self, lines: usize) -> String {

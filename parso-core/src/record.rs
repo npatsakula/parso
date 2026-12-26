@@ -43,6 +43,8 @@ use crate::lex::ByteSet;
 use crate::syntax::SyntaxError;
 use std::marker::PhantomData;
 
+pub mod csv;
+
 /// A value that knows where it ends.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is no `Scan`: nothing says where one ends",
@@ -92,6 +94,12 @@ impl Print for [u8] {
     #[inline]
     fn print(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(self)
+    }
+}
+
+impl Print for std::borrow::Cow<'_, str> {
+    fn print(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.as_bytes());
     }
 }
 

@@ -32,6 +32,7 @@ quick-xml = { version = "0.37", features = ["serialize", "overlapped-lists"] }
 regex = "1"
 nom = "7"
 combine = "4"
+csv = "1"
 fast-float2 = "0.2.4"
 lexical-core = "1.0.6"
 

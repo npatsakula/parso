@@ -430,3 +430,115 @@ fn a_record_of_a_parameter_and_fields_written_by_a_function() {
     assert_eq!(error("12s 0aff /x"), "syntax error at byte 0: a duration is in ms in `took`");
     assert_eq!(error("12ms 0afg /x"), "syntax error at byte 5: a digest is hex in `digest`");
 }
+
+mod csv {
+    use parso::record::csv::{self, Row};
+    use parso::record::{records, scan, Print, Scan};
+    use std::borrow::Cow;
+
+    #[derive(Scan, Print, Debug, PartialEq)]
+    #[scan(csv)]
+    struct City<'a> {
+        name: Cow<'a, str>,
+        #[scan(column = "Country code")]
+        country: &'a str,
+        population: u64,
+        latitude: f64,
+        note: Option<&'a str>,
+    }
+
+    #[derive(Scan, Print, Debug, PartialEq)]
+    #[scan(csv = ";")]
+    struct Pair(u8, Option<bool>);
+
+    fn printed<T: Print>(row: &T) -> String {
+        let mut out = Vec::new();
+        row.print(&mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_row_is_its_cells_quoted_or_not() {
+        let plain: City = scan(b"Oslo,NO,709037,59.91,capital").unwrap();
+        assert_eq!(
+            plain,
+            City { name: "Oslo".into(), country: "NO", population: 709037, latitude: 59.91, note: Some("capital") }
+        );
+        assert!(matches!(plain.name, Cow::Borrowed(_)));
+        assert_eq!(printed(&plain), "Oslo,NO,709037,59.91,capital");
+
+        // Quotes around any cell, a number among them, and a delimiter inside; a cell of nothing is `None`.
+        let line = "\"Washington, D.C.\",US,\"689545\",38.9,\r\n";
+        let quoted: City = scan(line.as_bytes()).unwrap();
+        assert_eq!(
+            quoted,
+            City { name: "Washington, D.C.".into(), country: "US", population: 689545, latitude: 38.9, note: None }
+        );
+        assert!(matches!(quoted.name, Cow::Borrowed(_)));
+        assert_eq!(printed(&quoted), "\"Washington, D.C.\",US,689545,38.9,");
+
+        // A quote written twice and a newline, in a cell that can own them; quotes around nothing are `Some`.
+        let line = "\"The \"\"Big\"\" Apple\nNY\",US,8336817,40.71,\"\"";
+        let owned: City = scan(line.as_bytes()).unwrap();
+        assert_eq!(owned.name, "The \"Big\" Apple\nNY");
+        assert!(matches!(owned.name, Cow::Owned(_)));
+        assert_eq!(owned.note, Some(""));
+        assert_eq!(printed(&owned), line);
+        assert_eq!(scan::<City>(printed(&owned).as_bytes()).unwrap(), owned);
+
+        assert_eq!(scan::<Pair>(b"7;true"), Ok(Pair(7, Some(true))));
+        assert_eq!(scan::<Pair>(b"7;"), Ok(Pair(7, None)));
+        assert_eq!(printed(&Pair(7, None)), "7;");
+        assert_eq!(<City as Row>::COLUMNS, ["name", "Country code", "population", "latitude", "note"]);
+        assert_eq!((<City as Row>::DELIMITER, <Pair as Row>::DELIMITER), (b',', b';'));
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_row_is_said_where_it_is() {
+        let error = |line: &str| scan::<City>(line.as_bytes()).unwrap_err().to_string();
+        assert_eq!(error("Oslo,NO,709037"), "syntax error at byte 14: the row ends before its column `latitude`");
+        assert_eq!(error("Oslo,NO,many,59.91,"), "syntax error at byte 8: expected a number, found `many` in `population`");
+        assert_eq!(error("Oslo,NO,70x,59.91,"), "syntax error at byte 10: expected the end of the cell, found `x` in `population`");
+        assert_eq!(error("\"Oslo,NO,1,2.0,"), "syntax error at byte 0: a cell's quote is not closed");
+        assert_eq!(
+            error("\"Oslo\"x,NO,1,2.0,"),
+            "syntax error at byte 6: expected the end of the cell after its closing quote, found `x,NO,1,2.0,`"
+        );
+        assert_eq!(
+            error("Oslo,\"N\"\"O\",1,2.0,"),
+            "syntax error at byte 6: a quote written twice in `country`, which is borrowed: make the field a `Cow<str>` or a `String`"
+        );
+        assert_eq!(error("Oslo,NO,1,2.0,,more"), "syntax error at byte 14: expected the end of the record, found `,more`");
+    }
+
+    #[test]
+    fn rows_after_a_header_and_over_lines() {
+        let mut file = b"\xEF\xBB\xBF".to_vec();
+        csv::header::<City>(&mut file);
+        assert_eq!(&file[3..], b"name,Country code,population,latitude,note\n");
+        file.extend_from_slice(b"Oslo,NO,709037,59.91,capital\n\"two\nlines\",NO,x,1.0,\nBergen,NO,291940,60.39,\n");
+        let read: Vec<_> = csv::rows::<City>(&file).unwrap().collect();
+        assert_eq!(read.len(), 4);
+        assert_eq!(read[0].as_ref().unwrap().name, "Oslo");
+        // A row that doesn't read is its own error, and the next is read from the line after the
+        // one it began on: here the rest of that row, an error of its own, and then a row again.
+        assert!(read[1].as_ref().unwrap_err().message.ends_with("in `population`"), "{:?}", read[1]);
+        assert!(read[2].is_err());
+        assert_eq!(read[3].as_ref().unwrap().name, "Bergen");
+        // With no header the same rows are `records`, and one may go over lines.
+        let rows: Vec<City> = records(b"\"two\nlines\",NO,1,1.0,\nBergen,NO,291940,60.39,\n").map(Result::unwrap).collect();
+        assert_eq!((rows[0].name.as_ref(), rows[1].name.as_ref()), ("two\nlines", "Bergen"));
+
+        let header = |text: &str| csv::rows::<City>(text.as_bytes()).err().map(|e| e.to_string());
+        assert_eq!(header("name,Country code,population,latitude,note"), None);
+        assert_eq!(
+            header("name,country,population,latitude,note\n"),
+            Some("syntax error at byte 5: expected the column `Country code`, found `country`".to_string())
+        );
+        assert_eq!(header("name,Country code\n"), Some("syntax error at byte 17: the row ends before its column `population`".to_string()));
+        assert_eq!(
+            header("name,Country code,population,latitude,note,more\n"),
+            Some("syntax error at byte 43: expected no more columns, found `more`".to_string())
+        );
+    }
+}

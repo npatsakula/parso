@@ -126,6 +126,21 @@ reader now leaves its token buffers to the thread's next reader when they
 are small, which is a thread-local of two empty vectors and the only state
 in the tier; see BENCHMARKS.md for what it bought and what it did not.
 
+## CSV
+
+A CSV row has no pattern and nothing to prove: a cell is ended by the
+delimiter or the row's end whatever is in it. `#[scan(csv)]` on a struct
+emits a cell read a field, `csv::cell`, quoted or not, and makes each into
+its field by `csv::FromCell`: text as it stands, any `Scan` read from the
+whole cell, so every type a pattern takes a cell takes. The row is a `Scan`
+itself, of any first byte, which is what lets `scan`, `records` and `lines`
+read it with nothing new; `csv::rows` is `records` after a header checked
+against the fields' names. The code is `parso-core/src/record/csv.rs` and
+`parso-macros/src/derive_scan/csv.rs`.
+
+A borrowed field can't hold a quote written twice, there being no bytes in
+the input that are its value; the error says to make it a `Cow<str>`.
+
 ## What it costs
 
 One pass, no token, no tree: 13 to 14 instructions a byte on the lab's
@@ -133,7 +148,10 @@ three text formats. Figures and controls are in BENCHMARKS.md.
 
 ## Not done
 
-- A record of more than one line.
+- A record of more than one line, but for a CSV row with a newline in
+  quotes, which `records` reads and `split` and `lines` do not.
+- CSV columns by name: a header is checked against the fields in order, so
+  a file with more columns or another order is refused and not mapped.
 - `records` says where by the byte; `line_of` turns it into a line by
   counting.
 - JSON a line is still slower than `serde_json` a line, 0.85 of it by
