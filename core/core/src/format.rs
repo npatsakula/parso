@@ -101,6 +101,43 @@ pub trait Fields<'i, F: Format>: Sized {
     const KEYS: Keys;
 }
 
+/// A flattened `Option` of a struct: `None` where none of its keys is
+/// there, its fields read and the struct `Some` where any is (one of
+/// them missing then an error), and nothing written for `None`.
+impl<'i, F: Format, T: Fields<'i, F>> Fields<'i, F> for Option<T> {
+    type Slots = (T::Slots, bool);
+    fn slots() -> Self::Slots {
+        (T::slots(), false)
+    }
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error> {
+        let took = T::offer(&mut slots.0, key, at, cur)?;
+        slots.1 |= took;
+        Ok(took)
+    }
+    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, crate::error::Error> {
+        match slots.1 {
+            true => T::finish(slots.0, cur, at, prefix).map(Some),
+            false => Ok(None),
+        }
+    }
+    fn names(prefix: &str, out: &mut Vec<String>) {
+        T::names(prefix, out)
+    }
+    const KEYS: Keys = T::KEYS;
+}
+
+impl<F: Format, T: WriteFields<F>> WriteFields<F> for Option<T> {
+    fn count(&self) -> usize {
+        self.as_ref().map_or(0, T::count)
+    }
+    fn write_fields(&self, out: &mut F::Writer, prefix: &str) -> Result<(), F::WriteError> {
+        match self {
+            Some(fields) => fields.write_fields(out, prefix),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The keys a derived struct's map is read by: its own fields' names and
 /// aliases (an integer key as a NUL and its digits, which no prefix
 /// goes before), each flattened field's after its prefix, and whether

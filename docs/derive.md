@@ -48,7 +48,7 @@ the key, with the nearest valid key suggested.
 | `skip_if = path` | field | not written when `path(&field)` returns `true` |
 | `keep_none` | field | a `None` is written as null instead of left out |
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
-| `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's |
+| `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's; of an `Option`, `None` where none of them is there |
 | `rest` | field | keeps the pairs no field took, and writes them back |
 | `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None` |
 | `key = n` | field | an integer key; in protobuf, the field number |

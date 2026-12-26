@@ -1767,3 +1767,31 @@ fn a_variant_flattens_a_field_and_a_tagged_newtype_its_fields() {
     let plain = Plain::Click { common: Common { id: 1 }, x: 2 };
     assert_eq!(read::<Plain>(&parso_json::write(&plain).unwrap()).unwrap(), plain);
 }
+
+/// A flattened `Option` of a struct is `None` where none of its keys is
+/// there and `Some` where they are; `None` writes none — before, an
+/// `Option` had no fields to flatten (the review's j04).
+#[test]
+fn a_flattened_option_is_none_without_its_keys() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Db {
+        host: String,
+        port: u16,
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Service {
+        name: String,
+        #[parso(flatten)]
+        db: Option<Db>,
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Named {
+        name: String,
+    }
+    for db in [None, Some(Db { host: "h".to_string(), port: 5432 })] {
+        let service = Service { name: "a".to_string(), db };
+        assert_eq!(read::<Service>(&parso_json::write(&service).unwrap()).unwrap(), service);
+    }
+    let bare = parso_json::write(&Service { name: "a".to_string(), db: None }).unwrap();
+    assert_eq!(read::<Named>(&bare).unwrap(), Named { name: "a".to_string() });
+}
