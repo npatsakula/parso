@@ -180,7 +180,8 @@ impl<const N: u64, T: Write<Cbor>> Write<Cbor> for Required<N, T> {
 /// into them. The bytes are one item whole, a string that says its
 /// length (one in chunks is refused, its item having no bytes of its
 /// own to borrow from); an error inside is at its byte in the outer
-/// input.
+/// input. It is read under the depth the containers around it leave,
+/// less one for itself.
 ///
 /// ```
 /// use parso_cbor::Embedded;
@@ -198,14 +199,23 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Embedded<T> {
         let at = cur.pos();
         match cur.tag() {
             Some(24) => {}
+            // Nothing ahead: the input's end, or where the lexer failed.
+            None if cur.peek().is_none() => return Err(cur.refused("tag 24, an encoded item")),
             found => return Err(wrong_tag(at, 24, found)),
         }
         let (prod, token) = cur.next_value("bytes")?;
         if prod != Prod::bytes {
             return Err(cur.mismatch(token, "bytes that say their length, an encoded item"));
         }
+        // Under the depth left, the embedding a level of its own: each
+        // is a frame of reading, containers in it or not.
+        let (max, depth) = (cur.lexer().max_depth(), cur.lexer().depth());
+        let left = max.saturating_sub(depth + 1);
+        if left == 0 {
+            return Err(Error::limit(token.start(), "nesting", max));
+        }
         let body = cur.lexer().body(token);
-        crate::read::<T>(body).map(Embedded).map_err(|e| e.shifted(token.start() + token.header()))
+        crate::read_with::<T>(body, crate::Limits::depth(left)).map(Embedded).map_err(|e| e.shifted(token.start() + token.header()))
     }
 }
 
