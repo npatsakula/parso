@@ -71,6 +71,7 @@ pub use grammar::{Class, Tag};
 pub use parso_core::format::{Format, Read, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
 pub use read::{read, read_prefix, At, OwnTag};
+pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::Reader;
 pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
 pub use write::{encoded_len, write, write_into, write_to, Writer};

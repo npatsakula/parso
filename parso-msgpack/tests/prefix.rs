@@ -13,9 +13,9 @@ fn sample() -> Value {
 fn an_input_cut_short_is_no_value_yet_and_no_error() {
     let bytes = write(&sample()).unwrap();
     for cut in 0..bytes.len() {
-        assert_eq!(read_prefix::<Value>(&bytes[..cut]).unwrap(), None, "cut at {cut} of {}", bytes.len());
+        assert_eq!(read_prefix::<Value>(&bytes[..cut]).unwrap().value(), None, "cut at {cut} of {}", bytes.len());
     }
-    assert_eq!(read_prefix::<Value>(&bytes).unwrap(), Some((sample(), bytes.len())));
+    assert_eq!(read_prefix::<Value>(&bytes).unwrap().value(), Some((sample(), bytes.len())));
 }
 
 #[test]
@@ -24,16 +24,16 @@ fn what_follows_a_value_is_left_where_it_is() {
     // Two values and half of a third: the first, the second, and none yet.
     let mut stream = one.repeat(2);
     stream.extend(&one[..one.len() / 2]);
-    let (first, took) = read_prefix::<Value>(&stream).unwrap().expect("a whole value");
+    let (first, took) = read_prefix::<Value>(&stream).unwrap().value().expect("a whole value");
     assert_eq!((first, took), (sample(), one.len()));
-    let (second, took) = read_prefix::<Value>(&stream[one.len()..]).unwrap().expect("a whole value");
+    let (second, took) = read_prefix::<Value>(&stream[one.len()..]).unwrap().value().expect("a whole value");
     assert_eq!((second, took), (sample(), one.len()));
-    assert_eq!(read_prefix::<Value>(&stream[2 * one.len()..]).unwrap(), None);
+    assert_eq!(read_prefix::<Value>(&stream[2 * one.len()..]).unwrap().value(), None);
     // Whatever byte comes after, a value that is whole is read.
     for after in 0..=255u8 {
         let mut bytes = one.clone();
         bytes.push(after);
-        assert_eq!(read_prefix::<Value>(&bytes).unwrap(), Some((sample(), one.len())), "followed by {after:#04x}");
+        assert_eq!(read_prefix::<Value>(&bytes).unwrap().value(), Some((sample(), one.len())), "followed by {after:#04x}");
         assert!(read::<Value>(&bytes).is_err());
     }
 }
@@ -52,7 +52,7 @@ fn what_is_wrong_with_the_bytes_there_is_an_error_and_not_a_wait() {
 
 #[test]
 fn a_stream_of_values_a_byte_at_a_time() {
-    use parso_core::stream::{Buffered, Error};
+    use parso_msgpack::Buffered;
     struct Slow<'a>(&'a [u8]);
     impl std::io::Read for Slow<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -76,5 +76,7 @@ fn a_stream_of_values_a_byte_at_a_time() {
     for _ in 0..49 {
         assert_eq!(stream.next(|bytes| read_prefix::<Value>(bytes)).unwrap(), Some(sample()));
     }
-    assert!(matches!(stream.next(|bytes| read_prefix::<Value>(bytes)), Err(Error::Truncated(n)) if n == one.len() - 1));
+    let e = stream.next(|bytes| read_prefix::<Value>(bytes)).unwrap_err();
+    assert!(matches!(e.kind(), parso_msgpack::ErrorKind::Eof { .. }), "{e}");
+    assert_eq!(e.offset(), Some(bytes.len() - 1));
 }

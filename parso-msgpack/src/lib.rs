@@ -72,6 +72,7 @@ pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Resul
 pub use parso_core::format::{Format, Key, Read, Write};
 pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix};
+pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Reader, Record, Token};
 pub use value::Value;
 pub use write::{encoded_len, write, write_into, write_to};

@@ -160,12 +160,15 @@ reader of one needs no window that slides inside a token. So nothing
 here keeps a parser between two calls, as the decision above has it:
 
 ```rust
-pub fn read_prefix<'i, T: ReadX<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error>;
+pub fn read_prefix<'i, T: Read<'i, F>>(input: &'i [u8]) -> Result<Prefix<T>, Error>;
+pub enum Prefix<T> { Value(T, usize), Needed(usize) }
 ```
 
-The value and how many bytes it took; `None` where the input ends
-before the value does; an error where the bytes that are there are no
-value. `parso-msgpack`, `parso-cbor`, `parso-bson` and `parso-der` have
+The value and how many bytes it took; `Needed(n)` where the input ends
+before the value does, `n` the bytes the value needs at least from the
+buffer's first; an error where the bytes that are there are no value.
+(Before 2026-11-17 it was `Option<(T, usize)>`, `None` for both kinds of
+short.) `parso-msgpack`, `parso-cbor`, `parso-bson` and `parso-der` have
 it, and `parso-http` is nothing else, `request` and `response`.
 
 **How a read knows it ran out.** A typed read fails in one place, a
@@ -190,16 +193,27 @@ protobuf message by whatever length was put before it.
 
 **The loop.** `parso::stream::Buffered<R: Read>` (in parso-core, `parso_core::stream`) keeps the bytes:
 `next(|bytes| read_prefix::<T>(bytes))` gives the next value, asking the
-source for more on `None`, dropping what a value took, `Truncated`
-where the source ends inside a value. `bytes`, `more` and `consume` are
-the same by hand, for a value that borrows. It is forty lines above the
-primitive and not inside it.
+source for more until it has the `n` of `Needed(n)`, dropping what a
+value took. Its errors are `parso::Error`s with their bytes counted from
+the stream's first (`Error::shifted` by what the values before took):
+the format's, the source's as `ErrorKind::Io`, `Eof { More }` where the
+source ends inside a value. `max_message` (64 MiB unless
+`with_max_message` says) bounds a value: a `Needed` past it, a length a
+header says or bytes that reach it with no end, is `ErrorKind::Limit`
+at the value's first byte, and nothing more is read for it, the source
+asked for no more than the limit's bytes. `bytes`, `more`, `consume`
+and `offset` are the same by hand, for a value that borrows.
 
 **What it costs.** A value is read again from its first byte each time
-more of it has come: one that arrives in `k` pieces is read `k` times.
-For messages smaller than a read that is once or twice. For a value of
-megabytes over a slow link it is the case for a parser that keeps its
-place, which is not built.
+as many bytes as it needs have come. A BSON document, a DER value or a
+protobuf message under its length is read at most once a byte of its
+header and once whole, however many pieces it comes in (the facade
+check's socket test, a byte a read: at most five reads a BSON
+document, four a DER value, three a protobuf message). MessagePack and
+CBOR say counts of items, not bytes, so a container is read again at
+each item; a string in one is waited for whole. For a value of
+megabytes of small items over a slow link it is the case for a parser
+that keeps its place, which is not built.
 
 **A refusal can be late.** The lexer knows no place in the grammar. A
 line cut at `Ho st` is no header, but it may yet be a request line, so
@@ -208,8 +222,9 @@ knows a header is due, refuses at the space. The same inputs are
 refused; a caller bounds a head's length either way, as it bounds what
 it keeps for a length a message says of itself and never sends.
 
-Held to: every cut of a written value is `None` and the whole is the
-value, in each of the four formats; whatever byte follows a value, it is
+Held to: every cut of a written value is `Needed` and the whole is the
+value, in each of the four formats, `Needed` exact past a BSON or DER
+header and a protobuf length; whatever byte follows a value, it is
 read; `Buffered` over sources that give 1 to 50,000 bytes a read; and
 `parso-http` against `httparse` on generated and damaged heads cut at
 every byte.

@@ -147,11 +147,11 @@ fn each(input: &[u8], mut read: impl FnMut(&[u8]) -> usize) -> usize {
 
 fn ours(request: bool, rest: &[u8]) -> usize {
     if request {
-        let (head, took) = parso_http::request(rest).expect("a head").expect("whole");
+        let (head, took) = parso_http::request(rest).expect("a head").value().expect("whole");
         black_box(head);
         took
     } else {
-        let (head, took) = parso_http::response(rest).expect("a head").expect("whole");
+        let (head, took) = parso_http::response(rest).expect("a head").value().expect("whole");
         black_box(head);
         took
     }
@@ -177,13 +177,13 @@ fn check(name: &str, request: bool, input: &[u8]) -> usize {
     each(input, |rest| {
         let mut space = [httparse::EMPTY_HEADER; 64];
         let (first, headers, took): (String, Vec<parso_http::Header<'_>>, usize) = if request {
-            let (head, took) = parso_http::request(rest).unwrap().unwrap();
+            let (head, took) = parso_http::request(rest).unwrap().value().unwrap();
             let mut their = httparse::Request::new(&mut space);
             assert_eq!(their.parse(rest), Ok(httparse::Status::Complete(took)), "{name}: lengths differ");
             assert_eq!((their.method, their.path, their.version), (Some(head.method), Some(head.target), Some(head.minor)), "{name}");
             (head.target.to_string(), head.headers, took)
         } else {
-            let (head, took) = parso_http::response(rest).unwrap().unwrap();
+            let (head, took) = parso_http::response(rest).unwrap().value().unwrap();
             let mut their = httparse::Response::new(&mut space);
             assert_eq!(their.parse(rest), Ok(httparse::Status::Complete(took)), "{name}: lengths differ");
             assert_eq!((their.code, their.reason.map(str::as_bytes), their.version), (Some(head.status), Some(head.reason), Some(head.minor)), "{name}");

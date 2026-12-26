@@ -6,7 +6,7 @@ use parso_http::{request, response, Header};
 #[test]
 fn a_request() {
     let bytes = b"\r\n\nPOST /a/b?c=d%20e HTTP/1.0\r\nHost: example.com\r\nX-Empty:\r\nx-pad: \t two words \t\r\nContent-Length: 4\n\r\nbody";
-    let (head, took) = request(bytes).unwrap().unwrap();
+    let (head, took) = request(bytes).unwrap().value().unwrap();
     assert_eq!((head.method, head.target, head.minor), ("POST", "/a/b?c=d%20e", 0));
     assert_eq!(
         head.headers,
@@ -25,13 +25,13 @@ fn a_request() {
 #[test]
 fn a_response() {
     let bytes = b"HTTP/1.1 404 Not Found\r\nServer: x\r\n\r\n<html>";
-    let (head, took) = response(bytes).unwrap().unwrap();
+    let (head, took) = response(bytes).unwrap().value().unwrap();
     assert_eq!((head.minor, head.status, head.reason), (1, 404, &b"Not Found"[..]));
     assert_eq!(head.headers, [Header { name: "Server", value: b"x" }]);
     assert_eq!(&bytes[took..], b"<html>");
     // A reason left out, with its space and without.
     for line in [&b"HTTP/1.1 204\r\n\r\n"[..], b"HTTP/1.1 204 \n\n"] {
-        let (head, took) = response(line).unwrap().unwrap();
+        let (head, took) = response(line).unwrap().value().unwrap();
         assert_eq!((head.status, head.reason, took), (204, &b""[..], line.len()));
     }
 }
@@ -40,9 +40,9 @@ fn a_response() {
 fn a_head_cut_anywhere_is_waited_for() {
     let bytes = b"GET /\xe2\x98\x83 HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n";
     for cut in 0..bytes.len() {
-        assert_eq!(request(&bytes[..cut]).unwrap(), None, "cut at {cut}");
+        assert_eq!(request(&bytes[..cut]).unwrap().value(), None, "cut at {cut}");
     }
-    let (head, took) = request(bytes).unwrap().unwrap();
+    let (head, took) = request(bytes).unwrap().value().unwrap();
     assert_eq!((head.target, took), ("/☃", bytes.len()));
 }
 
@@ -51,7 +51,7 @@ fn what_follows_a_head_is_not_looked_at() {
     let mut bytes = b"GET / HTTP/1.1\r\n\r\n".to_vec();
     let head = bytes.len();
     bytes.extend([0xFF, 0x00, b'\r', b'\r']);
-    assert_eq!(request(&bytes).unwrap().unwrap().1, head);
+    assert_eq!(request(&bytes).unwrap().value().unwrap().1, head);
 }
 
 #[test]
@@ -80,11 +80,11 @@ fn refusals() {
     );
     // An error is said as soon as the bytes are no head, cut or not.
     assert!(request(b"GET / HTTP/2").is_err());
-    assert!(request(b"GET / HTTP/1.1\r\nHost").unwrap().is_none());
+    assert!(request(b"GET / HTTP/1.1\r\nHost").unwrap().value().is_none());
     assert!(request(b"GET / HTTP/1.1\r\nHost\x00").is_err());
     // But a line that may yet be a line of a head, though not the one
     // due here, is refused at its end: the lexer knows no place.
-    assert!(request(b"GET / HTTP/1.1\r\nHo st").unwrap().is_none());
+    assert!(request(b"GET / HTTP/1.1\r\nHo st").unwrap().value().is_none());
     assert!(request(b"GET / HTTP/1.1\r\nHo st\n").is_err());
     assert_eq!(
         request(b"GET / HTTP/1.1\r\nGET / HTTP/1.1\r\n\r\n").unwrap_err().to_string(),
@@ -96,11 +96,11 @@ fn refusals() {
 #[test]
 fn every_header_of_a_name() {
     let bytes = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nVary: x\r\nset-cookie: b=2\r\n\r\n";
-    let (head, _) = response(bytes).unwrap().unwrap();
+    let (head, _) = response(bytes).unwrap().value().unwrap();
     assert_eq!(head.header("SET-COOKIE"), Some(&b"a=1"[..]));
     assert_eq!(head.headers("Set-Cookie").collect::<Vec<_>>(), [&b"a=1"[..], b"b=2"]);
     assert_eq!(head.headers("Host").count(), 0);
-    let (head, _) = request(b"GET / HTTP/1.1\r\nAccept: a\r\naccept: b\r\n\r\n").unwrap().unwrap();
+    let (head, _) = request(b"GET / HTTP/1.1\r\nAccept: a\r\naccept: b\r\n\r\n").unwrap().value().unwrap();
     assert_eq!(head.headers("accept").collect::<Vec<_>>(), [&b"a"[..], b"b"]);
 }
 
@@ -123,6 +123,6 @@ fn a_length_said_two_ways_is_refused() {
         "syntax error at byte 36: expected the body's length said once, found Content-Length and Transfer-Encoding both"
     );
     // The same length twice says it one way.
-    let (head, _) = request(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length:  3\r\n\r\n").unwrap().unwrap();
+    let (head, _) = request(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length:  3\r\n\r\n").unwrap().value().unwrap();
     assert_eq!(head.headers("content-length").count(), 2);
 }

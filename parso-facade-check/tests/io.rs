@@ -273,3 +273,151 @@ fn json_values_one_after_another_and_a_line_each() {
     assert_eq!(read[3].as_ref().unwrap_err().offset(), Some(41));
     assert_eq!(read[4].as_ref().unwrap(), &A { a: 5 });
 }
+
+/// A socket that gives one byte a read.
+struct Trickle<'a>(&'a [u8]);
+
+impl std::io::Read for Trickle<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.len().min(1).min(buf.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+
+/// Values written one after another, read back from a source that
+/// gives a byte a read; `reads` how many times the format's read was
+/// asked, and the most allowed a value.
+macro_rules! trickled {
+    ($fmt:ident, $make:ident, $T:ty, $most:expr) => {{
+        use parso::$fmt::{read_prefix, write_into, Buffered};
+        let mut bytes = Vec::new();
+        for i in 1..=6 {
+            write_into(&$make(i), &mut bytes).unwrap();
+        }
+        let mut stream = Buffered::new(Trickle(&bytes));
+        let (mut got, mut reads) = (0, 0);
+        while let Some(value) = stream
+            .next(|b| {
+                reads += 1;
+                read_prefix::<$T>(b)
+            })
+            .unwrap()
+        {
+            got += 1;
+            assert_eq!(value, $make(got));
+        }
+        assert_eq!(got, 6, "{}", stringify!($fmt));
+        if let Some(most) = $most {
+            assert!(reads <= 6 * most + 1, "{}: {reads} reads of {} bytes", stringify!($fmt), bytes.len());
+        }
+        // Cut inside the last: the values before it, then the end said.
+        let mut stream = Buffered::new(Trickle(&bytes[..bytes.len() - 1]));
+        for _ in 0..5 {
+            stream.next(|b| read_prefix::<$T>(b)).unwrap().unwrap();
+        }
+        let e = stream.next(|b| read_prefix::<$T>(b)).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::Eof { .. }), "{e}");
+        assert_eq!(e.offset(), Some(bytes.len() - 1));
+    }};
+}
+
+#[test]
+fn every_binary_format_is_read_off_a_socket_a_byte_at_a_time() {
+    // MessagePack and CBOR say a string's length, a container's count:
+    // read once a header is whole and at each item.
+    trickled!(msgpack, server, Server, None::<usize>);
+    trickled!(cbor, server, Server, None::<usize>);
+    // BSON says the document's length in its first four bytes, DER the
+    // value's after its tag: read at each byte of the header and once more.
+    trickled!(bson, server, Server, Some(5));
+    trickled!(der, cert, Cert, Some(4));
+}
+
+#[test]
+fn protobuf_messages_under_their_lengths_are_read_off_a_socket() {
+    use parso::protobuf::{read_delimited, write_delimited, Buffered, Prefix};
+    let mut bytes = Vec::new();
+    for i in 1..=6 {
+        write_delimited(&event(i), &mut bytes);
+    }
+    // Needed is exact once the length is there.
+    let one = parso::protobuf::write(&event(3));
+    let mut alone = Vec::new();
+    write_delimited(&event(3), &mut alone);
+    let head = alone.len() - one.len();
+    assert_eq!(read_delimited::<Event>(&alone[..0]).unwrap(), Prefix::Needed(1));
+    for cut in head..alone.len() {
+        assert_eq!(read_delimited::<Event>(&alone[..cut]).unwrap(), Prefix::Needed(alone.len()));
+    }
+    assert_eq!(read_delimited::<Event>(&alone).unwrap(), Prefix::Value(event(3), alone.len()));
+    let mut stream = Buffered::new(Trickle(&bytes));
+    let (mut got, mut reads) = (0, 0);
+    while let Some(value) = stream
+        .next(|b| {
+            reads += 1;
+            read_delimited::<Event>(b)
+        })
+        .unwrap()
+    {
+        got += 1;
+        assert_eq!(value, event(got));
+    }
+    assert_eq!(got, 6);
+    assert!(reads <= 6 * 3, "{reads} reads");
+    // An error in a message is at its byte in the stream.
+    let mut bad = Vec::new();
+    write_delimited(&event(1), &mut bad);
+    let at = bad.len();
+    bad.extend([3, 0x08, 0x80, 0x80]);
+    let mut stream = Buffered::new(Trickle(&bad));
+    stream.next(|b| read_delimited::<Event>(b)).unwrap().unwrap();
+    let e = stream.next(|b| read_delimited::<Event>(b)).unwrap_err();
+    assert!(e.offset().unwrap() > at, "{e}");
+}
+
+#[test]
+fn a_header_that_says_its_length_says_what_is_needed() {
+    use parso::bson::Prefix;
+    let doc = parso::bson::write(&server(2)).unwrap();
+    for cut in 4..doc.len() {
+        assert_eq!(parso::bson::read_prefix::<Server>(&doc[..cut]).unwrap(), Prefix::Needed(doc.len()), "cut at {cut}");
+    }
+    let der = parso::der::write(&cert(3)).unwrap();
+    for cut in 2..der.len() {
+        assert_eq!(parso::der::read_prefix::<Cert>(&der[..cut]).unwrap(), parso::der::Prefix::Needed(der.len()), "cut at {cut}");
+    }
+    // A MessagePack string's length: the string is needed whole.
+    let text = "y".repeat(300);
+    let mp = parso::msgpack::write(&text).unwrap();
+    assert_eq!(parso::msgpack::read_prefix::<String>(&mp[..10]).unwrap(), parso::msgpack::Prefix::Needed(mp.len()));
+    // No header: one more byte.
+    assert_eq!(parso::msgpack::read_prefix::<String>(&mp[..1]).unwrap(), parso::msgpack::Prefix::Needed(2));
+}
+
+#[test]
+fn a_message_past_the_limit_is_refused_before_it_is_read_for() {
+    let big = parso::bson::write(&Server { tags: vec!["t".repeat(5000)], ..server(1) }).unwrap();
+    let mut stream = parso::bson::Buffered::new(Trickle(&big)).with_max_message(1024);
+    let e = stream.next(|b| parso::bson::read_prefix::<Server>(b)).unwrap_err();
+    assert!(matches!(e.kind(), ErrorKind::Limit { limit: 1024, .. }), "{e}");
+    // Refused at the length, four bytes in, the rest never asked for.
+    assert_eq!(stream.bytes().len(), 4);
+}
+
+#[test]
+fn an_http_head_is_read_off_a_socket_a_byte_at_a_time() {
+    use parso::http::{request, Buffered};
+    let mut bytes = Vec::new();
+    for i in 0..5 {
+        bytes.extend(format!("GET /item/{i} HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n").as_bytes());
+    }
+    let mut stream = Buffered::new(Trickle(&bytes));
+    let mut got = 0;
+    while let Some(target) = stream.next(|b| Ok(request(b)?.map(|head| head.target.to_string()))).unwrap() {
+        assert_eq!(target, format!("/item/{got}"));
+        got += 1;
+    }
+    assert_eq!(got, 5);
+}

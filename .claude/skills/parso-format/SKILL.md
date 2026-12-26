@@ -485,10 +485,20 @@ of it and which form they took. Run every build of such a crate under a
 limit of memory and time.
 
 **Reading from a stream**: docs/streaming.md, the last section. A format
-whose values end in their own bytes gets `read_prefix` in five lines,
-`Reader::new`, the read, `cur.ran_out()` turning its error into `None`, and
-`parso::stream::Buffered` is the loop over a `Read`. Write no parser
-that keeps state. Test it by cutting a written value at every byte.
+whose values end in their own bytes gets `read_prefix` in four lines,
+`Reader::new`, the read, `Prefix::of_read(read, cur.ran_out(), len)`
+turning an error of an input that ran out into `Needed(n)` (exact where a
+counted header was cut), and `parso::stream::Buffered` is the loop over
+a `Read`, with `max_message`; re-export `Buffered` and `Prefix` from the
+crate. Write no parser that keeps state. Test it by cutting a written
+value at every byte and by a source that gives a byte a read.
+
+**Output**: `write` (a new buffer), `write_into` (appended to the
+caller's, left as it was on an error), `write_to` (an `io::Write`, via
+`parso_core::format::sink::to_io`) and, for a binary format,
+`encoded_len` (`sink::measure`). The writer writes into memory only;
+`write` is `write_into` a new buffer. **Limits**: `read_with(input,
+Limits { depth, .. })`, the format's default `<F as Format>::LIMITS`.
 
 **parso-http**: shipped, HTTP/1 heads and the model for a text protocol
 on a byte `parser!`: a line a token that ends at its newline, so no token

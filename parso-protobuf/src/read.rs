@@ -7,6 +7,7 @@
 use crate::grammar::{unzigzag, varint};
 use crate::{Error, Fixed, Proto, Reader, Sint};
 use parso_core::format::Read;
+use parso_core::stream::Prefix;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
@@ -36,6 +37,29 @@ pub fn read<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<T, Error> {
     match cur.is_done()? {
         true => Ok(message),
         false => Err(cur.refused("a field")),
+    }
+}
+
+/// Reads a message under its length, a varint, off the front of
+/// `input`: the message and how many bytes the two took, or
+/// [`Prefix::Needed`] where the input ends before the message does, with
+/// how many bytes it needs, exactly once the length is there. What
+/// [`write_delimited`](crate::write_delimited) writes, and a stream of
+/// messages is: [`Buffered`](crate::Buffered) reads it.
+pub fn read_delimited<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<Prefix<T>, Error> {
+    let Some(end) = input.iter().take(10).position(|&b| b < 0x80) else {
+        return match input.len() {
+            0..10 => Ok(Prefix::Needed(input.len() + 1)),
+            _ => Err(Error::syntax(9, "a varint of ten bytes at most", "a longer one")),
+        };
+    };
+    let (len, took) = crate::grammar::varint_of(&input[..=end]);
+    let Some(whole) = usize::try_from(len).ok().and_then(|len| len.checked_add(took)) else {
+        return Err(Error::limit(0, "bytes in a message", usize::MAX));
+    };
+    match input.get(took..whole) {
+        Some(message) => read(message).map(|message| Prefix::Value(message, whole)).map_err(|e| e.shifted(took)),
+        None => Ok(Prefix::Needed(whole)),
     }
 }
 

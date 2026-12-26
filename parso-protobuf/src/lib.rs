@@ -92,7 +92,8 @@
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Read, Write};
 pub use parso_protobuf_derive::{ReadProto, WriteProto};
-pub use read::{read, Merge, ReadField, ReadOneof, ReadValue};
+pub use parso_core::stream::{Buffered, Prefix};
+pub use read::{read, read_delimited, Merge, ReadField, ReadOneof, ReadValue};
 pub use reader::Reader;
 pub use types::{Field, Fixed, Sint, Value};
 pub use write::{encoded_len, write, write_delimited, write_into, write_to, WriteField, WriteOneof, WriteValue};

@@ -18,25 +18,25 @@ fn headers_of<'a>(headers: impl Iterator<Item = (&'a str, &'a [u8])>) -> Vec<(St
 fn ours(bytes: &[u8], request: bool) -> Verdict {
     if request {
         match parso_http::request(bytes) {
-            Ok(Some((r, took))) => Verdict::Head {
+            Ok(parso_http::Prefix::Value(r, took)) => Verdict::Head {
                 first: (r.method.to_string(), r.target.to_string(), 0),
                 minor: r.minor,
                 headers: headers_of(r.headers.iter().map(|h| (h.name, h.value))),
                 took,
             },
-            Ok(None) => Verdict::Partial,
+            Ok(parso_http::Prefix::Needed(_)) => Verdict::Partial,
             Err(_) => Verdict::Refused,
         }
     } else {
         match parso_http::response(bytes) {
-            Ok(Some((r, took))) => Verdict::Head {
+            Ok(parso_http::Prefix::Value(r, took)) => Verdict::Head {
                 // `httparse` gives no reason where one has a byte past ASCII.
                 first: (String::new(), if r.reason.is_ascii() { String::from_utf8(r.reason.to_vec()).unwrap() } else { String::new() }, r.status),
                 minor: r.minor,
                 headers: headers_of(r.headers.iter().map(|h| (h.name, h.value))),
                 took,
             },
-            Ok(None) => Verdict::Partial,
+            Ok(parso_http::Prefix::Needed(_)) => Verdict::Partial,
             Err(_) => Verdict::Refused,
         }
     }

@@ -54,6 +54,7 @@ pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Resul
 pub use parso_bson_derive::{ReadBson, WriteBson};
 pub use parso_core::format::{Format, Key, Read, Write};
 pub use read::{read, read_prefix};
+pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
 pub use write::{encoded_len, write, write_into, write_to, Writer};

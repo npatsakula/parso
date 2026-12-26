@@ -3,18 +3,18 @@
 //!
 //! ```
 //! let bytes = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\nbody";
-//! let (request, took) = parso_http::request(bytes).unwrap().expect("a whole head");
+//! let (request, took) = parso_http::request(bytes).unwrap().value().expect("a whole head");
 //! assert_eq!((request.method, request.target, request.minor), ("GET", "/index.html", 1));
 //! assert_eq!(request.header("host"), Some(&b"example.com"[..]));
 //! assert_eq!(&bytes[took..], b"body");
 //!
 //! // A head that is not all there yet is no error.
-//! assert_eq!(parso_http::request(&bytes[..30]).unwrap(), None);
+//! assert_eq!(parso_http::request(&bytes[..30]).unwrap(), parso_http::Prefix::Needed(31));
 //! ```
 //!
 //! A read gives the head and how many bytes it took, the body being
-//! what follows; `None` where the bytes end before the head does, to be
-//! asked again when more have come (`parso::stream::Buffered`); an error
+//! what follows; [`Prefix::Needed`] where the bytes end before the head
+//! does, to be asked again when more have come ([`Buffered`]); an error
 //! where the bytes that are there are no head, said at the byte that
 //! can be in no line of one, or at the end of a line that is not the
 //! one due. Nothing is kept between two reads and nothing is copied: a
@@ -34,6 +34,7 @@ mod error;
 pub mod grammar;
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::stream::{Buffered, Prefix};
 
 use grammar::http::grammar::Prod;
 use grammar::http::token::{K_Blank, K_Header};
@@ -130,30 +131,21 @@ impl<'i> Framing<'i> {
 }
 
 /// Reads a request's head off the front of `input`: the head and how
-/// many bytes it took, or `None` where the input ends before the head
-/// does.
-pub fn request(input: &[u8]) -> Result<Option<(Request<'_>, usize)>> {
+/// many bytes it took, or [`Prefix::Needed`] where the input ends before
+/// the head does, a head saying no length of its own.
+pub fn request(input: &[u8]) -> Result<Prefix<Request<'_>>> {
     let mut cur = Reader::new(input);
     let read = read_request(&mut cur);
-    waiting(&cur, read)
+    Prefix::of_read(read, cur.ran_out(), input.len())
 }
 
 /// Reads a response's head off the front of `input`: the head and how
-/// many bytes it took, or `None` where the input ends before the head
-/// does.
-pub fn response(input: &[u8]) -> Result<Option<(Response<'_>, usize)>> {
+/// many bytes it took, or [`Prefix::Needed`] where the input ends before
+/// the head does.
+pub fn response(input: &[u8]) -> Result<Prefix<Response<'_>>> {
     let mut cur = Reader::new(input);
     let read = read_response(&mut cur);
-    waiting(&cur, read)
-}
-
-/// An error where the input ran out is no error yet.
-fn waiting<T>(cur: &Reader<'_, Error>, read: Result<T>) -> Result<Option<T>> {
-    match read {
-        Ok(head) => Ok(Some(head)),
-        Err(_) if cur.ran_out() => Ok(None),
-        Err(e) => Err(e),
-    }
+    Prefix::of_read(read, cur.ran_out(), input.len())
 }
 
 fn read_request<'i>(cur: &mut Reader<'i, Error>) -> Result<(Request<'i>, usize)> {
