@@ -243,6 +243,24 @@ every! {
     }
 }
 
+every! {
+    /// A type with a parameter of its own: the derives bound it.
+    struct Page<T> {
+        title: String,
+        items: Vec<T>,
+    }
+}
+
+/// A type deriving the writes alone may carry the attributes its read
+/// twin takes; they were not registered and it did not compile.
+#[derive(parso::toml::WriteToml, parso::msgpack::WriteMsgpack, parso::cbor::WriteCbor, parso::bson::WriteBson)]
+#[parso(deny_unknown)]
+struct OnlyWritten {
+    #[parso(default)]
+    #[parso(alias = "n")]
+    name: String,
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config { host: "localhost".into(), port: 80 }
@@ -308,6 +326,21 @@ fn unknown_fields_are_refused_where_denied() {
     assert!(e.contains("unknown field `idd`") && e.contains("`id`"), "{e}");
     let e = parso::msgpack::read::<Strict>(&rmp_serde::to_vec_named(&Extra { id: 1, idd: 2 }).unwrap()).unwrap_err().to_string();
     assert!(e.contains("unknown field `idd`"), "{e}");
+}
+
+#[test]
+fn a_generic_type_and_a_write_alone_derive() {
+    alike(&Page { title: "t".into(), items: vec![Renamed { user_id: 1, full_name: "Ada".into() }] });
+    let written = OnlyWritten { name: "a".into() };
+    #[derive(Serialize)]
+    struct Name {
+        name: &'static str,
+    }
+    let name = Name { name: "a" };
+    assert_eq!(parso::toml::write(&written).unwrap(), "name = \"a\"\n");
+    assert_eq!(parso::msgpack::write(&written).unwrap(), rmp_serde::to_vec_named(&name).unwrap());
+    assert_eq!(parso::cbor::write(&written).unwrap(), cbor(&name));
+    assert_eq!(parso::bson::write(&written).unwrap(), bson::serialize_to_vec(&name).unwrap());
 }
 
 #[test]

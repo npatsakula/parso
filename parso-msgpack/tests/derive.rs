@@ -1,15 +1,9 @@
-//! The derives against the same types through `rmp-serde`: a struct as
-//! a map is `to_vec_named`'s bytes, under `#[parso(array)]` it is `to_vec`'s,
-//! and each crate reads what the other wrote.
+//! What MessagePack's derive reads, refuses and writes, byte for byte;
+//! a record of every shape against `rmp-serde` is parso-facade-check's
+//! tests/record.rs.
 
-use parso_msgpack::{read, write, Msgpack, Read, ReadMsgpack, Write, WriteMsgpack};
-use proptest::prelude::*;
+use parso_msgpack::{read, write, Msgpack, Read, ReadMsgpack, WriteMsgpack};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
 struct Point {
@@ -22,140 +16,6 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-    Rect { at: Point, w: u32, #[serde(skip_serializing_if = "Option::is_none")] h: Option<u32> },
-    Nested(Box<Shape>),
-}
-
-#[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
-#[parso(rename_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
-struct Record {
-    record_id: u64,
-    #[parso(name = "title")]
-    #[serde(rename = "title")]
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    score: Option<f64>,
-    tags: Vec<String>,
-    shapes: Vec<Shape>,
-    by_name: BTreeMap<String, Point>,
-    pair: (u8, bool),
-    r#type: i8,
-}
-
-/// The same types, written by position.
-mod compact {
-    use super::*;
-
-    #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
-    #[parso(array)]
-    pub struct Point {
-        pub x: i32,
-        pub y: i32,
-    }
-
-    #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]
-    #[parso(array)]
-    pub enum Shape {
-        Empty,
-        Dot(Point),
-        Line(Point, Point),
-        Rect { at: Point, w: u32, h: Option<u32> },
-    }
-}
-
-fn point() -> impl Strategy<Value = Point> {
-    (any::<i32>(), any::<i32>()).prop_map(|(x, y)| Point { x, y })
-}
-
-fn shape() -> impl Strategy<Value = Shape> {
-    let leaf = prop_oneof![
-        Just(Shape::Empty),
-        point().prop_map(Shape::Dot),
-        (point(), point()).prop_map(|(a, b)| Shape::Line(a, b)),
-        (point(), any::<u32>(), proptest::option::of(any::<u32>())).prop_map(|(at, w, h)| Shape::Rect { at, w, h }),
-    ];
-    leaf.prop_recursive(4, 8, 1, |inner| inner.prop_map(|s| Shape::Nested(Box::new(s))))
-}
-
-fn record() -> impl Strategy<Value = Record> {
-    (
-        any::<u64>(),
-        ".{0,40}",
-        proptest::option::of(any::<f64>().prop_filter("NaN", |f| !f.is_nan())),
-        proptest::collection::vec(".{0,8}", 0..6),
-        proptest::collection::vec(shape(), 0..6),
-        proptest::collection::btree_map(".{0,6}", point(), 0..6),
-        any::<(u8, bool)>(),
-        any::<i8>(),
-    )
-        .prop_map(|(record_id, name, score, tags, shapes, by_name, pair, r#type)| Record {
-            record_id,
-            name,
-            score,
-            tags,
-            shapes,
-            by_name,
-            pair,
-            r#type,
-        })
-}
-
-fn compacted(shape: &Shape) -> Option<compact::Shape> {
-    let p = |p: &Point| compact::Point { x: p.x, y: p.y };
-    Some(match shape {
-        Shape::Empty => compact::Shape::Empty,
-        Shape::Dot(a) => compact::Shape::Dot(p(a)),
-        Shape::Line(a, b) => compact::Shape::Line(p(a), p(b)),
-        Shape::Rect { at, w, h } => compact::Shape::Rect { at: p(at), w: *w, h: *h },
-        Shape::Nested(_) => return None,
-    })
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
-
-    #[test]
-    fn a_struct_as_a_map_is_rmp_serdes_named(rec in record()) {
-        let ours = write(&rec).expect("writes");
-        prop_assert_eq!(&ours, &rmp_serde::to_vec_named(&rec).expect("writes"));
-        prop_assert_eq!(&read::<Record>(&ours).expect("reads"), &rec);
-        prop_assert_eq!(&rmp_serde::from_slice::<Record>(&ours).expect("reads"), &rec);
-        // By position, as `rmp-serde` writes by default, it reads as well.
-        // (A `None` left out of a map is left out of `rmp-serde`'s array
-        // too, which its own read then misplaces: only what it reads back.)
-        let placed = rmp_serde::to_vec(&rec).expect("writes");
-        if rmp_serde::from_slice::<Record>(&placed).ok().as_ref() == Some(&rec) {
-            prop_assert_eq!(&read::<Record>(&placed).expect("reads"), &rec);
-        }
-    }
-
-    #[test]
-    fn under_array_it_is_rmp_serdes_default(shape in shape()) {
-        let Some(shape) = compacted(&shape) else { return Ok(()) };
-        let ours = write(&shape).expect("writes");
-        prop_assert_eq!(&ours, &rmp_serde::to_vec(&shape).expect("writes"));
-        prop_assert_eq!(&read::<compact::Shape>(&ours).expect("reads"), &shape);
-        prop_assert_eq!(&rmp_serde::from_slice::<compact::Shape>(&ours).expect("reads"), &shape);
-        let named = rmp_serde::to_vec_named(&shape).expect("writes");
-        prop_assert_eq!(&read::<compact::Shape>(&named).expect("reads"), &shape);
-    }
-
-    /// Cut anywhere or hit anywhere, a record is read or refused and
-    /// nothing else; what is read is what `rmp-serde` reads.
-    #[test]
-    fn a_damaged_record_is_read_or_refused(rec in record(), at in any::<prop::sample::Index>(), byte in any::<u8>()) {
-        let mut bytes = write(&rec).expect("writes");
-        let at = at.index(bytes.len());
-        prop_assert!(read::<Record>(&bytes[..at]).is_err());
-        bytes[at] = byte;
-        if let Ok(ours) = read::<Record>(&bytes) {
-            prop_assert!(parso_msgpack::grammar::msgpack::parse(&bytes).is_ok(), "a record read out of what the grammar refuses: {:02x?}", bytes);
-            if let Ok(theirs) = rmp_serde::from_slice::<Record>(&bytes) {
-                prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
-            }
-        }
-    }
 }
 
 fn refusal<'i, T: Read<'i, Msgpack> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
@@ -304,38 +164,6 @@ fn variants_by_their_names() {
         assert_eq!(bytes, rmp_serde::to_vec_named(&input).unwrap());
         assert_eq!(read::<Input>(&bytes).unwrap(), input);
     }
-}
-
-/// A type with parameters of its own derives both.
-#[test]
-fn a_generic_type_derives() {
-    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
-    struct Page<'a, T: Write<Msgpack> + Read<'a, Msgpack>> {
-        title: &'a str,
-        items: Vec<T>,
-    }
-    let page = Page { title: "t", items: vec![Point { x: 1, y: 2 }] };
-    let bytes = write(&page).unwrap();
-    assert_eq!(read::<Page<'_, Point>>(&bytes).unwrap(), page);
-}
-
-/// A type that derives `WriteMsgpack` alone may carry the attributes its
-/// read twin takes; they were not registered and it did not compile.
-#[test]
-fn write_alone_takes_the_read_attributes() {
-    #[derive(WriteMsgpack)]
-    #[parso(deny_unknown)]
-    struct OnlyWritten {
-        #[parso(default)]
-        #[parso(alias = "n")]
-        name: String,
-    }
-    #[derive(Debug, PartialEq, ReadMsgpack)]
-    struct Back {
-        name: String,
-    }
-    let bytes = write(&OnlyWritten { name: "a".into() }).unwrap();
-    assert_eq!(read::<Back>(&bytes).unwrap(), Back { name: "a".into() });
 }
 
 #[derive(Debug, Clone, PartialEq, ReadMsgpack, WriteMsgpack)]

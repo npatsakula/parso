@@ -1,16 +1,9 @@
-//! The derives against the same types through the `bson` crate: a
-//! struct is a document of its fields by name, as `serde` has it, an
-//! enum a variant's name and what it holds, and each crate reads what
-//! the other wrote.
+//! What BSON's derive reads, refuses and writes, byte for byte; a record
+//! of every shape against the `bson` crate is parso-facade-check's
+//! tests/record.rs.
 
-use parso_bson::{read, write, Bson, Read, ReadBson, Value, Write, WriteBson};
-use proptest::prelude::*;
+use parso_bson::{read, write, Bson, Read, ReadBson, Value, WriteBson};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-
-fn cases() -> u32 {
-    std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(4096)
-}
 
 #[derive(Debug, Clone, PartialEq, ReadBson, WriteBson, Serialize, Deserialize)]
 struct Point {
@@ -23,90 +16,6 @@ enum Shape {
     Empty,
     Dot(Point),
     Line(Point, Point),
-    Rect { at: Point, w: u32, #[serde(skip_serializing_if = "Option::is_none")] h: Option<u32> },
-    Nested(Box<Shape>),
-}
-
-#[derive(Debug, Clone, PartialEq, ReadBson, WriteBson, Serialize, Deserialize)]
-#[parso(rename_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
-struct Record {
-    record_id: u64,
-    #[parso(name = "title")]
-    #[serde(rename = "title")]
-    name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    score: Option<f64>,
-    tags: Vec<String>,
-    shapes: Vec<Shape>,
-    by_name: BTreeMap<String, Point>,
-    pair: (u8, bool),
-    r#type: i8,
-}
-
-fn point() -> impl Strategy<Value = Point> {
-    (any::<i32>(), any::<i32>()).prop_map(|(x, y)| Point { x, y })
-}
-
-fn shape() -> impl Strategy<Value = Shape> {
-    let leaf = prop_oneof![
-        Just(Shape::Empty),
-        point().prop_map(Shape::Dot),
-        (point(), point()).prop_map(|(a, b)| Shape::Line(a, b)),
-        (point(), any::<u32>(), proptest::option::of(any::<u32>())).prop_map(|(at, w, h)| Shape::Rect { at, w, h }),
-    ];
-    leaf.prop_recursive(4, 8, 1, |inner| inner.prop_map(|s| Shape::Nested(Box::new(s))))
-}
-
-fn record() -> impl Strategy<Value = Record> {
-    (
-        0..=i64::MAX as u64,
-        ".{0,40}",
-        proptest::option::of(any::<f64>().prop_filter("NaN", |f| !f.is_nan())),
-        proptest::collection::vec(".{0,8}", 0..6),
-        proptest::collection::vec(shape(), 0..6),
-        proptest::collection::btree_map("[a-z é]{0,6}", point(), 0..6),
-        any::<(u8, bool)>(),
-        any::<i8>(),
-    )
-        .prop_map(|(record_id, name, score, tags, shapes, by_name, pair, r#type)| Record {
-            record_id,
-            name,
-            score,
-            tags,
-            shapes,
-            by_name,
-            pair,
-            r#type,
-        })
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
-
-    #[test]
-    fn a_struct_is_the_document_bson_writes(rec in record()) {
-        let ours = write(&rec).expect("writes");
-        prop_assert_eq!(&ours, &bson::serialize_to_vec(&rec).expect("writes"));
-        prop_assert_eq!(&read::<Record>(&ours).expect("reads"), &rec);
-        prop_assert_eq!(&bson::deserialize_from_slice::<Record>(&ours).expect("reads"), &rec);
-    }
-
-    /// Cut anywhere or hit anywhere, a record is read or refused and
-    /// nothing else; what is read is what `bson` reads.
-    #[test]
-    fn a_damaged_record_is_read_or_refused(rec in record(), at in any::<prop::sample::Index>(), byte in any::<u8>()) {
-        let mut bytes = write(&rec).expect("writes");
-        let at = at.index(bytes.len());
-        prop_assert!(read::<Record>(&bytes[..at]).is_err());
-        bytes[at] = byte;
-        if read::<Record>(&bytes).is_ok() {
-            prop_assert!(parso_bson::grammar::bson::parse(&bytes).is_ok(), "a record read out of what the grammar refuses: {:02x?}", bytes);
-        }
-        if let (Ok(ours), Ok(theirs)) = (read::<Record>(&bytes), bson::deserialize_from_slice::<Record>(&bytes)) {
-            prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
-        }
-    }
 }
 
 fn refusal<'i, T: Read<'i, Bson> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
@@ -296,34 +205,3 @@ fn variants_by_their_names() {
     assert_eq!(read::<Event>(&click).unwrap(), Event::ButtonPress { id: 9 });
 }
 
-/// A type with parameters of its own derives both.
-#[test]
-fn a_generic_type_derives() {
-    #[derive(Debug, PartialEq, ReadBson, WriteBson)]
-    struct Page<'a, T: Write<Bson> + Read<'a, Bson>> {
-        title: &'a str,
-        items: Vec<T>,
-    }
-    let page = Page { title: "t", items: vec![Point { x: 1, y: 2 }] };
-    let bytes = write(&page).unwrap();
-    assert_eq!(read::<Page<'_, Point>>(&bytes).unwrap(), page);
-}
-
-/// A type that derives `WriteBson` alone may carry the attributes its
-/// read twin takes; they were not registered and it did not compile.
-#[test]
-fn write_alone_takes_the_read_attributes() {
-    #[derive(WriteBson)]
-    #[parso(deny_unknown)]
-    struct OnlyWritten {
-        #[parso(default)]
-        #[parso(alias = "n")]
-        name: String,
-    }
-    #[derive(Debug, PartialEq, ReadBson)]
-    struct Back {
-        name: String,
-    }
-    let bytes = write(&OnlyWritten { name: "a".into() }).unwrap();
-    assert_eq!(read::<Back>(&bytes).unwrap(), Back { name: "a".into() });
-}
