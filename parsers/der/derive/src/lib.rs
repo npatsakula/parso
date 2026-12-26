@@ -11,7 +11,9 @@
 //! place of its own, which a choice and an `ANY` have not: an
 //! `IMPLICIT` one of those is refused where the type is read
 //! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
-//! tag on it is on the value it may hold.
+//! tag on it is on the value it may hold. A field's `#[parso(as = A)]`
+//! reads and writes it through the adapter `A`, a text one
+//! `as = Text<P>` a `UTF8String`.
 
 use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place, Spec, Value};
 use proc_macro::TokenStream;
@@ -50,9 +52,11 @@ const SPEC: Spec = Spec {
         OwnKey { key: "oid", places: &[Place::Variant], valued: true },
     ],
     // Of the shared namespace, `default` and `as` on a field: every
-    // other key, where it may stand, refused. `as` is read — the field
-    // still read and written as its own type until this derive emits
-    // the adapter's call, which needs the adapter's DER tags first.
+    // other key, where it may stand, refused. `as = A` reads and writes
+    // the field through `A`, the text adapters (`Text<P>` and what is
+    // composed of them) the ones with tags of their own here — the
+    // string tags `Got<Text<P>, T>` says; another shape says its own by
+    // implementing `At` for its `Got`.
     refuses: &[
         (
             &[Place::Container],
@@ -141,29 +145,44 @@ fn marks(said: &Keys) -> syn::Result<Marks> {
 
 /// The type a value of `ty` is read as, and what makes the value of it.
 /// `step` is what an error read under it has put in front of its path.
+/// `ty` is what the field's value is read as: its own type, or its
+/// adapter's `Got<A, T>` — one `Option` the read's own wrapper keeps —
+/// whose `.0` the read unwraps after the tag's own wrapper. `adapted`
+/// says which.
 fn read_of(
     krate: &TokenStream2,
     ty: &syn::Type,
     tagged: &Tagged,
     step: TokenStream2,
+    adapted: bool,
 ) -> TokenStream2 {
     let wrapped = |of: &syn::Type| match tagged {
         Tagged::Own => quote! { #of },
         Tagged::Explicit(n) => quote! { #krate::Explicit<#n, #of> },
         Tagged::Implicit(n) => quote_spanned! {of.span()=> #krate::Implicit<#n, #of> },
     };
+    // The adapter's `Got`, unwrapped last: one `.0` on the value, and
+    // in an `Option` field's `.map`, the tag's wrapper's `.0` before it.
+    let (own, unwrap) = match adapted {
+        false => (quote! {}, quote! {}),
+        true => (quote! { .0 }, quote! { .map(|got| got.0) }),
+    };
     match (tagged, inside(ty, "Option")) {
-        (Tagged::Own, _) => {
-            quote! { <#ty as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)? }
+        (Tagged::Own, option) => {
+            let unwrap = match option.is_some() {
+                true => unwrap,
+                false => own,
+            };
+            quote! { <#ty as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?#unwrap }
         }
         (_, Some(inner)) => {
             let wrapped = wrapped(inner);
-            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?.map(|tagged| tagged.0) }
+            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?.map(|tagged| tagged.0#own) }
         }
         _ => {
             // Spanned at the type, where a tag it cannot take is said.
             let wrapped = wrapped(ty);
-            quote_spanned! {ty.span()=> <#wrapped as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?.0 }
+            quote_spanned! {ty.span()=> <#wrapped as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?.0#own }
         }
     }
 }
@@ -176,25 +195,44 @@ fn at_of(krate: &TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream2 
     }
 }
 
-/// `value`, a reference, written under its tag.
+/// `value`, a reference, written under its tag: by the field's `as`
+/// adapter, `adapted` its `(A, T)` of what an `Option` field holds, its
+/// text a `UTF8String`.
 fn write_of(
     krate: &TokenStream2,
     value: TokenStream2,
     ty: &syn::Type,
     tagged: &Tagged,
+    adapted: Option<(&syn::Type, &syn::Type)>,
 ) -> TokenStream2 {
-    let one = |value: TokenStream2| match tagged {
-        Tagged::Own => quote! { #krate::Write::<#krate::Der>::write(#value, out)?; },
-        Tagged::Explicit(n) => quote! {
-            out.constructed(#krate::Tag::context(#n), |out| #krate::Write::<#krate::Der>::write(#value, out))?;
+    let one = |value: TokenStream2| match (tagged, adapted) {
+        // The value written by its adapter, under its own tag, one
+        // around it or one in place of it, as any other value is.
+        (tagged, Some((a, t))) => match tagged {
+            Tagged::Own => quote! { <#a as #krate::WriteAs<#krate::Der, #t>>::write_as(#value, out)?; },
+            Tagged::Explicit(n) => quote! {
+                out.constructed(#krate::Tag::context(#n), |out| <#a as #krate::WriteAs<#krate::Der, #t>>::write_as(#value, out))?;
+            },
+            Tagged::Implicit(n) => quote_spanned! {t.span()=>
+                out.implicit(#krate::Tag::context(#n));
+                <#a as #krate::WriteAs<#krate::Der, #t>>::write_as(#value, out)?;
+            },
         },
-        Tagged::Implicit(n) => quote! {
-            out.implicit(#krate::Tag::context(#n));
-            #krate::Write::<#krate::Der>::write(#value, out)?;
+        _ => match tagged {
+            Tagged::Own => quote! { #krate::Write::<#krate::Der>::write(#value, out)?; },
+            Tagged::Explicit(n) => quote! {
+                out.constructed(#krate::Tag::context(#n), |out| #krate::Write::<#krate::Der>::write(#value, out))?;
+            },
+            Tagged::Implicit(n) => quote! {
+                out.implicit(#krate::Tag::context(#n));
+                #krate::Write::<#krate::Der>::write(#value, out)?;
+            },
         },
     };
-    match (tagged, inside(ty, "Option").is_some()) {
-        (Tagged::Explicit(_) | Tagged::Implicit(_), true) => {
+    // An `Option` field written by a tag on it, or by an adapter of
+    // what it holds, is unwrapped first: a `None` writes nothing.
+    match (tagged, inside(ty, "Option").is_some(), adapted.is_some()) {
+        (Tagged::Explicit(_) | Tagged::Implicit(_), true, _) | (Tagged::Own, true, true) => {
             let held = one(quote! { held });
             quote! { if let ::core::option::Option::Some(held) = #value { #held } }
         }
@@ -244,8 +282,20 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 let default = f.default.as_ref();
                 let optional = f.optional();
                 let absent = default.is_some() || optional && !matches!(tagged, Tagged::Own);
+                // What the field's value is read as: its own type, or its
+                // adapter's `Got`, an `Option` field's of what it holds,
+                // the read's own wrapper keeping the `Option`
+                // (`Field::adapted`).
+                let adapted = f.adapted();
+                let read_ty = match adapted {
+                    Some((a, t)) => match optional {
+                        true => syn::parse_quote_spanned! {a.span()=> ::core::option::Option<#krate::Got<#a, #t>> },
+                        false => syn::parse_quote_spanned! {a.span()=> #krate::Got<#a, #t> },
+                    },
+                    None => field.ty.clone(),
+                };
                 tags.push((
-                    tags_of(krate, &field.ty, &tagged, absent, &life),
+                    tags_of(krate, &read_ty, &tagged, absent, &life),
                     field.ty.span(),
                 ));
                 if optional && default.is_some() {
@@ -264,13 +314,13 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                     None => quote! { e.in_index(#place) },
                 };
-                let read = read_of(krate, &field.ty, &tagged, step.clone());
+                let read = read_of(krate, &read_ty, &tagged, step.clone(), adapted.is_some());
                 match default {
                     None => reads.push(quote! { let #held = #read; }),
                     Some(default) => {
                         // Absent, it is the default; written, it is not it
                         // (X.690 §11.5), which DER leaves out.
-                        let (ty, at) = (&field.ty, at_of(krate, &field.ty, &tagged));
+                        let (ty, at) = (&field.ty, at_of(krate, &read_ty, &tagged));
                         reads.push(quote! {
                             let #held: #ty = if #at {
                                 let __at = cur.pos();
@@ -325,7 +375,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 let (ident, at, read) = (
                     &variant.ident,
                     at_of(krate, ty, &tagged),
-                    read_of(krate, ty, &tagged, quote! { e }),
+                    read_of(krate, ty, &tagged, quote! { e }, false),
                 );
                 arms.push(quote! {
                     if #at {
@@ -622,7 +672,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         quote! { &self.#index }
                     }
                 };
-                let write = write_of(krate, value.clone(), &field.ty, &tagged);
+                let write = write_of(krate, value.clone(), &field.ty, &tagged, f.adapted());
                 writes.push(match default {
                     None => write,
                     Some(default) => {
@@ -657,7 +707,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 };
                 let (ident, write) = (
                     &variant.ident,
-                    write_of(krate, quote! { held }, ty, &tagged),
+                    write_of(krate, quote! { held }, ty, &tagged, None),
                 );
                 arms.push(quote! { #name::#ident(held) => { #write } });
             }

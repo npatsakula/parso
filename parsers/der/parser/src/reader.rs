@@ -55,6 +55,14 @@ impl<'i> Reader<'i> {
         self.cur.pos()
     }
 
+    /// The input's bytes from `at` to the cursor: what a value read
+    /// since `at` stood on, as a text's place is taken.
+    #[doc(hidden)]
+    #[inline]
+    pub fn raw_since(&self, at: usize) -> &'i [u8] {
+        &self.cur.lexer().input()[at..self.pos()]
+    }
+
     /// Whether a value was asked for where the input had run out: see
     /// [`parso_core::read::Reader::ran_out`].
     pub fn ran_out(&self) -> bool {

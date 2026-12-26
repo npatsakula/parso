@@ -5,7 +5,7 @@
 
 use crate::grammar::{signed, unsigned, Class, Tag};
 use crate::{Der, Error, Reader};
-use parso_format::Read;
+use parso_format::{Got, Read, Text, TextAdapter, TextAt};
 use std::borrow::Cow;
 
 /// The tags a value of a type may stand under: one, several (a choice,
@@ -278,6 +278,18 @@ impl<'i> At<'i> for Cow<'i, str> {
     const FIRST: Tags = Tags::of(&TEXT);
 }
 
+// A text and where it stood: what a field's `as = Text<P>` reads, its
+// parse's error said at the byte of the input it is about.
+parso_format::text_at!(Der, Reader);
+
+/// A [`TextAt`](parso_format::TextAt) field is a text: the string
+/// tags, as a `&str` is.
+impl<'i> At<'i> for TextAt<'i> {
+    const FIRST: Tags = Tags::of(&TEXT);
+}
+
+impl OwnTag for TextAt<'_> {}
+
 impl OwnTag for bool {}
 impl OwnTag for () {}
 impl OwnTag for &str {}
@@ -285,6 +297,16 @@ impl OwnTag for String {}
 impl OwnTag for Cow<'_, str> {}
 impl<T: OwnTag> OwnTag for Box<T> {}
 impl<T> OwnTag for Vec<T> {}
+
+/// A `T` read by its adapter `Text<P>`: the string tags, what
+/// `as = Text<P>` is read as, `OPTIONAL` and under a tag as a text
+/// is. An adapter of another shape says its own by implementing this
+/// for its `Got`, which none has yet (C2's family).
+impl<'i, T, P: TextAdapter<T>> At<'i> for Got<Text<P>, T> {
+    const FIRST: Tags = Tags::of(&TEXT);
+}
+
+impl<T, P> OwnTag for Got<Text<P>, T> {}
 
 /// A `Box` is read as what it holds, by `parso_format`.
 impl<'i, T: At<'i>> At<'i> for Box<T> {

@@ -199,7 +199,7 @@ fn what_is_printed_reads_back_the_same() {
             }
         }
     }
-    assert_eq!(seen, 102, "the 106 expansions less the four templates");
+    assert_eq!(seen, 103, "the 106 expansions less the four templates");
 }
 
 /// What a parser's text is: the tokens, then the rules, a part in

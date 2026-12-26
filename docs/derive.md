@@ -109,10 +109,11 @@ in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
 string), `index` outside MessagePack, CBOR and a tagged JSON enum, `as` in
 XML and protobuf; say such a key in the namespace of the format that reads
 it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
-`deny_unknown` and its own keys; DER only `default` and `as` on a field —
-`as` there is accepted, its derive not yet reading through the adapter,
-so the field's own type is read and one with no `Read` of DER is a
-compile error; protobuf only `key` on a field. Any other shared key is
+`deny_unknown` and its own keys; DER only `default` and `as` on a field,
+`as` reading and writing the field through the adapter, a text one's
+value a `UTF8String` (read from a `PrintableString` and an `IA5String`
+too) and an adapter of another shape saying its tags by implementing
+DER's `At` for its `Got`; protobuf only `key` on a field. Any other shared key is
 refused by those three. In JSON, TOML and BSON, `key = n` is the key
 spelled as the digits of `n`.
 
