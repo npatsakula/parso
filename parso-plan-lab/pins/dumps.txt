@@ -1,10 +1,10 @@
-parso-json 8465 lines 629163 bytes 3d087edfa4146109
-parso-xml 4804 lines 491721 bytes a3f6ab269783b557
-parso-toml 31942 lines 2577383 bytes 703e28577c59457e
+parso-json 8397 lines 625011 bytes c21e1a32a39e687d
+parso-xml 4795 lines 491340 bytes 8a429ea935a28816
+parso-toml 31933 lines 2577002 bytes dca0069c23dd0bfe
 parso-msgpack 69 lines 13806 bytes 42f610c72390071d
 parso-cbor 95 lines 15769 bytes 0fd0df5c93c18dea
 parso-bson 78 lines 14303 bytes 152efd1576035ba9
 parso-der 20 lines 864 bytes 41d820497e96315a
 parso-protobuf 34 lines 2010 bytes e265348fcef3dc3a
 parso-http 29 lines 1164 bytes 630e81cb170d2fc8
-parso-nix 17355 lines 1575089 bytes 5e19659919fa33fb
+parso-nix 17346 lines 1574708 bytes 05007cf6d794adec

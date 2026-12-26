@@ -120,8 +120,10 @@ the raw mode.
 ## Engines and streaming
 
 `ModedLexer` runs on the derivative engine and is the reference.
-`ModedByteLexer` holds one `ByteLexer` per mode. `lexer!` emits `lexer()` and
-`stepper()` for them.
+`ModedByteLexer` holds one `ByteLexer` per mode. `lexer!` emits `lexer()` for
+the first and, where the second was, the constant `IR`, the lexer's
+`parso::ir::LexIr`: `IR.spans` reads a whole input and `IR.scan_step` a stream
+a piece at a time, the mode an argument and the stack the caller's.
 
 `lexer!` also emits `structural` and `structural_open`, the whole input as
 tokens in one pass, for every moded lexer. Each mode is planned by itself: one

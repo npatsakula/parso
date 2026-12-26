@@ -145,7 +145,8 @@ fn ir_static(lowered: &parso_dsl::lexer::Lowered, runtime: &TokenStream2) -> Tok
     quote! {
         /// This lexer's IR: its automaton with the way past a state
         /// where its row has one, what a lexer built while a program
-        /// runs is run by. Checked as the macro expanded.
+        /// runs is run by, and what reads a stream a piece at a time,
+        /// `scan_step`. Checked as the macro expanded.
         pub static IR: #runtime::ir::LexIr = #baked;
     }
 }
@@ -1796,31 +1797,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 })
             }
 
-            /// The streaming engine: the runtime byte lexer behind a
-            /// `OnceLock`, built once on FIRST STREAMING USE — the
-            /// windowed walk (`ByteLexer::scan_step`, whose exact
-            /// expected-set errors need the per-token tables only the
-            /// runtime engine carries) lives on it. The resident paths
-            /// ride the baked tables above and never touch this; the
-            /// handles don't carry it either — streaming consumers
-            /// borrow it from here.
-            #[allow(non_upper_case_globals)]
-            pub fn stepper() -> &'static #runtime::lex::ByteLexer {
-                static __PARSO_STEPPER: ::std::sync::OnceLock<
-                    #runtime::lex::ByteLexer,
-                > = ::std::sync::OnceLock::new();
-                __PARSO_STEPPER.get_or_init(|| {
-                    #runtime::lex::Lexer::new(
-                        #ws_out,
-                        #runtime_ws,
-                        ::std::vec![#(#runtime_regexes),*],
-                    )
-                    .expect("the checks validated this at expansion")
-                    .compile_bytes()
-                    .expect("automata compiled at compile time")
-                })
-            }
-
             /// The grammar-data channel: the facts snapshot (exact
             /// first-kind table, per-token byte DFAs) from the same
             /// description the emission and the checks consumed —
@@ -2197,7 +2173,7 @@ fn moded_structural_code(
 
         #(#fns)*
 
-        /// Scans the whole input, the tokens and verdict of [`stepper`]'s `lex_str`, as
+        /// Scans the whole input, the tokens and verdict of [`IR`]'s `spans`, as
         /// emitted code with each mode's own arms.
         pub fn structural(
             input: &str,
@@ -2420,19 +2396,6 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             }
 
             #structural_code
-
-            /// The byte engine, built once on first use.
-            #[allow(dead_code)]
-            pub fn stepper() -> &'static #runtime::modes::ModedByteLexer {
-                static LOCK: ::std::sync::OnceLock<
-                    #runtime::modes::ModedByteLexer,
-                > = ::std::sync::OnceLock::new();
-                LOCK.get_or_init(|| {
-                    lexer()
-                        .compile_bytes()
-                        .expect("a mode's automaton exceeded the state limit")
-                })
-            }
         }
     };
     if dumping() {

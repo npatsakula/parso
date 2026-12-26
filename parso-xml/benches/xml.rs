@@ -219,7 +219,7 @@ fn bench_xml(c: &mut Criterion) {
     // `structural` itself.
     group.bench_function("scan-tokens", |b| {
         b.iter(|| {
-            let engine = parso_xml::grammar::xmllex::stepper();
+            let engine = &parso_xml::grammar::xmllex::IR;
             parso_core::read::Batch::lexed_by(black_box(&text), engine).upcoming().count()
         })
     });

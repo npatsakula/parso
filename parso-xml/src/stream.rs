@@ -4,7 +4,7 @@
 //! borrow in the signature.
 //!
 //! The cursor owns no buffer and no byte of the document: tokens are
-//! `Step::Token` offsets from [`ModedByteLexer::scan_step`], events borrow
+//! `Step::Token` offsets from [`LexIr::scan_step`], events borrow
 //! the window the caller handed in (`'b`), and the only owned state
 //! is the open-element stack — names of elements still open, which
 //! may have started in an earlier window than the one that closes
@@ -18,7 +18,8 @@
 
 use crate::{Attr, Error, Event, Xml};
 use parso_core::lex::Step;
-use parso_core::modes::{ModeStack, ModedByteLexer};
+use parso_core::ir::LexIr;
+use parso_core::modes::ModeStack;
 use std::borrow::Cow;
 
 use crate::syntax::{self, st, Next, Place};
@@ -74,12 +75,11 @@ enum Halt {
 type PResult<T> = Result<T, Halt>;
 
 /// The streaming events pull cursor. Build via [`Xml::events_stream`].
-/// The engine is the emitted module's lazy `stepper()` (a `'static`
-/// `ModedByteLexer`, built on first streaming use) — the cursor borrows
-/// nothing from the handle.
+/// The engine is the emitted module's `IR`, a constant — the cursor
+/// borrows nothing from the handle.
 #[derive(Clone)]
 pub struct StreamEvents {
-    engine: &'static ModedByteLexer,
+    engine: &'static LexIr,
     /// The stream-absolute cursor (scan_step's).
     pos: u64,
     /// The mode the next token lexes in. A token's transition applies when it's taken,
@@ -103,7 +103,7 @@ impl Xml {
     /// the degenerate one-window case.
     pub fn events_stream(&self) -> StreamEvents {
         StreamEvents {
-            engine: crate::grammar::xmllex::stepper(),
+            engine: &crate::grammar::xmllex::IR,
             pos: 0,
             modes: ModeStack::new(),
             event_modes: ModeStack::new(),
@@ -278,7 +278,7 @@ impl StreamEvents {
     ) -> PResult<Tok> {
         let t = self.peek(window, base, last)?;
         self.pending = None;
-        self.modes.apply(self.engine.transition(t.kind)).map_err(|_| {
+        self.modes.apply(self.engine.then(t.kind)).map_err(|_| {
             Halt::Err(Error::syntax(t.start as usize, "closes nothing that is open"))
         })?;
         Ok(t)

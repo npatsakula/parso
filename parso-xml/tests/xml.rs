@@ -1181,7 +1181,7 @@ fn token_batches_agree_with_the_scanner() {
     docs.extend(crate::fixtures::FIXTURES.iter().copied());
     for d in &docs {
         let r = reference(d);
-        let scan = stream(Batch::lexed_by(d, xmllex::stepper()));
+        let scan = stream(Batch::lexed_by(d, &xmllex::IR));
         assert_eq!(scan, r, "the byte engine's tokens must equal the scanner's: {d}");
         if let Ok((scanned, _open)) = xmllex::structural_open(d) {
             let batch = stream(Batch::new(d, scanned.spans, scanned.kinds));

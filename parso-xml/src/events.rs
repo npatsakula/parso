@@ -99,7 +99,7 @@ pub struct Events<'a> {
 fn tokens(input: &str) -> Batch<'_> {
     match xmllex::structural_open(input) {
         Ok((scan, _open)) => Batch::new(input, scan.spans, scan.kinds),
-        Err(_) => Batch::lexed_by(input, xmllex::stepper()),
+        Err(_) => Batch::lexed_by(input, &xmllex::IR),
     }
 }
 

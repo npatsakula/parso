@@ -15,7 +15,7 @@
 //! didn't produce, for whoever asks for that token.
 
 use crate::lex::Step;
-use crate::modes::{ModeStack, ModedByteLexer, ModedLexError};
+use crate::modes::{ModeStack, ModedLexError};
 use crate::scanner::Scanner;
 use crate::source::{Kinds, ScanSource, Tok, TK_END};
 use crate::syntax::{Found, Lexing, SyntaxError};
@@ -318,20 +318,20 @@ impl<'i> Batch<'i> {
         Batch { input, spans, kinds, at: 0, failure }
     }
 
-    /// The tokens a moded lexer's byte engine gives one at a time, up
+    /// The tokens a moded lexer's IR gives one at a time, up
     /// to where it fails if it does. An input that ends inside a mode
     /// is not a failure here: the reader can say what was left open.
     ///
     /// The slow way to fill a batch, for an input the emitted scanner
     /// refused whole.
     #[cold]
-    pub fn lexed_by(input: &'i str, engine: &ModedByteLexer) -> Self {
+    pub fn lexed_by(input: &'i str, engine: &crate::ir::LexIr) -> Self {
         let (mut spans, mut kinds) = (Vec::new(), Vec::new());
         let (mut modes, mut pos) = (ModeStack::new(), 0u64);
         let failure = loop {
             match engine.scan_step(modes.current(), input.as_bytes(), 0, &mut pos, true) {
                 Step::Token { kind, start, end } => {
-                    if modes.apply(engine.transition(kind)).is_err() {
+                    if modes.apply(engine.then(kind)).is_err() {
                         break Some(ModedLexError::PopAtBase { offset: start as usize });
                     }
                     spans.push((start as u32, end as u32));

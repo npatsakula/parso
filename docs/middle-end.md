@@ -317,5 +317,8 @@ Two seams closed after `Scanner`/`TokSource`:
   proven by removal. Declined, named: a const-backed stepper over
   the baked `__PARSO_M_*` tables — `scan_step`'s exact expected-set
   errors need the per-token tables the emission doesn't carry, and a
-  second walker to serve consts would be a twin. Also declined: the
+  second walker to serve consts would be a twin. (2026-11-16: there is
+  no `stepper()` now. A lexer's expansion has `IR`, its
+  `parso::ir::LexIr` as a constant, and streaming is `IR.scan_step`,
+  the errors the whole input's.) Also declined: the
   escape-spec seam (pinned twice already — machinery, not proof).

@@ -26,8 +26,8 @@
 
 use std::borrow::Cow;
 
-use crate::bytes::{ByteDfa, ByteLexer, MergedByteDfa};
-use crate::lex::{ByteSet, Expected, LexError, Lexer};
+use crate::bytes::{ByteDfa, ByteLexer, MergedByteDfa, Step};
+use crate::lex::{ByteSet, Expected, LexError, Lexer, Spanned};
 use crate::modes::{ModeStack, ModedByteLexer, ModedLexError, ModedLexer, Transition};
 
 /// What the input is: text, where a character past ASCII is whole, or
@@ -673,6 +673,79 @@ impl LexIr {
             stack.apply(self.then[kind]).map_err(|_| ModedLexError::PopAtBase { offset: pos })?;
             sink(kind, pos, end);
             pos = end;
+        }
+    }
+
+    /// The tokens of text as spans, and how many modes it ends inside.
+    pub fn spans_open(&self, input: &str) -> Result<(Vec<Spanned>, usize), ModedLexError> {
+        let mut out = Vec::with_capacity(input.len() / 8 + 1);
+        let open = self.lex(input.as_bytes(), |kind, start, end| out.push(Spanned { kind, start, len: end - start }))?;
+        Ok((out, open))
+    }
+
+    /// The tokens of text as spans; an input that ends inside a mode is
+    /// an error.
+    pub fn spans(&self, input: &str) -> Result<Vec<Spanned>, ModedLexError> {
+        match self.spans_open(input)? {
+            (out, 0) => Ok(out),
+            (_, depth) => Err(ModedLexError::Unclosed { depth }),
+        }
+    }
+
+    /// One step over a piece of a stream the caller holds
+    /// (docs/streaming.md), in `mode`, which is the caller's to keep:
+    /// on [`Step::Token`] it applies [`LexIr::then`] of the kind to its
+    /// own stack, and at [`Step::Done`] sees that the stack is at its
+    /// base. `base` is where in the stream `chunk` starts, `pos` where
+    /// the lexer is, inside the chunk, and `last` that nothing comes
+    /// after the chunk.
+    ///
+    /// A token is given once no more input could make it longer: where
+    /// the automaton is alive at the end of a chunk that is not the
+    /// last, [`Step::NeedInput`] says from where to keep the bytes, to
+    /// be asked again with more. The automaton is trimmed, alive only
+    /// where a token can still be come to, so a token is not waited for
+    /// that cannot be, and an error is the error of the whole input.
+    pub fn scan_step(&self, mode: usize, chunk: &[u8], base: u64, pos: &mut u64, last: bool) -> Step {
+        debug_assert!(*pos >= base && (*pos - base) as usize <= chunk.len(), "the cursor must sit inside the chunk");
+        let mode = &self.modes[mode];
+        // A chunk may end inside a character: no way of whole characters.
+        let whole = self.alphabet == Alphabet::Raw;
+        let mut i = (*pos - base) as usize;
+        match &mode.gap {
+            None => {
+                while i < chunk.len() && mode.skips[chunk[i] as usize] {
+                    i += 1;
+                }
+            }
+            // Whitespace that may go on past the chunk is kept whole.
+            Some(gap) => loop {
+                let (live, skipped) = gap.token(chunk, i, whole);
+                if live && !last {
+                    *pos = base + i as u64;
+                    return Step::NeedInput { carry_from: *pos };
+                }
+                match skipped {
+                    Some((_, end)) => i = end,
+                    None => break,
+                }
+            },
+        }
+        *pos = base + i as u64;
+        if i == chunk.len() {
+            return if last { Step::Done } else { Step::NeedInput { carry_from: *pos } };
+        }
+        let (live, best) = mode.automaton.token(chunk, i, whole);
+        if live && !last {
+            return Step::NeedInput { carry_from: *pos };
+        }
+        match best {
+            Some((kind, end)) => {
+                let start = *pos;
+                *pos = base + end as u64;
+                Step::Token { kind: mode.first_kind as usize + kind, start, end: *pos }
+            }
+            None => Step::Stuck(LexError { offset: *pos as usize, ..mode.automaton.stuck(chunk, i) }),
         }
     }
 

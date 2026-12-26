@@ -5,6 +5,7 @@
 #![cfg(feature = "macros")]
 
 use parso::cfg::Tok;
+use parso::ir::LexIr;
 use parso::compat::{Bridge, Term};
 use parso::lex::{LexCtorError, Lexed, Lexer, Spanned, Step};
 use parso::modes::{
@@ -195,7 +196,7 @@ fn an_unclosed_comment_is_an_error_at_the_end() {
         Err(ModedLexError::Unclosed { depth: 1 })
     );
     assert_eq!(
-        comments::stepper().lex_str("a /* b /* c */"),
+        comments::IR.spans("a /* b /* c */"),
         Err(ModedLexError::Unclosed { depth: 1 })
     );
 }
@@ -207,7 +208,7 @@ fn a_pop_at_the_base_is_an_error_at_the_token() {
         Err(ModedLexError::PopAtBase { offset: 2 })
     );
     assert_eq!(
-        tpl::stepper().lex_str("x }"),
+        tpl::IR.spans("x }"),
         Err(ModedLexError::PopAtBase { offset: 2 })
     );
 }
@@ -225,7 +226,7 @@ fn modes_scope_their_tokens() {
 fn deep_nesting_costs_no_call_stack() {
     let depth = 200_000;
     let src = "/*".repeat(depth) + &"*/".repeat(depth);
-    let spans = comments::stepper().lex_str(&src).unwrap();
+    let spans = comments::IR.spans(&src).unwrap();
     assert_eq!(spans.len(), 2 * depth);
 }
 
@@ -387,11 +388,11 @@ fn malformed_tables_are_named() {
 
 fn same_as_the_byte_engine<E: std::fmt::Debug + PartialEq>(
     src: &str,
-    bytes: &ModedByteLexer,
+    bytes: &LexIr,
     scan: impl Fn(&str) -> Result<(Vec<(u32, u32)>, Vec<u8>), E>,
     wrap: impl Fn(E) -> ModedLexError,
 ) {
-    let reference = bytes.lex_str(src).map(|spans| {
+    let reference = bytes.spans(src).map(|spans| {
         (
             spans.iter().map(|s| (s.start as u32, (s.start + s.len) as u32)).collect::<Vec<_>>(),
             spans.iter().map(|s| s.kind as u8).collect::<Vec<_>>(),
@@ -403,13 +404,13 @@ fn same_as_the_byte_engine<E: std::fmt::Debug + PartialEq>(
 #[test]
 fn the_emitted_scan_matches_the_byte_engine() {
     for src in ["a /* b /* c */ d */ e", "/* open /* more */", "*/", "a", "", " ", "/", "a /* b *", "ü"] {
-        same_as_the_byte_engine(src, comments::stepper(), |s| comments::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(src, &comments::IR, |s| comments::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
     }
     for src in ["`a ${ { x } } b${`in ${y}`}$c`", "`", "`${", "}", "`a$", "{ { }"] {
-        same_as_the_byte_engine(src, tpl::stepper(), |s| tpl::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(src, &tpl::IR, |s| tpl::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
     }
     for src in ["<a> x 'y' > <b/>z<c>w</c>\n</a> !note <d/>", "<a", "<a>", "</a>", ">", "<a>é</a>", "<a/></", "<a></a> <"] {
-        same_as_the_byte_engine(src, markup::stepper(), |s| markup::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(src, &markup::IR, |s| markup::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
     }
 }
 
@@ -422,16 +423,16 @@ fn goto_moves_through_an_element_in_one_stack_slot() {
     assert!(texts(&tokens).contains(&" x 'y' > ".to_string()), "{tokens:?}");
     let printed: String = markup::lexer().print(&tokens).unwrap().into_iter().collect();
     assert_eq!(markup::lexer().lex(printed.chars()).unwrap(), tokens);
-    assert_eq!(markup::stepper().lex_str(src).unwrap(), markup::lexer().lex_spans(src.chars()).unwrap());
+    assert_eq!(markup::IR.spans(src).unwrap(), markup::lexer().lex_spans(src.chars()).unwrap());
     for size in 1..=src.len() {
-        assert_eq!(stream(markup::stepper(), src, size).unwrap(), markup::stepper().lex_str(src).unwrap());
+        assert_eq!(stream(&markup::IR, src, size).unwrap(), markup::IR.spans(src).unwrap());
     }
 
     // However many elements go by, the stack holds only what is open.
     let long = format!("<r>{}</r>", "<a>t</a>".repeat(10_000));
-    let (bytes, mut stack, mut most) = (markup::stepper(), ModeStack::new(), 0);
-    for s in bytes.lex_str(&long).unwrap() {
-        stack.apply(bytes.transition(s.kind)).unwrap();
+    let (bytes, mut stack, mut most) = (&markup::IR, ModeStack::new(), 0);
+    for s in bytes.spans(&long).unwrap() {
+        stack.apply(bytes.then(s.kind)).unwrap();
         most = most.max(stack.depth());
     }
     assert_eq!((most, stack.depth()), (2, 0));
@@ -627,7 +628,7 @@ fn input() -> impl Strategy<Value = String> {
 }
 
 /// Replays the input through `scan_step`, cut into chunks of `size`.
-fn stream(bytes: &ModedByteLexer, src: &str, size: usize) -> Result<Vec<Spanned>, ModedLexError> {
+fn stream(bytes: &LexIr, src: &str, size: usize) -> Result<Vec<Spanned>, ModedLexError> {
     let data = src.as_bytes();
     let mut stack = ModeStack::new();
     let mut out = Vec::new();
@@ -639,7 +640,7 @@ fn stream(bytes: &ModedByteLexer, src: &str, size: usize) -> Result<Vec<Spanned>
         match bytes.scan_step(stack.current(), &data[base..upto], base as u64, &mut pos, last) {
             Step::Token { kind, start, end } => {
                 stack
-                    .apply(bytes.transition(kind))
+                    .apply(bytes.then(kind))
                     .map_err(|_| ModedLexError::PopAtBase { offset: start as usize })?;
                 out.push(Spanned {
                     kind,
@@ -721,9 +722,12 @@ proptest! {
         let Some(bytes) = lexer.compile_bytes() else {
             return Ok(());
         };
+        // The IR's whole read is the byte engine's, and its stream its whole read.
+        let ir = LexIr::of_modes(&lexer).unwrap();
         let whole = bytes.lex_str(&s);
+        prop_assert_eq!(&ir.spans(&s), &whole);
         for size in 1..=s.len().max(1) {
-            match (stream(&bytes, &s, size), &whole) {
+            match (stream(&ir, &s, size), &whole) {
                 (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
                     prop_assert_eq!(a.offset, b.offset);
                 }
@@ -776,8 +780,10 @@ proptest! {
             }
             (a, b) => prop_assert_eq!(&a, b),
         }
+        let ir = LexIr::of_modes(&lexer).unwrap();
+        prop_assert_eq!(&ir.spans(&s), &whole);
         for size in 1..=s.len().max(1) {
-            match (stream(&bytes, &s, size), &whole) {
+            match (stream(&ir, &s, size), &whole) {
                 (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
                     prop_assert_eq!(a.offset, b.offset);
                 }
@@ -799,10 +805,10 @@ proptest! {
         ),
     ) {
         let src = parts.concat();
-        same_as_the_byte_engine(&src, markup::stepper(), |s| markup::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
-        same_as_the_byte_engine(&src, comments::stepper(), |s| comments::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
-        same_as_the_byte_engine(&src, tpl::stepper(), |s| tpl::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
-        same_as_the_byte_engine(&src, sh::stepper(), |s| sh::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, &markup::IR, |s| markup::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, &comments::IR, |s| comments::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, &tpl::IR, |s| tpl::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
+        same_as_the_byte_engine(&src, &sh::IR, |s| sh::structural(s).map(|t| (t.spans, t.kinds)), |e| e);
     }
 
     /// One mode with whitespace is a plain lexer: the same accept set.
@@ -818,13 +824,13 @@ proptest! {
 
 #[test]
 fn the_shapes_stream_identically_at_every_chunk_size() {
-    let cases: [(&ModedByteLexer, &str); 3] = [
-        (comments::stepper(), "a /* b /* c */ d */ e"),
-        (tpl::stepper(), "`a ${ { x } } b${`in ${y}`}$c`"),
-        (sh::stepper(), r#""a $(echo "b c" (d)) e""#),
+    let cases: [(&LexIr, &str); 3] = [
+        (&comments::IR, "a /* b /* c */ d */ e"),
+        (&tpl::IR, "`a ${ { x } } b${`in ${y}`}$c`"),
+        (&sh::IR, r#""a $(echo "b c" (d)) e""#),
     ];
     for (bytes, src) in cases {
-        let whole = bytes.lex_str(src).unwrap();
+        let whole = bytes.spans(src).unwrap();
         assert!(!kinds(&whole).is_empty());
         for size in 1..=src.len() {
             assert_eq!(stream(bytes, src, size).unwrap(), whole, "{src:?} at {size}");
@@ -836,7 +842,7 @@ fn the_shapes_stream_identically_at_every_chunk_size() {
 /// calls: the mode is an argument, and the stack is the caller's.
 #[test]
 fn the_step_is_pure_and_the_stack_is_the_callers() {
-    let bytes = tpl::stepper();
+    let bytes = &tpl::IR;
     for _ in 0..2 {
         assert!(matches!(
             bytes.scan_step(0, b"$", 0, &mut 0, true),
@@ -856,7 +862,6 @@ fn the_step_is_pure_and_the_stack_is_the_callers() {
 /// the lexer while the program runs, and lexes as the byte engine does.
 #[test]
 fn the_baked_ir_is_the_ir_of_the_lexer() {
-    use parso::ir::LexIr;
     assert_eq!(markup::IR, LexIr::of_modes(markup::lexer()).unwrap());
     assert_eq!(tpl::IR, LexIr::of_modes(tpl::lexer()).unwrap());
     assert_eq!(comments::IR, LexIr::of_modes(comments::lexer()).unwrap());
@@ -867,6 +872,6 @@ fn the_baked_ir_is_the_ir_of_the_lexer() {
     let src = "`a ${ { x } } b${`in ${y}`}$c`";
     let mut by_ir = Vec::new();
     let open = tpl::IR.lex_str(src, |kind, from, to| by_ir.push((kind, from, to))).unwrap();
-    let (spans, left) = tpl::stepper().lex_str_open(src).unwrap();
+    let (spans, left) = tpl::IR.spans_open(src).unwrap();
     assert_eq!((by_ir, open), (spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect(), left));
 }

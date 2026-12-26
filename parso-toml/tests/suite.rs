@@ -225,7 +225,7 @@ fn damage_is_read_alike_or_refused_alike() {
 #[test]
 fn the_emitted_scan_is_the_engines() {
     use parso_toml::grammar::tomllex;
-    let stepper = tomllex::stepper();
+    let stepper = &tomllex::IR;
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move || {
         seed ^= seed << 13;
@@ -249,7 +249,7 @@ fn the_emitted_scan_is_the_engines() {
                 continue;
             };
             count += 1;
-            match (tomllex::structural(input), stepper.lex_str(input)) {
+            match (tomllex::structural(input), stepper.spans(input)) {
                 (Ok(emitted), Ok(engine)) => {
                     let emitted: Vec<(usize, usize, usize)> =
                         emitted.kinds.iter().zip(&emitted.spans).map(|(&k, &(from, to))| (k as usize, from as usize, to as usize)).collect();
