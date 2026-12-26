@@ -319,7 +319,7 @@ impl<'h> StreamEvents<'h> {
                         )));
                     }
                     let quoted = wstr(window, base, q.start, q.end);
-                    let value = crate::attr_value(quoted, q.start as usize)
+                    let value = crate::events::attr_value(quoted, q.start as usize)
                         .map_err(Halt::Err)?;
                     attrs.push(Attr { name: aname, value });
                 }
@@ -401,7 +401,7 @@ impl<'h> StreamEvents<'h> {
                 if cur.kind == K_ENTITY {
                     let tok = wstr(window, base, cur.start, cur.end);
                     s.push(
-                        crate::expand_entity(tok, cur.start as usize)
+                        crate::events::expand_entity(tok, cur.start as usize)
                             .map_err(Halt::Err)?,
                     );
                 } else {

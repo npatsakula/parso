@@ -13,8 +13,55 @@
 //! grammatical JSON in the first place — nothing downstream re-checks
 //! them.
 
+pub use fused::{FusedCursor, FusedSource};
+use parso_core::cfg::Ast;
+use parso_core::cfg::Grammar;
+use parso_core::cfg::Tok;
+use parso_core::lex::LexError;
+use parso_core::lex::Lexer;
+use parso_core::lex::Spanned;
+use parso_macros::grammar;
+use parso_macros::lexer;
+pub use parso_macros::{ReadJson, WriteJson};
 use serde::Deserialize;
 use serde::Serialize;
+#[cfg(feature = "simd")]
+pub use simd_source::MaskSource;
+pub use typed::{
+    BatchSource, EOF_KIND, JsonSource, JsonTyped, ReadJson, StructuralSource, TokSource, WriteJson,
+    read, unescape_value, write,
+};
+pub use value::{NumText, Value};
+
+#[cfg(test)]
+mod error_tests;
+#[cfg(test)]
+mod escape_pins;
+#[cfg(test)]
+mod reference;
+#[cfg(test)]
+mod serializer_tests;
+
+mod fused;
+mod serde_de;
+mod serde_ser;
+#[cfg(feature = "simd")]
+mod simd_source;
+mod typed;
+
+/// The scanner's named kind ABI (u8), published for the derive's
+/// emitted comparisons — the literals are never baked.
+#[doc(hidden)]
+pub mod oracle;
+mod value;
+
+#[doc(hidden)]
+pub mod kinds {
+    pub use crate::jsontoken::{
+        K_Colon, K_Comma, K_False, K_LBrace, K_LBracket, K_Null, K_Num, K_RBrace, K_RBracket,
+        K_Str, K_True,
+    };
+}
 
 lexer! {
     JsonToken {
@@ -53,52 +100,9 @@ pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
 /// grammar: one validating pass, one `(start, end)` pair per token,
 /// kinds beside. The streaming path's scanner, published for
 /// benchmarking and direct use.
-pub fn scan_structural(
-    input: &str,
-) -> Result<jsontoken::Structural, LexError> {
+pub fn scan_structural(input: &str) -> Result<jsontoken::Structural, LexError> {
     jsontoken::structural(input)
 }
-
-use parso_macros::grammar;
-
-#[cfg(feature = "simd")]
-mod simd_source;
-mod fused;
-mod typed;
-mod serde_de;
-mod serde_ser;
-
-mod value;
-pub use value::{NumText, Value};
-#[cfg(feature = "simd")]
-pub use simd_source::MaskSource;
-pub use fused::{FusedCursor, FusedSource};
-pub use typed::{
-    read, write, unescape_value, BatchSource, JsonSource, JsonTyped,
-    ReadJson, StructuralSource, TokSource, WriteJson, EOF_KIND,
-};
-pub use parso_macros::{ReadJson, WriteJson};
-/// The scanner's named kind ABI (u8), published for the derive's
-/// emitted comparisons — the literals are never baked.
-#[doc(hidden)]
-pub mod oracle;
-
-#[doc(hidden)]
-pub mod kinds {
-    pub use crate::jsontoken::{
-        K_Colon, K_Comma, K_False, K_LBrace, K_LBracket,
-        K_Null, K_Num, K_RBrace, K_RBracket, K_Str, K_True,
-    };
-}
-
-use parso_macros::lexer;
-#[allow(unused_imports)]
-use parso_core::cfg::Ast;
-use parso_core::cfg::Grammar;
-use parso_core::cfg::Tok;
-use parso_core::lex::LexError;
-use parso_core::lex::Lexer;
-use parso_core::lex::Spanned;
 
 /// Constructs the JSON lexer — the DSL's own emission, built from
 /// the same parsed rules the six reversible-lexer construction checks
@@ -212,10 +216,7 @@ fn lr_error(
     spans: &[Spanned],
     pe: &parso_core::lr::ParseError<char, &'static str>,
 ) -> Error {
-    let offset = spans
-        .get(pe.pos)
-        .map(|s| s.start)
-        .unwrap_or(input.len());
+    let offset = spans.get(pe.pos).map(|s| s.start).unwrap_or(input.len());
     let found = spans
         .get(pe.pos)
         .map(|s| {
@@ -233,18 +234,15 @@ fn lr_error(
         parts.truncate(6);
         parts.push("...".to_string());
     }
-    let list = parts
-        .iter()
-        .enumerate()
-        .fold(String::new(), |acc, (i, p)| {
-            if i == 0 {
-                p.clone()
-            } else if i + 1 == parts.len() {
-                format!("{acc} or {p}")
-            } else {
-                format!("{acc}, {p}")
-            }
-        });
+    let list = parts.iter().enumerate().fold(String::new(), |acc, (i, p)| {
+        if i == 0 {
+            p.clone()
+        } else if i + 1 == parts.len() {
+            format!("{acc} or {p}")
+        } else {
+            format!("{acc}, {p}")
+        }
+    });
     Error::syntax(offset, format!("expected {list}, {found}"))
 }
 
@@ -283,12 +281,12 @@ impl Json {
     /// DSL's checks ran at expansion, the bridge proof holds for this
     /// build), so the default-depth handle is built once and lent.
     pub fn shared() -> &'static Json {
-        static SHARED: std::sync::OnceLock<Json> =
-            std::sync::OnceLock::new();
+        static SHARED: std::sync::OnceLock<Json> = std::sync::OnceLock::new();
         SHARED.get_or_init(|| {
-            Json::with_max_depth(DEFAULT_MAX_DEPTH)
-                .expect("construction is deterministic: \
-                         validated at expansion, bridge proved")
+            Json::with_max_depth(DEFAULT_MAX_DEPTH).expect(
+                "construction is deterministic: \
+                         validated at expansion, bridge proved",
+            )
         })
     }
 
@@ -311,9 +309,7 @@ impl Json {
             &json_grammar::TERMINALS,
             &json_grammar::TERMINAL_KINDS,
         )
-        .map_err(|e| {
-            Error::custom(format!("scanner↔parser bridge failed: {e}"))
-        })?;
+        .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &"value");
         Ok(Json {
             byte_lexer,
@@ -326,9 +322,7 @@ impl Json {
 
     /// The PROVED scanner↔parser bridge — kind→terminal lookup and
     /// the rule-derived print spellings, for consumers and tests.
-    pub fn bridge(
-        &self,
-    ) -> &parso_core::compat::Bridge<&'static str> {
+    pub fn bridge(&self) -> &parso_core::compat::Bridge<&'static str> {
         &self.bridge
     }
 
@@ -340,10 +334,7 @@ impl Json {
     ) -> Result<Ast<JsonTok<'a>, &'static str, &'static str>, Error> {
         // The byte-level lexer: spans and offsets are bytes, and it is
         // the fast path anyway.
-        let spans: Vec<Spanned> = self
-            .byte_lexer
-            .lex_str(input)
-            .map_err(Error::from_lex)?;
+        let spans: Vec<Spanned> = self.byte_lexer.lex_str(input).map_err(Error::from_lex)?;
         let tokens: Vec<Tok<char, JsonTok<'_>>> = self.map_tokens(input, &spans)?;
         let mut asts = match &self.lr {
             Some(lr) => match lr.parse(&convert, &tokens) {
@@ -364,8 +355,7 @@ impl Json {
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
         // The native DOM first (the pinned read tier — every byte
         // decision there), then the pure adapter (no JSON knowledge).
-        let mut cur = JsonTyped::new(StructuralSource::new(input)?)
-            .with_max_depth(self.max_depth);
+        let mut cur = JsonTyped::new(StructuralSource::new(input)?).with_max_depth(self.max_depth);
         let dom = cur.value::<crate::value::Value>()?;
         if !cur.peek_raw().is_end() {
             return Err(Error::syntax(
@@ -424,8 +414,14 @@ impl Json {
             let t = match jsontoken::kind_of(s.kind) {
                 K::Str => Tok::Payload(JsonTok::Str(text)),
                 K::Num => Tok::Payload(JsonTok::Num(text)),
-                K::LBrace | K::RBrace | K::LBracket | K::RBracket
-                | K::Comma | K::Colon | K::True | K::False
+                K::LBrace
+                | K::RBrace
+                | K::LBracket
+                | K::RBracket
+                | K::Comma
+                | K::Colon
+                | K::True
+                | K::False
                 | K::Null => match term {
                     Term::Exact(c) => Tok::Exact(*c),
                     Term::Payload(_) => {
@@ -434,7 +430,7 @@ impl Json {
                              bridge but carries a payload — the \
                              declarations drifted from the facade",
                             s.kind
-                        )))
+                        )));
                     }
                 },
             };
@@ -604,24 +600,16 @@ pub(crate) fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
                         let hi = hex4(&mut chars)?;
                         let code = if (0xD800..0xDC00).contains(&hi) {
                             // Surrogate pair: expect a low surrogate next.
-                            if !(chars.next() == Some('\\')
-                                && chars.next() == Some('u'))
-                            {
-                                return Err(Error::custom(
-                                    "lone leading surrogate in \\u escape",
-                                ));
+                            if !(chars.next() == Some('\\') && chars.next() == Some('u')) {
+                                return Err(Error::custom("lone leading surrogate in \\u escape"));
                             }
                             let lo = hex4(&mut chars)?;
                             if !(0xDC00..0xE000).contains(&lo) {
-                                return Err(Error::custom(
-                                    "invalid low surrogate in \\u escape",
-                                ));
+                                return Err(Error::custom("invalid low surrogate in \\u escape"));
                             }
                             0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
                         } else if (0xDC00..0xE000).contains(&hi) {
-                            return Err(Error::custom(
-                                "lone trailing surrogate in \\u escape",
-                            ));
+                            return Err(Error::custom("lone trailing surrogate in \\u escape"));
                         } else {
                             hi
                         };
@@ -688,8 +676,6 @@ fn escape_into(s: &str, out: &mut String) {
     STR_ESCAPE.escape_into(s, out, &JsonEscapeMap)
 }
 
-
-
 pub fn write_u64(out: &mut String, mut v: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
@@ -739,26 +725,3 @@ pub fn write_json_string(s: &str, out: &mut String) {
 /// (measured ~9% of typed to_string — one reserve up front beats
 /// growth).
 pub const RECORD_HINT: usize = 96;
-
-// ---------------------------------------------------------------------
-// Deserialization: the serde surface is a pure adapter over the
-// native `Value` (src/serde_de.rs) — `parse` materializes the DOM
-// through the pinned read tier, then translates. The streaming
-// hand-walker this replaced is retired: the JSON structure lives
-// once, in `Value`'s `ReadJson` impl.
-
-
-
-#[cfg(test)]
-mod escape_pins;
-#[cfg(test)]
-mod serializer_tests;
-#[cfg(test)]
-mod error_tests;
-#[cfg(test)]
-mod reference;
-
-
-
-
-
