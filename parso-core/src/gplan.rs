@@ -1,7 +1,7 @@
 //! The parse plan: what one token of lookahead decides in a grammar, and
 //! where it doesn't.
 //!
-//! The grammar twin of [`crate::facts`] and [`crate::planner`]. Tokens
+//! The grammar twin of [`crate::facts`]. Tokens
 //! get an analysis and a plan before any scanner is emitted; this is the
 //! same for rules. From the lowered grammar ([`crate::lr::lower`], shared
 //! with the LR(1) tables and the noncanonical test, so all three number

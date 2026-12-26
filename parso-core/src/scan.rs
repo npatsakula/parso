@@ -157,7 +157,7 @@ fn class_run_end_vec<S: Simd>(
 
 /// Index of the first byte at/after `from` outside `lo..=hi`, or
 /// `bytes.len()`: up to `HEAD` bytes singly, then a word at a time. How
-/// many is the caller's choice: see `planner::RunWalk`.
+/// many is the caller's choice.
 ///
 /// A byte is flagged if it is high, below `lo` (the subtraction wraps to
 /// a high byte) or above `hi` (the addition reaches one). Only a flagged
@@ -254,7 +254,7 @@ pub fn span_run_end<const HEAD: usize>(bytes: &[u8], from: usize, class: &[bool;
 /// breaks the fast path, ≤7 scalar bytes resolve it).
 ///
 /// `HEAD` SWAR words run inline, before the level load and the dispatch.
-/// How many is the caller's choice: see `planner::BodySkip`.
+/// How many is the caller's choice.
 #[inline]
 pub fn find_any_of<const HEAD: usize>(
     bytes: &[u8],

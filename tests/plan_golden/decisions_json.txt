@@ -1,6 +1,0 @@
-decisions:
-  body_skip head2
-  single_byte_arms merged [2 3 4 5 6 7]
-  staged_run 0 kind 1 class 0..9 bytes
-  staged_run 1 kind 1 class 0..9 head4
-  staged_run 2 kind 1 class 0..9 head4

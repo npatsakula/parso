@@ -788,6 +788,36 @@ impl ir_arms::Site for PlainSite<'_> {
     }
 }
 
+/// The kinds whose first byte leads from the start to a state that is
+/// passed by its needles and from which no other kind is come to: such a
+/// token's body and the bytes that stop it, by kind.
+fn body_exits(a: &parso_core::ir::Automaton) -> Vec<(usize, Vec<u8>)> {
+    let kinds_from = |from: usize| {
+        let (mut seen, mut queue, mut kinds) = (vec![false; a.states()], vec![from], std::collections::BTreeSet::new());
+        seen[from] = true;
+        while let Some(s) = queue.pop() {
+            kinds.extend(a.accepts(s));
+            for &to in a.row(s) {
+                let to = to as usize;
+                if to != 0 && !seen[to] {
+                    seen[to] = true;
+                    queue.push(to);
+                }
+            }
+        }
+        kinds
+    };
+    let mut found = std::collections::BTreeMap::new();
+    for &to in a.row(a.start()) {
+        let to = to as usize;
+        let Some(parso_core::ir::Way::Needles { needles, n, .. }) = (to != 0).then(|| a.way(to)).flatten() else { continue };
+        if let [kind] = kinds_from(to).into_iter().collect::<Vec<_>>()[..] {
+            found.insert(kind, needles[..n as usize].to_vec());
+        }
+    }
+    found.into_iter().collect()
+}
+
 #[proc_macro]
 pub fn lexer(input: TokenStream) -> TokenStream {
     lexer_tokens(input.into()).into()
@@ -841,9 +871,8 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // lowered expressions; and the kind ABI's cap, a kind being a byte
     // and 255 the none sentinel (FIRST_KIND/TK_END).
     // The checked lexer, built once: the construction checks run here,
-    // and the same instance feeds the merged-automaton emission and
-    // the verified planner (exact firsts from the canonical analysis).
-    let parso_dsl::lexer::Plain { ws_chars, regexes: lowered, checked } = match parsed.lowered.plain() {
+    // and the same instance feeds the facts the scanner statics read.
+    let parso_dsl::lexer::Plain { ws_chars, checked, .. } = match parsed.lowered.plain() {
         Ok(plain) => plain,
         Err(e) => return parsed.spans.error(&e).to_compile_error(),
     };
@@ -856,36 +885,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // runtime engine is not built at all; otherwise the runtime
     // fallback stays).
     let facts = parso_core::facts::TokenFacts::analyze(&checked);
-    // -----------------------------------------------------------------
-    // Planning: the middle-end's single entry, over the lowered
-    // regexes — one analysis, two modes, exact firsts from facts.
-    // `PARSO_DUMP=plan` prints the decisions (groups, arms, which gate
-    // declined what) so a lexer's plan can be read without expanding
-    // the module.
-    let ws_bytes: Vec<u8> =
-        ws_chars.iter().map(|c| *c as u32 as u8).collect();
-    let lex_plan = facts
-        .as_ref()
-        .and_then(|f| {
-            parso_core::planner::plan_over(
-                f,
-                &lowered,
-                &ws_bytes,
-                parso_core::planner::Mode::Lex,
-            )
-        })
-        // Byte analysis failed (state caps) — the syntactic view.
-        .or_else(|| {
-            parso_core::planner::plan(
-                &lowered,
-                &ws_bytes,
-                parso_core::planner::Mode::Lex,
-            )
-        })
-        .expect("the lex mode always plans");
-    let parso_core::planner::Planned::Groups(plan) = lex_plan else {
-        unreachable!("Mode::Lex plans groups")
-    };
 
     // -----------------------------------------------------------------
     // Emission.
@@ -1004,24 +1003,29 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         ),
     };
 
-    // The body-exit bytes of every delimited token — the escape tier's
-    // STRUCTURAL half (a lower bound for DFA-shaped bodies: empty here,
-    // the format extends). Writers join their policy bytes around these
-    // (parso_core::escape).
-    let escape_needle_decls: Vec<TokenStream2> = plan
-        .groups
-        .iter()
-        .flat_map(|group| &group.members)
-        .filter_map(|m| match m {
-            parso_core::shape::Member::Delimited { kind, d } => {
-                let (name, needles, n) = (format_ident!("ESCAPE_NEEDLES_{}", variants[*kind]), &d.needles, d.needles.len());
-                Some(quote! {
-                    #[doc(hidden)]
-                    #[allow(non_upper_case_globals)]
-                    pub const #name: [u8; #n] = [#(#needles),*];
-                })
+    // The bytes a delimited token's body stops at, the escape tier's
+    // STRUCTURAL half: writers join their policy bytes around these
+    // (parso_core::escape). Read off the IR: a token whose first byte
+    // leads to a state of its own passed by its needles, a string's body.
+    let escape_needle_decls: Vec<TokenStream2> = ir
+        .as_ref()
+        .map(|ir| match ir.mode(0).tables() {
+            parso_core::ir::Tables::Merged(a) => body_exits(a),
+            parso_core::ir::Tables::Apart(all) => all
+                .iter()
+                .enumerate()
+                .flat_map(|(kind, a)| body_exits(a).into_iter().map(move |(_, needles)| (kind, needles)))
+                .collect(),
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(kind, needles)| {
+            let (name, n) = (format_ident!("ESCAPE_NEEDLES_{}", variants[kind]), needles.len());
+            quote! {
+                #[doc(hidden)]
+                #[allow(non_upper_case_globals)]
+                pub const #name: [u8; #n] = [#(#needles),*];
             }
-            _ => None,
         })
         .collect();
 

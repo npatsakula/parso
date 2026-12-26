@@ -4078,3 +4078,9 @@ instructions, 13.08 to 15.38; but `ab.py 2aafd4b . --bin protobuf --column -1`:
 1.3%, `prost`'s rows inside theirs; instructions of `events.pb` 55.8 to 58.0, of
 `tree.pb` 68.2 to 71.8. The table made of the IR reads both as before to the hundredth
 of an instruction, so such headers are walked by it and DER's gain is given up.
+
+After it, the planner: `lexer!` read `parso_core::planner` only for a delimited token's
+`ESCAPE_NEEDLES`, and now reads them off the IR, the needles of the state a token's
+first byte leads to where no other kind is come to from there; every expansion is the
+same to the byte, so nothing is measured. `planner.rs`, 781 lines, is deleted with
+`tests/plan.rs`, `tests/d5.rs` and the plan goldens.

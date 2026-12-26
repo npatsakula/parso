@@ -9,9 +9,11 @@ XML's readers stand on `parso_core::read::Batch`, one lexed input under
 the cursor every format has; see docs/reader.md. And the arm emitter is
 gone: since November 2026 `lexer!` prints a scanner from the lexer's IR,
 its merged automaton a state a block (`parso-macros/src/ir_arms.rs`,
-docs/runtime.md), and reads the planner only for a delimited token's
-`ESCAPE_NEEDLES`. The planner and the shapes are in `parso-core` as
-they were, held by their own tests. The rest is as it was written.
+docs/runtime.md), and reads a delimited token's `ESCAPE_NEEDLES` off the
+same IR, the needles of the state its first byte leads to. The planner
+below, `planner.rs`, is deleted with its golden tests, nothing reading
+it; the shapes stay in `parso-core`, read by `compat` and `simd_bridge`.
+The rest is as it was written.
 
 The scanner/detector redesign round (2026-10-30/31), replacing three
 parallel scanner architectures and their hand-maintained semantic

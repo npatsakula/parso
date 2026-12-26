@@ -1,6 +1,5 @@
 //! A scanner printed from a mode's automaton: `parso_core::ir`'s rows
-//! and ways as Rust, which is what `lexer!` emits where it emitted the
-//! planner's shapes.
+//! and ways as Rust, which is what `lexer!` emits.
 //!
 //! A state is a block of code, entered with the byte that leads to it
 //! read: its way, where it has one, then a `match` of the next byte by

@@ -162,7 +162,6 @@ pub use parso_core::lex;
 pub use parso_core::lr;
 pub use parso_core::modes;
 pub use parso_core::nu;
-pub use parso_core::planner;
 pub use parso_core::re;
 pub use parso_core::read;
 pub mod record;

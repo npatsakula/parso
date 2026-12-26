@@ -1,11 +1,8 @@
 //! The three real grammars transcribed — json's eleven tokens, xml's
-//! thirteen (both families), sql's block strings — plus the planning
-//! helpers around them. Shared by the golden-plan tests and the D5
-//! verifier so the fixtures cannot drift apart between them.
+//! thirteen (both families), sql's block strings — and the lexer they make.
 #![allow(dead_code)]
 
 use parso::lex::Lexer;
-use parso::planner::{plan, plan_verified, Mode};
 use parso::re::Re;
 use std::ops::RangeInclusive;
 
@@ -188,21 +185,4 @@ pub fn checked(regexes: &[Re<char>], ws_chars: &[char]) -> Lexer<char> {
 
 pub fn ws_bytes(ws_chars: &[char]) -> Vec<u8> {
     ws_chars.iter().map(|c| *c as u32 as u8).collect()
-}
-
-/// Both modes' plans, verified route with syntactic fallback — the
-/// route the macro takes.
-pub fn dump(regexes: &[Re<char>], ws_chars: &[char]) -> String {
-    let lexer = checked(regexes, ws_chars);
-    let ws = ws_bytes(ws_chars);
-    let mut out = String::new();
-    for mode in [Mode::Lex, Mode::Structural] {
-        let p = plan_verified(&lexer, regexes, &ws, mode)
-            .or_else(|| plan(regexes, &ws, mode));
-        match p {
-            Some(p) => out.push_str(&p.dump()),
-            None => out.push_str(&format!("plan: {mode:?} declined\n")),
-        }
-    }
-    out
 }
