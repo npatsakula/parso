@@ -75,13 +75,19 @@ impl<'a> TokSource<'a, Error> for ScanTokSource<'a> {
 /// The token batch: lexed whole on the first pull, so construction
 /// stays infallible and lexing failures replay byte-exact from
 /// [`BatchSource::next_tok`] (the sticky protocol's idempotent
-/// `take_sticky`) instead of surfacing at construction.
+/// `take_sticky`) instead of surfacing at construction. Stored in the
+/// raw protocol's own format — parallel `(start, end)` pairs and
+/// kinds — so the raw fast path (`pairs`/`kinds`) indexes what is
+/// already there, no conversion.
 enum Batch {
     /// Not yet materialized.
     Pending,
     /// The batch lex failed; the error replays on every pull.
     Failed(Error),
-    Ready(Vec<Spanned>),
+    Ready {
+        spans: Vec<(u32, u32)>,
+        kinds: Vec<u8>,
+    },
 }
 
 /// The resident batch source: the emitted scanner (baked tables, zero
@@ -105,19 +111,26 @@ impl<'a> BatchSource<'a> {
     /// the document once and want the walk (or several walks) over
     /// the same spans.
     pub fn from_spans(input: &'a str, spans: Vec<Spanned>) -> Self {
-        BatchSource { input, batch: Batch::Ready(spans), i: 0 }
+        let batch = Batch::Ready {
+            kinds: spans.iter().map(|s| s.kind as u8).collect(),
+            spans: spans
+                .iter()
+                .map(|s| (s.start as u32, (s.start + s.len) as u32))
+                .collect(),
+        };
+        BatchSource { input, batch, i: 0 }
     }
 
     /// Lexes the batch on first use; afterwards a no-op check.
     fn materialize(&mut self) -> Result<(), Error> {
         if matches!(self.batch, Batch::Pending) {
-            self.batch = match emitted_spans(self.input) {
-                Ok(v) => Batch::Ready(v),
+            self.batch = match emitted_batch(self.input) {
+                Ok((spans, kinds)) => Batch::Ready { spans, kinds },
                 Err(e) => Batch::Failed(e),
             };
         }
         match &self.batch {
-            Batch::Ready(_) => Ok(()),
+            Batch::Ready { .. } => Ok(()),
             Batch::Failed(e) => Err(e.clone()),
             Batch::Pending => unreachable!("just materialized"),
         }
@@ -130,17 +143,14 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
             // the failed lex replays through the sticky channel
             return Tok { kind: TK_END, start: 0, len: 0 };
         }
-        let Batch::Ready(spans) = &self.batch else {
+        let Batch::Ready { spans, kinds } = &self.batch else {
             unreachable!("materialize checked")
         };
-        match spans.get(self.i).copied() {
-            Some(s) => {
+        match spans.get(self.i) {
+            Some(&(start, end)) => {
+                let kind = kinds[self.i];
                 self.i += 1;
-                Tok {
-                    kind: s.kind as u8,
-                    start: s.start as u32,
-                    len: s.len as u32,
-                }
+                Tok { kind, start, len: end - start }
             }
             None => Tok { kind: TK_END, start: 0, len: 0 },
         }
@@ -153,20 +163,29 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
     }
     fn offset(&self) -> usize {
         match &self.batch {
-            Batch::Ready(v) => {
-                v.get(self.i).map(|s| s.start).unwrap_or(self.input.len())
-            }
+            Batch::Ready { spans, .. } => spans
+                .get(self.i)
+                .map(|&(s, _)| s as usize)
+                .unwrap_or(self.input.len()),
             _ => 0,
         }
     }
     fn text(&self, span: Spanned) -> &str {
         &self.input[span.start..span.start + span.len]
     }
+    // The raw arrays (the batch fast path — the event cursor indexes
+    // these directly; empty until the first pull materializes).
     fn pairs(&self) -> &[(u32, u32)] {
-        &[]
+        match &self.batch {
+            Batch::Ready { spans, .. } => spans,
+            _ => &[],
+        }
     }
     fn kinds(&self) -> &[u8] {
-        &[]
+        match &self.batch {
+            Batch::Ready { kinds, .. } => kinds,
+            _ => &[],
+        }
     }
     fn input(&self) -> &'a str {
         self.input
@@ -180,17 +199,17 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
 }
 
 /// The batch producer: the emitted scanner (baked tables, zero
-/// construction), mapped to spans.
-fn emitted_spans(input: &str) -> Result<Vec<Spanned>, Error> {
+/// construction), in the raw protocol's own arrays.
+fn emitted_batch(input: &str) -> Result<(Vec<(u32, u32)>, Vec<u8>), Error> {
     crate::xmllex::lex(input)
         .map(|v| {
-            v.into_iter()
-                .map(|(k, r)| Spanned {
-                    kind: k.kind_index() as usize,
-                    start: r.start,
-                    len: r.end - r.start,
-                })
-                .collect()
+            let mut spans = Vec::with_capacity(v.len());
+            let mut kinds = Vec::with_capacity(v.len());
+            for (k, r) in v {
+                kinds.push(k.kind_index());
+                spans.push((r.start as u32, r.end as u32));
+            }
+            (spans, kinds)
         })
         .map_err(Error::from_lex)
 }

@@ -77,7 +77,13 @@ pub trait TokSource<'i, E> {
     fn frame_truncate(&mut self, _len: usize) {}
     fn offset(&self) -> usize;
     fn text(&self, span: Spanned) -> &str;
-    /// The raw protocol the lowering targets.
+    /// The raw protocol the lowering targets: when a source holds its
+    /// tokens as arrays it serves them here — PARALLEL and
+    /// equal-length, one `(start, end)` pair and one kind per token.
+    /// A consumer may index them directly (the batch fast path; json's
+    /// index-mode derives and xml's event cursor both do). Empty —
+    /// the pull tier's answer — means pull-only: `next_tok` is the
+    /// whole truth.
     fn pairs(&self) -> &[(u32, u32)];
     fn kinds(&self) -> &[u8];
     fn input(&self) -> &'i str;

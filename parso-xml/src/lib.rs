@@ -769,10 +769,21 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         }))
     }
 
-    /// Peeks the next unconsumed token, pulling it into the buffer if
-    /// needed — the lookahead primitive (does not consume).
+    /// Peeks the next unconsumed token — the lookahead primitive
+    /// (does not consume). Over a source that exposes its raw arrays
+    /// (the batch fast path) the peek is one index read; over a pull
+    /// tier it pulls into the buffer.
     fn peek(&mut self) -> Result<Option<Spanned>, Error> {
-        if self.pending.is_empty() {
+        if self.pending.front().is_none() {
+            let (pairs, kinds) = (self.src.pairs(), self.src.kinds());
+            if !kinds.is_empty() {
+                let i = self.src.index();
+                return Ok(pairs.get(i).map(|&(s, e)| Spanned {
+                    kind: kinds[i] as usize,
+                    start: s as usize,
+                    len: (e - s) as usize,
+                }));
+            }
             if let Some(s) = self.pull()? {
                 self.pending.push_back(s);
             }
@@ -780,15 +791,32 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         Ok(self.pending.front().copied())
     }
 
-    /// Consumes one buffered token (after a peek).
+    /// Consumes one peeked token: the buffered one (pull tiers), or
+    /// the raw-indexed one (the batch fast path — nothing was
+    /// buffered, the index bumps).
     fn consume(&mut self) {
-        self.pending.pop_front();
+        if self.pending.pop_front().is_none() {
+            self.src.set_index(self.src.index() + 1);
+        }
     }
 
     /// The next token, or `None` at end of input.
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
         if let Some(s) = self.pending.pop_front() {
             return Ok(Some(s));
+        }
+        let (pairs, kinds) = (self.src.pairs(), self.src.kinds());
+        if !kinds.is_empty() {
+            let i = self.src.index();
+            let t = pairs.get(i).map(|&(s, e)| Spanned {
+                kind: kinds[i] as usize,
+                start: s as usize,
+                len: (e - s) as usize,
+            });
+            if t.is_some() {
+                self.src.set_index(i + 1);
+            }
+            return Ok(t);
         }
         self.pull()
     }

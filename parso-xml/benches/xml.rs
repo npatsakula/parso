@@ -366,7 +366,7 @@ fn bench_xml(c: &mut Criterion) {
     // licensed pairs — the pure-structural marks only). The batch's
     // number is `lex-emitted` itself.
     group.bench_function("scan-tokens", |b| {
-        use parso_core::source::{ScanSource, TokSource};
+        use parso_core::source::ScanSource;
         b.iter(|| {
             let mut s = ScanSource::<parso_xml::xmllex::XmlLex>::new(
                 black_box(&text),
