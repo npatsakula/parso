@@ -1154,6 +1154,22 @@ pub trait Backend: Send + Sync {
     /// or past the table being a token no rule takes.
     fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined>;
 
+    /// Whether this backend can take advantage of a [`crate::walk_ir::WalkIr`].
+    fn wants_walk_ir(&self) -> bool {
+        false
+    }
+
+    /// The structured walk of `walk_ir`, falling back to `ir` by default.
+    fn walk_structured(
+        &self,
+        walk_ir: &crate::walk_ir::WalkIr,
+        ir: &ParseIr,
+        col_of: &[u32],
+    ) -> Result<Arc<dyn CompiledWalk>, Declined> {
+        let _ = walk_ir;
+        self.walk(ir, col_of)
+    }
+
     /// The scan of `ir` with the kinds `ignored` says left out, which
     /// may keep the IR, shared. A back end that has none of its own
     /// gives the interpreter's.

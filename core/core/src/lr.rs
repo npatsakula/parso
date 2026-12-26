@@ -11631,6 +11631,18 @@ where
     /// initial lookahead set `accept_cols`, preserving the grammar's original
     /// 1-based rule numbering, terminal columns, and nonterminal indices.
     pub(crate) fn subwalk_ir(&self, entry_nt: u32, accept_cols: &BTreeSet<u32>) -> Option<crate::ir_walk::ParseIr> {
+        self.subwalk_ir_without_units(entry_nt, accept_cols, |_| false)
+    }
+
+    /// Builds a minimal verified [`ParseIr`] rooted at `entry_nt` with
+    /// initial lookahead set `accept_cols`, optionally stripping unit rules
+    /// matching `unit` (via [`Lr::without_units`]) before lowering to `ParseIr`.
+    pub(crate) fn subwalk_ir_without_units(
+        &self,
+        entry_nt: u32,
+        accept_cols: &BTreeSet<u32>,
+        unit: impl Fn(Option<&Pr>) -> bool,
+    ) -> Option<crate::ir_walk::ParseIr> {
         let n_nts = self.node_of.len();
         if (entry_nt as usize) >= n_nts || accept_cols.is_empty() {
             return None;
@@ -11813,9 +11825,35 @@ where
             initial: 0,
         };
         sub_lr.merge(&cores);
+        let sub_lr = sub_lr.without_units(unit);
         let pir = crate::ir_walk::ParseIr::of(&sub_lr)?;
         pir.verify().ok()?;
         Some(pir)
+    }
+
+    /// Reconstructs a [`Lowered`] view of these LR tables' rules, terminals,
+    /// and FIRST/NULLABLE sets, matching the tables' 1-based rule numbering.
+    pub(crate) fn lowered_view(&self) -> Lowered<Ex, Pn, Pr> {
+        let n_nts = self.node_of.len();
+        let start = match self.rules.first().and_then(|r| r.syms.first()) {
+            Some(&LrSym::Nt(s)) => s,
+            _ => 0,
+        };
+        let (nullable, first) = nullable_first(&self.rules[1..], n_nts);
+        Lowered {
+            terms: self.terms.clone(),
+            rules: self.rules.clone(),
+            n_nts,
+            start,
+            eof_col: self.eof_col,
+            nullable,
+            first,
+        }
+    }
+
+    /// The nonterminal node labels in index order.
+    pub(crate) fn nodes(&self) -> &[Nd] {
+        &self.node_of
     }
 
     /// The tables with the reductions by unit rules taken out: a rule

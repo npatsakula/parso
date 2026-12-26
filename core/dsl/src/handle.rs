@@ -79,6 +79,7 @@ use parso_core::modes::ModedLexError;
 use parso_core::error::Error as SyntaxError;
 use parso_core::syntax::{Found, Lexing};
 use parso_core::tape::{Reduction, RuleShape, RuleSym};
+use parso_core::walk_ir::{NtKind, WalkIr};
 
 use std::borrow::Cow;
 
@@ -166,6 +167,25 @@ struct Built {
     /// The rules as its lossless tree reads them, by a tape's rule id.
     shapes: Vec<Shape>,
     nesting: Option<u32>,
+    nt_kinds: Vec<NtKind>,
+    walk_ir: std::sync::OnceLock<Option<WalkIr>>,
+}
+
+impl Built {
+    fn walk_ir(&self) -> Option<&WalkIr> {
+        self.walk_ir
+            .get_or_init(|| {
+                let plan = parso_core::gplan::ParsePlan::from_lr(&self.lr);
+                WalkIr::build_without_units(
+                    &plan,
+                    &self.lr,
+                    &self.nt_kinds,
+                    None,
+                    |prod| prod.is_some_and(|p| *p == NEXT_TIER),
+                )
+            })
+            .as_ref()
+    }
 }
 
 /// A production as the lossless tree sees it: the nonterminal as the
@@ -315,8 +335,16 @@ fn lexer_within(tokens: &Tokens, ir: Option<&LexIr>) -> Result<Lexed, Error> {
 
 /// The back end's walk of the tables, or the interpreter's and why
 /// where it declines.
-fn walk_of(ir: &ParseIr, cols: &[u32], backend: &dyn Backend) -> (Arc<dyn CompiledWalk>, Option<String>) {
-    match backend.walk(ir, cols) {
+fn walk_of(built: &Built, ir: &ParseIr, cols: &[u32], backend: &dyn Backend) -> (Arc<dyn CompiledWalk>, Option<String>) {
+    let res = if backend.wants_walk_ir() {
+        match built.walk_ir() {
+            Some(wir) => backend.walk_structured(wir, ir, cols),
+            None => backend.walk(ir, cols),
+        }
+    } else {
+        backend.walk(ir, cols)
+    };
+    match res {
         Ok(walk) => (walk, None),
         Err(why) => (Interp.walk(ir, cols).expect("the interpreter walks every IR"), Some(why.0)),
     }
@@ -402,7 +430,7 @@ impl Handle {
     /// back end.
     pub fn with_backend(&self, backend: Arc<dyn Backend>) -> Handle {
         let ir = ParseIr::of(&self.built.lr).expect("a handle's tables have their IR");
-        let (walk, no_walk) = walk_of(&ir, &self.built.cols, &*backend);
+        let (walk, no_walk) = walk_of(&self.built, &ir, &self.built.cols, &*backend);
         let (lexing, no_scan) = lexing_of(self.lexing.lexer(), &self.built.ignored, &*backend);
         Handle { built: self.built.clone(), lexing, walk, backend, declined: declined(no_walk, no_scan) }
     }
@@ -538,15 +566,37 @@ impl Handle {
             rules.push(Rule { name, label: prod.cloned(), syms: syms.clone(), sugar, level });
             shapes.push(Shape { node: nt.to_string(), prod: prod.cloned(), syms });
         }
+        let nt_kinds: Vec<NtKind> = (0..plan.nonterminals())
+            .map(|a| {
+                let (_, made) = lowered.origin(plan.node(Nt(a as u32)).as_str());
+                if matches!(made, Made::Tier) { NtKind::Tier } else { NtKind::Rule }
+            })
+            .collect();
         let Some(ir) = ParseIr::of(&lr) else {
             return Err(Error::new(grammar.pos, "the grammar's tables are past what a walk's cells hold"));
         };
-        let (walk, no_walk) = walk_of(&ir, &cols, &*backend);
-        let (lexing, no_scan) = lexing_of(lexer, &ignored, &*backend);
         let facts = lr.rule_facts(|name| parso_core::lr::said_rule(name));
         let words = grammar.token_labels.clone();
-        let built = Built { parser, tokens: tokens.clone(), names, spelled, ignored, lr, facts, cols, said, words, rules, shapes, nesting: grammar.nesting };
-        Ok(Handle { built: Arc::new(built), lexing, walk, backend, declined: declined(no_walk, no_scan) })
+        let built = Arc::new(Built {
+            parser,
+            tokens: tokens.clone(),
+            names,
+            spelled,
+            ignored,
+            lr,
+            facts,
+            cols,
+            said,
+            words,
+            rules,
+            shapes,
+            nesting: grammar.nesting,
+            nt_kinds,
+            walk_ir: std::sync::OnceLock::new(),
+        });
+        let (walk, no_walk) = walk_of(&built, &ir, &built.cols, &*backend);
+        let (lexing, no_scan) = lexing_of(lexer, &built.ignored, &*backend);
+        Ok(Handle { built, lexing, walk, backend, declined: declined(no_walk, no_scan) })
     }
 
     /// The tokens' names, a kind's at its number.

@@ -75,11 +75,13 @@ use parso_core::ir::{CompiledScan, LexIr};
 use parso_core::ir_walk::{Backend, Cell, CompiledWalk, Declined, Interp, Landing, ParseIr};
 use parso_core::lr::{Col, Nt, RuleId};
 use parso_core::tape::Reduction;
+use parso_core::walk_ir::{SccKind, WalkIr};
 use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex};
 
 mod scan;
+mod walk_ir;
 
 // The code writes a reduction where Rust reads one.
 const _: () = assert!(
@@ -124,27 +126,27 @@ const END: i32 = offset_of!(Frame, end) as i32;
 type Code = unsafe extern "C" fn(*mut Frame) -> i64;
 
 /// Taken, to the end of input.
-const DONE: i64 = 0;
+pub(crate) const DONE: i64 = 0;
 /// A step wants room the stack or the tape has not: nothing of it is
 /// done, and the walk is gone on with from it.
-const STACK_FULL: i64 = 1;
-const TAPE_FULL: i64 = 2;
+pub(crate) const STACK_FULL: i64 = 1;
+pub(crate) const TAPE_FULL: i64 = 2;
 /// The token at `pos` refused.
-const REFUSED: i64 = 3;
+pub(crate) const REFUSED: i64 = 3;
 /// The stack had fewer states than a rule takes off: the tables are no
 /// tables of a grammar. Not met of an IR that holds, which every IR
 /// compiled is: a panic.
-const BROKEN: i64 = 4;
+pub(crate) const BROKEN: i64 = 4;
 /// Every kind taken and no end after them.
 const MORE: i64 = 5;
 
 /// A state has at most this many tokens it takes for them to be asked
 /// one by one; with more it jumps by a table.
-const CHAIN: usize = 3;
+pub(crate) const CHAIN: usize = 3;
 
 /// What stands past a buffer in the checked mode.
-const CANARY: u32 = 0xC0DE_CAFE;
-const CANARIES: usize = 8;
+pub(crate) const CANARY: u32 = 0xC0DE_CAFE;
+pub(crate) const CANARIES: usize = 8;
 
 /// The back end. `Cranelift::new()` for use; [`Cranelift::checked`] to
 /// hold it to the interpreter as it runs.
@@ -189,13 +191,33 @@ impl Backend for Cranelift {
         Ok(Arc::new(Compiled { code, _memory: module, initial: ir.initial() as u32, reference }))
     }
 
+    fn wants_walk_ir(&self) -> bool {
+        true
+    }
+
+    fn walk_structured(
+        &self,
+        walk_ir: &WalkIr,
+        ir: &ParseIr,
+        col_of: &[u32],
+    ) -> Result<Arc<dyn CompiledWalk>, Declined> {
+        gate(|| {
+            walk_ir.verify()?;
+            ir.verify()
+        })?;
+        if walk_ir.nts[walk_ir.start as usize].scc_kind == SccKind::LrSubwalk {
+            return self.walk(ir, col_of);
+        }
+        walk_ir::walk_structured(walk_ir, ir, col_of, self.checked)
+    }
+
     fn scan(&self, ir: &Arc<LexIr>, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
         scan::scan(ir, ignored, self.checked)
     }
 }
 
 /// The memory code is in, freed with what holds it.
-struct Memory(Mutex<Option<JITModule>>);
+pub(crate) struct Memory(Mutex<Option<JITModule>>);
 
 impl Memory {
     fn new(module: JITModule) -> Memory {
@@ -216,7 +238,7 @@ impl Drop for Memory {
 }
 
 /// A module to compile into, for this machine.
-fn module(verify: bool) -> Result<JITModule, String> {
+pub(crate) fn module(verify: bool) -> Result<JITModule, String> {
     let mut flags = settings::builder();
     for (name, value) in [
         ("opt_level", "speed"),
@@ -239,7 +261,7 @@ fn module(verify: bool) -> Result<JITModule, String> {
 /// The function compiled into the module and made code: where it is.
 /// With `PARSO_JIT_DUMP` a file's name, its size and Cranelift's
 /// listing of it are added to the file.
-fn define(module: &mut JITModule, id: cranelift_module::FuncId, ctx: &mut cranelift_codegen::Context, what: &str) -> Result<*const u8, String> {
+pub(crate) fn define(module: &mut JITModule, id: cranelift_module::FuncId, ctx: &mut cranelift_codegen::Context, what: &str) -> Result<*const u8, String> {
     let dump = std::env::var_os("PARSO_JIT_DUMP");
     ctx.set_disasm(dump.is_some());
     module.define_function(id, ctx).map_err(|e| format!("{e:?}"))?;
@@ -258,16 +280,16 @@ fn define(module: &mut JITModule, id: cranelift_module::FuncId, ctx: &mut cranel
 /// vector's room after what it has, and in the checked mode `CANARIES`
 /// words past each, held to what they were after the call.
 #[derive(Clone, Copy)]
-struct Guard(usize);
+pub(crate) struct Guard(pub(crate) usize);
 
 impl Guard {
-    fn of(checked: bool) -> Guard {
+    pub(crate) fn of(checked: bool) -> Guard {
         Guard(if checked { CANARIES } else { 0 })
     }
 
     /// Where the code writes a vector's items from `from`, `written` of
     /// them there already: `room` reserved from `from`, the canaries past.
-    fn open<T: Copy>(self, v: &mut Vec<T>, written: usize, room: usize, canary: T) -> *mut T {
+    pub(crate) fn open<T: Copy>(self, v: &mut Vec<T>, written: usize, room: usize, canary: T) -> *mut T {
         v.reserve(room - written + self.0);
         let spare = v.spare_capacity_mut();
         for slot in &mut spare[room - written..room - written + self.0] {
@@ -283,7 +305,7 @@ impl Guard {
     /// `at` is what [`Guard::open`] gave of `v` with this `room`, `v` not
     /// touched since, and the code wrote each item from where it was
     /// opened to `count`, whole and below `room`.
-    unsafe fn close<T: Copy + PartialEq>(self, v: &mut Vec<T>, at: *mut T, from: usize, count: usize, room: usize, canary: T, what: &str) {
+    pub(crate) unsafe fn close<T: Copy + PartialEq>(self, v: &mut Vec<T>, at: *mut T, from: usize, count: usize, room: usize, canary: T, what: &str) {
         // SAFETY: the words past the room were written by `open` and are
         // inside what it reserved; the items to `count` were written by
         // the code, the caller says, below the room reserved.
@@ -294,13 +316,13 @@ impl Guard {
     }
 
     /// A stack's room, the canaries past it.
-    fn open_stack(self, stack: &mut Vec<u32>) -> usize {
+    pub(crate) fn open_stack(self, stack: &mut Vec<u32>) -> usize {
         let room = stack.len();
         stack.resize(room + self.0, CANARY);
         room
     }
 
-    fn close_stack(self, stack: &mut Vec<u32>, room: usize, what: &str) {
+    pub(crate) fn close_stack(self, stack: &mut Vec<u32>, room: usize, what: &str) {
         assert!(stack[room..].iter().all(|word| *word == CANARY), "the compiled {what} wrote past its stack");
         stack.truncate(room);
     }

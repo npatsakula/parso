@@ -219,15 +219,37 @@ fn rows(name: &str, lexer: &Lexer, handle: &Handle, emitted: &dyn Fn(&str) -> us
 /// A handle's `parse` by its parts: the tokens, the walk of the tables
 /// over them, and the rest, which is the fold to the tree; beside the
 /// emitted scanner and the emitted walk.
+struct LegacyCranelift(parso_jit_cranelift::Cranelift);
+
+impl parso_core::ir_walk::Backend for LegacyCranelift {
+    fn walk(&self, ir: &parso_core::ir_walk::ParseIr, col_of: &[u32]) -> Result<std::sync::Arc<dyn parso_core::ir_walk::CompiledWalk>, parso_core::ir_walk::Declined> {
+        self.0.walk(ir, col_of)
+    }
+
+    fn scan(&self, ir: &std::sync::Arc<parso_core::ir::LexIr>, ignored: &[bool]) -> Result<std::sync::Arc<dyn parso_core::ir::CompiledScan>, parso_core::ir_walk::Declined> {
+        self.0.scan(ir, ignored)
+    }
+}
+
 fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs: &[(String, Vec<&str>)], passes: usize, mode: u8) {
-    // The same handle walked by code: the Cranelift back end.
+    // The same handle walked by code: the Cranelift back end (WalkIr) and
+    // legacy ParseIr table walk for apples-to-apples comparison.
+    let started_lr = std::time::Instant::now();
+    let by_lr = handle.with_backend(std::sync::Arc::new(LegacyCranelift(parso_jit_cranelift::Cranelift::new())));
+    let lr_ms = started_lr.elapsed().as_secs_f64() * 1e3;
     let started = std::time::Instant::now();
     let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
-    println!("\n{name}: {} kinds, the scan and the walk compiled in {:.1} ms{}", handle.kinds().len(), started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    println!(
+        "\n{name}: {} kinds, compiled in {:.1} ms (WalkIr) vs {:.1} ms (ParseIr){}",
+        handle.kinds().len(),
+        started.elapsed().as_secs_f64() * 1e3,
+        lr_ms,
+        by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})"))
+    );
     if std::env::var_os("LAB_COMPILE").is_some() {
         return;
     }
-    println!("{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "jit lex", "walk", "jit walk", "fold", "parse", "jit all", "emit lex", "emit all", "tok/byte", "red/tok");
+    println!("{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "jit lex", "walk", "lr walk", "wir walk", "fold", "parse", "jit all", "emit lex", "emit all", "tok/byte", "red/tok");
     for (doc, docs) in docs {
         let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
         // The documents come in their order, pass after pass.
@@ -241,6 +263,12 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
             assert!(std::ptr::eq(docs[(next.get() - 1) % docs.len()], doc), "the documents in their order");
             let mut tape = Vec::new();
             handle.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+        });
+        let lr_walk = figure(&|_| {
+            let scan = &scans[next.get() % scans.len()];
+            next.set(next.get() + 1);
+            let mut tape = Vec::new();
+            by_lr.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
         });
         let jit_walk = figure(&|_| {
             let scan = &scans[next.get() % scans.len()];
@@ -257,7 +285,7 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
             let mut tape = Vec::new();
             handle.parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
         }).sum();
-        println!("{doc:24} {lex:8.2} {jit_lex:8.2} {walk:8.2} {jit_walk:8.2} {:8.2} {parse:8.2} {jit_parse:8.2} {:8.2} {:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]), tokens as f64 / bytes as f64, reductions as f64 / tokens.max(1) as f64);
+        println!("{doc:24} {lex:8.2} {jit_lex:8.2} {walk:8.2} {lr_walk:8.2} {jit_walk:8.2} {:8.2} {parse:8.2} {jit_parse:8.2} {:8.2} {:8.2} {:8.2} {:8.2}", if mode == 1 { 0.0 } else { parse - lex - walk }, figure(emitted[0]), figure(emitted[1]), tokens as f64 / bytes as f64, reductions as f64 / tokens.max(1) as f64);
     }
 }
 
@@ -407,7 +435,11 @@ fn main() {
         let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
         let docs = files("xml", &[".xml", ".svg", ".plist", ".fodt"]);
         if probes { rows("xml", &lexer, &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode); }
-        scans("xml", &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
+        parts("xml", &handle, [&|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &|doc| {
+            let scan = xmllex::structural(doc).unwrap();
+            let mut tape = Vec::new();
+            xml_grammar::parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+        }], &each(&docs), passes, mode);
     }
     {
         use parso_nix::grammar::nix::{self, token};

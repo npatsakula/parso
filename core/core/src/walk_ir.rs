@@ -1121,6 +1121,25 @@ impl WalkIr {
         Pr: Ord + Clone,
         Nd: Ord + Clone,
     {
+        Self::build_without_units(plan, lr, nt_kinds, commits, |_| false)
+    }
+
+    /// Builds a [`WalkIr`] from a [`ParsePlan`] and [`Lr`] tables sharing the
+    /// same 1-based rule numbering, applying `unit` stripping (matching
+    /// [`Lr::without_units`]) to any synthesized [`SccKind::LrSubwalk`] tables.
+    pub fn build_without_units<Ex, Pn, N, Pr, Nd>(
+        plan: &ParsePlan<Ex, Pn, N, Pr>,
+        lr: &Lr<Ex, Pn, Pr, Nd>,
+        nt_kinds: &[NtKind],
+        commits: Option<&[bool]>,
+        unit: impl Fn(Option<&Pr>) -> bool,
+    ) -> Option<Self>
+    where
+        Ex: Ord + Clone,
+        Pn: Ord + Clone,
+        Pr: Ord + Clone,
+        Nd: Ord + Clone,
+    {
         let n_nts = plan.nonterminals().len();
         let n_rules = plan.rules();
         if n_nts == 0 || n_rules == 0 || lr.plan().rules() != n_rules || nt_kinds.len() != n_nts {
@@ -1307,7 +1326,7 @@ impl WalkIr {
         let mut subwalks: Vec<ParseIr> = Vec::with_capacity(subwalk_entries.len());
         for entry_nt in subwalk_entries {
             let accept_set = &ext_follow[entry_nt as usize];
-            let pir = lr.subwalk_ir(entry_nt, accept_set)?;
+            let pir = lr.subwalk_ir_without_units(entry_nt, accept_set, &unit)?;
             let first_mask = mask_pool.intern(&first[entry_nt as usize]);
             let accept_mask = mask_pool.intern(accept_set);
             let sw_id = subwalk_metas.len() as u32;

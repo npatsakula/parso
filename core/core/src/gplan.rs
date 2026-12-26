@@ -94,6 +94,20 @@ impl<Ex, Pn, Nt, Pr> ParsePlan<Ex, Pn, Nt, Pr>
 where
     Ex: Ord + Clone,
     Pn: Ord + Clone,
+    Pr: Ord + Clone,
+    Nt: Ord + Clone,
+{
+    /// Builds a [`ParsePlan`] directly from compiled [`Lr`] tables, sharing
+    /// the tables' exact 1-based rule and nonterminal numbering.
+    pub fn from_lr(lr: &crate::lr::Lr<Ex, Pn, Pr, Nt>) -> ParsePlan<Ex, Pn, Nt, Pr> {
+        ParsePlan::new(lr.lowered_view(), lr.nodes().to_vec())
+    }
+}
+
+impl<Ex, Pn, Nt, Pr> ParsePlan<Ex, Pn, Nt, Pr>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
 {
     fn new(lowered: Lowered<Ex, Pn, Pr>, nts: Vec<Nt>) -> Self {
         let start = lowered.start;
