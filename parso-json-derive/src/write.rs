@@ -152,27 +152,6 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
             };
         }
     };
-    // Tuples: `[a, b, …]` positionally (`val` is a reference
-    // expression; each element is borrowed out of it).
-    if let syn::Type::Tuple(tt) = ty {
-        let mut parts: Vec<TokenStream2> = Vec::new();
-        for (k, elem_ty) in tt.elems.iter().enumerate() {
-            if k > 0 {
-                parts.push(quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma); });
-            }
-            let ek = syn::Index::from(k);
-            parts.push(write_expr(
-                quote! { &((#val).#ek) },
-                elem_ty,
-            ));
-        }
-        let elems = quote! { #(#parts)* };
-        return quote! {{
-            #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::LBracket);
-            #elems
-            #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::RBracket);
-        }};
-    }
     let seg = path.path.segments.last().expect("non-empty path").clone();
     let id = seg.ident.to_string();
     // `val` is always a REFERENCE expression (a field place
@@ -198,17 +177,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
             #KRATE::__private::write_json_string(#val, out);
         }},
         "Option" => {
-            let inner = match &seg.arguments {
-                syn::PathArguments::AngleBracketed(args)
-                    if args.args.len() == 1 =>
-                {
-                    match args.args.first() {
-                        Some(syn::GenericArgument::Type(t)) => t,
-                        _ => unreachable!("Option's argument"),
-                    }
-                }
-                _ => unreachable!("Option with one argument"),
-            };
+            let inner = model::inside(ty, "Option").expect("one argument");
             let some = write_expr(quote! { v }, inner);
             quote! {{
                 match #val {
@@ -220,17 +189,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
             }}
         }
         "Vec" => {
-            let inner = match &seg.arguments {
-                syn::PathArguments::AngleBracketed(args)
-                    if args.args.len() == 1 =>
-                {
-                    match args.args.first() {
-                        Some(syn::GenericArgument::Type(t)) => t,
-                        _ => unreachable!("Vec's argument"),
-                    }
-                }
-                _ => unreachable!("Vec with one argument"),
-            };
+            let inner = model::inside(ty, "Vec").expect("one argument");
             let elem = write_expr(quote! { v }, inner);
             quote! {{
                 out.reserve(#KRATE::__private::room(&(#val)[..]));

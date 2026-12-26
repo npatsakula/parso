@@ -903,18 +903,6 @@ enum Shape {
 
 const SHAPE_INF: u32 = u32::MAX;
 
-fn shape_arg(seg: &syn::PathSegment) -> Option<&syn::Type> {
-    match &seg.arguments {
-        syn::PathArguments::AngleBracketed(a) if a.args.len() == 1 => {
-            match a.args.first() {
-                Some(syn::GenericArgument::Type(t)) => Some(t),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 impl Shape {
     fn read(ty: &syn::Type) -> Shape {
         Self::walk(ty, false)
@@ -950,18 +938,18 @@ impl Shape {
             },
             "bool" => Shape::Bool,
             "String" | "Cow" => Shape::Str,
-            "Box" => match shape_arg(seg) {
+            "Box" => match model::inside(ty, "Box") {
                 Some(inner) => Self::walk(inner, writing),
                 None => Shape::Unknown,
             },
-            "Option" => match shape_arg(seg) {
+            "Option" => match model::inside(ty, "Option") {
                 Some(inner) => Shape::Opt(Box::new(Self::walk(
                     inner,
                     writing,
                 ))),
                 None => Shape::Unknown,
             },
-            "Vec" => match shape_arg(seg) {
+            "Vec" => match model::inside(ty, "Vec") {
                 Some(inner) => Shape::Arr {
                     elem: Box::new(Self::walk(inner, writing)),
                     min: 0,
@@ -1550,18 +1538,6 @@ fn tagged_body(
 
 // ---- the value expression: pulls a token, converts -----------
 
-fn generic_arg(seg: &syn::PathSegment) -> &syn::Type {
-    match &seg.arguments {
-        syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
-            match args.args.first() {
-                Some(syn::GenericArgument::Type(t)) => t,
-                _ => unreachable!("one generic argument"),
-            }
-        }
-        _ => unreachable!("Option/Vec with one argument"),
-    }
-}
-
 fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     if let syn::Type::Reference(r) = ty
         && matches!(&*r.elem, syn::Type::Path(pp)
@@ -1699,7 +1675,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             }
         }},
         "Option" => {
-            let inner = generic_arg(&seg);
+            let inner = model::inside(ty, "Option").expect("one argument");
             let inner_expr = val_expr(life, inner);
             quote! {{
                 if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null))  {
@@ -1711,7 +1687,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             }}
         }
         "Vec" => {
-            let inner = generic_arg(&seg);
+            let inner = model::inside(ty, "Vec").expect("one argument");
             let elem = val_expr(life, inner);
             let st = steps();
             let open = accept(quote! { open }, quote! { v });
