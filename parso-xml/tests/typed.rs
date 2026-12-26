@@ -210,3 +210,64 @@ fn path_errors_carry_offsets_and_paths() {
     assert!(msg.contains("expected <title>, found <author>"), "{msg}");
     assert!(msg.contains("(path: library.book[0])"), "{msg}");
 }
+
+// ---------------------------------------------------------------------
+// The derive (rung 4): same reads, generated — the parity gate.
+
+use parso_xml::Cdata;
+
+#[derive(Debug, Clone, PartialEq, ReadXml)]
+struct DerivedBook {
+    #[attr]
+    id: u64,
+    title: String,
+    author: String,
+    pages: u64,
+    note: Cdata,
+    #[tag = "abstract"]
+    abstract_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, ReadXml)]
+struct DerivedLibrary {
+    book: Vec<DerivedBook>,
+}
+
+#[test]
+fn derive_matches_the_hand_written_reader() {
+    let xml = Xml::new().unwrap();
+    let doc = doc(50);
+    let hand = read_resident(&xml, &doc).expect("hand reads");
+    let derived_resident = {
+        let mut cur = Typed::new(xml.events(&doc));
+        cur.element::<DerivedLibrary>("library").expect("derive reads")
+    };
+    let derived_streaming = {
+        let mut cur = Typed::new(
+            xml.events_reader(Cursor::new(doc.as_bytes())).with_window(300),
+        );
+        cur.element::<DerivedLibrary>("library").expect("derive streams")
+    };
+    assert_eq!(derived_resident, derived_streaming);
+    assert_eq!(derived_resident.book.len(), hand.books.len());
+    for (d, h) in derived_resident.book.iter().zip(&hand.books) {
+        assert_eq!(d.id, h.id);
+        assert_eq!(d.title, h.title);
+        assert_eq!(d.pages, h.pages);
+        assert_eq!(d.note.0, h.note);
+        assert_eq!(d.abstract_text, h.abstract_text);
+    }
+}
+
+#[test]
+fn derive_path_errors_match_hand_errors() {
+    let xml = Xml::new().unwrap();
+    let bad = "<library><book id=\"x\"><title>t</title></book></library>";
+    let mut cur = Typed::new(xml.events(bad));
+    let err = cur
+        .element::<DerivedLibrary>("library")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("invalid value `x`"), "{msg}");
+    assert!(msg.contains("(path: library.book[0])"), "{msg}");
+}

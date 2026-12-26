@@ -39,6 +39,16 @@ mod arms;
 
 use arms::{byte_set_expr, emit_group_member, structural_arm_code};
 
+mod derive_read_xml;
+
+/// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
+/// generating straight-line monomorphized reads on the `Typed`
+/// cursor (attribute syntax in `derive_read_xml.rs`).
+#[proc_macro_derive(ReadXml, attributes(attr, tag))]
+pub fn derive_read_xml(input: TokenStream) -> TokenStream {
+    derive_read_xml::expand(input)
+}
+
 // ---------------------------------------------------------------------
 // The DSL's abstract syntax
 

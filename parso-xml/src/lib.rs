@@ -119,7 +119,13 @@ use parso_macros::lexer;
 mod stream;
 mod typed;
 pub use stream::{EventStep, ReaderEvents, StreamEvents};
-pub use typed::{ElementHead, EventSource, HeadValue, ReadXml, Typed};
+pub use typed::{Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed};
+// The derive shares the trait's name (serde's pattern — trait and
+// derive macro live in different namespaces and resolve by use).
+pub use parso_macros::ReadXml;
+// The derive and the trait share the name (serde's pattern: they
+// live in different namespaces and resolve by use site).
+
 
 lexer! {
     pub XmlLex {

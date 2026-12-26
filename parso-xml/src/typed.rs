@@ -135,22 +135,26 @@ pub trait ReadXml: Sized {
 // ---------------------------------------------------------------------
 // The driver.
 
-struct PathSeg {
-    tag: String,
+struct PathSeg<'p> {
+    tag: &'p str,
     index: Option<usize>,
 }
 
 /// The typed driver over any [`EventSource`].
-pub struct Typed<S> {
+pub struct Typed<'p, S> {
     src: S,
-    path: Vec<PathSeg>,
+    /// The path segments borrow the caller's tag literals (derived
+    /// code passes 'static strings) — the first draft allocated a
+    /// String per element for a path only errors ever read, ~36k
+    /// allocations on the bench document (the perf gate found it).
+    path: Vec<PathSeg<'p>>,
     /// A body consumed the enclosing end tag (via `elements`);
     /// `element_at` must not expect it again.
     end_consumed: bool,
 }
 
 /// `at byte N (path: a.b[2])` — rendered only on errors.
-fn err_at(path: &[PathSeg], offset: usize, what: impl std::fmt::Display) -> Error {
+fn err_at(path: &[PathSeg<'_>], offset: usize, what: impl std::fmt::Display) -> Error {
     let mut p = String::new();
     for seg in path {
         if !p.is_empty() {
@@ -172,7 +176,7 @@ fn err_at(path: &[PathSeg], offset: usize, what: impl std::fmt::Display) -> Erro
 /// element's start, the path rendered (the differential caught the
 /// first draft dropping it: `invalid value \`x\`` with no
 /// `(path: library.book[0])`).
-fn anchor(path: &[PathSeg], at: usize, e: Error) -> Error {
+fn anchor(path: &[PathSeg<'_>], at: usize, e: Error) -> Error {
     if e.is_syntax() {
         e
     } else {
@@ -180,7 +184,7 @@ fn anchor(path: &[PathSeg], at: usize, e: Error) -> Error {
     }
 }
 
-impl<S: EventSource> Typed<S> {
+impl<'p, S: EventSource> Typed<'p, S> {
     pub fn new(src: S) -> Self {
         Typed { src, path: Vec::new(), end_consumed: false }
     }
@@ -201,16 +205,29 @@ impl<S: EventSource> Typed<S> {
     /// while the pulled event lives (the `path` field is disjoint
     /// from the source, so errors still render), the event is dropped
     /// to release the source, and only then does the body pull.
-    pub fn element<T: ReadXml>(&mut self, want: &str) -> Result<T, Error> {
+    pub fn element<T: ReadXml>(&mut self, want: &'p str) -> Result<T, Error> {
         let Typed { src, path, .. } = self;
-        let at = src.offset();
-        let ev = match src.next_event() {
-            Ok(Some(e)) => e,
-            Ok(None) => {
-                return Err(err_at(path, at,
-                    format!("expected <{want}>, found end of input")))
+        // At the root, comments and processing instructions are the
+        // prolog — skipped, not errors (the bench document opens with
+        // an xml declaration and a comment). The pull lives inside
+        // the loop: the first non-prolog event is the one read.
+        let mut at = src.offset();
+        let ev = loop {
+            let e = match src.next_event() {
+                Ok(Some(e)) => e,
+                Ok(None) => {
+                    return Err(err_at(path, at,
+                        format!("expected <{want}>, found end of input")))
+                }
+                Err(e) => return Err(e),
+            };
+            match e {
+                Event::Comment(_) | Event::PI { .. } if path.is_empty() => {
+                    at = src.offset();
+                    continue;
+                }
+                other => break other,
             }
-            Err(e) => return Err(e),
         };
         let Event::StartTag { name, attrs, self_closing } = &ev else {
             return Err(err_at(path, at,
@@ -220,7 +237,7 @@ impl<S: EventSource> Typed<S> {
             return Err(err_at(path, at,
                 format!("expected <{want}>, found <{name}>")));
         }
-        path.push(PathSeg { tag: want.to_string(), index: None });
+        path.push(PathSeg { tag: want, index: None });
         let state = match T::head(&ElementHead { name, attrs }) {
             Ok(st) => st,
             Err(e) => {
@@ -296,7 +313,7 @@ impl<S: EventSource> Typed<S> {
     /// tag, consumed here — the enclosing `element` tolerates that.
     /// The head/body discipline is `element`'s, inlined: the event
     /// lives for the head, the source frees for the body.
-    pub fn elements<T: ReadXml>(&mut self, tag: &str) -> Result<Vec<T>, Error> {
+    pub fn elements<T: ReadXml>(&mut self, tag: &'p str) -> Result<Vec<T>, Error> {
         let mut out = Vec::new();
         // The repeat index rides each CHILD segment (library.book[2],
         // deser's listeners[1].port) — not the parent.
@@ -319,7 +336,7 @@ impl<S: EventSource> Typed<S> {
                             "expected <{tag}> or the end tag, found <{name}>")));
                     }
                     path.push(PathSeg {
-                        tag: tag.to_string(),
+                        tag,
                         index: Some(index),
                     });
                     index += 1;
@@ -407,3 +424,43 @@ impl ReadXml for String {
     }
 }
 
+
+/// An element whose body is one verbatim block — CDATA (or plain
+/// text). The escape hatch as a type: the lending ceremony (owned
+/// outcome per pull) lives here, once, instead of in every reader
+/// that meets a CDATA section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cdata(pub String);
+
+impl ReadXml for Cdata {
+    type State = ();
+    fn head(_: &ElementHead<'_>) -> Result<(), Error> {
+        Ok(())
+    }
+    fn body<S: EventSource>(
+        cur: &mut Typed<S>,
+        (): (),
+        closed: bool,
+    ) -> Result<Cdata, Error> {
+        if closed {
+            return Err(cur.error_here("expected a verbatim body"));
+        }
+        let content: Result<String, String> = match cur.next_raw()? {
+            Some(Event::Cdata(t)) => Ok(t.to_string()),
+            Some(Event::Text(t)) => Ok(t.into_owned()),
+            Some(Event::EndTag { .. }) => Ok(String::new()),
+            Some(other) => {
+                Err(format!("expected verbatim content, found {other:?}"))
+            }
+            None => Err("expected verbatim content".to_string()),
+        };
+        let content = match content {
+            Ok(c) => c,
+            Err(msg) => return Err(cur.error_here(msg)),
+        };
+        // The element's own end tag belongs to the `element` wrapper
+        // (body_and_end consumes it) — a body never eats its own
+        // close. The parity differential caught the double consume.
+        Ok(Cdata(content))
+    }
+}

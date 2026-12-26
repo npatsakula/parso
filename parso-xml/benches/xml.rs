@@ -318,6 +318,34 @@ fn bench_xml(c: &mut Criterion) {
             .len()
         })
     });
+    group.bench_function("typed", |b| {
+        use parso_xml::{Cdata, EventSource, ReadXml, Typed};
+        #[derive(ReadXml)]
+        #[allow(dead_code)]
+        struct BenchBook {
+            #[attr]
+            id: u64,
+            title: String,
+            author: String,
+            pages: u64,
+            note: Cdata,
+            #[tag = "abstract"]
+            abstract_text: String,
+        }
+        #[derive(ReadXml)]
+        #[allow(dead_code)]
+        struct BenchLibrary {
+            book: Vec<BenchBook>,
+        }
+        b.iter(|| {
+            let mut cur =
+                Typed::new(black_box(xml.events(black_box(&text))));
+            cur.element::<BenchLibrary>("library")
+                .unwrap()
+                .book
+                .len()
+        })
+    });
     group.bench_function("events", |b| {
         b.iter(|| count_events_xml(black_box(&xml), black_box(&text)))
     });
