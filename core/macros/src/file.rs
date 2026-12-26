@@ -22,11 +22,12 @@ pub(crate) enum Kind {
     Parser,
 }
 
-/// `[vis] file = "path"`: the visibility's tokens and the path's
-/// literal, or `None` for any other input.
-fn read(input: &TokenStream2) -> Option<(TokenStream2, syn::LitStr)> {
+/// `[vis] file = "path"`: the visibility's tokens, the `file` keyword span,
+/// and the path's literal, or `None` for any other input.
+fn read(input: &TokenStream2) -> Option<(TokenStream2, Span, syn::LitStr)> {
     let trees: Vec<TokenTree> = input.clone().into_iter().collect();
     let at = trees.iter().position(|tree| matches!(tree, TokenTree::Ident(i) if i == "file"))?;
+    let file_span = trees[at].span();
     // Before it a visibility, `pub` and its parenthesis.
     let vis = &trees[..at];
     let is_vis = match vis {
@@ -49,7 +50,7 @@ fn read(input: &TokenStream2) -> Option<(TokenStream2, syn::LitStr)> {
         _ => return None,
     }
     let lit: syn::LitStr = syn::parse2(TokenTree::Literal(lit.clone()).into()).ok()?;
-    Some((vis.iter().cloned().collect(), lit))
+    Some((vis.iter().cloned().collect(), file_span, lit))
 }
 
 /// Whether `input` is `[vis] file = "…"`.
@@ -65,9 +66,13 @@ pub(crate) fn is_file_form(input: &TokenStream2) -> bool {
 pub(crate) fn expand(
     input: &TokenStream2,
     kind: Kind,
-    again: fn(TokenStream2) -> Result<TokenStream2, Refused>,
+    again: fn(TokenStream2, bool) -> Result<TokenStream2, Refused>,
 ) -> Option<TokenStream2> {
-    let (vis, lit) = read(input)?;
+    let (vis, file_span, lit) = read(input)?;
+    let hover = crate::paths::resolve_runtime()
+        .ok()
+        .map(|rt| crate::hover::file_keyword(file_span, &rt))
+        .unwrap_or_default();
     let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
         return Some(syn::Error::new(lit.span(), "`file = …` is read from CARGO_MANIFEST_DIR, which is not set").to_compile_error());
     };
@@ -78,10 +83,10 @@ pub(crate) fn expand(
     };
     let full = path.to_string_lossy().into_owned();
     // Cargo builds again when the file changes.
-    let include = quote! { const _: &str = ::core::include_str!(#full); };
+    let include = quote! { const _: &str = ::core::include_str!(#full); #hover };
     let shown = lit.value();
     let (out, stayed) = match text.parse::<TokenStream2>() {
-        Ok(tokens) => match again(quote! { #vis #tokens }) {
+        Ok(tokens) => match again(quote! { #vis #tokens }, false) {
             Ok(out) => return Some(quote! { #include #out }),
             Err(refused) => (refused.out, refused.stayed),
         },
@@ -137,7 +142,7 @@ mod tests {
 
     #[test]
     fn the_form_is_a_visibility_and_a_path() {
-        let read = |ts: TokenStream2| read(&ts).map(|(vis, lit)| (vis.to_string(), lit.value()));
+        let read = |ts: TokenStream2| read(&ts).map(|(vis, _, lit)| (vis.to_string(), lit.value()));
         assert_eq!(read(quote! { file = "a.parso" }), Some((String::new(), "a.parso".into())));
         assert_eq!(read(quote! { pub file = "a.parso" }), Some(("pub".into(), "a.parso".into())));
         assert_eq!(read(quote! { pub(crate) file = "a.parso", }), Some(("pub (crate)".into(), "a.parso".into())));
@@ -159,7 +164,7 @@ mod tests {
     #[test]
     fn a_refused_description_in_a_file_is_said_over_the_file() {
         let input = quote! { file = "src/refused.parso" };
-        let out = expand(&input, Kind::Parser, crate::parser::parser_stayed).expect("a file form");
+        let out = expand(&input, Kind::Parser, crate::parser::parser_stayed_in).expect("a file form");
         let out = out.to_string();
         assert!(out.contains("compile_error"), "{out}");
         assert!(out.contains("src/refused.parso:8:19: the grammar is ambiguous"), "{out}");

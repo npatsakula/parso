@@ -499,7 +499,45 @@ pub(crate) fn read<T>(trees: &[Tree], end: At, read: impl FnOnce(&mut Cursor<'_>
     }
 }
 
+/// Reads `trees` without failing on unread tokens (used by recovering parsers).
+pub(crate) fn read_partial<T>(trees: &[Tree], end: At, read: impl FnOnce(&mut Cursor<'_>) -> T) -> T {
+    let unread = Cell::new(None);
+    let mut cursor = Cursor { trees, at: 0, end, delim: None, unread: &unread };
+    read(&mut cursor)
+}
+
 impl<'a> Cursor<'a> {
+    pub fn save(&self) -> usize {
+        self.at
+    }
+
+    /// Advances past the current statement for error recovery: stops after
+    /// the next `;`, or after a `{ ... }` group when `braced` is true, always
+    /// consuming at least one tree when non-empty. If the failing statement
+    /// already consumed its terminating `;` or `{ ... }`, leaves `self.at`
+    /// where it is.
+    pub fn skip_statement(&mut self, start: usize, braced: bool) {
+        if self.at > start
+            && let Some(prev) = self.trees.get(self.at - 1)
+        {
+            match &prev.kind {
+                Kind::Punct(';', _) => return,
+                Kind::Group(Delim::Brace, ..) if braced => return,
+                _ => {}
+            }
+        }
+        if self.at <= start && self.at < self.trees.len() {
+            self.at = start + 1;
+        }
+        while let Some(tree) = self.trees.get(self.at) {
+            self.at += 1;
+            match &tree.kind {
+                Kind::Punct(';', _) => break,
+                Kind::Group(Delim::Brace, ..) if braced => break,
+                _ => {}
+            }
+        }
+    }
     pub fn is_empty(&self) -> bool {
         self.at == self.trees.len()
     }

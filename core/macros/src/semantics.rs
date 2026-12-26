@@ -823,7 +823,7 @@ impl<'a, 'g> Model<'a, 'g> {
             let close_depth = nesting.map(|limit| {
                 let limit_us = limit as usize;
                 quote! {
-                    let Some(deep) = deep.checked_add(#bump) else {
+                    let ::core::option::Option::Some(deep) = deep.checked_add(#bump) else {
                         let offset = spans.get(end.saturating_sub(1) as usize).map_or(input.len(), |&(from, _)| from as usize);
                         return ::core::result::Result::Err(Error::Syntax(
                             #runtime::error::Error::limit(offset, "nesting", #limit_us),

@@ -282,6 +282,9 @@ impl<'a> Walk<'a> {
     fn items(&mut self, items: &[Item]) -> Re<char> {
         let mut parts: Vec<Re<char>> = Vec::with_capacity(2 * items.len());
         for item in items {
+            if matches!(item, Item::Action(..)) {
+                continue;
+            }
             if !parts.is_empty() {
                 parts.push(self.gap.clone());
             }
@@ -303,7 +306,7 @@ impl<'a> Walk<'a> {
             // for it, a superset of the tier's and what is tighter.
             Item::Tier(name) => self.named(name.split('$').next().unwrap_or(name)).unwrap_or_else(|| Re::Empty),
             Item::Text(text, _) => Re::string(text.chars()),
-            Item::Action(..) => Re::Empty,
+            Item::Action(..) => Re::Eps,
             Item::Opt(inner) => self.items(inner).opt(),
             Item::Rep { items: inner, plus } => {
                 let body = self.items(inner);
@@ -503,5 +506,143 @@ mod tests {
         )
         .expect("non-ascii alias parses without panic");
         assert!(outer.grammar.rules.iter().any(|r| r.name == "α_a"));
+    }
+
+    #[test]
+    fn regression_dsl_lang_action_include_budget_and_directives() {
+        // `lang;` ignores `@action` items instead of failing or treating them as symbols.
+        let (re, exact) = language(
+            "act_lang { \
+                 ws = [' ']; \
+                 A = 'a'; B = 'b'; \
+                 lang; \
+                 start s; \
+                 rule s { A @mark B = \"ab\" } \
+             }",
+        );
+        assert!(exact);
+        assert!(re.matches("a b".chars()));
+        assert!(!re.matches("a".chars()));
+
+        // EBNF omits `@action` without corrupting spacing or arity.
+        let act_parser = text::parser(
+            "act_ebnf { \
+                 ws = [' ']; \
+                 A = 'a'; B = 'b'; \
+                 start s; \
+                 rule s { A @mark B = \"ab\" } \
+             }",
+        )
+        .expect("action parser builds");
+        let ebnf = crate::ebnf::parser(&act_parser);
+        assert!(ebnf.contains("A B"), "unexpected ebnf:\n{ebnf}");
+        assert!(!ebnf.contains("mark"), "unexpected ebnf:\n{ebnf}");
+
+        // `Parser::include()` does not merge non-main mode tokens into parent's token.
+        let child = text::parser(
+            "child { \
+                 ws = [' ']; \
+                 X = 'x'; \
+                 Open = '{' => push inner; \
+                 mode inner { \
+                     X = 'x'; \
+                     Close = '}' => pop; \
+                 } \
+                 start c; \
+                 rule c { X = \"x\", Open inner:X Close = \"wrap\", } \
+             }",
+        )
+        .expect("child parser builds");
+        let parent = text::parser(
+            "parent { \
+                 ws = [' ']; \
+                 X = 'x'; \
+                 start p; \
+                 rule p { X = \"x\", c_c = \"child\", } \
+             }",
+        )
+        .expect("parent parser builds");
+        let merged = parent.include("c", crate::At::default(), &child, None).expect("include succeeds");
+        let crate::parser::Tokens::Text(ref lex) = merged.tokens else { panic!("text lexer") };
+        assert!(lex.tokens.iter().any(|t| t.name == "X"), "parent keeps X");
+        assert!(lex.tokens.iter().any(|t| t.name == "CX"), "child shared mode token stays unmerged as CX");
+        assert!(lex.modes.iter().any(|m| m.tokens.iter().any(|t| t.name == "CX")));
+
+        // Conflicting labels are rejected.
+        let dup_label = text::parser(
+            "dl { \
+                 ws = [' ']; \
+                 X = 'x'; \
+                 label X = \"one\"; \
+                 label X = \"two\"; \
+                 start s; \
+                 rule s { X = \"x\" } \
+             }",
+        );
+        assert!(dup_label.unwrap_err().message.contains("conflicting labels"));
+
+        // `{0}` nesting stays bounded by the size budget and empty range `{5..=2}` is rejected.
+        let nested_zero = format!("z {{ {} 'a' {} }}", "(".repeat(20), "){0}".repeat(20));
+        assert!(text::lexer(&nested_zero).and_then(|l| l.lower()).is_err(), "deep {{0}} nesting must fail budget");
+        let bad_range = "r { A = 'a'{5..=2}; }";
+        let err = text::lexer(bad_range).and_then(|l| l.lower()).unwrap_err();
+        assert!(err.message.contains("empty"), "{err:?}");
+
+        // Duplicate `ast;`, `choose`/`skip` in extension, and inconsistent inline `ignore` are rejected.
+        assert!(text::parser("d { ws = [' ']; A = 'a'; ast; ast; start s; rule s { A = \"a\" } }").is_err());
+        assert!(text::extension("e { choose rule s { A = \"a\" } }").is_err());
+        assert!(text::extension("e { skip s; rule s { A = \"a\" } }").is_err());
+        let bad_ignore = text::parser(
+            "bi { \
+                 ws = [' ']; \
+                 ignore Note = 'n'; \
+                 Open = '{' => push m; \
+                 mode m { Note = 'n'; Close = '}' => pop; } \
+                 start s; \
+                 rule s { Open Close = \"s\" } \
+             }",
+        );
+        assert!(bad_ignore.is_err(), "inconsistent inline ignore across modes must be rejected");
+    }
+
+    #[test]
+    fn statement_level_recovery_collects_multiple_errors_and_suppresses_let_cascade() {
+        use crate::tree;
+
+        // Text lexer: broken `let`, valid token using broken `let` (suppressed),
+        // valid token, and a second broken token.
+        let src = "L { ws = [' ']; let d = ; A = d+; B = ['a'..='z']+; C = | ; }";
+        let trees = tree::trees(src).unwrap();
+        let (model, errs) = text::lexer_recover(&trees, At { at: src.len() as u32, source: 0 });
+        assert_eq!(errs.len(), 2, "expected 2 errors (no cascade for broken let), got {errs:?}");
+        let lex = model.expect("partial lexer returned");
+        assert!(lex.tokens.iter().any(|t| t.name == "A"));
+        assert!(lex.tokens.iter().any(|t| t.name == "B"));
+
+        // Byte lexer: broken `let`, suppressed ref, valid token, second error.
+        let bsrc = "bytes B { let p = ; A = p 0x01; C = 0x02; D = 0x90 items(u12); end End; }";
+        let btrees = tree::trees(bsrc).unwrap();
+        let (bmodel, berrs) = text::bytes_recover(&btrees, At { at: bsrc.len() as u32, source: 0 });
+        assert_eq!(berrs.len(), 2, "expected 2 byte lexer errors, got {berrs:?}");
+        let blex = bmodel.expect("partial byte lexer returned");
+        assert!(blex.tokens.iter().any(|t| t.name == "C"));
+        assert!(blex.end.is_some());
+
+        // Grammar: bad directive, valid rule, bad rule, second valid rule.
+        let gsrc = "G { tokens t; bogus; start a; rule a { A = \"a\", } rule b { } rule c { C = \"c\", } }";
+        let gtrees = tree::trees(gsrc).unwrap();
+        let (gmodel, gerrs) = text::grammar_recover(&gtrees, At { at: gsrc.len() as u32, source: 0 });
+        assert_eq!(gerrs.len(), 2, "expected 2 grammar errors, got {gerrs:?}");
+        let g = gmodel.expect("partial grammar returned");
+        assert!(g.rules.iter().any(|r| r.name == "a"));
+        assert!(g.rules.iter().any(|r| r.name == "c"));
+
+        // Parser: errors in BOTH lexer half and grammar half reported together.
+        let psrc = "P { ws = [' ']; A = | ; B = 'b'; start r; bogus; rule r { B = \"b\", } }";
+        let ptrees = tree::trees(psrc).unwrap();
+        let (pmodel, perrs) = text::parser_recover(&ptrees, At { at: psrc.len() as u32, source: 0 }, &|_| None);
+        assert_eq!(perrs.len(), 2, "expected 1 lexer + 1 grammar error, got {perrs:?}");
+        let p = pmodel.expect("partial parser returned");
+        assert!(p.grammar.rules.iter().any(|r| r.name == "r"));
     }
 }

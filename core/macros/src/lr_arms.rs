@@ -1015,7 +1015,6 @@ pub(super) fn direct_lr(
         /// trait so that the batch's adapter is inlined into the walk, as
         /// a closure shim would not be, and each reduction is one call.
         trait Reduce {
-            #[inline]
             fn reduce(&mut self, rule: #runtime::lr::RuleId, end: u32) -> Control;
         }
 

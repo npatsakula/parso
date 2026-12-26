@@ -152,7 +152,7 @@ impl Size {
 
     /// Under a postfix taken `times` times.
     pub(crate) fn under(self, times: usize) -> Size {
-        let parts = self.parts.saturating_mul(times as u64).saturating_add(1);
+        let parts = self.parts.saturating_mul(times.max(1) as u64).saturating_add(1);
         Size { depth: self.depth + 1, parts, count: self.count.max(times) }
     }
 }
@@ -434,7 +434,9 @@ impl Expr {
                 }
             }
             ExprKind::Range(inner, lo, hi) => {
-                if *hi == 0 {
+                if *lo > *hi {
+                    Re::Empty
+                } else if *hi == 0 {
                     Re::Eps
                 } else {
                     let r = inner.re();
@@ -632,7 +634,23 @@ impl Lexer {
             let expr = named.expr.resolved(&lets)?;
             lets.push(Let { name: named.name.clone(), pos: named.pos, expr });
         }
-        let resolved = |expr: &Expr| budget.take(expr.pos, expr.measure(&lets, &sizes)).and_then(|_| expr.resolved(&lets));
+        let resolved = |expr: &Expr| {
+            fn check_ranges(e: &Expr) -> Result<(), Error> {
+                match &e.kind {
+                    ExprKind::Range(inner, lo, hi) => {
+                        if lo > hi {
+                            return Err(Error::new(e.pos, format!("repetition range `{lo}..={hi}` is empty")));
+                        }
+                        check_ranges(inner)
+                    }
+                    ExprKind::Star(i) | ExprKind::Plus(i) | ExprKind::Opt(i) | ExprKind::Times(i, _) => check_ranges(i),
+                    ExprKind::Concat(ps) | ExprKind::Alt(ps) | ExprKind::Diff(ps) => ps.iter().try_for_each(check_ranges),
+                    _ => Ok(()),
+                }
+            }
+            check_ranges(expr)?;
+            budget.take(expr.pos, expr.measure(&lets, &sizes)).and_then(|_| expr.resolved(&lets))
+        };
         let tokens = |tokens: &[Token]| -> Result<Vec<Token>, Error> {
             let mut out = Vec::with_capacity(tokens.len());
             for token in tokens {

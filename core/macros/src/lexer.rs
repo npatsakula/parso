@@ -319,26 +319,115 @@ pub(crate) fn lexer_tokens(raw: TokenStream2) -> TokenStream2 {
 /// kept (see `stub`) — what `file` expands of a description's own
 /// file, too.
 pub(crate) fn lexer_stayed(raw: TokenStream2) -> Result<TokenStream2, Refused> {
-    if let Some(out) = file::expand(&raw, file::Kind::Lexer, lexer_stayed) {
+    if let Some(out) = file::expand(&raw, file::Kind::Lexer, lexer_stayed_in) {
         return Ok(out);
     }
-    // The parse of the half is its refusal too, and reaches the stub
-    // with the rest.
-    let half = if bytes::is_byte_lexer(&raw) {
-        syn::parse2::<bytes::ByteLexerInput>(raw.clone()).map_err(Refused::from).and_then(|parsed| {
-            let runtime = resolve_runtime().map_err(Refused::from)?;
-            bytes::expand(parsed, &runtime)
-        })
+    lexer_stayed_in(raw, true)
+}
+
+pub(crate) fn lexer_stayed_in(raw: TokenStream2, emit_hover: bool) -> Result<TokenStream2, Refused> {
+    let runtime = resolve_runtime().ok();
+    let is_bytes = bytes::is_byte_lexer(&raw);
+    let hover = if emit_hover {
+        runtime
+            .as_ref()
+            .map(|rt| crate::hover::emit(&raw, if is_bytes { crate::hover::Kind::Bytes } else { crate::hover::Kind::Lexer }, rt))
+            .unwrap_or_default()
     } else {
-        syn::parse2::<LexerInput>(raw.clone()).map_err(Refused::from).and_then(expand_lexer)
+        TokenStream2::new()
     };
-    half.map(|out| out.module).map_err(|mut refused| {
-        // A refusal keeps the names: see `stub`.
-        let stub = stub::lexer(raw, resolve_runtime().ok());
-        refused.out.extend(stub.clone());
-        refused.stayed = stub;
-        refused
-    })
+    let mut recovered_stub: Option<TokenStream2> = None;
+    let half = if is_bytes {
+        (|| -> Result<LexerOut, Refused> {
+            let (_, vis, rest) = macro_head(raw.clone(), false).map_err(Refused::from)?;
+            let mut spans = Spans::default();
+            let (model, errs) = spans.read_recover(rest, parso_dsl::text::bytes_recover);
+            if let Some(err) = errs {
+                if let Some(ref m) = model {
+                    let name = spans.ident(&m.name, m.pos);
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut variants: Vec<Ident> = Vec::new();
+                    for t in &m.tokens {
+                        if seen.insert(t.name.clone()) {
+                            variants.push(spans.ident(&t.name, t.pos));
+                        }
+                    }
+                    if let Some(ref end) = m.end
+                        && seen.insert(end.name.clone())
+                    {
+                        variants.push(spans.ident(&end.name, end.pos));
+                    }
+                    if let Some((_, _, body)) = crate::head::head(raw.clone()) {
+                        let mut raw_names = Vec::new();
+                        stub::token_names(body, &mut raw_names);
+                        for rn in raw_names {
+                            if seen.insert(crate::head::strip_raw(&rn)) {
+                                variants.push(rn);
+                            }
+                        }
+                    }
+                    recovered_stub = Some(stub::lexer_module(&quote! { #vis }, &name, &variants, runtime.clone()));
+                }
+                return Err(Refused::from(err));
+            }
+            let model = model.expect("no errors implies model");
+            let source = bytes::ByteSource { vis, name: spans.ident(&model.name, model.pos), model, spans };
+            let parsed = source.input().map_err(Refused::from)?;
+            let rt = resolve_runtime().map_err(Refused::from)?;
+            bytes::expand(parsed, &rt)
+        })()
+    } else {
+        (|| -> Result<LexerOut, Refused> {
+            let (overrides, vis, rest) = macro_head(raw.clone(), true).map_err(Refused::from)?;
+            let mut spans = Spans::default();
+            let (model, errs) = spans.read_recover(rest, parso_dsl::text::lexer_recover);
+            if let Some(err) = errs {
+                if let Some(ref m) = model {
+                    let name = spans.ident(&m.name, m.pos);
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut variants: Vec<Ident> = m
+                        .tokens
+                        .iter()
+                        .chain(m.modes.iter().flat_map(|mode| &mode.tokens))
+                        .filter(|t| seen.insert(t.name.clone()))
+                        .map(|t| spans.ident(&t.name, t.pos))
+                        .collect();
+                    for (cname, _) in parso_dsl::lexer::Comment::tokens(&m.comments) {
+                        if seen.insert(cname.clone()) {
+                            variants.push(crate::head::raw_safe_ident(&cname, proc_macro2::Span::call_site()));
+                        }
+                    }
+                    if let Some((_, _, body)) = crate::head::head(raw.clone()) {
+                        let mut raw_names = Vec::new();
+                        stub::token_names(body, &mut raw_names);
+                        for rn in raw_names {
+                            if seen.insert(crate::head::strip_raw(&rn)) {
+                                variants.push(rn);
+                            }
+                        }
+                    }
+                    recovered_stub = Some(stub::lexer_module(&quote! { #vis }, &name, &variants, runtime.clone()));
+                }
+                return Err(Refused::from(err));
+            }
+            let model = model.expect("no errors implies model");
+            let source = LexerSource { overrides, vis, name: spans.ident(&model.name, model.pos), model, spans };
+            source.input().map_err(Refused::from).and_then(expand_lexer)
+        })()
+    };
+    match half {
+        Ok(out) => {
+            let mut module = out.module;
+            module.extend(hover);
+            Ok(module)
+        }
+        Err(mut refused) => {
+            let stub = recovered_stub.unwrap_or_else(|| stub::lexer(raw, runtime));
+            refused.stayed = quote! { #stub #hover };
+            refused.out.extend(refused.stayed.clone());
+            Err(refused)
+        }
+    }
 }
 
 /// The lexer! lowering (the `expand_grammar` shape — the proc-macro

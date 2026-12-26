@@ -17,6 +17,7 @@ use crate::parser::{Extension, Parser, Tokens};
 use crate::tree::{self, Cursor, Delim, Kind, Lit, number};
 pub use crate::tree::Tree;
 use crate::{Error, At, bytes, lexer};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 fn end(src: &str) -> At {
@@ -128,6 +129,191 @@ pub fn parser_in(trees: &[Tree], end: At, resolve: &dyn Fn(&str) -> Option<Parse
     })
 }
 
+/// [`lexer_in`] with statement-level error recovery.
+#[doc(hidden)]
+pub fn lexer_recover(trees: &[Tree], end: At) -> (Option<lexer::Lexer>, Vec<Error>) {
+    let mut errors = Vec::new();
+    let head = tree::read(trees, end, |input| {
+        if input.peek("#") {
+            return Err(input.error("`#[plan(…)]` is the macro's: a description read from text has none"));
+        }
+        visibility(input)?;
+        let (name, at) = input.ident()?;
+        if name == "ws" {
+            return Err(Error::new(at, "`ws` is reserved"));
+        }
+        let (mut content, _) = input.group(Delim::Brace)?;
+        let mut errs = Vec::new();
+        let model = lexer_body_inner(&mut content, name, at, None, Some(&mut errs));
+        Ok((model, errs))
+    });
+    match head {
+        Ok((model, errs)) => (Some(model), errs),
+        Err(e) => {
+            errors.push(e);
+            (None, errors)
+        }
+    }
+}
+
+/// [`bytes_in`] with statement-level error recovery.
+#[doc(hidden)]
+pub fn bytes_recover(trees: &[Tree], end: At) -> (Option<bytes::Lexer>, Vec<Error>) {
+    let mut errors = Vec::new();
+    let head = tree::read(trees, end, |input| {
+        visibility(input)?;
+        let (marker, at) = input.ident()?;
+        if marker != "bytes" {
+            return Err(Error::new(at, "expected `bytes` and then the lexer's name"));
+        }
+        let (name, at) = input.ident()?;
+        let (mut content, _) = input.group(Delim::Brace)?;
+        let mut errs = Vec::new();
+        let model = bytes_body_inner(&mut content, name, at, None, Some(&mut errs));
+        Ok((model, errs))
+    });
+    match head {
+        Ok((model, errs)) => (Some(model), errs),
+        Err(e) => {
+            errors.push(e);
+            (None, errors)
+        }
+    }
+}
+
+/// [`grammar_in`] with statement-level error recovery.
+#[doc(hidden)]
+pub fn grammar_recover(trees: &[Tree], end: At) -> (Option<Grammar>, Vec<Error>) {
+    let mut errors = Vec::new();
+    let head = tree::read(trees, end, |input| {
+        let (name, at) = input.ident()?;
+        let (mut content, _) = input.group(Delim::Brace)?;
+        let mut errs = Vec::new();
+        let model = grammar_body_inner(&mut content, name, at, Body::Grammar, Some(&mut errs));
+        Ok((model, errs))
+    });
+    match head {
+        Ok((model, errs)) => (Some(model), errs),
+        Err(e) => {
+            errors.push(e);
+            (None, errors)
+        }
+    }
+}
+
+/// [`parser_in`] with statement-level error recovery.
+///
+/// If a `use` names a parser `resolve` has not returned yet, recovery stops
+/// immediately after calling `resolve` so the macro include lane's fetch round
+/// runs identically to `parser_in`.
+#[doc(hidden)]
+pub fn parser_recover(trees: &[Tree], end: At, resolve: &dyn Fn(&str) -> Option<Parser>) -> (Option<Parser>, Vec<Error>) {
+    let mut errors = Vec::new();
+    let shape = || Error::new(end, "expected `name { … }` or `pub name { … }`");
+    let Some(at) = trees.iter().position(|tree| matches!(tree.kind, Kind::Group(Delim::Brace, ..))).filter(|at| *at > 0 && *at + 1 == trees.len()) else {
+        return (None, vec![shape()]);
+    };
+    let (Kind::Ident(name), Kind::Group(_, body, close)) = (&trees[at - 1].kind, &trees[at].kind) else {
+        return (None, vec![shape()]);
+    };
+    let name_at = trees[at - 1].at;
+    let is_bytes = at >= 2 && matches!(&trees[at - 2].kind, Kind::Ident(word) if word == "bytes");
+    if tree::read(&trees[..at - 1 - usize::from(is_bytes)], end, visibility).is_err() {
+        return (None, vec![shape()]);
+    }
+
+    let (mut statements, mut current): (Vec<&[Tree]>, usize) = (Vec::new(), 0);
+    for (i, tree) in body.iter().enumerate() {
+        let first = |word: &str| matches!(&body[current].kind, Kind::Ident(kw) if kw == word);
+        let braced = is_rule_head(&body[current..]) || (first("mode") && i - current == 2);
+        let ends = match &tree.kind {
+            Kind::Punct(';', _) => true,
+            Kind::Group(Delim::Brace, ..) => braced,
+            _ => false,
+        };
+        if ends {
+            statements.push(&body[current..=i]);
+            current = i + 1;
+        }
+    }
+    if let Some(stray) = body.get(current) {
+        errors.push(Error::new(stray.at, "this statement has no `;` to end it"));
+    }
+
+    let (mut tokens_ts, mut directives, mut rules, mut uses) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut saw_ast: Option<At> = None;
+    for statement in statements {
+        let first = &statement[0];
+        let Kind::Ident(kw) = &first.kind else {
+            errors.push(Error::new(first.at, "expected a token `Name = …;` or one of `start`, `rule`, `label`, `skip`, `choose`, `steps`"));
+            continue;
+        };
+        if is_rule_head(statement) {
+            rules.extend_from_slice(statement);
+            continue;
+        }
+        match kw.as_str() {
+            "mode" if !is_bytes => tokens_ts.extend_from_slice(statement),
+            "use" if !is_bytes => match said_use(statement) {
+                Ok(u) => uses.push(u),
+                Err(e) => errors.push(e),
+            },
+            "ignore" if statement.iter().any(|t| matches!(t.kind, Kind::Punct('=', _))) => {
+                tokens_ts.extend_from_slice(statement);
+            }
+            "lang" if is_bytes => {
+                errors.push(Error::new(first.at, "`lang;` says a language of text: a lexer over bytes has none"));
+            }
+            _ => match Directive::of(kw) {
+                Some(Directive::Ast) => {
+                    if saw_ast.replace(first.at).is_some() {
+                        errors.push(Error::new(first.at, "`ast` is declared twice"));
+                    }
+                    match statement {
+                        [_, Tree { kind: Kind::Punct(';', _), .. }] => {}
+                        [_, Tree { kind: Kind::Ident(w), .. }, Tree { kind: Kind::Punct(';', _), .. }] if w == "spans" => {}
+                        _ => errors.push(Error::new(first.at, "expected `;` or `spans`: `ast;` or `ast spans;`")),
+                    }
+                }
+                Some(Directive::Reader) => directives.extend_from_slice(statement),
+                Some(Directive::Tokens | Directive::Terminal) => {
+                    errors.push(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
+                }
+                Some(_) => directives.extend_from_slice(statement),
+                None => tokens_ts.extend_from_slice(statement),
+            },
+        }
+    }
+    directives.extend(rules);
+
+    let mut extras = TokenExtras::default();
+    let tokens = tree::read_partial(&tokens_ts, *close, |content| match is_bytes {
+        true => Tokens::Bytes(bytes_body_inner(content, "Token".to_string(), name_at, Some(&mut extras), Some(&mut errors))),
+        false => Tokens::Text(lexer_body_inner(content, "Token".to_string(), name_at, Some(&mut extras), Some(&mut errors))),
+    });
+    let mut grammar = tree::read_partial(&directives, *close, |content| {
+        grammar_body_inner(content, name.to_string(), name_at, Body::Parser, Some(&mut errors))
+    });
+    if let (Some(ast_at), Some(_)) = (saw_ast, grammar.no_ast) {
+        errors.push(Error::new(ast_at, "`ast;` and `no_ast;` cannot both be written in the same `parser!`"));
+    }
+    if let Err(e) = merge_token_extras(&mut grammar, extras) {
+        errors.push(e);
+    }
+    let mut parser = Parser { tokens, grammar, uses: Vec::new(), text: None };
+    for use_ in uses {
+        let Some(inner) = resolve(&use_.path) else {
+            // Stop immediately so `parser.rs` can fetch missing `use` targets.
+            return (None, vec![Error::new(use_.at, format!("a use names no parser the reader gave: `{}` is not one of them", use_.path))]);
+        };
+        match parser.include(&use_.alias, use_.at, &inner, use_.mode.as_deref()) {
+            Ok(merged) => parser = merged,
+            Err(e) => errors.push(e),
+        }
+    }
+    (Some(parser), errors)
+}
+
 /// What a position of an [`Extension`] is counted from, a byte of its
 /// text being that many past it: so that what a parser extended is
 /// refused for is known to be the extension's or the parser's own.
@@ -214,7 +400,25 @@ fn said_use(statement: &[Tree]) -> Result<Said, Error> {
 #[derive(Default)]
 struct TokenExtras {
     ignores: Vec<Named>,
+    ignore_flags: Vec<(String, bool, At)>,
     labels: Vec<(String, String, At)>,
+}
+
+fn record_token_ignore(extras: &mut TokenExtras, name: &str, ignored: bool, at: At) -> Result<(), Error> {
+    if let Some((_, prev, _)) = extras.ignore_flags.iter().find(|(n, _, _)| n == name) {
+        if *prev != ignored {
+            return Err(Error::new(
+                at,
+                format!("token `{name}` is marked `ignore` in one mode and not in another"),
+            ));
+        }
+        return Ok(());
+    }
+    extras.ignore_flags.push((name.to_string(), ignored, at));
+    if ignored {
+        extras.ignores.push(Named { name: name.to_string(), pos: at });
+    }
+    Ok(())
 }
 
 fn record_token_label(extras: &mut TokenExtras, name: String, label: String, at: At) -> Result<(), Error> {
@@ -327,11 +531,16 @@ fn halves<T>(
             }
             // Both are always on, and may be written.
             _ => match Directive::of(kw) {
-                Some(Directive::Ast) => match statement {
-                    [_, Tree { kind: Kind::Punct(';', _), .. }] => saw_ast = Some(first.at),
-                    [_, Tree { kind: Kind::Ident(w), .. }, Tree { kind: Kind::Punct(';', _), .. }] if w == "spans" => saw_ast = Some(first.at),
-                    _ => return Err(Error::new(first.at, "expected `;` or `spans`: `ast;` or `ast spans;`")),
-                },
+                Some(Directive::Ast) => {
+                    if saw_ast.replace(first.at).is_some() {
+                        return Err(Error::new(first.at, "`ast` is declared twice"));
+                    }
+                    match statement {
+                        [_, Tree { kind: Kind::Punct(';', _), .. }] => {}
+                        [_, Tree { kind: Kind::Ident(w), .. }, Tree { kind: Kind::Punct(';', _), .. }] if w == "spans" => {}
+                        _ => return Err(Error::new(first.at, "expected `;` or `spans`: `ast;` or `ast spans;`")),
+                    }
+                }
                 Some(Directive::Reader) => directives.extend_from_slice(statement),
                 Some(Directive::Tokens | Directive::Terminal) => {
                     return Err(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
@@ -369,6 +578,7 @@ fn visibility(input: &mut Cursor<'_>) -> Result<(), Error> {
 
 struct LexerReader {
     lets: Vec<lexer::Let>,
+    broken_lets: HashSet<String>,
 }
 
 fn lexer_body(content: &mut Cursor<'_>, name: String, at: At, extras: Option<&mut TokenExtras>) -> Result<lexer::Lexer, Error> {
@@ -377,6 +587,30 @@ fn lexer_body(content: &mut Cursor<'_>, name: String, at: At, extras: Option<&mu
         return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
     };
     Ok(lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords, lang, comments })
+}
+
+fn lexer_body_inner(
+    content: &mut Cursor<'_>,
+    name: String,
+    at: At,
+    extras: Option<&mut TokenExtras>,
+    errors: Option<&mut Vec<Error>>,
+) -> lexer::Lexer {
+    let mut errs_buf = Vec::new();
+    let errs = errors.unwrap_or(&mut errs_buf);
+    let mut saw_broken_ws = false;
+    let LexerParts { lets, ws, tokens, modes, keywords, lang, comments } =
+        lexer_parts_inner(content, extras, Some(errs), Some(&mut saw_broken_ws));
+    let ws = match ws {
+        Some(ws) => ws,
+        None => {
+            if !saw_broken_ws {
+                errs.push(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
+            }
+            Expr { pos: at, kind: ExprKind::Sym(' ') }
+        }
+    };
+    lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords, lang, comments }
 }
 
 /// The statements of a lexer: its `let`s, `ws` if it is said, the
@@ -392,8 +626,22 @@ struct LexerParts {
     comments: Vec<lexer::Comment>,
 }
 
-fn lexer_parts(content: &mut Cursor<'_>, mut extras: Option<&mut TokenExtras>) -> Result<LexerParts, Error> {
-    let mut cx = LexerReader { lets: Vec::new() };
+fn lexer_parts(content: &mut Cursor<'_>, extras: Option<&mut TokenExtras>) -> Result<LexerParts, Error> {
+    let mut errs = Vec::new();
+    let parts = lexer_parts_inner(content, extras, Some(&mut errs), None);
+    match errs.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(parts),
+    }
+}
+
+fn lexer_parts_inner(
+    content: &mut Cursor<'_>,
+    mut extras: Option<&mut TokenExtras>,
+    mut errors: Option<&mut Vec<Error>>,
+    mut saw_broken_ws: Option<&mut bool>,
+) -> LexerParts {
+    let mut cx = LexerReader { lets: Vec::new(), broken_lets: HashSet::new() };
     let mut ws: Option<Expr> = None;
     let mut tokens: Vec<lexer::Token> = Vec::new();
     let mut modes = Vec::new();
@@ -401,85 +649,112 @@ fn lexer_parts(content: &mut Cursor<'_>, mut extras: Option<&mut TokenExtras>) -
     let mut lang: Option<At> = None;
     let mut comments = Vec::new();
     while !content.is_empty() {
-        if cx.named(content)? {
-            continue;
-        }
-        let (mut ident, mut ident_at) = content.ident()?;
-        if ident == "lang" && content.peek(";") {
-            content.punct(";")?;
-            if lang.replace(ident_at).is_some() {
-                return Err(Error::new(ident_at, "`lang` is declared twice"));
+        let start = content.save();
+        let head_word = content.word(0).map(str::to_string);
+        let second_word = content.word(1).map(str::to_string);
+        let braced = head_word.as_deref() == Some("mode");
+        let res: Result<(), Error> = (|| {
+            if cx.named(content)? {
+                return Ok(());
             }
-            continue;
-        }
-        if ident == "keywords" && content.peek(";") {
-            content.punct(";")?;
-            keywords = true;
-            continue;
-        }
-        // `comment "#";`, `comment "/*" "*/";`
-        if ident == "comment" && content.peek_str() {
-            let (open, _) = content.string()?;
-            let close = match content.peek_str() {
-                true => Some(content.string()?.0),
-                false => None,
+            let (mut ident, mut ident_at) = content.ident()?;
+            if ident == "lang" && content.peek(";") {
+                content.punct(";")?;
+                if lang.replace(ident_at).is_some() {
+                    return Err(Error::new(ident_at, "`lang` is declared twice"));
+                }
+                return Ok(());
+            }
+            if ident == "keywords" && content.peek(";") {
+                content.punct(";")?;
+                keywords = true;
+                return Ok(());
+            }
+            // `comment "#";`, `comment "/*" "*/";`
+            if ident == "comment" && content.peek_str() {
+                let (open, _) = content.string()?;
+                let close = match content.peek_str() {
+                    true => Some(content.string()?.0),
+                    false => None,
+                };
+                content.punct(";")?;
+                comments.push(lexer::Comment { pos: ident_at, open, close });
+                return Ok(());
+            }
+            if ident == "mode" && content.name(0).is_some() {
+                let (mode, mode_at) = content.ident()?;
+                let (mut body, _) = content.group(Delim::Brace)?;
+                modes.push(cx.mode_body(mode, mode_at, &mut body, extras.as_deref_mut())?);
+                return Ok(());
+            }
+            let ignored = ident == "ignore" && !content.peek("=") && !content.peek(";");
+            if ignored {
+                let Some(_ext) = extras.as_deref_mut() else {
+                    return Err(Error::new(ident_at, "`ignore` on a token belongs in `parser!`, not a standalone `lexer!`"));
+                };
+                let (tok, tok_at) = content.ident()?;
+                ident = tok;
+                ident_at = tok_at;
+                if ident == "ws" {
+                    return Err(Error::new(ident_at, "`ws` is already skipped and cannot be marked `ignore`"));
+                }
+            }
+            if ident == "any" {
+                return Err(Error::new(ident_at, "`any` is reserved for any single character"));
+            }
+            if ident != "ws"
+                && let Some(ext) = extras.as_deref_mut()
+            {
+                record_token_ignore(ext, &ident, ignored, ident_at)?;
+            }
+            let inline_label = if content.peek_str() {
+                let (label, label_at) = content.string()?;
+                if ident == "ws" {
+                    return Err(Error::new(label_at, "`ws` cannot have a label"));
+                }
+                Some((label, label_at))
+            } else {
+                None
             };
-            content.punct(";")?;
-            comments.push(lexer::Comment { pos: ident_at, open, close });
-            continue;
-        }
-        if ident == "mode" && content.name(0).is_some() {
-            let (mode, mode_at) = content.ident()?;
-            let (mut body, _) = content.group(Delim::Brace)?;
-            modes.push(cx.mode_body(mode, mode_at, &mut body, extras.as_deref_mut())?);
-            continue;
-        }
-        let ignored = ident == "ignore" && !content.peek("=") && !content.peek(";");
-        if ignored {
-            let Some(ext) = extras.as_deref_mut() else {
-                return Err(Error::new(ident_at, "`ignore` on a token belongs in `parser!`, not a standalone `lexer!`"));
-            };
-            let (tok, tok_at) = content.ident()?;
-            ident = tok;
-            ident_at = tok_at;
+            if let Some((label, label_at)) = inline_label {
+                let Some(ext) = extras.as_deref_mut() else {
+                    return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
+                };
+                record_token_label(ext, ident.clone(), label, label_at)?;
+            }
+            if ident != "ws" && tokens.iter().any(|token| ident == token.name) {
+                return Err(Error::new(ident_at, "duplicate token name in mode `main`"));
+            }
+            content.punct("=")?;
+            let expr = cx.top(content)?;
             if ident == "ws" {
-                return Err(Error::new(ident_at, "`ws` is already skipped and cannot be marked `ignore`"));
+                content.punct(";")?;
+                ws = Some(expr);
+            } else {
+                let then = cx.then(content)?;
+                content.punct(";")?;
+                tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
             }
-            ext.ignores.push(Named { name: ident.clone(), pos: ident_at });
-        }
-        if ident == "any" {
-            return Err(Error::new(ident_at, "`any` is reserved for any single character"));
-        }
-        let inline_label = if content.peek_str() {
-            let (label, label_at) = content.string()?;
-            if ident == "ws" {
-                return Err(Error::new(label_at, "`ws` cannot have a label"));
+            Ok(())
+        })();
+        if let Err(e) = res {
+            if let Some(errs) = errors.as_deref_mut() {
+                errs.push(e);
+                if head_word.as_deref() == Some("let")
+                    && let Some(name) = second_word
+                {
+                    cx.broken_lets.insert(name);
+                }
+                if head_word.as_deref() == Some("ws")
+                    && let Some(flag) = saw_broken_ws.as_deref_mut()
+                {
+                    *flag = true;
+                }
+                content.skip_statement(start, braced);
             }
-            Some((label, label_at))
-        } else {
-            None
-        };
-        if let Some((label, label_at)) = inline_label {
-            let Some(ext) = extras.as_deref_mut() else {
-                return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
-            };
-            record_token_label(ext, ident.clone(), label, label_at)?;
-        }
-        if ident != "ws" && tokens.iter().any(|token| ident == token.name) {
-            return Err(Error::new(ident_at, "duplicate token name in mode `main`"));
-        }
-        content.punct("=")?;
-        let expr = cx.top(content)?;
-        if ident == "ws" {
-            content.punct(";")?;
-            ws = Some(expr);
-        } else {
-            let then = cx.then(content)?;
-            content.punct(";")?;
-            tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
         }
     }
-    Ok(LexerParts { lets: cx.lets, ws, tokens, modes, keywords, lang, comments })
+    LexerParts { lets: cx.lets, ws, tokens, modes, keywords, lang, comments }
 }
 
 impl LexerReader {
@@ -534,7 +809,7 @@ impl LexerReader {
             let (mut ident, mut ident_at) = body.ident()?;
             let ignored = ident == "ignore" && !body.peek("=") && !body.peek(";");
             if ignored {
-                let Some(ext) = extras.as_deref_mut() else {
+                let Some(_ext) = extras.as_deref_mut() else {
                     return Err(Error::new(ident_at, "`ignore` on a token belongs in `parser!`, not a standalone `lexer!`"));
                 };
                 let (tok, tok_at) = body.ident()?;
@@ -543,10 +818,14 @@ impl LexerReader {
                 if ident == "ws" {
                     return Err(Error::new(ident_at, "`ws` is already skipped and cannot be marked `ignore`"));
                 }
-                ext.ignores.push(Named { name: ident.clone(), pos: ident_at });
             }
             if ident == "any" {
                 return Err(Error::new(ident_at, "`any` is reserved for any single character"));
+            }
+            if ident != "ws"
+                && let Some(ext) = extras.as_deref_mut()
+            {
+                record_token_ignore(ext, &ident, ignored, ident_at)?;
             }
             let inline_label = if body.peek_str() {
                 let (label, label_at) = body.string()?;
@@ -632,7 +911,7 @@ impl LexerReader {
                 if inner.is_empty() {
                     return Err(Error::new(brace_at, "expected a count `{n}` or range `{m..=n}`"));
                 }
-                if inner.eat("..").is_some() || inner.eat("..=").is_some() {
+                if inner.eat("..").is_some() {
                     return Err(Error::new(brace_at, "repetition must have a lower and upper bound: `{n}` or `{m..=n}`"));
                 }
                 let (lo_str, lo_at) = inner.int()?;
@@ -697,6 +976,9 @@ impl LexerReader {
                 return Ok(Expr { pos: at, kind: ExprKind::Any });
             }
             if !self.lets.iter().any(|named| name == named.name) {
+                if self.broken_lets.contains(&name) {
+                    return Ok(Expr { pos: at, kind: ExprKind::Sym('a') });
+                }
                 return Err(Error::new(at, lexer::unnamed(&name)));
             }
             return Ok(Expr { pos: at, kind: ExprKind::Named(name) });
@@ -744,121 +1026,154 @@ impl LexerReader {
 
 struct BytesReader {
     lets: Vec<bytes::Let>,
+    broken_lets: HashSet<String>,
 }
 
-fn bytes_body(content: &mut Cursor<'_>, name: String, at: At, mut extras: Option<&mut TokenExtras>) -> Result<bytes::Lexer, Error> {
-    let mut cx = BytesReader { lets: Vec::new() };
+fn bytes_body(content: &mut Cursor<'_>, name: String, at: At, extras: Option<&mut TokenExtras>) -> Result<bytes::Lexer, Error> {
+    let mut errs = Vec::new();
+    let model = bytes_body_inner(content, name, at, extras, Some(&mut errs));
+    match errs.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(model),
+    }
+}
+
+fn bytes_body_inner(
+    content: &mut Cursor<'_>,
+    name: String,
+    at: At,
+    mut extras: Option<&mut TokenExtras>,
+    mut errors: Option<&mut Vec<Error>>,
+) -> bytes::Lexer {
+    let mut cx = BytesReader { lets: Vec::new(), broken_lets: HashSet::new() };
     let mut tokens: Vec<bytes::Token> = Vec::new();
     let mut end: Option<bytes::End> = None;
     let mut top = false;
+    let taken = |name: &str, tokens: &[bytes::Token], end: &Option<bytes::End>| {
+        tokens.iter().any(|token| name == token.name) || end.as_ref().is_some_and(|end| name == end.name)
+    };
     while !content.is_empty() {
-        // `let name = …;`: a part of a token and no token.
-        if content.word(0) == Some("let") {
-            content.skip(1);
-            let (named, named_at) = content.ident()?;
-            content.punct("=")?;
-            let bytes = cx.alternatives(content)?;
-            content.punct(";")?;
-            if named == "any" || cx.lets.iter().any(|before| named == before.name) {
-                return Err(Error::new(named_at, bytes::named_twice(&named)));
+        let start = content.save();
+        let head_word = content.word(0).map(str::to_string);
+        let second_word = content.word(1).map(str::to_string);
+        let res: Result<(), Error> = (|| {
+            // `let name = …;`: a part of a token and no token.
+            if content.word(0) == Some("let") {
+                content.skip(1);
+                let (named, named_at) = content.ident()?;
+                content.punct("=")?;
+                let bytes = cx.alternatives(content)?;
+                content.punct(";")?;
+                if named == "any" || cx.lets.iter().any(|before| named == before.name) {
+                    return Err(Error::new(named_at, bytes::named_twice(&named)));
+                }
+                cx.lets.push(bytes::Let { name: named, pos: named_at, bytes });
+                return Ok(());
             }
-            cx.lets.push(bytes::Let { name: named, pos: named_at, bytes });
-            continue;
-        }
-        let (mut ident, mut ident_at) = content.ident()?;
-        if ident == "lang" && content.peek(";") {
-            return Err(Error::new(ident_at, "`lang;` says a language of text: a lexer over bytes has none"));
-        }
-        let taken = |name: &str, tokens: &[bytes::Token], end: &Option<bytes::End>| {
-            tokens.iter().any(|token| name == token.name) || end.as_ref().is_some_and(|end| name == end.name)
-        };
-        if ident == "end" && content.name(0).is_some() {
-            let (named, named_at) = content.ident()?;
+            let (mut ident, mut ident_at) = content.ident()?;
+            if ident == "lang" && content.peek(";") {
+                return Err(Error::new(ident_at, "`lang;` says a language of text: a lexer over bytes has none"));
+            }
+            if ident == "end" && content.name(0).is_some() {
+                let (named, named_at) = content.ident()?;
+                if content.peek_str() {
+                    let (label, label_at) = content.string()?;
+                    let Some(ext) = extras.as_deref_mut() else {
+                        return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
+                    };
+                    record_token_label(ext, named.clone(), label, label_at)?;
+                }
+                let mut close = None;
+                if content.eat("=").is_some() {
+                    let at = content.pos();
+                    close = Some((at, cx.sequence(content)?));
+                }
+                content.punct(";")?;
+                if end.is_some() {
+                    return Err(Error::new(ident_at, "the end token is declared twice"));
+                }
+                if taken(&named, &tokens, &end) {
+                    return Err(Error::new(named_at, "duplicate token name"));
+                }
+                end = Some(bytes::End { name: named, pos: named_at, close });
+                return Ok(());
+            }
+            if ident == "top" && content.name(0).is_some() {
+                let (named, named_at) = content.ident()?;
+                if content.peek_str() {
+                    let (label, label_at) = content.string()?;
+                    let Some(ext) = extras.as_deref_mut() else {
+                        return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
+                    };
+                    record_token_label(ext, named.clone(), label, label_at)?;
+                }
+                content.punct("=")?;
+                let form = cx.form(content)?;
+                content.punct(";")?;
+                if top {
+                    return Err(Error::new(ident_at, "the top token is declared twice"));
+                }
+                if taken(&named, &tokens, &end) {
+                    return Err(Error::new(named_at, "duplicate token name"));
+                }
+                if !matches!(form.action, bytes::Action::Extent(..)) {
+                    return Err(Error::new(
+                        form.pos,
+                        "the top token is a container that says its length in bytes: `top Doc = extent(u32le - 4);`",
+                    ));
+                }
+                top = true;
+                tokens.push(bytes::Token { name: named, pos: named_at, forms: vec![form], top: true });
+                return Ok(());
+            }
+            let ignored = ident == "ignore" && !content.peek("=") && !content.peek(";");
+            if ignored {
+                let Some(ext) = extras.as_deref_mut() else {
+                    return Err(Error::new(ident_at, "`ignore` on a token belongs in `parser!`, not a standalone `lexer!`"));
+                };
+                let (tok, tok_at) = content.ident()?;
+                ident = tok;
+                ident_at = tok_at;
+                ext.ignores.push(Named { name: ident.clone(), pos: ident_at });
+            }
             if content.peek_str() {
                 let (label, label_at) = content.string()?;
                 let Some(ext) = extras.as_deref_mut() else {
                     return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
                 };
-                record_token_label(ext, named.clone(), label, label_at)?;
+                record_token_label(ext, ident.clone(), label, label_at)?;
             }
-            let mut close = None;
-            if content.eat("=").is_some() {
-                let at = content.pos();
-                close = Some((at, cx.sequence(content)?));
-            }
-            content.punct(";")?;
-            if end.is_some() {
-                return Err(Error::new(ident_at, "the end token is declared twice"));
-            }
-            if taken(&named, &tokens, &end) {
-                return Err(Error::new(named_at, "duplicate token name"));
-            }
-            end = Some(bytes::End { name: named, pos: named_at, close });
-            continue;
-        }
-        if ident == "top" && content.name(0).is_some() {
-            let (named, named_at) = content.ident()?;
-            if content.peek_str() {
-                let (label, label_at) = content.string()?;
-                let Some(ext) = extras.as_deref_mut() else {
-                    return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
-                };
-                record_token_label(ext, named.clone(), label, label_at)?;
-            }
-            content.punct("=")?;
-            let form = cx.form(content)?;
-            content.punct(";")?;
-            if top {
-                return Err(Error::new(ident_at, "the top token is declared twice"));
-            }
-            if taken(&named, &tokens, &end) {
-                return Err(Error::new(named_at, "duplicate token name"));
-            }
-            if !matches!(form.action, bytes::Action::Extent(..)) {
+            if ident == "ws" || ident == "mode" {
                 return Err(Error::new(
-                    form.pos,
-                    "the top token is a container that says its length in bytes: `top Doc = extent(u32le - 4);`",
+                    ident_at,
+                    format!("a byte lexer has no `{ident}`: its tokens abut and nothing is skipped between them"),
                 ));
             }
-            top = true;
-            tokens.push(bytes::Token { name: named, pos: named_at, forms: vec![form], top: true });
-            continue;
+            if taken(&ident, &tokens, &end) {
+                return Err(Error::new(ident_at, "duplicate token name"));
+            }
+            content.punct("=")?;
+            let mut forms = vec![cx.form(content)?];
+            while content.eat("|").is_some() {
+                forms.push(cx.form(content)?);
+            }
+            content.punct(";")?;
+            tokens.push(bytes::Token { name: ident, pos: ident_at, forms, top: false });
+            Ok(())
+        })();
+        if let Err(e) = res {
+            if let Some(errs) = errors.as_deref_mut() {
+                errs.push(e);
+                if head_word.as_deref() == Some("let")
+                    && let Some(name) = second_word
+                {
+                    cx.broken_lets.insert(name);
+                }
+                content.skip_statement(start, false);
+            }
         }
-        let ignored = ident == "ignore" && !content.peek("=") && !content.peek(";");
-        if ignored {
-            let Some(ext) = extras.as_deref_mut() else {
-                return Err(Error::new(ident_at, "`ignore` on a token belongs in `parser!`, not a standalone `lexer!`"));
-            };
-            let (tok, tok_at) = content.ident()?;
-            ident = tok;
-            ident_at = tok_at;
-            ext.ignores.push(Named { name: ident.clone(), pos: ident_at });
-        }
-        if content.peek_str() {
-            let (label, label_at) = content.string()?;
-            let Some(ext) = extras.as_deref_mut() else {
-                return Err(Error::new(label_at, "inline token labels belong in `parser!`, not a standalone `lexer!`"));
-            };
-            record_token_label(ext, ident.clone(), label, label_at)?;
-        }
-        if ident == "ws" || ident == "mode" {
-            return Err(Error::new(
-                ident_at,
-                format!("a byte lexer has no `{ident}`: its tokens abut and nothing is skipped between them"),
-            ));
-        }
-        if taken(&ident, &tokens, &end) {
-            return Err(Error::new(ident_at, "duplicate token name"));
-        }
-        content.punct("=")?;
-        let mut forms = vec![cx.form(content)?];
-        while content.eat("|").is_some() {
-            forms.push(cx.form(content)?);
-        }
-        content.punct(";")?;
-        tokens.push(bytes::Token { name: ident, pos: ident_at, forms, top: false });
     }
-    Ok(bytes::Lexer { name, pos: at, lets: cx.lets, tokens, end })
+    bytes::Lexer { name, pos: at, lets: cx.lets, tokens, end }
 }
 
 /// The most postfixes one part takes: each is a level the expression
@@ -1000,6 +1315,9 @@ impl BytesReader {
                 return Ok(Bytes::Any);
             }
             if !self.lets.iter().any(|named| word == named.name) {
+                if self.broken_lets.contains(&word) {
+                    return Ok(Bytes::Any);
+                }
                 return Err(Error::new(at, bytes::unnamed(&word)));
             }
             return Ok(Bytes::Named(word));
@@ -1398,6 +1716,21 @@ impl Directive {
 }
 
 fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> Result<Grammar, Error> {
+    let mut errs = Vec::new();
+    let model = grammar_body_inner(content, name, at, body, Some(&mut errs));
+    match errs.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(model),
+    }
+}
+
+fn grammar_body_inner(
+    content: &mut Cursor<'_>,
+    name: String,
+    at: At,
+    body: Body,
+    mut errors: Option<&mut Vec<Error>>,
+) -> Grammar {
     let (text, partial) = (body != Body::Grammar, body == Body::Extension);
     let mut out = Grammar {
         name,
@@ -1425,11 +1758,8 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
     };
     let named = |input: &mut Cursor<'_>| input.ident().map(|(name, pos)| Named { name, pos });
     while !content.is_empty() {
-        let (kw, kw_at) = content.ident()?;
-        // Check for `rule ...` or `<modifiers...> rule ...`.
-        let rule_ahead = if kw == "rule" {
-            true
-        } else if matches!(kw.as_str(), "silent" | "choose" | "skip") {
+        let start = content.save();
+        let is_rule_stmt = {
             let mut k = 0;
             loop {
                 match content.word(k) {
@@ -1438,212 +1768,270 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                     _ => break false,
                 }
             }
-        } else {
-            false
         };
-        if rule_ahead {
-            let (mut is_silent, mut is_choose, mut is_skip) = (false, false, false);
-            let mut apply_mod = |m: &str, m_at: At| -> Result<(), Error> {
-                let flag = match m {
-                    "silent" => &mut is_silent,
-                    "choose" => &mut is_choose,
-                    _ => &mut is_skip,
-                };
-                if *flag {
-                    return Err(Error::new(m_at, format!("`{m}` modifier is repeated on this rule")));
+        let res: Result<(), Error> = (|| {
+            let (kw, kw_at) = content.ident()?;
+            // Check for `rule ...` or `<modifiers...> rule ...`.
+            let rule_ahead = if kw == "rule" {
+                true
+            } else if matches!(kw.as_str(), "silent" | "choose" | "skip") {
+                let mut k = 0;
+                loop {
+                    match content.word(k) {
+                        Some("silent" | "choose" | "skip") => k += 1,
+                        Some("rule") => break true,
+                        _ => break false,
+                    }
                 }
-                *flag = true;
-                Ok(())
+            } else {
+                false
             };
-            if kw != "rule" {
-                apply_mod(&kw, kw_at)?;
-                loop {
-                    let (next, next_at) = content.ident()?;
-                    if next == "rule" {
-                        break;
-                    }
-                    apply_mod(&next, next_at)?;
-                }
-            }
-            let (rule, rule_at) = content.ident()?;
-            if content.peek_str() {
-                let (label, label_at) = content.string()?;
-                if let Some((_, existing)) = out.token_labels.iter().find(|(n, _)| n == &rule) {
-                    if existing != &label {
-                        return Err(Error::new(label_at, format!("rule `{rule}` has conflicting labels: `{existing}` and `{label}`")));
-                    }
-                } else {
-                    out.token_labels.push((rule.clone(), label));
-                }
-            }
-            if is_silent {
-                if partial {
-                    return Err(Error::new(rule_at, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own"));
-                }
-                out.silents.push(Named { name: rule.clone(), pos: rule_at });
-            }
-            if is_choose {
-                out.chooses.push(Named { name: rule.clone(), pos: rule_at });
-            }
-            if is_skip {
-                out.skips.push(Named { name: rule.clone(), pos: rule_at });
-            }
-            let (mut body, _) = content.group(Delim::Brace)?;
-            let mut tiers: Vec<Tier> = Vec::new();
-            while let Some(assoc) = peek_tier(&body) {
-                body.skip(1);
-                let name = match body.name(0) {
-                    Some(_) => Some(named(&mut body)?),
-                    None => None,
-                };
-                let (mut tier, brace) = body.group(Delim::Brace)?;
-                let alts = alts(&mut tier, text)?;
-                if alts.is_empty() || !tier.is_empty() {
-                    return Err(Error::new(brace, "a tier is productions, at least one, and no tier"));
-                }
-                tiers.push(Tier { assoc, name, alts });
-            }
-            let alts = alts(&mut body, text)?;
-            if !body.is_empty() {
-                return Err(body.error("tiers stand before the productions that are in none"));
-            }
-            if alts.is_empty() && !(partial && !tiers.is_empty()) {
-                return Err(Error::new(
-                    rule_at,
-                    match tiers.is_empty() {
-                        true => "a rule needs at least one alternative",
-                        false => "after its tiers a rule needs the productions that are in none: what an operand is at its tightest",
-                    },
-                ));
-            }
-            out.rules.push(Rule { name: rule, pos: rule_at, tiers, alts });
-            continue;
-        }
-        let directive = match Directive::of(&kw) {
-            Some(directive) => directive,
-            None => {
-                return Err(Error::new(kw_at, format!("expected {} or `rule`, got `{kw}`", Directive::words())));
-            }
-        };
-        match directive {
-            Directive::Tokens => {
-                let pos = content.pos();
-                out.tokens = Some(Named { name: path(content)?, pos });
-            }
-            Directive::Start => out.start = Some(named(content)?),
-            Directive::Label => {
-                if content.peek_char() {
-                    let (c, _) = content.char()?;
-                    content.punct("=")?;
-                    out.labels.push((c, content.string()?.0));
-                } else {
-                    let (token, _) = content.ident()?;
-                    content.punct("=")?;
-                    out.token_labels.push((token, content.string()?.0));
-                }
-            }
-            Directive::Terminal => {
-                let (exact, _) = content.char()?;
-                content.punct("=")?;
-                out.terminals.push(Terminal { exact, token: named(content)? });
-            }
-            Directive::Skip => out.skips.push(named(content)?),
-            Directive::Ast | Directive::Semantics | Directive::Steps | Directive::Reader => {
-                let flag = match directive {
-                    Directive::Ast => &mut out.ast,
-                    Directive::Semantics => &mut out.semantics,
-                    Directive::Steps => &mut out.steps,
-                    _ => &mut out.reader,
-                };
-                if flag.replace(kw_at).is_some() {
-                    return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
-                }
-                if directive == Directive::Semantics && partial {
-                    return Err(Error::new(kw_at, "`semantics;` is the parser's: an extension adds rules to a parser whose semantics are its own"));
-                }
-                if directive == Directive::Ast
-                    && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos()))
-                {
-                    if word != "spans" {
-                        return Err(Error::new(at, "expected `;` or `spans`: `ast;` or `ast spans;`"));
-                    }
-                    content.skip(1);
-                    out.ast_spans = true;
-                }
-            }
-            Directive::Lang => {
-                if !text || partial {
-                    let whose = match body {
-                        Body::Grammar => "a `grammar!`'s tokens are a `lexer!`'s, whose languages it does not have",
-                        _ => "an extension adds rules to a parser whose `lang;` is its own",
+            if rule_ahead {
+                let (mut is_silent, mut is_choose, mut is_skip) = (false, false, false);
+                let mut apply_mod = |m: &str, m_at: At| -> Result<(), Error> {
+                    let flag = match m {
+                        "silent" => &mut is_silent,
+                        "choose" => &mut is_choose,
+                        _ => &mut is_skip,
                     };
-                    return Err(Error::new(kw_at, format!("`lang;` is a `lexer!`'s and a `parser!`'s: {whose}")));
-                }
-                if out.lang.replace(kw_at).is_some() {
-                    return Err(Error::new(kw_at, "`lang` is declared twice"));
-                }
-            }
-            Directive::Output => {
-                let mut names = Vec::new();
-                loop {
-                    names.push(named(content)?);
-                    if content.eat(",").is_none() {
-                        break;
+                    if *flag {
+                        return Err(Error::new(m_at, format!("`{m}` modifier is repeated on this rule")));
+                    }
+                    *flag = true;
+                    Ok(())
+                };
+                if kw != "rule" {
+                    apply_mod(&kw, kw_at)?;
+                    loop {
+                        let (next, next_at) = content.ident()?;
+                        if next == "rule" {
+                            break;
+                        }
+                        apply_mod(&next, next_at)?;
                     }
                 }
-                if out.output.replace((kw_at, names)).is_some() {
-                    return Err(Error::new(kw_at, "`output` is declared twice"));
+                let (rule, rule_at) = content.ident()?;
+                if content.peek_str() {
+                    let (label, label_at) = content.string()?;
+                    if let Some((_, existing)) = out.token_labels.iter().find(|(n, _)| n == &rule) {
+                        if existing != &label {
+                            return Err(Error::new(label_at, format!("rule `{rule}` has conflicting labels: `{existing}` and `{label}`")));
+                        }
+                    } else {
+                        out.token_labels.push((rule.clone(), label));
+                    }
                 }
-                if partial {
-                    return Err(Error::new(kw_at, "`output;` is the parser's: an extension adds rules to a parser whose stops are its own"));
+                if is_silent {
+                    if partial {
+                        return Err(Error::new(rule_at, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own"));
+                    }
+                    out.silents.push(Named { name: rule.clone(), pos: rule_at });
                 }
+                if is_choose {
+                    if partial {
+                        return Err(Error::new(rule_at, "`choose` is the parser's: an extension adds rules to a parser whose entry points are its own"));
+                    }
+                    out.chooses.push(Named { name: rule.clone(), pos: rule_at });
+                }
+                if is_skip {
+                    if partial {
+                        return Err(Error::new(rule_at, "`skip` is the parser's: an extension adds rules to a parser whose recognizers are its own"));
+                    }
+                    out.skips.push(Named { name: rule.clone(), pos: rule_at });
+                }
+                let (mut body, _) = content.group(Delim::Brace)?;
+                let mut tiers: Vec<Tier> = Vec::new();
+                while let Some(assoc) = peek_tier(&body) {
+                    body.skip(1);
+                    let name = match body.name(0) {
+                        Some(_) => Some(named(&mut body)?),
+                        None => None,
+                    };
+                    let (mut tier, brace) = body.group(Delim::Brace)?;
+                    let alts = alts(&mut tier, text)?;
+                    if alts.is_empty() || !tier.is_empty() {
+                        return Err(Error::new(brace, "a tier is productions, at least one, and no tier"));
+                    }
+                    tiers.push(Tier { assoc, name, alts });
+                }
+                let alts = alts(&mut body, text)?;
+                if !body.is_empty() {
+                    return Err(body.error("tiers stand before the productions that are in none"));
+                }
+                if alts.is_empty() && !(partial && !tiers.is_empty()) {
+                    return Err(Error::new(
+                        rule_at,
+                        match tiers.is_empty() {
+                            true => "a rule needs at least one alternative",
+                            false => "after its tiers a rule needs the productions that are in none: what an operand is at its tightest",
+                        },
+                    ));
+                }
+                out.rules.push(Rule { name: rule, pos: rule_at, tiers, alts });
+                return Ok(());
             }
-            Directive::Silent => {
-                if partial {
-                    return Err(Error::new(kw_at, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own"));
+            let directive = match Directive::of(&kw) {
+                Some(directive) => directive,
+                None => {
+                    return Err(Error::new(kw_at, format!("expected {} or `rule`, got `{kw}`", Directive::words())));
                 }
-                loop {
-                    out.silents.push(named(content)?);
-                    if content.eat(",").is_none() {
-                        break;
+            };
+            match directive {
+                Directive::Tokens => {
+                    let pos = content.pos();
+                    out.tokens = Some(Named { name: path(content)?, pos });
+                }
+                Directive::Start => out.start = Some(named(content)?),
+                Directive::Label => {
+                    if content.peek_char() {
+                        let (c, c_at) = content.char()?;
+                        content.punct("=")?;
+                        let (label, label_at) = content.string()?;
+                        if let Some((_, existing)) = out.labels.iter().find(|(ch, _)| *ch == c) {
+                            if existing != &label {
+                                return Err(Error::new(label_at, format!("terminal `{c}` has conflicting labels: `{existing}` and `{label}`")));
+                            }
+                        } else {
+                            let _ = c_at;
+                            out.labels.push((c, label));
+                        }
+                    } else {
+                        let (token, _) = content.ident()?;
+                        content.punct("=")?;
+                        let (label, label_at) = content.string()?;
+                        if let Some((_, existing)) = out.token_labels.iter().find(|(n, _)| n == &token) {
+                            if existing != &label {
+                                return Err(Error::new(label_at, format!("token `{token}` has conflicting labels: `{existing}` and `{label}`")));
+                            }
+                        } else {
+                            out.token_labels.push((token, label));
+                        }
+                    }
+                }
+                Directive::Terminal => {
+                    let (exact, _) = content.char()?;
+                    content.punct("=")?;
+                    out.terminals.push(Terminal { exact, token: named(content)? });
+                }
+                Directive::Skip => {
+                    if partial {
+                        return Err(Error::new(kw_at, "`skip` is the parser's: an extension adds rules to a parser whose recognizers are its own"));
+                    }
+                    out.skips.push(named(content)?);
+                }
+                Directive::Ast | Directive::Semantics | Directive::Steps | Directive::Reader => {
+                    let flag = match directive {
+                        Directive::Ast => &mut out.ast,
+                        Directive::Semantics => &mut out.semantics,
+                        Directive::Steps => &mut out.steps,
+                        _ => &mut out.reader,
+                    };
+                    if flag.replace(kw_at).is_some() {
+                        return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
+                    }
+                    if directive == Directive::Semantics && partial {
+                        return Err(Error::new(kw_at, "`semantics;` is the parser's: an extension adds rules to a parser whose semantics are its own"));
+                    }
+                    if directive == Directive::Ast
+                        && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos()))
+                    {
+                        if word != "spans" {
+                            return Err(Error::new(at, "expected `;` or `spans`: `ast;` or `ast spans;`"));
+                        }
+                        content.skip(1);
+                        out.ast_spans = true;
+                    }
+                }
+                Directive::Lang => {
+                    if !text || partial {
+                        let whose = match body {
+                            Body::Grammar => "a `grammar!`'s tokens are a `lexer!`'s, whose languages it does not have",
+                            _ => "an extension adds rules to a parser whose `lang;` is its own",
+                        };
+                        return Err(Error::new(kw_at, format!("`lang;` is a `lexer!`'s and a `parser!`'s: {whose}")));
+                    }
+                    if out.lang.replace(kw_at).is_some() {
+                        return Err(Error::new(kw_at, "`lang` is declared twice"));
+                    }
+                }
+                Directive::Output => {
+                    let mut names = Vec::new();
+                    loop {
+                        names.push(named(content)?);
+                        if content.eat(",").is_none() {
+                            break;
+                        }
+                    }
+                    if out.output.replace((kw_at, names)).is_some() {
+                        return Err(Error::new(kw_at, "`output` is declared twice"));
+                    }
+                    if partial {
+                        return Err(Error::new(kw_at, "`output;` is the parser's: an extension adds rules to a parser whose stops are its own"));
+                    }
+                }
+                Directive::Silent => {
+                    if partial {
+                        return Err(Error::new(kw_at, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own"));
+                    }
+                    loop {
+                        out.silents.push(named(content)?);
+                        if content.eat(",").is_none() {
+                            break;
+                        }
+                    }
+                }
+                Directive::NoAst => {
+                    if !text {
+                        return Err(Error::new(kw_at, "standalone `grammar!` already omits AST unless `ast;` is written; `no_ast;` is for `parser!`"));
+                    }
+                    if partial {
+                        return Err(Error::new(kw_at, "`no_ast;` is the parser's: an extension adds rules to a parser whose AST setting is its own"));
+                    }
+                    if out.no_ast.replace(kw_at).is_some() {
+                        return Err(Error::new(kw_at, "`no_ast` is declared twice"));
+                    }
+                }
+                Directive::Tables => out.tables = true,
+                Directive::Nesting => {
+                    if out.nesting != crate::grammar::Nesting::Default {
+                        return Err(Error::new(kw_at, "`nesting` is declared twice"));
+                    }
+                    if content.word(0) == Some("unlimited") {
+                        content.skip(1);
+                        out.nesting = crate::grammar::Nesting::Unlimited;
+                    } else {
+                        out.nesting = crate::grammar::Nesting::Limit(number(&content.int()?)?);
+                    }
+                }
+                Directive::Ignore | Directive::Choose => {
+                    if directive == Directive::Choose && partial {
+                        return Err(Error::new(kw_at, "`choose` is the parser's: an extension adds rules to a parser whose entry points are its own"));
+                    }
+                    loop {
+                        let name = named(content)?;
+                        match directive {
+                            Directive::Ignore => {
+                                if !out.ignores.iter().any(|existing| existing.name == name.name) {
+                                    out.ignores.push(name);
+                                }
+                            }
+                            _ => out.chooses.push(name),
+                        }
+                        if content.eat(",").is_none() {
+                            break;
+                        }
                     }
                 }
             }
-            Directive::NoAst => {
-                if !text {
-                    return Err(Error::new(kw_at, "standalone `grammar!` already omits AST unless `ast;` is written; `no_ast;` is for `parser!`"));
-                }
-                if partial {
-                    return Err(Error::new(kw_at, "`no_ast;` is the parser's: an extension adds rules to a parser whose AST setting is its own"));
-                }
-                if out.no_ast.replace(kw_at).is_some() {
-                    return Err(Error::new(kw_at, "`no_ast` is declared twice"));
-                }
+            content.punct(";")?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            if let Some(errs) = errors.as_deref_mut() {
+                errs.push(e);
+                content.skip_statement(start, is_rule_stmt);
             }
-            Directive::Tables => out.tables = true,
-            Directive::Nesting => {
-                if out.nesting != crate::grammar::Nesting::Default {
-                    return Err(Error::new(kw_at, "`nesting` is declared twice"));
-                }
-                if content.word(0) == Some("unlimited") {
-                    content.skip(1);
-                    out.nesting = crate::grammar::Nesting::Unlimited;
-                } else {
-                    out.nesting = crate::grammar::Nesting::Limit(number(&content.int()?)?);
-                }
-            }
-            Directive::Ignore | Directive::Choose => loop {
-                let name = named(content)?;
-                match directive {
-                    Directive::Ignore => out.ignores.push(name),
-                    _ => out.chooses.push(name),
-                }
-                if content.eat(",").is_none() {
-                    break;
-                }
-            },
         }
-        content.punct(";")?;
     }
-    Ok(out)
+    out
 }

@@ -57,7 +57,7 @@ impl ir_arms::Site for ModeSite<'_> {
         match kind {
             ir_arms::Kind::Is(local) => {
                 let flat = self.flat_kinds[local];
-                let set_local = if self.leaves[local] { quote! { scan.last_local = #local; } } else { quote! {} };
+                let set_local = if self.leaves[local] { quote! { scan.left_local = ::core::option::Option::Some(#local); } } else { quote! {} };
                 let on = on(self.leaves[local]);
                 quote! {
                     kinds.push(#flat);
@@ -68,7 +68,7 @@ impl ir_arms::Site for ModeSite<'_> {
             }
             ir_arms::Kind::In(kind, class) => {
                 let flat = self.flat_expr(&kind);
-                let set_local = if class == 1 { quote! { scan.last_local = #kind as usize; } } else { quote! {} };
+                let set_local = if class == 1 { quote! { scan.left_local = ::core::option::Option::Some(#kind as usize); } } else { quote! {} };
                 let on = on(class == 1);
                 quote! {
                     kinds.push(#flat);
@@ -83,7 +83,7 @@ impl ir_arms::Site for ModeSite<'_> {
                     kinds.push(#flat);
                     out.push((start as u32, i as u32));
                     if LEAVES[#kind as usize] {
-                        scan.last_local = #kind as usize;
+                        scan.left_local = ::core::option::Option::Some(#kind as usize);
                         return ::core::result::Result::Ok(i);
                     }
                     continue 'outer;
@@ -586,7 +586,7 @@ fn moded_structural_code(
                 #[allow(non_upper_case_globals, dead_code)]
                 const #then_ident: [#runtime::modes::Transition; #tlen] = [#(#tcodes),*];
             });
-            then_arms.push(quote! { #m => #then_ident[scan.last_local], });
+            then_arms.push(quote! { #m => #then_ident[__local], });
             fns.push(quote! {
                 #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
                 fn #f<const CHUNKED: bool>(
@@ -631,14 +631,14 @@ fn moded_structural_code(
                 #(#then_consts)*
                 let mut i = from;
                 while i < bytes.len() {
-                    let mark = scan.kinds.len();
+                    scan.left_local = ::core::option::Option::None;
                     let __cur = stack.current();
                     i = match __cur {
                         #(#calls)*
                         _ => ::core::unreachable!("the stack holds modes the macro numbered"),
                     }
                     .map_err(|start| __refuse_stuck(__cur, bytes, start))?;
-                    if scan.kinds.len() > mark {
+                    if let ::core::option::Option::Some(__local) = scan.left_local {
                         let start = scan.out[scan.out.len() - 1].0 as usize;
                         let __tr = match __cur {
                             #(#then_arms)*
@@ -755,7 +755,7 @@ fn moded_structural_code(
                 if let ::core::option::Option::Some(e) = &self.error {
                     return ::core::result::Result::Err(e.clone());
                 }
-                let mut scan = __Scan { out: &mut out.spans, kinds: &mut out.kinds, failed: &mut self.failed, last_local: 0 };
+                let mut scan = __Scan { out: &mut out.spans, kinds: &mut out.kinds, failed: &mut self.failed, left_local: ::core::option::Option::None };
                 match scan_chunk::<true>(self.bytes, self.pos, &mut scan, &mut self.stack, limit) {
                     ::core::result::Result::Ok(pos) => self.pos = pos,
                     ::core::result::Result::Err(e) => {
@@ -781,7 +781,7 @@ fn moded_structural_code(
             kinds: &'a mut ::std::vec::Vec<u8>,
             failed: &'a mut #runtime::ir::Failed,
             #[allow(dead_code)]
-            last_local: usize,
+            left_local: ::core::option::Option<usize>,
         }
 
         #engine
@@ -819,7 +819,7 @@ fn moded_structural_code(
                 ::std::vec::Vec::with_capacity(bytes.len() / 3 + 1),
                 ::std::vec::Vec::with_capacity(bytes.len()),
             );
-            let mut scan = __Scan { out: &mut spans, kinds: &mut kinds, failed, last_local: 0 };
+            let mut scan = __Scan { out: &mut spans, kinds: &mut kinds, failed, left_local: ::core::option::Option::None };
             let mut stack = #runtime::modes::ModeStack::new();
             scan_chunk::<false>(bytes, 0, &mut scan, &mut stack, usize::MAX)?;
             ::core::result::Result::Ok((Structural { spans, kinds }, stack.depth()))
@@ -848,12 +848,20 @@ pub(crate) fn expand_moded_lexer(
         })
         .collect();
     let ir = parso_core::ir::LexIr::of_modes(&moded.checked).ok();
-    let mut seen_var = std::collections::BTreeSet::new();
+    let mut seen_var: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut variants: Vec<&Ident> = Vec::new();
     let mut unique_spellings: Vec<(&Ident, &Expr)> = Vec::new();
+    let has_literal = |e: &Expr| matches!(e.kind, parso_dsl::lexer::ExprKind::Fold(_)) || e.literal().is_some();
     for m in &modes {
         for (id, expr, _) in &m.tokens {
-            if seen_var.insert(id.to_string()) {
+            let key = id.to_string();
+            if let Some(&idx) = seen_var.get(&key) {
+                if !has_literal(unique_spellings[idx].1) && has_literal(expr) {
+                    unique_spellings[idx] = (id, expr);
+                }
+            } else {
+                let idx = unique_spellings.len();
+                seen_var.insert(key, idx);
                 variants.push(id);
                 unique_spellings.push((id, expr));
             }

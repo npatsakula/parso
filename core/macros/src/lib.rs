@@ -18,6 +18,7 @@ mod file;
 mod grammar;
 mod handle;
 mod head;
+mod hover;
 mod include;
 mod ir_arms;
 mod lang;

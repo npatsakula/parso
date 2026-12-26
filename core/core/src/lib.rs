@@ -28,6 +28,8 @@
 pub mod cfg;
 pub mod compat;
 pub mod diagnostic;
+#[doc(hidden)]
+pub mod dsl_docs;
 pub mod error;
 pub mod facts;
 pub mod gplan;
@@ -63,7 +65,7 @@ pub use bytes::LangTables;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{
-        cfg, compat, counted, error, facts, gplan, ir, ir_walk, lex, lossless, lr, modes, nu, re,
-        read, recover, scan, scanner, source, span, stream, syntax, tape, walk_ir,
+        cfg, compat, counted, dsl_docs, error, facts, gplan, ir, ir_walk, lex, lossless, lr,
+        modes, nu, re, read, recover, scan, scanner, source, span, stream, syntax, tape, walk_ir,
     };
 }

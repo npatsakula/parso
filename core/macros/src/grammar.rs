@@ -146,21 +146,52 @@ pub(crate) fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
 /// kept (see `stub`) — what `file` expands of a description's own
 /// file, too.
 pub(crate) fn grammar_stayed(raw: TokenStream2) -> Result<TokenStream2, Refused> {
-    if let Some(out) = file::expand(&raw, file::Kind::Grammar, grammar_stayed) {
+    if let Some(out) = file::expand(&raw, file::Kind::Grammar, grammar_stayed_in) {
         return Ok(out);
     }
-    // The parse of the half is its refusal too, and reaches the stub
-    // with the rest.
-    syn::parse2::<GrammarInput>(raw.clone())
-        .map_err(Refused::from)
-        .and_then(|parsed| expand_grammar(parsed, false, None).map(|out| out.module))
-        .map_err(|mut refused| {
-            // A refusal keeps the names: see `stub`.
-            let stub = stub::grammar(raw);
-            refused.out.extend(stub.clone());
-            refused.stayed = stub;
-            refused
-        })
+    grammar_stayed_in(raw, true)
+}
+
+pub(crate) fn grammar_stayed_in(raw: TokenStream2, emit_hover: bool) -> Result<TokenStream2, Refused> {
+    let runtime = resolve_runtime().ok();
+    let hover = if emit_hover {
+        runtime
+            .as_ref()
+            .map(|rt| crate::hover::emit(&raw, crate::hover::Kind::Grammar, rt))
+            .unwrap_or_default()
+    } else {
+        TokenStream2::new()
+    };
+    let mut spans = Spans::default();
+    let (model, errs) = spans.read_recover(raw.clone(), parso_dsl::text::grammar_recover);
+    let make_stub = |m: Option<&parso_dsl::grammar::Grammar>| {
+        let Some((_, name, body)) = crate::head::head(raw.clone()) else {
+            return TokenStream2::new();
+        };
+        stub::grammar_stub(&name, m, &body, false, false, runtime.as_ref()).module
+    };
+    if let Some(err) = errs {
+        let mut refused = Refused::from(err);
+        let stub = make_stub(model.as_ref());
+        refused.stayed = quote! { #stub #hover };
+        refused.out.extend(refused.stayed.clone());
+        return Err(refused);
+    }
+    let parsed = GrammarInput::of(model.expect("no errors implies model"), spans);
+    let stub_model = parsed.model.clone();
+    match expand_grammar(parsed, false, None) {
+        Ok(out) => {
+            let mut module = out.module;
+            module.extend(hover);
+            Ok(module)
+        }
+        Err(mut refused) => {
+            let stub = make_stub(Some(&stub_model));
+            refused.stayed = quote! { #stub #hover };
+            refused.out.extend(refused.stayed.clone());
+            Err(refused)
+        }
+    }
 }
 
 pub(crate) fn expand_grammar(

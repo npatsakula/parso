@@ -437,7 +437,7 @@ fn check_names(items: &[Item], allow_names: bool, allow_actions: bool, actions: 
                         return Err(Error::new(at, format!("two alternatives of a group are `{resolved}`")));
                     }
                     labels.push(resolved);
-                    check_names(&alt.items, true, true, &mut Vec::new())?;
+                    check_names(&alt.items, allow_names, allow_actions, &mut Vec::new())?;
                 }
             }
         }

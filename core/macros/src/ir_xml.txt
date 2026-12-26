@@ -15,7 +15,7 @@ mode 1: kinds [4, 5, 6, 7, 8, 9], sep 09, ws 09-0a 0d 20
   41: loop 30-39
   42: loop 30-39 41-46 61-66
   43: loop 30-39 41-46 61-66
-  final, of kinds: 1 4 2 3 5
+  final, of kinds: 5 8 6 7 9
 mode 2: kinds [10, 11, 1, 12, 2, 13, 14], sep none, ws 
   64 states: plain 1..=51, passed, final from 60; start 1; tables 0b4b866e32c7375e
   52: needles 26 3c, ends kind 10
@@ -26,17 +26,17 @@ mode 2: kinds [10, 11, 1, 12, 2, 13, 14], sep none, ws
   57: needles 2d
   58: needles 5d
   59: loop 5d-5d
-  final, of kinds: 6 1 4 2 3
+  final, of kinds: 14 11 2 1 12
 mode 3: kinds [15, 16], sep 09, ws 09-0a 0d 20
   9 states: plain 1..=7, passed, final from 9; start 1; tables f7caefdf4cab8f32
   8: loop 00-08 0b-0c 0e-1f 23-25 28-2e 30-3b 40-7f, ends kind 15
-  final, of kinds: 1
+  final, of kinds: 16
 mode 4: kinds [17, 18, 19, 20, 21], sep none, ws 
   20 states: plain 1..=13, passed, final from 17; start 1; tables 5ea761f18f15266e
   14: loop 00-21 23-26 28-3d 3f-5a 5c-7f, ends kind 17
   15: needles 22
   16: needles 27
-  final, of kinds: 4 3 1 2
+  final, of kinds: 21 20 18 19
 mode 5: kinds [22, 23, 24, 25, 1, 2, 26, 27, 28, 29, 30], sep none, ws 
   69 states: plain 1..=53, passed, final from 60; start 1; tables 0cb2771d6d0caf8f
   54: loop 00-21 23-26 28-3b 3d 3f-5c 5e-7f, ends kind 22
@@ -45,4 +45,14 @@ mode 5: kinds [22, 23, 24, 25, 1, 2, 26, 27, 28, 29, 30], sep none, ws
   57: needles 3f
   58: loop 3f-3f
   59: needles 2d
-  final, of kinds: 1 10 2 3 5 4 6 8 7 9
+  final, of kinds: 23 30 24 25 2 1 26 28 27 29
+mode 0, kind 0: Push(1)
+mode 0, kind 3: Push(4)
+mode 1, kind 8: Goto(2)
+mode 1, kind 9: Pop
+mode 2, kind 13: Push(1)
+mode 2, kind 14: Goto(3)
+mode 3, kind 16: Pop
+mode 4, kind 20: Push(5)
+mode 4, kind 21: Pop
+mode 5, kind 30: Pop

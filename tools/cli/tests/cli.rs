@@ -132,3 +132,14 @@ fn the_binary_exits_as_it_says() {
     assert!(String::from_utf8(refused.stderr).unwrap().contains("ambiguous.parso:8:19"));
     assert_eq!(parso(&[]).status.code(), Some(2));
 }
+
+#[test]
+fn ebnf_omits_actions_without_spacing_or_arity_glitches() {
+    let args: Vec<String> = ["ebnf", "act.parso"].into_iter().map(String::from).collect();
+    let src = b"p { ws = [' ']; A = 'a'; B = 'b'; start s; rule s { A @note B = \"ab\" } }";
+    let read = |_: &str| -> std::io::Result<Vec<u8>> { Ok(src.to_vec()) };
+    let out = run(&args, &Env { read: &read, config: Config::ascii() });
+    assert_eq!(out.code, Exit::Done, "{}", out.stderr);
+    assert!(out.stdout.contains("A B"), "{}", out.stdout);
+    assert!(!out.stdout.contains("note"), "{}", out.stdout);
+}

@@ -108,6 +108,28 @@ impl Spans {
         read(&trees, end).map_err(|e| self.error(&e))
     }
 
+    /// Reads `input` with a recovering reader, combining all collected
+    /// diagnostics into one `syn::Error` (if any) while returning the partial
+    /// model for stubs.
+    pub(crate) fn read_recover<T>(
+        &mut self,
+        input: TokenStream2,
+        read: impl FnOnce(&[Tree], At) -> (Option<T>, Vec<parso_dsl::Error>),
+    ) -> (Option<T>, Option<syn::Error>) {
+        let trees = self.trees(input);
+        let end = self.at(Span::call_site());
+        let (model, errs) = read(&trees, end);
+        let mut combined: Option<syn::Error> = None;
+        for e in &errs {
+            let err = self.error(e);
+            match &mut combined {
+                Some(prev) => prev.combine(err),
+                None => combined = Some(err),
+            }
+        }
+        (model, combined)
+    }
+
     fn trees(&mut self, input: TokenStream2) -> Vec<Tree> {
         let mut out = Vec::new();
         for token in input {

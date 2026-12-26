@@ -431,9 +431,20 @@ impl Parser {
         // what enters a mode; every mode, where there is one.
         let kept: Vec<&Token> = lexer.tokens.iter().filter(|token| said.contains(token.name.as_str()) || token.then != Then::Stay).collect();
         let mut cx = Included { prefix, source, tokens: HashMap::new(), main: mode.unwrap_or("main") };
+        let mut unmergeable: HashSet<&str> = HashSet::new();
+        for token in lexer.modes.iter().flat_map(|m| &m.tokens) {
+            unmergeable.insert(token.name.as_str());
+        }
+        for token in &kept {
+            if token.then != Then::Stay {
+                unmergeable.insert(token.name.as_str());
+            }
+        }
         let mut shared: HashSet<&str> = HashSet::new();
         for token in kept.iter().copied().chain(lexer.modes.iter().flat_map(|mode| &mode.tokens)) {
-            let one_text = matches!(token.expr.kind, ExprKind::Sym(_) | ExprKind::Str(_)) && token.then == Then::Stay;
+            let one_text = matches!(token.expr.kind, ExprKind::Sym(_) | ExprKind::Str(_))
+                && token.then == Then::Stay
+                && !unmergeable.contains(token.name.as_str());
             // One text is one token: this parser's, where it has it.
             let same = own.tokens.iter().find(|has| mode.is_none() && one_text && has.then == Then::Stay && has.expr.kind == token.expr.kind);
             if same.is_some() {
@@ -808,7 +819,13 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
                 .filter(|(name, _, _)| seen_decl.insert(name.clone()))
                 .collect();
             let made = Comment::tokens(&lexer.comments).into_iter().map(|(name, _)| name);
-            let taken = lexer.tokens.iter().map(|token| token.name.clone()).chain(made).collect();
+            let taken = lexer
+                .tokens
+                .iter()
+                .chain(lexer.modes.iter().flat_map(|mode| &mode.tokens))
+                .map(|token| token.name.clone())
+                .chain(made)
+                .collect();
             // A lexer with modes has no cursor that pulls: its tokens
             // come whole, and so does the tree.
             let moded = !lexer.modes.is_empty() || lexer.tokens.iter().any(|token| token.then != Then::Stay)
@@ -873,7 +890,15 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
         };
         labels.push((lit.ch, words));
     }
-    labels.extend(source.labels.iter().cloned());
+    for (ch, words) in &source.labels {
+        if let Some((_, existing)) = labels.iter().find(|(c, _)| c == ch) {
+            if existing != words {
+                return Err(Error::new(source.pos, format!("terminal `{ch}` has conflicting labels: `{existing}` and `{words}`")));
+            }
+            continue;
+        }
+        labels.push((*ch, words.clone()));
+    }
 
     let made = lits.iter().filter(|l| l.made);
     let tokens = match &parser.tokens {

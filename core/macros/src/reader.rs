@@ -203,6 +203,13 @@ pub(super) fn reader(
                 Reader(#read::Reader::over(read_lexed::ahead(input)))
             }
 
+            /// A cursor over a pre-constructed lexer lookahead.
+            #[doc(hidden)]
+            #[inline]
+            pub fn from_ahead(ahead: read_lexed::Ahead<'i>) -> Self {
+                Reader(#read::Reader::over(ahead))
+            }
+
             /// The error for a token taken that is not `what`:
             /// `expected <what>, found <the token>`, at the token.
             #[cold]

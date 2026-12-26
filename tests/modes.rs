@@ -1211,3 +1211,38 @@ fn shared_tokens_across_modes_work_in_aot_handle_and_print() {
     assert_eq!(kinds.iter().filter(|k| k.as_str() == "Note").count(), 1, "{kinds:?}");
     assert_eq!(kinds.iter().filter(|k| k.as_str() == "Brace").count(), 1, "{kinds:?}");
 }
+
+// ---- Path B (total_states > 512) & shared-token spelling selection ----
+
+parso::lexer! {
+    pub Pathb {
+        ws = [' '];
+        Lit = ['a'];
+        Enter = '{' => push inner;
+        BigA = ['x']{300};
+        mode inner {
+            ws = [' '];
+            Lit = 'a';
+            Exit = '}' => pop;
+            BigB = ['y']{300};
+            Word = ['z']+;
+        }
+    }
+}
+
+#[test]
+fn path_b_moded_scanner_resets_left_local_and_picks_literal_spelling() {
+    // Shared token `Lit` was defined as class `['a']` in main and literal `'a'` in inner.
+    assert_eq!(pathb::LITERALS[pathb::K_Lit as usize], Some("a"));
+
+    // Transitioning into `inner`, matching non-leaving `Word`, and leaving via `Exit`
+    // must match the IR engine identically (no stale `left_local` carry-over in Path B).
+    let input = "a { a zz } a";
+    let got = pathb::structural(input).expect("Path B scan");
+    let ir_spans = pathb::IR.spans(input).expect("IR scan");
+    assert_eq!(got.kinds.len(), ir_spans.len());
+    for ((k, &(a, b)), ir) in got.kinds.iter().zip(&got.spans).zip(&ir_spans) {
+        assert_eq!(*k as usize, ir.kind);
+        assert_eq!((a as usize, (b - a) as usize), (ir.start, ir.len));
+    }
+}

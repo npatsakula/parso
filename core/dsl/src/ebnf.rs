@@ -86,17 +86,23 @@ fn expr(expr: &Expr, under: u8, out: &mut String) {
 /// A sequence of a production; `own` is what the rule's own name is at
 /// its first and its last place, in a tier.
 fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
-    for (i, item) in items.iter().enumerate() {
+    let shown: Vec<&Item> = items.iter().filter(|it| !matches!(it.unnamed(), Item::Action(..))).collect();
+    for (i, item) in shown.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
         // One thing under a postfix stands bare; more are in parentheses.
-        let group = |inner: &[Item], out: &mut String| match inner {
-            [Item::Char(..) | Item::Text(..) | Item::Ref(..) | Item::Tier(_) | Item::Group(_) | Item::Named(..)] => self::items(inner, None, out),
-            _ => {
-                out.push('(');
-                self::items(inner, None, out);
-                out.push(')');
+        let group = |inner: &[Item], out: &mut String| {
+            let visible: Vec<&Item> = inner.iter().filter(|it| !matches!(it.unnamed(), Item::Action(..))).collect();
+            match visible.as_slice() {
+                [single] if matches!(single.unnamed(), Item::Char(..) | Item::Text(..) | Item::Ref(..) | Item::Tier(_) | Item::Group(_)) => {
+                    self::items(inner, None, out);
+                }
+                _ => {
+                    out.push('(');
+                    self::items(inner, None, out);
+                    out.push(')');
+                }
             }
         };
         // A name is the tree's, not the language's.
@@ -104,12 +110,12 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
             Item::Char(c, _) => quoted(&c.to_string(), out),
             Item::Text(text, _) => quoted(text, out),
             Item::Ref(name, _) => match own {
-                Some((rule, first, _)) if name == rule && i == 0 && items.len() > 1 => out.push_str(first),
-                Some((rule, _, last)) if name == rule && i + 1 == items.len() && items.len() > 1 => out.push_str(last),
+                Some((rule, first, _)) if name == rule && i == 0 && shown.len() > 1 => out.push_str(first),
+                Some((rule, _, last)) if name == rule && i + 1 == shown.len() && shown.len() > 1 => out.push_str(last),
                 _ => out.push_str(name),
             },
             Item::Tier(nt) => out.push_str(nt),
-            Item::Action(..) => {}
+            Item::Action(..) => unreachable!("filtered out above"),
             Item::Opt(inner) => {
                 group(inner, out);
                 out.push('?');
