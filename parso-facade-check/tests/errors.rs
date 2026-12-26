@@ -100,9 +100,9 @@ fn an_error_says_its_line_and_column_and_shows_them() {
     let at = e.line_col(toml.as_bytes()).unwrap();
     let line = toml.lines().nth(at.line - 1).unwrap();
     assert_eq!(&line[at.utf8..at.utf8 + 5], "70000", "{toml}");
-    let shown = e.render(toml.as_bytes()).to_string();
-    assert!(shown.contains(&format!("{} | {line}", at.line)), "{shown}");
-    assert!(shown.ends_with('^'), "{shown}");
+    let shown = e.render(toml.as_bytes());
+    assert!(shown.contains(&format!("[input:{}:{}]", at.line, at.column)), "{shown}");
+    assert!(shown.contains(&format!(" {} | {line}", at.line)), "{shown}");
 }
 
 // docs/errors.md, as it says: a grammar of calc, as examples/calc.rs has it.

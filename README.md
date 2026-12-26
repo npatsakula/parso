@@ -82,7 +82,7 @@ let text = r#"{"servers": [{"port": 80}, {"port": 70000}]}"#;
 let e = parso_json::read::<Config>(text).unwrap_err();
 assert!(matches!(e.kind(), parso::ErrorKind::Range { value, target } if value == "70000" && target == "u16"));
 assert_eq!(e.to_string(), "at `servers[1].port`: 70000 does not fit u16 (byte 36)");
-println!("{}", e.render(text.as_bytes())); // the line, and a caret under 70000
+println!("{}", e.render(text.as_bytes())); // drawn as `diagnostic::render` draws it
 ```
 
 An error is also a `parso::Diagnostic`, with a stable code, labels and

@@ -596,17 +596,11 @@ impl Error {
         self.offset().map(|offset| line_col(src, offset))
     }
 
-    /// The error with the line of `src` it is on and a caret under it:
-    ///
-    /// ```text
-    /// at `port`: 70000 does not fit u16 (byte 19)
-    ///  --> 2:8
-    ///   |
-    /// 2 | port = 70000
-    ///   |        ^^^^^
-    /// ```
-    pub fn render<'a>(&'a self, src: &'a [u8]) -> impl fmt::Display + 'a {
-        Rendered { error: self, src }
+    /// The error drawn over `src`, the input it was read from, named
+    /// `input`: [`diagnostic::render_bytes`](crate::diagnostic::render_bytes)
+    /// in ASCII, without colour.
+    pub fn render(&self, src: &[u8]) -> String {
+        crate::diagnostic::render_bytes(self, src, "input", &crate::diagnostic::Config::ascii())
     }
 }
 
@@ -747,33 +741,6 @@ fn widths(bytes: &[u8]) -> (usize, usize) {
         utf16 += chunk.invalid().len();
     }
     (chars, utf16)
-}
-
-struct Rendered<'a> {
-    error: &'a Error,
-    src: &'a [u8],
-}
-
-impl fmt::Display for Rendered<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.error)?;
-        let Some(span) = self.error.span() else { return Ok(()) };
-        let at = line_col(self.src, span.start);
-        let start = span.start.min(self.src.len());
-        let line_start = start - at.utf8;
-        let line_end = self.src[line_start..].iter().position(|&b| b == b'\n').map_or(self.src.len(), |i| line_start + i);
-        let line = String::from_utf8_lossy(&self.src[line_start..line_end]);
-        let line = line.trim_end_matches('\r');
-        let number = at.line.to_string();
-        let pad = " ".repeat(number.len());
-        // The caret runs under the span, to the line's end at most, and
-        // is one wide for a point.
-        let end = span.end.clamp(start, line_end);
-        let wide = widths(&self.src[start..end]).0.max(1);
-        // A tab before the caret stays one, so the caret lines up.
-        let lead: String = String::from_utf8_lossy(&self.src[line_start..start]).chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
-        write!(f, "\n{pad}--> {}:{}\n{pad} |\n{number} | {line}\n{pad} | {lead}{}", at.line, at.column, "^".repeat(wide))
-    }
 }
 
 #[cfg(feature = "serde")]
@@ -945,15 +912,14 @@ mod tests {
     }
 
     #[test]
-    fn a_rendered_error_shows_its_line_and_a_caret() {
+    fn a_rendered_error_is_drawn_as_a_diagnostic() {
         let src = "[server]\nnamé = 70000\n".as_bytes();
         let start = src.windows(5).position(|w| w == b"70000").unwrap();
         let e = Error::range(start, 70000, "u16").with_span(start..start + 5).in_field("port");
-        let shown = e.render(src).to_string();
         assert_eq!(
-            shown,
-            "at `port`: 70000 does not fit u16 (byte 17)\n --> 2:8\n  |\n2 | namé = 70000\n  |        ^^^^^"
+            e.render(src),
+            "Error[parso::range]: 70000 does not fit u16\n   ,-[input:2:8]\n   |\n 2 | namé = 70000\n   |        --^--\n   |          `-- does not fit u16\n   |\n   | Note: in `port`\n---'\n"
         );
-        assert_eq!(Error::custom("x").render(src).to_string(), "x");
+        assert_eq!(Error::custom("x").render(src), "Error[parso::custom]: x\n");
     }
 }
