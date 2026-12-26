@@ -598,6 +598,18 @@ impl Lexer<char> {
     }
 }
 
+impl Lexer<u8> {
+    /// Compiles a raw-alphabet lexer (`Re<u8>` token sets) to the byte
+    /// execution tier: symbols are bytes, no UTF-8 decoder exists, and
+    /// high bytes are ordinary citizens (`0xC1` as the separator,
+    /// MessagePack-style). The six construction checks applied at
+    /// [`Lexer::new`] unchanged; `None` on state-cap overflow, same as
+    /// the char side. Scan with [`ByteLexer::lex_bytes`].
+    pub fn compile_bytes(&self) -> Option<ByteLexer> {
+        crate::bytes::compile_raw(self)
+    }
+}
+
 /// Is the language of `r` empty?
 fn lang_empty<T: Probe>(r: &Re<T>) -> bool {
     let fresh = T::fresh_not_in(&r.leaves());

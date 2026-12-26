@@ -213,6 +213,44 @@ fn byte_step(
     }
 }
 
+/// Compiles a byte automaton from a `Re<u8>` automaton — the raw
+/// alphabet (`Alphabet::Raw`): symbols ARE bytes, so the table is the
+/// DFA verbatim and no UTF-8 decoder dimension exists. High bytes are
+/// ordinary citizens here, which is the point (MessagePack's `0xC1`
+/// separator, tag-disjoint dispatch).
+fn compile_raw_dfa(dfa: &Dfa<u8>) -> ByteDfa {
+    let n = dfa.state_count();
+    let mut transitions = vec![0u32; n * 256];
+    for st in 0..n {
+        for b in 0..256usize {
+            transitions[st * 256 + b] = dfa.step_sym(st as u32, &(b as u8));
+        }
+    }
+    let accepting = (0..n).map(|s| dfa.is_accepting(s as u32)).collect();
+    ByteDfa {
+        transitions,
+        accepting,
+        start: dfa.start(),
+    }
+}
+
+/// The raw-alphabet ws byte set (any bytes — `0xC1` is a legal
+/// separator here, unlike the ASCII-only char-alphabet form).
+fn raw_ws_bytes(ws: &Re<u8>) -> Option<Vec<u8>> {
+    match ws {
+        Re::Sym(b) => Some(vec![*b]),
+        Re::Union(parts) => parts
+            .iter()
+            .map(|p| match p {
+                Re::Sym(b) => Some(*b),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>(),
+        Re::Set(items) => (!items.is_empty()).then(|| items.iter().copied().collect()),
+        _ => None,
+    }
+}
+
 /// Compiles a byte automaton from a char automaton: a BFS over
 /// `(char state, decoder)` keys, transitions materialized as a direct
 /// `[state][byte]` table. State 0 is the dead sink.
@@ -870,6 +908,30 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
     })
 }
 
+/// The raw-alphabet twin of [`compile`]: `Re<u8>` token sets compile
+/// straight to byte automata (no trie, no decoder), the merged
+/// product and run detection are shared unchanged.
+pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
+    let ws = compile_raw_dfa(&lexer.whitespace().compile_dfa().ok()?);
+    let mut tokens = Vec::with_capacity(lexer.regexes().len());
+    for r in lexer.regexes() {
+        tokens.push(compile_raw_dfa(&r.compile_dfa().ok()?));
+    }
+    let ws_bytes = raw_ws_bytes(lexer.whitespace());
+    if let Some(bytes) = &ws_bytes
+        && bytes.is_empty()
+    {
+        return None;
+    }
+    let merged = compile_merged(&tokens);
+    Some(ByteLexer {
+        ws_bytes,
+        ws,
+        tokens,
+        merged,
+    })
+}
+
 impl ByteLexer {
     /// The merged automaton's tables, when it fit the state cap.
     pub fn merged_automaton_data(&self) -> Option<MergedAutomatonData> {
@@ -889,10 +951,15 @@ impl ByteLexer {
     /// [`Lexer::lex_spans`] with byte-length spans; enforced by
     /// differential tests.
     pub fn lex_str(&self, input: &str) -> Result<Vec<Spanned>, LexError> {
+        self.lex_bytes(input.as_bytes())
+    }
+
+    /// Lexes raw bytes — the `Re<u8>` alphabet's entry (same tables,
+    /// same errors; the input need not be UTF-8).
+    pub fn lex_bytes(&self, bytes: &[u8]) -> Result<Vec<Spanned>, LexError> {
         // The hot loop stays inline (a per-token call through
         // `next_span` measured ~25 percent slower); `next_span` remains
         // the pull primitive for on-demand callers.
-        let bytes = input.as_bytes();
         let mut pos = 0usize;
         // ~1 token per 8 bytes of source is a sound first guess; growth
         // resumes from there if the guess is short.

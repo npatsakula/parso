@@ -31,7 +31,9 @@
 //! fork for `Re<u8>` token sets (binary formats, no UTF-8 decoder
 //! dimension) is planned to live here as well.
 
-use crate::bytes::{detect_run, reaches, ByteDfa, MergedByteDfa, RunSkip};
+use crate::bytes::{
+    detect_run, reaches, ByteDfa, ByteLexer, MergedByteDfa, RunSkip,
+};
 use crate::lex::{ByteSet, Lexer};
 
 /// Everything the planner needs about a constructed lexer's token set,
@@ -84,7 +86,16 @@ impl TokenFacts {
     /// compilation fails (per-token or ws DFA over the state cap) —
     /// the same `None` [`Lexer::compile_bytes`] returns.
     pub fn analyze(lexer: &Lexer<char>) -> Option<TokenFacts> {
-        let engine = crate::bytes::compile(lexer)?;
+        Self::from_engine(crate::bytes::compile(lexer)?)
+    }
+
+    /// The raw-alphabet twin (`Re<u8>` token sets): the same facts,
+    /// the same planner, no UTF-8 dimension.
+    pub fn analyze_raw(lexer: &Lexer<u8>) -> Option<TokenFacts> {
+        Self::from_engine(crate::bytes::compile_raw(lexer)?)
+    }
+
+    fn from_engine(engine: ByteLexer) -> Option<TokenFacts> {
         let firsts = engine
             .tokens
             .iter()
