@@ -54,6 +54,150 @@ fn big_doc(entries: usize) -> String {
 
 const SMALL: &str = r#"{"a": 1, "b": [true, null], "c": "x"}"#;
 
+/// Mask-compact prototype: pass one classifies every byte
+/// branch-free (one table store per byte, zero data branches); pass
+/// two walks the classifications — cache-hot, one byte per input
+/// byte — applying string parity and emitting `(start, end)` pairs
+/// with the same contract as the emitted structural scan. Measures
+/// whether removing the dispatch branches pays for the second pass
+/// over the bytes.
+fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso::lex::LexError> {
+    // 0 ws · 1 punct · 2 num start · 3 kw start · 4 quote ·
+    // 5 backslash · 7 invalid (string bodies are decided by parity,
+    // not classification)
+    const C: [u8; 256] = {
+        let mut t = [7u8; 256];
+        t[b' ' as usize] = 0;
+        t[b'\t' as usize] = 0;
+        t[b'\n' as usize] = 0;
+        t[b'\r' as usize] = 0;
+        t[b'{' as usize] = 1;
+        t[b'}' as usize] = 1;
+        t[b'[' as usize] = 1;
+        t[b']' as usize] = 1;
+        t[b',' as usize] = 1;
+        t[b':' as usize] = 1;
+        t[b'-' as usize] = 2;
+        let mut i = b'0' as usize;
+        while i <= b'9' as usize {
+            t[i] = 2;
+            i += 1;
+        }
+        t[b't' as usize] = 3;
+        t[b'f' as usize] = 3;
+        t[b'n' as usize] = 3;
+        t[b'"' as usize] = 4;
+        t[b'\\' as usize] = 5;
+        t
+    };
+    let b = input.as_bytes();
+    let mut cls = vec![0u8; b.len()];
+    for (i, &x) in b.iter().enumerate() {
+        cls[i] = C[x as usize];
+    }
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(b.len() / 3 + 1);
+    let mut in_string = false;
+    let mut bs_parity = false;
+    let mut str_start = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        let c = cls[i];
+        if in_string {
+            if c == 5 {
+                bs_parity = !bs_parity;
+            } else {
+                if c == 4 && !bs_parity {
+                    out.push((str_start as u32, i as u32 + 1));
+                    in_string = false;
+                }
+                bs_parity = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            0 => i += 1,
+            1 => {
+                out.push((i as u32, i as u32 + 1));
+                i += 1;
+            }
+            4 => {
+                str_start = i;
+                in_string = true;
+                i += 1;
+            }
+            2 => {
+                let n = proto_number_len(b, i);
+                match n {
+                    Some(n) => {
+                        out.push((i as u32, (i + n) as u32));
+                        i += n;
+                    }
+                    None => return Err(parso::lex::LexError { offset: i }),
+                }
+            }
+            3 => {
+                let rest = &b[i..];
+                let n = if rest.starts_with(b"true") || rest.starts_with(b"null") {
+                    4
+                } else if rest.starts_with(b"false") {
+                    5
+                } else {
+                    return Err(parso::lex::LexError { offset: i });
+                };
+                out.push((i as u32, (i + n) as u32));
+                i += n;
+            }
+            _ => return Err(parso::lex::LexError { offset: i }),
+        }
+    }
+    if in_string {
+        return Err(parso::lex::LexError { offset: str_start });
+    }
+    Ok(out)
+}
+
+/// Same maximal-munch number scan the engines use.
+fn proto_number_len(b: &[u8], start: usize) -> Option<usize> {
+    let digit = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    let mut i = start;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(&c) if c == b'0' => i += 1,
+        Some(&c) if c.is_ascii_digit() => {
+            i += 1;
+            while digit(i) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    let mut len = i - start;
+    if b.get(i) == Some(&b'.') && digit(i + 1) {
+        i += 2;
+        while digit(i) {
+            i += 1;
+        }
+        len = i - start;
+    }
+    if matches!(b.get(i), Some(&b'e') | Some(&b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(&b'+') | Some(&b'-')) {
+            j += 1;
+        }
+        if digit(j) {
+            j += 1;
+            while digit(j) {
+                j += 1;
+            }
+            len = j - start;
+        }
+    }
+    Some(len)
+}
+
 fn convert(t: &JsonTok<'_>) -> &'static str {
     match t {
         JsonTok::Str(_) => "str",
@@ -186,6 +330,15 @@ fn bench_json(c: &mut Criterion) {
     );
     g.bench_function("structural", |b| {
         b.iter(|| parso::json::scan_structural(black_box(&big)).unwrap())
+    });
+    // Mask-compact prototype: branch-free classify, then parity walk.
+    assert_eq!(
+        structural_masks(&big).unwrap().len(),
+        parso::json::scan(&big).unwrap().len(),
+        "the mask prototype must produce one position per token"
+    );
+    g.bench_function("structural-masks", |b| {
+        b.iter(|| structural_masks(black_box(&big)))
     });
     g.bench_function("lex+map+lr-parse", |b| {
         b.iter(|| {

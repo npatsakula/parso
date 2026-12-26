@@ -79,7 +79,19 @@ bitmasks with no early exit anywhere (the one shape autovec takes),
 derive string spans from quote parity alone (the close is where
 parity returns to zero — no per-byte needle scan at all), compact
 once per token, and scan only number/keyword extents at compaction.
-That design is the named next experiment.
+That design was then prototyped by hand and **measured too**:
+branch-free table classify + parity walk (`json/stages/structural-masks`)
+runs the document at **890 µs against 519** for the single-pass
+emission — the second pass over the bytes, the scratch array, and the
+classify loop cost far more than the dispatch branches they remove
+(the per-needle arithmetic said so: the token dispatch is 13 needles +
+a digit range, and a table load per byte beats 13 compares per byte in
+every scalar form). The branch-avoidance question closes with three
+numbers — scalar mask-compact 890, fearless_simd body skip 591,
+branchless-scalar single pass **519, the champion** — and the scan
+line with it: what remains of typed parse lives in serde's visitor
+dispatch (the `parser!` rung) and the target type's allocations, not
+in scanning.
 
 The structural template is now in the `lexer!` macro itself, emitted
 as code: any grammar whose tokens are all literal/delimited/staged/
