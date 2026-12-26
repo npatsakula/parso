@@ -35,6 +35,13 @@ use crate::re::Dfa;
 use crate::re::Re;
 
 const LO: u64 = 0x0101_0101_0101_0101;
+const HI: u64 = 0x8080_8080_8080_8080;
+
+/// `true` if `v` contains a zero byte (Bit Twiddling Hacks, the same
+/// identity `memchr` builds on).
+fn has_zero_byte(v: u64) -> bool {
+    v.wrapping_sub(LO) & !v & HI != 0
+}
 
 /// A DFA over bytes: row-major `[state][byte]` transition table,
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
@@ -273,15 +280,139 @@ const MERGED_STATE_LIMIT: usize = 4096;
 struct MergedByteDfa {
     transitions: Vec<u32>,
     accepting: Vec<Option<usize>>,
+    /// Per state: run-skip metadata where the row qualifies.
+    runs: Vec<Option<RunSkip>>,
+    /// Whether any state qualified — the hot loop is chosen once per
+    /// lexer, so run-free lexers pay nothing for the machinery.
+    any_runs: bool,
     start: u32,
+}
+
+/// A state whose row self-loops on a class large enough to scan with
+/// SWAR chunks: at most 3 exact exit bytes, and either every byte
+/// ≥ 0x80 exits (UTF-8 lead/continuation routing) or none do.
+#[derive(Clone, Copy)]
+struct RunSkip {
+    needles: [u8; 3],
+    n_needles: u8,
+    high_exits: bool,
+}
+
+impl RunSkip {
+    fn is_exit(&self, b: u8) -> bool {
+        if self.high_exits && b >= 0x80 {
+            return true;
+        }
+        let n = self.n_needles as usize;
+        self.needles[..n].contains(&b)
+    }
+}
+
+/// Detects a run state from the table row: exits among the low bytes
+/// must fit 3 needles, and high bytes must exit uniformly (all or
+/// none). Pure table reasoning — `trans(s, b) == s` for every skipped
+/// byte, so skipping is sound by construction.
+fn detect_run(transitions: &[u32], row_base: usize, s: u32) -> Option<RunSkip> {
+    let mut needles = [0u8; 3];
+    let mut n = 0usize;
+    let mut high_stays = false;
+    let mut high_exits = false;
+    for b in 0..=u8::MAX {
+        let exits = transitions[row_base + b as usize] != s;
+        if b >= 0x80 {
+            high_exits |= exits;
+            high_stays |= !exits;
+        } else if exits {
+            if n == needles.len() {
+                return None; // too many low exit bytes for SWAR needles
+            }
+            needles[n] = b;
+            n += 1;
+        }
+    }
+    if high_exits && high_stays {
+        return None; // mixed high-byte behavior: not chunk-testable
+    }
+    Some(RunSkip {
+        needles,
+        n_needles: n as u8,
+        high_exits,
+    })
 }
 
 impl MergedByteDfa {
     fn scan_at(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+        if self.any_runs {
+            self.scan_at_runs(bytes, from)
+        } else {
+            self.scan_at_plain(bytes, from)
+        }
+    }
+
+    /// The tight loop for run-free lexers: one lookup per byte,
+    /// nothing else.
+    fn scan_at_plain(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
         let mut state = self.start;
         let mut best: Option<(usize, usize)> = None; // (kind, byte len)
         let mut i = from;
         while i < bytes.len() {
+            state = self.transitions[state as usize * 256 + bytes[i] as usize];
+            if state == 0 {
+                break;
+            }
+            i += 1;
+            if let Some(kind) = self.accepting[state as usize] {
+                best = Some((kind, i - from));
+            }
+        }
+        best
+    }
+
+    /// The run-state loop: states with a large self-loop class skip
+    /// chunks of bytes that contain no exit byte.
+    fn scan_at_runs(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut state = self.start;
+        let mut best: Option<(usize, usize)> = None; // (kind, byte len)
+        let mut i = from;
+        while i < bytes.len() {
+            // Run-state fast path: whole chunks that contain no exit
+            // byte stay in `state`, skipped 8 at a time.
+            if let Some(run) = &self.runs[state as usize] {
+                let mut j = i;
+                'chunks: while j + 8 <= bytes.len() {
+                    let mut chunk = [0u8; 8];
+                    chunk.copy_from_slice(&bytes[j..j + 8]);
+                    let v = u64::from_le_bytes(chunk);
+                    let mut exit = false;
+                    for needle in &run.needles[..run.n_needles as usize] {
+                        if has_zero_byte(v ^ (*needle as u64 * LO)) {
+                            exit = true;
+                            break;
+                        }
+                    }
+                    if !exit && run.high_exits && (v & HI) != 0 {
+                        exit = true;
+                    }
+                    if exit {
+                        break 'chunks;
+                    }
+                    j += 8;
+                }
+                while j < bytes.len() && !run.is_exit(bytes[j]) {
+                    j += 1;
+                }
+                // bytes[i..j) kept the automaton in `state`: an
+                // accepting run state accepted at every position, so
+                // the furthest one is the best.
+                if let Some(kind) = self.accepting[state as usize] {
+                    best = Some((kind, j - from));
+                }
+                if j >= bytes.len() {
+                    return best;
+                }
+                i = j;
+                // Fall through: step the exit byte normally.
+            }
             state = self.transitions[state as usize * 256 + bytes[i] as usize];
             if state == 0 {
                 break;
@@ -329,6 +460,7 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
 
     let mut transitions: Vec<u32> = Vec::new();
     let mut accepting: Vec<Option<usize>> = Vec::new();
+    let mut runs: Vec<Option<RunSkip>> = Vec::new();
     let mut next: Vec<u32> = Vec::with_capacity(n);
     let mut cursor = 0usize;
     while cursor < states.len() {
@@ -343,6 +475,8 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
             }
         }
         accepting.push(tag);
+        // (runs are detected after the row is materialized, below)
+        runs.push(None);
         for byte in 0..=u8::MAX {
             next.clear();
             let mut all_dead = true;
@@ -363,9 +497,24 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
         cursor += 1;
     }
 
+    // Second pass: run-state detection over the materialized rows.
+    let mut any_runs = false;
+    for s in 0..(transitions.len() / 256) {
+        // State 0 is the dead sink: scanning never visits it, and it
+        // would vacuously qualify (self-loop on everything).
+        runs[s] = if s == 0 {
+            None
+        } else {
+            detect_run(&transitions, s * 256, s as u32)
+        };
+        any_runs |= runs[s].is_some();
+    }
+
     Some(MergedByteDfa {
         transitions,
         accepting,
+        runs,
+        any_runs,
         start,
     })
 }
@@ -540,7 +689,6 @@ impl ByteLexer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::lex::Lexer;
     use crate::re::Re;
 
@@ -548,18 +696,32 @@ mod tests {
         Re::string(x.chars())
     }
 
-    /// Keywords sharing prefixes with an identifier class, plus `<<`/`<`
-    /// maximal munch: the product automaton actually branches here.
+    /// Keywords sharing prefixes with an identifier class, `<<`/`<`
+    /// maximal munch, and a quote-delimited string whose content state
+    /// is a run state (two exit needles plus all high bytes): the
+    /// product automaton actually branches, and the SWAR skip fires.
     fn prefix_sharing_lexer() -> Lexer<char> {
         let ab = Re::set(['a', 'b']);
         let mut ident = ab.plus();
         for kw in ["ab", "aab", "aa"] {
             ident = ident.inter(s(kw).complement());
         }
+        let string = Re::sym('"')
+            .concat(Re::not_set(['"', '\\']).star())
+            .concat(Re::sym('"'));
         Lexer::new(
             ' ',
             Re::sym(' '),
-            vec![s("ab"), s("aab"), s("aa"), ident, s("<<"), s("<"), Re::sym('=')],
+            vec![
+                s("ab"),
+                s("aab"),
+                s("aa"),
+                ident,
+                s("<<"),
+                s("<"),
+                Re::sym('='),
+                string,
+            ],
         )
         .unwrap()
     }
@@ -573,11 +735,15 @@ mod tests {
             "the prefix-sharing set should fit the state cap"
         );
         let merged = byte.merged.as_ref().unwrap();
+        assert!(
+            merged.runs.iter().any(|r| r.is_some()),
+            "the string token's content state should be a run state"
+        );
 
         // Exhaustive over the interesting alphabet, every position:
         // merged and per-token scans must agree, and both must agree
         // with the char-level engine.
-        let alphabet = [b'a', b'b', b'<', b'=', b' '];
+        let alphabet = [b'a', b'b', b'<', b'=', b' ', b'"', b'\\'];
         let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
         for _ in 0..4 {
             let mut next = Vec::new();
