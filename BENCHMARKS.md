@@ -429,3 +429,36 @@ method-call note in `scan_at_runs`. The duplication is deliberate and
 commented at both sites. (Two earlier A/B attempts against this
 verdict ran while a concurrent session benched — their numbers were
 garbage; only the idle pairs count.)
+
+## The middle-end round (2026-10-30/31)
+
+Rungs R0–R6 + R8 of docs/middle-end.md landed (R7's SIMD ladder is
+the queued next round). What moved, measured:
+
+- **Dead emission deleted (R0)**: xml module −254 emitted-source
+  lines; xml build 0.36 → 0.31 s (dev); perf neutral (xml lex −0.5%,
+  p = 0.26; all eight dsl benches inside noise).
+- **Kinds ride the spans (R1)**: the `kind_at` trie walk and its
+  duplicated `k{kind}` DFA const tables deleted (−495 more emitted
+  lines); xml structural 2.05 ms neutral (−0.1%, p = 0.82), events
+  −0.9%; json stage-1 +9.4% from the kinds-vec growth until the exact
+  reserve (full input length) took it back to the control-drift level
+  — the spans heuristic (`len/3`) reallocs mid-scan on grammars that
+  make a token every ~1.6 bytes.
+- **One arm emitter (R2)**: raw PARSO_DUMP byte-identical across all
+  ten grammars; every emitted-code bench inside noise on byte-identical
+  binaries.
+- **Char engine collapse (R5)**: construction stopped compiling
+  char-DFA engines nobody scanned with — xml construct 6.04 → 5.46 ms
+  (−9.6%); json parse no-change, reader inside ambient drift.
+- **Raw alphabet (R6)**: `Re<u8>` compiles straight to the byte tier;
+  the derivative oracle agrees with the raw engine over 509 inputs;
+  the checks ran over u8 all along.
+- **D5's three finds** (the rung that licenses the whole design):
+  `Run::table()` marking every low byte as continuing a negated class;
+  the reference `scan_delimited` missing the `''` EOF backtrack; and
+  the old sql unit test that had pinned the missing backtrack as
+  correct.
+- **Calibration bar**: regex-automata's best tier is 3.5–4× behind the
+  emitted scanner (table in docs/middle-end.md); the SIMD budget for
+  R7 stands on that receipt.

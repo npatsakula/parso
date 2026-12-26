@@ -1,0 +1,136 @@
+# The middle-end — design note
+
+The scanner/detector redesign round (2026-10-30/31), replacing three
+parallel scanner architectures and their hand-maintained semantic
+copies with one analysis, one planner, one arm emitter. Anchored by
+the plan's rungs; every rung landed green with the differentials as
+the acceptance bar.
+
+## The division of labor: recognizers propose, the DFA disposes
+
+The malady this round cured was not recognition-by-spelling (the `Re`
+tree is more informative than any determinized table) — it was
+**unchecked recognition**: shape recognizers whose soundness lived in
+prose, gating emission directly. Now:
+
+- `shape`'s recognizers (literal/run/delimited/staged/family) are
+  **proposers** — they stay, spelling and all.
+- `facts` (parso-core/src/facts.rs) is the canonical analysis: per-token
+  byte DFAs (the same compilation `compile_bytes` performs), the merged
+  product, **exact productive firsts** (the start row filtered by
+  acceptance-reachability — the same live-row computation the error
+  paths report), and per-token run detection through the one run
+  concept (`detect_run` over the token's own rows).
+- `planner` (planner.rs) is the single entry: `plan(regexes, ws, mode)`
+  over the syntactic view, `plan_verified(lexer, …)` with exact firsts
+  from facts — the route the macro takes, with a syntactic fallback
+  for state-cap overflow. `PARSO_DUMP=plan` prints the decisions;
+  golden tests pin the rendering byte-for-byte (json/xml/sql), and a
+  fourth test pins the two routes **equal** over the real grammars —
+  the no-move gate, made structural.
+- **D5** (tests/d5.rs): every planned arm's reference walk
+  (`shape::scan_arm`) must equal its token's own language matcher
+  (`Re::longest_prefix`, byte-normalized) over proptest inputs and the
+  trap corpus. This is what turned the prose into a test — and it paid
+  for itself on its first run:
+  1. `Run::table()` initialized all 256 entries to `high_continues` —
+     every low byte "continued" a negated class. Invisible to every
+     emitted-code differential because the emitted tables are built
+     correctly; the buggy table fed only reference walks.
+  2. `scan_delimited` lacked the `esc₀ == close₀` EOF backtrack the
+     emitted arm has — a greedy `''` escape ate the close and the
+     reference said `None` where the language says the shorter token.
+  3. The old sql unit test had pinned bug (2) as the expected answer.
+
+## The emission: one algorithm, one emitter
+
+R2 moved every walk emitter into `parso-macros/src/arms.rs`; `lib.rs`
+holds thin loops over the planner output. The acceptance bar was the
+dump oracle: **raw** `PARSO_DUMP` output byte-identical before/after
+for xml, json, the eight macros.rs grammars, grammar.rs, and the dsl
+bench suite (whitespace-normalized token equality is necessary, not
+sufficient). Deliberately left un-unified: the two run heads (inline
+`matches!` vs baked `[bool;256]` class table — different algorithms,
+the planner owns the choice), the merged-fallback run SWAR, and the
+`k{kind}` table dedup (the tags name the tables; naming is pinned by
+byte-identity).
+
+`structural` carries its kinds with its spans (struct-of-arrays: the
+span pairs stay eight bytes, `kinds` one byte per token — the gate's
+254-token cap makes `u8` exact). `kind_at`, `STRUCTURAL_KIND`, and the
+family trie re-walk with its duplicate DFA tables are deleted; the
+acceptance differential **strengthened**: kinds ≡ `lex`'s kinds at
+every span, not a second walker agreeing with itself. The kinds vec
+reserves full input length — the spans heuristic (`len/3`) reallocs
+mid-scan on token-dense grammars (json: a token every ~1.6 bytes paid
++9.4% until the exact reserve).
+
+## Engines: byte is the execution tier
+
+The char-level DFA engines (per-token lockstep, merged char product,
+the DFA ws walk) are deleted — no consumer existed (the facades lex
+through `ByteLexer` or emitted modules), and `Lexer::new` had been
+paying char-DFA compilation at every construct for engines nobody
+scanned with (xml construct 6.04 → 5.46 ms). Matching on the char
+side is Brzozowski derivatives — the oracle that was always there;
+`new_reference` survives as the suites' pinned constructor. One merged
+builder remains (the byte one). D1 (char-vs-byte) collapsed to
+reference-vs-byte exactly as planned.
+
+The **raw alphabet** (`Re<u8>`): symbols are bytes, no UTF-8 decoder,
+high bytes ordinary citizens — `compile_raw_dfa` is the DFA verbatim,
+`Lexer<u8>::compile_bytes` compiles, `ByteLexer::lex_bytes` scans, and
+the six construction checks apply unchanged (Probe for u8 already
+existed; MessagePack's reserved `0xC1` is exactly the free separator
+byte they demand — now proven by the check-5 pin). The structural
+gate stays char-only until msgpack forces the raw-aware spelling.
+
+## The calibration bar (regex-automata, bench-only dev-dep)
+
+The same 13 XML token languages hand-translated to regex-automata
+patterns (longest-first order = maximal munch under disjointness),
+span-parity asserted against the emitted scanner before any number
+was trusted:
+
+| engine | throughput | vs our emitted lex (1.09 GiB/s) |
+|---|---|---|
+| `dfa::regex` dense, anchored per token | 278–324 MiB/s | 3.5–4.1× slower |
+| `hybrid` lazy, anchored | 310–319 MiB/s | 3.5–3.6× slower |
+| dense, unanchored next-token | 123 MiB/s | 9.2× slower |
+
+The unanchored configuration — the only one where a prefilter layer
+could engage — was the *slowest*: unanchored searches restart the DFA
+at every byte, and this token set has no common literal to prefilter.
+Word's 11 exits admit no DFA acceleration on their side either — the
+needle-cap lesson is symmetric. Engine adoption is closed with
+receipts; the SIMD budget stands.
+
+## Next: the SIMD ladder (R7, unstarted)
+
+The calibration's verdict points the lever: the headroom is the
+negated-class run (the per-byte `matches!` walk), and the technique is
+the Teddy-8 nibble-bitmask shape, not a generic engine. Plan: an
+optional `simd` feature (`dep:fearless_simd`, v1.0: stable, safe,
+Rust ≥ 1.89, workspace at 1.99) with a kernel for run walks and
+multi-needle body skips; selection via a `pub const SIMD: bool =
+cfg!(feature = "simd")` on parso-core that emitted code branches on
+(features of dependencies are invisible to proc macros; a runtime
+const folds). The autovec/SWAR variant is one cheap experiment
+session, expected negative (11 excluded bytes ≈ the needle-12 lesson),
+parked with a receipt if so. Gates: feature off = byte-identical
+emission; feature on must beat the class walk ≥25% on ideal single-run
+input and ≥8% on the real XML doc, or it stays unbuilt-by-default and
+the result is recorded. Microbench first (the E1/E2 discipline:
+ideal-input throughput before any integration); idle machine only.
+
+## Anti-results recorded this round (BENCHMARKS.md has the numbers)
+
+- The shared `#[inline] fn skip_ws` — **+23.4%** on xml lex on an idle
+  machine: the hot loop's codegen is layout-sensitive enough that a
+  one-match extraction costs. Two earlier contaminated A/Bs (run
+  against a concurrently benching session) are recorded as garbage;
+  only the idle pairs counted.
+- The `len/3` capacity heuristic for kinds on token-dense grammars
+  (fixed by exact reserve, not by removing the kinds).
+- The pre-sizing lesson generalizes: measure every "obvious" cleanup
+  on this codebase; the hot paths punish even trivial refactors.
