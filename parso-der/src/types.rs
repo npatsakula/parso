@@ -25,11 +25,13 @@ pub struct BitString<'i> {
     pub bytes: Cow<'i, [u8]>,
 }
 
-/// A `UTCTime` as it is written, `YYMMDDHHMMSSZ`.
+/// A `UTCTime` as it is written, `YYMMDDHHMMSSZ`: read where it is of
+/// a date in that form, written as it is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UtcTime<'i>(pub &'i str);
 
-/// A `GeneralizedTime` as it is written, `YYYYMMDDHHMMSSZ`.
+/// A `GeneralizedTime` as it is written, `YYYYMMDDHHMMSSZ`: read where
+/// it is of a date in that form, written as it is held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeneralizedTime<'i>(pub &'i str);
 
@@ -75,7 +77,36 @@ const GENERALIZED: &str = "a GeneralizedTime of a date, YYYYMMDDHHMMSS[.f]Z with
 
 /// The text of a time written as DER writes one, or `None`.
 fn time(body: &[u8], utc: bool) -> Option<&str> {
-    std::str::from_utf8(body).ok().filter(|text| crate::x509::parse_time(text, utc).is_some())
+    // ASCII by its form, so UTF-8.
+    time_form(body, utc).then(|| std::str::from_utf8(body).ok()).flatten()
+}
+
+/// Whether `b` is a time in DER's one form, `YYMMDDHHMMSSZ` where `utc`,
+/// else `YYYYMMDDHHMMSS[.f]Z` with no trailing zero, of a date. What
+/// `x509`'s `parse_time` reads, without making the moment.
+fn time_form(b: &[u8], utc: bool) -> bool {
+    let at = if utc { 2 } else { 4 };
+    let Some((head, rest)) = b.split_at_checked(at + 10) else { return false };
+    if !head.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let two = |i: usize| u32::from(head[i] - b'0') * 10 + u32::from(head[i + 1] - b'0');
+    let year = if utc { two(0) + if two(0) >= 50 { 1900 } else { 2000 } } else { two(0) * 100 + two(2) };
+    let (mo, d, h, mi, s) = (two(at), two(at + 2), two(at + 4), two(at + 6), two(at + 8));
+    let rest = match rest {
+        [b'.', frac @ .., b'Z'] if !utc => !frac.is_empty() && frac.len() <= 9 && frac.iter().all(u8::is_ascii_digit) && frac.last() != Some(&b'0'),
+        [b'Z'] => true,
+        _ => false,
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match mo {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    rest && year != 0 && (1..=days).contains(&d) && h < 24 && mi < 60 && s < 60
 }
 
 impl Write<Der> for Integer<'_> {
@@ -106,15 +137,13 @@ impl Write<Der> for BitString<'_> {
 
 impl Write<Der> for UtcTime<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        let text = time(self.0.as_bytes(), true).ok_or_else(|| Error::custom(format!("`{}` is not {UTC}", self.0)))?;
-        out.primitive(Tag::UTC_TIME, text.as_bytes())
+        out.primitive(Tag::UTC_TIME, self.0.as_bytes())
     }
 }
 
 impl Write<Der> for GeneralizedTime<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        let text = time(self.0.as_bytes(), false).ok_or_else(|| Error::custom(format!("`{}` is not {GENERALIZED}", self.0)))?;
-        out.primitive(Tag::GENERALIZED_TIME, text.as_bytes())
+        out.primitive(Tag::GENERALIZED_TIME, self.0.as_bytes())
     }
 }
 

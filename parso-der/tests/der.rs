@@ -339,6 +339,24 @@ fn the_traps() {
     typed::<UtcTime<'_>>(&[&[0x17u8, 0x0B][..], b"7001010000Z"].concat(), utc);
     typed::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700132000000Z"].concat(), utc);
     assert_eq!(read::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700101000000Z"].concat()).unwrap(), UtcTime("700101000000Z"));
+    // A time is read where the moment it says is made, damaged anywhere.
+    for text in ["700101000000Z", "000229000000Z", "20500101000000.25Z", "99991231235959Z"] {
+        let utc = text.len() == 13;
+        for at in 0..text.len() {
+            for c in *b"0129Z.+a" {
+                let mut damaged = text.as_bytes().to_vec();
+                damaged[at] = c;
+                let damaged = String::from_utf8(damaged).unwrap();
+                let tag = if utc { 0x17 } else { 0x18 };
+                let bytes = [&[tag, damaged.len() as u8][..], damaged.as_bytes()].concat();
+                let (read, moment) = match utc {
+                    true => (read::<UtcTime<'_>>(&bytes).is_ok(), UtcTime(&damaged).to_system_time().is_some()),
+                    false => (read::<GeneralizedTime<'_>>(&bytes).is_ok(), GeneralizedTime(&damaged).to_system_time().is_some()),
+                };
+                assert_eq!(read, moment, "{damaged}");
+            }
+        }
+    }
     // DER drops a named bit list's trailing zero bits: digitalSignature is
     // `07 80`, and `00 80` is not DER.
     typed::<KeyUsage>(&[0x03, 0x02, 0x00, 0x80], "0: expected a KeyUsage of nine bits at most, its last bit set (X.690 §11.2.2), found another");
@@ -349,8 +367,6 @@ fn the_traps() {
     assert_eq!(unwritten(write(&Integer(Cow::Borrowed(&[0, 1])))), "expected an INTEGER in the fewest bytes that say it, found one in more");
     assert_eq!(unwritten(write(&BitString { unused: 9, bytes: Cow::Borrowed(&[1]) })), "a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero");
     assert_eq!(unwritten(write(&Implicit::<0, Raw<'_>>(Raw(&[5, 0])))), any);
-    assert_eq!(unwritten(write(&UtcTime("x"))), "`x` is not a UTCTime of a date, YYMMDDHHMMSSZ (X.690 §11.8)");
-    assert!(write(&GeneralizedTime("99991231235959Z")).is_ok());
     // A year a GeneralizedTime has no four digits for.
     let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_800);
     assert_eq!(unwritten(write(&Time::Generalized(past))), "a GeneralizedTime holds the years 1 to 9999");

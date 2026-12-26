@@ -437,7 +437,7 @@ fn civil(z: i64) -> (i64, u32, u32) {
 /// The moment `text` says, or `None`: digits for the year (two where
 /// `utc`, four else), month, day, hour, minute, second, a fraction
 /// where not `utc` (no trailing zero), and `Z`.
-pub(crate) fn parse_time(text: &str, utc: bool) -> Option<SystemTime> {
+fn parse_time(text: &str, utc: bool) -> Option<SystemTime> {
     let b = text.as_bytes();
     let year_len = if utc { 2 } else { 4 };
     let digits = |from: usize, n: usize| -> Option<u32> {
