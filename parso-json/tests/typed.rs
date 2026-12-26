@@ -391,3 +391,124 @@ fn fused_cursor_matches_the_scanner() {
         }
     }
 }
+
+// ---------------------------------------------------------------------
+// The reversibility law (docs/writejson.md — the original's print
+// contract): totality plus section — for every value the tier reads,
+// read(write(v)) == v. The one forced consequence is pinned above
+// (None fields write absent); everything else round-trips exactly.
+#[test]
+fn write_then_read_round_trips() {
+    #[derive(
+        parso_json::ReadJson, parso_json::WriteJson, Clone, Debug,
+        PartialEq,
+    )]
+    struct Round {
+        id: u64,
+        name: String,
+        tags: Vec<String>,
+        active: bool,
+        score: f64,
+        note: Option<String>,
+        opt_list: Vec<Option<u8>>,
+    }
+
+    let corpus = vec![
+        Round {
+            id: 7,
+            name: "a\"b\\c\nd".into(),
+            tags: vec!["x".into(), "é中😀".into(), String::new()],
+            active: true,
+            score: 1.5,
+            note: Some("n".into()),
+            opt_list: vec![Some(3), None, Some(0)],
+        },
+        Round {
+            id: 0,
+            name: String::new(),
+            tags: Vec::new(),
+            active: false,
+            score: -2.5e10,
+            note: None,
+            opt_list: Vec::new(),
+        },
+    ];
+    for v in &corpus {
+        let doc = parso_json::write(v).unwrap();
+        let back = parso_json::read::<Round>(&doc).unwrap();
+        assert_eq!(&back, v, "round trip through {doc}");
+    }
+
+    // nested containers
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Nested {
+        rows: Vec<Vec<u32>>,
+        items: Vec<Round>,
+    }
+    let n = Nested {
+        rows: vec![vec![1, 2], vec![], vec![3]],
+        items: corpus.clone(),
+    };
+    let doc = parso_json::write(&n).unwrap();
+    assert_eq!(parso_json::read::<Nested>(&doc).unwrap(), n);
+}
+
+#[cfg(test)]
+mod write_roundtrip_props {
+    use proptest::prelude::*;
+
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Round {
+        id: u64,
+        name: String,
+        tags: Vec<String>,
+        active: bool,
+        score: f64,
+        note: Option<String>,
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        /// The section law over generated records: escapes, empty
+        /// strings, missing Options, floats of every magnitude.
+        #[test]
+        fn read_write_section_law(
+            id in 0u64..,
+            name in proptest::collection::vec(any::<char>(), 0..12)
+                .prop_map(|cs| cs.into_iter().collect::<String>()),
+            n_tags in 0usize..4,
+            active in proptest::bool::ANY,
+            score in proptest::num::f64::NORMAL,
+            note in proptest::option::of(
+                proptest::collection::vec(any::<char>(), 0..6)
+                    .prop_map(|cs| cs.into_iter().collect::<String>()),
+            ),
+        ) {
+            let v = Round {
+                id,
+                name: name.clone(),
+                tags: (0..n_tags).map(|k| format!("{name}{k}")).collect(),
+                active,
+                score,
+                note: note.clone(),
+            };
+            let doc = parso_json::write(&v).unwrap();
+            let back = parso_json::read::<Round>(&doc)
+                .expect("the section law: written values re-read");
+            prop_assert_eq!(back, v, "through {:?}", doc);
+        }
+    }
+}

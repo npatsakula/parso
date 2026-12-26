@@ -95,10 +95,10 @@ mod typed;
 pub use simd_source::MaskSource;
 pub use fused::{FusedCursor, FusedSource};
 pub use typed::{
-    read, unescape_value, BatchSource, JsonSource, JsonTyped, ReadJson,
-    StructuralSource, EOF_KIND,
+    read, write, unescape_value, BatchSource, JsonSource, JsonTyped,
+    ReadJson, StructuralSource, WriteJson, EOF_KIND,
 };
-pub use parso_macros::ReadJson;
+pub use parso_macros::{ReadJson, WriteJson};
 
 use parso_macros::lexer;
 #[allow(unused_imports)]
@@ -1506,7 +1506,10 @@ struct Ser<'a> {
 
 /// Digits emitted by hand: `fmt`'s machinery costs several times a
 /// two-instruction divide loop.
-fn write_u64(out: &mut String, mut v: u64) {
+/// The integer writers (shared by the serde path, the reference
+/// path, and the `WriteJson` lowering — fmt's machinery costs several
+/// times a two-instruction divide loop).
+pub fn write_u64(out: &mut String, mut v: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
     loop {
@@ -1520,7 +1523,7 @@ fn write_u64(out: &mut String, mut v: u64) {
     out.push_str(std::str::from_utf8(&buf[i..]).expect("digits are ascii"));
 }
 
-fn write_i64(out: &mut String, v: i64) {
+pub fn write_i64(out: &mut String, v: i64) {
     if v < 0 {
         out.push('-');
         write_u64(out, v.unsigned_abs());
@@ -1528,6 +1531,33 @@ fn write_i64(out: &mut String, v: i64) {
         write_u64(out, v as u64);
     }
 }
+
+/// The float rule (one source for every path): non-finite rejected,
+/// core's shortest-round-trip text, and the `.0` suffix that keeps
+/// integers-as-floats lexing as `Num` on the way back.
+pub fn write_f64(out: &mut String, v: f64) -> Result<()> {
+    if !v.is_finite() {
+        return Err(Error::custom("floats must be finite"));
+    }
+    let text = v.to_string();
+    out.push_str(&text);
+    if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+        out.push_str(".0");
+    }
+    Ok(())
+}
+
+/// A JSON string token: quote, the derived escaper, quote.
+pub fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    escape_into(s, out);
+    out.push('"');
+}
+
+/// The per-record capacity calibration for sequence writers
+/// (measured ~9% of typed to_string — one reserve up front beats
+/// growth).
+pub const RECORD_HINT: usize = 96;
 
 impl<'a> serde::Serializer for Ser<'a> {
     type Ok = ();
@@ -1581,17 +1611,7 @@ impl<'a> serde::Serializer for Ser<'a> {
         self.serialize_f64(v as f64)
     }
     fn serialize_f64(self, v: f64) -> Result<()> {
-        if !v.is_finite() {
-            return Err(Error::custom("floats must be finite"));
-        }
-        // `to_string` is the same shortest-round-trip algorithm as
-        // `{}` without the fmt machinery, and no intermediate String.
-        let text = v.to_string();
-        self.out.push_str(&text);
-        if !text.contains('.') && !text.contains('e') && !text.contains('E') {
-            self.out.push_str(".0");
-        }
-        Ok(())
+        write_f64(self.out, v)
     }
 
     fn serialize_char(self, v: char) -> Result<()> {
@@ -1599,9 +1619,7 @@ impl<'a> serde::Serializer for Ser<'a> {
     }
 
     fn serialize_str(self, v: &str) -> Result<()> {
-        self.out.push('"');
-        escape_into(v, self.out);
-        self.out.push('"');
+        write_json_string(v, self.out);
         Ok(())
     }
 
@@ -1664,7 +1682,7 @@ impl<'a> serde::Serializer for Ser<'a> {
         // document (measured ~9% of typed to_string in growth plus
         // memcpy).
         if let Some(n) = len {
-            self.out.reserve(n.saturating_mul(96));
+            self.out.reserve(n.saturating_mul(RECORD_HINT));
         }
         self.out.push('[');
         Ok(Compound { out: self.out, first: true })
@@ -2647,6 +2665,7 @@ mod serializer_tests {
             );
         }
     }
+
 }
 
 #[cfg(test)]

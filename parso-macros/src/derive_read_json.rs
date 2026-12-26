@@ -15,7 +15,6 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use std::collections::HashSet;
 use syn::{Data, DeriveInput, Fields, Ident};
 
 pub fn expand(input: TokenStream) -> TokenStream {
@@ -314,7 +313,20 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
     // ---- the signature arms and the decoded twins ------------------
 
-    let mut seen: HashSet<(u8, usize)> = HashSet::new();
+    // Key signatures: (first content byte, quoted length). Fields
+    // SHARING a signature (name/note: both ('n', 4)) dispatch by
+    // content — and the guard must go on EVERY member of the group,
+    // not just the later ones: an unguarded first arm swallows the
+    // others' keys (the section law's round-trip caught exactly
+    // that). Unique signatures take the unguarded fast path.
+    let mut sig_counts: std::collections::BTreeMap<(u8, u32), usize> =
+        std::collections::BTreeMap::new();
+    for f in &fs {
+        let b = f.json_name.as_bytes();
+        *sig_counts
+            .entry((b[0], b.len() as u32))
+            .or_insert(0) += 1;
+    }
     let mut arms: Vec<TokenStream2> = Vec::new();
     let mut decoded_arms: Vec<TokenStream2> = Vec::new();
     for f in &fs {
@@ -325,12 +337,12 @@ pub fn expand(input: TokenStream) -> TokenStream {
         let first = bytes[0];
         // u32: the signature arithmetic is over token offsets
         let len = bytes.len() as u32;
-        let guard = if seen.contains(&(first, len as usize)) {
-            quote! { if cur.key_content_is(ks, ke, #n) }
-        } else {
-            seen.insert((first, len as usize));
-            quote! {}
-        };
+        let guard =
+            if sig_counts[&(first, len)] > 1 {
+                quote! { if cur.key_content_is(ks, ke, #n) }
+            } else {
+                quote! {}
+            };
         let null_check = if f.optional {
             quote! {
                 if cur.peek_raw().kind == 10 {

@@ -299,6 +299,126 @@ pub trait ReadJson<'i>: Sized {
     ) -> Result<Self, Error>;
 }
 
+/// The writer twin (docs/writejson.md): a type that writes itself to
+/// one value position by direct text emission — the derive lowers
+/// structs the same way [`ReadJson`]'s does, over the shared helpers
+/// (`write_u64`, `write_f64`, the derived escaper), no serde
+/// dispatch, no tree.
+///
+/// **The reversibility contract** (the original's `print`): the law
+/// is totality-plus-section — `read::<T>(write(v)) == v` for every
+/// `v: T` this tier reads. Its one forced consequence: `Option`
+/// *fields* in the derive write `None` as **absent** (read's Option
+/// fields are null-rejecting, so emitting `null` would break the
+/// section law); `Option<T>` at *value* positions writes `null`,
+/// mirroring read.
+pub trait WriteJson {
+    fn write(&self, out: &mut String) -> Result<(), Error>;
+}
+
+/// Writes one value to a fresh string (the `read` twin).
+pub fn write<T: WriteJson + ?Sized>(value: &T) -> Result<String, Error> {
+    let mut out = String::new();
+    value.write(&mut out)?;
+    Ok(out)
+}
+
+macro_rules! write_int {
+    ($($t:ty => $w:ident),*) => {$(
+        impl WriteJson for $t {
+            #[inline]
+            fn write(&self, out: &mut String) -> Result<(), Error> {
+                crate::$w(out, *self as _);
+                Ok(())
+            }
+        }
+    )*};
+}
+write_int!(u8 => write_u64, u16 => write_u64, u32 => write_u64,
+    u64 => write_u64, usize => write_u64,
+    i8 => write_i64, i16 => write_i64, i32 => write_i64,
+    i64 => write_i64, isize => write_i64);
+
+impl WriteJson for f32 {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        crate::write_f64(out, *self as f64)
+    }
+}
+impl WriteJson for f64 {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        crate::write_f64(out, *self)
+    }
+}
+
+impl WriteJson for bool {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push_str(if *self { "true" } else { "false" });
+        Ok(())
+    }
+}
+
+impl WriteJson for str {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        crate::write_json_string(self, out);
+        Ok(())
+    }
+}
+impl WriteJson for String {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        crate::write_json_string(self, out);
+        Ok(())
+    }
+}
+impl<'a> WriteJson for std::borrow::Cow<'a, str> {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        crate::write_json_string(self, out);
+        Ok(())
+    }
+}
+impl<'a, T: WriteJson + ?Sized> WriteJson for &'a T {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+impl<T: WriteJson> WriteJson for Option<T> {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        match self {
+            // null at VALUE positions (mirrors read: None reads back
+            // from null inside arrays and nested values).
+            ::core::option::Option::None => {
+                out.push_str("null");
+            }
+            ::core::option::Option::Some(v) => v.write(out)?,
+        }
+        Ok(())
+    }
+}
+
+impl<T: WriteJson> WriteJson for Vec<T> {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.reserve(self.len().saturating_mul(crate::RECORD_HINT));
+        out.push('[');
+        let mut first = true;
+        for v in self {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            v.write(out)?;
+        }
+        out.push(']');
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------
 // The driver: pulls for hand readers + raw accessors for the lowering.
 

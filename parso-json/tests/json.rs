@@ -468,3 +468,88 @@ fn escaped_strings_relex_and_decode_back() {
         assert_eq!(back, p.as_str(), "round trip for {p:?}");
     }
 }
+
+// ---------------------------------------------------------------------
+// The write tier's byte pin: the `WriteJson` derive == the serde `Ser`
+// over the derive's surface (bench-shaped records, floats, error
+// parity, the None-field skip). Composed with the in-crate
+// `streaming_matches_print_reference` (Ser == the grammar reference
+// path), this is the three-way pin: derive == Ser == reference.
+#[test]
+fn writejson_derive_matches_the_serde_path() {
+    use std::borrow::Cow;
+
+    #[derive(serde::Serialize, parso_json::WriteJson, Clone, Debug)]
+    struct Rec {
+        id: u64,
+        name: String,
+        note: Option<String>,
+        tags: Vec<String>,
+        active: bool,
+        score: f64,
+        small: i32,
+        cow: Cow<'static, str>,
+    }
+
+    let recs = |note: Option<String>| vec![
+        Rec {
+            id: 7,
+            name: "a\"b\\c\nd".into(),
+            note: note.clone(),
+            tags: vec!["x".into(), "é中".into(), String::new()],
+            active: true,
+            score: 1.5,
+            small: -17,
+            cow: Cow::Borrowed("borrowed"),
+        },
+        Rec {
+            id: 0,
+            name: String::new(),
+            note,
+            tags: Vec::new(),
+            active: false,
+            score: -2.5e10,
+            small: 0,
+            cow: Cow::Owned("owned".into()),
+        },
+    ];
+
+    let json = json();
+    // Byte-equality on the SHARED surface: Some fields (and every
+    // non-Option field) — both paths spell them identically.
+    for note in [Some("n".to_string()), Some("a\"b".into())] {
+        let v = recs(note.clone());
+        assert_eq!(
+            parso_json::write(&v).unwrap(),
+            json.to_string(&v).unwrap(),
+            "derive vs serde path (note={note:?})"
+        );
+    }
+    // None: the documented contract divergence — serde emits null,
+    // the derive writes ABSENT (the section law; pinned below).
+    let v = recs(None);
+    let ser = json.to_string(&v).unwrap();
+    assert!(ser.contains("\"note\":null"), "serde keeps null: {ser}");
+
+    // floats: the .0 rule and the extremes share ONE write_f64
+    for f in [0.0, -0.0, 3.25, -2.5e10, 1e-3, 5e-324, f64::MAX, 1.0] {
+        assert_eq!(
+            parso_json::write(&f).unwrap(),
+            json.to_string(&f).unwrap(),
+            "float {f}"
+        );
+    }
+    // error parity: non-finite rejected with the same message
+    assert_eq!(
+        parso_json::write(&f64::NAN).unwrap_err().to_string(),
+        json.to_string(&f64::NAN).unwrap_err().to_string(),
+    );
+
+    // The Option-field asymmetry, byte-level: None writes ABSENT
+    // (read's Option fields are null-rejecting — emitting null would
+    // break the section law; the serde path keeps null and is pinned
+    // equal above on Some).
+    let none = parso_json::write(&recs(None)).unwrap();
+    assert!(!none.contains("null"), "None fields write absent: {none}");
+    assert!(!none.contains("note"), "None fields write absent: {none}");
+}

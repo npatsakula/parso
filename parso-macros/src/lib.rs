@@ -43,6 +43,7 @@ use arms::{
 
 mod derive_read_json;
 mod derive_read_xml;
+mod derive_write_json;
 
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
 /// generating straight-line monomorphized reads on the `Typed`
@@ -58,6 +59,15 @@ pub fn derive_read_xml(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(ReadJson, attributes(field))]
 pub fn derive_read_json(input: TokenStream) -> TokenStream {
     derive_read_json::expand(input)
+}
+
+/// `#[derive(WriteJson)]` — docs/writejson.md: the write twin of the
+/// ReadJson lowering — direct text emission over the shared helpers,
+/// no serde dispatch, no tree (attribute syntax in
+/// `derive_write_json.rs`; shares `#[field]` renames with ReadJson).
+#[proc_macro_derive(WriteJson, attributes(field))]
+pub fn derive_write_json(input: TokenStream) -> TokenStream {
+    derive_write_json::expand(input)
 }
 
 // ---------------------------------------------------------------------
