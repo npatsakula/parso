@@ -108,19 +108,34 @@ impl Value<'_> {
     }
 }
 
+#[allow(non_upper_case_globals)] // the kind ABI consts in patterns
 impl<'i> ReadJson<'i> for Value<'i> {
     fn read<S: JsonSource<'i>>(
         cur: &mut JsonTyped<'i, S>,
     ) -> Result<Value<'i>, Error> {
         let t = cur.pull_raw();
-        match t.kind {
-            10 => Ok(Value::Null), // null
-            8 => Ok(Value::Bool(true)),
-            9 => Ok(Value::Bool(false)),
-            1 => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(
+        if t.is_end() {
+            // the protocol's channel, explicit: end or a stuck byte —
+            // tok_err surfaces the recorded lexer error
+            return Err(cur.tok_err(t, "expected a value"));
+        }
+        // the kinds, exhaustively: a new token kind is a COMPILE
+        // ERROR here until the DOM classifies it
+        match crate::jsontok::kind_of(t.kind as usize) {
+            // the structural four, named — never a silent `_`
+            crate::jsontok::JsonTok::RBrace
+            | crate::jsontok::JsonTok::RBracket
+            | crate::jsontok::JsonTok::Comma
+            | crate::jsontok::JsonTok::Colon => {
+                Err(cur.tok_err(t, "expected a value"))
+            }
+            crate::jsontok::JsonTok::Null => Ok(Value::Null),
+            crate::jsontok::JsonTok::True => Ok(Value::Bool(true)),
+            crate::jsontok::JsonTok::False => Ok(Value::Bool(false)),
+            crate::jsontok::JsonTok::Num => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(
                 cur.text_i(t),
             )))),
-            0 => {
+            crate::jsontok::JsonTok::Str => {
                 let body =
                     cur.borrow_range(t.start + 1, t.start + t.len - 1);
                 if !body.as_bytes().contains(&b'\\') {
@@ -131,7 +146,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                     ))
                 }
             }
-            4 => {
+            crate::jsontok::JsonTok::LBracket => {
                 // '['
                 cur.f_enter("")?;
                 let mut out = Vec::new();
@@ -152,7 +167,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                 cur.f_exit();
                 Ok(Value::Arr(out))
             }
-            2 => {
+            crate::jsontok::JsonTok::LBrace => {
                 // '{'
                 cur.f_enter("")?;
                 let mut out = Vec::new();
@@ -194,7 +209,6 @@ impl<'i> ReadJson<'i> for Value<'i> {
                 cur.f_exit();
                 Ok(Value::Obj(out))
             }
-            _ => Err(cur.tok_err(t, "expected a value")),
         }
     }
 }

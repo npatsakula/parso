@@ -124,7 +124,7 @@ fn object_walk(
             );
             let null_check = if f.optional {
                 quote! {
-                    if cur.peek_raw().kind == 10 {
+                    if cur.peek_raw().kind == ::parso_json::kinds::K_Null  {
                         let m = concat!(
                             "null where a value was expected for `",
                             #n, "`"
@@ -228,7 +228,7 @@ fn object_walk(
     let assemble_ctor = quote! { #ctor { #( #assemble )* } };
     quote! {
         let t = cur.pull_raw();
-        if t.kind != 2 {
+        if t.kind != ::parso_json::kinds::K_LBrace  {
             return ::core::result::Result::Err(
                 cur.tok_err(t, "expected '{'"),
             );
@@ -236,9 +236,9 @@ fn object_walk(
         cur.f_enter("")?;
         #( #acc_decls )*
         let mut t = cur.pull_raw();
-        if t.kind != 3 {
+        if t.kind != ::parso_json::kinds::K_RBrace  {
             'fields: loop {
-                if t.kind != 0 {
+                if t.kind != ::parso_json::kinds::K_Str  {
                     return ::core::result::Result::Err(
                         cur.tok_err(t, "expected a string key"),
                     );
@@ -246,7 +246,7 @@ fn object_walk(
                 let ks = t.start + 1;
                 let ke = t.start + t.len - 1;
                 let c = cur.pull_raw();
-                if c.kind != 7 {
+                if c.kind != ::parso_json::kinds::K_Colon  {
                     return ::core::result::Result::Err(
                         cur.tok_err(c, "expected ':'"),
                     );
@@ -285,9 +285,9 @@ fn object_walk(
                 }
                 let s = cur.pull_raw();
                 match s.kind {
-                    6 => {
+                    ::parso_json::kinds::K_Comma => {
                         t = cur.pull_raw();
-                        if t.kind == 3 {
+                        if t.kind == ::parso_json::kinds::K_RBrace  {
                             return ::core::result::Result::Err(
                                 cur.tok_err(
                                     t, "expected a string key",
@@ -296,7 +296,7 @@ fn object_walk(
                         }
                         continue 'fields;
                     }
-                    3 => break 'fields,
+                    ::parso_json::kinds::K_RBrace => break 'fields,
                     _ => {
                         return ::core::result::Result::Err(
                             cur.tok_err(s, "expected ',' or '}'"),
@@ -1194,8 +1194,8 @@ fn enum_body(
                             parts.push(quote! {
                                 let s = cur.pull_raw();
                                 match s.kind {
-                                    6 => {}
-                                    5 => {
+                                    ::parso_json::kinds::K_Comma => {}
+                                    ::parso_json::kinds::K_RBracket => {
                                         return ::core::result::Result::Err(
                                             cur.error_here(
                                                 ::std::format!(
@@ -1219,7 +1219,7 @@ fn enum_body(
                             });
                         }
                         parts.push(quote! {
-                            if cur.peek_raw().kind == 5 {
+                            if cur.peek_raw().kind == ::parso_json::kinds::K_RBracket  {
                                 return ::core::result::Result::Err(
                                     cur.error_here(
                                         ::std::format!(
@@ -1245,7 +1245,7 @@ fn enum_body(
                     quote! {{
                         cur.f_key(#vname);
                         let b = cur.pull_raw();
-                        if b.kind != 4 {
+                        if b.kind != ::parso_json::kinds::K_LBracket  {
                             return ::core::result::Result::Err(
                                 cur.tok_err(b, "expected '['"),
                             );
@@ -1253,7 +1253,7 @@ fn enum_body(
                         cur.f_enter("")?;
                         #elems
                         let e = cur.pull_raw();
-                        if e.kind != 5 {
+                        if e.kind != ::parso_json::kinds::K_RBracket  {
                             return ::core::result::Result::Err(
                                 cur.tok_err(e, "expected ']'"),
                             );
@@ -1284,7 +1284,7 @@ fn enum_body(
     let (object_arms, object_decoded) = sig_arms(object_entries);
     let object_dispatch = quote! {
         let k = cur.pull_raw();
-        if k.kind != 0 {
+        if k.kind != ::parso_json::kinds::K_Str  {
             return ::core::result::Result::Err(
                 cur.tok_err(k, "expected a variant name"),
             );
@@ -1292,7 +1292,7 @@ fn enum_body(
         let ks = k.start + 1;
         let ke = k.start + k.len - 1;
         let c = cur.pull_raw();
-        if c.kind != 7 {
+        if c.kind != ::parso_json::kinds::K_Colon  {
             return ::core::result::Result::Err(
                 cur.tok_err(c, "expected ':' after variant name"),
             );
@@ -1325,7 +1325,7 @@ fn enum_body(
             }
         };
         let cl = cur.pull_raw();
-        if cl.kind != 3 {
+        if cl.kind != ::parso_json::kinds::K_RBrace  {
             return ::core::result::Result::Err(
                 cur.tok_err(cl, "expected '}'"),
             );
@@ -1337,8 +1337,8 @@ fn enum_body(
     Ok(quote! {
         let t = cur.pull_raw();
         match t.kind {
-            0 => { #string_dispatch },
-            2 => { #object_dispatch },
+            ::parso_json::kinds::K_Str => { #string_dispatch },
+            ::parso_json::kinds::K_LBrace => { #object_dispatch },
             _ => {
                 return ::core::result::Result::Err(
                     cur.tok_err(t, "expected an enum"),
@@ -1471,7 +1471,7 @@ fn tagged_body(
         // ---- pass 1: find the tag (values skipped at the token
         // level; nothing is materialized) ----
         let t = cur.pull_raw();
-        if t.kind != 2 {
+        if t.kind != ::parso_json::kinds::K_LBrace  {
             return ::core::result::Result::Err(
                 cur.tok_err(t, "expected '{'"),
             );
@@ -1484,9 +1484,9 @@ fn tagged_body(
         let mut __tag: ::core::option::Option<::std::string::String> =
             ::core::option::Option::None;
         let mut t = cur.pull_raw();
-        if t.kind != 3 {
+        if t.kind != ::parso_json::kinds::K_RBrace  {
             'scan: loop {
-                if t.kind != 0 {
+                if t.kind != ::parso_json::kinds::K_Str  {
                     return ::core::result::Result::Err(
                         cur.tok_err(t, "expected a string key"),
                     );
@@ -1498,7 +1498,7 @@ fn tagged_body(
                     cur.f_key_dyn(__rk);
                 }
                 let c = cur.pull_raw();
-                if c.kind != 7 {
+                if c.kind != ::parso_json::kinds::K_Colon  {
                     return ::core::result::Result::Err(
                         cur.tok_err(c, "expected ':'"),
                     );
@@ -1521,7 +1521,7 @@ fn tagged_body(
                         );
                     }
                     let v = cur.pull_raw();
-                    if v.kind != 0 {
+                    if v.kind != ::parso_json::kinds::K_Str  {
                         return ::core::result::Result::Err(
                             cur.tok_err(v, "expected a variant name"),
                         );
@@ -1559,9 +1559,9 @@ fn tagged_body(
                 }
                 let s = cur.pull_raw();
                 match s.kind {
-                    6 => {
+                    ::parso_json::kinds::K_Comma => {
                         t = cur.pull_raw();
-                        if t.kind == 3 {
+                        if t.kind == ::parso_json::kinds::K_RBrace  {
                             return ::core::result::Result::Err(
                                 cur.tok_err(
                                     t, "expected a string key",
@@ -1570,7 +1570,7 @@ fn tagged_body(
                         }
                         continue 'scan;
                     }
-                    3 => break 'scan,
+                    ::parso_json::kinds::K_RBrace => break 'scan,
                     _ => {
                         return ::core::result::Result::Err(
                             cur.tok_err(s, "expected ',' or '}'"),
@@ -1630,7 +1630,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     {
         return quote! {{
             let v = cur.pull_raw();
-            if v.kind != 0 {
+            if v.kind != ::parso_json::kinds::K_Str  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1661,8 +1661,8 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                 parts.push(quote! {
                     let s = cur.pull_raw();
                     match s.kind {
-                        6 => {}
-                        5 => {
+                        ::parso_json::kinds::K_Comma => {}
+                        ::parso_json::kinds::K_RBracket => {
                             return ::core::result::Result::Err(
                                 cur.error_here(
                                     ::std::format!(
@@ -1683,7 +1683,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                 });
             }
             parts.push(quote! {
-                if cur.peek_raw().kind == 5 {
+                if cur.peek_raw().kind == ::parso_json::kinds::K_RBracket  {
                     return ::core::result::Result::Err(
                         cur.error_here(
                             ::std::format!(
@@ -1707,7 +1707,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         };
         return quote! {{
             let v = cur.pull_raw();
-            if v.kind != 4 {
+            if v.kind != ::parso_json::kinds::K_LBracket  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected '['"),
                 );
@@ -1715,7 +1715,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             cur.f_enter("")?;
             #elems
             let e = cur.pull_raw();
-            if e.kind != 5 {
+            if e.kind != ::parso_json::kinds::K_RBracket  {
                 return ::core::result::Result::Err(
                     cur.tok_err(e, "expected ']'"),
                 );
@@ -1740,7 +1740,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let t = &seg.ident;
             quote! {{
                 let v = cur.pull_raw();
-                if v.kind != 1 {
+                if v.kind != ::parso_json::kinds::K_Num  {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a number"),
                     );
@@ -1762,8 +1762,8 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         "bool" => quote! {{
             let v = cur.pull_raw();
             match v.kind {
-                8 => true,
-                9 => false,
+                ::parso_json::kinds::K_True => true,
+                ::parso_json::kinds::K_False => false,
                 _ => {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a boolean"),
@@ -1773,7 +1773,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "String" => quote! {{
             let v = cur.pull_raw();
-            if v.kind != 0 {
+            if v.kind != ::parso_json::kinds::K_Str  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1791,7 +1791,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "Cow" => quote! {{
             let v = cur.pull_raw();
-            if v.kind != 0 {
+            if v.kind != ::parso_json::kinds::K_Str  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1815,7 +1815,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let inner = generic_arg(&seg);
             let inner_expr = val_expr(life, inner);
             quote! {{
-                if cur.peek_raw().kind == 10 {
+                if cur.peek_raw().kind == ::parso_json::kinds::K_Null  {
                     cur.consume_peeked();
                     ::core::option::Option::None
                 } else {
@@ -1828,21 +1828,21 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let elem = val_expr(life, inner);
             quote! {{
                 let v = cur.pull_raw();
-                if v.kind != 4 {
+                if v.kind != ::parso_json::kinds::K_LBracket  {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected '['"),
                     );
                 }
                 cur.f_enter("")?;
                 let mut out = ::std::vec::Vec::new();
-                if cur.peek_raw().kind != 5 {
+                if cur.peek_raw().kind != ::parso_json::kinds::K_RBracket  {
                     loop {
                         cur.f_bump();
                         out.push(#elem);
                         let s = cur.pull_raw();
                         match s.kind {
-                            6 => continue,
-                            5 => break,
+                            ::parso_json::kinds::K_Comma => continue,
+                            ::parso_json::kinds::K_RBracket => break,
                             _ => {
                                 return ::core::result::Result::Err(
                                     cur.tok_err(

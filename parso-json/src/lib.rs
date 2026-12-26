@@ -90,6 +90,15 @@ pub use typed::{
     ReadJson, StructuralSource, WriteJson, EOF_KIND,
 };
 pub use parso_macros::{ReadJson, WriteJson};
+/// The scanner's named kind ABI (u8), published for the derive's
+/// emitted comparisons — the literals are never baked.
+#[doc(hidden)]
+pub mod kinds {
+    pub use crate::jsontok::{
+        K_Colon, K_Comma, K_False, K_LBrace, K_LBracket,
+        K_Null, K_Num, K_RBrace, K_RBracket, K_Str, K_True,
+    };
+}
 
 use parso_macros::lexer;
 #[allow(unused_imports)]

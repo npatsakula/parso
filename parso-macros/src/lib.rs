@@ -984,19 +984,19 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         .enumerate()
         .map(|(i, v)| quote! { #i => #name::#v, })
         .collect();
-    // The named kind ABI: one const per variant (declaration order —
-    // the index `structural`'s kinds and `kind_of` carry, now spelled)
-    // and its inverse on the enum.
+    // The named kind ABI: the enum's own discriminants, spelled —
+    // `K_X` IS `X as u8`, sourced from the enum (declaration order),
+    // never an agreeing literal. Patterns cannot contain casts, so
+    // const paths are how raw kinds match names; every other use
+    // takes the enum directly.
     let k_consts: Vec<TokenStream2> = variants
         .iter()
-        .enumerate()
-        .map(|(i, v)| {
+        .map(|v| {
             let k = format_ident!("K_{}", v);
-            let i = i as u8;
             quote! {
                 #[doc(hidden)]
                 #[allow(dead_code, non_upper_case_globals)]
-                pub const #k: u8 = #i;
+                pub const #k: u8 = #name::#v as u8;
             }
         })
         .collect();
@@ -1364,6 +1364,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     let expanded = quote! {
         #vis mod #module {
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            #[repr(u8)]
             pub enum #name {
                 #(#variants),*
             }
