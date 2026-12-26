@@ -141,34 +141,67 @@ pub struct Handle {
     declined: Option<Declined>,
 }
 
-/// Compact, branch-minimal fold descriptor computed once per rule in
+/// 4-byte packed fold descriptor computed once per rule in
 /// [`Handle::assemble`] so [`Handle::tree`] skips the reverse `RuleSym` loop
-/// and `kids.reverse()` on common production shapes.
+/// on common production shapes.
+///
+/// Bit layout:
+/// - bits 31..28: shape tag (`0..=12`)
+/// - bit 27: `level` (`0` or `1`)
+/// - bits 26..0: shape payload (`before`, `after`/`gap`, `len`, or `fold_general` index)
 #[derive(Clone, Copy)]
-enum FoldKind {
-    Empty,
-    ExactOnly(u16),
-    OnePayload,
-    WrapPayload { before: u8, after: u8 },
-    OneNt,
-    WrapNt { before: u8 },
-    PairNt { before: u8 },
-    General { start: u32, len: u16 },
-}
+struct FoldRule(u32);
 
-#[derive(Clone, Copy)]
-struct FoldRule {
-    kind: FoldKind,
-    level: u8,
-}
+const FOLD_TAG_SHIFT: u32 = 28;
+const FOLD_LEVEL_BIT: u32 = 1 << 27;
+const FOLD_PAYLOAD_MASK: u32 = (1 << 27) - 1;
+
+const FOLD_EMPTY: u32 = 0;
+const FOLD_EXACT_ONLY: u32 = 1;
+const FOLD_ONE_PAYLOAD: u32 = 2;
+const FOLD_WRAP_PAYLOAD: u32 = 3;
+const FOLD_ONE_NT: u32 = 4;
+const FOLD_WRAP_NT: u32 = 5;
+const FOLD_PAIR_NT: u32 = 6;
+const FOLD_TRIPLE_NT: u32 = 7;
+const FOLD_QUAD_NT: u32 = 8;
+const FOLD_PAYLOAD_NT: u32 = 9;
+const FOLD_NT_PAYLOAD: u32 = 10;
+const FOLD_PAYLOAD_NT2: u32 = 11;
+const FOLD_GENERAL: u32 = 12;
 
 impl FoldRule {
-    fn of(syms: &[RuleSym], level: bool, fold_syms: &mut Vec<RuleSym>) -> FoldRule {
-        let level = u8::from(level);
-        let kind = match syms {
-            [] => FoldKind::Empty,
-            [RuleSym::Payload] => FoldKind::OnePayload,
-            [RuleSym::Nt] => FoldKind::OneNt,
+    #[inline]
+    fn pack(tag: u32, level: bool, payload: u32) -> FoldRule {
+        debug_assert!(payload <= FOLD_PAYLOAD_MASK);
+        FoldRule((tag << FOLD_TAG_SHIFT) | (if level { FOLD_LEVEL_BIT } else { 0 }) | payload)
+    }
+
+    #[inline(always)]
+    fn tag(self) -> u32 {
+        self.0 >> FOLD_TAG_SHIFT
+    }
+
+    #[inline(always)]
+    fn level(self) -> u32 {
+        (self.0 & FOLD_LEVEL_BIT) >> 27
+    }
+
+    #[inline(always)]
+    fn payload(self) -> u32 {
+        self.0 & FOLD_PAYLOAD_MASK
+    }
+
+    fn of(
+        syms: &[RuleSym],
+        level: bool,
+        fold_syms: &mut Vec<RuleSym>,
+        fold_general: &mut Vec<(u32, u16)>,
+    ) -> FoldRule {
+        match syms {
+            [] => FoldRule::pack(FOLD_EMPTY, level, 0),
+            [RuleSym::Payload] => FoldRule::pack(FOLD_ONE_PAYLOAD, level, 0),
+            [RuleSym::Nt] => FoldRule::pack(FOLD_ONE_NT, level, 0),
             _ => {
                 let mut n_nt = 0usize;
                 let mut n_pay = 0usize;
@@ -192,30 +225,128 @@ impl FoldRule {
                     }
                 }
                 if n_nt == 0 && n_pay == 0 && syms.len() <= u16::MAX as usize {
-                    FoldKind::ExactOnly(syms.len() as u16)
+                    FoldRule::pack(FOLD_EXACT_ONLY, level, syms.len() as u32)
                 } else if n_nt == 0
                     && n_pay == 1
                     && first_pay <= u8::MAX as usize
                     && syms.len() - 1 - first_pay <= u8::MAX as usize
                 {
-                    FoldKind::WrapPayload {
-                        before: first_pay as u8,
-                        after: (syms.len() - 1 - first_pay) as u8,
-                    }
+                    let before = first_pay as u32;
+                    let after = (syms.len() - 1 - first_pay) as u32;
+                    FoldRule::pack(FOLD_WRAP_PAYLOAD, level, before | (after << 8))
                 } else if n_pay == 0 && n_nt == 1 && first_nt <= u8::MAX as usize {
-                    FoldKind::WrapNt { before: first_nt as u8 }
+                    FoldRule::pack(FOLD_WRAP_NT, level, first_nt as u32)
                 } else if n_pay == 0 && n_nt == 2 && first_nt <= u8::MAX as usize {
-                    FoldKind::PairNt { before: first_nt as u8 }
+                    FoldRule::pack(FOLD_PAIR_NT, level, first_nt as u32)
+                } else if n_pay == 0 && n_nt == 3 && first_nt <= u8::MAX as usize {
+                    FoldRule::pack(FOLD_TRIPLE_NT, level, first_nt as u32)
+                } else if n_pay == 0 && n_nt == 4 && first_nt <= u8::MAX as usize {
+                    FoldRule::pack(FOLD_QUAD_NT, level, first_nt as u32)
+                } else if n_pay == 1
+                    && n_nt == 1
+                    && first_pay < first_nt
+                    && first_pay <= u8::MAX as usize
+                    && first_nt - first_pay - 1 <= u8::MAX as usize
+                {
+                    let before = first_pay as u32;
+                    let gap = (first_nt - first_pay - 1) as u32;
+                    FoldRule::pack(FOLD_PAYLOAD_NT, level, before | (gap << 8))
+                } else if n_pay == 1
+                    && n_nt == 1
+                    && first_nt < first_pay
+                    && first_nt <= u8::MAX as usize
+                    && syms.len() - 1 - first_pay <= u8::MAX as usize
+                {
+                    let before = first_nt as u32;
+                    let after = (syms.len() - 1 - first_pay) as u32;
+                    FoldRule::pack(FOLD_NT_PAYLOAD, level, before | (after << 8))
+                } else if n_pay == 1
+                    && n_nt == 2
+                    && first_pay < first_nt
+                    && first_pay <= u8::MAX as usize
+                    && first_nt - first_pay - 1 <= u8::MAX as usize
+                {
+                    let before = first_pay as u32;
+                    let gap = (first_nt - first_pay - 1) as u32;
+                    FoldRule::pack(FOLD_PAYLOAD_NT2, level, before | (gap << 8))
                 } else {
                     let start = u32::try_from(fold_syms.len()).expect("fold_syms fits u32");
                     let len = u16::try_from(syms.len()).expect("rule syms fit u16");
                     fold_syms.extend_from_slice(syms);
-                    FoldKind::General { start, len }
+                    let idx = u32::try_from(fold_general.len()).expect("fold_general fits u32");
+                    assert!(idx <= FOLD_PAYLOAD_MASK, "too many general fold rules");
+                    fold_general.push((start, len));
+                    FoldRule::pack(FOLD_GENERAL, level, idx)
                 }
             }
-        };
-        FoldRule { kind, level }
+        }
     }
+}
+
+const LINK_TAG: u32 = 0b11 << 30;
+const LINK_PAYLOAD: u32 = (1 << 30) - 1;
+const LINK_TAG_NODE: u32 = 0b00 << 30;
+const LINK_TAG_TOK: u32 = 0b01 << 30;
+const LINK_TAG_PAIR: u32 = 0b10 << 30;
+const LINK_TAG_MANY: u32 = 0b11 << 30;
+const LINK_EMPTY: u32 = u32::MAX;
+
+#[inline(always)]
+fn link_one_node(id: u32, kids: &mut Vec<u32>) -> u32 {
+    if id <= LINK_PAYLOAD {
+        id
+    } else {
+        let idx = kids.len() as u32;
+        assert!(idx < LINK_PAYLOAD, "kids overflow");
+        kids.push(1);
+        kids.push(id);
+        LINK_TAG_MANY | idx
+    }
+}
+
+#[inline(always)]
+fn link_one_tok(id: u32, kids: &mut Vec<u32>) -> u32 {
+    if id <= LINK_PAYLOAD {
+        LINK_TAG_TOK | id
+    } else {
+        let idx = kids.len() as u32;
+        assert!(idx < LINK_PAYLOAD, "kids overflow");
+        kids.push(1);
+        kids.push(id | TOKEN);
+        LINK_TAG_MANY | idx
+    }
+}
+
+#[inline(always)]
+fn link_pair(c0: u32, c1: u32, kids: &mut Vec<u32>) -> u32 {
+    let idx = kids.len() as u32;
+    assert!(idx < LINK_PAYLOAD, "kids overflow");
+    kids.push(c0);
+    kids.push(c1);
+    LINK_TAG_PAIR | idx
+}
+
+#[inline(always)]
+fn link_triple(c0: u32, c1: u32, c2: u32, kids: &mut Vec<u32>) -> u32 {
+    let idx = kids.len() as u32;
+    assert!(idx < LINK_PAYLOAD, "kids overflow");
+    kids.push(3);
+    kids.push(c0);
+    kids.push(c1);
+    kids.push(c2);
+    LINK_TAG_MANY | idx
+}
+
+#[inline(always)]
+fn link_quad(c0: u32, c1: u32, c2: u32, c3: u32, kids: &mut Vec<u32>) -> u32 {
+    let idx = kids.len() as u32;
+    assert!(idx < LINK_PAYLOAD, "kids overflow");
+    kids.push(4);
+    kids.push(c0);
+    kids.push(c1);
+    kids.push(c2);
+    kids.push(c3);
+    LINK_TAG_MANY | idx
 }
 
 /// What a handle is made of whatever walks it.
@@ -243,6 +374,7 @@ struct Built {
     rules: Vec<Rule>,
     fold_rules: Vec<FoldRule>,
     fold_syms: Vec<RuleSym>,
+    fold_general: Vec<(u32, u16)>,
     /// The rules as its lossless tree reads them, by a tape's rule id.
     shapes: Vec<Shape>,
     nesting: Option<u32>,
@@ -623,6 +755,7 @@ impl Handle {
         let mut rules = Vec::with_capacity(plan.rules());
         let mut fold_rules = Vec::with_capacity(plan.rules());
         let mut fold_syms = Vec::new();
+        let mut fold_general = Vec::new();
         // The same rules as the lossless tree reads them: the node as
         // the lowering named it, a tier's own, which is the emitted
         // `rule_shape`'s; the augmented start is never reduced.
@@ -640,7 +773,7 @@ impl Handle {
             };
             let level = !sugar || matches!(made, Made::Group(_));
             let (prod, syms) = (plan.rule_prod(rule), plan.rule_syms(rule));
-            fold_rules.push(FoldRule::of(&syms, level, &mut fold_syms));
+            fold_rules.push(FoldRule::of(&syms, level, &mut fold_syms, &mut fold_general));
             rules.push(Rule { name, label: prod.cloned(), sugar });
             shapes.push(Shape { node: nt.to_string(), prod: prod.cloned(), syms });
         }
@@ -669,6 +802,7 @@ impl Handle {
             rules,
             fold_rules,
             fold_syms,
+            fold_general,
             shapes,
             nesting: grammar.nesting,
             nt_kinds,
@@ -697,7 +831,7 @@ impl Handle {
             Scanning::Text { scan: by, .. } => {
                 // The kinds and the spans straight from the scan, what
                 // `ignore` names left out as it is read.
-                let mut scan = Scan { kinds: Vec::with_capacity(end / 8 + 1), spans: Vec::with_capacity(end / 8 + 1) };
+                let mut scan = Scan { kinds: Vec::with_capacity(end / 3 + 1), spans: Vec::with_capacity(end / 3 + 1) };
                 let seen = by.scan(input, &mut scan.kinds, &mut scan.spans);
                 let (open, last_ignored) = seen.map_err(|e| e.into_syntax(end))?;
                 // A comment may be the last thing there is, with nothing to end it.
@@ -836,44 +970,94 @@ impl Handle {
         // each value where it starts (and how deep it is when `nesting`
         // is set).
         let mut nodes = Vec::with_capacity(tape.len());
-        let mut kids = Vec::with_capacity(tape.len().saturating_add(scan.kinds.len()));
-        let (fold_rules, fold_syms) = (&self.built.fold_rules, &self.built.fold_syms);
+        let mut kids = Vec::with_capacity(tape.len());
+        let (fold_rules, fold_syms, fold_general) = (
+            &self.built.fold_rules,
+            &self.built.fold_syms,
+            &self.built.fold_general,
+        );
         let root = if let Some(limit) = self.built.nesting {
             let mut stack: Vec<(u32, u32, u32)> = Vec::with_capacity(64);
             for r in &tape {
                 let fr = fold_rules[r.rule.0 as usize];
-                let first = kids.len();
-                let (cursor, deep) = match fr.kind {
-                    FoldKind::Empty => (r.end, 0u32),
-                    FoldKind::ExactOnly(k) => (r.end - u32::from(k), 0u32),
-                    FoldKind::OnePayload => {
+                let payload = fr.payload();
+                let (cursor, deep, link) = match fr.tag() {
+                    FOLD_EMPTY => (r.end, 0u32, LINK_EMPTY),
+                    FOLD_EXACT_ONLY => (r.end - payload, 0u32, LINK_EMPTY),
+                    FOLD_ONE_PAYLOAD => {
                         let p = r.end - 1;
-                        kids.push(p | TOKEN);
-                        (p, 0u32)
+                        (p, 0u32, link_one_tok(p, &mut kids))
                     }
-                    FoldKind::WrapPayload { before, after } => {
-                        let p = r.end - 1 - u32::from(after);
-                        kids.push(p | TOKEN);
-                        (p - u32::from(before), 0u32)
+                    FOLD_WRAP_PAYLOAD => {
+                        let before = payload & 0xFF;
+                        let after = (payload >> 8) & 0xFF;
+                        let p = r.end - 1 - after;
+                        (p - before, 0u32, link_one_tok(p, &mut kids))
                     }
-                    FoldKind::OneNt => {
-                        let (child, start, depth) = stack.pop().expect("the tape is of these rules");
-                        kids.push(child);
-                        (start, depth)
+                    FOLD_ONE_NT => {
+                        let (c0, s0, d0) = stack.pop().expect("the tape is of these rules");
+                        (s0, d0, link_one_node(c0, &mut kids))
                     }
-                    FoldKind::WrapNt { before } => {
-                        let (child, start, depth) = stack.pop().expect("the tape is of these rules");
-                        kids.push(child);
-                        (start - u32::from(before), depth)
+                    FOLD_WRAP_NT => {
+                        let before = payload & 0xFF;
+                        let (c0, s0, d0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, d0, link_one_node(c0, &mut kids))
                     }
-                    FoldKind::PairNt { before } => {
+                    FOLD_PAIR_NT => {
+                        let before = payload & 0xFF;
                         let (c1, _, d1) = stack.pop().expect("the tape is of these rules");
-                        let (c0, start0, d0) = stack.pop().expect("the tape is of these rules");
-                        kids.push(c0);
-                        kids.push(c1);
-                        (start0 - u32::from(before), d0.max(d1))
+                        let (c0, s0, d0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, d0.max(d1), link_pair(c0, c1, &mut kids))
                     }
-                    FoldKind::General { start, len } => {
+                    FOLD_TRIPLE_NT => {
+                        let before = payload & 0xFF;
+                        let (c2, _, d2) = stack.pop().expect("the tape is of these rules");
+                        let (c1, _, d1) = stack.pop().expect("the tape is of these rules");
+                        let (c0, s0, d0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, d0.max(d1).max(d2), link_triple(c0, c1, c2, &mut kids))
+                    }
+                    FOLD_QUAD_NT => {
+                        let before = payload & 0xFF;
+                        let (c3, _, d3) = stack.pop().expect("the tape is of these rules");
+                        let (c2, _, d2) = stack.pop().expect("the tape is of these rules");
+                        let (c1, _, d1) = stack.pop().expect("the tape is of these rules");
+                        let (c0, s0, d0) = stack.pop().expect("the tape is of these rules");
+                        (
+                            s0 - before,
+                            d0.max(d1).max(d2).max(d3),
+                            link_quad(c0, c1, c2, c3, &mut kids),
+                        )
+                    }
+                    FOLD_PAYLOAD_NT => {
+                        let before = payload & 0xFF;
+                        let gap = (payload >> 8) & 0xFF;
+                        let (c_nt, s_nt, d_nt) = stack.pop().expect("the tape is of these rules");
+                        let p = s_nt - 1 - gap;
+                        (p - before, d_nt, link_pair(p | TOKEN, c_nt, &mut kids))
+                    }
+                    FOLD_NT_PAYLOAD => {
+                        let before = payload & 0xFF;
+                        let after = (payload >> 8) & 0xFF;
+                        let (c_nt, s_nt, d_nt) = stack.pop().expect("the tape is of these rules");
+                        let p = r.end - 1 - after;
+                        (s_nt - before, d_nt, link_pair(c_nt, p | TOKEN, &mut kids))
+                    }
+                    FOLD_PAYLOAD_NT2 => {
+                        let before = payload & 0xFF;
+                        let gap = (payload >> 8) & 0xFF;
+                        let (c1, _, d1) = stack.pop().expect("the tape is of these rules");
+                        let (c0, s0, d0) = stack.pop().expect("the tape is of these rules");
+                        let p = s0 - 1 - gap;
+                        (
+                            p - before,
+                            d0.max(d1),
+                            link_triple(p | TOKEN, c0, c1, &mut kids),
+                        )
+                    }
+                    _ => {
+                        let (start, len) = fold_general[payload as usize];
+                        let kstart = kids.len();
+                        kids.push(0);
                         let (mut cursor, mut deep) = (r.end, 0u32);
                         let syms = &fold_syms[start as usize..start as usize + len as usize];
                         for sym in syms.iter().rev() {
@@ -884,64 +1068,129 @@ impl Handle {
                                     kids.push(cursor | TOKEN);
                                 }
                                 RuleSym::Nt => {
-                                    let (child, start, depth) = stack.pop().expect("the tape is of these rules");
+                                    let (child, s, d) = stack.pop().expect("the tape is of these rules");
                                     kids.push(child);
-                                    cursor = start;
-                                    deep = deep.max(depth);
+                                    cursor = s;
+                                    deep = deep.max(d);
                                 }
                             }
                         }
-                        if kids.len() - first > 1 {
-                            kids[first..].reverse();
-                        }
-                        (cursor, deep)
+                        let count = kids.len() - (kstart + 1);
+                        let link = match count {
+                            0 => {
+                                kids.pop();
+                                LINK_EMPTY
+                            }
+                            1 => {
+                                let c = kids.pop().expect("pushed 1");
+                                kids.pop();
+                                if c & TOKEN != 0 {
+                                    link_one_tok(c & !TOKEN, &mut kids)
+                                } else {
+                                    link_one_node(c, &mut kids)
+                                }
+                            }
+                            2 => {
+                                let c0 = kids.pop().expect("left child");
+                                let c1 = kids.pop().expect("right child");
+                                assert!((kstart as u32) < LINK_PAYLOAD, "kids overflow");
+                                kids[kstart] = c0;
+                                kids.push(c1);
+                                LINK_TAG_PAIR | (kstart as u32)
+                            }
+                            _ => {
+                                assert!((kstart as u32) < LINK_PAYLOAD, "kids overflow");
+                                kids[kstart] = count as u32;
+                                kids[kstart + 1..].reverse();
+                                LINK_TAG_MANY | (kstart as u32)
+                            }
+                        };
+                        (cursor, deep, link)
                     }
                 };
-                let deep = deep + u32::from(fr.level);
+                let deep = deep + fr.level();
                 if deep > limit {
                     let (offset, _) = at((r.end as usize).saturating_sub(1));
                     return Err(SyntaxError::limit(offset, "nesting", limit as usize));
                 }
                 stack.push((nodes.len() as u32, cursor, deep));
-                nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
+                nodes.push(Node { from: cursor, link });
             }
             stack.pop().expect("a parse reduces at least once").0
         } else {
             let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
             for r in &tape {
                 let fr = fold_rules[r.rule.0 as usize];
-                let first = kids.len();
-                let cursor = match fr.kind {
-                    FoldKind::Empty => r.end,
-                    FoldKind::ExactOnly(k) => r.end - u32::from(k),
-                    FoldKind::OnePayload => {
+                let payload = fr.payload();
+                let (cursor, link) = match fr.tag() {
+                    FOLD_EMPTY => (r.end, LINK_EMPTY),
+                    FOLD_EXACT_ONLY => (r.end - payload, LINK_EMPTY),
+                    FOLD_ONE_PAYLOAD => {
                         let p = r.end - 1;
-                        kids.push(p | TOKEN);
-                        p
+                        (p, link_one_tok(p, &mut kids))
                     }
-                    FoldKind::WrapPayload { before, after } => {
-                        let p = r.end - 1 - u32::from(after);
-                        kids.push(p | TOKEN);
-                        p - u32::from(before)
+                    FOLD_WRAP_PAYLOAD => {
+                        let before = payload & 0xFF;
+                        let after = (payload >> 8) & 0xFF;
+                        let p = r.end - 1 - after;
+                        (p - before, link_one_tok(p, &mut kids))
                     }
-                    FoldKind::OneNt => {
-                        let (child, start) = stack.pop().expect("the tape is of these rules");
-                        kids.push(child);
-                        start
+                    FOLD_ONE_NT => {
+                        let (c0, s0) = stack.pop().expect("the tape is of these rules");
+                        (s0, link_one_node(c0, &mut kids))
                     }
-                    FoldKind::WrapNt { before } => {
-                        let (child, start) = stack.pop().expect("the tape is of these rules");
-                        kids.push(child);
-                        start - u32::from(before)
+                    FOLD_WRAP_NT => {
+                        let before = payload & 0xFF;
+                        let (c0, s0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, link_one_node(c0, &mut kids))
                     }
-                    FoldKind::PairNt { before } => {
+                    FOLD_PAIR_NT => {
+                        let before = payload & 0xFF;
                         let (c1, _) = stack.pop().expect("the tape is of these rules");
-                        let (c0, start0) = stack.pop().expect("the tape is of these rules");
-                        kids.push(c0);
-                        kids.push(c1);
-                        start0 - u32::from(before)
+                        let (c0, s0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, link_pair(c0, c1, &mut kids))
                     }
-                    FoldKind::General { start, len } => {
+                    FOLD_TRIPLE_NT => {
+                        let before = payload & 0xFF;
+                        let (c2, _) = stack.pop().expect("the tape is of these rules");
+                        let (c1, _) = stack.pop().expect("the tape is of these rules");
+                        let (c0, s0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, link_triple(c0, c1, c2, &mut kids))
+                    }
+                    FOLD_QUAD_NT => {
+                        let before = payload & 0xFF;
+                        let (c3, _) = stack.pop().expect("the tape is of these rules");
+                        let (c2, _) = stack.pop().expect("the tape is of these rules");
+                        let (c1, _) = stack.pop().expect("the tape is of these rules");
+                        let (c0, s0) = stack.pop().expect("the tape is of these rules");
+                        (s0 - before, link_quad(c0, c1, c2, c3, &mut kids))
+                    }
+                    FOLD_PAYLOAD_NT => {
+                        let before = payload & 0xFF;
+                        let gap = (payload >> 8) & 0xFF;
+                        let (c_nt, s_nt) = stack.pop().expect("the tape is of these rules");
+                        let p = s_nt - 1 - gap;
+                        (p - before, link_pair(p | TOKEN, c_nt, &mut kids))
+                    }
+                    FOLD_NT_PAYLOAD => {
+                        let before = payload & 0xFF;
+                        let after = (payload >> 8) & 0xFF;
+                        let (c_nt, s_nt) = stack.pop().expect("the tape is of these rules");
+                        let p = r.end - 1 - after;
+                        (s_nt - before, link_pair(c_nt, p | TOKEN, &mut kids))
+                    }
+                    FOLD_PAYLOAD_NT2 => {
+                        let before = payload & 0xFF;
+                        let gap = (payload >> 8) & 0xFF;
+                        let (c1, _) = stack.pop().expect("the tape is of these rules");
+                        let (c0, s0) = stack.pop().expect("the tape is of these rules");
+                        let p = s0 - 1 - gap;
+                        (p - before, link_triple(p | TOKEN, c0, c1, &mut kids))
+                    }
+                    _ => {
+                        let (start, len) = fold_general[payload as usize];
+                        let kstart = kids.len();
+                        kids.push(0);
                         let mut cursor = r.end;
                         let syms = &fold_syms[start as usize..start as usize + len as usize];
                         for sym in syms.iter().rev() {
@@ -952,20 +1201,47 @@ impl Handle {
                                     kids.push(cursor | TOKEN);
                                 }
                                 RuleSym::Nt => {
-                                    let (child, start) = stack.pop().expect("the tape is of these rules");
+                                    let (child, s) = stack.pop().expect("the tape is of these rules");
                                     kids.push(child);
-                                    cursor = start;
+                                    cursor = s;
                                 }
                             }
                         }
-                        if kids.len() - first > 1 {
-                            kids[first..].reverse();
-                        }
-                        cursor
+                        let count = kids.len() - (kstart + 1);
+                        let link = match count {
+                            0 => {
+                                kids.pop();
+                                LINK_EMPTY
+                            }
+                            1 => {
+                                let c = kids.pop().expect("pushed 1");
+                                kids.pop();
+                                if c & TOKEN != 0 {
+                                    link_one_tok(c & !TOKEN, &mut kids)
+                                } else {
+                                    link_one_node(c, &mut kids)
+                                }
+                            }
+                            2 => {
+                                let c0 = kids.pop().expect("left child");
+                                let c1 = kids.pop().expect("right child");
+                                assert!((kstart as u32) < LINK_PAYLOAD, "kids overflow");
+                                kids[kstart] = c0;
+                                kids.push(c1);
+                                LINK_TAG_PAIR | (kstart as u32)
+                            }
+                            _ => {
+                                assert!((kstart as u32) < LINK_PAYLOAD, "kids overflow");
+                                kids[kstart] = count as u32;
+                                kids[kstart + 1..].reverse();
+                                LINK_TAG_MANY | (kstart as u32)
+                            }
+                        };
+                        (cursor, link)
                     }
                 };
                 stack.push((nodes.len() as u32, cursor));
-                nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
+                nodes.push(Node { from: cursor, link });
             }
             stack.pop().expect("a parse reduces at least once").0
         };
@@ -1031,12 +1307,11 @@ impl Handle {
 const TOKEN: u32 = 1 << 31;
 
 struct Node {
-    rule: RuleId,
-    /// Where its children start in `kids`; they end where the next node's start.
-    kids: u32,
-    /// Its tokens, from one to before another.
+    /// Its first token index (`to` is `tape[node].end`, `rule` is `tape[node].rule`).
     from: u32,
-    to: u32,
+    /// Inline child encoding: `LINK_EMPTY` (0), tag `0b00` (1 node), `0b01` (1 token),
+    /// `0b10` (2 children at `kids[idx..idx+2]`), `0b11` (`len = kids[idx]`, children follow).
+    link: u32,
 }
 
 /// A node of a [`Tree`], by its place in it.
@@ -1087,7 +1362,7 @@ impl Tree<'_> {
     }
 
     fn of(&self, NodeId(node): NodeId) -> &Rule {
-        &self.handle.built.rules[self.nodes[node as usize].rule.0 as usize]
+        &self.handle.built.rules[self.tape[node as usize].rule.0 as usize]
     }
 
     /// The rule `node` is a production of.
@@ -1100,20 +1375,36 @@ impl Tree<'_> {
         self.of(node).label.as_deref().unwrap_or("")
     }
 
-    fn raw(&self, node: u32) -> &[u32] {
-        let at = node as usize;
-        let end = self.nodes.get(at + 1).map_or(self.kids.len(), |next| next.kids as usize);
-        &self.kids[self.nodes[at].kids as usize..end]
+    fn raw_push(&self, node: u32, todo: &mut Vec<u32>) {
+        let link = self.nodes[node as usize].link;
+        if link == LINK_EMPTY {
+            return;
+        }
+        match link & LINK_TAG {
+            LINK_TAG_NODE => todo.push(link),
+            LINK_TAG_TOK => todo.push((link & LINK_PAYLOAD) | TOKEN),
+            LINK_TAG_PAIR => {
+                let idx = (link & LINK_PAYLOAD) as usize;
+                todo.push(self.kids[idx + 1]);
+                todo.push(self.kids[idx]);
+            }
+            _ => {
+                let idx = (link & LINK_PAYLOAD) as usize;
+                let len = self.kids[idx] as usize;
+                todo.extend(self.kids[idx + 1..idx + 1 + len].iter().rev().copied());
+            }
+        }
     }
 
     /// The children of `node`, left to right.
     pub fn children(&self, NodeId(node): NodeId) -> Vec<Child> {
         let mut out = Vec::new();
-        let mut todo: Vec<u32> = self.raw(node).iter().rev().copied().collect();
+        let mut todo = Vec::new();
+        self.raw_push(node, &mut todo);
         while let Some(child) = todo.pop() {
             match child {
                 token if token & TOKEN != 0 => out.push(Child::Token(TokenId(token & !TOKEN))),
-                inner if self.of(NodeId(inner)).sugar => todo.extend(self.raw(inner).iter().rev()),
+                inner if self.of(NodeId(inner)).sugar => self.raw_push(inner, &mut todo),
                 inner => out.push(Child::Node(NodeId(inner))),
             }
         }
@@ -1122,7 +1413,8 @@ impl Tree<'_> {
 
     /// The bytes of `node`, from its first token to the end of its last.
     pub fn span(&self, NodeId(node): NodeId) -> (u32, u32) {
-        let Node { from, to, .. } = self.nodes[node as usize];
+        let from = self.nodes[node as usize].from;
+        let to = self.tape[node as usize].end;
         match from == to {
             // A production of nothing is where the next token starts.
             true => {
