@@ -1329,6 +1329,82 @@ impl<'a, H: Headers> Cursor<'a, H> {
     }
 }
 
+/// Where a [`Cursor`] stood, its input let go: what [`Walk`] keeps
+/// between two reads of a source.
+#[derive(Clone, Debug)]
+struct Place {
+    pos: usize,
+    owed: u64,
+    opened: usize,
+    frames: Vec<(u64, usize)>,
+    limits: Vec<usize>,
+    ends: usize,
+    /// Where the input stopped short of all of it: inside a container
+    /// of bytes, or before a top form.
+    stop: Option<usize>,
+}
+
+impl<'a, H: Headers> Cursor<'a, H> {
+    fn park(self) -> Place {
+        let stop = (self.input.len() < self.whole.len() || !self.limits.is_empty()).then_some(self.input.len());
+        let Cursor { pos, owed, opened, frames, limits, ends, .. } = self;
+        Place { pos, owed, opened, frames, limits, ends, stop }
+    }
+
+    /// The cursor at `place` over `whole`, the bytes it stood on and
+    /// more after them.
+    fn resume(headers: &'a H, whole: &'a [u8], place: Place) -> Self {
+        let Place { pos, owed, opened, frames, limits, ends, stop } = place;
+        let input = &whole[..stop.unwrap_or(whole.len())];
+        Cursor { input, pos, owed, opened, frames, limits, ends, ..Cursor::new(headers, whole, usize::MAX) }
+    }
+}
+
+/// One value's tokens walked as its bytes come, where it stopped kept
+/// between reads: what tells [`crate::stream::Buffered`] that a value
+/// of a format which counts items and not bytes, MessagePack's or
+/// CBOR's, is whole, each byte walked once, so the value is read once.
+pub struct Walk<H: 'static> {
+    headers: &'static H,
+    place: Option<Place>,
+}
+
+impl<H: Headers> Walk<H> {
+    pub fn new(headers: &'static H) -> Self {
+        Walk { headers, place: None }
+    }
+}
+
+impl<H: Headers + Sync> crate::stream::Ends for Walk<H> {
+    fn walk(&mut self, bytes: &[u8]) -> Result<crate::stream::Prefix<()>, Error> {
+        use crate::stream::Prefix;
+        let mut cursor = match self.place.take() {
+            Some(place) => Cursor::resume(self.headers, bytes, place),
+            None => Cursor::new(self.headers, bytes, usize::MAX),
+        };
+        let len = bytes.len();
+        let needed = loop {
+            match cursor.next_token() {
+                // A value at the top, whole: nothing open, one item had.
+                Ok(Some(_)) if cursor.frames.is_empty() && cursor.owed != UNCOUNTED => return Ok(Prefix::Value((), cursor.pos)),
+                Ok(Some(_)) => {}
+                Ok(None) => break len + 1,
+                Err(CountedError::Stuck(LexError { found: None, .. }) | CountedError::Unclosed { .. }) => break len + 1,
+                Err(CountedError::TruncatedBytes { missing, .. } | CountedError::TruncatedItems { missing, .. }) => {
+                    break len.saturating_add(missing.try_into().unwrap_or(usize::MAX))
+                }
+                Err(e) => return Err(e.into_syntax(len)),
+            }
+        };
+        self.place = Some(cursor.park());
+        Ok(Prefix::Needed(needed))
+    }
+
+    fn clear(&mut self) {
+        self.place = None;
+    }
+}
+
 impl<H: Headers> Iterator for Cursor<'_, H> {
     type Item = Result<Spanned, CountedError>;
 

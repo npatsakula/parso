@@ -45,7 +45,9 @@ by a length the application puts before it.
 **The loop.** `parso::stream::Buffered<R: std::io::Read>` keeps the bytes:
 
 ```rust,ignore
-let mut stream = parso::msgpack::Buffered::new(socket).with_max_message(1 << 20);
+let mut stream = parso::msgpack::Buffered::new(socket)
+    .with_ends(parso::msgpack::ends())
+    .with_max_message(1 << 20);
 while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))? {
     // …
 }
@@ -64,13 +66,17 @@ With the `tokio` feature, `Buffered<R: AsyncRead + Unpin>` has `next_async`
 and `more_async`, the same loop with the source awaited. A future dropped
 between two reads loses nothing: what arrived stays in the buffer.
 
-**Cost.** A value is read again from its first byte each time enough bytes
-have arrived for another attempt. A BSON document, a DER value or a
-length-prefixed protobuf message is read at most once per header byte and
-once whole. MessagePack and CBOR state counts of items, not bytes, so a
-container is read again at each item; for a value of megabytes of small
-items over a slow link, a parser that keeps its place between calls would
-be better, and none is built.
+**Cost.** The buffer grows by doubling what came, never to what a header
+says is coming, so a header that claims 64 MiB costs the bytes that came.
+Without `with_ends` a value is read again from its first byte each time
+enough bytes have arrived for another attempt. A BSON document, a DER value
+or a length-prefixed protobuf message is read at most once per header byte
+and once whole. MessagePack and CBOR state counts of items, not bytes, so
+a container of no count, or one nested in others, would be read again at
+each read of the source: quadratic in its size over a slow link. Their
+`ends()` walks the value's tokens as the bytes come, keeping where it
+stopped (`parso_core::counted::Walk`), and the value is read once, when it
+is whole: linear however the bytes come.
 
 **Limits.** The lexer knows no place in the grammar, so a refusal can come
 later than a dedicated parser's: an HTTP line cut at `Ho st` may still be a

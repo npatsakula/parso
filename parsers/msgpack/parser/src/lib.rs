@@ -95,7 +95,14 @@ pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol,
 pub use parso_core::format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
 pub use parso_record_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
-pub use parso_core::stream::{Buffered, Prefix};
+pub use parso_core::stream::{Buffered, Ends, Prefix};
+
+/// What says where a MessagePack value ends as its bytes come, for
+/// [`Buffered::with_ends`]: a value is then read once, when it is whole,
+/// however slowly its bytes come.
+pub fn ends() -> impl Ends + Send {
+    parso_core::counted::Walk::new(grammar::msgpack::token::scanner())
+}
 pub use reader::{Reader, Token};
 pub use ext::{Ext, Timestamp};
 pub use value::{Integer, Value};

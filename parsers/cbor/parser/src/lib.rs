@@ -131,7 +131,14 @@ pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol,
 pub use parso_record_derive::{ReadCbor, WriteCbor};
 pub use parso_core::format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
-pub use parso_core::stream::{Buffered, Prefix};
+pub use parso_core::stream::{Buffered, Ends, Prefix};
+
+/// What says where a CBOR value ends as its bytes come, for
+/// [`Buffered::with_ends`]: a value is then read once, when it is whole,
+/// however slowly its bytes come.
+pub fn ends() -> impl Ends + Send {
+    parso_core::counted::Walk::new(grammar::cbor::token::scanner())
+}
 pub use reader::{Items, Reader, Token};
 pub use canonical::{canonical, read_canonical, write_canonical};
 pub use value::{Embedded, Required, Tagged, Value};

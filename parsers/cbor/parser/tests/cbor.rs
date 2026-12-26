@@ -579,3 +579,82 @@ fn nested_indefinite_chunks_are_refused() {
     assert!(matches!(e.kind(), parso_core::error::ErrorKind::Type { expected, found } if expected == "a string's chunk" && found == "a string"), "{e:?}");
     assert!(theirs_read::<Theirs>(&bytes).is_some());
 }
+
+/// A source that gives at most `most` bytes a read, as a link does.
+struct Pieces<'a> {
+    bytes: &'a [u8],
+    most: usize,
+}
+
+impl std::io::Read for Pieces<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.bytes.len().min(self.most).min(out.len());
+        out[..n].copy_from_slice(&self.bytes[..n]);
+        self.bytes = &self.bytes[n..];
+        Ok(n)
+    }
+}
+
+/// Values as `Buffered` with `ends` reads them, a piece of `most` bytes
+/// a read, and how many reads of a value were made.
+fn streamed(bytes: &[u8], most: usize) -> (Result<Vec<String>, parso_cbor::Error>, usize) {
+    let mut stream = parso_cbor::Buffered::new(Pieces { bytes, most }).with_ends(parso_cbor::ends());
+    let (mut got, mut reads) = (Vec::new(), 0);
+    loop {
+        match stream.next(|b| {
+            reads += 1;
+            parso_cbor::read_prefix::<Value>(b).map(|p| p.map(|v| format!("{v:?}")))
+        }) {
+            Ok(Some(v)) => got.push(v),
+            Ok(None) => return (Ok(got), reads),
+            Err(e) => return (Err(e), reads),
+        }
+    }
+}
+
+/// An array of no count, a megabyte of small items, coming 1460 bytes a
+/// read, is read once, where it was read again at each read.
+#[test]
+fn a_value_that_comes_in_pieces_is_read_once() {
+    for items in [1usize << 18, 1 << 20] {
+        let mut bytes = vec![0x9f];
+        bytes.extend(std::iter::repeat_n(0x01, items));
+        bytes.push(0xff);
+        // Nested arrays that count, the innermost owing little.
+        bytes.push(0x9a);
+        bytes.extend((items as u32 / 4).to_be_bytes());
+        for _ in 0..items / 4 {
+            bytes.extend([0x82, 0x01, 0x02]);
+        }
+        let (got, reads) = streamed(&bytes, 1460);
+        assert_eq!(got.unwrap().len(), 2);
+        assert_eq!(reads, 2, "{items} items");
+    }
+}
+
+/// Values one after another, cut at every place: read the same as they
+/// are whole, an error at the same byte.
+#[test]
+fn values_read_alike_however_they_are_cut() {
+    let values = [
+        Value::Array(vec![Value::Int(1), Value::Text("ab".into()), Value::Array(vec![])]),
+        Value::Tag(1, Box::new(Value::Int(2))),
+        Value::Map(vec![(Value::Text("k".into()), Value::Bytes(vec![1, 2, 3].into()))]),
+        Value::Int(-7),
+    ];
+    let mut bytes: Vec<u8> = values.iter().flat_map(|v| write(v).unwrap()).collect();
+    bytes.extend([0x9f, 0x01, 0x82, 0x01]);
+    for most in 1..12 {
+        let (got, _) = streamed(&bytes, most);
+        let e = got.unwrap_err();
+        assert!(matches!(e.kind(), parso_cbor::ErrorKind::Eof { .. }), "{most}: {e}");
+        let (got, _) = streamed(&bytes[..bytes.len() - 4], most);
+        assert_eq!(got.unwrap(), values.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>(), "{most}");
+    }
+    // A byte no header starts with, inside an array of no count.
+    let bad = [0x9f, 0x01, 0xfc, 0xff];
+    let whole = parso_cbor::read_prefix::<Value>(&bad).unwrap_err().to_string();
+    for most in 1..5 {
+        assert_eq!(streamed(&bad, most).0.unwrap_err().to_string(), whole, "{most}");
+    }
+}

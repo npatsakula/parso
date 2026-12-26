@@ -112,6 +112,18 @@ fn needed(e: &Error, len: usize) -> usize {
     }
 }
 
+/// What says where a value ends as its bytes come, walked once, so
+/// that a value is read once it is whole and not at each read of the
+/// source: a format's `ends()`.
+pub trait Ends {
+    /// Of a value's first `bytes`, those of the last call and more
+    /// after them: where it ends, or how many bytes it needs at least,
+    /// or the error of the bytes there.
+    fn walk(&mut self, bytes: &[u8]) -> Result<Prefix<()>, Error>;
+    /// The next value starts: nothing is walked.
+    fn clear(&mut self);
+}
+
 /// A source's bytes kept until values are read of them.
 pub struct Buffered<R> {
     source: R,
@@ -123,12 +135,22 @@ pub struct Buffered<R> {
     /// The bytes the values before took: where `buf[start]` is in the stream.
     taken: usize,
     max_message: usize,
+    ends: Option<Box<dyn Ends + Send>>,
 }
 
 impl<R> Buffered<R> {
     /// Over `source`, a value refused past [`MAX_MESSAGE`] bytes.
     pub fn new(source: R) -> Self {
-        Buffered { source, buf: Vec::new(), start: 0, end: 0, ended: false, taken: 0, max_message: MAX_MESSAGE }
+        Buffered { source, buf: Vec::new(), start: 0, end: 0, ended: false, taken: 0, max_message: MAX_MESSAGE, ends: None }
+    }
+
+    /// The same, a value read when `ends` says it is whole, and not
+    /// each time more bytes of it come: a format whose values count
+    /// their items and not their bytes is read in time linear in a
+    /// value's bytes however they come. A format's `buffered` sets it.
+    pub fn with_ends(mut self, ends: impl Ends + Send + 'static) -> Self {
+        self.ends = Some(Box::new(ends));
+        self
     }
 
     /// The same, a value refused past `max` bytes: one whose header
@@ -158,6 +180,9 @@ impl<R> Buffered<R> {
     /// Drops the first `n` of [`Buffered::bytes`], a value's.
     pub fn consume(&mut self, n: usize) {
         assert!(n <= self.end - self.start, "consumed more than is kept");
+        if let Some(ends) = &mut self.ends {
+            ends.clear();
+        }
         self.start += n;
         self.taken += n;
     }
@@ -215,6 +240,14 @@ impl<R> Buffered<R> {
         if have < *want {
             return None;
         }
+        if let Some(ends) = &mut self.ends {
+            // An error is said by the format's read, which says it better.
+            if let Ok(Prefix::Needed(n)) = ends.walk(&self.buf[self.start..self.end]) {
+                *want = n.max(have + 1);
+                return self.past_max(*want);
+            }
+            ends.clear();
+        }
         match read_prefix(self.bytes()) {
             Ok(Prefix::Value(value, took)) => {
                 self.consume(took);
@@ -223,10 +256,13 @@ impl<R> Buffered<R> {
             Ok(Prefix::Needed(n)) => *want = n.max(have + 1),
             Err(e) => return Some(Err(e.shifted(self.taken))),
         }
-        if *want > self.max_message {
-            return Some(Err(Error::limit(self.taken, "bytes in a message", self.max_message)));
-        }
-        None
+        self.past_max(*want)
+    }
+
+    /// The error of a value that needs `want` bytes, past what a value
+    /// may take.
+    fn past_max<T>(&self, want: usize) -> Option<Result<Option<T>, Error>> {
+        (want > self.max_message).then(|| Err(Error::limit(self.taken, "bytes in a message", self.max_message)))
     }
 
     /// The source ended where `want` bytes were needed: no value where

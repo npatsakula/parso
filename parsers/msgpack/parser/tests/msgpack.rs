@@ -424,3 +424,36 @@ fn a_float_is_read_where_it_is_the_number_exactly() {
     assert_eq!(read::<f32>(&write(&16777216u32).unwrap()).unwrap(), 16777216.0);
     assert!(read::<f32>(&write(&16777217u32).unwrap()).is_err());
 }
+
+/// A source that gives at most `most` bytes a read, as a link does.
+struct Pieces<'a> {
+    bytes: &'a [u8],
+    most: usize,
+}
+
+impl std::io::Read for Pieces<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.bytes.len().min(self.most).min(out.len());
+        out[..n].copy_from_slice(&self.bytes[..n]);
+        self.bytes = &self.bytes[n..];
+        Ok(n)
+    }
+}
+
+/// An array of a quarter million pairs coming 1460 bytes a read, then a
+/// value cut at every place: each value read once, all read as whole.
+#[test]
+fn a_value_that_comes_in_pieces_is_read_once() {
+    let pairs = vec![(1u8, 2u8); 1 << 18];
+    let mut bytes = write(&pairs).unwrap();
+    bytes.extend(write(&("x", vec![true; 3])).unwrap());
+    for most in [1, 2, 3, 7, 1460] {
+        let mut stream = parso_msgpack::Buffered::new(Pieces { bytes: &bytes, most }).with_ends(parso_msgpack::ends());
+        let mut reads = 0;
+        let first = stream.next(|b| { reads += 1; parso_msgpack::read_prefix::<Vec<(u8, u8)>>(b) }).unwrap();
+        assert_eq!(first.as_ref(), Some(&pairs));
+        let second = stream.next(|b| { reads += 1; parso_msgpack::read_prefix::<(String, Vec<bool>)>(b) }).unwrap();
+        assert_eq!(second, Some(("x".to_string(), vec![true; 3])));
+        assert_eq!(reads, 2, "{most}");
+    }
+}
