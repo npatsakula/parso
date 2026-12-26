@@ -76,6 +76,28 @@ pub struct Open {
 pub struct Context {
     pub rule: Cow<'static, str>,
     pub at: Option<usize>,
+    /// Which of the rule's productions, by its label in the grammar,
+    /// where the reader knows: `list`, a production of `expr`.
+    pub production: Option<Cow<'static, str>>,
+    /// Whether the rule began where the input does and nothing holds
+    /// it: the input as a whole, which a message leaves unsaid.
+    pub whole: bool,
+}
+
+impl Context {
+    /// `rule` in progress from the byte `at`.
+    pub fn new(rule: impl Into<Cow<'static, str>>, at: Option<usize>) -> Context {
+        Context { rule: rule.into(), at, production: None, whole: false }
+    }
+
+    /// The rule as a message names it: `` `list` (`expr`) `` where its
+    /// production has a label of another name, and `` `expr` `` else.
+    pub fn named(&self) -> String {
+        match &self.production {
+            Some(p) if *p != self.rule => format!("`{p}` (`{}`)", self.rule),
+            _ => format!("`{}`", self.rule),
+        }
+    }
 }
 
 /// What could have stood where an error is.
@@ -95,6 +117,10 @@ pub enum Expected {
     /// What the format's encoding asks for, as its reader says it: `a
     /// BOOLEAN of one byte, 0x00 or 0xFF`.
     Rule(Cow<'static, str>),
+    /// What a grammar names: the `rules` that could begin there, by
+    /// their names, and the `tokens` none of them begins with: `` `expr`
+    /// or ']' ``.
+    Rules { rules: Vec<Cow<'static, str>>, tokens: Vec<Cow<'static, str>> },
 }
 
 /// What stood where an error is.
@@ -144,6 +170,10 @@ impl fmt::Display for Expected {
             Expected::Token => f.write_str("a token"),
             Expected::More { count, unit, of } => write!(f, "{} more of {of}", crate::counted::count(*count as u64, unit)),
             Expected::Rule(rule) => f.write_str(rule),
+            Expected::Rules { rules, tokens } => {
+                let named: Vec<Cow<'_, str>> = rules.iter().map(|r| Cow::Owned(format!("`{r}`"))).chain(tokens.iter().map(|t| Cow::Borrowed(&**t))).collect();
+                f.write_str(&list(&named))
+            }
         }
     }
 }
@@ -256,14 +286,18 @@ impl Error {
                 }
             }
             match kept.last_mut() {
-                Some(last) if last.rule == c.rule => last.at = c.at,
+                Some(last) if last.rule == c.rule => {
+                    last.at = c.at;
+                    last.whole = c.whole;
+                }
                 _ => kept.push(c),
             }
         }
         let rules = kept;
         match &mut self.0.kind {
             ErrorKind::Syntax { contexts, .. } => *contexts = rules,
-            // At the end of input the innermost is what is still open.
+            // At the end of input the innermost is what is still open,
+            // the input as a whole too: an unclosed `(` of it is said.
             ErrorKind::Eof { open: open @ None, .. } => {
                 *open = rules.into_iter().next().map(|c| Open { what: format!("`{}`", c.rule).into(), at: c.at.map(|at| at..at) });
             }
@@ -431,25 +465,46 @@ impl Error {
     /// What is wrong, without where, in words made of the kind's
     /// evidence.
     pub fn message(&self) -> String {
-        match &self.0.kind {
-            ErrorKind::Syntax { expected, found, contexts } => {
-                let mut out = match expected {
-                    Expected::Token => format!("no token starts with {found}"),
-                    expected => format!("expected {expected}, found {found}"),
-                };
-                // Three at most, a rule in itself said once.
-                let mut rules: Vec<&str> = contexts.iter().map(|c| &*c.rule).collect();
-                rules.dedup();
-                for (i, rule) in rules.iter().take(3).enumerate() {
-                    out.push_str(if i == 0 { " while parsing `" } else { " in `" });
-                    out.push_str(rule);
-                    out.push('`');
-                }
-                if rules.len() > 3 {
-                    out.push_str(" in ...");
-                }
-                out
+        let mut out = self.message_alone();
+        if let Some(said) = self.parsing(3) {
+            out.push(' ');
+            out.push_str(&said);
+        }
+        out
+    }
+
+    /// The rules a syntax error was in as a message says them: `while
+    /// parsing `list` (`expr`) in `bind``, `most` at most, a rule in
+    /// itself once and the input as a whole not at all; `None` where
+    /// there are none to say.
+    pub fn parsing(&self, most: usize) -> Option<String> {
+        let ErrorKind::Syntax { contexts, .. } = &self.0.kind else { return None };
+        let mut rules: Vec<&Context> = contexts.iter().filter(|c| !c.whole).collect();
+        rules.dedup_by(|a, b| a.rule == b.rule);
+        if rules.is_empty() {
+            return None;
+        }
+        let mut out = String::from("while parsing ");
+        for (i, c) in rules.iter().take(most).enumerate() {
+            if i > 0 {
+                out.push_str(" in ");
             }
+            out.push_str(&if i == 0 { c.named() } else { format!("`{}`", c.rule) });
+        }
+        if rules.len() > most {
+            out.push_str(" in ...");
+        }
+        Some(out)
+    }
+
+    /// [`message`](Self::message) without the rules it was in, which a
+    /// diagnostic says apart.
+    pub fn message_alone(&self) -> String {
+        match &self.0.kind {
+            ErrorKind::Syntax { expected, found, .. } => match expected {
+                Expected::Token => format!("no token starts with {found}"),
+                expected => format!("expected {expected}, found {found}"),
+            },
             ErrorKind::Eof { expected: Expected::More { count, unit, of }, .. } => {
                 format!("the input ends {} short of {of}", crate::counted::count(*count as u64, unit))
             }
@@ -726,7 +781,7 @@ mod tests {
 
     #[test]
     fn a_tier_is_its_rule_and_a_rule_in_itself_is_said_once() {
-        let c = |rule: &'static str, at| Context { rule: rule.into(), at: Some(at) };
+        let c = |rule: &'static str, at| Context::new(rule, Some(at));
         let e = Error::syntax(9, Expected::Rule("a term".into()), Found::Text(")".into()))
             .with_contexts(vec![c("expr$lvl2", 8), c("expr$lvl1", 5), c("atom", 4), c("expr", 0)]);
         let ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e:?}") };
@@ -736,6 +791,31 @@ mod tests {
         let e = Error::syntax(3, Expected::Rule("a term".into()), Found::End).with_contexts(vec![c("expr$lvl1", 1)]);
         let ErrorKind::Eof { open: Some(open), .. } = e.kind() else { panic!("{e:?}") };
         assert_eq!((&*open.what, open.at.clone()), ("`expr`", Some(1..1)));
+    }
+
+    #[test]
+    fn the_input_as_a_whole_goes_unsaid_and_the_innermost_names_its_production() {
+        let at = |rule: &'static str, at, production: Option<&'static str>, whole| Context {
+            rule: rule.into(),
+            at: Some(at),
+            production: production.map(Into::into),
+            whole,
+        };
+        let expected = Expected::Rules { rules: vec!["expr".into()], tokens: vec!["']'".into()] };
+        let e = Error::syntax(10, expected.clone(), Found::Text("*".into()))
+            .with_contexts(vec![at("expr$lvl5", 6, Some("list"), false), at("bind", 2, Some("set"), false), at("expr", 0, Some("set"), true)]);
+        assert_eq!(e.message(), "expected `expr` or ']', found `*` while parsing `list` (`expr`) in `bind`");
+        assert_eq!(e.message_alone(), "expected `expr` or ']', found `*`");
+        // Kept in the data, all three.
+        let ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(contexts.len(), 3);
+        // The start rule alone is said as nothing.
+        let e = Error::syntax(4, expected, Found::Text("*".into())).with_contexts(vec![at("expr", 0, None, true)]);
+        assert_eq!(e.message(), "expected `expr` or ']', found `*`");
+        assert_eq!(e.parsing(3), None);
+        // At the end of input what is open is said, the start rule too.
+        let e = Error::syntax(2, Expected::Names(vec!["')'".into()]), Found::End).with_contexts(vec![at("expr", 0, Some("paren"), true)]);
+        assert_eq!(e.message(), "expected ')', found end of input inside `expr`");
     }
 
     #[test]
@@ -751,7 +831,7 @@ mod tests {
         assert_eq!(said(Error::limit(4, "nesting", 128)), "nesting past the limit of 128 at byte 4");
         assert_eq!(said(Error::eof(4, Expected::More { count: 1, unit: "byte", of: "this token's length" })), "the input ends 1 byte short of this token's length at byte 4");
         assert_eq!(said(Error::unclosed(4, "element `a`", Some(0..3))), "the input ends inside element `a` at byte 4");
-        let context = |rule: &'static str, at| Context { rule: rule.into(), at: Some(at) };
+        let context = |rule: &'static str, at| Context::new(rule, Some(at));
         let inner = Error::unexpected(9, ["')'"], Some(Found::Text(";".into()))).with_contexts(vec![context("call", 4), context("expr", 0)]);
         assert_eq!(said(inner.clone()), "syntax error at byte 9: expected ')', found `;` while parsing `call` in `expr`");
         assert_eq!(inner.shifted(1).kind(), Error::unexpected(10, ["')'"], Some(Found::Text(";".into()))).with_contexts(vec![context("call", 5), context("expr", 1)]).kind());

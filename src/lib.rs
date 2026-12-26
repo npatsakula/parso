@@ -30,7 +30,9 @@
 //! assert!(matches!(items[1], Item::Nested(_)));
 //!
 //! let error = list::parse("[1, ]").unwrap_err();
-//! assert_eq!(error.to_string(), "syntax error at byte 4: expected '[' or a number, found `]` while parsing `list`");
+//! // What could stand there is a rule, `item`; the `list` that is the
+//! // whole input goes unsaid.
+//! assert_eq!(error.to_string(), "syntax error at byte 4: expected `item`, found `]`");
 //! # }
 //! ```
 //!

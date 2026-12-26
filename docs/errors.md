@@ -29,12 +29,15 @@ The message is computed from it; only `Custom` holds free text.
 | `Limit` | `what`, `limit` | `nesting past the limit of 128` |
 | `Custom` | `message` | what a hand-written read said |
 
-`Expected` is what could have stood there: the grammar's `Names`, the
+`Expected` is what could have stood there: the grammar's `Names`, its
+`Rules { rules, tokens }` where a rule stands for tokens, the
 lexer's `Bytes` (a `ByteSet`, all 256 of them kept), `More { count, unit,
 of }` where a length ran past the input, or a `Rule` in words. `Found` is
 `End`, the `Byte` the lexer stopped at, the input's `Text`, or something
 `Named`. `Open` is what the input ended inside and where it opened;
-`Context` a grammar rule in progress and where it started.
+`Context` a grammar rule in progress, where it started, its `production`
+by the grammar's label where the reader knows, and whether it is the
+input `whole`, the start rule from the first token.
 
 Beside the kind, an error has a `span()` of bytes and a `path()` of
 fields and indexes, outermost first, which a derive puts on in its
@@ -65,14 +68,21 @@ it).
 A reader made by `parser!` or by a runtime `Handle` says what the
 grammar was parsing where it refused, the rules in progress, innermost
 first, found by finishing the parse the tables' shortest way on the
-error's cold path:
+error's cold path; the innermost by its production where it has a
+label, and the start rule from the first token, the input as a whole,
+not at all (it stays in `contexts`). What could have stood there is said
+as the rule it is where a rule begins with those tokens: of the rules
+the state that would shift them goes on by, the one of most tokens, and
+of those the outermost by left corners; a rule with a `label` is said in
+its label's words, and a helper the grammar made of a `*`, `?` or group
+never:
 
 ```rust
 // calc's grammar: `expr`, `term`, `atom`, as examples/calc.rs has it.
 let e = calc::parse("2 * (3 + )").unwrap_err();
 assert_eq!(
     e.to_string(),
-    "syntax error at byte 9: expected '(', '-' or a number, found `)` while parsing `expr` in `atom` in `term`"
+    "syntax error at byte 9: expected `term`, found `)` while parsing `add` (`expr`) in `atom` in `term`"
 );
 ```
 
@@ -98,9 +108,25 @@ pub trait Diagnostic {
 `parso::type`, `parso::range`, `parso::missing`, `parso::unknown`,
 `parso::duplicate`, `parso::limit`, `parso::custom`. Its primary label is
 on its span; an `Eof` has a second label, "opened here", on what is
-still open; a `Duplicate` one on the first occurrence; a syntax error's
-contexts are labels where they started; the path is a note; an
-`Unknown` with a near name has the help "did you mean `host`?".
+still open; a `Duplicate` one on the first occurrence; a syntax error
+one, "in this `list` (`expr`)", where the innermost rule it was in
+began, and the rules it was in as one note, "while parsing `list`
+(`expr`) in `bind`", the message saying neither; the path is a note; an
+`Unknown` with a near name has the help "did you mean `host`?". Nix's
+`{ x = 1 + * 2; }`:
+
+```text
+Error[parso::syntax]: expected `expr`, found `*`
+   ╭─[in.nix:1:11]
+   │
+ 1 │ { x = 1 + * 2; }
+   │       ┬   ┬
+   │       │   ╰── expected `expr`
+   │       ╰── in this `add` (`expr`)
+   │
+   │ Note: while parsing `add` (`expr`) in `bind`
+───╯
+```
 
 `diagnostic::render(&diag, src, name, &Config)` draws it, in the
 layout of `ariadne`, with no dependency; TOML's table defined twice:

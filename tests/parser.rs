@@ -119,11 +119,12 @@ fn one_macro_is_the_two() {
 #[test]
 fn errors_are_in_the_grammars_words() {
     let said = |text: &str| calc::parse(text).unwrap_err().to_string();
-    assert_eq!(said("1 +"), "expected '(', '@', a name or a number, found end of input inside `expr` at byte 3");
-    assert_eq!(said("@ 3"), "syntax error at byte 2: expected a name, found `3` while parsing `atom`");
+    assert_eq!(said("1 +"), "expected `term`, found end of input inside `expr` at byte 3");
+    // A rule's production by its label, where it has one.
+    assert_eq!(said("@ 3"), "syntax error at byte 2: expected a name, found `3` while parsing `bind` (`atom`)");
     // Text of two characters is one terminal, called by its text.
-    assert_eq!(said("@x 3"), "syntax error at byte 3: expected ':=', found `3` while parsing `atom`");
-    assert_eq!(said("(1 2"), "syntax error at byte 3: expected ')', '*', '+' or '-', found `2` while parsing `atom`");
+    assert_eq!(said("@x 3"), "syntax error at byte 3: expected ':=', found `3` while parsing `bind` (`atom`)");
+    assert_eq!(said("(1 2"), "syntax error at byte 3: expected ')', '*', '+' or '-', found `2` while parsing `paren` (`atom`)");
 }
 
 /// What each half emits is there under its own name.

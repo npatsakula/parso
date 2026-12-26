@@ -127,6 +127,11 @@ fn refused<P: std::fmt::Display>(error: ParseError<char, P>) -> Refused {
 struct Emitted<'a> {
     kinds: &'a dyn Fn(&[u8], &mut Vec<Reduction>) -> Result<(), Refused>,
     parse: &'a dyn Fn(&[u8]) -> Option<Option<SyntaxError>>,
+    /// Whether that `parse` names the rules that could have stood where
+    /// it says their tokens, as a `parser!`'s and a handle's do; one
+    /// that does not is held to where and what was found, its tokens
+    /// held below by `parse_kinds`.
+    names_rules: bool,
 }
 
 /// Each document and each damaged by its bytes, `damage` times: what
@@ -153,7 +158,7 @@ fn parsed(handle: &Handle, emitted: &Emitted<'_>, docs: &[Vec<u8>], damage: usiz
         // The same refusal: where, what could have stood there, what was
         // found. The handle says the rules it was in besides, which an
         // emitted `grammar!` reader does not ask after.
-        let plain = |e: &SyntaxError| (e.span(), e.expected().cloned(), e.found().cloned());
+        let plain = |e: &SyntaxError| (e.span(), e.expected().filter(|_| emitted.names_rules).cloned(), e.found().cloned());
         assert_eq!(ours.as_ref().err().map(plain), theirs.as_ref().map(plain), "{shown:?}");
         if let Ok(tree) = &ours {
             let mut tape = Vec::new();
@@ -247,6 +252,7 @@ fn json_is_read_as_emitted() {
                 None => unexpected(input.len(), expected.clone(), None::<&str>),
             }))
         },
+        names_rules: false,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
     again(Handle::from_parts_with(&lexer, &text::grammar(json_grammar::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 60, (cases, taken));
@@ -310,6 +316,7 @@ fn toml_is_read_as_emitted() {
     let emitted = Emitted {
         kinds: &|kinds, tape| toml_grammar::parse_kinds(kinds, tape).map_err(refused),
         parse: &|input| Some(toml_grammar::ast::parse(text_of(input)?).err()),
+        names_rules: true,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 40);
     again(Handle::from_parts_with(&lexer, &text::grammar(toml_grammar::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 40, (cases, taken));
@@ -362,6 +369,7 @@ fn nix_is_read_as_emitted() {
     let emitted = Emitted {
         kinds: &|kinds, tape| nix::grammar::parse_kinds(kinds, tape).map_err(refused),
         parse: &|input| Some(nix::grammar::ast::parse(text_of(input)?).err()),
+        names_rules: true,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 30);
     again(Handle::build_with(&text::parser(nix::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 30, (cases, taken));
@@ -393,6 +401,7 @@ fn msgpack_is_read_as_emitted() {
     let emitted = Emitted {
         kinds: &|kinds, tape| msgpack::grammar::parse_kinds(kinds, tape).map_err(refused),
         parse: &|input| Some(msgpack::grammar::ast::parse(input).err()),
+        names_rules: true,
     };
     let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
     again(Handle::build_with(&text::parser(msgpack::DSL).unwrap(), compiled()).unwrap(), &emitted, &docs, 60, (cases, taken));

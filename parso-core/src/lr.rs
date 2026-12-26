@@ -187,6 +187,14 @@ impl<Ex: Clone, Pn: Clone, Pr, Nd> LrPlan<'_, Ex, Pn, Pr, Nd> {
             .collect()
     }
 
+    /// The start nonterminal: what the augmented start rule is of.
+    pub fn start(&self) -> usize {
+        match self.lr.rules[0].syms[..] {
+            [LrSym::Nt(nt), ..] => nt as usize,
+            _ => unreachable!("the augmented start is the start rule"),
+        }
+    }
+
     /// Whether the rule is the augmented start, which is never reduced.
     pub fn rule_is_start(&self, rule: usize) -> bool {
         rule == 0
@@ -265,12 +273,13 @@ pub struct ParseError<Ex, Pn> {
     pub expected: Vec<ExpectedTerm<Ex, Pn>>,
 }
 
-/// A rule in progress where a parse was refused: its nonterminal, and
-/// the token it started at.
+/// A rule in progress where a parse was refused: its nonterminal, the
+/// token it started at, and the rule of it the parse was finished by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Frame {
     pub nt: usize,
     pub pos: usize,
+    pub rule: usize,
 }
 
 impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::fmt::Display for ParseError<Ex, Pn> {
@@ -301,13 +310,30 @@ impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::fmt::Display for ParseError<
 
 impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::error::Error for ParseError<Ex, Pn> {}
 
+/// Whether an error names a nonterminal of this name: a rule as
+/// written, `expr`, or a tier of its precedence, `expr$lvl2`, which is
+/// named as its rule; not a helper the grammar made of a `*`, `?` or
+/// group, `expr$rep3`.
+pub fn said_rule(name: &str) -> bool {
+    name.split_once('$').is_none_or(|(_, tier)| tier.starts_with("lvl"))
+}
+
+/// Whether the outermost frame, of the nonterminal `name` from the token
+/// `pos`, is the input as a whole, which an error leaves unsaid: of the
+/// start rule `start`, or a tier of it, from the first token.
+pub fn whole(name: &str, pos: usize, start: &str) -> bool {
+    let rule = |n: &str| n.split_once('$').map_or(n, |(rule, _)| rule).len();
+    pos == 0 && name[..rule(name)] == start[..rule(start)]
+}
+
 /// One step of tables, as [`Walk`] reads it: `S` is whatever names a
 /// state.
 #[derive(Clone, Copy, Debug)]
 pub enum Step<S> {
     Shift(S),
-    /// How many states come off, and the nonterminal gone on by.
-    Reduce(usize, usize),
+    /// How many states come off, the nonterminal gone on by, and the
+    /// rule.
+    Reduce(usize, usize, usize),
     Accept,
     Error,
 }
@@ -319,6 +345,8 @@ pub trait Walk {
     fn step(&self, state: Self::State, col: usize) -> Step<Self::State>;
     /// The state reached by `nt` over `under`.
     fn goto(&self, under: Self::State, nt: usize) -> Self::State;
+    /// Whether `under` goes on by `nt`: whether `nt` can stand there.
+    fn goes(&self, under: Self::State, nt: usize) -> bool;
 
     /// The columns the tables take after the first `pos` tokens, whose
     /// columns `col` gives, in order: what could have stood at `pos`.
@@ -329,6 +357,15 @@ pub trait Walk {
     /// each column is tried: it is taken if the reductions it sets off
     /// end in its shift.
     fn expected(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<usize> {
+        match self.replay(pos, col) {
+            Some(stack) => self.expected_over(cols, &stack),
+            None => Vec::new(),
+        }
+    }
+
+    /// The states after the first `pos` tokens, whose columns `col`
+    /// gives, have been shifted; `None` if the tables refuse one.
+    fn replay(&self, pos: usize, col: impl Fn(usize) -> usize) -> Option<Vec<Self::State>> {
         let mut stack = vec![self.initial()];
         for i in 0..pos {
             let c = col(i);
@@ -338,15 +375,83 @@ pub trait Walk {
                         stack.push(next);
                         break;
                     }
-                    Step::Reduce(len, nt) => {
+                    Step::Reduce(len, nt, _) => {
                         stack.truncate(stack.len() - len);
                         stack.push(self.goto(*stack.last().expect("a state"), nt));
                     }
-                    Step::Accept | Step::Error => return Vec::new(),
+                    Step::Accept | Step::Error => return None,
                 }
             }
         }
-        self.expected_over(cols, &stack)
+        Some(stack)
+    }
+
+    /// Of the columns `expected` that could stand after the first `pos`
+    /// tokens, those a rule stands for, each rule with the columns it
+    /// covers: what an error names as `expr` and not as its tokens.
+    ///
+    /// A column is followed through the reductions it sets off to the
+    /// state that shifts it. There a rule can stand if the state goes
+    /// on by it, and it is said for its tokens if `first[rule]`, the
+    /// columns it can begin with, two or more, are all columns that
+    /// state shifts of `expected`. Of rules that cover the same, the
+    /// one of most columns, then of least `rank` (the outermost by
+    /// left corners) is said; a `rank` of `u16::MAX` is a rule never
+    /// said, a helper the grammar made. Cold: asked only where an
+    /// error is said.
+    fn expected_rules<F: AsRef<[u16]>>(
+        &self,
+        pos: usize,
+        col: impl Fn(usize) -> usize,
+        expected: &[usize],
+        first: &[F],
+        rank: &[u16],
+    ) -> Vec<(usize, Vec<usize>)> {
+        let Some(stack) = self.replay(pos, col) else { return Vec::new() };
+        // The state each column is shifted in, and the columns of each.
+        let mut shifted_in: Vec<(Self::State, Vec<usize>)> = Vec::new();
+        let mut above = Vec::new();
+        for &c in expected {
+            let mut left = stack.len();
+            above.clear();
+            let at = loop {
+                let top = *above.last().unwrap_or(&stack[left - 1]);
+                match self.step(top, c) {
+                    Step::Shift(_) => break Some(top),
+                    Step::Accept | Step::Error => break None,
+                    Step::Reduce(len, nt, _) => {
+                        let off = len.min(above.len());
+                        above.truncate(above.len() - off);
+                        left -= len - off;
+                        let under = *above.last().unwrap_or(&stack[left - 1]);
+                        above.push(self.goto(under, nt));
+                    }
+                }
+            };
+            if let Some(at) = at {
+                match shifted_in.iter_mut().find(|(s, _)| *s == at) {
+                    Some((_, cs)) => cs.push(c),
+                    None => shifted_in.push((at, vec![c])),
+                }
+            }
+        }
+        let mut said = Vec::new();
+        for (state, shifted) in shifted_in {
+            let mut can: Vec<usize> = (0..first.len())
+                .filter(|&nt| rank[nt] != u16::MAX && first[nt].as_ref().len() >= 2 && self.goes(state, nt))
+                .filter(|&nt| first[nt].as_ref().iter().all(|&c| shifted.contains(&(c as usize))))
+                .collect();
+            can.sort_by_key(|&nt| (std::cmp::Reverse(first[nt].as_ref().len()), rank[nt], nt));
+            let mut covered: Vec<usize> = Vec::new();
+            for nt in can {
+                let cs: Vec<usize> = first[nt].as_ref().iter().map(|&c| c as usize).collect();
+                if cs.iter().any(|c| !covered.contains(c)) {
+                    covered.extend(&cs);
+                    said.push((nt, cs));
+                }
+            }
+        }
+        said
     }
 
     /// The rules in progress after the first `pos` tokens, innermost
@@ -363,10 +468,7 @@ pub trait Walk {
     /// shorter (16384 ways at most, else none is said). Each reduction
     /// on that way of two symbols or more that takes in tokens both from
     /// before `pos` and from the way on is a rule those were in and had
-    /// not finished. Cold, as `expected` is: what a state reduces
-    /// whatever comes and what it does not refuse are found once a
-    /// state, a way is copied only for a column its state takes, and the
-    /// frames of the ways are one chain they share.
+    /// not finished. Cold, as `expected` is.
     fn frames(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<Frame> {
         let mut stack = vec![(self.initial(), 0usize)];
         for i in 0..pos {
@@ -378,7 +480,7 @@ pub trait Walk {
                         stack.push((next, i));
                         break;
                     }
-                    Step::Reduce(len, nt) => {
+                    Step::Reduce(len, nt, _) => {
                         let start = if len == 0 { i } else { stack[stack.len() - len].1 };
                         stack.truncate(stack.len() - len);
                         stack.push((self.goto(stack.last().expect("a state").0, nt), start));
@@ -401,7 +503,7 @@ pub trait Walk {
             frames: Option<usize>,
         }
         let said = std::cell::RefCell::new(Vec::<(Frame, Option<usize>)>::new());
-        let reduce = |way: &mut Way<Self::State>, len: usize, nt: usize| {
+        let reduce = |way: &mut Way<Self::State>, len: usize, nt: usize, rule: usize| {
             let off = len.min(way.above.len());
             let cut = way.above.len() - off;
             let fresh = way.above[cut..].iter().any(|e| e.1);
@@ -416,8 +518,8 @@ pub trait Walk {
             // had not finished; a rule of one symbol is only its child.
             if let (true, Some(at), true) = (fresh, start, len > 1) {
                 let mut said = said.borrow_mut();
-                if way.frames.is_none_or(|last| said[last].0 != Frame { nt, pos: at }) {
-                    said.push((Frame { nt, pos: at }, way.frames));
+                if way.frames.is_none_or(|last| (said[last].0.nt, said[last].0.pos) != (nt, at)) {
+                    said.push((Frame { nt, pos: at, rule }, way.frames));
                     way.frames = Some(said.len() - 1);
                 }
             }
@@ -427,7 +529,7 @@ pub trait Walk {
         let top = |way: &Way<Self::State>| way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
         // Of a state, the one reduction it makes whatever comes, if it is
         // so, and the columns it does not refuse; each found once.
-        let mut known: std::collections::HashMap<Self::State, (Option<(usize, usize)>, std::rc::Rc<[usize]>)> = Default::default();
+        let mut known: std::collections::HashMap<Self::State, (Option<(usize, usize, usize)>, std::rc::Rc<[usize]>)> = Default::default();
         let mut of = |state: Self::State| {
             known
                 .entry(state)
@@ -436,7 +538,9 @@ pub trait Walk {
                     for c in 0..cols {
                         match self.step(state, c) {
                             Step::Error => continue,
-                            Step::Reduce(len, nt) if one.is_none_or(|o| o == (len, nt)) => one = Some((len, nt)),
+                            Step::Reduce(len, nt, rule) if one.is_none_or(|(l, n, _)| (l, n) == (len, nt)) => {
+                                one = one.or(Some((len, nt, rule)))
+                            }
                             _ => many = true,
                         }
                         live.push(c);
@@ -459,18 +563,17 @@ pub trait Walk {
         let mut seen = std::collections::HashSet::from([(stack.len(), 0, stack[stack.len() - 1].0)]);
         let mut queue = std::collections::VecDeque::from([Way { left: stack.len(), above: Vec::new(), frames: None }]);
         while let Some(from) = queue.pop_front() {
-            // A column the state refuses ends no way: tried no further.
             for &c in of(top(&from)).1.iter() {
                 let mut way = from.clone();
                 loop {
                     match self.step(top(&way), c) {
                         Step::Accept => return unwind(way.frames),
                         Step::Error => break,
-                        Step::Reduce(len, nt) => reduce(&mut way, len, nt),
+                        Step::Reduce(len, nt, rule) => reduce(&mut way, len, nt, rule),
                         Step::Shift(next) => {
                             way.above.push((next, true, None));
-                            while let (Some((len, nt)), _) = of(top(&way)) {
-                                reduce(&mut way, len, nt);
+                            while let (Some((len, nt, rule)), _) = of(top(&way)) {
+                                reduce(&mut way, len, nt, rule);
                             }
                             let key = (way.left, way.above.len(), top(&way));
                             if seen.len() < MOST && seen.insert(key) {
@@ -502,7 +605,7 @@ pub trait Walk {
                     match self.step(top, c) {
                         Step::Shift(_) | Step::Accept => return true,
                         Step::Error => return false,
-                        Step::Reduce(len, nt) => {
+                        Step::Reduce(len, nt, _) => {
                             let off = len.min(above.len());
                             above.truncate(above.len() - off);
                             left -= len - off;
@@ -528,7 +631,7 @@ impl<Ex, Pn, Pr, Nd> Walk for Lr<Ex, Pn, Pr, Nd> {
             Action::Shift(next) => Step::Shift(next),
             Action::Reduce(r) => {
                 let rule = &self.rules[r as usize];
-                Step::Reduce(rule.syms.len(), rule.lhs as usize)
+                Step::Reduce(rule.syms.len(), rule.lhs as usize, r as usize)
             }
             Action::Accept => Step::Accept,
             Action::Error => Step::Error,
@@ -537,6 +640,10 @@ impl<Ex, Pn, Pr, Nd> Walk for Lr<Ex, Pn, Pr, Nd> {
 
     fn goto(&self, under: u32, nt: usize) -> u32 {
         self.gotos[under as usize * self.node_of.len() + nt].expect("goto exists for reachable reduction")
+    }
+
+    fn goes(&self, under: u32, nt: usize) -> bool {
+        self.gotos[under as usize * self.node_of.len() + nt].is_some()
     }
 }
 
@@ -575,7 +682,7 @@ impl Walk for Rows<'_> {
         let cell = self.actions[(state & Self::ROW) as usize * self.cols + col];
         match cell & 3 {
             1 => Step::Shift(Self::state(cell)),
-            2 => Step::Reduce(((cell >> 16) & 0x3F) as usize, (cell >> 22) as usize),
+            2 => Step::Reduce(((cell >> 16) & 0x3F) as usize, (cell >> 22) as usize, ((cell >> 2) & Self::ROW) as usize),
             3 => Step::Accept,
             _ => Step::Error,
         }
@@ -583,6 +690,10 @@ impl Walk for Rows<'_> {
 
     fn goto(&self, under: u32, nt: usize) -> u32 {
         self.gotos[(under >> 16) as usize * self.nts + nt]
+    }
+
+    fn goes(&self, under: u32, nt: usize) -> bool {
+        self.gotos[(under >> 16) as usize * self.nts + nt] != u32::MAX
     }
 }
 
@@ -1185,6 +1296,81 @@ where
             cursor += 1;
         }
         Lr { actions, gotos, initial: 0, ..self }
+    }
+
+    /// What an error says of each nonterminal, for
+    /// [`Walk::expected_rules`]: the columns it can begin with, and its
+    /// rank, how many left corners down it is from a rule that is no
+    /// other's left corner (`expr` 0, `term` 1, `atom` 2), `u16::MAX`
+    /// where `said` is false, a rule never named.
+    pub fn rule_facts(&self, said: impl Fn(&Nd) -> bool) -> (Vec<Vec<u16>>, Vec<u16>) {
+        let nts = self.node_of.len();
+        let mut nullable = vec![false; nts];
+        let mut first: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); nts];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for rule in &self.rules[1..] {
+                let lhs = rule.lhs as usize;
+                let mut all = true;
+                for sym in &rule.syms {
+                    match *sym {
+                        LrSym::Term(t) => {
+                            changed |= first[lhs].insert(t as u16);
+                            all = false;
+                        }
+                        LrSym::Nt(n) => {
+                            let more: Vec<u16> = first[n as usize].iter().copied().collect();
+                            for t in more {
+                                changed |= first[lhs].insert(t);
+                            }
+                            all = nullable[n as usize];
+                        }
+                    }
+                    if !all {
+                        break;
+                    }
+                }
+                if all && !nullable[lhs] {
+                    nullable[lhs] = true;
+                    changed = true;
+                }
+            }
+        }
+        // Left corners: `m` has `n` first in a rule, after what may be empty.
+        let mut under: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nts];
+        let mut over = vec![false; nts];
+        for rule in &self.rules[1..] {
+            for sym in &rule.syms {
+                let LrSym::Nt(n) = *sym else { break };
+                if n != rule.lhs {
+                    under[rule.lhs as usize].insert(n as usize);
+                    over[n as usize] = true;
+                }
+                if !nullable[n as usize] {
+                    break;
+                }
+            }
+        }
+        let mut rank = vec![u16::MAX - 1; nts];
+        let mut queue: std::collections::VecDeque<usize> = (0..nts).filter(|&n| !over[n]).collect();
+        for &n in &queue {
+            rank[n] = 0;
+        }
+        while let Some(m) = queue.pop_front() {
+            for &n in &under[m] {
+                if rank[n] == u16::MAX - 1 {
+                    rank[n] = rank[m] + 1;
+                    queue.push_back(n);
+                }
+            }
+        }
+        for (n, r) in rank.iter_mut().enumerate() {
+            if !said(&self.node_of[n]) {
+                *r = u16::MAX;
+            }
+        }
+        (first.into_iter().map(|set| set.into_iter().collect()).collect(), rank)
     }
 
     /// The tables as data, for emission and for `PARSO_DUMP`.

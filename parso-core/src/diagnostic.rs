@@ -178,8 +178,10 @@ impl Diagnostic for Error {
         })
     }
 
+    /// The message without the rules it was in: those are a label and
+    /// a note.
     fn message(&self) -> Cow<'_, str> {
-        Cow::Owned(Error::message(self))
+        Cow::Owned(Error::message_alone(self))
     }
 
     fn primary(&self) -> Option<Label> {
@@ -207,9 +209,14 @@ impl Diagnostic for Error {
                 open.at.clone().map(|at| Label::new(at, format!("{} opened here", open.what))).into_iter().collect()
             }
             ErrorKind::Duplicate { first: Some(first), .. } => vec![Label::new(first.clone(), "first given here")],
+            // The innermost rule it was in, where it began, unless that is
+            // the input as a whole or where the error is; the others are
+            // the note's.
             ErrorKind::Syntax { contexts, .. } => contexts
                 .iter()
-                .filter_map(|c| c.at.map(|at| Label::new(at..at, format!("while parsing `{}`", c.rule))))
+                .find(|c| !c.whole)
+                .and_then(|c| c.at.filter(|&at| Some(at) != self.offset()).map(|at| Label::new(at..at, format!("in this {}", c.named()))))
+                .into_iter()
                 .collect(),
             _ => Vec::new(),
         }
@@ -217,11 +224,8 @@ impl Diagnostic for Error {
 
     fn notes(&self) -> Vec<Cow<'_, str>> {
         let mut notes = Vec::new();
-        if let ErrorKind::Syntax { contexts, .. } = self.kind() {
-            let unplaced: Vec<&str> = contexts.iter().filter(|c| c.at.is_none()).map(|c| &*c.rule).collect();
-            if !unplaced.is_empty() {
-                notes.push(Cow::Owned(format!("while parsing `{}`", unplaced.join("` in `"))));
-            }
+        if let Some(said) = self.parsing(usize::MAX) {
+            notes.push(Cow::Owned(said));
         }
         if let ErrorKind::Eof { open: Some(open), .. } = self.kind()
             && open.at.is_none()
@@ -1025,7 +1029,7 @@ Error[parso::duplicate]: key `a` given twice
         let at = src.find(';').unwrap();
         let mut e = Error::syntax(at, Expected::Names(vec!["')'".into()]), Found::Text(";".into())).with_span(at..at + 1);
         if let ErrorKind::Syntax { contexts, .. } = e.kind_mut() {
-            contexts.push(Context { rule: "call".into(), at: None });
+            contexts.push(Context::new("call", None));
         }
         struct Spanning(Error);
         impl Diagnostic for Spanning {
@@ -1045,7 +1049,7 @@ Error[parso::duplicate]: key `a` given twice
         assert_eq!(
             unicode(&Spanning(e), src),
             "\
-Error: expected ')', found `;` while parsing `call`
+Error: expected ')', found `;`
    ╭─[in.txt:4:1]
    │
  1 │ ╭─▶ let x = (

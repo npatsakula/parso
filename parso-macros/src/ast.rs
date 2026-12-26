@@ -1011,16 +1011,37 @@ pub(super) fn ast_mod(
                         ::core::option::Option::None => (input.len(), ::core::option::Option::None),
                     };
                     #too_deep_said
-                    let expected: ::std::vec::Vec<::std::string::String> =
-                        e.expected.iter().map(super::describe_expected).collect();
-                    let contexts = super::__parso_frames(&scan.kinds, e.pos)
+                    let frames = super::__parso_frames(&scan.kinds, e.pos);
+                    let last = frames.len().wrapping_sub(1);
+                    let contexts = frames
                         .iter()
-                        .map(|f| #runtime::error::Context {
-                            rule: ::std::borrow::Cow::Borrowed(super::__PARSO_NODES[f.nt]),
-                            at: ::core::option::Option::Some(scan.spans.get(f.pos).map_or(input.len(), |&(from, _)| from as usize)),
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let name = super::__PARSO_NODES[f.nt];
+                            let label = super::__PARSO_LABELS[f.rule];
+                            #runtime::error::Context {
+                                rule: ::std::borrow::Cow::Borrowed(name),
+                                at: ::core::option::Option::Some(scan.spans.get(f.pos).map_or(input.len(), |&(from, _)| from as usize)),
+                                production: (#runtime::lr::said_rule(name) && !label.is_empty()).then_some(::std::borrow::Cow::Borrowed(label)),
+                                whole: i == last && #runtime::lr::whole(name, f.pos, super::__PARSO_START),
+                            }
                         })
                         .collect();
-                    #runtime::syntax::unexpected(offset, expected, found).with_contexts(contexts)
+                    let cols: ::std::vec::Vec<usize> = e.expected.iter().map(|t| super::__PARSO_TERMS.iter().position(|x| x == t).expect("a column")).collect();
+                    let rules = super::__parso_rules(&scan.kinds, e.pos, &cols);
+                    let tokens: ::std::vec::Vec<::std::string::String> = e
+                        .expected
+                        .iter()
+                        .zip(&cols)
+                        .filter(|(_, c)| !rules.iter().any(|(_, cs)| cs.contains(c)))
+                        .map(|(t, _)| super::describe_expected(t))
+                        .collect();
+                    let error = if rules.is_empty() {
+                        #runtime::syntax::unexpected(offset, tokens, found)
+                    } else {
+                        #runtime::syntax::unexpected_rules(offset, rules.iter().map(|(nt, _)| super::__PARSO_NODES[*nt]), |r| super::describe_rule(r).map(::std::borrow::Cow::Borrowed), tokens, found)
+                    };
+                    error.with_contexts(contexts)
                 })
             }
 

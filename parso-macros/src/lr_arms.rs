@@ -262,6 +262,15 @@ pub(super) fn direct_lr(
         ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
     });
     let node_names: Vec<&str> = (0..nts).map(|nt| *plan.node(nt)).collect();
+    let start_name: &str = plan.node(plan.start());
+    // What an error names: of each nonterminal what it begins with and
+    // how far down the left corners it is, and of each rule its label.
+    let (first, rank) = lr.rule_facts(|name| parso_core::lr::said_rule(name));
+    let first = first.iter().map(|cs| quote! { &[#(#cs),*] });
+    let labels = (0..plan.rules()).map(|r| match plan.rule_prod(r) {
+        Some(p) if !plan.rule_is_start(r) => *p,
+        _ => "",
+    });
     let (n_actions, n_gotos) = (actions.len(), gotos.len());
     let initial_rows = both(plan.initial());
     if crate::dumping() {
@@ -288,6 +297,18 @@ pub(super) fn direct_lr(
         /// Each nonterminal's rule, as an error names what it was parsing.
         #[allow(dead_code)]
         static __PARSO_NODES: [&str; #nts] = [#(#node_names),*];
+        /// The start rule, which an error says no more of than the input.
+        #[allow(dead_code)]
+        static __PARSO_START: &str = #start_name;
+        /// Of each nonterminal the columns it begins with, and its rank
+        /// as an error says it in place of them (`u16::MAX` never).
+        #[allow(dead_code)]
+        static __PARSO_FIRST: [&[u16]; #nts] = [#(#first),*];
+        #[allow(dead_code)]
+        static __PARSO_RANK: [u16; #nts] = [#(#rank),*];
+        /// Each rule's label, as an error names the production it was in.
+        #[allow(dead_code)]
+        static __PARSO_LABELS: [&str; #rules] = [#(#labels),*];
 
         /// What could have stood at `pos`: the tokens before it walked
         /// again and each terminal asked of the tables.
@@ -327,6 +348,22 @@ pub(super) fn direct_lr(
                 initial: #initial_rows,
             };
             #runtime::lr::Walk::frames(&rows, #cols, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize)
+        }
+
+        /// Of the columns `expected` at `pos`, the rules that stand for
+        /// them, each with the columns it covers. Cold, as the frames are.
+        #[cold]
+        #[inline(never)]
+        #[allow(dead_code)]
+        fn __parso_rules(kinds: &[u8], pos: usize, expected: &[usize]) -> ::std::vec::Vec<(usize, ::std::vec::Vec<usize>)> {
+            let rows = #runtime::lr::Rows {
+                actions: &__PARSO_ACTIONS,
+                gotos: &__PARSO_GOTOS,
+                cols: #cols,
+                nts: #nts,
+                initial: #initial_rows,
+            };
+            #runtime::lr::Walk::expected_rules(&rows, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize, expected, &__PARSO_FIRST, &__PARSO_RANK)
         }
     };
     let parse_kinds = if tabled {

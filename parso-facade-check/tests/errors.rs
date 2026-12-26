@@ -145,7 +145,7 @@ fn a_grammar_says_the_rules_it_was_parsing() {
     let e = calc::parse("2 * (3 + )").unwrap_err();
     assert_eq!(
         e.to_string(),
-        "syntax error at byte 9: expected '(', '-' or a number, found `)` while parsing `expr` in `atom` in `term`"
+        "syntax error at byte 9: expected `term`, found `)` while parsing `add` (`expr`) in `atom` in `term`"
     );
     let ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e}") };
     assert_eq!(contexts.iter().map(|c| (&*c.rule, c.at)).collect::<Vec<_>>(), [("expr", Some(5)), ("atom", Some(4)), ("term", Some(0))]);

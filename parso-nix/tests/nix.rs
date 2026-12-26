@@ -185,8 +185,8 @@ fn an_error_says_where_and_what_could_stand_there() {
     let said = |text: &str| parse(text).unwrap_err().to_string();
     // A refusal inside a binding says so, and the expression it is in.
     let missing = said("{ a = 1 }");
-    assert!(missing.starts_with("syntax error at byte 8: expected ") && missing.ends_with("found `}` while parsing `bind` in `expr`"), "{missing}");
-    assert!(said("{ x = f (g 1; }").ends_with("found `;` while parsing `expr` in `bind` in `expr`"));
+    assert!(missing.starts_with("syntax error at byte 8: expected `expr`, ") && missing.ends_with("found `}` while parsing `set` (`bind`)"), "{missing}");
+    assert!(said("{ x = f (g 1; }").ends_with("found `;` while parsing `paren` (`expr`) in `bind`"), "{}", said("{ x = f (g 1; }"));
     // At the end, inside the binding `a` began.
     assert_eq!(said("let a = 1; a"), "expected '.' or '=', found end of input inside `bind` at byte 12");
     let cut = parse("let a = 1; a").unwrap_err();
@@ -223,4 +223,38 @@ mod a_glob_of_the_root {
         assert!(matches!(tree, Expr::Select(..)), "{tree:?}");
         let _: Option<parso_nix::Error> = parse("{").err();
     }
+}
+
+/// What a refusal is drawn as: one label of what was expected, one of
+/// the innermost rule it was in, by its production, and the rest of
+/// them in a note; the expression that is the whole input unsaid, and
+/// what could stand there said as the rule it is.
+#[test]
+fn a_refusal_is_drawn_with_its_innermost_rule() {
+    use parso_core::diagnostic::{render, Config, Diagnostic};
+    let src = "{ x = 1 + * 2; }";
+    let e = parse(src).unwrap_err();
+    assert_eq!(e.to_string(), "syntax error at byte 10: expected `expr`, found `*` while parsing `add` (`expr`) in `bind`");
+    assert_eq!(e.labels().len(), 1);
+    assert_eq!(
+        render(&e, src, "in.nix", &Config::default()),
+        "Error[parso::syntax]: expected `expr`, found `*`
+   ╭─[in.nix:1:11]
+   │
+ 1 │ { x = 1 + * 2; }
+   │       ┬   ┬
+   │       │   ╰── expected `expr`
+   │       ╰── in this `add` (`expr`)
+   │
+   │ Note: while parsing `add` (`expr`) in `bind`
+───╯
+"
+    );
+    // A list's production said, and the tokens no rule begins with.
+    let src = "{\n  a = [ 1 2 ;\n  b = 3;\n}";
+    let e = parse(src).unwrap_err();
+    assert_eq!(e.message(), "expected `expr`, '.', ']' or 'or', found `;` while parsing `list` (`expr`) in `bind`");
+    let parso_nix::ErrorKind::Syntax { expected: parso_core::error::Expected::Rules { rules, tokens }, contexts, .. } = e.kind() else { panic!("{e:?}") };
+    assert_eq!((rules.len(), tokens.len(), contexts.len()), (1, 3, 3));
+    assert!(contexts[2].whole && !contexts[0].whole);
 }

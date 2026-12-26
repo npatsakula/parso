@@ -972,7 +972,7 @@ mod parsed {
         let say = |bytes: &[u8]| mp::parse(bytes).unwrap_err().to_string();
         // Two values where one is the whole input.
         assert_eq!(say(&[0xc0, 0xc0]), "syntax error at byte 1: expected end of input, found `0xc0`");
-        assert_eq!(say(&[]), "expected Nil, False, True, Array, Bin, Ext, ..., found end of input at byte 0");
+        assert_eq!(say(&[]), "expected `value`, found end of input at byte 0");
         // The lexer's own: a string cut short, the reserved byte, an array owed an item.
         assert_eq!(
             say(&[0x92, 0xd9, 0x05, b'a']),

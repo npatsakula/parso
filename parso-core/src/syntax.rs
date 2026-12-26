@@ -14,6 +14,37 @@ pub fn unexpected<T: Found + ?Sized>(offset: usize, expected: Vec<String>, found
     Error::unexpected(offset, expected, found.map(Found::found))
 }
 
+/// [`unexpected`] where rules stand for some of what was expected:
+/// `rules` by their names, a tier said as its rule and each once, or in
+/// the words `words` gives a rule, its `label`, among the `tokens`, the
+/// rest.
+#[cold]
+pub fn unexpected_rules<'r, T: Found + ?Sized>(
+    offset: usize,
+    rules: impl IntoIterator<Item = &'r str>,
+    words: impl Fn(&str) -> Option<std::borrow::Cow<'static, str>>,
+    tokens: Vec<String>,
+    found: Option<&T>,
+) -> Error {
+    use std::borrow::Cow;
+    let (mut names, mut said): (Vec<Cow<'static, str>>, Vec<Cow<'static, str>>) = (Vec::new(), Vec::new());
+    for rule in rules {
+        let rule = rule.split_once('$').map_or(rule, |(rule, _)| rule);
+        match words(rule) {
+            Some(words) if !said.contains(&words) => said.push(words),
+            Some(_) => {}
+            None if !names.iter().any(|n| n == rule) => names.push(rule.to_string().into()),
+            None => {}
+        }
+    }
+    said.extend(tokens.into_iter().map(Cow::Owned));
+    let expected = match names.is_empty() {
+        true => Expected::Names(said),
+        false => Expected::Rules { rules: names, tokens: said },
+    };
+    Error::syntax(offset, expected, found.map_or(Shown::End, Found::found))
+}
+
 /// A token's text as an error shows it.
 pub trait Found {
     fn found(&self) -> Shown;

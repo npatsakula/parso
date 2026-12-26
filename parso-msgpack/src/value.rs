@@ -2,7 +2,7 @@
 
 use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
-use crate::read::{float, integer, Int};
+use crate::read::{float, integer_inline, Int};
 use crate::{Error, Msgpack, Read, Reader, Write};
 
 /// Any MessagePack value. Strings, bytes and extension data borrow
@@ -51,7 +51,7 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
             _ => {}
         }
         let (prod, token) = cur.next_value("a value")?;
-        if let Some(n) = integer(cur, &prod, token) {
+        if let Some(n) = integer_inline(cur, &prod, token) {
             return Ok(match n {
                 Int::Negative(n) => Value::Int(n),
                 Int::Unsigned(n) => i64::try_from(n).map_or(Value::UInt(n), Value::Int),

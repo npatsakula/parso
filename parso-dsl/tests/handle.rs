@@ -122,7 +122,7 @@ fn an_input_is_refused_in_the_grammars_words() {
         let error = handle.parse(input).err().expect("refused");
         (error.offset().unwrap(), error.message())
     };
-    assert_eq!(refused("a + * b"), (4, "expected '(', a name or a number, found `*` while parsing `expr`".to_string()));
+    assert_eq!(refused("a + * b"), (4, "expected `expr`, found `*`".to_string()));
     // Inside a tier of `expr`, which an error calls `expr`.
     assert_eq!(refused("(a"), (2, "expected ')', '*' or '+', found end of input inside `expr`".to_string()));
     assert_eq!(refused("a b # and a comment"), (2, "expected '*', '+' or end of input, found `b`".to_string()));

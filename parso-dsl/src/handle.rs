@@ -67,6 +67,9 @@ pub struct Handle {
     cols: Vec<u32>,
     /// A column as an error says it, by the grammar's `label`s.
     said: Vec<String>,
+    /// The grammar's `label`s of names, a rule's the words an error says
+    /// it in.
+    words: Arc<Vec<(String, String)>>,
     rules: Arc<Vec<Rule>>,
     nesting: Option<u32>,
 }
@@ -293,7 +296,7 @@ impl Handle {
         let (walk, declined) = walk_of(&ir, &cols, &*backend);
         let (scan, no_scan) = scan_of(&scanner, &ignored, &*backend);
         let declined = declined.or(no_scan);
-        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, scan, backend, declined, cols, said, rules: Arc::new(rules), nesting: grammar.nesting })
+        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, scan, backend, declined, cols, said, words: Arc::new(grammar.token_labels.clone()), rules: Arc::new(rules), nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -394,25 +397,40 @@ impl Handle {
         let mut tape = Vec::new();
         if let Err(e) = self.parse_kinds(&scan.kinds, &mut tape) {
             let (offset, found) = at(e.pos);
-            let expected: Vec<String> = e
-                .expected
-                .iter()
-                .map(|term| {
-                    let col = (0..self.said.len()).find(|col| self.lr.plan().term(*col) == *term).expect("a column of the tables");
-                    self.said[col].clone()
-                })
-                .collect();
-            // The rules in progress, walked for on this cold path only.
+            let plan = self.lr.plan();
+            let col_of = |term: &parso_core::lr::ExpectedTerm<char, String>| (0..self.said.len()).find(|col| plan.term(*col) == *term).expect("a column of the tables");
+            let expected_cols: Vec<usize> = e.expected.iter().map(col_of).collect();
+            // The rules in progress and the rules that could stand, walked
+            // for on this cold path only.
             let before: Vec<u32> = scan.kinds[..e.pos].iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-            let frames = parso_core::lr::Walk::frames(&*self.lr, self.lr.plan().cols(), e.pos, |i| before[i] as usize);
+            let col = |i: usize| before[i] as usize;
+            let (first, rank) = self.lr.rule_facts(|name| parso_core::lr::said_rule(name));
+            let rules = parso_core::lr::Walk::expected_rules(&*self.lr, e.pos, col, &expected_cols, &first, &rank);
+            let covered: Vec<usize> = rules.iter().flat_map(|(_, cs)| cs.iter().copied()).collect();
+            let tokens: Vec<String> = expected_cols.iter().filter(|c| !covered.contains(c)).map(|&c| self.said[c].clone()).collect();
+            let frames = parso_core::lr::Walk::frames(&*self.lr, plan.cols(), e.pos, col);
+            let last = frames.len().wrapping_sub(1);
             let contexts = frames
                 .iter()
-                .map(|f| parso_core::error::Context {
-                    rule: self.lr.plan().node(f.nt).clone().into(),
-                    at: Some(scan.spans.get(f.pos).map_or(end, |&(from, _)| from as usize)),
+                .enumerate()
+                .map(|(i, f)| {
+                    let name = plan.node(f.nt);
+                    parso_core::error::Context {
+                        rule: name.clone().into(),
+                        at: Some(scan.spans.get(f.pos).map_or(end, |&(from, _)| from as usize)),
+                        production: parso_core::lr::said_rule(name).then(|| plan.rule_prod(f.rule).cloned().map(Into::into)).flatten(),
+                        whole: i == last && parso_core::lr::whole(name, f.pos, plan.node(plan.start())),
+                    }
                 })
                 .collect();
-            return Err(parso_core::syntax::unexpected(offset, expected, found.as_ref()).with_contexts(contexts));
+            let error = match rules.is_empty() {
+                true => parso_core::syntax::unexpected(offset, tokens, found.as_ref()),
+                false => {
+                    let words = |rule: &str| self.words.iter().find(|(name, _)| name == rule).map(|(_, text)| text.clone().into());
+                    parso_core::syntax::unexpected_rules(offset, rules.iter().map(|(nt, _)| plan.node(*nt).as_str()), words, tokens, found.as_ref())
+                }
+            };
+            return Err(error.with_contexts(contexts));
         }
         // The fold: a node a production, its children in `kids`; beside
         // each value where it starts and how deep it is.

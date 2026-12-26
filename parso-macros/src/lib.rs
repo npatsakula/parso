@@ -2543,6 +2543,8 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
         quote! { #runtime::lr::ExpectedTerm::Payload(#name) => ::std::format!("{}", #text), }
     });
+    // A label of a rule's name is the words an error says it in.
+    let rule_label_arms = parsed.token_labels.iter().map(|(name, text)| quote! { #name => ::core::option::Option::Some(#text), });
     let token_markers: Vec<_> = match parsed.tokens_path.as_ref() {
         Some(path) => token_refs
             .iter()
@@ -2981,6 +2983,17 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                     #runtime::lr::ExpectedTerm::Exact(c) => ::std::format!("'{c}'"),
                     #runtime::lr::ExpectedTerm::Payload(p) => ::std::format!("{p}"),
                     #runtime::lr::ExpectedTerm::Eof => "end of input".to_string(),
+                }
+            }
+
+            /// The words a rule is said in where an error names it, from
+            /// its `label`; `None` where it has none and is said by name.
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            pub fn describe_rule(rule: &str) -> ::core::option::Option<&'static str> {
+                match rule {
+                    #(#rule_label_arms)*
+                    _ => ::core::option::Option::None,
                 }
             }
 
