@@ -794,7 +794,8 @@ mod emitted {
         }
     }
 
-    // A lexer a first byte doesn't settle is the automaton, built once.
+    // A lexer a first byte doesn't settle is the automaton, its tables
+    // written out: a scanner of no size, and nothing built at run time.
     parso::lexer! {
         bytes Pairs {
             Ab = b"ab";
@@ -805,10 +806,15 @@ mod emitted {
 
     #[test]
     fn a_lexer_a_first_byte_does_not_settle_scans_by_automaton() {
-        let _: &parso::counted::CountedEngine = pairs::scanner();
+        assert_eq!(std::mem::size_of_val(pairs::scanner()), 0);
         let lexed = pairs::lex(b"abac\x00\x02abab").unwrap();
         assert_eq!(lexed.kinds, [pairs::K_Ab, pairs::K_Ac, pairs::K_Run, pairs::K_Ab]);
         assert_eq!(lexed.spans, [(0, 2), (2, 4), (4, 8), (8, 10)]);
+        // Stuck where the engine built from the same rules is, with the same bytes owed.
+        for input in [&b"ad"[..], b"a", b"abx", b"\x00", b"\x00\x05ab"] {
+            let engine = pairs::lexer().compile().unwrap().by_automaton();
+            assert_eq!(pairs::cursor(input).collect::<Result<Vec<_>, _>>(), engine.lex(input), "{input:?}");
+        }
         assert_eq!(pairs::lex(b"ad").unwrap_err().offset(), 0);
     }
 }
@@ -961,5 +967,373 @@ mod parsed {
         let tree = mp::parse_tokens(&bytes, &spans, &kinds).expect("parses");
         // Dropping it recurses; let it go.
         std::mem::forget(tree);
+    }
+}
+
+/// A container that says its length in bytes, three ways, beside one
+/// that counts its items and two strings: a byte of length, four
+/// little-endian that count themselves, and a varint.
+fn extents() -> &'static CountedLexer {
+    static LEXER: LazyLock<CountedLexer> = LazyLock::new(|| {
+        let form = |kind, header, then| Form { kind, header, then };
+        let varint = |tag: u8| {
+            Re::sym(tag).concat(Re::set(0x80..=0xFF).repeat(0, 9)).concat(Re::set(0x00..=0x7F))
+        };
+        CountedLexer::new(
+            4,
+            vec![
+                form(0, fixed(0x01, 1), Then::Bytes(Count::field(1))),
+                form(1, fixed(0x02, 1), Then::extent(Count::field(1))),
+                form(1, fixed(0x03, 4), Then::extent(Count::little(4).plus(-4))),
+                form(1, varint(0x06), Then::extent(Count::varint())),
+                form(2, varint(0x04), Then::Bytes(Count::varint())),
+                form(3, fixed(0x05, 1), Then::Items(Count::field(1))),
+            ],
+        )
+        .unwrap()
+    });
+    &LEXER
+}
+
+fn extent_engine() -> &'static CountedEngine {
+    static ENGINE: LazyLock<CountedEngine> = LazyLock::new(|| extents().compile().expect("fits"));
+    &ENGINE
+}
+
+#[derive(Clone, Debug)]
+enum Nested {
+    Leaf(Vec<u8>),
+    Var(Vec<u8>),
+    /// By which of the three forms, if what is in it fits a byte.
+    Node(u8, Vec<Nested>),
+    List(Vec<Nested>),
+}
+
+fn put_varint(mut n: usize, out: &mut Vec<u8>) {
+    while n >= 0x80 {
+        out.push(n as u8 | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// Writes `nested` and says the tokens it is: kind, start and length.
+fn nest(nested: &Nested, out: &mut Vec<u8>, tokens: &mut Vec<(usize, usize, usize)>) {
+    let start = out.len();
+    let inside = |items: &[Nested]| {
+        let (mut bytes, mut tokens) = (Vec::new(), Vec::new());
+        for item in items {
+            nest(item, &mut bytes, &mut tokens);
+        }
+        (bytes, tokens)
+    };
+    match nested {
+        Nested::Leaf(bytes) => {
+            out.extend([0x01, bytes.len() as u8]);
+            out.extend(bytes);
+            tokens.push((0, start, 2 + bytes.len()));
+        }
+        Nested::Var(bytes) => {
+            out.push(0x04);
+            put_varint(bytes.len(), out);
+            out.extend(bytes);
+            tokens.push((2, start, out.len() - start));
+        }
+        Nested::Node(form, items) => {
+            let (bytes, within) = inside(items);
+            match form {
+                0 if bytes.len() < 256 => out.extend([0x02, bytes.len() as u8]),
+                1 => {
+                    out.push(0x03);
+                    out.extend((bytes.len() as u32 + 4).to_le_bytes());
+                }
+                _ => {
+                    out.push(0x06);
+                    put_varint(bytes.len(), out);
+                }
+            }
+            let header = out.len() - start;
+            tokens.push((1, start, header));
+            tokens.extend(within.iter().map(|&(kind, at, len)| (kind, at + start + header, len)));
+            out.extend(bytes);
+            tokens.push((4, out.len(), 0));
+        }
+        Nested::List(items) => {
+            let (bytes, within) = inside(items);
+            out.extend([0x05, items.len() as u8]);
+            tokens.push((3, start, 2));
+            tokens.extend(within.iter().map(|&(kind, at, len)| (kind, at + start + 2, len)));
+            out.extend(bytes);
+            tokens.push((4, out.len(), 0));
+        }
+    }
+}
+
+fn nested() -> impl Strategy<Value = Nested> {
+    let bytes = || proptest::collection::vec(any::<u8>(), 0..6);
+    let leaf = prop_oneof![
+        bytes().prop_map(Nested::Leaf),
+        bytes().prop_map(Nested::Var),
+        proptest::collection::vec(any::<u8>(), 120..140).prop_map(Nested::Var),
+    ];
+    leaf.prop_recursive(5, 40, 4, |inner| {
+        prop_oneof![
+            (0u8..3, proptest::collection::vec(inner.clone(), 0..4)).prop_map(|(form, items)| Nested::Node(form, items)),
+            proptest::collection::vec(inner, 0..4).prop_map(Nested::List),
+        ]
+    })
+}
+
+// The same forms as `lexer!` says them. A varint is no fixed number of
+// bytes, so no first byte settles a header and the scanner is the
+// headers' automaton, written out as tables.
+#[cfg(feature = "macros")]
+parso::lexer! {
+    pub bytes Nest {
+        Leaf = 0x01 bytes(u8);
+        Node = 0x02 extent(u8) | 0x03 extent(u32le - 4) | 0x06 extent(varint);
+        Var  = 0x04 bytes(varint);
+        List = 0x05 items(u8);
+        end Close;
+    }
+}
+
+/// The tables against the derivatives on these forms, in full but for
+/// which bytes a header could have gone on with; and what `lexer!`
+/// emits against both, in full against the tables.
+fn extent_engines_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
+    let by_table = extent_engine().lex(bytes);
+    #[cfg(feature = "macros")]
+    {
+        let emitted = nest::lex(bytes).map(|lexed| {
+            let spans = lexed.spans.iter().zip(&lexed.kinds);
+            spans.map(|(&(start, end), &kind)| (usize::from(kind), start as usize, (end - start) as usize)).collect::<Vec<_>>()
+        });
+        let tabled = by_table.clone().map(|spans| spans.iter().map(|s| (s.kind, s.start, s.len)).collect::<Vec<_>>());
+        prop_assert_eq!(emitted, tabled);
+        prop_assert_eq!(nest::lexer().lex(bytes).map_err(|e| e.offset()), by_table.clone().map_err(|e| e.offset()));
+    }
+    match (by_table, extents().lex(bytes)) {
+        (Err(CountedError::Stuck(by_table)), Err(CountedError::Stuck(by_derivative))) => {
+            prop_assert_eq!(by_table.offset, by_derivative.offset)
+        }
+        (by_table, by_derivative) => prop_assert_eq!(by_table, by_derivative),
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    #[test]
+    fn a_container_of_bytes_closes_where_they_stop(
+        top in proptest::collection::vec(nested(), 0..3),
+        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+    ) {
+        let (mut bytes, mut tokens) = (Vec::new(), Vec::new());
+        for item in &top {
+            nest(item, &mut bytes, &mut tokens);
+        }
+        let lexed: Vec<(usize, usize, usize)> =
+            extents().lex(&bytes).unwrap().iter().map(|s| (s.kind, s.start, s.len)).collect();
+        prop_assert_eq!(&lexed, &tokens);
+        extent_engines_agree(&bytes)?;
+        // Printed back from its tokens, the ends no bytes.
+        let texts: Vec<(usize, Vec<u8>)> =
+            tokens.iter().map(|&(kind, start, len)| (kind, bytes[start..start + len].to_vec())).collect();
+        prop_assert_eq!(extents().print(&texts), Some(bytes.clone()));
+        for (at, byte, how) in hits {
+            if bytes.is_empty() {
+                break;
+            }
+            let at = at.index(bytes.len());
+            match how {
+                0 => bytes[at] = byte,
+                1 => bytes.insert(at, byte),
+                _ => bytes.truncate(at),
+            }
+            extent_engines_agree(&bytes)?;
+        }
+    }
+
+    #[test]
+    fn any_bytes_lex_alike_where_containers_say_their_bytes(
+        bytes in proptest::collection::vec(prop_oneof![0u8..8, any::<u8>()], 0..48),
+    ) {
+        extent_engines_agree(&bytes)?;
+    }
+}
+
+#[test]
+fn what_a_container_of_bytes_cannot_hold_is_refused_where_it_stands() {
+    let lexed = |bytes: &[u8]| -> Result<Vec<(usize, usize, usize)>, CountedError> {
+        let by_derivative = extents().lex(bytes);
+        extent_engines_agree(bytes).unwrap();
+        Ok(by_derivative?.iter().map(|s| (s.kind, s.start, s.len)).collect())
+    };
+    // Two leaves in four bytes, one after; a container of nothing; the
+    // four-byte form, whose length counts itself.
+    assert_eq!(
+        lexed(&[0x02, 4, 0x01, 0, 0x01, 0, 0x01, 0]).unwrap(),
+        [(1, 0, 2), (0, 2, 2), (0, 4, 2), (4, 6, 0), (0, 6, 2)]
+    );
+    assert_eq!(lexed(&[0x02, 0, 0x02, 0]).unwrap(), [(1, 0, 2), (4, 2, 0), (1, 2, 2), (4, 4, 0)]);
+    assert_eq!(lexed(&[0x03, 6, 0, 0, 0, 0x01, 0]).unwrap(), [(1, 0, 5), (0, 5, 2), (4, 7, 0)]);
+    // One inside a counted one is one item of it, and a counted one inside
+    // one of bytes is closed by its count.
+    assert_eq!(
+        lexed(&[0x05, 2, 0x02, 2, 0x01, 0, 0x01, 0]).unwrap(),
+        [(3, 0, 2), (1, 2, 2), (0, 4, 2), (4, 6, 0), (0, 6, 2), (4, 8, 0)]
+    );
+    assert_eq!(
+        lexed(&[0x02, 4, 0x05, 1, 0x01, 0]).unwrap(),
+        [(1, 0, 2), (3, 2, 2), (0, 4, 2), (4, 6, 0), (4, 6, 0)]
+    );
+
+    // A token that runs past its container: by its bytes, by a header cut short.
+    assert_eq!(lexed(&[0x02, 3, 0x01, 2, 7, 7]), Err(CountedError::Overrun { offset: 2 }));
+    assert_eq!(lexed(&[0x02, 1, 0x01, 0]), Err(CountedError::Overrun { offset: 2 }));
+    assert_eq!(lexed(&[0x02, 2, 0x02, 1, 0x01]), Err(CountedError::Overrun { offset: 2 }));
+    // A byte that starts nothing is that, in a container or out.
+    assert!(matches!(lexed(&[0x02, 1, 0xEE]), Err(CountedError::Stuck(LexError { offset: 2, .. }))));
+    // A counted container still owed an item where the one around it stops.
+    assert_eq!(lexed(&[0x02, 4, 0x05, 2, 0x01, 0, 0x01, 0]), Err(CountedError::Overrun { offset: 2 }));
+    // More bytes than the input has: the input's fault and said so.
+    assert_eq!(lexed(&[0x02, 3, 0x01, 0]), Err(CountedError::TruncatedBytes { offset: 0, missing: 1 }));
+    assert_eq!(
+        extents().lex(&[0x02, 3, 0x01, 0]).unwrap_err().to_string(),
+        "syntax error at byte 0: the input ends 1 bytes short of this token's length"
+    );
+    // A length that counts its own four bytes and says fewer.
+    assert_eq!(lexed(&[0x03, 3, 0, 0, 0]), Err(CountedError::TooShort { offset: 0 }));
+    assert_eq!(
+        extents().lex(&[0x03, 3, 0, 0, 0]).unwrap_err().to_string(),
+        "syntax error at byte 0: says a length less than the bytes that say it"
+    );
+    // A varint of ten bytes says more than any input holds.
+    let mut huge = vec![0x06];
+    huge.extend([0xFF; 9]);
+    huge.push(0x01);
+    assert!(matches!(lexed(&huge), Err(CountedError::TruncatedBytes { offset: 0, .. })));
+    // Nesting has the limit it has for counted containers.
+    let mut deep = Vec::new();
+    for _ in 0..600 {
+        let mut around = vec![0x06];
+        put_varint(deep.len(), &mut around);
+        around.extend(deep);
+        deep = around;
+    }
+    let Err(CountedError::TooDeep { offset }) = extents().lex(&deep) else { panic!("600 deep was lexed") };
+    assert_eq!(extents().lex(&deep[offset..]).unwrap().len(), 2 * (600 - 512));
+
+    // A field wider than eight bytes, and a varint a header need not end.
+    let counted = |header, count| CountedLexer::new(1, vec![Form { kind: 0, header, then: Then::Bytes(count) }]);
+    assert_eq!(counted(fixed(7, 9), Count::little(9)).unwrap_err(), CountedCtorError::FieldOutsideHeader(0));
+    assert_eq!(counted(fixed(7, 1), Count::varint()).unwrap_err(), CountedCtorError::FieldOutsideHeader(0));
+    assert!(counted(fixed(7, 3), Count::little(3)).is_ok());
+}
+
+/// A document that is a length and then its elements, the length under
+/// no tag: the top form, which stands outside every container where the
+/// other forms stand inside one.
+#[cfg(feature = "macros")]
+mod topped {
+    use super::*;
+
+    parso::lexer! {
+        pub bytes Docs {
+            top Doc = extent(u32le - 4);
+            Int  = 0x10 [^0x00]* 0x00 any{4};
+            Str  = 0x02 [^0x00]* 0x00 bytes(u32le);
+            Sub  = 0x03 [^0x00]* 0x00 extent(u32le - 4);
+            Stop = 0x00;
+            end Close;
+        }
+    }
+
+    type Lexed = Result<Vec<(usize, usize, usize)>, CountedError>;
+
+    /// By the tables `lexer!` wrote, held to the engine in full and to
+    /// the derivatives in everything but which bytes a header was owed.
+    fn lexed(bytes: &[u8]) -> Lexed {
+        let emitted: Result<Vec<Spanned>, CountedError> = docs::cursor(bytes).collect();
+        let engine = docs::lexer().compile().unwrap();
+        assert_eq!(emitted, engine.lex(bytes), "{bytes:?}");
+        match (&emitted, docs::lexer().lex(bytes)) {
+            (Err(CountedError::Stuck(a)), Err(CountedError::Stuck(b))) => assert_eq!(a.offset, b.offset),
+            (a, b) => assert_eq!(a, &b, "{bytes:?}"),
+        }
+        Ok(emitted?.iter().map(|s| (s.kind, s.start, s.len)).collect())
+    }
+
+    fn doc(elements: &[u8]) -> Vec<u8> {
+        let mut out = (elements.len() as u32 + 5).to_le_bytes().to_vec();
+        out.extend(elements);
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn a_top_form_stands_outside_every_container_and_the_forms_inside() {
+        // {a: 1, b: {c: "hi"}}, and after it {}.
+        let inner = doc(b"\x02c\x00\x03\x00\x00\x00hi\x00");
+        let mut elements = b"\x10a\x00\x01\x00\x00\x00\x03b\x00".to_vec();
+        elements.extend(&inner);
+        let mut bytes = doc(&elements);
+        let first = bytes.len();
+        bytes.extend(doc(b""));
+        assert_eq!(
+            lexed(&bytes).unwrap(),
+            [
+                (0, 0, 4),
+                (1, 4, 7),
+                (3, 11, 7),
+                (2, 18, 10),
+                (4, 28, 1),
+                (5, 29, 0),
+                (4, 29, 1),
+                (5, 30, 0),
+                (0, first, 4),
+                (4, first + 4, 1),
+                (5, first + 5, 0),
+            ]
+        );
+        assert_eq!(lexed(b"").unwrap(), []);
+        assert_eq!(std::mem::size_of_val(docs::scanner()), 0);
+
+        // An element where a document is owed is read as a length, one no input holds.
+        assert!(matches!(lexed(b"\x10a\x00\x01\x00\x00\x00"), Err(CountedError::TruncatedBytes { offset: 0, .. })));
+        // A length that says fewer than its own four bytes, and one cut short.
+        assert_eq!(lexed(&[3, 0, 0, 0]), Err(CountedError::TooShort { offset: 0 }));
+        assert!(matches!(lexed(&[5, 0]), Err(CountedError::Stuck(LexError { offset: 0, .. }))));
+        assert_eq!(lexed(&[9, 0, 0, 0, 0]), Err(CountedError::TruncatedBytes { offset: 0, missing: 4 }));
+        // Bytes after a document that are no document.
+        let mut after = doc(b"");
+        after.extend([1, 2]);
+        assert!(matches!(lexed(&after), Err(CountedError::Stuck(LexError { offset: 5, .. }))));
+        // An element that runs past the document it is in.
+        let mut over = doc(b"\x10a\x00\x01\x00");
+        over.extend(doc(b""));
+        assert_eq!(lexed(&over), Err(CountedError::Overrun { offset: 4 }));
+
+        // A top form is a container of bytes, and a prefix code by itself.
+        let untopped = || {
+            let forms = docs::lexer().forms().to_vec();
+            CountedLexer::new(5, forms).unwrap()
+        };
+        let top = |header, then| untopped().with_top(Form { kind: 0, header, then }).unwrap_err();
+        assert_eq!(top(fixed(9, 1), Then::Bytes(Count::field(1))), CountedCtorError::TopIsNoContainer);
+        assert_eq!(top(Re::any().plus(), Then::extent(Count::little(1))), CountedCtorError::NotPrefixFree(4, 4));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+        #[test]
+        fn under_a_top_form_any_bytes_lex_alike(
+            bytes in proptest::collection::vec(prop_oneof![0u8..6, Just(0x10), any::<u8>()], 0..40),
+        ) {
+            let _ = lexed(&bytes);
+        }
     }
 }

@@ -1,7 +1,8 @@
 # Counted lexers — design note
 
 How parso reads a format whose tokens say how long they are and how many
-things follow them: MessagePack first and then CBOR, built November 2026.
+things follow them, or for how many bytes: MessagePack first and then CBOR,
+built November 2026, and after them the containers that say a length.
 The code is `parso-core/src/counted.rs`, the DSL `parso-macros/src/bytes.rs`,
 the formats `parso-msgpack` and `parso-cbor`.
 
@@ -26,11 +27,14 @@ A token is a **header**, a regex over bytes, and what follows it:
 
 - nothing: the header is the token;
 - `bytes(n)`: `n` more bytes, part of the token, taken in one step;
-- `items(n)`: `n` tokens, and then a token of no bytes, the **end**.
+- `items(n)`: `n` tokens, and then a token of no bytes, the **end**;
+- `extent(n)`: tokens for `n` bytes, and then the end.
 
 `n` is read from the header: its first byte under a mask (`tag & 0x0F`),
-or its last one, two, four or eight bytes big-endian (`u8`, `u16`, `u32`,
-`u64`), times a constant and plus a constant; or it is a constant alone. A
+or its last one to eight bytes big-endian (`u8`, `u16`, `u24`, `u32` …
+`u64`) or little-endian (`u16le` … `u64le`), or the varint it ends with
+(`varint`), times a constant and plus or minus a constant; or it is a
+constant alone. A
 map of `n` pairs is `2 * n` items; an extension of `n` bytes is `n + 1`
 with the byte of its type; a CBOR tag is `items(1)`, the one value it is
 of, its number being bytes of the header that no count reads.
@@ -92,6 +96,62 @@ Nothing on the grammar side changed its logic. MessagePack is LR(1) by
 `certify` and one token decides every choice, so its `skip_value`,
 `choose_value`, tree and `parse` are the ones every grammar gets.
 
+## A container that says its length
+
+BSON's document, a DER sequence, a chunk of a media file: a header, a
+number of bytes, and whatever tokens those bytes are. `extent(n)`:
+
+```
+Seq = 0x30 extent(u8) | 0x30 0x82 extent(u16);
+Sub = 0x03 [^0x00]* 0x00 extent(u32le - 4);
+```
+
+The frame of such a container counts nothing. What it has is where it
+stops, and the cursor keeps that as the end of the input it looks at: its
+`input` is the whole input cut at the innermost such container's end, and
+the whole is kept beside it. So a token is looked for and measured against
+the container's end by the code that looked for it and measured it against
+the input's, the container closes where the cursor finds itself at the end
+of what it looks at, and that test was there already. A lexer with no such
+container reads a token by the instructions it did.
+
+An end is handed out where the bytes stop, with no bytes of its own, and
+the container is one item of whatever is around it, as a counted one is.
+The two nest either way. A token that would run past the container's end,
+or a counted container still owed an item there, is `Overrun` at the
+token; a length that the input can't hold is the input's, `TruncatedBytes`
+at the opening; and a length that counts the bytes it is written in and
+says fewer, `u32le - 4` of three, is `TooShort`.
+
+### The top form
+
+BSON's document is a length and its elements, and the length is under no
+tag: four bytes of anything, which as a form among the others would be the
+start of every one of them. It is not among them. It is what stands
+outside every container, where the forms stand inside one:
+
+```
+top Doc = extent(u32le - 4);
+```
+
+The input is then documents one after another. To the cursor the top
+level under a top form is a container of no bytes, so the same test stops
+it there, and what it does there, out of line, is read the top form.
+
+### Counts that are no big-endian field
+
+A little-endian field and a varint are two more ways to read a count,
+and with `extent` three more cases in the code a token is read by. Written
+out as cases they cost MessagePack and CBOR 15% to 27% more instructions a
+token, formats with none of them; 13% with the row of the first-byte table
+kept at eight bytes, the constant added a byte with its sign and not two.
+So, as with the container of no count, they are not cases: a little-endian
+field and a varint are widths no field has, `CountFrom::little`,
+`CountFrom::VARINT`, and a container of bytes is a count multiplied by
+zero, `Then::extent`; and a lexer says of itself whether it has any,
+`Headers::RICH`, a constant, so that the test for them is no instruction in
+a lexer that has none. `lexer!` says it.
+
 ## What is checked at construction
 
 There is no whitespace and no separator between tokens, so the checks that
@@ -102,7 +162,9 @@ lean on one are replaced:
 - the headers are a **prefix code**: for every pair, and a header with
   itself, `H·Σ⁺ ∩ H' = ∅`. Where one token ends then never depends on what
   follows it;
-- a count's field lies inside every string of its header;
+- a count's field lies inside every string of its header, and a header
+  read for a varint ends in a byte with no high bit;
+- a top form is a container of bytes and a prefix code by itself;
 - `items` needs an end token declared, and no regex produces it but the
   one given as its own bytes, which `items(..)` needs and nothing else may
   have.
@@ -151,8 +213,11 @@ Two facts of a lexer, neither of a format:
   then a fixed number of bytes of any value. `CountedLexer::first_bytes`
   decides it by derivatives, and then the scanner is one table of 256 rows,
   kind, header length and what follows, emitted as a static: a token is one
-  lookup. Where a first byte doesn't settle, `ab` beside `ac`, the scanner
-  is the byte engine's automaton.
+  lookup. Where a first byte doesn't settle, `ab` beside `ac`, a name up to
+  its zero byte, a varint, the scanner is the headers' automaton, and
+  `lexer!` writes its tables out too: that scanner is a type of no size and
+  nothing is built at run time. Only an automaton past the state limit is
+  left to the engine, built on first use.
 - **Most tokens open nothing and fill at most their own container.**
   `Cursor::next_plain` takes those, an end already owed and an empty
   container, with no call, and is inlined where
@@ -196,7 +261,8 @@ level or ahead. BENCHMARKS.md has the figures.
 
 Streaming input: a `bytes(n)` token is known to end `n` bytes on, so the
 `Step` protocol of docs/streaming.md has what it needs, and nothing drives
-it yet. Frames by extent in bytes (BSON, protobuf) fit the same stack and
-are not built. A grammar's printer writes the end token as no bytes, so a
+it yet. A length whose bytes are tokens only if a schema says so, a
+protobuf field, is a string to the lexer and whoever reads it reads the
+string with a cursor of its own. A grammar's printer writes the end token as no bytes, so a
 tree of a container that said no count prints as nothing that lexes back;
 the formats' writers say counts and are not it.

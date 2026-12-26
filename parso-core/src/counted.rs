@@ -45,19 +45,59 @@ use crate::re::Re;
 pub enum CountFrom {
     /// The header's first byte under this mask: `0x90 + n`.
     Tag(u8),
-    /// The header's last 1, 2, 4 or 8 bytes, big-endian.
+    /// The header's last 1 to 8 bytes, big-endian. Or, by
+    /// [`CountFrom::little`] and [`CountFrom::VARINT`], a number that is
+    /// no width: two more ways to write a count, spelled so that a
+    /// lexer with neither reads a count by these two cases and no more.
     Field(u8),
+}
+
+/// A count's source, the two that are spelled as widths told apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    Tag(u8),
+    Big(u8),
+    Little(u8),
+    Varint,
+}
+
+impl CountFrom {
+    /// The header's last 1 to 8 bytes, little-endian.
+    pub const fn little(width: u8) -> Self {
+        CountFrom::Field(0x10 | width)
+    }
+
+    /// The varint the header ends with: seven bits a byte, the low
+    /// ones first, every byte but the last with its high bit set.
+    pub const VARINT: Self = CountFrom::Field(0x20);
+
+    /// Which of the four it is.
+    pub const fn written(self) -> Written {
+        match self {
+            CountFrom::Tag(mask) => Written::Tag(mask),
+            CountFrom::Field(0x20) => Written::Varint,
+            CountFrom::Field(how) if how >= 0x10 => Written::Little(how & 0x0F),
+            CountFrom::Field(width) => Written::Big(width),
+        }
+    }
 }
 
 /// A count read from a header: the number written, times a constant,
 /// plus a constant. A map of `n` pairs is `2 * n` items; an extension
-/// of `n` bytes is `n + 1` with the byte of its type.
+/// of `n` bytes is `n + 1` with the byte of its type; a length that
+/// counts the four bytes it is written in is `n - 4` after them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Count {
     pub from: CountFrom,
     pub times: u8,
-    pub plus: u8,
+    /// A byte, with `times`, so that a row of a table of headers stays
+    /// eight: a wider one is a wider load a token.
+    pub plus: i8,
 }
+
+/// The most a count is read as: more than any input holds, and under
+/// what `times` and `plus` could carry past a `u64`.
+const WRITTEN_MOST: u64 = u64::MAX >> 9;
 
 impl Count {
     pub const fn tag(mask: u8) -> Self {
@@ -73,15 +113,43 @@ impl Count {
         self
     }
 
-    pub const fn plus(mut self, n: u8) -> Self {
+    pub const fn little(width: u8) -> Self {
+        Count { from: CountFrom::little(width), times: 1, plus: 0 }
+    }
+
+    pub const fn varint() -> Self {
+        Count { from: CountFrom::VARINT, times: 1, plus: 0 }
+    }
+
+    pub const fn plus(mut self, n: i8) -> Self {
         self.plus = n;
         self
     }
 
     /// The count a matched header holds. Wider than any field, so
-    /// `times` and `plus` can't overflow it.
+    /// `times` and `plus` can't overflow it; a count that `plus` takes
+    /// below nothing is more than [`COUNTED_MOST`], which no input holds.
     #[inline]
     pub fn read(&self, header: &[u8]) -> u64 {
+        let written = match self.from.written() {
+            Written::Tag(_) | Written::Big(_) => return self.read_plain(header),
+            Written::Little(width) => {
+                let field = &header[header.len() - usize::from(width)..];
+                match *field {
+                    [a, b, c, d] => u64::from(u32::from_le_bytes([a, b, c, d])),
+                    _ => field.iter().rfold(0u64, |n, &b| n << 8 | u64::from(b)).min(WRITTEN_MOST),
+                }
+            }
+            Written::Varint => varint(header),
+        };
+        (written * u64::from(self.times)).wrapping_add(self.plus as i64 as u64)
+    }
+
+    /// [`Count::read`] of a lexer whose counts are all a tag's bits or a
+    /// big-endian field, [`Headers::RICH`] not said: the two cases, and
+    /// the code a token is read by is no longer for the rest.
+    #[inline]
+    pub fn read_plain(&self, header: &[u8]) -> u64 {
         let written = match self.from {
             CountFrom::Tag(mask) => u64::from(header[0] & mask),
             CountFrom::Field(width) => {
@@ -92,14 +160,31 @@ impl Count {
                     [a, b] => u64::from(u16::from_be_bytes([a, b])),
                     [a, b, c, d] => u64::from(u32::from_be_bytes([a, b, c, d])),
                     // Eight bytes may say more than any input holds, which is
-                    // all one: held under what `times` and `plus` could
-                    // carry past a `u64`.
-                    _ => field.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)).min(u64::MAX >> 9),
+                    // all one.
+                    _ => field.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)).min(WRITTEN_MOST),
                 }
             }
         };
-        written * u64::from(self.times) + u64::from(self.plus)
+        (written * u64::from(self.times)).wrapping_add(self.plus as i64 as u64)
     }
+}
+
+/// The varint `header` ends with, read from its last byte back to the
+/// byte before its first, which has no high bit, or to the header's start.
+#[inline]
+fn varint(header: &[u8]) -> u64 {
+    let mut bytes = header.iter().rev();
+    let mut n = u64::from(*bytes.next().expect("a header is not empty"));
+    for &b in bytes {
+        if b < 0x80 {
+            break;
+        }
+        if n > WRITTEN_MOST >> 7 {
+            return WRITTEN_MOST;
+        }
+        n = n << 7 | u64::from(b & 0x7F);
+    }
+    n.min(WRITTEN_MOST)
 }
 
 /// What follows a header.
@@ -126,6 +211,23 @@ impl Then {
     /// [`Then::OPEN`] opened: the end token, here with bytes of its own.
     /// The form's kind is the end token's.
     pub const CLOSE: Then = Then::Items(Count { from: CountFrom::Field(0), times: 0, plus: 0 });
+
+    /// Tokens for `count` bytes, then the end token: a container that
+    /// says how long it is and not how many things are in it. Spelled
+    /// as the two above are, for the same reason; `count` is not
+    /// multiplied, and is not the constant nothing.
+    pub const fn extent(count: Count) -> Then {
+        Then::Items(Count { times: 0, ..count })
+    }
+
+    /// The count of bytes, if this is [`Then::extent`].
+    pub fn as_extent(self) -> Option<Count> {
+        match self {
+            Then::OPEN | Then::CLOSE => None,
+            Then::Items(count) if count.times == 0 => Some(Count { times: 1, ..count }),
+            _ => None,
+        }
+    }
 }
 
 /// One spelling of a token. A kind may have several: an array's count
@@ -147,8 +249,9 @@ pub enum CountedCtorError {
     /// A header of the first form is the start of a header of the
     /// second, so where the first token ends depends on what follows.
     NotPrefixFree(usize, usize),
-    /// A count field is not 1, 2, 4 or 8 bytes, or a header can be
-    /// shorter than its field.
+    /// A count field is not 1 to 8 bytes, or a header can be shorter
+    /// than its field, or one read as a varint can end in a byte with
+    /// its high bit set.
     FieldOutsideHeader(usize),
     /// A count is multiplied by zero.
     ZeroTimes(usize),
@@ -157,6 +260,9 @@ pub enum CountedCtorError {
     UnknownKind(usize),
     /// A form opens a container of no count and no form closes one.
     NothingCloses(usize),
+    /// The top form, [`CountedLexer::with_top`], is no container that
+    /// says its length in bytes.
+    TopIsNoContainer,
 }
 
 impl fmt::Display for CountedCtorError {
@@ -173,6 +279,7 @@ impl fmt::Display for CountedCtorError {
             Self::ZeroTimes(i) => write!(f, "the count of form {i} is multiplied by zero"),
             Self::UnknownKind(i) => write!(f, "form {i} names a kind that does not exist"),
             Self::NothingCloses(i) => write!(f, "form {i} opens a container that no form closes"),
+            Self::TopIsNoContainer => write!(f, "the top form is no container that says its length in bytes"),
         }
     }
 }
@@ -196,6 +303,13 @@ pub enum CountedError {
     /// The closing token at `offset` stands where the innermost
     /// container counts its items, or where none is open.
     StrayClose { offset: usize },
+    /// The token at `offset` runs past the end of the container it is
+    /// in, one that says its length in bytes; or, a container that
+    /// counts its items, it is owed more where that one ends.
+    Overrun { offset: usize },
+    /// The token at `offset` says a length less than the bytes that
+    /// say it.
+    TooShort { offset: usize },
     /// The container at `offset` is nested deeper than the limit.
     TooDeep { offset: usize },
     /// The input is over four gigabytes, more than a span can say.
@@ -210,6 +324,8 @@ impl CountedError {
             | Self::TruncatedItems { offset, .. }
             | Self::Unclosed { offset }
             | Self::StrayClose { offset }
+            | Self::Overrun { offset }
+            | Self::TooShort { offset }
             | Self::TooDeep { offset } => offset,
             Self::TooLong => 0,
         }
@@ -229,6 +345,8 @@ impl CountedError {
             }
             Self::Unclosed { .. } => "the input ends before this container is closed".to_string(),
             Self::StrayClose { .. } => "closes nothing that is open".to_string(),
+            Self::Overrun { .. } => "runs past the end of the container it is in".to_string(),
+            Self::TooShort { .. } => "says a length less than the bytes that say it".to_string(),
             Self::TooDeep { .. } => "nested too deep".to_string(),
             Self::TooLong => "the input is longer than four gigabytes".to_string(),
         }
@@ -248,6 +366,23 @@ impl std::error::Error for CountedError {}
 pub struct CountedLexer {
     forms: Vec<Form>,
     kinds: usize,
+    /// What stands outside every container, if not the forms.
+    top: Option<Form>,
+}
+
+/// Whether a count's field can lie outside a string of `header`.
+fn outside(header: &Re<u8>, count: Count) -> bool {
+    match count.from.written() {
+        Written::Tag(_) => false,
+        Written::Big(width) | Written::Little(width) => {
+            let shorter = Re::any().repeat(0, usize::from(width).saturating_sub(1));
+            !matches!(width, 1..=8) || !lang_empty(&header.clone().inter(shorter))
+        }
+        Written::Varint => {
+            let unended = Re::any().star().concat(Re::set(0x80..=0xFF));
+            !lang_empty(&header.clone().inter(unended))
+        }
+    }
 }
 
 impl CountedLexer {
@@ -275,16 +410,12 @@ impl CountedLexer {
             let (Then::Bytes(count) | Then::Items(count)) = form.then else {
                 continue;
             };
+            let count = form.then.as_extent().unwrap_or(count);
             if count.times == 0 {
                 return Err(CountedCtorError::ZeroTimes(i));
             }
-            if let CountFrom::Field(width) = count.from {
-                let shorter = Re::any().repeat(0, usize::from(width).saturating_sub(1));
-                if !matches!(width, 1 | 2 | 4 | 8)
-                    || !lang_empty(&form.header.clone().inter(shorter))
-                {
-                    return Err(CountedCtorError::FieldOutsideHeader(i));
-                }
+            if outside(&form.header, count) {
+                return Err(CountedCtorError::FieldOutsideHeader(i));
             }
         }
         for (i, a) in forms.iter().enumerate() {
@@ -298,7 +429,42 @@ impl CountedLexer {
                 }
             }
         }
-        Ok(CountedLexer { forms, kinds })
+        Ok(CountedLexer { forms, kinds, top: None })
+    }
+
+    /// The same lexer with `top` what stands outside every container,
+    /// and the forms what stands inside one: a format whose document is
+    /// a length and then its elements, the length under no tag that
+    /// would tell it from an element. `top` is a container that says
+    /// its length in bytes, [`Then::extent`], and the input is such
+    /// containers one after another.
+    ///
+    /// An error about `top` says the form one past the last.
+    pub fn with_top(mut self, top: Form) -> Result<Self, CountedCtorError> {
+        let i = self.forms.len();
+        let Some(count) = top.then.as_extent() else {
+            return Err(CountedCtorError::TopIsNoContainer);
+        };
+        if top.kind >= self.kinds {
+            return Err(CountedCtorError::UnknownKind(i));
+        }
+        if top.header.nullable() {
+            return Err(CountedCtorError::Nullable(i));
+        }
+        if outside(&top.header, count) {
+            return Err(CountedCtorError::FieldOutsideHeader(i));
+        }
+        let longer = top.header.clone().concat(Re::any().plus());
+        if !lang_empty(&longer.inter(top.header.clone())) {
+            return Err(CountedCtorError::NotPrefixFree(i, i));
+        }
+        self.top = Some(top);
+        Ok(self)
+    }
+
+    /// The top form, if the lexer has one.
+    pub fn top(&self) -> Option<&Form> {
+        self.top.as_ref()
     }
 
     /// The forms, in order.
@@ -333,12 +499,34 @@ impl CountedLexer {
         let headers = self.forms.iter().map(|form| form.header.clone()).collect();
         // No whitespace: the engine is asked for one token at a place.
         let headers = Lexer::new_unchecked(0, Re::Empty, headers).compile_bytes()?;
+        let top = match &self.top {
+            Some(top) => {
+                let header = Lexer::new_unchecked(0, Re::Empty, vec![top.header.clone()]).compile_bytes()?;
+                Some((header, top.kind, top.then))
+            }
+            None => None,
+        };
         Some(CountedEngine {
             headers,
             first: self.first_bytes().map(Box::new),
             forms: self.thens(),
             end: self.kinds,
+            top,
         })
+    }
+
+    /// The headers as one automaton, the tables `lexer!` writes out
+    /// where a first byte doesn't settle a header; what it accepts by
+    /// is the form. `None` if it exceeds the state limit.
+    pub fn automaton(&self) -> Option<crate::lex::MergedAutomatonData> {
+        let headers = self.forms.iter().map(|form| form.header.clone()).collect();
+        Lexer::new_unchecked(0, Re::Empty, headers).compile_bytes()?.merged_automaton_data()
+    }
+
+    /// The top form's header as an automaton, as [`CountedLexer::automaton`].
+    pub fn top_automaton(&self) -> Option<crate::lex::MergedAutomatonData> {
+        let top = self.top.as_ref()?;
+        Lexer::new_unchecked(0, Re::Empty, vec![top.header.clone()]).compile_bytes()?.merged_automaton_data()
     }
 
     /// Kind and what follows, by form: the forms without their headers.
@@ -409,6 +597,8 @@ pub struct CountedEngine {
     /// Kind and what follows, by form.
     forms: Vec<(usize, Then)>,
     end: usize,
+    /// The top form: its header, kind and what follows.
+    top: Option<(ByteLexer, usize, Then)>,
 }
 
 /// What a first byte settles, in one row so that a token is one
@@ -461,26 +651,30 @@ fn cut_or_unknown(first: &FirstBytes, input: &[u8], at: usize) -> LexError {
 
 /// A counted lexer whose headers a first byte settles, as one table:
 /// what `lexer!` emits for one, with nothing built at run time.
+///
+/// `RICH` is [`Headers::RICH`], which `lexer!` says of the lexer.
 #[derive(Clone, Copy, Debug)]
-pub struct Tabled {
+pub struct Tabled<const RICH: bool = false> {
     pub first: &'static FirstBytes,
     /// The kind of the end token.
     pub end: usize,
 }
 
-impl Tabled {
+impl<const RICH: bool> Tabled<RICH> {
     /// Lexes the whole input, as [`CountedLexer::lex`] does.
     pub fn lex(&self, input: &[u8]) -> Result<Vec<Spanned>, CountedError> {
         self.cursor(input).collect()
     }
 
     /// The tokens one at a time.
-    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Tabled> {
+    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Self> {
         Cursor::new(self, input, CountedLexer::DEFAULT_MAX_DEPTH)
     }
 }
 
-impl Headers for Tabled {
+impl<const RICH: bool> Headers for Tabled<RICH> {
+    const RICH: bool = RICH;
+
     fn end(&self) -> usize {
         self.end
     }
@@ -518,15 +712,36 @@ impl CountedEngine {
 /// Finds the header at a place: the one thing the two engines do
 /// differently.
 pub trait Headers {
+    /// Whether some form is a container that says its length in bytes,
+    /// [`Then::extent`], or reads a count from a little-endian field or
+    /// a varint, [`CountFrom::little`], [`CountFrom::VARINT`]. A lexer
+    /// that says `false` and has one reads it wrong; one that says
+    /// `true` and has none is slower for nothing.
+    const RICH: bool;
+
     /// The kind of the end token.
     fn end(&self) -> usize;
+
+    /// The count a header holds.
+    #[inline(always)]
+    fn count(count: Count, header: &[u8]) -> u64 {
+        if Self::RICH { count.read(header) } else { count.read_plain(header) }
+    }
 
     /// Kind, what follows and the header's length, for the form whose
     /// header starts `input[at..]`, which is not empty.
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError>;
+
+    /// The same for the top form, [`CountedLexer::with_top`]: `None`
+    /// for a lexer that has none, whose forms stand at the top too.
+    fn top(&self, _input: &[u8], _at: usize) -> Option<Result<(usize, Then, usize), LexError>> {
+        None
+    }
 }
 
 impl Headers for CountedLexer {
+    const RICH: bool = true;
+
     fn end(&self) -> usize {
         self.kinds
     }
@@ -539,9 +754,19 @@ impl Headers for CountedLexer {
             })
             .ok_or(LexError::at(at))
     }
+
+    fn top(&self, input: &[u8], at: usize) -> Option<Result<(usize, Then, usize), LexError>> {
+        let top = self.top.as_ref()?;
+        Some(match top.header.longest_prefix(&input[at..]) {
+            Some(len) => Ok((top.kind, top.then, len)),
+            None => Err(LexError::at(at)),
+        })
+    }
 }
 
 impl Headers for CountedEngine {
+    const RICH: bool = true;
+
     fn end(&self) -> usize {
         self.end
     }
@@ -555,11 +780,26 @@ impl Headers for CountedEngine {
         let (kind, then) = self.forms[form];
         Ok((kind, then, len))
     }
+
+    fn top(&self, input: &[u8], at: usize) -> Option<Result<(usize, Then, usize), LexError>> {
+        let (header, kind, then) = self.top.as_ref()?;
+        Some(header.next_span_at(input, at).map(|found| {
+            let (_, len) = found.expect("not at the end");
+            (*kind, *then, len)
+        }))
+    }
 }
 
 /// In a frame's place of opening: its end is waived, [`Cursor::waive_end`].
 /// A place fits `u32`, so the bit is free.
 const WAIVED: usize = 1 << (usize::BITS - 1);
+
+/// In a frame's place of opening: the container says its length in
+/// bytes, [`Then::Extent`], and closes where they stop.
+const EXTENT: usize = 1 << (usize::BITS - 2);
+
+/// A frame's place of opening without the two bits above.
+const PLACE: usize = EXTENT - 1;
 
 /// What a container of no count is owed, [`Then::OPEN`]: more items
 /// than any input has, as outside every container, so an item in it is
@@ -574,7 +814,15 @@ const COUNTED_MOST: u64 = u64::MAX >> 1;
 /// container the items it is still owed and where it opened.
 pub struct Cursor<'a, H> {
     headers: &'a H,
+    /// The input up to where the innermost container that says its
+    /// length in bytes stops, all of it outside every such one: no
+    /// token is looked for or let run past it, so such a container
+    /// costs the reading of a token nothing.
     input: &'a [u8],
+    /// All of it.
+    whole: &'a [u8],
+    /// Where `input` stopped before each such container that is open.
+    limits: Vec<usize>,
     pos: usize,
     /// The innermost open container: the items it is still owed and
     /// where it opened. Outside every container, more items than any
@@ -594,9 +842,15 @@ pub struct Cursor<'a, H> {
 
 impl<'a, H: Headers> Cursor<'a, H> {
     pub fn new(headers: &'a H, input: &'a [u8], max_depth: usize) -> Self {
+        // Under a top form the top level holds nothing of the forms': it
+        // is a container of no bytes, and stopping at it is the one test
+        // there was, so the top form costs the reading of a token nothing.
+        let topped = !input.is_empty() && headers.top(input, 0).is_some();
         Cursor {
             headers,
-            input,
+            input: if topped { &input[..0] } else { input },
+            whole: input,
+            limits: Vec::new(),
             pos: 0,
             owed: u64::MAX,
             opened: 0,
@@ -672,26 +926,43 @@ impl<'a, H: Headers> Cursor<'a, H> {
         if start == self.input.len() {
             return self.at_the_end();
         }
-        let (kind, then, header) =
-            self.headers.header(self.input, start).map_err(CountedError::Stuck)?;
+        let (kind, then, header) = match self.headers.header(self.input, start) {
+            Ok(found) => found,
+            Err(stuck) => return Err(self.cut(stuck)),
+        };
         let left = (self.input.len() - start - header) as u64;
         let mut len = header;
         (self.header, self.count) = (header, 0);
         match then {
             Then::Plain => self.item_done(),
             Then::Bytes(count) => {
-                let n = count.read(&self.input[start..start + header]);
+                let n = H::count(count, &self.input[start..start + header]);
                 if n > left {
-                    return Err(CountedError::TruncatedBytes { offset: start, missing: n - left });
+                    return Err(self.short(start, n - left, false));
                 }
                 self.count = n;
                 len += n as usize;
                 self.item_done();
             }
-            Then::Items(count) => {
+            Then::Items(_) if H::RICH && then.as_extent().is_some() => {
+                let count = then.as_extent().expect("just asked");
                 let n = count.read(&self.input[start..start + header]);
                 if n > left {
-                    return Err(CountedError::TruncatedItems { offset: start, missing: n - left });
+                    return Err(self.short(start, n - left, false));
+                }
+                if self.frames.len() == self.max_depth {
+                    return Err(CountedError::TooDeep { offset: start });
+                }
+                self.count = n;
+                self.frames.push((self.owed, self.opened));
+                self.limits.push(self.input.len());
+                (self.owed, self.opened) = (UNCOUNTED, start | EXTENT);
+                self.input = &self.input[..start + header + n as usize];
+            }
+            Then::Items(count) => {
+                let n = H::count(count, &self.input[start..start + header]);
+                if n > left {
+                    return Err(self.short(start, n - left, true));
                 }
                 self.count = n;
                 if n == 0 {
@@ -720,7 +991,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 (self.owed, self.opened) = (UNCOUNTED, start);
             }
             Then::CLOSE => {
-                if self.frames.is_empty() || self.owed <= COUNTED_MOST {
+                if self.frames.is_empty() || self.owed <= COUNTED_MOST || self.opened & EXTENT != 0 {
                     return Err(CountedError::StrayClose { offset: start });
                 }
                 (self.owed, self.opened) = self.frames.pop().expect("not empty");
@@ -734,15 +1005,83 @@ impl<'a, H: Headers> Cursor<'a, H> {
         Ok(())
     }
 
+    /// Where `input` stops: the end of everything, or of the innermost
+    /// container that says its length in bytes, which closes here if
+    /// nothing in it is still open.
     #[cold]
-    fn at_the_end(&self) -> Result<Option<Spanned>, CountedError> {
+    fn at_the_end(&mut self) -> Result<Option<Spanned>, CountedError> {
         if self.frames.is_empty() {
-            return Ok(None);
+            let start = self.pos;
+            if start == self.whole.len() {
+                return Ok(None);
+            }
+            // Short of the end with nothing open: the top form is next.
+            let (kind, then, header) = match self.headers.top(self.whole, start).expect("only a top form stops short") {
+                Ok(found) => found,
+                Err(stuck) => return Err(CountedError::Stuck(stuck)),
+            };
+            let count = then.as_extent().expect("a top form is a container of bytes");
+            let n = count.read(&self.whole[start..start + header]);
+            let left = (self.whole.len() - start - header) as u64;
+            if n > left {
+                return Err(match n > COUNTED_MOST {
+                    true => CountedError::TooShort { offset: start },
+                    false => CountedError::TruncatedBytes { offset: start, missing: n - left },
+                });
+            }
+            if self.max_depth == 0 {
+                return Err(CountedError::TooDeep { offset: start });
+            }
+            (self.header, self.count) = (header, n);
+            self.frames.push((self.owed, self.opened));
+            self.limits.push(start);
+            (self.owed, self.opened) = (UNCOUNTED, start | EXTENT);
+            self.input = &self.whole[..start + header + n as usize];
+            self.pos = start + header;
+            return Ok(Some(Spanned { kind, start, len: header }));
+        }
+        if self.opened & EXTENT != 0 {
+            let limit = self.limits.pop().expect("a container of bytes kept where the input stopped");
+            // The top form's own stops here, where the next one starts.
+            self.input = &self.whole[..limit.max(self.pos)];
+            (self.owed, self.opened) = self.frames.pop().expect("not empty");
+            self.item_done();
+            (self.header, self.count) = (0, 0);
+            return Ok(Some(Spanned { kind: self.headers.end(), start: self.pos, len: 0 }));
+        }
+        let offset = self.opened & PLACE;
+        if self.input.len() < self.whole.len() {
+            return Err(CountedError::Overrun { offset });
         }
         if self.owed > COUNTED_MOST {
-            return Err(CountedError::Unclosed { offset: self.opened & !WAIVED });
+            return Err(CountedError::Unclosed { offset });
         }
-        Err(CountedError::TruncatedItems { offset: self.opened & !WAIVED, missing: self.owed })
+        Err(CountedError::TruncatedItems { offset, missing: self.owed })
+    }
+
+    /// A count at `start` that what is left can't hold, by `missing`.
+    #[cold]
+    fn short(&self, start: usize, missing: u64, items: bool) -> CountedError {
+        if missing > COUNTED_MOST {
+            return CountedError::TooShort { offset: start };
+        }
+        if self.input.len() < self.whole.len() {
+            return CountedError::Overrun { offset: start };
+        }
+        match items {
+            true => CountedError::TruncatedItems { offset: start, missing },
+            false => CountedError::TruncatedBytes { offset: start, missing },
+        }
+    }
+
+    /// No header where one is looked for: one that the end of a
+    /// container of bytes cuts short runs past it.
+    #[cold]
+    fn cut(&self, stuck: LexError) -> CountedError {
+        if self.input.len() < self.whole.len() && self.headers.header(self.whole, self.pos).is_ok() {
+            return CountedError::Overrun { offset: self.pos };
+        }
+        CountedError::Stuck(stuck)
     }
 
     /// [`Cursor::next_token`] for the tokens there are most of, short
@@ -769,14 +1108,16 @@ impl<'a, H: Headers> Cursor<'a, H> {
         match then {
             Then::Plain => {}
             Then::Bytes(count) => {
-                counted = count.read(&self.input[start..start + header]);
+                counted = H::count(count, &self.input[start..start + header]);
                 if counted > left {
                     return None;
                 }
                 len += counted as usize;
             }
+            // A container of bytes is opened where the errors are.
+            Then::Items(count) if H::RICH && count.times == 0 => return None,
             Then::Items(count) => {
-                counted = count.read(&self.input[start..start + header]);
+                counted = H::count(count, &self.input[start..start + header]);
                 if counted == 0 {
                     // A container of no count and what closes one are the rare ones.
                     if count.times == 0 {

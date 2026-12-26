@@ -763,7 +763,7 @@ fn group_arms_code(
 /// `MergedByteDfa::scan_at`, the run-state SWAR chunk skip included) —
 /// else the runtime engine behind a OnceLock. The tail picks the
 /// completion; the walk and the stuck error are shared verbatim.
-fn fallback_code(
+pub(crate) fn fallback_code(
     merged: &Option<parso_core::lex::MergedAutomatonData>,
     tail: Tail,
     lexers_ident: &Ident,

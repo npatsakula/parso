@@ -15,11 +15,16 @@
 //! ```
 //!
 //! `bytes(n)` is that many bytes more in the token, `items(n)` that many
-//! tokens after it and then the `end` token. `n` is the header's first
-//! byte under a mask, `tag & m`, or a big-endian field `u8`, `u16` or
-//! `u32` or `u64` that the header then ends with, times and plus a
-//! constant; or a constant alone, `items(1)` for a tag and the one value
-//! it is of.
+//! tokens after it and then the `end` token, `extent(n)` tokens for that
+//! many bytes and then the `end` token. `n` is the header's first byte
+//! under a mask, `tag & m`, or a field that the header then ends with,
+//! big-endian `u8`, `u16`, `u24`, `u32` … `u64`, little-endian `u16le` …
+//! `u64le`, or `varint`, times a constant and plus or minus one; or a
+//! constant alone, `items(1)` for a tag and the one value it is of.
+//!
+//! `top Doc = extent(u32le - 4);` is the token that stands outside
+//! every container, where the others stand inside one: a document that
+//! is a length under no tag, and then its elements.
 //!
 //! A container that says no count is `items(..)`, and is closed by the
 //! end token's own bytes, `end End = 0xFF;`: the end token is then those
@@ -27,14 +32,15 @@
 //!
 //! The checks are the counted lexer's and run here, so a lexer that is
 //! not a prefix code doesn't compile. Where a first byte settles each
-//! header the scanner is two tables; otherwise it is built on first use.
+//! header the scanner is one table by that byte; otherwise it is the
+//! headers' automaton, its tables written out. Nothing is built at run time.
 
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{Ident, Lit, LitInt, Token};
 
-use parso_core::counted::{Count, CountFrom, CountedCtorError, CountedLexer, Form, Then};
+use parso_core::counted::{Count, CountFrom, CountedCtorError, CountedLexer, Form, Then, Written};
 use parso_core::re::Re;
 
 /// Whether the macro's input is `[pub] bytes Name { … }`.
@@ -60,6 +66,8 @@ pub(crate) enum Bytes {
     Plus(Box<Bytes>),
     Opt(Box<Bytes>),
     Times(Box<Bytes>, usize),
+    /// From none to that many.
+    Upto(Box<Bytes>, usize),
 }
 
 impl Bytes {
@@ -77,6 +85,7 @@ impl Bytes {
             Bytes::Plus(inner) => inner.re().plus(),
             Bytes::Opt(inner) => inner.re().opt(),
             Bytes::Times(inner, n) => inner.re().repeat(*n, *n),
+            Bytes::Upto(inner, n) => inner.re().repeat(0, *n),
         }
     }
 
@@ -114,6 +123,10 @@ impl Bytes {
             Bytes::Times(inner, n) => {
                 let inner = inner.tokens(re);
                 quote! { #inner.repeat(#n, #n) }
+            }
+            Bytes::Upto(inner, n) => {
+                let inner = inner.tokens(re);
+                quote! { #inner.repeat(0, #n) }
             }
         }
     }
@@ -153,6 +166,9 @@ pub(crate) struct ByteLexerInput {
     /// The end token's own bytes, `end End = 0xFF;`: what closes a
     /// container of `items(..)`.
     pub(crate) close: Option<FormInput>,
+    /// `top Doc = …;`: the token that stands outside every container,
+    /// by its place among `tokens`, where it has no forms.
+    pub(crate) top: Option<(usize, FormInput)>,
 }
 
 fn byte(input: ParseStream) -> syn::Result<u8> {
@@ -243,7 +259,7 @@ fn postfixed(input: ParseStream) -> syn::Result<Bytes> {
 
 fn is_action(input: ParseStream) -> bool {
     let fork = input.fork();
-    matches!(fork.parse::<Ident>(), Ok(word) if word == "bytes" || word == "items")
+    matches!(fork.parse::<Ident>(), Ok(word) if word == "bytes" || word == "items" || word == "extent")
         && fork.peek(syn::token::Paren)
 }
 
@@ -267,17 +283,23 @@ fn alternatives(input: ParseStream) -> syn::Result<Bytes> {
     Ok(if parts.len() == 1 { parts.remove(0) } else { Bytes::Alt(parts) })
 }
 
-/// `[k *] source [+ k]`, the source being `tag & mask`, `u8`, `u16`,
-/// `u32` or `u64`, in parentheses or not; or a constant alone.
+/// `[k *] source [+ k]` or `[k *] source - k`, the source being
+/// `tag & mask`, a field or `varint`, in parentheses or not; or a
+/// constant alone.
 fn count(input: ParseStream) -> syn::Result<Count> {
     let small = |n: LitInt| {
         n.base10_parse::<u8>().map_err(|_| syn::Error::new(n.span(), "a constant in a count is 0 to 255"))
+    };
+    // What is added or taken off is a byte with its sign.
+    let signed = |n: LitInt| {
+        n.base10_parse::<i8>().map_err(|_| syn::Error::new(n.span(), "a count has 0 to 127 added to it or taken off it"))
     };
     let times = if input.peek(LitInt) {
         let n = small(input.parse()?)?;
         if input.is_empty() {
             // The same count whatever the header: nothing of it is read.
-            return Ok(Count { from: CountFrom::Tag(0), times: 1, plus: n });
+            let plus = i8::try_from(n).map_err(|_| syn::Error::new(input.span(), "a count that is a constant is 0 to 127"))?;
+            return Ok(Count { from: CountFrom::Tag(0), times: 1, plus });
         }
         let star = input.parse::<Token![*]>()?;
         if n == 0 {
@@ -295,14 +317,26 @@ fn count(input: ParseStream) -> syn::Result<Count> {
                 CountFrom::Tag(small(input.parse()?)?)
             }
             "u8" => CountFrom::Field(1),
-            "u16" => CountFrom::Field(2),
-            "u32" => CountFrom::Field(4),
-            "u64" => CountFrom::Field(8),
-            _ => {
-                return Err(syn::Error::new(
-                    word.span(),
-                    "a count is read from `tag & mask`, the header's first byte, or a field `u8`, `u16`, `u32` or `u64` after it",
-                ));
+            "varint" => CountFrom::VARINT,
+            // `u16`, `u24` … `u64` big-endian, `u16le` … `u64le` little.
+            field => {
+                let (bits, little) = match field.strip_suffix("le") {
+                    Some(bits) => (bits, true),
+                    None => (field, false),
+                };
+                let width = bits.strip_prefix('u').and_then(|bits| bits.parse::<u8>().ok());
+                match width {
+                    Some(bits) if bits % 8 == 0 && (16..=64).contains(&bits) => match little {
+                        true => CountFrom::little(bits / 8),
+                        false => CountFrom::Field(bits / 8),
+                    },
+                    _ => {
+                        return Err(syn::Error::new(
+                            word.span(),
+                            "a count is read from `tag & mask`, the header's first byte, from a field the header ends with,                              `u8`, `u16`, `u24`, `u32` … `u64` big-endian or `u16le` … `u64le` little, or from the `varint` it ends with",
+                        ));
+                    }
+                }
             }
         })
     };
@@ -313,16 +347,20 @@ fn count(input: ParseStream) -> syn::Result<Count> {
     } else {
         source(input)?
     };
-    let plus = match input.parse::<Option<Token![+]>>()? {
-        Some(_) => small(input.parse()?)?,
-        None => 0,
+    let plus = if input.parse::<Option<Token![+]>>()?.is_some() {
+        signed(input.parse()?)?
+    } else if input.parse::<Option<Token![-]>>()?.is_some() {
+        -signed(input.parse()?)?
+    } else {
+        0
     };
     Ok(Count { from, times: times.unwrap_or(1), plus })
 }
 
 fn form(input: ParseStream) -> syn::Result<FormInput> {
     let span = input.span();
-    let mut header = sequence(input)?;
+    // A header may be its count's field and nothing before it.
+    let mut header = if is_action(input) { Bytes::Concat(Vec::new()) } else { sequence(input)? };
     let mut then = Then::Plain;
     if is_action(input) {
         let word: Ident = input.parse()?;
@@ -330,7 +368,7 @@ fn form(input: ParseStream) -> syn::Result<FormInput> {
         syn::parenthesized!(inner in input);
         if inner.peek(Token![..]) {
             let dots = inner.parse::<Token![..]>()?;
-            if word == "bytes" || !inner.is_empty() {
+            if word != "items" || !inner.is_empty() {
                 return Err(syn::Error::new(dots.spans[0], "`items(..)` is items up to the end token's own bytes; nothing else is uncounted"));
             }
             return Ok(FormInput { span, header, then: Then::OPEN });
@@ -339,9 +377,19 @@ fn form(input: ParseStream) -> syn::Result<FormInput> {
         if !inner.is_empty() {
             return Err(inner.error("unexpected input after the count"));
         }
-        // A field is the bytes the header ends with.
-        if let CountFrom::Field(width) = count.from {
-            let field = Bytes::Times(Box::new(Bytes::Any), usize::from(width));
+        // A field is the bytes the header ends with, and so is a varint.
+        let field = match count.from.written() {
+            Written::Tag(_) => None,
+            Written::Big(width) | Written::Little(width) => {
+                Some(Bytes::Times(Box::new(Bytes::Any), usize::from(width)))
+            }
+            // At most ten bytes, the last with no high bit.
+            Written::Varint => Some(Bytes::Concat(vec![
+                Bytes::Upto(Box::new(Bytes::Class(vec![(0x80, 0xFF)], false)), 9),
+                Bytes::Class(vec![(0x00, 0x7F)], false),
+            ])),
+        };
+        if let Some(field) = field {
             header = match header {
                 Bytes::Concat(mut parts) => {
                     parts.push(field);
@@ -350,7 +398,17 @@ fn form(input: ParseStream) -> syn::Result<FormInput> {
                 one => Bytes::Concat(vec![one, field]),
             };
         }
-        then = if word == "bytes" { Then::Bytes(count) } else { Then::Items(count) };
+        then = match word.to_string().as_str() {
+            "bytes" => Then::Bytes(count),
+            "items" => Then::Items(count),
+            _ if count.times != 1 => {
+                return Err(syn::Error::new(word.span(), "a length in bytes is not multiplied"));
+            }
+            _ if count == (Count { from: CountFrom::Tag(0), times: 1, plus: 0 }) => {
+                return Err(syn::Error::new(word.span(), "a container of no bytes holds nothing"));
+            }
+            _ => Then::extent(count),
+        };
     }
     Ok(FormInput { span, header, then })
 }
@@ -366,6 +424,7 @@ impl Parse for ByteLexerInput {
         let mut tokens: Vec<(Ident, Vec<FormInput>)> = Vec::new();
         let mut end: Option<Ident> = None;
         let mut close: Option<FormInput> = None;
+        let mut top: Option<(usize, FormInput)> = None;
         while !content.is_empty() {
             let ident: Ident = content.parse()?;
             let taken = |name: &Ident| tokens.iter().any(|(n, _)| n == name) || end.as_ref() == Some(name);
@@ -385,6 +444,27 @@ impl Parse for ByteLexerInput {
                 end = Some(named);
                 continue;
             }
+            if ident == "top" && content.peek(Ident) {
+                let named: Ident = content.parse()?;
+                content.parse::<Token![=]>()?;
+                let form = form(&content)?;
+                content.parse::<Token![;]>()?;
+                if top.is_some() {
+                    return Err(syn::Error::new(ident.span(), "the top token is declared twice"));
+                }
+                if taken(&named) {
+                    return Err(syn::Error::new(named.span(), "duplicate token name"));
+                }
+                if form.then.as_extent().is_none() {
+                    return Err(syn::Error::new(
+                        form.span,
+                        "the top token is a container that says its length in bytes: `top Doc = extent(u32le - 4);`",
+                    ));
+                }
+                top = Some((tokens.len(), form));
+                tokens.push((named, Vec::new()));
+                continue;
+            }
             if ident == "ws" || ident == "mode" {
                 return Err(syn::Error::new(
                     ident.span(),
@@ -402,19 +482,23 @@ impl Parse for ByteLexerInput {
             content.parse::<Token![;]>()?;
             tokens.push((ident, forms));
         }
-        if tokens.is_empty() {
+        if tokens.iter().all(|(_, forms)| forms.is_empty()) {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
-        let has = |then: fn(&Then) -> bool| tokens.iter().flat_map(|(_, forms)| forms).find(|f| then(&f.then));
+        let has = |then: fn(&Then) -> bool| {
+            tokens.iter().flat_map(|(_, forms)| forms).chain(top.iter().map(|(_, form)| form)).find(|f| then(&f.then))
+        };
         let uncounted = has(|then| *then == Then::OPEN);
         match (has(|then| matches!(then, Then::Items(_))), &end) {
             (Some(form), None) => {
                 return Err(syn::Error::new(
                     form.span,
-                    "`items(…)` closes with an end token: name it with `end End;`",
+                    "a container closes with an end token: name it with `end End;`",
                 ));
             }
-            (None, Some(end)) => return Err(syn::Error::new(end.span(), "no token has `items(…)`, so nothing ends")),
+            (None, Some(end)) => {
+                return Err(syn::Error::new(end.span(), "no token has `items(…)` or `extent(…)`, so nothing ends"));
+            }
             _ => {}
         }
         match (uncounted, &close) {
@@ -425,7 +509,7 @@ impl Parse for ByteLexerInput {
             (None, Some(close)) => {
                 Err(syn::Error::new(close.span, "no token has `items(..)`, so the end token is no bytes"))
             }
-            _ => Ok(ByteLexerInput { vis, name, tokens, end, close }),
+            _ => Ok(ByteLexerInput { vis, name, tokens, end, close, top }),
         }
     }
 }
@@ -445,11 +529,17 @@ fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &FormInput)> {
 /// under the later form of the two.
 fn ctor_error(e: &CountedCtorError, parsed: &ByteLexerInput) -> syn::Error {
     use CountedCtorError as E;
-    let forms = forms(parsed);
+    // The top form is said as the form one past the last.
+    let mut forms = forms(parsed);
+    forms.extend(parsed.top.iter().map(|(kind, form)| (*kind, form)));
     let name = |form: usize| match parsed.tokens.get(forms[form].0) {
         Some((name, _)) => name,
         None => parsed.end.as_ref().expect("a form past the tokens is the end's"),
     };
+    if *e == E::TopIsNoContainer {
+        let (_, form) = parsed.top.as_ref().expect("an error of the top form");
+        return syn::Error::new(form.span, format!("the lexer fails construction: {e}"));
+    }
     let (at, what) = match *e {
         E::Nullable(i) => (i, format!("token `{}` can be no bytes at all", name(i))),
         E::Overlapping(i, j) if forms[i].0 == forms[j].0 => {
@@ -466,6 +556,7 @@ fn ctor_error(e: &CountedCtorError, parsed: &ByteLexerInput) -> syn::Error {
             ),
         ),
         E::FieldOutsideHeader(i) | E::UnknownKind(i) | E::NothingCloses(i) => (i, e.to_string()),
+        E::TopIsNoContainer => unreachable!("said above"),
         E::ZeroTimes(i) => (i, format!("a count of `{}` is multiplied by zero", name(i))),
     };
     syn::Error::new(forms[at].1.span, format!("the lexer fails construction: {what}"))
@@ -492,11 +583,12 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
             let c = count(c);
             quote! { #counted::Then::Items(#c) }
         }
+
     }
 }
 
 pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStream2 {
-    let ByteLexerInput { vis, name, tokens, end, .. } = &parsed;
+    let ByteLexerInput { vis, name, tokens, end, top, .. } = &parsed;
     if tokens.len() > 253 {
         return syn::Error::new(name.span(), "a byte lexer declares at most 253 tokens: a kind is a byte, and 255 is none")
             .to_compile_error();
@@ -506,6 +598,10 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         tokens.len(),
         listed.iter().map(|&(kind, form)| Form { kind, header: form.header.re(), then: form.then }).collect(),
     );
+    let checked = checked.and_then(|lexer| match top {
+        Some((kind, form)) => lexer.with_top(Form { kind: *kind, header: form.header.re(), then: form.then }),
+        None => Ok(lexer),
+    });
     let lexer = match checked {
         Ok(lexer) => lexer,
         Err(e) => return ctor_error(&e, &parsed).to_compile_error(),
@@ -552,29 +648,164 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
 
     // The scanner: a table where a first byte settles a header, the
     // run-time engine where it doesn't.
-    let scanner = match lexer.first_bytes() {
-        Some(first) => {
-            let rows = first.iter().map(|row| {
-                let (kind, header, then) = (row.kind, row.header, then_tokens(row.then, &counted));
-                quote! { #counted::FirstByte { kind: #kind, header: #header, then: #then } }
-            });
+    // What `Headers::RICH` is of this lexer.
+    let rich = top.is_some() || listed.iter().any(|(_, form)| match form.then {
+        then if then.as_extent().is_some() => true,
+        Then::Bytes(count) | Then::Items(count) => matches!(count.from.written(), Written::Little(_) | Written::Varint),
+        Then::Plain => false,
+    });
+    let with_top = top.as_ref().map(|(kind, form)| {
+        let (header, then) = (form.header.tokens(&re), then_tokens(form.then, &counted));
+        quote! { .and_then(|lexer| lexer.with_top(#counted::Form { kind: #kind, header: #header, then: #then })) }
+    });
+
+    // The scanner. Where a first byte settles each header, a table by
+    // that byte; where it doesn't, the headers' automaton, its tables
+    // written out here and walked a byte at a time; and past the state
+    // limit only, the engine, built on first use.
+    let walk = |automaton: parso_core::lex::MergedAutomatonData| {
+        crate::fallback_code(
+            &Some(automaton),
+            crate::arms::Tail::Pull,
+            &format_ident!("__unused"),
+            runtime,
+            ' ',
+            &TokenStream2::new(),
+            &[],
+        )
+    };
+    let found = quote! {
+        ::core::result::Result<::core::option::Option<(u8, usize)>, #runtime::lex::LexError>
+    };
+    let header = quote! {
+        ::core::result::Result<(usize, #counted::Then, usize), #runtime::lex::LexError>
+    };
+    let first = lexer.first_bytes().map(|first| {
+        let rows = first.iter().map(|row| {
+            let (kind, header, then) = (row.kind, row.header, then_tokens(row.then, &counted));
+            quote! { #counted::FirstByte { kind: #kind, header: #header, then: #then } }
+        });
+        quote! {
+            static FIRST: #counted::FirstBytes = [#(#rows),*];
+            static TABLE: #counted::Tabled<#rich> = #counted::Tabled { first: &FIRST, end: #end_kind };
+        }
+    });
+    let automaton = match first {
+        Some(_) => None,
+        None => lexer.automaton().filter(|_| listed.len() <= 255),
+    };
+    let top_automaton = lexer.top_automaton();
+    let swar = [&automaton, &top_automaton].iter().any(|a| a.as_ref().is_some_and(|a| a.any_runs)).then(|| {
+        quote! {
+            #[inline]
+            fn __PARSO_HAS_ZERO(v: u64) -> bool {
+                v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0
+            }
+        }
+    });
+    // The top form's header, if there is one: `None` where its automaton
+    // is past the limit.
+    let top_code = match (top, top_automaton) {
+        (None, _) => Some(quote! {}),
+        (Some(_), None) => None,
+        (Some((kind, form)), Some(automaton)) => {
+            let (walk, then) = (walk(automaton), then_tokens(form.then, &counted));
+            Some(quote! {
+                #[inline]
+                fn top(&self, input: &[u8], at: usize) -> ::core::option::Option<#header> {
+                    fn top_at(bytes: &[u8], start: usize) -> #found {
+                        #walk
+                    }
+                    ::core::option::Option::Some(top_at(input, at).map(|found| {
+                        let (_, len) = found.expect("a header or an error");
+                        (#kind, #then, len)
+                    }))
+                }
+            })
+        }
+    };
+    let scanner = match (first, automaton, top_code) {
+        (Some(first), _, Some(top_code)) if top.is_none() => {
+            let _ = top_code;
             quote! {
-                static FIRST: #counted::FirstBytes = [#(#rows),*];
-                static SCANNER: Scanner = #counted::Tabled { first: &FIRST, end: #end_kind };
+                #first
 
                 /// What finds a token's header: a table by first byte.
-                pub type Scanner = #counted::Tabled;
+                pub type Scanner = #counted::Tabled<#rich>;
 
                 /// The scanner, one table.
+                #[inline]
+                pub fn scanner() -> &'static Scanner {
+                    &TABLE
+                }
+            }
+        }
+        (first, automaton, Some(top_code)) if first.is_some() || automaton.is_some() => {
+            let (tables, by) = match (first, automaton) {
+                (Some(first), _) => (first, quote! { #counted::Headers::header(&TABLE, input, at) }),
+                (None, Some(automaton)) => {
+                    let walk = walk(automaton);
+                    let form_count = listed.len();
+                    let rows = listed.iter().map(|(kind, form)| {
+                        let (kind, then) = (*kind as u8, then_tokens(form.then, &counted));
+                        quote! { (#kind, #then) }
+                    });
+                    let tables = quote! {
+                        /// Kind and what follows, by form.
+                        static FORMS: [(u8, #counted::Then); #form_count] = [#(#rows),*];
+
+                        /// The form whose header starts `bytes[start..]` and the
+                        /// header's length, by the headers' automaton.
+                        #[inline]
+                        fn header_at(bytes: &[u8], start: usize) -> #found {
+                            #walk
+                        }
+                    };
+                    let by = quote! {
+                        let (form, len) = header_at(input, at)?.expect("a header or an error");
+                        let (kind, then) = FORMS[usize::from(form)];
+                        ::core::result::Result::Ok((usize::from(kind), then, len))
+                    };
+                    (tables, by)
+                }
+                (None, None) => unreachable!("one of the two, by the guard"),
+            };
+            quote! {
+                #tables
+                #swar
+
+                static SCANNER: Scanner = Scanner(());
+
+                /// What finds a token's header: tables written out when
+                /// the macro expanded, nothing built at run time.
+                pub struct Scanner(());
+
+                impl #counted::Headers for Scanner {
+                    const RICH: bool = #rich;
+
+                    fn end(&self) -> usize {
+                        #end_kind
+                    }
+
+                    #[inline]
+                    fn header(&self, input: &[u8], at: usize) -> #header {
+                        #by
+                    }
+
+                    #top_code
+                }
+
+                /// The scanner, tables and nothing built.
                 #[inline]
                 pub fn scanner() -> &'static Scanner {
                     &SCANNER
                 }
             }
         }
-        None => quote! {
-            /// What finds a token's header: the automaton, a first byte
-            /// not settling every one.
+        // An automaton past the state limit: the engine, built on first use.
+        _ => quote! {
+            /// What finds a token's header: the engine, the headers'
+            /// automaton being too large to write out.
             pub type Scanner = #counted::CountedEngine;
 
             /// The scanner, built on first use.
@@ -658,6 +889,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                         #end_kind,
                         ::std::vec![#(#counted::Form { kind: #form_kinds, header: #form_headers, then: #form_thens }),*],
                     )
+                    #with_top
                     .expect("the checks passed when the macro expanded")
                 });
                 &LEXER
@@ -692,8 +924,9 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                     return ::core::result::Result::Err(#counted::CountedError::TooLong);
                 }
                 let mut out = Structural::default();
-                let mut cursor = cursor(input);
-                while let ::core::option::Option::Some(token) = cursor.next_token()? {
+                // Pulled as a reader pulls: most tokens in line, the rest by a call.
+                for token in cursor(input) {
+                    let token = token?;
                     out.spans.push((token.start as u32, (token.start + token.len) as u32));
                     out.kinds.push(token.kind as u8);
                 }
@@ -770,7 +1003,8 @@ mod tests {
         // Two bytes then two: the second byte tells, so the automaton.
         let out = expanded("bytes T { A = 0x01 0x02; B = 0x01 0x03; }");
         assert!(!out.contains("static FIRST"), "{out}");
-        assert!(out.contains("LazyLock < Scanner >"), "{out}");
+        assert!(out.contains("static FORMS") && out.contains("pub struct Scanner"), "{out}");
+        assert!(!out.contains("LazyLock < Scanner >"), "{out}");
     }
 
     #[test]
@@ -795,6 +1029,45 @@ mod tests {
         assert!(e.contains("token `A` can be no bytes at all"), "{e}");
         let e = refused("bytes T { A = 0x01 bytes(0 * u8); }");
         assert!(e.contains("multiplied by zero"), "{e}");
+    }
+
+    #[test]
+    fn a_container_of_bytes_and_the_counts_it_is_said_by() {
+        let parsed = parse(
+            "bytes T { top D = extent(u32le - 4); A = 0x30 extent(u8) | 0x31 extent(u24); B = 0x02 bytes(varint + 1); S = 0; end E; }",
+        )
+        .unwrap();
+        let (kind, top) = parsed.top.as_ref().unwrap();
+        assert_eq!((*kind, top.then), (0, Then::extent(Count::little(4).plus(-4))));
+        // A top token's header is its field and nothing before it.
+        assert_eq!(top.header, Bytes::Concat(vec![Bytes::Times(Box::new(Bytes::Any), 4)]));
+        assert!(parsed.tokens[0].1.is_empty());
+        assert_eq!(parsed.tokens[1].1[0].then.as_extent(), Some(Count::field(1)));
+        assert_eq!(parsed.tokens[1].1[1].then.as_extent(), Some(Count::field(3)));
+        assert_eq!(parsed.tokens[2].1[0].then, Then::Bytes(Count::varint().plus(1)));
+        // A varint is no fixed number of bytes: tables of the automaton, and a
+        // scanner that says it has what a plain one has not.
+        let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(varint); end E; }");
+        assert!(out.contains("static FORMS") && out.contains("const RICH : bool = true"), "{out}");
+        assert!(!out.contains("LazyLock < Scanner >"), "{out}");
+        // A first byte settles these, and the table says the same.
+        let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(u16le); end E; }");
+        assert!(out.contains("Tabled < true >"), "{out}");
+        let out = expanded("bytes T { A = 0x30 items(u8); B = 0x02 bytes(u16); end E; }");
+        assert!(out.contains("Tabled < false >"), "{out}");
+        // Under a top token the scanner reads it too.
+        let out = expanded("bytes T { top D = extent(u32le - 4); A = 0x30; end E; }");
+        assert!(out.contains("fn top_at") && out.contains("with_top"), "{out}");
+
+        assert!(refused("bytes T { A = 0x30 extent(2 * u8); end E; }").contains("a length in bytes is not multiplied"));
+        assert!(refused("bytes T { A = 0x30 extent(0); end E; }").contains("a container of no bytes holds nothing"));
+        assert!(refused("bytes T { A = 0x30 extent(u8); }").contains("name it with `end End;`"));
+        assert!(refused("bytes T { top D = bytes(u8); A = 0; }").contains("the top token is a container"));
+        assert!(refused("bytes T { top D = extent(u8); top F = extent(u8); A = 0; end E; }").contains("declared twice"));
+        assert!(refused("bytes T { top D = extent(u8); end E; }").contains("the lexer has no tokens"));
+        assert!(refused("bytes T { A = 0x30 bytes(u8 - 200); }").contains("0 to 127"));
+        assert!(refused("bytes T { A = 0x30 bytes(u12); }").contains("a count is read from"));
+        assert!(refused("bytes T { A = extent(tag & 0x0F); end E; }").contains("can be no bytes at all"));
     }
 
     #[test]
