@@ -335,6 +335,62 @@ fn every_binary_format_is_read_off_a_socket_a_byte_at_a_time() {
     trickled!(der, cert, Cert, Some(4));
 }
 
+/// A value read off the front of bytes, which may be more than the value
+/// or less: cut short it is no value yet and no error, what follows it
+/// is left where it is, and bytes wrong where they stand are an error,
+/// not a wait (`$bad`, each refused as its type).
+macro_rules! prefixed {
+    ($fmt:ident, $T:ty, $sample:expr, $($bad:expr => $B:ty),+) => {{
+        use parso::$fmt::{read, read_prefix, write};
+        let (sample, fmt): ($T, _) = ($sample, stringify!($fmt));
+        let one = write(&sample).unwrap();
+        for cut in 0..one.len() {
+            assert_eq!(read_prefix::<$T>(&one[..cut]).unwrap().value(), None, "{fmt}: cut at {cut} of {}", one.len());
+        }
+        // Two values and half of a third: the first, the second, and none yet.
+        let mut stream = one.repeat(2);
+        stream.extend(&one[..one.len() / 2]);
+        assert_eq!(read_prefix::<$T>(&stream).unwrap().value(), Some((sample.clone(), one.len())), "{fmt}");
+        assert_eq!(read_prefix::<$T>(&stream[one.len()..]).unwrap().value(), Some((sample.clone(), one.len())), "{fmt}");
+        assert_eq!(read_prefix::<$T>(&stream[2 * one.len()..]).unwrap().value(), None, "{fmt}");
+        // Whatever byte comes after, a value that is whole is read.
+        for after in 0..=255u8 {
+            let mut bytes = one.clone();
+            bytes.push(after);
+            assert_eq!(read_prefix::<$T>(&bytes).unwrap().value(), Some((sample.clone(), one.len())), "{fmt}: followed by {after:#04x}");
+            assert!(read::<$T>(&bytes).is_err(), "{fmt}: followed by {after:#04x}");
+        }
+        $(assert!(read_prefix::<$B>(&$bad).is_err(), "{fmt}: {:02x?}", $bad);)+
+    }};
+}
+
+#[test]
+fn a_value_is_read_off_the_front_of_bytes() {
+    use std::collections::BTreeMap;
+    type Tuple = (u32, String, Vec<i64>);
+    let tuple = || (7, "seven".to_string(), vec![1, -2, 300, i64::MIN]);
+    // A whole value of the wrong kind with nothing after it; a byte that
+    // begins no value; a wrong value inside one that is cut, said when met.
+    let cut = |bytes: Vec<u8>| bytes[..bytes.len() - 2].to_vec();
+    prefixed!(msgpack, Tuple, tuple(),
+        parso::msgpack::write(&300u16).unwrap() => u8,
+        [0xc1u8] => Tuple,
+        cut(parso::msgpack::write(&(300u16, "later")).unwrap()) => (u8, String));
+    prefixed!(cbor, Tuple, tuple(),
+        parso::cbor::write(&300u16).unwrap() => u8,
+        [0xffu8] => Tuple,
+        cut(parso::cbor::write(&(300u16, "later")).unwrap()) => (u8, String));
+    // BSON: a length less than the bytes that say it; DER: a length not
+    // in its fewest bytes.
+    prefixed!(bson, BTreeMap<String, Vec<i64>>,
+        BTreeMap::from([("a".to_string(), vec![1, -2, 300]), ("b".to_string(), vec![]), ("c".to_string(), vec![i64::MIN])]),
+        parso::bson::write(&BTreeMap::from([("a".to_string(), 300i64)])).unwrap() => BTreeMap<String, u8>,
+        [3u8, 0, 0, 0, 0] => BTreeMap<String, Vec<i64>>);
+    prefixed!(der, Tuple, tuple(),
+        parso::der::write(&(300u32,)).unwrap() => (u8,),
+        [0x30u8, 0x81, 0x01, 0x00] => Tuple);
+}
+
 #[test]
 fn protobuf_messages_under_their_lengths_are_read_off_a_socket() {
     use parso::protobuf::{read_delimited, write_delimited, Buffered, Prefix};
