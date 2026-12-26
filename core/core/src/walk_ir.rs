@@ -436,6 +436,7 @@ pub(crate) open spec fn wf_walk_ir(
                     WalkSym::Nt(b) => (b as int) < n_nts,
                 })
                 && 0 <= o0 && o0 + olen <= ops.len() as int
+                && (olen > 0 && !(nts[rule.lhs as int].scc_kind is LrSubwalk) ==> rule.max_slots >= 1)
                 && match rule.schedule {
                     ReduceSchedule::Lazy(m) => (m as int) < mask_count,
                     ReduceSchedule::Eager | ReduceSchedule::Empty => true,
@@ -477,6 +478,8 @@ pub(crate) open spec fn wf_walk_ir(
                     let fs = #[trigger] frame_slots[fs0 + s];
                     1 <= (fs.rule as int) && (fs.rule as int) < n_rules
                         && (fs.slot as int) < (fr.slots_saved as int)
+                        && (fs.dot as int) < (rules[fs.rule as int].rhs_len as int)
+                        && (rule_rhs[rules[fs.rule as int].rhs_start as int + fs.dot as int] is Nt)
                         && (s == 0 ==> nts[rules[fs.rule as int].lhs as int].scc == nts[fr.target_nt as int].scc)
                 })
                 && 0 <= r0 && r0 + rlen <= resume_ops.len() as int
@@ -921,6 +924,7 @@ pub(crate) fn verify_walk_ir(
                         WalkSym::Nt(b) => (b as int) < n_nts as int,
                     })
                     && 0 <= o0 && o0 + olen <= ops@.len() as int
+                    && (olen > 0 && !(nts@[rule.lhs as int].scc_kind is LrSubwalk) ==> rule.max_slots >= 1)
                     && match rule.schedule {
                         ReduceSchedule::Lazy(m) => (m as int) < mask_count as int,
                         ReduceSchedule::Eager | ReduceSchedule::Empty => true,
@@ -990,6 +994,9 @@ pub(crate) fn verify_walk_ir(
             Some(v) if v <= ops.len() => v,
             _ => return Err(WalkVerifyError::BadRule { rule: r }),
         };
+        if olen > 0 && !matches!(nts[rule.lhs as usize].scc_kind, SccKind::LrSubwalk) && rule.max_slots == 0 {
+            return Err(WalkVerifyError::BadRule { rule: r });
+        }
         if let ReduceSchedule::Lazy(m) = rule.schedule {
             if (m as usize) >= mask_count {
                 return Err(WalkVerifyError::BadRule { rule: r });
@@ -1068,7 +1075,12 @@ pub(crate) fn verify_walk_ir(
             n_nts == nts@.len(),
             n_rules == rules@.len(),
             n_subwalks == subwalks@.len(),
-            forall|k: int| 1 <= k < n_rules as int ==> (rules@[k].lhs as int) < n_nts as int,
+            forall|k: int| 1 <= k < n_rules as int ==> {
+                let rule = #[trigger] rules@[k];
+                (rule.lhs as int) < n_nts as int
+                    && 0 <= (rule.rhs_start as int)
+                    && (rule.rhs_start as int) + (rule.rhs_len as int) <= rule_rhs@.len() as int
+            },
             forall|k: int| 0 <= k < f ==> {
                 let fr = #[trigger] frames@[k];
                 let fs0 = frame_slots_start@[k] as int;
@@ -1086,6 +1098,8 @@ pub(crate) fn verify_walk_ir(
                         let fs = #[trigger] frame_slots@[fs0 + s];
                         1 <= (fs.rule as int) && (fs.rule as int) < n_rules as int
                             && (fs.slot as int) < (fr.slots_saved as int)
+                            && (fs.dot as int) < (rules@[fs.rule as int].rhs_len as int)
+                            && (rule_rhs@[rules@[fs.rule as int].rhs_start as int + fs.dot as int] is Nt)
                             && (s == 0 ==> nts@[rules@[fs.rule as int].lhs as int].scc == nts@[fr.target_nt as int].scc)
                     })
                     && 0 <= r0 && r0 + rlen <= resume_ops@.len() as int
@@ -1142,11 +1156,18 @@ pub(crate) fn verify_walk_ir(
                 n_rules == rules@.len(),
                 (fr.target_nt as int) < n_nts as int,
                 frame_scc == nts@[fr.target_nt as int].scc,
-                forall|k: int| 1 <= k < n_rules as int ==> (rules@[k].lhs as int) < n_nts as int,
+                forall|k: int| 1 <= k < n_rules as int ==> {
+                    let rule = #[trigger] rules@[k];
+                    (rule.lhs as int) < n_nts as int
+                        && 0 <= (rule.rhs_start as int)
+                        && (rule.rhs_start as int) + (rule.rhs_len as int) <= rule_rhs@.len() as int
+                },
                 forall|j: int| 0 <= j < s ==> {
                     let fs = #[trigger] frame_slots@[fs0 + j];
                     1 <= (fs.rule as int) && (fs.rule as int) < n_rules as int
                         && (fs.slot as int) < (fr.slots_saved as int)
+                        && (fs.dot as int) < (rules@[fs.rule as int].rhs_len as int)
+                        && (rule_rhs@[rules@[fs.rule as int].rhs_start as int + fs.dot as int] is Nt)
                         && (j == 0 ==> nts@[rules@[fs.rule as int].lhs as int].scc == frame_scc)
                 },
             decreases fslen - s,
@@ -1155,7 +1176,18 @@ pub(crate) fn verify_walk_ir(
             if fs.rule == 0 || (fs.rule as usize) >= n_rules || fs.slot >= fr.slots_saved {
                 return Err(WalkVerifyError::BadFrame { frame: f });
             }
-            if s == 0 && nts[rules[fs.rule as usize].lhs as usize].scc != frame_scc {
+            let fs_rule = rules[fs.rule as usize];
+            if (fs.dot as usize) >= (fs_rule.rhs_len as usize) {
+                return Err(WalkVerifyError::BadFrame { frame: f });
+            }
+            let rhs_idx = match (fs_rule.rhs_start as usize).checked_add(fs.dot as usize) {
+                Some(idx) if idx < rule_rhs.len() => idx,
+                _ => return Err(WalkVerifyError::BadFrame { frame: f }),
+            };
+            if !matches!(rule_rhs[rhs_idx], WalkSym::Nt(_)) {
+                return Err(WalkVerifyError::BadFrame { frame: f });
+            }
+            if s == 0 && nts[fs_rule.lhs as usize].scc != frame_scc {
                 return Err(WalkVerifyError::BadFrame { frame: f });
             }
             s += 1;
@@ -2908,7 +2940,7 @@ impl InterpState<'_> {
                 Ok(MachineResult::TailJump { nt: next_nt, follow: next_f, carry_deep }) => {
                     debug_assert_eq!(next_nt, nt);
                     collected.push((rule, slots[0].0, carry_deep));
-                    follow = next_f;
+                    follow = self.compact_follow(next_f, saved_follow);
                 }
                 Ok(MachineResult::PushChild { .. }) => unreachable!("collect loop never pushes"),
                 Err(e) => break Err(e),
@@ -3230,8 +3262,11 @@ impl InterpState<'_> {
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::EmptyChild { rule, follow, parent_slot } => {
+                    let pre_follow = self.follow_buf.len();
                     let f = self.eval_follow(follow, caller_follow);
-                    if !self.follow_has(f, self.la) {
+                    let ok = self.follow_has(f, self.la);
+                    self.follow_buf.truncate(pre_follow);
+                    if !ok {
                         return Err(WalkError::Syntax(self.pos));
                     }
                     let at = self.pos as u32;
@@ -3239,23 +3274,32 @@ impl InterpState<'_> {
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::CallAcyclic { nt, follow, parent_slot } => {
+                    let pre_follow = self.follow_buf.len();
                     let f = self.eval_follow(follow, caller_follow);
-                    let d = match self.ir.nts[nt as usize].scc_kind {
-                        SccKind::TailLoop => self.run_tail_loop(nt, f)?,
-                        SccKind::CollectLoop => self.run_collect_loop(nt, f)?,
-                        SccKind::Acyclic => self.run_acyclic(nt, f)?,
-                        _ => return Err(WalkError::InvalidIr),
+                    let res = match self.ir.nts[nt as usize].scc_kind {
+                        SccKind::TailLoop => self.run_tail_loop(nt, f),
+                        SccKind::CollectLoop => self.run_collect_loop(nt, f),
+                        SccKind::Acyclic => self.run_acyclic(nt, f),
+                        _ => Err(WalkError::InvalidIr),
                     };
+                    self.follow_buf.truncate(pre_follow);
+                    let d = res?;
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::CallMachine { nt, follow, parent_slot } => {
+                    let pre_follow = self.follow_buf.len();
                     let f = self.eval_follow(follow, caller_follow);
-                    let d = self.run_machine(nt, f)?;
+                    let res = self.run_machine(nt, f);
+                    self.follow_buf.truncate(pre_follow);
+                    let d = res?;
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::CallLrSubwalk { subwalk, follow, parent_slot } => {
+                    let pre_follow = self.follow_buf.len();
                     let f = self.eval_follow(follow, caller_follow);
-                    let d = self.run_lr_subwalk(subwalk, f)?;
+                    let res = self.run_lr_subwalk(subwalk, f);
+                    self.follow_buf.truncate(pre_follow);
+                    let d = res?;
                     slots[parent_slot as usize].1 = slots[parent_slot as usize].1.max(d);
                 }
                 Op::TailJump { nt, follow } => {

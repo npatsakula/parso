@@ -1174,6 +1174,12 @@ pub trait Backend: Send + Sync {
     /// may keep the IR, shared. A back end that has none of its own
     /// gives the interpreter's.
     fn scan(&self, ir: &Arc<LexIr>, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
+        if let Err(why) = ir.verify() {
+            return Err(Declined(format!("invalid lexer IR: {why}")));
+        }
+        if ignored.len() < ir.kinds() {
+            return Err(Declined("ignored mask shorter than lexer kind count".to_string()));
+        }
         Ok(Arc::new(crate::ir::Interpreted { ir: (**ir).clone(), ignored: ignored.into() }))
     }
 }

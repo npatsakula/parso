@@ -1043,6 +1043,36 @@ impl<'a, H: Headers> Cursor<'a, H> {
         self.max_depth = max;
     }
 
+    /// Returns the whole underlying input slice.
+    #[inline]
+    pub fn whole(&self) -> &'a [u8] {
+        self.whole
+    }
+
+    /// Creates a lightweight cursor over `whole[..end]` starting at `start`
+    /// with empty frame/limit stacks and `max_depth`.
+    #[inline]
+    pub fn slice_at(headers: &'a H, whole: &'a [u8], start: usize, end: usize, max_depth: usize) -> Self {
+        let clamped_end = end.min(whole.len());
+        let clamped_start = start.min(clamped_end);
+        let slice = &whole[..clamped_end];
+        Cursor {
+            headers,
+            input: slice,
+            whole: slice,
+            limits: Vec::new(),
+            pos: clamped_start,
+            owed: u64::MAX,
+            opened: 0,
+            frames: Vec::new(),
+            ends: 0,
+            header: 0,
+            count: 0,
+            max_depth,
+            failed: false,
+        }
+    }
+
     /// How many containers are open.
     pub fn depth(&self) -> usize {
         self.frames.len()
@@ -1099,7 +1129,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
         debug_assert!(self.ends == 0, "the token filled a container that counts");
         let bytes = self.count as usize;
         let start = self.pos - bytes - self.header;
-        if self.frames.len() == self.max_depth {
+        if self.frames.len() >= self.max_depth {
             return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
         }
         self.frames.push((self.owed, self.opened));
@@ -1212,7 +1242,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 if n > left {
                     return Err(self.short(start, n - left, false));
                 }
-                if self.frames.len() == self.max_depth {
+                if self.frames.len() >= self.max_depth {
                     return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
                 }
                 self.count = n;
@@ -1229,7 +1259,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 self.count = n;
                 if n == 0 {
                     self.no_items(then, start)?;
-                } else if self.frames.len() == self.max_depth {
+                } else if self.frames.len() >= self.max_depth {
                     return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
                 } else {
                     self.frames.push((self.owed, self.opened));
@@ -1246,7 +1276,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     fn no_items(&mut self, then: Then, start: usize) -> Result<(), CountedError> {
         match then {
             Then::OPEN => {
-                if self.frames.len() == self.max_depth {
+                if self.frames.len() >= self.max_depth {
                     return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
                 }
                 self.frames.push((self.owed, self.opened));
@@ -1395,7 +1425,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                     ends = 1;
                 } else {
                     let depth = self.frames.len();
-                    if counted > left || depth == self.frames.capacity() || depth == self.max_depth {
+                    if counted > left || depth == self.frames.capacity() || depth >= self.max_depth {
                         return None;
                     }
                     self.frames.push((self.owed, self.opened));
@@ -1592,14 +1622,56 @@ pub struct Ahead<'i, H> {
     input: &'i [u8],
     cursor: Cursor<'i, H>,
     ahead: Token,
+    depth_before: u32,
     failed: Option<CountedError>,
 }
 
 impl<'i, H: Headers> Ahead<'i, H> {
     pub fn new(headers: &'i H, input: &'i [u8]) -> Self {
         let cursor = Cursor::new(headers, input, CountedLexer::DEFAULT_MAX_DEPTH);
-        let mut ahead = Ahead { input, cursor, ahead: Token::none(0), failed: None };
+        let mut ahead = Ahead { input, cursor, ahead: Token::none(0), depth_before: 0, failed: None };
         if input.len() > PLACE.min(u32::MAX as usize) {
+            ahead.failed = Some(CountedError::TooLong);
+        } else {
+            ahead.bump_any();
+        }
+        ahead
+    }
+
+    /// Depth before the token currently sitting in `self.ahead`.
+    #[inline]
+    pub fn depth_before(&self) -> usize {
+        self.depth_before as usize
+    }
+
+    /// Lightweight base snapshot holding the whole input slice with empty
+    /// frame/limit stacks.
+    #[inline]
+    pub fn base_snapshot(&self) -> Self {
+        let cursor = Cursor::slice_at(self.cursor.headers, self.cursor.whole, 0, 0, self.cursor.max_depth);
+        Ahead {
+            input: self.cursor.whole,
+            cursor,
+            ahead: Token::none(0),
+            depth_before: 0,
+            failed: None,
+        }
+    }
+
+    /// Creates a lightweight zero-frame `Ahead` over `self.input[start..end]`,
+    /// preserving exact byte offsets relative to `self.input`.
+    #[inline]
+    pub fn slice_at(&self, start: usize, end: usize, max_depth: usize) -> Self {
+        let whole = self.input;
+        let cursor = Cursor::slice_at(self.cursor.headers, whole, start, end, max_depth);
+        let mut ahead = Ahead {
+            input: whole,
+            cursor,
+            ahead: Token::none(start.min(end.min(whole.len()))),
+            depth_before: 0,
+            failed: None,
+        };
+        if end.min(whole.len()) > PLACE.min(u32::MAX as usize) {
             ahead.failed = Some(CountedError::TooLong);
         } else {
             ahead.bump_any();
@@ -1652,6 +1724,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
     /// [`Cursor::next_plain`] leaves, and for the end and every error.
     #[inline(never)]
     fn bump_any(&mut self) {
+        self.depth_before = self.cursor.depth() as u32;
         // The end of bytes entered is no token, and no error.
         if self.cursor.at_entered_end() {
             self.ahead = Token::none(self.cursor.pos());
@@ -1758,6 +1831,7 @@ impl<'i, H: Headers> Ahead<'i, H> {
     /// last: after an entering and a leaving.
     #[inline]
     fn bump_past(&mut self) {
+        self.depth_before = self.cursor.depth() as u32;
         match self.cursor.next_plain() {
             Some(span) => self.ahead = self.lexed(span),
             None => self.bump_any(),
@@ -1816,8 +1890,12 @@ impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
     /// In place for the tokens there are most of, by one call for the rest.
     #[inline]
     fn bump(&mut self) {
+        let before = self.cursor.depth() as u32;
         match self.cursor.next_plain() {
-            Some(span) => self.ahead = self.lexed(span),
+            Some(span) => {
+                self.depth_before = before;
+                self.ahead = self.lexed(span);
+            }
             None if self.ahead.kind == TK_END => {}
             None => self.bump_any(),
         }
@@ -1986,6 +2064,83 @@ mod tests {
         ));
         let mut walk = Walk::new(lexer);
         assert_eq!(walk.walk(b""), Ok(crate::stream::Prefix::Needed(1)));
+    }
+
+    #[test]
+    fn set_max_depth_below_current_depth_refuses_nesting() {
+        let lexer = CountedLexer::new(
+            1,
+            vec![
+                Form { kind: 0, header: Re::sym(b'['), then: Then::OPEN },
+                Form { kind: 1, header: Re::sym(b']'), then: Then::CLOSE },
+            ],
+        )
+        .unwrap();
+        let mut cur = Cursor::new(&lexer, b"[[[]]]", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some()); // depth 1
+        assert!(cur.next_token().unwrap().is_some()); // depth 2
+        assert_eq!(cur.depth(), 2);
+        cur.set_max_depth(1);
+        assert!(matches!(cur.next_token(), Err(CountedError::TooDeep { limit: 1, .. })));
+    }
+
+    #[test]
+    fn extent_overrun_vs_truncated_at_whole_end() {
+        let lexer = CountedLexer::new(
+            3,
+            vec![
+                Form { kind: 0, header: Re::sym(b'E').concat(Re::set(0..=9)), then: Then::extent(Count::field(1)) },
+                Form { kind: 1, header: Re::sym(b'B').concat(Re::set(0..=9)), then: Then::Bytes(Count::field(1)) },
+                Form { kind: 2, header: Re::sym(b'['), then: Then::OPEN },
+                Form { kind: 3, header: Re::sym(b']'), then: Then::CLOSE },
+            ],
+        )
+        .unwrap();
+        let engine = lexer.compile().unwrap();
+
+        // Extent ends at exact `whole.len()`: truncated stream errors (`TruncatedBytes` / `Unclosed`).
+        let mut cur = Cursor::new(&lexer, b"E\x02B\x05", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::TruncatedBytes { offset: 2, missing: 5 }));
+        let mut cur = Cursor::new(&engine, b"E\x02B\x05", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::TruncatedBytes { offset: 2, missing: 5 }));
+
+        let mut cur = Cursor::new(&lexer, b"E\x01[", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::Unclosed { offset: 2 }));
+        let mut cur = Cursor::new(&engine, b"E\x01[", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::Unclosed { offset: 2 }));
+
+        // Extent ends strictly before `whole.len()`: container overrun (`Overrun`).
+        let mut cur = Cursor::new(&lexer, b"E\x02B\x05Z", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::Overrun { offset: 2 }));
+        let mut cur = Cursor::new(&engine, b"E\x02B\x05Z", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::Overrun { offset: 2 }));
+
+        let mut cur = Cursor::new(&lexer, b"E\x01[Z", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::Overrun { offset: 2 }));
+        let mut cur = Cursor::new(&engine, b"E\x01[Z", CountedLexer::DEFAULT_MAX_DEPTH);
+        assert!(cur.next_token().unwrap().is_some());
+        assert!(cur.next_token().unwrap().is_some());
+        assert_eq!(cur.next_token(), Err(CountedError::Overrun { offset: 2 }));
+
+        // Invalid byte inside an extent stays `Stuck` in both engines either way.
+        for input in [&b"E\x01\xff"[..], &b"E\x01\xffZ"[..]] {
+            let mut cur = Cursor::new(&lexer, input, CountedLexer::DEFAULT_MAX_DEPTH);
+            assert!(cur.next_token().unwrap().is_some());
+            assert!(matches!(cur.next_token(), Err(CountedError::Stuck(_))));
+            let mut cur = Cursor::new(&engine, input, CountedLexer::DEFAULT_MAX_DEPTH);
+            assert!(cur.next_token().unwrap().is_some());
+            assert!(matches!(cur.next_token(), Err(CountedError::Stuck(_))));
+        }
     }
 }
 

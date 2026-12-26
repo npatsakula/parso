@@ -171,3 +171,82 @@ fn failed_memo_matches_unmemoized_walk() {
     }
     assert_eq!(best, walk_ref(from1));
 }
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn mode_stack_tracks_depth_and_pop_underflow() {
+    let mut stack = crate::modes::ModeStack::new();
+    let mut model = [0usize; 6];
+    let mut sp = 0usize;
+    assert_eq!(stack.current(), 0);
+    assert_eq!(stack.depth(), 0);
+
+    for _ in 0..5 {
+        let kind: u8 = kani::any();
+        let target: usize = kani::any();
+        kani::assume(target < 4);
+        let tr = match kind % 4 {
+            0 => Transition::Stay,
+            1 => Transition::Goto(target),
+            2 => Transition::Push(target),
+            _ => Transition::Pop,
+        };
+        let res = stack.apply(tr);
+        match tr {
+            Transition::Stay => {
+                assert!(res.is_ok());
+            }
+            Transition::Goto(m) => {
+                assert!(res.is_ok());
+                model[sp] = m;
+            }
+            Transition::Push(m) => {
+                assert!(res.is_ok());
+                sp += 1;
+                model[sp] = m;
+            }
+            Transition::Pop => {
+                if sp == 0 {
+                    assert!(res.is_err());
+                } else {
+                    assert!(res.is_ok());
+                    sp -= 1;
+                }
+            }
+        }
+        assert_eq!(stack.current(), model[sp]);
+        assert_eq!(stack.depth(), sp);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn shared_kind_mode_ir_flat_and_local_roundtrip() {
+    let k0: u32 = kani::any();
+    let k1: u32 = kani::any();
+    kani::assume(k0 < 8 && k1 < 8 && k0 != k1);
+    let km = [k0, k1];
+    let mode = ModeIr {
+        sep: None,
+        ws: ByteSet::empty(),
+        skips: [false; 256],
+        gap: None,
+        first_kind: 0,
+        kinds: 2,
+        kind_map: Cow::Owned(km.to_vec()),
+        then: Cow::Borrowed(&[Transition::Stay, Transition::Pop]),
+        automaton: Tables::Merged(Automaton {
+            trans: Cow::Borrowed(&[]),
+            accept: Cow::Borrowed(&[]),
+            start: 0,
+            plain: 0,
+            first_final: 0,
+            ways: Cow::Borrowed(&[]),
+        }),
+    };
+    assert_eq!(mode.flat_kind(0), k0 as usize);
+    assert_eq!(mode.flat_kind(1), k1 as usize);
+    assert_eq!(mode.local_kind(k0 as usize), Some(0));
+    assert_eq!(mode.local_kind(k1 as usize), Some(1));
+    assert_eq!(mode.local_kind(9), None);
+}

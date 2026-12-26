@@ -108,6 +108,7 @@ pub struct Lossless<'i, Nd: 'static, Pr: 'static, S = fn(RuleId) -> RuleShape<'s
     kids: Vec<Child>,
     tokens: Vec<TokenData>,
     trivia: Vec<Piece>,
+    trailing_start: u32,
     root: Child,
 }
 
@@ -146,6 +147,7 @@ impl<'i, Nd: 'static, Pr: 'static, S: Shapes<Nd, Pr>> Lossless<'i, Nd, Pr, S> {
         // The tokens, each with the trivia before it.
         let mut tokens = Vec::with_capacity(kinds.len());
         let mut trivia = Vec::new();
+        let mut leading_start = 0u32;
         let mut at = 0u32;
         for (i, (&kind, &(from, to))) in kinds.iter().zip(spans).enumerate() {
             let kind = kind.into();
@@ -157,25 +159,14 @@ impl<'i, Nd: 'static, Pr: 'static, S: Shapes<Nd, Pr>> Lossless<'i, Nd, Pr, S> {
             }
             at = to;
             match role(i, kind) {
-                Role::Token => tokens.push(TokenData { kind, span: Span::new(from, to), parent: NONE, trivia: 0 }),
+                Role::Token => {
+                    tokens.push(TokenData { kind, span: Span::new(from, to), parent: NONE, trivia: leading_start });
+                    leading_start = trivia.len() as u32;
+                }
                 role => trivia.push(Piece { kind, span: Span::new(from, to), skipped: role == Role::Skipped }),
             }
         }
-        // `trivia` is in order: a token's leading trivia are the pieces
-        // from the first one after the token before it.
-        let mut starts = Vec::with_capacity(tokens.len());
-        {
-            let mut piece = 0usize;
-            for token in &tokens {
-                starts.push(piece as u32);
-                while piece < trivia.len() && trivia[piece].span.start < token.span.start {
-                    piece += 1;
-                }
-            }
-        }
-        for (token, start) in tokens.iter_mut().zip(starts) {
-            token.trivia = start;
-        }
+        let trailing_start = leading_start;
         if (at as usize) < input.len() {
             trivia.push(Piece { kind: Piece::LAYOUT, span: Span::new(at, input.len() as u32), skipped: false });
         }
@@ -242,7 +233,7 @@ impl<'i, Nd: 'static, Pr: 'static, S: Shapes<Nd, Pr>> Lossless<'i, Nd, Pr, S> {
         if owned + loose != tokens.len() {
             return Err(Mismatch("a token in no node"));
         }
-        Ok(Lossless { input, shape, of: PhantomData, nodes, kids, tokens, trivia, root })
+        Ok(Lossless { input, shape, of: PhantomData, nodes, kids, tokens, trivia, trailing_start, root })
     }
 
     /// The input the tree is of.
@@ -322,8 +313,7 @@ impl<'i, Nd: 'static, Pr: 'static, S: Shapes<Nd, Pr>> Lossless<'i, Nd, Pr, S> {
     }
 
     fn trailing_start(&self) -> usize {
-        let end = self.tokens.last().map_or(0, |t| t.span.end);
-        self.trivia.partition_point(|p| p.span.start < end)
+        self.trailing_start as usize
     }
 
     /// Where `element` stands, its first token's start to its last one's

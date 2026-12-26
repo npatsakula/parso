@@ -209,13 +209,14 @@ impl CompiledScan for Compiled {
             // base.
             REFUSED => Err(ModedLexError::Stuck(self.ir.refusal(stack[frame.sp - 1] as usize, input.as_bytes(), frame.pos))),
             POPPED => Err(ModedLexError::PopAtBase { offset: frame.pos }),
-            // The interpreter says it in its own way, or walks what is
-            // far, learning (`FAR`).
-            _ => {
+            BROKEN => panic!("compiled scan hit internal BROKEN invariant"),
+            // The interpreter walks what is far, learning (`FAR`).
+            FAR => {
                 kinds.truncate(kinds_from);
                 spans.truncate(spans_from);
                 return self.interpreter.scan(input, kinds, spans);
             }
+            other => panic!("compiled scan returned unexpected status code {other}"),
         };
         if self.checked {
             let (mut their_kinds, mut their_spans) = (Vec::new(), Vec::new());
@@ -313,6 +314,7 @@ struct Gen<'a, 'f> {
     ir: &'a LexIr,
     ignored: &'a [bool],
     any_ignored: bool,
+    has_stack: bool,
     threaded: bool,
     pop_target: Vec<Option<usize>>,
     pool: Pool,
@@ -637,7 +639,7 @@ impl<'a> Gen<'a, '_> {
     /// lexed again by the next call.
     fn token(&mut self, m: usize, kind: usize, c: Option<Value>) {
         let flat = self.ir.mode(m).flat_kind(kind);
-        let then = if self.ir.modes() == 1 { Transition::Stay } else { self.ir.mode(m).then(kind) };
+        let then = if !self.has_stack { Transition::Stay } else { self.ir.then_in(m, flat) };
         let past = self.b.use_var(self.i);
         let end = match c {
             Some(_) => self.b.ins().iadd_imm_s(past, -1),
@@ -1325,25 +1327,32 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             })
             .collect();
         let any_ignored = ignored.iter().any(|&b| b);
+        let has_stack = ir.modes() > 1
+            || (0..ir.modes()).any(|m| {
+                let mode = ir.mode(m);
+                (0..mode.kinds()).any(|local| ir.then_in(m, mode.flat_kind(local)) != Transition::Stay)
+            });
         let mut return_modes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ir.modes()];
         if ir.modes() > 0 {
             return_modes[0].insert(usize::MAX);
         }
         for src in 0..ir.modes() {
-            for local in 0..ir.mode(src).kinds() {
-                if let Transition::Push(dst) = ir.mode(src).then(local) {
+            let mode = ir.mode(src);
+            for local in 0..mode.kinds() {
+                if let Transition::Push(dst) = ir.then_in(src, mode.flat_kind(local)) {
                     return_modes[dst].insert(src);
                 }
             }
         }
-        if ir.modes() > 1 {
+        if has_stack {
             let mut changed = true;
             while changed {
                 changed = false;
                 for src in 0..ir.modes() {
                     let callers: Vec<usize> = return_modes[src].iter().copied().collect();
-                    for local in 0..ir.mode(src).kinds() {
-                        if let Transition::Goto(dst) = ir.mode(src).then(local) {
+                    let mode = ir.mode(src);
+                    for local in 0..mode.kinds() {
+                        if let Transition::Goto(dst) = ir.then_in(src, mode.flat_kind(local)) {
                             for &c in &callers {
                                 if return_modes[dst].insert(c) {
                                     changed = true;
@@ -1370,6 +1379,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             ir,
             ignored,
             any_ignored,
+            has_stack,
             threaded: ir.kinds() <= THREADED,
             pop_target,
             pool,
@@ -1408,7 +1418,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         // `resume`: the mode on top of the stack, read inside the stack
         // and gone to if it is a mode.
         g.b.switch_to_block(resume);
-        if ir.modes() == 1 {
+        if !has_stack {
             g.b.ins().jump(g.modes[0].top, &[]);
         } else {
             let (ok, sp) = (g.b.create_block(), g.b.use_var(sp_var));
@@ -1435,7 +1445,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
                 let value = g.b.use_var(var);
                 g.b.ins().store(flags, value, frame, field);
             }
-            if ir.modes() > 1 {
+            if has_stack {
                 let value = g.b.use_var(sp_var);
                 g.b.ins().store(flags, value, frame, SP);
             }

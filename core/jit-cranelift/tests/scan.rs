@@ -446,3 +446,146 @@ fn empty_apart_mode_declines_input_without_panicking() {
     assert!(scanned_alike(&scans, ""));
     assert!(!scanned_alike(&scans, "a"));
 }
+
+#[test]
+fn shared_mode_tokens_and_single_mode_stack_match_interpreter() {
+    use parso_core::ir::LexIr;
+    use parso_core::modes::{Mode, ModeToken, ModedLexer, Transition};
+    use parso_core::re::Re;
+    use std::sync::Arc;
+
+    // Flat kinds: 0 = '(', 1 = ')', 2 = 'a' (shared across modes), 3 = '#' (ignored shared)
+    let m0 = Mode {
+        ws: Some((' ', Re::sym(' '))),
+        tokens: vec![
+            ModeToken { re: Re::sym('('), then: Transition::Push(1) },
+            ModeToken { re: Re::sym('a'), then: Transition::Stay },
+            ModeToken { re: Re::sym('#'), then: Transition::Stay },
+        ],
+    };
+    let m1 = Mode {
+        ws: Some((' ', Re::sym(' '))),
+        tokens: vec![
+            ModeToken { re: Re::sym(')'), then: Transition::Pop },
+            ModeToken { re: Re::sym('a'), then: Transition::Stay },
+            ModeToken { re: Re::sym('#'), then: Transition::Stay },
+        ],
+    };
+    let moded = ModedLexer::with_kinds(vec![m0, m1], vec![vec![0, 2, 3], vec![1, 2, 3]], 4).unwrap();
+    let ir = Arc::new(LexIr::of_modes(&moded).unwrap());
+    ir.verify().unwrap();
+    let ignored = [false, false, false, true];
+    let back = [
+        (parso_core::ir_walk::Interp.scan(&ir, &ignored).unwrap()),
+        (parso_jit_cranelift::Cranelift::new().scan(&ir, &ignored).unwrap()),
+        (parso_jit_cranelift::Cranelift::checked().scan(&ir, &ignored).unwrap()),
+    ];
+    for input in ["", "a #", "(a #)", "(a) a #", "(a", "a)"] {
+        let mut ref_k = Vec::new();
+        let mut ref_s = Vec::new();
+        let want = back[0].scan(input, &mut ref_k, &mut ref_s);
+        for compiled in &back[1..] {
+            let mut got_k = Vec::new();
+            let mut got_s = Vec::new();
+            let got = compiled.scan(input, &mut got_k, &mut got_s);
+            assert_eq!(got, want, "input {input:?}");
+            if want.is_ok() {
+                assert_eq!(got_k, ref_k, "kinds {input:?}");
+                assert_eq!(got_s, ref_s, "spans {input:?}");
+            }
+        }
+    }
+
+    // 1-mode lexer with self Push(0)/Pop transitions.
+    let single = ModedLexer::new(vec![Mode {
+        ws: Some((' ', Re::sym(' '))),
+        tokens: vec![
+            ModeToken { re: Re::sym('('), then: Transition::Push(0) },
+            ModeToken { re: Re::sym(')'), then: Transition::Pop },
+            ModeToken { re: Re::sym('a'), then: Transition::Stay },
+        ],
+    }])
+    .unwrap();
+    let sir = Arc::new(LexIr::of_modes(&single).unwrap());
+    sir.verify().unwrap();
+    let s_ign = [false, false, false];
+    let sback = [
+        parso_core::ir_walk::Interp.scan(&sir, &s_ign).unwrap(),
+        parso_jit_cranelift::Cranelift::new().scan(&sir, &s_ign).unwrap(),
+        parso_jit_cranelift::Cranelift::checked().scan(&sir, &s_ign).unwrap(),
+    ];
+    for input in ["", "a", "(a)", "((a))", "(a", ")"] {
+        let mut ref_k = Vec::new();
+        let mut ref_s = Vec::new();
+        let want = sback[0].scan(input, &mut ref_k, &mut ref_s);
+        for compiled in &sback[1..] {
+            let mut got_k = Vec::new();
+            let mut got_s = Vec::new();
+            let got = compiled.scan(input, &mut got_k, &mut got_s);
+            assert_eq!(got, want, "single-mode input {input:?}");
+            if want.is_ok() {
+                assert_eq!(got_k, ref_k, "single-mode kinds {input:?}");
+                assert_eq!(got_s, ref_s, "single-mode spans {input:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn baked_multimode_ir_with_empty_mode_then_matches_interpreter() {
+    use parso_core::ir::{Alphabet, Tables, baked};
+    use parso_core::lex::ByteSet;
+    use parso_core::modes::Transition;
+    use std::sync::Arc;
+
+    // Mode 0: '(' -> kind 0 (Push 1); Mode 1: ')' -> kind 1 (Pop)
+    let mut t0 = vec![0u16; 3 * 256];
+    t0[256 + b'(' as usize] = 2;
+    let mut t1 = vec![0u16; 3 * 256];
+    t1[256 + b')' as usize] = 2;
+    let ir = Arc::new(baked::ir(
+        Alphabet::Utf8,
+        vec![
+            baked::mode(
+                None,
+                ByteSet::empty(),
+                None,
+                0,
+                1,
+                Tables::Merged(baked::automaton(t0.leak(), vec![0u16, 0, 1].leak(), 1, 1, 2, &[])),
+            ),
+            baked::mode(
+                None,
+                ByteSet::empty(),
+                None,
+                1,
+                1,
+                Tables::Merged(baked::automaton(t1.leak(), vec![0u16, 0, 1].leak(), 1, 1, 2, &[])),
+            ),
+        ]
+        .leak(),
+        vec![Transition::Push(1), Transition::Pop].leak(),
+    ));
+    ir.verify().unwrap();
+    let ignored = [false, false];
+    let back = [
+        parso_core::ir_walk::Interp.scan(&ir, &ignored).unwrap(),
+        parso_jit_cranelift::Cranelift::new().scan(&ir, &ignored).unwrap(),
+        parso_jit_cranelift::Cranelift::checked().scan(&ir, &ignored).unwrap(),
+    ];
+    for input in ["", "()", "(", ")"] {
+        let mut ref_k = Vec::new();
+        let mut ref_s = Vec::new();
+        let want = back[0].scan(input, &mut ref_k, &mut ref_s);
+        for compiled in &back[1..] {
+            let mut got_k = Vec::new();
+            let mut got_s = Vec::new();
+            let got = compiled.scan(input, &mut got_k, &mut got_s);
+            assert_eq!(got, want, "baked input {input:?}");
+            if want.is_ok() {
+                assert_eq!(got_k, ref_k, "baked kinds {input:?}");
+                assert_eq!(got_s, ref_s, "baked spans {input:?}");
+            }
+        }
+    }
+}

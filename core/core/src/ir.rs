@@ -2062,6 +2062,16 @@ impl LexIr {
         }
     }
 
+    #[inline]
+    fn then_local(&self, mode: usize, local: usize, flat: usize) -> Transition {
+        let m = &self.modes[mode];
+        if !m.then.is_empty() {
+            m.then[local]
+        } else {
+            self.then.get(flat).copied().unwrap_or(Transition::Stay)
+        }
+    }
+
     /// Of all the modes: the states, and of them the ones with a way and
     /// the final ones.
     pub fn census(&self) -> [usize; 3] {
@@ -2107,6 +2117,17 @@ impl LexIr {
                 if !mode.then.is_empty() && mode.then.len() != mode.kinds as usize {
                     return Err(format!("mode {at}: transitions length does not match mode kinds"));
                 }
+                if !mode.then.is_empty() {
+                    let base = mode.first_kind as usize;
+                    if base.checked_add(mode.kinds as usize).is_none_or(|end| end > self.then.len()) {
+                        return Err(format!("mode {at}: transitions fall outside table"));
+                    }
+                    for local in 0..mode.kinds as usize {
+                        if mode.then[local] != self.then[base + local] {
+                            return Err(format!("mode {at}: transition mismatch at local kind {local}"));
+                        }
+                    }
+                }
             }
             if let Some(then) = mode.then.iter().find(|then| matches!(then, Transition::Push(m) | Transition::Goto(m) if *m >= self.modes.len())) {
                 return Err(format!("mode {at}: {then:?} is to no mode"));
@@ -2148,9 +2169,14 @@ impl LexIr {
     /// `whole` is [`Automaton::token`]'s: the bytes are whole characters.
     #[inline(always)]
     fn lex(&self, bytes: &[u8], whole: bool, mut sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
-        // A lexer of one mode has no stack to keep.
+        // A lexer of one mode with no kind remap and no stack transitions has no stack to keep.
         let mut failed = Failed::default();
-        if let [mode] = &*self.modes {
+        if let [mode] = &*self.modes
+            && mode.kind_map.is_empty()
+            && mode.first_kind == 0
+            && mode.then.iter().all(|t| matches!(t, Transition::Stay | Transition::Goto(0)))
+            && self.then.iter().all(|t| matches!(t, Transition::Stay | Transition::Goto(0)))
+        {
             let mut pos = 0;
             loop {
                 pos = mode.skip_with(bytes, pos, whole);
@@ -2177,7 +2203,7 @@ impl LexIr {
                 return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
             };
             let kind = mode.flat_kind(local);
-            stack.apply(mode.then(local)).map_err(|_| ModedLexError::PopAtBase { offset: pos })?;
+            stack.apply(self.then_local(m, local, kind)).map_err(|_| ModedLexError::PopAtBase { offset: pos })?;
             sink(kind, pos, end);
             pos = end;
         }
@@ -2201,7 +2227,7 @@ impl LexIr {
     ) -> Result<Option<Spanned>, ModedLexError> {
         let m = stack.current();
         let mode = &self.modes[m];
-        let whole = self.alphabet == Alphabet::Utf8;
+        let whole = self.alphabet == Alphabet::Raw;
         if *pos >= bytes.len() {
             return Ok(None);
         }
@@ -2214,7 +2240,7 @@ impl LexIr {
             return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, start)));
         };
         let kind = mode.flat_kind(local);
-        stack.apply(mode.then(local)).map_err(|_| ModedLexError::PopAtBase { offset: start })?;
+        stack.apply(self.then_local(m, local, kind)).map_err(|_| ModedLexError::PopAtBase { offset: start })?;
         *pos = end;
         Ok(Some(Spanned { kind, start, len: end - start }))
     }
@@ -2258,7 +2284,7 @@ impl LexIr {
         match mode.automaton.walk(bytes, start, whole, Some((failed, 0))) {
             (_, Some((kind, end))) => {
                 *pos = end;
-                Ok(Some(Spanned { kind, start, len: end - start }))
+                Ok(Some(Spanned { kind: mode.flat_kind(kind), start, len: end - start }))
             }
             _ => Err(mode.automaton.stuck(bytes, start)),
         }
@@ -2274,16 +2300,16 @@ impl LexIr {
         }
         let mode = &self.modes[0];
         match mode.automaton.walk(bytes, at, self.alphabet == Alphabet::Raw, failed.map(|failed| (failed, 0))) {
-            (_, Some((kind, end))) => Ok(Some((kind, end - at))),
+            (_, Some((kind, end))) => Ok(Some((mode.flat_kind(kind), end - at))),
             _ => Err(mode.automaton.stuck(bytes, at)),
         }
     }
 
 
     /// (docs/streaming.md), in `mode`, which is the caller's to keep:
-    /// on [`Step::Token`] it applies [`LexIr::then`] of the kind to its
-    /// own stack, and at [`Step::Done`] sees that the stack is at its
-    /// base. `base` is where in the stream `chunk` starts, `pos` where
+    /// on [`Step::Token`] it applies [`LexIr::then_in`] of the current
+    /// mode and kind to its own stack, and at [`Step::Done`] sees that
+    /// the stack is at its base. `base` is where in the stream `chunk` starts, `pos` where
     /// the lexer is, inside the chunk, and `last` that nothing comes
     /// after the chunk.
     ///
@@ -2380,7 +2406,8 @@ impl LexIr {
         let mut stack = ModeStack::new();
         let mut out = Vec::new();
         for (index, (kind, text)) in tokens.iter().enumerate() {
-            let mode = &self.modes[stack.current()];
+            let m = stack.current();
+            let mode = &self.modes[m];
             let local = mode.local_kind(*kind)?;
             if mode.automaton.kind_of(text) != Some(local) {
                 return None;
@@ -2391,7 +2418,7 @@ impl LexIr {
                 out.extend_from_slice(sep);
             }
             out.extend_from_slice(text);
-            stack.apply(mode.then(local)).ok()?;
+            stack.apply(self.then_local(m, local, *kind)).ok()?;
         }
         if stack.depth() != 0 {
             return None;
@@ -2452,11 +2479,19 @@ impl LexIr {
                 }
                 .unwrap();
             }
-            let finals: Vec<String> = (a.first_final as usize..a.states()).map(|s| (mode.first_kind + a.accept[s] as u32 - 1).to_string()).collect();
+            let finals: Vec<String> = (a.first_final as usize..a.states()).map(|s| mode.flat_kind(a.accept[s] as usize - 1).to_string()).collect();
             writeln!(out, "  final, of kinds: {}", finals.join(" ")).unwrap();
         }
-        for (kind, then) in self.then.iter().enumerate().filter(|(_, then)| **then != Transition::Stay) {
-            writeln!(out, "kind {kind}: {then:?}").unwrap();
+        if self.then.is_empty() {
+            for (at, mode) in self.modes.iter().enumerate() {
+                for (local, then) in mode.then.iter().enumerate().filter(|(_, then)| **then != Transition::Stay) {
+                    writeln!(out, "mode {at}, kind {}: {then:?}", mode.flat_kind(local)).unwrap();
+                }
+            }
+        } else {
+            for (kind, then) in self.then.iter().enumerate().filter(|(_, then)| **then != Transition::Stay) {
+                writeln!(out, "kind {kind}: {then:?}").unwrap();
+            }
         }
         out
     }
@@ -3149,5 +3184,57 @@ mod tests {
         assert_eq!(ir.spans("#ok\nab").unwrap().len(), 1);
         assert!(ir.spans_bytes(b"#\xff\nab").is_err());
         assert!(ir.spans_bytes(b"#\xc3").is_err());
+    }
+
+    #[test]
+    fn next_moded_span_rejects_invalid_utf8_bytes() {
+        let mut trans = vec![0u16; 5 * 256];
+        trans[256 + b'a' as usize] = 4;
+        for b in 0u8..0x80 {
+            trans[4 * 256 + b as usize] = 4;
+        }
+        for b in 0xC2u8..=0xDF {
+            trans[4 * 256 + b as usize] = 2;
+        }
+        for b in 0xE0u8..=0xEF {
+            trans[4 * 256 + b as usize] = 3;
+        }
+        for b in 0x80u8..=0xBF {
+            trans[2 * 256 + b as usize] = 4;
+            trans[3 * 256 + b as usize] = 2;
+        }
+        let raw_ir = baked::ir(
+            Alphabet::Utf8,
+            vec![baked::mode(
+                None,
+                ByteSet::empty(),
+                None,
+                0,
+                1,
+                Tables::Merged(baked::automaton(
+                    trans.leak(),
+                    vec![0u16, 0, 0, 0, 1].leak(),
+                    1,
+                    3,
+                    5,
+                    vec![Way::Needles { needles: [0; 3], n: 0, below: 0, high: true }].leak(),
+                )),
+            )]
+            .leak(),
+            vec![Transition::Stay].leak(),
+        );
+        let mut pos = 0;
+        let mut stack = ModeStack::new();
+        let mut failed = Failed::default();
+        assert_eq!(raw_ir.next_moded_span(b"a\xff", &mut pos, &mut stack, &mut failed), Ok(Some(Spanned { kind: 0, start: 0, len: 1 })));
+        assert!(raw_ir.next_moded_span(b"a\xff", &mut pos, &mut stack, &mut failed).is_err());
+        pos = 0;
+        failed = Failed::default();
+        assert_eq!(raw_ir.next_moded_span(b"a\xc3", &mut pos, &mut stack, &mut failed), Ok(Some(Spanned { kind: 0, start: 0, len: 1 })));
+        assert!(raw_ir.next_moded_span(b"a\xc3", &mut pos, &mut stack, &mut failed).is_err());
+        // Mid-codepoint offset on valid UTF-8 must also fail rather than skip via Search::Every.
+        pos = 2;
+        failed = Failed::default();
+        assert!(raw_ir.next_moded_span("a\u{00e9}".as_bytes(), &mut pos, &mut stack, &mut failed).is_err());
     }
 }

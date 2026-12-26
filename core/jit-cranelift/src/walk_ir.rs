@@ -1520,7 +1520,8 @@ impl EmitCx<'_> {
                         i += 1;
                         continue;
                     }
-                    let collect_tail_changes_const = if matches!(caller_follow, ActiveFollow::Const(_)) {
+                    let callee_f = self.eval_follow(follow, caller_follow);
+                    let collect_tail_changes_const = if matches!(callee_f, ActiveFollow::Const(_)) {
                         self.nt_tail_rules[nt as usize].iter().any(|&tr| {
                             let trp = &self.ir.rules[tr as usize];
                             let tops = &self.ir.ops[trp.ops_start as usize..trp.ops_start as usize + trp.ops_len as usize];
@@ -1540,7 +1541,6 @@ impl EmitCx<'_> {
                         && !collect_tail_changes_const
                     {
                         self.inline_budget -= ops_cost;
-                        let callee_f = self.eval_follow(follow, caller_follow);
                         let cl_entry = b.create_block();
                         let after = b.create_block();
                         b.ins().jump(cl_entry, &[]);
@@ -2078,6 +2078,9 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
     if total_sw_table > (1 << 20) {
         return Err("subwalk jump tables exceed structured JIT budget".to_string());
     }
+    if ir.nts.len().saturating_mul(num_kinds.saturating_add(1)) > (1 << 20) {
+        return Err("predictive jump tables exceed structured JIT budget".to_string());
+    }
 
     let mut kinds_for_col: Vec<Vec<usize>> = vec![Vec::new(); eof_col];
     for (k, &c) in col_of.iter().enumerate() {
@@ -2450,6 +2453,38 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             cx.emit_lr_subwalk(&mut b, sw_id, &ir.subwalks[sw_id], ir.subwalk_metas[sw_id], &silent);
         }
 
+        // Validate every PushFrame shares its owner NT with frame_owner_nt(ir, fid).
+        for r in 1..ir.rules.len() {
+            let rp = &ir.rules[r];
+            let lhs = rp.lhs;
+            let ops = &ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
+            for op in ops {
+                if let Op::PushFrame { frame_id, .. } = *op {
+                    let owner = frame_owner_nt(ir, frame_id as usize);
+                    if owner != lhs {
+                        return Err(format!(
+                            "frame {frame_id} pushed from NT {lhs} but owned by NT {owner}"
+                        ));
+                    }
+                }
+            }
+        }
+        for fid in 0..ir.frames.len() {
+            let owner = frame_owner_nt(ir, fid);
+            let fp = &ir.frames[fid];
+            let ops = &ir.resume_ops
+                [fp.resume_ops_start as usize..fp.resume_ops_start as usize + fp.resume_ops_len as usize];
+            for op in ops {
+                if let Op::PushFrame { frame_id, .. } = *op {
+                    let target_owner = frame_owner_nt(ir, frame_id as usize);
+                    if target_owner != owner {
+                        return Err(format!(
+                            "frame {frame_id} pushed from frame {fid} (owner {owner}) but owned by NT {target_owner}"
+                        ));
+                    }
+                }
+            }
+        }
         // Compute exact caller continuation sets per NT (fixed-point over TailJump).
         let mut callers: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); n_nts];
         callers[ir.start as usize].insert(0);
@@ -2557,11 +2592,17 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             }
         }
 
+        // Guard saved register frame size (enable_probestack = false).
+        if cx.saved_vars.len() > 2048 {
+            return Err("saved register frame exceeds structured JIT budget".to_string());
+        }
         // Cold `resume_dispatch`: reload saved variables, re-fetch `la`, jump to `resume_blocks[resume - 1]`.
         b.switch_to_block(resume_dispatch);
         b.set_cold_block(resume_dispatch);
         for (idx, &var) in cx.saved_vars.iter().enumerate() {
-            let v = b.ins().load(types::I64, flags, regs_ptr, (idx * 8) as i32);
+            let off = i32::try_from(idx.saturating_mul(8))
+                .map_err(|_| "saved register offset overflows i32".to_string())?;
+            let v = b.ins().load(types::I64, flags, regs_ptr, off);
             b.def_var(var, v);
         }
         cx.emit_fetch_la(&mut b);
@@ -2613,8 +2654,10 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             b.ins().store(flags, nv, frame, F_NEED);
             b.ins().store(flags, rv, frame, F_RESUME);
             for (idx, &var) in cx.saved_vars.iter().enumerate() {
+                let off = i32::try_from(idx.saturating_mul(8))
+                    .map_err(|_| "saved register offset overflows i32".to_string())?;
                 let v = b.use_var(var);
-                b.ins().store(flags, v, regs_ptr, (idx * 8) as i32);
+                b.ins().store(flags, v, regs_ptr, off);
             }
             let c = b.ins().iconst(types::I64, code);
             b.ins().return_(&[c]);

@@ -294,12 +294,15 @@ impl Guard {
     /// Where the code writes a vector's items from `from`, `written` of
     /// them there already: `room` reserved from `from`, the canaries past.
     pub(crate) fn open<T: Copy>(self, v: &mut Vec<T>, written: usize, room: usize, canary: T) -> *mut T {
+        let from = v.len() - written;
         v.reserve(room - written + self.0);
         let spare = v.spare_capacity_mut();
         for slot in &mut spare[room - written..room - written + self.0] {
             slot.write(canary);
         }
-        spare.as_mut_ptr().cast::<T>().wrapping_sub(written)
+        // SAFETY: `from <= v.len() <= v.capacity()`, so deriving from `v.as_mut_ptr()`
+        // keeps full allocation provenance covering `[from..from + room + self.0]`.
+        unsafe { v.as_mut_ptr().add(from) }
     }
 
     /// The vector as long as the code wrote it, `count` items from

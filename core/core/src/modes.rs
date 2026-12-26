@@ -56,8 +56,9 @@ pub struct Mode<T> {
     pub tokens: Vec<ModeToken<T>>,
 }
 
-/// Why a [`ModedLexer`] could not be constructed. Token indices inside
-/// `error` are flat kinds, counted across all modes.
+/// Why a [`ModedLexer`] could not be constructed. Token indices in `Check`
+/// and `UnknownMode` are declaration-slot indices across modes; indices in
+/// `SharedMismatch` are flat kinds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModedCtorError {
     /// There are no modes; mode 0 is where lexing starts.
@@ -315,6 +316,13 @@ impl<T: Probe> ModedLexer<T> {
             return Err(ModedCtorError::NoModes);
         }
         if mode_kinds.len() != modes.len() {
+            return Err(ModedCtorError::BadKindMap);
+        }
+        if modes.len() > u16::MAX as usize + 1 {
+            return Err(ModedCtorError::BadKindMap);
+        }
+        let total_tokens: usize = modes.iter().map(|m| m.tokens.len()).sum();
+        if num_kinds > total_tokens {
             return Err(ModedCtorError::BadKindMap);
         }
         let mut rules: Vec<Option<Re<T>>> = vec![None; num_kinds];
