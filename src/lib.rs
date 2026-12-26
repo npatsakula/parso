@@ -183,6 +183,7 @@ pub use parso_core::modes;
 pub use parso_core::read;
 pub mod record;
 pub use parso_core::source;
+pub use parso_core::lossless;
 pub use parso_core::span;
 pub use parso_core::span::Span;
 pub use parso_core::stream;

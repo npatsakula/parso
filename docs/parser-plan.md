@@ -368,6 +368,23 @@ What it doesn't do:
   an input that doesn't parse is read twice.
 - A grammar past the direct tier's 2,048 states gets no tree.
 
+### The lossless tree
+
+`parso::lossless::Lossless` is the other tree a tape makes: every token
+in it, the ones no rule names among them, and every byte of the input,
+so `print()` gives the input back byte for byte. It is built from the
+lexer's whole scan and the tape, a node a production as the grammar was
+lowered (the sugar's and the tiers' too, a link no node), with a parent
+for every node and token. The rule for trivia is one and fixed:
+whatever stands between two tokens the rules see (layout, a comment, a
+token `ignore`d) is the leading trivia of the token after it, and what
+is after the last one is the tree's trailing trivia. `sexp()` dumps it
+one node a line for snapshots. Its walks do not recurse.
+
+Nix has it first, `parso_nix::lossless(text)`: over nixpkgs 24.05 all
+34,232 files print back as they were, at 83.3 instructions a byte
+where the typed tree is 73.6 and rnix's lossless tree 267.8.
+
 ### One pass where one token decides
 
 What the fold does for a reduction depends on the rule and on where the

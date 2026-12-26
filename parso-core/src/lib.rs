@@ -24,6 +24,7 @@ pub mod scan;
 pub mod scanner;
 pub mod source;
 pub mod span;
+pub mod lossless;
 pub mod lr;
 pub mod tape;
 pub mod nu;
@@ -40,7 +41,7 @@ pub mod syntax;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{
-        cfg, compat, counted, error, escape, facts, format, gplan, ir, ir_walk, lex, lr, modes, nu, re,
+        cfg, compat, counted, error, escape, facts, format, gplan, ir, ir_walk, lex, lossless, lr, modes, nu, re,
         read, scan, scanner, source, span, stream, syntax, tape,
     };
 }

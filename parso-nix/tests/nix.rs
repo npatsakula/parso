@@ -299,3 +299,30 @@ fn a_refusal_is_drawn_with_its_innermost_rule() {
     assert_eq!((rules.len(), tokens.len(), contexts.len()), (1, 3, 3));
     assert!(contexts[2].whole && !contexts[0].whole);
 }
+
+#[test]
+fn the_lossless_tree_prints_back_what_was_written() {
+    use parso_core::lossless::Element;
+    let text = "# head\n{ a = 1; /* b */ b = [ 1 2 ];\n  c = x: x; } # tail";
+    let tree = parso_nix::lossless(text).unwrap();
+    assert_eq!(tree.print(), text.as_bytes());
+    // Every token in the tree, each with its parent; a comment the
+    // leading trivia of the token after it, the last one the tree's.
+    let mut tokens = 0;
+    tree.walk(|e| {
+        if let Element::Token(t) = e {
+            tokens += 1;
+            assert!(tree.parent(e).is_some(), "token {t}");
+        }
+    });
+    assert_eq!(tokens, tree.tokens());
+    let b = (0..tree.tokens() as u32).find(|&t| tree.token_text(t) == b"b").unwrap();
+    assert!(tree.leading(b).iter().any(|p| &text[p.span.range()] == "/* b */"));
+    // A line comment is the lexer's tokens of it, `#`, its words, its newline.
+    let said = |pieces: &[parso_core::lossless::Piece]| pieces.iter().map(|p| &text[p.span.range()]).collect::<Vec<_>>();
+    assert_eq!(said(tree.trailing()), [" ", "#", " tail"]);
+    assert_eq!(said(tree.leading(0)), ["#", " head", "\n"]);
+    let dump = tree.sexp();
+    assert!(dump.starts_with("(expr"), "{dump}");
+    assert!(parso_nix::lossless("{ a = 1 }").is_err());
+}

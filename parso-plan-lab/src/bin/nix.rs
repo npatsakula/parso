@@ -91,6 +91,23 @@ fn main() {
     }
     println!("{}", ours_alone.len() + theirs_alone.len());
 
+    // The lossless tree of every file both take prints back that file.
+    {
+        let (mut round, mut differ) = (0usize, 0usize);
+        for text in &both {
+            match parso_nix::lossless(text) {
+                Ok(tree) if tree.print() == text.as_bytes() => round += 1,
+                other => {
+                    differ += 1;
+                    if differ <= shown {
+                        eprintln!("  lossless differs: {:?}: {:?}", other.err(), text.chars().take(60).collect::<String>());
+                    }
+                }
+            }
+        }
+        eprintln!("lossless: {round} print back byte for byte, {differ} do not");
+    }
+
     let damage: usize = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
     if damage > 0 {
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
@@ -187,6 +204,11 @@ fn main() {
     row("tree", size, passes, || {
         for text in &both {
             black_box(parso_nix::parse(black_box(text)).unwrap());
+        }
+    });
+    row("lossless", size, passes, || {
+        for text in &both {
+            black_box(parso_nix::lossless(black_box(text)).unwrap());
         }
     });
     row("rnix", size, passes, || {

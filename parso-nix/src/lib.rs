@@ -50,7 +50,9 @@
 //! - A tree nests no deeper than 2,048, counting every rule on the way
 //!   down: it is dropped and printed that deep, and past that a parse is
 //!   refused, `nested too deep`.
-//! - Comments and layout are not kept.
+//! - Comments and layout are not in the typed tree; [`lossless`] gives
+//!   the tree with every token, comment and space, which prints back to
+//!   the input byte for byte.
 #![forbid(unsafe_code)]
 
 pub mod grammar;
@@ -65,3 +67,35 @@ pub mod syntax {
 
 pub use parso_core::error::{Error, ErrorKind};
 pub use syntax::{parse, Expr};
+
+/// The lossless tree of a Nix text: a node a production of [`grammar`]
+/// as it was lowered (see [`Node`](grammar::nix::grammar::Node)), every
+/// token in it, each comment and space the leading trivia of the token
+/// after it and what follows the last token the tree's trailing trivia.
+pub type Lossless<'i> = parso_core::lossless::Lossless<'i, grammar::nix::grammar::Node, grammar::nix::grammar::Prod>;
+
+/// Reads `text` into its [`Lossless`] tree; refused as [`parse`] refuses.
+///
+/// ```
+/// let text = "# a set\n{ a = 1; /* one */ b = a; }\n";
+/// let tree = parso_nix::lossless(text).unwrap();
+/// assert_eq!(tree.print(), text.as_bytes());
+/// ```
+pub fn lossless(text: &str) -> Result<Lossless<'_>, Error> {
+    use grammar::nix::{grammar as g, token};
+    let ignored = |kind: u8| [token::K_Hash, token::K_Words, token::K_EndLine, token::K_Block].contains(&kind);
+    let built = (|| {
+        let (scan, open) = token::structural_open(text).ok()?;
+        if open > 1 || (open == 1 && !scan.kinds.last().is_some_and(|k| ignored(*k))) {
+            return None;
+        }
+        let kinds: Vec<u8> = scan.kinds.iter().copied().filter(|k| !ignored(*k)).collect();
+        let mut tape = Vec::new();
+        g::parse_kinds(&kinds, &mut tape).ok()?;
+        parso_core::lossless::Lossless::build(text.as_bytes(), &scan.kinds, &scan.spans, |k| !ignored(k), &tape, g::rule_shape).ok()
+    })();
+    // Refused, the error is said as `parse` says it, the input read again.
+    // Past the typed tree's nesting the lossless one is still built: its
+    // walks do not recurse.
+    built.ok_or_else(|| parse(text).err().unwrap_or_else(|| Error::custom("the lossless tree is not the typed tree's")))
+}
