@@ -24,6 +24,8 @@ if [ ! -x "$F/kani-installer/bin/cargo-kani" ]; then
     CARGO_HOME="$F/cargo-home" CARGO_TARGET_DIR="$F/kani-target" cargo install --locked kani-verifier --version "$KANI_VERSION" --root "$F/kani-installer"
 fi
 export RUSTUP_HOME="$F/rustup-home"
+rustup toolchain install "$VERUS_RUST-$host" --profile minimal
+rustup default "$VERUS_RUST-$host"
 cargo kani setup
 
 case "$(uname -m)-$(uname -s)" in
@@ -41,7 +43,6 @@ if [ ! -x "$home/verus" ]; then
     unzip -q "$F/$archive" -d "$F"
 fi
 
-rustup toolchain install "$VERUS_RUST-$host" --profile minimal
 rustup default "$VERUS_RUST-$host"
 "$home/verus" --version
 cargo kani --version

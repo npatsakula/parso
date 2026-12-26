@@ -35,10 +35,6 @@ jobs:
           jout=$(cargo test --profile test-fast -p parso-json-derive -- --ignored)
           echo "$jout"
           echo "$jout" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed'
-      - name: Run Cranelift JIT tests (Linux x86_64)
-        run: |
-          cargo test --profile test-fast -p parso-jit-cranelift
-          cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
       - name: Check rustdoc with warnings denied
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
       - name: Check macro refusal pins
@@ -47,6 +43,18 @@ jobs:
         run: |
           cargo test --manifest-path tools/refusals/outer/Cargo.toml
           cargo run --manifest-path tools/refusals/outer/Cargo.toml --example dstamp
+
+  jit-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Cranelift JIT tests
+        run: |
+          cargo test --profile test-fast -p parso-jit-cranelift
+          cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
+          cargo test --profile test-fast -p parso --features jit,json --example to_jsonl
 
   jit-macos:
     runs-on: macos-latest
@@ -58,6 +66,7 @@ jobs:
         run: |
           cargo test --profile test-fast -p parso-jit-cranelift
           cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
+          cargo test --profile test-fast -p parso --features jit,json --example to_jsonl
 
   formal:
     runs-on: ubuntu-latest

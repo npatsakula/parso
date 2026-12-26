@@ -51,9 +51,20 @@ fn every_certificate_reads_as_x509_cert_reads_it() {
         let ours: Certificate<'_> = read(bytes).unwrap_or_else(|e| panic!("certificate {n}: {e}"));
         let theirs = x509_cert::Certificate::from_der(bytes).unwrap();
         let (tbs, their_tbs) = (&ours.tbs, theirs.tbs_certificate());
-        // Written back to its bytes, the signed part to theirs.
+        // Written back to its exact bytes, and the signed part to the
+        // exact tbsCertificate TLV sliced from the input.
         assert_eq!(&write(&ours).unwrap(), bytes, "certificate {n}");
-        assert_eq!(ours.tbs_der().unwrap(), their_tbs.to_der().unwrap(), "certificate {n}");
+        let (raw_tbs, _, _): (parso_der::Raw<'_>, parso_der::Raw<'_>, parso_der::Raw<'_>) =
+            read(bytes).unwrap_or_else(|e| panic!("certificate {n} raw: {e}"));
+        assert_eq!(ours.tbs_der().unwrap(), raw_tbs.0, "certificate {n}");
+        // `x509-cert` 0.3.0 rewrites pre-2050 `GeneralizedTime` into
+        // `UTCTime` during decode (`rfc5280_adjust_utc_time`), mutating
+        // `their_tbs.to_der()` on certs like Certum Trusted Network CA 2;
+        // compare `tbs_der` to `their_tbs.to_der()` whenever `x509-cert`
+        // itself round-trips the certificate unchanged.
+        if theirs.to_der().unwrap() == *bytes {
+            assert_eq!(ours.tbs_der().unwrap(), their_tbs.to_der().unwrap(), "certificate {n}");
+        }
         assert_eq!(pem::decode_one(&ours.to_pem().unwrap(), "CERTIFICATE").unwrap(), *bytes);
         assert_eq!(
             ours.to_pem().unwrap(),
@@ -325,4 +336,18 @@ fn regression_key_usage_max_9_bits_and_generic_der_derive() {
     let w = Wrap { inner: 42u32 };
     let bytes = parso_der::write(&w).unwrap();
     assert_eq!(parso_der::read::<Wrap<u32>>(&bytes).unwrap(), w);
+}
+
+#[test]
+fn pre_2050_generalized_time_round_trips_verbatim() {
+    // SEQUENCE { GeneralizedTime "20111006083956Z", GeneralizedTime "20461006083956Z" }
+    let mut der = vec![0x30, 0x22, 0x18, 0x0f];
+    der.extend_from_slice(b"20111006083956Z");
+    der.extend_from_slice(&[0x18, 0x0f]);
+    der.extend_from_slice(b"20461006083956Z");
+
+    let v: parso_der::x509::Validity = read(&der).unwrap();
+    assert!(matches!(v.not_before, Time::Generalized(_)));
+    assert!(matches!(v.not_after, Time::Generalized(_)));
+    assert_eq!(write(&v).unwrap(), der);
 }
