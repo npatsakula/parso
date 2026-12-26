@@ -27,11 +27,13 @@
 pub mod adapt;
 pub mod base64;
 pub mod escape;
+pub mod lang;
 pub mod time;
 mod via;
 
 pub use parso_core::{error, stream};
 
+use crate::lang::Message;
 use std::borrow::Cow;
 
 /// How a struct's fields stand in the input, as a record format's
@@ -262,21 +264,22 @@ impl Keys {
     /// What is wrong with the flattened field `at`, if anything: a
     /// `rest` of its own, which would never see a key (the keys none
     /// takes are the outer struct's), or a key that one of the fields
-    /// before it reads too, which the writer would write twice.
-    pub const fn refused(&self, at: usize) -> Option<&'static str> {
+    /// before it reads too, which the writer would write twice — the
+    /// key named, as a message a const panic says.
+    pub const fn refused(&self, at: usize) -> Option<Message> {
         let (prefix, flat) = self.flat[at];
         if flat.rest {
-            return Some("a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there");
+            return Some(Message::new().text("a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there"));
         }
         let mut f = 0;
         while f < at {
             if self.flat[f].1.takes_all() {
-                return Some("a flattened map before this field takes every key it is offered: flatten the map last");
+                return Some(Message::new().text("a flattened map before this field takes every key it is offered: flatten the map last"));
             }
             f += 1;
         }
         if self.rest && flat.takes_all() {
-            return Some("a flattened map takes every key no field takes, so `rest` would keep none");
+            return Some(Message::new().text("a flattened map takes every key no field takes, so `rest` would keep none"));
         }
         let mut i = 0;
         while i < flat.count() {
@@ -285,7 +288,7 @@ impl Keys {
             let mut j = 0;
             while j < self.own.len() {
                 if same(&key, &push(([""; 16], 0), self.own[j])) {
-                    return Some("a key of this flattened field is read by another field too");
+                    return Some(said(Message::new().text("the key `"), &key).text("` is read by another field too"));
                 }
                 j += 1;
             }
@@ -295,7 +298,7 @@ impl Keys {
                 let mut k = 0;
                 while k < before.count() {
                     if same(&key, &before.key(k, push(([""; 16], 0), before_prefix))) {
-                        return Some("a key of this flattened field is read by another flattened field too");
+                        return Some(said(Message::new().text("the key `"), &key).text("` is read by another flattened field too"));
                     }
                     k += 1;
                 }
@@ -386,6 +389,22 @@ const fn same(a: &Pieces, b: &Pieces) -> bool {
             _ => return false,
         }
     }
+}
+
+/// The key in pieces on a message: an integer key's NUL-and-digits
+/// spelling, which no prefix goes before, as its digits alone.
+const fn said(mut m: Message, key: &Pieces) -> Message {
+    let mut p = 0;
+    while p < key.1 {
+        let bytes = key.0[p].as_bytes();
+        let from = (p == 0 && !bytes.is_empty() && bytes[0] == 0) as usize;
+        m = m.text(match core::str::from_utf8(bytes.split_at(from).1) {
+            Ok(text) => text,
+            Err(_) => "",
+        });
+        p += 1;
+    }
+    m
 }
 
 /// The fields of a derived struct written into a map that is another
@@ -1120,6 +1139,36 @@ mod tests {
         Write::<Lines>::write(&&n, &mut out).unwrap();
         Write::<Lines>::write(&Cow::<u32>::Owned(5), &mut out).unwrap();
         assert_eq!(out, "1\n3\n5\n");
+    }
+
+    /// The keys of a struct with one field `x`, as the record derive
+    /// writes them, and of one that flattens it.
+    const INNER: Keys = Keys { own: &["x"], flat: &[], rest: false, all: false };
+    const KEEPS: Keys = Keys { own: &["a"], flat: &[], rest: true, all: false };
+    const ONE: Keys = Keys { own: &["\u{0}1"], flat: &[], rest: false, all: false };
+
+    #[test]
+    fn a_key_two_fields_read_is_refused_naming_the_key() {
+        // The struct's own `a_x` and the flattened `x` after `a_`.
+        const OWN_AND_PREFIXED: Keys = Keys { own: &["a_x"], flat: &[("a_", &INNER)], rest: false, all: false };
+        assert_eq!(OWN_AND_PREFIXED.refused(0).unwrap().as_str(), "the key `a_x` is read by another field too");
+        // Two flattened ones reading `x`.
+        const TWICE: Keys = Keys { own: &[], flat: &[("", &INNER), ("", &INNER)], rest: false, all: false };
+        assert_eq!(TWICE.refused(1).unwrap().as_str(), "the key `x` is read by another flattened field too");
+        // An integer key is written with no prefix, its spelling a NUL
+        // and its digits: the digits alone are said.
+        const KEYED: Keys = Keys { own: &["\u{0}1"], flat: &[("p_", &ONE)], rest: false, all: false };
+        assert_eq!(KEYED.refused(0).unwrap().as_str(), "the key `1` is read by another field too");
+    }
+
+    #[test]
+    fn a_flattened_struct_that_keeps_a_rest_or_sits_after_a_map_is_refused() {
+        const OUTER: Keys = Keys { own: &["b"], flat: &[("k_", &KEEPS)], rest: false, all: false };
+        assert_eq!(OUTER.refused(0).unwrap().as_str(), "a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there");
+        const AFTER_MAP: Keys = Keys { own: &[], flat: &[("", &ALL), ("", &INNER)], rest: false, all: false };
+        assert_eq!(AFTER_MAP.refused(1).unwrap().as_str(), "a flattened map before this field takes every key it is offered: flatten the map last");
+        const WITH_REST: Keys = Keys { own: &[], flat: &[("", &ALL)], rest: true, all: false };
+        assert_eq!(WITH_REST.refused(0).unwrap().as_str(), "a flattened map takes every key no field takes, so `rest` would keep none");
     }
 }
 

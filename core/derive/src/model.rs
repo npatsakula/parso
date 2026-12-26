@@ -2058,7 +2058,7 @@ pub fn keys(
     let check = |outer: &TokenStream2, i: usize, f: &Field| {
         quote::quote_spanned! { f.member.span()=>
             if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i) {
-                ::core::panic!("{}", __m)
+                ::core::panic!("{}", __m.as_str())
             }
         }
     };
