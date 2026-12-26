@@ -51,6 +51,8 @@
 //!   minimal-parenthesization reversible printer, ambiguity checking;
 //! * [`json`] (feature `json`) — serde JSON on the whole stack, the
 //!   `parso-json` member re-exported;
+//! * [`msgpack`] (feature `msgpack`) — MessagePack, the `parso-msgpack`
+//!   member re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
@@ -100,6 +102,9 @@ pub use parso_core::tape;
 
 #[cfg(feature = "json")]
 pub use parso_json as json;
+
+#[cfg(feature = "msgpack")]
+pub use parso_msgpack as msgpack;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};

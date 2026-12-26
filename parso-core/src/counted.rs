@@ -511,18 +511,33 @@ pub struct Cursor<'a, H> {
     frames: Vec<(u64, usize)>,
     /// Containers that have filled and whose end is yet to be handed out.
     ends: usize,
+    /// Of the last token: its header's length and the count it held.
+    header: usize,
+    count: u64,
     max_depth: usize,
     failed: bool,
 }
 
 impl<'a, H: Headers> Cursor<'a, H> {
     pub fn new(headers: &'a H, input: &'a [u8], max_depth: usize) -> Self {
-        Cursor { headers, input, pos: 0, frames: Vec::new(), ends: 0, max_depth, failed: false }
+        Cursor { headers, input, pos: 0, frames: Vec::new(), ends: 0, header: 0, count: 0, max_depth, failed: false }
     }
 
     /// Where the next token starts.
     pub fn pos(&self) -> usize {
         self.pos
+    }
+
+    /// The length of the last token's header: what stands before the
+    /// bytes it counted. Zero for an end.
+    pub fn header(&self) -> usize {
+        self.header
+    }
+
+    /// The count the last token's header held, the bytes after it or
+    /// the items it opened. Zero for a token that counts nothing.
+    pub fn counted(&self) -> u64 {
+        self.count
     }
 
     /// How many containers are open.
@@ -536,6 +551,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     pub fn next_token(&mut self) -> Result<Option<Spanned>, CountedError> {
         if self.ends > 0 {
             self.ends -= 1;
+            (self.header, self.count) = (0, 0);
             return Ok(Some(Spanned { kind: self.headers.end(), start: self.pos, len: 0 }));
         }
         let start = self.pos;
@@ -549,6 +565,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
             self.headers.header(self.input, start).map_err(CountedError::Stuck)?;
         let left = (self.input.len() - start - header) as u64;
         let mut len = header;
+        (self.header, self.count) = (header, 0);
         match then {
             Then::Plain => self.item_done(),
             Then::Bytes(count) => {
@@ -556,6 +573,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 if n > left {
                     return Err(CountedError::TruncatedBytes { offset: start, missing: n - left });
                 }
+                self.count = n;
                 len += n as usize;
                 self.item_done();
             }
@@ -564,6 +582,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 if n > left {
                     return Err(CountedError::TruncatedItems { offset: start, missing: n - left });
                 }
+                self.count = n;
                 if n == 0 {
                     self.ends += 1;
                     self.item_done();

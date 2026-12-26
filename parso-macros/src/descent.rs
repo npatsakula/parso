@@ -299,7 +299,7 @@ fn machine(
         quote! { &[#(#terms),*], }
     };
     let cx = Cx { plan, runtime, entry_state: &entry_state, pos_state: &pos_state, done };
-    let run = |r: u32, d: usize, known: Option<u32>| cx.run(r, d, known, Vec::new(), INLINE_READS);
+    let run = |r: u32, d: usize, known: Option<u32>| cx.run(r, d, known, Vec::new(), INLINE_READS, INLINE_ARMS);
 
     let mut arms = Vec::new();
     let mut expected: BTreeMap<u16, TokenStream2> = BTreeMap::new();
@@ -356,6 +356,13 @@ fn machine(
 /// two takes a `key : value` pair or a `, item` step in one state.
 const INLINE_READS: u8 = 2;
 
+/// How many ways one state's inline reads may fan out to. A rule of n
+/// productions read twice in place is n² bodies in every state that
+/// reaches it: 49 for JSON's seven values, and 441 for the twenty-one
+/// of MessagePack, which no compiler finishes. Past this a read yields
+/// to the dispatch loop as it does when the reads run out.
+const INLINE_ARMS: u32 = 256;
+
 struct Cx<'a, 'g> {
     plan: &'a MacroPlan<'g>,
     runtime: &'a TokenStream2,
@@ -405,6 +412,7 @@ impl Cx<'_, '_> {
         mut known: Option<u32>,
         mut pending: Vec<(u32, usize)>,
         reads: u8,
+        arms: u32,
     ) -> TokenStream2 {
         let plan = self.plan;
         let mut code = TokenStream2::new();
@@ -442,7 +450,7 @@ impl Cx<'_, '_> {
                     }
                     None if reads > 0 => {
                         let pat = self.pattern(col);
-                        let then = self.run(r, d + 1, None, pending, reads - 1);
+                        let then = self.run(r, d + 1, None, pending, reads - 1, arms);
                         let otherwise = self.fail(self.pos_state[&(r, d)]);
                         code.extend(quote! {
                             if s.peek_kind() == #pat {
@@ -473,11 +481,13 @@ impl Cx<'_, '_> {
                                 return code;
                             }
                         },
-                        None if reads > 0 => {
-                            let choices = plan.starts(b).into_iter().map(|col| {
+                        None if reads > 0 && plan.starts(b).len() as u32 <= arms => {
+                            let starts = plan.starts(b);
+                            let each = arms / starts.len().max(1) as u32;
+                            let choices = starts.into_iter().map(|col| {
                                 let rule = plan.predicted(b, col).expect("a start selects a production");
                                 let pat = self.pattern(col);
-                                let body = self.run(rule, 0, Some(col), pending.clone(), reads - 1);
+                                let body = self.run(rule, 0, Some(col), pending.clone(), reads - 1, each);
                                 quote! { #pat => { #body } }
                             });
                             let otherwise = self.fail(self.entry_state[&b]);
