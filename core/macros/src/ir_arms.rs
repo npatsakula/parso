@@ -26,7 +26,7 @@ pub(crate) const CODED_STATES: usize = 256;
 /// A run of one range this many bytes from a token's start or further
 /// is passed four bytes and then by words; one nearer, a byte a step,
 /// tokens being short where they start.
-const WORDS_FROM: usize = 2;
+const WORDS_FROM: usize = 1;
 /// The words a search for a string's end reads before it asks which
 /// kernel the machine has.
 const SEARCH_HEAD: usize = 2;
@@ -74,6 +74,14 @@ pub(crate) trait Site {
     /// The `&mut parso_core::ir::Failed`, where the site learns.
     fn failed(&self) -> TokenStream2 {
         quote! { failed }
+    }
+    /// ASCII whitespace bytes that may be folded into state 0's first-byte dispatch.
+    fn ws(&self) -> Option<&[u8]> {
+        None
+    }
+    /// Code emitted when state 0 matches a folded whitespace byte (at `i`).
+    fn skip_ws(&self) -> TokenStream2 {
+        quote! {}
     }
 }
 
@@ -123,6 +131,8 @@ struct Printer<'a> {
     tables: std::cell::RefCell<Vec<(Vec<u8>, bool)>>,
     /// Whether any state is left to the tables, or to the last end kept.
     uses: std::cell::Cell<(bool, bool)>,
+    /// Whether `site.ws()` was folded into state 0's first-byte dispatch.
+    folded_ws: std::cell::Cell<bool>,
 }
 
 fn label(what: &str, state: usize) -> syn::Lifetime {
@@ -263,10 +273,15 @@ pub(crate) fn census(a: &Automaton, budget: usize) -> String {
 /// The code of one token of `a` at `site`, or nothing where the start
 /// ends a token, which no code is printed for.
 pub(crate) fn token(a: &Automaton, site: &dyn Site, budget: usize) -> Option<TokenStream2> {
+    token_ws(a, site, budget).map(|(code, _)| code)
+}
+
+/// Like [`token`], also returning whether `site.ws()` was folded into state 0's dispatch.
+pub(crate) fn token_ws(a: &Automaton, site: &dyn Site, budget: usize) -> Option<(TokenStream2, bool)> {
     print(a, site, budget, None)
 }
 
-fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut String>) -> Option<TokenStream2> {
+fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut String>) -> Option<(TokenStream2, bool)> {
     if a.accepts(a.start()).is_some() {
         return None;
     }
@@ -290,6 +305,7 @@ fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut Stri
         knot: Default::default(),
         tables: Default::default(),
         uses: Default::default(),
+        folded_ws: Default::default(),
     };
     p.beyond = p.far.clone();
     let mut work: Vec<usize> = (0..n).filter(|s| p.far[*s]).collect();
@@ -303,6 +319,7 @@ fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut Stri
         }
     }
     let items = p.plan(budget);
+    let code = p.print(&items);
     if let Some(census) = census {
         fn count(items: &[Item], of: &dyn Fn(&Item) -> bool) -> usize {
             items.iter().map(|item| of(item) as usize + if let Item::Loop(_, body) = item { count(body, of) } else { 0 }).sum()
@@ -319,7 +336,7 @@ fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut Stri
             a.first_final() - 1 - coded,
         );
     }
-    Some(p.print(&items))
+    Some((code, p.folded_ws.get()))
 }
 
 impl Printer<'_> {
@@ -578,7 +595,7 @@ impl Printer<'_> {
             Pass::All => quote! { i = bytes.len(); },
             Pass::Span { stays, lo, hi, holes } => {
                 let table = self.table(stays.iter().map(|stays| *stays as u8).collect(), true);
-                let head = if self.depth[s] >= WORDS_FROM { 0usize } else { SPAN_HEAD };
+                let head = if self.depth[s] >= 2 { 0usize } else { SPAN_HEAD };
                 quote! { i = #runtime::scan::span_run_end::<#head>(bytes, i, &#table, #lo, #hi, &[#(#holes),*]); }
             }
             Pass::Table(stays) => {
@@ -695,6 +712,26 @@ impl Printer<'_> {
         let first = s == self.a.start() && self.plain_start;
         let some = |pattern: TokenStream2| if first { pattern } else { quote! { ::core::option::Option::Some(#pattern) } };
         let mut arms = Vec::new();
+        if first
+            && let Some(ws_bytes) = self.site.ws()
+            && !ws_bytes.is_empty()
+            && ws_bytes.iter().all(|&b| self.a.row(s)[b as usize] == 0)
+        {
+            let mut sorted: Vec<u8> = ws_bytes.to_vec();
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut ws_ranges: Vec<(u8, u8)> = Vec::new();
+            for b in sorted {
+                match ws_ranges.last_mut() {
+                    Some((_, hi)) if *hi + 1 == b => *hi = b,
+                    _ => ws_ranges.push((b, b)),
+                }
+            }
+            let ws_pat = pattern(&ws_ranges);
+            let skip_ws = self.site.skip_ws();
+            arms.push(quote! { #ws_pat => { #skip_ws } });
+            self.folded_ws.set(true);
+        }
         // The final states: an arm a class of kinds, by a table where
         // the kinds are many.
         let finals: Vec<(usize, &Vec<(u8, u8)>)> =

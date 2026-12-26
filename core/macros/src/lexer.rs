@@ -191,12 +191,15 @@ pub(crate) fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a E
 // ---------------------------------------------------------------------
 // Lowering: to runtime values (compile-time checking) and to code.
 
-/// The loop past whitespace, by the table `WS`: gaps are a few bytes, and
-/// faster kernels measured slower on them.
-pub(crate) fn ws_skip_code(pos: TokenStream2) -> TokenStream2 {
+/// The loop past whitespace, by the table `WS`: 1-byte peek fast path
+/// with SWAR-8 identical-byte skipping for indentation runs.
+pub(crate) fn ws_skip_code(pos: TokenStream2, runtime: &TokenStream2) -> TokenStream2 {
     quote! {
-        while #pos < bytes.len() && WS[bytes[#pos] as usize] {
+        if #pos < bytes.len() && WS[bytes[#pos] as usize] {
             #pos += 1;
+            if #pos < bytes.len() && WS[bytes[#pos] as usize] {
+                #pos = #runtime::scan::skip_ws_run(bytes, #pos, &WS);
+            }
         }
     }
 }
@@ -212,6 +215,7 @@ pub(crate) fn ws_skip_code(pos: TokenStream2) -> TokenStream2 {
 struct PlainSite<'a> {
     runtime: &'a TokenStream2,
     tail: Tail,
+    ws_bytes: &'a [u8],
 }
 
 impl ir_arms::Site for PlainSite<'_> {
@@ -225,8 +229,14 @@ impl ir_arms::Site for PlainSite<'_> {
         };
         match self.tail {
             Tail::Batch => quote! {
-                kinds.push(#kind);
-                out.push((start as u32, i as u32));
+                let __slot = bn & 63;
+                bk[__slot] = #kind;
+                bs[__slot] = (start as u32, i as u32);
+                bn += 1;
+                if bn == 64 {
+                    __flush(out, kinds, &bs, &bk);
+                    bn = 0;
+                }
                 continue 'outer;
             },
             Tail::Pull => quote! {
@@ -236,7 +246,10 @@ impl ir_arms::Site for PlainSite<'_> {
     }
 
     fn refuse(&self) -> TokenStream2 {
-        quote! { return ::core::result::Result::Err(IR.refusal(0, bytes, start)); }
+        match self.tail {
+            Tail::Batch => quote! { break '__scan ::core::option::Option::Some(start); },
+            Tail::Pull => quote! { return ::core::result::Result::Err(IR.refusal(0, bytes, start)); },
+        }
     }
 
     fn resume(&self) -> TokenStream2 {
@@ -249,6 +262,21 @@ impl ir_arms::Site for PlainSite<'_> {
 
     fn learns(&self) -> Option<usize> {
         Some(0)
+    }
+
+    fn ws(&self) -> Option<&[u8]> {
+        (!self.ws_bytes.is_empty()).then_some(self.ws_bytes)
+    }
+
+    fn skip_ws(&self) -> TokenStream2 {
+        let rt = self.runtime;
+        quote! {
+            i += 1;
+            if i < bytes.len() && WS[bytes[i] as usize] {
+                i = #rt::scan::skip_ws_run(bytes, i, &WS);
+            }
+            continue 'outer;
+        }
     }
 }
 
@@ -407,7 +435,7 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     // Whitespace of characters past ASCII is no set of bytes: the pull
     // and the scanner pass it by the IR's automaton, as `lex` does.
     let (pull_ws_skip, scanner_ws_skip) = if ws_all_ascii {
-        (ws_skip_code(quote! { *pos }), quote! {})
+        (ws_skip_code(quote! { *pos }, &runtime), quote! {})
     } else {
         (
             quote! { *pos = IR.mode(0).skip(bytes, *pos); },
@@ -419,8 +447,7 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
             },
         )
     };
-    let structural_ws_skip =
-        ws_skip_code(quote! { i });
+    let structural_ws_skip = ws_skip_code(quote! { i }, &runtime);
 
     // -----------------------------------------------------------------
     // The scanner: the mode's automaton printed as code, a token where
@@ -437,8 +464,20 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
         if dumping() {
             eprintln!("scanner: {}", ir_arms::census(a, budget));
         }
-        let site = |tail| PlainSite { runtime: &runtime, tail };
-        Some((ir_arms::token(a, &site(Tail::Batch), budget)?, ir_arms::token(a, &site(Tail::Pull), budget)?))
+        let batch_site = PlainSite {
+            runtime: &runtime,
+            tail: Tail::Batch,
+            ws_bytes: if ws_all_ascii { &ws_set } else { &[] },
+        };
+        let pull_site = PlainSite {
+            runtime: &runtime,
+            tail: Tail::Pull,
+            ws_bytes: &[],
+        };
+        Some((
+            ir_arms::token_ws(a, &batch_site, budget)?,
+            ir_arms::token(a, &pull_site, budget)?,
+        ))
     });
     if parsed.overrides.is_some() && printed.is_none() {
         return Err(syn::Error::new(
@@ -448,22 +487,59 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
         .into());
     }
     let (structural_token, pull_token) = match printed {
-        Some((batch, pull)) => (
-            quote! {
-                'outer: while i < bytes.len() {
+        Some(((batch, folded_ws), pull)) => {
+            let loop_ws_skip = if folded_ws {
+                quote! {}
+            } else {
+                quote! {
                     #structural_ws_skip
                     if i >= bytes.len() {
                         break;
                     }
-                    let start = i;
-                    #batch
                 }
-            },
-            quote! {
-                let mut i = start;
-                #pull
-            },
-        ),
+            };
+            (
+                quote! {
+                    #[cold]
+                    #[inline(never)]
+                    fn __flush(
+                        out: &mut ::std::vec::Vec<(u32, u32)>,
+                        kinds: &mut ::std::vec::Vec<u8>,
+                        bs: &[(u32, u32)],
+                        bk: &[u8],
+                    ) {
+                        out.extend_from_slice(bs);
+                        kinds.extend_from_slice(bk);
+                    }
+                    #[cold]
+                    #[inline(never)]
+                    fn __refuse(bytes: &[u8], start: usize) -> #runtime::lex::LexError {
+                        IR.refusal(0, bytes, start)
+                    }
+                    let mut bs = [(0u32, 0u32); 64];
+                    let mut bk = [0u8; 64];
+                    let mut bn = 0usize;
+                    let __err_at: ::core::option::Option<usize> = '__scan: {
+                        'outer: while i < bytes.len() {
+                            #loop_ws_skip
+                            let start = i;
+                            #batch
+                        }
+                        ::core::option::Option::None
+                    };
+                    if let ::core::option::Option::Some(start) = __err_at {
+                        return ::core::result::Result::Err(__refuse(bytes, start));
+                    }
+                    if bn > 0 {
+                        __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                    }
+                },
+                quote! {
+                    let mut i = start;
+                    #pull
+                },
+            )
+        }
         None => (
             quote! {
                 while let ::core::option::Option::Some(s) = IR.next_span(input, &mut i, failed)? {

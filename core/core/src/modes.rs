@@ -117,12 +117,43 @@ impl fmt::Display for ModedLexError {
 
 impl std::error::Error for ModedLexError {}
 
-/// The mode stack, which the caller owns when streaming. A heap `Vec`
-/// and no recursion, so hostile nesting costs memory linear in the input
-/// and cannot overflow the call stack.
-#[derive(Clone, Debug, PartialEq, Eq)]
+const INLINE_MODES: usize = 16;
+
+/// The mode stack, which the caller owns when streaming. Uses an inline
+/// fixed buffer for common nesting depths (zero heap allocations up to
+/// depth 16) and spills to a heap `Vec` beyond that, with no recursion,
+/// so hostile nesting costs memory linear in the input and cannot
+/// overflow the call stack.
+#[derive(Clone)]
 pub struct ModeStack {
-    stack: Vec<u32>,
+    cur: u32,
+    inline: [u32; INLINE_MODES],
+    inline_len: usize,
+    overflow: Vec<u32>,
+}
+
+impl PartialEq for ModeStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.cur == other.cur
+            && self.inline_len == other.inline_len
+            && self.inline[..self.inline_len] == other.inline[..other.inline_len]
+            && self.overflow == other.overflow
+    }
+}
+
+impl Eq for ModeStack {}
+
+impl fmt::Debug for ModeStack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(
+                self.inline[..self.inline_len]
+                    .iter()
+                    .chain(self.overflow.iter())
+                    .chain(std::iter::once(&self.cur)),
+            )
+            .finish()
+    }
 }
 
 impl Default for ModeStack {
@@ -133,25 +164,69 @@ impl Default for ModeStack {
 
 impl ModeStack {
     /// At the base, in mode 0.
+    #[inline]
     pub fn new() -> Self {
-        ModeStack { stack: vec![0] }
+        ModeStack {
+            cur: 0,
+            inline: [0; INLINE_MODES],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
     }
 
     /// The mode the next token is lexed in.
     #[inline]
     pub fn current(&self) -> usize {
-        *self.stack.last().expect("the base is never popped") as usize
+        self.cur as usize
     }
 
     /// How many modes are open above the base.
+    #[inline]
     pub fn depth(&self) -> usize {
-        self.stack.len() - 1
+        self.inline_len + self.overflow.len()
     }
 
-    /// Becomes a copy of `other`, keeping this stack's allocation: a streaming caller
-    /// checkpoints here before an event it may have to restart.
+    /// Replaces the current mode without changing stack depth.
+    #[inline]
+    pub fn set_current(&mut self, mode: usize) {
+        self.cur = mode as u32;
+    }
+
+    /// Pushes the current mode and switches to `mode`.
+    #[inline]
+    pub fn push_mode(&mut self, mode: usize) {
+        if self.inline_len < INLINE_MODES {
+            self.inline[self.inline_len] = self.cur;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(self.cur);
+        }
+        self.cur = mode as u32;
+    }
+
+    /// Pops back to the previous mode, returning it; `Err` at the base.
+    #[inline]
+    pub fn pop_mode(&mut self) -> Result<usize, PoppedBase> {
+        if let Some(prev) = self.overflow.pop() {
+            self.cur = prev;
+            Ok(prev as usize)
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            let prev = self.inline[self.inline_len];
+            self.cur = prev;
+            Ok(prev as usize)
+        } else {
+            Err(PoppedBase)
+        }
+    }
+
+    /// Becomes a copy of `other`, keeping this stack's overflow allocation:
+    /// a streaming caller checkpoints here before an event it may have to restart.
     pub fn copy_from(&mut self, other: &ModeStack) {
-        self.stack.clone_from(&other.stack);
+        self.cur = other.cur;
+        self.inline_len = other.inline_len;
+        self.inline[..other.inline_len].copy_from_slice(&other.inline[..other.inline_len]);
+        self.overflow.clone_from(&other.overflow);
     }
 
     /// Applies a token's transition; `Err` on a pop at the base.
@@ -159,15 +234,10 @@ impl ModeStack {
     pub fn apply(&mut self, then: Transition) -> Result<(), PoppedBase> {
         match then {
             Transition::Stay => {}
-            Transition::Push(mode) => self.stack.push(mode as u32),
-            Transition::Goto(mode) => {
-                *self.stack.last_mut().expect("the base is never popped") = mode as u32;
-            }
+            Transition::Push(mode) => self.push_mode(mode),
+            Transition::Goto(mode) => self.set_current(mode),
             Transition::Pop => {
-                if self.stack.len() == 1 {
-                    return Err(PoppedBase);
-                }
-                self.stack.pop();
+                self.pop_mode()?;
             }
         }
         Ok(())
@@ -527,5 +597,53 @@ impl ModedByteLexer {
     pub(crate) fn parts(&self) -> (&[(ByteLexer, usize)], &[Transition]) {
         (&self.modes, &self.then)
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_stack_inline_and_overflow() {
+        let mut s = ModeStack::new();
+        let base = ModeStack::new();
+        assert_eq!(s.current(), 0);
+        assert_eq!(s.depth(), 0);
+        assert_eq!(s.pop_mode(), Err(PoppedBase));
+        assert_eq!(s.apply(Transition::Pop), Err(PoppedBase));
+
+        // Push across the inline boundary (depth 1..=32)
+        for m in 1..=32usize {
+            s.push_mode(m);
+            assert_eq!(s.current(), m);
+            assert_eq!(s.depth(), m);
+        }
+        // Goto at overflow depth
+        s.apply(Transition::Goto(99)).unwrap();
+        assert_eq!(s.current(), 99);
+        assert_eq!(s.depth(), 32);
+
+        // copy_from preserves exact state and overflow
+        let mut copy = ModeStack::new();
+        copy.copy_from(&s);
+        assert_eq!(copy, s);
+
+        // Pop all the way back to base
+        for m in (1..=32usize).rev() {
+            let prev = s.pop_mode().unwrap();
+            assert_eq!(prev, m - 1);
+            assert_eq!(s.current(), m - 1);
+            assert_eq!(s.depth(), m - 1);
+        }
+        assert_eq!(s.pop_mode(), Err(PoppedBase));
+        // Unused inline slots after push+pop must not affect PartialEq
+        assert_eq!(s, base);
+
+        // copy_from back to smaller stack clears overflow cleanly
+        copy.copy_from(&base);
+        assert_eq!(copy, base);
+        assert_eq!(copy.depth(), 0);
+        assert_eq!(copy.current(), 0);
+        assert_eq!(format!("{copy:?}"), "[0]");
+    }
 }

@@ -18,24 +18,44 @@ use crate::lexer::{
     ws_skip_code,
 };
 
-/// A mode of a lexer as the place its scanner's code is put: a token
-/// pushed with its flat kind, and the loop gone round or, where the
-/// token changes the mode, the function left.
+use parso_core::modes::Transition;
+
+/// A mode of a lexer as the place its scanner's code is put (Path B:
+/// per-mode functions for large moded lexers): buffers tokens in stack
+/// arrays, flushes on exit or error, and returns `Err(start)` in a register.
 struct ModeSite<'a> {
     runtime: &'a TokenStream2,
     mode: usize,
     first_kind: u8,
     leaves: &'a [bool],
+    ws_bytes: &'a [u8],
 }
 
 impl ir_arms::Site for ModeSite<'_> {
     fn accept(&self, kind: ir_arms::Kind) -> TokenStream2 {
         let first = self.first_kind;
         let push = |kind: TokenStream2| quote! {
-            kinds.push(#kind);
-            out.push((start as u32, i as u32));
+            let __slot = bn & 63;
+            bk[__slot] = #kind;
+            bs[__slot] = (start as u32, i as u32);
+            bn += 1;
+            if bn == 64 {
+                __flush(out, kinds, &bs, &bk);
+                bn = 0;
+            }
         };
-        let on = |leaves: bool| if leaves { quote! { return ::core::result::Result::Ok(i); } } else { quote! { continue 'outer; } };
+        let on = |leaves: bool| {
+            if leaves {
+                quote! {
+                    if bn > 0 {
+                        __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                    }
+                    return ::core::result::Result::Ok(i);
+                }
+            } else {
+                quote! { continue 'outer; }
+            }
+        };
         match kind {
             ir_arms::Kind::Is(kind) => {
                 let (push, on) = (push({ let flat = first + kind as u8; quote! { #flat } }), on(self.leaves[kind]));
@@ -50,6 +70,9 @@ impl ir_arms::Site for ModeSite<'_> {
                 quote! {
                     #push
                     if LEAVES[#kind as usize] {
+                        if bn > 0 {
+                            __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                        }
                         return ::core::result::Result::Ok(i);
                     }
                     continue 'outer;
@@ -59,8 +82,12 @@ impl ir_arms::Site for ModeSite<'_> {
     }
 
     fn refuse(&self) -> TokenStream2 {
-        let mode = self.mode;
-        quote! { return ::core::result::Result::Err(IR.refusal(#mode, bytes, start)); }
+        quote! {
+            if bn > 0 {
+                __flush(out, kinds, &bs[..bn], &bk[..bn]);
+            }
+            return ::core::result::Result::Err(start);
+        }
     }
 
     fn class(&self, kind: usize) -> usize {
@@ -83,75 +110,437 @@ impl ir_arms::Site for ModeSite<'_> {
     fn failed(&self) -> TokenStream2 {
         quote! { scan.failed }
     }
+
+    fn ws(&self) -> Option<&[u8]> {
+        (!self.ws_bytes.is_empty()).then_some(self.ws_bytes)
+    }
+
+    fn skip_ws(&self) -> TokenStream2 {
+        let rt = self.runtime;
+        quote! {
+            i += 1;
+            if i < bytes.len() && WS[bytes[i] as usize] {
+                i = #rt::scan::skip_ws_run(bytes, i, &WS);
+            }
+            continue 'outer;
+        }
+    }
+}
+
+/// Single-function fused moded scanner (Path A: `total_states <= 128`).
+/// Keeps `out`, `kinds`, `bs`, `bk`, `bn`, `i`, and `stack` live in registers
+/// across mode transitions with zero per-transition function call overhead.
+struct FusedModeSite<'a> {
+    runtime: &'a TokenStream2,
+    mode: usize,
+    n_modes: usize,
+    first_kind: u8,
+    trans: &'a [Transition],
+    ws_bytes: &'a [u8],
+}
+
+impl FusedModeSite<'_> {
+    fn mode_loop(&self) -> syn::Lifetime {
+        syn::Lifetime::new(&format!("'__mode_{}", self.mode), proc_macro2::Span::call_site())
+    }
+
+    fn emit_transition(&self, tr: Transition) -> TokenStream2 {
+        let mloop = self.mode_loop();
+        match tr {
+            Transition::Stay => quote! { continue #mloop; },
+            Transition::Goto(t) => quote! {
+                cur_mode = #t;
+                stack.set_current(#t);
+                continue 'modes;
+            },
+            Transition::Push(t) => quote! {
+                stack.push_mode(#t);
+                cur_mode = #t;
+                continue 'modes;
+            },
+            Transition::Pop => quote! {
+                match stack.pop_mode() {
+                    ::core::result::Result::Ok(__next) => {
+                        cur_mode = __next;
+                        continue 'modes;
+                    }
+                    ::core::result::Result::Err(_) => {
+                        if bn > 0 {
+                            __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                        }
+                        return ::core::result::Result::Err(__refuse_pop(start));
+                    }
+                }
+            },
+        }
+    }
+
+    fn decode_class(&self, class: usize) -> Transition {
+        if class == 0 {
+            Transition::Stay
+        } else if class == 1 {
+            Transition::Pop
+        } else if class < 2 + self.n_modes {
+            Transition::Goto(class - 2)
+        } else {
+            Transition::Push(class - 2 - self.n_modes)
+        }
+    }
+}
+
+impl ir_arms::Site for FusedModeSite<'_> {
+    fn accept(&self, kind: ir_arms::Kind) -> TokenStream2 {
+        let first = self.first_kind;
+        let push = |kind: TokenStream2| quote! {
+            let __slot = bn & 63;
+            bk[__slot] = #kind;
+            bs[__slot] = (start as u32, i as u32);
+            bn += 1;
+            if bn == 64 {
+                __flush(out, kinds, &bs, &bk);
+                bn = 0;
+            }
+        };
+        match kind {
+            ir_arms::Kind::Is(kind) => {
+                let flat = first + kind as u8;
+                let push = push(quote! { #flat });
+                let on = self.emit_transition(self.trans[kind]);
+                quote! { #push #on }
+            }
+            ir_arms::Kind::In(kind, class) => {
+                let push = push(quote! { #kind + #first });
+                let on = self.emit_transition(self.decode_class(class));
+                quote! { #push #on }
+            }
+            ir_arms::Kind::Any(kind) => {
+                let push = push(quote! { #kind + #first });
+                quote! {
+                    #push
+                    match stack.apply(THEN[(#kind + #first) as usize]) {
+                        ::core::result::Result::Ok(()) => {
+                            cur_mode = stack.current();
+                            continue 'modes;
+                        }
+                        ::core::result::Result::Err(_) => {
+                            if bn > 0 {
+                                __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                            }
+                            return ::core::result::Result::Err(__refuse_pop(start));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn refuse(&self) -> TokenStream2 {
+        let mode = self.mode;
+        quote! {
+            if bn > 0 {
+                __flush(out, kinds, &bs[..bn], &bk[..bn]);
+            }
+            return ::core::result::Result::Err(__refuse_stuck(#mode, bytes, start));
+        }
+    }
+
+    fn class(&self, kind: usize) -> usize {
+        match self.trans[kind] {
+            Transition::Stay => 0,
+            Transition::Pop => 1,
+            Transition::Goto(t) => 2 + t,
+            Transition::Push(t) => 2 + self.n_modes + t,
+        }
+    }
+
+    fn resume(&self) -> TokenStream2 {
+        let mode = self.mode;
+        quote! { IR.resume(#mode, __from, bytes, i, scan.failed) }
+    }
+
+    fn runtime(&self) -> &TokenStream2 {
+        self.runtime
+    }
+
+    fn learns(&self) -> Option<usize> {
+        Some(self.mode)
+    }
+
+    fn failed(&self) -> TokenStream2 {
+        quote! { scan.failed }
+    }
+
+    fn ws(&self) -> Option<&[u8]> {
+        (!self.ws_bytes.is_empty()).then_some(self.ws_bytes)
+    }
+
+    fn skip_ws(&self) -> TokenStream2 {
+        let rt = self.runtime;
+        let mloop = self.mode_loop();
+        let ws_ident = format_ident!("WS_{}", self.mode);
+        quote! {
+            i += 1;
+            if i < bytes.len() && #ws_ident[bytes[i] as usize] {
+                i = #rt::scan::skip_ws_run(bytes, i, &#ws_ident);
+            }
+            continue #mloop;
+        }
+    }
 }
 
 /// The emitted scan of a moded lexer, or nothing if some mode has no code: its whitespace
-/// no set of bytes, its automaton past the cap of states, or a token of no bytes. Each
-/// mode's automaton is printed as code, [`ir_arms`], in a function of its own that runs
-/// until a token changes the mode, `stop` tokens are scanned (`CHUNKED`), or the input
-/// ends, so a mode that never changes pays nothing for the others, and the stack changes
-/// only between those functions. The same code scans the whole input and a chunk of it,
-/// the bound compiled into the chunked instance of each function alone.
+/// no set of bytes, its automaton past the cap of states, or a token of no bytes.
+/// Small moded lexers (`total_states <= 128`) compile into one fused function with
+/// register-resident loop state and direct transition jumps; larger ones keep one
+/// function per mode with stack-buffered token flushing and register error returns.
 fn moded_structural_code(
     ir: &parso_core::ir::LexIr,
     leaves: &[Vec<bool>],
+    mode_transitions: &[Vec<Transition>],
     transitions: &[TokenStream2],
     runtime: &TokenStream2,
     budget: usize,
 ) -> Option<TokenStream2> {
     let transition_count = transitions.len();
-    let mut fns = Vec::new();
-    let mut calls = Vec::new();
-    for (m, leaves) in leaves.iter().enumerate() {
+    let n_modes = leaves.len();
+    let mut total_states = 0usize;
+    for m in 0..n_modes {
         let mode = ir.mode(m);
         let parso_core::ir::Tables::Merged(a) = mode.tables() else { return None };
         if mode.gap().is_some() {
             return None;
         }
-        if dumping() {
-            eprintln!("scanner of mode {m}: {}", ir_arms::census(a, budget));
+        total_states += a.states();
+    }
+    let fused = total_states <= 128;
+
+    let helpers = quote! {
+        #[cold]
+        #[inline(never)]
+        fn __flush(
+            out: &mut ::std::vec::Vec<(u32, u32)>,
+            kinds: &mut ::std::vec::Vec<u8>,
+            bs: &[(u32, u32)],
+            bk: &[u8],
+        ) {
+            out.extend_from_slice(bs);
+            kinds.extend_from_slice(bk);
         }
-        let site = ModeSite { runtime, mode: m, first_kind: mode.first_kind() as u8, leaves };
-        let token = ir_arms::token(a, &site, budget)?;
-        let ws_table = mode.whitespace();
-        let ws_skip = ws_table.iter().any(|ws| *ws).then(|| ws_skip_code(quote! { i }));
-        let leave_table: Vec<bool> =
-            (0..256usize).map(|k| leaves.get(k).copied().unwrap_or(false)).collect();
-        let f = format_ident!("__mode_{}", m);
-        fns.push(quote! {
+
+        #[cold]
+        #[inline(never)]
+        fn __refuse_stuck(mode: usize, bytes: &[u8], start: usize) -> #runtime::modes::ModedLexError {
+            #runtime::modes::ModedLexError::Stuck(IR.refusal(mode, bytes, start))
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn __refuse_pop(offset: usize) -> #runtime::modes::ModedLexError {
+            #runtime::modes::ModedLexError::PopAtBase { offset }
+        }
+    };
+
+    let engine = if fused {
+        let mut ws_consts = Vec::new();
+        let mut mode_arms = Vec::new();
+        for (m, trans) in mode_transitions.iter().enumerate() {
+            let mode = ir.mode(m);
+            let parso_core::ir::Tables::Merged(a) = mode.tables() else { return None };
+            if dumping() {
+                eprintln!("scanner of mode {m} (fused): {}", ir_arms::census(a, budget));
+            }
+            let ws_table = mode.whitespace();
+            let ws_bytes: Vec<u8> = (0..=255u8).filter(|&b| ws_table[b as usize]).collect();
+            let has_ws = !ws_bytes.is_empty();
+            let ws_ident = format_ident!("WS_{m}");
+            if has_ws {
+                ws_consts.push(quote! {
+                    #[allow(non_upper_case_globals, dead_code)]
+                    const #ws_ident: [bool; 256] = [#(#ws_table),*];
+                });
+            }
+            let site = FusedModeSite {
+                runtime,
+                mode: m,
+                n_modes,
+                first_kind: mode.first_kind() as u8,
+                trans,
+                ws_bytes: &ws_bytes,
+            };
+            let (token, folded_ws) = ir_arms::token_ws(a, &site, budget)?;
+            let mloop = site.mode_loop();
+            let loop_ws_skip = if !has_ws || folded_ws {
+                quote! {}
+            } else {
+                quote! {
+                    if i < bytes.len() && #ws_ident[bytes[i] as usize] {
+                        i += 1;
+                        if i < bytes.len() && #ws_ident[bytes[i] as usize] {
+                            i = #runtime::scan::skip_ws_run(bytes, i, &#ws_ident);
+                        }
+                    }
+                    if i >= bytes.len() {
+                        break;
+                    }
+                }
+            };
+            mode_arms.push(quote! {
+                #m => {
+                    #mloop: while i < bytes.len() {
+                        if CHUNKED && kinds.len() + bn >= stop {
+                            break 'modes;
+                        }
+                        #loop_ws_skip
+                        let start = i;
+                        #token
+                    }
+                    break 'modes;
+                }
+            });
+        }
+        quote! {
+            #helpers
+
+            #[inline(never)]
             #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
-            fn #f<const CHUNKED: bool>(
+            fn scan_chunk<const CHUNKED: bool>(
                 bytes: &[u8],
                 from: usize,
                 scan: &mut __Scan<'_>,
+                stack: &mut #runtime::modes::ModeStack,
                 stop: usize,
-            ) -> ::core::result::Result<usize, #runtime::lex::LexError> {
-                // The memo through `scan` where it is asked or added to,
-                // which is seldom: not a pointer more held by the loop.
-                let (out, kinds) = (&mut *scan.out, &mut *scan.kinds);
-                #[allow(non_upper_case_globals, dead_code)]
-                const WS: [bool; 256] = [#(#ws_table),*];
+            ) -> ::core::result::Result<usize, #runtime::modes::ModedLexError> {
                 #[allow(dead_code)]
-                const LEAVES: [bool; 256] = [#(#leave_table),*];
+                const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
+                #(#ws_consts)*
+                let (out, kinds) = (&mut *scan.out, &mut *scan.kinds);
+                let mut bs = [(0u32, 0u32); 64];
+                let mut bk = [0u8; 64];
+                let mut bn = 0usize;
                 let mut i = from;
-                'outer: while i < bytes.len() {
-                    // The chunk's bound: code in the chunked instance
-                    // alone, so the whole input's scan pays nothing for it.
-                    if CHUNKED && kinds.len() >= stop {
-                        break;
+                let mut cur_mode = stack.current();
+                'modes: loop {
+                    if CHUNKED && kinds.len() + bn >= stop {
+                        break 'modes;
                     }
+                    if i >= bytes.len() {
+                        break 'modes;
+                    }
+                    match cur_mode {
+                        #(#mode_arms)*
+                        _ => ::core::unreachable!("the stack holds modes the macro numbered"),
+                    }
+                }
+                if bn > 0 {
+                    __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                }
+                ::core::result::Result::Ok(i)
+            }
+        }
+    } else {
+        let mut fns = Vec::new();
+        let mut calls = Vec::new();
+        for (m, leaves) in leaves.iter().enumerate() {
+            let mode = ir.mode(m);
+            let parso_core::ir::Tables::Merged(a) = mode.tables() else { return None };
+            if dumping() {
+                eprintln!("scanner of mode {m}: {}", ir_arms::census(a, budget));
+            }
+            let ws_table = mode.whitespace();
+            let ws_bytes: Vec<u8> = (0..=255u8).filter(|&b| ws_table[b as usize]).collect();
+            let has_ws = !ws_bytes.is_empty();
+            let site = ModeSite {
+                runtime,
+                mode: m,
+                first_kind: mode.first_kind() as u8,
+                leaves,
+                ws_bytes: &ws_bytes,
+            };
+            let (token, folded_ws) = ir_arms::token_ws(a, &site, budget)?;
+            let loop_ws_skip = if !has_ws || folded_ws {
+                quote! {}
+            } else {
+                let ws_skip = ws_skip_code(quote! { i }, runtime);
+                quote! {
                     #ws_skip
                     if i >= bytes.len() {
                         break;
                     }
-                    let start = i;
-                    #token
+                }
+            };
+            let leave_table: Vec<bool> =
+                (0..256usize).map(|k| leaves.get(k).copied().unwrap_or(false)).collect();
+            let f = format_ident!("__mode_{}", m);
+            fns.push(quote! {
+                #[allow(unused_labels, unused_variables, unused_mut, unused_assignments, unreachable_code)]
+                fn #f<const CHUNKED: bool>(
+                    bytes: &[u8],
+                    from: usize,
+                    scan: &mut __Scan<'_>,
+                    stop: usize,
+                ) -> ::core::result::Result<usize, usize> {
+                    let (out, kinds) = (&mut *scan.out, &mut *scan.kinds);
+                    #[allow(non_upper_case_globals, dead_code)]
+                    const WS: [bool; 256] = [#(#ws_table),*];
+                    #[allow(dead_code)]
+                    const LEAVES: [bool; 256] = [#(#leave_table),*];
+                    let mut bs = [(0u32, 0u32); 64];
+                    let mut bk = [0u8; 64];
+                    let mut bn = 0usize;
+                    let mut i = from;
+                    'outer: while i < bytes.len() {
+                        if CHUNKED && kinds.len() + bn >= stop {
+                            break;
+                        }
+                        #loop_ws_skip
+                        let start = i;
+                        #token
+                    }
+                    if bn > 0 {
+                        __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                    }
+                    ::core::result::Result::Ok(i)
+                }
+            });
+            calls.push(quote! { #m => #f::<CHUNKED>(bytes, i, scan, stop), });
+        }
+        quote! {
+            #helpers
+
+            #(#fns)*
+
+            #[inline(never)]
+            fn scan_chunk<const CHUNKED: bool>(
+                bytes: &[u8],
+                from: usize,
+                scan: &mut __Scan<'_>,
+                stack: &mut #runtime::modes::ModeStack,
+                stop: usize,
+            ) -> ::core::result::Result<usize, #runtime::modes::ModedLexError> {
+                const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
+                let mut i = from;
+                while i < bytes.len() {
+                    let mark = scan.kinds.len();
+                    let __cur = stack.current();
+                    i = match __cur {
+                        #(#calls)*
+                        _ => ::core::unreachable!("the stack holds modes the macro numbered"),
+                    }
+                    .map_err(|start| __refuse_stuck(__cur, bytes, start))?;
+                    if scan.kinds.len() > mark {
+                        let start = scan.out[scan.out.len() - 1].0 as usize;
+                        stack
+                            .apply(THEN[scan.kinds[scan.kinds.len() - 1] as usize])
+                            .map_err(|_| __refuse_pop(start))?;
+                    }
+                    if CHUNKED && scan.kinds.len() >= stop {
+                        break;
+                    }
                 }
                 ::core::result::Result::Ok(i)
             }
-        });
-        calls.push(quote! { #m => #f::<CHUNKED>(bytes, i, scan, stop), });
-    }
+        }
+    };
     Some(quote! {
         /// One scan's tokens: spans and flat kinds, side by side.
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,45 +665,7 @@ fn moded_structural_code(
             failed: &'a mut #runtime::ir::Failed,
         }
 
-        #(#fns)*
-
-        /// The scan loop, of the whole input and of a chunk: each mode's
-        /// function runs from `i` until a token changes the mode, the
-        /// kinds reach `stop` (`CHUNKED`), or the input ends, and the
-        /// transition of the token that ended it is applied before the
-        /// next function is called — whichever made it return, that
-        /// token is the last it pushed, and one that stays is no change
-        /// to apply. Where the scan stands is returned; an error says
-        /// nothing of it.
-        #[inline(never)]
-        fn scan_chunk<const CHUNKED: bool>(
-            bytes: &[u8],
-            from: usize,
-            scan: &mut __Scan<'_>,
-            stack: &mut #runtime::modes::ModeStack,
-            stop: usize,
-        ) -> ::core::result::Result<usize, #runtime::modes::ModedLexError> {
-            const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
-            let mut i = from;
-            while i < bytes.len() {
-                let mark = scan.kinds.len();
-                i = match stack.current() {
-                    #(#calls)*
-                    _ => ::core::unreachable!("the stack holds modes the macro numbered"),
-                }
-                .map_err(#runtime::modes::ModedLexError::Stuck)?;
-                if scan.kinds.len() > mark {
-                    let start = scan.out[scan.out.len() - 1].0 as usize;
-                    stack
-                        .apply(THEN[scan.kinds[scan.kinds.len() - 1] as usize])
-                        .map_err(|_| #runtime::modes::ModedLexError::PopAtBase { offset: start })?;
-                }
-                if CHUNKED && scan.kinds.len() >= stop {
-                    break;
-                }
-            }
-            ::core::result::Result::Ok(i)
-        }
+        #engine
 
         /// Scans the whole input, the tokens and verdict of [`IR`]'s `spans`, as
         /// emitted code with each mode's own arms.
@@ -430,8 +781,26 @@ pub(crate) fn expand_moded_lexer(
             .iter()
             .map(|m| m.tokens.iter().map(|t| !matches!(t.2, Then::Stay)).collect())
             .collect();
+        let mut cursor = 0usize;
+        let mode_transitions: Vec<Vec<Transition>> = modes
+            .iter()
+            .map(|m| {
+                let slice = moded.transitions[cursor..cursor + m.tokens.len()].to_vec();
+                cursor += m.tokens.len();
+                slice
+            })
+            .collect();
         let budget = parsed.overrides.unwrap_or(ir_arms::CODED_STATES);
-        let code = ir.as_ref().and_then(|ir| moded_structural_code(ir, &mode_thens, &transition_codes, runtime, budget));
+        let code = ir.as_ref().and_then(|ir| {
+            moded_structural_code(
+                ir,
+                &mode_thens,
+                &mode_transitions,
+                &transition_codes,
+                runtime,
+                budget,
+            )
+        });
         if parsed.overrides.is_some() && code.is_none() {
             return Err(syn::Error::new(
                 parsed.name.span(),

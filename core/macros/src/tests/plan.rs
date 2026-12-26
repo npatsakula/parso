@@ -47,8 +47,8 @@ fn a_named_part_is_what_it_names() {
 }
 
 /// A mode whose tokens start alike, two with the same digits, is
-/// code as any is, a function of its own, and nothing of the lexer
-/// is a table of an automaton's rows.
+/// code as any is (fused into `scan_chunk` when small), and nothing of
+/// the lexer is a table of an automaton's rows.
 #[test]
 fn a_mode_of_tokens_that_start_alike_is_code() {
     let out = expand(quote! {
@@ -64,7 +64,7 @@ fn a_mode_of_tokens_that_start_alike_is_code() {
         }
     });
     assert!(!out.contains("compile_error"), "{out}");
-    assert!(out.contains("pub fn structural_open") && out.contains("fn __mode_1"), "{out}");
+    assert!(out.contains("pub fn structural_open") && out.contains("'__mode_1"), "{out}");
     assert!(!out.contains("__PARSO_M_T") && !out.contains("IR . resume"), "{out}");
 }
 
@@ -95,13 +95,13 @@ fn numbers(attr: TokenStream2) -> String {
     })
 }
 
-/// Digits a token starts with are a byte a step and those further
-/// in are words; a search reads two words before it asks the
-/// machine; final states of three kinds are one arm and a table.
+/// Digits past the first byte of a token are scanned by words; a
+/// search reads two words before it asks the machine; final states of
+/// three kinds are one arm and a table.
 #[test]
 fn the_default_is_what_the_printer_decides() {
     let e = numbers(quote! {});
-    assert_eq!(e.matches("range_run_end :: < 4 >").count(), 2, "words past the dot only, in each scan: {e}");
+    assert_eq!(e.matches("range_run_end :: < 4 >").count(), 4, "integer and fractional runs, in each scan: {e}");
     assert!(e.contains("find_any_of :: < 2usize >"));
     assert!(e.contains("__T0 [__b as usize]"), "{e}");
     assert!(!e.contains("IR . resume"), "{e}");

@@ -521,15 +521,15 @@ pub fn find_any_of_below<const HEAD: usize>(
 #[inline(always)]
 fn find_any_of_swar(bytes: &[u8], from: usize, needles: &[u8], below: u8) -> usize {
     let mut i = from;
-    'chunks: while i + 8 <= bytes.len() {
+    while i + 8 <= bytes.len() {
         let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        if v.wrapping_sub((below as u64).wrapping_mul(ONES)) & !v & HIGH != 0 {
-            break 'chunks;
-        }
+        let mut marks = v.wrapping_sub((below as u64).wrapping_mul(ONES)) & !v & HIGH;
         for &n in needles {
-            if has_zero(v ^ (n as u64).wrapping_mul(ONES)) {
-                break 'chunks;
-            }
+            let x = v ^ (n as u64).wrapping_mul(ONES);
+            marks |= x.wrapping_sub(ONES) & !x & HIGH;
+        }
+        if marks != 0 {
+            return i + (marks.trailing_zeros() as usize) / 8;
         }
         i += 8;
     }
@@ -632,6 +632,36 @@ fn first_not_in_set_vec<S: Simd>(
         i += width;
     }
     first_not_in_set_swar(bytes, i, members)
+}
+
+/// Skips a whitespace run starting at `i` where `i < bytes.len() && ws[bytes[i] as usize]`.
+/// Uses identical-byte SWAR-8 (`w ^ (b * ONES)`) to tear through indentation runs of spaces/tabs
+/// without SIMD dispatch overhead, strictly advancing `i` on every iteration.
+#[inline]
+pub fn skip_ws_run(bytes: &[u8], mut i: usize, ws: &[bool; 256]) -> usize {
+    loop {
+        if i + 8 <= bytes.len() {
+            let b = bytes[i];
+            let rep = (b as u64).wrapping_mul(ONES);
+            loop {
+                let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                let diff = w ^ rep;
+                if diff != 0 {
+                    i += (diff.trailing_zeros() as usize) / 8;
+                    break;
+                }
+                i += 8;
+                if i + 8 > bytes.len() {
+                    break;
+                }
+            }
+        } else {
+            i += 1;
+        }
+        if i >= bytes.len() || !ws[bytes[i] as usize] {
+            return i;
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -864,6 +894,38 @@ mod proptests {
                 first_not_in_set(&bytes, from, &[0, 1, 2]),
                 ref_first_not_in_set(&bytes, from, &[0, 1, 2]),
             );
+        }
+    }
+
+    #[test]
+    fn skip_ws_run_matches_scalar() {
+        let mut ws = [false; 256];
+        for &b in b" \t\r\n" {
+            ws[b as usize] = true;
+        }
+        let samples: &[&[u8]] = &[
+            b" ",
+            b"  ",
+            b"       ",
+            b"        ",
+            b"         ",
+            b"                x",
+            b"        \t\t\t\t\t\t\t\t\r\n\r\n   !rest",
+            b"\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t",
+            b"\r\n \t\r\n \t \n\r\tx",
+            b" x",
+            b"        a",
+        ];
+        for s in samples {
+            for i in 0..s.len() {
+                if ws[s[i] as usize] {
+                    let mut want = i;
+                    while want < s.len() && ws[s[want] as usize] {
+                        want += 1;
+                    }
+                    assert_eq!(skip_ws_run(s, i, &ws), want, "sample={s:?} i={i}");
+                }
+            }
         }
     }
 }
