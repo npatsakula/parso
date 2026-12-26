@@ -4,7 +4,10 @@
 > expected to need MessagePack's reserved `0xC1` as its free separator.
 > The byte lexer that was built has no separator: its tokens are a prefix
 > code, checked at construction, and `0xC1` simply starts no token. See
-> docs/counted.md. The rest is as it was written.
+> docs/counted.md. The `TokSource` trait below is gone too: JSON's and
+XML's readers stand on `parso_core::read::Batch`, one lexed input under
+the cursor every format has; see docs/reader.md. The rest is as it was
+written.
 
 The scanner/detector redesign round (2026-10-30/31), replacing three
 parallel scanner architectures and their hand-maintained semantic

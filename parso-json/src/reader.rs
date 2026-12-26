@@ -27,7 +27,8 @@
 use crate::grammar::json_grammar::steps as st;
 use crate::{Error, ReadJson};
 use parso_core::lex::Spanned;
-use parso_core::source::{Tok, TokSource, TK_END};
+use parso_core::read::{Batch, Lookahead};
+use parso_core::source::{Tok, TK_END};
 
 /// A held token read by the position it stands at, or the error for it.
 macro_rules! accept {
@@ -48,78 +49,6 @@ macro_rules! driver_accept {
             Err((refused, found)) => return Err($cur.not(found, refused.words)),
         }
     };
-}
-
-/// The document's tokens, scanned whole: a span and a kind each.
-pub(crate) struct StructuralSource<'a> {
-    input: &'a str,
-    spans: Vec<(u32, u32)>,
-    kinds: Vec<u8>,
-    i: usize,
-}
-
-impl<'a> StructuralSource<'a> {
-    pub(crate) fn new(input: &'a str) -> Result<Self, Error> {
-        let s = crate::grammar::jsontoken::structural(input).map_err(Error::from_lex)?;
-        Ok(StructuralSource {
-            input,
-            spans: s.spans,
-            kinds: s.kinds,
-            i: 0,
-        })
-    }
-}
-
-impl<'i, 'a: 'i> TokSource<'i, Error> for StructuralSource<'a> {
-    // Always, not when the inliner agrees: this is an index check and two
-    // loads, and a reader that calls it per token instead reads numbers
-    // 4% to 6% slower. Left to the heuristic, the derived readers on steps
-    // had it out of line in their loops where the same loops before had it
-    // in.
-    #[inline(always)]
-    fn next_tok(&mut self) -> Tok {
-        match self.spans.get(self.i) {
-            Some(&(start, end)) => {
-                let kind = self.kinds[self.i];
-                self.i += 1;
-                Tok { kind, start, len: end - start }
-            }
-            None => Tok { kind: TK_END, start: 0, len: 0 },
-        }
-    }
-    #[inline]
-    fn offset(&self) -> usize {
-        self.spans
-            .get(self.i)
-            .map_or(self.input.len(), |&(s, _)| s as usize)
-    }
-    #[inline]
-    fn text(&self, span: Spanned) -> &str {
-        &self.input[span.start..span.start + span.len]
-    }
-    #[inline]
-    fn pairs(&self) -> &[(u32, u32)] {
-        &self.spans
-    }
-    #[inline]
-    fn kinds(&self) -> &[u8] {
-        &self.kinds
-    }
-    #[inline]
-    fn input(&self) -> &'i str {
-        self.input
-    }
-    #[inline]
-    fn index(&self) -> usize {
-        self.i
-    }
-    #[inline]
-    fn set_index(&mut self, i: usize) {
-        self.i = i;
-    }
-    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
-        reconstruct_path(&self.spans, &self.kinds, at, self.input)
-    }
 }
 
 /// Path reconstruction: walk the spans up to `at`, tracking open
@@ -188,8 +117,8 @@ pub(crate) fn reconstruct_path(
 /// error construction is `&self`; the index used for the path is the
 /// one passed in).
 pub struct Reader<'i> {
-    src: StructuralSource<'i>,
-    pending: Option<Tok>,
+    /// The document's tokens, scanned whole, and the place among them.
+    src: Batch<'i>,
     depth: u32,
     max_depth: u32,
     /// The skip recognizer's stack, kept so a skipped container costs no
@@ -199,23 +128,19 @@ pub struct Reader<'i> {
     /// the `next_key` that takes the first: the two places a key may
     /// stand are different rules of the grammar.
     first_key: bool,
-    /// The input-lifetime marker (borrowing reads flow through
-    /// `borrow_range`/`text_at`, both returning `&'i str`).
-    _marker: std::marker::PhantomData<&'i ()>,
 }
 
 impl<'i> Reader<'i> {
     /// A reader over `input`, scanned whole here: a byte no token
     /// begins with is this call's error.
     pub fn new(input: &'i str) -> Result<Self, Error> {
+        let scan = crate::grammar::jsontoken::structural(input).map_err(Error::from_lex)?;
         Ok(Reader {
-            src: StructuralSource::new(input)?,
-            pending: None,
+            src: Batch::new(input, scan.spans, scan.kinds),
             depth: 0,
             max_depth: 128,
             skip_stack: Vec::new(),
             first_key: false,
-            _marker: std::marker::PhantomData,
         })
     }
 
@@ -235,7 +160,7 @@ impl<'i> Reader<'i> {
         offset: usize,
         what: impl std::fmt::Display,
     ) -> Error {
-        let segs = self.src.path_here(index_for_path);
+        let segs = reconstruct_path(self.src.spans(), self.src.kinds(), index_for_path, self.src.input());
         let mut p = String::new();
         for (key, idx) in &segs {
             if key.is_empty() {
@@ -257,7 +182,7 @@ impl<'i> Reader<'i> {
     }
 
     pub fn error_here(&self, what: impl std::fmt::Display) -> Error {
-        let offset = self.src.offset();
+        let offset = self.src.pos();
         self.render_err(self.src.index(), offset, what)
     }
 
@@ -266,7 +191,7 @@ impl<'i> Reader<'i> {
     pub(crate) fn err_at(&self, p: usize, what: impl std::fmt::Display) -> Error {
         let offset = self
             .src
-            .pairs()
+            .spans()
             .get(p)
             .map_or(self.src.input().len(), |&(s, _)| s as usize);
         self.render_err(p, offset, what)
@@ -276,14 +201,11 @@ impl<'i> Reader<'i> {
 
     #[inline]
     pub fn pos(&self) -> usize {
-        // A pushed-back token occupies the index space one before
-        // the source's — the lowering's arithmetic stays true.
-        self.src.index() - usize::from(self.pending.is_some())
+        self.src.index()
     }
 
     #[inline]
     pub(crate) fn set_pos(&mut self, p: usize) {
-        self.pending = None;
         self.src.set_index(p);
     }
 
@@ -352,26 +274,16 @@ impl<'i> Reader<'i> {
     /// `Result`-returning pull would have.
     #[inline]
     pub fn pull_raw(&mut self) -> Tok {
-        match self.pending.take() {
-            Some(t) => t,
-            None => self.src.next_tok(),
-        }
+        let t = self.src.token();
+        self.src.bump();
+        t
     }
 
     #[doc(hidden)]
     /// Peeks the next token without consuming (register tier).
     #[inline]
     pub fn peek_raw(&mut self) -> Tok {
-        match self.pending {
-            Some(t) => t,
-            None => {
-                let t = self.src.next_tok();
-                if !t.is_end() {
-                    self.pending = Some(t);
-                }
-                t
-            }
-        }
+        self.src.token()
     }
 
     #[doc(hidden)]
@@ -475,7 +387,7 @@ impl<'i> Reader<'i> {
 
     #[cold]
     fn found(&self, t: Spanned, what: &str) -> Error {
-        let found = self.src.text(t);
+        let found = self.text_at(t);
         self.error_here(format!("expected {what}, found `{}`", found.escape_debug()))
     }
 
@@ -496,9 +408,9 @@ impl<'i> Reader<'i> {
                 Ok(false)
             }
             _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "expected '}' or a key")),
-            // A key, or what `next_key` will refuse as none.
+            // A key, or what `next_key` will refuse as none, given back.
             _ => {
-                self.pending = Some(t.tok());
+                self.src.set_index(self.src.index() - 1);
                 self.first_key = true;
                 Ok(true)
             }
@@ -538,14 +450,14 @@ impl<'i> Reader<'i> {
     }
 
     pub fn key_is(&self, span: Spanned, lit: &str) -> bool {
-        let raw = self.src.text(span);
+        let raw = self.text_at(span);
         raw.len() >= 2
             && !raw.as_bytes().contains(&b'\\')
             && &raw[1..raw.len() - 1] == lit
     }
 
     pub fn decode_key(&self, span: Spanned) -> Result<String, Error> {
-        let raw = self.src.text(span);
+        let raw = self.text_at(span);
         crate::string::unescape(&raw[1..raw.len() - 1])
             .map(|k| k.into_owned())
             .map_err(|e| Error::syntax(span.start + 1, e.to_string()))
@@ -567,9 +479,9 @@ impl<'i> Reader<'i> {
                 Ok(false)
             }
             _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "expected ']' or a value")),
-            // A value's first token, or what its reader will refuse.
+            // A value's first token, or what its reader will refuse, given back.
             _ => {
-                self.pending = Some(t.tok());
+                self.src.set_index(self.src.index() - 1);
                 Ok(true)
             }
         }
@@ -653,11 +565,11 @@ impl<'i> Reader<'i> {
 
     #[doc(hidden)]
     pub fn consume_peeked(&mut self) {
-        self.pending = None;
+        self.src.bump();
     }
 
     pub(crate) fn span_text(&mut self, span: Spanned) -> &str {
-        self.src.text(span)
+        self.text_at(span)
     }
 
     /// Skips one value: the grammar's own recognizer for `value`, emitted
@@ -665,13 +577,10 @@ impl<'i> Reader<'i> {
     /// to the same syntax as one somebody does. It reads the kinds alone.
     pub fn skip_value(&mut self) -> Result<(), Error> {
         use crate::grammar::json_grammar::{skip_value, skip_value_expected};
-        // A peeked token is given back: the recognizer reads kinds from
-        // where the reader stands.
-        let at = self.pos();
-        self.pending = None;
-        let mut s = parso_core::source::KindSlice { kinds: &self.src.kinds, at };
+        let mut s = parso_core::source::KindSlice { kinds: self.src.kinds(), at: self.src.index() };
         let failed = skip_value(&mut s, &mut self.skip_stack);
-        self.src.i = s.at;
+        let at = s.at;
+        self.src.set_index(at);
         match failed {
             Ok(()) => Ok(()),
             Err(state) => {
@@ -691,7 +600,7 @@ impl<'i> parso_core::source::Kinds for Reader<'i> {
 
     #[inline(always)]
     fn advance(&mut self) {
-        self.pending = None;
+        self.src.bump();
     }
 }
 

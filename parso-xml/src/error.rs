@@ -83,6 +83,13 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The lexer's error, where the event walk meets it.
+impl From<parso_core::syntax::SyntaxError> for Error {
+    fn from(e: parso_core::syntax::SyntaxError) -> Error {
+        Error::syntax(e.offset, e.message)
+    }
+}
+
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 #[cfg(test)]

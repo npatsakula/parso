@@ -1,8 +1,9 @@
 # The reader a grammar gives — design note
 
 What a typed reader written by hand stands on, built November 2026 for
-MessagePack and for every `parser!`. The code is `parso-core/src/read.rs`,
-the emission `parso-macros/src/reader.rs`, the first format on it
+MessagePack and for every `parser!`, with JSON's and XML's readers moved
+onto it after. The code is `parso-core/src/read.rs`, the emission
+`parso-macros/src/reader.rs`, the first format on it
 `parso-msgpack/src/reader.rs`.
 
 ## The problem
@@ -19,18 +20,24 @@ for whoever meets it, the recognizer run over what nobody reads.
 
 **The lexer, one token ahead.** `read::Lookahead` is a lexer that has
 lexed the next token: its kind is a field's read, no call and no
-`Result`. Two lexers are one: `counted::Ahead` for a byte lexer, over
-the counted cursor, and `read::TextAhead` for a `lexer!` of text, over
-its pull scanner. `lexer!` emits which as `Ahead`, with `ahead(input)`.
-A lexing error waits in it, the kind ahead being none, for whoever asks
-for the token.
+`Result`. Three lexers are one: `counted::Ahead` for a byte lexer, over
+the counted cursor; `read::TextAhead` for a `lexer!` of text, over its
+pull scanner; and `read::Batch`, a whole input lexed at once with a
+place among its tokens, which any lexer fills, one with modes among
+them, and which looks as far ahead as it is asked, `after(n)`. `lexer!`
+emits the first two as `Ahead`, with `ahead(input)`. A lexing error
+waits in it, the kind ahead being none, for whoever asks for the token;
+a batch keeps the tokens before the failure, so what is wrong with them
+is said first.
 
 **The cursor every grammar has.** `read::Reader<'i, A, E>` over a
-`Lookahead`: `pos`, `next`, `peek`, `text`, `is_done`, `error_here`,
-`error_at`. `E` is the error a read returns, anything a `SyntaxError`
-turns into, so a format's own error is what comes back and no reader
-converts one by hand. It derefs to the lexer for what only the lexer
-has: a counted token's `body`, a container's `open`.
+`Lookahead`: `pos`, `next`, `peek`, `bump`, `text`, `is_done`,
+`error_here`, `error_at`, `unexpected`, `refused`. `E` is the error a
+read returns, anything a `SyntaxError` turns into, so a format's own
+error is what comes back and no reader converts one by hand. What only
+the lexer has, a counted token's `body`, a container's `open`, a
+batch's `after`, is asked of `lexer()`: the cursor doesn't deref to it,
+so a reader's completions are the reader's.
 
 **The grammar's own.** `reader;` in `grammar!`, always on in `parser!`,
 emits `Reader<'i, E>`, a new type over that cursor, with
@@ -86,9 +93,32 @@ Against the reader by hand it replaced, on the lab's MessagePack rows:
 row, the choice of production and the test for "no token" being one
 branch where they were two. BENCHMARKS.md has the table.
 
+## JSON and XML
+
+Both asked the grammar already, through `steps` and `choose_*`, and each
+had a cursor of its own under that, on a trait of fourteen methods,
+`TokSource`, with a batch source and a pull source in XML and a batch
+source in JSON. They read the whole input's tokens first, which for a
+read to the end is the faster way, and that is `read::Batch`.
+
+- **XML's event walk** holds `read::Reader<Batch, Error>`. Its own
+  source file, 239 lines, and the walk's buffer of tokens peeked, its
+  two regimes and the hundred lines that moved between them are gone.
+  Where the emitted scanner refuses a document the batch is filled by
+  the byte engine up to the failure, once, where it was a second source
+  the walk pulled from. 7% to 18% fewer instructions for events on
+  every document but one of a megabyte of path data, 2%.
+- **JSON's reader** holds a `Batch` where it held a source and a token
+  pushed back: a peek is a read and a push-back is an index. 1% to 4%
+  fewer instructions on every typed row and every tree.
+- `TokSource` is deleted, nothing being on it.
+
+Neither uses the emitted `Reader`: they ask the grammar by `steps`,
+positions as types, which is the stronger way and the older, and a
+grammar now has two ways to be asked. The emitted reader is the one
+with nothing to learn; whether `steps` should stand on it is open.
+
 ## Not done
 
-JSON's and XML's readers are older and are not on it. JSON reads from a
-whole-input index of tokens, not a pull, and its derives walk `steps`;
-XML's lexer has modes, which `Lookahead` has no lexer for. Either could
-be a `Lookahead` and get the cursor; neither is tried.
+XML's streaming walk reads windows of an input that is not all there,
+which no `Lookahead` is; it keeps its own token fetch.

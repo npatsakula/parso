@@ -4,7 +4,6 @@
 //!
 //! Run with `cargo bench -p parso-xml --bench xml`.
 
-use parso_core::source::TokSource;
 use std::time::Duration;
 
 #[global_allocator]
@@ -220,12 +219,8 @@ fn bench_xml(c: &mut Criterion) {
     // `structural` itself.
     group.bench_function("scan-tokens", |b| {
         b.iter(|| {
-            let mut s = parso_xml::__private::ScanTokSource::new(black_box(&text));
-            let mut n = 0usize;
-            while !s.next_tok().is_end() {
-                n += 1;
-            }
-            n
+            let engine = parso_xml::grammar::xmllex::stepper();
+            parso_core::read::Batch::lexed_by(black_box(&text), engine).upcoming().count()
         })
     });
     group.bench_function("structural", |b| {

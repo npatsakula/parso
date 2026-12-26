@@ -56,15 +56,15 @@ impl Int {
 /// An integer token's number, or `None` for a token that is not one.
 #[inline]
 pub(crate) fn integer(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<Int> {
-    let body = cur.after_tag(token);
+    let body = cur.lexer().after_tag(token);
     macro_rules! be {
         ($t:ty) => {
             <$t>::from_be_bytes(body.try_into().expect("its width by the lexer")).into()
         };
     }
     Some(match prod {
-        Prod::pos_fix => Int::Unsigned(u64::from(cur.bytes(token)[0])),
-        Prod::neg_fix => Int::Negative(i64::from(cur.bytes(token)[0] as i8)),
+        Prod::pos_fix => Int::Unsigned(u64::from(cur.lexer().bytes(token)[0])),
+        Prod::neg_fix => Int::Negative(i64::from(cur.lexer().bytes(token)[0] as i8)),
         Prod::u8 => Int::Unsigned(be!(u8)),
         Prod::u16 => Int::Unsigned(be!(u16)),
         Prod::u32 => Int::Unsigned(be!(u32)),
@@ -80,7 +80,7 @@ pub(crate) fn integer(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<Int
 /// A float token's number, the narrower widened.
 #[inline]
 pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> {
-    let body = cur.after_tag(token);
+    let body = cur.lexer().after_tag(token);
     Some(match prod {
         Prod::f32 => f64::from(f32::from_be_bytes(body.try_into().expect("four bytes by the lexer"))),
         Prod::f64 => f64::from_be_bytes(body.try_into().expect("eight bytes by the lexer")),
@@ -167,7 +167,7 @@ impl<'i> ReadMsgpack<'i> for &'i str {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("a string")? {
-            (Prod::str, token) => std::str::from_utf8(cur.body(token))
+            (Prod::str, token) => std::str::from_utf8(cur.lexer().body(token))
                 .map_err(|e| Error::at(token.start() + token.header() + e.valid_up_to(), "the string is not UTF-8")),
             (_, token) => Err(cur.unexpected(token, "a string")),
         }
@@ -194,7 +194,7 @@ impl<'i> ReadMsgpack<'i> for &'i [u8] {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("bytes")? {
-            (Prod::bin, token) => Ok(cur.body(token)),
+            (Prod::bin, token) => Ok(cur.lexer().body(token)),
             (_, token) => Err(cur.unexpected(token, "bytes")),
         }
     }
@@ -223,7 +223,7 @@ impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Vec<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_array()?;
-        let mut out = Vec::with_capacity(cur.room_for(len));
+        let mut out = Vec::with_capacity(cur.lexer().room_for(len));
         for _ in 0..len {
             out.push(T::read(cur)?);
         }
@@ -253,7 +253,7 @@ where
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_map()?;
-        let mut out = HashMap::with_capacity_and_hasher(cur.room_for(len), S::default());
+        let mut out = HashMap::with_capacity_and_hasher(cur.lexer().room_for(len), S::default());
         for _ in 0..len {
             let key = K::read(cur)?;
             out.insert(key, V::read(cur)?);

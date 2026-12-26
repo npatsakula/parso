@@ -43,6 +43,21 @@ pub(super) struct Skipped<'a> {
     pub words: String,
 }
 
+/// The line of the reader's doc that says which rules have no
+/// `next_<rule>`, so that one looked for and not found is explained
+/// where the type is hovered over.
+fn peek_alone(chosen: &[Chosen<'_>]) -> String {
+    let alone: Vec<String> = chosen.iter().filter(|c| !c.takes).map(|c| format!("`{}`", c.rule)).collect();
+    if alone.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nNo `next_<rule>` for {}: a production of it begins with no token of its own, so the \
+         token ahead may be what follows the rule. It has `peek_<rule>`.",
+        alone.join(", ")
+    )
+}
+
 pub(super) fn reader(
     plan: &MacroPlan<'_>,
     runtime: &TokenStream2,
@@ -74,10 +89,10 @@ pub(super) fn reader(
             #[doc = #next_doc]
             #[inline(always)]
             pub fn #next(&mut self, what: &str) -> ::core::result::Result<(Prod, Token), E> {
-                let token = self.0.ahead_token();
-                match #choose(self.0.ahead_kind()) {
+                let token = self.0.lexer().token();
+                match #choose(self.0.lexer().kind()) {
                     ::core::option::Option::Some(prod) => {
-                        self.0.take();
+                        self.0.bump();
                         ::core::result::Result::Ok((prod, token))
                     }
                     ::core::option::Option::None => ::core::result::Result::Err(self.refused(what)),
@@ -88,7 +103,7 @@ pub(super) fn reader(
             #[doc = #peek_doc]
             #[inline(always)]
             pub fn #peek(&self) -> ::core::option::Option<Prod> {
-                #choose(self.0.ahead_kind())
+                #choose(self.0.lexer().kind())
             }
 
             #next
@@ -133,8 +148,9 @@ pub(super) fn reader(
          the next token begins and a way past what nobody reads. `E` is the error a read \
          returns, anything a [`SyntaxError`]({}) turns into.\n\n\
          It derefs to the cursor every grammar has, `parso::read::Reader`, with `pos`, \
-         `next`, `peek`, `text`, `is_done` and `error_here`, and through it to the lexer.",
-        "::parso::syntax::SyntaxError"
+         `next`, `peek`, `text`, `is_done` and `error_here`, and `lexer` for what the lexer has of its own.{}",
+        "::parso::syntax::SyntaxError",
+        peek_alone(chosen)
     );
     quote! {
         #[allow(unused_imports)]
@@ -161,6 +177,9 @@ pub(super) fn reader(
 
         #(#recognizers)*
 
+        #[allow(unused_imports)]
+        use #read::Lookahead as _;
+
         /// A token as [`Reader`] hands one out.
         pub type Token = <read_lexed::Ahead<'static> as #read::Lookahead<'static>>::Token;
 
@@ -185,7 +204,7 @@ pub(super) fn reader(
             /// input said as such.
             #[cold]
             pub fn refused(&self, what: &str) -> E {
-                self.0.refused(what, kind_words(self.0.ahead_kind()))
+                self.0.refused(what, kind_words(self.0.lexer().kind()))
             }
 
             /// Takes the next token if it is of `kind`, one of the
@@ -193,11 +212,11 @@ pub(super) fn reader(
             /// found <the token>`, and is not taken.
             #[inline]
             pub fn expect(&mut self, kind: u8, what: &str) -> ::core::result::Result<Token, E> {
-                let token = self.0.ahead_token();
-                if self.0.ahead_kind() != kind || kind == #runtime::source::TK_END {
+                let token = self.0.lexer().token();
+                if self.0.lexer().kind() != kind || kind == #runtime::source::TK_END {
                     return ::core::result::Result::Err(self.refused(what));
                 }
-                self.0.take();
+                self.0.bump();
                 ::core::result::Result::Ok(token)
             }
 

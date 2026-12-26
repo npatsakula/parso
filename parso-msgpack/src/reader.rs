@@ -38,7 +38,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin_array(&mut self) -> Result<usize, Error> {
         match self.peek_value() {
-            Some(Prod::array) => Ok(self.open()),
+            Some(Prod::array) => Ok(self.lexer_mut().open()),
             _ => Err(self.refused("an array")),
         }
     }
@@ -57,7 +57,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin_map(&mut self) -> Result<usize, Error> {
         match self.peek_value() {
-            Some(Prod::map) => Ok(self.open() / 2),
+            Some(Prod::map) => Ok(self.lexer_mut().open() / 2),
             _ => Err(self.refused("a map")),
         }
     }
@@ -67,7 +67,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn key(&mut self) -> Result<&'i [u8], Error> {
         match self.next_value("a string")? {
-            (Prod::str, token) => Ok(self.body(token)),
+            (Prod::str, token) => Ok(self.lexer().body(token)),
             (_, token) => Err(self.unexpected(token, "a string")),
         }
     }
@@ -78,8 +78,8 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin_record(&mut self) -> Result<(Record, usize), Error> {
         match self.peek_value() {
-            Some(Prod::map) => Ok((Record::Map, self.open() / 2)),
-            Some(Prod::array) => Ok((Record::Array, self.open())),
+            Some(Prod::map) => Ok((Record::Map, self.lexer_mut().open() / 2)),
+            Some(Prod::array) => Ok((Record::Array, self.lexer_mut().open())),
             _ => Err(self.refused("a map or an array")),
         }
     }

@@ -102,8 +102,7 @@ impl PairMasks {
 }
 
 /// The lazy mask source over any baked scanner: classify once, pull
-/// from the masks. The [`TokSource`](crate::source::TokSource)
-/// adapters (format-side) bind the error and own the path state.
+/// from the masks. A format binds the error and owns the path state.
 pub struct MaskSource<'a, Sc: Scanner> {
     input: &'a str,
     facts: &'static BridgeFacts,

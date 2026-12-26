@@ -95,7 +95,6 @@ mod dom;
 mod error;
 mod events;
 pub mod grammar;
-mod source;
 mod stream;
 mod syntax;
 mod typed;
@@ -115,7 +114,6 @@ use grammar::{print_tokens, xmllex};
 /// to the scanner. Not an API.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::source::{BatchSource, ScanTokSource};
     pub use crate::typed::tag_of;
 }
 

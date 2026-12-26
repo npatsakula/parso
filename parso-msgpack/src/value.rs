@@ -33,7 +33,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
             Some(Prod::str) => return <&str>::read(cur).map(Value::Str),
             Some(Prod::array) => {
                 let len = cur.begin_array()?;
-                let mut items = Vec::with_capacity(cur.room_for(len));
+                let mut items = Vec::with_capacity(cur.lexer().room_for(len));
                 for _ in 0..len {
                     items.push(Value::read(cur)?);
                 }
@@ -41,7 +41,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
             }
             Some(Prod::map) => {
                 let len = cur.begin_map()?;
-                let mut pairs = Vec::with_capacity(cur.room_for(len));
+                let mut pairs = Vec::with_capacity(cur.lexer().room_for(len));
                 for _ in 0..len {
                     let key = Value::read(cur)?;
                     pairs.push((key, Value::read(cur)?));
@@ -57,7 +57,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
                 Int::Unsigned(n) => i64::try_from(n).map_or(Value::UInt(n), Value::Int),
             });
         }
-        let body = cur.body(token);
+        let body = cur.lexer().body(token);
         Ok(match prod {
             Prod::nil => Value::Nil,
             Prod::r#false => Value::Bool(false),
@@ -66,7 +66,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
             Prod::f64 => Value::F64(float(cur, &prod, token).expect("a float")),
             Prod::bin => Value::Bin(body),
             Prod::fix_ext | Prod::ext => {
-                let body = if matches!(prod, Prod::ext) { body } else { cur.after_tag(token) };
+                let body = if matches!(prod, Prod::ext) { body } else { cur.lexer().after_tag(token) };
                 Value::Ext(body[0] as i8, &body[1..])
             }
             _ => unreachable!("every other production of `value` is read above"),

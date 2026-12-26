@@ -1,5 +1,8 @@
 //! What a reader of a grammar stands on: a lexer with one token lexed
-//! ahead ([`Lookahead`]) and the cursor over it ([`Reader`]).
+//! ahead ([`Lookahead`]) and the cursor over it ([`Reader`]). The lexer
+//! is one that pulls, [`TextAhead`] and
+//! [`counted::Ahead`](crate::counted::Ahead), or a whole input lexed at
+//! once, [`Batch`].
 //!
 //! `grammar!` wraps the cursor in a type of the grammar's own, with a
 //! `next_<rule>`, a `peek_<rule>` and a `skip_<rule>` for the rules it
@@ -11,12 +14,13 @@
 //! with no call and no `Result`. A lexing error waits with the token it
 //! didn't produce, for whoever asks for that token.
 
+use crate::lex::Step;
+use crate::modes::{ModeStack, ModedByteLexer, ModedLexError};
 use crate::scanner::Scanner;
 use crate::source::{Kinds, ScanSource, Tok, TK_END};
 use crate::syntax::{Found, Lexing, SyntaxError};
 use std::fmt::Display;
 use std::marker::PhantomData;
-use std::ops::{Deref, DerefMut};
 
 /// A lexer with one token lexed ahead.
 pub trait Lookahead<'i>: Kinds {
@@ -59,7 +63,7 @@ pub trait Lookahead<'i>: Kinds {
 /// a read returns, made from a [`SyntaxError`] where one arises.
 ///
 /// What the lexer has of its own, a token's parts or a container's
-/// count, is reached through it: it derefs to the lexer.
+/// count, is [`Reader::lexer`]'s.
 pub struct Reader<'i, A, E = SyntaxError> {
     ahead: A,
     /// A recognizer's scratch space, kept so that skipping allocates once.
@@ -127,8 +131,7 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
 
     /// The error for a token that is not `what`: `expected <what>,
     /// found <the token>`, at the token. `words` is what the grammar
-    /// calls the token's kind.
-    #[doc(hidden)]
+    /// calls the token's kind, which a lexer of bytes shows a token by.
     #[cold]
     pub fn unexpected(&self, token: A::Token, what: &str, words: &str) -> E {
         let found = self.ahead.found(token, words);
@@ -137,7 +140,6 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
 
     /// [`Reader::unexpected`] for the token ahead: the lexer's own error
     /// where it failed there, and the end of input said as such.
-    #[doc(hidden)]
     #[cold]
     pub fn refused(&self, what: &str, words: &str) -> E {
         if self.ahead.kind() != TK_END {
@@ -149,24 +151,23 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
         }
     }
 
-    /// The token ahead, of kind [`TK_END`] where there is none.
-    #[doc(hidden)]
+    /// Takes the token ahead, the one [`Reader::peek`] gave. Nothing
+    /// where there is none.
     #[inline(always)]
-    pub fn ahead_token(&self) -> A::Token {
-        self.ahead.token()
-    }
-
-    #[doc(hidden)]
-    #[inline(always)]
-    pub fn ahead_kind(&self) -> u8 {
-        self.ahead.kind()
-    }
-
-    /// Takes the token ahead, which is one.
-    #[doc(hidden)]
-    #[inline(always)]
-    pub fn take(&mut self) {
+    pub fn bump(&mut self) {
         self.ahead.bump();
+    }
+
+    /// The lexer, for what it has of its own: a token's parts, a
+    /// container's count, the tokens further on.
+    #[inline(always)]
+    pub fn lexer(&self) -> &A {
+        &self.ahead
+    }
+
+    #[inline(always)]
+    pub fn lexer_mut(&mut self) -> &mut A {
+        &mut self.ahead
     }
 
     /// Runs a recognizer `grammar!` emitted over the kinds from here,
@@ -178,22 +179,6 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
         recognizer: fn(&mut A, &mut Vec<u16>) -> Result<(), u16>,
     ) -> Result<(), u16> {
         recognizer(&mut self.ahead, &mut self.skip_stack)
-    }
-}
-
-impl<A, E> Deref for Reader<'_, A, E> {
-    type Target = A;
-
-    #[inline(always)]
-    fn deref(&self) -> &A {
-        &self.ahead
-    }
-}
-
-impl<A, E> DerefMut for Reader<'_, A, E> {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut A {
-        &mut self.ahead
     }
 }
 
@@ -274,6 +259,177 @@ impl<'i, Sc: Scanner> Lookahead<'i> for TextAhead<'i, Sc> {
     }
 
     /// Text is shown as it is written, whatever its kind is called.
+    fn found(&self, token: Tok, _words: &str) -> String {
+        self.text(token).found()
+    }
+}
+
+/// A whole input's tokens, lexed at once, and a place among them: what
+/// a reader stands on where lexing everything first is the faster way,
+/// and where it looks more than one token ahead, [`Batch::after`].
+///
+/// A lexer of any kind fills it, one with modes among them. Where the
+/// lexer failed, the tokens before that are still here to be read, and
+/// the failure waits after the last of them.
+pub struct Batch<'i> {
+    input: &'i str,
+    /// Each token's start and end; after the last, the place there is
+    /// no token at, twice, so that every place has a span.
+    spans: Vec<(u32, u32)>,
+    /// Each token's kind, and [`TK_END`] after the last.
+    kinds: Vec<u8>,
+    at: usize,
+    failure: Option<SyntaxError>,
+}
+
+impl<'i> Batch<'i> {
+    /// The tokens of an input that lexed whole, as a `structural` of
+    /// `lexer!` gives them.
+    pub fn new(input: &'i str, spans: Vec<(u32, u32)>, kinds: Vec<u8>) -> Self {
+        Batch::ending(input, spans, kinds, None)
+    }
+
+    fn ending(input: &'i str, mut spans: Vec<(u32, u32)>, mut kinds: Vec<u8>, failure: Option<SyntaxError>) -> Self {
+        let end = failure.as_ref().map_or(input.len(), |lexing| lexing.offset) as u32;
+        spans.push((end, end));
+        kinds.push(TK_END);
+        Batch { input, spans, kinds, at: 0, failure }
+    }
+
+    /// The tokens a moded lexer's byte engine gives one at a time, up
+    /// to where it fails if it does. An input that ends inside a mode
+    /// is not a failure here: the reader can say what was left open.
+    ///
+    /// The slow way to fill a batch, for an input the emitted scanner
+    /// refused whole.
+    #[cold]
+    pub fn lexed_by(input: &'i str, engine: &ModedByteLexer) -> Self {
+        let (mut spans, mut kinds) = (Vec::new(), Vec::new());
+        let (mut modes, mut pos) = (ModeStack::new(), 0u64);
+        let failure = loop {
+            match engine.scan_step(modes.current(), input.as_bytes(), 0, &mut pos, true) {
+                Step::Token { kind, start, end } => {
+                    if modes.apply(engine.transition(kind)).is_err() {
+                        break Some(ModedLexError::PopAtBase { offset: start as usize });
+                    }
+                    spans.push((start as u32, end as u32));
+                    kinds.push(kind as u8);
+                }
+                Step::Stuck(stuck) => break Some(ModedLexError::Stuck(stuck)),
+                Step::Done | Step::NeedInput { .. } => break None,
+            }
+        };
+        Batch::ending(input, spans, kinds, failure.map(|lexing| lexing.into_syntax(input.len())))
+    }
+
+    #[inline(always)]
+    fn tok(&self, at: usize) -> Tok {
+        let (start, end) = self.spans[at];
+        Tok { kind: self.kinds[at], start, len: end - start }
+    }
+
+    /// The token `n` after the one ahead, or `None` where the tokens
+    /// end before it.
+    #[inline]
+    pub fn after(&self, n: usize) -> Option<Tok> {
+        // The last entry is the end's, which is no token.
+        (self.at + n + 1 < self.kinds.len()).then(|| self.tok(self.at + n))
+    }
+
+    /// The input the tokens are of.
+    #[inline(always)]
+    pub fn input(&self) -> &'i str {
+        self.input
+    }
+
+    /// Every token's start and end, in order.
+    #[inline(always)]
+    pub fn spans(&self) -> &[(u32, u32)] {
+        &self.spans[..self.spans.len() - 1]
+    }
+
+    /// Every token's kind, in order.
+    #[inline(always)]
+    pub fn kinds(&self) -> &[u8] {
+        &self.kinds[..self.kinds.len() - 1]
+    }
+
+    /// Which token is ahead, counted from the first: a place to come
+    /// back to by [`Batch::set_index`].
+    #[inline(always)]
+    pub fn index(&self) -> usize {
+        self.at
+    }
+
+    /// Stands at the token of that index again, or at the end where
+    /// there are not that many.
+    #[inline(always)]
+    pub fn set_index(&mut self, index: usize) {
+        self.at = index.min(self.kinds.len() - 1);
+    }
+
+    /// The tokens from the one ahead on, none of them taken.
+    pub fn upcoming(&self) -> impl Iterator<Item = Tok> + '_ {
+        (self.at..self.kinds.len() - 1).map(|at| self.tok(at))
+    }
+}
+
+impl Kinds for Batch<'_> {
+    #[inline(always)]
+    fn peek_kind(&mut self) -> u8 {
+        self.kinds[self.at]
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.bump();
+    }
+}
+
+impl<'i> Lookahead<'i> for Batch<'i> {
+    type Text = str;
+    type Token = Tok;
+
+    #[inline(always)]
+    fn token(&self) -> Tok {
+        self.tok(self.at)
+    }
+
+    #[inline(always)]
+    fn kind(&self) -> u8 {
+        self.kinds[self.at]
+    }
+
+    #[inline(always)]
+    fn bump(&mut self) {
+        self.at += (self.kinds[self.at] != TK_END) as usize;
+    }
+
+    #[inline(always)]
+    fn pos(&self) -> usize {
+        self.spans[self.at].0 as usize
+    }
+
+    #[inline(always)]
+    fn kind_of(token: Tok) -> u8 {
+        token.kind
+    }
+
+    #[inline(always)]
+    fn start_of(token: Tok) -> usize {
+        token.start as usize
+    }
+
+    #[inline]
+    fn text(&self, token: Tok) -> &'i str {
+        &self.input[token.start as usize..(token.start + token.len) as usize]
+    }
+
+    #[cold]
+    fn failure(&self) -> Option<SyntaxError> {
+        self.failure.clone()
+    }
+
     fn found(&self, token: Tok, _words: &str) -> String {
         self.text(token).found()
     }

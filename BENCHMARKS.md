@@ -2696,3 +2696,71 @@ control. Three are below 0.9: `citm_catalog` 0.81, `canada` 0.81, `marine_ik` 0.
 maps of small integers and arrays of two or three floats. On a performance core these reads
 run at about seven instructions a cycle, so what is left there is instructions: 35.0 a byte
 against 29.2 on `canada`. Not found yet: where in a token's path they are.
+
+## One batch under JSON's and XML's readers (2026-11-14, M4 Max, parso-plan-lab)
+
+JSON's reader and XML's event walk each had a cursor of its own over the document's tokens,
+on a trait, `TokSource`, that nothing else was on. Both now stand on `parso_core::read::Batch`,
+the whole input lexed at once under the cursor MessagePack's reader has (docs/reader.md).
+Nothing here was done for a document: a token pushed back is an index where it was an
+`Option` tested at every pull, and XML's walk has one regime where it had two with a test
+between them at every token.
+
+Instructions a byte, `LAB_INS=1 typed`, 9 passes, the less of two runs, b1c2184 and after.
+Cycles on performance cores moved the same way and further; `scan` is the same code and the
+same count on every row.
+
+| document | stage | before | after | |
+|---|---|---:|---:|---:|
+| `rpm_primary.xml` | events | 43.17 | 37.94 | -12.1% |
+| `rpm_other.xml` | events | 29.99 | 27.40 | -8.6% |
+| `sample_rss.xml` | events | 17.04 | 14.82 | -13.0% |
+| `large.plist` | events | 40.73 | 33.58 | -17.6% |
+| `huge.xml` | events | 27.20 | 23.38 | -14.0% |
+| `medium.svg` | events | 21.52 | 19.90 | -7.5% |
+| `gigantic.svg` | events | 5.51 | 5.41 | -1.8% |
+| `libreoffice_document.fodt` | events | 31.80 | 28.41 | -10.7% |
+| `rpm_primary.xml` | typed | 44.59 | 39.39 | -11.7% |
+| `large.plist` | typed | 58.64 | 51.03 | -13.0% |
+| `twitter.json` | typed | 11.12 | 10.96 | -1.4% |
+| `citm_catalog.json` | typed | 12.77 | 12.50 | -2.1% |
+| `canada.json` | typed | 40.75 | 39.19 | -3.8% |
+| `numbers.json` | typed | 28.50 | 27.83 | -2.4% |
+| `mesh.json` | typed | 33.27 | 32.04 | -3.7% |
+| `github_events.json` | typed | 9.57 | 9.35 | -2.3% |
+| `random.json` | typed | 28.14 | 27.28 | -3.1% |
+| `apache_builds.json` | dom | 17.88 | 17.36 | -2.9% |
+| `gsoc-2018.json` | dom | 7.75 | 7.63 | -1.5% |
+| `instruments.json` | dom | 23.79 | 23.04 | -3.2% |
+| `marine_ik.json` | dom | 35.01 | 33.66 | -3.9% |
+| `update-center.json` | dom | 22.95 | 22.30 | -2.8% |
+
+Cycles for XML's events fell 13% to 24% on the seven documents that are not path data. No
+row of the lab is more instructions than it was; MessagePack's are the same to a part in a
+hundred, its reader being changed in name only.
+
+## Where a MessagePack token's instructions are (2026-11-14, read off the disassembly)
+
+The section before last left three rows near 0.8 of their control with the cause not found.
+`read::<Vec<f64>>` in the lab's binary, the loop over an array of floats: about 78
+instructions a float where `rmp-serde` has 63, and no one of them is the cause. By what they
+do: the kind ahead looked up as a production and tested, 9; the cursor's place, its input,
+what the container still owes and the token ahead read from memory and written back, about
+15, the cursor being a struct in memory across the one call the loop has, to the token step
+for what is rare; the token step itself, the row for the first byte, its header's length
+against what is left, what follows it, about 20; the token's bytes sliced and their length
+tested again by the float's reader, which the lexer had done, about 12; the float and the
+push, 14; the rest the loop. A document of two-float arrays adds a frame pushed and popped
+and an allocation an array, which the control has too.
+
+One thing tried and not kept. A count written in the tag, `0x92` an array of two, is the same
+for every token of that first byte, so the table's row can hold the count itself and no token
+works it out, `CountFrom::Known`. Instructions fell on every row, 0.1% to 2.6%. Cycles fell
+5% to 10% on the documents of strings and maps and rose 8% to 10% for `scan` and `walk` on
+`canada`, `mesh` and `numbers`, which are floats and have no such count: one more arm in a
+`match` every token goes through. A change is kept if no document is slower, so it is not in
+the tree.
+
+What would take the rest is not a change to a table: a reader for the grammar that keeps the
+cursor's state in registers across the loop, which means no call in it, and a typed read
+that takes a token's bytes as the lexer measured them. Neither is tried.

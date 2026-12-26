@@ -1143,31 +1143,25 @@ fn the_bridge_proves_at_construction() {
     assert_eq!(by_grammar.bridge().exact_spelling('W'), None);
 }
 
-/// The token tier beneath the events: the batch (the emitted scanner's whole-document
-/// pass) and the pull tier (the byte engine, one step per token) must stream what the
-/// emitted scanner streams: kinds and spans equal on every document, traps erroring
-/// with the same message on both. An input that ends inside a mode is the one split:
-/// the sources stop there without an error so the walk can name the unclosed element,
-/// where `structural` itself reports it.
+/// The tokens beneath the events: the batch the emitted scanner fills and the one the
+/// byte engine fills a token at a time, which the walk reads where the scanner refuses
+/// a document, are the same tokens on every document, and traps fail with the same
+/// message. An input that ends inside a mode is the one split: a batch stops there
+/// without an error so the walk can name the unclosed element, where `structural`
+/// itself reports it.
 #[test]
-fn token_sources_agree_with_the_scanner() {
-    use parso_core::source::TokSource;
-    use parso_xml::__private::{BatchSource, ScanTokSource};
+fn token_batches_agree_with_the_scanner() {
+    use parso_core::read::{Batch, Reader};
+    use parso_core::syntax::SyntaxError;
 
-    fn stream<'i, S: TokSource<'i, parso_xml::Error>>(
-        mut s: S,
-    ) -> Result<Vec<(usize, u32, u32)>, String> {
+    fn stream(batch: Batch<'_>) -> Result<Vec<(usize, u32, u32)>, String> {
+        let mut cur: Reader<'_, _, SyntaxError> = Reader::over(batch);
         let mut out = Vec::new();
-        loop {
-            let t = s.next_tok();
-            if t.is_end() {
-                if let Some(e) = s.take_sticky() {
-                    return Err(e.to_string());
-                }
-                return Ok(out);
-            }
+        while let Some(t) = cur.peek() {
             out.push((t.kind as usize, t.start, t.start + t.len));
+            cur.bump();
         }
+        cur.is_done().map(|_| out).map_err(|e| e.to_string())
     }
 
     let reference = |d: &str| -> Result<Vec<(usize, u32, u32)>, String> {
@@ -1187,10 +1181,12 @@ fn token_sources_agree_with_the_scanner() {
     docs.extend(crate::fixtures::FIXTURES.iter().copied());
     for d in &docs {
         let r = reference(d);
-        let batch = stream(BatchSource::new(d));
-        let scan = stream(ScanTokSource::new(d));
-        assert_eq!(batch, r, "the batch source must equal the scanner: {d}");
-        assert_eq!(scan, r, "the pull tier must equal the scanner: {d}");
+        let scan = stream(Batch::lexed_by(d, xmllex::stepper()));
+        assert_eq!(scan, r, "the byte engine's tokens must equal the scanner's: {d}");
+        if let Ok((scanned, _open)) = xmllex::structural_open(d) {
+            let batch = stream(Batch::new(d, scanned.spans, scanned.kinds));
+            assert_eq!(batch, r, "a batch must hand out what it was filled with: {d}");
+        }
     }
 }
 

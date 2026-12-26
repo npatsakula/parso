@@ -1,14 +1,15 @@
 //! The event walk: a pull API of XML events over the document's tokens,
-//! [`Events`] with its lookahead buffer and raw fast path, and the
-//! entity and attribute decoders only the walk calls.
+//! [`Events`] on the reader every format stands on
+//! ([`parso_core::read`]), and the entity and attribute decoders only
+//! the walk calls.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
 
 use parso_core::lex::Spanned;
-use parso_core::source::TokSource;
+use parso_core::read::{Batch, Reader};
+use parso_core::source::Tok;
 
-use crate::source::BatchSource;
+use crate::grammar::xmllex;
 use crate::syntax::{self, st, Next, Place};
 use crate::{DEFAULT_MAX_DEPTH, Error, Result, checks};
 
@@ -72,29 +73,14 @@ pub struct Attr<'a> {
     pub value: Cow<'a, str>,
 }
 
-/// The streaming walk: a pull API over a **materialized token batch**
-/// — the document is lexed once (the emitted scanner; the differential
-/// suites pin it equal to the handle's runtime tables, spans and
-/// errors both) and the walk then runs over memory with its own
-/// open-element stack (like json's `Stream`). This is json's
-/// fused-walk lesson applied: interleaving scanner branches with the
-/// walk thrashes locality, batch beats interleaved. Construct via
-/// [`Xml::events`].
+/// The event walk: a pull API over the document's tokens, lexed whole
+/// before the first event, with its own stack of open elements.
+/// Lexing everything first is the faster way for a walk that reads to
+/// the end: interleaving the scanner's branches with the walk's cost
+/// more than the batch does. Construct via [`Xml::events`].
 pub struct Events<'a> {
     input: &'a str,
-    src: BatchSource<'a>,
-    /// Tokens pulled but not yet consumed — `text_run`'s probes read
-    /// ahead without committing; a peeked span waits here for the
-    /// consuming pull. (Empty in the raw regime — see `raw_i`.)
-    pending: VecDeque<Spanned>,
-    /// The raw regime: when the source exposes its arrays
-    /// (`raw() -> Some`, the batch fast path), the cursor indexes
-    /// them directly — its OWN index, one accessor per token — and
-    /// the buffer stays empty. Entered once (the arrays, once
-    /// exposed, never change; the source's index hands over the
-    /// position at the boundary).
-    in_raw: bool,
-    raw_i: usize,
+    cur: Reader<'a, Batch<'a>, Error>,
     /// Open elements: (name, byte offset of the `<`).
     stack: Vec<(&'a str, usize, syntax::Open)>,
     seen_root: bool,
@@ -103,14 +89,30 @@ pub struct Events<'a> {
     max_depth: u32,
 }
 
+/// The document's tokens: the emitted scanner's, and where it refuses
+/// the document the byte engine's up to the failure, so that the walk
+/// reads what is before it and its own complaint about that comes
+/// first; with modes, a tag's bad shape can stand before a later stuck
+/// byte. An input that ends inside modes keeps its tokens: the walk
+/// says which element was left open, where the scan could only count
+/// them.
+fn tokens(input: &str) -> Batch<'_> {
+    match xmllex::structural_open(input) {
+        Ok((scan, _open)) => Batch::new(input, scan.spans, scan.kinds),
+        Err(_) => Batch::lexed_by(input, xmllex::stepper()),
+    }
+}
+
+#[inline(always)]
+fn spanned(t: Tok) -> Spanned {
+    Spanned { kind: t.kind as usize, start: t.start as usize, len: t.len as usize }
+}
+
 impl<'a> Events<'a> {
     pub(crate) fn new(input: &'a str, max_depth: u32) -> Self {
         Events {
             input,
-            src: BatchSource::new(input),
-            pending: VecDeque::new(),
-            in_raw: false,
-            raw_i: 0,
+            cur: Reader::over(tokens(input)),
             stack: Vec::new(),
             seen_root: false,
             seen_doctype: false,
@@ -119,85 +121,26 @@ impl<'a> Events<'a> {
         }
     }
 
-    /// The next token's byte offset (input end at the tail; 0 before
-    /// the first pull materializes the batch) — the source's offset
-    /// contract, the buffered span first.
+    /// The next token's byte offset: the input's end after the last,
+    /// and where the lexer failed.
     pub fn byte_offset(&self) -> usize {
-        if let Some(s) = self.pending.front() {
-            return s.start;
-        }
-        if self.in_raw
-            && let Some((pairs, _)) = self.src.raw()
-            && let Some(&(s, _)) = pairs.get(self.raw_i)
-        {
-            return s as usize;
-        }
-        self.src.offset()
+        self.cur.pos()
     }
 
-    /// Pulls one token from the source, surfacing a sticky failure
-    /// (the protocol's channel: `TK_END` + `take_sticky`).
-    fn pull(&mut self) -> Result<Option<Spanned>, Error> {
-        let t = self.src.next_tok();
-        if t.is_end() {
-            if let Some(e) = self.src.take_sticky() {
-                return Err(e);
-            }
-            return Ok(None);
-        }
-        Ok(Some(Spanned {
-            kind: t.kind as usize,
-            start: t.start as usize,
-            len: t.len as usize,
-        }))
-    }
-
-    /// Enters the raw regime when the buffer is drained and the
-    /// source exposes its arrays (once in, always in — the arrays
-    /// never change once exposed).
-    fn enter_raw(&mut self) {
-        if !self.in_raw && self.pending.is_empty() && self.src.raw().is_some() {
-            self.in_raw = true;
-            self.raw_i = self.src.index();
-        }
-    }
-
-    /// The raw read at the cursor's index, as a `Spanned`.
-    fn raw_at(&self, pairs: &[(u32, u32)], kinds: &[u8]) -> Option<Spanned> {
-        pairs.get(self.raw_i).map(|&(s, e)| Spanned {
-            kind: kinds[self.raw_i] as usize,
-            start: s as usize,
-            len: (e - s) as usize,
-        })
-    }
-
-    /// Peeks the next unconsumed token — the lookahead primitive
-    /// (does not consume). In the raw regime: one accessor, one index
-    /// read, no buffering. Over a pull tier: pulls into the buffer.
+    /// The next token, not taken; `None` at the end of the input, and
+    /// the lexer's error where it failed there.
+    #[inline(always)]
     fn peek(&mut self) -> Result<Option<Spanned>, Error> {
-        if self.in_raw || self.pending.front().is_none() {
-            self.enter_raw();
-            if self.in_raw {
-                let Some((pairs, kinds)) = self.src.raw() else {
-                    unreachable!("raw arrays, once exposed, never disappear")
-                };
-                return Ok(self.raw_at(pairs, kinds));
-            }
-            if let Some(s) = self.pull()? {
-                self.pending.push_back(s);
-            }
+        match self.cur.peek() {
+            Some(t) => Ok(Some(spanned(t))),
+            None => self.cur.is_done().map(|_| None),
         }
-        Ok(self.pending.front().copied())
     }
 
-    /// Consumes one peeked token: the buffered one (pull tiers), or
-    /// the raw index bump (nothing was buffered).
+    /// Takes the token [`Events::peek`] gave.
+    #[inline(always)]
     fn consume(&mut self) {
-        if self.in_raw {
-            self.raw_i += 1;
-        } else {
-            self.pending.pop_front();
-        }
+        self.cur.bump();
     }
 
     /// Moves past a text run that's only literal whitespace. `Text` is maximal, so one
@@ -209,51 +152,18 @@ impl<'a> Events<'a> {
         if !syntax::run_goes_on(k) || syntax::is_entity(k) || !crate::typed::is_blank(self.text(span)) {
             return Ok(());
         }
-        if !matches!(self.peek_after()?, Some(s) if syntax::is_entity(s.kind as u8)) {
+        if !matches!(self.cur.lexer().after(1), Some(t) if syntax::is_entity(t.kind)) {
             self.consume();
         }
         Ok(())
     }
 
-    /// The token after the peeked one: an index in the raw regime, one more pull
-    /// into the buffer over a pull tier.
-    fn peek_after(&mut self) -> Result<Option<Spanned>, Error> {
-        if self.in_raw {
-            let Some((pairs, kinds)) = self.src.raw() else {
-                unreachable!("raw arrays, once exposed, never disappear")
-            };
-            return Ok(pairs.get(self.raw_i + 1).map(|&(s, e)| Spanned {
-                kind: kinds[self.raw_i + 1] as usize,
-                start: s as usize,
-                len: (e - s) as usize,
-            }));
-        }
-        if self.pending.len() < 2
-            && let Some(s) = self.pull()?
-        {
-            self.pending.push_back(s);
-        }
-        Ok(self.pending.get(1).copied())
-    }
-
     /// The next token, or `None` at end of input.
+    #[inline(always)]
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        // Nothing is ever buffered once raw, so this comes first.
-        if !self.in_raw {
-            if let Some(s) = self.pending.pop_front() {
-                return Ok(Some(s));
-            }
-            self.enter_raw();
-        }
-        if self.in_raw {
-            let Some((pairs, kinds)) = self.src.raw() else {
-                unreachable!("raw arrays, once exposed, never disappear")
-            };
-            let t = self.raw_at(pairs, kinds);
-            self.raw_i += 1;
-            return Ok(t);
-        }
-        self.pull()
+        let t = self.peek()?;
+        self.consume();
+        Ok(t)
     }
 
     /// One step of the walk. Lexing failures pass through with the
@@ -433,22 +343,10 @@ impl<'a> Events<'a> {
     }
 
     /// The byte extent from `from` through the last run token at or after the cursor,
-    /// an exact upper bound since entities decode shorter. Zero outside the raw regime,
-    /// where the cursor can't look ahead without consuming.
+    /// an exact upper bound since entities decode shorter.
     fn run_capacity(&self, from: usize) -> usize {
-        if !self.in_raw {
-            return 0;
-        }
-        let Some((pairs, kinds)) = self.src.raw() else {
-            return 0;
-        };
-        let mut end = from;
-        let mut i = self.raw_i;
-        while i < pairs.len() && syntax::run_goes_on(kinds[i]) {
-            end = pairs[i].1 as usize;
-            i += 1;
-        }
-        end.saturating_sub(from)
+        let run = self.cur.lexer().upcoming().take_while(|t| syntax::run_goes_on(t.kind));
+        run.last().map_or(0, |t| ((t.start + t.len) as usize).saturating_sub(from))
     }
 
     fn pi(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
