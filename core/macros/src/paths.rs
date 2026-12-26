@@ -1,6 +1,6 @@
 //! Where the crates the emitted code names are, each resolved from
-//! what the user's crate depends on: the runtime, the record tier,
-//! and `parso_dsl` — all by `parso_derive::runtime`, the one
+//! what the user's crate depends on: the runtime, the format, and
+//! `parso_dsl` — all by `parso_derive::runtime`, the one
 //! resolver, a package first and the `parso` facade after it, each of
 //! these saying only what it adds to what that found.
 

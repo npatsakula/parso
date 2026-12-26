@@ -37,17 +37,24 @@ use parso_derive::model::trait_lifetime;
 /// resolver); a crate with neither is refused in words.
 fn resolve_record() -> Result<TokenStream2, syn::Error> {
     let krate = parso_derive::runtime("parso-record", "record");
-    let found = |of: &str| {
+    // How each search said no, for the words of a refusal — the record
+    // of them `parso-macros`'s `paths::neither` keeps for its own.
+    let neither = {
         use proc_macro_crate::{FoundCrate, crate_name};
-        matches!(crate_name(of), Ok(FoundCrate::Name(_) | FoundCrate::Itself))
+        let (of_package, of_facade) = (crate_name("parso-record"), crate_name("parso"));
+        let found = |found: &Result<FoundCrate, proc_macro_crate::Error>| {
+            matches!(found, Ok(FoundCrate::Name(_) | FoundCrate::Itself))
+        };
+        (!found(&of_package) && !found(&of_facade))
+            .then(|| format!("(parso: {of_facade:?}, parso-record: {of_package:?})"))
     };
-    if !found("parso-record") && !found("parso") {
-        return Err(syn::Error::new(
+    match neither {
+        Some(neither) => Err(syn::Error::new(
             Span::call_site(),
-            "parso: cannot resolve the record tier's crate, `parso` or `parso-record`",
-        ));
+            format!("parso: cannot resolve the record tier's crate, `parso` or `parso-record` {neither}"),
+        )),
+        None => Ok(quote! { #krate::__private }),
     }
-    Ok(quote! { #krate::__private })
 }
 
 /// `#[derive(Scan)]`: a record, a line of fields, read by the pattern

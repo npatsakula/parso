@@ -17,7 +17,7 @@ Tables nest 128 deep by default; past that a document is refused. Not here: an i
 
 ## Derive
 
-`ReadToml` and `WriteToml` come from `parso-record-derive`, the derive shared by the map formats (TOML, MessagePack, CBOR, BSON), and are re-exported here. A struct is a table of its fields by name, an enum a variant's name and what it holds, as `serde` has them. The shared keys go in `#[parso(...)]`, or in `#[toml(...)]` to say them for TOML alone; they are described in [docs/derive.md](../../docs/derive.md).
+`ReadToml` and `WriteToml` come from `parso-keyed-derive`, the derive shared by the map formats (TOML, MessagePack, CBOR, BSON), and are re-exported here. A struct is a table of its fields by name, an enum a variant's name and what it holds, as `serde` has them. The shared keys go in `#[parso(...)]`, or in `#[toml(...)]` to say them for TOML alone; they are described in [docs/derive.md](../../docs/derive.md).
 
 TOML refuses the keys it cannot honour: `keep_none` (TOML has no null), `rest`, `bytes` (no byte string), `index` on a variant, and `allow_undecided`. `key = n` is the key spelled as the digits of `n`. An untagged enum with two variants that hold the same thing, two unit variants among them, is refused.
 

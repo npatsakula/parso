@@ -22,7 +22,7 @@ BSON, MongoDB's binary document format, read into Rust types and written from th
 
 ## Derive
 
-`ReadBson` and `WriteBson` are re-exported from `parso-record-derive` (core/record-derive), the derive crate BSON shares with MessagePack, CBOR and TOML; this format has none of its own. A struct is a document of its fields by name; an enum is written as `serde` writes one, a unit variant as its name and any other as a document of one element. `bytes` writes a field as binary; `key = n` is the key spelled as the digits of `n`; `index` is refused. The shared attributes are in [docs/derive.md](../../docs/derive.md).
+`ReadBson` and `WriteBson` are re-exported from `parso-keyed-derive` (core/keyed-derive), the derive crate BSON shares with MessagePack, CBOR and TOML; this format has none of its own. A struct is a document of its fields by name; an enum is written as `serde` writes one, a unit variant as its name and any other as a document of one element. `bytes` writes a field as binary; `key = n` is the key spelled as the digits of `n`; `index` is refused. The shared attributes are in [docs/derive.md](../../docs/derive.md).
 
 ```rust
 use parso_bson::{ReadBson, WriteBson};

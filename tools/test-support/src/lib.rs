@@ -3,8 +3,7 @@
 //! bytes or one a read, and the runners that hold a deep value to a small
 //! thread's stack. Per format, behind a feature of the format's name,
 //! what a read refuses bytes with and the reference lexer an emitted
-//! scanner is held to: [`cbor`], [`msgpack`], [`bson`], [`protobuf`],
-//! [`der`].
+//! scanner is held to: `cbor`, `msgpack`, `bson`, `protobuf`, `der`.
 
 #![forbid(unsafe_code)]
 

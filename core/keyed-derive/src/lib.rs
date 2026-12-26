@@ -3,7 +3,7 @@
 //! `WriteMsgpack` from `parso_msgpack`, and so on for CBOR, BSON and TOML.
 //! Depend on those crates and not on this.
 //!
-//! Each is `the keyed derive's, said the format's crate, its marker
+//! Each is the keyed derive's, said by the format's crate, its marker
 //! and its namespace; MessagePack's adds `ext = N` on a newtype of bytes,
 //! an extension of type `N` whose data they are.
 

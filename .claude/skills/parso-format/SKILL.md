@@ -34,14 +34,14 @@ apart, `ReadXml`, a head and a body over any event source.
 
 A format's crates live under `parsers/<format>/`: the format crate
 `parso-<format>` in `parser/`, a `README.md` beside it. Its derives
-are a proc-macro crate in `derive/`, `parso-<format>-derive` (or
-`parso-record-derive` in `core/record-derive`, which holds
-MessagePack's, CBOR's, BSON's and TOML's), re-exported by the format
+are a proc-macro crate in `derive/`, `parso-<format>-derive`
+(MessagePack's, CBOR's, BSON's and TOML's are the one `parso-keyed-derive`
+in `core/keyed-derive`, shared by the four), re-exported by the format
 crate. `parso-macros` has `lexer!`, `grammar!` and `parser!` and nothing
 of any format. A derive crate uses the library `parso-derive`: `model`
-for fields, variants and attributes, `names` for `rename_all`, `record`
-for the whole derive of a format whose structs are maps or arrays
-(`parso-record-derive` is a few lines a format), `with_stand_in` so a
+for fields, variants and attributes, `names` for `rename_all`, `emit`
+and `fields` for the emission a format's derive and the keyed family
+share, `untagged` for the untagged order check, `with_stand_in` so a
 refused derive is one error. It emits absolute paths into its format
 crate, `<T as ::parso_json::Read<'i, ::parso_json::Json>>::read(cur)`.
 

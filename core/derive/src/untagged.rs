@@ -2,7 +2,7 @@
 //! untagged enum's variants a format must tell apart, and where their
 //! payloads meet. The model decides this once for every by-name
 //! format — what the later variant writes against what the earlier one
-//! reads, [`model::check`] calling [`pairs`] at its end — and every
+//! reads, `model::check` calling [`pairs`] at its end — and every
 //! format says of the meeting places the same ([`crate::emit::Order`]):
 //! what the later one writes there against what the earlier one reads,
 //! its `Read::WRITTEN` against its `Read::KINDS`, and, where the text

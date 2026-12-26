@@ -57,7 +57,7 @@ impl TokenFacts {
 
     /// Analyzes a constructed lexer. `None` exactly when byte
     /// compilation fails (per-token or ws DFA over the state cap) —
-    /// the same `None` [`Lexer::compile_bytes`] returns.
+    /// the same `None` `Lexer::compile_bytes` returns.
     /// Facts over a raw token description (the DSL order). The six
     /// construction checks are the `lexer!` macro's job at expansion
     /// time; this is analysis, not enforcement.

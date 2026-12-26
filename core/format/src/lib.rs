@@ -974,7 +974,7 @@ pub trait Read<'i, F: Format>: Sized {
     /// second stage of an untagged enum's order check tells a pair of
     /// variants apart by, where the text kind is all they share. Every
     /// text, a superset, unless the type says no less; a
-    /// [`TextAdapter`](adapt::TextAdapter)'s `LANG` — `lang;` in a
+    /// [`TextAdapter`]'s `LANG` — `lang;` in a
     /// `lexer!` or `parser!` — is how a real one is said, and
     /// [`Got<adapt::A, T>`](adapt::Got) forwards its adapter's.
     const TEXT: Lang = Lang::ANY;

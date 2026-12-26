@@ -1,8 +1,8 @@
 //! `Fields` and `WriteFields` for a derived struct, and for an enum with a
 //! `tag`: what a struct that has it `#[parso(flatten)]`ed offers each key its
 //! own fields do not take, one at a time and read where it stands, and the
-//! pairs it writes beside its own. The record derive ([`crate::record`]) and
-//! JSON's each had a copy of the emission, twins merged here into one that
+//! pairs it writes beside its own. The record derive (`parso-keyed-derive`'s)
+//! and JSON's each had a copy of the emission, twins merged here into one that
 //! emits what each did, a [`Dialect`] saying where the two differ: how a field
 //! is read, what its errors say, how a flattened enum with a `tag` keeps the
 //! keys its variant reads to read them again at the end, and how a pair is

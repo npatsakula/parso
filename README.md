@@ -43,7 +43,8 @@ Depend on `parso` with a format's feature (`json`, `xml`, `toml`,
 | `core/macros` | `parso-macros` | `lexer!`, `grammar!` and `parser!` |
 | `core/dsl` | `parso-dsl` | a description as a value, read from text or built while a program runs |
 | `core/derive` | `parso-derive` | what a format's derive is built from, for a format of your own |
-| `core/record`, `core/record-derive` | `parso-record`, `parso-record-derive` | lines of fields read into types; the derives of MessagePack, CBOR, BSON and TOML |
+| `core/record`, `core/record-derive` | `parso-record`, `parso-record-derive` | lines of fields read into types, and the `Scan`/`Print` derives of that tier |
+| `core/keyed-derive` | `parso-keyed-derive` | the derives of MessagePack, CBOR, BSON and TOML, shared by the four |
 | `core/jit-cranelift` | `parso-jit-cranelift` | the IR compiled with Cranelift while a program runs |
 | [`parsers/json`](parsers/json) | `parso-json`, `parso-json-derive` | JSON, by derive or serde |
 | [`parsers/xml`](parsers/xml) | `parso-xml`, `parso-xml-derive` | XML events, a DOM, typed reads and writes, streaming |

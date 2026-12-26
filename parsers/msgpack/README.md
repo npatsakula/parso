@@ -20,7 +20,7 @@ MessagePack read into Rust types and written from them, on the parso engine: the
 
 ## Derive
 
-`ReadMsgpack` and `WriteMsgpack` are re-exported from `parso-record-derive` (core/record-derive), the derive crate MessagePack shares with CBOR, BSON and TOML; this format has none of its own. A struct is a map of its fields by name, or an array under `array`, and is read from either. The keys MessagePack adds or reads that most formats do not: `ext = n` on a newtype of bytes (an extension of type `n`), `key = n` (an integer key), `index = n` (an integer naming a variant), and `bytes`. The shared attributes are in [docs/derive.md](../../docs/derive.md).
+`ReadMsgpack` and `WriteMsgpack` are re-exported from `parso-keyed-derive` (core/keyed-derive), the derive crate MessagePack shares with CBOR, BSON and TOML; this format has none of its own. A struct is a map of its fields by name, or an array under `array`, and is read from either. The keys MessagePack adds or reads that most formats do not: `ext = n` on a newtype of bytes (an extension of type `n`), `key = n` (an integer key), `index = n` (an integer naming a variant), and `bytes`. The shared attributes are in [docs/derive.md](../../docs/derive.md).
 
 ```rust
 use parso_msgpack::{ReadMsgpack, WriteMsgpack};

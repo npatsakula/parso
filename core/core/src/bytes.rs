@@ -293,7 +293,7 @@ pub struct LangTables {
 
 impl LangTables {
     /// The tables of `re`'s language: its char DFA re-compiled over
-    /// UTF-8 bytes ([`compile_byte_dfa`]), the states put in a `Lang`'s
+    /// UTF-8 bytes (`compile_byte_dfa`), the states put in a `Lang`'s
     /// order — the dead sink 0, the start 1 — and the bytes gathered
     /// into classes by going the same way from every state. `None`
     /// where the automaton is past what the tables hold: more states

@@ -1,5 +1,5 @@
 //! What a derive emits from a model, the pieces the record derive
-//! ([`crate::record`]) and a format's own derive — JSON's, XML's, one
+//! (`parso-keyed-derive`'s) and a format's own derive — JSON's, XML's, one
 //! of your own — both say, said once: the half moved out of
 //! [`crate::model`], which reads a type and what its attributes say
 //! of it and emits nothing, and the twins the record derive and
@@ -667,7 +667,8 @@ fn said_elsewhere(c: &Container, key: &str) -> bool {
 
 /// The variants of an enum of unit variants alone, told apart by their
 /// names and read as itself: the names its text is, which the trie of
-/// them a record format's `Read::TEXT` holds ([`crate::record`]) and its
+/// them a record format's `Read::TEXT` holds (`parso-keyed-derive`'s
+/// `const TEXT`) and its
 /// text as a map's key ([`text_key`]) are both made of. `None` for any
 /// other type: a variant that holds a value is a map, an `other` reads
 /// any name, a `repr` reads a number, a type read `from` or `try_from`
@@ -865,7 +866,7 @@ impl Order<'_> {
     }
 
     /// The checks an untagged enum's `read` begins with, one per pair
-    /// ([`Self::pair_check`]): nothing where the enum says
+    /// (`pair_check`): nothing where the enum says
     /// `allow_undecided`, which takes it at its word instead.
     pub fn checks(&self, c: &Container) -> TokenStream2 {
         match c.allow_undecided {

@@ -501,7 +501,7 @@ pub struct Container {
     pub body: Body,
     /// The pairs of variants of an untagged enum the structure does not
     /// already tell apart, and where their payloads meet:
-    /// [`crate::untagged`]'s, found by [`check`].
+    /// [`crate::untagged`]'s, found by `check`.
     pub untagged: Vec<crate::untagged::Pair>,
 }
 
@@ -2183,7 +2183,9 @@ pub(crate) mod fixtures {
         empty_enum: false,
         own_keys: &[],
         refuses: &[],
-        passes: &[],
+        // as the real spec has it (M2b2's twin had drifted: `ext` said
+        // in `#[parso(...)]` is MessagePack's alone, passed over here)
+        passes: &[("ext", "MessagePack", "msgpack")],
     };
 
     pub(crate) const BSON: Spec = Spec {

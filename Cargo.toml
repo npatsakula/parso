@@ -11,6 +11,7 @@ members = [
     "core/format",
     "core/derive",
     "core/record",
+    "core/record-derive",
     "core/keyed-derive",
     "core/jit-cranelift",
     "parsers/json/parser",

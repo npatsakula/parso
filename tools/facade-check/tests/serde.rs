@@ -257,7 +257,8 @@ mod msgpack {
 
     /// An `f32` through the bridge is the `f32` code, as the format's
     /// own write has it — the bridge once widened one to the `f64`
-    /// code — and reads back as one.
+    /// code. (The read back as one is a pin, not a measure: the parent
+    /// read one back too, its widening exact both ways.)
     #[test]
     fn an_f32_is_written_as_the_format_writes_one() {
         assert_eq!(msgpack::write(&Serde(0.1f32)).unwrap(), vec![0xCA, 0x3D, 0xCC, 0xCC, 0xCD]);

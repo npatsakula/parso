@@ -25,7 +25,7 @@ use std::ops::Range;
 /// The adapter `Self` reading a `T` in the format `F`.
 #[diagnostic::on_unimplemented(message = "`{Self}` is no adapter that reads a `{T}` as {F}", note = "`as = A` takes a type `A: ReadAs<'_, F, T>` of the field's type `T`: `Text<P>`, `Parsed`, or `Option`, `Vec`, `Box` or a map of one")]
 pub trait ReadAs<'i, F: Format, T> {
-    /// The kinds of value it reads, [`kind`](crate::kind)'s bits: what
+    /// The kinds of value it reads, [`kind`]'s bits: what
     /// an untagged enum goes by to try only the variants that may read
     /// the value ahead, as a type's own [`Read::KINDS`] does. Any kind
     /// unless the adapter says.

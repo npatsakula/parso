@@ -22,7 +22,7 @@ CBOR (RFC 8949) read into Rust types and written from them, on the parso engine:
 
 ## Derive
 
-`ReadCbor` and `WriteCbor` are re-exported from `parso-record-derive` (core/record-derive), the derive crate CBOR shares with MessagePack, BSON and TOML; this format has none of its own. A struct is a map of its fields by name, or an array under `array`, and is read from either; an enum is as `serde` writes it, so a type that derives both ways reads what `ciborium` wrote. A struct's keys are written in the order of their encoded bytes, sorted when the derive expands. The keys CBOR reads that most formats do not: `key = n` (an integer key, as COSE and CWT have them), `index = n` (an integer naming a variant), and `bytes`. The shared attributes are in [docs/derive.md](../../docs/derive.md).
+`ReadCbor` and `WriteCbor` are re-exported from `parso-keyed-derive` (core/keyed-derive), the derive crate CBOR shares with MessagePack, BSON and TOML; this format has none of its own. A struct is a map of its fields by name, or an array under `array`, and is read from either; an enum is as `serde` writes it, so a type that derives both ways reads what `ciborium` wrote. A struct's keys are written in the order of their encoded bytes, sorted when the derive expands. The keys CBOR reads that most formats do not: `key = n` (an integer key, as COSE and CWT have them), `index = n` (an integer naming a variant), and `bytes`. The shared attributes are in [docs/derive.md](../../docs/derive.md).
 
 ```rust
 use parso_cbor::{ReadCbor, WriteCbor};

@@ -25,9 +25,10 @@
 //!   an untagged enum's variants a format must tell apart, and where
 //!   their payloads meet.
 //! - [`with_stand_in`] keeps a refused derive to one error.
-//! - [`record`] is a whole derive, for a format whose structs are maps
-//!   or arrays as MessagePack's and CBOR's are: say the crate and its
-//!   traits' names, [`record::Format`].
+//!
+//! The whole derive of the keyed family — MessagePack's, CBOR's, BSON's
+//! and TOML's — is `parso-keyed-derive`'s own, built on this crate;
+//! JSON's is its derive crate's.
 //!
 //! A format's derive crate is then its emission and little else:
 //!

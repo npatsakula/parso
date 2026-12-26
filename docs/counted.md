@@ -290,7 +290,7 @@ recognizer, over frames that are not waived, ends and all.
 A container of no count has none to waive by: CBOR's reader gives `Items`,
 a count or the fact that there is none, and `more` either counts one down
 or looks for the end token and takes it. One loop reads both, and it is
-the loop `parso_derive::record` emits for MessagePack too, whose `more`
+the loop `parso_keyed_derive` emits for MessagePack too, whose `more`
 is a number counted down.
 
 ## What it costs

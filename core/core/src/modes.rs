@@ -192,7 +192,7 @@ struct CheckedMode<T> {
 }
 
 /// A checked moded lexer on the derivative engine, the reference for
-/// [`ModedByteLexer`].
+/// `ModedByteLexer`.
 #[derive(Clone, Debug)]
 pub struct ModedLexer<T> {
     modes: Vec<CheckedMode<T>>,
