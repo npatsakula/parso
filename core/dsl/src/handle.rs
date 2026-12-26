@@ -141,6 +141,83 @@ pub struct Handle {
     declined: Option<Declined>,
 }
 
+/// Compact, branch-minimal fold descriptor computed once per rule in
+/// [`Handle::assemble`] so [`Handle::tree`] skips the reverse `RuleSym` loop
+/// and `kids.reverse()` on common production shapes.
+#[derive(Clone, Copy)]
+enum FoldKind {
+    Empty,
+    ExactOnly(u16),
+    OnePayload,
+    WrapPayload { before: u8, after: u8 },
+    OneNt,
+    WrapNt { before: u8 },
+    PairNt { before: u8 },
+    General { start: u32, len: u16 },
+}
+
+#[derive(Clone, Copy)]
+struct FoldRule {
+    kind: FoldKind,
+    level: u8,
+}
+
+impl FoldRule {
+    fn of(syms: &[RuleSym], level: bool, fold_syms: &mut Vec<RuleSym>) -> FoldRule {
+        let level = u8::from(level);
+        let kind = match syms {
+            [] => FoldKind::Empty,
+            [RuleSym::Payload] => FoldKind::OnePayload,
+            [RuleSym::Nt] => FoldKind::OneNt,
+            _ => {
+                let mut n_nt = 0usize;
+                let mut n_pay = 0usize;
+                let mut first_nt = 0usize;
+                let mut first_pay = 0usize;
+                for (i, sym) in syms.iter().enumerate() {
+                    match sym {
+                        RuleSym::Nt => {
+                            if n_nt == 0 {
+                                first_nt = i;
+                            }
+                            n_nt += 1;
+                        }
+                        RuleSym::Payload => {
+                            if n_pay == 0 {
+                                first_pay = i;
+                            }
+                            n_pay += 1;
+                        }
+                        RuleSym::Exact => {}
+                    }
+                }
+                if n_nt == 0 && n_pay == 0 && syms.len() <= u16::MAX as usize {
+                    FoldKind::ExactOnly(syms.len() as u16)
+                } else if n_nt == 0
+                    && n_pay == 1
+                    && first_pay <= u8::MAX as usize
+                    && syms.len() - 1 - first_pay <= u8::MAX as usize
+                {
+                    FoldKind::WrapPayload {
+                        before: first_pay as u8,
+                        after: (syms.len() - 1 - first_pay) as u8,
+                    }
+                } else if n_pay == 0 && n_nt == 1 && first_nt <= u8::MAX as usize {
+                    FoldKind::WrapNt { before: first_nt as u8 }
+                } else if n_pay == 0 && n_nt == 2 && first_nt <= u8::MAX as usize {
+                    FoldKind::PairNt { before: first_nt as u8 }
+                } else {
+                    let start = u32::try_from(fold_syms.len()).expect("fold_syms fits u32");
+                    let len = u16::try_from(syms.len()).expect("rule syms fit u16");
+                    fold_syms.extend_from_slice(syms);
+                    FoldKind::General { start, len }
+                }
+            }
+        };
+        FoldRule { kind, level }
+    }
+}
+
 /// What a handle is made of whatever walks it.
 struct Built {
     /// The description, where the handle is of one parser.
@@ -164,6 +241,8 @@ struct Built {
     /// it in.
     words: Vec<(String, String)>,
     rules: Vec<Rule>,
+    fold_rules: Vec<FoldRule>,
+    fold_syms: Vec<RuleSym>,
     /// The rules as its lossless tree reads them, by a tape's rule id.
     shapes: Vec<Shape>,
     nesting: Option<u32>,
@@ -260,13 +339,9 @@ struct Rule {
     /// The rule it is written in: a tier's is its rule's.
     name: String,
     label: Option<String>,
-    syms: Vec<RuleSym>,
     /// Whether it is of `x?`, `x*`, `x+`, a group or `sep`, which is no
     /// node of its own.
     sugar: bool,
-    /// Whether it is a level of the tree: a rule's production or a
-    /// group's, a list or an option being in its holder's.
-    level: bool,
 }
 
 /// A token, already as an error shows it.
@@ -546,6 +621,8 @@ impl Handle {
             })
             .collect();
         let mut rules = Vec::with_capacity(plan.rules());
+        let mut fold_rules = Vec::with_capacity(plan.rules());
+        let mut fold_syms = Vec::new();
         // The same rules as the lossless tree reads them: the node as
         // the lowering named it, a tier's own, which is the emitted
         // `rule_shape`'s; the augmented start is never reduced.
@@ -563,7 +640,8 @@ impl Handle {
             };
             let level = !sugar || matches!(made, Made::Group(_));
             let (prod, syms) = (plan.rule_prod(rule), plan.rule_syms(rule));
-            rules.push(Rule { name, label: prod.cloned(), syms: syms.clone(), sugar, level });
+            fold_rules.push(FoldRule::of(&syms, level, &mut fold_syms));
+            rules.push(Rule { name, label: prod.cloned(), sugar });
             shapes.push(Shape { node: nt.to_string(), prod: prod.cloned(), syms });
         }
         let nt_kinds: Vec<NtKind> = (0..plan.nonterminals())
@@ -589,6 +667,8 @@ impl Handle {
             said,
             words,
             rules,
+            fold_rules,
+            fold_syms,
             shapes,
             nesting: grammar.nesting,
             nt_kinds,
@@ -748,45 +828,147 @@ impl Handle {
             Some(&(from, to)) => (from as usize, Some(Said(found(from as usize, to as usize)))),
             None => (end, None),
         };
-        let mut tape = Vec::new();
+        let mut tape = Vec::with_capacity(scan.kinds.len().saturating_mul(2).max(64));
         if let Err(pos) = self.walk.walk(&scan.kinds, &mut tape) {
             return Err(self.refused(&scan, pos, end, &found));
         }
         // The fold: a node a production, its children in `kids`; beside
-        // each value where it starts and how deep it is.
-        let (mut nodes, mut kids): (Vec<Node>, Vec<u32>) = (Vec::with_capacity(tape.len()), Vec::new());
-        let mut stack: Vec<(u32, u32, u32)> = Vec::new();
-        let (rules, nesting) = (&self.built.rules, self.built.nesting);
-        for r in &tape {
-            let rule = &rules[r.rule.0 as usize];
-            let (first, mut cursor, mut deep) = (kids.len(), r.end, 0u32);
-            for sym in rule.syms.iter().rev() {
-                match sym {
-                    RuleSym::Exact => cursor -= 1,
-                    RuleSym::Payload => {
-                        cursor -= 1;
-                        kids.push(cursor | TOKEN);
+        // each value where it starts (and how deep it is when `nesting`
+        // is set).
+        let mut nodes = Vec::with_capacity(tape.len());
+        let mut kids = Vec::with_capacity(tape.len().saturating_add(scan.kinds.len()));
+        let (fold_rules, fold_syms) = (&self.built.fold_rules, &self.built.fold_syms);
+        let root = if let Some(limit) = self.built.nesting {
+            let mut stack: Vec<(u32, u32, u32)> = Vec::with_capacity(64);
+            for r in &tape {
+                let fr = fold_rules[r.rule.0 as usize];
+                let first = kids.len();
+                let (cursor, deep) = match fr.kind {
+                    FoldKind::Empty => (r.end, 0u32),
+                    FoldKind::ExactOnly(k) => (r.end - u32::from(k), 0u32),
+                    FoldKind::OnePayload => {
+                        let p = r.end - 1;
+                        kids.push(p | TOKEN);
+                        (p, 0u32)
                     }
-                    RuleSym::Nt => {
+                    FoldKind::WrapPayload { before, after } => {
+                        let p = r.end - 1 - u32::from(after);
+                        kids.push(p | TOKEN);
+                        (p - u32::from(before), 0u32)
+                    }
+                    FoldKind::OneNt => {
                         let (child, start, depth) = stack.pop().expect("the tape is of these rules");
                         kids.push(child);
-                        cursor = start;
-                        deep = deep.max(depth);
+                        (start, depth)
                     }
+                    FoldKind::WrapNt { before } => {
+                        let (child, start, depth) = stack.pop().expect("the tape is of these rules");
+                        kids.push(child);
+                        (start - u32::from(before), depth)
+                    }
+                    FoldKind::PairNt { before } => {
+                        let (c1, _, d1) = stack.pop().expect("the tape is of these rules");
+                        let (c0, start0, d0) = stack.pop().expect("the tape is of these rules");
+                        kids.push(c0);
+                        kids.push(c1);
+                        (start0 - u32::from(before), d0.max(d1))
+                    }
+                    FoldKind::General { start, len } => {
+                        let (mut cursor, mut deep) = (r.end, 0u32);
+                        let syms = &fold_syms[start as usize..start as usize + len as usize];
+                        for sym in syms.iter().rev() {
+                            match sym {
+                                RuleSym::Exact => cursor -= 1,
+                                RuleSym::Payload => {
+                                    cursor -= 1;
+                                    kids.push(cursor | TOKEN);
+                                }
+                                RuleSym::Nt => {
+                                    let (child, start, depth) = stack.pop().expect("the tape is of these rules");
+                                    kids.push(child);
+                                    cursor = start;
+                                    deep = deep.max(depth);
+                                }
+                            }
+                        }
+                        if kids.len() - first > 1 {
+                            kids[first..].reverse();
+                        }
+                        (cursor, deep)
+                    }
+                };
+                let deep = deep + u32::from(fr.level);
+                if deep > limit {
+                    let (offset, _) = at((r.end as usize).saturating_sub(1));
+                    return Err(SyntaxError::limit(offset, "nesting", limit as usize));
                 }
+                stack.push((nodes.len() as u32, cursor, deep));
+                nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
             }
-            kids[first..].reverse();
-            // A rule's production is a level of the tree; a list or an
-            // option is in its holder's.
-            let deep = deep + u32::from(rule.level);
-            if nesting.is_some_and(|limit| deep > limit) {
-                let (offset, _) = at((r.end as usize).saturating_sub(1));
-                return Err(SyntaxError::limit(offset, "nesting", nesting.unwrap_or(0) as usize));
+            stack.pop().expect("a parse reduces at least once").0
+        } else {
+            let mut stack: Vec<(u32, u32)> = Vec::with_capacity(64);
+            for r in &tape {
+                let fr = fold_rules[r.rule.0 as usize];
+                let first = kids.len();
+                let cursor = match fr.kind {
+                    FoldKind::Empty => r.end,
+                    FoldKind::ExactOnly(k) => r.end - u32::from(k),
+                    FoldKind::OnePayload => {
+                        let p = r.end - 1;
+                        kids.push(p | TOKEN);
+                        p
+                    }
+                    FoldKind::WrapPayload { before, after } => {
+                        let p = r.end - 1 - u32::from(after);
+                        kids.push(p | TOKEN);
+                        p - u32::from(before)
+                    }
+                    FoldKind::OneNt => {
+                        let (child, start) = stack.pop().expect("the tape is of these rules");
+                        kids.push(child);
+                        start
+                    }
+                    FoldKind::WrapNt { before } => {
+                        let (child, start) = stack.pop().expect("the tape is of these rules");
+                        kids.push(child);
+                        start - u32::from(before)
+                    }
+                    FoldKind::PairNt { before } => {
+                        let (c1, _) = stack.pop().expect("the tape is of these rules");
+                        let (c0, start0) = stack.pop().expect("the tape is of these rules");
+                        kids.push(c0);
+                        kids.push(c1);
+                        start0 - u32::from(before)
+                    }
+                    FoldKind::General { start, len } => {
+                        let mut cursor = r.end;
+                        let syms = &fold_syms[start as usize..start as usize + len as usize];
+                        for sym in syms.iter().rev() {
+                            match sym {
+                                RuleSym::Exact => cursor -= 1,
+                                RuleSym::Payload => {
+                                    cursor -= 1;
+                                    kids.push(cursor | TOKEN);
+                                }
+                                RuleSym::Nt => {
+                                    let (child, start) = stack.pop().expect("the tape is of these rules");
+                                    kids.push(child);
+                                    cursor = start;
+                                }
+                            }
+                        }
+                        if kids.len() - first > 1 {
+                            kids[first..].reverse();
+                        }
+                        cursor
+                    }
+                };
+                stack.push((nodes.len() as u32, cursor));
+                nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
             }
-            stack.push((nodes.len() as u32, cursor, deep));
-            nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
-        }
-        let (root, _, _) = stack.pop().expect("a parse reduces at least once");
+            stack.pop().expect("a parse reduces at least once").0
+        };
         Ok(Tree { handle: self, scan, end: end as u32, tape, nodes, kids, root })
     }
 
