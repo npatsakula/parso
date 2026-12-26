@@ -46,12 +46,12 @@ fn basic() {
     // Haskell only says Nothing; we also report the offset.
     assert_eq!(
         lexer.lex("\n".chars()),
-        Err(parso::lex::LexError { offset: 0 })
+        Err(parso::lex::LexError::at(0))
     );
     assert_eq!(lex_ok(&lexer, "    a    "), toks(&[(0, "a")]));
     assert_eq!(
         lexer.lex("  a  x".chars()),
-        Err(parso::lex::LexError { offset: 5 })
+        Err(parso::lex::LexError::at(5))
     );
 }
 
@@ -251,7 +251,7 @@ fn non_space_separator() {
     assert_eq!(lex_ok(&lexer, "b"), toks(&[]));
     assert_eq!(
         lexer.lex("c".chars()),
-        Err(parso::lex::LexError { offset: 0 })
+        Err(parso::lex::LexError::at(0))
     );
     assert_eq!(lex_ok(&lexer, "aa"), toks(&[]));
     assert_eq!(lex_ok(&lexer, "ab"), toks(&[]));
@@ -274,7 +274,7 @@ fn comment_whitespace() {
     // Unterminated comment: no token, no ws match that helps — stuck at 0.
     assert_eq!(
         lexer.lex("/*aa".chars()),
-        Err(parso::lex::LexError { offset: 0 })
+        Err(parso::lex::LexError::at(0))
     );
     assert_eq!(lex_ok(&lexer, "/*aa*/"), toks(&[]));
     assert_eq!(lex_ok(&lexer, "a/*a*/a"), toks(&[(0, "a"), (0, "a")]));
@@ -345,7 +345,7 @@ fn spans_match_text_lexing() {
     // Spans also report stuck offsets identically.
     assert_eq!(
         lexer.lex_spans("a x".chars()),
-        Err(parso::lex::LexError { offset: 2 })
+        Err(parso::lex::LexError::at(2))
     );
 }
 

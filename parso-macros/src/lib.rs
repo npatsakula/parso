@@ -405,7 +405,7 @@ fn structural_arm_code(
     let pat = arm_pattern(dispatch, k);
     let err = quote! {
         return ::core::result::Result::Err(
-            #runtime::lex::LexError { offset: start },
+            #runtime::lex::LexError::at(start),
         )
     };
     match arm {
@@ -966,9 +966,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                             match bytes[i] {
                                 #(#arm_code)*
                                 _ => return ::core::result::Result::Err(
-                                    #runtime::lex::LexError {
-                                        offset: start,
-                                    },
+                                    #runtime::lex::LexError::at(start),
                                 ),
                             }
                         }
@@ -1709,7 +1707,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
-                            #runtime::lex::LexError { offset: start },
+                            #runtime::lex::LexError::at(start),
                         );
                     }
                 }

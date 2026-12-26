@@ -78,12 +78,187 @@ impl fmt::Display for LexCtorError {
 
 impl std::error::Error for LexCtorError {}
 
+/// A 256-bit byte set: cheap to build, copy and compare, constructible
+/// in `const` contexts so emitted scanners can bake one at compile
+/// time. The engine computes sets only on the failure path (cold).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ByteSet([u64; 4]);
+
+impl ByteSet {
+    pub const fn empty() -> Self {
+        ByteSet([0; 4])
+    }
+
+    pub const fn full() -> Self {
+        ByteSet([u64::MAX; 4])
+    }
+
+    pub const fn single(b: u8) -> Self {
+        let mut words = [0u64; 4];
+        words[b as usize / 64] = 1u64 << (b % 64);
+        ByteSet(words)
+    }
+
+    /// The inclusive range `lo..=hi` (empty when `lo > hi`).
+    pub const fn range(lo: u8, hi: u8) -> Self {
+        let mut set = ByteSet::empty();
+        let mut b = lo as u16;
+        while b <= hi as u16 {
+            set = set.union(ByteSet::single(b as u8));
+            b += 1;
+        }
+        set
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        ByteSet([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
+    pub const fn contains(&self, b: u8) -> bool {
+        self.0[b as usize / 64] >> (b % 64) & 1 == 1
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.0[0] | self.0[1] | self.0[2] | self.0[3] == 0
+    }
+
+    pub const fn is_full(&self) -> bool {
+        self.0[0] & self.0[1] & self.0[2] & self.0[3] == u64::MAX
+    }
+
+    /// The maximal inclusive runs this set covers, in ascending order.
+    pub fn ranges(&self) -> Vec<(u8, u8)> {
+        let mut out = Vec::new();
+        let mut run: Option<(u8, u8)> = None;
+        for b in 0..=255u8 {
+            if self.contains(b) {
+                run = Some(match run {
+                    Some((lo, hi)) => (lo, hi + 1),
+                    None => (b, b),
+                });
+            } else if let Some(r) = run.take() {
+                out.push(r);
+            }
+        }
+        if let Some(r) = run {
+            out.push(r);
+        }
+        out
+    }
+}
+
+/// What could have continued the failed token attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Expected {
+    /// Bytes that could have continued the scan, enumerated from the
+    /// last live automaton state — what the byte-level engines and the
+    /// emitted scanners report. A full set means every byte could
+    /// continue (the natural case inside an unterminated string body:
+    /// the exits — close quote, escape mark — do not die either).
+    Bytes(ByteSet),
+    /// The char-level and reference engines lex symbols, not bytes, and
+    /// report position only.
+    Unknown,
+}
+
 /// Lexing failed: no token regex (nor whitespace) matches at `offset`,
-/// counted in consumed symbols from the start of input.
+/// counted in consumed symbols from the start of input (bytes for the
+/// byte-level engines — the public paths).
+///
+/// The field contract: `offset` is where the failed token attempt
+/// *started* (post-whitespace); `expected` describes the furthest point
+/// the attempt reached — at a first-byte death the two coincide and the
+/// set is exactly "any byte that starts some token", inside an
+/// unterminated token it is what could have continued it; `found` is
+/// the byte that killed the scan, `None` at end of input and on the
+/// symbol (char) engines.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LexError {
     pub offset: usize,
+    pub expected: Expected,
+    pub found: Option<u8>,
 }
+
+impl LexError {
+    /// A position-only error — what the char-level and reference
+    /// engines report.
+    pub fn at(offset: usize) -> Self {
+        LexError {
+            offset,
+            expected: Expected::Unknown,
+            found: None,
+        }
+    }
+}
+
+impl fmt::Display for LexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "syntax error at byte {}: ", self.offset)?;
+        match &self.expected {
+            Expected::Unknown => f.write_str("invalid token"),
+            Expected::Bytes(set) => {
+                if set.is_full() {
+                    f.write_str("expected any byte")?;
+                } else {
+                    write!(f, "expected ")?;
+                    write_byte_ranges(f, set, 6)?;
+                }
+                match self.found {
+                    Some(b) => write!(f, ", found `{}`", escape_byte(b)),
+                    None => f.write_str(", found end of input"),
+                }
+            }
+        }
+    }
+}
+
+/// Renders a byte set as at most `cap` entries (`'a'`, `'0'..='9'`)
+/// joined with commas and a final "or"; a longer set shows `cap`
+/// entries then `...`.
+fn write_byte_ranges(f: &mut fmt::Formatter<'_>, set: &ByteSet, cap: usize) -> fmt::Result {
+    let ranges = set.ranges();
+    let capped = ranges.len() > cap;
+    let entries: Vec<String> = ranges
+        .iter()
+        .take(cap)
+        .map(|&(lo, hi)| {
+            if lo == hi {
+                format!("'{}'", escape_byte(lo))
+            } else {
+                format!("'{}'..='{}'", escape_byte(lo), escape_byte(hi))
+            }
+        })
+        .collect();
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            if !capped && i + 1 == entries.len() {
+                f.write_str(" or ")?;
+            } else {
+                f.write_str(", ")?;
+            }
+        }
+        f.write_str(entry)?;
+    }
+    if capped {
+        f.write_str(", ...")?;
+    }
+    Ok(())
+}
+
+/// A byte as source text: printable ASCII as-is, the rest `\xNN`.
+fn escape_byte(b: u8) -> String {
+    match b {
+        0x20..=0x7e => (b as char).to_string(),
+        _ => format!("\\x{b:02x}"),
+    }
+}
+
+impl std::error::Error for LexError {}
 
 /// Knows how to find a symbol outside a given finite set — see
 /// [`Probe`](crate::re::Probe); re-exported here for convenience.
@@ -306,7 +481,7 @@ impl<T: Probe> Lexer<T> {
         std::iter::from_fn(move || match self.advance(&mut scanner) {
             Advance::End => None,
             Advance::Token { kind, len } => Some(Ok((kind, scanner.commit(len)))),
-            Advance::Stuck { offset } => Some(Err(LexError { offset })),
+            Advance::Stuck { offset } => Some(Err(LexError::at(offset))),
         })
     }
 
@@ -332,7 +507,7 @@ impl<T: Probe> Lexer<T> {
                 scanner.skip(len);
                 Some(Ok(Spanned { kind, start, len }))
             }
-            Advance::Stuck { offset } => Some(Err(LexError { offset })),
+            Advance::Stuck { offset } => Some(Err(LexError::at(offset))),
         })
     }
 
@@ -609,4 +784,96 @@ fn compile_all<T: Probe>(
     regexes: &[Re<T>],
 ) -> Result<Vec<Dfa<T>>, crate::re::DfaCompileError> {
     regexes.iter().map(Re::compile_dfa).collect()
+}
+
+#[cfg(test)]
+mod byte_set_tests {
+    use super::*;
+
+    #[test]
+    fn const_context_construction() {
+        const SET: ByteSet = ByteSet::range(b'a', b'z').union(ByteSet::single(b'_'));
+        assert!(SET.contains(b'a') && SET.contains(b'z') && SET.contains(b'_'));
+        assert!(!SET.contains(b'`') && !SET.contains(b'{'));
+    }
+
+    #[test]
+    fn ranges_reassemble_membership() {
+        for set in [
+            ByteSet::empty(),
+            ByteSet::full(),
+            ByteSet::single(0),
+            ByteSet::single(255),
+            ByteSet::range(b'0', b'9'),
+            ByteSet::range(200, 10), // lo > hi: empty
+            ByteSet::range(b'a', b'z').union(ByteSet::range(b'A', b'Z')),
+        ] {
+            let ranges = set.ranges();
+            for b in 0..=255u8 {
+                let in_ranges = ranges.iter().any(|&(lo, hi)| b >= lo && b <= hi);
+                assert_eq!(set.contains(b), in_ranges, "byte {b} of {ranges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn set_invariants() {
+        let digits = ByteSet::range(b'0', b'9');
+        let quote = ByteSet::single(b'"');
+        let both = digits.union(quote);
+        assert!(digits.is_empty() == false && ByteSet::empty().is_empty());
+        assert!(ByteSet::full().is_full() && !both.is_full());
+        assert!(both.contains(b'"') && both.contains(b'5'));
+        // Adjacent ranges merge into one run.
+        assert_eq!(ByteSet::range(0, 5).union(ByteSet::range(6, 9)).ranges(), vec![(0, 9)]);
+    }
+
+    #[test]
+    fn display_house_format() {
+        // Position-only: exactly the old facade string.
+        assert_eq!(LexError::at(3).to_string(), "syntax error at byte 3: invalid token");
+        // Full set at end of input (unterminated string body).
+        assert_eq!(
+            LexError {
+                offset: 0,
+                expected: Expected::Bytes(ByteSet::full()),
+                found: None,
+            }
+            .to_string(),
+            "syntax error at byte 0: expected any byte, found end of input",
+        );
+        // A digits+quote set with the killer byte; '"' sorts before '0'.
+        assert_eq!(
+            LexError {
+                offset: 5,
+                expected: Expected::Bytes(ByteSet::range(b'0', b'9').union(ByteSet::single(b'"'))),
+                found: Some(b'@'),
+            }
+            .to_string(),
+            "syntax error at byte 5: expected '\"' or '0'..='9', found `@`",
+        );
+        // Control bytes render as \xNN; long sets cap at six entries.
+        let many = ByteSet::range(b'a', b'z');
+        assert_eq!(
+            LexError {
+                offset: 1,
+                expected: Expected::Bytes(many),
+                found: Some(b'\n'),
+            }
+            .to_string(),
+            "syntax error at byte 1: expected 'a'..='z', found `\\x0a`",
+        );
+        let scattered = ['a', 'c', 'e', 'g', 'i', 'k', 'm', 'o']
+            .into_iter()
+            .fold(ByteSet::empty(), |s, b| s.union(ByteSet::single(b as u8)));
+        assert_eq!(
+            LexError {
+                offset: 0,
+                expected: Expected::Bytes(scattered),
+                found: Some(b'z'),
+            }
+            .to_string(),
+            "syntax error at byte 0: expected 'a', 'c', 'e', 'g', 'i', 'k', ..., found `z`",
+        );
+    }
 }

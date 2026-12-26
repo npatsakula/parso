@@ -742,7 +742,7 @@ impl ByteLexer {
                     out.push(Spanned { kind, start: pos, len });
                     pos += len;
                 }
-                None => return Err(LexError { offset: pos }),
+                None => return Err(LexError::at(pos)),
             }
         }
     }
@@ -785,7 +785,7 @@ impl ByteLexer {
                 *pos += len;
                 Ok(Some(span))
             }
-            None => Err(LexError { offset: *pos }),
+            None => Err(LexError::at(*pos)),
         }
     }
 

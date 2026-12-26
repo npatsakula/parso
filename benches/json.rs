@@ -133,7 +133,7 @@ fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso::lex::LexError
                         out.push((i as u32, (i + n) as u32));
                         i += n;
                     }
-                    None => return Err(parso::lex::LexError { offset: i }),
+                    None => return Err(parso::lex::LexError::at(i)),
                 }
             }
             3 => {
@@ -143,16 +143,16 @@ fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso::lex::LexError
                 } else if rest.starts_with(b"false") {
                     5
                 } else {
-                    return Err(parso::lex::LexError { offset: i });
+                    return Err(parso::lex::LexError::at(i));
                 };
                 out.push((i as u32, (i + n) as u32));
                 i += n;
             }
-            _ => return Err(parso::lex::LexError { offset: i }),
+            _ => return Err(parso::lex::LexError::at(i)),
         }
     }
     if in_string {
-        return Err(parso::lex::LexError { offset: str_start });
+        return Err(parso::lex::LexError::at(str_start));
     }
     Ok(out)
 }
