@@ -2453,71 +2453,109 @@ own pass is the rung that would take it and isn't this one. `twitterescaped` at
 0.95, where a `\u` still costs about three and a half nanoseconds, a
 `char` pushed each.
 
-## Indents (2026-11-13, M4 Max, parso-plan-lab)
+## Escapes chained, and indents by the word: kept on nine documents, lost on nine more (2026-11-13, M4 Max, parso-plan-lab)
 
-Two things the batch scan did a byte at a time or a call at a time, found by asking
-what the corpus is made of: `citm_catalog` is 71% whitespace in runs of 17 to 29,
-`mesh.pretty` 52% in runs of 10, `twitter` 26%, `github_events` 18%, `mesh` and
-`random` 10% in gaps of one byte, and `canada`, `numbers` and `twitterescaped` have
-none; and `twitterescaped` is `\uXXXX` a character, each sending the string arm back to
-`find_any_of` to be handed the byte it stood on. The rule was the house one: kept only
-if no document is slower past the base's layout spread. Everything is `ab.py` against
-37339aa, four layouts, 3 rounds of 15 passes, median layout, MB/s; `scan` is the scan
-alone and `typed` the derived read.
+Two things the batch scan did a call at a time or a byte at a time. `twitterescaped` is
+`\uXXXX` a character, each sending the string arm back to `find_any_of` to be handed
+the byte it stood on; and whitespace is stepped over by a table a byte at a time, where
+`citm_catalog` is 71% whitespace in runs of 17 to 29 and `mesh.pretty` 52% in runs of
+10. Everything is `ab.py` against 37339aa, four layouts, 3 rounds of 15 passes, median
+layout with the base's spread after, MB/s.
 
-**What is kept.** A string's escapes are chained: after an escape the arm asks the next
-byte itself, and only one that isn't the mark goes back to the body skip. And where a
-space and a line end are both whitespace the scan is emitted twice, `__structural_plain`
-with the table loop it had and `__structural_indented`, which takes one byte by the
-table, a second, and then eight spaces at a compare; `structural` asks a document of a
-kilobyte or more for its first line end within 64 bytes and runs the second when two
-spaces follow it. Each is `#[inline(never)]`.
+**Kept: a string's escapes are chained.** After an escape the arm asks the next byte
+itself, and only one that isn't the mark goes back to the body skip. It is in the one
+emitter of the structural string arm, for any `lexer!` whose delimited token has
+escapes. On the nine documents the lab has structs for, `scan` and `typed`:
 
 | document | scan, base | scan | Δ (spread) | typed, base | typed | Δ (spread) |
 |---|---:|---:|---:|---:|---:|---:|
-| `twitter` | 3,222 | 3,354 | +4.1% (5.4%) | 1,945 | 1,990 | +2.3% (1.6%) |
-| `twitterescaped` | 1,954 | 2,728 | +39.6% (3.2%) | 1,206 | 1,467 | +21.6% (1.9%) |
-| `citm_catalog` | 2,782 | 4,117 | +48.0% (7.1%) | 1,904 | 2,467 | +29.6% (5.3%) |
-| `canada` | 2,772 | 2,746 | −0.9% (1.2%) | 680 | 680 | −0.1% (0.4%) |
-| `numbers` | 2,266 | 2,266 | +0.0% (1.1%) | 906 | 906 | +0.0% (0.9%) |
-| `mesh` | 1,990 | 1,986 | −0.2% (2.1%) | 882 | 878 | −0.4% (1.4%) |
-| `mesh.pretty` | 2,450 | 2,595 | +5.9% (3.4%) | 1,294 | 1,337 | +3.3% (2.3%) |
-| `github_events` | 3,557 | 3,561 | +0.1% (0.5%) | 2,220 | 2,236 | +0.7% (3.7%) |
-| `random` | 2,308 | 2,300 | −0.3% (2.4%) | 846 | 840 | −0.7% (0.7%) |
+| `twitter` | 3,168 | 3,212 | +1.4% (7.6%) | 1,964 | 1,942 | −1.1% (2.2%) |
+| `twitterescaped` | 1,977 | 2,822 | +42.7% (3.2%) | 1,232 | 1,519 | +23.2% (1.8%) |
+| `citm_catalog` | 2,779 | 2,808 | +1.1% (8.7%) | 1,932 | 1,956 | +1.2% (4.9%) |
+| `canada` | 2,866 | 2,880 | +0.5% (0.5%) | 698 | 697 | −0.1% (1.3%) |
+| `numbers` | 2,350 | 2,360 | +0.4% (1.3%) | 949 | 948 | −0.1% (0.5%) |
+| `mesh` | 1,990 | 2,078 | +4.4% (13.3%) | 924 | 922 | −0.1% (7.2%) |
+| `mesh.pretty` | 2,450 | 2,650 | +8.2% (10.0%) | 1,312 | 1,367 | +4.2% (5.8%) |
+| `github_events` | 3,682 | 3,710 | +0.7% (2.7%) | 2,312 | 2,340 | +1.2% (2.4%) |
+| `random` | 2,381 | 2,380 | −0.0% (4.0%) | 880 | 882 | +0.2% (1.5%) |
 
-`random` typed stands at its spread, not past it; in three runs of that document alone
-before the scans were put out of line it read −0.5%, +0.1% and −1.1%, and in two after,
-+0.0% and −0.2%. It has no escape and no indent, so what runs for it is the scan it had
-at another address. `github_events` is indented by two spaces under a `[`, most of its
-whitespace the one byte after a colon, and gains nothing. Against serde_json, taking the
-last section's ratios times these, not a run of its own: `twitterescaped` 0.95 to about
-1.16, `citm_catalog` 1.14 to about 1.48, `mesh.pretty` 0.93 to about 0.96.
+and on nine nothing was tuned on, which the lab now has as rows of their own, the scan
+and the DOM with serde_json's DOM as the control (within −1.1% to +0.5% throughout):
+five more of simdjson's examples, and four made from the ones above, `citm_catalog`
+indented by tabs, with `\r\n` line ends, and it and `twitter` with every gap taken out:
 
-**Why two scans.** The skip in the one scan, four shapes, each losing on documents it
-has nothing to do for:
+| document | scan Δ (spread) | dom Δ (spread) |
+|---|---:|---:|
+| `apache_builds` | −0.1% (0.9%) | +0.4% (2.1%) |
+| `gsoc-2018` | +3.3% (1.1%) | +2.1% (1.6%) |
+| `instruments` | −0.1% (3.7%) | +1.2% (2.1%) |
+| `marine_ik` | +0.3% (2.0%) | +0.6% (1.3%) |
+| `update-center` | −0.8% (1.8%) | +0.7% (2.0%) |
+| `citm_catalog.tabs` | +3.6% (8.1%) | +2.7% (2.5%) |
+| `citm_catalog.crlf` | +3.2% (4.0%) | +1.8% (2.8%) |
+| `citm_catalog.min` | +7.6% (8.3%) | +2.0% (2.6%) |
+| `twitter.min` | +0.0% (6.0%) | +0.0% (3.7%) |
 
-| shape | `citm_catalog` scan | `mesh` scan, typed | `random` scan, typed | `canada` scan, typed |
-|---|---:|---:|---:|---:|
-| A: a byte, a byte, then words; one scan | +50.7% | −3.2% (1.0%), −2.3% (1.1%) | −3.2% (1.8%), −0.6% (2.3%) | −0.6% (1.4%), −0.5% (0.9%) |
-| B: the word step inside the table loop | +46.1% | −10.5% (2.4%), −5.2% (0.6%) | −10.4% (2.0%), −3.1% (2.1%) | not run |
-| C: `\n` asked first, words in a function out of line | +38.9% | −20.3% (4.7%), −11.3% (2.0%) | −24.0% (2.8%), −11.6% (6.4%) | −18.6% (0.8%), −5.4% (2.2%) |
-| C inline: `\n` asked first, words in place | +48.6% | −17.1% (5.2%), −8.3% (1.5%) | −24.0% (1.8%), −10.2% (0.5%) | −11.3% (1.4%), −3.9% (0.9%) |
+The eight XML documents, whose lexer has no such arm, moved −0.6% to +1.3% on
+`scan-struct`, `events` and `typed`, each within its spread. So one document gains 43%
+on the scan and 23% read, and none of twenty-six is slower past its spread.
 
-A is the shape kept, in a scan of its own. For a gap of one byte it makes the same two
-tests the table loop makes, and `mesh` still read 2% to 3% slower with it in the one
-scan, in two runs; `canada` has no whitespace at all and lost 11% to 19% to a compare
-before the loop. So the loss is not the work added but what the loop becomes with it,
-and no shape was found that left it alone. Two scans cost the size of one more, and a
-document that begins compact and turns indented reads at the old speed, as does one
-under a kilobyte.
+**Not kept: an indent taken eight bytes at a compare.** It was committed once, in
+de946b0, as a second scan chosen by a document's first line end, having passed the
+house rule on the nine documents: `citm_catalog` +48.0% scan and +29.6% typed,
+`mesh.pretty` +5.9% and +3.3%, none slower. Two things were wrong with it that the nine
+couldn't show. It was made of them: the word compared against was eight spaces, the
+choice was two spaces after a line end within 64 bytes of a document of a kilobyte, and
+it went around the planner, which makes every other speed choice. And it had been run
+on nothing else. Run on the nine held-out documents, the same commit:
 
-**Receipts.** `both_scans_are_the_table_engines` in parso-json's suite: 6,000 token
-soups of 1,100 bytes behind a head that picks one scan and behind one of the same
-length that picks the other, indents of 0 to 40 spaces with tabs and `\r\n`, escapes
-chained one to four, wrong ones and ones cut by an end left anywhere past the first
-kilobyte, each scan held to the table engine's spans, kinds and error and to the other.
-The macro tests pin two scans where a space and a line end are whitespace, one where
-either is missing, and the question as spelled, since which scan ran can't be seen from
-outside. Fifteen seeded mutants: six in the word loop, five in the choice, four in the
-chain; thirteen caught at first, and the two that sent every document or none to the
-indented scan lived until the question was pinned.
+| document | scan Δ (spread) | dom Δ (spread) |
+|---|---:|---:|
+| `apache_builds` | −11.7% (0.7%) | −5.8% (0.8%) |
+| `gsoc-2018` | +5.4% (0.8%) | +3.3% (1.2%) |
+| `instruments` | +12.4% (1.8%) | +5.2% (2.1%) |
+| `marine_ik` | +8.5% (3.8%) | +3.4% (2.3%) |
+| `update-center` | −3.2% (3.1%) | −0.7% (2.7%) |
+| `citm_catalog.tabs` | +0.5% (12.8%) | +0.3% (3.6%) |
+| `citm_catalog.crlf` | +54.1% (5.3%) | +22.6% (2.6%) |
+| `citm_catalog.min` | +1.8% (13.1%) | +0.9% (3.7%) |
+| `twitter.min` | −0.7% (4.0%) | +0.2% (1.9%) |
+
+`apache_builds` is indented by two to six spaces with a space either side of a colon,
+and for an indent that short a word loaded, compared and counted is more than the two
+or three steps of the table it replaces. Made a planner decision, `ws_skip`, in one
+scan with the word compared against the lexer's own whitespace, it was tried in two
+forms and lost in both:
+
+| document | which bytes of the word are any whitespace: scan, typed or dom | how many bytes of the word repeat one whitespace byte, the longest taken: scan, typed or dom |
+|---|---:|---:|
+| `twitter` | −28.0% (5.0%), −18.4% (1.3%) | −3.4% (3.5%), −3.4% (3.6%) |
+| `citm_catalog` | −11.1% (6.8%), −7.5% (2.5%) | +19.9% (10.0%), +11.6% (9.2%) |
+| `mesh.pretty` | −39.4% (9.4%), −26.4% (6.9%) | −13.4% (14.8%), −5.5% (8.7%) |
+| `github_events` | −31.1% (5.0%), −21.7% (4.2%) | −9.2% (4.0%), −5.9% (4.0%) |
+| `apache_builds` | −42.7% (0.6%), −24.1% (1.7%) | −19.6% (3.3%), −9.5% (4.6%) |
+| `instruments` | −30.5% (4.9%), −15.1% (3.2%) | −6.2% (5.4%), −3.3% (4.7%) |
+| `update-center` | −5.2% (2.7%), −0.1% (4.0%) | −6.1% (5.1%), −1.4% (4.4%) |
+| `citm_catalog.tabs` | −43.8% (14.9%), −22.3% (4.4%) | −9.7% (15.6%), −4.3% (7.5%) |
+| `citm_catalog.min` | −8.2% (10.4%), −2.9% (2.0%) | −9.3% (9.5%), −1.8% (3.4%) |
+
+The first is four operations a whitespace byte in a chain the next position waits on,
+and the table loop, a byte a cycle with nothing waiting, is faster than it even on
+`citm_catalog`. The second is an XOR and a count a whitespace byte, none waiting on
+another, and wins where indents are deep and loses where they aren't; both cost
+`update-center` and `citm_catalog.min`, which have no whitespace to skip, 5% to 9% of
+the scan by being in its loop. Earlier, with spaces alone in the one scan: a byte, a
+byte, then words, `mesh` −3.2% (1.0%) with `citm_catalog` +50.7%; the word step inside
+the table loop, `mesh` −10.5% and `random` −10.4%; a line end asked before the loop,
+`canada`, which has no whitespace, −11.3% to −18.6%. So the skip is out, the scan's
+whitespace is the table loop it was, and de946b0's second scan is gone with it. What
+would take an indent without these costs is whitespace found a block at a time before
+the tokens are, simdjson's way, another scanner than this one; the lab's mask source,
+tried before this, was slower than the batch scan on every document but one.
+
+**Receipts.** `the_scan_is_the_table_engines` in parso-json's suite: 6,000 token soups
+of 1,100 bytes, indents of 0 to 40 spaces with tabs and `\r\n`, escapes chained one to
+four, wrong ones and ones cut by an end left anywhere past the first kilobyte, held to
+the table engine's spans, kinds and error. The macro tests pin the chain as emitted.
+Five seeded mutants in the chain, each caught by parso-json's suite with the macro
+tests left out, one of them by never ending.

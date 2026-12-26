@@ -940,15 +940,13 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
     }
 }
 
-/// The scan is emitted twice, one stepping over an indent eight spaces at a compare, and
-/// which runs is asked of a document's first line end. Both are held here to the table
-/// engine, on the same token soup behind a head that picks the one and behind a head of
-/// the same length that picks the other: indents of nothing to forty spaces, tabs and
-/// `\r\n` among them, strings whose escapes follow one another, escapes that are wrong
-/// and escapes cut by the end, which is left anywhere past the first kilobyte so the
-/// last word of an indent is every length.
+/// The batch scan is the table engine's, on token soup of a kilobyte: indents of nothing
+/// to forty spaces, tabs and `\r\n` among them, strings whose escapes follow one another,
+/// escapes that are wrong and escapes cut by the end, which is left anywhere past the
+/// first kilobyte. Each soup is read behind two heads of one length, one indented by
+/// spaces and one by a tab, and the two must give the same tokens.
 #[test]
-fn both_scans_are_the_table_engines() {
+fn the_scan_is_the_table_engines() {
     let json = json();
     let engine = json.lexer().compile_bytes().unwrap();
     let mut rng = Lcg(0x5eed_1de7);
@@ -1014,7 +1012,7 @@ fn both_scans_are_the_table_engines() {
             }
             verdicts.push(ours.map(|s| (s.spans, s.kinds)).map_err(|e| e.offset));
         }
-        assert_eq!(verdicts[0], verdicts[1], "the two scans on {body:?}");
+        assert_eq!(verdicts[0], verdicts[1], "the two heads on {body:?}");
         indented += 1;
         refused += verdicts[0].is_err() as usize;
     }

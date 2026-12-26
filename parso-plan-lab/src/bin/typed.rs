@@ -300,6 +300,18 @@ where
     b.row(name, "serde-write", ser.len(), tokens, || { black_box(serde_json::to_string(black_box(&tree)).unwrap()); });
 }
 
+fn held_out_rows(b: &Bench, name: &str, text: &str) {
+    let tokens = parso_json::scan_structural(text).unwrap().spans.len();
+    let n = text.len();
+    let ours = parso_json::read::<parso_json::Value>(text).unwrap();
+    let written = parso_json::write(&ours).unwrap();
+    let again = parso_json::read::<parso_json::Value>(&written).unwrap();
+    assert!(ours == again, "{name}: the DOM doesn't write back");
+    b.row(name, "scan", n, tokens, || { black_box(parso_json::scan_structural(black_box(text)).unwrap()); });
+    b.row(name, "dom", n, tokens, || { black_box(parso_json::read::<parso_json::Value>(black_box(text)).unwrap()); });
+    b.row(name, "serde-dom", n, tokens, || { black_box(serde_json::from_str::<serde_json::Value>(black_box(text)).unwrap()); });
+}
+
 fn xml_rows<T>(b: &Bench, name: &str, root: &str, text: &str)
 where
     T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
@@ -492,6 +504,20 @@ fn main() {
     json!(Mesh, "mesh.pretty.json");
     json!(Vec<GithubEvent>, "github_events.json");
     json!(RandomDoc, "random.json");
+    // Documents nothing was tuned on: five more of simdjson's examples, and four
+    // made here from ones above, an indent of tabs, line ends of `\r\n`, and two with
+    // every gap taken out. No struct is written for them: the scan, the DOM, and
+    // serde_json's DOM as the control.
+    for name in ["apache_builds.json", "gsoc-2018.json", "instruments.json", "marine_ik.json", "update-center.json"] {
+        held_out_rows(&b, name, &read("json", name));
+    }
+    let citm = read("json", "citm_catalog.json");
+    held_out_rows(&b, "citm_catalog.tabs.json", &citm.replace("    ", "\t"));
+    held_out_rows(&b, "citm_catalog.crlf.json", &citm.replace('\n', "\r\n"));
+    for name in ["citm_catalog", "twitter"] {
+        let tree: serde_json::Value = serde_json::from_str(&read("json", &format!("{name}.json"))).unwrap();
+        held_out_rows(&b, &format!("{name}.min.json"), &serde_json::to_string(&tree).unwrap());
+    }
     xml!(RpmMetadata, "rpm_primary.xml", "metadata");
     xml!(RpmOther, "rpm_other.xml", "otherdata");
     xml!(Rss, "sample_rss.xml", "rss");
