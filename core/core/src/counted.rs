@@ -264,6 +264,9 @@ pub enum CountedCtorError {
     /// The top form, [`CountedLexer::with_top`], is no container that
     /// says its length in bytes.
     TopIsNoContainer,
+    /// The checks would do more than [`WORK_LIMIT`](crate::re::WORK_LIMIT):
+    /// the headers' automata are too large.
+    TooLarge,
 }
 
 impl fmt::Display for CountedCtorError {
@@ -281,6 +284,7 @@ impl fmt::Display for CountedCtorError {
             Self::UnknownKind(i) => write!(f, "form {i} names a kind that does not exist"),
             Self::NothingCloses(i) => write!(f, "form {i} opens a container that no form closes"),
             Self::TopIsNoContainer => write!(f, "the top form is no container that says its length in bytes"),
+            Self::TooLarge => write!(f, "the headers' automata are past the checks' limit of work"),
         }
     }
 }
@@ -400,6 +404,10 @@ impl CountedLexer {
     /// checking that the headers are a prefix code and every count
     /// lies in its header.
     pub fn new(kinds: usize, forms: Vec<Form>) -> Result<Self, CountedCtorError> {
+        crate::re::bounded(|| Self::checked(kinds, forms)).unwrap_or(Err(CountedCtorError::TooLarge))
+    }
+
+    fn checked(kinds: usize, forms: Vec<Form>) -> Result<Self, CountedCtorError> {
         // The headers as automata, made once for the checks of each and
         // of every pair of them.
         let langs: Vec<Option<Lang<u8>>> = forms.iter().map(|form| Lang::of(&form.header)).collect();
@@ -470,13 +478,17 @@ impl CountedLexer {
         if top.header.nullable() {
             return Err(CountedCtorError::Nullable(i));
         }
-        if outside(&top.header, None, count) {
-            return Err(CountedCtorError::FieldOutsideHeader(i));
-        }
         let longer = top.header.clone().concat(Re::any().plus());
-        if !lang_empty(&longer.inter(top.header.clone())) {
-            return Err(CountedCtorError::NotPrefixFree(i, i));
-        }
+        let checked = crate::re::bounded(|| {
+            if outside(&top.header, None, count) {
+                return Err(CountedCtorError::FieldOutsideHeader(i));
+            }
+            match lang_empty(&longer.inter(top.header.clone())) {
+                true => Ok(()),
+                false => Err(CountedCtorError::NotPrefixFree(i, i)),
+            }
+        });
+        checked.unwrap_or(Err(CountedCtorError::TooLarge))?;
         self.top = Some(top);
         Ok(self)
     }

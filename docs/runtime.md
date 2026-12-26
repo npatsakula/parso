@@ -35,6 +35,19 @@ at run time, e.g. `text::parser(parso::nix::grammar::nix::DSL)`.
 | `ebnf::parser` | the grammar for a reader, tiers as layered rules |
 | `report::parser` | each token's automaton, whether a scanner is emitted, the tables' sizes, where a grammar stops being LR(1) |
 
+A description may come from anyone: its lexer is built or refused in
+bounded time and memory, under a second and 150 MB for the shapes of
+`core/dsl/tests/hostile.rs`. Brackets nest at most 128 deep, a part takes at
+most four postfixes, a count `{n}` is at most 1024, and a lexer's
+expressions come to at most 2¹⁸ parts with what their names stand for put
+in, a class counting a part for each eight characters it names. A token
+can still be short and its automaton exponential, `['a' 'b']* 'a' ['a'
+'b']` and twenty more: the checks and the automata of one lexer do at most
+2²⁰ nodes of derivatives (`parso_core::re::bounded_by`), ten times what
+the largest lexer of this workspace's formats does, and past that it is
+refused.
+The core constructors, `Lexer::new` and the others, hold to 2²².
+
 ## A description in a file
 
 ```rust

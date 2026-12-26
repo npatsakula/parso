@@ -47,6 +47,9 @@ pub enum LexCtorError {
     /// `LexCtorWSTooLong` — whitespace can match a separator followed by
     /// more symbols, so a printed separator could eat into the next token.
     WhitespaceTooLong,
+    /// The checks would do more than [`WORK_LIMIT`](crate::re::WORK_LIMIT):
+    /// the languages' automata are too large.
+    TooLarge,
 }
 
 impl fmt::Display for LexCtorError {
@@ -69,6 +72,7 @@ impl fmt::Display for LexCtorError {
             LexCtorError::WhitespaceTooLong => {
                 write!(f, "whitespace can reach past a separator")
             }
+            LexCtorError::TooLarge => write!(f, "the tokens' automata are past the checks' limit of work"),
         }
     }
 }
@@ -312,7 +316,7 @@ impl<T: Probe> Lexer<T> {
     /// engine, and the only char-level engine: what runs is the IR
     /// ([`LexIr`](crate::ir::LexIr)) or the emitted modules.
     pub fn new(ws_out: T, ws: Re<T>, regexes: Vec<Re<T>>) -> Result<Self, LexCtorError> {
-        Self::check(&ws_out, &ws, &regexes)?;
+        crate::re::bounded(|| Self::check(&ws_out, &ws, &regexes)).unwrap_or(Err(LexCtorError::TooLarge))?;
         Ok(Lexer { ws, ws_out, regexes })
     }
 

@@ -107,6 +107,76 @@ pub struct Token {
     pub then: Then,
 }
 
+/// How deep an expression nests, how many parts it comes to with its
+/// names put in, and the largest count in it, `{n}`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Size {
+    pub(crate) depth: usize,
+    pub(crate) parts: u64,
+    pub(crate) count: usize,
+}
+
+impl Size {
+    pub(crate) const ONE: Size = Size { depth: 0, parts: 1, count: 0 };
+
+    /// This and another part side by side, under one node.
+    pub(crate) fn beside(self, other: Size) -> Size {
+        Size { depth: self.depth.max(other.depth + 1), parts: self.parts.saturating_add(other.parts), count: self.count.max(other.count) }
+    }
+
+    /// Under a postfix taken `times` times.
+    pub(crate) fn under(self, times: usize) -> Size {
+        let parts = self.parts.saturating_mul(times as u64).saturating_add(1);
+        Size { depth: self.depth + 1, parts, count: self.count.max(times) }
+    }
+}
+
+/// What a lexer's expressions may come to, their names put in: a
+/// description may come from anyone, and a name written twice in a line
+/// is twice what it names. Built, each part is a node of an expression,
+/// and a token's automaton has a cap of its own in the checks.
+pub(crate) struct Budget(std::cell::Cell<u64>);
+
+/// How deep an expression may nest with its names put in.
+const DEPTH: usize = 256;
+/// How many parts a lexer's expressions may come to.
+const PARTS: u64 = 1 << 18;
+/// The largest count, `{n}`.
+const COUNT: usize = 1024;
+
+impl Budget {
+    pub(crate) fn new() -> Budget {
+        Budget(std::cell::Cell::new(PARTS))
+    }
+
+    /// Takes an expression's parts, refused past a limit.
+    pub(crate) fn take(&self, at: At, size: Size) -> Result<Size, Error> {
+        let what = if size.depth > DEPTH {
+            format!("the expression nests past the limit of {DEPTH}, its names put in")
+        } else if size.count > COUNT {
+            format!("a count past the limit of {COUNT}")
+        } else if size.parts > self.0.get() {
+            format!("the lexer's expressions come to more than {PARTS} parts, their names put in")
+        } else {
+            self.0.set(self.0.get() - size.parts);
+            return Ok(size);
+        };
+        Err(Error::new(at, what))
+    }
+}
+
+/// The work building a lexer from a description may do, its checks and
+/// its automata: ten times what the largest lexer of this workspace's
+/// formats does, twice what its test of a token of 2¹³ states does. A
+/// description may come from anyone.
+const WORK: u64 = 1 << 20;
+
+/// `build` with no more than [`WORK`] done, refused at `at` past it.
+pub(crate) fn bounded<R>(at: At, build: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    parso_core::re::bounded_by(WORK, build)
+        .unwrap_or_else(|| Err(Error::new(at, format!("building the lexer is past the limit of work ({WORK} nodes of its automata)"))))
+}
+
 /// `let name = expr;`: a name for a part of a token, known from its line
 /// on, in every mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,6 +308,25 @@ pub fn named_twice(name: &str) -> String {
 impl Expr {
     /// The expression with what each name stands for in the name's
     /// place, at the name's position.
+    /// How deep it nests and how many parts it is, each name counted as
+    /// what it stands for (`sizes`, beside `lets`).
+    fn measure(&self, lets: &[Let], sizes: &[Size]) -> Size {
+        match &self.kind {
+            ExprKind::Concat(parts) | ExprKind::Alt(parts) | ExprKind::Diff(parts) => {
+                parts.iter().map(|part| part.measure(lets, sizes)).fold(Size::ONE, Size::beside)
+            }
+            ExprKind::Star(inner) | ExprKind::Plus(inner) | ExprKind::Opt(inner) => inner.measure(lets, sizes).under(1),
+            ExprKind::Named(name) => lets.iter().position(|named| named.name == *name).map_or(Size::ONE, |i| sizes[i]),
+            ExprKind::Str(text) | ExprKind::Fold(text) => Size { depth: 0, parts: text.len() as u64, count: 0 },
+            // Built, a class is a set of every character it names.
+            ExprKind::Class(ranges, _) => {
+                let chars: u64 = ranges.iter().map(|&(lo, hi)| u64::from(hi as u32).saturating_sub(u64::from(lo as u32)) + 1).sum();
+                Size { depth: 0, parts: 1 + chars / 8, count: 0 }
+            }
+            ExprKind::Sym(_) => Size::ONE,
+        }
+    }
+
     fn resolved(&self, lets: &[Let]) -> Result<Expr, Error> {
         let all = |parts: &[Expr]| parts.iter().map(|part| part.resolved(lets)).collect::<Result<Vec<_>, _>>();
         let one = |inner: &Expr| inner.resolved(lets).map(Box::new);
@@ -404,18 +493,20 @@ pub struct Moded {
 impl Lexer {
     pub fn lower(&self) -> Result<Lowered, Error> {
         // A name is known from its line on, so to no `let` before it.
-        let mut lets: Vec<Let> = Vec::with_capacity(self.lets.len());
+        let (mut lets, mut sizes, budget) = (Vec::with_capacity(self.lets.len()), Vec::new(), Budget::new());
         for named in &self.lets {
-            if lets.iter().any(|before| before.name == named.name) {
+            if lets.iter().any(|before: &Let| before.name == named.name) {
                 return Err(Error::new(named.pos, named_twice(&named.name)));
             }
+            sizes.push(budget.take(named.pos, named.expr.measure(&lets, &sizes))?);
             let expr = named.expr.resolved(&lets)?;
             lets.push(Let { name: named.name.clone(), pos: named.pos, expr });
         }
+        let resolved = |expr: &Expr| budget.take(expr.pos, expr.measure(&lets, &sizes)).and_then(|_| expr.resolved(&lets));
         let tokens = |tokens: &[Token]| -> Result<Vec<Token>, Error> {
             let mut out = Vec::with_capacity(tokens.len());
             for token in tokens {
-                out.push(Token { expr: token.expr.resolved(&lets)?, ..token.clone() });
+                out.push(Token { expr: resolved(&token.expr)?, ..token.clone() });
             }
             if self.keywords {
                 without_keywords(&mut out);
@@ -446,11 +537,11 @@ impl Lexer {
         let mut modes = vec![LoweredMode {
             name: "main".to_string(),
             pos: self.pos,
-            ws: Some(self.ws.resolved(&lets)?),
+            ws: Some(resolved(&self.ws)?),
             tokens: tokens(&main)?,
         }];
         for mode in &written {
-            let ws = mode.ws.as_ref().map(|ws| ws.resolved(&lets)).transpose()?;
+            let ws = mode.ws.as_ref().map(resolved).transpose()?;
             modes.push(LoweredMode { name: mode.name.clone(), pos: mode.pos, ws, tokens: tokens(&mode.tokens)? });
         }
         Ok(Lowered { name: self.name.clone(), pos: self.pos, modes })
@@ -462,18 +553,20 @@ impl Lowered {
     /// error of one with no modes under the later of the two tokens it
     /// is about.
     pub fn build(&self) -> Result<Built, Error> {
-        match self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay) {
+        bounded(self.pos, || match self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay) {
             false => self.plain().map(Built::Plain),
             true => self.moded().map(Built::Moded),
-        }
+        })
     }
 
     /// The lexer's IR, of the lexer built; or why it has none, the
     /// lexer being sound.
     pub fn ir(&self) -> Result<Result<LexIr, NoIr>, Error> {
-        Ok(match self.build()? {
-            Built::Plain(plain) => LexIr::of_text(&plain.checked),
-            Built::Moded(moded) => LexIr::of_modes(&moded.checked),
+        bounded(self.pos, || {
+            Ok(match self.build()? {
+                Built::Plain(plain) => LexIr::of_text(&plain.checked),
+                Built::Moded(moded) => LexIr::of_modes(&moded.checked),
+            })
         })
     }
 

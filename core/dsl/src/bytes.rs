@@ -1,6 +1,7 @@
 //! A lexer over bytes: tokens that abut, each a header and what the
 //! header counts.
 
+use crate::lexer::{Budget, Size};
 use crate::{Error, At};
 use parso_core::counted::{Count, CountFrom, CountedCtorError, CountedLexer, Form as CheckedForm, Then, Written};
 use parso_core::re::Re;
@@ -82,6 +83,20 @@ impl Bytes {
     }
 
     /// The expression with what each name stands for in the name's place.
+    /// How deep it nests and how many parts it is, each name counted as
+    /// what it stands for (`sizes`, beside `lets`), each count as as many.
+    pub(crate) fn measure(&self, lets: &[Let], sizes: &[Size]) -> Size {
+        match self {
+            Bytes::Concat(parts) | Bytes::Alt(parts) => parts.iter().map(|part| part.measure(lets, sizes)).fold(Size::ONE, Size::beside),
+            Bytes::Star(inner) | Bytes::Plus(inner) | Bytes::Opt(inner) => inner.measure(lets, sizes).under(1),
+            Bytes::Times(inner, n) | Bytes::Upto(inner, n) => inner.measure(lets, sizes).under(*n),
+            Bytes::Named(name) => lets.iter().position(|named| named.name == *name).map_or(Size::ONE, |i| sizes[i]),
+            Bytes::Text(text) => Size { depth: 0, parts: text.len() as u64, count: 0 },
+            Bytes::Class(ranges, _) => Size { depth: 0, parts: ranges.len() as u64, count: 0 },
+            Bytes::Any => Size::ONE,
+        }
+    }
+
     fn resolved(&self, lets: &[Let], at: At) -> Result<Bytes, Error> {
         let all = |parts: &[Bytes]| parts.iter().map(|part| part.resolved(lets, at)).collect::<Result<Vec<_>, _>>();
         let one = |inner: &Bytes| inner.resolved(lets, at).map(Box::new);
@@ -245,16 +260,20 @@ pub struct Lowered {
 impl Lexer {
     pub fn lower(&self) -> Result<Lowered, Error> {
         // A name is known from its line on, so to no `let` before it.
-        let mut lets: Vec<Let> = Vec::with_capacity(self.lets.len());
+        let (mut lets, mut sizes, budget) = (Vec::with_capacity(self.lets.len()), Vec::new(), Budget::new());
         for named in &self.lets {
-            if named.name == "any" || lets.iter().any(|before| before.name == named.name) {
+            if named.name == "any" || lets.iter().any(|before: &Let| before.name == named.name) {
                 return Err(Error::new(named.pos, named_twice(&named.name)));
             }
+            sizes.push(budget.take(named.pos, named.bytes.measure(&lets, &sizes))?);
             let bytes = named.bytes.resolved(&lets, named.pos)?;
             lets.push(Let { name: named.name.clone(), pos: named.pos, bytes });
         }
         let (mut tokens, mut top) = (Vec::with_capacity(self.tokens.len()), None);
         for token in &self.tokens {
+            for form in &token.forms {
+                budget.take(form.pos, form.header.measure(&lets, &sizes))?;
+            }
             let mut forms = token.forms.iter().map(|form| form.lowered(&lets)).collect::<Result<Vec<_>, _>>()?;
             if token.top {
                 top = Some((tokens.len(), forms.pop().expect("the top token has a form")));
@@ -262,7 +281,10 @@ impl Lexer {
             tokens.push(LoweredToken { name: token.name.clone(), pos: token.pos, forms });
         }
         let close = match self.end.as_ref().and_then(|end| end.close.as_ref()) {
-            Some((pos, bytes)) => Some(LoweredForm { pos: *pos, header: bytes.resolved(&lets, *pos)?, then: Then::CLOSE }),
+            Some((pos, bytes)) => {
+                budget.take(*pos, bytes.measure(&lets, &sizes))?;
+                Some(LoweredForm { pos: *pos, header: bytes.resolved(&lets, *pos)?, then: Then::CLOSE })
+            }
             None => None,
         };
         if tokens.iter().all(|token| token.forms.is_empty()) {
@@ -312,13 +334,15 @@ impl Lowered {
         if self.tokens.len() > MAX_TOKENS {
             return Err(Error::new(self.pos, "a byte lexer declares at most 253 tokens: a kind is a byte, and 255 is none"));
         }
-        let form = |kind: usize, form: &LoweredForm| CheckedForm { kind, header: form.header.re(), then: form.then };
-        let checked = CountedLexer::new(self.tokens.len(), self.forms().iter().map(|&(kind, f)| form(kind, f)).collect());
-        let checked = checked.and_then(|lexer| match &self.top {
-            Some((kind, top)) => lexer.with_top(form(*kind, top)),
-            None => Ok(lexer),
-        });
-        checked.map_err(|e| self.ctor_error(&e))
+        crate::lexer::bounded(self.pos, || {
+            let form = |kind: usize, form: &LoweredForm| CheckedForm { kind, header: form.header.re(), then: form.then };
+            let checked = CountedLexer::new(self.tokens.len(), self.forms().iter().map(|&(kind, f)| form(kind, f)).collect());
+            let checked = checked.and_then(|lexer| match &self.top {
+                Some((kind, top)) => lexer.with_top(form(*kind, top)),
+                None => Ok(lexer),
+            });
+            checked.map_err(|e| self.ctor_error(&e))
+        })
     }
 
     /// A refusal of the counted lexer's checks, by the tokens' names and
@@ -336,6 +360,9 @@ impl Lowered {
             let (_, form) = self.top.as_ref().expect("an error of the top form");
             return Error::new(form.pos, format!("the lexer fails construction: {e}"));
         }
+        if *e == E::TooLarge {
+            return Error::new(self.pos, format!("the lexer fails construction: {e}"));
+        }
         let (at, what) = match *e {
             E::Nullable(i) => (i, format!("token `{}` can be no bytes at all", name(i))),
             E::Overlapping(i, j) if forms[i].0 == forms[j].0 => (j, format!("two forms of `{}` match the same bytes", name(i))),
@@ -350,7 +377,7 @@ impl Lowered {
                 ),
             ),
             E::FieldOutsideHeader(i) | E::UnknownKind(i) | E::NothingCloses(i) => (i, e.to_string()),
-            E::TopIsNoContainer => unreachable!("said above"),
+            E::TopIsNoContainer | E::TooLarge => unreachable!("said above"),
             E::ZeroTimes(i) => (i, format!("a count of `{}` is multiplied by zero", name(i))),
         };
         Error::new(forms[at].1.pos, format!("the lexer fails construction: {what}"))

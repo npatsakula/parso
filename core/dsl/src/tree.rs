@@ -64,6 +64,10 @@ fn is_continue(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
 }
 
+/// How deep brackets nest in a description: what is read from them is
+/// read by recursion, and a description may come from anyone.
+pub(crate) const MAX_DEPTH: usize = 128;
+
 struct Lexer<'a> {
     src: &'a str,
     at: usize,
@@ -140,7 +144,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn trees(&mut self, close: Option<char>) -> Result<Vec<Tree>, Error> {
+    fn trees(&mut self, close: Option<char>, depth: usize) -> Result<Vec<Tree>, Error> {
         let mut out = Vec::new();
         loop {
             self.blank(&mut out)?;
@@ -158,8 +162,11 @@ impl Lexer<'_> {
                 _ => None,
             };
             if let Some((delim, closing)) = delim {
+                if depth == MAX_DEPTH {
+                    return self.refuse(start, &format!("brackets nest past the limit of {MAX_DEPTH}"));
+                }
                 self.bump();
-                let inner = self.trees(Some(closing))?;
+                let inner = self.trees(Some(closing), depth + 1)?;
                 let end = self.pos();
                 self.bump();
                 out.push(Tree { at, kind: Kind::Group(delim, inner, end) });
@@ -432,7 +439,7 @@ pub(crate) fn trees(src: &str) -> Result<Vec<Tree>, Error> {
 
 /// [`trees`], a byte of the text being that many past `origin`.
 pub(crate) fn trees_from(src: &str, origin: u32) -> Result<Vec<Tree>, Error> {
-    Lexer { src, at: 0, origin }.trees(None)
+    Lexer { src, at: 0, origin }.trees(None, 0)
 }
 
 /// What was left unread, the first of it, and in which brackets.

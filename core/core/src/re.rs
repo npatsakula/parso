@@ -272,6 +272,18 @@ impl<T: Clone + Ord> Re<T> {
         }
     }
 
+    /// How many nodes it is, a set a node for each eight members: what
+    /// a walk that keeps it spends.
+    fn weight(&self) -> u64 {
+        match self {
+            Re::Concat(parts) => 1 + parts.iter().map(Re::weight).sum::<u64>(),
+            Re::Union(parts) | Re::Inter(parts) => 1 + parts.iter().map(Re::weight).sum::<u64>(),
+            Re::Star(inner) | Re::Complement(inner) => 1 + inner.weight(),
+            Re::Set(members) | Re::SetNot(members) => 1 + members.len() as u64 / 8,
+            _ => 1,
+        }
+    }
+
     /// Does the expression match the *whole* input?
     pub fn matches(&self, input: impl IntoIterator<Item = T>) -> bool {
         let mut current = self.clone();
@@ -279,6 +291,9 @@ impl<T: Clone + Ord> Re<T> {
             current = current.derive(&c);
             if current == Re::Empty {
                 return false;
+            }
+            if !spend(1) {
+                return true;
             }
         }
         current.nullable()
@@ -335,6 +350,9 @@ impl<T: Clone + Ord> Re<T> {
             if !seen.insert((a.clone(), b.clone())) {
                 continue;
             }
+            if !spend(a.weight() + b.weight()) {
+                return false;
+            }
             for c in &candidates {
                 let next = (a.derive(c), b.derive(c));
                 if !seen.contains(&next) {
@@ -360,6 +378,9 @@ impl<T: Clone + Ord> Re<T> {
             }
             if a == Re::Empty || seen.contains(&a) {
                 continue;
+            }
+            if !spend(a.weight()) {
+                return false;
             }
             for c in &candidates {
                 let next = a.derive(c);
@@ -468,6 +489,45 @@ pub(crate) const DFA_STATE_LIMIT: usize = 1 << 16;
 /// Cap for [`Re::repeat`] bounds — construction-time misuse.
 pub(crate) const REPEAT_LIMIT: usize = 1024;
 
+thread_local! {
+    /// What the derivative walks of construction checks may still do,
+    /// [`bounded`]; past it they stop at once with an answer that refuses.
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// The work the construction checks of one lexer may do, counted in
+/// nodes of the derivatives they keep: the languages a description
+/// writes can have automata exponential in its length, and a
+/// description may come from anyone.
+pub const WORK_LIMIT: u64 = 1 << 22;
+
+/// Runs the checks `f` with [`WORK_LIMIT`] to do; `None` when it ran
+/// out, whatever `f` said.
+pub fn bounded<R>(f: impl FnOnce() -> R) -> Option<R> {
+    bounded_by(WORK_LIMIT, f)
+}
+
+/// [`bounded`] with `limit` to do, or what an enclosing call has left
+/// if that is less, and what is done here counted there as well: a
+/// caller reading descriptions from anyone gives all it builds of one a
+/// tighter limit.
+pub fn bounded_by<R>(limit: u64, f: impl FnOnce() -> R) -> Option<R> {
+    let before = WORK.get();
+    let given = before.min(limit);
+    WORK.set(given);
+    let out = f();
+    let left = WORK.replace(before.saturating_sub(given - WORK.get()));
+    (left > 0).then_some(out)
+}
+
+/// Takes `n` from the work left; false once it is all done.
+fn spend(n: u64) -> bool {
+    WORK.with(|left| {
+        left.set(left.get().saturating_sub(n));
+        left.get() > 0
+    })
+}
+
 /// [`Re::compile_dfa`] failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DfaCompileError {
@@ -487,20 +547,23 @@ impl fmt::Display for DfaCompileError {
 
 impl std::error::Error for DfaCompileError {}
 
+/// The state of `re`, a new one at the back of `pending` when it is
+/// met for the first time; held once, as the key of `index`, while
+/// pending only until its row is made.
 fn intern<T: Ord + Clone>(
-    re: &Re<T>,
-    states: &mut Vec<Re<T>>,
+    re: Re<T>,
+    pending: &mut VecDeque<Re<T>>,
     index: &mut BTreeMap<Re<T>, u32>,
 ) -> Result<u32, DfaCompileError> {
-    if let Some(&i) = index.get(re) {
+    if let Some(&i) = index.get(&re) {
         return Ok(i);
     }
-    if states.len() >= DFA_STATE_LIMIT {
+    if index.len() >= DFA_STATE_LIMIT || !spend(re.weight()) {
         return Err(DfaCompileError::LimitExceeded(DFA_STATE_LIMIT));
     }
-    let i = states.len() as u32;
-    states.push(re.clone());
+    let i = index.len() as u32;
     index.insert(re.clone(), i);
+    pending.push_back(re);
     Ok(i)
 }
 
@@ -520,24 +583,20 @@ impl<T: Probe> Re<T> {
         let n_classes = representatives.len();
 
         let mut index: BTreeMap<Re<T>, u32> = BTreeMap::new();
-        let mut states: Vec<Re<T>> = Vec::new();
+        let mut pending: VecDeque<Re<T>> = VecDeque::new();
 
         // State 0 is the dead state, by construction a sink.
-        intern(&Re::Empty, &mut states, &mut index)?;
-        let start = intern(self, &mut states, &mut index)?;
+        intern(Re::Empty, &mut pending, &mut index)?;
+        let start = intern(self.clone(), &mut pending, &mut index)?;
 
         let mut transitions: Vec<u32> = Vec::new();
         let mut accepting: Vec<bool> = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < states.len() {
-            let state = states[cursor].clone();
+        // States are numbered as met and their rows made in that order.
+        while let Some(state) = pending.pop_front() {
             accepting.push(state.nullable());
             for representative in &representatives {
-                let next =
-                    intern(&state.derive(representative), &mut states, &mut index)?;
-                transitions.push(next);
+                transitions.push(intern(state.derive(representative), &mut pending, &mut index)?);
             }
-            cursor += 1;
         }
 
         Ok(Dfa {
@@ -696,7 +755,7 @@ impl<T: Probe> Lang<T> {
         let mut seen = std::collections::HashSet::from([start]);
         let mut work = vec![start];
         while let Some((a, b)) = work.pop() {
-            if hit(a, b) {
+            if hit(a, b) || !spend(1) {
                 return true;
             }
             for &(x, y) in &columns {

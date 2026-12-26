@@ -221,7 +221,17 @@ struct Parts<'a> {
 
 /// The tokens' names, a kind's at its number, and the lexer: of text by
 /// `ir` where that is given, else by its IR built here.
+/// The lexer built, its checks and its automata within
+/// [`bounded`](crate::lexer::bounded).
 fn lexer_of(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lexer), Error> {
+    let pos = match tokens {
+        Tokens::Text(lexer) => lexer.pos,
+        Tokens::Bytes(lexer) => lexer.pos,
+    };
+    crate::lexer::bounded(pos, || lexer_within(tokens, ir))
+}
+
+fn lexer_within(tokens: &Tokens, ir: Option<&LexIr>) -> Result<(Vec<String>, Lexer), Error> {
     let over_cap = |pos| Error::new(pos, "the lexer's automata are over their cap of states");
     match tokens {
         Tokens::Text(lexer) => {

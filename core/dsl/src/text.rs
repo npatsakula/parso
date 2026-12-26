@@ -369,7 +369,7 @@ impl LexerReader {
 
     fn postfix(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
         let mut atom = self.atom(input)?;
-        loop {
+        for _ in 0..=POSTFIXES {
             let kind = if input.eat("*").is_some() {
                 ExprKind::Star
             } else if input.eat("+").is_some() {
@@ -381,6 +381,7 @@ impl LexerReader {
             };
             atom = Expr { pos: atom.pos, kind: kind(Box::new(atom)) };
         }
+        Err(too_many_postfixes(input.pos()))
     }
 
     fn atom(&mut self, input: &mut Cursor<'_>) -> Result<Expr, Error> {
@@ -523,6 +524,15 @@ fn bytes_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<bytes::L
         tokens.push(bytes::Token { name: ident, pos: ident_at, forms, top: false });
     }
     Ok(bytes::Lexer { name, pos: at, lets: cx.lets, tokens, end })
+}
+
+/// The most postfixes one part takes: each is a level the expression
+/// nests, and no more are needed to say anything.
+const POSTFIXES: usize = 4;
+
+#[cold]
+fn too_many_postfixes(at: At) -> Error {
+    Error::new(at, format!("more than {POSTFIXES} postfixes on one part"))
 }
 
 fn byte(input: &mut Cursor<'_>) -> Result<u8, Error> {
@@ -676,7 +686,7 @@ impl BytesReader {
     fn postfixed(&self, input: &mut Cursor<'_>) -> Result<bytes::Bytes, Error> {
         use bytes::Bytes;
         let mut expr = self.atom(input)?;
-        loop {
+        for _ in 0..=POSTFIXES {
             if input.eat("*").is_some() {
                 expr = Bytes::Star(Box::new(expr));
             } else if input.eat("+").is_some() {
@@ -696,6 +706,7 @@ impl BytesReader {
                 return Ok(expr);
             }
         }
+        Err(too_many_postfixes(input.pos()))
     }
 
     fn sequence(&self, input: &mut Cursor<'_>) -> Result<bytes::Bytes, Error> {

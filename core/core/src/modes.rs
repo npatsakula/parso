@@ -68,6 +68,9 @@ pub enum ModedCtorError {
     /// A construction check failed in this mode. Only
     /// [`LexCtorError::AdjacentTokensConflict`] looks across modes.
     Check { mode: usize, error: LexCtorError },
+    /// The checks would do more than [`WORK_LIMIT`](crate::re::WORK_LIMIT):
+    /// the languages' automata are too large.
+    TooLarge,
 }
 
 impl fmt::Display for ModedCtorError {
@@ -79,6 +82,7 @@ impl fmt::Display for ModedCtorError {
                 write!(f, "token {kind} pushes mode {mode}, which does not exist")
             }
             ModedCtorError::Check { mode, error } => write!(f, "in mode {mode}: {error}"),
+            ModedCtorError::TooLarge => write!(f, "the tokens' automata are past the checks' limit of work"),
         }
     }
 }
@@ -247,14 +251,18 @@ impl<T: Probe> ModedLexer<T> {
             mode_of,
             then,
         };
-        // Each mode's tokens as automata, made once for its pairs.
-        let langs: Vec<Vec<Option<Lang<T>>>> = lexer.modes.iter().map(|mode| langs(&mode.regexes)).collect();
-        for m in 0..lexer.modes.len() {
-            lexer.check_mode(m, &langs[m]).map_err(|error| ModedCtorError::Check { mode: m, error })?;
-        }
-        for m in 0..lexer.modes.len() {
-            lexer.check_adjacent(m, &langs[m]).map_err(|error| ModedCtorError::Check { mode: m, error })?;
-        }
+        crate::re::bounded(|| {
+            // Each mode's tokens as automata, made once for its pairs.
+            let langs: Vec<Vec<Option<Lang<T>>>> = lexer.modes.iter().map(|mode| langs(&mode.regexes)).collect();
+            for m in 0..lexer.modes.len() {
+                lexer.check_mode(m, &langs[m]).map_err(|error| ModedCtorError::Check { mode: m, error })?;
+            }
+            for m in 0..lexer.modes.len() {
+                lexer.check_adjacent(m, &langs[m]).map_err(|error| ModedCtorError::Check { mode: m, error })?;
+            }
+            Ok(())
+        })
+        .unwrap_or(Err(ModedCtorError::TooLarge))?;
         Ok(lexer)
     }
 
