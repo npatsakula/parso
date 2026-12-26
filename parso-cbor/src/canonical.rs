@@ -86,15 +86,13 @@ fn encode(cur: &mut Reader<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
                 }
                 return Ok(());
             }
-            let mut items = Vec::new();
-            let mut n = 0;
+            // The items where they go, their count put before them after.
+            let (start, mut n) = (out.len(), 0);
             while cur.more(&mut left)? {
-                encode(cur, &mut items)?;
+                encode(cur, out)?;
                 n += 1;
             }
-            put::array(out, n)?;
-            out.extend_from_slice(&items);
-            return Ok(());
+            return head(out, start, |h| put::array(h, n));
         }
         Some(Prod::map | Prod::map_open) => return encode_map(cur, out),
         _ => {}
@@ -117,36 +115,53 @@ fn encode(cur: &mut Reader<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
     }
 }
 
-/// A map's pairs, each encoded apart and then put in the order of their
-/// keys' bytes.
+/// The header `put` writes, put before what `out` holds from `start`:
+/// the bytes after it move once.
+fn head(out: &mut Vec<u8>, start: usize, put: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>) -> Result<(), Error> {
+    let mut header = Vec::with_capacity(9);
+    put(&mut header)?;
+    out.splice(start..start, header);
+    Ok(())
+}
+
+/// A map's pairs, encoded where they go and put in the order of their
+/// keys' bytes where they were not in it: the map in canonical order,
+/// as most are, is not copied.
 fn encode_map(cur: &mut Reader<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
     let mut left = cur.begin_map()?;
-    // Each pair's key and value, one after the other in `held`; the
-    // range of the key, of the value, and where the key stood in the input.
-    let mut held = Vec::new();
+    let counted = left.count();
+    if let Some(n) = counted {
+        put::map(out, n)?;
+    }
+    // The range of each pair's key, of its value, and where the key stood
+    // in the input.
+    let start = out.len();
     let mut pairs: Vec<(Range<usize>, Range<usize>, usize)> = Vec::new();
     while cur.more(&mut left)? {
         let at = cur.pos();
-        let k = held.len();
-        encode(cur, &mut held)?;
-        let v = held.len();
-        encode(cur, &mut held)?;
-        pairs.push((k..v, v..held.len(), at));
+        let k = out.len();
+        encode(cur, out)?;
+        let v = out.len();
+        encode(cur, out)?;
+        pairs.push((k..v, v..out.len(), at));
     }
-    let sorted = pairs.windows(2).all(|w| held[w[0].0.clone()] < held[w[1].0.clone()]);
+    let sorted = pairs.windows(2).all(|w| out[w[0].0.clone()] < out[w[1].0.clone()]);
     if !sorted {
-        pairs.sort_by(|a, b| held[a.0.clone()].cmp(&held[b.0.clone()]));
-        if let Some(w) = pairs.windows(2).find(|w| held[w[0].0.clone()] == held[w[1].0.clone()]) {
+        pairs.sort_by(|a, b| out[a.0.clone()].cmp(&out[b.0.clone()]));
+        if let Some(w) = pairs.windows(2).find(|w| out[w[0].0.clone()] == out[w[1].0.clone()]) {
             let (first, again) = (w[0].2.min(w[1].2), w[0].2.max(w[1].2));
-            return Err(twice(&held[w[0].0.clone()], first, again));
+            return Err(twice(&out[w[0].0.clone()], first, again));
+        }
+        let held = out.split_off(start);
+        for (k, v, _) in &pairs {
+            out.extend_from_slice(&held[k.start - start..k.end - start]);
+            out.extend_from_slice(&held[v.start - start..v.end - start]);
         }
     }
-    put::map(out, pairs.len())?;
-    for (k, v, _) in &pairs {
-        out.extend_from_slice(&held[k.clone()]);
-        out.extend_from_slice(&held[v.clone()]);
+    match counted {
+        Some(_) => Ok(()),
+        None => head(out, start, |h| put::map(h, pairs.len())),
     }
-    Ok(())
 }
 
 /// A key a map has twice, its deterministic bytes `key`: named by its
@@ -263,9 +278,7 @@ fn check(cur: &mut Reader<'_>, input: &[u8]) -> Result<(), Error> {
     let bytes = cur.lexer().bytes(token);
     match prod {
         Prod::f16 | Prod::f32 | Prod::f64 => {
-            let mut least = Vec::new();
-            put::f64(&mut least, float(cur, &prod, token).expect("a float"));
-            if least.len() != bytes.len() {
+            if put::f64_len(float(cur, &prod, token).expect("a float")) != bytes.len() {
                 return Err(Error::syntax(at, "a float in the narrowest width that holds it (RFC 8949 §4.2.1)", "a wider one"));
             }
         }

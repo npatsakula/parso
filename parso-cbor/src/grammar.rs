@@ -214,6 +214,18 @@ pub mod put {
         }
     }
 
+    /// How many bytes [`f64`] writes `value` in: the narrowest width
+    /// that holds it, and its byte before.
+    pub fn f64_len(value: f64) -> usize {
+        if super::as_half(value).is_some() {
+            3
+        } else if f64::from(value as f32).to_bits() == value.to_bits() {
+            5
+        } else {
+            9
+        }
+    }
+
     /// An `f32`, as the `f64` it is.
     pub fn f32(out: &mut Vec<u8>, value: f32) {
         f64(out, f64::from(value))

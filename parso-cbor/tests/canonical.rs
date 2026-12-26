@@ -287,6 +287,12 @@ fn what_is_not_deterministic_is_refused_where_it_is() {
         assert!(read_canonical::<f64>(bytes).is_ok());
     }
     assert!(read_canonical::<u8>(b"\x01\x02").is_err());
+    // Indefinite and out of order, nested: counted and sorted at each
+    // depth, the bytes after each moved into place.
+    let nested = b"\xbf\x61b\x9f\x01\xff\x61a\xbf\x61d\x02\x61c\x03\xff\xff";
+    assert_eq!(canonical(nested).unwrap(), b"\xa2\x61a\xa2\x61c\x03\x61d\x02\x61b\x81\x01");
+    let twice = canonical(b"\xa1\x61z\xbf\x61a\x01\x61a\x02\xff").unwrap_err();
+    assert!(twice.to_string().contains("\"a\""), "{twice}");
 }
 
 /// A required tag, absent or another, is refused naming both; an
