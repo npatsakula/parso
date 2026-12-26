@@ -98,4 +98,21 @@ enum TomlUndecided {
     A(i64),
 }
 
+// A variant that holds what an earlier one holds is never read.
+#[derive(ReadCbor)]
+#[parso(untagged)]
+enum Twice {
+    A(i64),
+    B(String),
+    C(i64),
+}
+
+// JSON: a later variant whose values an earlier one reads.
+#[derive(ReadJson)]
+#[parso(untagged)]
+enum Shadowed {
+    F(f64),
+    U(u64),
+}
+
 fn main() {}

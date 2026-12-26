@@ -12,6 +12,8 @@ refuse_der_tags.rs:17:8-17:20 an OPTIONAL or DEFAULT field before this one is un
 refuse_der_tags.rs:24:13-24:16 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:30:7-30:10 a variant before this one is under the same tag, INTEGER, and would read this one's value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:9:8-9:11 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_derive_keys.rs:107:5-107:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
+refuse_derive_keys.rs:115:5-115:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
 refuse_derive_keys.rs:13:19-13:20 `name` takes a string: `name = "…"`
 refuse_derive_keys.rs:20:13-20:19 `prefix` is said of a `flatten` field, the names of whose fields it begins
 refuse_derive_keys.rs:27:5-27:6 TOML keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON

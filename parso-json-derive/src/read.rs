@@ -190,8 +190,8 @@ fn object_walk(
                 }
                 #acc = ::core::option::Option::Some(#expr);
             };
-            // aliases: same body, their own spellings (read-only —
-            // write stays canonical, so the section law holds)
+            // aliases: same body, their own spellings (read only; the
+            // write keeps the one name, so what is written reads back)
             f.read_names().map(|n| (n.to_owned(), body.clone())).collect::<Vec<_>>()
         })
         .collect::<Vec<_>>()
@@ -825,17 +825,15 @@ fn fields_impl_of(
 
 // ---- untagged ambiguity analysis -----------------------------------
 //
-// An untagged enum whose variant set breaks `read(write(v)) == v` is
-// rejected at derive time, as `grammar!` rejects ambiguous CFGs. The soundness condition for first-match-wins: for variants
-// j < k,
-//     write-language(W_k) ∩ read-language(R_j) = ∅
-// — otherwise a write of variant k re-reads as variant j. Decidable
-// over the closed inventory the derive lowers (float WRITES always
-// carry '.'/'e' — the `.0` rule — so int and float write-texts never
-// overlap, which is why u64-before-f64 is sound and f64-before-u64
-// is not). Opaque payloads (the trait fallback) are Unknown — the
-// pair is then rejected unless the spellings differ AND the enum
-// carries `#[parso(allow_undecided)]`; identical spellings always error.
+// An untagged enum reads the first variant that takes the value, so a
+// value written by a later variant must not be one an earlier variant
+// reads: for variants j < k, nothing variant k writes is read by j.
+// That is decided over the types the derive can see into (a float is
+// always written with '.' or 'e', so an integer and a float written
+// never look alike: u64 before f64 is sound, f64 before u64 is not). A
+// payload of any other type is undecided, and the pair is refused
+// unless the enum says `#[parso(allow_undecided)]`. Two variants that
+// hold the same type are refused by the shared model for every format.
 
 #[derive(Clone, Debug, PartialEq)]
 enum Shape {
@@ -966,15 +964,10 @@ fn shape_overlap(a: &Shape, b: &Shape) -> Option<String> {
     }
 }
 
-/// The payload's token spelling (the identity catch — works for
-/// opaque types the shapes cannot see).
-fn type_spelling(ty: &syn::Type) -> String {
-    quote::ToTokens::to_token_stream(ty).to_string()
-}
-
-/// only, declaration order, first match wins — each try rewinds the
-/// cursor (position, depth, frames, sticky) before the next. The
-/// write side is the payload without a tag.
+/// An untagged enum's read: each variant whose payload may start with
+/// the kind of value ahead, in declaration order, the first that reads
+/// wins, and each try rewinds the cursor (position, depth, frames)
+/// before the next. The write side is the payload without a tag.
 fn untagged_body(
     life: &syn::Lifetime,
     name: &Ident,
@@ -993,31 +986,14 @@ fn untagged_body(
             }
         }
     }
-    // ---- the construction gate -----------------------------------
-    // Soundness for first-match-wins: for j < k,
-    // W(variant_k) ∩ R(variant_j) = ∅. A proven overlap is a
-    // compile error with the witness; an undecided pair (opaque
-    // payloads) is rejected unless the enum carries
-    // `#[parso(allow_undecided)]`; identical spellings always error.
+    // The gate: for j < k, nothing variant k writes is read by j. A
+    // proven overlap is refused with a value both take; an undecided
+    // pair is refused unless the enum says `allow_undecided`.
     for (k, (_, ty_k, vident_k)) in arms.iter().enumerate() {
         let w_k = Shape::write(ty_k);
         for (j, (_, ty_j, vident_j)) in arms.iter().enumerate() {
             if j >= k {
                 continue;
-            }
-            if type_spelling(ty_k) == type_spelling(ty_j) {
-                return Err(syn::Error::new(
-                    vident_k.span(),
-                    format!(
-                        "untagged variant `{k}` is unreachable: its \
-                         payload is identical to `{j}`'s — every \
-                         write of `{k}` re-reads as `{j}`, breaking \
-                         the section law `read(write(v)) == v` \
-                         (differentiate the payloads)",
-                        k = vident_k,
-                        j = vident_j,
-                    ),
-                ));
             }
             let undecided = matches!(
                 (w_k.clone(), Shape::read(ty_j)),
@@ -1028,12 +1004,9 @@ fn untagged_body(
                     return Err(syn::Error::new(
                         vident_k.span(),
                         format!(
-                            "untagged variants `{j}` and `{k}` cannot \
-                             be proven disjoint (opaque payloads) — if \
-                             you know their reads never overlap, add \
-                             `#[parso(allow_undecided)]` to the enum; \
-                             otherwise the section law is not \
-                             guaranteed",
+                            "untagged variants `{j}` and `{k}` cannot be told apart: one holds a type the derive \
+                             cannot see into, so it cannot tell whether what `{k}` writes reads back as `{j}`; if \
+                             it never does, say `#[parso(allow_undecided)]` on the enum",
                             j = vident_j,
                             k = vident_k,
                         ),
@@ -1047,11 +1020,8 @@ fn untagged_body(
                 return Err(syn::Error::new(
                     vident_k.span(),
                     format!(
-                        "untagged variant `{k}` is shadowed by `{j}`: \
-                         its writes re-read as `{j}` (both accept \
-                         {witness}), breaking the section law \
-                         `read(write(v)) == v` — reorder or \
-                         differentiate",
+                        "untagged variant `{k}` is shadowed by `{j}`: both read {witness}, so what `{k}` writes \
+                         reads back as `{j}`; put `{k}` first or make the two hold different types",
                         k = vident_k,
                         j = vident_j,
                     ),
@@ -1701,9 +1671,8 @@ mod untagged_gate_tests {
             .unwrap_or_else(|err| format!("error: {}", err))
     }
 
-    /// The section law is a construction guarantee: variant sets
-    /// whose writes re-read as an earlier variant are rejected at
-    /// derive time, with the witness.
+    /// Variant sets whose writes read back as an earlier variant are
+    /// refused at expansion, with a value both take.
     #[test]
     fn identical_payloads_error() {
         let out = lower(quote! {
@@ -1713,11 +1682,7 @@ mod untagged_gate_tests {
                 B(u64),
             }
         });
-        assert!(
-            out.contains("unreachable")
-                && out.contains("section law"),
-            "got: {out}"
-        );
+        assert!(out.contains("unreachable"), "got: {out}");
     }
 
     #[test]
@@ -1807,7 +1772,7 @@ mod untagged_gate_tests {
             }
         });
         assert!(
-            err.contains("cannot be proven disjoint")
+            err.contains("cannot be told apart")
                 && err.contains("allow_undecided"),
             "got: {err}"
         );

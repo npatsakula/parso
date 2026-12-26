@@ -151,7 +151,9 @@ the name, to its content. Three attributes change that:
   one level of the format's nesting limit. The input read again by
   failed attempts is limited to 32 times the furthest position reached
   (at least 32 × 64 KiB); past that, the read fails with
-  `ErrorKind::Limit`. In JSON every variant must be a newtype, `V(T)`,
+  `ErrorKind::Limit`. A variant that holds what an earlier one holds
+  is refused in every format: what it writes would read back as the
+  earlier one. In JSON every variant must be a newtype, `V(T)`,
   and the derive refuses an order in which a later variant's output
   would be read as an earlier one (`f64` before `u64`, `Option<T>`
   before `T`). Where it cannot tell, because a payload is another

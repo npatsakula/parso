@@ -1151,10 +1151,40 @@ fn check(c: &Container) -> syn::Result<()> {
                         return Err(syn::Error::new(v.span, "an untagged enum has no names, so none is `other`"));
                     }
                 }
+                let mut seen: Vec<(String, &Ident)> = Vec::new();
+                for v in vars {
+                    let written = written_as(&v.shape);
+                    if let Some((_, prev)) = seen.iter().find(|(w, _)| *w == written) {
+                        return Err(syn::Error::new(
+                            v.ident.span(),
+                            format!(
+                                "untagged variant `{}` is unreachable: it holds what `{prev}` holds, so what it writes \
+                                 reads back as `{prev}` (make the two hold different types)",
+                                v.ident
+                            ),
+                        ));
+                    }
+                    seen.push((written, &v.ident));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// What a variant of an untagged enum is written as, spelt: two alike
+/// are written alike, and the later never reads back.
+fn written_as(shape: &Shape) -> String {
+    let fields = shape.fields().iter().filter(|f| !f.skip()).map(|f| {
+        let (with, ty) = (f.with.as_ref().map(|p| quote! { #p }.to_string()), &f.ty);
+        format!("{:?} {:?} {with:?} {} {}", f.name, f.key, f.bytes, quote! { #ty })
+    });
+    let fields = fields.collect::<Vec<_>>().join(", ");
+    match shape {
+        Shape::Unit => "()".into(),
+        Shape::Tuple(_) => format!("({fields})"),
+        Shape::Named(_) => format!("{{{fields}}}"),
+    }
 }
 
 /// Two fields of one name could not both be read.
@@ -1366,6 +1396,9 @@ mod tests {
             ("enum E { #[bson(index = 1)] A }", Fmt::Bson, "`index` is not read from BSON: a variant is named by an integer"),
             ("struct S { #[parso(bytes)] a: Vec<u8> }", Fmt::Json, "`bytes` is not read from JSON, which has no byte string"),
             ("struct S { #[toml(bytes)] a: Vec<u8> }", Fmt::Toml, "`bytes` is not read from TOML, which has no byte string"),
+            ("#[parso(untagged)] enum E { A(u8), B(String), C(u8) }", Fmt::Msgpack, "untagged variant `C` is unreachable: it holds what `A` holds"),
+            ("#[parso(untagged)] enum E { A { x: u8, #[parso(skip)] y: u8 }, B { x: u8 } }", Fmt::Bson, "untagged variant `B` is unreachable"),
+            ("#[parso(untagged)] enum E { A, B }", Fmt::Toml, "untagged variant `B` is unreachable"),
         ] {
             let got = refused(src, fmt);
             assert!(got.starts_with(want), "{src}: {got}");
