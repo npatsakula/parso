@@ -129,6 +129,8 @@ pub struct Reader<'i> {
     /// the `next_key` that takes the first: the two places a key may
     /// stand are different rules of the grammar.
     first_key: bool,
+    /// What an untagged enum's tries have read again, kept across a rewind.
+    rereads: parso_core::format::Rereads,
 }
 
 // The token buffers of the last reader a thread dropped, for the next
@@ -165,6 +167,7 @@ impl<'i> Reader<'i> {
             max_depth: 128,
             skip_stack: Vec::new(),
             first_key: false,
+            rereads: Default::default(),
         })
     }
 
@@ -179,6 +182,7 @@ impl<'i> Reader<'i> {
             max_depth: 128,
             skip_stack: Vec::new(),
             first_key: false,
+            rereads: Default::default(),
         })
     }
 
@@ -355,6 +359,38 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn exit(&mut self) {
         self.depth -= 1;
+    }
+
+    /// The kind of the value ahead, `parso_core::format::kind`'s bits:
+    /// what an untagged enum tries its variants by. Any where none is.
+    #[doc(hidden)]
+    pub fn value_kind(&self) -> u16 {
+        use crate::grammar::json_grammar::{choose_value, Prod};
+        use parso_core::format::kind;
+        match choose_value(self.src.token().kind) {
+            Some(Prod::null) => kind::NULL,
+            Some(Prod::r#true | Prod::r#false) => kind::BOOL,
+            Some(Prod::number) => kind::NUMBER,
+            Some(Prod::string) => kind::TEXT,
+            Some(Prod::array) => kind::ARRAY,
+            Some(Prod::object) => kind::MAP,
+            _ => kind::ANY,
+        }
+    }
+
+    /// After an untagged enum's variant failed with `e`: back to `mark`,
+    /// a [`Self::checkpoint`], for the next to try; but not past a
+    /// limit, and what the tries read again charged
+    /// (`parso_core::format::Rereads`, here in tokens).
+    #[doc(hidden)]
+    #[cold]
+    pub fn retry(&mut self, mark: (usize, u32), e: Error) -> Result<(), Error> {
+        if matches!(e.kind(), ErrorKind::Limit { .. }) {
+            return Err(e);
+        }
+        self.rereads.charge(mark.0, self.pos()).map_err(|e| e.with_span(self.byte_pos() as usize..self.byte_pos() as usize))?;
+        self.rewind(mark);
+        Ok(())
     }
 
     #[doc(hidden)]

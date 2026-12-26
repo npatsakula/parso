@@ -4,7 +4,7 @@ use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, half};
 use crate::reader::{utf8, Reader, Token};
 use crate::{Cbor, Error};
-use parso_core::format::Read;
+use parso_core::format::{kind, Read};
 use parso_core::stream::Prefix;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -77,6 +77,7 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Cbor> for $t {
+            const KINDS: u16 = kind::NUMBER;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.item("an integer")?;
@@ -95,6 +96,7 @@ integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
 /// A float, or an integer as the float nearest it.
 impl<'i> Read<'i, Cbor> for f64 {
+    const KINDS: u16 = kind::NUMBER;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.item("a number")?;
@@ -121,6 +123,7 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
 /// round, or take to infinity, is refused, as an integer is that does
 /// not fit.
 impl<'i> Read<'i, Cbor> for f32 {
+    const KINDS: u16 = kind::NUMBER;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
@@ -140,6 +143,7 @@ fn not_f32(at: usize, wide: f64) -> Error {
 }
 
 impl<'i> Read<'i, Cbor> for bool {
+    const KINDS: u16 = kind::BOOL;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("a boolean")? {
@@ -152,6 +156,7 @@ impl<'i> Read<'i, Cbor> for bool {
 
 /// Null.
 impl<'i> Read<'i, Cbor> for () {
+    const KINDS: u16 = kind::NULL;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("null")? {
@@ -165,6 +170,7 @@ impl<'i> Read<'i, Cbor> for () {
 /// chunks has no bytes in the input that are its text, and is read by
 /// `String` or `Cow<str>`.
 impl<'i> Read<'i, Cbor> for &'i str {
+    const KINDS: u16 = kind::TEXT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("a string")? {
@@ -176,6 +182,7 @@ impl<'i> Read<'i, Cbor> for &'i str {
 }
 
 impl<'i> Read<'i, Cbor> for String {
+    const KINDS: u16 = kind::TEXT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.text().map(Cow::into_owned)
@@ -183,6 +190,7 @@ impl<'i> Read<'i, Cbor> for String {
 }
 
 impl<'i> Read<'i, Cbor> for Cow<'i, str> {
+    const KINDS: u16 = kind::TEXT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.text()
@@ -192,6 +200,7 @@ impl<'i> Read<'i, Cbor> for Cow<'i, str> {
 /// A byte string's bytes, borrowed: one that says its length. A
 /// `Vec<u8>` is an array of integers, as every `Vec` is an array.
 impl<'i> Read<'i, Cbor> for &'i [u8] {
+    const KINDS: u16 = kind::BYTES;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("bytes")? {
@@ -204,6 +213,7 @@ impl<'i> Read<'i, Cbor> for &'i [u8] {
 
 /// A byte string, whole or in chunks.
 impl<'i> Read<'i, Cbor> for Cow<'i, [u8]> {
+    const KINDS: u16 = kind::BYTES;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.bytes()
@@ -212,6 +222,7 @@ impl<'i> Read<'i, Cbor> for Cow<'i, [u8]> {
 
 /// Null and undefined are `None`; anything else is `T`.
 impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Option<T> {
+    const KINDS: u16 = kind::NULL | T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if let Some(Prod::null | Prod::undefined) = cur.peek_value() {
@@ -223,6 +234,7 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Option<T> {
 }
 
 impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
+    const KINDS: u16 = kind::ARRAY;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_array()?;
@@ -240,6 +252,7 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
 /// A key the map has twice is refused, as the format says a map with
 /// one is not valid.
 impl<'i, K: Read<'i, Cbor> + Ord, V: Read<'i, Cbor>> Read<'i, Cbor> for BTreeMap<K, V> {
+    const KINDS: u16 = kind::MAP;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut out = BTreeMap::new();
@@ -268,6 +281,7 @@ where
     V: Read<'i, Cbor>,
     S: BuildHasher + Default,
 {
+    const KINDS: u16 = kind::MAP;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut pairs = cur.begin_map()?;
@@ -290,6 +304,7 @@ macro_rules! tuples {
     (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
     ($(($($t:ident),+))*) => {$(
         impl<'i, $($t: Read<'i, Cbor>),+> Read<'i, Cbor> for ($($t,)+) {
+            const KINDS: u16 = kind::ARRAY;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 cur.begin_array_of(tuples!(@len $($t)+))?;
@@ -311,6 +326,7 @@ impl<'i> Read<'i, Cbor> for parso_core::format::Raw<'i> {
 }
 
 impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::Spanned<T> {
+    const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
@@ -320,6 +336,7 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::Spanned<T> {
 }
 
 impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::WithRaw<'i, T> {
+    const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();

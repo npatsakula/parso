@@ -79,12 +79,16 @@ pub struct Reader<'i, A, E = Error> {
     skip_stack: Vec<u16>,
     /// Whether a token was asked for where the input had run out.
     ran_out: Cell<bool>,
+    /// What an untagged enum's tries have read again, kept across a rewind.
+    rereads: crate::format::Rereads,
+    /// The untagged enums being read, each a level of nesting.
+    nest: usize,
     marker: PhantomData<(&'i (), fn() -> E)>,
 }
 
 impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     pub fn over(ahead: A) -> Self {
-        Reader { ahead, skip_stack: Vec::new(), ran_out: Cell::new(false), marker: PhantomData }
+        Reader { ahead, skip_stack: Vec::new(), ran_out: Cell::new(false), rereads: Default::default(), nest: 0, marker: PhantomData }
     }
 
     /// Where the next token starts.
@@ -222,6 +226,48 @@ impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
         recognizer: fn(&mut A, &mut Vec<u16>) -> Result<(), u16>,
     ) -> Result<(), u16> {
         recognizer(&mut self.ahead, &mut self.skip_stack)
+    }
+}
+
+impl<'i, A: Lookahead<'i> + Clone> Reader<'i, A, Error> {
+    /// After an untagged enum's variant failed with `e`: back to `mark`,
+    /// where the try began, for the next variant to try. Not where the
+    /// input ran out, which more bytes may mend and the next variant
+    /// must not read past, nor past a limit: `e` is then the read's.
+    /// What the tries have read again is charged, [`Rereads`](crate::format::Rereads).
+    #[cold]
+    pub fn retry(&mut self, mark: &Self, e: Error) -> Result<(), Error> {
+        if self.ran_out() || matches!(e.kind(), crate::error::ErrorKind::Limit { .. }) {
+            return Err(e);
+        }
+        let mut rereads = self.rereads;
+        rereads.charge(mark.pos(), self.pos())?;
+        self.clone_from(mark);
+        self.rereads = rereads;
+        Ok(())
+    }
+}
+
+impl<'i, H: crate::counted::Headers, E: From<Error>> Reader<'i, crate::counted::Ahead<'i, H>, E> {
+    /// An untagged enum's read begins: one level of nesting less for
+    /// what it reads, so a variant that holds the enum, read where no
+    /// container opens, ends at the depth limit as containers do: the
+    /// lexer fails at the token ahead where it is one level too deep.
+    pub fn enter_untagged(&mut self) -> Result<(), E> {
+        let max = self.ahead.max_depth();
+        if max == 0 {
+            return Err(Error::limit(self.pos(), "nesting", self.nest).into());
+        }
+        self.nest += 1;
+        self.ahead.set_max_depth(max - 1);
+        Ok(())
+    }
+
+    /// The level [`Reader::enter_untagged`] took, back after a variant read.
+    pub fn exit_untagged(&mut self) {
+        let max = self.ahead.max_depth();
+        self.nest -= 1;
+        self.ahead.set_max_depth(max + 1);
     }
 }
 

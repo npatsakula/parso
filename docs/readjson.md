@@ -158,8 +158,12 @@ protocol is a protocol change, not a derive feature — recorded);
 
 ## Untagged enums (`#[parso(untagged)]`, serde's reading semantics, OUR guarantees)
 
-Newtype variants only, declaration order, first match wins; the
-write side is the payload alone. The rewind machinery:
+Newtype variants only, declaration order, first match wins among the
+variants whose payload's `Read::KINDS` takes the kind of value ahead;
+the write side is the payload alone. The tries are one level of the
+nesting limit, and the tokens they read again are bounded
+(`parso_core::format::Rereads`): past the budget, or where a try came to
+a limit, the read is refused with a `Limit`. The rewind machinery:
 `JsonTyped::checkpoint`/`rewind` over (position, depth, frames,
 sticky) — the recorded "can't rewind" exclusion was too strong
 (`set_pos` exists on every source; maximal munch is a pure function
@@ -289,7 +293,7 @@ have two formats of one type disagree on the data.
 | `bound = "…"` | container | the where clause, instead of a bound per type parameter | map formats |
 | `array` | container | a struct written as an array of its fields by place | JSON, MessagePack, CBOR, BSON |
 | `tag = "…"` | enum | internally tagged: the tag key inside the variant's object | map formats |
-| `untagged` | enum | the payload alone; read by trying the variants in order | map formats |
+| `untagged` | enum | the payload alone; read by trying, in order, the variants that may read the kind of value ahead, under a budget of bytes read again | map formats |
 | `allow_undecided` | enum | JSON's untagged ambiguity gate let be | JSON |
 | `index = n` | variant | an integer name of the variant | MessagePack, CBOR |
 | `ext = n` | newtype of bytes | an extension of type `n`, -128 to 127, said alone | MessagePack; passed over by the others |

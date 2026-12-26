@@ -1,0 +1,170 @@
+//! Untagged enums in the record formats: the variants that may read the
+//! kind of value ahead tried in order, each try a level of nesting and
+//! what the tries read again bounded, so a hostile input costs time in
+//! proportion to its length; a value cut short is no value yet.
+
+use parso::error::ErrorKind;
+
+macro_rules! records {
+    ($($item:item)*) => {$(
+        #[derive(Debug, Clone, PartialEq)]
+        #[derive(parso::msgpack::ReadMsgpack, parso::msgpack::WriteMsgpack)]
+        #[derive(parso::cbor::ReadCbor, parso::cbor::WriteCbor)]
+        #[derive(parso::bson::ReadBson, parso::bson::WriteBson)]
+        #[derive(parso::toml::ReadToml, parso::toml::WriteToml)]
+        $item
+    )*};
+}
+
+records! {
+    /// Two variants of one kind, each holding the enum: a `Plain` is
+    /// read as a `Named` first, all of its children, before its missing
+    /// `name` sends it to `Plain`.
+    #[parso(untagged)]
+    enum Node {
+        Named { children: Vec<Node>, name: String },
+        Plain { children: Vec<Node> },
+    }
+
+    struct Doc {
+        node: Node,
+    }
+}
+
+#[derive(Debug, PartialEq, parso::msgpack::ReadMsgpack, parso::cbor::ReadCbor)]
+#[parso(untagged)]
+enum Nested {
+    A(Vec<Nested>),
+    B(Option<Vec<Nested>>),
+    C(u8),
+}
+
+/// A variant that holds the enum where no container opens.
+#[derive(Debug, PartialEq, parso::msgpack::ReadMsgpack, parso::cbor::ReadCbor, parso::toml::ReadToml)]
+#[parso(untagged)]
+enum Loop {
+    Again(Box<Loop>),
+    Byte(u8),
+}
+
+records! {
+    struct P {
+        x: u32,
+        y: u32,
+    }
+
+    #[parso(untagged)]
+    enum Cut {
+        Point(P),
+        Number(u32),
+    }
+}
+
+fn plain(depth: usize) -> Node {
+    (0..depth).fold(Node::Plain { children: vec![] }, |inner, _| Node::Plain { children: vec![inner] })
+}
+
+fn is_limit(e: &parso::Error) -> bool {
+    matches!(e.kind(), ErrorKind::Limit { .. })
+}
+
+#[test]
+fn variants_that_hold_one_another_are_read_in_time_bounded_by_the_input() {
+    let shallow = Doc { node: plain(3) };
+    let deep = Doc { node: plain(40) };
+    // Each level read twice is 2^40 reads unbounded.
+    let bytes = parso::msgpack::write(&deep).unwrap();
+    assert_eq!(parso::msgpack::read::<Doc>(&parso::msgpack::write(&shallow).unwrap()).unwrap(), shallow);
+    let e = parso::msgpack::read::<Doc>(&bytes).unwrap_err();
+    assert!(is_limit(&e), "{e}");
+    let bytes = parso::cbor::write(&deep).unwrap();
+    assert_eq!(parso::cbor::read::<Doc>(&parso::cbor::write(&shallow).unwrap()).unwrap(), shallow);
+    assert!(is_limit(&parso::cbor::read::<Doc>(&bytes).unwrap_err()));
+    let bytes = parso::bson::write(&deep).unwrap();
+    assert_eq!(parso::bson::read::<Doc>(&parso::bson::write(&shallow).unwrap()).unwrap(), shallow);
+    assert!(is_limit(&parso::bson::read::<Doc>(&bytes).unwrap_err()));
+    let text = parso::toml::write(&deep).unwrap();
+    assert_eq!(parso::toml::read::<Doc>(&parso::toml::write(&shallow).unwrap()).unwrap(), shallow);
+    assert!(is_limit(&parso::toml::read::<Doc>(&text).unwrap_err()));
+}
+
+#[test]
+fn a_hostile_input_of_forty_bytes_is_refused_at_the_budget() {
+    // Forty arrays of one, then a string no variant reads: each level
+    // tries `A` and then `B` over all that is below it.
+    let mut msgpack = vec![0x91; 40];
+    msgpack.extend([0xA1, b'x']);
+    let e = parso::msgpack::read::<Nested>(&msgpack).unwrap_err();
+    assert!(is_limit(&e), "{e}");
+    let mut cbor = vec![0x81; 40];
+    cbor.extend([0x61, b'x']);
+    assert!(is_limit(&parso::cbor::read::<Nested>(&cbor).unwrap_err()));
+    // What reads is read.
+    assert_eq!(parso::msgpack::read::<Nested>(&[0x91, 0x91, 0x05]).unwrap(), Nested::A(vec![Nested::A(vec![Nested::C(5)])]));
+}
+
+#[test]
+fn a_variant_that_holds_the_enum_ends_at_the_depth_limit() {
+    // One byte, which `Again` reads as `Loop` again, unbounded a stack overflow.
+    let e = parso::msgpack::read::<Loop>(&[0x05]).unwrap_err();
+    assert!(matches!(e.kind(), ErrorKind::Limit { what: "nesting", .. }), "{e}");
+    assert!(is_limit(&parso::cbor::read::<Loop>(&[0x05]).unwrap_err()));
+    assert!(is_limit(&parso::toml::read::<std::collections::BTreeMap<String, Loop>>("a = 5").unwrap_err()));
+}
+
+#[test]
+fn an_untagged_value_cut_short_is_no_value_yet() {
+    let v = Cut::Point(P { x: 1, y: 2 });
+    let bytes = parso::msgpack::write(&v).unwrap();
+    for cut in 0..bytes.len() {
+        assert_eq!(parso::msgpack::read_prefix::<Cut>(&bytes[..cut]).unwrap().value(), None, "MessagePack cut at {cut}");
+    }
+    assert_eq!(parso::msgpack::read_prefix::<Cut>(&bytes).unwrap().value(), Some((v.clone(), bytes.len())));
+    let bytes = parso::cbor::write(&v).unwrap();
+    for cut in 0..bytes.len() {
+        assert_eq!(parso::cbor::read_prefix::<Cut>(&bytes[..cut]).unwrap().value(), None, "CBOR cut at {cut}");
+    }
+    assert_eq!(parso::cbor::read_prefix::<Cut>(&bytes).unwrap().value(), Some((v.clone(), bytes.len())));
+    let n = Cut::Number(7);
+    assert_eq!(parso::msgpack::read::<Cut>(&parso::msgpack::write(&n).unwrap()).unwrap(), n);
+}
+
+#[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]
+struct Named {
+    children: Vec<JsonNode>,
+    name: String,
+}
+
+#[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]
+struct Plain {
+    children: Vec<JsonNode>,
+}
+
+/// JSON's construction gate cannot see into the structs, which
+/// `allow_undecided` lets through.
+#[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]
+#[parso(untagged)]
+#[parso(allow_undecided)]
+enum JsonNode {
+    Named(Named),
+    Plain(Plain),
+}
+
+#[derive(Debug, PartialEq, parso::json::ReadJson)]
+#[parso(untagged)]
+#[parso(allow_undecided)]
+enum JsonLoop {
+    Again(Box<JsonLoop>),
+    Byte(u8),
+}
+
+#[test]
+fn json_untagged_variants_are_bounded_alike() {
+    let deep = (0..40).fold(JsonNode::Plain(Plain { children: vec![] }), |inner, _| JsonNode::Plain(Plain { children: vec![inner] }));
+    let text = parso::json::write(&deep).unwrap();
+    assert!(is_limit(&parso::json::read::<JsonNode>(&text).unwrap_err()));
+    let shallow = JsonNode::Plain(Plain { children: vec![JsonNode::Named(Named { children: vec![], name: "n".into() })] });
+    assert_eq!(parso::json::read::<JsonNode>(&parso::json::write(&shallow).unwrap()).unwrap(), shallow);
+    let e = parso::json::read::<JsonLoop>("5").unwrap_err();
+    assert!(matches!(e.kind(), ErrorKind::Limit { what: "nesting", .. }), "{e}");
+}

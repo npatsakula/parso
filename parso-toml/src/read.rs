@@ -2,7 +2,7 @@
 
 use crate::document::{self, Node, What};
 use crate::{Datetime, Error, Reader, Toml};
-use parso_core::format::Read;
+use parso_core::format::{kind, Read};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
@@ -68,6 +68,7 @@ pub fn read_with<T: for<'t> Read<'t, Toml>>(input: &str, limits: crate::Limits) 
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'t> Read<'t, Toml> for $t {
+            const KINDS: u16 = kind::NUMBER;
             fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
                 let node = cur.take()?;
                 let What::Integer(n) = node.what else {
@@ -85,6 +86,7 @@ integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
 /// A float, or an integer as the float nearest it.
 impl<'t> Read<'t, Toml> for f64 {
+    const KINDS: u16 = kind::NUMBER;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -96,12 +98,14 @@ impl<'t> Read<'t, Toml> for f64 {
 }
 
 impl<'t> Read<'t, Toml> for f32 {
+    const KINDS: u16 = kind::NUMBER;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         f64::read(cur).map(|f| f as f32)
     }
 }
 
 impl<'t> Read<'t, Toml> for bool {
+    const KINDS: u16 = kind::BOOL;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -112,6 +116,7 @@ impl<'t> Read<'t, Toml> for bool {
 }
 
 impl<'t> Read<'t, Toml> for Datetime {
+    const KINDS: u16 = kind::OTHER;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -122,6 +127,7 @@ impl<'t> Read<'t, Toml> for Datetime {
 }
 
 impl<'t> Read<'t, Toml> for &'t str {
+    const KINDS: u16 = kind::TEXT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match &node.what {
@@ -132,12 +138,14 @@ impl<'t> Read<'t, Toml> for &'t str {
 }
 
 impl<'t> Read<'t, Toml> for String {
+    const KINDS: u16 = kind::TEXT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         <&str>::read(cur).map(str::to_owned)
     }
 }
 
 impl<'t> Read<'t, Toml> for Cow<'t, str> {
+    const KINDS: u16 = kind::TEXT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         <&str>::read(cur).map(Cow::Borrowed)
     }
@@ -146,12 +154,14 @@ impl<'t> Read<'t, Toml> for Cow<'t, str> {
 /// The format has no value for nothing: a field that is an `Option` is
 /// `None` where its key is absent, and what is there is `Some`.
 impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Option<T> {
+    const KINDS: u16 = kind::NULL | T::KINDS;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         T::read(cur).map(Some)
     }
 }
 
 impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
+    const KINDS: u16 = kind::ARRAY;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_array()?;
         let mut items = Vec::with_capacity(left);
@@ -165,6 +175,7 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
 
 /// A table of any keys, each made of its text.
 impl<'t, K: From<&'t str> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
+    const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_table()?;
         let mut map = BTreeMap::new();
@@ -183,6 +194,7 @@ where
     V: Read<'t, Toml>,
     S: BuildHasher + Default,
 {
+    const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_table()?;
         let mut map = HashMap::with_capacity_and_hasher(left, S::default());
@@ -199,6 +211,7 @@ where
 macro_rules! tuples {
     ($(($len:literal: $($t:ident),+))*) => {$(
         impl<'t, $($t: Read<'t, Toml>),+> Read<'t, Toml> for ($($t,)+) {
+            const KINDS: u16 = kind::ARRAY;
             fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
                 cur.begin_array_of($len)?;
                 Ok(($($t::read(cur)?,)+))

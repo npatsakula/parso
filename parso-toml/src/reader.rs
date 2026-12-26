@@ -8,6 +8,7 @@
 
 use crate::document::{Node, Table, What};
 use crate::{Error, Key, Read, Toml};
+use parso_core::format::kind;
 use std::borrow::Cow;
 
 /// Which of the two a struct is read from.
@@ -37,6 +38,10 @@ pub struct Reader<'t> {
     /// The input, where the reader was made from a document of one: a
     /// key borrowed from it is drawn where it stands.
     input: Option<&'t str>,
+    /// What an untagged enum's tries have read again, kept across a rewind.
+    rereads: parso_core::format::Rereads,
+    /// The untagged enums being read, each a level of nesting.
+    nest: usize,
 }
 
 #[derive(Clone)]
@@ -47,7 +52,7 @@ enum Open<'t> {
 
 impl<'t> Reader<'t> {
     pub(crate) fn new(root: &'t Node<'t>) -> Reader<'t> {
-        Reader { next: Some(root), open: Vec::new(), at: 0, input: None }
+        Reader { next: Some(root), open: Vec::new(), at: 0, input: None, rereads: Default::default(), nest: 0 }
     }
 
     /// A reader of `root`, a document of `input`.
@@ -212,6 +217,57 @@ impl<'t> Reader<'t> {
             }
             _ => Err(Self::unexpected(node, "a variant's name, or a table of one key, its name")),
         }
+    }
+
+    /// The kind of the value ahead, [`kind`]'s bits: what an untagged
+    /// enum tries its variants by. Any where none is ahead.
+    pub fn value_kind(&self) -> u16 {
+        let node = match (self.next, self.open.last()) {
+            (Some(node), _) => node,
+            (None, Some(Open::Array(items))) => match items.as_slice().first() {
+                Some(node) => node,
+                None => return kind::ANY,
+            },
+            _ => return kind::ANY,
+        };
+        match node.what {
+            What::String(_) => kind::TEXT,
+            What::Integer(_) | What::Float(_) => kind::NUMBER,
+            What::Boolean(_) => kind::BOOL,
+            What::Datetime(_) => kind::OTHER,
+            What::Array(_) => kind::ARRAY,
+            What::Table(_) => kind::MAP,
+        }
+    }
+
+    /// An untagged enum's read begins, a level of nesting as an array
+    /// or a table is: a variant that holds the enum ends at the limit.
+    pub fn enter_untagged(&mut self) -> Result<(), Error> {
+        self.nest += 1;
+        match self.open.len() + self.nest > crate::MAX_DEPTH {
+            true => Err(Error::limit(self.pos(), "nesting", crate::MAX_DEPTH)),
+            false => Ok(()),
+        }
+    }
+
+    /// The level [`Reader::enter_untagged`] took, back after a variant read.
+    pub fn exit_untagged(&mut self) {
+        self.nest -= 1;
+    }
+
+    /// After an untagged enum's variant failed with `e`: back to `mark`
+    /// for the next to try, but not past a limit, and what the tries
+    /// read again charged ([`Rereads`](parso_core::format::Rereads)).
+    #[cold]
+    pub fn retry(&mut self, mark: &Self, e: Error) -> Result<(), Error> {
+        if matches!(e.kind(), crate::ErrorKind::Limit { .. }) {
+            return Err(e);
+        }
+        let mut rereads = self.rereads;
+        rereads.charge(mark.pos(), self.pos())?;
+        self.clone_from(mark);
+        self.rereads = rereads;
+        Ok(())
     }
 
     /// After the values of [`Reader::begin_array_of`]: nothing, the

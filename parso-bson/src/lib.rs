@@ -92,7 +92,7 @@ impl Format for Bson {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_core::format::{Fields, FromBytes, Rest, ToBytes, WriteFields};
+    pub use parso_core::format::{kind, Fields, FromBytes, Rest, ToBytes, WriteFields};
     use crate::{Error, Reader};
 
     /// A byte string, binary of the generic subtype, or a null where

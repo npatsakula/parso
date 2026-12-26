@@ -1391,6 +1391,11 @@ impl<'i, H: Headers> Ahead<'i, H> {
         ahead
     }
 
+    /// How deep containers may nest, [`Ahead::set_max_depth`].
+    pub fn max_depth(&self) -> usize {
+        self.cursor.max_depth
+    }
+
     /// Containers nest as deep as `max`: what a format's `read_with`
     /// sets before the first read. Where the token ahead already opened
     /// more, as one container opened by the first token past a `max` of

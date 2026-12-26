@@ -8,7 +8,7 @@ use crate::grammar::json_grammar::{self as g, steps as st, Prod};
 use crate::reader::{accept, Reader};
 use crate::string::unescape;
 use crate::{Error, ErrorKind, Json};
-use parso_core::format::Read;
+use parso_core::format::{kind, Read};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
@@ -71,6 +71,7 @@ fn mistyped(cur: &Reader<'_>, t: parso_core::lex::Spanned, expected: &'static st
 macro_rules! number_via_parse {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Json> for $t {
+            const KINDS: u16 = kind::NUMBER;
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let t = cur.pull_value()?;
                 if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -87,6 +88,7 @@ macro_rules! number_via_parse {
 number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 impl<'i> Read<'i, Json> for f64 {
+    const KINDS: u16 = kind::NUMBER;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -102,6 +104,7 @@ impl<'i> Read<'i, Json> for f64 {
 /// The `f32` nearest the number's text, rounded once from the text and
 /// not by way of an `f64`, as `f64`'s is the `f64` nearest it.
 impl<'i> Read<'i, Json> for f32 {
+    const KINDS: u16 = kind::NUMBER;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -115,6 +118,7 @@ impl<'i> Read<'i, Json> for f32 {
 }
 
 impl<'i> Read<'i, Json> for bool {
+    const KINDS: u16 = kind::BOOL;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         match g::choose_value(t.kind as u8) {
@@ -126,6 +130,7 @@ impl<'i> Read<'i, Json> for bool {
 }
 
 impl<'i> Read<'i, Json> for String {
+    const KINDS: u16 = kind::TEXT;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
@@ -143,6 +148,7 @@ impl<'i> Read<'i, Json> for String {
 /// `null` reads `None` at value positions (inside arrays); a derived
 /// struct's `Option` field is `None` where absent and where `null`.
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for Option<T> {
+    const KINDS: u16 = kind::NULL | T::KINDS;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {
             cur.consume_peeked();
@@ -154,6 +160,7 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for Option<T> {
 
 /// Repeated elements.
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for Vec<T> {
+    const KINDS: u16 = kind::ARRAY;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if !cur.begin_array()? {
             return Ok(Vec::new());
@@ -194,6 +201,7 @@ fn read_map<'i, V: Read<'i, Json>>(
 }
 
 impl<'i, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<String, V> {
+    const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::btree_map::Entry;
         let mut out = BTreeMap::new();
@@ -209,6 +217,7 @@ impl<'i, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<String, V> {
 }
 
 impl<'i, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap<String, V, H> {
+    const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::hash_map::Entry;
         let mut out = HashMap::default();
@@ -227,6 +236,7 @@ impl<'i, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap
 /// clean, an honest error when it carries escapes (decoded escapes
 /// cannot borrow; `Cow` owns exactly those).
 impl<'i> Read<'i, Json> for &'i str {
+    const KINDS: u16 = kind::TEXT;
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Self, Error> {
@@ -246,6 +256,7 @@ impl<'i> Read<'i, Json> for &'i str {
 /// `Cow<'i, str>`: borrows when clean, owns exactly the escapes —
 /// tier-two borrowing, json's spelling of the xml lesson.
 impl<'i> Read<'i, Json> for Cow<'i, str> {
+    const KINDS: u16 = kind::TEXT;
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Self, Error> {
@@ -267,6 +278,7 @@ impl<'i> Read<'i, Json> for Cow<'i, str> {
 // side carries the same arity messages as the derive's inline arm,
 // and like it asks the grammar what each separator decides.
 impl<'i> Read<'i, Json> for () {
+    const KINDS: u16 = kind::ARRAY;
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Self, Error> {
@@ -291,6 +303,7 @@ fn tuple_short<'i>(cur: &Reader<'i>, have: usize, want: usize) -> Error {
 macro_rules! tuple_json {
     ($n:literal; $T0:ident $e0:ident 0 $(, $T:ident $e:ident $i:tt)*) => {
         impl<'i, $T0: Read<'i, Json> $(, $T: Read<'i, Json>)*> Read<'i, Json> for ($T0, $($T,)*) {
+            const KINDS: u16 = kind::ARRAY;
             fn read(
                 cur: &mut Reader<'i>,
             ) -> Result<Self, Error> {
@@ -355,6 +368,7 @@ impl<'i> Read<'i, Json> for parso_core::format::Raw<'i> {
 }
 
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::Spanned<T> {
+    const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.byte_pos();
@@ -365,6 +379,7 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::Spanned<T> {
 }
 
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::WithRaw<'i, T> {
+    const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.byte_pos();

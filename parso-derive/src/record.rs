@@ -30,8 +30,10 @@
 //! any other as a map of one pair, the name and what it holds. With
 //! `tag = "type"` a variant is a map of its fields and the tag, read by
 //! finding the tag first and then reading the map again from its start;
-//! `untagged`, the variant whose payload reads, tried in order. A name
-//! no variant has is the `other` variant where one is.
+//! `untagged`, the first variant whose payload reads, of those whose
+//! `Read::KINDS` take the kind of value ahead, the tries a level of
+//! nesting and what they read again bounded. A name no variant has is
+//! the `other` variant where one is.
 //!
 //! What is emitted calls the crate that [`Format`] names, which is to
 //! have, `Marker` being its type that is the format,
@@ -40,10 +42,11 @@
 //!
 //! ```text
 //! krate::{Format, Key, Read, Write, Marker, Error, Reader, Record}
-//! krate::__private::{Fields, WriteFields, Rest, FromBytes, ToBytes, read_bytes, write_bytes, write_raw}
+//! krate::__private::{kind, Fields, WriteFields, Rest, FromBytes, ToBytes, read_bytes, write_bytes, write_raw}
 //! Reader: Clone
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,
-//!          begin_array_of, end_array_of, begin_variant -> (Key, bool), end_variant}
+//!          begin_array_of, end_array_of, begin_variant -> (Key, bool), end_variant,
+//!          value_kind -> u16, enter_untagged, exit_untagged, retry(&mark, error)}
 //! krate::grammar::put::{map, array}(out, len), krate::grammar::put::str(out, text)
 //! ```
 
@@ -147,6 +150,37 @@ impl Gen<'_> {
     fn read_in_field(&self, f: &Field) -> TokenStream2 {
         let (read, name) = (self.read_value(f), &f.name);
         quote! { #read.map_err(|e| e.in_field(#name))? }
+    }
+
+    /// The kinds of value the field's read takes, `Read::KINDS`'s bits.
+    fn field_kinds(&self, f: &Field) -> TokenStream2 {
+        let (krate, ty, read) = (self.krate(), &f.ty, self.f.read(&{
+            let life = &self.life;
+            quote! { #life }
+        }));
+        match f.with.is_some() || f.bytes {
+            true => quote! { #krate::__private::kind::ANY },
+            false => quote! { <#ty as #read>::KINDS },
+        }
+    }
+
+    /// The kinds of value a shape is read from, [`Gen::read_shape`]'s.
+    fn shape_kinds(&self, shape: &Shape) -> TokenStream2 {
+        let krate = self.krate();
+        match shape {
+            Shape::Unit => {
+                let read = self.f.read(&{
+                    let life = &self.life;
+                    quote! { #life }
+                });
+                quote! { <() as #read>::KINDS }
+            }
+            Shape::Tuple(fields) => match fields.iter().filter(|f| !f.skip).collect::<Vec<_>>()[..] {
+                [one] => self.field_kinds(one),
+                _ => quote! { #krate::__private::kind::ARRAY },
+            },
+            Shape::Named(_) => quote! { #krate::__private::kind::MAP | #krate::__private::kind::ARRAY },
+        }
     }
 
     /// A statement writing the value `access`, a reference, is.
@@ -530,6 +564,26 @@ impl Gen<'_> {
         let where_clause = model::where_clause(c, |_| quote! { #read_trait });
         let header = quote! { impl<#life #(, #echoed)*> };
         let mut fields_impl = quote! {};
+        let kind = quote! { #krate::__private::kind };
+        let kinds = if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
+            quote! { <#from as #read_trait>::KINDS }
+        } else {
+            match &c.body {
+                Body::Struct(shape) => match (c.transparent).then(|| c.only_field()).flatten() {
+                    Some(only) => self.field_kinds(only),
+                    None => self.shape_kinds(shape),
+                },
+                Body::Enum(vars) => match &c.tagging {
+                    _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
+                    Tagging::External => quote! { #kind::TEXT | #kind::NUMBER | #kind::MAP },
+                    Tagging::Internal(_) => quote! { #kind::MAP },
+                    Tagging::Untagged => {
+                        let each = vars.iter().map(|v| self.shape_kinds(&v.shape));
+                        quote! { 0 #(| #each)* }
+                    }
+                },
+            }
+        };
         let body = if let Some(from) = &c.from {
             quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) }
         } else if let Some(from) = &c.try_from {
@@ -580,6 +634,7 @@ impl Gen<'_> {
         };
         quote! {
             #header #read_trait for #name #ty_generics #where_clause {
+                const KINDS: u16 = #kinds;
                 #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
                 fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                     #body
@@ -822,52 +877,43 @@ impl Gen<'_> {
         }}
     }
 
+    /// The first variant whose payload reads, of those that may read a
+    /// value of the kind ahead, each tried from where the value starts.
+    /// The tries are one level of nesting, and what they read again is
+    /// bounded (`Reader::retry`): a variant that ran out of input, or
+    /// came to a limit, ends the read with its error.
     fn read_untagged(&self, vars: &[Var]) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
-        let n = vars.len();
-        let tries = vars.iter().enumerate().map(|(k, v)| {
+        let tries = vars.iter().map(|v| {
             let vident = &v.ident;
             let value = self.read_shape(quote! { #name::#vident }, &v.shape, &format!("{name}::{vident}"), &[]);
-            let attempt = quote! {
-                (|cur: &mut #krate::Reader<#life>| -> ::core::result::Result<Self, #krate::Error> {
-                    ::core::result::Result::Ok(#value)
-                })(cur)
-            };
-            if k + 1 == n {
-                let wanted = format!("a value of one of `{name}`'s variants");
-                quote! {
-                    match #attempt {
-                        ::core::result::Result::Ok(__v) => __v,
-                        ::core::result::Result::Err(_) => {
-                            return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "one that none of them reads"));
+            let kinds = self.shape_kinds(&v.shape);
+            quote! {
+                if (#kinds) & __kind != 0 {
+                    match (|cur: &mut #krate::Reader<#life>| -> ::core::result::Result<Self, #krate::Error> {
+                        ::core::result::Result::Ok(#value)
+                    })(cur) {
+                        ::core::result::Result::Ok(__v) => {
+                            cur.exit_untagged();
+                            return ::core::result::Result::Ok(__v);
                         }
-                    }
-                }
-            } else {
-                quote! {
-                    match #attempt {
-                        ::core::result::Result::Ok(__v) => return ::core::result::Result::Ok(__v),
-                        ::core::result::Result::Err(_) => *cur = ::core::clone::Clone::clone(&__mark),
+                        ::core::result::Result::Err(__e) => cur.retry(&__mark, __e)?,
                     }
                 }
             }
         });
+        let wanted = format!("a value of one of `{name}`'s variants");
         quote! {{
             let __at = cur.pos();
+            cur.enter_untagged()?;
+            let __kind = cur.value_kind();
             let __mark = ::core::clone::Clone::clone(&*cur);
             #(#tries)*
+            return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "one that none of them reads"));
         }}
     }
 
-    // ---- write ------------------------------------------------------
-
-    /// The count of the keys a map of `fields` has and the statements
-    /// writing them, each field reached by `access`; `tag`, an internal
-    /// tag's key and the variant's name, one pair more. Where the format
-    /// sorts its keys ([`Fmt::sorts_keys`]) the pairs are in the order of
-    /// their keys' encodings' bytes, a `flatten`ed struct's and the
-    /// `rest` after them, whose keys are known only as they are written.
     fn write_map(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &str)>) -> (TokenStream2, TokenStream2) {
         let krate = self.krate();
         let marker = self.f.marker();

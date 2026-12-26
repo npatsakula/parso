@@ -3,7 +3,7 @@
 use crate::grammar::msgpack::grammar::Prod;
 use crate::reader::{Reader, Token};
 use crate::{Error, Msgpack};
-use parso_core::format::Read;
+use parso_core::format::{kind, Read};
 use parso_core::stream::Prefix;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -126,6 +126,7 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Msgpack> for $t {
+            const KINDS: u16 = kind::NUMBER;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_value("an integer")?;
@@ -148,6 +149,7 @@ integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 /// A float, or an integer as the float nearest it.
 impl<'i> Read<'i, Msgpack> for f64 {
+    const KINDS: u16 = kind::NUMBER;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.next_value("a number")?;
@@ -168,6 +170,7 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
 }
 
 impl<'i> Read<'i, Msgpack> for f32 {
+    const KINDS: u16 = kind::NUMBER;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         f64::read(cur).map(|f| f as f32)
@@ -175,6 +178,7 @@ impl<'i> Read<'i, Msgpack> for f32 {
 }
 
 impl<'i> Read<'i, Msgpack> for bool {
+    const KINDS: u16 = kind::BOOL;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("a boolean")? {
@@ -187,6 +191,7 @@ impl<'i> Read<'i, Msgpack> for bool {
 
 /// Nil.
 impl<'i> Read<'i, Msgpack> for () {
+    const KINDS: u16 = kind::NULL;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("nil")? {
@@ -199,6 +204,7 @@ impl<'i> Read<'i, Msgpack> for () {
 /// A string's text, borrowed. MessagePack does not hold a string to
 /// UTF-8; a Rust `str` is, so one that is not is refused here.
 impl<'i> Read<'i, Msgpack> for &'i str {
+    const KINDS: u16 = kind::TEXT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("a string")? {
@@ -210,6 +216,7 @@ impl<'i> Read<'i, Msgpack> for &'i str {
 }
 
 impl<'i> Read<'i, Msgpack> for String {
+    const KINDS: u16 = kind::TEXT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <&str>::read(cur).map(str::to_owned)
@@ -217,6 +224,7 @@ impl<'i> Read<'i, Msgpack> for String {
 }
 
 impl<'i> Read<'i, Msgpack> for Cow<'i, str> {
+    const KINDS: u16 = kind::TEXT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <&str>::read(cur).map(Cow::Borrowed)
@@ -226,6 +234,7 @@ impl<'i> Read<'i, Msgpack> for Cow<'i, str> {
 /// A `bin` token's bytes, borrowed. A `Vec<u8>` is an array of
 /// integers, as every `Vec` is an array.
 impl<'i> Read<'i, Msgpack> for &'i [u8] {
+    const KINDS: u16 = kind::BYTES;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("bytes")? {
@@ -237,6 +246,7 @@ impl<'i> Read<'i, Msgpack> for &'i [u8] {
 
 /// Nil is `None`; anything else is `T`.
 impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Option<T> {
+    const KINDS: u16 = kind::NULL | T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.peek_value() == Some(Prod::nil) {
@@ -248,6 +258,7 @@ impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Option<T> {
 }
 
 impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Vec<T> {
+    const KINDS: u16 = kind::ARRAY;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_array()?;
@@ -264,6 +275,7 @@ impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Vec<T> {
 
 /// A later pair of the same key replaces an earlier one.
 impl<'i, K: Read<'i, Msgpack> + Ord, V: Read<'i, Msgpack>> Read<'i, Msgpack> for BTreeMap<K, V> {
+    const KINDS: u16 = kind::MAP;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut out = BTreeMap::new();
@@ -281,6 +293,7 @@ where
     V: Read<'i, Msgpack>,
     S: BuildHasher + Default,
 {
+    const KINDS: u16 = kind::MAP;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_map()?;
@@ -298,6 +311,7 @@ macro_rules! tuples {
     (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
     ($(($($t:ident),+))*) => {$(
         impl<'i, $($t: Read<'i, Msgpack>),+> Read<'i, Msgpack> for ($($t,)+) {
+            const KINDS: u16 = kind::ARRAY;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 cur.begin_array_of(tuples!(@len $($t)+))?;
@@ -319,6 +333,7 @@ impl<'i> Read<'i, Msgpack> for parso_core::format::Raw<'i> {
 }
 
 impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_core::format::Spanned<T> {
+    const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
@@ -328,6 +343,7 @@ impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_core::format::Spanned
 }
 
 impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_core::format::WithRaw<'i, T> {
+    const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();

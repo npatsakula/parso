@@ -581,6 +581,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
     let read_trait = quote! { #KRATE::Read<#life, #KRATE::Json> };
     let where_clause = model::where_clause(c, |_| read_trait.clone());
     let mut fields_impl = quote! {};
+    let kinds = container_kinds(c, &read_trait);
     let body = if let Some(from) = &c.from {
         quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) }
     } else if let Some(from) = &c.try_from {
@@ -637,6 +638,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
     Ok(quote! {
         const _: () = {
             #header #read_trait for #name #ty_generics #where_clause {
+                const KINDS: u16 = #kinds;
                 #[allow(unused_variables, unreachable_code, clippy::all)]
                 fn read(
                     cur: &mut #KRATE::Reader<#life>,
@@ -647,6 +649,49 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
             #fields_impl
         };
     })
+}
+
+/// The kinds of value a field's read takes, `Read::KINDS`'s bits.
+fn field_kinds(f: &Field, read_trait: &TokenStream2) -> TokenStream2 {
+    let ty = &f.ty;
+    match f.with.is_some() || f.bytes {
+        true => quote! { #KRATE::__private::kind::ANY },
+        false => quote! { <#ty as #read_trait>::KINDS },
+    }
+}
+
+/// The kinds of value a container is read from: what an untagged enum
+/// that holds it tries its variants by.
+fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
+    let kind = quote! { #KRATE::__private::kind };
+    if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
+        return quote! { <#from as #read_trait>::KINDS };
+    }
+    match &c.body {
+        Body::Struct(shape) => {
+            let one = (c.transparent || matches!(shape, MShape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
+                .then(|| c.only_field())
+                .flatten();
+            match (one, shape) {
+                (Some(only), _) => field_kinds(only, read_trait),
+                (None, MShape::Named(_)) if !c.array => quote! { #kind::MAP },
+                (None, MShape::Unit) => quote! { <() as #read_trait>::KINDS },
+                (None, _) => quote! { #kind::ARRAY },
+            }
+        }
+        Body::Enum(vars) => match &c.tagging {
+            _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
+            Tagging::Untagged => {
+                let each = vars.iter().map(|v| match &v.shape {
+                    MShape::Tuple(f) if f.len() == 1 => field_kinds(&f[0], read_trait),
+                    _ => quote! { #kind::ANY },
+                });
+                quote! { 0 #(| #each)* }
+            }
+            Tagging::Internal(_) => quote! { #kind::MAP },
+            Tagging::External => quote! { #kind::TEXT | #kind::MAP },
+        },
+    }
 }
 
 /// A tuple struct's or variant's fields by place, `[a, b, …]`: the value.
@@ -1081,52 +1126,34 @@ fn untagged_body(
             }
         }
     }
-    let n = arms.len();
+    // The variants that may read the kind of value ahead, in order, each
+    // from where the value starts; the tries a level of nesting, and
+    // what they read again bounded (`Reader::retry`).
     let name_str = name.to_string();
-    // nested tries: each rewinds before the next; the last reports
-    let mut out = quote! {};
-    for (k, (vident, ty, _)) in arms.iter().enumerate() {
-        let is_last = k + 1 == n;
-        let read_one = quote! {
-            <#ty as #KRATE::Read<#life, #KRATE::Json>>::read(cur)
-        };
-        if is_last {
-            out = quote! {
-                #out
-                match #read_one {
+    let read_trait = quote! { #KRATE::Read<#life, #KRATE::Json> };
+    let tries = arms.iter().map(|(vident, ty, _)| {
+        quote! {
+            if <#ty as #read_trait>::KINDS & __kind != 0 {
+                match <#ty as #read_trait>::read(cur) {
                     ::core::result::Result::Ok(v) => {
-                        ::core::result::Result::Ok(#name::#vident(v))
+                        cur.exit();
+                        return ::core::result::Result::Ok(#name::#vident(v));
                     }
-                    ::core::result::Result::Err(last) => {
-                        let _ = last;
-                        let _ = #n;
-                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Type {
-                            expected: ::std::format!("a value of a variant of `{}`", #name_str).into(),
-                            found: ::std::borrow::Cow::Borrowed("one of none"),
-                        }));
-                    }
+                    ::core::result::Result::Err(e) => cur.retry(__mark, e)?,
                 }
-            };
-        } else {
-            out = quote! {
-                #out
-                {
-                    let __mark = cur.checkpoint();
-                    match #read_one {
-                        ::core::result::Result::Ok(v) => {
-                            return ::core::result::Result::Ok(
-                                #name::#vident(v),
-                            );
-                        }
-                        ::core::result::Result::Err(first) => {
-                            let _ = first;
-                            cur.rewind(__mark);
-                        }
-                    }
-                }
-            };
+            }
         }
-    }
+    });
+    let out = quote! {
+        cur.enter()?;
+        let __kind = cur.value_kind();
+        let __mark = cur.checkpoint();
+        #(#tries)*
+        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Type {
+            expected: ::std::format!("a value of a variant of `{}`", #name_str).into(),
+            found: ::std::borrow::Cow::Borrowed("one of none"),
+        }));
+    };
     Ok(quote! { #out })
 }
 

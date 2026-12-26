@@ -8,7 +8,7 @@
 
 use crate::grammar::msgpack::grammar::Prod;
 use crate::Error;
-use parso_core::format::Key;
+use parso_core::format::{kind, Key};
 
 pub use parso_core::counted::Token;
 
@@ -149,6 +149,22 @@ impl<'i> Reader<'i> {
                 pairs => Err(Error::mismatch(at, format!("a map of one pair, a variant"), format!("one of {pairs}"))),
             },
             _ => Ok((self.key()?, false)),
+        }
+    }
+
+    /// The kind of the value ahead, [`kind`]'s bits: what an untagged
+    /// enum tries its variants by. Any where none is ahead.
+    pub fn value_kind(&self) -> u16 {
+        match self.peek_value() {
+            Some(Prod::nil) => kind::NULL,
+            Some(Prod::r#true | Prod::r#false) => kind::BOOL,
+            Some(Prod::str) => kind::TEXT,
+            Some(Prod::bin) => kind::BYTES,
+            Some(Prod::array) => kind::ARRAY,
+            Some(Prod::map) => kind::MAP,
+            Some(Prod::fix_ext | Prod::ext) => kind::OTHER,
+            Some(_) => kind::NUMBER,
+            None => kind::ANY,
         }
     }
 

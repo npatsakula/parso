@@ -437,7 +437,62 @@ pub trait Format {
     note = "derive it, `#[derive(Read{F})]`, or implement `Read<'_, {F}>` by hand"
 )]
 pub trait Read<'i, F: Format>: Sized {
+    /// The kinds of value it is read from, [`kind`]'s bits: what an
+    /// untagged enum goes by to try only the variants that may read the
+    /// value ahead. Any kind unless the type says.
+    const KINDS: u16 = kind::ANY;
+
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, F::Error>;
+}
+
+/// The kinds of value a format's reader tells apart before it reads
+/// one, a bit each: a type's [`Read::KINDS`], and what a reader says of
+/// the value ahead, where nothing ahead is [`ANY`].
+pub mod kind {
+    pub const NULL: u16 = 1;
+    pub const BOOL: u16 = 1 << 1;
+    /// An integer or a float.
+    pub const NUMBER: u16 = 1 << 2;
+    pub const TEXT: u16 = 1 << 3;
+    pub const BYTES: u16 = 1 << 4;
+    pub const ARRAY: u16 = 1 << 5;
+    pub const MAP: u16 = 1 << 6;
+    /// What none of the above is: an extension, a tag, a date.
+    pub const OTHER: u16 = 1 << 7;
+    pub const ANY: u16 = 0xFF;
+}
+
+/// What the variants an untagged enum tries have read again, kept
+/// across the rewinds between them: each try that failed is the bytes
+/// from its start to where it failed, read once more by the next. Past
+/// [`Rereads::TIMES`] the bytes read, or that times
+/// [`Rereads::FLOOR`] for a short input, the read is refused, so a
+/// value whose variants hold one another costs time in proportion to
+/// its length and not to two to the power of its depth.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rereads {
+    bytes: usize,
+    furthest: usize,
+}
+
+impl Rereads {
+    pub const TIMES: usize = 32;
+    pub const FLOOR: usize = 1 << 16;
+
+    /// A try from `from` that failed at `to`: an
+    /// [`ErrorKind::Limit`](crate::error::ErrorKind::Limit) there where
+    /// the tries are past the budget.
+    #[cold]
+    pub fn charge(&mut self, from: usize, to: usize) -> Result<(), crate::error::Error> {
+        self.furthest = self.furthest.max(to);
+        self.bytes += to.saturating_sub(from) + 1;
+        let most = Self::TIMES * self.furthest.max(Self::FLOOR);
+        match self.bytes > most {
+            true => Err(crate::error::Error::limit(to, "bytes read again by an untagged enum's variants", most)),
+            false => Ok(()),
+        }
+    }
 }
 
 /// A type written in the format `F`.

@@ -13,7 +13,7 @@ use crate::grammar::bson::grammar::Prod;
 use crate::grammar::bson::token::{K_Doc, K_End, K_Stop};
 use crate::grammar::{name, CLOSING};
 use crate::Error;
-use parso_core::format::Key;
+use parso_core::format::{kind, Key};
 
 pub use parso_core::counted::Token;
 
@@ -122,6 +122,34 @@ impl<'i> Reader<'i> {
         while self.more(&mut items)? {
             self.skip_element()?;
         }
+        Ok(())
+    }
+
+    /// The kind of the value ahead, [`kind`]'s bits: what an untagged
+    /// enum tries its variants by. Any where nothing is ahead.
+    pub fn value_kind(&self) -> u16 {
+        if self.at_document() {
+            return kind::MAP;
+        }
+        match self.peek_element() {
+            Some(Prod::null | Prod::undefined) => kind::NULL,
+            Some(Prod::bool) => kind::BOOL,
+            Some(Prod::double | Prod::int32 | Prod::int64 | Prod::decimal) => kind::NUMBER,
+            Some(Prod::string) => kind::TEXT,
+            Some(Prod::binary) => kind::BYTES,
+            Some(Prod::array) => kind::ARRAY,
+            Some(Prod::oid | Prod::date | Prod::regex | Prod::pointer | Prod::code | Prod::symbol | Prod::scoped | Prod::stamp | Prod::max_key | Prod::min_key) => kind::OTHER,
+            _ => kind::ANY,
+        }
+    }
+
+    /// After an untagged enum's variant failed with `e`: back to `mark`
+    /// for the next to try, the grammar's cursor's
+    /// `retry`, and what a projection lets through as it was there.
+    #[cold]
+    pub fn retry(&mut self, mark: &Self, e: Error) -> Result<(), Error> {
+        self.cur.retry(&mark.cur, e)?;
+        self.filter.clone_from(&mark.filter);
         Ok(())
     }
 

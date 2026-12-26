@@ -10,7 +10,7 @@
 use crate::grammar::argument;
 use crate::grammar::cbor::grammar::Prod;
 use crate::Error;
-use parso_core::format::Key;
+use parso_core::format::{kind, Key};
 use std::borrow::Cow;
 
 pub use parso_core::counted::Token;
@@ -292,6 +292,22 @@ impl<'i> Reader<'i> {
     #[inline(always)]
     pub fn end_array_of(&mut self, _len: usize) -> Result<(), Error> {
         Ok(())
+    }
+
+    /// The kind of the value ahead, [`kind`]'s bits: what an untagged
+    /// enum tries its variants by. Any where a tag or nothing is ahead.
+    pub fn value_kind(&self) -> u16 {
+        match self.peek_value() {
+            Some(Prod::null | Prod::undefined) => kind::NULL,
+            Some(Prod::r#true | Prod::r#false) => kind::BOOL,
+            Some(Prod::uint | Prod::nint | Prod::f16 | Prod::f32 | Prod::f64) => kind::NUMBER,
+            Some(Prod::text | Prod::text_chunks) => kind::TEXT,
+            Some(Prod::bytes | Prod::bytes_chunks) => kind::BYTES,
+            Some(Prod::array | Prod::array_open) => kind::ARRAY,
+            Some(Prod::map | Prod::map_open) => kind::MAP,
+            Some(Prod::simple) => kind::OTHER,
+            _ => kind::ANY,
+        }
     }
 
     /// After what a variant holds: nothing, its map having said its count.

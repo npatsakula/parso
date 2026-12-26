@@ -137,7 +137,7 @@ impl Format for Toml {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_core::format::{Fields, FromBytes, Rest, ToBytes, WriteFields};
+    pub use parso_core::format::{kind, Fields, FromBytes, Rest, ToBytes, WriteFields};
 }
 
 mod datetime;
