@@ -105,6 +105,45 @@ fn str_doc(entries: usize) -> String {
     out
 }
 
+lexer! {
+    Nums {
+        ws    = [' ' '\n'];
+        Num   = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+        Ident = ['a'..='z']+;
+    }
+}
+
+fn num_tables() -> parso::lex::ByteLexer {
+    use parso::re::Re;
+    let d = Re::set('0'..='9');
+    let int = Re::sym('0').union(Re::set('1'..='9').concat(d.clone().star()));
+    let frac = Re::sym('.').concat(d.clone().plus()).opt();
+    let exp = Re::set(['e', 'E'])
+        .concat(Re::set(['+', '-']).opt())
+        .concat(d.plus())
+        .opt();
+    let num = Re::sym('-').opt().concat(int).concat(frac).concat(exp);
+    let lexer = Lexer::new(
+        ' ',
+        Re::set([' ', '\n']),
+        vec![num, Re::set('a'..='z').plus()],
+    )
+    .unwrap();
+    lexer.compile_bytes().unwrap()
+}
+
+fn num_doc(entries: usize) -> String {
+    let mut out = String::new();
+    for i in 0..entries {
+        if i > 0 {
+            out.push(' ');
+        }
+        // A mix of integer, fractional and exponent forms.
+        out.push_str(&format!("{} {}.{}e{} -{}", i, i % 97, i % 89, i % 13, i % 7));
+    }
+    out
+}
+
 fn doc(kb: usize) -> String {
     let line = "let x1 = 1010 ; if x1 == 0110 then foo bar 2 3 else done ; while alpha ; \n";
     line.repeat(kb)
@@ -137,6 +176,17 @@ fn bench_dsl(c: &mut Criterion) {
     });
     group.bench_function("strs/tables", |b| {
         b.iter(|| str_tables.lex_str(black_box(&str_text)).unwrap())
+    });
+
+    // The Staged template: number-heavy documents.
+    let num_text = num_doc(6_000); // ~50 KB, mostly numeric
+    let num_tables = num_tables();
+    group.throughput(Throughput::Bytes(num_text.len() as u64));
+    group.bench_function("nums/emitted", |b| {
+        b.iter(|| nums::lex(black_box(&num_text)).unwrap())
+    });
+    group.bench_function("nums/tables", |b| {
+        b.iter(|| num_tables.lex_str(black_box(&num_text)).unwrap())
     });
     group.finish();
 }

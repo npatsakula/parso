@@ -524,6 +524,242 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                             }
                         }}
                     }
+                    parso_core::shape::Member::Staged { kind, staged } => {
+                        let variant = &variants[*kind];
+
+                        // Collect and dedupe the stage classes as tables.
+                        let mut classes: Vec<Vec<char>> = Vec::new();
+                        let class_ident = |cs: &Vec<char>,
+                                               classes: &mut Vec<Vec<char>>|
+                         -> Ident {
+                            if let Some(i) =
+                                classes.iter().position(|c| c == cs)
+                            {
+                                return format_ident!(
+                                    "__PARSO_N{}_T{}",
+                                    variant,
+                                    i
+                                );
+                            }
+                            classes.push(cs.clone());
+                            format_ident!(
+                                "__PARSO_N{}_T{}",
+                                variant,
+                                classes.len() - 1
+                            )
+                        };
+                        // Gather class idents per stage part first, so
+                        // the table consts can be emitted alongside.
+                        enum StageShape {
+                            OptChar(Ident),
+                            Run(Ident),
+                            FirstDigit { lit: char, head: Ident, rest: Ident },
+                            OptSeq(Vec<(SeqShape, Ident)>),
+                        }
+                        enum SeqShape {
+                            Char,
+                            OptChar,
+                            Run { min1: bool },
+                        }
+                        let mut shapes: Vec<StageShape> = Vec::new();
+                        for stage in &staged.stages {
+                            match stage {
+                                parso_core::shape::Stage::OptChar(cs) => {
+                                    shapes.push(StageShape::OptChar(
+                                        class_ident(cs, &mut classes),
+                                    ));
+                                }
+                                parso_core::shape::Stage::Run(cs) => {
+                                    shapes.push(StageShape::Run(class_ident(
+                                        cs,
+                                        &mut classes,
+                                    )));
+                                }
+                                parso_core::shape::Stage::FirstDigit {
+                                    lit,
+                                    head,
+                                    rest,
+                                } => {
+                                    let h = class_ident(head, &mut classes);
+                                    let r = class_ident(rest, &mut classes);
+                                    shapes.push(StageShape::FirstDigit {
+                                        lit: *lit,
+                                        head: h,
+                                        rest: r,
+                                    });
+                                }
+                                parso_core::shape::Stage::OptSeq(parts) => {
+                                    let mut seq = Vec::new();
+                                    for p in parts {
+                                        match p {
+                                            parso_core::shape::SeqPart::Char(cs) => {
+                                                seq.push((
+                                                    SeqShape::Char,
+                                                    class_ident(cs, &mut classes),
+                                                ));
+                                            }
+                                            parso_core::shape::SeqPart::OptChar(cs) => {
+                                                seq.push((
+                                                    SeqShape::OptChar,
+                                                    class_ident(cs, &mut classes),
+                                                ));
+                                            }
+                                            parso_core::shape::SeqPart::Run {
+                                                class,
+                                                min1,
+                                            } => {
+                                                seq.push((
+                                                    SeqShape::Run { min1: *min1 },
+                                                    class_ident(class, &mut classes),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    shapes.push(StageShape::OptSeq(seq));
+                                }
+                            }
+                        }
+
+                        // Emit the stage code.
+                        let stage_code: Vec<TokenStream2> = shapes
+                            .iter()
+                            .map(|shape| match shape {
+                                StageShape::OptChar(t) => quote! {
+                                    if i < bytes.len()
+                                        && #t[bytes[i] as usize]
+                                    {
+                                        i += 1;
+                                    }
+                                },
+                                StageShape::Run(t) => quote! {
+                                    if i < bytes.len()
+                                        && #t[bytes[i] as usize]
+                                    {
+                                        i += 1;
+                                        while i < bytes.len()
+                                            && #t[bytes[i] as usize]
+                                        {
+                                            i += 1;
+                                        }
+                                    } else {
+                                        break 'scan;
+                                    }
+                                },
+                                StageShape::FirstDigit { lit, head, rest } => {
+                                    let lit_b = *lit as u32 as u8;
+                                    quote! {
+                                        if i < bytes.len()
+                                            && bytes[i] == #lit_b
+                                        {
+                                            i += 1;
+                                        } else if i < bytes.len()
+                                            && #head[bytes[i] as usize]
+                                        {
+                                            i += 1;
+                                            while i < bytes.len()
+                                                && #rest[bytes[i] as usize]
+                                            {
+                                                i += 1;
+                                            }
+                                        } else {
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                                StageShape::OptSeq(parts) => {
+                                    let part_code: Vec<TokenStream2> = parts
+                                        .iter()
+                                        .map(|(shape, t)| match shape {
+                                            SeqShape::Char => quote! {
+                                                if j < bytes.len()
+                                                    && #t[bytes[j] as usize]
+                                                {
+                                                    j += 1;
+                                                } else {
+                                                    break 'trial;
+                                                }
+                                            },
+                                            SeqShape::OptChar => quote! {
+                                                if j < bytes.len()
+                                                    && #t[bytes[j] as usize]
+                                                {
+                                                    j += 1;
+                                                }
+                                            },
+                                            SeqShape::Run { min1: true } => quote! {
+                                                if j < bytes.len()
+                                                    && #t[bytes[j] as usize]
+                                                {
+                                                    j += 1;
+                                                    while j < bytes.len()
+                                                        && #t[bytes[j] as usize]
+                                                    {
+                                                        j += 1;
+                                                    }
+                                                } else {
+                                                    break 'trial;
+                                                }
+                                            },
+                                            SeqShape::Run { min1: false } => quote! {
+                                                while j < bytes.len()
+                                                    && #t[bytes[j] as usize]
+                                                {
+                                                    j += 1;
+                                                }
+                                            },
+                                        })
+                                        .collect();
+                                    quote! {
+                                        'trial: {
+                                            let mut j = i;
+                                            #(#part_code)*
+                                            i = j;
+                                        }
+                                    }
+                                }
+                            })
+                            .collect();
+
+                        let staged_tables: Vec<TokenStream2> = classes
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, cs)| {
+                                let name = format_ident!(
+                                    "__PARSO_N{}_T{}",
+                                    variant,
+                                    idx
+                                );
+                                let table: Vec<bool> = (0..256u32)
+                                    .map(|b| {
+                                        cs.contains(
+                                            &char::from_u32(b)
+                                                .expect("ascii"),
+                                        )
+                                    })
+                                    .collect();
+                                quote! {
+                                    #[allow(non_upper_case_globals)]
+                                    const #name: [bool; 256] =
+                                        [#(#table),*];
+                                }
+                            })
+                            .collect();
+
+                        quote! {{
+                            #(#staged_tables)*
+                            let mut i = start;
+                            'scan: {
+                                #(#stage_code)*
+                                let len = i - start;
+                                if len > best_len {
+                                    best_len = len;
+                                    best = ::core::option::Option::Some(
+                                        #name::#variant,
+                                    );
+                                }
+                            }
+                        }}
+                    }
                     parso_core::shape::Member::Delimited { kind, d } => {
                         let variant = &variants[*kind];
                         let open_s: String = d.open.iter().collect();

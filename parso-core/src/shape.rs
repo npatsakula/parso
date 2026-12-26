@@ -62,11 +62,49 @@ pub struct Delimited {
     pub needles: Vec<u8>,
 }
 
+/// The staged-runs shape — numbers and number-like tokens: a sequence
+/// of stages, each a class run, an optional sign character, a
+/// first-digit rule (`0 | [1-9]\d*`), or an optional trial stage with
+/// all-or-nothing commit (`(\.\d+)?`, `([eE][+-]?\d+)?`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub stages: Vec<Stage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stage {
+    /// An optional single character (`-?`).
+    OptChar(Vec<char>),
+    /// A required greedy run of a class (≥ 1).
+    Run(Vec<char>),
+    /// First-digit rule: `lit | head·rest*` with head ⊆ rest and
+    /// lit ∉ head — the JSON leading-zero shape.
+    FirstDigit {
+        lit: char,
+        head: Vec<char>,
+        rest: Vec<char>,
+    },
+    /// An optional trial stage: all-or-nothing sequence — a required
+    /// part that fails aborts the stage leaving its bytes unconsumed.
+    OptSeq(Vec<SeqPart>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeqPart {
+    /// A required single character (a prefix like `.` or `[eE]`).
+    Char(Vec<char>),
+    /// An optional single character (an exponent sign).
+    OptChar(Vec<char>),
+    /// A greedy run; `min1` aborts the stage when it would be empty.
+    Run { class: Vec<char>, min1: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Member {
     Run { kind: usize, run: Run },
     Lit { kind: usize, lit: Vec<char> },
     Delimited { kind: usize, d: Delimited },
+    Staged { kind: usize, staged: Staged },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -362,7 +400,188 @@ fn delimited(re: &Re<char>) -> Option<Delimited> {
     })
 }
 
+/// Recognizes the staged shape over the canonical `Re`: a `Concat` of
+/// stage-shaped parts, every class ASCII.
+/// Kept for a future smarter emission (see ); unit-tested.
+#[allow(dead_code)]
+fn staged(re: &Re<char>) -> Option<Staged> {
+    let Re::Concat(parts) = re else {
+        return None;
+    };
+    let stages: Vec<Stage> = parts.iter().map(stage_of).collect::<Option<_>>()?;
+    if stages.is_empty() {
+        return None;
+    }
+    // Every class must be ASCII (byte-level scanning).
+    for stage in &stages {
+        let classes: Vec<&Vec<char>> = match stage {
+            Stage::OptChar(cs) | Stage::Run(cs) => vec![cs],
+            Stage::FirstDigit { head, rest, .. } => vec![head, rest],
+            Stage::OptSeq(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    SeqPart::Char(cs) | SeqPart::OptChar(cs) => cs,
+                    SeqPart::Run { class, .. } => class,
+                })
+                .collect(),
+        };
+        if classes
+            .iter()
+            .any(|cs| cs.is_empty() || cs.iter().any(|c| (*c as u32) >= 128))
+        {
+            return None;
+        }
+    }
+    Some(Staged { stages })
+}
+
+#[allow(dead_code)]
+fn stage_of(re: &Re<char>) -> Option<Stage> {
+    match re {
+        // `-?` — canonicalized to Union({Eps, Sym/Set}) with Eps first.
+        Re::Union(set)
+            if set.len() == 2
+                && matches!(set.first(), Some(Re::Eps))
+                && matches!(set.last(), Some(Re::Sym(_) | Re::Set(_))) =>
+        {
+            match set.last().expect("len == 2") {
+                Re::Sym(c) => Some(Stage::OptChar(vec![*c])),
+                Re::Set(cs) => Some(Stage::OptChar(cs.iter().copied().collect())),
+                _ => unreachable!(),
+            }
+        }
+        // A bare class run.
+        Re::Sym(c) => Some(Stage::Run(vec![*c])),
+        Re::Set(cs) => Some(Stage::Run(cs.iter().copied().collect())),
+        // `C+` — canonicalized to Concat([A, Star(B)]) with A ⊆ B.
+        Re::Concat(parts) if parts.len() == 2 => {
+            let (Re::Star(tail), head) = (&parts[1], &parts[0]) else {
+                return None;
+            };
+            let head = char_class(head)?;
+            let rest = char_class(tail)?;
+            if head.iter().all(|c| rest.contains(c)) {
+                Some(Stage::Run(rest))
+            } else {
+                None
+            }
+        }
+        // Optional trial stage: Union({Eps, Concat(parts)}) — must be
+        // matched before the first-digit arm, which would otherwise
+        // reject (Eps is not Sym) and swallow the alternative.
+        Re::Union(set)
+            if set.len() == 2
+                && matches!(set.first(), Some(Re::Eps))
+                && matches!(set.last(), Some(Re::Concat(_))) =>
+        {
+            let Re::Concat(parts) = set.last().expect("len == 2") else {
+                unreachable!()
+            };
+            let parts = seq_parts(parts)?;
+            Some(Stage::OptSeq(parts))
+        }
+        // First-digit rule: Union({Sym(lit), Concat([head, Star(rest)])}).
+        Re::Union(set) if set.len() == 2 => {
+            let (a, b) = (set.first().expect("len == 2"), set.last().expect("len == 2"));
+            let (Re::Sym(lit), Re::Concat(parts)) = (a, b) else {
+                return None;
+            };
+            if parts.len() != 2 {
+                return None;
+            }
+            let Re::Star(tail) = &parts[1] else {
+                return None;
+            };
+            let head = char_class(&parts[0])?;
+            let rest = char_class(tail)?;
+            if head.iter().all(|c| rest.contains(c)) && !head.contains(lit) {
+                Some(Stage::FirstDigit {
+                    lit: *lit,
+                    head,
+                    rest,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parts of an optional trial stage over a flattened Concat: a class
+/// immediately followed by a `Star` of a superset coalesces into a
+/// required run (`Set(d) Star(Set(d))` → `\d+`).
+#[allow(dead_code)]
+fn seq_parts(parts: &[Re<char>]) -> Option<Vec<SeqPart>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < parts.len() {
+        match &parts[i] {
+            Re::Sym(c) => {
+                if let Some(Re::Star(tail)) = parts.get(i + 1)
+                    && let (Some(head), Some(rest)) = (char_class(&parts[i]), char_class(tail))
+                    && head.iter().all(|ch| rest.contains(ch))
+                {
+                    out.push(SeqPart::Run {
+                        class: rest,
+                        min1: true,
+                    });
+                    i += 2;
+                } else {
+                    out.push(SeqPart::Char(vec![*c]));
+                    i += 1;
+                }
+            }
+            Re::Set(cs) => {
+                if let Some(Re::Star(tail)) = parts.get(i + 1)
+                    && let (Some(head), Some(rest)) = (char_class(&parts[i]), char_class(tail))
+                    && head.iter().all(|ch| rest.contains(ch))
+                {
+                    out.push(SeqPart::Run {
+                        class: rest,
+                        min1: true,
+                    });
+                    i += 2;
+                } else {
+                    out.push(SeqPart::Char(cs.iter().copied().collect()));
+                    i += 1;
+                }
+            }
+            Re::Union(set)
+                if set.len() == 2
+                    && matches!(set.first(), Some(Re::Eps))
+                    && matches!(set.last(), Some(Re::Sym(_) | Re::Set(_))) =>
+            {
+                match set.last().expect("len == 2") {
+                    Re::Sym(c) => out.push(SeqPart::OptChar(vec![*c])),
+                    Re::Set(cs) => out.push(SeqPart::OptChar(cs.iter().copied().collect())),
+                    _ => unreachable!(),
+                }
+                i += 1;
+            }
+            Re::Star(tail) => {
+                let rest = char_class(tail)?;
+                out.push(SeqPart::Run {
+                    class: rest,
+                    min1: false,
+                });
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// The matcher shape of a token, if it can participate in groups.
+///
+/// Staged (number-shaped) tokens are deliberately **not** planned into
+/// groups: measured on a number-heavy document the emitted stage code
+/// ran at 508 MiB/s against 640 for the merged automaton — the
+/// automaton's compact per-byte walk beats the branchy trial-and-commit
+/// structure on the short runs numbers are made of. The recognition
+/// ([`staged`]) and reference scan ([`scan_staged`]) stay published for
+/// a smarter future emission.
 pub fn member(kind: usize, re: &Re<char>) -> Option<Member> {
     if let Some(lit) = literal(re) {
         return Some(Member::Lit { kind, lit });
@@ -457,6 +676,11 @@ pub fn scan(group: &Group, bytes: &[u8], start: usize) -> Option<(usize, usize)>
                     consider(*kind, len, &mut best);
                 }
             }
+            Member::Staged { kind, staged } => {
+                if let Some(len) = scan_staged(staged, bytes, start) {
+                    consider(*kind, len, &mut best);
+                }
+            }
         }
     }
     best
@@ -543,6 +767,85 @@ pub fn scan_delimited(d: &Delimited, bytes: &[u8], start: usize) -> Option<usize
     }
 }
 
+fn in_class(cs: &[char], b: u8) -> bool {
+    cs.contains(&(b as char))
+}
+
+/// The staged scan — reference semantics for the emitted code. Each
+/// required stage that fails ends the token; each optional trial stage
+/// is all-or-nothing, its bytes unconsumed on abort. Returns the match
+/// length or `None` (callers fall back to the tables).
+pub fn scan_staged(st: &Staged, bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    for stage in &st.stages {
+        match stage {
+            Stage::OptChar(cs) => {
+                if i < bytes.len() && in_class(cs, bytes[i]) {
+                    i += 1;
+                }
+            }
+            Stage::Run(cs) => {
+                if i < bytes.len() && in_class(cs, bytes[i]) {
+                    i += 1;
+                    while i < bytes.len() && in_class(cs, bytes[i]) {
+                        i += 1;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Stage::FirstDigit { lit, head, rest } => {
+                if i < bytes.len() && bytes[i] == (*lit as u32 as u8) {
+                    i += 1; // the literal branch consumes exactly one
+                } else if i < bytes.len() && in_class(head, bytes[i]) {
+                    i += 1;
+                    while i < bytes.len() && in_class(rest, bytes[i]) {
+                        i += 1;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Stage::OptSeq(parts) => {
+                let mut j = i;
+                let mut ok = true;
+                for part in parts {
+                    match part {
+                        SeqPart::Char(cs) => {
+                            if j < bytes.len() && in_class(cs, bytes[j]) {
+                                j += 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        SeqPart::OptChar(cs) => {
+                            if j < bytes.len() && in_class(cs, bytes[j]) {
+                                j += 1;
+                            }
+                        }
+                        SeqPart::Run { class, min1 } => {
+                            if j < bytes.len() && in_class(class, bytes[j]) {
+                                j += 1;
+                                while j < bytes.len() && in_class(class, bytes[j]) {
+                                    j += 1;
+                                }
+                            } else if *min1 {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    i = j;
+                }
+            }
+        }
+    }
+    Some(i - start)
+}
+
 fn ascii_bytes(chars: &[char]) -> Option<Vec<u8>> {
     // Only ASCII literals are supported by the byte-level scan;
     // recognition already requires this.
@@ -620,6 +923,64 @@ mod tests {
         Re::sym('"')
             .concat(body.union(simple).union(uni).star())
             .concat(Re::sym('"'))
+    }
+
+    fn json_number() -> Re<char> {
+        let d = Re::set('0'..='9');
+        let int = Re::sym('0').union(Re::set('1'..='9').concat(d.clone().star()));
+        let frac = Re::sym('.').concat(d.clone().plus()).opt();
+        let exp = Re::set(['e', 'E'])
+            .concat(Re::set(['+', '-']).opt())
+            .concat(d.clone().plus())
+            .opt();
+        Re::sym('-').opt().concat(int).concat(frac).concat(exp)
+    }
+
+    #[test]
+    fn staged_recognition() {
+        let st = staged(&json_number()).expect("recognized");
+        assert_eq!(st.stages.len(), 4);
+        assert!(matches!(&st.stages[0], Stage::OptChar(cs) if cs == &vec!['-']));
+        assert!(matches!(
+            &st.stages[1],
+            Stage::FirstDigit { lit: '0', head, rest }
+                if head == &vec!['1','2','3','4','5','6','7','8','9']
+                    && rest.len() == 10
+        ));
+        assert!(matches!(&st.stages[2], Stage::OptSeq(parts) if parts.len() == 2));
+        assert!(matches!(&st.stages[3], Stage::OptSeq(parts) if parts.len() == 3));
+    }
+
+    #[test]
+    fn staged_scan_reference() {
+        let st = staged(&json_number()).unwrap();
+        let scan = |s: &str| scan_staged(&st, s.as_bytes(), 0);
+        // Plain integers, the leading-zero rule.
+        assert_eq!(scan("0"), Some(1));
+        assert_eq!(scan("0123"), Some(1));
+        assert_eq!(scan("123"), Some(3));
+        assert_eq!(scan("123abc"), Some(3));
+        assert_eq!(scan("-0"), Some(2));
+        assert_eq!(scan("-17"), Some(3));
+        // Fractions and exponents, committed and aborted.
+        assert_eq!(scan("3.25"), Some(4));
+        assert_eq!(scan("0.1"), Some(3));
+        assert_eq!(scan("1."), Some(1)); // no digit → fraction aborts
+        assert_eq!(scan("1.e3"), Some(1));
+        assert_eq!(scan("-2.5e10"), Some(7));
+        assert_eq!(scan("1e-3"), Some(4));
+        assert_eq!(scan("1E+3"), Some(4));
+        assert_eq!(scan("1e"), Some(1)); // no digit → exponent aborts
+        assert_eq!(scan("1e+"), Some(1));
+        assert_eq!(scan("1e00"), Some(4));
+        // Failures: no integer stage at all.
+        assert_eq!(scan("-"), None);
+        assert_eq!(scan("-."), None);
+        assert_eq!(scan("--"), None);
+        assert_eq!(scan("x"), None);
+        assert_eq!(scan(""), None);
+        // A `-` mid-number belongs to the next token.
+        assert_eq!(scan("1-2"), Some(1));
     }
 
     #[test]

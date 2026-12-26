@@ -54,6 +54,11 @@ tree) — benchmarking through `Value` mostly benchmarks `Value`.
 
 | experiment | measured | verdict |
 |---|---|---|
+| staged number emission (code) | 508 vs 640 MiB/s tables | gated out of planning: the automaton's compact walk beats branchy trial-and-commit on the short runs numbers are made of; recognition + reference scan kept dormant for a smarter emission (SWAR contiguous-range runs) |
+| number-heavy grammars through `lexer!` | 505 emitted vs 686 pure tables | known gap: numbers pay the per-token fallback; mixed grammars unaffected (identifiers/strings dominate and emit) |
+
+| experiment | measured | verdict |
+|---|---|---|
 | arena AST | — | avoided: streaming removed its materialization case, depth limits cover drop safety |
 | lazy span cursor | 4.0 → 5.9 ms | reverted: batched scanning beats interleaved |
 | exact size hints | +8% slower | reverted: geometric Vec growth already amortizes |

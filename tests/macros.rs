@@ -396,3 +396,116 @@ mod delimited_props {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------
+// The Staged template: numbers, emitted vs tables.
+
+parso::lexer! {
+    Nums {
+        ws    = [' '];
+        Num   = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+        Ident = ['a'..='z']+;
+        Comma = ',';
+    }
+}
+
+mod nums_mirror {
+    use parso::lex::{ByteLexer, LexError, Lexer, Spanned};
+    use parso::re::Re;
+
+    fn num() -> Re<char> {
+        let d = Re::set('0'..='9');
+        let int = Re::sym('0').union(Re::set('1'..='9').concat(d.clone().star()));
+        let frac = Re::sym('.').concat(d.clone().plus()).opt();
+        let exp = Re::set(['e', 'E'])
+            .concat(Re::set(['+', '-']).opt())
+            .concat(d.plus())
+            .opt();
+        Re::sym('-').opt().concat(int).concat(frac).concat(exp)
+    }
+
+    pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
+        let lexer = Lexer::new(
+            ' ',
+            Re::set([' ']),
+            vec![num(), Re::set('a'..='z').plus(), Re::sym(',')],
+        )
+        .unwrap();
+        let bytes: ByteLexer = lexer.compile_bytes().unwrap();
+        bytes.lex_str(input).map(|spans| {
+            spans
+                .into_iter()
+                .map(|s| (s.kind, s.start..s.start + s.len))
+                .collect()
+        })
+    }
+}
+
+#[test]
+fn nums_corpus_agrees() {
+    let corpus = [
+        "0", "1", "123", "-0", "-17", "3.25", "-2.5e10", "1e-3", "0.1", "1E+3",
+        "007", "0 0 7", "1.", "1e", "1e+", "-.", ".5", "1.e3", "-", "--", "1-2",
+        "0.", "00.1", "1e00", "123abc", "a1", "abc", ",", "1, 2, 3", "- 1",
+        "1.2.3", "1e2e3", "9", "e3", "+1", "", " ", "@", "1a2b",
+    ];
+    for doc in corpus {
+        let emitted = nums::lex(doc).map(|v| {
+            v.into_iter()
+                .map(|(k, r)| (nums_index(k), r))
+                .collect::<Vec<_>>()
+        });
+        let tables = nums_mirror::lex(doc);
+        match (emitted, tables) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "tokens on {doc:?}"),
+            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "errors on {doc:?}"),
+            (a, b) => panic!("verdict on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+fn nums_index(k: nums::Nums) -> usize {
+    use nums::Nums::*;
+    match k {
+        Num => 0,
+        Ident => 1,
+        Comma => 2,
+    }
+}
+
+#[cfg(test)]
+mod staged_props {
+    use super::nums;
+    use super::nums_mirror;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(800))]
+
+        /// Numeric soup: digits, signs, dots, exponents, letters — the
+        /// trial-commit and first-digit machinery gets every shape.
+        #[test]
+        fn emitted_agrees_on_numeric_soup(
+            input in proptest::collection::vec(
+                prop_oneof![
+                    Just('0'), Just('1'), Just('9'), Just('-'), Just('.'),
+                    Just('e'), Just('E'), Just('+'), Just('a'), Just(' '),
+                    Just(','),
+                ], 0..48)
+        ) {
+            let doc: String = input.into_iter().collect();
+            let emitted = nums::lex(&doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| (super::nums_index(k), r))
+                    .collect::<Vec<_>>()
+            });
+            let tables = nums_mirror::lex(&doc);
+            prop_assert_eq!(
+                emitted,
+                tables,
+                "divergence on {:?}",
+                doc
+            );
+        }
+    }
+}
