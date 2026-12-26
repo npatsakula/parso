@@ -11,10 +11,9 @@
 //! * a struct that both derives read is the same struct.
 //!
 //! One thing is counted and not held: a struct one derive reads and the other refuses.
-//! Every such case seen is `rmp-serde` reading what parso refuses, for one of two
-//! reasons: `from_slice` stops at the value's end and says nothing of bytes after it,
-//! where `read` wants the input to end there; and a key or a string nobody asked for
-//! may be other than UTF-8 for it, where parso reads every key as text.
+//! Every such case seen is `rmp-serde` reading what parso refuses, for one reason:
+//! `from_slice` stops at the value's end and says nothing of bytes after it, where
+//! `read` wants the input to end there.
 //!
 //! usage: msgpackagree CORPORA_DIR
 use parso_msgpack::grammar::msgpack;

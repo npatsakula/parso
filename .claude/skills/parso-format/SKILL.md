@@ -5,12 +5,12 @@ description: Implement a format facade (XML, MessagePack, …) on the parso engi
 
 # Building a format on parso
 
-References: `parso-xml/src/lib.rs` is the canonical non-serde facade
-(tokens, event walk, DOM, grammar!) — read it first. `parso-json` for
-the structured `Error` type and the handle pattern only: its `Stream`
-is a serde Deserializer with hundreds of lines of visitor plumbing and
-is a poor mirror for a hand walker — the useful core is a pull cursor
-+ its own stack + offset errors, ~30 lines.
+References: `parso-xml` is the canonical text facade (`grammar.rs` for
+the tokens and rules, `events.rs` for the event walk, `dom.rs`) and
+`parso-msgpack` the canonical binary one (`grammar.rs` one `parser!`,
+`reader.rs` a cursor one token ahead, `read.rs`/`write.rs` the traits);
+read the nearer one first. `parso-json` for the structured `Error` and
+the derives' shared model (`parso-macros/src/derive_model.rs`).
 
 ## Work in this order
 
@@ -48,10 +48,9 @@ Consumption paths, all over the same token set:
    `grammar()`/`START`, `compile(&START)` → LR(1) or span-forest.
 3. **Streaming walker** — the flagship: a pull event walk over
    `ByteLexer::next_span(&input, &mut pos)` with its own stack. Split
-   the cursor from the handle borrow (`Events<'a, 'h>` /
-   `EventCursor<'a>` taking `&ByteLexer` per call) if you want a free
-   entry point that *owns* its handle — otherwise lifetimes force
-   `&'a self`.
+   the cursor from the handle borrow if you want a free entry point
+   that *owns* its handle — otherwise lifetimes force `&'a self`
+   (`parso_xml::events(input)` is that entry point today).
 
 The **handle pattern**: `X::new()` runs everything constructible once
 (lexer checks, `compile_bytes()`, grammar validation,
@@ -273,18 +272,22 @@ writing a reader by hand. Out of scope, documented in the crate:
 DTD entities beyond the five + numeric, namespaces, Name validation,
 encodings, byte-exact printing.
 
-**parso-msgpack** (not yet built) — binary, so the runtime `Re<u8>`
-API (`lexer!` is char-based). The checks demand a **free separator
-byte** in no token: MessagePack's reserved `0xC1` is exactly it.
-Decidability holds even on dense alphabets (`Probe for u8` returns no
-fresh symbol exactly when the leaves span all 256 — precisely when
-none is needed). Fixed-tag lengths (`fixstr = 0xA0+n` then n bytes)
-are finite unrolls (≤ 4096); `str8` a 256-arm unroll; fixarray/fixmap
-tags as distinct tokens feeding counting grammar rules.
-**Value-dependent lengths** (a length *field*'s value says how far to
-read: `str16/32`, `array16/32`, `map16/32`) are context-sensitive —
-they belong to the streaming walker (reader rung), never the token
-set; document, don't hack.
+**parso-msgpack** — shipped; docs/counted.md is the design. Binary, so
+`lexer!`/`parser!` take `pub bytes Name { … }`: atoms are bytes, there
+is no `ws`, and a token is a header and optionally `bytes(n)` or
+`items(n)`, `n` read from the header (`tag & mask`, `u8`, `u16`, `u32`,
+times and plus a constant). **The lexer counts**: a container's token
+opens a frame and a zero-length `end` token closes it, so the grammar is
+an ordinary one (`Array value* End`) and `skip`, `choose`, the tree and
+`parse` come for free. Never send a length to a walker written by hand.
+What the checks want in place of a separator is a prefix code: no
+header may be the start of another. A reader goes by kinds and
+productions (`choose_value`), keeps every tag byte in `grammar.rs`
+beside `put`, and is held to `rmp-serde`/`rmpv` both ways. The derives
+share `#[field]`, `#[alias]`, `#[default]`, `#[rename_all]` with JSON's.
+The next length-prefixed format (CBOR) should be a grammar and a crate,
+not a mechanism; byte-extent frames (BSON, protobuf) and indefinite
+lengths are the mechanism's known gaps.
 
 ## The self-improving loop
 

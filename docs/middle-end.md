@@ -1,5 +1,11 @@
 # The middle-end — design note
 
+> **As the code stands (November 2026).** The raw alphabet below was
+> expected to need MessagePack's reserved `0xC1` as its free separator.
+> The byte lexer that was built has no separator: its tokens are a prefix
+> code, checked at construction, and `0xC1` simply starts no token. See
+> docs/counted.md. The rest is as it was written.
+
 The scanner/detector redesign round (2026-10-30/31), replacing three
 parallel scanner architectures and their hand-maintained semantic
 copies with one analysis, one planner, one arm emitter. Anchored by

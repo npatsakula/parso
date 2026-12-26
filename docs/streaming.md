@@ -1,5 +1,11 @@
 # Streaming — design note
 
+> **As the code stands (November 2026).** Where this note sends
+> value-dependent lengths (`str16`, `array16`) to a reader rung over the
+> `Step` protocol, they went to the lexer instead: a counted lexer follows
+> lengths and counts itself, docs/counted.md. MessagePack is not streamed
+> yet; the note below is otherwise as it was written.
+
 How parso parses when the input is not resident memory. Anchored
 2026-10-31, after the middle-end round; the reader rung for msgpack
 and the walker round's borrowing tiers both build on this contract.

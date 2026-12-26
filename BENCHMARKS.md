@@ -2559,3 +2559,66 @@ four, wrong ones and ones cut by an end left anywhere past the first kilobyte, h
 the table engine's spans, kinds and error. The macro tests pin the chain as emitted.
 Five seeded mutants in the chain, each caught by parso-json's suite with the macro
 tests left out, one of them by never ending.
+
+## MessagePack on a counted lexer (2026-11-14, M4 Max, parso-plan-lab)
+
+The first figures for `parso-msgpack`, against `rmp-serde` for structs and `rmpv` for a
+tree. The documents are the JSON corpus transcoded in memory (`msgpack_of`: `serde_json`'s
+tree through `to_vec_named`), the structs the JSON rows' own, deriving both formats. One
+layout, 51 passes, MB/s, **on a machine that had other work on it**: read the ratios, which
+are within one run, and take the absolute figures as rough. Nothing here went through
+`ab.py`; a difference under a tenth is not established.
+
+Where it started (cf62310), 15 passes: `typed` was 0.24 to 0.60 of `rmp-typed`, with `scan`
+level with `rmp-skip`. The loss was above the lexer: UTF-8 checked on every key, four calls
+a value each returning fifty-six bytes through memory, a 128-bit integer for every number.
+
+Where it is (1e06825):
+
+| document | scan | walk | typed | rmp-skip | rmp-typed | typed / rmp | write / rmp |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `numbers` | 3,631 | 3,625 | 3,339 | 2,463 | 2,232 | 1.50 | 0.80 |
+| `twitter` | 2,324 | 2,245 | 1,717 | 1,831 | 1,642 | 1.05 | 1.02 |
+| `github_events` | 3,126 | 2,975 | 2,304 | 3,013 | 2,501 | 0.92 | 1.05 |
+| `random` | 1,427 | 1,325 | 589 | 1,130 | 671 | 0.88 | 0.97 |
+| `mesh` | 1,892 | 1,876 | 1,172 | 1,557 | 1,350 | 0.87 | 0.90 |
+| `citm_catalog` | 929 | 888 | 807 | 1,137 | 1,042 | 0.77 | 1.42 |
+| `canada` | 1,323 | 1,305 | 766 | 2,057 | 1,015 | 0.75 | 1.15 |
+
+Held out, no struct, the borrowed `Value` against `rmpv`'s `ValueRef`:
+
+| document | scan | dom | rmpv-dom | dom / rmpv |
+|---|---:|---:|---:|---:|
+| `update-center` | 2,200 | 1,062 | 986 | 1.08 |
+| `instruments` | 1,092 | 581 | 549 | 1.06 |
+| `gsoc-2018` | 10,390 | 4,961 | 4,822 | 1.03 |
+| `apache_builds` | 2,070 | 1,051 | 1,074 | 0.98 |
+| `marine_ik` | 1,081 | 488 | 659 | 0.74 |
+
+**What was kept**, each a property of the reader or of every counted lexer, none of a
+document: one token lexed ahead, so a value's kind is a field's read; a token of sixteen
+bytes; a boxed error; keys matched as bytes; integers as `u64` or `i64`; the innermost
+frame's count in the cursor itself; one table row a first byte, kind and header and what
+follows, where there were two dependent lookups; and `next_plain`, the common tokens taken
+inline with no call.
+
+**Tried and not kept:** outlining the rare paths of `next_token` (opening, closing, errors)
+to slim the one function called a token. Nothing moved; the frame was saved all the same.
+
+**The target was `typed` at or above `rmp-serde` on every document, and five of twelve rows
+are below 0.9 of their control.** The cause is one thing. `canada`, `marine_ik` and `mesh`
+are arrays of two or three numbers, and `citm_catalog` is small maps of small integers.
+Counting in the lexer makes a container's end a token, so an array of two floats is four
+tokens here, opening, two floats, end, where a reader that counts for itself reads three
+things; `scan` itself is 0.64 of `rmp-skip` on `canada` and 0.82 on `citm_catalog`, and a
+typed read can't be faster than its scan. What would take it back is a reader that asks
+the cursor for a container's items without pulling its end, which changes what a grammar
+over a counted lexer sees, and is not tried. `random` at 0.88 is strings into `String`,
+allocation on both sides.
+
+Agreement, `msgpackagree`: on the seven documents and 200 seeded damages of each, the
+grammar and `rmpv` agree on what is MessagePack but for the reserved `0xc1`, skipping
+succeeds exactly when the grammar takes the input, and a struct both derives read is the
+same struct: 0 disagree of 1,400. `rmp-serde` reads 36 that parso refuses, each for bytes
+after the value, which `from_slice` does not look at and `read` refuses. Before keys were
+matched as bytes it was 49, the other 13 being keys that are not UTF-8.
