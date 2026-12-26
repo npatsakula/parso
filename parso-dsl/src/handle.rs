@@ -26,6 +26,8 @@ use parso_core::error::Error as SyntaxError;
 use parso_core::syntax::{Found, Lexing};
 use parso_core::tape::{Child, Reduction, RuleSym};
 
+use std::borrow::Cow;
+
 use crate::grammar::{Grammar, Made, NEXT_TIER, Row};
 use crate::parser::{Parser, Split, Tokens, split};
 use crate::{Error, Pos, text};
@@ -466,30 +468,8 @@ impl Handle {
                 }
             };
             let (offset, found) = at(pos);
-            let covered: Vec<usize> = rules.iter().flat_map(|(_, cs)| cs.iter().copied()).collect();
-            let tokens: Vec<String> = expected.iter().filter(|c| !covered.contains(c)).map(|&c| self.said[c].clone()).collect();
-            let last = frames.len().wrapping_sub(1);
-            let contexts = frames
-                .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let name = plan.node(f.nt);
-                    parso_core::error::Context {
-                        rule: name.clone().into(),
-                        at: Some(scan.spans.get(f.pos).map_or(end, |&(from, _)| from as usize)),
-                        production: parso_core::lr::said_rule(name).then(|| plan.rule_prod(f.rule).cloned().map(Into::into)).flatten(),
-                        whole: i == last && parso_core::lr::whole(name, f.pos, plan.node(plan.start())),
-                    }
-                })
-                .collect();
-            let error = match rules.is_empty() {
-                true => parso_core::syntax::unexpected(offset, tokens, found.as_ref()),
-                false => {
-                    let words = |rule: &str| self.words.iter().find(|(name, _)| name == rule).map(|(_, text)| text.clone().into());
-                    parso_core::syntax::unexpected_rules(offset, rules.iter().map(|(nt, _)| plan.node(*nt).as_str()), words, tokens, found.as_ref())
-                }
-            };
-            return Err(error.with_contexts(contexts));
+            let start = |pos: usize| scan.spans.get(pos).map_or(end, |&(from, _)| from as usize);
+            return Err(parso_core::syntax::refusal(&Explained { expected, rules, frames }, self, start, offset, found.as_ref()));
         }
         // The fold: a node a production, its children in `kids`; beside
         // each value where it starts and how deep it is.
@@ -736,5 +716,25 @@ impl Tree<'_> {
         }
         out.push('\n');
         out
+    }
+}
+
+/// A handle's grammar as its refusals say it.
+impl parso_core::syntax::Names for Handle {
+    fn node(&self, nt: usize) -> Cow<'static, str> {
+        self.lr.plan().node(nt).clone().into()
+    }
+    fn label(&self, rule: usize) -> Option<Cow<'static, str>> {
+        self.lr.plan().rule_prod(rule).cloned().map(Into::into)
+    }
+    fn start(&self) -> Cow<'static, str> {
+        let plan = self.lr.plan();
+        plan.node(plan.start()).clone().into()
+    }
+    fn term(&self, col: usize) -> String {
+        self.said[col].clone()
+    }
+    fn words(&self, rule: &str) -> Option<Cow<'static, str>> {
+        self.words.iter().find(|(name, _)| name == rule).map(|(_, text)| text.clone().into())
     }
 }

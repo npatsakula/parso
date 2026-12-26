@@ -45,6 +45,59 @@ pub fn unexpected_rules<'r, T: Found + ?Sized>(
     Error::syntax(offset, expected, found.map_or(Shown::End, Found::found))
 }
 
+/// What a refusal says a grammar's parts as: of a nonterminal its rule,
+/// of a rule the label of its production, of a column the words for
+/// it, and of a rule the words a `label` gives it.
+pub trait Names {
+    fn node(&self, nt: usize) -> std::borrow::Cow<'static, str>;
+    /// The production's label, `None` where it has none to say.
+    fn label(&self, rule: usize) -> Option<std::borrow::Cow<'static, str>>;
+    /// The start rule's nonterminal, as [`Names::node`] says it.
+    fn start(&self) -> std::borrow::Cow<'static, str>;
+    fn term(&self, col: usize) -> String;
+    fn words(&self, rule: &str) -> Option<std::borrow::Cow<'static, str>>;
+}
+
+/// The error of a parse refused where `explained` says, at `offset` of
+/// the input with `found` there: what was expected, the rules said for
+/// some of it, and the rules in progress, each from the byte `start`
+/// gives of the token its frame is at. The one way an LR parse's
+/// refusal is said, by an emitted parser and by a handle.
+#[cold]
+pub fn refusal<T: Found + ?Sized>(
+    explained: &crate::lr::Explained,
+    names: &impl Names,
+    start: impl Fn(usize) -> usize,
+    offset: usize,
+    found: Option<&T>,
+) -> Error {
+    let crate::lr::Explained { expected, rules, frames } = explained;
+    let last = frames.len().wrapping_sub(1);
+    let begins = names.start();
+    let contexts = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let name = names.node(f.nt);
+            crate::error::Context {
+                at: Some(start(f.pos)),
+                production: crate::lr::said_rule(&name).then(|| names.label(f.rule)).flatten(),
+                whole: i == last && crate::lr::whole(&name, f.pos, &begins),
+                rule: name,
+            }
+        })
+        .collect();
+    let tokens: Vec<String> = expected.iter().filter(|c| !rules.iter().any(|(_, cs)| cs.contains(c))).map(|&c| names.term(c)).collect();
+    let error = match rules.is_empty() {
+        true => unexpected(offset, tokens, found),
+        false => {
+            let nodes: Vec<std::borrow::Cow<'static, str>> = rules.iter().map(|(nt, _)| names.node(*nt)).collect();
+            unexpected_rules(offset, nodes.iter().map(|n| &**n), |rule| names.words(rule), tokens, found)
+        }
+    };
+    error.with_contexts(contexts)
+}
+
 /// A token's text as an error shows it.
 pub trait Found {
     fn found(&self) -> Shown;

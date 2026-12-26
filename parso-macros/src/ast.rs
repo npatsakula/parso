@@ -1430,34 +1430,32 @@ pub(super) fn ast_mod(
                         ::core::option::Option::None => (input.len(), ::core::option::Option::None),
                     };
                     #too_deep_said
-                    let #runtime::lr::Explained { expected, rules, frames } = super::__parso_explain(&scan.kinds, e.pos);
-                    let last = frames.len().wrapping_sub(1);
-                    let contexts = frames
-                        .iter()
-                        .enumerate()
-                        .map(|(i, f)| {
-                            let name = super::__PARSO_NODES[f.nt];
-                            let label = super::__PARSO_LABELS[f.rule];
-                            #runtime::error::Context {
-                                rule: ::std::borrow::Cow::Borrowed(name),
-                                at: ::core::option::Option::Some(scan.spans.get(f.pos).map_or(input.len(), |&(from, _)| from as usize)),
-                                production: (#runtime::lr::said_rule(name) && !label.is_empty()).then_some(::std::borrow::Cow::Borrowed(label)),
-                                whole: i == last && #runtime::lr::whole(name, f.pos, super::__PARSO_START),
-                            }
-                        })
-                        .collect();
-                    let tokens: ::std::vec::Vec<::std::string::String> = expected
-                        .iter()
-                        .filter(|c| !rules.iter().any(|(_, cs)| cs.contains(c)))
-                        .map(|&c| super::describe_expected(&super::__PARSO_TERMS[c]))
-                        .collect();
-                    let error = if rules.is_empty() {
-                        #runtime::syntax::unexpected(offset, tokens, found)
-                    } else {
-                        #runtime::syntax::unexpected_rules(offset, rules.iter().map(|(nt, _)| super::__PARSO_NODES[*nt]), |r| super::describe_rule(r).map(::std::borrow::Cow::Borrowed), tokens, found)
-                    };
-                    error.with_contexts(contexts)
+                    let explained = super::__parso_explain(&scan.kinds, e.pos);
+                    let start = |pos: usize| scan.spans.get(pos).map_or(input.len(), |&(from, _)| from as usize);
+                    #runtime::syntax::refusal(&explained, &__Names, start, offset, found)
                 })
+            }
+
+            /// The grammar's parts as a refusal says them.
+            struct __Names;
+
+            impl #runtime::syntax::Names for __Names {
+                fn node(&self, nt: usize) -> ::std::borrow::Cow<'static, str> {
+                    ::std::borrow::Cow::Borrowed(super::__PARSO_NODES[nt])
+                }
+                fn label(&self, rule: usize) -> ::core::option::Option<::std::borrow::Cow<'static, str>> {
+                    let label = super::__PARSO_LABELS[rule];
+                    (!label.is_empty()).then_some(::std::borrow::Cow::Borrowed(label))
+                }
+                fn start(&self) -> ::std::borrow::Cow<'static, str> {
+                    ::std::borrow::Cow::Borrowed(super::__PARSO_START)
+                }
+                fn term(&self, col: usize) -> ::std::string::String {
+                    super::describe_expected(&super::__PARSO_TERMS[col])
+                }
+                fn words(&self, rule: &str) -> ::core::option::Option<::std::borrow::Cow<'static, str>> {
+                    super::describe_rule(rule).map(::std::borrow::Cow::Borrowed)
+                }
             }
 
             /// Builds the tree from a reduce tape of this grammar, as
