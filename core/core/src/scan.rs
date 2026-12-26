@@ -207,6 +207,7 @@ fn trailing_zeros(v: u64) -> (result: u32)
 } // verus!
 
 /// Whether `v` holds any zero byte (the classic zero-detect).
+#[cfg(kani)]
 #[inline(always)]
 fn has_zero(v: u64) -> bool {
     v.wrapping_sub(ONES) & !v & HIGH != 0

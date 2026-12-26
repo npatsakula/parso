@@ -126,10 +126,10 @@ const INLINE_MODES: usize = 16;
 /// overflow the call stack.
 #[derive(Clone)]
 pub struct ModeStack {
-    cur: u32,
-    inline: [u32; INLINE_MODES],
+    cur: u16,
+    inline: [u16; INLINE_MODES],
     inline_len: usize,
-    overflow: Vec<u32>,
+    overflow: Vec<u16>,
 }
 
 impl PartialEq for ModeStack {
@@ -189,7 +189,7 @@ impl ModeStack {
     /// Replaces the current mode without changing stack depth.
     #[inline]
     pub fn set_current(&mut self, mode: usize) {
-        self.cur = mode as u32;
+        self.cur = mode as u16;
     }
 
     /// Pushes the current mode and switches to `mode`.
@@ -201,7 +201,7 @@ impl ModeStack {
         } else {
             self.overflow.push(self.cur);
         }
-        self.cur = mode as u32;
+        self.cur = mode as u16;
     }
 
     /// Pops back to the previous mode, returning it; `Err` at the base.

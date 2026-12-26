@@ -7,11 +7,11 @@ parsers/http/parser/src/grammar.rs 2 parser! 177150 bytes 2086b7faa3348b94
 parsers/http/parser/src/grammar.rs 3 parser! 147525 bytes 31cb18058d474814
 parsers/json/parser/src/grammar.rs 0 lexer! 88192 bytes de655a150e4329bb
 parsers/json/parser/src/grammar.rs 1 grammar! 720005 bytes 2fe87de40302bb0e
-parsers/json/parser/src/jsonc.rs 0 lexer! 111498 bytes 1239242f8cbdd92a
+parsers/json/parser/src/jsonc.rs 0 lexer! 111498 bytes d53ece413b1a963a
 parsers/msgpack/parser/src/grammar.rs 0 parser! 1113012 bytes bc7b1d15bb855224
 parsers/protobuf/parser/src/grammar.rs 0 parser! 796422 bytes 50f1656e913b60c6
-parsers/protobuf/schema/src/syntax.rs 0 parser! 1591495 bytes aa65e8962c0b3b78
-parsers/toml/parser/src/grammar.rs 0 lexer! 643955 bytes b52ccfcd4698a3d4
+parsers/protobuf/schema/src/syntax.rs 0 parser! 1585552 bytes dea91e7f6db20518
+parsers/toml/parser/src/grammar.rs 0 lexer! 637987 bytes 0e31d14ccc49ed67
 parsers/toml/parser/src/grammar.rs 1 grammar! 1020291 bytes e8dfa60ad62f129d
-parsers/xml/parser/src/grammar.rs 0 lexer! 421747 bytes e35fc398b526cef3
+parsers/xml/parser/src/grammar.rs 0 lexer! 403593 bytes 3bfdaa2fbfe4a1e9
 parsers/xml/parser/src/grammar.rs 1 grammar! 821214 bytes 57b03478bb997326
