@@ -115,6 +115,8 @@ or a counted container still owed an item there, is `Overrun` at the
 token; a length that the input can't hold is the input's, `TruncatedBytes`
 at the opening; and a length that counts the bytes it is written in and
 says fewer, `u32le - 4` of three, is `TooShort`.
+A token ahead of a reader keeps its header's length in 16 bits; a longer
+header, a BSON name of 64 KiB, is `HeaderTooLong` there.
 
 ### The top form
 

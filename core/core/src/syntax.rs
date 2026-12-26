@@ -1,7 +1,7 @@
 //! How a grammar's refusal becomes an [`Error`]: what was expected, in
 //! the grammar's own words or as the lexer's bytes, and what was found.
 
-use crate::counted::CountedError;
+use crate::counted::{CountedError, HEADER_MOST};
 use crate::error::{Error, Expected, Found as Shown};
 use crate::lex::{self, LexError};
 use crate::modes::ModedLexError;
@@ -157,6 +157,7 @@ impl Lexing for CountedError {
             CountedError::Overrun { .. } => Error::syntax(at, "a value inside its container", "one past the container's end"),
             CountedError::TooShort { .. } => Error::syntax(at, "a length of its header's bytes at least", "a shorter one"),
             CountedError::TooDeep { limit, .. } => Error::limit(at, "nesting", limit),
+            CountedError::HeaderTooLong { .. } => Error::limit(at, "bytes in a token's header", HEADER_MOST),
             CountedError::TooLong => Error::limit(0, "bytes of input", u32::MAX as usize),
         }
     }

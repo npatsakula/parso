@@ -378,6 +378,8 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     let header = quote! {
         ::core::result::Result<(usize, #counted::Then, usize), #runtime::lex::LexError>
     };
+    // Whether a header can be past what a token keeps of its length.
+    let long = lexer.longest_header().is_none_or(|n| n > parso_core::counted::HEADER_MOST);
     let first = lexer.first_bytes().map(|first| {
         let rows = first.iter().map(|row| {
             let (kind, header, then) = (row.kind, row.header, then_tokens(row.then, &counted));
@@ -470,6 +472,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
 
                 impl #counted::Headers for Scanner {
                     const RICH: bool = #rich;
+                    const LONG: bool = #long;
 
                     fn end(&self) -> usize {
                         #end_kind

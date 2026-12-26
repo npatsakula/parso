@@ -376,3 +376,33 @@ fn reference_lexer() -> &'static parso_core::counted::CountedLexer {
     static LEXER: std::sync::LazyLock<parso_core::counted::CountedLexer> = std::sync::LazyLock::new(token::lexer);
     &LEXER
 }
+
+/// A document of one string element whose name is `n` bytes.
+fn named(n: usize) -> Vec<u8> {
+    let mut element = vec![0x02];
+    element.extend("a".repeat(n).as_bytes());
+    element.push(0);
+    element.extend(3u32.to_le_bytes());
+    element.extend(b"hi\0");
+    let mut doc = ((element.len() + 5) as u32).to_le_bytes().to_vec();
+    doc.extend(element);
+    doc.push(0);
+    doc
+}
+
+/// A name is the element's header: one of 250 bytes or more is read
+/// whole, not wrapped at a byte; past 65,535 the header is refused.
+#[test]
+fn long_names_are_read_whole() {
+    for n in [249, 250, 251, 600, 65_000] {
+        let doc = named(n);
+        let want = Value::Document(vec![(Cow::Owned("a".repeat(n)), Value::String(Cow::Borrowed("hi")))]);
+        assert_eq!(read::<Value>(&doc).expect("reads"), want, "{n}");
+        let map = read::<BTreeMap<String, String>>(&doc).expect("reads");
+        assert_eq!(map, BTreeMap::from([("a".repeat(n), "hi".to_string())]), "{n}");
+    }
+    let long = Value::Document(vec![(Cow::Owned("k".repeat(400)), Value::String(Cow::Borrowed("hello")))]);
+    assert_eq!(read::<Value>(&write(&long).expect("writes")).expect("reads"), long);
+    let error = read::<Value>(&named(70_000)).expect_err("a header past 16 bits");
+    assert!(matches!(error.kind(), parso_bson::ErrorKind::Limit { .. }), "{error}");
+}

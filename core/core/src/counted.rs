@@ -317,6 +317,10 @@ pub enum CountedError {
     TooShort { offset: usize },
     /// The container at `offset` is nested deeper than the limit.
     TooDeep { offset: usize, limit: usize },
+    /// The token at `offset` has a header longer than [`HEADER_MOST`]
+    /// bytes, more than a [`Token`] can say: a BSON name of 64 KiB.
+    /// [`Ahead`]'s; a cursor's spans say any length.
+    HeaderTooLong { offset: usize },
     /// The input is over four gigabytes, more than a span can say.
     TooLong,
 }
@@ -331,6 +335,7 @@ impl CountedError {
             | Self::StrayClose { offset }
             | Self::Overrun { offset }
             | Self::TooShort { offset }
+            | Self::HeaderTooLong { offset }
             | Self::TooDeep { offset, .. } => offset,
             Self::TooLong => 0,
         }
@@ -358,6 +363,7 @@ impl CountedError {
             Self::Overrun { .. } => "runs past the end of the container it is in".to_string(),
             Self::TooShort { .. } => "says a length less than the bytes that say it".to_string(),
             Self::TooDeep { .. } => "nested too deep".to_string(),
+            Self::HeaderTooLong { .. } => format!("a token's header is longer than {HEADER_MOST} bytes"),
             Self::TooLong => "the input is longer than four gigabytes".to_string(),
         }
     }
@@ -517,6 +523,12 @@ impl CountedLexer {
         max_depth: usize,
     ) -> Result<Vec<Spanned>, CountedError> {
         Cursor::new(self, input, max_depth).collect()
+    }
+
+    /// A bound on the length of a header, the top form's among them:
+    /// `None` where one may be any length, [`Re::longest`].
+    pub fn longest_header(&self) -> Option<usize> {
+        self.forms.iter().chain(&self.top).try_fold(0, |n, form| Some(n.max(form.header.longest()?)))
     }
 
     /// The headers as their IR, for [`CountedEngine`]. `None` if an
@@ -698,6 +710,7 @@ impl<const RICH: bool> Tabled<RICH> {
 
 impl<const RICH: bool> Headers for Tabled<RICH> {
     const RICH: bool = RICH;
+    const LONG: bool = false;
 
     fn end(&self) -> usize {
         self.end
@@ -786,6 +799,11 @@ pub trait Headers {
     /// `true` and has none is slower for nothing.
     const RICH: bool;
 
+    /// Whether a header can be longer than [`HEADER_MOST`], so that
+    /// [`Ahead`] checks each: `false` only where a table of one byte's
+    /// rows says every header's length.
+    const LONG: bool = true;
+
     /// The kind of the end token.
     fn end(&self) -> usize;
 
@@ -871,6 +889,9 @@ const UNCOUNTED: u64 = u64::MAX;
 /// The most a container that counts is owed: a count is refused past
 /// the bytes left. Above it a frame is one of no count.
 const COUNTED_MOST: u64 = u64::MAX >> 1;
+
+/// The longest header a token may have: what [`Token::header`] holds.
+pub const HEADER_MOST: usize = u16::MAX as usize;
 
 /// The tokens of an input, pulled. Holds the frames: for each open
 /// container the items it is still owed and where it opened.
@@ -1263,6 +1284,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
             return None;
         }
         let (kind, then, header) = self.headers.header(self.input, start).ok()?;
+
         let left = (self.input.len() - start - header) as u64;
         let mut len = header;
         let (mut counted, mut ends) = (0, 0);
@@ -1429,7 +1451,7 @@ pub struct Token {
     start: u32,
     len: u32,
     count: u32,
-    header: u8,
+    header: u16,
     /// The token's kind, one of the lexer's; [`TK_END`] for none.
     pub kind: u8,
 }
@@ -1507,16 +1529,27 @@ impl<'i, H: Headers> Ahead<'i, H> {
         }
     }
 
-    /// The cursor's last token as it is kept here.
+    /// The cursor's last token, kept ahead: a header past what a token
+    /// holds is the lexer's failure there.
     #[inline(always)]
-    fn lexed(&self, span: Spanned) -> Token {
+    fn lexed(&mut self, span: Spanned) -> Token {
+        if H::LONG && self.cursor.header() > HEADER_MOST {
+            return self.too_long(span.start);
+        }
         Token {
             start: span.start as u32,
             len: span.len as u32,
             count: self.cursor.counted() as u32,
-            header: self.cursor.header() as u8,
+            header: self.cursor.header() as u16,
             kind: span.kind as u8,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn too_long(&mut self, start: usize) -> Token {
+        self.failed = Some(CountedError::HeaderTooLong { offset: start });
+        Token::none(start)
     }
 
     /// What [`Lookahead::bump`] calls for the tokens

@@ -237,6 +237,19 @@ impl<T: Clone + Ord> Re<T> {
         }
     }
 
+    /// A bound on the length of the strings matched, `None` where it
+    /// may be unbounded: a star, or a complement, taken as unbounded.
+    pub fn longest(&self) -> Option<usize> {
+        match self {
+            Re::Empty | Re::Eps => Some(0),
+            Re::Sym(_) | Re::Any | Re::Set(_) | Re::SetNot(_) => Some(1),
+            Re::Concat(parts) => parts.iter().try_fold(0usize, |n, part| n.checked_add(part.longest()?)),
+            Re::Union(parts) => parts.iter().try_fold(0, |n, part| Some(n.max(part.longest()?))),
+            Re::Inter(parts) => parts.iter().filter_map(Re::longest).min(),
+            Re::Complement(_) | Re::Star(_) => None,
+        }
+    }
+
     /// Brzozowski derivative with respect to `c`:
     /// the language of `derive(r, c)` is `{ w | c·w ∈ L(r) }`.
     pub fn derive(&self, c: &T) -> Self {
