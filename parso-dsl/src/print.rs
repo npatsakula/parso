@@ -112,6 +112,13 @@ fn text_statements(lexer: &crate::lexer::Lexer, out: &mut String) {
     for token in &lexer.tokens {
         text_token(token, INDENT, out);
     }
+    for comment in &lexer.comments {
+        write!(out, "{INDENT}comment {:?}", comment.open).unwrap();
+        if let Some(close) = &comment.close {
+            write!(out, " {close:?}").unwrap();
+        }
+        out.push_str(";\n");
+    }
     for mode in &lexer.modes {
         writeln!(out, "{INDENT}mode {} {{", mode.name).unwrap();
         let inner = format!("{INDENT}{INDENT}");

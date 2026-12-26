@@ -85,6 +85,85 @@ pub struct Lexer {
     /// `keywords;`: a token that is one piece of text is taken out of
     /// every other token of its mode that matches it.
     pub keywords: bool,
+    /// `comment …;`, in the order written: tokens of the top level after
+    /// its own, and a mode after the others.
+    pub comments: Vec<Comment>,
+}
+
+/// `comment "#";` or `comment "/*" "*/";`: text no rule sees, said by
+/// how it opens and, for a block, how it closes.
+///
+/// A line comment is what the long form is: a token of the opening that
+/// pushes the mode `comment`, where `CommentText = [^'\n']+;` and
+/// `CommentEnd = '\n' => pop;` take the rest of the line, every line
+/// comment of the lexer sharing the mode. A block comment is one token:
+/// the opening, text with no closing in it, the closing; one inside
+/// another is not nested. The first comment's token is `Comment`, the
+/// next `Comment1`, and so on. `parser!` ignores them all.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comment {
+    pub pos: Pos,
+    pub open: String,
+    /// `None` for a comment to the end of its line.
+    pub close: Option<String>,
+}
+
+/// The mode every line comment's opening pushes.
+pub const COMMENT_MODE: &str = "comment";
+/// The tokens of the mode [`COMMENT_MODE`]: the line's text, and its end.
+pub const COMMENT_TEXT: &str = "CommentText";
+pub const COMMENT_END: &str = "CommentEnd";
+
+impl Comment {
+    /// The name of the token of the `n`th comment's opening, or of the
+    /// whole of it for a block.
+    pub fn token(n: usize) -> String {
+        match n {
+            0 => "Comment".to_string(),
+            n => format!("Comment{n}"),
+        }
+    }
+
+    /// The tokens `comments` make, in the order their kinds are: each
+    /// opening, then the line comments' mode's two where there is one.
+    pub fn tokens(comments: &[Comment]) -> Vec<(String, Pos)> {
+        let mut out: Vec<(String, Pos)> = comments.iter().enumerate().map(|(n, c)| (Comment::token(n), c.pos)).collect();
+        if let Some(line) = comments.iter().find(|c| c.close.is_none()) {
+            out.push((COMMENT_TEXT.to_string(), line.pos));
+            out.push((COMMENT_END.to_string(), line.pos));
+        }
+        out
+    }
+
+    /// The `n`th comment's token of the top level.
+    fn opening(&self, n: usize) -> Result<Token, Error> {
+        let at = |kind| Expr { pos: self.pos, kind };
+        if self.open.is_empty() || self.close.as_ref().is_some_and(String::is_empty) {
+            return Err(Error::new(self.pos, "a comment opens with some text, and a block comment closes with some"));
+        }
+        let (expr, then) = match &self.close {
+            None => (at(ExprKind::Str(self.open.clone())), Then::Push(COMMENT_MODE.to_string(), self.pos)),
+            Some(close) => {
+                // Any text with no closing in it, between the two.
+                let any = at(ExprKind::Alt(vec![at(ExprKind::Class(vec![('\0', '\0')], true)), at(ExprKind::Sym('\0'))]));
+                let anything = at(ExprKind::Star(Box::new(any)));
+                let closing = at(ExprKind::Str(close.clone()));
+                let containing = at(ExprKind::Concat(vec![anything.clone(), closing.clone(), anything.clone()]));
+                let body = at(ExprKind::Diff(vec![anything, containing]));
+                (at(ExprKind::Concat(vec![at(ExprKind::Str(self.open.clone())), body, closing])), Then::Stay)
+            }
+        };
+        Ok(Token { name: Comment::token(n), pos: self.pos, expr, then })
+    }
+
+    /// The mode a line comment pushes, the rest of the line in it.
+    fn mode(pos: Pos) -> Mode {
+        let at = |kind| Expr { pos, kind };
+        let line = at(ExprKind::Plus(Box::new(at(ExprKind::Class(vec![('\n', '\n')], true)))));
+        let text = Token { name: COMMENT_TEXT.to_string(), pos, expr: line, then: Then::Stay };
+        let end = Token { name: COMMENT_END.to_string(), pos, expr: at(ExprKind::Sym('\n')), then: Then::Pop };
+        Mode { name: COMMENT_MODE.to_string(), pos, ws: None, tokens: vec![text, end] }
+    }
 }
 
 /// What is said of a name no `let` gave.
@@ -267,13 +346,34 @@ impl Lexer {
             }
             Ok(out)
         };
+        // A comment is the tokens and the mode its long form is, whose
+        // names no token and no mode of the lexer may have.
+        let made = Comment::tokens(&self.comments);
+        for token in self.tokens.iter().chain(self.modes.iter().flat_map(|mode| &mode.tokens)) {
+            if made.iter().any(|(name, _)| *name == token.name) {
+                return Err(Error::new(token.pos, format!("`{}` is a comment's token: name this one otherwise", token.name)));
+            }
+        }
+        if self.comments.iter().any(|c| c.close.is_none())
+            && let Some(mode) = self.modes.iter().find(|mode| mode.name == COMMENT_MODE)
+        {
+            return Err(Error::new(mode.pos, format!("`{COMMENT_MODE}` is the mode of a line comment: name this one otherwise")));
+        }
+        let mut main = self.tokens.clone();
+        for (n, comment) in self.comments.iter().enumerate() {
+            main.push(comment.opening(n)?);
+        }
+        let mut written = self.modes.clone();
+        if let Some(line) = self.comments.iter().find(|c| c.close.is_none()) {
+            written.push(Comment::mode(line.pos));
+        }
         let mut modes = vec![LoweredMode {
             name: "main".to_string(),
             pos: self.pos,
             ws: Some(self.ws.resolved(&lets)?),
-            tokens: tokens(&self.tokens)?,
+            tokens: tokens(&main)?,
         }];
-        for mode in &self.modes {
+        for mode in &written {
             let ws = mode.ws.as_ref().map(|ws| ws.resolved(&lets)).transpose()?;
             modes.push(LoweredMode { name: mode.name.clone(), pos: mode.pos, ws, tokens: tokens(&mode.tokens)? });
         }

@@ -85,6 +85,17 @@ A line comment is a mode, `Hash = '#' => push comment;` with `Words =
 followed by the separator is a longer token of the same kind, which the
 fifth check refuses.
 
+`comment "#";` says all of that in one line, and `comment "/*" "*/";` a
+block comment: the opening, text with no closing in it, the closing, one
+token, not nested. They lower to what the long form is, the first
+comment's token `Comment`, the next `Comment1` and so on, every line
+comment's opening pushing the one mode `comment` of `CommentText =
+[^'\n']+;` and `CommentEnd = '\n' => pop;`, and `parser!` ignores each of
+them. `lexer!` takes the line too, its tokens being there for whoever
+reads them; `parso::dsl::print` says it back as it was written. A comment
+that nests is still the long form, a mode that pushes itself
+(tests/modes.rs).
+
 ## Nesting
 
 `nesting 2048;` is how deep the tree may be. The fold counts each value's

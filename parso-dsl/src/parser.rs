@@ -8,7 +8,7 @@
 
 use crate::bytes::{Action, Bytes};
 use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Terminal};
-use crate::lexer::{Expr, ExprKind, Let, Mode, Then, Token};
+use crate::lexer::{Comment, Expr, ExprKind, Let, Mode, Then, Token};
 use crate::{Error, Pos};
 
 /// The tokens of a parser: a lexer over text or over bytes.
@@ -38,6 +38,8 @@ pub struct Extension {
     /// is a new mode.
     pub modes: Vec<Mode>,
     pub keywords: bool,
+    /// Comments after the parser's own.
+    pub comments: Vec<Comment>,
     /// The rules, labels and `ignore`s. A rule the parser has gets the
     /// productions, and a tier of it, said by its name, those of the
     /// tier; another is a new rule.
@@ -54,7 +56,7 @@ impl Parser {
     /// it.
     pub fn extended(&self, more: &Extension) -> Result<Parser, Error> {
         let mut tokens = self.tokens.clone();
-        let adds_tokens = !more.lets.is_empty() || !more.tokens.is_empty() || !more.modes.is_empty() || more.keywords;
+        let adds_tokens = !more.lets.is_empty() || !more.tokens.is_empty() || !more.modes.is_empty() || more.keywords || !more.comments.is_empty();
         match &mut tokens {
             Tokens::Bytes(_) if adds_tokens => {
                 return Err(Error::new(more.pos, "a lexer over bytes is not extended: an extension of one is rules alone"));
@@ -86,6 +88,7 @@ impl Parser {
                     }
                 }
                 lexer.keywords |= more.keywords;
+                lexer.comments.extend(more.comments.iter().cloned());
             }
         }
         let mut grammar = self.grammar.clone();
@@ -290,10 +293,12 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
         Tokens::Text(lexer) => {
             let modes = lexer.modes.iter().flat_map(|mode| &mode.tokens);
             let declared = lexer.tokens.iter().chain(modes.clone()).filter_map(literal).collect();
-            let taken = lexer.tokens.iter().map(|token| token.name.clone()).collect();
+            let made = Comment::tokens(&lexer.comments).into_iter().map(|(name, _)| name);
+            let taken = lexer.tokens.iter().map(|token| token.name.clone()).chain(made).collect();
             // A lexer with modes has no cursor that pulls: its tokens
             // come whole, and so does the tree.
-            let moded = !lexer.modes.is_empty() || lexer.tokens.iter().any(|token| token.then != Then::Stay);
+            let moded = !lexer.modes.is_empty() || lexer.tokens.iter().any(|token| token.then != Then::Stay)
+                || lexer.comments.iter().any(|comment| comment.close.is_none());
             (declared, taken, moded)
         }
         Tokens::Bytes(lexer) => {
@@ -364,6 +369,11 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
             Tokens::Bytes(crate::bytes::Lexer { name: TOKENS.to_string(), ..lexer.clone() })
         }
     };
+    // What a comment makes no rule sees.
+    let mut ignores = source.ignores.clone();
+    if let Tokens::Text(lexer) = &parser.tokens {
+        ignores.extend(Comment::tokens(&lexer.comments).into_iter().map(|(name, pos)| Named { name, pos }));
+    }
     let grammar = Grammar {
         name: GRAMMAR.to_string(),
         tokens: Some("token".to_string()),
@@ -376,6 +386,7 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
         labels,
         token_labels: source.token_labels.iter().filter(|(token, _)| !is_lit(token)).cloned().collect(),
         rules,
+        ignores,
         ..source.clone()
     };
     let spelling = lits.iter().map(|l| (l.ch, shown(&l.text))).collect();

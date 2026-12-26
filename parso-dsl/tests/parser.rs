@@ -33,6 +33,7 @@ fn parser(tokens: Vec<Token>, alts: Vec<(Vec<Item>, &str)>) -> Parser {
             tokens,
             modes: Vec::new(),
             keywords: false,
+            comments: Vec::new(),
         }),
         grammar: Grammar {
             name: "calc".to_string(),

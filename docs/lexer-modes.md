@@ -41,6 +41,11 @@ parso::lexer! {
 A lexer with no `mode` and no `=>` takes the plain path, and its expansion
 does not change.
 
+`comment "#";` is a line comment in these terms: a token `Comment = "#" =>
+push comment;` and the raw mode `comment { CommentText = [^'\n']+;
+CommentEnd = '\n' => pop; }`, which makes the lexer moded. `comment "/*"
+"*/";` is one token of `main` and no mode (docs/languages.md).
+
 ### Parts with a name
 
 `let name = expr;` names a piece of a token and is no token itself. A later

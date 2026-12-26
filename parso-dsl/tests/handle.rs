@@ -38,6 +38,33 @@ fn a_parser_of_text_lexes() {
     assert_eq!(handle.lex_bytes(b"a + \xFF").unwrap_err().offset().unwrap(), 4);
 }
 
+/// `comment "#";` and `comment "/*" "*/";` while a program runs: the
+/// tokens and the mode the long form is, none of them seen by a rule,
+/// an input ending in a line comment whole; and the shorthand printed
+/// back as itself.
+#[test]
+fn a_comment_is_ignored() {
+    let src = r##"conf {
+    ws = [' ' '\n'];
+    Num = ['0'..='9']+;
+    comment "#";
+    comment "/*" "*/";
+    start list;
+    rule list { = "none", list Num = "more" }
+}"##;
+    let parser = text::parser(src).unwrap();
+    let printed = parso_dsl::print::parser(&parser);
+    assert!(printed.contains("    comment \"#\";\n    comment \"/*\" \"*/\";\n"), "{printed}");
+    assert_eq!(parso_dsl::print::parser(&text::parser(&printed).unwrap()), printed);
+    let handle = Handle::build(&parser).unwrap();
+    assert!(handle.kinds().ends_with(&["Comment", "Comment1", "CommentText", "CommentEnd"].map(String::from)), "{:?}", handle.kinds());
+    let input = "1 # one\n/* two */ 2 # three";
+    let scan = handle.lex(input).unwrap();
+    let texts: Vec<&str> = scan.spans.iter().map(|(start, end)| &input[*start as usize..*end as usize]).collect();
+    assert_eq!(texts, ["1", "2"]);
+    assert!(handle.lex("1 /* two").is_err());
+}
+
 /// What a handle is refused for before it lexes anything.
 #[test]
 fn a_description_is_refused() {

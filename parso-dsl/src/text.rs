@@ -91,12 +91,12 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
         if let (true, Some(first)) = (is_bytes, tokens.first()) {
             return Err(Error::new(first.at, "a lexer over bytes is not extended: an extension of one is rules alone"));
         }
-        let (lets, ws, tokens, modes, keywords) = tree::read(tokens, close, lexer_parts)?;
+        let (lets, ws, tokens, modes, keywords, comments) = tree::read(tokens, close, lexer_parts)?;
         if let Some(ws) = ws {
             return Err(Error::new(ws.pos, "an extension says no `ws`: it is the parser's"));
         }
         let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, true, true))?;
-        Ok(Extension { pos: name_at, lets, tokens, modes, keywords, grammar })
+        Ok(Extension { pos: name_at, lets, tokens, modes, keywords, comments, grammar })
     })
 }
 
@@ -183,16 +183,17 @@ struct LexerReader {
 }
 
 fn lexer_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<lexer::Lexer, Error> {
-    let (lets, ws, tokens, modes, keywords) = lexer_parts(content)?;
+    let (lets, ws, tokens, modes, keywords, comments) = lexer_parts(content)?;
     let Some(ws) = ws else {
         return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
     };
-    Ok(lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords })
+    Ok(lexer::Lexer { name, pos: at, lets, ws, tokens, modes, keywords, comments })
 }
 
 /// The statements of a lexer: its `let`s, `ws` if it is said, the
-/// tokens of the top level, the modes, and whether `keywords` is said.
-type LexerParts = (Vec<lexer::Let>, Option<Expr>, Vec<lexer::Token>, Vec<lexer::Mode>, bool);
+/// tokens of the top level, the modes, whether `keywords` is said, and
+/// the comments.
+type LexerParts = (Vec<lexer::Let>, Option<Expr>, Vec<lexer::Token>, Vec<lexer::Mode>, bool, Vec<lexer::Comment>);
 
 fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
     let mut cx = LexerReader { lets: Vec::new() };
@@ -200,6 +201,7 @@ fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
     let mut tokens: Vec<lexer::Token> = Vec::new();
     let mut modes = Vec::new();
     let mut keywords = false;
+    let mut comments = Vec::new();
     while !content.is_empty() {
         if cx.named(content)? {
             continue;
@@ -208,6 +210,17 @@ fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
         if ident == "keywords" && content.peek(";") {
             content.punct(";")?;
             keywords = true;
+            continue;
+        }
+        // `comment "#";`, `comment "/*" "*/";`
+        if ident == "comment" && content.peek_str() {
+            let (open, _) = content.string()?;
+            let close = match content.peek_str() {
+                true => Some(content.string()?.0),
+                false => None,
+            };
+            content.punct(";")?;
+            comments.push(lexer::Comment { pos: ident_at, open, close });
             continue;
         }
         if ident == "mode" && content.name(0).is_some() {
@@ -230,7 +243,7 @@ fn lexer_parts(content: &mut Cursor<'_>) -> Result<LexerParts, Error> {
             tokens.push(lexer::Token { name: ident, pos: ident_at, expr, then });
         }
     }
-    Ok((cx.lets, ws, tokens, modes, keywords))
+    Ok((cx.lets, ws, tokens, modes, keywords, comments))
 }
 
 impl LexerReader {

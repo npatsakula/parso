@@ -25,6 +25,7 @@ fn lexer(tokens: Vec<Token>) -> Lexer {
         tokens,
         modes: Vec::new(),
         keywords: false,
+        comments: Vec::new(),
     }
 }
 

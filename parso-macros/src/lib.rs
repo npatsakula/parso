@@ -376,6 +376,7 @@ impl LexerSource {
         let mut tokens: Vec<parso_dsl::lexer::Token> = Vec::new();
         let mut modes = Vec::new();
         let mut keywords = false;
+        let mut comments = Vec::new();
         while !content.is_empty() {
             if cx.named(&content)? {
                 continue;
@@ -384,6 +385,18 @@ impl LexerSource {
             if ident == "keywords" && content.peek(Token![;]) {
                 content.parse::<Token![;]>()?;
                 keywords = true;
+                continue;
+            }
+            // `comment "#";`, `comment "/*" "*/";`
+            if ident == "comment" && content.peek(syn::LitStr) {
+                let open: syn::LitStr = content.parse()?;
+                let close = match content.peek(syn::LitStr) {
+                    true => Some(content.parse::<syn::LitStr>()?.value()),
+                    false => None,
+                };
+                content.parse::<Token![;]>()?;
+                let pos = cx.spans.at(ident.span());
+                comments.push(parso_dsl::lexer::Comment { pos, open: open.value(), close });
                 continue;
             }
             if ident == "mode" && content.peek(Ident) {
@@ -415,7 +428,7 @@ impl LexerSource {
         };
         let LexerParser { mut spans, lets } = cx;
         let model =
-            parso_dsl::lexer::Lexer { name: name.to_string(), pos: spans.at(name.span()), lets, ws, tokens, modes, keywords };
+            parso_dsl::lexer::Lexer { name: name.to_string(), pos: spans.at(name.span()), lets, ws, tokens, modes, keywords, comments };
         Ok(LexerSource { overrides, vis, name, model, spans })
     }
 }
@@ -2531,10 +2544,13 @@ fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
     grammar.terminals = split.terminals.iter().map(|t| (t.exact, grammar.spans.ident(&t.token.name, t.token.pos))).collect();
     grammar.labels = split.labels.clone();
     grammar.token_labels = split.token_labels.clone();
+    // A comment's tokens, which `split` ignores beside those written.
+    grammar.ignores = split.ignores.iter().map(|named| grammar.spans.ident(&named.name, named.pos)).collect();
     grammar.spelling = spelling;
     grammar.known = Some(match &tokens {
         Tokens::Text(lexer) => {
-            lexer.tokens.iter().chain(lexer.modes.iter().flat_map(|mode| &mode.tokens)).map(|token| token.name.clone()).collect()
+            let made = parso_dsl::lexer::Comment::tokens(&lexer.comments).into_iter().map(|(name, _)| name);
+            lexer.tokens.iter().chain(lexer.modes.iter().flat_map(|mode| &mode.tokens)).map(|token| token.name.clone()).chain(made).collect()
         }
         Tokens::Bytes(lexer) => lexer.tokens.iter().map(|token| token.name.clone()).chain(lexer.end.iter().map(|end| end.name.clone())).collect(),
     });
@@ -4452,7 +4468,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 82, "the 86 expansions less the four with `#[plan]`");
+        assert_eq!(seen, 85, "the 89 expansions less the four with `#[plan]`");
     }
 
     /// `text` read by `parso_dsl::text`, as the macro of `name` would be given it.
@@ -4523,7 +4539,7 @@ mod expansion_digests {
     #[test]
     fn text_is_read_as_the_macros_read_it() {
         let all = written();
-        assert_eq!(all.len(), 82);
+        assert_eq!(all.len(), 85);
         for (name, raw, file) in &all {
             assert!(agree(name, raw, file), "{file}: refused");
             let printed = printed(&loaded(name, raw).unwrap());

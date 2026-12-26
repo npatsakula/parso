@@ -474,7 +474,8 @@ on damage the same value or the same refusal, with no exceptions.
 one `parser!` with modes: write the operators as tiers in one rule
 (`left { … }`, `right { … }`, `none { … }`, loosest first, atoms last) and
 never as a rule a level; write keywords as the words they are; make
-comments tokens and `ignore` them; say `nesting N;`. Port a flex lexer rule
+comments `comment "#";` / `comment "/*" "*/";` (the long form,
+tokens in a mode and `ignore`, for one that nests); say `nesting N;`. Port a flex lexer rule
 by rule, an order among rules being a subtraction. Keep escapes and
 dollars out of a string's text token. Hold it to an existing parser over a
 real corpus and over damaged files (lab bin `nix`), and read every verdict

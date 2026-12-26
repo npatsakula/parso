@@ -38,8 +38,13 @@ fn module_of(name: &Ident) -> Ident {
 fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
     let tokens: Vec<TokenTree> = body.into_iter().collect();
     let (mut i, mut at_start) = (0, true);
+    // `comment "…";` and `comment "…" "…";`: whether each is a line's.
+    let mut comments: Vec<(Span, bool)> = Vec::new();
     while i < tokens.len() {
         match (&tokens[i], tokens.get(i + 1), tokens.get(i + 2)) {
+            (TokenTree::Ident(kw), Some(TokenTree::Literal(_)), Some(after)) if at_start && kw == "comment" => {
+                comments.push((kw.span(), matches!(after, TokenTree::Punct(p) if p.as_char() == ';')));
+            }
             (TokenTree::Ident(kw), Some(TokenTree::Ident(_)), Some(TokenTree::Group(g))) if at_start && kw == "mode" => {
                 token_names(g.stream(), out);
                 i += 3;
@@ -62,6 +67,16 @@ fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
         }
         at_start = matches!(&tokens[i], TokenTree::Punct(p) if p.as_char() == ';');
         i += 1;
+    }
+    let made: Vec<parso_dsl::lexer::Comment> = comments
+        .iter()
+        .map(|(_, line)| parso_dsl::lexer::Comment { pos: parso_dsl::Pos(0), open: "#".to_string(), close: (!line).then(String::new) })
+        .collect();
+    for (n, (name, _)) in parso_dsl::lexer::Comment::tokens(&made).into_iter().enumerate() {
+        let span = comments.get(n).or(comments.first()).map_or(Span::call_site(), |(span, _)| *span);
+        if !out.iter().any(|known| *known == name) {
+            out.push(Ident::new(&name, span));
+        }
     }
 }
 

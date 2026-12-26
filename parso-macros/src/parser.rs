@@ -186,6 +186,13 @@ pub(crate) fn halves(input: TokenStream2) -> syn::Result<Halves> {
 
 pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     let Halves { vis, name, bytes, lexer, mut grammar, rules, declared } = halves(input)?;
+    // `comment …;`: the tokens it makes no rule sees.
+    let (comments, comment_at) = comments_of(&lexer);
+    let made_by_comments: Vec<String> = parso_dsl::lexer::Comment::tokens(&comments).into_iter().map(|(name, _)| name).collect();
+    if let (false, Some(at)) = (made_by_comments.is_empty(), comment_at) {
+        let names = made_by_comments.iter().map(|name| Ident::new(name, at));
+        grammar.push(quote_spanned! { at => ignore #(#names),*; }.into_iter().collect());
+    }
     // The rules, with each piece of text and each name of a declared one
     // turned into the exact terminal it stands for.
     let mut lits: Vec<Lit> = Vec::new();
@@ -196,6 +203,7 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
             _ => None,
         })
         .chain(declared.iter().map(|(token, _)| token.to_string()))
+        .chain(made_by_comments.iter().cloned())
         .collect();
     let mut cx = Rewrite { lits: &mut lits, declared: &declared, taken: &taken };
     let rules: Vec<TokenStream2> = rules
@@ -238,7 +246,8 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     });
     // A lexer with modes has no cursor that pulls: its tokens come
     // whole, and so does the tree.
-    let moded = lexer.iter().any(|s: &Vec<TokenTree>| {
+    let line_comment = comments.iter().any(|comment| comment.close.is_none());
+    let moded = line_comment || lexer.iter().any(|s: &Vec<TokenTree>| {
         matches!(s.first(), Some(TokenTree::Ident(kw)) if kw == "mode")
             || s.windows(2).any(|w| matches!(w, [TokenTree::Punct(a), TokenTree::Punct(b)] if a.as_char() == '=' && b.as_char() == '>'))
     });
@@ -273,6 +282,26 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
             }
         },
     })
+}
+
+/// The `comment "…";` and `comment "…" "…";` statements of a lexer, and
+/// where the first is.
+fn comments_of(lexer: &[Vec<TokenTree>]) -> (Vec<parso_dsl::lexer::Comment>, Option<Span>) {
+    let (mut comments, mut at) = (Vec::new(), None);
+    for s in lexer {
+        let (open, close) = match s.as_slice() {
+            [TokenTree::Ident(kw), open, TokenTree::Punct(_)] if kw == "comment" => (open, None),
+            [TokenTree::Ident(kw), open, close, TokenTree::Punct(_)] if kw == "comment" => (open, Some(close)),
+            _ => continue,
+        };
+        let (Some(open), close) = (text_of(open), close.map(text_of)) else { continue };
+        if close.as_ref().is_some_and(Option::is_none) {
+            continue;
+        }
+        at = at.or(Some(s[0].span()));
+        comments.push(parso_dsl::lexer::Comment { pos: parso_dsl::Pos(0), open, close: close.flatten() });
+    }
+    (comments, at)
 }
 
 /// `Name = "text";` or `Name = "text" => push mode;`: a token that is
