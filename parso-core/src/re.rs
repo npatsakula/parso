@@ -346,8 +346,30 @@ impl<T: Clone + Ord> Re<T> {
     }
 
     /// Is the language of this expression empty? (`L(self) = ∅`.)
+    ///
+    /// [`Re::equivalent_over`] with `∅`, over the derivatives of `self`
+    /// alone: a nullable one is a word of the language.
     pub(crate) fn denotes_empty_language_over(&self, fresh: Option<&T>) -> bool {
-        self.equivalent_over(&Re::Empty, fresh)
+        let mut candidates: BTreeSet<T> = leaves(self);
+        candidates.extend(fresh.cloned());
+        let mut seen: BTreeSet<Re<T>> = BTreeSet::new();
+        let mut queue: VecDeque<Re<T>> = VecDeque::from([self.clone()]);
+        while let Some(a) = queue.pop_front() {
+            if a.nullable() {
+                return false;
+            }
+            if a == Re::Empty || seen.contains(&a) {
+                continue;
+            }
+            for c in &candidates {
+                let next = a.derive(c);
+                if !seen.contains(&next) {
+                    queue.push_back(next);
+                }
+            }
+            seen.insert(a);
+        }
+        true
     }
 
     /// The set of symbols occurring in this expression. Derivatives never
@@ -614,6 +636,78 @@ impl<T: Clone + Ord> Dfa<T> {
         self.accepting[state as usize]
     }
 
+}
+
+/// A token's language as an automaton, made once for the construction
+/// checks that ask a question of it beside every other token: its
+/// states, and which of them lead to an accepting one.
+pub(crate) struct Lang<T> {
+    dfa: Dfa<T>,
+    live: Vec<bool>,
+}
+
+impl<T: Probe> Lang<T> {
+    /// `None` past [`DFA_STATE_LIMIT`], the checks asked of the
+    /// expression itself.
+    pub(crate) fn of(re: &Re<T>) -> Option<Lang<T>> {
+        let dfa = re.compile_dfa().ok()?;
+        let (n, classes) = (dfa.state_count(), dfa.n_classes);
+        let mut live = dfa.accepting.clone();
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for s in 0..n {
+                if !live[s] && dfa.transitions[s * classes..(s + 1) * classes].iter().any(|to| live[*to as usize]) {
+                    (live[s], grew) = (true, true);
+                }
+            }
+        }
+        Some(Lang { dfa, live })
+    }
+
+    pub(crate) fn accepts(&self, state: u32) -> bool {
+        self.dfa.is_accepting(state)
+    }
+
+    /// Whether a word is accepted from `state` past `t`.
+    pub(crate) fn lives_past(&self, state: u32, t: &T) -> bool {
+        self.live[self.dfa.step_sym(state, t) as usize]
+    }
+
+    /// Whether a word of one symbol or more is accepted from `state`.
+    pub(crate) fn goes_on(&self, state: u32) -> bool {
+        let wide = self.dfa.n_classes;
+        self.dfa.transitions[state as usize * wide..(state as usize + 1) * wide].iter().any(|to| self.live[*to as usize])
+    }
+
+    /// Whether one string read by both from their starts leads to a pair
+    /// of states `hit` is true of: the product of the two, its pairs
+    /// that lead nowhere left out.
+    pub(crate) fn meets(&self, other: &Lang<T>, hit: impl Fn(u32, u32) -> bool) -> bool {
+        let mut alphabet: BTreeSet<T> = self.dfa.class_of_leaf.iter().chain(&other.dfa.class_of_leaf).map(|(t, _)| t.clone()).collect();
+        if let Some(fresh) = T::fresh_not_in(&alphabet) {
+            alphabet.insert(fresh);
+        }
+        let mut columns: Vec<(u32, u32)> = alphabet.iter().filter_map(|t| Some((self.dfa.class_of(t)?, other.dfa.class_of(t)?))).collect();
+        columns.sort_unstable();
+        columns.dedup();
+        let (wide, other_wide) = (self.dfa.n_classes, other.dfa.n_classes);
+        let start = (self.dfa.start, other.dfa.start);
+        let mut seen = std::collections::HashSet::from([start]);
+        let mut work = vec![start];
+        while let Some((a, b)) = work.pop() {
+            if hit(a, b) {
+                return true;
+            }
+            for &(x, y) in &columns {
+                let next = (self.dfa.transitions[a as usize * wide + x as usize], other.dfa.transitions[b as usize * other_wide + y as usize]);
+                if self.live[next.0 as usize] && other.live[next.1 as usize] && seen.insert(next) {
+                    work.push(next);
+                }
+            }
+        }
+        false
+    }
 }
 
 fn derive_concat<T: Clone + Ord>(parts: &[Re<T>], c: &T) -> Re<T> {

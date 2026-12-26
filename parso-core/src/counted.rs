@@ -38,7 +38,7 @@ use crate::read::Lookahead;
 use crate::source::{Kinds, TK_END};
 use crate::error::Error;
 use crate::syntax::Lexing;
-use crate::re::Probe;
+use crate::re::{Lang, Probe};
 use crate::re::Re;
 
 /// Where in a header a count is written.
@@ -376,18 +376,19 @@ pub struct CountedLexer {
     top: Option<Form>,
 }
 
-/// Whether a count's field can lie outside a string of `header`.
-fn outside(header: &Re<u8>, count: Count) -> bool {
+/// Whether a count's field can lie outside a string of `header`, its
+/// automaton `lang` where it has one.
+fn outside(header: &Re<u8>, lang: Option<&Lang<u8>>, count: Count) -> bool {
+    let meets = |other: Re<u8>| match (lang, Lang::of(&other)) {
+        (Some(x), Some(y)) => x.meets(&y, |p, q| x.accepts(p) && y.accepts(q)),
+        _ => !lang_empty(&header.clone().inter(other)),
+    };
     match count.from.written() {
         Written::Tag(_) => false,
         Written::Big(width) | Written::Little(width) => {
-            let shorter = Re::any().repeat(0, usize::from(width).saturating_sub(1));
-            !matches!(width, 1..=8) || !lang_empty(&header.clone().inter(shorter))
+            !matches!(width, 1..=8) || meets(Re::any().repeat(0, usize::from(width).saturating_sub(1)))
         }
-        Written::Varint => {
-            let unended = Re::any().star().concat(Re::set(0x80..=0xFF));
-            !lang_empty(&header.clone().inter(unended))
-        }
+        Written::Varint => meets(Re::any().star().concat(Re::set(0x80..=0xFF))),
     }
 }
 
@@ -399,6 +400,9 @@ impl CountedLexer {
     /// checking that the headers are a prefix code and every count
     /// lies in its header.
     pub fn new(kinds: usize, forms: Vec<Form>) -> Result<Self, CountedCtorError> {
+        // The headers as automata, made once for the checks of each and
+        // of every pair of them.
+        let langs: Vec<Option<Lang<u8>>> = forms.iter().map(|form| Lang::of(&form.header)).collect();
         for (i, form) in forms.iter().enumerate() {
             let closes = form.then == Then::CLOSE;
             if form.kind > kinds || closes != (form.kind == kinds) {
@@ -420,17 +424,26 @@ impl CountedLexer {
             if count.times == 0 {
                 return Err(CountedCtorError::ZeroTimes(i));
             }
-            if outside(&form.header, count) {
+            if outside(&form.header, langs[i].as_ref(), count) {
                 return Err(CountedCtorError::FieldOutsideHeader(i));
             }
         }
         for (i, a) in forms.iter().enumerate() {
             for (j, b) in forms.iter().enumerate() {
-                if i < j && !lang_empty(&a.header.clone().inter(b.header.clone())) {
+                let (overlap, extends) = match (&langs[i], &langs[j]) {
+                    (Some(x), Some(y)) => (
+                        i < j && x.meets(y, |p, q| x.accepts(p) && y.accepts(q)),
+                        x.meets(y, |p, q| x.accepts(p) && y.goes_on(q)),
+                    ),
+                    _ => (
+                        i < j && !lang_empty(&a.header.clone().inter(b.header.clone())),
+                        !lang_empty(&a.header.clone().concat(Re::any().plus()).inter(b.header.clone())),
+                    ),
+                };
+                if overlap {
                     return Err(CountedCtorError::Overlapping(i, j));
                 }
-                let longer = a.header.clone().concat(Re::any().plus());
-                if !lang_empty(&longer.inter(b.header.clone())) {
+                if extends {
                     return Err(CountedCtorError::NotPrefixFree(i, j));
                 }
             }
@@ -457,7 +470,7 @@ impl CountedLexer {
         if top.header.nullable() {
             return Err(CountedCtorError::Nullable(i));
         }
-        if outside(&top.header, count) {
+        if outside(&top.header, None, count) {
             return Err(CountedCtorError::FieldOutsideHeader(i));
         }
         let longer = top.header.clone().concat(Re::any().plus());

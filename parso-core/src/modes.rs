@@ -23,9 +23,9 @@ use std::fmt;
 use crate::bytes::compile_without_ws;
 use crate::lex::{
     Advance, ByteLexer, LexCtorError, LexError, Lexed, Lexer, Scanner, Spanned, advance,
-    disjoint, lang_empty,
+    begins_like, crosses, crosses_through, disjoint, lang_empty, langs,
 };
-use crate::re::{Probe, Re};
+use crate::re::{Lang, Probe, Re};
 
 /// What a token does to the mode stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,17 +247,19 @@ impl<T: Probe> ModedLexer<T> {
             mode_of,
             then,
         };
+        // Each mode's tokens as automata, made once for its pairs.
+        let langs: Vec<Vec<Option<Lang<T>>>> = lexer.modes.iter().map(|mode| langs(&mode.regexes)).collect();
         for m in 0..lexer.modes.len() {
-            lexer.check_mode(m).map_err(|error| ModedCtorError::Check { mode: m, error })?;
+            lexer.check_mode(m, &langs[m]).map_err(|error| ModedCtorError::Check { mode: m, error })?;
         }
         for m in 0..lexer.modes.len() {
-            lexer.check_adjacent(m).map_err(|error| ModedCtorError::Check { mode: m, error })?;
+            lexer.check_adjacent(m, &langs[m]).map_err(|error| ModedCtorError::Check { mode: m, error })?;
         }
         Ok(lexer)
     }
 
     /// Checks 1, 2, 3, 4 and 6 of [`Lexer::new`], with flat kinds.
-    fn check_mode(&self, m: usize) -> Result<(), LexCtorError> {
+    fn check_mode(&self, m: usize, langs: &[Option<Lang<T>>]) -> Result<(), LexCtorError> {
         let mode = &self.modes[m];
         let at = mode.first_kind;
         if mode.regexes.iter().any(Re::nullable) {
@@ -265,7 +267,7 @@ impl<T: Probe> ModedLexer<T> {
         }
         for i in 0..mode.regexes.len() {
             for j in i + 1..mode.regexes.len() {
-                if !disjoint(&mode.regexes[i], &mode.regexes[j]) {
+                if !disjoint(&mode.regexes[i], &mode.regexes[j], (&langs[i], &langs[j])) {
                     return Err(LexCtorError::OverlappingTokens(at + i, at + j));
                 }
             }
@@ -277,11 +279,7 @@ impl<T: Probe> ModedLexer<T> {
             return Err(LexCtorError::Nullable);
         }
         for (i, re) in mode.regexes.iter().enumerate() {
-            let overlap = re
-                .clone()
-                .concat(Re::everything())
-                .inter(mode.ws.clone().concat(Re::everything()));
-            if !lang_empty(&overlap) {
+            if begins_like(re, &mode.ws) {
                 return Err(LexCtorError::TokenWhitespaceOverlap(at + i));
             }
         }
@@ -302,7 +300,7 @@ impl<T: Probe> ModedLexer<T> {
     /// straight after `short`, or after a run of abutting tokens through
     /// raw modes ending in a token `e` whose successor has whitespace.
     /// With no raw modes this is exactly [`Lexer::new`]'s check 5.
-    fn check_adjacent(&self, m: usize) -> Result<(), LexCtorError> {
+    fn check_adjacent(&self, m: usize, langs: &[Option<Lang<T>>]) -> Result<(), LexCtorError> {
         let mode = &self.modes[m];
         for (i, short) in mode.regexes.iter().enumerate() {
             let short_kind = mode.first_kind + i;
@@ -322,25 +320,12 @@ impl<T: Probe> ModedLexer<T> {
                     mode.first_kind + j,
                 );
                 for &next in &direct {
-                    let sep = self.modes[next].sep.clone().expect("direct means ws");
-                    let crossing = short
-                        .clone()
-                        .concat(Re::Sym(sep))
-                        .concat(Re::everything())
-                        .inter(long.clone());
-                    if !lang_empty(&crossing) {
+                    if crosses(short, self.modes[next].sep.as_ref().expect("direct means ws"), long, (&langs[i], &langs[j])) {
                         return Err(conflict);
                     }
                 }
                 for (e, sep) in &exits {
-                    let crossing = short
-                        .clone()
-                        .concat(Re::everything())
-                        .concat(self.rules[*e].clone())
-                        .concat(Re::Sym(sep.clone()))
-                        .concat(Re::everything())
-                        .inter(long.clone());
-                    if !lang_empty(&crossing) {
+                    if crosses_through(short, &self.rules[*e], sep, long) {
                         return Err(conflict);
                     }
                 }

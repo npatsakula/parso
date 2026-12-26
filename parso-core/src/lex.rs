@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::re::Re;
+use crate::re::{Lang, Re};
 
 /// A token lexed from input: index of the regex that matched, and the
 /// matched symbols.
@@ -356,9 +356,10 @@ impl<T: Probe> Lexer<T> {
         }
 
         // 2. Token regexes are pairwise disjoint (unique longest match).
+        let langs = langs(regexes);
         for i in 0..regexes.len() {
             for j in i + 1..regexes.len() {
-                if !disjoint(&regexes[i], &regexes[j]) {
+                if !disjoint(&regexes[i], &regexes[j], (&langs[i], &langs[j])) {
                     return Err(LexCtorError::OverlappingTokens(i, j));
                 }
             }
@@ -366,9 +367,7 @@ impl<T: Probe> Lexer<T> {
 
         // 3. No token is prefix-compatible with whitespace.
         for (i, re) in regexes.iter().enumerate() {
-            let overlap =
-                re.clone().concat(Re::everything()).inter(ws.clone().concat(Re::everything()));
-            if !lang_empty(&overlap) {
+            if begins_like(re, ws) {
                 return Err(LexCtorError::TokenWhitespaceOverlap(i));
             }
         }
@@ -379,15 +378,9 @@ impl<T: Probe> Lexer<T> {
         }
 
         // 5. No `short`+separator+… can be extended into a `long` token.
-        let sep = Re::Sym(ws_out.clone());
         for (i, short) in regexes.iter().enumerate() {
             for (j, long) in regexes.iter().enumerate() {
-                let overlap = short
-                    .clone()
-                    .concat(sep.clone())
-                    .concat(Re::everything())
-                    .inter(long.clone());
-                if !lang_empty(&overlap) {
+                if crosses(short, ws_out, long, (&langs[i], &langs[j])) {
                     return Err(LexCtorError::AdjacentTokensConflict(i, j));
                 }
             }
@@ -566,12 +559,78 @@ pub(crate) fn lang_empty<T: Probe>(r: &Re<T>) -> bool {
     r.denotes_empty_language_over(fresh.as_ref())
 }
 
-/// Are `a` and `b` disjoint languages?
-pub(crate) fn disjoint<T: Probe>(a: &Re<T>, b: &Re<T>) -> bool {
+/// The one string `r` is, where it is one: a keyword's, a mark's.
+fn word<T: Clone>(r: &Re<T>) -> Option<Vec<T>> {
+    match r {
+        Re::Sym(c) => Some(vec![c.clone()]),
+        Re::Concat(parts) => parts.iter().map(|part| if let Re::Sym(c) = part { Some(c.clone()) } else { None }).collect(),
+        _ => None,
+    }
+}
+
+/// Each token's [`Lang`], where it has one: made once for the pairs.
+pub(crate) fn langs<T: Probe>(regexes: &[Re<T>]) -> Vec<Option<Lang<T>>> {
+    regexes.iter().map(|re| word(re).is_none().then(|| Lang::of(re)).flatten()).collect()
+}
+
+/// Are `a` and `b` disjoint languages? Of a word, whether the other
+/// does not match it; of two automata, whether their product reaches
+/// no pair of accepting states.
+pub(crate) fn disjoint<T: Probe>(a: &Re<T>, b: &Re<T>, langs: (&Option<Lang<T>>, &Option<Lang<T>>)) -> bool {
+    if let Some(w) = word(a) {
+        return !b.matches(w);
+    }
+    if let Some(w) = word(b) {
+        return !a.matches(w);
+    }
+    if let (Some(x), Some(y)) = langs {
+        return !x.meets(y, |p, q| x.accepts(p) && y.accepts(q));
+    }
     let mut used = a.leaves();
     used.extend(b.leaves());
     let fresh = T::fresh_not_in(&used);
     a.clone().inter(b.clone()).denotes_empty_language_over(fresh.as_ref())
+}
+
+/// Whether a token of `re` and one of `ws` may begin alike, one a prefix
+/// of the other: `re·Σ* ∩ ws·Σ* ≠ ∅` (check 3). Of a word, whether `ws`
+/// matches a prefix of it or goes on from it.
+pub(crate) fn begins_like<T: Probe>(re: &Re<T>, ws: &Re<T>) -> bool {
+    if let Some(w) = word(re) {
+        return (1..=w.len()).any(|k| ws.matches(w[..k].iter().cloned())) || !lang_empty(&w.iter().fold(ws.clone(), |d, c| d.derive(c)));
+    }
+    !lang_empty(&re.clone().concat(Re::everything()).inter(ws.clone().concat(Re::everything())))
+}
+
+/// Whether a token of `short`, the separator and more may be read as one
+/// of `long`: `short·sep·Σ* ∩ long ≠ ∅` (check 5). Of a word `long`,
+/// whether `short` matches it up to a separator in it; of a word
+/// `short`, whether `long` goes on past it and the separator.
+pub(crate) fn crosses<T: Probe>(short: &Re<T>, sep: &T, long: &Re<T>, langs: (&Option<Lang<T>>, &Option<Lang<T>>)) -> bool {
+    if let Some(l) = word(long) {
+        return l.iter().enumerate().any(|(k, c)| c == sep && short.matches(l[..k].iter().cloned()));
+    }
+    if let Some(s) = word(short) {
+        return !lang_empty(&s.iter().chain([sep]).fold(long.clone(), |d, c| d.derive(c)));
+    }
+    if let (Some(x), Some(y)) = langs {
+        return x.meets(y, |p, q| x.accepts(p) && y.lives_past(q, sep));
+    }
+    !lang_empty(&short.clone().concat(Re::Sym(sep.clone())).concat(Re::everything()).inter(long.clone()))
+}
+
+/// [`crosses`] through raw modes, a run of tokens ending in one of `end`
+/// before the separator: `short·Σ*·end·sep·Σ* ∩ long ≠ ∅`. Of a word
+/// `long`, whether it is split so.
+pub(crate) fn crosses_through<T: Probe>(short: &Re<T>, end: &Re<T>, sep: &T, long: &Re<T>) -> bool {
+    if let Some(l) = word(long) {
+        let upto = |to: usize| l[..to].iter().cloned();
+        return (0..l.len()).filter(|k| l[*k] == *sep).any(|k| {
+            (0..=k).any(|j| end.matches(l[j..k].iter().cloned()) && (0..=j).any(|i| short.matches(upto(i))))
+        });
+    }
+    let crossing = short.clone().concat(Re::everything()).concat(end.clone()).concat(Re::Sym(sep.clone())).concat(Re::everything());
+    !lang_empty(&crossing.inter(long.clone()))
 }
 
 /// Outcome of one [`Lexer::advance`] step.
