@@ -1,0 +1,63 @@
+[package]
+name = "parso-plan-lab"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The measuring ground for scan decisions: real corpora, token profiles, the
+# layout noise floor and PMU counters. Nothing depends on this crate, and the
+# `unsafe` that kperf needs stays here so the library crates keep
+# `forbid(unsafe_code)`.
+[dependencies]
+parso-json = { path = "../../parsers/json/parser" }
+parso-xml = { path = "../../parsers/xml/parser" }
+parso-msgpack = { path = "../../parsers/msgpack/parser" }
+# What MessagePack is held to and timed beside. The documents are the JSON
+# corpus transcoded in memory, so nothing new is fetched.
+rmp-serde = "1"
+rmpv = "1"
+parso-cbor = { path = "../../parsers/cbor/parser" }
+# The same for CBOR.
+ciborium = "0.2"
+parso-toml = { path = "../../parsers/toml/parser" }
+parso-nix = { path = "../../parsers/nix/parser" }
+rnix = "0.15"
+# The same for TOML, the documents that are a table written as it writes them.
+toml = "1"
+parso-bson = { path = "../../parsers/bson/parser" }
+# The same for BSON, the documents that are an object.
+bson = { version = "3", features = ["serde"] }
+parso-der = { path = "../../parsers/der/parser" }
+# The same for DER: the `der` crate for a tree, and its certificate type for a struct.
+der = { version = "0.8", features = ["derive", "alloc", "oid"] }
+x509-cert = "0.3"
+parso-protobuf = { path = "../../parsers/protobuf/parser" }
+# The same for the protobuf wire format: `prost`, by its derive.
+prost = "0.14"
+parso-http = { path = "../../parsers/http/parser" }
+# The same for an HTTP/1 head: `httparse`.
+httparse = "1.10"
+# For the lab's own `grammar!`, the one `tree` measures a generated tree with.
+parso-core = { path = "../../core/core" }
+parso-record = { path = "../../core/record" }
+# For `handle`: a parser built at run time, held to the one the macros emit.
+parso-dsl = { path = "../../core/dsl" }
+parso-jit-cranelift = { path = "../../core/jit-cranelift" }
+parso-macros = { path = "../../core/macros" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# `overlapped-lists`: children of one name with others between them, which an SVG is.
+quick-xml = { version = "0.37", features = ["serialize", "overlapped-lists"] }
+# Only for `numstr`: what a float conversion can cost, to hold `parse_f64` and
+# `str::parse` against. No library crate depends on either.
+# Only for `records`: what a record costs read by captures, by a combinator
+# library, two of them, and by `split_once` by hand, to hold
+# `parso_record` against.
+regex = "1"
+nom = "7"
+combine = "4"
+csv = "1"
+fast-float2 = "0.2.4"
+lexical-core = "1.0.6"
+

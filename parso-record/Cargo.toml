@@ -1,7 +1,0 @@
-[package]
-name = "parso-record"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
-parso-core = { path = "../parso-core", version = "0.1.0" }

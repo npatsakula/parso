@@ -1,0 +1,14 @@
+[package]
+name = "parso-json-derive"
+version = "0.1.0"
+edition = "2024"
+description = "The derives of parso-json, which re-exports them: ReadJson and WriteJson"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+parso-derive = { path = "../../../core/derive", version = "0.1.0" }
+syn = { version = "2", features = ["parsing"] }
+quote = "1"
+proc-macro2 = "1"

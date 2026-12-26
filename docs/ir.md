@@ -126,9 +126,9 @@ the interpreter, and `Handle::declined` says why, of the walk and of the scan.
 
 | | lexer | walk | where |
 |---|---|---|---|
-| emitted Rust | `parso-macros/src/ir_arms.rs` | `lr_arms.rs` | at compile time, every macro |
+| emitted Rust | `core/macros/src/ir_arms.rs` | `lr_arms.rs` | at compile time, every macro |
 | interpreter | `LexIr::lex_str`, `scan_step` | `ParseIr::walk`, `Interp` | everywhere, safe |
-| Cranelift | `parso-jit-cranelift/src/scan.rs` | `lib.rs` | aarch64 macOS, the one crate with `unsafe` |
+| Cranelift | `core/jit-cranelift/src/scan.rs` | `lib.rs` | aarch64 macOS, the one crate with `unsafe` |
 
 **Emitted.** A mode's automaton printed as Rust, a state a block: a
 state one other leads to inside that one's arm, a state several lead to
@@ -196,11 +196,11 @@ caller keeps the stack of modes by `then`. docs/streaming.md.
   and a census of the printed states (`scanner:`, `headers:`).
   `PARSO_DUMP=explain` prints `parso::dsl::report`'s account.
 - `PARSO_JIT_DUMP=<file>` lists what Cranelift compiled, with sizes.
-- `parso-plan-lab/src/bin/accel.rs`: instructions a byte of each back
+- `tools/plan-lab/src/bin/accel.rs`: instructions a byte of each back
   end, the emitted scanner beside them; `accel N jit` the handles' parts
   alone, `accel N refused` what a refused input costs, `LAB_CYC=1`
   cycles on a performance core, `LAB_COMPILE=1` compile times.
-- `python3 parso-plan-lab/ab.py BASE HEAD --bin typed|tree` screens a
+- `python3 tools/plan-lab/ab.py BASE HEAD --bin typed|tree` screens a
   change to emitted code against its base.
 - BENCHMARKS.md, "Parsers built at run time": the current figures; the
   measurements behind each part of the IR are in its git history.

@@ -1,0 +1,23 @@
+[package]
+name = "parso-jit-cranelift"
+version = "0.1.0"
+edition = "2024"
+description = "A back end of parso's IR that compiles a lexer and the walk of a grammar's tables with Cranelift"
+license = "MIT OR Apache-2.0"
+
+# The one crate of parso where `unsafe` is not forbidden: code made
+# while a program runs is called through a pointer. Nothing depends on
+# it but what asks for it, the facade's `jit` feature and the lab.
+#
+# Cranelift's API moves between its monthly releases, so the line is
+# pinned exactly and moved on purpose.
+[dependencies]
+parso-core = { path = "../core", version = "0.1.0" }
+cranelift-codegen = "=0.137.1"
+cranelift-frontend = "=0.137.1"
+cranelift-jit = "=0.137.1"
+cranelift-module = "=0.137.1"
+cranelift-native = "=0.137.1"
+
+[dev-dependencies]
+parso-dsl = { path = "../dsl", version = "0.1.0" }

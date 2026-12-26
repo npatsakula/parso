@@ -1,0 +1,14 @@
+[package]
+name = "parso-record-derive"
+version = "0.1.0"
+edition = "2024"
+description = "The derives of the formats whose structs are maps or arrays, which those crates re-export: MessagePack, CBOR, BSON and TOML"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+parso-derive = { path = "../derive", version = "0.1.0" }
+syn = { version = "2", features = ["parsing"] }
+quote = "1"
+proc-macro2 = "1"

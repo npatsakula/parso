@@ -101,7 +101,7 @@ where the token is bytes, `found an integer`.
 
 All of these require the rules they are asked for to be decided by one
 token of lookahead (LL(1)). parso works this out per rule
-(`parso-core/src/gplan.rs`): for each rule, which production each next
+(`core/core/src/gplan.rs`): for each rule, which production each next
 token selects (the production's FIRST set, plus the rule's FOLLOW set where
 the production can be empty), and every conflict with its reason (two
 productions starting with one token, an empty production where that token

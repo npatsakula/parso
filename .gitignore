@@ -1,4 +1,4 @@
 /target
 *.pb
-/parso-plan-lab/corpora
-/parso-refusals/Cargo.lock
+/tools/plan-lab/corpora
+/tools/refusals/Cargo.lock

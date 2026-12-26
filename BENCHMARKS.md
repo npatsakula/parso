@@ -27,12 +27,12 @@ core's and are not compared. No `sudo` is needed: the counts come from
 vary by about 3%, so a cycle change inside that is noise.
 
 ```text
-LAB_INS=1 ./target/release/typed parso-plan-lab/corpora 9
+LAB_INS=1 ./target/release/typed tools/plan-lab/corpora 9
 ```
 
 ### Comparing two revisions: `ab.py`
 
-`parso-plan-lab/ab.py BASE HEAD` builds one lab binary from two revisions
+`tools/plan-lab/ab.py BASE HEAD` builds one lab binary from two revisions
 (`.` is the working tree) and compares them row by row. One build is one
 function order, and the order alone moves a row by several percent, so each
 side is built `--layouts K` times (the default order and K−1 shuffled ones,
@@ -41,7 +41,7 @@ linked with `-order_file`). All 2K binaries run in shuffled alternation for
 median over its layouts of each layout's median over rounds.
 
 ```text
-LAB_INS=1 python3 parso-plan-lab/ab.py HEAD~1 . --bin typed --docs 'twitter|canada' --stages scan,typed
+LAB_INS=1 python3 tools/plan-lab/ab.py HEAD~1 . --bin typed --docs 'twitter|canada' --stages scan,typed
 ```
 
 The columns are the two figures, `median` (HEAD against BASE, in percent),
@@ -71,7 +71,7 @@ same method.
 
 ### The documents
 
-`parso-plan-lab/fetch-corpora.sh` downloads the documents in `corpora.txt`
+`tools/plan-lab/fetch-corpora.sh` downloads the documents in `corpora.txt`
 and checks their SHA-256: fourteen JSON documents (simdjson's and
 nativejson-benchmark's) and eight XML documents (roxmltree's and
 quick-xml's). Nothing is vendored. The MessagePack, CBOR, BSON and TOML
@@ -100,7 +100,7 @@ unpacked by hand under `corpora/nix`.
 made of), `numstr` and `floatparts` (number and string conversion costs),
 `skiptier` (a table-driven `skip`, kept with its negative result) and `digest`
 (a hash of every reader's output, to show two builds read alike) are
-diagnostics. The criterion benches in `benches/` and `parso-json/benches/`
+diagnostics. The criterion benches in `benches/` and `parsers/json/parser/benches/`
 are built by `cargo bench --no-run` to keep them compiling; the figures
 below come from the lab.
 
@@ -155,7 +155,7 @@ are its event reader and its serde deserializer into the same struct.
 
 quick-xml's event reader takes two to five times fewer instructions than
 parso's events, which check end-tag names, repeated attributes, references
-and the nesting limit as they go (`parso-xml/src/checks.rs`). A typed
+and the nesting limit as they go (`parsers/xml/parser/src/checks.rs`). A typed
 read is ahead of quick-xml's serde on all five but `rpm_primary.xml`.
 
 ### Binary formats (`typed`)

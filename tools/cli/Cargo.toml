@@ -1,0 +1,16 @@
+[package]
+name = "parso-cli"
+version = "0.1.0"
+edition = "2024"
+description = "`parso`, a command over a description in a file: check it, report what it costs, print its grammar, parse an input to a tree"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "parso"
+path = "src/main.rs"
+# Its name is the facade library's; `cargo doc` documents the library.
+doc = false
+
+[dependencies]
+parso-core = { path = "../../core/core", version = "0.1.0" }
+parso-dsl = { path = "../../core/dsl", version = "0.1.0" }

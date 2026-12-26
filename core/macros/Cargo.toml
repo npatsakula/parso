@@ -1,0 +1,21 @@
+[package]
+name = "parso-macros"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+parso-core = { path = "../core", version = "0.1.0" }
+parso-dsl = { path = "../dsl", version = "0.1.0" }
+parso-derive = { path = "../derive", version = "0.1.0" }
+syn = { version = "2", features = ["parsing"] }
+quote = "1"
+proc-macro2 = "1"
+proc-macro-crate = "3"
+
+[dev-dependencies]
+# Where a span is in its text: the tests hold what is read from text to
+# what the macros read, to the byte an error is at.
+proc-macro2 = { version = "1", features = ["span-locations"] }

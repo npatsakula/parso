@@ -1,0 +1,24 @@
+[package]
+name = "parso-protobuf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+parso-core = { path = "../../../core/core", version = "0.1.0" }
+parso-macros = { path = "../../../core/macros", version = "0.1.0" }
+parso-protobuf-derive = { path = "../derive", version = "0.1.0" }
+# `tonic::Codec`: messages over gRPC. Pinned, the codec's traits being
+# tonic's to change.
+tonic = { version = "=0.14.9", optional = true, default-features = false }
+bytes = { version = "1", optional = true }
+
+[features]
+default = []
+# `parso_protobuf::tonic::ProtoCodec`, a `tonic::codec::Codec` of types
+# that derive `ReadProto` and `WriteProto` and own what they hold.
+tonic = ["dep:tonic", "dep:bytes"]
+
+[dev-dependencies]
+proptest = "1"
+# The oracle: what the readers and writers are held to.
+prost = "0.14"

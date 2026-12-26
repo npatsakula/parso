@@ -2,7 +2,7 @@
 
 How parso reads a binary format whose tokens say how long they are and how
 many things follow them, or for how many bytes.
-The code is `parso-core/src/counted.rs`, the DSL `parso-macros/src/bytes.rs`,
+The code is `core/core/src/counted.rs`, the DSL `core/macros/src/bytes.rs`,
 the formats `parso-msgpack`, `parso-cbor`, `parso-bson`, `parso-der` and
 `parso-protobuf`.
 

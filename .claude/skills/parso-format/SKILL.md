@@ -32,8 +32,10 @@ to the shared one. In a hand-written impl, call a std type's read as
 `f64::read(cur)` is ambiguous once two formats are linked. XML stays
 apart, `ReadXml`, a head and a body over any event source.
 
-A format's derives are a proc-macro crate beside it,
-`parso-<format>-derive` (or `parso-record-derive`, which holds
+A format's crates live under `parsers/<format>/`: the format crate
+`parso-<format>` in `parser/`, a `README.md` beside it. Its derives
+are a proc-macro crate in `derive/`, `parso-<format>-derive` (or
+`parso-record-derive` in `core/record-derive`, which holds
 MessagePack's, CBOR's, BSON's and TOML's), re-exported by the format
 crate. `parso-macros` has `lexer!`, `grammar!` and `parser!` and nothing
 of any format. A derive crate uses the library `parso-derive`: `model`
@@ -84,7 +86,7 @@ reference the walks are held to in tests.
    tokens at the end and let the differential catch drift.
 
    The scanner is each mode's automaton printed as code, a state a
-   block (`parso-macros/src/ir_arms.rs`), the same for every token
+   block (`core/macros/src/ir_arms.rs`), the same for every token
    form. Past `CODED_STATES` (256) the rest is walked by the IR's
    tables; a lexer whose whitespace is past ASCII, or a mode past the
    cap of merged states, lexes by `IR`. `#[plan(states = N)]` before a
@@ -119,7 +121,7 @@ only for JSON's serde support).
 
 ## Token design under the six checks
 
-`Lexer::new` (`parso-core/src/lex.rs`, `Lexer::check`) runs six
+`Lexer::new` (`core/core/src/lex.rs`, `Lexer::check`) runs six
 decidable checks and **refuses construction** on failure: a token set
 that can't round-trip print∘lex cannot be built. In `lexer!` they run at
 compile time. The `LexCtorError` variants, in the order they are tried
@@ -284,14 +286,14 @@ parso_macros::lexer! {                // parso::lexer! outside the workspace
 ## Measuring
 
 BENCHMARKS.md, "How to measure". Compare instructions retired a byte,
-not wall clock: `LAB_INS=1 ./target/release/typed parso-plan-lab/corpora
+not wall clock: `LAB_INS=1 ./target/release/typed tools/plan-lab/corpora
 9`. Compare two revisions with `LAB_INS=1 python3
-parso-plan-lab/ab.py BASE . --bin typed --docs REGEX --stages a,b`,
+tools/plan-lab/ab.py BASE . --bin typed --docs REGEX --stages a,b`,
 which builds each side over several link layouts and runs them in
 rounds. **A positive percentage is more instructions: slower.** A
 difference counts only past the base's spread. Keep a speed change only
 if no row is slower past it, the held-out documents (`*_held_out_rows`
-in `parso-plan-lab/src/bin/typed.rs`) included: the engine serves any
+in `tools/plan-lab/src/bin/typed.rs`) included: the engine serves any
 grammar, not the lab's corpus. Screen on a few documents first.
 
 ## Commits

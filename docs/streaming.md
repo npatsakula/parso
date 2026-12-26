@@ -123,5 +123,5 @@ XML builds its streaming events on this: `Xml::events_stream()` gives a
 `StreamEvents` whose `next_event_step(window, base, last)` returns events
 that borrow the caller's window, and `Xml::events_reader(src)` gives a
 `ReaderEvents` that reads from any `std::io::Read` through a window it owns
-(`with_window`, `with_max_window`). `parso-xml/examples/stream_file.rs`
+(`with_window`, `with_max_window`). `parsers/xml/parser/examples/stream_file.rs`
 drives a file through a fixed window.

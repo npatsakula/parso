@@ -64,7 +64,7 @@ let at = e.line_col(text.as_bytes()).unwrap(); // line 1, column 63; 62 in UTF-8
 `Display` is one line: `syntax error at byte N: …` for a syntax error,
 `… at byte N` for the rest, and `at `path`: … (byte N)` under a path.
 The same text comes from JSON, TOML, MessagePack, CBOR and BSON for
-the same refusal (`parso-facade-check/tests/errors.rs` holds them to
+the same refusal (`tools/facade-check/tests/errors.rs` holds them to
 it).
 
 A reader made by `parser!` or by a runtime `Handle` says what the
@@ -130,7 +130,7 @@ is a tier where the productions are operators of one rule (an infix,
 postfix), one of two productions written the same twice, and otherwise
 which productions to rewrite. A grammar no proof clears and no sentence
 of two trees refutes, a dangling `else`, says the conflict the same way,
-on both productions (`parso-refusals/examples/refuse_parser_dangling_else.rs`).
+on both productions (`tools/refusals/examples/refuse_parser_dangling_else.rs`).
 
 A name a rule says that is no rule and no token is an error under the
 name. A `parser!` knows its lexer's tokens: "`tail` is no rule and no
@@ -182,7 +182,7 @@ Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to t
 ---'
 ```
 
-(`parso-dsl/tests/handle.rs` `a_refusal_is_drawn_over_the_description`.)
+(`core/dsl/tests/handle.rs` `a_refusal_is_drawn_over_the_description`.)
 
 ## Going on past an error, and a catalogue of messages
 
@@ -292,7 +292,7 @@ Error[parso::duplicate]: table `server` given twice
 A span of many lines is bracketed at the left, lines far apart are cut
 with `┆`, a column counts characters (a tab four), and notes and help
 come last; an unknown name with a near one ends in `Help: did you mean
-`host`?`. `parso-facade-check/tests/errors.rs` holds this page's examples
+`host`?`. `tools/facade-check/tests/errors.rs` holds this page's examples
 to what the code says. `Config { color, unicode }` is Unicode without colour by
 default; `Config::ascii()` draws in `-|,`'` for a log.
 

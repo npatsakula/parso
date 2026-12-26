@@ -5,49 +5,49 @@ edition = "2024"
 
 [workspace]
 members = [
-    "parso-core",
-    "parso-record",
-    "parso-dsl",
-    "parso-cli",
-    "parso-jit-cranelift",
-    "parso-macros",
-    "parso-derive",
-    "parso-record-derive",
-    "parso-json",
-    "parso-json-derive",
-    "parso-xml",
-    "parso-xml-derive",
-    "parso-msgpack",
-    "parso-cbor",
-    "parso-bson",
-    "parso-der",
-    "parso-der-derive",
-    "parso-protobuf",
-    "parso-protobuf-derive",
-    "parso-protobuf-schema",
-    "parso-nix",
-    "parso-http",
-    "parso-toml",
-    "parso-facade-check",
-    "parso-plan-lab",
+    "core/core",
+    "core/macros",
+    "core/dsl",
+    "core/derive",
+    "core/record",
+    "core/record-derive",
+    "core/jit-cranelift",
+    "parsers/json/parser",
+    "parsers/json/derive",
+    "parsers/xml/parser",
+    "parsers/xml/derive",
+    "parsers/der/parser",
+    "parsers/der/derive",
+    "parsers/protobuf/parser",
+    "parsers/protobuf/derive",
+    "parsers/protobuf/schema",
+    "parsers/msgpack/parser",
+    "parsers/cbor/parser",
+    "parsers/bson/parser",
+    "parsers/toml/parser",
+    "parsers/http/parser",
+    "parsers/nix/parser",
+    "tools/cli",
+    "tools/plan-lab",
+    "tools/facade-check",
 ]
 
 [dependencies]
-parso-core = { path = "parso-core", version = "0.1.0" }
-parso-record = { path = "parso-record", version = "0.1.0" }
-parso-dsl = { path = "parso-dsl", version = "0.1.0" }
-parso-macros = { path = "parso-macros", version = "0.1.0", optional = true }
-parso-json = { path = "parso-json", version = "0.1.0", optional = true }
-parso-msgpack = { path = "parso-msgpack", version = "0.1.0", optional = true }
-parso-cbor = { path = "parso-cbor", version = "0.1.0", optional = true }
-parso-toml = { path = "parso-toml", version = "0.1.0", optional = true }
-parso-bson = { path = "parso-bson", version = "0.1.0", optional = true }
-parso-der = { path = "parso-der", version = "0.1.0", optional = true }
-parso-protobuf = { path = "parso-protobuf", version = "0.1.0", optional = true }
-parso-xml = { path = "parso-xml", version = "0.1.0", optional = true }
-parso-nix = { path = "parso-nix", version = "0.1.0", optional = true }
-parso-http = { path = "parso-http", version = "0.1.0", optional = true }
-parso-jit-cranelift = { path = "parso-jit-cranelift", version = "0.1.0", optional = true }
+parso-core = { path = "core/core", version = "0.1.0" }
+parso-record = { path = "core/record", version = "0.1.0" }
+parso-dsl = { path = "core/dsl", version = "0.1.0" }
+parso-macros = { path = "core/macros", version = "0.1.0", optional = true }
+parso-json = { path = "parsers/json/parser", version = "0.1.0", optional = true }
+parso-msgpack = { path = "parsers/msgpack/parser", version = "0.1.0", optional = true }
+parso-cbor = { path = "parsers/cbor/parser", version = "0.1.0", optional = true }
+parso-toml = { path = "parsers/toml/parser", version = "0.1.0", optional = true }
+parso-bson = { path = "parsers/bson/parser", version = "0.1.0", optional = true }
+parso-der = { path = "parsers/der/parser", version = "0.1.0", optional = true }
+parso-protobuf = { path = "parsers/protobuf/parser", version = "0.1.0", optional = true }
+parso-xml = { path = "parsers/xml/parser", version = "0.1.0", optional = true }
+parso-nix = { path = "parsers/nix/parser", version = "0.1.0", optional = true }
+parso-http = { path = "parsers/http/parser", version = "0.1.0", optional = true }
+parso-jit-cranelift = { path = "core/jit-cranelift", version = "0.1.0", optional = true }
 
 [features]
 default = []
