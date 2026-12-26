@@ -416,7 +416,12 @@ by rule, an order among rules being a subtraction. Keep escapes and
 dollars out of a string's text token. Hold it to an existing parser over a
 real corpus and over damaged files (lab bin `nix`), and read every verdict
 that differs: the other parser may be the lenient one. Never raise
-`MAX_DIRECT_STATES`: a grammar past it is walked from tables.
+`MAX_DIRECT_STATES`: a grammar past it is walked from tables, and one
+under it can ask to be with `tables;`, a quicker build and a slower parse.
+The states are the canonical ones merged by core and a tier costs no
+reduction, so write tiers freely; `PARSO_DUMP=1` says how many states came
+of it and which form they took. Run every build of such a crate under a
+limit of memory and time.
 
 ## The self-improving loop
 

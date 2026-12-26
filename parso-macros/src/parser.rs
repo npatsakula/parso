@@ -57,7 +57,7 @@ struct Lit {
     ch: char,
 }
 
-const GRAMMAR_WORDS: [&str; 11] = ["start", "rule", "label", "skip", "choose", "ignore", "nesting", "steps", "ast", "reader", "terminal"];
+const GRAMMAR_WORDS: [&str; 12] = ["start", "rule", "label", "skip", "choose", "ignore", "nesting", "tables", "steps", "ast", "reader", "terminal"];
 
 pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     let tokens: Vec<TokenTree> = input.into_iter().collect();

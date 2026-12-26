@@ -1,7 +1,8 @@
-//! The tables as they are written out and walked, a grammar of this
-//! size being past the direct tier, against the reference: `parse_kinds`
-//! and `Lr::parse` agree on the tree and on the error, where it is and
-//! what could have stood there.
+//! The tables as `parser!` emits them, the states merged and a tier's
+//! step to the next taken out, against the reference: `parse_kinds` and
+//! `Lr::parse` over the same tables agree on the tree and on the error,
+//! where it is and what could have stood there, and both are what the
+//! canonical tables say but for the tiers' nodes.
 
 use parso_core::cfg::Tok;
 use parso_core::compat::Term;
@@ -21,9 +22,13 @@ const TEXTS: &[&str] = &[
 ];
 
 #[test]
-fn the_walked_tables_are_the_reference_tables() {
+fn the_emitted_tables_are_the_reference_tables() {
     let grammar = g::grammar();
-    let lr = Lr::try_compile(&grammar, &g::START).expect("LR(1)");
+    let canonical = Lr::try_compile_canonical(&grammar, &g::START).expect("LR(1)");
+    let lr = Lr::try_compile(&grammar, &g::START)
+        .expect("LR(1)")
+        .without_units(|prod| prod.is_some_and(|p| p.to_string() == "$next"));
+    assert!(lr.plan().states() * 4 < canonical.plan().states());
     let shapes = g::rule_shapes();
     let ignored = [token::K_Hash, token::K_Words, token::K_EndLine, token::K_Block];
     let convert = |p: &(u32, &'static str)| p.1;
@@ -59,6 +64,12 @@ fn the_walked_tables_are_the_reference_tables() {
                 })
                 .collect();
             let want = lr.parse(&convert, &toks);
+            // The canonical tables: the same verdict, and the same error.
+            match (&want, canonical.parse(&convert, &toks)) {
+                (Ok(_), Ok(_)) => {}
+                (Err(a), Err(b)) => assert_eq!(*a, b, "{text}: {kinds:?}"),
+                _ => panic!("the canonical tables differ on {text}: {kinds:?}"),
+            }
             let mut tape: Vec<Reduction> = Vec::new();
             let got = g::parse_kinds(&kinds, &mut tape);
             match (&want, &got) {

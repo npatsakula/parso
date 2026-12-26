@@ -76,6 +76,84 @@ parso::grammar! {
     }
 }
 
+// The same, walked from its tables: what a grammar of thousands of
+// states is, asked for.
+parso::grammar! {
+    tabled {
+        tokens words;
+        start expr;
+        tables;
+        terminal '+' = Plus;
+        terminal '*' = Star;
+        terminal '(' = Open;
+        terminal ')' = Close;
+        rule atom {
+            Id = "id",
+            Num = "num",
+            '(' expr ')' = "paren",
+        }
+        rule product {
+            atom = "one",
+            product '*' atom = "times",
+        }
+        rule expr {
+            product = "one",
+            expr '+' product = "plus",
+        }
+    }
+}
+
+// Tiers, whose steps from one to the next the tables take in no
+// reduction, as code and from tables.
+parso::grammar! {
+    tiers {
+        tokens words;
+        start expr;
+        terminal '+' = Plus;
+        terminal '*' = Star;
+        terminal '(' = Open;
+        terminal ')' = Close;
+        terminal ',' = Comma;
+        terminal '!' = Bang;
+        rule expr {
+            right { Id ',' expr = "then" }
+            left { expr '+' expr = "plus" }
+            left { expr '*' expr = "times" }
+            right { '!' expr = "not" }
+            left { expr atom = "apply" }
+            right atom { expr '!' = "sure" }
+            Id = "id",
+            Num = "num",
+            '(' expr ')' = "paren",
+        }
+    }
+}
+
+parso::grammar! {
+    tiers_tabled {
+        tokens words;
+        start expr;
+        tables;
+        terminal '+' = Plus;
+        terminal '*' = Star;
+        terminal '(' = Open;
+        terminal ')' = Close;
+        terminal ',' = Comma;
+        terminal '!' = Bang;
+        rule expr {
+            right { Id ',' expr = "then" }
+            left { expr '+' expr = "plus" }
+            left { expr '*' expr = "times" }
+            right { '!' expr = "not" }
+            left { expr atom = "apply" }
+            right atom { expr '!' = "sure" }
+            Id = "id",
+            Num = "num",
+            '(' expr ')' = "paren",
+        }
+    }
+}
+
 // Right recursion: the stack grows with the input before any reduction.
 parso::grammar! {
     right {
@@ -147,7 +225,10 @@ macro_rules! differential {
                 };
                 let convert = |p: &(u32, &'static str)| p.1;
                 let grammar = $m::grammar();
-                let lr = Lr::try_compile(&grammar, &$m::START).unwrap();
+                // As `grammar!` has them: a tier's step to the next taken out.
+                let lr = Lr::try_compile(&grammar, &$m::START)
+                    .unwrap()
+                    .without_units(|prod| prod.is_some_and(|p| p.to_string() == "$next"));
                 let mut rng = Rng(seed);
                 let mut kinds: Vec<u8> = Vec::new();
                 loop {
@@ -214,6 +295,9 @@ differential!(nested_agrees, nested);
 differential!(lists_agree, lists);
 differential!(right_recursion_agrees, right);
 differential!(lookahead_agrees, lookahead);
+differential!(tables_agree, tabled);
+differential!(tiers_agree, tiers);
+differential!(tiers_from_tables_agree, tiers_tabled);
 
 #[test]
 fn a_kind_outside_the_grammar_is_an_error_not_end_of_input() {
@@ -333,4 +417,92 @@ fn the_tree_rebuilds_lr_parse_on_random_grammars() {
     // Not vacuous: all three outcomes must actually occur.
     assert!(parsed > 1000 && links > 100 && errors > 100, "{parsed} {links} {errors}");
     eprintln!("{parsed} parsed, {links} through links, {errors} errors");
+}
+
+/// The tables kept are not the canonical ones: states of one core are
+/// merged, and a link's reduction can be taken out. Both are held to the
+/// canonical tables, tree for tree and error for error.
+#[test]
+fn merged_tables_and_tables_without_units_are_the_canonical_ones() {
+    let (mut fewer, mut elided, mut parsed, mut errors) = (0usize, 0usize, 0usize, 0usize);
+    let convert = |p: &(u32, u8)| p.1;
+    let mut r = Rng(0x2545_F491_4F6C_DD1D);
+    for _ in 0..200_000 {
+        let Some(g) = random_grammar(&mut r) else { continue };
+        let Some(canonical) = Lr::try_compile_canonical(&g, &0) else {
+            assert!(Lr::try_compile(&g, &0).is_none());
+            continue;
+        };
+        let merged = Lr::try_compile(&g, &0).expect("LR(1) by the canonical states");
+        let units = Lr::try_compile(&g, &0).unwrap().without_units(|prod| prod.is_none());
+        assert!(merged.plan().states() <= canonical.plan().states());
+        fewer += usize::from(merged.plan().states() < canonical.plan().states());
+        for _ in 0..4 {
+            let mut toks: Vec<Tok<u8, (u32, u8)>> = Vec::new();
+            while let Err(e) = canonical.parse(&convert, &toks) {
+                let choices: Vec<_> = e.expected.iter().filter(|t| !matches!(t, ExpectedTerm::Eof)).collect();
+                if choices.is_empty() || toks.len() > 60 {
+                    break;
+                }
+                let pos = toks.len() as u32;
+                toks.push(match choices[r.below(choices.len())] {
+                    ExpectedTerm::Exact(e) => Tok::Exact(*e),
+                    ExpectedTerm::Payload(p) => Tok::Payload((pos, *p)),
+                    ExpectedTerm::Eof => unreachable!(),
+                });
+            }
+            // Damage: a token put in, taken out or changed, some of the time.
+            if !toks.is_empty() && r.below(2) == 0 {
+                let at = r.below(toks.len());
+                match r.below(3) {
+                    0 => drop(toks.remove(at)),
+                    1 => toks.insert(at, Tok::Exact(r.below(4) as u8)),
+                    _ => toks[at] = Tok::Payload((at as u32, r.below(4) as u8)),
+                }
+            }
+            let want = canonical.parse(&convert, &toks);
+            assert_eq!(merged.parse(&convert, &toks), want);
+            assert_eq!(units.parse(&convert, &toks), want);
+            let (mut all, mut some) = (Vec::new(), Vec::new());
+            let (a, b) = (merged.parse_tape(&convert, &toks, &mut all), units.parse_tape(&convert, &toks, &mut some));
+            assert_eq!(a.is_ok(), want.is_ok());
+            assert_eq!(b.is_ok(), want.is_ok());
+            if want.is_ok() {
+                parsed += 1;
+                elided += usize::from(some.len() < all.len());
+            } else {
+                errors += 1;
+            }
+        }
+    }
+    assert!(fewer > 100 && elided > 100 && parsed > 1000 && errors > 1000, "{fewer} merged, {elided} elided, {parsed} parsed, {errors} errors");
+    eprintln!("{fewer} grammars merged, {elided} parses with units elided, {parsed} parsed, {errors} errors");
+}
+
+/// LR(1) and not LALR(1): `c` is an `A` before `d` after `a` and before
+/// `e` after `b`, and a `B` the other way, so the two states that hold
+/// `A → c ·` and `B → c ·` have one core and cannot be one state. The
+/// merge leaves them two and merges what it can.
+#[test]
+fn states_that_would_conflict_are_not_merged() {
+    let (a, b, c, d, e) = (Sym::Exact(0u8), Sym::Exact(1), Sym::Exact(2), Sym::Exact(3), Sym::Exact(4));
+    let (big_a, big_b) = (Sym::NonTerm(1u8), Sym::NonTerm(2));
+    let g: G = Grammar::from_prods([
+        (0, 0, Some(0), vec![a.clone(), big_a.clone(), d.clone()]),
+        (0, 0, Some(1), vec![b.clone(), big_b.clone(), d.clone()]),
+        (0, 0, Some(2), vec![a.clone(), big_b.clone(), e.clone()]),
+        (0, 0, Some(3), vec![b.clone(), big_a.clone(), e.clone()]),
+        (1, 1, Some(4), vec![c.clone()]),
+        (2, 2, Some(5), vec![c.clone()]),
+    ])
+    .unwrap();
+    let canonical = Lr::try_compile_canonical(&g, &0).expect("LR(1)");
+    let merged = Lr::try_compile(&g, &0).expect("LR(1)");
+    assert_eq!(merged.plan().states(), canonical.plan().states());
+    let convert = |p: &(u32, u8)| p.1;
+    for text in [&[0u8, 2, 3][..], &[1, 2, 3], &[0, 2, 4], &[1, 2, 4], &[0, 2], &[2, 3], &[0, 2, 2], &[]] {
+        let toks: Vec<Tok<u8, (u32, u8)>> = text.iter().map(|t| Tok::Exact(*t)).collect();
+        assert_eq!(merged.parse(&convert, &toks), canonical.parse(&convert, &toks), "{text:?}");
+    }
+    assert!(merged.parse(&convert, &[Tok::Exact(1), Tok::Exact(2), Tok::Exact(4)]).is_ok());
 }

@@ -2626,6 +2626,9 @@ struct GrammarInput {
     /// `nesting N;`: how deep the tree may be, past which a parse is
     /// refused where it would be dropped that deep.
     nesting: Option<u32>,
+    /// `tables;`: the LR tables walked as data whatever their size,
+    /// where a grammar of few states is otherwise a `match` a state.
+    tables: bool,
     /// `ignore Token, Token;`: tokens the lexer makes and no rule sees,
     /// comments, taken out before the tree's parse.
     ignores: Vec<Ident>,
@@ -2778,6 +2781,7 @@ impl Parse for GrammarInput {
             chooses: Vec::new(),
             ignores: Vec::new(),
             nesting: None,
+            tables: false,
             ast: None,
             steps: None,
             reader: None,
@@ -2915,6 +2919,10 @@ impl Parse for GrammarInput {
                     }
                     content.parse::<Token![;]>()?;
                 }
+                "tables" => {
+                    out.tables = true;
+                    content.parse::<Token![;]>()?;
+                }
                 "nesting" => {
                     let limit: syn::LitInt = content.parse()?;
                     out.nesting = Some(limit.base10_parse()?);
@@ -2943,7 +2951,7 @@ impl Parse for GrammarInput {
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal`, `skip`, `choose`, `ignore`, `nesting`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
+                             `terminal`, `skip`, `choose`, `ignore`, `nesting`, `tables`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
                         ),
                     ));
                 }
@@ -3737,6 +3745,8 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let direct_tier = if strict_bridge {
         let path = parsed.tokens_path.as_ref().expect("checked above");
         parso_core::lr::Lr::try_compile(&grammar, &start_nt).and_then(|lr| {
+            // A tier's step to the next makes nothing, so the tables do it in none.
+            let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
             if dump {
                 eprintln!("grammar {}: {}", parsed.name, lr.plan().dump());
             }
@@ -3766,7 +3776,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                     .0
                     .clone()
             };
-            lr_arms::direct_lr(&lr, &runtime, &|n: &str| node_of(n).clone(), &prod_of, &kind_of)
+            lr_arms::direct_lr(&lr, parsed.tables, &runtime, &|n: &str| node_of(n).clone(), &prod_of, &kind_of)
         })
     } else {
         None

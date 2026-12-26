@@ -89,25 +89,48 @@ deep`. The fold itself never recursed; what does is dropping, comparing and
 printing a tree, and `((((…` or `1 + 1 + 1 + …` two hundred thousand long
 would overflow the stack there.
 
-## Tables past the direct tier
+## The tables
 
-Canonical LR(1) of a language has thousands of states, Nix 3,324, and the
-direct tier, a `match` a state, stops at 2,048: past that rustc does not
-finish in reasonable time or memory. Such a grammar's tables are written
-out as data and walked by one loop that writes the same tape.
+Whether a grammar is LR(1) is decided on the canonical states, Nix 3,324
+of them. The tables kept are fewer, by two things done to them after.
 
-A state's row of actions and its row of gotos are each one of far fewer
-than there are states, 2,551 and 1,067 for Nix, so each row is there once
-and a state is its two rows. The walk keeps those and no state number: an
-action or a goto says the rows of the state it leads to, the stack holds a
-state's row of gotos, and an error is said by the row of actions it stopped
-in. A step is then two loads one after the other.
+States of one core, the same items but for their lookaheads, are made one
+wherever no conflict comes of it (`Lr::merge`): two merged, the states
+they lead to are merged too, and if any state so made would reduce by two
+rules on one token, none of that is done. Where the grammar is LALR(1)
+these are the LALR(1) states, and where it is not, what of them can be had.
+Nix is 719.
 
-Not done, and where the time is (BENCHMARKS.md): the states are canonical,
-where merging them as Pager or IELR(1) does keeps the language and gives a
-tenth of them; and a tier costs a reduction a token for each tier an
-operand passes through, 4.1 a token in nixpkgs, which eliminating unit
-productions from the automaton takes out.
+A tier's step to the next makes nothing, so the tables take it in no
+reduction (`Lr::without_units`): a state reached by a nonterminal, where it
+would reduce by such a rule, does at once what the state that reduction
+leads to does, and so down the chain. An operand that passed through
+sixteen tiers in sixteen reductions passes in none: 4.07 reductions a
+token in nixpkgs before, 1.63 after.
+
+Neither changes what is taken or the tree. What they would change is what
+an error says: a merged state may reduce on a token that cannot follow and
+refuse it a step later, at the same token, in a state whose row is not
+what could have stood there. So an error is read off no row. The tokens
+before it are walked again and each terminal asked whether the tables would
+take it (`lr::Walk::expected`), which is the canonical state's row exactly,
+and costs a parse that failed about one parse more.
+
+A grammar of up to 2,048 states is a `match` a state, the direct tier,
+and Nix is again one. A state's arms are one for each thing it does, a
+reduction on twenty tokens being one arm, and a goto is a function of its
+own where the states are many: as an arm a token with the gotos inline,
+these 719 states took rustc five minutes, and take it seventeen seconds.
+
+Past 2,048 states, or where the grammar says `tables;`, the tables are
+data walked by one loop that writes the same tape. A state's row of
+actions and its row of gotos are each one of far fewer than there are
+states, so each row is there once and a state is its two rows; the walk
+keeps those and no state number, and a step is two loads one after the
+other. The same rows are written out beside the direct tier too, being
+what an error is said from. Walked, Nix's tables cost 7.8 cycles a byte
+where the `match` costs 2.8 (BENCHMARKS.md); `tables;` is for a build
+that should be quick and a binary that should be small.
 
 ## What Nix found
 

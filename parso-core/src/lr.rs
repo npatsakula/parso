@@ -5,6 +5,17 @@
 //! *sound-only*: failure just falls back — LR(1)-conflict-free implies
 //! unambiguous, so on any grammar where the tables build, every parse is
 //! unique and identical to what the forest returns.
+//!
+//! Whether a grammar is LR(1) is decided on the canonical states. The
+//! tables kept are fewer: states of one core, the same items but for
+//! their lookaheads, are made one wherever that brings no conflict, as
+//! LALR(1) has them where the grammar is LALR(1) and short of it where
+//! not. Such tables take the same inputs to the same trees. What they
+//! lose is a state's row saying what could stand there: a merged state
+//! may reduce on a token that cannot follow and refuse it a step later,
+//! at the same token. So an error is not read off a row: the input up
+//! to it is walked again and each terminal asked whether the tables
+//! would take it ([`Walk::expected`]), which is the canonical row.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -17,8 +28,12 @@ use crate::tape::{Reduction, RuleShape, RuleSym};
 /// LR-friendly enough and the forest engine takes over.
 const STATE_LIMIT: usize = 8192;
 
-/// (rule index, dot position, lookahead terminal column).
-type Item = (u32, u32, u32);
+/// A set of terminal columns, a bit each.
+type Set = Vec<u64>;
+
+/// A state as it is reached: (rule index, dot position) and the
+/// lookaheads of each, in order.
+type Kernel = Vec<((u32, u32), Set)>;
 
 /// A terminal class: `Sym::Exact`/`Sym::Payload` from the grammar,
 /// identified without knowing `convert` (classification happens per
@@ -249,6 +264,147 @@ impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::fmt::Display for ParseError<
 
 impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::error::Error for ParseError<Ex, Pn> {}
 
+/// One step of tables, as [`Walk`] reads it: `S` is whatever names a
+/// state.
+#[derive(Clone, Copy, Debug)]
+pub enum Step<S> {
+    Shift(S),
+    /// How many states come off, and the nonterminal gone on by.
+    Reduce(usize, usize),
+    Accept,
+    Error,
+}
+
+/// LR tables as a walk needs them, for what an error says.
+pub trait Walk {
+    type State: Copy;
+    fn initial(&self) -> Self::State;
+    fn step(&self, state: Self::State, col: usize) -> Step<Self::State>;
+    /// The state reached by `nt` over `under`.
+    fn goto(&self, under: Self::State, nt: usize) -> Self::State;
+
+    /// The columns the tables take after the first `pos` tokens, whose
+    /// columns `col` gives, in order: what could have stood at `pos`.
+    /// The tokens before `pos` must be ones the tables take.
+    ///
+    /// The tokens are walked again, a parse not having kept the stack
+    /// it had when it first looked at the one it refused, and from there
+    /// each column is tried: it is taken if the reductions it sets off
+    /// end in its shift.
+    fn expected(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<usize> {
+        let mut stack = vec![self.initial()];
+        for i in 0..pos {
+            let c = col(i);
+            loop {
+                match self.step(*stack.last().expect("a state"), c) {
+                    Step::Shift(next) => {
+                        stack.push(next);
+                        break;
+                    }
+                    Step::Reduce(len, nt) => {
+                        stack.truncate(stack.len() - len);
+                        stack.push(self.goto(*stack.last().expect("a state"), nt));
+                    }
+                    Step::Accept | Step::Error => return Vec::new(),
+                }
+            }
+        }
+        // A column's reductions over the stack as it stands: how much of
+        // it is left, and what they put on it.
+        let mut above = Vec::new();
+        (0..cols)
+            .filter(|&c| {
+                let mut left = stack.len();
+                above.clear();
+                loop {
+                    let top = *above.last().unwrap_or(&stack[left - 1]);
+                    match self.step(top, c) {
+                        Step::Shift(_) | Step::Accept => return true,
+                        Step::Error => return false,
+                        Step::Reduce(len, nt) => {
+                            let off = len.min(above.len());
+                            above.truncate(above.len() - off);
+                            left -= len - off;
+                            let under = *above.last().unwrap_or(&stack[left - 1]);
+                            above.push(self.goto(under, nt));
+                        }
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+impl<Ex, Pn, Pr, Nd> Walk for Lr<Ex, Pn, Pr, Nd> {
+    type State = u32;
+
+    fn initial(&self) -> u32 {
+        self.initial
+    }
+
+    fn step(&self, state: u32, col: usize) -> Step<u32> {
+        match self.actions[state as usize * self.cols + col] {
+            Action::Shift(next) => Step::Shift(next),
+            Action::Reduce(r) => {
+                let rule = &self.rules[r as usize];
+                Step::Reduce(rule.syms.len(), rule.lhs as usize)
+            }
+            Action::Accept => Step::Accept,
+            Action::Error => Step::Error,
+        }
+    }
+
+    fn goto(&self, under: u32, nt: usize) -> u32 {
+        self.gotos[under as usize * self.node_of.len() + nt].expect("goto exists for reachable reduction")
+    }
+}
+
+/// The tables as `grammar!` writes them out: a state is its row of
+/// actions, low, and its row of gotos, from bit 16, each row there
+/// once. A cell of `actions` is its kind in two bits, nothing, a shift,
+/// a reduction, the end; a shift then has the state it leads to, and a
+/// reduction its rule, from bit 16 how long it is and from bit 22 the
+/// nonterminal. A cell of `gotos` is a state.
+pub struct Rows<'a> {
+    pub actions: &'a [u32],
+    pub gotos: &'a [u32],
+    pub cols: usize,
+    pub nts: usize,
+    pub initial: u32,
+}
+
+impl Rows<'_> {
+    pub const ROW: u32 = 0x3FFF;
+
+    /// A shift's cell or a state, as the two rows.
+    #[inline(always)]
+    pub fn state(cell: u32) -> u32 {
+        (cell >> 2) & Self::ROW | (cell >> 16) << 16
+    }
+}
+
+impl Walk for Rows<'_> {
+    type State = u32;
+
+    fn initial(&self) -> u32 {
+        self.initial
+    }
+
+    fn step(&self, state: u32, col: usize) -> Step<u32> {
+        let cell = self.actions[(state & Self::ROW) as usize * self.cols + col];
+        match cell & 3 {
+            1 => Step::Shift(Self::state(cell)),
+            2 => Step::Reduce(((cell >> 16) & 0x3F) as usize, (cell >> 22) as usize),
+            3 => Step::Accept,
+            _ => Step::Error,
+        }
+    }
+
+    fn goto(&self, under: u32, nt: usize) -> u32 {
+        self.gotos[(under >> 16) as usize * self.nts + nt]
+    }
+}
+
 /// A grammar lowered to dense indices, with its nullable and FIRST
 /// facts — what both the LR(1) tables and the noncanonical unambiguity
 /// test ([`crate::nu`]) walk.
@@ -398,12 +554,35 @@ where
     Pr: Ord + Clone,
     Nd: Ord + Clone,
 {
-    /// Builds canonical LR(1) tables, or `None` on any conflict or size
-    /// blow-up (the caller falls back to the span-forest engine).
+    /// Builds LR(1) tables, or `None` on any conflict of the canonical
+    /// construction or size blow-up (the caller falls back to the
+    /// span-forest engine). The states are the canonical ones merged
+    /// by core where that is free of conflict.
     pub fn try_compile<Nt: Ord + Clone>(
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
     ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        let (mut lr, cores) = Self::canonical(grammar, start)?;
+        lr.merge(&cores);
+        Some(lr)
+    }
+
+    /// The canonical tables, a state an item set: what [`Lr::try_compile`]
+    /// decides on and is held to.
+    pub fn try_compile_canonical<Nt: Ord + Clone>(
+        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+        start: &Nt,
+    ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        Self::canonical(grammar, start).map(|(lr, _)| lr)
+    }
+
+    /// The canonical tables and each state's core, its items without
+    /// their lookaheads.
+    #[allow(clippy::type_complexity)]
+    fn canonical<Nt: Ord + Clone>(
+        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+        start: &Nt,
+    ) -> Option<(Lr<Ex, Pn, Pr, Nd>, Vec<Vec<(u32, u32)>>)> {
         let Lowered {
             terms,
             rules,
@@ -419,57 +598,128 @@ where
             .collect();
         let cols = terms.len() + 1;
 
-        // States via BFS over item sets.
-        let initial = closure(
-            BTreeSet::from([(0u32, 0u32, eof_col)]),
-            &rules,
-            &nullable,
-            &first,
-        );
-        let mut states: Vec<BTreeSet<Item>> = vec![initial];
-        let mut state_idx: BTreeMap<BTreeSet<Item>, u32> =
-            BTreeMap::from_iter([(states[0].clone(), 0u32)]);
+        // States via BFS. A state is its kernel, the items it was
+        // reached with, each with the set of its lookaheads: the rest of
+        // its items follow from those, so two states are one when their
+        // kernels are.
+        let words = cols.div_ceil(64);
+        let rules_of: Vec<Vec<u32>> = {
+            let mut of = vec![Vec::new(); n_nts + 1];
+            for (r, rule) in rules.iter().enumerate() {
+                of[rule.lhs as usize].push(r as u32);
+            }
+            of
+        };
+        // What can begin the rest of a rule after the symbol at the dot,
+        // and whether that rest can be nothing.
+        let after: Vec<Vec<(Set, bool)>> = rules
+            .iter()
+            .map(|rule| {
+                (0..rule.syms.len())
+                    .map(|dot| {
+                        let mut begins = vec![0u64; words];
+                        let mut nothing = true;
+                        for sym in &rule.syms[dot + 1..] {
+                            match sym {
+                                LrSym::Term(t) => {
+                                    begins[*t as usize / 64] |= 1 << (t % 64);
+                                    nothing = false;
+                                }
+                                LrSym::Nt(n) => {
+                                    for t in &first[*n as usize] {
+                                        begins[*t as usize / 64] |= 1 << (t % 64);
+                                    }
+                                    nothing = nullable[*n as usize];
+                                }
+                            }
+                            if !nothing {
+                                break;
+                            }
+                        }
+                        (begins, nothing)
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut eof = vec![0u64; words];
+        eof[eof_col as usize / 64] |= 1 << (eof_col % 64);
+        let mut states: Vec<Kernel> = vec![vec![((0, 0), eof)]];
+        let mut state_idx: BTreeMap<Kernel, u32> = BTreeMap::from_iter([(states[0].clone(), 0u32)]);
         let mut action_rows: Vec<Vec<Action>> = Vec::new();
         let mut goto_rows: Vec<Vec<Option<u32>>> = Vec::new();
         let mut cursor = 0usize;
+        // The items a kernel brings in, a rule at its start: its lookaheads.
+        let mut begun: Vec<Set> = vec![vec![0u64; words]; rules.len()];
+        let mut is_begun = vec![false; rules.len()];
         while cursor < states.len() {
             if states.len() > STATE_LIMIT {
                 return None;
             }
-            let mut row = vec![Action::Error; cols];
-            let mut grows = vec![None; n_nts];
-            let mut by_sym: BTreeMap<LrSym, BTreeSet<Item>> = BTreeMap::new();
-            for &(r, dot, la) in &states[cursor] {
-                match rules[r as usize].syms.get(dot as usize) {
-                    Some(sym) => {
-                        by_sym
-                            .entry(sym.clone())
-                            .or_default()
-                            .insert((r, dot + 1, la));
+            let mut touched: Vec<u32> = Vec::new();
+            // An item before a nonterminal gives that one's rules what
+            // can follow it; a rule given more gives on in turn.
+            let mut work: Vec<(u32, u32, Set)> =
+                states[cursor].iter().map(|((r, dot), set)| (*r, *dot, set.clone())).collect();
+            while let Some((r, dot, set)) = work.pop() {
+                let Some(LrSym::Nt(n)) = rules[r as usize].syms.get(dot as usize) else {
+                    continue;
+                };
+                let (begins, nothing) = &after[r as usize][dot as usize];
+                for &ri in &rules_of[*n as usize] {
+                    let into = &mut begun[ri as usize];
+                    let mut more = vec![0u64; words];
+                    let mut any = false;
+                    for w in 0..words {
+                        let give = begins[w] | if *nothing { set[w] } else { 0 };
+                        more[w] = give & !into[w];
+                        into[w] |= give;
+                        any |= more[w] != 0;
                     }
-                    None => {
-                        let action = if r == 0 {
-                            Action::Accept
-                        } else {
-                            Action::Reduce(r)
-                        };
-                        let cell = &mut row[la as usize];
-                        if *cell != Action::Error && *cell != action {
-                            return None; // conflict
-                        }
-                        *cell = action;
+                    if !is_begun[ri as usize] {
+                        is_begun[ri as usize] = true;
+                        touched.push(ri);
+                    }
+                    if any {
+                        work.push((ri, 0, more));
                     }
                 }
             }
-            for (sym, advanced) in by_sym {
-                let target_items =
-                    closure(advanced, &rules, &nullable, &first);
-                let target = match state_idx.get(&target_items) {
+            touched.sort_unstable();
+            let mut row = vec![Action::Error; cols];
+            let mut grows = vec![None; n_nts];
+            let mut by_sym: BTreeMap<LrSym, Kernel> = BTreeMap::new();
+            let kernel = states[cursor].iter().map(|((r, dot), set)| (*r, *dot, set));
+            let brought = touched.iter().map(|&r| (r, 0, &begun[r as usize]));
+            for (r, dot, set) in kernel.chain(brought) {
+                match rules[r as usize].syms.get(dot as usize) {
+                    Some(sym) => by_sym.entry(sym.clone()).or_default().push(((r, dot + 1), set.clone())),
+                    None => {
+                        let action = if r == 0 { Action::Accept } else { Action::Reduce(r) };
+                        for la in (0..cols).filter(|la| set[la / 64] >> (la % 64) & 1 == 1) {
+                            let cell = &mut row[la];
+                            if *cell != Action::Error && *cell != action {
+                                return None; // conflict
+                            }
+                            *cell = action;
+                        }
+                    }
+                }
+            }
+            for r in touched {
+                begun[r as usize].fill(0);
+                is_begun[r as usize] = false;
+            }
+            for (sym, mut advanced) in by_sym {
+                // An item is in a state once: by the kernel or brought
+                // in, never both, the dot being past the start in one
+                // and at it in the other.
+                advanced.sort_unstable();
+                let target = match state_idx.get(&advanced) {
                     Some(&t) => t,
                     None => {
                         let t = states.len() as u32;
-                        states.push(target_items.clone());
-                        state_idx.insert(target_items, t);
+                        states.push(advanced.clone());
+                        state_idx.insert(advanced, t);
                         t
                     }
                 };
@@ -492,7 +742,10 @@ where
             cursor += 1;
         }
 
-        Some(Lr {
+        // A state's core is its kernel without the lookaheads: the items
+        // brought in follow from it.
+        let cores = states.iter().map(|kernel| kernel.iter().map(|(item, _)| *item).collect()).collect();
+        let lr = Lr {
             terms,
             rules,
             node_of,
@@ -501,7 +754,209 @@ where
             actions: action_rows.into_iter().flatten().collect(),
             gotos: goto_rows.into_iter().flatten().collect(),
             initial: 0,
-        })
+        };
+        Some((lr, cores))
+    }
+
+    /// Makes states of one core one state wherever no conflict comes of
+    /// it. Two states merged, the states they lead to by each symbol
+    /// are merged too, those having one core as well; if any state so
+    /// made would reduce by two rules on one terminal, none of it is
+    /// done. A state keeps the least number among those it was made
+    /// of, so tables with nothing to merge are left as they are.
+    fn merge(&mut self, cores: &[Vec<(u32, u32)>]) {
+        let (n, cols, nts) = (cores.len(), self.cols, self.node_of.len());
+        let mut groups: BTreeMap<&[(u32, u32)], Vec<u32>> = BTreeMap::new();
+        for (s, core) in cores.iter().enumerate() {
+            groups.entry(core).or_default().push(s as u32);
+        }
+        if groups.len() == n {
+            return;
+        }
+        // A class is named by its least state, whose shifts and gotos
+        // stand for the class's; what it reduces by is the union.
+        let mut class: Vec<u32> = (0..n as u32).collect();
+        let mut reduces: Vec<Vec<Action>> = (0..n)
+            .map(|s| {
+                self.actions[s * cols..(s + 1) * cols]
+                    .iter()
+                    .map(|a| if matches!(a, Action::Shift(_)) { Action::Error } else { *a })
+                    .collect()
+            })
+            .collect();
+        fn find(class: &[u32], mut s: u32) -> u32 {
+            while class[s as usize] != s {
+                s = class[s as usize];
+            }
+            s
+        }
+        for group in groups.values() {
+            let mut kept: Vec<u32> = Vec::new();
+            for &s in group {
+                let s = find(&class, s);
+                if kept.contains(&s) {
+                    continue;
+                }
+                let mut merged = false;
+                for &into in &kept {
+                    let into = find(&class, into);
+                    if into == s {
+                        merged = true;
+                        break;
+                    }
+                    // What was changed, to put back if a conflict is met.
+                    let mut undo: Vec<(u32, Vec<Action>)> = Vec::new();
+                    let mut work = vec![(into, s)];
+                    let mut clean = true;
+                    'pairs: while let Some((a, b)) = work.pop() {
+                        let (a, b) = (find(&class, a), find(&class, b));
+                        if a == b {
+                            continue;
+                        }
+                        let (a, b) = (a.min(b), a.max(b));
+                        let mut row = reduces[a as usize].clone();
+                        for (cell, other) in row.iter_mut().zip(&reduces[b as usize]) {
+                            if *cell == Action::Error {
+                                *cell = *other;
+                            } else if *other != Action::Error && cell != other {
+                                clean = false;
+                                break 'pairs;
+                            }
+                        }
+                        undo.push((b, std::mem::replace(&mut reduces[a as usize], row)));
+                        class[b as usize] = a;
+                        for c in 0..cols {
+                            if let (Action::Shift(x), Action::Shift(y)) =
+                                (self.actions[a as usize * cols + c], self.actions[b as usize * cols + c])
+                            {
+                                work.push((x, y));
+                            }
+                        }
+                        for nt in 0..nts {
+                            if let (Some(x), Some(y)) = (self.gotos[a as usize * nts + nt], self.gotos[b as usize * nts + nt]) {
+                                work.push((x, y));
+                            }
+                        }
+                    }
+                    if clean {
+                        merged = true;
+                        break;
+                    }
+                    for (b, row) in undo.into_iter().rev() {
+                        let a = class[b as usize];
+                        class[b as usize] = b;
+                        reduces[a as usize] = row;
+                    }
+                }
+                if !merged {
+                    kept.push(s);
+                }
+            }
+        }
+        // The classes in the order of their least states.
+        let mut number = vec![u32::MAX; n];
+        let mut count = 0u32;
+        for s in 0..n {
+            if class[s] == s as u32 {
+                number[s] = count;
+                count += 1;
+            }
+        }
+        let of = |s: u32| number[find(&class, s) as usize];
+        let (mut actions, mut gotos) = (Vec::new(), Vec::new());
+        for s in (0..n).filter(|&s| class[s] == s as u32) {
+            for c in 0..cols {
+                actions.push(match self.actions[s * cols + c] {
+                    Action::Shift(next) => Action::Shift(of(next)),
+                    _ => reduces[s][c],
+                });
+            }
+            gotos.extend(self.gotos[s * nts..(s + 1) * nts].iter().map(|g| g.map(of)));
+        }
+        self.initial = of(self.initial);
+        self.actions = actions;
+        self.gotos = gotos;
+    }
+
+    /// The tables with the reductions by unit rules taken out: a rule
+    /// of one nonterminal and nothing else, of those `unit` says make
+    /// nothing, a tier's step to the next. Where a state reached by a
+    /// nonterminal would reduce by such a rule, it does at once what the
+    /// state the reduction leads to does, and so on down the chain; such
+    /// a state stands for the states it acts as, and is left as it was
+    /// if two of them go on by one nonterminal. The trees are the same
+    /// but for those rules' nodes, and the errors are the same.
+    pub fn without_units(self, unit: impl Fn(Option<&Pr>) -> bool) -> Self {
+        let (cols, nts) = (self.cols, self.node_of.len());
+        let is_unit: Vec<bool> = self
+            .rules
+            .iter()
+            .enumerate()
+            .map(|(r, rule)| r != 0 && matches!(rule.syms[..], [LrSym::Nt(_)]) && unit(rule.key.as_ref()))
+            .collect();
+        if !is_unit.contains(&true) {
+            return self;
+        }
+        let action = |s: u32, c: usize| self.actions[s as usize * cols + c];
+        let goto = |s: u32, nt: usize| self.gotos[s as usize * nts + nt];
+        // A state of the new tables: which old state acts for each
+        // terminal. An old state as it was acts for all of them.
+        let plain = |s: u32| vec![s; cols];
+        // The state reached from `under` by `nt`.
+        let reached = |under: u32, nt: usize| -> Option<Vec<u32>> {
+            let first = goto(under, nt)?;
+            let mut acts = Vec::with_capacity(cols);
+            for c in 0..cols {
+                let (mut at, mut steps) = (first, 0);
+                while let Action::Reduce(r) = action(at, c) {
+                    if !is_unit[r as usize] {
+                        break;
+                    }
+                    let (Some(next), true) = (goto(under, self.rules[r as usize].lhs as usize), steps <= nts) else {
+                        return Some(plain(first));
+                    };
+                    at = next;
+                    steps += 1;
+                }
+                acts.push(at);
+            }
+            // Each nonterminal is gone on by from one of them at most.
+            for nt in 0..nts {
+                let mut from = None;
+                for &s in &acts {
+                    if goto(s, nt).is_some() && from.replace(s).is_some_and(|other| other != s) {
+                        return Some(plain(first));
+                    }
+                }
+            }
+            Some(acts)
+        };
+        let mut number: BTreeMap<Vec<u32>, u32> = BTreeMap::from([(plain(self.initial), 0)]);
+        let mut states = vec![plain(self.initial)];
+        let (mut actions, mut gotos) = (Vec::new(), Vec::new());
+        let mut cursor = 0;
+        while cursor < states.len() {
+            let acts = states[cursor].clone();
+            let mut intern = |key: Vec<u32>| {
+                let next = states.len() as u32;
+                *number.entry(key.clone()).or_insert_with(|| {
+                    states.push(key);
+                    next
+                })
+            };
+            for (c, &s) in acts.iter().enumerate() {
+                actions.push(match action(s, c) {
+                    Action::Shift(next) => Action::Shift(intern(plain(next))),
+                    other => other,
+                });
+            }
+            for nt in 0..nts {
+                let from = acts.iter().find(|&&s| goto(s, nt).is_some());
+                gotos.push(from.and_then(|&s| reached(s, nt)).map(&mut intern));
+            }
+            cursor += 1;
+        }
+        Lr { actions, gotos, initial: 0, ..self }
     }
 
     /// The tables as data, for emission and for `PARSO_DUMP`.
@@ -532,10 +987,10 @@ where
             };
             let state = *state_stack.last().expect("non-empty state stack");
             let Some(col) = col else {
-                return Err(self.error_at(state, pos));
+                return Err(self.error_at(convert, tokens, pos));
             };
             match self.actions[state as usize * self.cols + col as usize] {
-                Action::Error => return Err(self.error_at(state, pos)),
+                Action::Error => return Err(self.error_at(convert, tokens, pos)),
                 Action::Shift(next) => {
                     state_stack.push(next);
                     pos += 1;
@@ -557,23 +1012,23 @@ where
         }
     }
 
-    /// The failure for `state`/`pos`: the action row in terminal
-    /// (column) order (cold path).
-    fn error_at(&self, state: u32, pos: usize) -> ParseError<Ex, Pn> {
-        let mut expected = Vec::new();
-        for c in 0..self.cols {
-            if matches!(self.actions[state as usize * self.cols + c], Action::Error) {
-                continue;
-            }
-            if c as u32 == self.eof_col {
-                expected.push(ExpectedTerm::Eof);
-            } else {
-                expected.push(match self.terms[c].clone() {
-                    LrTerm::Exact(e) => ExpectedTerm::Exact(e),
-                    LrTerm::Payload(p) => ExpectedTerm::Payload(p),
-                });
-            }
-        }
+    /// The failure at `pos`: the terminals the tables would take there,
+    /// in terminal (column) order (cold path).
+    fn error_at<Pl>(
+        &self,
+        convert: &impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+        pos: usize,
+    ) -> ParseError<Ex, Pn> {
+        let col = |i: usize| match &tokens[i] {
+            Tok::Exact(e) => self.classify_exact(e),
+            Tok::Payload(pl) => self.classify_payload(&convert(pl)),
+        };
+        let expected = self
+            .expected(self.cols, pos, |i| col(i).expect("a token before the error has a column") as usize)
+            .into_iter()
+            .map(|c| self.plan().term(c))
+            .collect();
         ParseError { pos, expected }
     }
 
@@ -607,12 +1062,11 @@ where
                 // loads here so the hot path keeps its original order —
                 // keeping `state` live across classification measured
                 // seven percent slower on 40k tokens.)
-                let state = *state_stack.last().expect("non-empty state stack");
-                return Err(self.error_at(state, pos));
+                return Err(self.error_at(convert, tokens, pos));
             };
             let state = *state_stack.last().expect("non-empty state stack");
             match self.actions[state as usize * self.cols + col as usize] {
-                Action::Error => return Err(self.error_at(state, pos)),
+                Action::Error => return Err(self.error_at(convert, tokens, pos)),
                 Action::Shift(next) => {
                     state_stack.push(next);
                     values.push(payload);
@@ -696,67 +1150,4 @@ where
             .ok()
             .map(|i| i as u32)
     }
-}
-
-/// FIRST of a symbol sequence with a lookahead fallback; returns whether
-/// the whole sequence is nullable.
-fn first_seq(
-    syms: &[LrSym],
-    la: u32,
-    nullable: &[bool],
-    first: &[BTreeSet<u32>],
-    out: &mut BTreeSet<u32>,
-) -> bool {
-    for sym in syms {
-        match sym {
-            LrSym::Term(t) => {
-                out.insert(*t);
-                return false;
-            }
-            LrSym::Nt(n) => {
-                let n = *n as usize;
-                out.extend(first[n].iter().copied());
-                if !nullable[n] {
-                    return false;
-                }
-            }
-        }
-    }
-    out.insert(la);
-    true
-}
-
-/// LR(1) closure.
-fn closure<Pr>(
-    mut items: BTreeSet<Item>,
-    rules: &[LrRule<Pr>],
-    nullable: &[bool],
-    first: &[BTreeSet<u32>],
-) -> BTreeSet<Item> {
-    let mut work: Vec<Item> = items.iter().copied().collect();
-    while let Some((r, dot, la)) = work.pop() {
-        let Some(LrSym::Nt(n)) = rules[r as usize].syms.get(dot as usize) else {
-            continue;
-        };
-        let mut lookaheads = BTreeSet::new();
-        first_seq(
-            &rules[r as usize].syms[dot as usize + 1..],
-            la,
-            nullable,
-            first,
-            &mut lookaheads,
-        );
-        for (ri, rule) in rules.iter().enumerate() {
-            if rule.lhs != *n {
-                continue;
-            }
-            for t in &lookaheads {
-                let item = (ri as u32, 0, *t);
-                if items.insert(item) {
-                    work.push(item);
-                }
-            }
-        }
-    }
-    items
 }

@@ -3187,3 +3187,52 @@ ends in a slash was the path and a division.
 
 TOML, the other reader on the fold these changes touch: `Cargo.lock` `typed` 23.79 cycles
 a byte against 23.90 before.
+
+## Nix: fewer states, and a tier's step in no reduction (2026-11-15, M4 Max, parso-plan-lab)
+
+The same documents and binary, after three things done to the tables `Lr::try_compile`
+builds (docs/languages.md): states of one core merged where no conflict comes of it,
+3,324 to 719; a tier's production to the next tier taken in no reduction; and those 719,
+under the direct tier's limit again, a `match` a state. 5 passes, performance cores, the
+less of two runs:
+
+| stage | instructions a byte | cycles a byte | MB/s | cycles before |
+|---|---:|---:|---:|---:|
+| `scan` | 24.68 | 6.70 | 604 | 6.68 |
+| `tape` | 14.91 | 2.75 | 1,474 | 17.10 |
+| `tree` | 84.43 | 19.12 | 211 | 34.23 |
+| `rnix` | 267.75 | 55.97 | 72 | 56.43 |
+
+21,474,870 reductions where there were 53,578,203, 1.63 a token for 4.07. The tables
+are 20 cycles a token where they were 126, and a parse is now a third its tokens and
+the rest the fold.
+
+The two forms of the same 719 states, the fold and the tokens being the same code:
+
+| | `tape` | `tree` | the crate built in |
+|---|---:|---:|---:|
+| walked from tables (`tables;`) | 7.84 | 23.76 | 4.6 s |
+| a `match` a state | 2.75 | 19.12 | 22.4 s |
+
+The same instructions, 14.7 a byte against 14.9: the walk's cycles are its loads, each
+waiting on the one before, and one branch for every state where the `match` has one a
+state. Walked, 164,920 bytes of tables, where the canonical ones were 876,464.
+
+What the build cost, and where. As first emitted these 719 states took rustc 4 minutes
+52 seconds, all of it in LLVM: an arm a token, and in each arm that reduces the goto's
+`match` over the states, inline. With one arm for each thing a state does and a goto a
+function where the states are more than 256, 17 seconds, and `tape` 3.42 cycles a byte
+to 2.75. The other 19 seconds of the build were ours, in the macro: canonical LR(1) by
+sets of items, an item a lookahead. With a state its kernel and an item its lookaheads
+as bits, the same states in the same order, expansion is 4.2 seconds, what is left of
+it the lexer's checks.
+
+An error costs more than it did: its expected set is no longer a row but the tokens
+before it walked again and each terminal tried. Damage, the same 102,691 inputs:
+102,542 alike, 147 we refuse alone, 2 `rnix` refuses alone, as before, and every pinned
+error is what it was.
+
+Against 7fab3c4 by `ab.py`, bin `tree`, the JSON grammar's rows, whose states went from
+50 to 28: `tape` between -1.6% and +3.4% in MB/s, `fold` -2.6% to +1.9%, where `serde`,
+which nothing here touches, moved -1.5% to +1.4%. TOML `Cargo.lock` `typed` 23.78
+cycles a byte against 23.79.
