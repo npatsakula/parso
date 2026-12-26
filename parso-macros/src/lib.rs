@@ -1467,11 +1467,10 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         // otherwise; a full-length reserve is one
                         // byte of input per byte of input and never
                         // grows.
-                        structural_from(
-                            input,
-                            ::std::vec::Vec::with_capacity(bytes / 3 + 1),
-                            ::std::vec::Vec::with_capacity(bytes),
-                        )
+                        let mut spans = ::std::vec::Vec::with_capacity(bytes / 3 + 1);
+                        let mut kinds = ::std::vec::Vec::with_capacity(bytes);
+                        structural_from(input, &mut spans, &mut kinds)?;
+                        ::core::result::Result::Ok(Structural { spans, kinds })
                     }
 
                     /// [`structural`] into two buffers of the caller's,
@@ -1483,24 +1482,28 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         spans: &mut ::std::vec::Vec<(u32, u32)>,
                         kinds: &mut ::std::vec::Vec<u8>,
                     ) -> ::core::result::Result<(), #runtime::lex::LexError> {
-                        let (mut out, mut kept) = (::core::mem::take(spans), ::core::mem::take(kinds));
-                        out.clear();
-                        kept.clear();
-                        out.reserve(input.len() / 3 + 1);
-                        kept.reserve(input.len());
-                        let scan = structural_from(input, out, kept)?;
-                        (*spans, *kinds) = (scan.spans, scan.kinds);
-                        ::core::result::Result::Ok(())
+                        spans.clear();
+                        kinds.clear();
+                        spans.reserve(input.len() / 3 + 1);
+                        kinds.reserve(input.len());
+                        let scanned = structural_from(input, spans, kinds);
+                        if scanned.is_err() {
+                            spans.clear();
+                            kinds.clear();
+                        }
+                        scanned
                     }
 
-                    // The loop, once, for the two above. Not inlined
-                    // into them: tried, and every typed row was 1% to
-                    // 3% more instructions.
+                    // The loop, once, for the two above, filling buffers
+                    // it is lent: handed over by value and given back,
+                    // they were 85 instructions of moving a document.
+                    // Not inlined into them: tried, and every typed row
+                    // was 1% to 3% more instructions.
                     fn structural_from(
                         input: &str,
-                        mut out: ::std::vec::Vec<(u32, u32)>,
-                        mut kinds: ::std::vec::Vec<u8>,
-                    ) -> ::core::result::Result<Structural, #runtime::lex::LexError> {
+                        out: &mut ::std::vec::Vec<(u32, u32)>,
+                        kinds: &mut ::std::vec::Vec<u8>,
+                    ) -> ::core::result::Result<(), #runtime::lex::LexError> {
                         let bytes = input.as_bytes();
                         // Said here for the loop to know, as it did when
                         // the buffers were made beside it.
@@ -1528,10 +1531,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                                 }
                             }
                         }
-                        ::core::result::Result::Ok(Structural {
-                            spans: out,
-                            kinds,
-                        })
+                        ::core::result::Result::Ok(())
                     }
                 }
             },

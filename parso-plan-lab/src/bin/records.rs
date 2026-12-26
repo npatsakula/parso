@@ -311,4 +311,22 @@ fn main() {
         sum
     });
     assert_eq!(ours, theirs, "payload: the two read different things");
+    // What of a payload is its tokens found, and what a reader made of them.
+    let (mut spans, mut kinds) = (Vec::new(), Vec::new());
+    let tokens = row("payload", "scan", bytes, passes, || {
+        let mut sum = 0u64;
+        for payload in black_box(&payloads) {
+            parso_json::grammar::jsontoken::structural_into(payload, &mut spans, &mut kinds).unwrap();
+            sum += kinds.len() as u64;
+        }
+        sum
+    });
+    row("payload", "reader", bytes, passes, || {
+        let mut sum = 0u64;
+        for payload in black_box(&payloads) {
+            sum += parso_json::Reader::new(payload).is_ok() as u64;
+        }
+        sum
+    });
+    println!("{:.1} bytes and {:.1} tokens a payload", bytes as f64 / payloads.len() as f64, tokens as f64 / payloads.len() as f64);
 }

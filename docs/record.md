@@ -136,5 +136,7 @@ three text formats. Figures and controls are in BENCHMARKS.md.
 - A record of more than one line.
 - `records` says where by the byte; `line_of` turns it into a line by
   counting.
-- JSON a line is still slower than `serde_json` a line: a short document
-  costs three times a long one's instructions a token to scan.
+- JSON a line is still slower than `serde_json` a line, 0.85 of it by
+  cycles: a document is read into tokens and then from them, and on
+  thirteen short tokens each pass costs most of what one pass does.
+  BENCHMARKS.md has the count.

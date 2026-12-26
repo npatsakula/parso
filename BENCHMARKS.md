@@ -2791,7 +2791,7 @@ The other formats, against `regex` captures only:
 |---|---|---|---|---|---|
 | syslog | 13.95 | 3.09 | 1,372 | 149.55 | 93 |
 | an enum of three shapes | 13.33 | 3.06 | 1,405 | 132.54 | 112 |
-| a JSON payload a line | 35.26 | 6.63 | 609 | 148.03 | 105 |
+| a JSON payload a line | 34.05 | 6.06 | 683 | 148.04 | 106 |
 
 **A variant that isn't the line builds no error.** The enum's log was 20.09 instructions a
 byte and 4.06 cycles when its variants were tried by the readers that say what is wrong, one
@@ -2821,9 +2821,44 @@ it was reserved, say it again, and every `scan` and `typed` row of the lab's JSO
 was to 0.2%. The loop inlined into both entry points was tried and not kept: `scan` the
 same, every `typed` row 1% to 3% more.
 
-What is left is not allocation. A document of 45 bytes and thirteen tokens costs about 88
-instructions a token to scan where `canada.json` costs about 30. By a sample of a loop that
-only builds readers, taken before the buffers were kept, a fifth of what was not the
-allocator was `find_any_of`, called here for strings of five bytes; the rest was in the scan
-itself and is not looked into. The payloads read by `parso_json::read` are 0.77 of
-`serde_json` by cycles, and that is where it stands.
+**What a short document costs, looked into.** The paragraph that stood here said a short
+document cost 88 instructions a token to scan against `canada.json`'s 30, and took the
+document's length for the cause. It is not. Measured a kind of token at a time on documents
+of one kind, the scan is 35 instructions for a token of one byte, about 54 for `true`, 80
+for a string of five bytes and 87 for a number of four digits, at any length of document,
+and beside them a cost a document that no token pays for: reading `true` was 527
+instructions where `serde_json` takes 104, of them 201 the scan and 219 the reader made
+around it and dropped. A payload of 42.5 bytes and thirteen tokens:
+
+| instructions a payload | scan | the reader around it | the walk into the type | all | `serde_json` |
+|---|---|---|---|---|---|
+| before | 865 | 208 | 667 | 1,740 | 1,008 |
+| after | 808 | 180 | 667 | 1,655 | 1,008 |
+
+After is the scan taking its two buffers by reference from both entry points, where
+`structural_into` took them out of the caller's, handed them over by value and put them
+back, 85 instructions of moving: payloads alone 40.97 instructions a byte to 38.95 and 6.96
+cycles to 5.80, the record's row 35.26 to 34.05 and 6.63 to 6.06, 0.85 of `serde_json` by
+cycles where it was 0.77. The loop is the same code and `canada.json` scans at 10.35 as it
+did. Of the lab's 216 rows one moved past what the controls move by, `github_events.json`
+`typed`, 9.36 to 9.58: the function that walks it is byte for byte the same size in both
+builds, and with `MallocNanoZone=0` both builds read it in 9.62, so it is where the
+allocator puts things and not what runs.
+
+Tried and not kept:
+
+- tokens written by index into buffers filled to their size first, the count in a register,
+  for a push's nine instructions: `canada.json` 10.35 to 10.92 and 1.40 cycles to 1.68, every
+  other document more too. The loop has no register left to hold them in, and the filling is
+  memory written twice;
+- `Batch::new` inlined: payloads 38.95 to 38.08, and every `write` row of JSON 5% to 8% more
+  instructions, `twitter` 9.79 to 10.52, by what else the compiler then chose in the crate;
+- `Reader::new` and its drop inlined on top of that: 38.08 to 38.36.
+
+What is left is the design and not a cost beside it. A document is read twice, once into
+tokens and once from them, and each pass pays a token's overhead: the scan's 808 and the
+walk's 667 are each most of what `serde_json` takes for both in one. On a large document the
+scan's pass is the cheap one, a string's end looked for eight bytes at a time and then by
+the vector; on thirteen tokens of five bytes there is nothing for that to run over. A reader
+that pulls tokens as it walks would pay once, and is another reader design, which 016f773
+took out of the tree.
