@@ -492,8 +492,24 @@ impl Error {
 
     /// The path as written: `servers[2].port`.
     pub fn path_text(&self) -> String {
+        Self::written(&self.0.path)
+    }
+
+    /// The path as an error says it: [`path_text`](Self::path_text), but
+    /// for an unknown key whose path ends in that key, which is said
+    /// already, the path to where it stands: `server` of an unknown
+    /// `db_prot` there, and nothing at the top.
+    pub fn path_said(&self) -> String {
+        let path = match (&self.0.kind, self.0.path.split_last()) {
+            (ErrorKind::Unknown { name, .. }, Some((Segment::Field(last), before))) if last == name => before,
+            _ => &self.0.path[..],
+        };
+        Self::written(path)
+    }
+
+    fn written(path: &[Segment]) -> String {
         let mut out = String::new();
-        for segment in &self.0.path {
+        for segment in path {
             match segment {
                 Segment::Field(name) => {
                     if !out.is_empty() {
@@ -651,9 +667,10 @@ fn list<S: AsRef<str>>(items: &[S]) -> String {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let pathed = !self.0.path.is_empty();
+        let path = self.path_said();
+        let pathed = !path.is_empty();
         if pathed {
-            write!(f, "at `{}`: ", self.path_text())?;
+            write!(f, "at `{path}`: ")?;
         }
         let message = self.message();
         match (&self.0.kind, self.offset()) {

@@ -34,6 +34,9 @@ pub struct Reader<'t> {
     open: Vec<Open<'t>>,
     /// Where the last value read stands.
     at: usize,
+    /// The input, where the reader was made from a document of one: a
+    /// key borrowed from it is drawn where it stands.
+    input: Option<&'t str>,
 }
 
 #[derive(Clone)]
@@ -44,7 +47,26 @@ enum Open<'t> {
 
 impl<'t> Reader<'t> {
     pub(crate) fn new(root: &'t Node<'t>) -> Reader<'t> {
-        Reader { next: Some(root), open: Vec::new(), at: 0 }
+        Reader { next: Some(root), open: Vec::new(), at: 0, input: None }
+    }
+
+    /// A reader of `root`, a document of `input`.
+    pub(crate) fn of(root: &'t Node<'t>, input: &'t str) -> Reader<'t> {
+        Reader { input: Some(input), ..Reader::new(root) }
+    }
+
+    /// Where `key`, read when its value stood at `at`, is drawn in an
+    /// error about it: its bytes in the input where it is a piece of
+    /// it, else the value's place. A key with an escape in it was
+    /// made, and stands nowhere.
+    #[cold]
+    pub fn key_span(&self, at: usize, key: &Key<'_>) -> std::ops::Range<usize> {
+        let (Some(input), Key::Text(key)) = (self.input, key) else { return at..at };
+        let (base, start) = (input.as_ptr() as usize, key.as_ptr() as usize);
+        match start.checked_sub(base) {
+            Some(from) if from + key.len() <= input.len() => from..from + key.len(),
+            _ => at..at,
+        }
     }
 
     /// Where the next value stands in the input, or the last where

@@ -293,6 +293,15 @@ identically, so the section law holds by construction. In JSON
 of a `tag` enum colliding with a field errors at expansion, and
 `untagged` keeps its ambiguity gate.
 
+The error is drawn under the key, not its value: JSON's key token with
+its quotes, TOML's key where it stands in its line (bare, dotted or
+quoted; one with an escape in it was made and stands at its value),
+MessagePack's, CBOR's and BSON's first byte. Its path is the one to the
+map the key is in, `in \`server\`` for `{"server":{"prot":1}}` and
+nothing at the top, the key's own name being the message's. XML's
+unknown attribute is still at its element's `<`: an attribute event has
+no offset of its own.
+
 ### `flatten` without a buffer
 
 A struct a derive reads also gets a hidden `Fields` impl: its slots,

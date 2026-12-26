@@ -233,8 +233,9 @@ impl Diagnostic for Error {
         {
             notes.push(Cow::Owned(format!("{} is still open", open.what)));
         }
-        if !self.path().is_empty() {
-            notes.push(Cow::Owned(format!("in `{}`", self.path_text())));
+        let path = self.path_said();
+        if !path.is_empty() {
+            notes.push(Cow::Owned(format!("in `{path}`")));
         }
         notes
     }

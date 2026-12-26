@@ -222,6 +222,27 @@ impl<'i> Reader<'i> {
         self.src.spans().partition_point(|&(s, _)| (s as usize) < start)
     }
 
+    /// An error of `kind` about the key token at `start`, `len` bytes of
+    /// it with its quotes: drawn under the key, the path the one to the
+    /// object it is in.
+    #[cold]
+    pub fn error_at_key(&self, start: usize, len: usize, kind: ErrorKind) -> Error {
+        let mut segs = reconstruct_path(self.src.spans(), self.src.kinds(), self.tok_index(start), self.src.input());
+        // The innermost is the object's own, still at the key before
+        // this one: the key is no place inside the object, it is the
+        // object's.
+        segs.pop();
+        let mut e = Error::new(kind).with_span(start..start + len);
+        for (key, idx) in segs.into_iter().rev() {
+            e = match (key.is_empty(), idx) {
+                (true, Some(i)) => e.in_index(i),
+                (true, None) => e,
+                (false, _) => e.in_field(key),
+            };
+        }
+        e
+    }
+
     /// An error of `kind` at the token that starts at `start`, with the
     /// path to it.
     #[cold]

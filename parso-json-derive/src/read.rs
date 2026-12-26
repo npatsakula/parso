@@ -328,7 +328,7 @@ fn plain_fallback(decoded_arms: &[TokenStream2], skip_keys: &[String], deny_unkn
     let skip_decoded: Vec<_> = skip_keys.iter().map(|sk| quote! { #sk => { cur.skip_value()?; } }).collect();
     let unknown = quote! {
         if #deny_unknown {
-            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+            return ::core::result::Result::Err(cur.error_at_key(t.start as usize, t.len as usize, #KRATE::ErrorKind::Unknown {
                 what: "field",
                 name: ::std::string::String::from(raw),
                 nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
@@ -350,7 +350,7 @@ fn plain_fallback(decoded_arms: &[TokenStream2], skip_keys: &[String], deny_unkn
                 #( #skip_decoded )*
                 _ => {
                     if #deny_unknown {
-                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                        return ::core::result::Result::Err(cur.error_at_key(t.start as usize, t.len as usize, #KRATE::ErrorKind::Unknown {
                             what: "field",
                             nearest: #KRATE::__private::nearest(&key, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
                             name: key,
@@ -409,7 +409,7 @@ fn rich_fallback(
             #( #names )*
             let __name = ::std::string::String::from_utf8_lossy(__kb).into_owned();
             let __e = #KRATE::Error::unknown_near(0, "field", &__name, &__names);
-            return ::core::result::Result::Err(cur.error_of(__e.kind().clone()));
+            return ::core::result::Result::Err(cur.error_at_key(t.start as usize, t.len as usize, __e.kind().clone()));
         }
     });
     quote! {

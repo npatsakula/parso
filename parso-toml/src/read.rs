@@ -19,6 +19,8 @@ use std::hash::{BuildHasher, Hash};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document<'i> {
     root: Node<'i>,
+    /// What it was read from, which a key of it may borrow.
+    input: &'i str,
 }
 
 impl<'i> Document<'i> {
@@ -31,12 +33,12 @@ impl<'i> Document<'i> {
     /// [`Document::parse`] under `limits`: arrays and inline tables
     /// nest as deep as `limits.depth`.
     pub fn parse_with(input: &'i str, limits: crate::Limits) -> Result<Document<'i>, Error> {
-        document::parse(input, limits.depth).map(|root| Document { root })
+        document::parse(input, limits.depth).map(|root| Document { root, input })
     }
 
     /// The document as a `T`.
     pub fn read<'t, T: Read<'t, Toml>>(&'t self) -> Result<T, Error> {
-        Reader::new(&self.root).value()
+        Reader::of(&self.root, self.input).value()
     }
 
     /// The value of a key of the root table as a `T`.

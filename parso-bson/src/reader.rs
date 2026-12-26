@@ -126,6 +126,13 @@ impl<'i> Reader<'i> {
         Ok(())
     }
 
+    /// Where the key read at `at` is drawn in an error about it: the
+    /// key's own bytes start there, and a point is enough.
+    #[cold]
+    pub fn key_span(&self, at: usize, _key: &Key<'_>) -> std::ops::Range<usize> {
+        at..at
+    }
+
     /// The name of the element that stands here, its bytes as they
     /// are, not held to UTF-8: to be matched against names that are.
     /// The element is not taken: its value's read takes it.

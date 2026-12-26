@@ -290,6 +290,11 @@ to what the code says. `Config { color, unicode }` is Unicode without colour by
 default; `Config::ascii()` draws in `-|,`'` for a log. `Diagnostics` is
 an ordered collection of them, sorted by place on asking.
 
+An unknown key is drawn under the key, and its path, a note, stops at
+the map it is in: `Error::path_said` is `path_text` without a last
+segment that is the unknown name itself, which the message says
+already, and `Display` and the note say that one (docs/readjson.md).
+
 `diagnostic::lsp_range(src, span)` gives a span as an editor's protocol
 counts it: the line from 0 and the character in UTF-16 units, the
 fields of `lsp_types::Range` without depending on it.

@@ -366,12 +366,13 @@ impl Gen<'_> {
                 if let #krate::Key::Other = __key {
                     return ::core::result::Result::Err(#krate::Error::mismatch(__key_at, "a field's name", "a key that is not text"));
                 }
+                let __span = cur.key_span(__key_at, &__key);
                 if let #krate::Key::Int(_) = __key {
-                    return ::core::result::Result::Err(#krate::Error::unknown(__key_at, "field", __key.shown()));
+                    return ::core::result::Result::Err(#krate::Error::unknown(__key_at, "field", __key.shown()).with_span(__span));
                 }
                 let mut __names: ::std::vec::Vec<::std::string::String> = ::std::vec::Vec::new();
                 #names
-                return ::core::result::Result::Err(#krate::Error::unknown_near(__key_at, "field", &__key.shown(), &__names));
+                return ::core::result::Result::Err(#krate::Error::unknown_near(__key_at, "field", &__key.shown(), &__names).with_span(__span));
             }
         } else {
             quote! {

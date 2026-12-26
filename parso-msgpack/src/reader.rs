@@ -88,6 +88,13 @@ impl<'i> Reader<'i> {
         Ok(more)
     }
 
+    /// Where the key read at `at` is drawn in an error about it: the
+    /// key's own bytes start there, and a point is enough.
+    #[cold]
+    pub fn key_span(&self, at: usize, _key: &Key<'_>) -> std::ops::Range<usize> {
+        at..at
+    }
+
     /// Takes a map's key, to be matched against names: a string as its
     /// bytes, not held to UTF-8, an integer as [`Key::Int`], and a key
     /// of any other kind taken whole, [`Key::Other`].

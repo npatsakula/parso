@@ -336,7 +336,8 @@ fn what_is_wrong_is_said_at_its_byte() {
         ("host = 'a'\nport = 80\ntags = ['x', 2]\nlimits = { rate = 1 }", "at `tags[1]`: expected a string, found an integer (byte 34)"),
         ("host = 'a'\nport = 80\ntags = []\nlimits = 3", "at `limits`: expected a table, found an integer (byte 40)"),
         ("host = 'a'\nport = 80\ntags = []\n[limits]\nburst = 1", "at `limits`: missing field `rate` (byte 31)"),
-        ("host = 'a'\nport = 80\ntags = []\nextra = 1\n[limits]\nrate = 1", "unknown field `extra` at byte 39"),
+        // An unknown key is at the key.
+        ("host = 'a'\nport = 80\ntags = []\nextra = 1\n[limits]\nrate = 1", "unknown field `extra` at byte 31"),
         ("port = 80\ntags = []\n[limits]\nrate = 1", "missing field `host` at byte 0"),
     ] {
         assert_eq!(said(text), error);
