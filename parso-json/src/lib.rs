@@ -48,7 +48,7 @@
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
-pub use parso_core::format::{Format, Limits, Read, Write};
+pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
 pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};

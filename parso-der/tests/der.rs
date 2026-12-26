@@ -401,8 +401,9 @@ fn a_reader_is_driven_by_hand() {
     }
     cur.end().unwrap();
     assert_eq!(set, [1, 2]);
-    // Whatever is left is passed over whole.
-    assert_eq!(cur.raw().unwrap(), [0x05, 0x00]);
+    // Whatever is left is passed over whole, and is where it stood.
+    let rest: parso_der::WithRaw<'_, parso_der::Spanned<Raw<'_>>> = cur.value().unwrap();
+    assert_eq!((rest.raw.0, rest.value.span.clone(), rest.value.value), (&[0x05, 0x00][..], 30..32, Raw(&[0x05, 0x00])));
     assert!(!cur.more());
     cur.end().unwrap();
     assert!(cur.is_done().unwrap());

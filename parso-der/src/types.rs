@@ -4,7 +4,7 @@
 //! kind, whole or as a tree.
 
 use crate::grammar::{integer, Tag};
-use crate::{At, Der, Error, OwnTag, Read, Reader, Write, Writer};
+use crate::{At, Der, Error, OwnTag, Raw, Read, Reader, Spanned, WithRaw, Write, Writer};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -386,12 +386,9 @@ impl<T: Write<Der>> Write<Der> for SetOf<T> {
     }
 }
 
-/// One value of any kind, whole: its identifier, its length and its
-/// bytes, held to the grammar and not looked into. `ANY`, and what a
+/// One value of any kind, whole, [`Raw`]: its identifier, its length and
+/// its bytes, held to the grammar and not looked into. `ANY`, and what a
 /// signature is made over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Raw<'i>(pub &'i [u8]);
-
 impl<'i> Read<'i, Der> for Raw<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.raw().map(Raw)
@@ -410,6 +407,36 @@ impl<'i> At<'i> for Raw<'i> {
 impl Write<Der> for Raw<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.raw(self.0)
+    }
+}
+
+/// A value and where it stood, [`Spanned`], or its bytes, [`WithRaw`]:
+/// read where the value is.
+impl<'i, T: Read<'i, Der>> Read<'i, Der> for Spanned<T> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let value = T::read(cur)?;
+        Ok(Spanned { value, span: at..cur.pos() })
+    }
+}
+
+impl<'i, T: At<'i>> At<'i> for Spanned<T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        T::at(cur)
+    }
+}
+
+impl<'i, T: Read<'i, Der>> Read<'i, Der> for WithRaw<'i, T> {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let value = T::read(cur)?;
+        Ok(WithRaw { value, raw: Raw(&cur.input()[at..cur.pos()]) })
+    }
+}
+
+impl<'i, T: At<'i>> At<'i> for WithRaw<'i, T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        T::at(cur)
     }
 }
 

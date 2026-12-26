@@ -89,13 +89,13 @@ extern crate self as parso_der;
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use grammar::{Class, Tag};
-pub use parso_core::format::{Format, Limits, Read, Write};
+pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
 pub use read::{read, read_prefix, read_prefix_with, read_with, At, OwnTag};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::Reader;
 pub use strings::{BmpString, Ia5String, NumericString, PrintableString, TeletexString, UniversalString, Utf8String, VisibleString};
-pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
+pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, SetOf, UtcTime, Value};
 pub use write::{encoded_len, write, write_into, write_to, Writer};
 
 /// DER as a [`Format`]: a value is read from a [`Reader`] and written
