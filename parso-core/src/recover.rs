@@ -25,7 +25,6 @@
 //! are [`Grammar::recovering`] and [`Grammar::lossless`], and with a
 //! catalogue of its own a format says its errors by [`Grammar::said`].
 
-use crate::diagnostic::Diagnostics;
 use crate::error::{Error, ErrorKind, Found as Shown};
 use crate::lossless::{Lossless, Role};
 use crate::lr::{ExpectedTerm, ParseError, Rows, Step, Walk};
@@ -337,7 +336,7 @@ pub struct Repaired<'i, T, Nd: 'static, Pr: 'static> {
     pub lossless: Option<Lossless<'i, Nd, Pr>>,
     /// The errors, in order, each with its help: the catalogue's message
     /// for its state, or the repair.
-    pub errors: Diagnostics<Error>,
+    pub errors: Vec<Error>,
 }
 
 impl<X, Nd, Pr> Grammar<X, Nd, Pr>
@@ -397,7 +396,7 @@ where
         catalogue: Option<&Catalogue<'static>>,
         tree: impl FnOnce(&[(u32, u32)], &[u8]) -> Option<T>,
     ) -> Repaired<'i, T, Nd, Pr> {
-        let mut errors = Diagnostics::new();
+        let mut errors = Vec::new();
         let first = match parsed {
             Ok(tree) => {
                 let lossless = self.lossless(input, || None).ok();

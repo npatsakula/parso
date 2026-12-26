@@ -181,25 +181,6 @@ proptest! {
         }
     }
 
-    /// The compiled-DFA engine is observationally identical to the
-    /// derivative reference engine: same construction result, same
-    /// tokens, same spans, same stuck offsets.
-    #[test]
-    fn dfa_engine_agrees_with_reference(
-        ws in token_re(), regexes in collection::vec(token_re(), 0..4), input in input_strat(),
-    ) {
-        let dfa = Lexer::new('a', ws.clone(), regexes.clone());
-        let reference = Lexer::new_reference('a', ws, regexes);
-        match (&dfa, &reference) {
-            (Err(e1), Err(e2)) => prop_assert_eq!(e1, e2),
-            (Ok(l1), Ok(l2)) => {
-                prop_assert_eq!(l1.lex(input.iter().cloned()), l2.lex(input.iter().cloned()));
-                prop_assert_eq!(l1.lex_spans(input.iter().cloned()), l2.lex_spans(input.iter().cloned()));
-            }
-            _ => panic!("construction results diverge between engines"),
-        }
-    }
-
     /// The IR lexes the text's bytes as the char engines lex its chars:
     /// the same tokens at the same places, counted in bytes, and a stuck
     /// lexer stuck at the same byte. Its error says more, which bytes
@@ -229,18 +210,29 @@ proptest! {
 
 /// Realistic token sets exercise the group fast path (runs with
 /// keyword subtraction, shared first bytes) far more than random
-/// regexes do: fixed grammars × random soup.
+/// regexes do: fixed grammars × random soup, the IR's bytes against the
+/// char engine's chars.
 fn realistic_prop_body(
     regexes: Vec<parso_core::re::Re<char>>,
     ws: parso_core::re::Re<char>,
     input: &[char],
 ) -> Result<(), proptest::test_runner::TestCaseError> {
-    let byte = parso::lex::Lexer::new(' ', ws, regexes).unwrap();
-    let reference = parso::lex::Lexer::new_reference(' ', byte.whitespace().clone(), byte.regexes().to_vec()).unwrap();
+    let lexer = parso::lex::Lexer::new(' ', ws, regexes).unwrap();
+    let byte = parso::ir::LexIr::of_text(&lexer).expect("every lexer of text has an IR");
     let text: String = input.iter().collect();
-    let a = byte.lex_spans(text.chars());
-    let b = reference.lex_spans(text.chars());
-    prop_assert_eq!(a, b, "divergence");
+    let at = |chars: usize| input[..chars].iter().map(|c| c.len_utf8()).sum::<usize>();
+    let by_chars = lexer
+        .lex_spans(text.chars())
+        .map(|v| v.iter().map(|t| (t.kind, at(t.start), at(t.start + t.len))).collect::<Vec<_>>())
+        .map_err(|e| at(e.offset));
+    let by_bytes = byte
+        .spans(&text)
+        .map(|v| v.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>())
+        .map_err(|e| match e {
+            parso::modes::ModedLexError::Stuck(e) => e.offset,
+            e => panic!("{e}"),
+        });
+    prop_assert_eq!(by_chars, by_bytes, "divergence");
     Ok(())
 }
 

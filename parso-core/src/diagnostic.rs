@@ -26,7 +26,6 @@
 //! ```
 //!
 //! The `ariadne` and `miette` features turn any diagnostic into theirs.
-//! [`lsp_range`] gives a span as an editor's protocol counts it.
 //!
 //! ```
 //! use parso_core::diagnostic::{render, Config, Diagnostic};
@@ -311,110 +310,6 @@ impl<Nd: fmt::Display, Nt: fmt::Display, Pr: fmt::Display> Diagnostic for crate:
     fn message(&self) -> Cow<'_, str> {
         Cow::Owned(self.to_string())
     }
-}
-
-/// Diagnostics in the order they were found, or sorted by where they are.
-#[derive(Debug, Clone)]
-pub struct Diagnostics<D = Error> {
-    items: Vec<D>,
-}
-
-impl<D> Default for Diagnostics<D> {
-    fn default() -> Self {
-        Diagnostics { items: Vec::new() }
-    }
-}
-
-impl<D: Diagnostic> Diagnostics<D> {
-    pub fn new() -> Self {
-        Diagnostics { items: Vec::new() }
-    }
-    pub fn push(&mut self, diagnostic: D) {
-        self.items.push(diagnostic);
-    }
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-    pub fn iter(&self) -> std::slice::Iter<'_, D> {
-        self.items.iter()
-    }
-    /// Whether any is an [`Severity::Error`].
-    pub fn has_errors(&self) -> bool {
-        self.items.iter().any(|d| d.severity() == Severity::Error)
-    }
-    /// Sorted by the start of their primary spans, those at no byte
-    /// last; the order found kept among equals.
-    pub fn sort(&mut self) {
-        self.items.sort_by_key(|d| d.primary().map_or(usize::MAX, |l| l.span.start));
-    }
-    /// Each rendered, one after another.
-    pub fn render(&self, src: &str, name: &str, config: &Config) -> String {
-        self.items.iter().map(|d| render(d, src, name, config)).collect::<Vec<_>>().join("\n")
-    }
-    pub fn into_vec(self) -> Vec<D> {
-        self.items
-    }
-}
-
-impl<D> From<Vec<D>> for Diagnostics<D> {
-    fn from(items: Vec<D>) -> Self {
-        Diagnostics { items }
-    }
-}
-
-impl<D> FromIterator<D> for Diagnostics<D> {
-    fn from_iter<I: IntoIterator<Item = D>>(iter: I) -> Self {
-        Diagnostics { items: iter.into_iter().collect() }
-    }
-}
-
-impl<D> Extend<D> for Diagnostics<D> {
-    fn extend<I: IntoIterator<Item = D>>(&mut self, iter: I) {
-        self.items.extend(iter);
-    }
-}
-
-impl<D> IntoIterator for Diagnostics<D> {
-    type Item = D;
-    type IntoIter = std::vec::IntoIter<D>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.into_iter()
-    }
-}
-
-impl<'a, D> IntoIterator for &'a Diagnostics<D> {
-    type Item = &'a D;
-    type IntoIter = std::slice::Iter<'a, D>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.iter()
-    }
-}
-
-/// A place as an editor's protocol counts it: the line from 0 and the
-/// character in UTF-16 code units from 0, as LSP's `Position`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Position {
-    pub line: u32,
-    pub character: u32,
-}
-
-/// A span as LSP's `Range`: its start and its end, the end not in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LspRange {
-    pub start: Position,
-    pub end: Position,
-}
-
-/// `span` of `src` as LSP counts it, to fill an `lsp_types::Range`.
-pub fn lsp_range(src: &[u8], span: Range<usize>) -> LspRange {
-    let at = |offset| {
-        let lc = line_col(src, offset);
-        Position { line: (lc.line - 1) as u32, character: lc.utf16 as u32 }
-    };
-    LspRange { start: at(span.start), end: at(span.end.max(span.start)) }
 }
 
 /// How [`render`] draws: in box-drawing characters or in ASCII, and in
@@ -1144,16 +1039,6 @@ Error[parso::unknown]: unknown key `x`
         assert_eq!(unicode(&lex, ""), "Error[parso::lexer]: whitespace or token regex is nullable\n");
     }
 
-    #[test]
-    fn an_lsp_range_counts_utf16() {
-        let src = "a\n𝄞b = 1".as_bytes();
-        let b = "a\n𝄞".len();
-        assert_eq!(
-            lsp_range(src, b..b + 1),
-            LspRange { start: Position { line: 1, character: 2 }, end: Position { line: 1, character: 3 } }
-        );
-    }
-
     #[cfg(feature = "ariadne")]
     #[test]
     fn ariadne_draws_the_same_labels() {
@@ -1184,17 +1069,5 @@ Error[parso::unknown]: unknown key `x`
         let labels: Vec<_> = m.labels().unwrap().collect();
         assert_eq!((labels[0].offset(), labels[0].len(), labels[0].primary()), (4, 4, true));
         assert!(m.source_code().is_some());
-    }
-
-    #[test]
-    fn diagnostics_sort_by_place() {
-        let mut all = Diagnostics::new();
-        all.push(Error::missing(9, "b"));
-        all.push(Error::custom("anywhere"));
-        all.push(Error::missing(2, "a"));
-        all.sort();
-        let order: Vec<String> = all.iter().map(|d| Error::message(d)).collect();
-        assert_eq!(order, ["missing field `a`", "missing field `b`", "anywhere"]);
-        assert!(all.has_errors());
     }
 }

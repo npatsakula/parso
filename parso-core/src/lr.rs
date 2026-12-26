@@ -1586,10 +1586,6 @@ where
 /// The tables as plain parts, every number as the tables have it: what a
 /// macro writes out of the tables it built, and what a handle is made of
 /// again with nothing built. No API.
-/// A rule of [`LrParts`]: its nonterminal, its production, its symbols.
-#[doc(hidden)]
-pub type PartsRule<Pr> = (u32, Option<Pr>, Vec<(bool, u32)>);
-
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LrParts<Ex, Pn, Pr, Nd> {
@@ -1597,7 +1593,7 @@ pub struct LrParts<Ex, Pn, Pr, Nd> {
     pub terms: Vec<ExpectedTerm<Ex, Pn>>,
     /// Each rule's nonterminal, its production and its symbols, a
     /// terminal's column or, with `true`, a nonterminal's number.
-    pub rules: Vec<PartsRule<Pr>>,
+    pub rules: Vec<(u32, Option<Pr>, Vec<(bool, u32)>)>,
     pub nodes: Vec<Nd>,
     pub cols: usize,
     pub actions: Vec<Action>,

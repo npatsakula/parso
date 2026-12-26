@@ -221,8 +221,8 @@ Error[parso::eof]: expected '.' or '=', found end of input inside `bind`
    | Help: a `let` ends with `in` and the body its bindings are for: `let a = 1; in a`
 ```
 
-`parse_recovering(text)` gives every error, 32 at most, in
-`Diagnostics`, each with the repair as its help (`the parse went on as
+`parse_recovering(text)` gives every error, 32 at most, in order in a
+`Vec<Error>`, each with the repair as its help (`the parse went on as
 if: insert ']' here`), or where a catalogue is given its message
 (`RECOVER.recovering(text, parse(text), Some(catalogue), …)`, as
 `parso_nix::parse_recovering` reads it), and where every one was repaired the
@@ -294,17 +294,12 @@ with `┆`, a column counts characters (a tab four), and notes and help
 come last; an unknown name with a near one ends in `Help: did you mean
 `host`?`. `parso-facade-check/tests/errors.rs` holds this page's examples
 to what the code says. `Config { color, unicode }` is Unicode without colour by
-default; `Config::ascii()` draws in `-|,`'` for a log. `Diagnostics` is
-an ordered collection of them, sorted by place on asking.
+default; `Config::ascii()` draws in `-|,`'` for a log.
 
 An unknown key is drawn under the key, and its path, a note, stops at
 the map it is in: `Error::path_said` is `path_text` without a last
 segment that is the unknown name itself, which the message says
 already, and `Display` and the note say that one.
-
-`diagnostic::lsp_range(src, span)` gives a span as an editor's protocol
-counts it: the line from 0 and the character in UTF-16 units, the
-fields of `lsp_types::Range` without depending on it.
 
 With the feature `ariadne` (`=0.6.0`), `diagnostic::to_ariadne(&diag,
 name)` gives an `ariadne::Report`; with `miette` (`=7.6.0`),

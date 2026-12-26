@@ -1,5 +1,5 @@
-//! Lexer throughput baseline: compiled-DFA engine vs the derivative
-//! reference engine, on a representative programming-language token set.
+//! Lexer throughput: the byte IR and the char engine, on a
+//! representative programming-language token set.
 //!
 //! Run with `cargo bench`.
 
@@ -63,7 +63,6 @@ fn input(kb: usize) -> String {
 fn bench_lex(c: &mut Criterion) {
     let text = input(600); // ~60 KB
     let dfa = Lexer::new(' ', ws(), regexes()).unwrap();
-    let reference = Lexer::new_reference(' ', ws(), regexes()).unwrap();
 
     let mut group = c.benchmark_group("lexer");
     group
@@ -81,12 +80,6 @@ fn bench_lex(c: &mut Criterion) {
     });
     group.bench_function("dfa/tokens", |b| {
         b.iter(|| dfa.lex(black_box(text.chars())).unwrap())
-    });
-    group.bench_function("reference/spans", |b| {
-        b.iter(|| reference.lex_spans(black_box(text.chars())).unwrap())
-    });
-    group.bench_function("reference/tokens", |b| {
-        b.iter(|| reference.lex(black_box(text.chars())).unwrap())
     });
     group.finish();
 }

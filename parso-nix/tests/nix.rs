@@ -351,7 +351,8 @@ fn a_let_with_no_in_says_so() {
 fn a_damaged_file_says_each_of_its_errors() {
     let text = "{\n  a = 1\n  b = [ 1 2 ;\n  c = x: x;\n  d = if a then b;\n}\n";
     let r = parso_nix::parse_recovering(text);
-    let shown = r.errors.render(text, "damaged.nix", &parso_core::diagnostic::Config { color: false, unicode: false });
+    let config = parso_core::diagnostic::Config { color: false, unicode: false };
+    let shown: String = r.errors.iter().map(|e| parso_core::diagnostic::render(e, text, "damaged.nix", &config)).collect::<Vec<_>>().join("\n");
     println!("{shown}");
     assert!(r.errors.len() >= 3, "{shown}");
     let lossless = r.lossless.expect("every error repaired");

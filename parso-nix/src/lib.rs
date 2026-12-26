@@ -65,7 +65,6 @@ pub mod syntax {
     pub use crate::grammar::nix::*;
 }
 
-pub use parso_core::diagnostic::Diagnostics;
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use syntax::Expr;
 

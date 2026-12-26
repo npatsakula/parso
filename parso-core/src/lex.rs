@@ -327,17 +327,6 @@ impl<T: Probe> Lexer<T> {
         Lexer { ws, ws_out, regexes }
     }
 
-    /// Like [`Lexer::new`] — the derivative engine is the engine now;
-    /// kept because the differential suites pin their oracle through
-    /// this constructor.
-    pub fn new_reference(
-        ws_out: T,
-        ws: Re<T>,
-        regexes: Vec<Re<T>>,
-    ) -> Result<Self, LexCtorError> {
-        Self::new(ws_out, ws, regexes)
-    }
-
     /// The six construction-time checks, in `Lex.hs` order.
     fn check(ws_out: &T, ws: &Re<T>, regexes: &[Re<T>]) -> Result<(), LexCtorError> {
         // 1. Nothing matches the empty string.
