@@ -508,7 +508,13 @@ fn the_default_depths_are_what_they_were() {
 
 #[test]
 fn an_http_head_is_refused_once_over_a_limit() {
-    use parso::http::{request, request_with, response_with, Buffered, Limits, Prefix, LIMITS};
+    use parso::http::{request, Buffered, Limits, Parser, Prefix, LIMITS};
+    fn request_with(bytes: &[u8], limits: Limits) -> parso::http::Result<Prefix<parso::http::Request<'_>>> {
+        Parser::default().with_limits(limits).request(bytes)
+    }
+    fn response_with(bytes: &[u8], limits: Limits) -> parso::http::Result<Prefix<parso::http::Response<'_>>> {
+        Parser::default().with_limits(limits).response(bytes)
+    }
     let limit = |e: &parso::Error, what: &str, l: usize| matches!(e.kind(), ErrorKind::Limit { what: w, limit } if *w == what && *limit == l);
     let head = |headers: usize| {
         let mut h = String::from("GET / HTTP/1.1\r\n");

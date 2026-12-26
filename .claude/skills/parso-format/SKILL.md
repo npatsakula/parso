@@ -520,7 +520,19 @@ token, not checked after. Never take the last token of a value when what
 follows is not the grammar's: the reader lexes one ahead, and a body is no
 token. The lexer knows no place in the grammar, so a line that is another
 kind of line is refused at its end and not before. Held to `httparse` at
-every cut (lab bin `http`).
+every cut (lab bin `http`). **Leniency is a grammar, not a flag**: each
+profile (`Strict`, RFC 9112, the default; `Compatible`, httparse's
+default; `Lenient`, its `allow_*` flags) is a `parser!` of its own and the
+reading is one `macro_rules!` spelled out over them, the differences
+`const` branches, so the strict path pays nothing for what it refuses. A
+byte lexer refuses a token that is the start of a longer one (check 2's
+"`Header` can be the start of a `Header`"): an obs-fold is a token of its
+own (`Fold`, a line that begins with a space) and the reader decides by
+where it stands. Two tokens that would read one line (`a :b HTTP/1.1`, a
+request line and a header spaced before its colon) are made disjoint in
+the grammar and the difference pinned against the oracle with its RFC
+section. Disagreements with the oracle per profile are explained by a
+reading of the test's own (`strict_refuses`), not waived.
 
 ## The self-improving loop
 

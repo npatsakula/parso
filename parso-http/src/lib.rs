@@ -1,15 +1,39 @@
-//! HTTP/1 heads on parso: a request's or a response's first line and
-//! its headers, read off the front of a buffer.
+//! HTTP/1 on parso: a request's or a response's head read off the front
+//! of a buffer, the length of the body after it, and a chunked body.
 //!
 //! ```
+//! use parso_http::{BodyKind, Status};
+//!
 //! let bytes = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\nbody";
 //! let (request, took) = parso_http::request(bytes).unwrap().value().expect("a whole head");
 //! assert_eq!((request.method, request.target, request.minor), ("GET", "/index.html", 1));
 //! assert_eq!(request.header("host"), Some(&b"example.com"[..]));
+//! assert_eq!(request.body_kind().unwrap(), BodyKind::Empty);
 //! assert_eq!(&bytes[took..], b"body");
 //!
 //! // A head that is not all there yet is no error.
 //! assert_eq!(parso_http::request(&bytes[..30]).unwrap(), parso_http::Prefix::Needed(31));
+//!
+//! // A response, and what its body is to the request's method.
+//! let bytes = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n0\r\n\r\n";
+//! let (response, took) = parso_http::response(bytes).unwrap().value().unwrap();
+//! assert_eq!(response.status, Status::OK);
+//! assert_eq!(response.body_kind("GET").unwrap(), BodyKind::Chunked);
+//! assert_eq!(response.body_kind("HEAD").unwrap(), BodyKind::Empty);
+//!
+//! // The body, a piece at a time, as much as the buffer holds.
+//! let mut body = parso_http::Chunked::new();
+//! let (mut rest, mut data) = (&bytes[took..], Vec::new());
+//! while let Some((piece, took)) = body.read(rest).unwrap().value() {
+//!     if let parso_http::Piece::Data(bytes) = piece {
+//!         data.extend_from_slice(bytes);
+//!     }
+//!     rest = &rest[took..];
+//!     if body.is_done() {
+//!         break;
+//!     }
+//! }
+//! assert_eq!(data, b"hello");
 //! ```
 //!
 //! A read gives the head and how many bytes it took, the body being
@@ -20,25 +44,62 @@
 //! one due. Nothing is kept between two reads and nothing is copied: a
 //! head's parts are slices of the input.
 //!
-//! The tokens and the rule are in `grammar.rs`, a line a token; held to
-//! `httparse`, whose language this is. A head whose headers say the
-//! body's length two ways, two `Content-Length`s of other values or one
-//! beside a `Transfer-Encoding`, is refused, where `httparse` reads it.
-//! Not here: a body, its length or its chunks; a header's value read as
-//! anything but bytes; a line folded onto the next, which `httparse`
-//! refuses too unless asked.
+//! # Profiles
+//!
+//! What a head may be is RFC 9112's unless asked otherwise ([`request`],
+//! [`response`]); a [`Parser`] reads under a [`Profile`], each a grammar
+//! of its own in `grammar.rs`, so that what the strict one refuses
+//! costs its reading nothing:
+//!
+//! | | [`Profile::Strict`] | [`Profile::Compatible`] | [`Profile::Lenient`] |
+//! |---|---|---|---|
+//! | a line's end | `\r\n` (§2.2) | `\r\n` or `\n` | `\r\n` or `\n` |
+//! | a target | visible ASCII (§3.2) | UTF-8 | UTF-8, not beginning `:` |
+//! | a status's space before no reason | there (§4) | may be left out | may be left out |
+//! | spaces between the first line's parts | one (§3, §4) | one | any |
+//! | spaces before a header's colon | none (§5.1) | none | a response's |
+//! | a header folded (obs-fold) | refused (§5.2) | refused | a response's |
+//! | spaces before the first header's name | refused (§2.2) | refused | read |
+//! | as `httparse` | no flag, and less | no flag | every `allow_*` flag |
+//!
+//! `Compatible` is what `httparse` reads by default; `Lenient`, what it
+//! reads under `ParserConfig` with
+//! `allow_spaces_after_header_name_in_responses`,
+//! `allow_obsolete_multiline_headers_in_responses`,
+//! `allow_multiple_spaces_in_request_line_delimiters`,
+//! `allow_multiple_spaces_in_response_status_delimiters` and
+//! `allow_space_before_first_header_name`, a target beginning with a
+//! colon apart. Its `ignore_invalid_headers_*`, a line dropped where it
+//! is no header, has no profile: a header passed over by one reader and
+//! read by another is how a request is smuggled. A folded header's value
+//! is its bytes as they are, folds with them, as `httparse` gives it.
+//!
+//! # Bodies
+//!
+//! A head whose headers say the body's length two ways, two
+//! `Content-Length`s of other values or one beside a
+//! `Transfer-Encoding`, is refused, where `httparse` reads it. What the
+//! body is, [`Request::body_kind`] and [`Response::body_kind`] say by
+//! RFC 9112 §6.3; a chunked one is read by [`Chunked`], whose lines are
+//! RFC 9112 §7.1's under every profile.
+//!
+//! Not here: a header's value read as anything but bytes; a body
+//! decoded past its framing (gzip and the like).
 
 #![forbid(unsafe_code)]
 
+mod body;
+mod chunked;
 mod error;
 pub mod grammar;
+mod head;
+mod status;
 
+pub use body::BodyKind;
+pub use chunked::{ChunkLimits, Chunked, Extensions, Piece, CHUNK_LIMITS};
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::stream::{Buffered, Prefix};
-
-use grammar::http::grammar::Prod;
-use grammar::http::token::{K_Blank, K_Header};
-use grammar::http::Reader;
+pub use status::Status;
 
 /// A header: its name, and its value with the spaces around it left
 /// off. A value is bytes, the format asking no encoding of it.
@@ -63,7 +124,7 @@ pub struct Request<'i> {
 pub struct Response<'i> {
     /// The version's second number: `HTTP/1.1` is 1.
     pub minor: u8,
-    pub status: u16,
+    pub status: Status,
     /// What follows the status on its line, empty where nothing does.
     pub reason: &'i [u8],
     pub headers: Vec<Header<'i>>,
@@ -100,34 +161,20 @@ fn headers_named<'a, 'i>(headers: &'a [Header<'i>], name: &'a str) -> impl Itera
     headers.iter().filter(move |h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value)
 }
 
-/// What the headers say of the body's length so far: a head whose
-/// headers would say it two ways is refused, as RFC 9112 §6.3 has a
-/// recipient do, the two ways being how one message is smuggled past
-/// another reader as two.
-#[derive(Default)]
-struct Framing<'i> {
-    length: Option<&'i [u8]>,
-    chunked: bool,
-}
-
-impl<'i> Framing<'i> {
-    #[inline]
-    fn see(&mut self, header: &Header<'i>, at: usize) -> Result<()> {
-        match header.name.len() {
-            14 if header.name.eq_ignore_ascii_case("content-length") => {
-                if self.length.is_some_and(|length| length != header.value) {
-                    return Err(Error::duplicate(at, "header", "Content-Length"));
-                }
-                self.length = Some(header.value);
-            }
-            17 if header.name.eq_ignore_ascii_case("transfer-encoding") => self.chunked = true,
-            _ => return Ok(()),
-        }
-        if self.chunked && self.length.is_some() {
-            return Err(Error::syntax(at, "the body's length said once", "Content-Length and Transfer-Encoding both"));
-        }
-        Ok(())
-    }
+/// Which language of heads a [`Parser`] reads: the table in the
+/// [crate] documentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// RFC 9112, each MUST of a recipient that refuses: what [`request`]
+    /// and [`response`] read.
+    #[default]
+    Strict,
+    /// What `httparse` reads by default: a newline alone ends a line, a
+    /// target may be UTF-8, a status's line may end at its digits.
+    Compatible,
+    /// `Compatible` and what `httparse` reads under every one of its
+    /// `allow_*` flags.
+    Lenient,
 }
 
 /// What a head is refused past, each once it is over: a head whose
@@ -135,7 +182,7 @@ impl<'i> Framing<'i> {
 /// [`ErrorKind::Limit`], said where the line or the head begins, as soon
 /// as the bytes that are there pass it, cut or whole. A source that
 /// sends a head with no end is refused at `head` bytes and not waited
-/// on.
+/// on. A folded header is one line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// The most headers.
@@ -156,130 +203,66 @@ impl Default for Limits {
     }
 }
 
-/// Reads a request's head off the front of `input`: the head and how
-/// many bytes it took, or [`Prefix::Needed`] where the input ends before
-/// the head does, a head saying no length of its own. Under [`LIMITS`].
+/// A reading of heads: a [`Profile`] and [`Limits`].
+///
+/// ```
+/// use parso_http::{Parser, Profile};
+///
+/// let bytes = b"HTTP/1.1 200 OK\nServer : x\n  y\n\n";
+/// assert!(parso_http::response(bytes).is_err());
+/// let lenient = Parser::new(Profile::Lenient);
+/// let (head, _) = lenient.response(bytes).unwrap().value().unwrap();
+/// assert_eq!((head.headers[0].name, head.headers[0].value), ("Server", &b"x\n  y"[..]));
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parser {
+    pub profile: Profile,
+    pub limits: Limits,
+}
+
+impl Parser {
+    /// Under `profile` and [`LIMITS`].
+    pub const fn new(profile: Profile) -> Parser {
+        Parser { profile, limits: LIMITS }
+    }
+
+    /// The same under `limits`.
+    pub const fn with_limits(self, limits: Limits) -> Parser {
+        Parser { limits, ..self }
+    }
+
+    /// Reads a request's head off the front of `input`: the head and how
+    /// many bytes it took, or [`Prefix::Needed`] where the input ends
+    /// before the head does, a head saying no length of its own.
+    pub fn request<'i>(&self, input: &'i [u8]) -> Result<Prefix<Request<'i>>> {
+        match self.profile {
+            Profile::Strict => head::strict::request(input, &self.limits),
+            Profile::Compatible => head::compatible::request(input, &self.limits),
+            Profile::Lenient => head::lenient::request(input, &self.limits),
+        }
+    }
+
+    /// Reads a response's head off the front of `input`, as
+    /// [`Parser::request`].
+    pub fn response<'i>(&self, input: &'i [u8]) -> Result<Prefix<Response<'i>>> {
+        match self.profile {
+            Profile::Strict => head::strict::response(input, &self.limits),
+            Profile::Compatible => head::compatible::response(input, &self.limits),
+            Profile::Lenient => head::lenient::response(input, &self.limits),
+        }
+    }
+}
+
+/// Reads a request's head off the front of `input`, strictly, under
+/// [`LIMITS`]: the head and how many bytes it took, or
+/// [`Prefix::Needed`] where the input ends before the head does.
 pub fn request(input: &[u8]) -> Result<Prefix<Request<'_>>> {
-    request_with(input, LIMITS)
+    head::strict::request(input, &LIMITS)
 }
 
-/// [`request`] under `limits`.
-pub fn request_with(input: &[u8], limits: Limits) -> Result<Prefix<Request<'_>>> {
-    let mut cur = Reader::new(input);
-    let read = read_request(&mut cur, &limits);
-    bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, &limits)
-}
-
-/// Reads a response's head off the front of `input`: the head and how
-/// many bytes it took, or [`Prefix::Needed`] where the input ends before
-/// the head does. Under [`LIMITS`].
+/// Reads a response's head off the front of `input`, strictly, under
+/// [`LIMITS`]: the head and how many bytes it took, or
+/// [`Prefix::Needed`] where the input ends before the head does.
 pub fn response(input: &[u8]) -> Result<Prefix<Response<'_>>> {
-    response_with(input, LIMITS)
-}
-
-/// [`response`] under `limits`.
-pub fn response_with(input: &[u8], limits: Limits) -> Result<Prefix<Response<'_>>> {
-    let mut cur = Reader::new(input);
-    let read = read_response(&mut cur, &limits);
-    bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, &limits)
-}
-
-/// A head read whole is held to `head`; one cut, to `head` and the line
-/// it is cut in to `line`: what is there already passes them, so no
-/// more bytes would mend it.
-fn bounded<T>(read: Prefix<T>, input: &[u8], limits: &Limits) -> Result<Prefix<T>> {
-    match read {
-        Prefix::Value(_, took) if took > limits.head => Err(Error::limit(0, "bytes in a head", limits.head)),
-        Prefix::Needed(_) if input.len() > limits.head => Err(Error::limit(0, "bytes in a head", limits.head)),
-        Prefix::Needed(n) => {
-            let start = input.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-            match input.len() - start > limits.line {
-                true => Err(Error::limit(start, "bytes in a line", limits.line)),
-                false => Ok(Prefix::Needed(n)),
-            }
-        }
-        read => Ok(read),
-    }
-}
-
-/// A line read whole, held to `line`.
-fn line_within(start: usize, len: usize, limits: &Limits) -> Result<()> {
-    match len > limits.line {
-        true => Err(Error::limit(start, "bytes in a line", limits.line)),
-        false => Ok(()),
-    }
-}
-
-fn read_request<'i>(cur: &mut Reader<'i, Error>, limits: &Limits) -> Result<(Request<'i>, usize)> {
-    let line = first_line(cur, Prod::request, "a request line", limits)?;
-    // `METHOD target HTTP/1.x`: the method to the first space, the
-    // version the last eight bytes.
-    let space = line.iter().position(|&b| b == b' ').expect("a request line has a space");
-    let (method, target) = (ascii(&line[..space]), ascii(&line[space + 1..line.len() - 9]));
-    let minor = line[line.len() - 1] - b'0';
-    let (headers, took) = headers(cur, limits)?;
-    Ok((Request { method, target, minor, headers }, took))
-}
-
-fn read_response<'i>(cur: &mut Reader<'i, Error>, limits: &Limits) -> Result<(Response<'i>, usize)> {
-    let line = first_line(cur, Prod::response, "a status line", limits)?;
-    // `HTTP/1.x ddd` and then nothing, or a space and the reason.
-    let minor = line[7] - b'0';
-    let status = line[9..12].iter().fold(0, |n, &d| n * 10 + (d - b'0') as u16);
-    let reason = line.get(13..).unwrap_or_default();
-    let (headers, took) = headers(cur, limits)?;
-    Ok((Response { minor, status, reason, headers }, took))
-}
-
-/// The head's first line with its newline left off, past the empty
-/// lines before it.
-fn first_line<'i>(cur: &mut Reader<'i, Error>, wanted: Prod, what: &str, limits: &Limits) -> Result<&'i [u8]> {
-    while cur.peek().is_some_and(|token| token.kind == K_Blank) {
-        cur.bump();
-    }
-    if cur.peek_line().is_some_and(|line| line != wanted) {
-        return Err(cur.refused(what));
-    }
-    let (_, token) = cur.next_line(what)?;
-    line_within(token.start(), token.len(), limits)?;
-    Ok(line(cur.text(token)))
-}
-
-/// The headers and the empty line after them: the headers, and where
-/// the head ends.
-fn headers<'i>(cur: &mut Reader<'i, Error>, limits: &Limits) -> Result<(Vec<Header<'i>>, usize)> {
-    let mut headers = Vec::new();
-    let mut framing = Framing::default();
-    loop {
-        let Some(token) = cur.peek() else { return Err(cur.refused("a header or an empty line")) };
-        if token.kind != K_Header {
-            // The empty line is not taken: what is after it is a body,
-            // and no token of this grammar.
-            if token.kind != K_Blank {
-                return Err(cur.unexpected(token, "a header or an empty line"));
-            }
-            return Ok((headers, token.start() + token.len()));
-        }
-        if headers.len() == limits.headers {
-            return Err(Error::limit(token.start(), "headers", limits.headers));
-        }
-        line_within(token.start(), token.len(), limits)?;
-        let text = line(cur.text(token));
-        let colon = text.iter().position(|&b| b == b':').expect("a header has a colon");
-        let header = Header { name: ascii(&text[..colon]), value: text[colon + 1..].trim_ascii() };
-        framing.see(&header, token.start())?;
-        headers.push(header);
-        cur.bump();
-    }
-}
-
-/// A line's token with its newline left off.
-fn line(token: &[u8]) -> &[u8] {
-    let token = &token[..token.len() - 1];
-    token.strip_suffix(b"\r").unwrap_or(token)
-}
-
-/// Bytes the lexer took as ASCII or as UTF-8, as text.
-fn ascii(bytes: &[u8]) -> &str {
-    std::str::from_utf8(bytes).expect("the lexer takes UTF-8 here")
+    head::strict::response(input, &LIMITS)
 }

@@ -11,7 +11,10 @@ parso-facade-check/src/lib.rs 2 grammar! 47969 bytes d29bfb4264724168
 parso-facade-check/src/lib.rs 3 lexer! 30182 bytes 78bf420ff5e6eb63
 parso-facade-check/src/lib.rs 4 lexer! 47064 bytes 5d5c36f25b44bfbf
 parso-facade-check/tests/errors.rs 0 parser! 99781 bytes 66733f48e30d929f
-parso-http/src/grammar.rs 0 parser! 140272 bytes 4e32ba11d487a31a
+parso-http/src/grammar.rs 0 parser! 124892 bytes 4d3bacb8d495e5f3
+parso-http/src/grammar.rs 1 parser! 140278 bytes 4889fcb4ae19301c
+parso-http/src/grammar.rs 2 parser! 152568 bytes 9db66ed706a421eb
+parso-http/src/grammar.rs 3 parser! 125221 bytes a91748b8ac5f674f
 parso-json/src/grammar.rs 0 lexer! 83795 bytes aaebe04cb954b769
 parso-json/src/grammar.rs 1 grammar! 162841 bytes d3f3a6d5833dff03
 parso-json/src/jsonc.rs 0 lexer! 108365 bytes 7508cee65cc2eed0

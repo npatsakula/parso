@@ -136,7 +136,8 @@
 //!   re-exported;
 //! * [`protobuf`] (feature `protobuf`) — the protobuf wire format, the
 //!   `parso-protobuf` member re-exported;
-//! * [`http`] (feature `http`) — HTTP/1 request and response heads, the
+//! * [`http`] (feature `http`) — HTTP/1 heads, strict or by profile, the
+//!   length of the body after one and a chunked body read, the
 //!   `parso-http` member re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;

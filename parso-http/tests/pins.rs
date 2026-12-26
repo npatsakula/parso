@@ -1,12 +1,16 @@
 //! What a head holds, where it ends, and what is said of bytes that
 //! are none.
 
-use parso_http::{request, response, Header};
+use parso_http::{request, response, Header, Parser, Profile};
+
+/// The profile `httparse` is by default, for the heads below that
+/// end a line in a newline alone.
+const COMPATIBLE: Parser = Parser::new(Profile::Compatible);
 
 #[test]
 fn a_request() {
     let bytes = b"\r\n\nPOST /a/b?c=d%20e HTTP/1.0\r\nHost: example.com\r\nX-Empty:\r\nx-pad: \t two words \t\r\nContent-Length: 4\n\r\nbody";
-    let (head, took) = request(bytes).unwrap().value().unwrap();
+    let (head, took) = COMPATIBLE.request(bytes).unwrap().value().unwrap();
     assert_eq!((head.method, head.target, head.minor), ("POST", "/a/b?c=d%20e", 0));
     assert_eq!(
         head.headers,
@@ -26,13 +30,13 @@ fn a_request() {
 fn a_response() {
     let bytes = b"HTTP/1.1 404 Not Found\r\nServer: x\r\n\r\n<html>";
     let (head, took) = response(bytes).unwrap().value().unwrap();
-    assert_eq!((head.minor, head.status, head.reason), (1, 404, &b"Not Found"[..]));
+    assert_eq!((head.minor, head.status.code(), head.reason), (1, 404, &b"Not Found"[..]));
     assert_eq!(head.headers, [Header { name: "Server", value: b"x" }]);
     assert_eq!(&bytes[took..], b"<html>");
     // A reason left out, with its space and without.
     for line in [&b"HTTP/1.1 204\r\n\r\n"[..], b"HTTP/1.1 204 \n\n"] {
-        let (head, took) = response(line).unwrap().value().unwrap();
-        assert_eq!((head.status, head.reason, took), (204, &b""[..], line.len()));
+        let (head, took) = COMPATIBLE.response(line).unwrap().value().unwrap();
+        assert_eq!((head.status.code(), head.reason, took), (204, &b""[..], line.len()));
     }
 }
 
@@ -40,9 +44,9 @@ fn a_response() {
 fn a_head_cut_anywhere_is_waited_for() {
     let bytes = b"GET /\xe2\x98\x83 HTTP/1.1\r\nHost: a\r\nAccept: */*\r\n\r\n";
     for cut in 0..bytes.len() {
-        assert_eq!(request(&bytes[..cut]).unwrap().value(), None, "cut at {cut}");
+        assert_eq!(COMPATIBLE.request(&bytes[..cut]).unwrap().value(), None, "cut at {cut}");
     }
-    let (head, took) = request(bytes).unwrap().value().unwrap();
+    let (head, took) = COMPATIBLE.request(bytes).unwrap().value().unwrap();
     assert_eq!((head.target, took), ("/☃", bytes.len()));
 }
 

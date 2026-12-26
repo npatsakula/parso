@@ -48,7 +48,7 @@ Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
 | `parso-protobuf` | the protobuf wire format, a message a struct, or the types of a `.proto` by `include_proto!` | `parso_protobuf::read::<Person>(&bytes)?` |
 | `parso-protobuf-schema` | a `.proto` read by a `parser!`, what `include_proto!` expands from | `include_proto!("api.proto")` |
 | `parso-xml` | XML events, a DOM, typed reads and writes, streaming | `parso_xml::read::<Item>(text, "item")?`, `parso_xml::write(&item, "item")?`, `parso_xml::each::<Item>(text, &["rss", "channel"], "item", f)?` |
-| `parso-http` | HTTP/1 request and response heads | `parso_http::request(bytes)?` |
+| `parso-http` | HTTP/1 heads (RFC 9112 strict, or `httparse`'s language by profile), `body_kind()`, chunked bodies | `parso_http::request(bytes)?`, `Parser::new(Profile::Lenient).response(bytes)?` |
 | `parso-nix` | the Nix language, read into a tree | `parso_nix::parse("{ a = 1; }")?` |
 | `parso-cli` | `parso`, the command over a description in a file: check, report, ebnf, a tree as S-expressions | `parso parse calc.parso input.txt` |
 
@@ -130,8 +130,12 @@ let mut stream = parso::msgpack::Buffered::new(socket).with_max_message(1 << 20)
 while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))? { /* ... */ }
 ```
 
-HTTP heads are refused once over `parso::http::Limits` (header count,
-head and line length). With the `tokio` feature (off by default, tokio pinned),
+HTTP heads are RFC 9112's by default and refused once over
+`parso::http::Limits` (header count, head and line length);
+`Parser::new(Profile::Compatible | Profile::Lenient)` reads what `httparse`
+does by default or under its `allow_*` flags. `body_kind()` says how long
+the body is (RFC 9112 §6.3) and `Chunked` reads a chunked one a piece at a
+time. With the `tokio` feature (off by default, tokio pinned),
 `Buffered::next_async` is the same loop over a tokio `AsyncRead`. `docs/streaming.md` and
 `docs/writejson.md` say how.
 

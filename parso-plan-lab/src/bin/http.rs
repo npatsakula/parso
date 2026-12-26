@@ -5,9 +5,10 @@
 //! heads one after another with no bodies, read from the front of what is
 //! left.
 //!
-//! Rows: `scan`, the tokens, a line each; `head`, each head read; `httparse`,
-//! the same by that crate into sixty-four headers on the stack, as its page
-//! has it.
+//! Rows: `scan`, the tokens, a line each; `head`, each head read by the
+//! default profile, RFC 9112's; `compatible` and `lenient`, the same by
+//! those profiles' grammars; `httparse`, the same by that crate into
+//! sixty-four headers on the stack, as its page has it.
 //!
 //! Before anything is timed each head is read both ways, and the two are the
 //! same head of the same length.
@@ -16,7 +17,9 @@
 //! the cycles of the passes a performance core did all of, then MB/s by the
 //! least time.
 //!
-//! usage: http [PASSES]
+//! usage: http [CORPORA] [PASSES] (`ab.py` hands every lab binary the corpora's
+//! directory, which this one has no use for)
+use parso_http::Profile;
 use parso_plan_lab::counters;
 use std::hint::black_box;
 use std::time::Instant;
@@ -145,13 +148,13 @@ fn each(input: &[u8], mut read: impl FnMut(&[u8]) -> usize) -> usize {
     heads
 }
 
-fn ours(request: bool, rest: &[u8]) -> usize {
+fn ours(parser: &parso_http::Parser, request: bool, rest: &[u8]) -> usize {
     if request {
-        let (head, took) = parso_http::request(rest).expect("a head").value().expect("whole");
+        let (head, took) = parser.request(rest).expect("a head").value().expect("whole");
         black_box(head);
         took
     } else {
-        let (head, took) = parso_http::response(rest).expect("a head").value().expect("whole");
+        let (head, took) = parser.response(rest).expect("a head").value().expect("whole");
         black_box(head);
         took
     }
@@ -186,7 +189,7 @@ fn check(name: &str, request: bool, input: &[u8]) -> usize {
             let (head, took) = parso_http::response(rest).unwrap().value().unwrap();
             let mut their = httparse::Response::new(&mut space);
             assert_eq!(their.parse(rest), Ok(httparse::Status::Complete(took)), "{name}: lengths differ");
-            assert_eq!((their.code, their.reason.map(str::as_bytes), their.version), (Some(head.status), Some(head.reason), Some(head.minor)), "{name}");
+            assert_eq!((their.code, their.reason.map(str::as_bytes), their.version), (Some(head.status.code()), Some(head.reason), Some(head.minor)), "{name}");
             (head.status.to_string(), head.headers, took)
         };
         let mut their = [httparse::EMPTY_HEADER; 64];
@@ -197,7 +200,7 @@ fn check(name: &str, request: bool, input: &[u8]) -> usize {
 }
 
 fn main() {
-    let passes = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(9);
+    let passes = std::env::args().skip(1).find_map(|n| n.parse().ok()).unwrap_or(9);
     let mut seed = Seed(0x9E37_79B9_7F4A_7C15);
     let documents: [(&str, bool, String); 3] = [
         ("browser", true, (0..2_000).map(|_| browser(&mut seed)).collect()),
@@ -210,11 +213,14 @@ fn main() {
         let n = input.len();
         eprintln!("{name}: {heads} heads, {n} bytes, {} a head", n / heads);
         row(name, "scan", n, passes, || {
-            black_box(parso_http::grammar::http::token::cursor(black_box(input)).map(|t| t.unwrap()).count());
+            black_box(parso_http::grammar::strict::token::cursor(black_box(input)).map(|t| t.unwrap()).count());
         });
-        row(name, "head", n, passes, || {
-            black_box(each(black_box(input), |rest| ours(request, rest)));
-        });
+        for (stage, profile) in [("head", Profile::Strict), ("compatible", Profile::Compatible), ("lenient", Profile::Lenient)] {
+            let parser = parso_http::Parser::new(profile);
+            row(name, stage, n, passes, || {
+                black_box(each(black_box(input), |rest| ours(&parser, request, rest)));
+            });
+        }
         row(name, "httparse", n, passes, || {
             black_box(each(black_box(input), |rest| theirs(request, rest)));
         });

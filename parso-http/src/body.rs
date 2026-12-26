@@ -1,0 +1,148 @@
+//! What follows a head: RFC 9112 §6.3's rules, in its order.
+
+use crate::{Error, ErrorKind, Found, Header, Request, Response, Result};
+
+/// How long the body after a head is, RFC 9112 §6.3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyKind {
+    /// None: the message ends with its head.
+    Empty,
+    /// This many bytes, as `Content-Length` says.
+    Length(u64),
+    /// The chunked transfer coding: [`Chunked`](crate::Chunked) reads it.
+    Chunked,
+    /// Whatever comes until the connection closes: a response's alone.
+    UntilClose,
+    /// No body, and the connection is a tunnel from the head's end: a
+    /// 2xx response to `CONNECT` (§6.3, rule 2).
+    Tunnel,
+}
+
+impl Request<'_> {
+    /// How long the body after this head is, RFC 9112 §6.3: chunked
+    /// where `Transfer-Encoding`'s last coding is `chunked`, so many bytes
+    /// as `Content-Length` says, and none where neither is there.
+    ///
+    /// Refused: a `Transfer-Encoding` whose last coding is another
+    /// (rule 4: the length "cannot be determined reliably"), one of
+    /// HTTP/1.0 (§6.1: its framing is faulty), `chunked` twice (§6.1), one
+    /// beside a `Content-Length` (rule 3), and a `Content-Length` that
+    /// is not one number (rule 5).
+    pub fn body_kind(&self) -> Result<BodyKind> {
+        match transfer_coding(&self.headers, self.minor)? {
+            Some(true) => length_beside(&self.headers, BodyKind::Chunked),
+            Some(false) => Err(Error::new(ErrorKind::Syntax {
+                expected: "`chunked` as a request's last transfer coding".into(),
+                found: Found::Text(String::from_utf8_lossy(last_value(&self.headers, "transfer-encoding")).into_owned()),
+                contexts: Vec::new(),
+            })
+            .in_field("Transfer-Encoding")),
+            None => Ok(content_length(&self.headers)?.map_or(BodyKind::Empty, BodyKind::Length)),
+        }
+    }
+}
+
+impl Response<'_> {
+    /// How long the body after this head is, RFC 9112 §6.3, `method`
+    /// being the request's it answers: none after `HEAD`, a 1xx, a 204
+    /// or a 304 (rule 1); a tunnel after a 2xx to `CONNECT` (rule 2);
+    /// chunked where `Transfer-Encoding`'s last coding is `chunked`, to
+    /// the close where it is another (rule 4); so many bytes as
+    /// `Content-Length` says (rule 6); to the close where neither is
+    /// there (rule 8).
+    ///
+    /// Refused: a `Transfer-Encoding` of HTTP/1.0 (§6.1), `chunked`
+    /// twice (§6.1), one beside a `Content-Length` (rule 3), and a
+    /// `Content-Length` that is not one number (rule 5).
+    pub fn body_kind(&self, method: &str) -> Result<BodyKind> {
+        let status = self.status;
+        if method == "HEAD" || status.is_informational() || status == 204 || status == 304 {
+            return Ok(BodyKind::Empty);
+        }
+        if method == "CONNECT" && status.is_success() {
+            return Ok(BodyKind::Tunnel);
+        }
+        match transfer_coding(&self.headers, self.minor)? {
+            Some(true) => length_beside(&self.headers, BodyKind::Chunked),
+            Some(false) => length_beside(&self.headers, BodyKind::UntilClose),
+            None => Ok(content_length(&self.headers)?.map_or(BodyKind::UntilClose, BodyKind::Length)),
+        }
+    }
+}
+
+/// What `Transfer-Encoding` says, its fields' lists one list: `None`
+/// where there is none, whether the last coding is `chunked` else.
+fn transfer_coding(headers: &[Header<'_>], minor: u8) -> Result<Option<bool>> {
+    let mut codings = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+        .flat_map(|h| h.value.split(|&b| b == b','))
+        // RFC 9110 §5.6.1: an empty element of a list is no element.
+        .map(|coding| coding.split(|&b| b == b';').next().unwrap_or_default().trim_ascii())
+        .filter(|coding| !coding.is_empty())
+        .peekable();
+    if headers.iter().all(|h| !h.name.eq_ignore_ascii_case("transfer-encoding")) {
+        return Ok(None);
+    }
+    let refused = |expected: &'static str, found: &[u8]| {
+        Err(Error::new(ErrorKind::Syntax { expected: expected.into(), found: Found::Text(String::from_utf8_lossy(found).into_owned()), contexts: Vec::new() })
+            .in_field("Transfer-Encoding"))
+    };
+    if minor == 0 {
+        return refused("no Transfer-Encoding in HTTP/1.0", last_value(headers, "transfer-encoding"));
+    }
+    let mut last_chunked = None;
+    while let Some(coding) = codings.next() {
+        let chunked = coding.eq_ignore_ascii_case(b"chunked");
+        if chunked && codings.peek().is_some() {
+            return refused("`chunked` as the last transfer coding", coding);
+        }
+        last_chunked = Some(chunked);
+    }
+    match last_chunked {
+        Some(chunked) => Ok(Some(chunked)),
+        None => refused("a transfer coding", b""),
+    }
+}
+
+/// `kind`, where no `Content-Length` stands beside `Transfer-Encoding`:
+/// a head read here has none, one put together by hand may.
+fn length_beside(headers: &[Header<'_>], kind: BodyKind) -> Result<BodyKind> {
+    match headers.iter().any(|h| h.name.eq_ignore_ascii_case("content-length")) {
+        true => Err(Error::new(ErrorKind::Syntax {
+            expected: "the body's length said once".into(),
+            found: "Content-Length and Transfer-Encoding both".into(),
+            contexts: Vec::new(),
+        })),
+        false => Ok(kind),
+    }
+}
+
+/// What `Content-Length` says: one number, said once or as a list of
+/// the same (RFC 9110 §8.6), or `None` where it is not there.
+fn content_length(headers: &[Header<'_>]) -> Result<Option<u64>> {
+    let mut length = None;
+    for value in headers.iter().filter(|h| h.name.eq_ignore_ascii_case("content-length")).flat_map(|h| h.value.split(|&b| b == b',')) {
+        let digits = value.trim_ascii();
+        let n = (!digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
+            .then(|| digits.iter().try_fold(0u64, |n, &d| n.checked_mul(10)?.checked_add((d - b'0') as u64)))
+            .flatten();
+        match (n, length) {
+            (Some(n), None) => length = Some(n),
+            (Some(n), Some(before)) if n == before => {}
+            _ => {
+                return Err(Error::new(ErrorKind::Syntax {
+                    expected: "one length of digits".into(),
+                    found: Found::Text(String::from_utf8_lossy(digits).into_owned()),
+                    contexts: Vec::new(),
+                })
+                .in_field("Content-Length"));
+            }
+        }
+    }
+    Ok(length)
+}
+
+fn last_value<'i>(headers: &[Header<'i>], name: &str) -> &'i [u8] {
+    headers.iter().rev().find(|h| h.name.eq_ignore_ascii_case(name)).map_or(&b""[..], |h| h.value)
+}
