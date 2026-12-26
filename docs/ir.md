@@ -41,11 +41,15 @@ A mode (`ModeIr`) is:
 - its whitespace, a set of bytes (`whitespace()`), or where it is a
   comment or a space past ASCII an automaton of one kind (`gap()`),
   never both; a counted lexer's headers have none;
-- `first_kind`, so a mode's kinds are flat across the lexer;
+- `first_kind`, so a mode's kinds are flat across the lexer when modes do
+  not share tokens; or `kind_map` (`flat_kind`/`local_kind`) when modes
+  share token kinds;
 - what is printed between two tokens, for `LexIr::print`.
 
-`LexIr::then` says what a kind does to the stack of modes: stay, push,
-pop, go to.
+`LexIr::then_in(mode, kind)` says what a flat kind does to the stack of
+modes in `mode`: stay, push, pop, go to (falling back to `LexIr::then`
+when `ModeIr::then` is empty on non-shared lexers). Calling `LexIr::then`
+directly is only valid when modes do not share token kinds.
 
 An `Automaton` is trimmed, state 0 dead, its rows `[state * 256 + byte]`
 of `u16`. States are numbered so one compare sorts them: plain states,

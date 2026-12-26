@@ -1,6 +1,5 @@
 //! The row a lab binary prints: one stage of one document, timed `passes`
 //! times.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::counters;
 use std::time::Instant;
 
@@ -24,10 +23,17 @@ pub fn row(doc: &str, stage: &str, size: usize, passes: usize, mut f: impl FnMut
         .collect();
     let a_byte = |n: u64| n as f64 / size as f64;
     let instructions = a_byte(runs.iter().map(|(r, _)| r[0]).min().expect("a run"));
-    let on_p = runs.iter().filter(|(r, _)| r[2] as f64 >= 0.999 * r[0] as f64).map(|(r, _)| r[1]).min();
+    let on_p = runs.iter().filter(|(r, _)| r[0] > 0 && r[2] as f64 >= 0.999 * r[0] as f64).map(|(r, _)| r[1]).min();
     let cycles = match on_p {
         Some(cycles) => format!("{:8.2}  ", a_byte(cycles)),
-        None => format!("{:8.2} E", a_byte(runs.iter().map(|(r, _)| r[1]).min().expect("a run"))),
+        None => {
+            let min_c = runs.iter().map(|(r, _)| r[1]).min().expect("a run");
+            if min_c == 0 {
+                format!("{:8.2}  ", 0.0)
+            } else {
+                format!("{:8.2} E", a_byte(min_c))
+            }
+        }
     };
     let fastest = runs.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
     println!("{doc:<20} {stage:<12} {instructions:8.2} {cycles} {:8.0}", size as f64 / fastest / 1e6);

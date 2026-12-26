@@ -55,20 +55,22 @@ impl Probe {
             return Probe::Plain(Accel::new(automaton(&ir, 0), &ascii(plain.ws_chars), opts));
         }
         let Built::Moded(moded) = built else { unreachable!() };
-        let then: Vec<_> = moded.mode_transitions.into_iter().flatten().collect();
         let ir = LexIr::of_modes(&moded.checked).expect("has an IR");
         let mut modes = Vec::new();
         for (at, mode) in lowered.modes.iter().enumerate() {
             let ws = mode.ws.as_ref().map(|ws| ws.ws_chars().unwrap());
-            modes.push((Accel::new(automaton(&ir, at), &ascii(ws.unwrap_or_default()), opts), ir.mode(at).first_kind()));
+            let m = ir.mode(at);
+            let kind_map: Vec<usize> = (0..m.kinds()).map(|local| m.flat_kind(local)).collect();
+            let then: Vec<_> = kind_map.iter().map(|&flat| ir.then_in(at, flat)).collect();
+            modes.push((Accel::new(automaton(&ir, at), &ascii(ws.unwrap_or_default()), opts), kind_map, then));
         }
-        Probe::Moded(Moded { modes, then })
+        Probe::Moded(Moded { modes })
     }
 
     fn census(&self) -> [usize; 5] {
         match self {
             Probe::Plain(accel) => accel.census,
-            Probe::Moded(moded) => moded.modes.iter().fold([0; 5], |sum, (accel, _)| std::array::from_fn(|i| sum[i] + accel.census[i])),
+            Probe::Moded(moded) => moded.modes.iter().fold([0; 5], |sum, (accel, _, _)| std::array::from_fn(|i| sum[i] + accel.census[i])),
         }
     }
 

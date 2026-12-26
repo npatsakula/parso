@@ -320,7 +320,7 @@ fn a_cbor_indefinite_array_a_byte_at_a_time() {
         bytes.extend(std::iter::repeat_n(0x01, items));
         bytes.push(0xff);
         let got = parso_cbor::buffered(Trickle(&bytes))
-            .next(|b| Ok(parso_cbor::read_prefix::<parso_cbor::Value>(b)?.map(|v| matches!(v, parso_cbor::Value::Array(a) if a.len() == items))));
+            .next(|b| Ok(parso_cbor::read_prefix::<parso_cbor::Value>(b)?.map(|v| matches!(&v, parso_cbor::Value::Array(a) if a.len() == items))));
         assert_eq!(got.unwrap(), Some(true));
     });
     linear("a msgpack array of arrays a byte at a time", 5_000, |items| {

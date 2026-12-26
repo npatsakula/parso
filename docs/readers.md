@@ -190,7 +190,7 @@ written with nothing but steps to the LR parser on three grammars.
 
 ## The typed tree
 
-`ast;` (always on in `parser!`) emits `pub mod ast`: a type per rule and
+`ast;` (on by default in `parser!`, disabled with `no_ast;`) emits `pub mod ast`: a type per rule and
 constructors that build the tree where the LR parser reduces each production;
 the mapping from symbols to types is in `docs/dsl.md`. Direct-coded LR
 grammars need neither a reduction tape nor a generic tree between the parser

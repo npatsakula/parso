@@ -194,7 +194,7 @@ where
 }
 
 fn main() {
-    let passes = std::env::args().nth(1).and_then(|n| n.parse().ok()).unwrap_or(9);
+    let passes = std::env::args().skip(1).find_map(|n| n.parse().ok()).unwrap_or(9);
     let mut seed = Seeded(0x9E37_79B9_7F4A_7C15);
     rows("events.pb", &events(&mut seed), passes);
     rows("series.pb", &series(&mut seed), passes);

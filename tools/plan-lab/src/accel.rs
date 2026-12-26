@@ -374,11 +374,10 @@ impl Accel {
     }
 }
 
-/// A lexer with modes: an automaton a mode, the kinds counted across
-/// them, and what a token does to the stack of modes.
+/// A lexer with modes: an automaton a mode, each mode's flat kind map, and
+/// what each local token does to the stack of modes.
 pub struct Moded {
-    pub modes: Vec<(Accel, usize)>,
-    pub then: Vec<Transition>,
+    pub modes: Vec<(Accel, Vec<usize>, Vec<Transition>)>,
 }
 
 impl Moded {
@@ -388,14 +387,14 @@ impl Moded {
         let mut stack = ModeStack::new();
         let mut pos = 0;
         loop {
-            let (mode, first) = &self.modes[stack.current()];
+            let (mode, kind_map, then) = &self.modes[stack.current()];
             pos = mode.skip_ws(bytes, pos);
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
-            let (kind, len) = mode.token(bytes, pos).ok_or(pos)?;
-            let kind = first + kind;
-            stack.apply(self.then[kind]).map_err(|_| pos)?;
+            let (local, len) = mode.token(bytes, pos).ok_or(pos)?;
+            let kind = kind_map[local];
+            stack.apply(then[local]).map_err(|_| pos)?;
             sink(kind, pos, pos + len);
             pos += len;
         }

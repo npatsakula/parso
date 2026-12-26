@@ -83,11 +83,21 @@ cat "$S/combo-default.log" "$S/combo-all.log" "$S/combo-nodefault.log"
 for c in default all nodefault; do [ "$(cat "$S/combo-$c.log.code" 2>/dev/null)" = 0 ] || failed=1; done
 lap "combos (parallel)"
 
+export CARGO_TARGET_DIR="$TD"
+RUSTFLAGS="-D warnings" cargo check --workspace --all-targets > "$S/check-default.log" 2>&1; c=$?
+echo "check default warnings exit=$c"; [ $c -ne 0 ] && { tail -30 "$S/check-default.log"; failed=1; }
 export CARGO_TARGET_DIR="$TA"
-RUSTFLAGS="-D warnings" cargo check --workspace --all-targets >/dev/null 2>&1; c=$?
-echo "check warnings exit=$c"; [ $c -ne 0 ] && failed=1; lap check
-LIBRARY_PATH=${LIBRARY_PATH:-} cargo bench --no-run --workspace --all-features >/dev/null 2>&1; r=$?
-echo "bench exit=$r"; [ $r -ne 0 ] && failed=1; lap bench
+RUSTFLAGS="-D warnings" cargo check --workspace --all-features --all-targets > "$S/check-all.log" 2>&1; c=$?
+echo "check all-features warnings exit=$c"; [ $c -ne 0 ] && { tail -30 "$S/check-all.log"; failed=1; }
+export CARGO_TARGET_DIR="$TN"
+RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features --exclude parso-plan-lab --all-targets > "$S/check-nodefault.log" 2>&1; c=$?
+echo "check no-default-features warnings exit=$c"; [ $c -ne 0 ] && { tail -30 "$S/check-nodefault.log"; failed=1; }
+export CARGO_TARGET_DIR="$TA"
+lap check
+LIBRARY_PATH=${LIBRARY_PATH:-} cargo bench --no-run --workspace --all-features > "$S/bench.log" 2>&1; r=$?
+echo "bench exit=$r"; [ $r -ne 0 ] && { tail -30 "$S/bench.log"; failed=1; }; lap bench
+cargo check --manifest-path tools/fuzz/Cargo.toml > "$S/fuzz.log" 2>&1; fz=$?
+echo "fuzz check exit=$fz"; [ $fz -ne 0 ] && { tail -30 "$S/fuzz.log"; failed=1; }
 # rustdoc over every feature: an intra-doc link to a module a rename moved
 # is a `cargo check` cannot see and nothing else here reads (H6c left five).
 doc=$(RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features 2>&1); d=$?
@@ -117,9 +127,11 @@ cargo test --release -p parso-macros --lib nix_expands -- --ignored > "$S/nix.ou
 line=$(grep "^test result" "$S/nix.out" | awk '{print "nix digest: "$4" passed "$6" failed"}'); echo "${line:-nix digest: no result line}"
 { [ $r -eq 0 ] && [ "$line" = "nix digest: 1 passed 0 failed" ]; } || failed=1
 cargo test --release -p parso-keyed-derive -- --ignored > "$S/keyed-digest.out" 2>&1; r=$?
-echo "keyed-derive digest exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/keyed-digest.out"; failed=1; }
+kline=$(grep "^test result" "$S/keyed-digest.out" | awk '{print $4" passed "$6" failed"}'); echo "keyed-derive digest: ${kline:-no result line} (exit=$r)"
+{ [ $r -eq 0 ] && ! echo "$kline" | grep -q "^0 passed" && echo "$kline" | grep -q " 0 failed$"; } || { tail -15 "$S/keyed-digest.out"; failed=1; }
 cargo test --release -p parso-json-derive -- --ignored > "$S/json-digest.out" 2>&1; r=$?
-echo "json-derive digest exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/json-digest.out"; failed=1; }
+jline=$(grep "^test result" "$S/json-digest.out" | awk '{print $4" passed "$6" failed"}'); echo "json-derive digest: ${jline:-no result line} (exit=$r)"
+{ [ $r -eq 0 ] && ! echo "$jline" | grep -q "^0 passed" && echo "$jline" | grep -q " 0 failed$"; } || { tail -15 "$S/json-digest.out"; failed=1; }
 cargo test --manifest-path tools/refusals/outer/Cargo.toml > "$S/outer.out" 2>&1; r=$?
 echo "outer test exit=$r"; [ $r -ne 0 ] && { tail -15 "$S/outer.out"; failed=1; }
 cargo run --manifest-path tools/refusals/outer/Cargo.toml --example dstamp > "$S/outer-ex.out" 2>&1; r=$?
@@ -128,5 +140,13 @@ lap agree+digest
 python3 tools/plan-lab/pins.py spans || failed=1
 python3 tools/plan-lab/pins.py builds || failed=1
 lap pins
+FORMAL_HOME="${PARSO_FORMAL_HOME:-$R/target/formal}"
+if [ -d "$FORMAL_HOME" ]; then
+  ./tools/formal/check.sh > "$S/formal.log" 2>&1; fm=$?
+  echo "formal check exit=$fm"; [ $fm -ne 0 ] && { tail -30 "$S/formal.log"; failed=1; }
+  lap formal
+else
+  echo "formal check skipped (no $FORMAL_HOME)"
+fi
 [ $failed -eq 0 ] && echo "verify: green" || echo "verify: FAILED"
 exit $failed

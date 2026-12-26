@@ -202,7 +202,7 @@ Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to t
 
 `parso::recover` parses on past each error from a grammar's tables
 alone, as an emitted parser has them (`__parso_tables()`, cold and
-emitted for every LR grammar); every `parser!`, and every `grammar!`
+emitted for every LR grammar); every `parser!` without `no_ast;`, and every `grammar!`
 with `ast;`, has it as `parse_recovering(text)` beside `lossless(text)`,
 both the runtime's `recover::Grammar` that the grammar emits as
 `RECOVER`. Where the tables refuse a token the repair is the fewest

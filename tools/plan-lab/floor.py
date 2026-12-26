@@ -93,7 +93,7 @@ def main():
         shutil.copy(build(path), dst)
         bins.append(dst)
     build()  # leave target/release/floor as the plain build
-    needle = "scan_structural"
+    needle = "structural_into"
     addrs = [address_of(b, needle) for b in bins]
     print(f"{len(syms)} text symbols; {needle} at {len(set(addrs))} distinct addresses of {len(bins)} layouts")
     if len(set(addrs)) < 2:

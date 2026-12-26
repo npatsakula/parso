@@ -24,15 +24,36 @@ fn bson_extjson_roundtrips_through_facade() {
 
 #[test]
 fn tokio_next_async_is_exported() {
-    // Compile-time check that `Buffered::next_async` is reachable through the facade.
-    fn _check<R>(b: &mut parso::stream::Buffered<R>)
-    where
-        R: Unpin,
-        parso::stream::Buffered<R>: Sized,
-    {
-        let _ = b;
+    struct OneShot<'a> {
+        bytes: &'a [u8],
+        sent: bool,
     }
-    assert!(core::mem::size_of::<parso::stream::Buffered<()>>() > 0);
+    impl tokio::io::AsyncRead for OneShot<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.sent {
+                buf.put_slice(self.bytes);
+                self.sent = true;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+    let src = OneShot { bytes: b"\x01", sent: false };
+    let mut b = parso::stream::Buffered::new(src);
+    let fut = b.next_async(|data| match data.first() {
+        Some(&v) => Ok(parso::stream::Prefix::Value(v, 1)),
+        None => Ok(parso::stream::Prefix::Needed(1)),
+    });
+    let mut fut = std::pin::pin!(fut);
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    match std::future::Future::poll(fut.as_mut(), &mut cx) {
+        std::task::Poll::Ready(Ok(Some(1))) => {}
+        other => panic!("unexpected next_async poll result: {other:?}"),
+    }
 }
 
 #[test]

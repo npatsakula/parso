@@ -177,8 +177,8 @@ let more = handle.extend(r#"more {
 An extension is statements of the same language: tokens, `let`s, modes,
 `keywords`, labels, `ignore`, rules. A rule the parser has gets the new
 productions; a named tier, `left prod { … }`, gets those; a mode gets the
-tokens. `ws`, `start` and `nesting` belong to the parser and cannot be
-given. The result is a new handle; the original is unchanged. Where no
+tokens. `ws`, `start`, `nesting`, `no_ast`, `output`, `silent`, `choose`,
+and `skip` belong to the parser and cannot be given in an extension. The result is a new handle; the original is unchanged. Where no
 token is added the lexer is reused and only the grammar is built.
 
 An extension is refused as a parser is, and `Refused::side` says whether

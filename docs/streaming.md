@@ -118,7 +118,7 @@ pub enum Step {
 `base` is the stream offset of `chunk[0]` and `pos` the caller's cursor;
 `last` says no more input will come. `scan_step` keeps no state: the mode is
 an argument. A lexer with modes is driven with a `ModeStack` the caller
-keeps, applying `stack.apply(IR.then(kind))` on each `Step::Token` and
+keeps, applying `stack.apply(IR.then_in(stack.current(), kind))` on each `Step::Token` and
 checking the stack is back at the base on `Step::Done`.
 
 The engine's one rule: **a token still open at the chunk's edge means

@@ -83,7 +83,7 @@ Expressions, from loosest to tightest:
 | `a - b` | what `a` matches and `b` does not |
 | `a b` | `a` then `b` |
 | `a*`, `a+`, `a?` | repetition, one or more, optional |
-| `a{n}`, `a{m..=n}`, `a{m..n}` | exact or bounded repetition (up to 256) |
+| `a{n}`, `a{m..=n}`, `a{m..n}` | exact or bounded repetition (up to 1024) |
 | `any` | any single character (reserved in text lexers) |
 | `"let"` | that text; `"select"i` matches it in any ASCII case |
 | `'x'` | one character |
@@ -373,7 +373,7 @@ with `nesting N;` or disabled with `nesting unlimited;`.
 
 ## Recovery and the lossless tree
 
-Every `parser!` (and every `grammar!` with `ast;`) also has:
+Every `parser!` without `no_ast;` (and every `grammar!` with `ast;`) also has:
 
 - `parse_recovering(input)`: parses past errors, repairing each by the
   fewest tokens inserted or deleted where it was found, and returns the
@@ -927,3 +927,36 @@ carries its own text as `DSL`, and, in a crate that sees `parso::dsl` (any
 crate using the `parso` facade), a `handle()` built from the tables the
 macro already made.
 `docs/runtime.md` covers handles, back ends and the `parso` command.
+
+## IDE support & fast builds
+
+Inside `lexer!`, `grammar!`, and `parser!`, the macros emit span-mapped
+documentation and symbol anchors inside a hidden `const _: () = { ... };`
+block (with zero runtime cost):
+
+- **Hover docs & highlighting:** hovering any non-Rust DSL keyword (`ws`,
+  `rule`, `start`, `mode`, `push`, `pop`, `goto`, `left`, `right`, `none`,
+  `ignore`, `comment`, `silent`, `skip`, `choose`, `ast`, `spans`, `no_ast`,
+  `semantics`, `output`, `steps`, `reader`, `tables`, `nesting`, `unlimited`,
+  `lang`, `sep`, `sep1`, `bytes`, `items`, `extent`, `end`, `top`, `tag`,
+  `last`, `varint`, `u8`–`u64le`, `file`) shows its docs and a short example
+  in rust-analyzer.
+- **Intra-DSL navigation:** modes, `let` bindings, tokens, and rules support
+  hover previews, Go-to-Definition, Find References, and Rename across the
+  macro body.
+- **Error recovery & stubs:** when a description has syntax errors mid-edit,
+  the macros recover at statement boundaries to report multiple errors in one
+  pass while keeping stub definitions for tokens, `Node`, `Prod`, `ast::*`,
+  `parse`, `semantics::Semantics`, and `Reader` so downstream Rust code keeps
+  completing.
+
+For large grammars, proc-macro expansion (DFA minimization, reversibility
+checks, LR(1) table building, and ambiguity proofs) runs in unoptimized host
+code by default in dev builds. Adding this to your workspace `Cargo.toml`
+speeds up expansion in both `cargo check` and rust-analyzer without losing
+debug info in your own crate:
+
+```toml
+[profile.dev.build-override]
+opt-level = 2
+```

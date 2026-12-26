@@ -4,7 +4,9 @@
 //! as a plausible table. Event numbers are from
 //! `/usr/share/kpep/cpu_100000c_2_17d5b93a.plist` (M4); check them before
 //! trusting this on another chip.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod imp {
 use std::arch::asm;
 use std::ffi::{c_void, CString};
 unsafe extern "C" { fn pthread_set_qos_class_self_np(q: u32, rel: i32) -> i32; }
@@ -130,3 +132,35 @@ pub fn self_test(k: &Kpc) -> bool {
     println!("penalty: conditional {:.1} cycles per miss, indirect {:.1}", (cr[CY] - cz[CY]) / (cr[MISS] - cz[MISS]), (ir[CY] - iz[CY]) / (ir[MISS] - iz[MISS]));
     ok
 }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+mod imp {
+    pub const CY: usize = 0;
+    pub const IN: usize = 1;
+    pub const BR: usize = 2;
+    pub const MISS: usize = 3;
+    pub const CM: usize = 4;
+    pub const IM: usize = 5;
+    pub const COND: usize = 6;
+    pub const IND: usize = 7;
+
+    pub fn prefer_p_core() {}
+    pub fn retired() -> [u64; 4] { [0; 4] }
+    pub fn delta(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+        std::array::from_fn(|i| b[i].wrapping_sub(a[i]))
+    }
+
+    pub struct Kpc;
+    impl Kpc {
+        pub fn open() -> Result<Kpc, String> {
+            Err("kpc counters require Apple Silicon macOS".into())
+        }
+        pub fn get(&self) -> [u64; 8] { [0; 8] }
+        pub fn close(&self) {}
+    }
+
+    pub fn self_test(_k: &Kpc) -> bool { false }
+}
+
+pub use imp::*;

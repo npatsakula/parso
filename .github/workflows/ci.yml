@@ -16,19 +16,25 @@ jobs:
         run: |
           RUSTFLAGS="-D warnings" cargo check --workspace --all-targets
           RUSTFLAGS="-D warnings" cargo check --workspace --all-features --all-targets
+          RUSTFLAGS="-D warnings" cargo check --workspace --no-default-features --exclude parso-plan-lab --all-targets
+          cargo check --manifest-path tools/fuzz/Cargo.toml
       - name: Run workspace tests (default features)
         run: |
           cargo test --profile test-fast --workspace --exclude parso-plan-lab
-          cargo test --profile test-fast -p parso-plan-lab --test growth --test handle
+          cargo test --profile test-fast -p parso-plan-lab --lib --test growth --test handle
       - name: Run workspace tests (all features)
         run: cargo test --profile test-fast --workspace --all-features --exclude parso-plan-lab
-      - name: Run facade no-default-features tests
-        run: cargo test --profile test-fast -p parso --no-default-features
+      - name: Run workspace no-default-features tests
+        run: cargo test --profile test-fast --workspace --no-default-features --exclude parso-plan-lab
       - name: Run macro and derive expansion digest tests
         run: |
           cargo test --profile test-fast -p parso-macros -- --include-ignored
-          cargo test --profile test-fast -p parso-keyed-derive -- --ignored
-          cargo test --profile test-fast -p parso-json-derive -- --ignored
+          kout=$(cargo test --profile test-fast -p parso-keyed-derive -- --ignored)
+          echo "$kout"
+          echo "$kout" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed'
+          jout=$(cargo test --profile test-fast -p parso-json-derive -- --ignored)
+          echo "$jout"
+          echo "$jout" | grep -qE 'test result: ok\. [1-9][0-9]* passed; 0 failed'
       - name: Check rustdoc with warnings denied
         run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
       - name: Check macro refusal pins

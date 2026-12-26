@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 OUT = os.path.join(ROOT, "target", "plan-lab", os.environ.get("SCREEN_DIR", "screen"))
 CORPORA = os.path.join(ROOT, "tools", "plan-lab", "corpora")
 LEXERS = {
-    "json": ("parsers/json/parser/src/grammar.rs", "    pub JsonToken {\n"),
+    "json": ("parsers/json/parser/src/grammar.rs", "    pub json {\n"),
 }
 # What `#[plan]` forces since the scanners are printed from the IR: how many
 # states of a mode are code, the rest walked by the tables. The shapes it forced

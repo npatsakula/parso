@@ -150,9 +150,21 @@ time. With the `tokio` feature (off by default, tokio pinned),
 `Buffered::next_async` is the same loop over a tokio `AsyncRead`.
 `docs/streaming.md` says how.
 
-Custom grammars defined with `parso::parser!` have no default nesting cap
-unless the grammar specifies `nesting N;` (which bounds recursion depth
-with a `Limit` error on deeply nested inputs).
+Custom grammars defined with text `parso::parser!` default to `nesting 512;`
+(refusing deeper inputs with a `Limit` error); specify `nesting N;` to change
+the cap or `nesting unlimited;` to opt out.
+
+For faster proc-macro expansion (DFA/LR construction) during `cargo check` and
+rust-analyzer without losing debug info in your crate, add to your workspace
+`Cargo.toml`:
+
+```toml
+[profile.dev.build-override]
+opt-level = 2
+```
+
+See `docs/dsl.md` for IDE hover docs, intra-DSL navigation, and error recovery
+details.
 
 `parso-plan-lab` runs the agreement checks against other crates
 (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`, `toml`, `prost`,

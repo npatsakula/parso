@@ -21,6 +21,7 @@ rmp-serde = "1"
 ciborium = "0.2"
 bson = { version = "3", features = ["serde"] }
 proptest = "1"
+tokio = { version = "1", default-features = false }
 # Dev-only: what the tests share (`cases`, `Trickle`).
 parso-test-support = { path = "../test-support" }
 

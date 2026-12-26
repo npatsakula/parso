@@ -313,3 +313,30 @@ mod derive_tests {
 /// let _ = parso::protobuf::read::<M<i32>>(&[]);
 /// ```
 pub mod refused {}
+
+parso::parser! {
+    pub facade_pair {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        no_ast;
+        start pair;
+        rule pair { Num Num = "pair" }
+    }
+}
+
+#[test]
+fn facade_parser_and_walk_ir_resolve() {
+    let _ = core::mem::size_of::<parso::walk_ir::Op>();
+    let _ = (
+        parso::__private::dsl_docs::rule,
+        parso::__private::dsl_docs::ws,
+        parso::__private::dsl_docs::left,
+        parso::__private::dsl_docs::push,
+        parso::__private::dsl_docs::file,
+    );
+    let tokens = facade_pair::token::structural("1 2").expect("lexes");
+    assert_eq!(tokens.kinds.len(), 2);
+    let mut tape = Vec::new();
+    facade_pair::grammar::parse_kinds(&tokens.kinds, &mut tape).expect("parses");
+    assert!(!tape.is_empty());
+}

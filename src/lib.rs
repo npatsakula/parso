@@ -49,6 +49,7 @@ pub use parso_core::span::Span;
 pub use parso_core::stream;
 pub use parso_core::syntax;
 pub use parso_core::tape;
+pub use parso_core::walk_ir;
 
 /// What the macros' expansions name and no user does: the grammar
 /// and its compiler, the scanners' kernels. Not an API.
@@ -153,10 +154,10 @@ pub use parso_macros::grammar;
 /// punctuation and keywords as their text.
 ///
 /// `parser! { name { … } }` emits the module `name` with a type for each
-/// rule, `parse`, `parse_recovering`, `lossless`, a `Reader` for readers
-/// written by hand, the description's text as `DSL` and `handle()`, the
-/// same parser as a run-time [`dsl::handle::Handle`]. See
-/// [`guide::language`].
+/// rule, `parse`, `parse_recovering`, `lossless` (unless `no_ast;` is
+/// given), a `Reader` for hand-written readers (for unmoded grammars),
+/// the description's text as `DSL`, and `handle()`, the same parser as a
+/// run-time [`dsl::handle::Handle`]. See [`guide::language`].
 ///
 /// ```
 /// parso::parser! {
