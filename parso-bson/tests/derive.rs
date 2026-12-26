@@ -100,6 +100,9 @@ proptest! {
         let at = at.index(bytes.len());
         prop_assert!(read::<Record>(&bytes[..at]).is_err());
         bytes[at] = byte;
+        if read::<Record>(&bytes).is_ok() {
+            prop_assert!(parso_bson::grammar::bson::parse(&bytes).is_ok(), "a record read out of what the grammar refuses: {:02x?}", bytes);
+        }
         if let (Ok(ours), Ok(theirs)) = (read::<Record>(&bytes), bson::deserialize_from_slice::<Record>(&bytes)) {
             prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
         }

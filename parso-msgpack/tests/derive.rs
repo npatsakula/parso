@@ -150,6 +150,7 @@ proptest! {
         prop_assert!(read::<Record>(&bytes[..at]).is_err());
         bytes[at] = byte;
         if let Ok(ours) = read::<Record>(&bytes) {
+            prop_assert!(parso_msgpack::grammar::msgpack::parse(&bytes).is_ok(), "a record read out of what the grammar refuses: {:02x?}", bytes);
             if let Ok(theirs) = rmp_serde::from_slice::<Record>(&bytes) {
                 prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
             }

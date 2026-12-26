@@ -188,6 +188,9 @@ proptest! {
         if text_to_bytes {
             return Ok(());
         }
+        if read::<Record>(&bytes).is_ok() {
+            prop_assert!(parso_cbor::grammar::cbor::parse(&bytes).is_ok(), "a record read out of what the grammar refuses: {:02x?}", bytes);
+        }
         if let (Ok(ours), Some(theirs)) = (read::<Record>(&bytes), theirs_read::<Record>(&bytes)) {
             prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
         }
