@@ -1433,6 +1433,31 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 })
             }
 
+            /// The streaming engine: the runtime byte lexer behind a
+            /// `OnceLock`, built once on FIRST STREAMING USE — the
+            /// windowed walk (`ByteLexer::scan_step`, whose exact
+            /// expected-set errors need the per-token tables only the
+            /// runtime engine carries) lives on it. The resident paths
+            /// ride the baked tables above and never touch this; the
+            /// handles don't carry it either — streaming consumers
+            /// borrow it from here.
+            #[allow(non_upper_case_globals)]
+            pub fn stepper() -> &'static #runtime::lex::ByteLexer {
+                static __PARSO_STEPPER: ::std::sync::OnceLock<
+                    #runtime::lex::ByteLexer,
+                > = ::std::sync::OnceLock::new();
+                __PARSO_STEPPER.get_or_init(|| {
+                    #runtime::lex::Lexer::new(
+                        #ws_out,
+                        #runtime_ws,
+                        ::std::vec![#(#runtime_regexes),*],
+                    )
+                    .expect("the checks validated this at expansion")
+                    .compile_bytes()
+                    .expect("automata compiled at compile time")
+                })
+            }
+
             /// The grammar-data channel: the facts snapshot (exact
             /// first-kind table, per-token byte DFAs) from the same
             /// description the emission and the checks consumed —

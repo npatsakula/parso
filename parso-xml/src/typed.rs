@@ -43,7 +43,7 @@ impl<'a> EventSource for Events<'a> {
     }
 }
 
-impl<R: std::io::Read> EventSource for crate::ReaderEvents<'_, R> {
+impl<R: std::io::Read> EventSource for crate::ReaderEvents<R> {
     fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
         crate::ReaderEvents::next_event(self)
     }

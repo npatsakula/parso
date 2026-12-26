@@ -54,9 +54,12 @@ enum Halt {
 type PResult<T> = Result<T, Halt>;
 
 /// The streaming events pull cursor. Build via [`Xml::events_stream`].
+/// The engine is the emitted module's lazy `stepper()` (a `'static`
+/// `ByteLexer`, built on first streaming use) — the cursor borrows
+/// nothing from the handle.
 #[derive(Clone)]
-pub struct StreamEvents<'h> {
-    engine: &'h ByteLexer,
+pub struct StreamEvents {
+    engine: &'static ByteLexer,
     /// The stream-absolute cursor (scan_step's).
     pos: u64,
     /// One-token pushback (run lookahead, tag tails).
@@ -72,9 +75,9 @@ impl Xml {
     /// The streaming events pull: `next_event_step` over caller-owned
     /// windows (docs/streaming.md). The resident [`Xml::events`] is
     /// the degenerate one-window case.
-    pub fn events_stream(&self) -> StreamEvents<'_> {
+    pub fn events_stream(&self) -> StreamEvents {
         StreamEvents {
-            engine: &self.byte_lexer,
+            engine: crate::xmllex::stepper(),
             pos: 0,
             pending: None,
             stack: Vec::new(),
@@ -90,7 +93,7 @@ fn wstr(window: &[u8], base: u64, start: u64, end: u64) -> &str {
         .expect("completed tokens are char-aligned")
 }
 
-impl<'h> StreamEvents<'h> {
+impl StreamEvents {
     /// The stream-absolute cursor position (the next token's start).
     pub fn offset(&self) -> u64 {
         self.pos
@@ -496,8 +499,8 @@ impl<'h> StreamEvents<'h> {
 /// # Ok(())
 /// # }
 /// ```
-pub struct ReaderEvents<'h, R> {
-    cursor: StreamEvents<'h>,
+pub struct ReaderEvents<R> {
+    cursor: StreamEvents,
     src: R,
     buf: Vec<u8>,
     /// Stream offset of `buf[0]`.
@@ -510,7 +513,7 @@ pub struct ReaderEvents<'h, R> {
 impl Xml {
     /// Streaming events over a byte source: the library window driver
     /// (default 8 KiB — [`ReaderEvents::with_window`] to choose).
-    pub fn events_reader<R: std::io::Read>(&self, src: R) -> ReaderEvents<'_, R> {
+    pub fn events_reader<R: std::io::Read>(&self, src: R) -> ReaderEvents<R> {
         ReaderEvents {
             cursor: self.events_stream(),
             src,
@@ -522,7 +525,7 @@ impl Xml {
     }
 }
 
-impl<'h, R: std::io::Read> ReaderEvents<'h, R> {
+impl<R: std::io::Read> ReaderEvents<R> {
     /// The stream-absolute cursor position — the `EventSource`
     /// error position.
     pub fn stream_offset(&self) -> usize {
