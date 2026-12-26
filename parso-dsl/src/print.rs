@@ -410,7 +410,8 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
         writeln!(out, "{INDENT}skip {};", skip.name).unwrap();
     }
     names("choose", &grammar.chooses, out);
-    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps, true), ("ast", grammar.ast, whole), ("reader", grammar.reader, whole)];
+    let ast = if grammar.ast_spans { "ast spans" } else { "ast" };
+    let flags = [("tables", grammar.tables, true), ("steps", grammar.steps, true), (ast, grammar.ast, whole), ("reader", grammar.reader, whole)];
     for (word, set, said) in flags {
         if set && said {
             writeln!(out, "{INDENT}{word};").unwrap();

@@ -86,6 +86,9 @@ struct Cx<'a, 'g> {
     /// carry that span, so an editor goes from `Atom::Paren` to the rule
     /// and to the production.
     spans: &'a NameSpans<'a>,
+    /// `ast spans;`, as `parser!` always says: a rule's type is a struct
+    /// of its span and its `kind`, the enum of its productions.
+    spanned: bool,
 }
 
 /// Where a `grammar!` writes its rules' names and its productions' labels.
@@ -234,6 +237,25 @@ impl Cx<'_, '_> {
         }
     }
 
+    /// The enum of a rule's productions: the rule's own type, or with
+    /// spans `{Rule}Kind`, the rule's type being the struct that holds it.
+    fn kind_ident(&self, a: u32) -> Ident {
+        let id = self.enum_ident(a);
+        match self.spanned {
+            true => Ident::new(&format!("{id}Kind"), id.span()),
+            false => id,
+        }
+    }
+
+    fn kind_ty(&self, a: u32) -> TokenStream2 {
+        let id = self.kind_ident(a);
+        if self.borrows[a as usize] {
+            quote! { #id<'i> }
+        } else {
+            quote! { #id }
+        }
+    }
+
     /// Whether `holder` keeps `inner` behind a box.
     fn needs_box(&self, inner: u32, holder: u32) -> bool {
         self.boxed.contains(&(holder, inner))
@@ -301,6 +323,7 @@ pub(super) fn ast_mod(
     spans: &NameSpans<'_>,
     ignored: &[Ident],
     nesting: Option<u32>,
+    spanned: bool,
 ) -> Result<TokenStream2, String> {
     // `nesting N;`: how deep each value is goes beside where it started,
     // and the fold stops at the first one past the limit.
@@ -348,15 +371,21 @@ pub(super) fn ast_mod(
             }
             _ => continue,
         };
-        if let Some(other) = taken.insert(type_name.clone(), name) {
-            return Err(format!(
-                "`ast`: rules `{other}` and `{name}` would both be the type `{type_name}`"
-            ));
+        let kind = spanned.then(|| format!("{type_name}Kind"));
+        for type_name in std::iter::once(&type_name).chain(&kind) {
+            if let Some(other) = taken.insert(type_name.clone(), name) {
+                return Err(format!(
+                    "`ast`: rules `{other}` and `{name}` would both be the type `{type_name}`"
+                ));
+            }
         }
         names[a] = type_name;
     }
 
-    let mut cx = Cx { plan, class, canon, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans };
+    if spanned && let Some(other) = taken.get("Span") {
+        return Err(format!("`ast`: rule `{other}` would be the type `Span`, which is the tree's own"));
+    }
+    let mut cx = Cx { plan, class, canon, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans, spanned };
 
     // A separator that carries text would be dropped from a `Vec` of
     // items, and a tree that forgets input is not this one.
@@ -484,13 +513,59 @@ pub(super) fn ast_mod(
                 nts[a as usize].split_once('$').expect("fresh").0
             ),
         };
-        types.push(quote! {
-            #[doc = #doc]
-            #[derive(Clone, Debug, PartialEq)]
-            pub enum #ty {
-                #(#variants),*
-            }
-        });
+        if spanned {
+            let kind = cx.kind_ty(a);
+            let lt = cx.borrows[a as usize].then(|| quote! { <'i> });
+            let kind_doc = format!("{doc} One variant a production: what [`{}`] is.", cx.enum_ident(a));
+            types.push(quote! {
+                #[doc = #doc]
+                ///
+                /// Two are equal when their `kind`s are, wherever they stood.
+                #[derive(Clone, Debug)]
+                pub struct #ty {
+                    /// Where it stood: its first token's first byte to its
+                    /// last token's end.
+                    pub span: Span,
+                    pub kind: #kind,
+                }
+
+                impl #lt #ty {
+                    /// Where it stood: its first token's first byte to its
+                    /// last token's end.
+                    #[inline]
+                    pub fn span(&self) -> Span {
+                        self.span
+                    }
+                }
+
+                impl #lt ::core::cmp::PartialEq for #ty {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.kind == other.kind
+                    }
+                }
+
+                /// A node of no place, for a tree made by hand.
+                impl #lt ::core::convert::From<#kind> for #ty {
+                    fn from(kind: #kind) -> Self {
+                        Self { span: Span::default(), kind }
+                    }
+                }
+
+                #[doc = #kind_doc]
+                #[derive(Clone, Debug, PartialEq)]
+                pub enum #kind {
+                    #(#variants),*
+                }
+            });
+        } else {
+            types.push(quote! {
+                #[doc = #doc]
+                #[derive(Clone, Debug, PartialEq)]
+                pub enum #ty {
+                    #(#variants),*
+                }
+            });
+        }
     }
 
     // ---- the fold: one value stack per nonterminal, and one of where
@@ -617,12 +692,29 @@ pub(super) fn ast_mod(
         let value = match cx.class[a as usize] {
             Class::Tier => unreachable!("a tier is named by its rule"),
             Class::Rule | Class::Group => {
-                let (e, v) = (cx.enum_ident(a), cx.variant(label));
+                let (e, k, v) = (cx.enum_ident(a), cx.kind_ident(a), cx.variant(label));
                 let fields = carriers(0..syms.len(), Place::In(a), &cx);
-                if fields.is_empty() {
-                    quote! { #e::#v }
+                let kind = if fields.is_empty() {
+                    quote! { #k::#v }
                 } else {
-                    quote! { #e::#v(#(#fields),*) }
+                    quote! { #k::#v(#(#fields),*) }
+                };
+                match spanned {
+                    // From the first token's start to the last one's end;
+                    // a production of none is empty where the one before
+                    // it ends.
+                    true => quote! {
+                        #e {
+                            span: if pos < end {
+                                Span::new(spans[pos as usize].0, spans[end as usize - 1].1)
+                            } else {
+                                let at = if end == 0 { 0 } else { spans[end as usize - 1].1 };
+                                Span::new(at, at)
+                            },
+                            kind: #kind,
+                        }
+                    },
+                    false => kind,
                 }
             }
             Class::Opt => {
@@ -743,7 +835,7 @@ pub(super) fn ast_mod(
         let (f, t) = (leaf_fn(a), cx.ty(a));
         let body = match cx.class[a as usize] {
             Class::Rule | Class::Group => {
-                let e = cx.enum_ident(a);
+                let e = cx.kind_ident(a);
                 let arms = cx.rules_of[a as usize].iter().map(|&r| {
                     let v = cx.variant(plan.rule_prod(r).expect("a production"));
                     let (binds, code) = emit(&cx.syms(r));
@@ -753,7 +845,11 @@ pub(super) fn ast_mod(
                         quote! { #e::#v(#(#binds),*) => { #code } }
                     }
                 });
-                quote! { match v { #(#arms)* } }
+                let v = match spanned {
+                    true => quote! { &v.kind },
+                    false => quote! { v },
+                };
+                quote! { match #v { #(#arms)* } }
             }
             Class::Opt => {
                 let (binds, code) = emit(&cx.syms(cx.rule_named(a, "some")));
@@ -967,6 +1063,10 @@ pub(super) fn ast_mod(
         }
     };
 
+    let span_use = spanned.then(|| quote! {
+        #[doc(no_inline)]
+        pub use #runtime::span::Span;
+    });
     Ok(quote! {
         #descend
 
@@ -989,6 +1089,7 @@ pub(super) fn ast_mod(
                 pub type Text = #tokens::Text;
             }
             pub use self::lexed::Text;
+            #span_use
 
             #(#types)*
 

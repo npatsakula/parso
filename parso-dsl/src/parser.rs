@@ -364,6 +364,7 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
         name: GRAMMAR.to_string(),
         tokens: Some("token".to_string()),
         ast: true,
+        ast_spans: true,
         // A reader goes by the lexer's kinds, which a grammar is tied
         // to by its tokens: it has one where none of them is a literal.
         reader: !moded,

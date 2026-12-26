@@ -2,12 +2,15 @@
 //!
 //! ```
 //! use parso_nix::{Expr, parse};
-//! use parso_nix::syntax::Bind;
+//! use parso_nix::syntax::{BindKind, ExprKind};
 //!
-//! let tree = parse("{ pkgs, ... }: { name = \"hello-${pkgs.version}\"; }").unwrap();
-//! let Expr::LambdaSet(_, body) = tree else { panic!() };
-//! let Expr::Set(binds) = *body else { panic!() };
-//! assert!(matches!(binds[0], Bind::Set(..)));
+//! let text = "{ pkgs, ... }: { name = \"hello-${pkgs.version}\"; }";
+//! let tree = parse(text).unwrap();
+//! let ExprKind::LambdaSet(_, body) = tree.kind else { panic!() };
+//! let ExprKind::Set(binds) = body.kind else { panic!() };
+//! assert!(matches!(binds[0].kind, BindKind::Set(..)));
+//! // Every node says where it stood.
+//! assert_eq!(&text[binds[0].span().range()], "name = \"hello-${pkgs.version}\";");
 //!
 //! let error = parse("{ a = 1 }").unwrap_err();
 //! assert_eq!(error.offset(), Some(8));
@@ -33,7 +36,7 @@
 //! What is not as the language has it:
 //!
 //! - A path with `${` in it is its first part and the interpolation,
-//!   [`Expr::PathInterp`], and what follows the closing brace is read as
+//!   [`ExprKind::PathInterp`](syntax::ExprKind::PathInterp), and what follows the closing brace is read as
 //!   what it would be alone, `./a${b}.c` a selection of `c`.
 //! - A tree nests no deeper than 2,048, counting every rule on the way
 //!   down: it is dropped and printed that deep, and past that a parse is

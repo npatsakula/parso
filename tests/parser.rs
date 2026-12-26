@@ -80,16 +80,37 @@ const TEXTS: [&str; 13] = [
     "(1 + 2", "1 $ 2",
 ];
 
-/// The tree is in types of the rules' own names, at the module's top.
+/// The tree is in types of the rules' own names, at the module's top:
+/// a rule's a struct of where it stood and its `kind`, an enum of its
+/// productions.
 #[test]
 fn the_tree_is_the_grammars() {
-    use calc::{Atom, Expr, Term};
-    let num = |n| Term::Atom(Atom::Num(n));
-    assert_eq!(calc::parse("1 + 2").unwrap(), Expr::Add(Box::new(Expr::Term(num("1"))), num("2")));
+    use calc::{Atom, AtomKind, Expr, ExprKind, Term, TermKind};
+    let num = |n| Term::from(TermKind::Atom(Atom::from(AtomKind::Num(n))));
+    assert_eq!(calc::parse("1 + 2").unwrap(), Expr::from(ExprKind::Add(Box::new(Expr::from(ExprKind::Term(num("1")))), num("2"))));
     assert_eq!(
         calc::parse("@x := 7").unwrap(),
-        Expr::Term(Term::Atom(Atom::Bind("x", Box::new(Atom::Num("7")))))
+        Expr::from(ExprKind::Term(Term::from(TermKind::Atom(Atom::from(AtomKind::Bind("x", Box::new(Atom::from(AtomKind::Num("7")))))))))
     );
+}
+
+/// Every node says where it stood: from its first token to its last,
+/// the layout around it left out.
+#[test]
+fn every_node_has_its_span() {
+    use calc::{AtomKind, ExprKind, TermKind};
+    let text = " (1 + 2) * x ";
+    let tree = calc::parse(text).unwrap();
+    assert_eq!(tree.span().range(), 1..12);
+    let ExprKind::Term(term) = &tree.kind else { panic!("{tree:?}") };
+    let TermKind::Mul(left, atom) = &term.kind else { panic!("{term:?}") };
+    assert_eq!(&text[left.span().range()], "(1 + 2)");
+    assert_eq!(&text[atom.span().range()], "x");
+    let TermKind::Atom(paren) = &left.kind else { panic!() };
+    let AtomKind::Paren(inner) = &paren.kind else { panic!() };
+    assert_eq!(&text[inner.span().range()], "1 + 2");
+    let AtomKind::Id(x) = atom.kind else { panic!() };
+    assert_eq!(parso::Span::within(text, x).range(), 11..12);
 }
 
 /// One macro reads what the two read, to the same leaves, and refuses

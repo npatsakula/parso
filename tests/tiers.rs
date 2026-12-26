@@ -31,26 +31,26 @@ parso::parser! {
     }
 }
 
-use calc::Expr;
+use calc::{Expr, ExprKind};
 
 /// The tree as text with every grouping written.
 fn show(e: &Expr<'_>) -> String {
-    match e {
-        Expr::Lambda(x, body) => format!("({x} => {})", show(body)),
-        Expr::Pick(a, b, c) => format!("(? {} : {} : {})", show(a), show(b), show(c)),
-        Expr::Implies(a, b) => format!("({} -> {})", show(a), show(b)),
-        Expr::Eq(a, b) => format!("({} == {})", show(a), show(b)),
-        Expr::Less(a, b) => format!("({} < {})", show(a), show(b)),
-        Expr::Add(a, b) => format!("({} + {})", show(a), show(b)),
-        Expr::Sub(a, b) => format!("({} - {})", show(a), show(b)),
-        Expr::Mul(a, b) => format!("({} * {})", show(a), show(b)),
-        Expr::Neg(a) => format!("(-{})", show(a)),
-        Expr::Apply(f, x) => format!("({} {})", show(f), show(x)),
-        Expr::Field(a, name) => format!("{}.{name}", show(a)),
-        Expr::Num(n) => n.to_string(),
-        Expr::Id(n) => n.to_string(),
-        Expr::Paren(a) => show(a),
-        Expr::List(items) => format!("[{}]", items.iter().map(show).collect::<Vec<_>>().join(" ")),
+    match &e.kind {
+        ExprKind::Lambda(x, body) => format!("({x} => {})", show(body)),
+        ExprKind::Pick(a, b, c) => format!("(? {} : {} : {})", show(a), show(b), show(c)),
+        ExprKind::Implies(a, b) => format!("({} -> {})", show(a), show(b)),
+        ExprKind::Eq(a, b) => format!("({} == {})", show(a), show(b)),
+        ExprKind::Less(a, b) => format!("({} < {})", show(a), show(b)),
+        ExprKind::Add(a, b) => format!("({} + {})", show(a), show(b)),
+        ExprKind::Sub(a, b) => format!("({} - {})", show(a), show(b)),
+        ExprKind::Mul(a, b) => format!("({} * {})", show(a), show(b)),
+        ExprKind::Neg(a) => format!("(-{})", show(a)),
+        ExprKind::Apply(f, x) => format!("({} {})", show(f), show(x)),
+        ExprKind::Field(a, name) => format!("{}.{name}", show(a)),
+        ExprKind::Num(n) => n.to_string(),
+        ExprKind::Id(n) => n.to_string(),
+        ExprKind::Paren(a) => show(a),
+        ExprKind::List(items) => format!("[{}]", items.iter().map(show).collect::<Vec<_>>().join(" ")),
     }
 }
 
@@ -90,7 +90,8 @@ fn what_a_tier_does_not_take_is_refused() {
 #[test]
 fn the_tree_is_one_type() {
     let tree = calc::parse("1 + 2").unwrap();
-    assert_eq!(tree, Expr::Add(Box::new(Expr::Num("1")), Box::new(Expr::Num("2"))));
+    let num = |n| Box::new(Expr::from(ExprKind::Num(n)));
+    assert_eq!(tree, Expr::from(ExprKind::Add(num("1"), num("2"))));
     let mut leaves = Vec::new();
     calc::grammar::ast::leaves(&calc::parse("f (1 + 2)").unwrap(), &mut |leaf| leaves.push(format!("{leaf:?}")));
     assert_eq!(leaves.len(), 6, "{leaves:?}");

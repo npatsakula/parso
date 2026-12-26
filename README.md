@@ -22,8 +22,10 @@ parso::parser! {
     }
 }
 
-let list::List::List(items) = list::parse("[1, [2, 3]]").unwrap();
-assert_eq!(items[0], list::Item::Num("1"));
+let tree = list::parse("[1, [2, 3]]").unwrap();
+let list::ListKind::List(items) = &tree.kind;
+assert_eq!(items[0].kind, list::ItemKind::Num("1"));
+assert_eq!(items[1].span().range(), 4..10); // every node says where it stood
 ```
 
 ## Crates

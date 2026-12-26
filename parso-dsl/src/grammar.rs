@@ -108,6 +108,9 @@ pub struct Grammar {
     pub chooses: Vec<Named>,
     pub tables: bool,
     pub ast: bool,
+    /// `ast spans;`: each node of the tree with where it stood, as a
+    /// parser's always has.
+    pub ast_spans: bool,
     pub steps: bool,
     pub reader: bool,
 }

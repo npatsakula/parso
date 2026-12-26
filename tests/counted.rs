@@ -899,21 +899,21 @@ mod parsed {
         }
     }
 
-    use mp::{Pair, Value as Tree};
+    use mp::{PairKind, ValueKind as Tree};
 
     fn scalar(mut token: &[u8]) -> Value {
         rmpv::decode::read_value(&mut token).expect("a token is a value")
     }
 
-    fn value_of(tree: &Tree<'_>) -> Value {
-        match tree {
+    fn value_of(tree: &mp::Value<'_>) -> Value {
+        match &tree.kind {
             Tree::Nil => Value::Nil,
             Tree::False => Value::Boolean(false),
             Tree::True => Value::Boolean(true),
             Tree::Int(t) | Tree::Float(t) | Tree::Str(t) | Tree::Bin(t) | Tree::Ext(t) => scalar(t),
             Tree::Array(_, items) => Value::Array(items.iter().map(value_of).collect()),
             Tree::Map(_, pairs) => Value::Map(
-                pairs.iter().map(|Pair::Pair(k, v)| (value_of(k), value_of(v))).collect(),
+                pairs.iter().map(|p| { let PairKind::Pair(k, v) = &p.kind; (value_of(k), value_of(v)) }).collect(),
             ),
         }
     }

@@ -1,6 +1,7 @@
 //! Nix read into its tree, and what is taken and refused held to `rnix`.
 
 use parso_nix::{Expr, parse};
+use parso_nix::syntax::ExprKind;
 
 /// Whether `rnix` takes the text: its parser goes on past an error and
 /// keeps a list of them.
@@ -127,25 +128,25 @@ fn what_is_nix_is_taken_and_what_is_not_is_refused_as_rnix_does() {
 /// The tree with every grouping written, for the operators.
 fn show(e: &Expr<'_>) -> String {
     let two = |op: &str, a: &Expr<'_>, b: &Expr<'_>| format!("({} {op} {})", show(a), show(b));
-    match e {
-        Expr::Name(n) => n.to_string(),
-        Expr::Int(n) | Expr::Float(n) => n.to_string(),
-        Expr::Paren(a) => show(a),
-        Expr::Implies(a, b) => two("->", a, b),
-        Expr::Or(a, b) => two("||", a, b),
-        Expr::And(a, b) => two("&&", a, b),
-        Expr::Eq(a, b) => two("==", a, b),
-        Expr::Lt(a, b) => two("<", a, b),
-        Expr::Update(a, b) => two("//", a, b),
-        Expr::Add(a, b) => two("+", a, b),
-        Expr::Sub(a, b) => two("-", a, b),
-        Expr::Mul(a, b) => two("*", a, b),
-        Expr::Concat(a, b) => two("++", a, b),
-        Expr::Not(a) => format!("(!{})", show(a)),
-        Expr::Neg(a) => format!("(-{})", show(a)),
-        Expr::Apply(f, x) => format!("({} {})", show(f), show(x)),
-        Expr::Lambda(x, body) => format!("({x}: {})", show(body)),
-        Expr::If(c, a, b) => format!("(if {} then {} else {})", show(c), show(a), show(b)),
+    match &e.kind {
+        ExprKind::Name(n) => n.to_string(),
+        ExprKind::Int(n) | ExprKind::Float(n) => n.to_string(),
+        ExprKind::Paren(a) => show(a),
+        ExprKind::Implies(a, b) => two("->", a, b),
+        ExprKind::Or(a, b) => two("||", a, b),
+        ExprKind::And(a, b) => two("&&", a, b),
+        ExprKind::Eq(a, b) => two("==", a, b),
+        ExprKind::Lt(a, b) => two("<", a, b),
+        ExprKind::Update(a, b) => two("//", a, b),
+        ExprKind::Add(a, b) => two("+", a, b),
+        ExprKind::Sub(a, b) => two("-", a, b),
+        ExprKind::Mul(a, b) => two("*", a, b),
+        ExprKind::Concat(a, b) => two("++", a, b),
+        ExprKind::Not(a) => format!("(!{})", show(a)),
+        ExprKind::Neg(a) => format!("(-{})", show(a)),
+        ExprKind::Apply(f, x) => format!("({} {})", show(f), show(x)),
+        ExprKind::Lambda(x, body) => format!("({x}: {})", show(body)),
+        ExprKind::If(c, a, b) => format!("(if {} then {} else {})", show(c), show(a), show(b)),
         other => format!("{other:?}"),
     }
 }
@@ -171,13 +172,21 @@ fn operators_group_as_nix_has_them() {
 
 #[test]
 fn the_tree_keeps_what_was_written() {
-    use parso_nix::syntax::{Attr, Attrpath, Bind, Part, String as Str};
-    let tree = parse("{ a.b = \"x${y}\"; }").unwrap();
-    let Expr::Set(binds) = tree else { panic!("{tree:?}") };
-    let [Bind::Set(Attrpath::Path(path), value)] = &binds[..] else { panic!("{binds:?}") };
-    assert_eq!(path[..], [Attr::Name("a"), Attr::Name("b")]);
-    let Expr::String(Str::String(parts)) = value else { panic!("{value:?}") };
-    assert_eq!(parts[..], [Part::Chars("x"), Part::Interp(Expr::Name("y"))]);
+    use parso_nix::syntax::{Attr, AttrKind, AttrpathKind, BindKind, Part, PartKind, StringKind};
+    let text = "{ a.b = \"x${y}\"; }";
+    let tree = parse(text).unwrap();
+    let ExprKind::Set(binds) = &tree.kind else { panic!("{tree:?}") };
+    let [bind] = &binds[..] else { panic!("{binds:?}") };
+    let BindKind::Set(path, value) = &bind.kind else { panic!("{binds:?}") };
+    let AttrpathKind::Path(path) = &path.kind else { unreachable!() };
+    assert_eq!(path[..], [Attr::from(AttrKind::Name("a")), Attr::from(AttrKind::Name("b"))]);
+    let ExprKind::String(string) = &value.kind else { panic!("{value:?}") };
+    let StringKind::String(parts) = &string.kind;
+    assert_eq!(parts[..], [Part::from(PartKind::Chars("x")), Part::from(PartKind::Interp(Expr::from(ExprKind::Name("y"))))]);
+    // Each node where it stood.
+    assert_eq!(&text[bind.span().range()], "a.b = \"x${y}\";");
+    assert_eq!(&text[value.span().range()], "\"x${y}\"");
+    assert_eq!(&text[parts[1].span().range()], "${y}");
 }
 
 #[test]
@@ -220,7 +229,7 @@ mod a_glob_of_the_root {
     fn shadows_nothing_of_std() {
         let text: String = String::from("a.b");
         let tree: Expr = parse(&text).unwrap();
-        assert!(matches!(tree, Expr::Select(..)), "{tree:?}");
+        assert!(matches!(tree.kind, syntax::ExprKind::Select(..)), "{tree:?}");
         let _: Option<parso_nix::Error> = parse("{").err();
     }
 }

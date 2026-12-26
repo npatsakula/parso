@@ -35,30 +35,30 @@ parso::parser! {
     }
 }
 
-use calc::{Atom, Expr, Term};
+use calc::{Atom, AtomKind, Expr, ExprKind, Term, TermKind};
 
 fn expr(e: &Expr) -> f64 {
-    match e {
-        Expr::Add(l, r) => expr(l) + term(r),
-        Expr::Sub(l, r) => expr(l) - term(r),
-        Expr::Term(t) => term(t),
+    match &e.kind {
+        ExprKind::Add(l, r) => expr(l) + term(r),
+        ExprKind::Sub(l, r) => expr(l) - term(r),
+        ExprKind::Term(t) => term(t),
     }
 }
 
 fn term(t: &Term) -> f64 {
-    match t {
-        Term::Mul(l, r) => term(l) * atom(r),
-        Term::Div(l, r) => term(l) / atom(r),
-        Term::Atom(a) => atom(a),
+    match &t.kind {
+        TermKind::Mul(l, r) => term(l) * atom(r),
+        TermKind::Div(l, r) => term(l) / atom(r),
+        TermKind::Atom(a) => atom(a),
     }
 }
 
 fn atom(a: &Atom) -> f64 {
-    match a {
+    match &a.kind {
         // A token that carries text is that text, borrowed from the input.
-        Atom::Num(text) => text.parse().expect("the lexer read a number"),
-        Atom::Paren(e) => expr(e),
-        Atom::Neg(a) => -atom(a),
+        AtomKind::Num(text) => text.parse().expect("the lexer read a number"),
+        AtomKind::Paren(e) => expr(e),
+        AtomKind::Neg(a) => -atom(a),
     }
 }
 

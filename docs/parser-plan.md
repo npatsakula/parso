@@ -292,6 +292,26 @@ Names are the DSL's in camel case: rule `members_rest` is `MembersRest`,
 production `"true"` is `True`. Two rules or two productions that land on
 one name are refused.
 
+With `ast spans;`, which `parser!` always says, each rule's type is a
+struct of where it stood and what it is, and its enum is `<Rule>Kind`:
+
+```rust
+pub struct Expr<'i> { pub span: Span, pub kind: ExprKind<'i> }
+pub enum ExprKind<'i> { Add(Box<Expr<'i>>, Term<'i>), … }
+```
+
+`span()` is `parso::Span`, two `u32` byte offsets: the first byte of the
+node's first token to the end of its last, so layout and comments around
+it are not in it, and a node of no tokens is empty where the token before
+it ends. The fold has where each value started already (`Build.starts`,
+a token index) and where a production ends; the span is the two looked up
+in the token spans as the node is made. A payload's text is a slice of
+the input, and `Span::within(input, text)` is where it stood. Two nodes
+are equal when their kinds are, so a tree compares as a shape; a node
+made by hand is `Expr::from(ExprKind::…)`, of no place. `grammar!` leaves
+spans out unless asked: the lab's JSON tree (`--bin tree`) is the tree
+without them, as before.
+
 Boxes go where a ring of enums holding each other by value closes, one
 per ring: the enums are walked depth first from the start rule, and an
 enum that holds one still being walked holds it boxed. So `expr '+' term`

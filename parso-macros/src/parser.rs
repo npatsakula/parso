@@ -265,7 +265,7 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
         grammar: quote! {
             #grammar_name {
                 tokens token;
-                ast;
+                ast spans;
                 #reader
                 #(#terminals)*
                 #(#grammar_statements)*
@@ -502,7 +502,7 @@ mod tests {
         .unwrap();
         assert!(l.reader);
         let grammar = flat(&l.grammar);
-        assert!(grammar.contains("tokens token ; ast ; reader ;") && !grammar.contains("terminal"), "{grammar}");
+        assert!(grammar.contains("tokens token ; ast spans ; reader ;") && !grammar.contains("terminal"), "{grammar}");
         let out = crate::expand_grammar(syn::parse2(l.grammar).unwrap()).to_string();
         assert!(out.contains("fn peek_field") && !out.contains("compile_error"), "{out}");
     }
@@ -534,7 +534,7 @@ mod tests {
         assert!(lexer.starts_with("pub Token { keywords ; Plus = \"+\" ; LParen = \"(\" ; Comma = \",\" ; RParen = \")\" ; True = \"true\" ; False = \"false\" ; MinusGt = \"->\" ; ws = [' '] ; Num ="), "{lexer}");
         assert_eq!(lexer.matches("Minus =").count(), 1, "{lexer}");
         let grammar = flat(&l.grammar);
-        assert!(grammar.starts_with("grammar { tokens token ; ast ; reader ; terminal '+' = Plus ; label '+' = \"'+'\" ; terminal '-' = Minus ;"), "{grammar}");
+        assert!(grammar.starts_with("grammar { tokens token ; ast spans ; reader ; terminal '+' = Plus ; label '+' = \"'+'\" ; terminal '-' = Minus ;"), "{grammar}");
         // A piece of text longer than a character gets a private one, and
         // an error still calls it by its text.
         assert!(grammar.contains("terminal '\\u{e005}' = True ; label '\\u{e005}' = \"'true'\" ;"), "{grammar}");

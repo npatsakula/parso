@@ -24,10 +24,14 @@
 //!     }
 //! }
 //!
-//! use list::{Item, List};
-//! let List::List(items) = list::parse("[1, [2, 3]]").unwrap();
-//! assert_eq!(items[0], Item::Num("1"));
-//! assert!(matches!(items[1], Item::Nested(_)));
+//! use list::{ItemKind, ListKind};
+//! let text = "[1, [2, 3]]";
+//! let tree = list::parse(text).unwrap();
+//! let ListKind::List(items) = &tree.kind;
+//! assert_eq!(items[0].kind, ItemKind::Num("1"));
+//! assert!(matches!(items[1].kind, ItemKind::Nested(_)));
+//! // Each node is a struct of where it stood and its `kind`.
+//! assert_eq!(&text[items[1].span().range()], "[2, 3]");
 //!
 //! let error = list::parse("[1, ]").unwrap_err();
 //! // What could stand there is a rule, `item`; the `list` that is the
@@ -178,6 +182,8 @@ pub use parso_core::modes;
 pub use parso_core::read;
 pub mod record;
 pub use parso_core::source;
+pub use parso_core::span;
+pub use parso_core::span::Span;
 pub use parso_core::stream;
 pub use parso_core::syntax;
 pub use parso_core::tape;

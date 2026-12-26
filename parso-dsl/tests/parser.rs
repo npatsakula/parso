@@ -49,6 +49,7 @@ fn parser(tokens: Vec<Token>, alts: Vec<(Vec<Item>, &str)>) -> Parser {
             chooses: Vec::new(),
             tables: false,
             ast: false,
+            ast_spans: false,
             steps: false,
             reader: false,
         },

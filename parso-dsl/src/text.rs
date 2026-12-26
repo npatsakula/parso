@@ -880,6 +880,7 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool, par
         chooses: Vec::new(),
         tables: false,
         ast: false,
+        ast_spans: false,
         steps: false,
         reader: false,
     };
@@ -947,6 +948,13 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool, par
                 };
                 if std::mem::replace(flag, true) {
                     return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
+                }
+                if kw == "ast" && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos())) {
+                    if word != "spans" {
+                        return Err(Error::new(at, "expected `;` or `spans`: `ast;` or `ast spans;`"));
+                    }
+                    content.skip(1);
+                    out.ast_spans = true;
                 }
             }
             "tables" => out.tables = true,

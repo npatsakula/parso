@@ -1832,6 +1832,9 @@ struct GrammarInput {
     label_spans: Vec<(String, proc_macro2::Span)>,
     /// `ast;` — the grammar gets a tree in types of its own.
     ast: Option<proc_macro2::Span>,
+    /// `ast spans;`, and always in `parser!`: each node of the tree
+    /// carries where it stood.
+    ast_spans: bool,
     /// `steps;`: the productions as positions a reader moves through.
     steps: Option<proc_macro2::Span>,
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
@@ -2007,6 +2010,7 @@ impl GrammarInput {
             nesting: None,
             tables: false,
             ast: None,
+            ast_spans: false,
             steps: None,
             reader: None,
             label_spans: Vec::new(),
@@ -2025,6 +2029,7 @@ impl GrammarInput {
                 chooses: Vec::new(),
                 tables: false,
                 ast: false,
+                ast_spans: false,
                 steps: false,
                 reader: false,
             },
@@ -2111,6 +2116,13 @@ impl GrammarInput {
                     if out.ast.replace(kw.span()).is_some() {
                         return Err(syn::Error::new(kw.span(), "`ast` is declared twice"));
                     }
+                    if content.peek(Ident) {
+                        let word: Ident = content.parse()?;
+                        if word != "spans" {
+                            return Err(syn::Error::new(word.span(), "expected `;` or `spans`: `ast;` or `ast spans;`"));
+                        }
+                        out.ast_spans = true;
+                    }
                     content.parse::<Token![;]>()?;
                 }
                 "steps" => {
@@ -2179,6 +2191,7 @@ impl GrammarInput {
             chooses: out.chooses.iter().map(|id| named(&mut spans, id)).collect(),
             tables: out.tables,
             ast: out.ast.is_some(),
+            ast_spans: out.ast_spans,
             steps: out.steps.is_some(),
             reader: out.reader.is_some(),
         };
@@ -2338,6 +2351,7 @@ fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
     let here = Span::call_site();
     grammar.tokens_path = Some(syn::parse_quote!(token));
     grammar.ast = Some(here);
+    grammar.ast_spans = true;
     grammar.reader = split.reader.then_some(here);
     grammar.terminals = split.terminals.iter().map(|t| (t.exact, grammar.spans.ident(&t.token.name, t.token.pos))).collect();
     grammar.labels = split.labels.clone();
@@ -2865,7 +2879,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             // A limit on nesting is counted by the fold, so the tree is
             // built from the tape where one is said.
             let one_pass = one_pass && parsed.nesting.is_none();
-            match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, parsed.nesting) {
+            match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, parsed.nesting, parsed.ast_spans) {
                 Ok(m) => m,
                 Err(why) => return syn::Error::new(span, why).to_compile_error(),
             }

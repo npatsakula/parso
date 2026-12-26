@@ -38,6 +38,7 @@ fn grammar(start: &str, rules: Vec<Rule>) -> Grammar {
         chooses: Vec::new(),
         tables: false,
         ast: false,
+        ast_spans: false,
         steps: false,
         reader: false,
     }

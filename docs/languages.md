@@ -39,7 +39,8 @@ symbol any rule can say: that tier and what binds tighter. Nix's list
 holds selections and no applications, `[ f x ]` being two items.
 
 The tree is one enum for the rule, a variant a production, whichever tier
-it is in: `Expr::Add(Box<Expr>, Box<Expr>)`. Nothing of the tiers shows.
+it is in: `ExprKind::Add(Box<Expr>, Box<Expr>)`, each `Expr` a struct of
+its `span` and its `kind`. Nothing of the tiers shows.
 
 What it lowers to is the stratified grammar a careful author would write:
 a nonterminal a tier, `expr$lvlN`, and a production from each to the next.
