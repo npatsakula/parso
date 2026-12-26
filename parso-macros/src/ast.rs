@@ -1,0 +1,768 @@
+//! The typed tree: what `ast;` in `grammar!` emits. An enum per rule
+//! with a variant per production, and a fold that builds it from the
+//! reduce tape, so any grammar the LR tier takes gets a tree in its own
+//! types and nobody writes the walk from `Tree` to them.
+//!
+//! What a symbol becomes: an exact terminal nothing, a payload terminal
+//! its text, a rule that rule's enum. Sugar reads as what it means: `x?`
+//! an `Option`, `x*`, `x+` and `sep(x, s)` a `Vec`, a group an enum of
+//! its alternatives. A rule that holds itself by value is boxed there
+//! and nowhere else; inside a `Vec` nothing is.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use parso_core::gplan::PlanSym;
+use parso_core::lr::ExpectedTerm;
+use proc_macro2::{Ident, TokenStream as TokenStream2};
+use quote::{format_ident, quote};
+
+use crate::descent::MacroPlan;
+
+/// What a nonterminal is, read off its name: the DSL's own rules have
+/// plain names and everything it lowers sugar to has `rule$kindN`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Class {
+    Rule,
+    Group,
+    Opt,
+    Rep,
+    Sep,
+    Tail,
+}
+
+fn class_of(name: &str) -> Class {
+    match name.split_once('$') {
+        None => Class::Rule,
+        Some((_, k)) if k.starts_with("grp") => Class::Group,
+        Some((_, k)) if k.starts_with("opt") => Class::Opt,
+        Some((_, k)) if k.starts_with("rep") => Class::Rep,
+        Some((_, k)) if k.starts_with("sep") => Class::Sep,
+        Some((_, k)) if k.starts_with("tail") => Class::Tail,
+        Some(_) => unreachable!("the lowering makes no other names"),
+    }
+}
+
+/// `members_rest` → `MembersRest`, `true` → `True`, `alt0` → `Alt0`.
+fn camel(name: &str) -> String {
+    let mut out = String::new();
+    for part in name.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()) {
+        let mut cs = part.chars();
+        let first = cs.next().expect("non-empty");
+        out.extend(first.to_uppercase());
+        out.push_str(cs.as_str());
+    }
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, 'N');
+    }
+    out
+}
+
+struct Cx<'a, 'g> {
+    plan: &'a MacroPlan<'g>,
+    class: Vec<Class>,
+    /// The rules of each nonterminal, in the grammar's order.
+    rules_of: Vec<Vec<u32>>,
+    /// For what sugar lowered to: the nonterminal that refers to it.
+    parent: Vec<Option<u32>>,
+    /// The enums a `Rule` or `Group` holds by value, through options.
+    inline: Vec<BTreeSet<u32>>,
+    /// `(holder, inner)`: where a box goes. Enums that hold each other
+    /// by value in a ring need one box in the ring and no more, so these
+    /// are the edges that close a ring when the enums are walked depth
+    /// first from the start rule: an enum holding one that is still being
+    /// walked.
+    boxed: BTreeSet<(u32, u32)>,
+    /// Whether the nonterminal's type borrows from the input.
+    borrows: Vec<bool>,
+    names: Vec<String>,
+}
+
+/// Where a symbol's type is being written: inside an enum, where holding
+/// that enum again needs a box, or inside a `Vec`, where nothing does.
+#[derive(Clone, Copy)]
+enum Place {
+    In(u32),
+    Heap,
+}
+
+impl Cx<'_, '_> {
+    /// The production of `a` with this label. Rule numbers follow how
+    /// names sort, so position within a nonterminal says nothing.
+    fn rule_named(&self, a: u32, label: &str) -> u32 {
+        *self.rules_of[a as usize]
+            .iter()
+            .find(|&&r| self.plan.rule_prod(r).is_some_and(|p| *p == label))
+            .expect("the lowering made this production")
+    }
+
+    fn is_enum(&self, a: u32) -> bool {
+        matches!(self.class[a as usize], Class::Rule | Class::Group)
+    }
+
+    /// The item of a list: the symbols of one element, without the
+    /// nonterminal that continues it or the separator before it.
+    fn list_item(&self, a: u32) -> Vec<PlanSym> {
+        match self.class[a as usize] {
+            // `more: body rep`
+            Class::Rep => {
+                let mut syms = self.plan.rule_syms(self.rule_named(a, "more"));
+                syms.pop();
+                syms
+            }
+            // `some: item tail`
+            Class::Sep => {
+                let mut syms = self.plan.rule_syms(self.rule_named(a, "some"));
+                syms.pop();
+                syms
+            }
+            // `more: sep item tail`, the item being as long as the list's
+            Class::Tail => {
+                let list = self.parent[a as usize].expect("a tail belongs to a list");
+                let n = self.list_item(list).len();
+                let mut syms = self.plan.rule_syms(self.rule_named(a, "more"));
+                syms.pop();
+                syms.split_off(syms.len() - n)
+            }
+            _ => unreachable!("not a list"),
+        }
+    }
+
+    /// For a list whose item is one enum and nothing else: that enum. Its
+    /// items are then already side by side on the enum's own stack when
+    /// the list's reductions fire, since a list is reduced after the last
+    /// of them, so the fold counts them and takes the lot as one slice.
+    /// Any other list is pushed item by item and turned round.
+    fn drains(&self, a: u32) -> Option<u32> {
+        if !matches!(self.class[a as usize], Class::Rep | Class::Sep | Class::Tail) {
+            return None;
+        }
+        match self.list_item(a)[..] {
+            [PlanSym::Nt(b)] if self.is_enum(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// What the fold keeps on a list's stack: a count where it counts,
+    /// the list itself otherwise.
+    fn counted(&self, a: u32) -> bool {
+        matches!(self.class[a as usize], Class::Rep | Class::Sep | Class::Tail)
+            && (!self.any_carrier(&self.list_item(a)) || self.drains(a).is_some())
+    }
+
+    fn carries(&self, sym: &PlanSym) -> bool {
+        match *sym {
+            PlanSym::Nt(_) => true,
+            PlanSym::Term(col) => matches!(self.plan.term(col), ExpectedTerm::Payload(_)),
+        }
+    }
+
+    /// Whether a sequence has anything to keep. An option or a repetition
+    /// of exact terminals alone is a flag or a count.
+    fn any_carrier(&self, syms: &[PlanSym]) -> bool {
+        syms.iter().any(|s| self.carries(s))
+    }
+
+    /// Where the symbols of `a`'s own productions are written.
+    fn place_in(&self, a: u32) -> Place {
+        match self.class[a as usize] {
+            Class::Rule | Class::Group => Place::In(a),
+            Class::Rep | Class::Sep | Class::Tail => Place::Heap,
+            Class::Opt => self.place_in(self.parent[a as usize].expect("an option has a parent")),
+        }
+    }
+
+    fn enum_ident(&self, a: u32) -> Ident {
+        format_ident!("{}", self.names[a as usize])
+    }
+
+    fn enum_ty(&self, a: u32) -> TokenStream2 {
+        let id = self.enum_ident(a);
+        if self.borrows[a as usize] {
+            quote! { #id<'i> }
+        } else {
+            quote! { #id }
+        }
+    }
+
+    /// Whether `holder` keeps `inner` behind a box.
+    fn needs_box(&self, inner: u32, holder: u32) -> bool {
+        self.boxed.contains(&(holder, inner))
+    }
+
+    /// The type of one nonterminal's value.
+    fn ty(&self, a: u32) -> TokenStream2 {
+        match self.class[a as usize] {
+            Class::Rule | Class::Group => self.enum_ty(a),
+            Class::Opt => {
+                let some = self.plan.rule_syms(self.rule_named(a, "some"));
+                if !self.any_carrier(&some) {
+                    return quote! { bool };
+                }
+                let body = self.seq_ty(&some, self.place_in(a));
+                quote! { ::core::option::Option<#body> }
+            }
+            Class::Rep | Class::Sep | Class::Tail => {
+                let item = self.list_item(a);
+                if !self.any_carrier(&item) {
+                    return quote! { usize };
+                }
+                let body = self.seq_ty(&item, Place::Heap);
+                quote! { ::std::vec::Vec<#body> }
+            }
+        }
+    }
+
+    fn sym_ty(&self, sym: &PlanSym, place: Place) -> Option<TokenStream2> {
+        match *sym {
+            PlanSym::Term(col) => {
+                matches!(self.plan.term(col), ExpectedTerm::Payload(_)).then(|| quote! { &'i str })
+            }
+            PlanSym::Nt(b) => {
+                let t = self.ty(b);
+                Some(match place {
+                    Place::In(h) if self.is_enum(b) && self.needs_box(b, h) => {
+                        quote! { ::std::boxed::Box<#t> }
+                    }
+                    _ => t,
+                })
+            }
+        }
+    }
+
+    /// `()`, `T` or `(T, U, …)` for the symbols that carry something.
+    fn seq_ty(&self, syms: &[PlanSym], place: Place) -> TokenStream2 {
+        let tys: Vec<_> = syms.iter().filter_map(|s| self.sym_ty(s, place)).collect();
+        match tys.len() {
+            0 => quote! { () },
+            1 => tys.into_iter().next().expect("one"),
+            _ => quote! { (#(#tys),*) },
+        }
+    }
+}
+
+/// `pub mod ast`, or why this grammar can't have one.
+pub(super) fn ast_mod(
+    plan: &MacroPlan<'_>,
+    start: u32,
+    runtime: &TokenStream2,
+) -> Result<TokenStream2, String> {
+    let nts = plan.nonterminals();
+    let n = nts.len();
+    let class: Vec<Class> = nts.iter().map(|name| class_of(name)).collect();
+    let mut rules_of = vec![Vec::new(); n];
+    for r in 1..plan.rules() as u32 {
+        rules_of[plan.rule_lhs(r) as usize].push(r);
+    }
+    let mut parent = vec![None; n];
+    for r in 1..plan.rules() as u32 {
+        let lhs = plan.rule_lhs(r);
+        for sym in plan.rule_syms(r) {
+            if let PlanSym::Nt(b) = sym {
+                if b != lhs && class[b as usize] != Class::Rule {
+                    parent[b as usize] = Some(lhs);
+                }
+            }
+        }
+    }
+
+    // Names, and that no two types share one.
+    let mut names = vec![String::new(); n];
+    let mut taken: BTreeMap<String, &str> = BTreeMap::new();
+    for (a, name) in nts.iter().enumerate() {
+        let type_name = match class[a] {
+            Class::Rule => camel(name),
+            Class::Group => {
+                let (rule, kind) = name.split_once('$').expect("a group is `rule$grpN`");
+                format!("{}Group{}", camel(rule), &kind["grp".len()..])
+            }
+            _ => continue,
+        };
+        if let Some(other) = taken.insert(type_name.clone(), name) {
+            return Err(format!(
+                "`ast`: rules `{other}` and `{name}` would both be the type `{type_name}`"
+            ));
+        }
+        names[a] = type_name;
+    }
+
+    let mut cx = Cx { plan, class, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names };
+
+    // A separator that carries text would be dropped from a `Vec` of
+    // items, and a tree that forgets input is not this one.
+    for a in 0..n as u32 {
+        if cx.class[a as usize] == Class::Tail {
+            let mut syms = plan.rule_syms(cx.rule_named(a, "more"));
+            syms.pop();
+            let item = cx.list_item(a).len();
+            syms.truncate(syms.len() - item);
+            if cx.any_carrier(&syms) {
+                let rule = nts[a as usize].split_once('$').expect("fresh").0;
+                return Err(format!(
+                    "`ast`: a `sep` list in rule `{rule}` has a separator that carries text or a \
+                     rule, which a `Vec` of items would drop; write the list out as rules"
+                ));
+            }
+        }
+    }
+
+    // What each enum holds by value: its productions' symbols, through
+    // options and not through lists.
+    fn held(cx: &Cx<'_, '_>, a: u32, out: &mut BTreeSet<u32>) {
+        for &r in &cx.rules_of[a as usize] {
+            for sym in cx.plan.rule_syms(r) {
+                if let PlanSym::Nt(b) = sym {
+                    match cx.class[b as usize] {
+                        Class::Rule | Class::Group => {
+                            out.insert(b);
+                        }
+                        Class::Opt => held(cx, b, out),
+                        Class::Rep | Class::Sep | Class::Tail => {}
+                    }
+                }
+            }
+        }
+    }
+    for a in 0..n as u32 {
+        if cx.is_enum(a) {
+            let mut out = BTreeSet::new();
+            held(&cx, a, &mut out);
+            cx.inline[a as usize] = out;
+        }
+    }
+
+    // Where the boxes go: depth first from the start, then from whatever
+    // it doesn't reach, boxing each edge back to an enum still open.
+    {
+        fn walk(a: u32, inline: &[BTreeSet<u32>], state: &mut [u8], boxed: &mut BTreeSet<(u32, u32)>) {
+            state[a as usize] = 1;
+            for &b in &inline[a as usize] {
+                match state[b as usize] {
+                    0 => walk(b, inline, state, boxed),
+                    1 => {
+                        boxed.insert((a, b));
+                    }
+                    _ => {}
+                }
+            }
+            state[a as usize] = 2;
+        }
+        let mut state = vec![0u8; n];
+        let mut boxed = BTreeSet::new();
+        for a in std::iter::once(start).chain(0..n as u32) {
+            if cx.is_enum(a) && state[a as usize] == 0 {
+                walk(a, &cx.inline, &mut state, &mut boxed);
+            }
+        }
+        cx.boxed = boxed;
+    }
+
+    // Which types borrow: a payload anywhere below, to a fixed point.
+    loop {
+        let mut changed = false;
+        for r in 1..plan.rules() as u32 {
+            let lhs = plan.rule_lhs(r) as usize;
+            if cx.borrows[lhs] {
+                continue;
+            }
+            let any = plan.rule_syms(r).iter().any(|s| match *s {
+                PlanSym::Term(col) => matches!(plan.term(col), ExpectedTerm::Payload(_)),
+                PlanSym::Nt(b) => cx.borrows[b as usize],
+            });
+            if any {
+                cx.borrows[lhs] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // ---- the types
+    let mut types = Vec::new();
+    for a in 0..n as u32 {
+        if !cx.is_enum(a) {
+            continue;
+        }
+        let ty = cx.enum_ty(a);
+        let mut seen = BTreeSet::new();
+        let mut variants = Vec::new();
+        for &r in &cx.rules_of[a as usize] {
+            let label = plan.rule_prod(r).expect("no nonterminal owns rule 0");
+            let v = camel(label);
+            if !seen.insert(v.clone()) {
+                return Err(format!(
+                    "`ast`: two productions of `{}` would both be the variant `{v}`",
+                    nts[a as usize]
+                ));
+            }
+            let v = format_ident!("{}", v);
+            let fields: Vec<_> =
+                plan.rule_syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
+            let doc = format!("`{}`, production `{label}`.", nts[a as usize]);
+            variants.push(if fields.is_empty() {
+                quote! { #[doc = #doc] #v }
+            } else {
+                quote! { #[doc = #doc] #v(#(#fields),*) }
+            });
+        }
+        let doc = match cx.class[a as usize] {
+            Class::Rule => format!("Rule `{}`.", nts[a as usize]),
+            _ => format!(
+                "A group in rule `{}`, one variant per alternative.",
+                nts[a as usize].split_once('$').expect("fresh").0
+            ),
+        };
+        types.push(quote! {
+            #[doc = #doc]
+            #[derive(Clone, Debug, PartialEq)]
+            pub enum #ty {
+                #(#variants),*
+            }
+        });
+    }
+
+    // ---- the fold: one value stack per nonterminal, and one of where
+    // each value on them started, since a reduction says only where it
+    // ended.
+    let stack = |a: u32| format_ident!("s{}", a);
+    let stack_decls = (0..n as u32).map(|a| {
+        let s = stack(a);
+        let t = if cx.counted(a) { quote! { usize } } else { cx.ty(a) };
+        quote! { let mut #s: ::std::vec::Vec<#t> = ::std::vec::Vec::new(); }
+    });
+    let mut arms = Vec::new();
+    for r in 1..plan.rules() as u32 {
+        let a = plan.rule_lhs(r);
+        let syms = plan.rule_syms(r);
+        // Right to left: the values come off their stacks in that order,
+        // and a token's index is counted back from the reduction's end.
+        let is_list = matches!(cx.class[a as usize], Class::Rep | Class::Sep | Class::Tail);
+        // `more: … self` in a repetition or a tail, `some: item tail` in
+        // a list. Nothing else can end in either: a repetition is named
+        // only by its own `more`, a tail only by its list and itself.
+        let continues = is_list
+            && match (cx.class[a as usize], syms.last()) {
+                (Class::Sep, Some(PlanSym::Nt(b))) => cx.class[*b as usize] == Class::Tail,
+                (_, Some(PlanSym::Nt(b))) => *b == a,
+                _ => false,
+            };
+        let mut takes = Vec::new();
+        let mut vals: Vec<Option<Ident>> = vec![None; syms.len()];
+        for (d, sym) in syms.iter().enumerate().rev() {
+            match *sym {
+                PlanSym::Term(col) => {
+                    takes.push(quote! { pos -= 1; });
+                    if matches!(plan.term(col), ExpectedTerm::Payload(_)) {
+                        let v = format_ident!("v{}", d);
+                        takes.push(quote! {
+                            let #v: &'i str = {
+                                let (s, e) = spans[pos as usize];
+                                &input[s as usize..e as usize]
+                            };
+                        });
+                        vals[d] = Some(v);
+                    }
+                }
+                PlanSym::Nt(b) => {
+                    let (v, s) = (format_ident!("v{}", d), stack(b));
+                    let rest_of_this_list = continues && d + 1 == syms.len();
+                    if is_list && !rest_of_this_list && cx.drains(a).is_some() {
+                        // An item of a list that takes its items in one
+                        // slice: it stays where it is.
+                        takes.push(quote! { pos = starts.pop().expect("one start per value"); });
+                        continue;
+                    }
+                    let taken = match cx.drains(b).filter(|_| !rest_of_this_list && cx.class[b as usize] != Class::Tail) {
+                        // A finished list of that kind: its count, and
+                        // that many off the top of its items' stack. Now,
+                        // before a symbol to the left takes from the same
+                        // stack.
+                        Some(items) => {
+                            let items = stack(items);
+                            quote! {
+                                {
+                                    let n = #s.pop().expect("a child is reduced before its parent");
+                                    #items.split_off(#items.len() - n)
+                                }
+                            }
+                        }
+                        None => quote! { #s.pop().expect("a child is reduced before its parent") },
+                    };
+                    takes.push(quote! {
+                        let #v = #taken;
+                        pos = starts.pop().expect("one start per value");
+                    });
+                    vals[d] = Some(v);
+                }
+            }
+        }
+        // A value as its holder keeps it: a finished list turned the
+        // right way round, a boxed enum boxed.
+        let finished = |d: usize, place: Place, cx: &Cx<'_, '_>| -> TokenStream2 {
+            let v = vals[d].as_ref().expect("a carrier");
+            match syms[d] {
+                PlanSym::Term(_) => quote! { #v },
+                PlanSym::Nt(b) => match cx.class[b as usize] {
+                    Class::Rep | Class::Sep if !cx.counted(b) => {
+                        quote! { { let mut l = #v; l.reverse(); l } }
+                    }
+                    Class::Rule | Class::Group => match place {
+                        Place::In(h) if cx.needs_box(b, h) => quote! { ::std::boxed::Box::new(#v) },
+                        _ => quote! { #v },
+                    },
+                    _ => quote! { #v },
+                },
+            }
+        };
+        let carriers = |range: std::ops::Range<usize>, place: Place, cx: &Cx<'_, '_>| -> Vec<TokenStream2> {
+            range.filter(|&d| vals[d].is_some()).map(|d| finished(d, place, cx)).collect()
+        };
+        let tuple = |parts: Vec<TokenStream2>| match parts.len() {
+            0 => quote! { () },
+            1 => parts.into_iter().next().expect("one"),
+            _ => quote! { (#(#parts),*) },
+        };
+        let label = plan.rule_prod(r).expect("no nonterminal owns rule 0");
+        let value = match cx.class[a as usize] {
+            Class::Rule | Class::Group => {
+                let (e, v) = (cx.enum_ident(a), format_ident!("{}", camel(label)));
+                let fields = carriers(0..syms.len(), Place::In(a), &cx);
+                if fields.is_empty() {
+                    quote! { #e::#v }
+                } else {
+                    quote! { #e::#v(#(#fields),*) }
+                }
+            }
+            Class::Opt => {
+                let some = plan.rule_syms(cx.rule_named(a, "some"));
+                match (cx.any_carrier(&some), syms.is_empty()) {
+                    (false, empty) => {
+                        let flag = !empty;
+                        quote! { #flag }
+                    }
+                    (true, true) => quote! { ::core::option::Option::None },
+                    (true, false) => {
+                        let body = tuple(carriers(0..syms.len(), cx.place_in(a), &cx));
+                        quote! { ::core::option::Option::Some(#body) }
+                    }
+                }
+            }
+            // A list is a count where its items need no keeping or keep
+            // themselves; otherwise it is built back to front, as the
+            // reductions come, and turned round once by whoever holds it.
+            Class::Rep | Class::Sep | Class::Tail => {
+                let counts = cx.counted(a);
+                // Everything before the continuation is the item: a tail's
+                // separator is there too and carries nothing, which is
+                // checked above.
+                let end = if continues { syms.len() - 1 } else { syms.len() };
+                let rest = continues.then(|| vals[syms.len() - 1].clone().expect("the rest of the list"));
+                match (counts, syms.is_empty(), rest) {
+                    (true, true, _) => quote! { 0usize },
+                    (true, false, None) => quote! { 1usize },
+                    (true, false, Some(rest)) => quote! { #rest + 1 },
+                    (false, true, _) => quote! { ::std::vec::Vec::new() },
+                    (false, false, rest) => {
+                        let body = tuple(carriers(0..end, Place::Heap, &cx));
+                        match rest {
+                            Some(rest) => quote! { { let mut l = #rest; l.push(#body); l } },
+                            None => quote! { ::std::vec![#body] },
+                        }
+                    }
+                }
+            }
+        };
+        let (id, s) = (r as u16, stack(a));
+        arms.push(quote! {
+            #id => {
+                let mut pos = red.end;
+                #(#takes)*
+                starts.push(pos);
+                #s.push(#value);
+            }
+        });
+    }
+
+    // ---- the way back: a tree's terminals in input order, exact ones
+    // included, which is the tree read as the sentence it was parsed from.
+    let leaf_fn = |a: u32| format_ident!("leaves_{}", a);
+    // The statements for a run of symbols whose carriers are bound, by
+    // reference, to `b<d>`.
+    let emit = |syms: &[PlanSym]| -> (Vec<Ident>, TokenStream2) {
+        let mut binds = Vec::new();
+        let mut code = TokenStream2::new();
+        for (d, sym) in syms.iter().enumerate() {
+            let b = format_ident!("b{}", d);
+            match *sym {
+                PlanSym::Term(col) => match plan.term(col) {
+                    ExpectedTerm::Exact(c) => code.extend(quote! { out(Leaf::Exact(#c)); }),
+                    ExpectedTerm::Payload(p) => {
+                        code.extend(quote! { out(Leaf::Payload(#p, *#b)); });
+                        binds.push(b);
+                    }
+                    ExpectedTerm::Eof => unreachable!("no rule holds the end of input"),
+                },
+                PlanSym::Nt(x) => {
+                    let f = leaf_fn(x);
+                    code.extend(quote! { #f(#b, out); });
+                    binds.push(b);
+                }
+            }
+        }
+        (binds, code)
+    };
+    let pattern = |binds: &[Ident]| match binds.len() {
+        0 => quote! { () },
+        1 => {
+            let b = &binds[0];
+            quote! { #b }
+        }
+        _ => quote! { (#(#binds),*) },
+    };
+    let mut leaf_fns = Vec::new();
+    for a in 0..n as u32 {
+        let (f, t) = (leaf_fn(a), cx.ty(a));
+        let body = match cx.class[a as usize] {
+            Class::Rule | Class::Group => {
+                let e = cx.enum_ident(a);
+                let arms = cx.rules_of[a as usize].iter().map(|&r| {
+                    let v = format_ident!("{}", camel(plan.rule_prod(r).expect("a production")));
+                    let (binds, code) = emit(&plan.rule_syms(r));
+                    if binds.is_empty() {
+                        quote! { #e::#v => { #code } }
+                    } else {
+                        quote! { #e::#v(#(#binds),*) => { #code } }
+                    }
+                });
+                quote! { match v { #(#arms)* } }
+            }
+            Class::Opt => {
+                let (binds, code) = emit(&plan.rule_syms(cx.rule_named(a, "some")));
+                if binds.is_empty() {
+                    quote! { if *v { #code } }
+                } else {
+                    let pat = pattern(&binds);
+                    quote! { if let ::core::option::Option::Some(#pat) = v { #code } }
+                }
+            }
+            Class::Rep => {
+                let (binds, code) = emit(&cx.list_item(a));
+                if binds.is_empty() {
+                    quote! { for _ in 0..*v { #code } }
+                } else {
+                    let pat = pattern(&binds);
+                    quote! { for #pat in v { #code } }
+                }
+            }
+            Class::Sep => {
+                let item = cx.list_item(a);
+                let some = plan.rule_syms(cx.rule_named(a, "some"));
+                let Some(PlanSym::Nt(tail)) = some.last().copied() else {
+                    unreachable!("`some` ends in the tail")
+                };
+                let mut between = plan.rule_syms(cx.rule_named(tail, "more"));
+                between.truncate(between.len() - 1 - item.len());
+                let (_, sep_code) = emit(&between);
+                let (binds, code) = emit(&item);
+                if binds.is_empty() {
+                    quote! { for i in 0..*v { if i > 0 { #sep_code } #code } }
+                } else {
+                    let pat = pattern(&binds);
+                    quote! { for (i, #pat) in v.iter().enumerate() { if i > 0 { #sep_code } #code } }
+                }
+            }
+            // A tail is read through its list.
+            Class::Tail => continue,
+        };
+        leaf_fns.push(quote! {
+            #[allow(unused_variables, clippy::ptr_arg)]
+            fn #f<'i>(v: &#t, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
+                #body
+            }
+        });
+    }
+    let root_leaves = leaf_fn(start);
+
+    assert!(cx.class[start as usize] == Class::Rule, "a grammar starts at a rule it names");
+    let root_stack = stack(start);
+    let root_ty = cx.ty(start);
+    let (root_decl, root_use) = if cx.borrows[start as usize] {
+        (quote! { Root<'i> }, quote! { Root<'i> })
+    } else {
+        (quote! { Root }, quote! { Root })
+    };
+    let doc_start = format!("The tree of the start rule, `{}`.", nts[start as usize]);
+
+    Ok(quote! {
+        /// The grammar's tree in types of its own: an enum per rule, a
+        /// variant per production. Exact terminals are not kept, payload
+        /// terminals are their text, `?` is an `Option`, `*`, `+` and
+        /// `sep` a `Vec`.
+        ///
+        /// The tree is boxed where a rule holds itself, so dropping,
+        /// comparing or printing one nested very deeply recurses that
+        /// deep; the fold that builds it does not.
+        pub mod ast {
+            #(#types)*
+
+            #[doc = #doc_start]
+            pub type #root_decl = #root_ty;
+
+            /// Builds the tree from a reduce tape of this grammar, as
+            /// `parse_kinds` writes it. `spans` are the tokens the tape
+            /// was parsed from and `input` the text they index.
+            ///
+            /// # Panics
+            /// If the tape is not one `parse_kinds` returned `Ok` for
+            /// over tokens of these spans.
+            #[allow(unused_variables, unused_mut, unused_assignments, clippy::let_unit_value)]
+            pub fn fold<'i>(
+                input: &'i str,
+                spans: &[(u32, u32)],
+                tape: &[#runtime::tape::Reduction],
+            ) -> #root_use {
+                #(#stack_decls)*
+                let mut starts: ::std::vec::Vec<u32> = ::std::vec::Vec::new();
+                for red in tape {
+                    match red.rule {
+                        #(#arms)*
+                        _ => ::core::unreachable!("a tape holds this grammar's rules"),
+                    }
+                }
+                #root_stack.pop().expect("a parse ends in its start rule")
+            }
+
+            /// One terminal of a tree: an exact one as the grammar writes
+            /// it, a payload one by its token's name with its text.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub enum Leaf<'i> {
+                Exact(char),
+                Payload(&'static str, &'i str),
+            }
+
+            #(#leaf_fns)*
+
+            /// The tree's terminals in input order, the exact ones it
+            /// doesn't keep included: the sentence it was parsed from, as
+            /// the grammar spells it. Recurses as deep as the tree nests.
+            pub fn leaves<'i>(root: &#root_use, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
+                #root_leaves(root, out)
+            }
+
+            /// Parses tokens into the tree: `kinds` decide the parse and
+            /// `spans` find each payload's text in `input`. The error is
+            /// the LR tier's, its `pos` an index into `kinds`.
+            pub fn parse_tokens<'i>(
+                input: &'i str,
+                spans: &[(u32, u32)],
+                kinds: &[u8],
+            ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
+                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
+                let mut tape = ::std::vec::Vec::new();
+                super::parse_kinds(kinds, &mut tape)?;
+                ::core::result::Result::Ok(fold(input, spans, &tape))
+            }
+        }
+    })
+}

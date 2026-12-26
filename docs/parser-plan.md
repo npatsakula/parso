@@ -133,6 +133,70 @@ rule. Lists written with `sep` lower to fresh nonterminals that a reader
 can't name, so `choose` reaches only rules written out; JSON's lists stay
 written out for that reason.
 
+## The typed tree
+
+`ast;` emits `pub mod ast` (`parso-macros/src/ast.rs`): an enum per rule,
+a variant per production, and the fold that builds them from the reduce
+tape. It goes where the direct LR tier goes, so left recursion is fine
+and a grammar needs `tokens` and its `terminal` declarations and nothing
+else. Nobody writes the walk from `Tree` to their own types.
+
+What a symbol becomes:
+
+| in the grammar | in the tree |
+|---|---|
+| an exact terminal | nothing |
+| a payload terminal | `&'i str`, its token's text |
+| a rule | that rule's enum |
+| `x?`, `[ … ]` | `Option<…>`, or `bool` where nothing inside carries anything |
+| `x*`, `x+` | `Vec<…>`, or `usize` likewise |
+| `sep(x, s)`, `sep1(x, s)` | `Vec<…>` of the items, or `usize` |
+| `( a \| b )` | an enum `<Rule>Group<n>`, `Alt0`, `Alt1`, … |
+| several things in one of those | a tuple |
+
+Names are the DSL's in camel case: rule `members_rest` is `MembersRest`,
+production `"true"` is `True`. Two rules or two productions that land on
+one name are refused.
+
+Boxes go where a ring of enums holding each other by value closes, one
+per ring: the enums are walked depth first from the start rule, and an
+enum that holds one still being walked holds it boxed. So `expr '+' term`
+is `Add(Box<Expr>, Term)`, with `term` unboxed although it reaches `expr`
+again through parentheses, where the box is. Nothing inside a `Vec` is
+boxed.
+
+The fold is one loop over the tape with a value stack per nonterminal and
+one stack of where each value started, since a reduction records only
+where it ended and a payload's token is found by counting back. Lists
+come in two kinds. Where the item is a single rule, its values are
+already side by side on that rule's stack when the list's own reductions
+fire, a list being reduced after the last of them, so the list's stack
+holds a count and whoever holds the list takes that many off the item
+stack as one `Vec`. Any other list is pushed item by item as its
+reductions come, which is back to front, and turned round once.
+
+`leaves` is the way back: the tree's terminals in input order, the exact
+ones included, each as the grammar spells it. That is what the tests hold
+a tree to, since a tree in a grammar's own types has nothing else to be
+compared with: its leaves have to be the tokens it was parsed from
+(`tests/ast.rs`).
+
+What it doesn't do:
+
+- A separator that carries text or a rule is refused: a `Vec` of items
+  would drop it. Write such a list out as rules.
+- `leaves` gives terminals as the grammar names them, `'t'` for a token
+  spelled `true`. Text needs the lexer's spellings and its rule for what
+  goes between tokens, and no `print` is emitted.
+- The fold doesn't recurse, but dropping, comparing or printing a tree
+  does, as deep as the tree nests.
+- There is no top-down tier that builds the tree without the tape. The
+  tape parse and the fold are separate passes over a predictive grammar
+  that one descent could do in one.
+- A grammar past the direct tier's 2,048 states gets no tree.
+
+Measured in `BENCHMARKS.md`, "A tree from the grammar".
+
 ## What it refuses
 
 - A conflicted nonterminal is never walked top-down, by anything. Where a

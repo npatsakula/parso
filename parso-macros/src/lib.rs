@@ -38,6 +38,7 @@ use parso_core::lex::Lexer;
 use parso_core::re::Re;
 
 mod arms;
+mod ast;
 mod descent;
 mod lr_arms;
 
@@ -2391,6 +2392,8 @@ struct GrammarInput {
     skips: Vec<Ident>,
     /// `choose rule, rule;` — rules whose choice of production readers ask for.
     chooses: Vec<Ident>,
+    /// `ast;` — the grammar gets a tree in types of its own.
+    ast: Option<proc_macro2::Span>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
 }
 
@@ -2526,6 +2529,7 @@ impl Parse for GrammarInput {
             terminals: Vec::new(),
             skips: Vec::new(),
             chooses: Vec::new(),
+            ast: None,
             rules: Vec::new(),
         };
         while !content.is_empty() {
@@ -2583,6 +2587,12 @@ impl Parse for GrammarInput {
                     out.skips.push(content.parse()?);
                     content.parse::<Token![;]>()?;
                 }
+                "ast" => {
+                    if out.ast.replace(kw.span()).is_some() {
+                        return Err(syn::Error::new(kw.span(), "`ast` is declared twice"));
+                    }
+                    content.parse::<Token![;]>()?;
+                }
                 "choose" => {
                     loop {
                         out.chooses.push(content.parse()?);
@@ -2597,7 +2607,7 @@ impl Parse for GrammarInput {
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal`, `skip`, `choose` or `rule`, got `{other}`"
+                             `terminal`, `skip`, `choose`, `ast` or `rule`, got `{other}`"
                         ),
                     ));
                 }
@@ -3366,6 +3376,32 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             });
         }
     }
+    // ---- the typed tree: an enum per rule and a fold from the reduce
+    // tape, so it goes where the direct tier goes.
+    let ast_tier = match parsed.ast {
+        None => TokenStream2::new(),
+        Some(span) if direct_tier.is_none() => {
+            return syn::Error::new(
+                span,
+                "`ast` folds the tape of the direct LR tier, which this grammar doesn't have: \
+                 it needs `tokens`, a `terminal` declaration for every exact terminal, and \
+                 to be LR(1)",
+            )
+            .to_compile_error();
+        }
+        Some(span) => {
+            let plan = grammar.parse_plan(&start_nt);
+            let start_ix = plan
+                .nonterminals()
+                .iter()
+                .position(|n| *n == start_nt)
+                .expect("the start is a rule") as u32;
+            match ast::ast_mod(&plan, start_ix, &runtime) {
+                Ok(m) => m,
+                Err(why) => return syn::Error::new(span, why).to_compile_error(),
+            }
+        }
+    };
     quote! {
         pub mod #module {
             /// The grammar's node vocabulary — also its nonterminal
@@ -3449,6 +3485,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
 
             #direct_tier
             #descent_tier
+            #ast_tier
         }
     }
 }
@@ -3855,6 +3892,58 @@ mod rejection_tests {
             assert!(out.contains(&format!("fn {name} ")), "{name} in {out}");
         }
         assert!(out.contains("\"a tail\""), "{out}");
+    }
+
+    /// `ast` goes where the direct LR tier goes and says so elsewhere, and
+    /// refuses what it would have to lose or couldn't name.
+    #[test]
+    fn ast_is_refused_by_name() {
+        let out = expand(quote! { g { start e; ast; rule e { Id = "id", } } });
+        assert!(out.contains("`ast` folds the tape of the direct LR tier"), "{out}");
+        let e = refusal(quote! { g { start e; ast; ast; rule e { Id = "id", } } });
+        assert!(e.contains("`ast` is declared twice"), "{e}");
+        // A separator with text in it has nowhere to go in a `Vec` of items.
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' sep(Id, Op) = "list", } }
+        });
+        assert!(out.contains("has a separator that carries text or a rule"), "{out}");
+        // Two rules, one type name; two productions, one variant name.
+        let out = expand(quote! {
+            g { tokens toks; start a_b; terminal '(' = Open; ast; rule a_b { '(' aB = "x", } rule aB { Id = "y", } }
+        });
+        assert!(out.contains("would both be the type `AB`"), "{out}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' = "a_b", Id = "aB", } }
+        });
+        assert!(out.contains("would both be the variant `AB`"), "{out}");
+    }
+
+    /// What it emits: an enum per rule, a group's enum, and the three
+    /// functions, with a box only where a rule holds itself.
+    #[test]
+    fn ast_emits_types_and_the_fold() {
+        let out = expand(quote! {
+            g {
+                tokens toks; start e; terminal '(' = Open; terminal ')' = Close; terminal ',' = Comma;
+                terminal '+' = Plus; terminal '-' = Minus;
+                ast;
+                rule e { '(' sep(e, ',') ')' = "list", ( Id | '+' e ) = "leaf", '-' Id? = "opt", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        for want in [
+            "pub mod ast",
+            "pub enum E < 'i >",
+            "List (:: std :: vec :: Vec < E < 'i > >)",
+            "pub enum EGroup",
+            "Alt1 (:: std :: boxed :: Box < E < 'i > >)",
+            ":: core :: option :: Option < & 'i str >",
+            "pub fn fold < 'i >",
+            "pub fn parse_tokens < 'i >",
+            "pub fn leaves < 'i >",
+        ] {
+            assert!(out.contains(want), "{want} in {out}");
+        }
     }
 
     /// A rule below a conflict is still skippable: predictive is per rule.

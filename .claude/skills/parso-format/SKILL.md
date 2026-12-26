@@ -196,7 +196,10 @@ parso::lexer! {                       // parso_macros::lexer! in members
   values with it), and `choose a, b;` emits `choose_<rule>(kind)`,
   the production one kind selects, for readers that map productions
   onto types and must not decide syntax themselves; a rule's `label`
-  is what such a reader says it expected (docs/parser-plan.md). **Multi-char punctuation needs a single-char `Exact`
+  is what such a reader says it expected (docs/parser-plan.md).
+  `ast;` emits `ast::parse_tokens` and an enum per rule, sugar as
+  `Option`/`Vec`, boxed only where a rule holds itself; use it before
+  writing any walk from `Tree` to types of your own. **Multi-char punctuation needs a single-char `Exact`
   terminal via convert** (json maps `true`→`t`; xml maps `</`→`\`,
   `/>`→`?`), **paired with a `label`** so expected-sets render `</`
   not `\` — and give same-shape tokens distinct labels (both quote

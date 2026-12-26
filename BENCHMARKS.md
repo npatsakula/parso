@@ -1814,3 +1814,54 @@ unchecked after a comma, anything ending an object or an array, a first key unch
 a hand reader's key needing no comma, a tuple passing a missing comma), are all caught.
 The message each reader gives is pinned in `parso-json/tests/typed.rs`. Instructions
 per token were not counted: the counters need root. All one M4 Max.
+
+## A tree from the grammar (2026-11-12, M4 Max, parso-plan-lab)
+
+`ast;` in `grammar!` emits an enum per rule and a fold from the reduce tape. The lab's
+`tree` binary gives JSON a grammar of two rules with it, `value` and `pair`, lists
+written `sep(pair, ',')` and `sep(value, ',')`, and no reader, and times building that
+tree on real documents.
+
+MB/s, median of 15 passes after half a second of warm-up, the median of three runs of
+one binary. The stages nest: `scan` finds tokens, `tape` adds the LR parse, and `typed`
+adds the emitted fold, where `boxed` adds `Tree::fold` and `Tree::to_ast` instead, the
+tree every grammar had before this:
+
+| document | scan | tape | typed | boxed | hand DOM | `serde_json::Value` | typed / boxed | typed / serde |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `github_events` | 3,749 | 2,156 | 1,447 | 498 | 1,330 | 683 | 2.9× | 2.12× |
+| `mesh` | 2,056 | 991 | 617 | 159 | 859 | 712 | 3.9× | 0.87× |
+| `numbers` | 2,338 | 1,320 | 912 | 239 | 1,285 | 833 | 3.8× | 1.09× |
+| `random` | 2,426 | 1,242 | 762 | 228 | 738 | 390 | 3.3× | 1.95× |
+| `twitter` | 3,411 | 1,968 | 1,341 | 449 | 1,226 | 657 | 3.0× | 2.04× |
+| `citm_catalog` | 2,881 | 1,796 | 1,194 | 458 | 1,363 | 917 | 2.6× | 1.30× |
+| `canada` | 2,871 | 1,386 | 714 | 225 | 823 | 624 | 3.2× | 1.14× |
+
+The columns to the right of `boxed` are not the same work. The hand DOM is
+`parso_json::read::<Value>` and decodes escapes; `serde_json::Value` decodes strings
+and parses numbers; the typed tree keeps each token's text and decodes nothing. So
+`typed` beside `serde` says a tree from twelve lines of grammar is in the range of a
+hand-written one, and not that it is faster at the same job. `typed` against `boxed`
+is like for like, both trees of token texts from one tape.
+
+**Lists as one slice.** The first fold pushed every list item by item, back to front as
+the reductions come, and turned it round. Taking a list whose item is one rule as a
+slice of that rule's value stack, which holds the items side by side by then, moved
+`typed` on a cold first build from 582 to 732 on `canada`, 1,100 to 1,393 on `twitter`,
+584 to 771 on `random`, 1,013 to 1,269 on `citm_catalog` and 741 to 921 on `numbers`.
+Those are single runs of two builds, not alternated, and the first rows of that run
+were before the warm-up existed, so only the size of the step is to be read from them.
+
+**What is left on the table.** On `canada` the fold costs 0.68 ns a byte where the tape
+parse costs 0.37 and the scan 0.35. A JSON grammar is predictive, and one descent could
+build the tree with no tape between; that tier isn't built.
+
+**Receipts:** `tests/ast.rs` holds every tree to its tokens on three grammars, one
+left-recursive, 20,000 random token strings and 5,000 generated sentences each, with
+the trees also written out by hand, and builds one nested 200,000 deep. Fourteen seeded
+mutants in `parso-macros/src/ast.rs`: twelve caught at first, a thirteenth, leaves
+dropping the separators of a list of exact terminals, once the grammar had such a
+list, and the last was dead code, which is gone. `tree` checks on each document that
+the tree's leaves are the tokens and that it holds as many values as serde_json's. No
+floor was measured and nothing here is an alternated comparison of two builds. All one
+M4 Max.

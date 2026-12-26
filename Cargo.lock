@@ -551,7 +551,9 @@ name = "parso-plan-lab"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "parso-core",
  "parso-json",
+ "parso-macros",
  "parso-xml",
  "quick-xml",
  "serde",

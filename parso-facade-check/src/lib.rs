@@ -29,6 +29,7 @@ parso::grammar! {
         terminal '+' = Plus;
         skip items;
         choose more;
+        ast;
 
         rule items {
             Id more = "first",
@@ -79,4 +80,13 @@ fn a_skip_recognizer_resolves_through_the_facade() {
     assert_eq!((s.at, list::skip_items_expected(state).len()), (2, 1));
     assert_eq!(list::choose_more(vocab::K_Plus), Some(list::Prod::next));
     assert_eq!(list::choose_more(vocab::K_Id), None);
+}
+
+#[test]
+fn a_typed_tree_resolves_through_the_facade() {
+    use list::ast::{Items, More};
+    let text = "a + b";
+    let scan = vocab::structural(text).expect("lexes");
+    let tree = list::ast::parse_tokens(text, &scan.spans, &scan.kinds).expect("parses");
+    assert_eq!(tree, Items::First("a", More::Next("b", Box::new(More::End))));
 }
