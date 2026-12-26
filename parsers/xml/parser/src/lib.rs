@@ -97,6 +97,10 @@
 
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
 
 mod checks;
 mod dom;

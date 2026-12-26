@@ -63,6 +63,11 @@
 //! forms of version 1.
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadBson, WriteBson};
 pub use parso_core::format::{Format, Key, Limits, Read, Record, Spanned, Write};

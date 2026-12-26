@@ -139,6 +139,11 @@
 //! both.
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 // What `include_proto!` and the derives name this crate by, here too.
 extern crate self as parso_protobuf;
 

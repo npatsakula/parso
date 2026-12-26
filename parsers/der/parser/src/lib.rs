@@ -84,6 +84,11 @@
 //! reads them as a type of one's own); BER, the encodings DER is one of.
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 // The derives name the crate by its name, as its users do, here too.
 extern crate self as parso_der;
 

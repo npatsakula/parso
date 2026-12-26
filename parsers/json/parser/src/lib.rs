@@ -45,6 +45,11 @@
 //!   compiles, so nothing is built at run time, and text the grammar
 //!   refuses (`01`, `"a\q"`, a trailing comma) is refused by all of them.
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};

@@ -55,6 +55,11 @@
 //!   the input byte for byte.
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 pub mod grammar;
 
 /// The tree, a type a rule: [`Expr`], [`Bind`](syntax::Bind),

@@ -122,6 +122,11 @@
 //! protocols ask for in place of the bytewise one.
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadCbor, WriteCbor};
 pub use parso_core::format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};

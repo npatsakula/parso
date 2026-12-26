@@ -103,6 +103,11 @@
 //! 64 bits.
 #![forbid(unsafe_code)]
 
+// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+struct Readme;
+
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use edit::{Editor, Overlay, Source};
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
