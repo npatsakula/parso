@@ -63,6 +63,7 @@ the key, with the nearest valid key suggested.
 | `index = n` | variant | an integer that names the variant (MessagePack, CBOR) |
 | `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
 | `skip` | variant | never read, and an error when written |
+| `default` | variant | under `tag`, what a map without the tag reads as |
 | `ext = n` | newtype of bytes | a MessagePack extension of type `n` |
 
 In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,

@@ -868,6 +868,14 @@ impl Gen<'_> {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
         let tag_bytes = Literal::byte_string(tag.as_bytes());
+        // A map without the tag is the `default` variant, where one is.
+        let missing = match vars.iter().find(|v| v.default) {
+            Some(v) => {
+                let vname = &v.name;
+                quote! { (::std::borrow::Cow::Borrowed(#vname), __at) }
+            }
+            None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
+        };
         let arms = vars.iter().map(|v| {
             let vident = &v.ident;
             let shown = format!("{name}::{vident}");
@@ -921,8 +929,9 @@ impl Gen<'_> {
                     return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
                 }
             }
-            let ::core::option::Option::Some((__name, __tag_at)) = __tag else {
-                return ::core::result::Result::Err(#krate::Error::missing(__at, #tag));
+            let (__name, __tag_at) = match __tag {
+                ::core::option::Option::Some(__found) => __found,
+                ::core::option::Option::None => #missing,
             };
             *cur = __mark;
             match __name.as_bytes() {
@@ -940,6 +949,10 @@ impl Gen<'_> {
             return syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error();
         }
         let krate = self.krate();
+        let missing = match vars.iter().position(|v| v.default) {
+            Some(k) => quote! { #k },
+            None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
+        };
         let name = &self.c.ident;
         let tag_bytes = Literal::byte_string(tag.as_bytes());
         let which = vars.iter().enumerate().filter(|(_, v)| !v.other).map(|(k, v)| {
@@ -992,8 +1005,9 @@ impl Gen<'_> {
                     return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map with the tag `", "an array"));
                 }
             }
-            let ::core::option::Option::Some(__which) = __which else {
-                return ::core::result::Result::Err(#krate::Error::missing(__at, #tag));
+            let __which = match __which {
+                ::core::option::Option::Some(__found) => __found,
+                ::core::option::Option::None => #missing,
             };
             *cur = __mark;
             match __which {

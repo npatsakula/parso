@@ -1362,6 +1362,19 @@ fn tagged_body(
         },
     };
     let (validate_arms, validate_decoded) = sig_arms(validate_entries);
+    // An object without the tag is the `default` variant, where one is.
+    let missing = match vars.iter().find(|v| v.default) {
+        Some(v) => {
+            let vname = &v.name;
+            quote! { ::std::string::String::from(#vname) }
+        }
+        None => quote! {
+            cur.exit();
+            return ::core::result::Result::Err(
+                cur.error_of(#KRATE::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#tag) }),
+            );
+        },
+    };
 
     // pass 2: the variant's own walk, the tag key skipped
     let walk_arms: Vec<_> = vars
@@ -1486,12 +1499,7 @@ fn tagged_body(
         };
         let __name = match __tag {
             ::core::option::Option::Some(n) => n,
-            ::core::option::Option::None => {
-                cur.exit();
-                return ::core::result::Result::Err(
-                    cur.error_of(#KRATE::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#tag) }),
-                );
-            }
+            ::core::option::Option::None => { #missing }
         };
         cur.exit();
         // ---- pass 2: the variant's own walk over the same bytes ----

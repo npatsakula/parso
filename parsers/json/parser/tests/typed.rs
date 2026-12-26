@@ -1795,3 +1795,25 @@ fn a_flattened_option_is_none_without_its_keys() {
     let bare = parso_json::write(&Service { name: "a".to_string(), db: None }).unwrap();
     assert_eq!(read::<Named>(&bare).unwrap(), Named { name: "a".to_string() });
 }
+
+/// Under a `tag`, a `default` variant is what a map without the tag
+/// reads as — before, `default` was refused on a variant (the review's
+/// j25).
+#[test]
+fn a_map_without_the_tag_is_the_default_variant() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(tag = "type")]
+    enum Listener {
+        #[parso(default)]
+        Http { address: String },
+        Tls { address: String },
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Bare {
+        address: String,
+    }
+    let bare = parso_json::write(&Bare { address: "a".to_string() }).unwrap();
+    assert_eq!(read::<Listener>(&bare).unwrap(), Listener::Http { address: "a".to_string() });
+    let tls = Listener::Tls { address: "b".to_string() };
+    assert_eq!(read::<Listener>(&parso_json::write(&tls).unwrap()).unwrap(), tls);
+}

@@ -337,6 +337,8 @@ pub struct Var {
     pub other: bool,
     /// `skip`: never read, and refused when written.
     pub skip: bool,
+    /// `default`: what a map without the `tag` reads as.
+    pub default: bool,
     pub shape: Shape,
     pub span: Span,
     pub said: Keys,
@@ -501,7 +503,7 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("rename_all", &[Place::Container, Place::Variant], Kind::Str),
     ("rename_all_fields", &[Place::Container], Kind::Str),
     ("deny_unknown", &[Place::Container], Kind::Flag),
-    ("default", &[Place::Container, Place::Field], Kind::FlagOrExpr),
+    ("default", &[Place::Container, Place::Field, Place::Variant], Kind::FlagOrExpr),
     ("transparent", &[Place::Container], Kind::Flag),
     ("from", &[Place::Container, Place::Field], Kind::Type),
     ("try_from", &[Place::Container, Place::Field], Kind::Type),
@@ -1056,6 +1058,7 @@ fn parse_variant(
     let mut index = None;
     let mut other = false;
     let mut skip = false;
+    let mut default = false;
     let said = Keys(said(&v.attrs, fmt, Place::Variant, own)?);
     for s in said.0.iter().cloned() {
         match s.key.as_str() {
@@ -1080,6 +1083,12 @@ fn parse_variant(
             }
             "rename_all" => fields_case = Some(case_of(&s.value)?),
             "skip" => skip = true,
+            "default" => {
+                if matches!(s.value, Value::Expr(_)) {
+                    return Err(syn::Error::new(s.span, "a variant is `default` alone, what a map without the tag reads as"));
+                }
+                default = true
+            }
             "other" => {
                 if !matches!(&v.fields, Fields::Unit) && !matches!(&v.fields, Fields::Unnamed(u) if u.unnamed.len() == 1) {
                     return Err(syn::Error::new(
@@ -1098,7 +1107,7 @@ fn parse_variant(
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
         }
     }
-    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, skip, shape, span: v.span(), said })
+    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, skip, default, shape, span: v.span(), said })
 }
 
 /// The container read off `input` for `fmt`: every attribute parsed,
@@ -1265,6 +1274,15 @@ fn check(c: &Container) -> syn::Result<()> {
                 {
                     return Err(syn::Error::new(v.span, format!("`{prev}` and `{}` have one index, {i}", v.ident)));
                 }
+            }
+            let defaults: Vec<&Var> = vars.iter().filter(|v| v.default).collect();
+            if let Some(v) = defaults.first()
+                && !matches!(c.tagging, Tagging::Internal(_))
+            {
+                return Err(syn::Error::new(v.span, "a `default` variant is what a map without the `tag` reads as: it is of an enum with `tag`"));
+            }
+            if defaults.len() > 1 {
+                return Err(syn::Error::new(defaults[1].span, "one variant is `default`, what a map without the tag reads as"));
             }
             let others: Vec<&Var> = vars.iter().filter(|v| v.other).collect();
             if others.len() > 1 {
