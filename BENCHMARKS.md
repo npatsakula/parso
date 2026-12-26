@@ -289,3 +289,51 @@ dispatch, which is where json-class scan speeds (2 GB/s vs our 266
 MB/s tables) come from; (c) walker micro (attr Vec pre-size, text
 rejoin). (a)+(c) are mechanical; (b) is a design decision on the
 engine, not a fix.
+
+### the batch walk, first re-measure (2026-10-30, same session)
+
+Fix (a) landed: `EventCursor` now walks a **materialized span list**
+(batch lex once, then walk memory) instead of pulling `next_span` per
+token; `Xml::events` stays infallible by lexing the batch on the first
+pull, so lexing failures replay byte-exact from `next_event` — the
+whole trap corpus, the exact-set pins and the verdict-parity suite
+stayed green **unchanged** (which was the acceptance bar). One
+semantic note, now documented in the crate: with the batch, a lex
+error anywhere surfaces on the first pull rather than when the walk
+reaches it — the grammar path always lexed up front, so the two paths
+are now aligned on lex-before-structure instead of the walk reporting
+whichever came first.
+
+| path | before | after | |
+|---|---|---|---|
+| events | 8.83 ms | **6.76 ms** | −23%, 5.3× quick-xml (was 7.2×) |
+| dom | 10.04 ms | **8.04 ms** | −19% |
+| lex / lex-emitted / ast / construct | 4.19 / 3.29 / 37.1 / 5.94 | 4.27 / 3.29 / 36.4 / 6.01 | inside the ±5–9% band |
+
+(quick-xml itself wobbled 1.23 → 1.29 ms across the session, inside
+the band; ratios quoted against the same-session run.)
+
+- **Producer A/B, same session**: the batch from the emitted scanner
+  (`xmllex::lex` + an enum→span mapping pass) 6.90 ms vs the handle's
+  runtime tables (`lex_str`, native spans) 7.75 ms — emitted shipped;
+  the mapping pass costs ~1.7% of the path in the profile (one extra
+  24-byte-per-token vec), the scan more than pays it back.
+- **Walker micro measured as a loss, reverted.** `Vec::with_capacity(4)`
+  for attrs plus pre-sized text-rejoin Strings ran 6.90 ms vs 6.70 ms
+  without — consistent across two runs each side with disjoint
+  confidence intervals. Mechanism: most tags in any real document (and
+  in the bench's) carry **zero** attributes, and the pre-size pays an
+  allocation the empty `Vec` skips entirely. Recorded as an
+  anti-result: pre-sizing is only a win when the common case is
+  non-empty.
+- **Profile after**: scan 48.7% of the path (`xmllex::lex`, the merged
+  automaton per byte — Word's ten exit bytes still over the run-state
+  three-needle cap, so the SWAR skip never engages), text rejoin
+  22.9% (entity expansion plus the rejoin Strings), batch indexing
+  ~5%. The engine lever is now a bigger *share* than at 8.83 ms
+  because the walk shrank around it: fix (b) — second-byte dispatch
+  for shared-first-byte families in the structural gate — is the
+  remaining big win, and it is an engine decision, not a facade fix.
+- `uses_lr()` is **true** for the xml grammar (pinned by
+  `construction_checks_pass`), so the 6.0 ms construct is the 13-DFA
+  compile plus LR table construction, not a forest fallback.

@@ -1,6 +1,7 @@
 //! parso-xml — XML on parso: a token set the six lexer checks validated
 //! at construction (the `lexer!` DSL runs them at compile time), a
-//! streaming event walk over the byte engine's pull API, a small DOM on
+//! streaming event walk over a materialized token batch (lex once,
+//! then walk memory — json's fused-walk lesson), a small DOM on
 //! top of the events, and element structure through the cfg layer (a
 //! `grammar!` whose mixed-content shape the grammar validator and the
 //! LR promoter both signed off on).
@@ -260,6 +261,25 @@ pub fn whitespace() -> Re<char> {
     Re::set([' ', '\t', '\n', '\r'])
 }
 
+/// The batch producer for the event walk: the emitted scanner (baked
+/// tables, zero construction), mapped to spans. The enum's declaration
+/// order *is* the `K_*` index order — the differential suites pin the
+/// mapping, spans and errors both, against the handle's runtime
+/// tables.
+fn emitted_spans(input: &str) -> Result<Vec<Spanned>, Error> {
+    xmllex::lex(input)
+        .map(|v| {
+            v.into_iter()
+                .map(|(k, r)| Spanned {
+                    kind: k as usize,
+                    start: r.start,
+                    len: r.end - r.start,
+                })
+                .collect()
+        })
+        .map_err(Error::from_lex)
+}
+
 /// Constructs the XML lexer at runtime, running the six reversible
 /// lexer checks — the same checks `lexer!` ran at compile time.
 pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
@@ -482,13 +502,17 @@ impl Xml {
         self.byte_lexer.lex_str(input).map_err(Error::from_lex)
     }
 
-    /// The streaming event walk — the flagship path. Events borrow
-    /// from the input (names, comment/CDATA bodies, entity-free text
-    /// runs are zero-copy); the walk itself borrows the handle.
-    pub fn events<'a>(&self, input: &'a str) -> Events<'a, '_> {
+    /// The streaming event walk — the flagship path. The document is
+    /// lexed once into a materialized batch (the emitted scanner —
+    /// equal to this handle's tables by the differential suites, and
+    /// faster: baked tables, no construction) and the walk then runs
+    /// over memory, so the returned cursor borrows only the input.
+    /// Events borrow from the input (names, comment/CDATA bodies,
+    /// entity-free text runs are zero-copy); lexing failures surface
+    /// on the first pull.
+    pub fn events<'a>(&self, input: &'a str) -> Events<'a> {
         Events {
             cursor: EventCursor::new(input, self.max_depth),
-            lexer: &self.byte_lexer,
         }
     }
 
@@ -572,20 +596,17 @@ impl Default for Xml {
     }
 }
 
-/// The streaming event walk over one document, constructing the
-/// handle per call (the handle-reusing [`Xml::events`] borrows and is
-/// the cheap path; this pays construction every call).
-pub fn events(input: &str) -> Result<OwnedEvents<'_>, Error> {
-    Ok(OwnedEvents {
-        xml: Xml::new()?,
-        cursor: EventCursor::new(input, DEFAULT_MAX_DEPTH),
-    })
+/// The streaming event walk over one document, no handle needed — the
+/// batch producer is the compile-time emitted scanner, so the free
+/// entry point costs one scan and nothing else. Lexing failures
+/// surface on the first pull, byte-exact.
+pub fn events(input: &str) -> OwnedEvents<'_> {
+    OwnedEvents { cursor: EventCursor::new(input, DEFAULT_MAX_DEPTH) }
 }
 
-/// An events cursor that owns its handle — the free [`events`] entry
+/// An events cursor owning its batch — the free [`events`] entry
 /// point. Same pull API as [`Events`].
 pub struct OwnedEvents<'a> {
-    xml: Xml,
     cursor: EventCursor<'a>,
 }
 
@@ -593,7 +614,7 @@ impl<'a> OwnedEvents<'a> {
     /// Pulls the next event; `None` at the end of a well-formed
     /// document.
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
-        self.cursor.next_event(&self.xml.byte_lexer)
+        self.cursor.next_event()
     }
 }
 
@@ -653,31 +674,44 @@ pub struct Attr<'a> {
     pub value: Cow<'a, str>,
 }
 
-/// The streaming walk: a pull API over `ByteLexer::next_span`, its own
-/// open-element stack (like json's `Stream`), byte-offset errors in
-/// the house format. Construct via [`Xml::events`]; the cursor state
-/// ([`EventCursor`]) is the walker itself and the lexer is passed per
-/// call, which is what lets one cursor borrow from an owned handle
-/// (the free [`events`] entry point) or a borrowed one.
-pub struct Events<'a, 'h> {
+/// The streaming walk: a pull API over a **materialized token batch**
+/// — the document is lexed once (the emitted scanner; the differential
+/// suites pin it equal to the handle's runtime tables, spans and
+/// errors both) and the walk then runs over memory with its own
+/// open-element stack (like json's `Stream`). This is json's
+/// fused-walk lesson applied: interleaving scanner branches with the
+/// walk thrashes locality, batch beats interleaved. Construct via
+/// [`Xml::events`].
+pub struct Events<'a> {
     cursor: EventCursor<'a>,
-    lexer: &'h ByteLexer,
 }
 
-impl<'a, 'h> Events<'a, 'h> {
+impl<'a> Events<'a> {
     /// Pulls the next event, or `None` at the end of a well-formed
     /// document.
     pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
-        self.cursor.next_event(self.lexer)
+        self.cursor.next_event()
     }
 }
 
-/// The walker's cursor state: position, the open-element stack, the
-/// document phase. Everything an [`Events`] or an [`OwnedEvents`]
-/// needs to drive one document.
+/// The token batch: lexed whole on the first pull, so construction
+/// stays infallible and lexing failures replay byte-exact from
+/// [`EventCursor::next_event`] instead of surfacing at construction.
+enum Batch {
+    /// Not yet materialized.
+    Pending,
+    /// The batch lex failed; the error replays on every pull.
+    Failed(Error),
+    Ready(Vec<Spanned>),
+}
+
+/// The walker's cursor state: the token batch, a cursor into it, the
+/// open-element stack, the document phase. Everything an [`Events`] or
+/// an [`OwnedEvents`] needs to drive one document.
 pub struct EventCursor<'a> {
     input: &'a str,
-    pos: usize,
+    batch: Batch,
+    i: usize,
     /// Open elements: (name, byte offset of the `<`).
     stack: Vec<(&'a str, usize)>,
     seen_root: bool,
@@ -686,10 +720,12 @@ pub struct EventCursor<'a> {
 }
 
 impl<'a> EventCursor<'a> {
-    fn new(input: &'a str, max_depth: u32) -> EventCursor<'a> {
+    /// A cursor that lexes its own batch on the first pull.
+    pub fn new(input: &'a str, max_depth: u32) -> EventCursor<'a> {
         EventCursor {
             input,
-            pos: 0,
+            batch: Batch::Pending,
+            i: 0,
             stack: Vec::new(),
             seen_root: false,
             depth: 0,
@@ -697,19 +733,66 @@ impl<'a> EventCursor<'a> {
         }
     }
 
+    /// A cursor over an already-lexed batch — for callers that lexed
+    /// the document once and want the walk (or several walks) over the
+    /// same spans.
+    pub fn from_spans(input: &'a str, spans: Vec<Spanned>, max_depth: u32) -> EventCursor<'a> {
+        EventCursor {
+            input,
+            batch: Batch::Ready(spans),
+            i: 0,
+            stack: Vec::new(),
+            seen_root: false,
+            depth: 0,
+            max_depth,
+        }
+    }
+
+    /// Lexes the batch on first use; afterwards a no-op check.
+    fn materialize(&mut self) -> Result<(), Error> {
+        if matches!(self.batch, Batch::Pending) {
+            self.batch = match emitted_spans(self.input) {
+                Ok(v) => Batch::Ready(v),
+                Err(e) => Batch::Failed(e),
+            };
+        }
+        match &self.batch {
+            Batch::Ready(_) => Ok(()),
+            Batch::Failed(e) => Err(e.clone()),
+            Batch::Pending => unreachable!("just materialized"),
+        }
+    }
+
+    /// The materialized spans (only after [`materialize`]).
+    fn spans_ref(&self) -> &[Spanned] {
+        match &self.batch {
+            Batch::Ready(v) => v,
+            _ => unreachable!("materialized before any span is read"),
+        }
+    }
+
+    /// The next token, or `None` at end of input.
+    fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
+        self.materialize()?;
+        let s = self.spans_ref().get(self.i).copied();
+        if s.is_some() {
+            self.i += 1;
+        }
+        Ok(s)
+    }
+
     /// One step of the walk. Lexing failures pass through with the
     /// engine's expected set; structural failures carry the offending
     /// token's byte offset.
-    fn next_event(&mut self, lexer: &ByteLexer) -> Result<Option<Event<'a>>, Error> {
-        let span = match lexer.next_span(self.input, &mut self.pos) {
-            Ok(Some(s)) => s,
-            Ok(None) => return self.at_eof(),
-            Err(e) => return Err(Error::from_lex(e)),
+    pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
+        let span = match self.next_token()? {
+            Some(s) => s,
+            None => return self.at_eof(),
         };
         match span.kind {
-            K_LT => self.start_tag(lexer, span),
-            K_LTSLASH => self.end_tag(lexer, span),
-            K_WORD | K_ENTITY | K_EQ | K_SLASH => self.text_run(lexer, span),
+            K_LT => self.start_tag(span),
+            K_LTSLASH => self.end_tag(span),
+            K_WORD | K_ENTITY | K_EQ | K_SLASH => self.text_run(span),
             K_COMMENT => Ok(Some(Event::Comment(self.slice(span, 4, 3)))),
             K_CDATA => self.cdata(span),
             K_PI => self.pi(span),
@@ -760,39 +843,37 @@ impl<'a> EventCursor<'a> {
         Ok(None)
     }
 
-    fn expect(&mut self, lexer: &ByteLexer, kind: usize, what: &str) -> Result<Spanned, Error> {
-        match lexer.next_span(self.input, &mut self.pos) {
-            Ok(Some(s)) if s.kind == kind => Ok(s),
-            Ok(Some(s)) => Err(Error::syntax(s.start, format!("expected {what}, {}", self.found(s)))),
-            Ok(None) => Err(Error::syntax(
+    fn expect(&mut self, kind: usize, what: &str) -> Result<Spanned, Error> {
+        match self.next_token()? {
+            Some(s) if s.kind == kind => Ok(s),
+            Some(s) => Err(Error::syntax(s.start, format!("expected {what}, {}", self.found(s)))),
+            None => Err(Error::syntax(
                 self.input.len(),
                 format!("expected {what}, found end of input"),
             )),
-            Err(e) => Err(Error::from_lex(e)),
         }
     }
 
-    fn start_tag(&mut self, lexer: &ByteLexer, span: Spanned) -> Result<Option<Event<'a>>, Error> {
+    fn start_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
         if self.seen_root && self.stack.is_empty() {
             return Err(Error::syntax(
                 span.start,
                 "content after the document element",
             ));
         }
-        let name_span = self.expect(lexer, K_WORD, "a name")?;
+        let name_span = self.expect(K_WORD, "a name")?;
         let name = self.text(name_span);
         let mut attrs: Vec<Attr<'a>> = Vec::new();
         let self_closing;
         loop {
-            let s = match lexer.next_span(self.input, &mut self.pos) {
-                Ok(Some(s)) => s,
-                Ok(None) => {
+            let s = match self.next_token()? {
+                Some(s) => s,
+                None => {
                     return Err(Error::syntax(
                         self.input.len(),
                         "expected '>' or an attribute, found end of input",
                     ))
                 }
-                Err(e) => return Err(Error::from_lex(e)),
             };
             match s.kind {
                 K_GT => {
@@ -811,22 +892,21 @@ impl<'a> EventCursor<'a> {
                             format!("duplicate attribute `{attr_name}`"),
                         ));
                     }
-                    self.expect(lexer, K_EQ, "'=' after an attribute name")?;
-                    let value = match lexer.next_span(self.input, &mut self.pos) {
-                        Ok(Some(v)) if v.kind == K_ATTRDQ || v.kind == K_ATTRSQ => v,
-                        Ok(Some(v)) => {
+                    self.expect(K_EQ, "'=' after an attribute name")?;
+                    let value = match self.next_token()? {
+                        Some(v) if v.kind == K_ATTRDQ || v.kind == K_ATTRSQ => v,
+                        Some(v) => {
                             return Err(Error::syntax(
                                 v.start,
                                 format!("expected a quoted value, {}", self.found(v)),
                             ))
                         }
-                        Ok(None) => {
+                        None => {
                             return Err(Error::syntax(
                                 self.input.len(),
                                 "expected a quoted value, found end of input",
                             ))
                         }
-                        Err(e) => return Err(Error::from_lex(e)),
                     };
                     let value = attr_value(self.text(value), value.start)?;
                     attrs.push(Attr { name: attr_name, value });
@@ -850,7 +930,7 @@ impl<'a> EventCursor<'a> {
         Ok(Some(Event::StartTag { name, attrs, self_closing }))
     }
 
-    fn end_tag(&mut self, lexer: &ByteLexer, span: Spanned) -> Result<Option<Event<'a>>, Error> {
+    fn end_tag(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
         if self.stack.is_empty() {
             let what = if self.seen_root {
                 "content after the document element"
@@ -859,9 +939,9 @@ impl<'a> EventCursor<'a> {
             };
             return Err(Error::syntax(span.start, what));
         }
-        let name_span = self.expect(lexer, K_WORD, "a name")?;
+        let name_span = self.expect(K_WORD, "a name")?;
         let name = self.text(name_span);
-        self.expect(lexer, K_GT, "'>'")?;
+        self.expect(K_GT, "'>'")?;
         let (open, _) = self.stack.pop().expect("stack is nonempty");
         self.depth -= 1;
         if open != name {
@@ -877,7 +957,7 @@ impl<'a> EventCursor<'a> {
     /// whitespace runs (the raw-byte gaps between token spans)
     /// collapse to a single space, entities decode, a lone Word
     /// borrows.
-    fn text_run(&mut self, lexer: &ByteLexer, first: Spanned) -> Result<Option<Event<'a>>, Error> {
+    fn text_run(&mut self, first: Spanned) -> Result<Option<Event<'a>>, Error> {
         if self.stack.is_empty() {
             return Err(self.out_of_place(first));
         }
@@ -903,13 +983,16 @@ impl<'a> EventCursor<'a> {
                 }
             }
             match span.kind {
-                K_WORD => match acc {
-                    Acc::None => acc = Acc::Word(self.text(span)),
-                    Acc::Word(w) => {
-                        acc = Acc::Built(format!("{w}{}", self.text(span)));
+                K_WORD => {
+                    let t = self.text(span);
+                    match acc {
+                        Acc::None => acc = Acc::Word(t),
+                        Acc::Word(w) => {
+                            acc = Acc::Built(format!("{w}{t}"));
+                        }
+                        Acc::Built(ref mut s) => s.push_str(t),
                     }
-                    Acc::Built(ref mut s) => s.push_str(self.text(span)),
-                },
+                }
                 K_ENTITY => {
                     let c = expand_entity(self.text(span), span.start)?;
                     match acc {
@@ -939,17 +1022,15 @@ impl<'a> EventCursor<'a> {
                 }
             }
             prev_end = span.start + span.len;
-            // Lookahead: pull the next token; if it does not continue
-            // the run, rewind (next_span re-skips whitespace, so a
-            // rewind to the token start is idempotent).
-            match lexer.next_span(self.input, &mut self.pos) {
-                Ok(Some(s)) if matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) => span = s,
-                Ok(Some(s)) => {
-                    self.pos = s.start;
-                    break;
+            // Lookahead on the batch: continue the run, or stop without
+            // consuming — the next pull reads the same span.
+            let next = self.spans_ref().get(self.i).copied();
+            match next {
+                Some(s) if matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) => {
+                    span = s;
+                    self.i += 1;
                 }
-                Ok(None) => break,
-                Err(e) => return Err(Error::from_lex(e)),
+                _ => break,
             }
         }
         let text = match acc {
