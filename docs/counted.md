@@ -114,7 +114,9 @@ Two facts of a lexer, neither of a format:
   container, with no call, and is inlined where
   a token is taken; `next_token` takes the rest and every error.
 
-A reader keeps one token lexed ahead, so what a value is is a field's read.
+A reader keeps one token lexed ahead, so what a value is is a field's
+read: `counted::Ahead`, which `lexer!` gives every byte lexer as
+`Ahead`, and the grammar's `Reader` stands on; see docs/reader.md.
 
 ## A reader may waive an end
 
@@ -125,7 +127,7 @@ closes it where its last item stops, and hands out no end for it. Depth,
 what the container is to the one around it, and every error with its
 offset are what they were; the one difference is the token not handed
 out. A container of no items has its end owed already, so that end is
-taken as a token by whoever would have waived it.
+taken as a token, by `Ahead::open`, which does one or the other.
 
 So a typed read is `begin_array`, a count, and that many values, with
 nothing to close; what skips a value nobody reads is still the grammar's
@@ -133,12 +135,12 @@ recognizer, over frames that are not waived, ends and all.
 
 ## What it costs
 
-A token's place depends on the one before it, through a load of its
-first byte and a load of that byte's row, so tokens come no faster than
-that chain. A reader written as a `match` on the tag is predicted past
-it. On a document of one kind of token over and over, an array of
-floats, that is the difference between this and `rmp-serde`; see
-BENCHMARKS.md.
+A container still costs a frame pushed and popped where a reader that
+counts for itself keeps a number in a register, and a token is a row
+looked up where such a reader is a `match` on the tag. On documents of
+many small containers, arrays of two floats, maps of small integers,
+that leaves a typed read at about 0.8 of `rmp-serde`; on the rest it is
+level or ahead. BENCHMARKS.md has the figures.
 
 ## Not done
 

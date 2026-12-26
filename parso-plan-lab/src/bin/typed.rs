@@ -252,18 +252,26 @@ impl Bench<'_> {
         if let Ok(only) = std::env::var("LAB_ONLY") && only != format!("{doc}/{stage}") {
             return;
         }
-        // LAB_INS: instructions a byte in place of MB/s, and cycles a byte after
-        // them, each the least of `passes` runs. Lower is better, and a machine
-        // with other work on it gives the same first figure.
+        // LAB_INS: instructions a byte in place of MB/s, the least of `passes`
+        // runs, then cycles a byte, the least of the runs a performance core did
+        // all of, then how many of the runs those were. Lower is better. A machine
+        // with other work on it gives the same instructions, and the same cycles
+        // for as long as some run gets a performance core to itself; where none
+        // did, the cycles are an efficiency core's and are marked `E`.
         if self.ins {
-            let runs: Vec<(u64, u64)> = (0..self.passes).map(|_| {
+            let runs: Vec<[u64; 4]> = (0..self.passes).map(|_| {
                 let before = parso_plan_lab::counters::retired();
                 f();
                 let after = parso_plan_lab::counters::retired();
-                (after.0 - before.0, after.1 - before.1)
+                std::array::from_fn(|i| after[i] - before[i])
             }).collect();
-            let least = |of: fn(&(u64, u64)) -> u64| runs.iter().map(of).min().expect("a run") as f64 / size as f64;
-            println!("{doc:<24} {stage:<14} {:8.2} {:8.2}", least(|r| r.0), least(|r| r.1));
+            let a_byte = |n: Option<u64>| n.map(|n| n as f64 / size as f64);
+            let instructions = a_byte(runs.iter().map(|r| r[0]).min()).expect("a run");
+            let on_p: Vec<&[u64; 4]> = runs.iter().filter(|r| r[2] as f64 >= 0.999 * r[0] as f64).collect();
+            match a_byte(on_p.iter().map(|r| r[1]).min()) {
+                Some(cycles) => println!("{doc:<24} {stage:<14} {instructions:8.2} {cycles:8.2} {:>3}/{}", on_p.len(), runs.len()),
+                None => println!("{doc:<24} {stage:<14} {instructions:8.2} {:8.2}   E", a_byte(runs.iter().map(|r| r[1]).min()).expect("a run")),
+            }
             return;
         }
         let t: Vec<f64> = (0..self.passes).map(|_| {
@@ -541,7 +549,7 @@ fn main() {
     let k = parso_plan_lab::counters::Kpc::open().ok();
     let ins = std::env::var_os("LAB_INS").is_some();
     let b = Bench { k: &k, passes, ins };
-    print!("{:<24} {:<14} {:>8}", "document", "stage", if ins { "in/B   cy/B" } else { "MB/s" });
+    print!("{:<24} {:<14} {:>8}", "document", "stage", if ins { "in/B     cy/B  on P" } else { "MB/s" });
     if k.is_some() { print!(" {:>8} {:>8} {:>5} {:>7}", "cy/tok", "in/tok", "IPC", "miss"); }
     println!();
     macro_rules! json { ($t:ty, $n:literal) => {{

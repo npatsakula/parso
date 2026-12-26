@@ -39,6 +39,61 @@
 //! the two apart are for a lexer with modes, a grammar read by a typed
 //! walk and not into a tree, or tokens that several grammars share.
 //!
+//! # A reader written by hand
+//!
+//! A tree is not always what is wanted. For a rule the grammar has
+//! `choose` and `skip` for, the module's `Reader` is a cursor that asks
+//! the grammar what the next token begins, and passes over what nobody
+//! reads by the grammar's own recognizer:
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! parso::parser! {
+//!     nums {
+//!         ws  = [' '];
+//!         Num = ['0'..='9']+;
+//!         start item;
+//!         choose item;
+//!         skip item;
+//!         rule item {
+//!             Num           = "num",
+//!             "[" item* "]" = "list",
+//!         }
+//!     }
+//! }
+//! use nums::grammar::Prod;
+//! use parso::syntax::SyntaxError;
+//!
+//! /// The numbers of an item, added up.
+//! fn sum(cur: &mut nums::Reader) -> Result<u64, SyntaxError> {
+//!     let at = cur.pos();
+//!     match cur.next_item("a number or a list")? {
+//!         (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number too long")),
+//!         (Prod::list, _) => {
+//!             let mut total = 0;
+//!             while cur.peek_item().is_some() {
+//!                 total += sum(cur)?;
+//!             }
+//!             cur.expect(nums::token::K_RBracket, "a number, a list or ']'")?;
+//!             Ok(total)
+//!         }
+//!         _ => unreachable!("`item` has two productions"),
+//!     }
+//! }
+//!
+//! let mut cur = nums::Reader::new("[1 [2 3] 4]");
+//! assert_eq!(sum(&mut cur), Ok(10));
+//! let mut cur = nums::Reader::new("[1 [2");
+//! assert_eq!(
+//!     sum(&mut cur).unwrap_err().to_string(),
+//!     "syntax error at byte 5: expected a number, a list or ']', found end of input"
+//! );
+//! # }
+//! ```
+//!
+//! The typed readers of [`msgpack`] are written on the same cursor;
+//! [`read`] is what it stands on.
+//!
 //! # The parts
 //!
 //! The engine lives in [`parso_core`]; this crate is the facade:
@@ -92,6 +147,7 @@ pub use parso_core::modes;
 pub use parso_core::nu;
 pub use parso_core::planner;
 pub use parso_core::re;
+pub use parso_core::read;
 pub use parso_core::scan;
 pub use parso_core::scanner;
 pub use parso_core::shape;

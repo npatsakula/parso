@@ -28,6 +28,9 @@
 use std::fmt;
 
 use crate::lex::{ByteLexer, ByteSet, Expected, LexError, Lexed, Lexer, Spanned, lang_empty};
+use crate::read::Lookahead;
+use crate::source::{Kinds, TK_END};
+use crate::syntax::{Lexing, SyntaxError};
 use crate::re::Probe;
 use crate::re::Re;
 
@@ -750,5 +753,213 @@ impl<H: Headers> Iterator for Cursor<'_, H> {
         let token = self.next_token().transpose();
         self.failed = matches!(token, Some(Err(_)));
         token
+    }
+}
+
+/// One token of a counted lexer and where it is. Sixteen bytes: every
+/// place fits `u32`, input past four gigabytes being refused, and so
+/// does a count, one the input can't hold being refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Token {
+    start: u32,
+    len: u32,
+    count: u32,
+    header: u8,
+    /// The token's kind, one of the lexer's; [`TK_END`] for none.
+    pub kind: u8,
+}
+
+impl Token {
+    fn none(at: usize) -> Token {
+        Token { start: at as u32, len: 0, count: 0, header: 0, kind: TK_END }
+    }
+
+    /// Where the token starts.
+    #[inline]
+    pub fn start(self) -> usize {
+        self.start as usize
+    }
+
+    /// How many bytes it is, header and all.
+    #[inline]
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+
+    /// The length of its header, the tag and any count: what stands
+    /// before the bytes it counted.
+    #[inline]
+    pub fn header(self) -> usize {
+        usize::from(self.header)
+    }
+
+    /// The count the header held: bytes after it, or items.
+    #[inline]
+    pub fn count(self) -> usize {
+        self.count as usize
+    }
+}
+
+/// A counted lexer with one token lexed ahead: what a reader stands
+/// on, [`crate::read::Reader`]. A lexing error waits in it for whoever
+/// asks for the token that was not lexed.
+pub struct Ahead<'i, H> {
+    input: &'i [u8],
+    cursor: Cursor<'i, H>,
+    ahead: Token,
+    failed: Option<CountedError>,
+}
+
+impl<'i, H: Headers> Ahead<'i, H> {
+    pub fn new(headers: &'i H, input: &'i [u8]) -> Self {
+        let cursor = Cursor::new(headers, input, CountedLexer::DEFAULT_MAX_DEPTH);
+        let mut ahead = Ahead { input, cursor, ahead: Token::none(0), failed: None };
+        if input.len() > u32::MAX as usize {
+            ahead.failed = Some(CountedError::TooLong);
+        } else {
+            ahead.bump_any();
+        }
+        ahead
+    }
+
+    /// The cursor's last token as it is kept here.
+    #[inline(always)]
+    fn lexed(&self, span: Spanned) -> Token {
+        Token {
+            start: span.start as u32,
+            len: span.len as u32,
+            count: self.cursor.counted() as u32,
+            header: self.cursor.header() as u8,
+            kind: span.kind as u8,
+        }
+    }
+
+    /// What [`Lookahead::bump`] calls for the tokens
+    /// [`Cursor::next_plain`] leaves, and for the end and every error.
+    #[inline(never)]
+    fn bump_any(&mut self) {
+        match self.cursor.next_token() {
+            Ok(Some(span)) => self.ahead = self.lexed(span),
+            ended => {
+                self.ahead = Token::none(self.cursor.pos());
+                self.failed = ended.err();
+            }
+        }
+    }
+
+    /// A token's whole bytes, header included.
+    #[inline]
+    pub fn bytes(&self, token: Token) -> &'i [u8] {
+        &self.input[token.start()..token.start() + token.len()]
+    }
+
+    /// A token's bytes after its header, the tag and any count: the
+    /// bytes it counted. Nothing for a token of fixed width, whose
+    /// header is all of it; see [`Ahead::after_tag`].
+    #[inline]
+    pub fn body(&self, token: Token) -> &'i [u8] {
+        &self.input[token.start() + token.header()..token.start() + token.len()]
+    }
+
+    /// A token's bytes after its first, the tag.
+    #[inline]
+    pub fn after_tag(&self, token: Token) -> &'i [u8] {
+        &self.bytes(token)[1..]
+    }
+
+    /// How many items to make room for when a container says `count`:
+    /// never more than the bytes left, an item being at least one.
+    #[inline]
+    pub fn room_for(&self, count: usize) -> usize {
+        count.min(self.input.len() - self.cursor.pos())
+    }
+
+    /// Takes the token ahead, which opens a container, and gives its
+    /// count. No end is handed out for the container: whoever asked
+    /// reads that many items, and the lexer counts them all the same,
+    /// [`Cursor::waive_end`].
+    ///
+    /// Only for a token that opens items. Any other is taken as it is,
+    /// and one of no bytes after its header takes an end after it too.
+    #[inline(always)]
+    pub fn open(&mut self) -> usize {
+        let count = self.ahead.count();
+        if !self.cursor.waive_end() {
+            // No items: the end is the next token.
+            self.bump();
+        }
+        self.bump();
+        count
+    }
+}
+
+impl<H: Headers> Kinds for Ahead<'_, H> {
+    #[inline(always)]
+    fn peek_kind(&mut self) -> u8 {
+        self.ahead.kind
+    }
+
+    /// A call, where [`Lookahead::bump`] is in line: a recognizer
+    /// advances in hundreds of places, and a token's lexing in each
+    /// is minutes of compiling for nothing a skip gains.
+    #[inline(never)]
+    fn advance(&mut self) {
+        self.bump();
+    }
+}
+
+impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
+    type Text = [u8];
+    type Token = Token;
+
+    #[inline(always)]
+    fn token(&self) -> Token {
+        self.ahead
+    }
+
+    #[inline(always)]
+    fn kind(&self) -> u8 {
+        self.ahead.kind
+    }
+
+    /// In place for the tokens there are most of, by one call for the rest.
+    #[inline(always)]
+    fn bump(&mut self) {
+        match self.cursor.next_plain() {
+            Some(span) => self.ahead = self.lexed(span),
+            None if self.ahead.kind == TK_END => {}
+            None => self.bump_any(),
+        }
+    }
+
+    #[inline(always)]
+    fn pos(&self) -> usize {
+        self.ahead.start()
+    }
+
+    #[inline(always)]
+    fn kind_of(token: Token) -> u8 {
+        token.kind
+    }
+
+    #[inline(always)]
+    fn start_of(token: Token) -> usize {
+        token.start()
+    }
+
+    #[inline]
+    fn text(&self, token: Token) -> &'i [u8] {
+        self.bytes(token)
+    }
+
+    #[cold]
+    fn failure(&self) -> Option<SyntaxError> {
+        self.failed.clone().map(|lexing| lexing.into_syntax(self.input.len()))
+    }
+
+    /// Bytes are shown by what the grammar calls them.
+    fn found(&self, _token: Token, words: &str) -> String {
+        words.to_string()
     }
 }

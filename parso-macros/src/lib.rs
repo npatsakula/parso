@@ -58,6 +58,7 @@ mod ast;
 mod bytes;
 mod descent;
 mod parser;
+mod reader;
 mod steps;
 mod stub;
 mod lr_arms;
@@ -1145,7 +1146,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     };
     // A refusal keeps the names: see `stub`.
     if stub::is_only_error(&out) {
-        out.extend(stub::lexer(raw));
+        out.extend(stub::lexer(raw, resolve_runtime().ok()));
     }
     out.into()
 }
@@ -1939,6 +1940,18 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 }
             }
 
+            /// This lexer with one token lexed ahead: what a reader
+            /// stands on.
+            #[allow(dead_code)]
+            pub type Ahead<'i> = #runtime::read::TextAhead<'i, #name>;
+
+            /// [`Ahead`] at the start of `input`.
+            #[allow(dead_code)]
+            #[inline]
+            pub fn ahead(input: &str) -> Ahead<'_> {
+                #runtime::read::TextAhead::new(input)
+            }
+
             /// The whole-document scan, in the same struct-of-arrays
             /// shape `structural` returns: `(start, end)` span pairs
             /// beside one kind byte per token (index form — map
@@ -2520,6 +2533,8 @@ struct GrammarInput {
     ast: Option<proc_macro2::Span>,
     /// `steps;`: the productions as positions a reader moves through.
     steps: Option<proc_macro2::Span>,
+    /// `reader;`: a cursor of the grammar's own for a reader by hand.
+    reader: Option<proc_macro2::Span>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
 }
 
@@ -2657,6 +2672,7 @@ impl Parse for GrammarInput {
             chooses: Vec::new(),
             ast: None,
             steps: None,
+            reader: None,
             rules: Vec::new(),
             label_spans: Vec::new(),
         };
@@ -2730,6 +2746,12 @@ impl Parse for GrammarInput {
                     }
                     content.parse::<Token![;]>()?;
                 }
+                "reader" => {
+                    if out.reader.replace(kw.span()).is_some() {
+                        return Err(syn::Error::new(kw.span(), "`reader` is declared twice"));
+                    }
+                    content.parse::<Token![;]>()?;
+                }
                 "choose" => {
                     loop {
                         out.chooses.push(content.parse()?);
@@ -2744,7 +2766,7 @@ impl Parse for GrammarInput {
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal`, `skip`, `choose`, `steps`, `ast` or `rule`, got `{other}`"
+                             `terminal`, `skip`, `choose`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
                         ),
                     ));
                 }
@@ -2926,6 +2948,14 @@ pub fn grammar(input: TokenStream) -> TokenStream {
 ///
 /// The tokens are in `calc::token` and the grammar in `calc::grammar`,
 /// each what its own macro emits.
+///
+/// `calc::Reader` is a cursor for a reader written by hand, where a
+/// tree is not what is wanted: the tokens one at a time, and for each
+/// rule named in `choose rule;` a `next_<rule>` and a `peek_<rule>`
+/// that say which production the next token begins, and for each in
+/// `skip rule;` a `skip_<rule>` that passes over one by the grammar's
+/// recognizer. An error it makes is `expected <what>, found <the
+/// token>` at the token's byte, the token called by its `label`.
 #[proc_macro]
 pub fn parser(input: TokenStream) -> TokenStream {
     let lowered = match parser::lower(input.into()) {
@@ -2950,12 +2980,12 @@ pub fn parser(input: TokenStream) -> TokenStream {
     // A refusal of either half keeps that half's names: see `stub`.
     let (lexer_refused, grammar_refused) = (stub::is_only_error(&lexer), stub::is_only_error(&grammar));
     if lexer_refused {
-        lexer.extend(stub::lexer(lowered.lexer));
+        lexer.extend(stub::lexer(lowered.lexer, resolve_runtime().ok()));
     }
     if grammar_refused {
         grammar.extend(stub::grammar(lowered.grammar));
     }
-    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused).into()
+    parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused, lowered.reader).into()
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
@@ -3549,12 +3579,13 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // asks one for, emitted from the parse plan. A rule one token doesn't
     // decide is refused here with the plan's own conflicts.
     let mut descent_tier = TokenStream2::new();
-    let first_descent = parsed.skips.first().or(parsed.chooses.first()).map(|i| i.span()).or(parsed.steps);
+    let first_descent =
+        parsed.skips.first().or(parsed.chooses.first()).map(|i| i.span()).or(parsed.steps).or(parsed.reader);
     if let Some(first) = first_descent {
         let Some(path) = parsed.tokens_path.as_ref().filter(|_| strict_bridge) else {
             return syn::Error::new(
                 first,
-                "`skip`, `choose` and `steps` read the lexer's kinds, so a grammar with any of them \
+                "`skip`, `choose`, `steps` and `reader` read the lexer's kinds, so a grammar with any of them \
                  needs `tokens` and a `terminal` declaration for every exact terminal",
             )
             .to_compile_error();
@@ -3620,6 +3651,37 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 let label = parsed.token_labels.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_str());
                 descent::choose_fn(&plan, nt as u32, rule, &runtime, &prod_ident, &describe_term, label)
             });
+        }
+        if parsed.reader.is_some() {
+            let nt_of = |rule: &Ident| {
+                plan.nonterminals().iter().position(|n| *n == rule.to_string().as_str()).expect("checked above") as u32
+            };
+            let chosen: Vec<reader::Chosen<'_>> = parsed
+                .chooses
+                .iter()
+                .map(|rule| reader::Chosen {
+                    rule,
+                    takes: reader::begins_with_a_token(&plan, nt_of(rule), &mut Vec::new()),
+                })
+                .collect();
+            let skipped: Vec<reader::Skipped<'_>> = parsed
+                .skips
+                .iter()
+                .map(|rule| {
+                    let name = rule.to_string();
+                    let words = parsed.token_labels.iter().find(|(n, _)| *n == name).map_or(name.clone(), |(_, t)| t.clone());
+                    reader::Skipped { rule, words }
+                })
+                .collect();
+            descent_tier.extend(reader::reader(
+                &plan,
+                &runtime,
+                path,
+                &parsed.name,
+                &chosen,
+                &skipped,
+                &|col| describe_term(&plan.term(col)),
+            ));
         }
         if let Some(span) = parsed.steps {
             if let Some(nt) = (0..plan.nonterminals().len() as u32).find(|&nt| !plan.predictive(nt)) {

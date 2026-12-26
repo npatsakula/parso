@@ -41,11 +41,30 @@ parso_macros::parser! {
         skip value;
         choose value;
 
+        // What an error calls each token by.
+        label Nil = "nil";
+        label False = "a boolean";
+        label True = "a boolean";
         label PosFix = "an integer";
+        label NegFix = "an integer";
+        label U8 = "an integer";
+        label U16 = "an integer";
+        label U32 = "an integer";
+        label U64 = "an integer";
+        label I8 = "an integer";
+        label I16 = "an integer";
+        label I32 = "an integer";
+        label I64 = "an integer";
+        label F32 = "a float";
+        label F64 = "a float";
         label Str = "a string";
         label Bin = "bytes";
+        label FixExt = "an extension";
+        label Ext = "an extension";
         label Array = "an array";
         label Map = "a map";
+        label End = "the end of a container";
+        label value = "a value";
 
         rule value {
             Nil              = "nil",

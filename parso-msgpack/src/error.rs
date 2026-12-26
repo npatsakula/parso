@@ -1,6 +1,6 @@
 //! The one error type: a message, or one with the byte it is at.
 
-use parso_core::counted::CountedError;
+use parso_core::syntax::SyntaxError;
 
 /// Why a read or a write failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,10 +28,6 @@ impl Error {
         Error(Box::new(Inner { offset: Some(offset), what: what.into() }))
     }
 
-    pub(crate) fn from_lex(e: CountedError) -> Error {
-        Error::at(e.offset(), e.detail())
-    }
-
     /// The byte this error is at, when it has one.
     pub fn offset(&self) -> Option<usize> {
         self.0.offset
@@ -48,3 +44,12 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// What the grammar's reader says of a token it didn't expect, and the
+/// lexer of bytes that are no token.
+impl From<SyntaxError> for Error {
+    #[cold]
+    fn from(e: SyntaxError) -> Error {
+        Error::at(e.offset, e.message)
+    }
+}

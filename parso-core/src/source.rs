@@ -207,6 +207,11 @@ impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
         self.sticky.clone()
     }
 
+    /// The recorded scanner failure, in place.
+    pub fn sticky(&self) -> Option<&LexError> {
+        self.sticky.as_ref()
+    }
+
     /// Takes the recorded failure outright (the skip paths consume
     /// it).
     pub fn drain_sticky(&mut self) -> Option<LexError> {

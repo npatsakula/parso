@@ -2623,59 +2623,76 @@ same struct: 0 disagree of 1,400. `rmp-serde` reads 36 that parso refuses, each 
 after the value, which `from_slice` does not look at and `read` refuses. Before keys were
 matched as bytes it was 49, the other 13 being keys that are not UTF-8.
 
-## Ends waived, and a measure a loaded machine doesn't move (2026-11-14, M4 Max, parso-plan-lab)
+## Ends waived, the reader emitted, and a measure a loaded machine doesn't move (2026-11-14, M4 Max, parso-plan-lab)
 
-**The measure.** The machine had other work on it all day, and MB/s by the clock moved by
-a factor of three between two runs of one binary. `LAB_INS=1 typed CORPORA PASSES` prints,
-in place of MB/s, instructions a byte and cycles a byte, each the least of `PASSES` runs,
-read from `proc_pid_rusage` with no root. Instructions repeat to four digits. Cycles repeat
-to about one part in a hundred under the same load that moved the clock threefold; they
-are higher than a quiet machine's would be, so they are for comparing two rows of one
-sitting and not for an absolute speed. Lower is better in both.
+**This section replaces the one b747d9e put here, which was wrong.** That one read cycles
+with no account of which cores ran the work, on an afternoon when the scheduler put the lab
+on efficiency cores. It said `numbers` was 0.61 of `rmp-serde` where the section above has
+1.50, called the section above wrong, and gave as the cause that is left a chain of loads
+from one token's place to the next. On performance cores `numbers` is 1.37 at that
+revision, the section above was right to within the load it warned of, and the chain is an
+efficiency core's: there the same instructions took 2.2 cycles a byte where a performance
+core takes 1.1, while `rmp-serde`'s took 1.6 on both. An efficiency core takes more cycles
+for the same instructions and not by one factor for every kind of code, so a ratio of two
+readers measured there is not their ratio anywhere else.
 
-**A correction.** The section above has `numbers` at 1.50 of `rmp-serde`. By cycles it is
-0.61. The rows of that table were timed one after another under load, and a ratio of two
-of them was not what it was said to be; the other rows agree with the cycles to within a
-few hundredths, that one doesn't. Read this section's ratios in place of that table's.
+**The measure.** MB/s by the clock moved threefold between two runs of one binary that day.
+`LAB_INS=1 typed CORPORA PASSES` prints, in place of MB/s, instructions a byte, the least of
+the passes; cycles a byte, the least of the passes that a performance core did all of; and
+how many passes those were. All from `proc_pid_rusage`, no root: `ri_instructions`,
+`ri_cycles`, and `ri_pinstructions` to tell whose they were. Where no pass was a performance
+core's the cycles are marked `E` and are not to be compared with anything. Instructions
+repeat to four digits whatever the machine is doing. Cycles on performance cores repeat to
+two or three parts in a hundred. Lower is better in both.
 
-**What changed.** A reader takes a container's count from its opening and reads that many
-items; the lexer hands out no end token for it (`Cursor::waive_end`, docs/counted.md), and
-goes on counting, so depth and errors are as they were. Base is 94154ab, 15 passes, the
-less of two runs. `typed` and `rmp-typed` on the tuned seven, `dom` and `rmpv-dom` on the
-five held out; the ratio is the control's cycles over ours, so above one is ahead of it.
+**Three revisions**, 9 passes, the less of two or three runs, every pass on a performance
+core: 94154ab, where the section above ends; b747d9e, ends waived; and the reader `parser!`
+emits in place of the one written by hand. `typed` against `rmp-typed` on the tuned seven,
+`dom` against `rmpv-dom` on the five held out. The ratio is the control's cycles over ours,
+so above one is ahead of it.
 
-| document | in/B base | in/B now | in/B control | cy/B base | cy/B now | cy/B control | ratio base | ratio now |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `numbers` | 9.32 | 9.43 | 6.98 | 2.60 | 2.52 | 1.58 | 0.61 | 0.63 |
-| `twitter` | 10.13 | 10.07 | 11.16 | 2.86 | 2.86 | 3.14 | 1.10 | 1.10 |
-| `github_events` | 7.39 | 7.32 | 7.74 | 2.17 | 2.16 | 2.06 | 0.95 | 0.95 |
-| `random` | 32.69 | 32.22 | 28.59 | 9.03 | 8.85 | 7.77 | 0.86 | 0.88 |
-| `mesh` | 23.66 | 23.25 | 14.95 | 5.89 | 5.97 | 3.30 | 0.56 | 0.55 |
-| `citm_catalog` | 29.25 | 26.89 | 21.29 | 7.70 | 7.31 | 5.37 | 0.70 | 0.73 |
-| `canada` | 38.21 | 35.98 | 29.23 | 9.31 | 8.79 | 6.51 | 0.70 | 0.74 |
-| `update-center` | 19.12 | 18.40 | 20.71 | 5.98 | 5.80 | 6.34 | 1.06 | 1.09 |
-| `instruments` | 40.70 | 39.17 | 40.89 | 11.12 | 10.87 | 11.46 | 1.03 | 1.05 |
-| `gsoc-2018` | 4.16 | 4.04 | 4.45 | 1.23 | 1.19 | 1.28 | 1.04 | 1.08 |
-| `apache_builds` | 22.37 | 20.46 | 19.63 | 6.20 | 5.70 | 5.42 | 0.87 | 0.95 |
-| `marine_ik` | 49.36 | 46.46 | 36.52 | 13.61 | 12.85 | 9.63 | 0.71 | 0.75 |
+| document | in/B start | in/B waived | in/B emitted | in/B control | cy/B start | cy/B waived | cy/B emitted | cy/B control | ratio start | ratio waived | ratio emitted |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `numbers` | 9.32 | 9.43 | 8.65 | 6.98 | 1.23 | 1.25 | 1.09 | 1.68 | 1.37 | 1.34 | 1.54 |
+| `twitter` | 10.11 | 10.08 | 9.53 | 11.13 | 2.31 | 2.33 | 2.25 | 2.47 | 1.07 | 1.06 | 1.10 |
+| `github_events` | 7.21 | 7.33 | 7.11 | 7.75 | 1.73 | 1.75 | 1.69 | 1.66 | 0.96 | 0.95 | 0.98 |
+| `random` | 32.56 | 32.21 | 31.25 | 28.57 | 6.54 | 6.43 | 6.12 | 5.74 | 0.88 | 0.89 | 0.94 |
+| `mesh` | 23.76 | 23.32 | 21.90 | 14.94 | 3.38 | 3.32 | 3.01 | 2.97 | 0.88 | 0.89 | 0.99 |
+| `citm_catalog` | 29.22 | 26.87 | 26.05 | 21.17 | 4.93 | 4.81 | 4.67 | 3.76 | 0.76 | 0.78 | 0.81 |
+| `canada` | 38.17 | 35.94 | 35.03 | 29.15 | 5.43 | 4.97 | 4.80 | 3.89 | 0.72 | 0.78 | 0.81 |
+| `update-center` | 19.17 | 18.37 | 18.14 | 20.69 | 3.83 | 3.55 | 3.43 | 4.09 | 1.07 | 1.15 | 1.19 |
+| `instruments` | 40.90 | 38.83 | 37.47 | 40.84 | 6.98 | 6.53 | 6.46 | 7.27 | 1.04 | 1.11 | 1.13 |
+| `gsoc-2018` | 4.19 | 4.04 | 3.96 | 4.44 | 0.79 | 0.77 | 0.71 | 0.82 | 1.04 | 1.06 | 1.15 |
+| `apache_builds` | 22.39 | 20.47 | 20.97 | 19.64 | 3.93 | 3.66 | 3.64 | 3.58 | 0.91 | 0.98 | 0.98 |
+| `marine_ik` | 49.13 | 46.31 | 43.45 | 36.44 | 8.29 | 7.78 | 7.58 | 6.04 | 0.73 | 0.78 | 0.80 |
 
-`scan`, which waives nothing, is where it was in instructions: 7.08 and 7.08 on `numbers`,
-13.89 and 13.99 on `canada`, 17.43 and 17.49 on `citm_catalog`, the cost of the one test a
-frame's closing gained. A first version kept a flag a token for whether it opened, and cost
-`scan` 2.5%; what is kept reads that off the cursor's state where it is asked.
+**Ends waived** (b747d9e, docs/counted.md). A reader takes a container's count from its
+opening and reads that many items, and the lexer hands out no end token for it, counting on
+as before. Worth 5% to 9% of the instructions on the documents of small containers, and by
+cycles 0.72 to 0.78 on `canada`, 0.73 to 0.78 on `marine_ik`, 0.91 to 0.98 on
+`apache_builds`, 0.76 to 0.78 on `citm_catalog`; nothing on arrays of plain numbers, which
+have no ends to speak of. `scan`, which waives nothing, is within 0.7% in instructions. The
+section above called the end as a token the one cause of every row below its control. It
+was a part of it: about a third of the cycles `canada` was behind by.
 
-**What it was worth, and what the last section got wrong.** Waiving ends took 5% to 8% of
-the instructions and 4% to 8% of the cycles off the documents of small containers, `canada`,
-`citm_catalog`, `marine_ik`, `apache_builds`, and nothing off the rest. The last section
-said the end as a token was the one cause of every row below its control. It is a part: of
-`canada`'s 2.8 cycles a byte behind, this took back 0.5. `numbers` and `mesh` are arrays of
-numbers with few ends or none and are the furthest behind.
+**The reader emitted** (docs/reader.md). `parso-msgpack`'s cursor is the one `parser!` makes
+of the grammar, with a hundred lines of MessagePack's own words on it where there were 348
+by hand. It was meant to cost nothing and is ahead on every row but one: 3% to 8% fewer
+instructions on the typed rows, `numbers` 1.34 to 1.54, `mesh` 0.89 to 0.99, `random` 0.89
+to 0.94. The reason is one branch: the emitted `next_value` asks the grammar's choice of the
+kind ahead and takes the token if it begins a value, where the one by hand tested for "no
+token" first and then asked. `apache_builds` as a tree is 20.47 to 20.97 instructions a
+byte, 2% more, and level in cycles; two builds of one source differed by more than that on
+that row, 20.54 and 21.38, an inlining decision in `Value`'s reader that falls either way.
 
-**The cause that is left**, by the figures and not yet by an experiment: `scan` on `numbers`
-is 2.16 cycles a byte at 7.08 instructions, nine bytes a token, so nineteen cycles a token
-at 3.3 instructions a cycle, where `rmp-serde`'s whole typed read of the same float is
-fourteen. The scan is waiting, not working. Where a token starts depends on the token
-before: the place, read back from the cursor, a load of the byte there, a load of that
-byte's row, an add, a store. A reader that is a `match` on the tag is predicted through all
-of it on a document of one tag over and over. That is the next thing to try, in the cursor,
-for every counted lexer.
+**Compile time**, the lab's library and `parso-msgpack` rebuilt, one run each on the loaded
+machine: 1 min 44 s before and 1 min 46 s after. A first form of the emitted reader inlined
+the token step at each of the several hundred places a recognizer advances, and that build
+was stopped after ten minutes; `advance` is a call, and each recognizer is emitted once
+with no type parameter.
+
+**Where it stands.** Of twelve rows, nine are at 0.94 or above and five are ahead of their
+control. Three are below 0.9: `citm_catalog` 0.81, `canada` 0.81, `marine_ik` 0.80, small
+maps of small integers and arrays of two or three floats. On a performance core these reads
+run at about seven instructions a cycle, so what is left there is instructions: 35.0 a byte
+against 29.2 on `canada`. Not found yet: where in a token's path they are.

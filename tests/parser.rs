@@ -133,3 +133,148 @@ fn both_halves_are_reachable() {
     assert_eq!(scan.kinds, [calc::token::K_At, calc::token::K_Id, calc::token::K_ColonEq, calc::token::K_Num]);
     assert_eq!(calc::grammar::Prod::bind.to_string(), "bind");
 }
+
+// ---- the reader `parser!` gives a grammar -------------------------------
+
+parso::parser! {
+    pub lists {
+        ws   = [' ' '\n'];
+        Num  = ['0'..='9']+;
+        Word = ['a'..='z']+;
+        start item;
+        choose item;
+        skip item;
+        label Num = "a number";
+        label item = "an item";
+        rule item {
+            Num           = "num",
+            Word          = "word",
+            "[" item* "]" = "list",
+        }
+    }
+}
+
+mod by_hand {
+    use super::lists::grammar::Prod;
+    use super::lists::token::K_RBracket;
+    use super::lists::Reader;
+    use parso::syntax::SyntaxError;
+
+    /// The numbers of an item added up: a reader written by hand over
+    /// the grammar's own cursor.
+    pub fn sum(cur: &mut Reader<'_>) -> Result<u64, SyntaxError> {
+        let at = cur.pos();
+        match cur.next_item("an item")? {
+            (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number too long")),
+            (Prod::word, _) => Ok(0),
+            (_, _) => {
+                let mut total = 0;
+                while cur.peek_item().is_some() {
+                    total += sum(cur)?;
+                }
+                cur.expect(K_RBracket, "an item or ']'")?;
+                Ok(total)
+            }
+        }
+    }
+
+    /// The same of a list's own numbers, the lists in it passed over.
+    pub fn shallow(cur: &mut Reader<'_>) -> Result<u64, SyntaxError> {
+        let mut total = 0;
+        match cur.next_item("a list")? {
+            (Prod::list, _) => {}
+            (_, token) => return Err(cur.unexpected(token, "a list")),
+        }
+        while let Some(prod) = cur.peek_item() {
+            match prod {
+                Prod::list => cur.skip_item()?,
+                _ => total += sum(cur)?,
+            }
+        }
+        cur.expect(K_RBracket, "an item or ']'")?;
+        Ok(total)
+    }
+
+    /// One item and then the end of the input.
+    pub fn whole(text: &str) -> Result<u64, SyntaxError> {
+        let mut cur = Reader::new(text);
+        let total = sum(&mut cur)?;
+        match cur.is_done()? {
+            true => Ok(total),
+            false => Err(cur.error_here("more after the item")),
+        }
+    }
+}
+
+#[test]
+fn a_reader_by_hand_asks_the_grammar_what_a_token_begins() {
+    assert_eq!(by_hand::whole("7"), Ok(7));
+    assert_eq!(by_hand::whole("[1 [2 x] 3]"), Ok(6));
+    assert_eq!(by_hand::whole(" [ ] "), Ok(0));
+    let mut cur = lists::Reader::<parso::syntax::SyntaxError>::new("[1 [2 [x 9]] 3 [] y]");
+    assert_eq!(by_hand::shallow(&mut cur), Ok(4));
+    assert_eq!(cur.is_done(), Ok(true));
+    // A token not taken is still there.
+    let mut cur = lists::Reader::<parso::syntax::SyntaxError>::new("x 5");
+    assert_eq!(cur.peek_item(), Some(lists::grammar::Prod::word));
+    assert!(cur.expect(lists::token::K_Num, "a number").is_err());
+    assert_eq!(cur.pos(), 0);
+    assert_eq!(by_hand::sum(&mut cur), Ok(0));
+    assert_eq!((cur.pos(), cur.is_done()), (2, Ok(false)));
+    assert_eq!(by_hand::sum(&mut cur), Ok(5));
+    assert_eq!((cur.pos(), cur.is_done()), (3, Ok(true)));
+}
+
+#[test]
+fn a_readers_errors_are_where_and_what() {
+    let said = |text: &str| by_hand::whole(text).unwrap_err().to_string();
+    assert_eq!(said("]"), "syntax error at byte 0: expected an item, found `]`");
+    assert_eq!(said(""), "syntax error at byte 0: expected an item, found end of input");
+    assert_eq!(said("[1 2"), "syntax error at byte 4: expected an item or ']', found end of input");
+    assert_eq!(said("1 2"), "syntax error at byte 2: more after the item");
+    // What the lexer refuses is its error, where it is, whoever asks.
+    for text in ["[1 ? 2]", "?", "[1 2] ?"] {
+        assert_eq!(by_hand::whole(text).unwrap_err(), lists::parse(text).unwrap_err(), "{text}");
+    }
+    // A skip is the grammar's verdict on what it passes over.
+    let skipped = |text: &str| {
+        let mut cur = lists::Reader::<parso::syntax::SyntaxError>::new(text);
+        by_hand::shallow(&mut cur).map_err(|e| e.to_string())
+    };
+    assert_eq!(skipped("[[1 [2] x] 3]"), Ok(3));
+    assert_eq!(skipped("[[1 [2 x] 3]").unwrap_err(), "syntax error at byte 12: expected an item or ']', found end of input");
+    assert_eq!(skipped("[[1 ? ] 3]").unwrap_err(), lists::parse("[[1 ? ] 3]").unwrap_err().to_string());
+    assert_eq!(skipped("7").unwrap_err(), "syntax error at byte 0: expected a list, found `7`");
+}
+
+/// The reader by hand takes exactly what the grammar takes: every text
+/// of up to five of these pieces.
+#[test]
+fn a_reader_by_hand_and_the_grammar_agree_on_what_is_in_the_language() {
+    let pieces = ["[", "]", "1", "x", " ", "?", "23"];
+    let mut texts = vec![String::new()];
+    for _ in 0..5 {
+        let longer: Vec<String> =
+            texts.iter().flat_map(|t| pieces.iter().map(move |p| format!("{t}{p}"))).collect();
+        texts.extend(longer);
+        texts.sort();
+        texts.dedup();
+    }
+    assert!(texts.len() > 10_000, "{}", texts.len());
+    let mut taken = 0;
+    for text in &texts {
+        let (by_hand, by_grammar) = (by_hand::whole(text), lists::parse(text));
+        assert_eq!(by_hand.is_ok(), by_grammar.is_ok(), "{text:?}: {by_hand:?} and {by_grammar:?}");
+        // And refuses it at the same byte, but where the text doesn't
+        // lex: `parse` lexes all of it before it reads any, and a reader
+        // stops at the first thing wrong, of either kind.
+        if let (Err(by_hand), Err(by_grammar)) = (&by_hand, &by_grammar) {
+            match lists::token::lex(text) {
+                Ok(_) => assert_eq!(by_hand.offset, by_grammar.offset, "{text:?}: {by_hand} and {by_grammar}"),
+                Err(_) => assert!(by_hand.offset <= by_grammar.offset, "{text:?}: {by_hand} and {by_grammar}"),
+            }
+        }
+        taken += usize::from(by_hand.is_ok());
+    }
+    assert!(taken > 100, "{taken}");
+}

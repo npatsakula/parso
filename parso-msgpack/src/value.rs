@@ -29,7 +29,7 @@ pub enum Value<'i> {
 /// Reads as deep as the lexer lets a document nest, which is 512.
 impl<'i> ReadMsgpack<'i> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.peek_value()? {
+        match cur.peek_value() {
             Some(Prod::str) => return <&str>::read(cur).map(Value::Str),
             Some(Prod::array) => {
                 let len = cur.begin_array()?;

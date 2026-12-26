@@ -624,6 +624,18 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                 #counted::Cursor::new(scanner(), input, #counted::CountedLexer::DEFAULT_MAX_DEPTH)
             }
 
+            /// This lexer with one token lexed ahead: what a reader
+            /// stands on.
+            #[allow(dead_code)]
+            pub type Ahead<'i> = #counted::Ahead<'i, Scanner>;
+
+            /// [`Ahead`] at the start of `input`.
+            #[allow(dead_code)]
+            #[inline]
+            pub fn ahead(input: &[u8]) -> Ahead<'_> {
+                #counted::Ahead::new(scanner(), input)
+            }
+
             /// Lexes the whole input.
             #[allow(dead_code)]
             pub fn lex(input: &[u8]) -> ::core::result::Result<Structural, #counted::CountedError> {

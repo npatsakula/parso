@@ -56,15 +56,32 @@ impl Kpc {
     }
     pub fn close(&self) { (self.thread)(0); (self.counting)(0); (self.force)(0); }
 }
-/// Instructions this process has retired and the cycles it took them, by the
-/// kernel's own account of it: no root. What else the machine is doing doesn't
-/// move the first, and moves the second far less than it moves a clock.
-pub fn retired() -> (u64, u64) {
+/// `rusage_info_v6` of `<sys/resource.h>`: what `libc` has, and after it the
+/// fields that say how much of the work was a performance core's.
+#[repr(C)]
+struct RusageV6 {
+    v4: libc::rusage_info_v4,
+    flags: u64,
+    user_ptime: u64,
+    system_ptime: u64,
+    pinstructions: u64,
+    pcycles: u64,
+    rest: [u64; 16],
+}
+
+/// What this process has retired, by the kernel's own account of it, no root:
+/// instructions, the cycles they took, and of each the part a performance core
+/// did. What else the machine is doing doesn't move the instructions. It moves
+/// the cycles by where the work is put: an efficiency core takes up to twice
+/// the cycles for the same instructions, and not by the same factor for every
+/// kind of code, so cycles are compared only between runs that were a
+/// performance core's throughout.
+pub fn retired() -> [u64; 4] {
     unsafe {
-        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
-        let got = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast());
+        let mut info: RusageV6 = std::mem::zeroed();
+        let got = libc::proc_pid_rusage(libc::getpid(), 6, (&raw mut info).cast());
         assert_eq!(got, 0, "proc_pid_rusage");
-        (info.ri_instructions, info.ri_cycles)
+        [info.v4.ri_instructions, info.v4.ri_cycles, info.pinstructions, info.pcycles]
     }
 }
 pub fn delta(a: [u64; 8], b: [u64; 8]) -> [u64; 8] { let mut o = [0; 8]; for i in 0..8 { o[i] = b[i].wrapping_sub(a[i]); } o }

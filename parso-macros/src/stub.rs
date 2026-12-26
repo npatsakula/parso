@@ -75,7 +75,7 @@ fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
 
 /// The module of a `lexer!` that was refused: the token enum, a kind and
 /// a marker a token, as the real one names them.
-pub(crate) fn lexer(input: TokenStream2) -> TokenStream2 {
+pub(crate) fn lexer(input: TokenStream2, runtime: Option<TokenStream2>) -> TokenStream2 {
     let Some((vis, name, body)) = head(input) else { return TokenStream2::new() };
     let mut variants = Vec::new();
     token_names(body, &mut variants);
@@ -86,6 +86,16 @@ pub(crate) fn lexer(input: TokenStream2) -> TokenStream2 {
     let kinds = variants.iter().map(|v| Ident::new(&format!("K_{v}"), v.span()));
     let spellings = variants.iter().map(|v| Ident::new(&format!("S_{v}"), v.span()));
     let markers = variants.iter().map(|v| Ident::new(&format!("__token_{v}"), v.span()));
+    // What a grammar's `reader` stands on, so that it has no error of
+    // its own to add to the lexer's.
+    let ahead = runtime.map(|runtime| {
+        quote! {
+            pub type Ahead<'i> = #runtime::read::Refused<'i, Text>;
+            pub fn ahead(input: &Text) -> Ahead<'_> {
+                #runtime::read::Refused::new(input)
+            }
+        }
+    });
     quote! {
         #[allow(non_camel_case_types, non_upper_case_globals, non_snake_case, dead_code, missing_docs)]
         #vis mod #module {
@@ -95,6 +105,7 @@ pub(crate) fn lexer(input: TokenStream2) -> TokenStream2 {
             #(#[doc(hidden)] pub struct #markers;)*
             #(#[doc(hidden)] pub const #spellings: &str = "";)*
             pub type Text = str;
+            #ahead
         }
     }
 }
@@ -229,7 +240,7 @@ mod tests {
     /// nothing after its bar, in a lexer with modes.
     #[test]
     fn a_broken_lexer_keeps_its_tokens() {
-        let s = flat(lexer(quote! {
+        let s = flat(lexer_of(quote! {
             #[plan(scan = "table")]
             pub(crate) Words {
                 ws = [' '];
@@ -249,12 +260,19 @@ mod tests {
         }
         assert!(s.contains("pub struct __token_Num ;") && s.contains("pub const S_Open : & str"), "{s}");
         assert!(!s.contains("ws ,") && !s.contains("K_ws") && !s.contains("inner ,"), "{s}");
+        // And what a grammar's `reader` stands on, with no tokens in it.
+        assert!(s.contains("pub type Ahead < 'i > = :: parso :: read :: Refused < 'i , Text > ;"), "{s}");
+        assert!(s.contains("pub fn ahead (input : & Text) -> Ahead < '_ >"), "{s}");
+    }
+
+    fn lexer_of(input: TokenStream2) -> TokenStream2 {
+        lexer(input, Some(quote! { ::parso }))
     }
 
     /// A byte lexer's names, its end token among them, and not `bytes`.
     #[test]
     fn a_broken_byte_lexer_keeps_its_tokens_and_its_end() {
-        let s = flat(lexer(quote! {
+        let s = flat(lexer_of(quote! {
             pub bytes Frames {
                 Nil = 0xC0;
                 List = [0x90..=0x9F] items(tag & ) | ;
@@ -290,7 +308,7 @@ mod tests {
     #[test]
     fn tokens_with_no_head_give_no_stub() {
         for ts in [quote! {}, quote! { pub }, quote! { 1 + 2 }, quote! { Name }] {
-            assert!(lexer(ts.clone()).is_empty() && grammar(ts).is_empty());
+            assert!(lexer(ts.clone(), None).is_empty() && grammar(ts).is_empty());
         }
         assert!(derive(Derive::ReadJson, quote! { not a type }).is_empty());
     }

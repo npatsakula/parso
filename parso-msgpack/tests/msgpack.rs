@@ -326,7 +326,7 @@ fn the_traps() {
     assert_eq!(read::<BTreeMap<u8, u8>>(&[0xde, 0, 1, 1, 2]).unwrap(), BTreeMap::from([(1, 2)]));
     // More after the value, and nothing where one is wanted.
     assert_eq!(refusal::<u8>(&[0x01, 0x02]), "syntax error at byte 1: trailing bytes after the value");
-    assert_eq!(refusal::<u8>(&[]), "syntax error at byte 0: expected a value, found end of input");
+    assert_eq!(refusal::<u8>(&[]), "syntax error at byte 0: expected an integer, found end of input");
     // The reserved byte.
     assert!(refusal::<Value<'_>>(&[0xc1]).starts_with("syntax error at byte 0: expected "));
     // A tuple is an array of its length, no shorter and no longer.

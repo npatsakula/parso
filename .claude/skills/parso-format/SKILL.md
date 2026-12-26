@@ -8,7 +8,8 @@ description: Implement a format facade (XML, MessagePack, …) on the parso engi
 References: `parso-xml` is the canonical text facade (`grammar.rs` for
 the tokens and rules, `events.rs` for the event walk, `dom.rs`) and
 `parso-msgpack` the canonical binary one (`grammar.rs` one `parser!`,
-`reader.rs` a cursor one token ahead, `read.rs`/`write.rs` the traits);
+`reader.rs` the format's words over the reader `parser!` emits,
+`read.rs`/`write.rs` the traits);
 read the nearer one first. `parso-json` for the structured `Error` and
 the derives' shared model (`parso-macros/src/derive_model.rs`).
 
@@ -281,9 +282,16 @@ opens a frame and a zero-length `end` token closes it, so the grammar is
 an ordinary one (`Array value* End`) and `skip`, `choose`, the tree and
 `parse` come for free. Never send a length to a walker written by hand.
 What the checks want in place of a separator is a prefix code: no
-header may be the start of another. A reader goes by kinds and
-productions (`choose_value`), keeps every tag byte in `grammar.rs`
-beside `put`, and is held to `rmp-serde`/`rmpv` both ways. The derives
+header may be the start of another. **Don't write a cursor**: with
+`choose value; skip value;` the `parser!` module has `Reader<'i, E>`
+(docs/reader.md), `next_value`, `peek_value`, `skip_value`, the errors
+in the grammar's `label`s, and a format's reader is an inherent `impl`
+on `Reader<'i, Error>` with its own words; give every token a `label`
+and the format's error a `From<SyntaxError>`. A typed read takes a
+container's count with `open()` and reads that many items, no end
+token. Never mark the lexer's `advance` inline: a recognizer calls it
+in hundreds of places. Every tag byte stays in `grammar.rs` beside
+`put`, and the readers are held to `rmp-serde`/`rmpv` both ways. The derives
 share `#[field]`, `#[alias]`, `#[default]`, `#[rename_all]` with JSON's.
 The next length-prefixed format (CBOR) should be a grammar and a crate,
 not a mechanism; byte-extent frames (BSON, protobuf) and indefinite

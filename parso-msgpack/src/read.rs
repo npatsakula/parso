@@ -204,8 +204,8 @@ impl<'i> ReadMsgpack<'i> for &'i [u8] {
 impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Option<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        if cur.peek_value()? == Some(Prod::nil) {
-            cur.next()?;
+        if cur.peek_value() == Some(Prod::nil) {
+            cur.next("nil")?;
             return Ok(None);
         }
         T::read(cur).map(Some)

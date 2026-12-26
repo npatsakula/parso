@@ -35,6 +35,9 @@ pub(crate) struct Lowered {
     pub grammar: TokenStream2,
     /// `bytes` before the name: the lexer half is a byte lexer.
     pub bytes: bool,
+    /// The grammar half has `reader;`, which a grammar with a literal
+    /// token in it gets.
+    pub reader: bool,
 }
 
 /// A piece of text a rule names as itself.
@@ -49,7 +52,7 @@ struct Lit {
     ch: char,
 }
 
-const GRAMMAR_WORDS: [&str; 8] = ["start", "rule", "label", "skip", "choose", "steps", "ast", "terminal"];
+const GRAMMAR_WORDS: [&str; 9] = ["start", "rule", "label", "skip", "choose", "steps", "ast", "reader", "terminal"];
 
 pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     let tokens: Vec<TokenTree> = input.into_iter().collect();
@@ -98,7 +101,8 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
                 return Err(syn::Error::new(kw.span(), format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
             }
             Some(TokenTree::Ident(kw)) if kw == "rule" => rules.push(s),
-            Some(TokenTree::Ident(kw)) if kw == "ast" => {}
+            // Both are always on, and may be written.
+            Some(TokenTree::Ident(kw)) if kw == "ast" || kw == "reader" => {}
             Some(TokenTree::Ident(kw)) if GRAMMAR_WORDS.iter().any(|w| kw == w) => grammar.push(s),
             // A byte lexer's `end Name;`: a token of no bytes, exact.
             Some(TokenTree::Ident(kw)) if bytes && kw == "end" => {
@@ -150,16 +154,38 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
         let (token, text) = (&l.token, &l.text);
         quote! { #token = #text; }
     });
+    // `label Name = "words";` for a token that is one literal: the
+    // words are its terminal's, which `grammar!` knows by a character.
+    let mut said: Vec<(String, TokenTree)> = Vec::new();
+    grammar.retain(|s| match s.as_slice() {
+        [TokenTree::Ident(kw), TokenTree::Ident(token), TokenTree::Punct(_), words, TokenTree::Punct(_)]
+            if kw == "label" && lits.iter().any(|l| l.token == *token) =>
+        {
+            said.push((token.to_string(), words.clone()));
+            false
+        }
+        _ => true,
+    });
     let terminals = lits.iter().map(|l| {
         let (ch, token) = (l.ch, &l.token);
-        // An error names a terminal by its text, in quotes as it is
-        // written, or a byte lexer's by its token's name.
-        let words = if bytes { l.text.clone() } else { format!("'{}'", l.text) };
+        // An error names a terminal by the words a `label` gives its
+        // token, or else by its text, in quotes as it is written, or a
+        // byte lexer's by its token's name.
+        let words = match said.iter().find(|(named, _)| l.token == named) {
+            Some((_, words)) => quote! { #words },
+            None => {
+                let words = if bytes { l.text.clone() } else { format!("'{}'", l.text) };
+                quote! { #words }
+            }
+        };
         quote! { terminal #ch = #token; label #ch = #words; }
     });
     let lexer_statements = lexer.into_iter().map(|s| s.into_iter().collect::<TokenStream2>());
     let grammar_statements = grammar.into_iter().map(|s| s.into_iter().collect::<TokenStream2>());
     let (token_enum, grammar_name) = (Ident::new("Token", name.span()), Ident::new("grammar", name.span()));
+    // A reader goes by the lexer's kinds, which a grammar is tied to by
+    // its literal tokens; one with none has no tree either, and says so.
+    let reader = (!lits.is_empty()).then(|| quote! { reader; });
     Ok(Lowered {
         vis,
         name: name.clone(),
@@ -171,10 +197,12 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
             quote! { pub #token_enum { #(#made)* #(#lexer_statements)* } }
         },
         bytes,
+        reader: reader.is_some(),
         grammar: quote! {
             #grammar_name {
                 tokens token;
                 ast;
+                #reader
                 #(#terminals)*
                 #(#grammar_statements)*
                 #(#rules)*
@@ -294,12 +322,25 @@ fn punct_name(c: char) -> String {
 }
 
 /// The module both halves go in, with the tree and `parse` at its top.
-pub(crate) fn wrap(vis: &TokenStream2, name: &Ident, lexer: TokenStream2, grammar: TokenStream2, whole: bool) -> TokenStream2 {
+pub(crate) fn wrap(
+    vis: &TokenStream2,
+    name: &Ident,
+    lexer: TokenStream2,
+    grammar: TokenStream2,
+    whole: bool,
+    reader: bool,
+) -> TokenStream2 {
     let module = Ident::new(&name.to_string(), name.span());
     let uses = if whole {
+        let reader = reader.then(|| quote_spanned! { name.span() =>
+            #[doc(inline)]
+            #[allow(unused_imports)]
+            pub use self::grammar::Reader;
+        });
         quote_spanned! { name.span() =>
             #[doc(inline)]
             pub use self::grammar::ast::*;
+            #reader
         }
     } else {
         TokenStream2::new()
@@ -377,7 +418,7 @@ mod tests {
         assert!(lexer.starts_with("pub Token { Plus = \"+\" ; LParen = \"(\" ; Comma = \",\" ; RParen = \")\" ; True = \"true\" ; False = \"false\" ; MinusGt = \"->\" ; ws = [' '] ; Num ="), "{lexer}");
         assert_eq!(lexer.matches("Minus =").count(), 1, "{lexer}");
         let grammar = flat(&l.grammar);
-        assert!(grammar.starts_with("grammar { tokens token ; ast ; terminal '+' = Plus ; label '+' = \"'+'\" ; terminal '-' = Minus ;"), "{grammar}");
+        assert!(grammar.starts_with("grammar { tokens token ; ast ; reader ; terminal '+' = Plus ; label '+' = \"'+'\" ; terminal '-' = Minus ;"), "{grammar}");
         // A piece of text longer than a character gets a private one, and
         // an error still calls it by its text.
         assert!(grammar.contains("terminal '\\u{e005}' = True ; label '\\u{e005}' = \"'true'\" ;"), "{grammar}");
