@@ -182,7 +182,7 @@ impl<'e> ElementHead<'e> {
     pub fn only(&self, names: &[&str]) -> Result<(), Error> {
         for a in self.attrs {
             if !names.contains(&&*a.name) && a.name != "xmlns" && !a.name.starts_with("xmlns:") {
-                let kind = crate::ErrorKind::Unknown { what: "attribute", name: a.name.to_string(), nearest: None };
+                let kind = crate::ErrorKind::Unknown { what: "attribute", name: a.name.to_string(), nearest: None, of: None };
                 let at = self.offset_of(a);
                 return Err(Error::new(kind).with_span(at..at + a.name.len()));
             }

@@ -133,7 +133,7 @@ pub mod __private {
     /// An identifier no variant of a choice by one has.
     #[cold]
     pub fn unknown_oid(at: usize, oid: &Oid<'_>) -> Error {
-        Error::at(at, ErrorKind::Unknown { what: "object identifier", name: oid.to_string(), nearest: None })
+        Error::at(at, ErrorKind::Unknown { what: "object identifier", name: oid.to_string(), nearest: None, of: None })
     }
 }
 

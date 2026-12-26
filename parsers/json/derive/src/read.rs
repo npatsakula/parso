@@ -108,6 +108,13 @@ fn field_read(life: &syn::Lifetime, f: &Field) -> TokenStream2 {
 /// `from` or `try_from`, where it says one: an expression of the type
 /// (of what an `Option` holds).
 fn custom_read(life: &syn::Lifetime, f: &Field) -> Option<TokenStream2> {
+    let validated = model::validated_read(f, &quote! { #KRATE }, |ty| {
+        let read = val_expr(life, ty);
+        quote! { (|| -> ::core::result::Result<_, #KRATE::Error> { ::core::result::Result::Ok(#read) })() }
+    });
+    if let Some(read) = validated {
+        return Some(quote! { #read? });
+    }
     Some(match (&f.with, &f.from) {
         (Some(with), _) => quote! { #with::read(cur)? },
         (None, Some((from, false))) => {
@@ -339,6 +346,7 @@ fn plain_fallback(decoded_arms: &[TokenStream2], skip_keys: &[String], deny_unkn
                 what: "field",
                 name: ::std::string::String::from(raw),
                 nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
+                of: None,
             }));
         } else {
             cur.skip_value()?;
@@ -361,6 +369,7 @@ fn plain_fallback(decoded_arms: &[TokenStream2], skip_keys: &[String], deny_unkn
                             what: "field",
                             nearest: #KRATE::__private::nearest(&key, &[#( #field_names ),*]).map(::std::borrow::Cow::Borrowed),
                             name: key,
+                            of: None,
                         }));
                     }
                     cur.skip_value()?;
@@ -639,6 +648,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
             },
         }
     };
+    let body = model::read_validated(c, body, &quote! { #KRATE::Error }, &quote! { cur.byte_pos() }, &quote! { __at as usize..cur.byte_pos() as usize });
     Ok(quote! {
         const _: () = {
             #header #read_trait for #name #ty_generics #where_clause {
@@ -911,11 +921,7 @@ fn tagged_fields_impl(
             }
         }
         None => quote! {
-            _ => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
-                what: "variant",
-                nearest: #KRATE::__private::nearest(&__name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
-                name: __name,
-            })),
+            _ => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::unknown_variant(&__name, ::core::stringify!(#name), &[#( #variant_names ),*]))),
         },
     };
     quote! {
@@ -1446,11 +1452,7 @@ fn enum_body(
                     _ => {
                         #string_other
                         return ::core::result::Result::Err(
-                            cur.err_span(t, #KRATE::ErrorKind::Unknown {
-                                what: "variant",
-                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
-                                name: name,
-                            }),
+                            cur.err_span(t, #KRATE::ErrorKind::unknown_variant(&name, ::core::stringify!(#name), &[#( #variant_names ),*])),
                         );
                     }
                 }
@@ -1535,11 +1537,7 @@ fn enum_body(
                     _ => {
                         #object_unknown
                         return ::core::result::Result::Err(
-                            cur.err_span(k, #KRATE::ErrorKind::Unknown {
-                                what: "variant",
-                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
-                                name: name,
-                            }),
+                            cur.err_span(k, #KRATE::ErrorKind::unknown_variant(&name, ::core::stringify!(#name), &[#( #variant_names ),*])),
                         );
                     }
                 }
@@ -1604,6 +1602,7 @@ fn index_tag(vars: &[Var]) -> Option<TokenStream2> {
                 what: "variant",
                 nearest: ::core::option::Option::None,
                 name: ::std::format!("{__n} (of {})", [#( #names ),*].join(", ")),
+                of: None,
             })),
         },
     };
@@ -1663,11 +1662,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
             quote! { _ => { cur.rewind(__mark); cur.skip_value()?; return ::core::result::Result::Ok(#value); } }
         }
         None => quote! {
-            _ => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
-                what: "variant",
-                nearest: #KRATE::__private::nearest(&__name, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
-                name: __name,
-            })),
+            _ => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::unknown_variant(&__name, ::core::stringify!(#name), &[#( #variant_names ),*]))),
         },
     };
     let tag_value = match index_tag(vars) {
@@ -1680,6 +1675,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
                 what: "field",
                 nearest: ::core::option::Option::None,
                 name: __key,
+                of: None,
             }))
         },
         false => quote! { cur.skip_value()? },
@@ -1786,11 +1782,7 @@ fn tagged_body(
         }
         None => quote! {
             return ::core::result::Result::Err(
-                cur.err_span(v, #KRATE::ErrorKind::Unknown {
-                    what: "variant",
-                    nearest: #KRATE::__private::nearest(&__vname, &[#( #variant_names ),*]).map(::std::borrow::Cow::Borrowed),
-                    name: __vname,
-                }),
+                cur.err_span(v, #KRATE::ErrorKind::unknown_variant(&__vname, ::core::stringify!(#name), &[#( #variant_names ),*])),
             );
         },
     };
@@ -1954,6 +1946,7 @@ fn tagged_body(
                         what: "variant",
                         nearest: ::core::option::Option::None,
                         name: __name,
+                        of: None,
                     }),
                 );
             }

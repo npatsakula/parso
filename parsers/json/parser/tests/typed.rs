@@ -429,8 +429,9 @@ fn enum_traps_are_rejected_with_reasons() {
         // struct payload kind
         (r#"{"Rect":[]}"#, "expected '{'"),
         // unknown variants, both forms
-        (r#""Nope""#, "unknown variant `Nope`"),
-        (r#"{"Nope":1}"#, "unknown variant `Nope`"),
+        (r#""Nope""#, "unknown variant `Nope` of `Shape`, expected `Circle`, `Rect`, `Unit` or `Pair`"),
+        (r#"{"Nope":1}"#, "unknown variant `Nope` of `Shape`, expected `Circle`, `Rect`, `Unit` or `Pair`"),
+        (r#""Rct""#, "unknown variant `Rct` of `Shape`, perhaps `Rect`"),
         // struct-variant body traps ride the shared walk
         (r#"{"Rect":{"w":1}}"#, "missing field `h`"),
         (r#"{"Rect":{"w":1,"w":2,"h":3}}"#, "field `w` given twice"),
@@ -451,7 +452,8 @@ fn enum_traps_are_rejected_with_reasons() {
         let theirs = json.parse::<Shape>(doc);
         let in_house_only = matches!(
             *want,
-            "unknown variant `Nope`"
+            "unknown variant `Nope` of `Shape`, expected `Circle`, `Rect`, `Unit` or `Pair`"
+                | "unknown variant `Rct` of `Shape`, perhaps `Rect`"
                 | "expected an array of 2 for variant `Pair`, found one of 0"
                 | "expected an array of 2 for variant `Pair`, found one of 1"
                 | "expected ']'"

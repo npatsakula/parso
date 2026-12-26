@@ -197,6 +197,7 @@ fn expand_struct(name: &Ident, fields: &[model::Field], deny: bool, ns: &Option<
                         what: "element",
                         name: ::std::string::ToString::to_string(&name),
                         nearest: ::core::option::Option::None,
+                        of: None,
                     }));
                 }
             },

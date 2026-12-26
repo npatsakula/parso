@@ -97,7 +97,7 @@ fn fields_absent_unknown_and_twice() {
 #[test]
 fn variants_by_their_names() {
     assert_eq!(read::<Shape>(b"\xa5Empty").unwrap(), Shape::Empty);
-    assert_eq!(refusal::<Shape>(b"\xa4Oval"), "unknown variant `Oval` at byte 0");
+    assert_eq!(refusal::<Shape>(b"\xa4Oval"), "unknown variant `Oval` of `Shape`, expected `Empty`, `Dot` or `Line` at byte 0");
     assert_eq!(
         refusal::<Shape>(b"\xa3Dot"),
         "expected a map of `Shape::Dot`'s name to its value, found its name alone at byte 0"
@@ -110,7 +110,7 @@ fn variants_by_their_names() {
         refusal::<Shape>(b"\x82\xa5Empty\xc0\xa5Empty\xc0"),
         "expected a map of one pair, a variant, found one of 2 at byte 0"
     );
-    assert_eq!(refusal::<Shape>(&[0x01]), "unknown variant `1` at byte 0");
+    assert_eq!(refusal::<Shape>(&[0x01]), "unknown variant `1` of `Shape`, expected `Empty`, `Dot` or `Line` at byte 0");
     // A tuple variant is an array of its length.
     let line = write(&Shape::Line(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })).unwrap();
     assert_eq!(line, b"\x81\xa4Line\x92\x82\xa1x\x01\xa1y\x02\x82\xa1x\x03\xa1y\x04");

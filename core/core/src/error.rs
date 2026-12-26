@@ -51,8 +51,9 @@ pub enum ErrorKind {
     /// A field a struct must have is absent.
     Missing { field: Cow<'static, str> },
     /// A `what` (field, variant, element, ...) of a `name` the type has
-    /// none of, `nearest` the one it may have meant.
-    Unknown { what: &'static str, name: String, nearest: Option<Cow<'static, str>> },
+    /// none of, `nearest` the one it may have meant; of a variant, `of`
+    /// the enum and the names of its variants.
+    Unknown { what: &'static str, name: String, nearest: Option<Cow<'static, str>>, of: Option<(&'static str, &'static [&'static str])> },
     /// A `what` of `name` given twice, `first` where the first one is
     /// when the reader knows.
     Duplicate { what: &'static str, name: String, first: Option<Range<usize>> },
@@ -345,14 +346,21 @@ impl Error {
     /// A `what` of a `name` the type has none of: `unknown field `x``.
     #[cold]
     pub fn unknown(offset: usize, what: &'static str, name: impl fmt::Display) -> Error {
-        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: None })
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: None, of: None })
     }
 
     /// As [`unknown`](Self::unknown), with the name of `among` nearest
     /// to `name`, if one is near enough to be what was meant.
     #[cold]
     pub fn unknown_among(offset: usize, what: &'static str, name: &str, among: &[&'static str]) -> Error {
-        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: nearest(name, among).map(Cow::Borrowed) })
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: nearest(name, among).map(Cow::Borrowed), of: None })
+    }
+
+    /// A variant of `name` the enum `of` has none of, `among` its
+    /// variants': said with the one nearest, or else with every one.
+    #[cold]
+    pub fn unknown_variant(offset: usize, name: &str, of: &'static str, among: &'static [&'static str]) -> Error {
+        Error::at(offset, ErrorKind::unknown_variant(name, of, among))
     }
 
     /// As [`unknown_among`](Self::unknown_among), among names made
@@ -361,7 +369,7 @@ impl Error {
     pub fn unknown_near(offset: usize, what: &'static str, name: &str, among: &[String]) -> Error {
         let among: Vec<&str> = among.iter().map(String::as_str).collect();
         let near = nearest(name, &among).map(|n| Cow::Owned(n.to_owned()));
-        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: near })
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: near, of: None })
     }
 
     /// A `what` of `name` given a second time at `offset`.
@@ -581,8 +589,14 @@ impl Error {
             ErrorKind::Type { expected, found } => format!("expected {expected}, found {found}"),
             ErrorKind::Range { value, target } => format!("{value} does not fit {target}"),
             ErrorKind::Missing { field } => format!("missing field `{field}`"),
-            ErrorKind::Unknown { what, name, nearest: Some(near) } => format!("unknown {what} `{name}`, perhaps `{near}`"),
-            ErrorKind::Unknown { what, name, nearest: None } => format!("unknown {what} `{name}`"),
+            ErrorKind::Unknown { what, name, nearest, of } => {
+                let of_enum = of.filter(|(e, _)| !e.is_empty()).map(|(e, _)| format!(" of `{e}`")).unwrap_or_default();
+                match (nearest, of) {
+                    (Some(near), _) => format!("unknown {what} `{name}`{of_enum}, perhaps `{near}`"),
+                    (None, Some((_, among @ [_, ..]))) => format!("unknown {what} `{name}`{of_enum}, expected {}", listed(among)),
+                    (None, _) => format!("unknown {what} `{name}`{of_enum}"),
+                }
+            }
             ErrorKind::Duplicate { what, name, .. } => format!("{what} `{name}` given twice"),
             ErrorKind::Limit { what, limit } => format!("{what} past the limit of {limit}"),
             ErrorKind::Io { message, .. } => message.clone(),
@@ -601,6 +615,25 @@ impl Error {
     /// in ASCII, without colour.
     pub fn render(&self, src: &[u8]) -> String {
         crate::diagnostic::render_bytes(self, src, "input", &crate::diagnostic::Config::ascii())
+    }
+}
+
+impl ErrorKind {
+    /// [`Error::unknown_variant`]'s kind, without a place.
+    pub fn unknown_variant(name: &str, of: &'static str, among: &'static [&'static str]) -> ErrorKind {
+        ErrorKind::Unknown { what: "variant", name: name.to_string(), nearest: nearest(name, among).map(Cow::Borrowed), of: Some((of, among)) }
+    }
+}
+
+/// Names as a list says them: `` `a`, `b` or `c` ``, the first eight of
+/// more and how many are left.
+fn listed(names: &[&str]) -> String {
+    let shown: Vec<String> = names.iter().take(8).map(|n| format!("`{n}`")).collect();
+    match (names.len(), &shown[..]) {
+        (n, _) if n > 8 => format!("{}, or one of {} more", shown.join(", "), n - 8),
+        (_, [one]) => one.clone(),
+        (_, [rest @ .., last]) => format!("{} or {last}", rest.join(", ")),
+        _ => String::new(),
     }
 }
 
@@ -771,12 +804,12 @@ mod with_serde {
 
         #[cold]
         fn unknown_variant(variant: &str, expected: &'static [&'static str]) -> Self {
-            Error::new(ErrorKind::Unknown { what: "variant", name: variant.to_string(), nearest: nearest(variant, expected).map(Cow::Borrowed) })
+            Error::new(ErrorKind::Unknown { what: "variant", name: variant.to_string(), nearest: nearest(variant, expected).map(Cow::Borrowed), of: Some(("", expected)) })
         }
 
         #[cold]
         fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
-            Error::new(ErrorKind::Unknown { what: "field", name: field.to_string(), nearest: nearest(field, expected).map(Cow::Borrowed) })
+            Error::new(ErrorKind::Unknown { what: "field", name: field.to_string(), nearest: nearest(field, expected).map(Cow::Borrowed), of: None })
         }
 
         #[cold]
@@ -872,7 +905,9 @@ mod tests {
         assert_eq!(said(Error::range(5, 300, "u8")), "300 does not fit u8 at byte 5");
         assert_eq!(said(Error::unknown(1, "field", "hots")), "unknown field `hots` at byte 1");
         assert_eq!(said(Error::unknown_among(1, "field", "hots", &["host", "port"])), "unknown field `hots`, perhaps `host` at byte 1");
-        assert_eq!(Error::unknown_among(1, "field", "zzzz", &["host", "port"]).kind(), &ErrorKind::Unknown { what: "field", name: "zzzz".into(), nearest: None });
+        assert_eq!(Error::unknown_among(1, "field", "zzzz", &["host", "port"]).kind(), &ErrorKind::Unknown { what: "field", name: "zzzz".into(), nearest: None, of: None });
+        assert_eq!(said(Error::unknown_variant(0, "quic", "Listener", &["unix", "tcp", "stop"])), "unknown variant `quic` of `Listener`, expected `unix`, `tcp` or `stop` at byte 0");
+        assert_eq!(said(Error::unknown_variant(0, "tpc", "Listener", &["unix", "tcp"])), "unknown variant `tpc` of `Listener`, perhaps `tcp` at byte 0");
         assert_eq!(said(Error::duplicate(9, "key", "id")), "key `id` given twice at byte 9");
         assert_eq!(said(Error::limit(4, "nesting", 128)), "nesting past the limit of 128 at byte 4");
         assert_eq!(said(Error::eof(4, Expected::More { count: 1, unit: "byte", of: "this token's length" })), "the input ends 1 byte short of this token's length at byte 4");

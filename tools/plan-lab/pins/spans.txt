@@ -27,7 +27,7 @@ refuse_derive_keys.rs:71:5-71:6 a struct written as an array has no keys to `fla
 refuse_derive_keys.rs:84:5-84:11 this field has no number where another field says its own: say every field's, `key = n`, or none
 refuse_derive_keys.rs:90:13-90:18 `bytes` is not read from JSON, which has no byte string: `bytes` is for MessagePack, CBOR and BSON
 refuse_derive_keys.rs:97:5-97:6 in JSON a variant's `index` is the value of its `tag`: it is of an enum with `tag = "…"`
-refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_read, skip_write, skip_if, keep_none, required, with, flatten, prefix, key, rest, bytes
+refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_read, skip_write, skip_if, keep_none, required, with, validate, flatten, prefix, key, rest, bytes
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:25:8-25:27 TOML has no null to tell `Some(None)` from a field left out
 refuse_derive_shared.rs:31:13-31:21 a `None` written as null (`keep_none`, `required`) is read back as `Some(None)` of an `Option<Option<_>>`

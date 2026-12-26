@@ -205,6 +205,8 @@ pub struct Field {
     pub from: Option<(syn::Type, bool)>,
     /// Written as another type, `Into` of a clone.
     pub into: Option<syn::Type>,
+    /// Checked once read, `path(&value)`, an `Err` refusing it at its span.
+    pub validate: Option<syn::Path>,
     /// A byte string, where the format has them.
     pub bytes: bool,
     pub ty: syn::Type,
@@ -386,6 +388,8 @@ pub struct Container {
     pub from: Option<syn::Type>,
     pub try_from: Option<syn::Type>,
     pub into: Option<syn::Type>,
+    /// Checked once read, `path(&value)`, an `Err` refusing it at its span.
+    pub validate: Option<syn::Path>,
     /// `bound = "…"`: the bounds the impl has, in place of the derive's.
     pub bound: Option<Vec<syn::WherePredicate>>,
     pub tagging: Tagging,
@@ -526,6 +530,7 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("keep_none", &[Place::Field], Kind::Flag),
     ("required", &[Place::Field], Kind::Flag),
     ("with", &[Place::Field], Kind::Path),
+    ("validate", &[Place::Container, Place::Field], Kind::Path),
     ("flatten", &[Place::Field], Kind::Flag),
     ("prefix", &[Place::Field], Kind::Str),
     ("key", &[Place::Field], Kind::Int),
@@ -891,6 +896,7 @@ fn parse_field(
         with: None,
         from: None,
         into: None,
+        validate: None,
         bytes: false,
         ty: f.ty.clone(),
         inner_ty: inside(&f.ty, "Option").cloned(),
@@ -972,6 +978,11 @@ fn parse_field(
                     field.into = Some(t);
                 }
             }
+            "validate" => {
+                if let Value::Path(p) = s.value {
+                    field.validate = Some(p);
+                }
+            }
             "flatten" => flatten = true,
             "prefix" => prefix = Some((str_of(&s.value), s.span)),
             "key" => {
@@ -1001,6 +1012,9 @@ fn parse_field(
         && !flatten
     {
         return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
+    }
+    if field.validate.is_some() && (field.with.is_some() || field.bytes || flatten || rest || skip) {
+        return Err(syn::Error::new_spanned(&field.ty, "`validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so"));
     }
     if field.with.is_some() && (field.from.is_some() || field.into.is_some()) {
         return Err(syn::Error::new_spanned(&field.ty, "a field is read and written by its `with` module, or `from` and `into` another type, not both"));
@@ -1130,6 +1144,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         from: None,
         try_from: None,
         into: None,
+        validate: None,
         bound: None,
         tagging: Tagging::External,
         array: None,
@@ -1155,6 +1170,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             "from" => c.from = if let Value::Type(t) = s.value { Some(t) } else { None },
             "try_from" => c.try_from = if let Value::Type(t) = s.value { Some(t) } else { None },
             "into" => c.into = if let Value::Type(t) = s.value { Some(t) } else { None },
+            "validate" => c.validate = if let Value::Path(p) = s.value { Some(p) } else { None },
             "bound" => {
                 let lit = str_lit(&s.value);
                 let preds = syn::punctuated::Punctuated::<syn::WherePredicate, Token![,]>::parse_terminated
@@ -1452,6 +1468,46 @@ pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, 
         let __at = #at;
         let __v = <#from as #read_trait>::read(cur)?;
         ::core::convert::TryFrom::try_from(__v).map_err(|e| #error::custom(e).with_span(#span))
+    })
+}
+
+/// The body of a `Read` impl's `read`, `body`, its value checked by the
+/// container's `validate` where it says one: `at` and `span` as
+/// [`read_via`]'s.
+pub fn read_validated(c: &Container, body: TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> TokenStream2 {
+    let Some(check) = &c.validate else { return body };
+    quote! {
+        let __at = #at;
+        let __v: Self = (|| -> ::core::result::Result<Self, #error> { #body })()?;
+        #check(&__v).map_err(|e| #error::custom(e).with_span(#span))?;
+        ::core::result::Result::Ok(__v)
+    }
+}
+
+/// A field's value read by its `validate`, where it says one: read as
+/// `Spanned` of its type, or of the type it is `from` or `try_from`,
+/// converted, checked, a refusal said at its span. `read` makes the
+/// read of a type, a `Result`; the expression is a `Result` of the
+/// field's type, of what an `Option` holds.
+pub fn validated_read(f: &Field, krate: &TokenStream2, read: impl Fn(&syn::Type) -> TokenStream2) -> Option<TokenStream2> {
+    let check = f.validate.as_ref()?;
+    let held = f.inner_ty.as_ref().unwrap_or(&f.ty);
+    let (read_ty, make) = match &f.from {
+        None => (held.clone(), quote! { __s.value }),
+        Some((from, false)) => (from.clone(), quote! { ::core::convert::From::from(__s.value) }),
+        Some((from, true)) => (
+            from.clone(),
+            quote! { ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__span.clone()))? },
+        ),
+    };
+    let read = read(&syn::parse_quote! { #krate::Spanned<#read_ty> });
+    Some(quote! {
+        #read.and_then(|__s| {
+            let __span = __s.span;
+            let __v: #held = #make;
+            #check(&__v).map_err(|e| #krate::Error::custom(e).with_span(__span))?;
+            ::core::result::Result::Ok(__v)
+        })
     })
 }
 

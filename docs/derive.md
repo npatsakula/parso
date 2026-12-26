@@ -51,6 +51,7 @@ the key, with the nearest valid key suggested.
 | `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's; of an `Option`, `None` where none of them is there; a map takes the keys left |
 | `rest` | field | keeps the pairs no field took, and writes them back |
 | `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None` |
+| `validate = path` | struct, enum, field | once read, `path(&value)` checks it, and its `Err(e)` refuses it at its span, under its path (``at `listeners[1].port`: …``); of a field `from` or `try_from` another type, the converted value; of an `Option`, what it holds |
 | `key = n` | field | an integer key; in protobuf, the field number |
 | `bytes` | field | written as a byte string, not an array of numbers (MessagePack, CBOR, BSON) |
 | `deny_unknown` | struct | an unknown key is an error naming the nearest field |
@@ -202,6 +203,9 @@ the name, to its content. These attributes change that:
   payload is another derived type, it refuses unless the enum says
   `allow_undecided`.
 - `other` on a unit variant: any name no variant has reads as it.
+  Without one, such a name is an error that names the enum and the
+  variant nearest, or else every variant: ``unknown variant `Nope` of
+  `Shape`, expected `Circle`, `Rect` or `Unit` ``.
 
 ```rust
 use parso::json::{ReadJson, WriteJson};
@@ -419,8 +423,7 @@ tags, missing against null, and errors at a path (``at
   (an enum by its discriminant), `expecting`, `crate`, a name given as a
   constant or macro (`name = ID`), a variant's `untagged`,
   `rename_all(serialize = …, deserialize = …)` and separate read and
-  write bounds, and `validate`'s checks (a `try_from` type does that
-  work). serde's `skip_serializing` and `skip_deserializing` are
+  write bounds. serde's `skip_serializing` and `skip_deserializing` are
   `skip_write` and `skip_read` here.
 - **Types:** a `Box<[T]>`, `Rc<[T]>` or `Arc<[T]>` of other than
   bytes is not written in MessagePack and CBOR; a `u128` past 64 bits

@@ -165,6 +165,9 @@ impl Gen<'_> {
     /// says one: a `Result`.
     fn read_custom(&self, f: &Field) -> Option<TokenStream2> {
         let krate = self.krate();
+        if let Some(read) = model::validated_read(f, krate, |ty| quote! { cur.value::<#ty>() }) {
+            return Some(read);
+        }
         Some(match (&f.with, &f.from) {
             (Some(with), _) => quote! { #with::read(cur) },
             (None, Some((from, false))) => quote! { cur.value::<#from>().map(::core::convert::From::from) },
@@ -673,6 +676,7 @@ impl Gen<'_> {
                 }
             }
         };
+        let body = model::read_validated(c, body, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
         quote! {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
@@ -822,9 +826,10 @@ impl Gen<'_> {
             return quote! { __other => { #skip #value } };
         }
         let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+        let enum_name = self.c.ident.to_string();
         quote! {
             __other => return ::core::result::Result::Err(
-                #krate::Error::unknown_among(__at, "variant", &__other.shown(), &[#(#names),*]),
+                #krate::Error::unknown_variant(__at, &__other.shown(), #enum_name, &[#(#names),*]),
             ),
         }
     }
@@ -870,9 +875,10 @@ impl Gen<'_> {
             }
             None => {
                 let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                let enum_name = self.c.ident.to_string();
                 quote! {
                     __other => return ::core::result::Result::Err(
-                        #krate::Error::unknown_among(__tag_at, "variant", &::std::string::String::from_utf8_lossy(__other), &[#(#names),*]),
+                        #krate::Error::unknown_variant(__tag_at, &::std::string::String::from_utf8_lossy(__other), #enum_name, &[#(#names),*]),
                     ),
                 }
             }
@@ -961,9 +967,10 @@ impl Gen<'_> {
                     }
                     None => {
                         let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                        let enum_name = self.c.ident.to_string();
                         quote! {
                             __other => return ::core::result::Result::Err(
-                                #krate::Error::unknown_among(__value_at, "variant", &__other.shown(), &[#(#names),*]),
+                                #krate::Error::unknown_variant(__value_at, &__other.shown(), #enum_name, &[#(#names),*]),
                             ),
                         }
                     }
@@ -1035,8 +1042,9 @@ impl Gen<'_> {
             }
             None => {
                 let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                let enum_name = self.c.ident.to_string();
                 quote! {
-                    _ => return ::core::result::Result::Err(#krate::Error::unknown_among(__at, "variant", &__name, &[#(#names),*])),
+                    _ => return ::core::result::Result::Err(#krate::Error::unknown_variant(__at, &__name, #enum_name, &[#(#names),*])),
                 }
             }
         };
@@ -1167,9 +1175,10 @@ impl Gen<'_> {
             }
             None => {
                 let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                let enum_name = self.c.ident.to_string();
                 quote! {
                     __other => return ::core::result::Result::Err(
-                        #krate::Error::unknown_among(__tag_at, "variant", &::std::string::String::from_utf8_lossy(__other), &[#(#names),*]),
+                        #krate::Error::unknown_variant(__tag_at, &::std::string::String::from_utf8_lossy(__other), #enum_name, &[#(#names),*]),
                     ),
                 }
             }
@@ -1236,9 +1245,10 @@ impl Gen<'_> {
             Some(k) => quote! { _ => #k, },
             None => {
                 let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                let enum_name = self.c.ident.to_string();
                 quote! {
                     __other => return ::core::result::Result::Err(
-                        #krate::Error::unknown_among(__value_at, "variant", &__other.shown(), &[#(#names),*]),
+                        #krate::Error::unknown_variant(__value_at, &__other.shown(), #enum_name, &[#(#names),*]),
                     ),
                 }
             }

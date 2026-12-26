@@ -149,7 +149,7 @@ fn variants_by_their_names() {
     assert_eq!(read::<Has>(&has(Value::String("Empty".into()))).unwrap(), Has { shape: Shape::Empty });
     assert_eq!(
         refusal::<Has>(&has(Value::String("Oval".into()))),
-        "at `shape`: unknown variant `Oval` (byte 4)"
+        "at `shape`: unknown variant `Oval` of `Shape`, expected `Empty`, `Dot` or `Line` (byte 4)"
     );
     assert_eq!(
         refusal::<Has>(&has(Value::String("Dot".into()))),

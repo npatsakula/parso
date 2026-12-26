@@ -126,7 +126,7 @@ fn under_array_a_struct_is_its_fields_in_order() {
 #[test]
 fn variants_by_their_names() {
     assert_eq!(read::<Shape>(b"\x65Empty").unwrap(), Shape::Empty);
-    assert_eq!(refusal::<Shape>(b"\x64Oval"), "unknown variant `Oval` at byte 0");
+    assert_eq!(refusal::<Shape>(b"\x64Oval"), "unknown variant `Oval` of `Shape`, expected `Empty`, `Dot` or `Line` at byte 0");
     assert_eq!(
         refusal::<Shape>(b"\x63Dot"),
         "expected a map of `Shape::Dot`'s name to its value, found its name alone at byte 0"
@@ -143,7 +143,7 @@ fn variants_by_their_names() {
         refusal::<Shape>(b"\xbf\x63Dot\x82\x01\x02\xff"),
         "expected a map of one pair, a variant, that says its count, found one that does not at byte 0"
     );
-    assert_eq!(refusal::<Shape>(&[0x01]), "unknown variant `1` at byte 0");
+    assert_eq!(refusal::<Shape>(&[0x01]), "unknown variant `1` of `Shape`, expected `Empty`, `Dot` or `Line` at byte 0");
     // A tuple variant is an array of its length.
     let line = write(&Shape::Line(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })).unwrap();
     assert_eq!(line, b"\xa1\x64Line\x82\xa2\x61x\x01\x61y\x02\xa2\x61x\x03\x61y\x04");
