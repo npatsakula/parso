@@ -182,32 +182,61 @@ pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
 
 /// The JSON grammar: one node per semantic type. Lists use an explicit
 /// nil/cons/rest shape (ε-productions are fine; the span-forest and
-/// LR(1) engines both handle them).
+/// LR(1) engines both handle them). Written in the [`grammar!`] DSL —
+/// constructed and validated at compile time; the payload terminals
+/// are the token names (`Str`/`Num`).
+crate::grammar! {
+    json_grammar {
+        tokens jsontok;
+        start value;
+        label Str = "a string";
+        label Num = "a number";
+        label 't' = "true";
+        label 'f' = "false";
+        label 'n' = "null";
+
+        rule value {
+            '{' members '}' = "object",
+            '[' elements ']' = "array",
+            Str              = "string",
+            Num              = "number",
+            't'              = "true",
+            'f'              = "false",
+            'n'              = "null",
+        }
+        rule members {
+                              = "nil",
+            pair members_rest = "cons",
+        }
+        rule members_rest {
+                     = "nil",
+            // A comma is always followed by a *non-empty* list: no
+            // trailing commas, which JSON forbids.
+            ',' members1 = "more",
+        }
+        rule members1 {
+            pair members_rest = "cons",
+        }
+        rule pair {
+            Str ':' value = "pair",
+        }
+        rule elements {
+                                = "nil",
+            value elements_rest = "cons",
+        }
+        rule elements_rest {
+                     = "nil",
+            ',' elements1 = "more",
+        }
+        rule elements1 {
+            value elements_rest = "cons",
+        }
+    }
+}
+
+/// The checked grammar (a thin delegate over the DSL module).
 pub fn grammar() -> Grammar<char, &'static str, &'static str, &'static str, &'static str> {
-    use Sym::{Exact as e, NonTerm as n, Payload as p};
-    Grammar::from_prods([
-        ("value", "value", Some("object"), vec![e('{'), n("members"), e('}')]),
-        ("value", "value", Some("array"), vec![e('['), n("elements"), e(']')]),
-        ("value", "value", Some("string"), vec![p("str")]),
-        ("value", "value", Some("number"), vec![p("num")]),
-        ("value", "value", Some("true"), vec![e('t')]),
-        ("value", "value", Some("false"), vec![e('f')]),
-        ("value", "value", Some("null"), vec![e('n')]),
-        ("members", "members", Some("nil"), vec![]),
-        ("members", "members", Some("cons"), vec![n("pair"), n("members_rest")]),
-        ("members_rest", "members_rest", Some("nil"), vec![]),
-        // A comma is always followed by a *non-empty* list: no trailing
-        // commas, which JSON forbids.
-        ("members_rest", "members_rest", Some("more"), vec![e(','), n("members1")]),
-        ("members1", "members1", Some("cons"), vec![n("pair"), n("members_rest")]),
-        ("pair", "pair", Some("pair"), vec![p("str"), e(':'), n("value")]),
-        ("elements", "elements", Some("nil"), vec![]),
-        ("elements", "elements", Some("cons"), vec![n("value"), n("elements_rest")]),
-        ("elements_rest", "elements_rest", Some("nil"), vec![]),
-        ("elements_rest", "elements_rest", Some("more"), vec![e(','), n("elements1")]),
-        ("elements1", "elements1", Some("cons"), vec![n("value"), n("elements_rest")]),
-    ])
-    .expect("the JSON grammar is valid")
+    json_grammar::grammar()
 }
 
 /// A JSON token's payload: either a string's or a number's raw text.
@@ -222,8 +251,8 @@ pub enum JsonTok<'a> {
 
 fn convert(t: &JsonTok<'_>) -> &'static str {
     match t {
-        JsonTok::Str(_) => "str",
-        JsonTok::Num(_) => "num",
+        JsonTok::Str(_) => "Str",
+        JsonTok::Num(_) => "Num",
     }
 }
 
@@ -236,7 +265,6 @@ fn lr_error(
     spans: &[Spanned],
     pe: &crate::lr::ParseError<char, &'static str>,
 ) -> Error {
-    use crate::lr::ExpectedTerm;
     let offset = spans
         .get(pe.pos)
         .map(|s| s.start)
@@ -248,21 +276,11 @@ fn lr_error(
             format!("found `{}`", text.escape_debug())
         })
         .unwrap_or_else(|| "found end of input".to_string());
+    // The DSL's `label` declarations name the vocabulary.
     let mut parts: Vec<String> = pe
         .expected
         .iter()
-        .map(|t| match t {
-            ExpectedTerm::Exact('t') => "true".to_string(),
-            ExpectedTerm::Exact('f') => "false".to_string(),
-            ExpectedTerm::Exact('n') => "null".to_string(),
-            ExpectedTerm::Exact(c) => format!("'{c}'"),
-            ExpectedTerm::Payload(p) => match *p {
-                "str" => "a string".to_string(),
-                "num" => "a number".to_string(),
-                other => other.to_string(),
-            },
-            ExpectedTerm::Eof => "end of input".to_string(),
-        })
+        .map(json_grammar::describe_expected)
         .collect();
     if parts.len() > 6 {
         parts.truncate(6);
@@ -2066,8 +2084,8 @@ mod reference {
 
     fn convert_own(t: &JsonTokOwn) -> &'static str {
         match t {
-            JsonTokOwn::Str(_) => "str",
-            JsonTokOwn::Num(_) => "num",
+            JsonTokOwn::Str(_) => "Str",
+            JsonTokOwn::Num(_) => "Num",
         }
     }
 

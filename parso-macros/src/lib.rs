@@ -962,41 +962,41 @@ fn ws_chars(expr: &Expr) -> syn::Result<Vec<char>> {
 // ---------------------------------------------------------------------
 // The macro
 
+/// Resolves the runtime crate's real name (the user may have renamed
+/// the `parso` dependency).
+///
+/// Downstream users name the facade (`parso` or a rename); inside our
+/// own workspace the facade is `Itself`, where `::parso` does not
+/// resolve — but `parso-core` is always a dependency there, so fall
+/// through to it.
+fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
+    let parso_lookup = proc_macro_crate::crate_name("parso");
+    let core_lookup = proc_macro_crate::crate_name("parso-core");
+    match (&parso_lookup, &core_lookup) {
+        (Ok(proc_macro_crate::FoundCrate::Name(name)), _)
+        | (_, Ok(proc_macro_crate::FoundCrate::Name(name))) => {
+            let ident = Ident::new(name, proc_macro2::Span::call_site());
+            Ok(quote! { ::#ident })
+        }
+        _ => Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!(
+                "parso: cannot resolve the runtime crate \
+                 (parso: {parso_lookup:?}, parso-core: {core_lookup:?})"
+            ),
+        )),
+    }
+}
+
 #[proc_macro]
 pub fn lexer(input: TokenStream) -> TokenStream {
     let parsed: LexerInput = match syn::parse(input) {
         Ok(p) => p,
         Err(e) => return e.to_compile_error().into(),
     };
-
-    // Resolve the runtime crate's real name (the user may have renamed
-    // the `parso` dependency).
-    // Resolution: downstream users name the facade (`parso` or a
-    // rename); inside our own workspace the facade is `Itself`, where
-    // `::parso` does not resolve — but `parso-core` is always a
-    // dependency there, so fall through to it.
-    let parso_lookup = proc_macro_crate::crate_name("parso");
-    let core_lookup = proc_macro_crate::crate_name("parso-core");
-    let runtime = match (&parso_lookup, &core_lookup) {
-        (Ok(proc_macro_crate::FoundCrate::Name(name)), _) => {
-            let ident = Ident::new(name, proc_macro2::Span::call_site());
-            quote! { ::#ident }
-        }
-        (_, Ok(proc_macro_crate::FoundCrate::Name(name))) => {
-            let ident = Ident::new(name, proc_macro2::Span::call_site());
-            quote! { ::#ident }
-        }
-        _ => {
-            return syn::Error::new(
-                proc_macro2::Span::call_site(),
-                format!(
-                    "parso lexer!: cannot resolve the runtime crate \
-                     (parso: {parso_lookup:?}, parso-core: {core_lookup:?})"
-                ),
-            )
-            .to_compile_error()
-            .into()
-        }
+    let runtime = match resolve_runtime() {
+        Ok(r) => r,
+        Err(e) => return e.to_compile_error().into(),
     };
 
     // Compile-time checking: run the real construction checks on the
@@ -2268,7 +2268,10 @@ pub fn grammar(input: TokenStream) -> TokenStream {
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
-    let runtime: TokenStream2 = quote! { ::parso };
+    let runtime = match resolve_runtime() {
+        Ok(r) => r,
+        Err(e) => return e.to_compile_error(),
+    };
     let start = match &parsed.start {
         Some(s) => s,
         None => {
