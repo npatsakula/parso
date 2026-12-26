@@ -5,6 +5,13 @@ Review of the `parso-macros` approach against current techniques,
 load average about 1.5–2. Everything here comes from throwaway probes,
 not from shipped code, except the results below.
 
+**The JIT figures are unverified (marked 2026-11-16).** Every row and
+sentence about a JIT below comes from one hand-written AArch64 template
+probe that was never in this repository and can't be re-run. No JIT has
+been built for parso. Don't read them as a prior result for or against
+one: the IR and Cranelift work measures from nothing. The lines are kept
+as written and tagged *[unverified]*.
+
 ## Outcome (implemented the same day; receipts in `BENCHMARKS.md`)
 
 - **Done:** the link fix, random corpora, the scalar-gap fix, the
@@ -37,7 +44,7 @@ The rest of this document is the review as written.
 ## Verdict
 
 The macro isn't the limit. A macro is only an emitter, and LLVM output
-beat or matched my JIT in most comparisons below. The limit is that
+beat or matched my JIT in most comparisons below *[unverified]*. The limit is that
 **only tokens have a middle-end.** Tokens go through
 `facts → planner → arms`; grammars go through nothing. `grammar!` proves
 the grammar, then emits rows that are rebuilt and interpreted at run
@@ -52,7 +59,8 @@ Order of work:
 4. Emit a NEON/AVX2 block classifier for lexers.
 5. Offer `become` as an opt-in nightly tier.
 6. Build a JIT only if runtime grammars become a product need, and then
-   only for LR.
+   only for LR. *[unverified; superseded: runtime grammars are a product
+   need, and the lexer is not ruled out]*
 
 ## Finding 1: a quadratic in `Lr::parse`
 
@@ -71,7 +79,7 @@ That is 44× from one line.
 
 `doc()` is one 74-byte line repeated and `big_doc` has a fixed rhythm, so
 the branch predictor can learn them. The JIT lexer below falls about 4×
-between periodic and random input. The cause is inferred from the shape of
+between periodic and random input *[unverified]*. The cause is inferred from the shape of
 the code; I didn't read PMU counters. Every earlier "closed" branch-avoidance
 verdict in `BENCHMARKS.md` should be treated as measured on predictable
 input only.
@@ -91,10 +99,11 @@ link fix.
 | direct Rust, safe, tape | 481 | 264 | 801 | 416 |
 | direct Rust, unchecked, tape | 650 | 306 | 1285 | 748 |
 | `become` (nightly), unchecked, tape | 1273 | 400–475 | 1127 | 594–667 |
-| JIT AArch64, tape | 690–750 | 280 | 644–694 | 337–351 |
+| JIT AArch64, tape *[unverified]* | 690–750 | 280 | 644–694 | 337–351 |
 | direct unchecked + fold to SoA tree | 220 | 134 | 255 | 137 |
 
-JIT compile took 20–64 µs (1–4 KB of code), excluding table construction.
+JIT compile took 20–64 µs (1–4 KB of code), excluding table construction
+*[unverified]*.
 The fold is a naive separate pass and hasn't been tuned.
 
 Safe direct-coded Rust is about 2.8× the unchecked table on random JSON,
@@ -113,9 +122,9 @@ copy of the input and do no bounds checks.
 | plain table + sentinel | 629 | 607–645 | 694 | 692 | 644 | 673 |
 | direct Rust loop + sentinel | 674–691 | 484–491 | 1360 | 714 | 765 | 652 |
 | `become` + sentinel | 1240–1417 | **1298–1308** | 2904 | 939 | 1649 | **991** |
-| JIT AArch64 + sentinel | **1620–1753** | 440 | 3295 | 709 | **1771** | 398 |
+| JIT AArch64 + sentinel *[unverified]* | **1620–1753** | 440 | 3295 | 709 | **1771** | 398 |
 
-On random input the JIT loses to today's emitted code in all three, and to
+*[Unverified paragraph.]* On random input the JIT loses to today's emitted code in all three, and to
 plain tables in two of three and roughly ties on strs. `become` uses the
 same per-state shape and is 2.5–3× faster on bench and nums, so my template
 is not a JIT's ceiling: LLVM lowers each `match` better than my compare
@@ -160,9 +169,9 @@ Differentially tested on 539,296 documents with six injected bugs caught.
 | Tail calls (`become`) | opt-in nightly feature | about 1.5–2× over unchecked direct on JSON LR (none on the doc grammar), up to 2.7× on DFA loops; RFC not accepted, unsafe in this form |
 | Shift-DFA for small DFAs | probe next | published 4–5× over tables at ≤10 states, Zen 3 and not comparable; unmeasured here |
 | Fusion | don't build; re-measure once | `fused-native` 2.04 ms vs batch 1.56 ms today, on a periodic doc. flap's 1.2–4.2× needs LL(1)-like grammars and starts from materialized OCaml tokens. A kind array is already one load |
-| JIT, grammar known at build time | **no** | no measured advantage; .NET's source generators report the same |
-| JIT, runtime grammar, LR | only on demand | 3× over the table, pays off near 13 KB of input (arithmetic), but tables stay as a fallback for iOS and wasm, and a codegen bug becomes memory corruption |
-| JIT, runtime grammar, lexer | no | loses to tables on unpredictable input with this template |
+| JIT, grammar known at build time *[unverified]* | **no** | no measured advantage; .NET's source generators report the same |
+| JIT, runtime grammar, LR *[unverified]* | only on demand | 3× over the table, pays off near 13 KB of input (arithmetic), but tables stay as a fallback for iOS and wasm, and a codegen bug becomes memory corruption |
+| JIT, runtime grammar, lexer *[unverified]* | no | loses to tables on unpredictable input with this template |
 | PGO, BOLT | size once with `cargo-pgo` | the final build owns the flags, so a macro can't apply them |
 | Parallel lexing, GPU | no | grammar restrictions; single documents rarely pay |
 
