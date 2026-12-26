@@ -13,7 +13,7 @@ pub struct J<'a> { a: Option<u64>, b: Vec<f64>, c: Option<Cow<'a, str>>, d: Opti
 #[derive(parso_json::ReadJson, parso_json::WriteJson, Debug)]
 pub enum JE { A, B(u32), C { x: String } }
 #[derive(parso_json::ReadJson, parso_json::WriteJson, Debug)]
-#[parso(untagged)]
+#[parso(untagged, allow_undecided)]
 pub enum JU { S(String), N(u64), L(Vec<JU>) }
 #[derive(parso_json::ReadJson, Debug)]
 #[parso(tag = "t")]
