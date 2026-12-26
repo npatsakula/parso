@@ -136,7 +136,7 @@ fn value_accessors() {
     assert_eq!(v["a"]["b"].as_array().map(Vec::len), Some(6));
     assert_eq!(v.get("k").and_then(Value::as_u64), Some(1));
     assert_eq!(v.as_object().map(Vec::len), Some(3));
-    assert_eq!(v.pointer("/a/b/3"), Some(&Value::Str("s".into())));
+    assert_eq!(v.pointer("/a/b/3"), Some(&Value::String("s".into())));
     assert_eq!(v.pointer(""), Some(&v));
     assert_eq!(v.pointer("a"), None);
     let mut v = v;

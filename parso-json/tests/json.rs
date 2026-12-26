@@ -639,7 +639,7 @@ fn numtext_validates_through_the_grammar_itself() {
     // the DOM round-trip keeps spellings (the read path's texts come
     // pre-proven by the scanner — the internal constructor)
     let v = parso_json::read::<parso_json::Value>("1e3").unwrap();
-    let parso_json::Value::Num(t) = &v else { panic!() };
+    let parso_json::Value::Number(t) = &v else { panic!() };
     assert_eq!(t.as_str(), "1e3");
 
     // the checked float constructor is grammar-valid by construction

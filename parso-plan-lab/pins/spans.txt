@@ -34,7 +34,7 @@ refuse_grammar_skip_twice.rs:16:14-16:15 `skip e` is declared twice
 refuse_grammar_skip_undecided.rs:15:14-15:15 `e` is not decided by one token of lookahead, so it has no top-down recognizer: "e": "Id" starts both "add" and "id"; "e": begins with itself
 refuse_grammar_skip_unknown.rs:15:14-15:15 `skip f`: no such rule
 refuse_grammar_terminal_twice.rs:15:24-15:28 terminal '+' is declared twice — one char, one token
-refuse_grammar_unknown_token.rs:16:20-16:26 `Number` is no token of the lexer `Vocab`
+refuse_grammar_unknown_token.rs:16:20-16:26 `tokens::Number` is no token of the lexer `Vocab`
 refuse_grammar_unreachable.rs:14:14-14:15 unreachable rule
 refuse_lexer_adjacent.rs:7:9-7:11 the lexer fails construction: token `A` with whitespace after it can be read as the start of token `Ab`
 refuse_lexer_bad_expr.rs:6:29-6:30 expected an expression

@@ -137,7 +137,7 @@ and asks the lexer for each token it names by the lexer's `IsToken`,
 whose answer for a name it has no token of is the error, under the name:
 
 ```text
-error[E0277]: `Number` is no token of the lexer `Vocab`
+error[E0277]: `tokens::Number` is no token of the lexer `Vocab`
   --> examples/refuse_grammar_unknown_token.rs:16:20
    |
 16 |             Id '+' Number = "add",

@@ -34,18 +34,18 @@ impl<'v, 'de> Deserializer<'de> for ValueDe<'v, 'de> {
         match self.0 {
             Value::Null => visitor.visit_unit(),
             Value::Bool(b) => visitor.visit_bool(*b),
-            Value::Num(t) => visit_num(t, visitor),
-            Value::Str(cow) => match cow {
+            Value::Number(t) => visit_num(t, visitor),
+            Value::String(cow) => match cow {
                 // the borrowed arm's &str IS 'de (the input);
                 // owned content hands out the frame borrow —
                 // visit_str clones what it keeps
                 Cow::Borrowed(b) => visitor.visit_borrowed_str(b),
                 Cow::Owned(o) => visitor.visit_str(o.as_str()),
             },
-            Value::Arr(items) => {
+            Value::Array(items) => {
                 visitor.visit_seq(ValueSeqAccess { iter: items.iter() })
             }
-            Value::Obj(entries) => visitor
+            Value::Object(entries) => visitor
                 .visit_map(ValueMapAccess {
                     iter: entries.iter(),
                     pending: None,
@@ -99,7 +99,7 @@ impl<'v, 'de> Deserializer<'de> for ValueDe<'v, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.0 {
-            Value::Str(s) => {
+            Value::String(s) => {
                 let mut it = s.chars();
                 match (it.next(), it.next()) {
                     (Some(c), None) => visitor.visit_char(c),
@@ -115,7 +115,7 @@ impl<'v, 'de> Deserializer<'de> for ValueDe<'v, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.0 {
-            Value::Str(cow) => match cow {
+            Value::String(cow) => match cow {
                 // the borrowed arm's &str IS 'de (the input);
                 // owned content hands out the frame borrow —
                 // visit_str clones what it keeps
@@ -185,7 +185,7 @@ impl<'v, 'de> Deserializer<'de> for ValueDe<'v, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.0 {
-            Value::Arr(items) => {
+            Value::Array(items) => {
                 visitor.visit_seq(ValueSeqAccess { iter: items.iter() })
             }
             _ => self.deserialize_any(visitor),
@@ -212,7 +212,7 @@ impl<'v, 'de> Deserializer<'de> for ValueDe<'v, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.0 {
-            Value::Obj(entries) => visitor.visit_map(ValueMapAccess {
+            Value::Object(entries) => visitor.visit_map(ValueMapAccess {
                 iter: entries.iter(),
                 pending: None,
             }),
@@ -237,11 +237,11 @@ impl<'v, 'de> Deserializer<'de> for ValueDe<'v, 'de> {
         match self.0 {
             // bare string = unit variants only (the read tier's
             // contract)
-            Value::Str(name) => visitor.visit_enum(ValueEnumAccess {
+            Value::String(name) => visitor.visit_enum(ValueEnumAccess {
                 name: name.clone(),
                 value: None,
             }),
-            Value::Obj(entries) => match entries.as_slice() {
+            Value::Object(entries) => match entries.as_slice() {
                 [(name, v)] => visitor.visit_enum(ValueEnumAccess {
                     name: name.clone(),
                     value: Some(v),
@@ -274,7 +274,7 @@ impl<'v, 'de> ValueDe<'v, 'de> {
     /// i64 next, f64 otherwise — the visitor narrows.
     fn num<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self.0 {
-            Value::Num(t) => visit_num(t, visitor),
+            Value::Number(t) => visit_num(t, visitor),
             _ => self.deserialize_any(visitor),
         }
     }
@@ -442,7 +442,7 @@ impl<'v, 'de> VariantAccess<'de> for ValueVariantAccess<'v, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.value {
-            Some(Value::Arr(items)) => visitor
+            Some(Value::Array(items)) => visitor
                 .visit_seq(ValueSeqAccess { iter: items.iter() }),
             _ => Err(Error::custom(
                 "expected a tuple variant (an array payload)",
@@ -455,7 +455,7 @@ impl<'v, 'de> VariantAccess<'de> for ValueVariantAccess<'v, 'de> {
         visitor: V,
     ) -> Result<V::Value> {
         match self.value {
-            Some(Value::Obj(entries)) => visitor.visit_map(
+            Some(Value::Object(entries)) => visitor.visit_map(
                 ValueMapAccess { iter: entries.iter(), pending: None },
             ),
             _ => Err(Error::custom(

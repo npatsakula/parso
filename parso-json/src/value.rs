@@ -7,15 +7,15 @@
 //!
 //! Two shape decisions, both reversibility-driven:
 //!
-//! * **numbers keep their token text** (`Num(NumText)`): `1e3` reads
-//!   as `Num("1e3")` and writes back as `1e3` — the DOM round-trips
+//! * **numbers keep their token text** (`Number(NumText)`): `1e3` reads
+//!   as `Number("1e3")` and writes back as `1e3` — the DOM round-trips
 //!   byte-exactly where a `f64` backing would re-format (serde_json
 //!   reads `1e3` to `1000.0`). And the text is VALIDATED BY
 //!   CONSTRUCTION: `NumText::new` runs the grammar's own recognizer
 //!   (`scan_one` — the compiled one-token core, never a hand-written
 //!   number grammar), so the public surface cannot hold garbage;
 //!   the read path's texts arrive pre-proven by the scanner.
-//! * **objects are order-preserving vectors** (`Obj(Vec<(String,
+//! * **objects are order-preserving vectors** (`Object(Vec<(String,
 //!   Value)>)`): duplicate keys and their order survive, and the
 //!   canonical form is stable under `write ∘ read`.
 
@@ -94,11 +94,11 @@ pub enum Value<'i> {
     Bool(bool),
     /// The number's token text — validated by construction
     /// ([`NumText`]; the grammar's own recognizer at the door).
-    Num(NumText<'i>),
-    Str(Cow<'i, str>),
-    Arr(Vec<Value<'i>>),
+    Number(NumText<'i>),
+    String(Cow<'i, str>),
+    Array(Vec<Value<'i>>),
     /// Order-preserving entries; duplicates allowed.
-    Obj(Vec<(Cow<'i, str>, Value<'i>)>),
+    Object(Vec<(Cow<'i, str>, Value<'i>)>),
 }
 
 impl Value<'_> {
@@ -108,14 +108,14 @@ impl Value<'_> {
         let mut out = String::new();
         write_f64(&mut out, v)?;
         // write_f64's output is grammar-valid by construction
-        Ok(Value::Num(NumText::from_scanner(Cow::Owned(out))))
+        Ok(Value::Number(NumText::from_scanner(Cow::Owned(out))))
     }
 
     /// The number as `f64` (parses the token text; `None` past
     /// `f64::MAX`, which no `f64` written as JSON is).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Num(t) => parse_f64(t.as_str()),
+            Value::Number(t) => parse_f64(t.as_str()),
             _ => None,
         }
     }
@@ -125,10 +125,10 @@ impl Value<'_> {
         match self {
             Value::Null => Value::Null,
             Value::Bool(b) => Value::Bool(b),
-            Value::Num(n) => Value::Num(n.into_owned()),
-            Value::Str(s) => Value::Str(Cow::Owned(s.into_owned())),
-            Value::Arr(items) => Value::Arr(items.into_iter().map(Value::into_owned).collect()),
-            Value::Obj(entries) => Value::Obj(entries.into_iter().map(|(k, v)| (Cow::Owned(k.into_owned()), v.into_owned())).collect()),
+            Value::Number(n) => Value::Number(n.into_owned()),
+            Value::String(s) => Value::String(Cow::Owned(s.into_owned())),
+            Value::Array(items) => Value::Array(items.into_iter().map(Value::into_owned).collect()),
+            Value::Object(entries) => Value::Object(entries.into_iter().map(|(k, v)| (Cow::Owned(k.into_owned()), v.into_owned())).collect()),
         }
     }
 }
@@ -147,7 +147,7 @@ impl<'i> Value<'i> {
     /// [`Value::get`] to change the value.
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value<'i>> {
         match self {
-            Value::Obj(entries) => entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            Value::Object(entries) => entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
@@ -163,8 +163,8 @@ impl<'i> Value<'i> {
     pub fn pointer(&self, pointer: &str) -> Option<&Value<'i>> {
         let pointer = crate::Pointer::parse(pointer).ok()?;
         pointer.tokens().try_fold(self, |v, token| match v {
-            Value::Obj(_) => v.get(token),
-            Value::Arr(items) => items.get(crate::pointer::index(token)?),
+            Value::Object(_) => v.get(token),
+            Value::Array(items) => items.get(crate::pointer::index(token)?),
             _ => None,
         })
     }
@@ -173,8 +173,8 @@ impl<'i> Value<'i> {
     pub fn pointer_mut(&mut self, pointer: &str) -> Option<&mut Value<'i>> {
         let pointer = crate::Pointer::parse(pointer).ok()?;
         pointer.tokens().try_fold(self, |v, token| match v {
-            Value::Obj(_) => v.get_mut(token),
-            Value::Arr(items) => items.get_mut(crate::pointer::index(token)?),
+            Value::Object(_) => v.get_mut(token),
+            Value::Array(items) => items.get_mut(crate::pointer::index(token)?),
             _ => None,
         })
     }
@@ -193,7 +193,7 @@ impl<'i> Value<'i> {
     /// The text of a string, its escapes read.
     pub fn as_str(&self) -> Option<&str> {
         match self {
-            Value::Str(s) => Some(s),
+            Value::String(s) => Some(s),
             _ => None,
         }
     }
@@ -202,7 +202,7 @@ impl<'i> Value<'i> {
     /// and `3e0` are not.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Value::Num(t) => t.as_str().parse().ok(),
+            Value::Number(t) => t.as_str().parse().ok(),
             _ => None,
         }
     }
@@ -210,7 +210,7 @@ impl<'i> Value<'i> {
     /// A number written as an integer that fits `u64`.
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Value::Num(t) => t.as_str().parse().ok(),
+            Value::Number(t) => t.as_str().parse().ok(),
             _ => None,
         }
     }
@@ -218,21 +218,21 @@ impl<'i> Value<'i> {
     /// The number as it was written.
     pub fn as_number(&self) -> Option<&NumText<'i>> {
         match self {
-            Value::Num(t) => Some(t),
+            Value::Number(t) => Some(t),
             _ => None,
         }
     }
 
     pub fn as_array(&self) -> Option<&Vec<Value<'i>>> {
         match self {
-            Value::Arr(items) => Some(items),
+            Value::Array(items) => Some(items),
             _ => None,
         }
     }
 
     pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value<'i>>> {
         match self {
-            Value::Arr(items) => Some(items),
+            Value::Array(items) => Some(items),
             _ => None,
         }
     }
@@ -240,14 +240,14 @@ impl<'i> Value<'i> {
     /// An object's entries in their order, a key there twice twice.
     pub fn as_object(&self) -> Option<&Vec<(Cow<'i, str>, Value<'i>)>> {
         match self {
-            Value::Obj(entries) => Some(entries),
+            Value::Object(entries) => Some(entries),
             _ => None,
         }
     }
 
     pub fn as_object_mut(&mut self) -> Option<&mut Vec<(Cow<'i, str>, Value<'i>)>> {
         match self {
-            Value::Obj(entries) => Some(entries),
+            Value::Object(entries) => Some(entries),
             _ => None,
         }
     }
@@ -308,15 +308,15 @@ impl<'i> Read<'i, Json> for Value<'i> {
             Choice_value::r#false(at) => step!(cur, at, t).give(Value::Bool(false)),
             Choice_value::number(at) => {
                 let (t, done) = step!(cur, at, t);
-                done.give(Value::Num(NumText::from_scanner(Cow::Borrowed(cur.text_i(t)))))
+                done.give(Value::Number(NumText::from_scanner(Cow::Borrowed(cur.text_i(t)))))
             }
             Choice_value::string(at) => {
                 let (t, done) = step!(cur, at, t);
                 let body = cur.borrow_range(t.start + 1, t.start + t.len - 1);
                 if !body.as_bytes().contains(&b'\\') {
-                    done.give(Value::Str(Cow::Borrowed(body)))
+                    done.give(Value::String(Cow::Borrowed(body)))
                 } else {
-                    done.give(Value::Str(unescape(body)?))
+                    done.give(Value::String(unescape(body)?))
                 }
             }
             Choice_value::array(at) => {
@@ -343,7 +343,7 @@ impl<'i> Read<'i, Json> for Value<'i> {
                     }
                 };
                 cur.exit();
-                done.give(Value::Arr(out))
+                done.give(Value::Array(out))
             }
             Choice_value::object(at) => {
                 let at = step!(cur, at, t);
@@ -378,7 +378,7 @@ impl<'i> Read<'i, Json> for Value<'i> {
                     }
                 };
                 cur.exit();
-                done.give(Value::Obj(out))
+                done.give(Value::Object(out))
             }
         })
     }
@@ -390,9 +390,9 @@ impl Write<Json> for Value<'_> {
             Value::Null => crate::spell!(out, sp::Null),
             Value::Bool(true) => crate::spell!(out, sp::True),
             Value::Bool(false) => crate::spell!(out, sp::False),
-            Value::Num(text) => out.push_str(text.as_str()),
-            Value::Str(s) => write_json_string(s, out),
-            Value::Arr(items) => {
+            Value::Number(text) => out.push_str(text.as_str()),
+            Value::String(s) => write_json_string(s, out),
+            Value::Array(items) => {
                 out.reserve(room_unknown(items.len()));
                 crate::spell!(out, sp::LBracket);
                 let mut first = true;
@@ -405,7 +405,7 @@ impl Write<Json> for Value<'_> {
                 }
                 crate::spell!(out, sp::RBracket);
             }
-            Value::Obj(entries) => {
+            Value::Object(entries) => {
                 out.reserve(room_unknown(entries.len()));
                 crate::spell!(out, sp::LBrace);
                 let mut first = true;

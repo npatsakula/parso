@@ -46,15 +46,15 @@ pub enum Mode {
 }
 
 fn s<'a>(text: impl Into<Cow<'a, str>>) -> Json<'a> {
-    Json::Str(text.into())
+    Json::String(text.into())
 }
 
 fn num(text: String) -> Json<'static> {
-    Json::Num(NumText::new(&text).expect("a number's text"))
+    Json::Number(NumText::new(&text).expect("a number's text"))
 }
 
 fn obj<'a, const N: usize>(entries: [(&'static str, Json<'a>); N]) -> Json<'a> {
-    Json::Obj(entries.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
+    Json::Object(entries.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
 }
 
 /// A float as the spec's corpus writes one: its shortest digits, `.0`
@@ -86,10 +86,10 @@ impl Value<'_> {
             Value::Double(v) if relaxed && v.is_finite() && !(*v == 0.0 && v.is_sign_negative()) => num(format!("{v:?}")),
             Value::Double(v) => obj([("$numberDouble", s(double_text(*v)))]),
             Value::String(text) => s(text.as_ref()),
-            Value::Document(elements) => Json::Obj(
+            Value::Document(elements) => Json::Object(
                 elements.iter().map(|(k, v)| Ok((Cow::Borrowed(k.as_ref()), v.to_extjson(mode)?))).collect::<Result<_, Error>>()?,
             ),
-            Value::Array(values) => Json::Arr(values.iter().map(|v| v.to_extjson(mode)).collect::<Result<_, Error>>()?),
+            Value::Array(values) => Json::Array(values.iter().map(|v| v.to_extjson(mode)).collect::<Result<_, Error>>()?),
             Value::Binary(b) => obj([("$binary", obj([("base64", s(parso_core::base64::encode(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
             Value::Undefined => obj([("$undefined", Json::Bool(true))]),
             Value::ObjectId(id) => obj([("$oid", s(id.to_hex()))]),
@@ -139,10 +139,10 @@ impl Value<'_> {
         Ok(match json {
             Json::Null => Value::Null,
             Json::Bool(b) => Value::Boolean(*b),
-            Json::Num(n) => number(n.as_str())?,
-            Json::Str(text) => Value::String(Cow::Owned(text.to_string())),
-            Json::Arr(values) => Value::Array(values.iter().map(Value::from_extjson).collect::<Result<_, _>>()?),
-            Json::Obj(entries) => match wrapper(entries)? {
+            Json::Number(n) => number(n.as_str())?,
+            Json::String(text) => Value::String(Cow::Owned(text.to_string())),
+            Json::Array(values) => Value::Array(values.iter().map(Value::from_extjson).collect::<Result<_, _>>()?),
+            Json::Object(entries) => match wrapper(entries)? {
                 Some(v) => v,
                 None => Value::Document(
                     entries.iter().map(|(k, v)| Ok((Cow::Owned(k.to_string()), Value::from_extjson(v)?))).collect::<Result<_, Error>>()?,
@@ -175,15 +175,15 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
     let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_ref()).collect();
     let bad = |what: &str| Error::custom(format!("`{first}` holds {what}"));
     let text = |v: &Json<'_>, what: &str| match v {
-        Json::Str(t) => Ok(t.to_string()),
+        Json::String(t) => Ok(t.to_string()),
         _ => Err(bad(what)),
     };
     let exactly = |v: &Json<'_>, keys: &[&str]| match v {
-        Json::Obj(e) if e.len() == keys.len() && e.iter().all(|(k, _)| keys.contains(&k.as_ref())) => Ok(()),
+        Json::Object(e) if e.len() == keys.len() && e.iter().all(|(k, _)| keys.contains(&k.as_ref())) => Ok(()),
         _ => Err(bad(&format!("an object of {}", keys.join(", ")))),
     };
     let u32_of = |v: &Json<'_>| match v {
-        Json::Num(n) => n.parse::<u32>().map_err(|_| bad("an integer of 32 bits")),
+        Json::Number(n) => n.parse::<u32>().map_err(|_| bad("an integer of 32 bits")),
         _ => Err(bad("an integer of 32 bits")),
     };
     Ok(Some(match keys.as_slice() {
@@ -239,15 +239,15 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
             Value::DbPointer(Cow::Owned(text(field(value, "$ref", first)?, "a string")?), id)
         }
         ["$date"] => Value::DateTime(match value {
-            Json::Str(t) => DateTime::parse_rfc3339(t)?,
-            Json::Obj(_) => {
+            Json::String(t) => DateTime::parse_rfc3339(t)?,
+            Json::Object(_) => {
                 exactly(value, &["$numberLong"])?;
                 DateTime(strict_int(&text(field(value, "$numberLong", first)?, "a string")?).ok_or_else(|| bad("an integer of 64 bits"))?)
             }
             _ => return Err(bad("a string or `$numberLong`")),
         }),
-        ["$minKey"] if matches!(value, Json::Num(n) if n.as_str() == "1") => Value::MinKey,
-        ["$maxKey"] if matches!(value, Json::Num(n) if n.as_str() == "1") => Value::MaxKey,
+        ["$minKey"] if matches!(value, Json::Number(n) if n.as_str() == "1") => Value::MinKey,
+        ["$maxKey"] if matches!(value, Json::Number(n) if n.as_str() == "1") => Value::MaxKey,
         ["$undefined"] if *value == Json::Bool(true) => Value::Undefined,
         ["$minKey" | "$maxKey" | "$undefined"] => return Err(bad("what it is written with, 1 or true")),
         _ => return Ok(None),

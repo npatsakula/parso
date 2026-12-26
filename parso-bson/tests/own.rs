@@ -169,14 +169,14 @@ fn to_serde(v: &parso_json::Value<'_>) -> serde_json::Value {
     match v {
         P::Null => J::Null,
         P::Bool(b) => J::Bool(*b),
-        P::Num(n) => match (n.parse::<i64>(), n.parse::<u64>()) {
+        P::Number(n) => match (n.parse::<i64>(), n.parse::<u64>()) {
             (Ok(i), _) => J::from(i),
             (_, Ok(u)) => J::from(u),
             _ => J::from(n.parse::<f64>().unwrap()),
         },
-        P::Str(t) => J::String(t.to_string()),
-        P::Arr(a) => J::Array(a.iter().map(to_serde).collect()),
-        P::Obj(e) => J::Object(e.iter().map(|(k, v)| (k.to_string(), to_serde(v))).collect()),
+        P::String(t) => J::String(t.to_string()),
+        P::Array(a) => J::Array(a.iter().map(to_serde).collect()),
+        P::Object(e) => J::Object(e.iter().map(|(k, v)| (k.to_string(), to_serde(v))).collect()),
     }
 }
 
