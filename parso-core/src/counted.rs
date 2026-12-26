@@ -1495,4 +1495,17 @@ impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
     fn found(&self, _token: Token, words: &str) -> String {
         words.to_string()
     }
+
+    /// The input's end, or a token it cuts: a header, a token's bytes,
+    /// a container's items. The end of bytes a reader entered is not
+    /// the input's.
+    fn starved(&self) -> bool {
+        self.ahead.kind == TK_END
+            && match &self.failed {
+                None => !self.cursor.at_entered_end(),
+                Some(CountedError::Stuck(stuck)) => stuck.found.is_none(),
+                Some(CountedError::TruncatedBytes { .. } | CountedError::TruncatedItems { .. } | CountedError::Unclosed { .. }) => true,
+                Some(_) => false,
+            }
+    }
 }

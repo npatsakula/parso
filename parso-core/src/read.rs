@@ -19,6 +19,7 @@ use crate::modes::{ModeStack, ModedByteLexer, ModedLexError};
 use crate::scanner::Scanner;
 use crate::source::{Kinds, ScanSource, Tok, TK_END};
 use crate::syntax::{Found, Lexing, SyntaxError};
+use std::cell::Cell;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
@@ -53,6 +54,13 @@ pub trait Lookahead<'i>: Kinds {
     /// The lexer's error, where that is why no token is ahead.
     fn failure(&self) -> Option<SyntaxError>;
 
+    /// Whether no token is ahead because the input ran out: at its end,
+    /// or inside a token that more bytes could finish. A lexer of an
+    /// input that is always whole says no.
+    fn starved(&self) -> bool {
+        false
+    }
+
     /// How an error shows a token it didn't expect; `words` is what the
     /// grammar calls its kind.
     fn found(&self, token: Self::Token, words: &str) -> String;
@@ -68,12 +76,14 @@ pub struct Reader<'i, A, E = SyntaxError> {
     ahead: A,
     /// A recognizer's scratch space, kept so that skipping allocates once.
     skip_stack: Vec<u16>,
+    /// Whether a token was asked for where the input had run out.
+    ran_out: Cell<bool>,
     marker: PhantomData<(&'i (), fn() -> E)>,
 }
 
 impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
     pub fn over(ahead: A) -> Self {
-        Reader { ahead, skip_stack: Vec::new(), marker: PhantomData }
+        Reader { ahead, skip_stack: Vec::new(), ran_out: Cell::new(false), marker: PhantomData }
     }
 
     /// Where the next token starts.
@@ -145,10 +155,22 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
         if self.ahead.kind() != TK_END {
             return self.unexpected(self.ahead.token(), what, words);
         }
+        if self.ahead.starved() {
+            self.ran_out.set(true);
+        }
         match self.ahead.failure() {
             Some(lexing) => lexing.into(),
             None => self.error_here(format_args!("expected {what}, found end of input")),
         }
+    }
+
+    /// Whether a read asked for a token where the input had run out, at
+    /// its end or inside a token: its error is then of an input that is
+    /// not all there yet, which more bytes may mend, and not of what is
+    /// there. What a read of a value off the front of a buffer goes by
+    /// (docs/streaming.md).
+    pub fn ran_out(&self) -> bool {
+        self.ran_out.get()
     }
 
     /// Takes the token ahead, the one [`Reader::peek`] gave. Nothing

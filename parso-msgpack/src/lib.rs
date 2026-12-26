@@ -66,7 +66,7 @@
 #![forbid(unsafe_code)]
 
 pub use error::{Error, Result};
-pub use read::{read, ReadMsgpack};
+pub use read::{read, read_prefix, ReadMsgpack};
 pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
 pub use reader::{Reader, Record, Token};
 pub use value::Value;

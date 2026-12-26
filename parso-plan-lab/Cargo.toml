@@ -34,6 +34,9 @@ x509-cert = "0.3"
 parso-protobuf = { path = "../parso-protobuf" }
 # The same for the protobuf wire format: `prost`, by its derive.
 prost = "0.14"
+parso-http = { path = "../parso-http" }
+# The same for an HTTP/1 head: `httparse`.
+httparse = "1.10"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

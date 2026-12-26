@@ -120,6 +120,8 @@
 //!   re-exported;
 //! * [`protobuf`] (feature `protobuf`) — the protobuf wire format, the
 //!   `parso-protobuf` member re-exported;
+//! * [`http`] (feature `http`) — HTTP/1 request and response heads, the
+//!   `parso-http` member re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
@@ -166,6 +168,7 @@ pub use parso_core::scanner;
 pub use parso_core::shape;
 pub use parso_core::simd_bridge;
 pub use parso_core::source;
+pub use parso_core::stream;
 pub use parso_core::syntax;
 pub use parso_core::tape;
 
@@ -183,6 +186,9 @@ pub use parso_toml as toml;
 
 #[cfg(feature = "nix")]
 pub use parso_nix as nix;
+
+#[cfg(feature = "http")]
+pub use parso_http as http;
 
 #[cfg(feature = "bson")]
 pub use parso_bson as bson;

@@ -5,6 +5,11 @@
 > `Step` protocol, they went to the lexer instead: a counted lexer follows
 > lengths and counts itself, docs/counted.md. MessagePack is not streamed
 > yet; the note below is otherwise as it was written.
+>
+> **Later the same month.** The formats on the counted lexer are read
+> from a stream now, and by no `Step`: a value is read off the front of
+> a buffer, or the buffer is said to be short. The last section,
+> "Values off the front of a buffer", is that.
 
 How parso parses when the input is not resident memory. Anchored
 2026-10-31, after the middle-end round; the reader rung for msgpack
@@ -145,3 +150,66 @@ real documents, and zero parser-side allocation by construction.
 The emitted batch path stays resident-only; streaming rides the
 runtime tables tier. An emitted streaming variant remains a measured
 question for later, not an assumption.
+
+## Values off the front of a buffer (2026-11-15)
+
+What a socket or a pipe carries is most often values one after
+another: MessagePack or CBOR messages, BSON documents, DER values, an
+HTTP head and then a body. Each is small beside the stream, and a
+reader of one needs no window that slides inside a token. So nothing
+here keeps a parser between two calls, as the decision above has it:
+
+```rust
+pub fn read_prefix<'i, T: ReadX<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error>;
+```
+
+The value and how many bytes it took; `None` where the input ends
+before the value does; an error where the bytes that are there are no
+value. `parso-msgpack`, `parso-cbor`, `parso-bson` and `parso-der` have
+it, and `parso-http` is nothing else, `request` and `response`.
+
+**How a read knows it ran out.** A typed read fails in one place, a
+token asked for that is not there, `Reader::refused`. A lexer says of
+itself whether none is there because the input ended,
+`Lookahead::starved`: at the input's end, inside a header, inside a
+token's counted bytes, inside a container owed more items or bytes. The
+reader remembers that it was asked there, `Reader::ran_out`, and
+`read_prefix` turns the error of such a read into `None`. An error that
+came first is an error: a wrong value in a message that is also cut is
+said when it is met. No reader was changed for it and none can forget
+to, the fact being the lexer's.
+
+**What it asks of a format.** That a value's end is in its own bytes,
+and that a token which is whole cannot go on. The counted formats say a
+length or a count before what it is of, and no header is the start of
+another. An HTTP head is lines, a line a token that ends at its newline
+and holds none. A format without that, a number in JSON at the end of a
+buffer, a protobuf message, which ends where its bytes do, has no
+`read_prefix`: lines of JSON are framed by their newlines, and a
+protobuf message by whatever length was put before it.
+
+**The loop.** `parso_core::stream::Buffered<R: Read>` keeps the bytes:
+`next(|bytes| read_prefix::<T>(bytes))` gives the next value, asking the
+source for more on `None`, dropping what a value took, `Truncated`
+where the source ends inside a value. `bytes`, `more` and `consume` are
+the same by hand, for a value that borrows. It is forty lines above the
+primitive and not inside it.
+
+**What it costs.** A value is read again from its first byte each time
+more of it has come: one that arrives in `k` pieces is read `k` times.
+For messages smaller than a read that is once or twice. For a value of
+megabytes over a slow link it is the case for a parser that keeps its
+place, which is not built.
+
+**A refusal can be late.** The lexer knows no place in the grammar. A
+line cut at `Ho st` is no header, but it may yet be a request line, so
+it is waited for and refused at its newline, where `httparse`, which
+knows a header is due, refuses at the space. The same inputs are
+refused; a caller bounds a head's length either way, as it bounds what
+it keeps for a length a message says of itself and never sends.
+
+Held to: every cut of a written value is `None` and the whole is the
+value, in each of the four formats; whatever byte follows a value, it is
+read; `Buffered` over sources that give 1 to 50,000 bytes a read; and
+`parso-http` against `httparse` on generated and damaged heads cut at
+every byte.

@@ -386,6 +386,7 @@ pub(crate) fn wrap(
         });
         quote_spanned! { name.span() =>
             #[doc(inline)]
+            #[allow(unused_imports)]
             pub use self::grammar::ast::*;
             #reader
         }

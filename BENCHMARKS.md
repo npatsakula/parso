@@ -3285,3 +3285,32 @@ leads to itself; no other format's rows past what rows of other crates moved. So
 loop is emitted only for an automaton that has such a state, and BSON's 55 rows are then
 level, median +0.2% where the `bson` crate's own moved +0.5%. Bin `tree`, 49 rows, none
 past spread either way.
+
+## Values off a buffer, and HTTP heads beside `httparse` (2026-11-15, M4 Max, parso-plan-lab)
+
+`read_prefix`, a value off the front of a buffer or word that it is short
+(docs/streaming.md), adds a field to the reader every format has and nothing to a read
+that succeeds; against 1f3b155 by `ab.py` the rows are in the commit.
+
+`parso-http` is a head read that way, a line a token. Bin `http`, three documents made
+from a fixed seed, heads one after another: `browser`, 2,000 requests of a dozen
+headers, 879 bytes each; `api`, 10,000 short requests, 142 bytes; `responses`, 5,000,
+311 bytes. `httparse` reads into sixty-four headers on the stack. 9 passes,
+performance cores, the less of two runs, cycles a byte:
+
+| document | `scan` | `head` | `httparse` | |
+|---|---:|---:|---:|---:|
+| `browser` | 5.32 | 7.38 | 1.16 | 6.4 times its cycles |
+| `api` | 5.21 | 8.07 | 2.58 | 3.1 times |
+| `responses` | 3.90 | 7.33 | 2.01 | 3.6 times |
+
+So 500 MB/s where `httparse` is 1,500 to 3,400. Nothing was tuned. Sampled on
+`browser`: the tokens are 5.3 of the 7.4, a header's value and a target passed a byte
+at a time by the loop of 1f3b155, a load and a compare each, where `httparse` passes
+sixteen under NEON; a run state, which passes eight, is for a class that leaves out
+three bytes or fewer, and a value's leaves out thirty-one, the controls. `from_utf8`
+of each header's name, bytes the lexer already knows for ASCII, is 19%, there being
+no `&str` from bytes without it or `unsafe`; the list of headers on the heap is 4%.
+What would close it is the walk's: a state that leads to itself on bytes that are a
+few ranges passed sixteen at a time, which every name and number of every text format
+would then be tried against.

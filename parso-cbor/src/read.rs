@@ -24,6 +24,22 @@ pub fn read<'i, T: ReadCbor<'i>>(input: &'i [u8]) -> Result<T, Error> {
     Ok(value)
 }
 
+/// Reads one value off the front of `input`, which may hold more after
+/// it or not yet all of it: the value and how many bytes it took, or
+/// `None` where the input ends before the value does, at its end or
+/// inside a token, which more bytes may mend. An error is of the bytes
+/// that are there. What a stream of values is read by: keep the bytes,
+/// ask again when there are more, drop the ones a value took
+/// ([`parso_core::stream`]).
+pub fn read_prefix<'i, T: ReadCbor<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
+    let mut cur = Reader::new(input);
+    match cur.value::<T>() {
+        Ok(value) => Ok(Some((value, cur.pos()))),
+        Err(_) if cur.ran_out() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// An integer token's number, from `-2^64` to `2^64 - 1`, or `None` for
 /// a token that is not one.
 #[inline]

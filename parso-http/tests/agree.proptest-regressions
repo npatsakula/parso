@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 2fb75eace4c8be14974204a686d7b458484319f5d69b0544239ca6d29fbbdc96 # shrinks to bytes = [72, 84, 84, 80, 47, 49, 46, 48, 32, 48, 48, 48, 13, 10, 126, 58, 97, 32, 65, 48, 9, 128, 32, 13, 10, 42, 32]
+cc 974c7029a56ebbaf867e171a70dc34ba3d695a088b092745be3d31f4f2175127 # shrinks to bytes = [65, 48, 94, 48, 94, 45, 35, 35, 32, 195, 169, 33, 226, 152, 131, 226, 152, 131, 48, 33, 240, 157, 132, 158, 195, 169, 33, 195, 169, 65, 97, 97, 240, 157, 132, 158, 65, 48, 97, 226, 152, 131, 33, 226, 152, 131, 226, 152, 131, 65, 32, 72, 84, 84, 80, 47, 49, 46, 48, 13, 10, 48, 35, 45, 45, 97, 48, 126, 42, 65, 35, 33, 48, 58, 9, 32, 161, 161, 48, 161, 65, 9, 161, 161, 128, 97, 9, 65, 128, 48, 9, 161, 161, 48, 97, 13, 10, 65, 65, 42, 58, 48, 32, 9, 97, 32, 97, 9, 65, 9, 97, 161, 65, 48, 32, 97, 161, 48, 65, 32, 32, 97, 97, 65, 65, 161, 9, 13, 10, 35, 48, 124, 35, 97, 45, 65, 35, 48, 65, 42, 97, 58, 97, 32, 32, 97, 97, 32, 97, 13, 10, 46, 32, 194, 128, 33, 32]

@@ -423,6 +423,22 @@ reduction, so write tiers freely; `PARSO_DUMP=1` says how many states came
 of it and which form they took. Run every build of such a crate under a
 limit of memory and time.
 
+**Reading from a stream**: docs/streaming.md, the last section. A format
+whose values end in their own bytes gets `read_prefix` in five lines,
+`Reader::new`, the read, `cur.ran_out()` turning its error into `None`, and
+`parso_core::stream::Buffered` is the loop over a `Read`. Write no parser
+that keeps state. Test it by cutting a written value at every byte.
+
+**parso-http**: shipped, HTTP/1 heads and the model for a text protocol
+on a byte `parser!`: a line a token that ends at its newline, so no token
+goes on past its end and a cut head is known for one; a line's parts
+sliced in lib.rs at places the token's shape fixes; UTF-8 said in the
+token, not checked after. Never take the last token of a value when what
+follows is not the grammar's: the reader lexes one ahead, and a body is no
+token. The lexer knows no place in the grammar, so a line that is another
+kind of line is refused at its end and not before. Held to `httparse` at
+every cut (lab bin `http`).
+
 ## The self-improving loop
 
 The engine is normative: when the checks reject a draft, the draft is

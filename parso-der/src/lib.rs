@@ -67,7 +67,7 @@
 pub use error::{Error, Result};
 pub use grammar::{Class, Tag};
 pub use parso_der_derive::{ReadDer, WriteDer};
-pub use read::{read, ReadDer};
+pub use read::{read, read_prefix, ReadDer};
 pub use reader::Reader;
 pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
 pub use write::{write, WriteDer, Writer};

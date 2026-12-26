@@ -41,6 +41,12 @@ impl<'i> Reader<'i> {
         self.cur.pos()
     }
 
+    /// Whether a value was asked for where the input had run out: see
+    /// [`parso_core::read::Reader::ran_out`].
+    pub fn ran_out(&self) -> bool {
+        self.cur.ran_out()
+    }
+
     /// An error at the value ahead.
     pub fn error_here(&self, what: impl Display) -> Error {
         self.cur.error_here(what)
