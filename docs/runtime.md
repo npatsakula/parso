@@ -129,8 +129,8 @@ before a lexer has N states of a mode as code and the rest walked by
 the IR's tables, for tests; the macro's own budget is 256, which every
 lexer of the repository is within. A lexer whose whitespace is no set
 of bytes, or with a mode past the cap of merged states, has no such
-code and is lexed by `IR` (BENCHMARKS.md, "The emitted scanners are
-printed from the IR"). A counted byte lexer's headers are an IR too,
+code and is lexed by `IR` (BENCHMARKS.md, "XML's, TOML's and Nix's
+scanners printed from their IR"). A counted byte lexer's headers are an IR too,
 `CountedLexer::headers_ir`, whose whitespace is none: printed the same
 way where a first byte doesn't settle a header, but for a prefix code
 with no way in it, which is walked by a table a byte made of the same
@@ -143,7 +143,10 @@ nothing read. Where the input is refused the walk says only at which
 token, and the tables say what could have stood there. A parse is at
 two and a half to three and a half times the emitted scanner and walk
 on JSON (BENCHMARKS.md, "A handle walks the tables by cells that say a
-whole step").
+whole step"). The walk a macro emits, `parse_kinds`, is the same cells
+printed as Rust, `parso-macros/src/lr_arms.rs`, a state a `match` of the
+token ("The emitted walk is printed from the IR"). What the IR is and
+what a back end is handed of it: docs/ir.md.
 
 ## Back ends
 
@@ -198,8 +201,9 @@ lets through and only an IR made by hand has, or of more than 32,768
 states in all, is declined the same way, its handle lexing by the
 interpreter and walking by code: the code is a block a state, and past
 that it is the compile that costs, not the lexing. A lexer over bytes
-that counts is no IR's and is the engine's under either. A handle extended keeps its back end, and its scan and
-walk are compiled again.
+that counts is lexed by its engine, `CountedLexer`'s, under either, its
+headers by their automaton. A handle extended keeps its back end, and
+its scan and walk are compiled again.
 
 A refused input is not lexed again: the scan stops at the token it
 found none for, with its stack of modes, and the IR says why from
@@ -217,8 +221,6 @@ is from its frame.
 - Typed results: a handle gives names, the macros types.
 - A grammar that is not LR(1), which the forest engine of
   `parso_core::cfg` takes.
-- The Rust the macros emit printed from the IRs: a later rung of the
-  plan.
 - The compiled scan and walk in a process of the hardened runtime,
   which wants code mapped with `MAP_JIT` and Cranelift's JIT maps it
   without.
@@ -227,7 +229,6 @@ is from its frame.
   past a string's body and its jumps by table measured and held to the
   interpreter on this machine only, and none is written for a machine
   it is not run on.
-- An IR of a lexer over bytes that counts, or of one whose whitespace
-  is no set of ASCII: those are run by the engines of `parso_core`,
-  which scan a token by the same automaton and keep their own loops
-  around it.
+- A counted lexer's frames, a count of bytes or items and an extent,
+  as IR: its headers have one, the frames are `CountedLexer`'s engine,
+  which no back end compiles.

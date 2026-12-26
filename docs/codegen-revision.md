@@ -7,10 +7,14 @@ not from shipped code, except the results below.
 
 **The JIT figures are unverified (marked 2026-11-16).** Every row and
 sentence about a JIT below comes from one hand-written AArch64 template
-probe that was never in this repository and can't be re-run. No JIT has
-been built for parso. Don't read them as a prior result for or against
-one: the IR and Cranelift work measures from nothing. The lines are kept
-as written and tagged *[unverified]*.
+probe that was never in this repository and can't be re-run. Don't read
+them as a result for or against one. The lines are kept as written and
+tagged *[unverified]*. Since then a JIT has been built and measured,
+`parso-jit-cranelift`, a back end of the IR for parsers built at run
+time (docs/ir.md, docs/runtime.md, BENCHMARKS.md "A handle's walk
+compiled by Cranelift" and "A handle's lexer compiled by Cranelift");
+its figures replace these. The planner and arm emitter this note
+reviews are gone too: the emitted code is printed from the IR.
 
 ## Outcome (implemented the same day; receipts in `BENCHMARKS.md`)
 

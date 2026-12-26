@@ -13,7 +13,8 @@ docs/runtime.md), and reads a delimited token's `ESCAPE_NEEDLES` off the
 same IR, the needles of the state its first byte leads to. The planner
 below, `planner.rs`, is deleted with its golden tests, nothing reading
 it; the shapes stay in `parso-core`, read by `compat` and `simd_bridge`.
-The rest is as it was written.
+What replaced the planner and the arms is docs/ir.md. The rest is as it
+was written.
 
 The scanner/detector redesign round (2026-10-30/31), replacing three
 parallel scanner architectures and their hand-maintained semantic

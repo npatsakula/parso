@@ -1,5 +1,10 @@
 # The parse plan — design note
 
+> **As the code stands (November 2026).** The token planner this note
+> starts from is gone: a lexer's scanner is printed from its IR, and the
+> emitted LR walk from the grammar's (docs/ir.md). `gplan.rs` is as
+> described.
+
 2026-11-12. Tokens have had a middle-end since the planner round: an
 analysis (`facts`), a plan (`planner`), and emitters that render the plan
 and choose nothing. Rules had tables for building a tree and nothing for

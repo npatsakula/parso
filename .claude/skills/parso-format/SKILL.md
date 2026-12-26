@@ -55,16 +55,30 @@ Consumption paths, all over the same token set:
    `span.kind` against hand-maintained `K_*` constants — add tokens at
    the end or renumber, and let the emitted-vs-runtime differential
    catch drift.
+
+   What the expansion has beside the scanner: `DSL`, the description as
+   text; `IR`, the lexer's `parso::ir::LexIr` as a constant, verified as
+   the macro expanded and built at no start-up (docs/ir.md);
+   `LITERALS`, each kind's one text where it has one; `lexer()`, the
+   lexer built on the call. There is one scanner emitter: every lexer's
+   automaton printed as code, nothing of it chosen by a token's form.
+   `#[plan(states = N)]` before a lexer is the only override, how many
+   states are code, for tests. A lexer whose whitespace is a comment or
+   a space past ASCII, or with a mode past the cap of merged states,
+   has no printed scanner and lexes by `IR`. `PARSO_DUMP=1` prints what
+   was emitted and `scanner: …`, how many states are code;
+   `PARSO_DUMP=ir` the IR; `PARSO_DUMP=explain` the cost report.
 2. **Grammar** — `grammar!` rules over the token names →
    `grammar()`/`START`, `compile(&START)` → LR(1) or span-forest.
 3. **Streaming walker** — the flagship: a pull event walk over
-   `ByteLexer::next_span(&input, &mut pos)` with its own stack. Split
+   the expansion's `IR.next_span(&input, &mut pos)` (or `IR.scan_step`
+   for chunks) with its own stack. Split
    the cursor from the handle borrow if you want a free entry point
    that *owns* its handle — otherwise lifetimes force `&'a self`
    (`parso_xml::events(input)` is that entry point today).
 
 The **handle pattern**: `X::new()` runs everything constructible once
-(lexer checks, `compile_bytes()`, grammar validation,
+(lexer checks, grammar validation,
 `Lr::try_compile`); parse reuses. Document what free functions cost
 (json: 2.78 ms construct vs 259 ns small parse).
 
@@ -292,7 +306,11 @@ opens a frame and a zero-length `end` token closes it, so the grammar is
 an ordinary one (`Array value* End`) and `skip`, `choose`, the tree and
 `parse` come for free. Never send a length to a walker written by hand.
 What the checks want in place of a separator is a prefix code: no
-header may be the start of another. **Don't write a cursor**: with
+header may be the start of another. Headers are found by a table by
+first byte where that byte settles each (MessagePack, CBOR), by a table
+a byte where they are a prefix code with no loop (DER, protobuf), and
+otherwise by their automaton printed as code (BSON, HTTP); `PARSO_DUMP=1`
+says which in its `headers:` line. **Don't write a cursor**: with
 `choose value; skip value;` the `parser!` module has `Reader<'i, E>`
 (docs/reader.md), `next_value`, `peek_value`, `skip_value`, the errors
 in the grammar's `label`s, and a format's reader is an inherent `impl`
@@ -338,9 +356,9 @@ one space apart. A raw array mode fails check 5 on `""` beside `"`,
 and a comment can't be whitespace. A list with an optional trailing
 separator is not LL(1) as `( x ',' )* x?`; say it loose, `( x [','] )*`,
 and check the commas in the builder, a recursive rule being as deep as
-the list. None of the modes plans a baked scan, so all are read from
-tables (docs/lexer-modes.md), about 8 cycles a byte; that and the tree
-are why it reads behind the `toml` crate. The derive is
+the list. Its scanner is printed from the IR as every lexer's is,
+about 2 cycles a byte on `Cargo.lock`; the tree is most of why it reads
+behind the `toml` crate. The derive is
 `parso_derive::record` with `out` the format's `Writer`, a tree builder
 and not bytes, because a table's plain values must be written before
 its sub-tables. Held to `toml-test` and to the `toml` crate both ways.

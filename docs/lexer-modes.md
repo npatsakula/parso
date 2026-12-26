@@ -127,15 +127,13 @@ text of a token that is one text, and, where the second was, the constant `IR`, 
 a piece at a time, the mode an argument and the stack the caller's.
 
 `lexer!` also emits `structural` and `structural_open`, the whole input as
-tokens in one pass, for every moded lexer. Each mode is planned by itself: one
-whose tokens the scan has a shape for (first bytes that tell the kinds apart)
-gets the baked scan a plain lexer gets, and one that has none (two strings
-that both open with a quote, a number and a date that both open with a digit)
-is read from its automaton's tables, a byte at a time. The second is several
-times slower a byte and is what TOML's four modes get; `PARSO_DUMP=1` at build
-time says which modes they are. A token's error in such a mode is placed at
-the token's start. There is no `Scanner` impl and no mask or SIMD path over a
-whole moded input: mask classification reads bytes without knowing the mode.
+tokens in one pass, for every moded lexer. Each mode's merged automaton is
+printed as code, a state a block, as a plain lexer's is (docs/ir.md); a mode
+past the cap of merged states, or whitespace that is a comment, is lexed by
+`IR` instead. `PARSO_DUMP=1` at build time says how many states of each mode
+are code. An error is the IR's, said where no token of the mode starts. There
+is no `Scanner` impl and no mask or SIMD path over a whole moded input: mask
+classification reads bytes without knowing the mode.
 
 `ModedByteLexer::scan_step` keeps the purity `docs/streaming.md` promises. It
 takes the mode as an argument and remembers nothing. The caller owns the
