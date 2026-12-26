@@ -13,7 +13,7 @@ use quote::{format_ident, quote};
 
 pub(super) type MacroPlan<'g> = ParsePlan<char, &'g str, &'g str, &'g str>;
 
-fn kind_const(col: u32) -> proc_macro2::Ident {
+pub(super) fn kind_const(col: u32) -> proc_macro2::Ident {
     format_ident!("__PARSO_DESCENT_KIND_{}", col)
 }
 
@@ -119,7 +119,7 @@ pub(super) fn choose_fn(
 }
 
 /// `a`, `a or b`, `a, b or c`, cut at six.
-fn in_words(mut parts: Vec<String>) -> String {
+pub(super) fn in_words(mut parts: Vec<String>) -> String {
     if parts.len() > 6 {
         parts.truncate(6);
         parts.push("...".to_string());
@@ -132,7 +132,7 @@ fn in_words(mut parts: Vec<String>) -> String {
     })
 }
 
-fn expected_term(plan: &MacroPlan<'_>, col: u32, runtime: &TokenStream2) -> TokenStream2 {
+pub(super) fn expected_term(plan: &MacroPlan<'_>, col: u32, runtime: &TokenStream2) -> TokenStream2 {
     match plan.term(col) {
         ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
         ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },

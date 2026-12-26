@@ -197,6 +197,10 @@ parso::lexer! {                       // parso_macros::lexer! in members
   the production one kind selects, for readers that map productions
   onto types and must not decide syntax themselves; a rule's `label`
   is what such a reader says it expected (docs/parser-plan.md).
+  `steps;` emits `steps`, a type per place inside a production whose
+  one method reads what stands there, so a hand-written reader that
+  skips a token or reads one twice doesn't compile; write new readers
+  on it and not on bare kind compares.
   `ast;` emits `ast::parse_tokens` and an enum per rule, sugar as
   `Option`/`Vec`, boxed only where a rule holds itself; use it before
   writing any walk from `Tree` to types of your own. **Multi-char punctuation needs a single-char `Exact`

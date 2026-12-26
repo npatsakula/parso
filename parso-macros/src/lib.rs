@@ -40,6 +40,7 @@ use parso_core::re::Re;
 mod arms;
 mod ast;
 mod descent;
+mod steps;
 mod lr_arms;
 
 use arms::{
@@ -2394,6 +2395,8 @@ struct GrammarInput {
     chooses: Vec<Ident>,
     /// `ast;` — the grammar gets a tree in types of its own.
     ast: Option<proc_macro2::Span>,
+    /// `steps;`: the productions as positions a reader moves through.
+    steps: Option<proc_macro2::Span>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
 }
 
@@ -2530,6 +2533,7 @@ impl Parse for GrammarInput {
             skips: Vec::new(),
             chooses: Vec::new(),
             ast: None,
+            steps: None,
             rules: Vec::new(),
         };
         while !content.is_empty() {
@@ -2593,6 +2597,12 @@ impl Parse for GrammarInput {
                     }
                     content.parse::<Token![;]>()?;
                 }
+                "steps" => {
+                    if out.steps.replace(kw.span()).is_some() {
+                        return Err(syn::Error::new(kw.span(), "`steps` is declared twice"));
+                    }
+                    content.parse::<Token![;]>()?;
+                }
                 "choose" => {
                     loop {
                         out.chooses.push(content.parse()?);
@@ -2607,7 +2617,7 @@ impl Parse for GrammarInput {
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal`, `skip`, `choose`, `ast` or `rule`, got `{other}`"
+                             `terminal`, `skip`, `choose`, `steps`, `ast` or `rule`, got `{other}`"
                         ),
                     ));
                 }
@@ -3304,12 +3314,13 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // asks one for, emitted from the parse plan. A rule one token doesn't
     // decide is refused here with the plan's own conflicts.
     let mut descent_tier = TokenStream2::new();
-    if let Some(first) = parsed.skips.first().or(parsed.chooses.first()) {
+    let first_descent = parsed.skips.first().or(parsed.chooses.first()).map(|i| i.span()).or(parsed.steps);
+    if let Some(first) = first_descent {
         let Some(path) = parsed.tokens_path.as_ref().filter(|_| strict_bridge) else {
             return syn::Error::new(
-                first.span(),
-                "`skip` and `choose` read the lexer's kinds, so a grammar with either needs `tokens` \
-                 and a `terminal` declaration for every exact terminal",
+                first,
+                "`skip`, `choose` and `steps` read the lexer's kinds, so a grammar with any of them \
+                 needs `tokens` and a `terminal` declaration for every exact terminal",
             )
             .to_compile_error();
         };
@@ -3374,6 +3385,22 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 let label = parsed.token_labels.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_str());
                 descent::choose_fn(&plan, nt as u32, rule, &runtime, &prod_ident, &describe_term, label)
             });
+        }
+        if let Some(span) = parsed.steps {
+            if let Some(nt) = (0..plan.nonterminals().len() as u32).find(|&nt| !plan.predictive(nt)) {
+                return syn::Error::new(
+                    span,
+                    format!("`steps` needs every rule decided by one token: {}", descent::why_not(&plan, nt)),
+                )
+                .to_compile_error();
+            }
+            let start_ix = plan
+                .nonterminals()
+                .iter()
+                .position(|n| *n == start_nt)
+                .expect("the start is a rule") as u32;
+            let label_of = |name: &str| parsed.token_labels.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone());
+            descent_tier.extend(steps::steps_mod(&plan, start_ix, &runtime, &prod_ident, &describe_term, &label_of));
         }
     }
     // ---- the typed tree: an enum per rule and a fold from the reduce
@@ -3892,6 +3919,57 @@ mod rejection_tests {
             assert!(out.contains(&format!("fn {name} ")), "{name} in {out}");
         }
         assert!(out.contains("\"a tail\""), "{out}");
+    }
+
+    /// `steps` needs the bridge as `skip` does, every rule decided by one
+    /// token and not only the ones named, and is said once. What it emits:
+    /// a position per place inside a production, an entry and a choice per
+    /// rule, sugar included, with the method each place has.
+    #[test]
+    fn steps_is_refused_by_name_and_emits_a_type_per_position() {
+        let out = expand(quote! { g { start e; steps; rule e { Id = "id", } } });
+        assert!(out.contains("needs `tokens`"), "{out}");
+        let e = refusal(quote! { g { tokens toks; start e; steps; steps; rule e { Id = "id", } } });
+        assert!(e.contains("`steps` is declared twice"), "{e}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; steps; rule e { e '+' Id = "add", Id = "id", } }
+        });
+        assert!(out.contains("`steps` needs every rule decided by one token"), "{out}");
+        assert!(out.contains("not decided by one token"), "{out}");
+        let out = expand(quote! {
+            g {
+                tokens toks; start e; terminal '+' = Plus; terminal ',' = Comma;
+                terminal '(' = Open; terminal ')' = Close;
+                steps; label t = "a tail";
+                rule e { Id t = "e", '(' sep(e, ',') ')' = "list", }
+                rule t { = "none", '+' Id t = "more", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains("pub mod steps"), "{out}");
+        for ty in [
+            "Enter_e", "Choice_e", "At_e_e_0", "At_e_e_1", "At_e_list_0", "At_e_list_1", "At_e_list_2",
+            "Enter_t", "Choice_t", "At_t_more_0", "At_t_more_1", "At_t_more_2",
+            "Enter_e_sep1", "Choice_e_sep1", "At_e_sep1_some_0", "At_e_sep1_some_1",
+            "Enter_e_tail1", "At_e_tail1_more_0", "At_e_tail1_more_1", "At_e_tail1_more_2",
+        ] {
+            assert!(out.contains(&format!("pub struct {ty} < K >")) || out.contains(&format!("pub enum {ty} < K >")), "{ty} in {out}");
+        }
+        // An empty production has no position: its variant is what is owed.
+        assert!(out.contains("none (K) ,"), "{out}");
+        assert!(!out.contains("At_t_none"), "{out}");
+        for f in ["begin", "begin_e", "begin_t", "begin_e_sep1"] {
+            assert!(out.contains(&format!("pub fn {f} ()")), "{f} in {out}");
+        }
+        // A payload token is handed over, an exact one is only read; a rule
+        // in last position passes on what is owed, one in the middle the
+        // position after it.
+        assert!(out.contains("-> :: core :: result :: Result < (:: parso_core :: source :: Tok , At_e_e_1 < K >) , & 'static Refused >"), "{out}");
+        assert!(out.contains("-> :: core :: result :: Result < At_e_list_1 < K > , & 'static Refused >"), "{out}");
+        assert!(out.contains("pub fn enter (self) -> Enter_t < K >"), "{out}");
+        assert!(out.contains("pub fn enter (self) -> Enter_e_sep1 < At_e_list_2 < K > >"), "{out}");
+        assert!(out.contains("pub fn delegated (self) -> At_e_list_2 < K >"), "{out}");
+        assert!(out.contains("words : \"a tail\""), "{out}");
     }
 
     /// `ast` goes where the direct LR tier goes and says so elsewhere, and

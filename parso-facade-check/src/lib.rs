@@ -21,7 +21,8 @@ parso::grammar! {
     }
 }
 
-// A `skip` rule emits a recognizer over `parso::source::Kinds`.
+// A `skip` rule emits a recognizer over `parso::source::Kinds`, and `steps`
+// positions that read through `parso::source::Toks`.
 parso::grammar! {
     list {
         tokens vocab;
@@ -29,6 +30,7 @@ parso::grammar! {
         terminal '+' = Plus;
         skip items;
         choose more;
+        steps;
         ast;
 
         rule items {
@@ -89,4 +91,40 @@ fn a_typed_tree_resolves_through_the_facade() {
     let scan = vocab::structural(text).expect("lexes");
     let tree = list::ast::parse_tokens(text, &scan.spans, &scan.kinds).expect("parses");
     assert_eq!(tree, Items::First("a", More::Next("b", Box::new(More::End))));
+}
+
+#[test]
+fn steps_resolve_through_the_facade() {
+    use list::steps::{begin, Choice_items, Choice_more, Refused, Root};
+    use parso::source::{Kinds, Tok, Toks, TK_END};
+    struct Cur<'a>(&'a [u8], usize);
+    impl Kinds for Cur<'_> {
+        fn peek_kind(&mut self) -> u8 {
+            self.0.get(self.1).copied().unwrap_or(TK_END)
+        }
+        fn advance(&mut self) {
+            self.1 += 1;
+        }
+    }
+    impl Toks for Cur<'_> {
+        fn take(&mut self) -> Tok {
+            self.1 += 1;
+            Tok { kind: self.0[self.1 - 1], start: self.1 as u32 - 1, len: 1 }
+        }
+    }
+    fn items(cur: &mut Cur<'_>) -> Result<(Root, usize), &'static Refused> {
+        let Choice_items::first(at) = begin().choose(cur.peek_kind())?;
+        let (mut more, mut n) = (at.take(cur)?.1.enter(), 1);
+        loop {
+            match more.choose(cur.peek_kind())? {
+                Choice_more::end(done) => return Ok((done, n)),
+                Choice_more::next(at) => (more, n) = (at.take(cur)?.take(cur)?.1.enter(), n + 1),
+            }
+        }
+    }
+    let mut cur = Cur(&[vocab::K_Id, vocab::K_Plus, vocab::K_Id], 0);
+    assert_eq!(items(&mut cur).map(|(_, n)| n).ok(), Some(2));
+    let mut cur = Cur(&[vocab::K_Id, vocab::K_Plus, vocab::K_Plus], 0);
+    let refused = items(&mut cur).expect_err("`+ +` is no list");
+    assert_eq!((cur.1, refused.words), (2, "Id"));
 }

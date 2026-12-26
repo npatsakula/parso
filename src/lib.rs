@@ -59,3 +59,7 @@ pub use parso_json as json;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer};
+
+// What `steps;` refuses at compile time, kept as doctests that must fail.
+#[cfg(all(doctest, feature = "macros"))]
+mod steps_refusals;

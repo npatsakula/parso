@@ -333,6 +333,13 @@ pub trait Kinds {
     fn advance(&mut self);
 }
 
+/// [`Kinds`] with the tokens behind them: what a reader that keeps what it
+/// reads walks, where a recognizer needs kinds alone.
+pub trait Toks: Kinds {
+    /// Consumes the token whose kind was just peeked and hands it over.
+    fn take(&mut self) -> Tok;
+}
+
 /// A batch's kinds from a position: the cheapest [`Kinds`].
 pub struct KindSlice<'a> {
     pub kinds: &'a [u8],

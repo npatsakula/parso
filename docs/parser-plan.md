@@ -121,17 +121,76 @@ never reached; a production the rule gains is still a compile error
 there.
 
 The limit of this is worth being plain about. A reader that asks at every
-choice and still forgets to read a `:` is wrong and compiles. Nothing
-here makes the order of calls the grammar's; the differential tests do
-(`jsonagree`, `parso-json/tests/typed.rs`). Steps that carry the position
-with them, so that only a reader following a production type-checks, were
-considered and not built: they would peek where hand code pulls.
+choice and still forgets to read a `:` is wrong and compiles. Nothing in
+`choose` makes the order of calls the grammar's; the differential tests
+do (`jsonagree`, `parso-json/tests/typed.rs`), and `steps;` below is the
+emission that does.
+
+`steps;` emits `pub mod steps` (`parso-macros/src/steps.rs`): the order a
+production is read in, as types. It needs the bridge as `skip` does and
+every rule predictive, not only the ones a reader names.
+
+- Every place inside a production is a type, `At_<rule>_<prod>_<n><K>`,
+  before the production's symbol `n`. It is zero-sized, not `Copy`, and
+  its field is the module's, so a reader can't make one or keep one.
+- The one way on from a position reads what the grammar has there. An
+  exact terminal: `take(cur) -> Result<Next, &Refused>`. A payload
+  terminal: `take(cur) -> Result<(Tok, Next), &Refused>`, the token
+  handed over. A rule: `enter() -> Enter_<rule><Next>`, or
+  `delegated() -> Next`, which says something else read one of that rule
+  from the cursor, another reader or a skip.
+- `Enter_<rule><K>::choose(kind)` is `choose_<rule>` giving a
+  `Choice_<rule><K>` in place of a `Prod`: a variant per production,
+  holding that production's first position, or what is owed where the
+  production is empty.
+- `K` is what the reader is owed when the production it stands in is
+  done, and past the last symbol `Next` is `K` itself. Entering a rule in
+  the middle of a production makes `K` the position after it; entering
+  one in last position passes the same `K` down. So `item rest` comes
+  round to one type and a list is a loop with nothing nested, as it is a
+  jump in `skip`.
+- `begin()` is `Enter_<start><Root>`, `begin_<rule>()` the same for any
+  rule; `Refused` is the terminals that would have been taken and the
+  words `choose_*_expected_text` has for them.
+- The cursor is `parso::source::Toks`, `Kinds` with `take() -> Tok`.
+
+A function that reads a rule for whoever entered it is
+`fn pair<K>(at: Enter_pair<K>, cur) -> Result<K, …>`: the only way to
+have a `K` to return is to read a pair, each token once and in order.
+What that refuses is kept as doctests that must not compile
+(`src/steps_refusals.rs`): the colon forgotten, a token read twice, the
+value left unread, a token read past the end, a position or `Root` made
+up. Each error was read once when the case was written and is named
+there, since `compile_fail` only says there was one.
+
+What types don't hold, and tests still do:
+
+- `delegated()` is an assertion. That the callee read exactly one of the
+  rule is checked by nothing here.
+- A reader generic over `K` can't call itself on a rule nested in its
+  own, `K` growing with each level, so recursion goes through a function
+  that begins at `Root` and a `delegated()` in the caller. Typed order is
+  inside each reader, not across them.
+- `choose` peeks and the `take` after it tests the same kind again. On
+  the test cursors that folds; whether it does on the JSON cursor is what
+  the JSON rung measures.
+- A position can be dropped: the reader then has no `K` and can't
+  return, but a function that returns nothing owed, an error path, drops
+  them freely. `#[must_use]` warns on the plain case.
+
+`tests/steps.rs` holds readers written with nothing but steps to
+`parse_kinds` and to `skip` on the three grammars of `tests/descent.rs`:
+verdict and position always, the tokens handed over being the input's
+payload tokens in order, and a refusal being the plan's row. Sugar is
+reachable here where it isn't for `choose`: what `sep`, `?` and `*`
+lower to have entries and choices like any rule, named `rule_sep1`,
+`rule_opt1`.
 
 Not emitted yet: a whole-input `validate`, and a recognizer for a rule
 that isn't predictive, which would be the LR automaton entered at that
-rule. Lists written with `sep` lower to fresh nonterminals that a reader
-can't name, so `choose` reaches only rules written out; JSON's lists stay
-written out for that reason.
+rule. Lists written with `sep` lower to fresh nonterminals that `choose`
+can't name, so it reaches only rules written out, and JSON's lists stay
+written out while its readers are on `choose`.
 
 ## The typed tree
 
