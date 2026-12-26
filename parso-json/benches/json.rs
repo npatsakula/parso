@@ -3,7 +3,7 @@
 //! show where tuning should go. `json/small` includes the free-function
 //! form to quantify what per-call construction costs.
 //!
-//! Run with `cargo bench --features serde --bench json`.
+//! Run with `cargo bench --bench json` from `parso-json`.
 
 use std::time::Duration;
 
@@ -16,9 +16,9 @@ use criterion::criterion_main;
 use criterion::profiler::Profiler;
 use criterion::Criterion;
 use criterion::Throughput;
-use parso::cfg::Tok;
-use parso::json::Json;
-use parso::json::JsonTok;
+use parso_core::cfg::Tok;
+use parso_json::Json;
+use parso_json::JsonTok;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -61,7 +61,7 @@ const SMALL: &str = r#"{"a": 1, "b": [true, null], "c": "x"}"#;
 /// with the same contract as the emitted structural scan. Measures
 /// whether removing the dispatch branches pays for the second pass
 /// over the bytes.
-fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso::lex::LexError> {
+fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso_core::lex::LexError> {
     // 0 ws · 1 punct · 2 num start · 3 kw start · 4 quote ·
     // 5 backslash · 7 invalid (string bodies are decided by parity,
     // not classification)
@@ -133,7 +133,7 @@ fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso::lex::LexError
                         out.push((i as u32, (i + n) as u32));
                         i += n;
                     }
-                    None => return Err(parso::lex::LexError::at(i)),
+                    None => return Err(parso_core::lex::LexError::at(i)),
                 }
             }
             3 => {
@@ -143,16 +143,16 @@ fn structural_masks(input: &str) -> Result<Vec<(u32, u32)>, parso::lex::LexError
                 } else if rest.starts_with(b"false") {
                     5
                 } else {
-                    return Err(parso::lex::LexError::at(i));
+                    return Err(parso_core::lex::LexError::at(i));
                 };
                 out.push((i as u32, (i + n) as u32));
                 i += n;
             }
-            _ => return Err(parso::lex::LexError::at(i)),
+            _ => return Err(parso_core::lex::LexError::at(i)),
         }
     }
     if in_string {
-        return Err(parso::lex::LexError::at(str_start));
+        return Err(parso_core::lex::LexError::at(str_start));
     }
     Ok(out)
 }
@@ -267,7 +267,7 @@ fn bench_json(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2))
         .sample_size(20);
     g.bench_function("parso-reader", |b| {
-        b.iter(|| parso::json::read_entries(black_box(&big)).unwrap())
+        b.iter(|| parso_json::read_entries(black_box(&big)).unwrap())
     });
     g.bench_function("parso-parse", |b| {
         b.iter(|| json.parse::<Vec<Entry>>(black_box(&big)).unwrap())
@@ -300,7 +300,7 @@ fn bench_json(c: &mut Criterion) {
 
     // Stage breakdown, prebuilt handles.
     let byte_lexer = json.lexer().compile_bytes().unwrap();
-    let json_grammar = parso::json::grammar();
+    let json_grammar = parso_json::grammar();
     let parser = json_grammar.compile(&"value").unwrap();
     let mut g = c.benchmark_group("json/stages");
     g.throughput(Throughput::Bytes(big.len() as u64))
@@ -316,28 +316,28 @@ fn bench_json(c: &mut Criterion) {
     // The emitted scanner (lexer! codegen) on the same document — the
     // top bucket in the gperftools profile of typed parse.
     g.bench_function("scan", |b| {
-        b.iter(|| parso::json::scan(black_box(&big)).unwrap())
+        b.iter(|| parso_json::scan(black_box(&big)).unwrap())
     });
     // The macro-emitted structural pass (the streaming path's
     // scanner). Sanity: one position per token, escapes included.
     let probe = r#"[{"a":"x\"y","b":-1.5e3,"c":true,"d":null,"e":false}]"#;
     assert_eq!(
-        parso::json::scan_structural(probe).unwrap().len(),
-        parso::json::scan(probe).unwrap().len(),
+        parso_json::scan_structural(probe).unwrap().len(),
+        parso_json::scan(probe).unwrap().len(),
         "the structural pass must produce one position per token"
     );
     assert_eq!(
-        parso::json::scan_structural(&big).unwrap().len(),
-        parso::json::scan(&big).unwrap().len(),
+        parso_json::scan_structural(&big).unwrap().len(),
+        parso_json::scan(&big).unwrap().len(),
         "the structural pass must produce one position per token"
     );
     g.bench_function("structural", |b| {
-        b.iter(|| parso::json::scan_structural(black_box(&big)).unwrap())
+        b.iter(|| parso_json::scan_structural(black_box(&big)).unwrap())
     });
     // Mask-compact prototype: branch-free classify, then parity walk.
     assert_eq!(
         structural_masks(&big).unwrap().len(),
-        parso::json::scan(&big).unwrap().len(),
+        parso_json::scan(&big).unwrap().len(),
         "the mask prototype must produce one position per token"
     );
     g.bench_function("structural-masks", |b| {

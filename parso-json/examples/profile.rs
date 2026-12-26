@@ -5,6 +5,7 @@ fn main() {
     use serde::Deserialize;
 
     #[derive(Deserialize)]
+    #[allow(dead_code)] // the point is the parse, not the fields
     struct Entry {
         id: u64,
         name: String,
@@ -24,7 +25,7 @@ fn main() {
     }
     doc.push(']');
 
-    let json = parso::json::Json::new().unwrap();
+    let json = parso_json::Json::new().unwrap();
     for _ in 0..300 {
         let entries: Vec<Entry> = json.parse(&doc).unwrap();
         std::hint::black_box(entries.len());

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde::Serialize;
 
-crate::lexer! {
+lexer! {
     JsonTok {
         ws     = [' ' '\t' '\n' '\r'];
         Str    = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
@@ -90,14 +90,17 @@ fn kind_at(input: &str, start: usize) -> usize {
     jsontok::STRUCTURAL_KIND[input.as_bytes()[start] as usize] as usize
 }
 
-use crate::cfg::Ast;
-use crate::cfg::Grammar;
-use crate::cfg::Tok;
-use crate::lex::LexCtorError;
-use crate::lex::LexError;
-use crate::lex::Lexer;
-use crate::lex::Spanned;
-use crate::re::Re;
+use parso_macros::grammar;
+use parso_macros::lexer;
+#[allow(unused_imports)]
+use parso_core::cfg::Ast;
+use parso_core::cfg::Grammar;
+use parso_core::cfg::Tok;
+use parso_core::lex::LexCtorError;
+use parso_core::lex::LexError;
+use parso_core::lex::Lexer;
+use parso_core::lex::Spanned;
+use parso_core::re::Re;
 
 // Token kinds (indices into the lexer's regex list).
 const K_STRING: usize = 0;
@@ -184,7 +187,7 @@ pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
 // (ε-productions are fine in both engines), payload terminals the
 // token names (`Str`/`Num`). Constructed and validated at compile
 // time.
-crate::grammar! {
+grammar! {
     json_grammar {
         tokens jsontok;
         start value;
@@ -265,7 +268,7 @@ fn convert(t: &JsonTok<'_>) -> &'static str {
 fn lr_error(
     input: &str,
     spans: &[Spanned],
-    pe: &crate::lr::ParseError<char, &'static str>,
+    pe: &parso_core::lr::ParseError<char, &'static str>,
 ) -> Error {
     let offset = spans
         .get(pe.pos)
@@ -311,9 +314,9 @@ fn lr_error(
 /// every time.
 pub struct Json {
     lexer: Lexer<char>,
-    byte_lexer: crate::lex::ByteLexer,
+    byte_lexer: parso_core::lex::ByteLexer,
     grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
-    lr: Option<crate::lr::Lr<char, &'static str, &'static str, &'static str>>,
+    lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
     /// Nesting limit: the streaming recursion goes through serde
     /// visitors, so unbounded depth would overflow the stack — the
     /// same reason serde_json caps at 128.
@@ -340,7 +343,7 @@ impl Json {
         grammar
             .validate(&"value")
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
-        let lr = crate::lr::Lr::try_compile(&grammar, &"value");
+        let lr = parso_core::lr::Lr::try_compile(&grammar, &"value");
         Ok(Json {
             lexer,
             byte_lexer,
@@ -2612,7 +2615,7 @@ mod error_tests {
     fn lex_failures_carry_the_engine_expected_set() {
         // The facade no longer flattens a lex error into "invalid
         // token": the engine's set and found byte flow through.
-        let json = crate::json::Json::new().unwrap();
+        let json = crate::Json::new().unwrap();
         let err = json.parse::<serde_json::Value>("\"a\\q\"").unwrap_err();
         let text = err.to_string();
         assert!(

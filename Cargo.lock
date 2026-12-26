@@ -487,15 +487,27 @@ dependencies = [
  "criterion",
  "mimalloc",
  "parso-core",
+ "parso-json",
  "parso-macros",
  "proptest",
- "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "parso-core"
 version = "0.1.0"
+
+[[package]]
+name = "parso-json"
+version = "0.1.0"
+dependencies = [
+ "cpuprofiler",
+ "criterion",
+ "mimalloc",
+ "parso-core",
+ "parso-macros",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "parso-macros"
@@ -506,6 +518,21 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "parso-msgpack"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+]
+
+[[package]]
+name = "parso-xml"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+ "parso-macros",
 ]
 
 [[package]]

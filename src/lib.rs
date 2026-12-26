@@ -9,7 +9,8 @@
 //!   checks, byte-level UTF-8 automata, run-state SWAR skipping;
 //! * [`cfg`] — grammar IR, validation, an LR(1)-promoting parser, a
 //!   minimal-parenthesization reversible printer, ambiguity checking;
-//! * [`json`] (feature `serde`) — serde JSON on the whole stack;
+//! * [`json`] (feature `json`) — serde JSON on the whole stack, the
+//!   `parso-json` member re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
 //! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
@@ -23,8 +24,8 @@ pub use parso_core::lr;
 pub use parso_core::re;
 pub use parso_core::shape;
 
-#[cfg(feature = "serde")]
-pub mod json;
+#[cfg(feature = "json")]
+pub use parso_json as json;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer};

@@ -1,4 +1,3 @@
-#![cfg(feature = "serde")]
 //! JSON-on-parso against serde_json as the oracle: same documents in,
 //! equal values out, and round trips through the reversible printer.
 
@@ -7,8 +6,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
-fn json() -> parso::json::Json {
-    parso::json::Json::new().unwrap()
+fn json() -> parso_json::Json {
+    parso_json::Json::new().unwrap()
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -27,12 +26,12 @@ enum Shape {
 
 #[test]
 fn construction_checks_pass() {
-    let lexer = parso::json::lexer().expect("the JSON token set satisfies all six checks");
-    let grammar = parso::json::grammar();
+    let lexer = parso_json::lexer().expect("the JSON token set satisfies all six checks");
+    let grammar = parso_json::grammar();
     assert_eq!(grammar.validate(&"value"), Ok(()));
     assert_eq!(
         grammar.check_ambiguity(&"value", 6),
-        Ok(parso::cfg::Ambiguity::SeemsUnambiguous)
+        Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
     assert!(grammar.compile(&"value").unwrap().uses_lr());
     let _ = lexer; // constructed and checked
@@ -195,7 +194,7 @@ fn streaming_agrees_with_the_ast_path() {
     // The streaming deserializer and the LR/AST parser are the same
     // language: every document (and every malformed one) must get the
     // same accept/reject verdict from both.
-    let json = parso::json::Json::new().unwrap();
+    let json = parso_json::Json::new().unwrap();
     let mut inputs: Vec<&str> = DOCS.to_vec();
     inputs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}", "[",
@@ -222,7 +221,7 @@ fn streaming_agrees_with_the_ast_path() {
 
 #[test]
 fn nesting_limit_guards_untrusted_input() {
-    let json = parso::json::Json::new().unwrap();
+    let json = parso_json::Json::new().unwrap();
     // 100 deep parses; 200 exceeds the default limit of 128 — an
     // error, not a stack overflow.
     let ok = format!("{}{}", "[".repeat(100), "]".repeat(100));
@@ -243,7 +242,7 @@ fn nesting_limit_guards_untrusted_input() {
     assert!(json.parse::<serde_json::Value>(&enum_deep).is_err());
 
     // Configurable.
-    let generous = parso::json::Json::with_max_depth(300).unwrap();
+    let generous = parso_json::Json::with_max_depth(300).unwrap();
     assert!(generous.parse::<serde_json::Value>(&deep).is_ok());
 }
 
@@ -283,7 +282,7 @@ fn generated_scanner_agrees_with_checked_engine() {
         "[", "{\"a\" 1}", "{\"a\":1,}", "tru", "01", "   ", "[[[]]]",
     ]);
     for doc in &docs {
-        let generated = parso::json::scan(doc);
+        let generated = parso_json::scan(doc);
         let runtime = engine.lex_str(doc);
         match (generated, runtime) {
             (Ok(a), Ok(b)) => {
@@ -321,7 +320,7 @@ fn typed_reader_agrees_with_the_serde_path() {
     ];
     for doc in docs {
         let via_serde: Vec<Mirror> = json.parse(doc).unwrap();
-        let via_reader = parso::json::read_entries(doc).unwrap();
+        let via_reader = parso_json::read_entries(doc).unwrap();
         assert_eq!(via_serde.len(), via_reader.len(), "count on {doc}");
         for (m, r) in via_serde.iter().zip(via_reader.iter()) {
             assert_eq!(
@@ -342,7 +341,7 @@ fn typed_reader_agrees_with_the_serde_path() {
         r#"[{"id": 1, "id": 2, "name": "n", "tags": ["t"], "active": true, "score": 1}]"#,
     ] {
         assert!(
-            parso::json::read_entries(bad).is_err(),
+            parso_json::read_entries(bad).is_err(),
             "reader should reject {bad}"
         );
         assert!(

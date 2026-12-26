@@ -1,8 +1,10 @@
 # parso benchmarks — settled record
 
 Quiet machine (load < 1), `--sample-size 50`, criterion, mimalloc.
-Commands: `cargo bench --bench lex`, `--bench parse`,
-`--bench dsl --features macros`, `--bench json --features serde`.
+Commands (workspace root): `cargo bench --bench lex`, `--bench parse`,
+`--bench dsl --features macros` in `parso`; `cargo bench -p parso-json
+--bench json` in the `parso-json` member (the `serde` feature is now
+`json`, the old name aliases it).
 Recorded 2026-10-29. Numbers are ±3% unless noted; treat any rerun
 with bounds >5% off the mean as machine noise and discard it.
 

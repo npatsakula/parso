@@ -1,0 +1,8 @@
+[package]
+name = "parso-xml"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+parso-core = { path = "../parso-core", version = "0.1.0" }
+parso-macros = { path = "../parso-macros", version = "0.1.0" }
