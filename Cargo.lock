@@ -537,6 +537,7 @@ dependencies = [
  "parso-core",
  "parso-macros",
  "quick-xml",
+ "regex-automata",
 ]
 
 [[package]]

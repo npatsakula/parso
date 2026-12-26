@@ -9,6 +9,144 @@ use std::time::Duration;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// The calibration oracle (RS rung of the middle-end redesign): the
+// same 13 token languages hand-translated to regex-automata patterns,
+// longest-first so leftmost-first preference reproduces maximal munch
+// (construction check 2 makes the tokens disjoint, so a static
+// longest-first order is exactly our longest-match rule). Byte
+// classes are `(?-u)` — the automaton runs over raw bytes, mirroring
+// `xmllex`. Bench-only dev-dep; nothing ships.
+mod oracle {
+    use regex_automata::Anchored;
+    use regex_automata::Input;
+
+    const ENTITY: &str =
+        "&(?:#[0-9]+|#x[0-9a-fA-F]+|lt|gt|amp|quot|apos);";
+
+    pub fn patterns() -> Vec<&'static str> {
+        vec![
+            // Comment
+            r"(?-u:<!--(?:[^-]|-[^-])*-?-->)",
+            // Cdata
+            r"(?-u:<!\[CDATA\[(?:[^\]]|\][^\]]|\]\]*[^\]>])*\]?\]*\]\]>)",
+            // PI
+            r"(?-u:<\?(?:[^?]|\?+[^?\?>])*\?*\?>)",
+            // Entity
+            ENTITY,
+            // AttrDq, AttrSq (entities folded)
+            r#"(?-u:"(?:[^"<>&]|&(?:#[0-9]+|#x[0-9a-fA-F]+|lt|gt|amp|quot|apos);)*")"#,
+            r"(?-u:'(?:[^'<>&]|&(?:#[0-9]+|#x[0-9a-fA-F]+|lt|gt|amp|quot|apos);)*')",
+            // Word — the negated class, high bytes admitted
+            "(?-u:[^<>&/='\"\\t\\r\\n ]+)",
+            // Literals, longest first: `</`, `/>`, then singles
+            "</",
+            "/>",
+            "=",
+            ">",
+            "<",
+            "/",
+        ]
+    }
+
+    /// ws skip + a per-position search callback returning the next
+    /// token's span — the same loop shape as `xmllex::lex`. Returns
+    /// None where our lexer would error.
+    fn scan(
+        bytes: &[u8],
+        mut search: impl FnMut(&[u8], usize) -> Option<(usize, usize)>,
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut out = Vec::with_capacity(bytes.len() / 4 + 1);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                i += 1;
+                continue;
+            }
+            let (start, end) = search(bytes, i)?;
+            debug_assert!(end > start, "empty match at {start}");
+            out.push((start, end));
+            i = end;
+        }
+        Some(out)
+    }
+
+    fn is_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+    }
+
+    pub fn lex_dense(
+        re: &regex_automata::dfa::regex::Regex,
+        bytes: &[u8],
+    ) -> Option<Vec<(usize, usize)>> {
+        scan(bytes, |bytes, i| {
+            let mut input = Input::new(bytes).anchored(Anchored::Yes);
+            input.set_start(i);
+            re.try_search(&input)
+                .ok()
+                .flatten()
+                .map(|m| (i, m.end()))
+        })
+    }
+
+    /// The most favorable generic-engine configuration: unanchored
+    /// search from the current position — the leftmost match IS the
+    /// next token (sequential scanning only stops at token
+    /// boundaries), and unanchored searches are where regex-automata's
+    /// prefilter layer (memchr, Teddy) can engage. Skipped bytes must
+    /// be whitespace, else our lexer would have errored there.
+    pub fn lex_next_dense(
+        re: &regex_automata::dfa::regex::Regex,
+        bytes: &[u8],
+    ) -> Option<Vec<(usize, usize)>> {
+        scan(bytes, |bytes, i| {
+            let mut input = Input::new(bytes);
+            input.set_start(i);
+            let m = re.try_search(&input).ok().flatten()?;
+            if !bytes[i..m.start()].iter().copied().all(is_ws) {
+                return None;
+            }
+            Some((m.start(), m.end()))
+        })
+    }
+
+    pub fn lex_lazy(
+        re: &regex_automata::hybrid::regex::Regex,
+        bytes: &[u8],
+    ) -> Option<Vec<(usize, usize)>> {
+        let mut cache = re.create_cache();
+        scan(bytes, |bytes, i| {
+            let mut input = Input::new(bytes).anchored(Anchored::Yes);
+            input.set_start(i);
+            re.try_search(&mut cache, &input)
+                .ok()
+                .flatten()
+                .map(|m| (i, m.end()))
+        })
+    }
+
+    pub fn build_dense() -> regex_automata::dfa::regex::Regex {
+        regex_automata::dfa::regex::Builder::new()
+            .syntax(syntax())
+            .build_many(&patterns())
+            .expect("dense oracle builds")
+    }
+
+    pub fn build_lazy() -> regex_automata::hybrid::regex::Regex {
+        regex_automata::hybrid::regex::Builder::new()
+            .syntax(syntax())
+            .build_many(&patterns())
+            .expect("lazy oracle builds")
+    }
+
+    fn syntax() -> regex_automata::util::syntax::Config {
+        // The negated classes must admit raw high bytes (Word runs
+        // through UTF-8 continuation bytes); the haystack itself is
+        // `&str`-backed, so the pattern-level UTF-8 restriction is
+        // the only thing to lift.
+        regex_automata::util::syntax::Config::new().utf8(false)
+    }
+}
+
 use criterion::black_box;
 use criterion::criterion_group;
 use criterion::criterion_main;
@@ -117,6 +255,69 @@ fn bench_xml(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2))
         .sample_size(30);
 
+    // The oracle must agree with the emitted scanner span-for-span on
+    // the bench document before its number means anything as a bar.
+    {
+        let spans = |v: Vec<(usize, usize)>| v;
+        let mine: Vec<(usize, usize)> = parso_xml::xmllex::lex(&text)
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| (r.start, r.end))
+            .collect();
+        let dense = oracle::build_dense();
+        let lazy = oracle::build_lazy();
+        assert_eq!(
+            spans(oracle::lex_dense(&dense, text.as_bytes())
+                .expect("dense oracle lexes the bench doc")),
+            mine,
+            "dense oracle spans must equal the emitted scanner's"
+        );
+        assert_eq!(
+            spans(oracle::lex_lazy(&lazy, text.as_bytes())
+                .expect("lazy oracle lexes the bench doc")),
+            mine,
+            "lazy oracle spans must equal the emitted scanner's"
+        );
+        assert_eq!(
+            spans(oracle::lex_next_dense(&dense, text.as_bytes())
+                .expect("unanchored oracle lexes the bench doc")),
+            mine,
+            "unanchored oracle spans must equal the emitted scanner's"
+        );
+    }
+    let dense = oracle::build_dense();
+    let lazy = oracle::build_lazy();
+
+    group.bench_function("regex-automata/dense", |b| {
+        b.iter(|| {
+            oracle::lex_dense(
+                black_box(&dense),
+                black_box(text.as_bytes()),
+            )
+            .unwrap()
+            .len()
+        })
+    });
+    group.bench_function("regex-automata/next", |b| {
+        b.iter(|| {
+            oracle::lex_next_dense(
+                black_box(&dense),
+                black_box(text.as_bytes()),
+            )
+            .unwrap()
+            .len()
+        })
+    });
+    group.bench_function("regex-automata/lazy", |b| {
+        b.iter(|| {
+            oracle::lex_lazy(
+                black_box(&lazy),
+                black_box(text.as_bytes()),
+            )
+            .unwrap()
+            .len()
+        })
+    });
     group.bench_function("events", |b| {
         b.iter(|| count_events_xml(black_box(&xml), black_box(&text)))
     });

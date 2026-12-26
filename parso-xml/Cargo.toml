@@ -12,6 +12,9 @@ criterion = { version = "0.5", default-features = false }
 cpuprofiler = "0.0.4"
 mimalloc = "0.1"
 quick-xml = "0.37"
+# bench-only: the calibration oracle (RS rung, docs/middle-end.md
+# when it lands); nothing shipped depends on it
+regex-automata = "0.4"
 
 [[bench]]
 name = "xml"

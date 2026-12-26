@@ -385,3 +385,34 @@ nested families, kind_at's trie guess vs the scan's actual trial at
 degraded positions, and continuation-byte dispatch. JSON unchanged
 inside the band. Remaining events cost is the walk (text rejoin
 ~23% of the path, attribute vectors), not the scanner.
+
+## The regex-automata calibration oracle (RS, 2026-10-30)
+
+The middle-end round's spike: the same 13 XML token languages
+hand-translated to regex-automata patterns (`(?-u)` byte classes,
+longest-first order so leftmost-first preference reproduces maximal
+munch under disjointness), span-parity asserted against the emitted
+scanner over the bench doc before any number is trusted. Bench-only
+dev-dep (`parso-xml`), nothing ships.
+
+| engine | time | throughput | vs lex-emitted (1.89 ms, 1.09 GiB/s) |
+|---|---|---|---|
+| `dfa::regex` dense, anchored per token | 6.6–7.7 ms | 278–324 MiB/s | 3.5–4.1× slower |
+| `hybrid` lazy, anchored per token | 6.7–6.9 ms | 310–319 MiB/s | 3.5–3.6× slower |
+| dense, unanchored next-token | 17.5 ms | 123 MiB/s | 9.2× slower |
+
+The unanchored configuration — the only one where a prefilter layer
+could engage — is the slowest: unanchored searches restart the DFA at
+every byte, and this token set has no common literal to prefilter
+(the `<!`/`</` families are a minority of first bytes). The dense
+anchored number moved +16% between identical-code runs (6.63 → 7.71
+ms), wider than our ±9% band — treat the bar as ~0.3 GB/s ± 15%.
+
+Verdict: the specialized emission is 3.5–4× ahead of the strongest
+generic engine, and even the runtime merged tables (4.27 ms) beat it
+1.55×. Word's 11 exits admit no DFA acceleration on their side
+either — the needle-cap lesson is symmetric. The engine-adoption
+question is closed (`Inter`/`Complement` could not lower to Thompson
+NFA without exporting our own DFAs anyway, and there is nothing to
+gain); R7's SIMD budget stands — the headroom is the class run, the
+lever is the Teddy-8 nibble kernel, not a generic engine.
