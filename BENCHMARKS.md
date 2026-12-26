@@ -672,3 +672,49 @@ oracle). The sticky-error contract is validate-at-read — the contract
 half of the deferred SIMD discussion; the kernel half (ws-skip,
 string-scan acceleration inside the emitted arms) attacks the fused
 tier's remaining 0.85 ms when that discussion reopens.
+
+### The SIMD discussion, resolved with receipts (2026-11-01)
+
+The deferred discussion reopened with its contract half already
+landed (sticky errors ARE validate-at-read) and built the kernel
+half: `MaskSource` (feature `simd`) — classify once, then lazy
+pulls from the masks: pure-structural bytes O(1) (the facts' new
+`pure_structural` license: the byte's only token is the 1-char
+literal, so the mark names it), string spans by mask parity with
+bodies validated at read (the simdjson contract, explicit and
+feature-gated), everything else delegated to the compiled `scan_one`
+— canonical semantics and errors, never a second grammar. The lazy
+redemption of the refused eager bridge (2.6 ms): no double walk
+anywhere. Differentials: stream parity with the batch on the corpus
+(including escaped-quote parity), full error-TEXT parity on every
+lex-level trap, `01` maximal-munch parity, and the contract pinned
+both ways (an invalid escape in a read field still errors — the
+unescape message family; in a skipped field it never surfaces).
+
+Receipts (idle machine, min-of-n staged probe + benches):
+
+| doc shape | batch | fused pull | mask |
+|---|---|---|---|
+| short strings (bench doc) | 617 MiB/s | 459 | 477 |
+| 400 B payloads | 3073 | 2125 | 2219 |
+| 4 KiB payloads | **10.3 GiB/s** | 5.7 | 6.5 |
+| 64 KiB payloads | **13.5 GiB/s** | 7.2 | 8.3 |
+
+mask-native on the bench doc: 2.14 ms (fused 2.18, batch 1.626);
+mask-tokens 965 µs (fused-tokens 985).
+
+**The verdict, and it closes the question**: the mask tier is parity
+at short tokens (the compiled dispatch is already O(1) on structural
+bytes) and 14–16% over the compiled pull at 4 KiB+ spans — but the
+batch pairing's SWAR string arms run at 10–13.5 GiB/s on
+string-heavy documents, FASTER THAN THE CLASSIFY KERNEL ITSELF
+(compare-OR per structural byte × the structural set vs the merged
+DFA's 2-needle run skip). The compiled scanner already contains the
+simdjson-class tricks in its hot arms; a mask pre-pass only pays when
+spans are long AND the alternative is scalar — neither holds here.
+**Third run-length receipt** (R7, the simd round, now at the source
+level), and the first that closes its round: the SIMD ladder stays as
+landed (kernel + mask source feature-gated off by default, the
+streaming/partial-read contract available to whoever wants it), and
+the engine question is answered — the headroom this round went
+looking for in kernels was already spent in the arms.

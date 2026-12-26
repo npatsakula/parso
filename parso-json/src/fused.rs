@@ -31,6 +31,78 @@ pub struct Frame {
     pub index: Option<usize>,
 }
 
+/// The maintained path shared by the pull sources (the fused cursor,
+/// the simd mask source): frames + depth with the hooks the walk
+/// calls, and the rendered path for errors.
+pub(crate) struct PathFrames {
+    frames: Vec<Frame>,
+    depth: u32,
+    max_depth: u32,
+}
+
+impl PathFrames {
+    pub(crate) fn new() -> Self {
+        PathFrames {
+            frames: Vec::new(),
+            depth: 0,
+            max_depth: 128,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        key: &'static str,
+        offset: usize,
+    ) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err(Error::syntax(offset, "nesting limit exceeded"));
+        }
+        self.frames.push(Frame { key, index: None });
+        Ok(())
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.depth -= 1;
+        self.frames.pop();
+    }
+
+    pub(crate) fn set_key(&mut self, key: &'static str) {
+        if let Some(last) = self.frames.last_mut() {
+            last.key = key;
+        }
+    }
+
+    pub(crate) fn bump(&mut self) {
+        if let Some(last) = self.frames.last_mut() {
+            last.index = Some(last.index.map_or(0, |i| i + 1));
+        }
+    }
+
+    /// The current path rendered (errors only).
+    pub(crate) fn path(&self) -> String {
+        let mut p = String::new();
+        for frame in &self.frames {
+            if frame.key.is_empty() {
+                continue;
+            }
+            if !p.is_empty() {
+                p.push('.');
+            }
+            p.push_str(frame.key);
+            if let Some(i) = frame.index {
+                p.push_str(&format!("[{i}]"));
+            }
+        }
+        p
+    }
+
+    /// The frames (the adapter's path_here).
+    pub(crate) fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+}
+
 /// The fused pull cursor over a resident input.
 pub struct FusedCursor<'i> {
     input: &'i str,
@@ -40,9 +112,7 @@ pub struct FusedCursor<'i> {
     /// path — the same `LexError` data the batch paths report, kept
     /// idempotent.
     sticky: Option<Error>,
-    frames: Vec<Frame>,
-    depth: u32,
-    max_depth: u32,
+    path: PathFrames,
 }
 
 impl<'i> FusedCursor<'i> {
@@ -51,9 +121,7 @@ impl<'i> FusedCursor<'i> {
             input,
             pos: 0,
             sticky: None,
-            frames: Vec::new(),
-            depth: 0,
-            max_depth: 128,
+            path: PathFrames::new(),
         })
     }
 
@@ -107,49 +175,22 @@ impl<'i> FusedCursor<'i> {
 
     /// Container bookkeeping (a frame per container, not per token).
     pub fn enter(&mut self, key: &'static str) -> Result<(), Error> {
-        self.depth += 1;
-        if self.depth > self.max_depth {
-            return Err(Error::syntax(
-                self.pos,
-                "nesting limit exceeded",
-            ));
-        }
-        self.frames.push(Frame {
-            key,
-            index: None,
-        });
-        Ok(())
+        self.path.push(key, self.pos)
     }
 
     pub fn exit(&mut self) {
-        self.depth -= 1;
-        self.frames.pop();
+        self.path.pop();
     }
 
     /// The array frame's element index (the walk bumps it per
     /// element: `listeners[1]`).
     pub fn bump_index(&mut self) {
-        if let Some(last) = self.frames.last_mut() {
-            last.index = Some(last.index.map_or(0, |i| i + 1));
-        }
+        self.path.bump();
     }
 
     /// The current path rendered (errors only).
     pub fn path(&self) -> String {
-        let mut p = String::new();
-        for frame in &self.frames {
-            if frame.key.is_empty() {
-                continue;
-            }
-            if !p.is_empty() {
-                p.push('.');
-            }
-            p.push_str(&frame.key);
-            if let Some(i) = frame.index {
-                p.push_str(&format!("[{i}]"));
-            }
-        }
-        p
+        self.path.path()
     }
 
     /// The next token's byte offset (errors).
@@ -264,23 +305,18 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         self.cursor.pos = i;
     }
     fn push_frame(&mut self, key: &'static str) {
-        self.cursor.frames.push(Frame {
-            key,
-            index: None,
-        });
-        self.cursor.depth += 1;
+        // The hook cannot fail (the walk checked depth at f_enter);
+        // the depth still tracks.
+        let _ = self.cursor.path.push(key, self.cursor.pos);
     }
     fn pop_frame(&mut self) {
-        self.cursor.frames.pop();
-        self.cursor.depth -= 1;
+        self.cursor.path.pop();
     }
     fn set_frame_key(&mut self, key: &'static str) {
-        if let Some(last) = self.cursor.frames.last_mut() {
-            last.key = key;
-        }
+        self.cursor.path.set_key(key);
     }
     fn bump_frame(&mut self) {
-        self.cursor.bump_index();
+        self.cursor.path.bump();
     }
     fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
         // the maintained stack IS the path (rendered from it; the
@@ -288,7 +324,8 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         // the walk's frames are current, which is where errors happen
         let _ = at;
         self.cursor
-            .frames
+            .path
+            .frames()
             .iter()
             .map(|f| (f.key.to_string(), f.index))
             .collect()

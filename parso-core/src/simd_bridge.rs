@@ -31,6 +31,11 @@ pub struct BridgeFacts {
     pub delimiters: Vec<(u8, u8)>,
     /// Exact productive first-byte→kind table from the facts.
     first_kind: [Option<u8>; 256],
+    /// Per-byte: the kind of the single-char literal that is the ONLY
+    /// token starting at that byte (`None` otherwise) — the mask
+    /// tier's O(1) boundary license: a structural mark at such a byte
+    /// IS the token, no recognizer walk needed.
+    pure: [Option<u8>; 256],
     /// Per-token byte DFAs (facts order) — the recognizers.
     facts: TokenFacts,
     /// Whitespace bytes (the bridge's ws skip).
@@ -44,13 +49,15 @@ pub struct BridgeFacts {
 pub fn bridge_facts(ws: &Re<char>, tokens: &[Re<char>]) -> Option<BridgeFacts> {
     let facts = TokenFacts::of_regexes(ws, tokens)?;
     let mut structural = Vec::new();
+    let mut structural_kinds: Vec<(u8, u8)> = Vec::new();
     let mut delimiters = Vec::new();
     for (kind, re) in tokens.iter().enumerate() {
         if let Some(lit) = shape::literal(re)
             && lit.len() == 1
         {
-            structural.push(lit[0] as u32 as u8);
-            let _ = kind;
+            let b = lit[0] as u32 as u8;
+            structural.push(b);
+            structural_kinds.push((b, kind as u8));
         }
         if let Some(d) = shape::delimited(re) {
             let esc = d
@@ -68,6 +75,22 @@ pub fn bridge_facts(ws: &Re<char>, tokens: &[Re<char>]) -> Option<BridgeFacts> {
             }
         }
     }
+    // The O(1) boundary license: byte b is pure when EXACTLY ONE
+    // token starts at b and that token is the single-char literal b
+    // (whose language is exactly {b} by construction) — a structural
+    // mark there names the token outright.
+    let mut pure = [None; 256];
+    for &(b, kind) in &structural_kinds {
+        let owners = facts
+            .firsts
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.contains(b))
+            .count();
+        if owners == 1 && first_kind[b as usize] == Some(kind) {
+            pure[b as usize] = Some(kind);
+        }
+    }
     let ws_bytes: Vec<u8> = (0..=255u8)
         .filter(|&b| facts.ws_bytes.as_ref().is_some_and(|w| w.contains(&b)))
         .collect();
@@ -75,6 +98,7 @@ pub fn bridge_facts(ws: &Re<char>, tokens: &[Re<char>]) -> Option<BridgeFacts> {
         structural,
         delimiters,
         first_kind,
+        pure,
         facts,
         ws: ws_bytes,
     })
@@ -86,6 +110,14 @@ impl BridgeFacts {
     #[inline]
     pub fn first_kind(&self, b: u8) -> Option<u8> {
         self.first_kind[b as usize]
+    }
+
+    /// The O(1) boundary license: `Some(kind)` when `b`'s only
+    /// starting token is the single-char literal `b` itself — a
+    /// structural mark at `b` names the token, no walk needed.
+    #[inline]
+    pub fn pure_structural(&self, b: u8) -> Option<u8> {
+        self.pure[b as usize]
     }
 
     /// The quote/escape pair for the string-like tokens (the classify

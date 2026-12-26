@@ -92,7 +92,7 @@ mod simd_source;
 mod fused;
 mod typed;
 #[cfg(feature = "simd")]
-pub use simd_source::SimdStructuralSource;
+pub use simd_source::MaskSource;
 pub use fused::{FusedCursor, FusedSource};
 pub use typed::{
     read, unescape_value, BatchSource, JsonSource, JsonTyped, ReadJson,

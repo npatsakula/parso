@@ -118,9 +118,13 @@ BENCHMARKS.md.
 ## Non-goals (recorded)
 
 Streaming stays the `Step` tier's business (the fused cursor is
-resident-input); the simd bridge question reopens after rung (b) per
-the maintainer — and the register protocol landed the contract half
-of it (sticky errors ARE validate-at-read, one value at a time); the
-remaining half is the kernel half (ws-skip and string-scan
-acceleration inside the emitted arms — the fused tier's ~0.85 ms
-per-token scan cost is exactly what it would attack).
+resident-input). The SIMD discussion reopened after rung (b) and
+closed with receipts (BENCHMARKS.md): the contract half was already
+landed (sticky errors ARE validate-at-read), the kernel half —
+`MaskSource`, classify once + lazy mask pulls with the simdjson
+unread-fields contract — measured parity at short tokens and 14–16%
+over the compiled pull at 4 KiB+ spans, but the batch pairing's SWAR
+string arms run at 10–13.5 GiB/s on string-heavy documents, faster
+than the classify kernel itself. The compiled arms already contain
+the SIMD-class tricks; the mask tier stays feature-gated for the
+streaming/partial-read contract, and the engine question is closed.

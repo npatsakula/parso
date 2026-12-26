@@ -1,30 +1,51 @@
-//! The SIMD structural source (feature `simd`): `classify_sets` in
-//! (simdjson's stage-1 shape, uniform engagement), the **data-driven
-//! bridge** out — every decision below comes from
-//! [`BridgeFacts`], derived from the same token description the
-//! checks and the emission consumed. Nothing in this file knows the
-//! json grammar:
+//! The lazy mask source (feature `simd`): `classify_sets` once at
+//! construction, then tokens pulled from the masks on demand — the
+//! simdjson stage-1/stage-2 split with the sticky-error contract
+//! making stage 2 honest. Nothing in this file knows the json
+//! grammar: the structural set, the quote/escape pair, the
+//! first-kind table and the O(1) boundary license all come from
+//! [`BridgeFacts`] (`lexer!` emits `__parso_facts`), and every token
+//! the masks cannot prove is delegated to the **compiled** one-token
+//! core (`Scanner::scan_one`) — canonical semantics and canonical
+//! errors by construction, never a second grammar.
 //!
-//! * boundary marks = the facts' single-char literal tokens;
-//! * quote/escape = the delimited tokens' open/escape lead bytes;
-//! * value tokens between boundaries = dispatch on the facts' exact
-//!   first-kind table, **verified by walking the token's own byte
-//!   DFA** to its longest accepting prefix — recognition by the
-//!   proven automaton, the D5 rule applied to this tier;
-//! * string escapes = the Str token's DFA verifies the whole token
-//!   span the same way (an invalid escape kills the walk).
+//! Per token kind:
 //!
-//! The first draft of this file hand-wrote the number grammar, the
-//! escape grammar, and the keyword table — a second, unprovable
-//! grammar shadowing the DSL. The maintainer caught it; the rewrite
-//! is this file, and the rule it leaves behind: **hand-written
-//! mechanism is fine, hand-written grammar is not.**
+//! * **pure-structural bytes** (`{`, `,`, … where the facts prove the
+//!   byte's only token is the 1-char literal) — the mark IS the
+//!   token: O(1), no walk at all;
+//! * **strings** — the span runs open-quote to the closing quote by
+//!   mask parity (escaped quotes skipped by the escape marks, odd
+//!   runs honored); the body is **not walked** — validation is
+//!   read-time (below);
+//! * **everything else** (numbers, keywords, any ambiguous start) —
+//!   the compiled `scan_one`, exactly the fused cursor's path.
+//!
+//! **The contract decision, explicit** (simdjson's, feature-gated):
+//! string bodies are validated when *read*, not when scanned. An
+//! invalid escape in a field the walk skips never surfaces; in a read
+//! field it surfaces through the read's own unescape (its message
+//! family, not the scanner's). Everything else keeps full scanner
+//! parity — spans, kinds, verdicts and messages — pinned by the
+//! differentials below.
+//!
+//! History: the first draft hand-wrote the grammar (caught by the
+//! maintainer — "hand-written mechanism is fine, hand-written grammar
+//! is not"); the second draft was data-driven but EAGER — classify,
+//! then DFA-verify every token up front, the double walk that
+//! measured 2.6 ms against the scanner's 538 µs and was refused. This
+//! is the third: lazy, with the register protocol.
 
-use crate::typed::{reconstruct_path, JsonSource, Tok, TK_END};
+use crate::fused::PathFrames;
+use crate::typed::{JsonSource, Tok, TK_END};
 use crate::{Error, Spanned};
-use parso_core::simd::classify_sets;
+use parso_core::scanner::Scanner;
+use parso_core::simd::{classify_sets, ClassifyChunk};
 use parso_core::simd_bridge::BridgeFacts;
 use std::sync::OnceLock;
+
+/// The grammar's baked scanner (the compiled one-token core).
+use crate::jsontok::JsonTok as Sc;
 
 /// The bridge facts, built once per process from the DSL description
 /// (`lexer!` emits `__parso_facts` for exactly this).
@@ -36,266 +57,212 @@ fn facts() -> Option<&'static BridgeFacts> {
         .as_ref()
 }
 
-/// The SIMD structural source: masks in, `JsonSource` out — the same
-/// interface [`StructuralSource`](crate::typed::StructuralSource)
-/// serves, so nothing downstream moves.
-pub struct SimdStructuralSource<'a> {
+/// The lazy mask source: classify once, pull from the masks. The same
+/// [`JsonSource`] interface the other sources serve; the maintained
+/// path rides [`PathFrames`] (the fused source's hooks).
+pub struct MaskSource<'a> {
     input: &'a str,
-    spans: Vec<(u32, u32)>,
-    kinds: Vec<u8>,
-    i: usize,
+    /// Stage 1: one chunk per classify width, the tail last. All
+    /// non-tail chunks are exactly `width` wide, so byte → chunk/bit
+    /// is a div/rem.
+    chunks: Vec<ClassifyChunk>,
+    width: usize,
+    quote: u8,
+    /// The string token's kind (the quote's first-kind).
+    str_kind: u8,
+    pos: usize,
+    sticky: Option<Error>,
+    path: PathFrames,
 }
 
-impl<'a> SimdStructuralSource<'a> {
+impl<'a> MaskSource<'a> {
     pub fn new(input: &'a str) -> Result<Self, Error> {
         let Some(f) = facts() else {
-            // the byte compilation hit its cap — the scanner source
-            // is the path; reachable only by direct construction
+            // the byte compilation hit its cap — unreachable for json
             return Err(Error::custom(
-                "simd source unavailable for this grammar",
+                "mask source unavailable for this grammar",
             ));
         };
-        let bytes = input.as_bytes();
         let (quote, escape) =
-            f.quote_pairs().first().copied().unwrap_or((b'"', b'\\'));
-        let ws = &f.ws;
-        let is_ws = |b: u8| ws.contains(&b);
-
-        // classify (stage 1) — structural set, quote, escape
-        let chunks = classify_sets(bytes, &f.structural, quote, escape);
-
-        // Pass 1: boundary marks with roles. Parity carries across
-        // chunks via the running in_string (the per-bit toggles —
-        // re-deriving it from chunk parity would reset to the
-        // chunk-start state and never carry a string across a
-        // boundary); escape-carrying chunks re-derive their quotes
-        // bytewise (cold; an odd backslash run escapes the next
-        // byte).
-        #[derive(Clone, Copy)]
-        enum Mark {
-            Boundary(usize),
-            Open(usize, usize),
-            Close(usize),
-        }
-        let mut marks: Vec<Mark> = Vec::with_capacity(bytes.len() / 6);
-        let mut in_string = false;
-        let mut open_start = 0usize;
-        let mut off = 0usize;
-        for c in &chunks {
-            let (structural, mut qmask) = (c.structural, c.quote);
-            if c.escape != 0 {
-                qmask = 0;
-                let base = off;
-                let mut k = 0usize;
-                while k < c.len {
-                    if bytes[base + k] == escape {
-                        let mut run = 1usize;
-                        while base + k + run < base + c.len
-                            && bytes[base + k + run] == escape
-                        {
-                            run += 1;
-                        }
-                        k += run;
-                        if run % 2 == 1 {
-                            k += 1; // the escaped byte
-                        }
-                        continue;
-                    }
-                    if bytes[base + k] == quote {
-                        qmask |= 1 << k;
-                    }
-                    k += 1;
-                }
-            }
-            let mut parity = qmask;
-            parity ^= parity << 32;
-            parity ^= parity << 16;
-            parity ^= parity << 8;
-            parity ^= parity << 4;
-            parity ^= parity << 2;
-            parity ^= parity << 1;
-            let inside = if in_string { !parity } else { parity };
-            let real = structural & !inside;
-            let all = real | qmask;
-            let mut m = all;
-            while m != 0 {
-                let k = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let pos = off + k;
-                if qmask >> k & 1 == 1 {
-                    if in_string {
-                        // the Open mark carries the paired close (the
-                        // first draft dropped it and strings vanished
-                        // from the stream)
-                        marks.push(Mark::Open(open_start, pos));
-                        in_string = false;
-                    } else {
-                        open_start = pos;
-                        in_string = true;
-                    }
-                } else {
-                    marks.push(Mark::Boundary(pos));
-                }
-            }
-            off += c.len;
-        }
-        if in_string {
-            return Err(Error::syntax(bytes.len(), "unterminated string"));
-        }
-
-        // Pass 2: tokens. Every token — boundary literal, string
-        // span, or value between marks — dispatches on the facts'
-        // first-kind table and is verified by walking that token's
-        // DFA to its longest accepting prefix: maximal munch by
-        // construction, escape sequences validated by the Str
-        // automaton itself, full scanner parity with zero grammar in
-        // this file.
-        let mut spans: Vec<(u32, u32)> = Vec::with_capacity(marks.len() + 16);
-        let mut kinds: Vec<u8> = Vec::with_capacity(marks.len() + 16);
-        let n = bytes.len();
-        let mut prev = 0usize;
-
-        fn emit_dfa(
-            f: &BridgeFacts,
-            from: usize,
-            to: usize,
-            spans: &mut Vec<(u32, u32)>,
-            kinds: &mut Vec<u8>,
-            bytes: &[u8],
-        ) -> Result<usize, Error> {
-            let Some(kind) = f.first_kind(bytes[from]) else {
-                return Err(Error::syntax(
-                    from,
-                    format!("unexpected byte `{}`", bytes[from] as char),
-                ));
-            };
-            let slice = &bytes[from..to];
-            match f.verify(kind as usize, slice) {
-                // maximal munch: the DFA's longest accepting prefix —
-                // `01` lexes Num("0") Num("1") exactly like the
-                // scanner (a walk-level rejection, not a lex one; the
-                // differential pinned the parity)
-                Some(len) if len > 0 => {
-                    spans.push((from as u32, (from + len) as u32));
-                    kinds.push(kind);
-                    Ok(len)
-                }
-                _ => Err(Error::syntax(
-                    from,
-                    format!(
-                        "invalid token `{}`",
-                        String::from_utf8_lossy(slice)
-                    ),
-                )),
-            }
-        }
-
-        for mk in &marks {
-            let b = match mk {
-                Mark::Boundary(p) | Mark::Open(p, _) | Mark::Close(p) => *p,
-            };
-            // the value (if any) between the previous token and this
-            // mark (a quote byte here is a string's open, not a
-            // value — the Open arm emits it)
-            let mut v = prev;
-            while v < n && is_ws(bytes[v]) {
-                v += 1;
-            }
-            while v < b && bytes[v] != quote {
-                if is_ws(bytes[v]) {
-                    v += 1; // whitespace between munched tokens
-                    continue;
-                }
-                let len =
-                    emit_dfa(f, v, b, &mut spans, &mut kinds, bytes)?;
-                v += len;
-            }
-            match mk {
-                Mark::Boundary(p) => {
-                    let len =
-                        emit_dfa(f, *p, *p + 1, &mut spans, &mut kinds, bytes)?;
-                    debug_assert_eq!(len, 1);
-                }
-                Mark::Open(p, close) => {
-                    let len = emit_dfa(
-                        f,
-                        *p,
-                        *close + 1,
-                        &mut spans,
-                        &mut kinds,
-                        bytes,
-                    )?;
-                    debug_assert_eq!(len, *close + 1 - *p);
-                }
-                Mark::Close(_) => {}
-            }
-            // prev advances past the TOKEN: an Open quote's token
-            // ends at its close (the first draft advanced from the
-            // open position, leaving the string body to be treated
-            // as inter-mark content — `{` then `:` with no Str
-            // between)
-            prev = match mk {
-                Mark::Open(_, close) => *close + 1,
-                _ => b + 1,
-            };
-        }
-        // a trailing value after the last mark (top-level scalar)
-        let mut v = prev;
-        while v < n && is_ws(bytes[v]) {
-            v += 1;
-        }
-        while v < n {
-            if is_ws(bytes[v]) {
-                v += 1;
-                continue;
-            }
-            let len = emit_dfa(f, v, n, &mut spans, &mut kinds, bytes)?;
-            v += len;
-        }
-        Ok(SimdStructuralSource { input, spans, kinds, i: 0 })
+            f.quote_pairs().first().copied().ok_or_else(|| {
+                Error::custom(
+                    "mask source needs a delimited token (the quote)",
+                )
+            })?;
+        let Some(str_kind) = f.first_kind(quote) else {
+            return Err(Error::custom(
+                "mask source: the quote starts no token",
+            ));
+        };
+        let chunks =
+            classify_sets(input.as_bytes(), &f.structural, quote, escape);
+        let width = chunks.first().map_or(1, |c| c.len.max(1));
+        Ok(MaskSource {
+            input,
+            chunks,
+            width,
+            quote,
+            str_kind,
+            pos: 0,
+            sticky: None,
+            path: PathFrames::new(),
+        })
     }
 
-    /// The token count (the stage-1 bench's unit).
-    pub fn count(&self) -> usize {
-        self.spans.len()
+    /// The token count (walking the stream — the stage benches' unit).
+    pub fn count(&mut self) -> usize {
+        let mut n = 0;
+        while !self.next_tok().is_end() {
+            n += 1;
+        }
+        n
+    }
+
+    /// The next set bit of a mask at or after `from`.
+    fn next_quote(&self, from: usize) -> Option<usize> {
+        let w = self.width;
+        let mut ci = from / w;
+        let mut bit = from % w;
+        while ci < self.chunks.len() {
+            let m = self.chunks[ci].quote >> bit;
+            if m != 0 {
+                return Some(ci * w + bit + m.trailing_zeros() as usize);
+            }
+            ci += 1;
+            bit = 0;
+        }
+        None
+    }
+
+    #[inline]
+    fn escape_at(&self, pos: usize) -> bool {
+        let c = &self.chunks[pos / self.width];
+        c.escape >> (pos % self.width) & 1 == 1
+    }
+
+    /// The closing quote for the string opened at `open`: the next
+    /// quote mark not shielded by an odd escape run. Escapes are rare
+    /// on real documents; the common path is one mask scan.
+    fn find_close(&self, open: usize) -> Option<usize> {
+        let mut q = self.next_quote(open + 1)?;
+        loop {
+            // the escape run immediately before q (its length's
+            // parity decides — an odd run escapes the quote)
+            let mut run = 0usize;
+            while run < q && self.escape_at(q - 1 - run) {
+                run += 1;
+            }
+            if run % 2 == 0 {
+                return Some(q);
+            }
+            q = self.next_quote(q + 1)?;
+        }
+    }
+
+    fn end() -> Tok {
+        Tok { kind: TK_END, start: 0, len: 0 }
+    }
+
+    fn fail(&mut self, e: parso_core::lex::LexError) -> Tok {
+        self.sticky = Some(Error::from_lex(e));
+        Self::end()
     }
 }
 
-impl<'a> JsonSource<'a> for SimdStructuralSource<'a> {
+impl<'a> JsonSource<'a> for MaskSource<'a> {
     fn next_tok(&mut self) -> Tok {
-        match self.spans.get(self.i) {
-            Some(&(start, end)) => {
-                let kind = self.kinds[self.i];
-                self.i += 1;
-                Tok { kind, start, len: end - start }
+        let b = self.input.as_bytes();
+        // ws skip — the baked table, inline per site.
+        while self.pos < b.len() && Sc::is_ws(b[self.pos]) {
+            self.pos += 1;
+        }
+        let p = self.pos;
+        if p >= b.len() {
+            return Self::end();
+        }
+        let c = b[p];
+        // 1. Pure-structural: the mark names the token outright.
+        if let Some(kind) =
+            facts().and_then(|f| f.pure_structural(c))
+        {
+            self.pos = p + 1;
+            return Tok { kind, start: p as u32, len: 1 };
+        }
+        // 2. The string open: the span by mask parity (the body is
+        //    validated at read — the contract). Parity failure falls
+        //    to the compiled core for the canonical unterminated
+        //    error.
+        if c == self.quote {
+            if let Some(close) = self.find_close(p) {
+                self.pos = close + 1;
+                return Tok {
+                    kind: self.str_kind,
+                    start: p as u32,
+                    len: (close + 1 - p) as u32,
+                };
             }
-            None => Tok { kind: TK_END, start: 0, len: 0 },
+        }
+        // 3. Values (and any parity failure): the compiled one-token
+        //    core — maximal munch, grammar validation, the engine's
+        //    own error data.
+        match Sc::scan_one(b, p) {
+            Ok((kind, len)) => {
+                self.pos = p + len;
+                Tok {
+                    kind,
+                    start: p as u32,
+                    len: len as u32,
+                }
+            }
+            Err(e) => self.fail(e),
         }
     }
+
+    fn take_sticky(&mut self) -> Option<Error> {
+        self.sticky.clone()
+    }
     fn offset(&self) -> usize {
-        self.spans
-            .get(self.i)
-            .map_or(self.input.len(), |&(s, _)| s as usize)
+        self.pos
     }
     fn text(&self, span: Spanned) -> &str {
         &self.input[span.start..span.start + span.len]
     }
+    // No raw arrays (the pull tier; the driver tier never calls).
     fn pairs(&self) -> &[(u32, u32)] {
-        &self.spans
+        &[]
     }
     fn kinds(&self) -> &[u8] {
-        &self.kinds
+        &[]
     }
     fn input(&self) -> &'a str {
         self.input
     }
     fn index(&self) -> usize {
-        self.i
+        self.pos
     }
     fn set_index(&mut self, i: usize) {
-        self.i = i;
+        self.pos = i;
+    }
+    fn push_frame(&mut self, key: &'static str) {
+        let _ = self.path.push(key, self.pos);
+    }
+    fn pop_frame(&mut self) {
+        self.path.pop();
+    }
+    fn set_frame_key(&mut self, key: &'static str) {
+        self.path.set_key(key);
+    }
+    fn bump_frame(&mut self) {
+        self.path.bump();
     }
     fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
-        reconstruct_path(&self.spans, &self.kinds, at, self.input)
+        // The maintained stack IS the path (errors happen at the
+        // walk's current frames).
+        let _ = at;
+        self.path
+            .frames()
+            .iter()
+            .map(|f| (f.key.to_string(), f.index))
+            .collect()
     }
 }

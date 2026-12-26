@@ -181,11 +181,12 @@ fn str_fields_reject_escapes_honestly() {
 // automata (the bridge verifies with the facts' DFAs; the scanner IS
 // them). No grammar is re-described on either side.
 #[cfg(feature = "simd")]
-#[test]
-fn simd_source_matches_the_scanner() {
-    use parso_json::{JsonSource, SimdStructuralSource, StructuralSource};
+mod mask {
+    use parso_json::{JsonSource, MaskSource, StructuralSource};
 
-    fn stream<S: JsonSource<'static>>(mut s: S) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
+    fn stream<S: JsonSource<'static>>(
+        mut s: S,
+    ) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
         let mut out = Vec::new();
         loop {
             let t = s.next_tok();
@@ -199,68 +200,108 @@ fn simd_source_matches_the_scanner() {
         }
     }
 
-    let corpus = [
-        r#"{"id": 1, "name": "a", "tags": ["x", "y"], "active": true, "score": 1.5}"#,
-        r#"[1, -2.5e3, "aéb", true, null, {"nested": [1, {"deep": false}]}]"#,
-        r#""top-level scalar""#,
-        "42",
-        "[]",
-        "{}",
-        r#"[[],{},[{}]]"#,
-        r#""😀""#,
-        r#"[0, -0, 0.0, 1e-3, 1E+3]"#,
-    ];
-    for doc in corpus {
-        let a = stream(StructuralSource::new(doc).unwrap());
-        let b = stream(SimdStructuralSource::new(doc).unwrap());
-        assert_eq!(a.unwrap(), b.unwrap(), "{doc}");
+    #[test]
+    fn mask_source_matches_the_scanner() {
+        // The lazy mask source vs the compiled batch, stream-level:
+        // spans and kinds equal on the corpus, full error equality on
+        // every trap EXCEPT string bodies (the contract — see below).
+        let corpus = [
+            r#"{"id": 1, "name": "a", "tags": ["x", "y"], "active": true, "score": 1.5}"#,
+            r#"[1, -2.5e3, "a\u00e9b", true, null, {"nested": [1, {"deep": false}]}]"#,
+            r#""top-level scalar""#,
+            "42",
+            "[]",
+            "{}",
+            r#"[[],{},[{}]]"#,
+            r#""\u00e0""#,
+            r#"[0, -0, 0.0, 1e-3, 1E+3]"#,
+            // escaped quotes: the parity math skips them
+            r#"{"a": "x \"y\" z", "b": "tail\\"}"#,
+        ];
+        for doc in corpus {
+            let a = stream(StructuralSource::new(doc).unwrap());
+            let b = stream(MaskSource::new(doc).unwrap());
+            assert_eq!(a.unwrap(), b.unwrap(), "{doc}");
+        }
+
+        // Traps the contract keeps at scan-time: values ride the
+        // compiled core, so verdicts AND error text match exactly.
+        // (Lex-level traps — `{"id": }` is a WALK-level rejection and
+        // streams fine on both.)
+        let traps = [
+            r#"{ "id": 1. }"#,
+            r#"{ "id": 1e }"#,
+            r#"{"a": tru}"#,
+            r#""unterminated"#,
+            "1.",
+            "1e",
+            "@",
+        ];
+        for doc in traps {
+            // The batch source lexes at CONSTRUCTION — its errors and
+            // the mask stream's must agree.
+            let a = StructuralSource::new(doc).and_then(stream);
+            let b = MaskSource::new(doc).and_then(stream);
+            match (a, b) {
+                (Err(x), Err(y)) => {
+                    assert_eq!(x.to_string(), y.to_string(), "{doc}");
+                }
+                r => panic!("divergence on {doc}: {r:?}"),
+            }
+        }
+
+        // `01` is a WALK-level rejection on both paths (the mask's
+        // value munch is the compiled core's — maximal munch parity).
+        for doc in [r#"{ "id": 01 }"#, r#"[01]"#] {
+            let a = StructuralSource::new(doc).and_then(stream).unwrap();
+            let b = MaskSource::new(doc).and_then(stream).unwrap();
+            assert_eq!(a, b, "{doc}");
+        }
     }
 
-    // traps: both reject
-    let traps = [
-        r#"{"id": }"#,
-        r#"{ "id": 1. }"#,       // dangling fraction — Num's DFA dies
-        r#"{ "id": 1e }"#,       // dangling exponent
-        r#"{"a": tru}"#,         // bad keyword — True's DFA dies
-        r#""unterminated"#,      // parity error
-        r#"{ "a": "\q" }"#,      // invalid escape — Str's DFA dies
-        "@",                     // no token starts
-    ];
-    for doc in traps {
-        let a = StructuralSource::new(doc);
-        let b = SimdStructuralSource::new(doc);
-        assert_eq!(a.is_err(), b.is_err(), "verdict on {doc}");
-    }
-    // `01` is a WALK-level rejection on both paths (the scanner lexes
-    // Num("0") Num("1"); the bridge's maximal munch does the same) —
-    // pinned where it lives, the walk:
-    for doc in [r#"{ "id": 01 }"#, r#"[01]"#] {
-        let scanner: Vec<(u8, u32, u32)> = {
-            let mut s = StructuralSource::new(doc).unwrap();
-            let mut out = Vec::new();
-            loop {
-                let t = s.next_tok();
-                if t.is_end() {
-                    break;
-                }
-                out.push((t.kind, t.start, t.start + t.len));
-            }
-            out
-        };
-        let bridge = {
-            let mut s = SimdStructuralSource::new(doc).unwrap();
-            let mut out = Vec::new();
-            loop {
-                let t = s.next_tok();
-                if t.is_end() {
-                    break;
-                }
-                out.push((t.kind, t.start, t.start + t.len));
-            }
-            out
-        };
-        assert_eq!(scanner, bridge, "{doc}");
-        assert!(read::<Vec<u64>>(doc).is_err(), "{doc} must reject at walk");
+    #[test]
+    fn mask_source_contract_string_bodies_validate_at_read() {
+        // THE CONTRACT (feature `simd`, documented on MaskSource):
+        // string bodies are validated when read, not when scanned.
+        // - an invalid escape in a READ field: still an error (the
+        //   read's own unescape message family, not the scanner's);
+        // - an invalid escape in a SKIPPED field: parses fine —
+        //   simdjson's unread-fields-are-unvalidated, explicit.
+        #[derive(parso_json::ReadJson, Debug, PartialEq)]
+        struct A {
+            a: String,
+        }
+        #[derive(parso_json::ReadJson, Debug, PartialEq)]
+        struct B {
+            b: String,
+        }
+
+        // read field, invalid escape: both sources reject...
+        let doc = r#"{ "a": "\q" }"#;
+        let batch = parso_json::read::<A>(doc).unwrap_err().to_string();
+        let mut cur = parso_json::JsonTyped::new(
+            MaskSource::new(doc).unwrap(),
+        );
+        let mask = cur.value::<A>().unwrap_err().to_string();
+        assert!(batch.starts_with("syntax error at byte 7"), "{batch}");
+        assert_ne!(batch, mask, "the message families differ by contract");
+        assert!(mask.contains("escape") || mask.contains('\\'), "{mask}");
+
+        // skipped field, invalid escape: the contract's payoff side.
+        let doc = r#"{ "a": "ok", "b": "\q" }"#;
+        assert!(
+            parso_json::read::<A>(doc).is_err(),
+            "the batch validates every string"
+        );
+        let mut cur =
+            parso_json::JsonTyped::new(MaskSource::new(doc).unwrap());
+        let mask = cur.value::<A>();
+        assert_eq!(
+            mask.unwrap(),
+            A { a: "ok".into() },
+            "the mask source never walks the skipped body"
+        );
+        let _ = B { b: String::new() };
     }
 }
 

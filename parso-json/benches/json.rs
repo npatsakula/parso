@@ -347,6 +347,27 @@ fn bench_json(c: &mut Criterion) {
                     cur.value::<Vec<FusedEntry>>().unwrap().len()
                 })
             });
+            #[cfg(feature = "simd")]
+            {
+                #[derive(ReadJson)]
+                #[allow(non_camel_case_types, dead_code)]
+                struct MaskEntry {
+                    id: u64,
+                    name: String,
+                    tags: Vec<String>,
+                    active: bool,
+                    score: f64,
+                }
+                g.bench_function("mask-native", |b| {
+                    b.iter(|| {
+                        let mut cur = parso_json::JsonTyped::new(
+                            parso_json::MaskSource::new(black_box(&big))
+                                .unwrap(),
+                        );
+                        cur.value::<Vec<MaskEntry>>().unwrap().len()
+                    })
+                });
+            }
         }
     }
     g.bench_function("parso-parse", |b| {
@@ -412,9 +433,9 @@ fn bench_json(c: &mut Criterion) {
         "the structural pass must produce one position per token"
     );
     #[cfg(feature = "simd")]
-    g.bench_function("structural-simd", |b| {
+    g.bench_function("mask-tokens", |b| {
         b.iter(|| {
-            parso_json::SimdStructuralSource::new(black_box(&big))
+            parso_json::MaskSource::new(black_box(&big))
                 .unwrap()
                 .count()
         })
