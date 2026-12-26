@@ -922,3 +922,91 @@ fn streaming_events_match_resident() {
         }
     }
 }
+
+#[test]
+fn reader_wrapper_matches_resident() {
+    // The library window driver over a Read source, against the
+    // resident events — windows down to 64 bytes to hammer the pump,
+    // the keep-slide, and the growth path.
+    use std::io::Cursor;
+
+    fn render(ev: &Event<'_>) -> String {
+        match ev {
+            Event::StartTag { name, attrs, self_closing } => format!(
+                "start {name} [{}] {:?}",
+                attrs
+                    .iter()
+                    .map(|a| format!("{}={}", a.name, a.value))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                self_closing
+            ),
+            Event::EndTag { name } => format!("end {name}"),
+            Event::Text(t) => format!("text {t}"),
+            Event::Comment(c) => format!("comment {c}"),
+            Event::Cdata(c) => format!("cdata {c}"),
+            Event::PI { target, data } => format!("pi {target}|{data}"),
+        }
+    }
+
+    let xml = Xml::new().unwrap();
+    for doc in DOCS.iter().chain(TRAPS.iter()) {
+        let mut resident = Vec::new();
+        let mut resident_err = None;
+        {
+            let mut ev = xml.events(doc);
+            loop {
+                match ev.next_event() {
+                    Ok(Some(e)) => resident.push(render(&e)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        resident_err = e.offset();
+                        break;
+                    }
+                }
+            }
+        }
+        for win in [64usize, 128, 1024, 8192] {
+            let mut streamed = Vec::new();
+            let mut err = None;
+            let mut r =
+                xml.events_reader(Cursor::new(doc.as_bytes())).with_window(win);
+            loop {
+                match r.next_event() {
+                    Ok(Some(e)) => streamed.push(render(&e)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        err = e.offset();
+                        break;
+                    }
+                }
+            }
+            if resident_err.is_some() || err.is_some() {
+                assert_eq!(err, resident_err, "{doc:?} window {win}");
+            } else {
+                assert_eq!(streamed, resident, "{doc:?} window {win}");
+            }
+        }
+    }
+}
+
+#[test]
+fn reader_wrapper_grows_past_the_window() {
+    // A token longer than the window with bytes still behind it must
+    // grow, not livelock (the pump audit's find: growth fired only
+    // at eof).
+    use std::io::Cursor;
+    let long = "<!-- ".to_string()
+        + &"token longer than any window. ".repeat(12)
+        + " -->";
+    let doc = format!("<a>{long}<b/></a>");
+    let xml = Xml::new().unwrap();
+    let mut r = xml
+        .events_reader(Cursor::new(doc.as_bytes()))
+        .with_window(64);
+    let mut events = 0usize;
+    while let Some(_ev) = r.next_event().unwrap() {
+        events += 1;
+    }
+    assert_eq!(events, 4, "start, comment, self-closing start, end");
+}

@@ -54,6 +54,7 @@ enum Halt {
 type PResult<T> = Result<T, Halt>;
 
 /// The streaming events pull cursor. Build via [`Xml::events_stream`].
+#[derive(Clone)]
 pub struct StreamEvents<'h> {
     engine: &'h ByteLexer,
     /// The stream-absolute cursor (scan_step's).
@@ -466,6 +467,131 @@ impl<'h> StreamEvents<'h> {
                     found.escape_debug()
                 ),
             )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The library window driver (the rung-3 adapter, first-class): a
+// `Read` source through a caller-sized window with the keep-and-grow
+// policy spelled once. The lending shape is the contract — each event
+// borrows the driver, and the next call's `&mut self` retires it.
+
+/// Streaming events over any byte source (docs/streaming.md): the
+/// cursor plus the window, owned here so callers don't write drivers.
+///
+/// ```no_run
+/// # fn main() -> Result<(), parso_xml::Error> {
+/// # let xml = parso_xml::Xml::new().unwrap();
+/// # let file = std::fs::File::open("doc.xml").expect("open");
+/// let mut r = xml.events_reader(file);
+/// while let Some(ev) = r.next_event()? {
+///     println!("{ev:?}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct ReaderEvents<'h, R> {
+    cursor: StreamEvents<'h>,
+    src: R,
+    buf: Vec<u8>,
+    /// Stream offset of `buf[0]`.
+    base: u64,
+    /// Valid bytes in `buf`.
+    filled: usize,
+    eof: bool,
+}
+
+impl Xml {
+    /// Streaming events over a byte source: the library window driver
+    /// (default 8 KiB — [`ReaderEvents::with_window`] to choose).
+    pub fn events_reader<R: std::io::Read>(&self, src: R) -> ReaderEvents<'_, R> {
+        ReaderEvents {
+            cursor: self.events_stream(),
+            src,
+            buf: vec![0u8; 8 * 1024],
+            base: 0,
+            filled: 0,
+            eof: false,
+        }
+    }
+}
+
+impl<'h, R: std::io::Read> ReaderEvents<'h, R> {
+    /// The window size — the one policy the caller might reasonably
+    /// want to pick (a document of megabyte tokens wants a megabyte
+    /// window, or the growth path pays).
+    pub fn with_window(mut self, bytes: usize) -> Self {
+        self.buf = vec![0u8; bytes.max(64)];
+        self
+    }
+
+    fn fill(&mut self) -> std::io::Result<()> {
+        while self.filled < self.buf.len() && !self.eof {
+            let n = self.src.read(&mut self.buf[self.filled..])?;
+            if n == 0 {
+                self.eof = true;
+            } else {
+                self.filled += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// The next event, borrowing the driver's window (the next call
+    /// retires it — copy what you keep).
+    ///
+    /// The lending shape — an event borrowing this driver's buffer —
+    /// cannot run the pump loop and the borrow in one scope under
+    /// NLL: the loop's back edge would flow the window borrow into
+    /// the next fill. So the pump runs on a throwaway cursor clone
+    /// (mutations only, `#![forbid(unsafe_code)]` holds), and the
+    /// validated step re-runs on the real cursor as the tail —
+    /// deterministic, because a `NeedInput` rewinds the cursor to
+    /// the event's start and every other outcome leaves it poised
+    /// for this event. The probe costs one extra walk per event,
+    /// noise next to the I/O this tier exists for.
+    pub fn next_event(&mut self) -> Result<Option<Event<'_>>, Error> {
+        loop {
+            self.fill().map_err(|e| {
+                Error::custom(format!("reading the source failed: {e}"))
+            })?;
+            let mut probe = self.cursor.clone();
+            match probe.next_event_step(
+                &self.buf[..self.filled],
+                self.base,
+                self.eof,
+            ) {
+                Ok(EventStep::Event(_)) => break,
+                Ok(EventStep::Done) => return Ok(None),
+                Ok(EventStep::NeedInput { carry_from }) => {
+                    let keep = (carry_from - self.base) as usize;
+                    self.buf.copy_within(keep..self.filled, 0);
+                    self.filled -= keep;
+                    self.base = carry_from;
+                    // Grow when the token outran the window: at eof
+                    // with room left, or mid-stream when the slide
+                    // kept everything and the fill cannot add —
+                    // without the second case a token longer than the
+                    // window with bytes still behind it livelocks
+                    // (found by audit; no corpus token exceeds the
+                    // smallest test window).
+                    if (self.eof && self.filled < self.buf.len())
+                        || (keep == 0 && self.filled == self.buf.len())
+                    {
+                        self.buf.resize(self.buf.len() * 2, 0);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match self.cursor.next_event_step(
+            &self.buf[..self.filled],
+            self.base,
+            self.eof,
+        ) {
+            Ok(EventStep::Event(ev)) => Ok(Some(ev)),
+            _ => unreachable!("the probe validated this exact step"),
         }
     }
 }
