@@ -120,7 +120,7 @@ fn length_beside(headers: &[Header<'_>], kind: BodyKind) -> Result<BodyKind> {
 
 /// What `Content-Length` says: one number, said once or as a list of
 /// the same (RFC 9110 §8.6), or `None` where it is not there.
-fn content_length(headers: &[Header<'_>]) -> Result<Option<u64>> {
+pub(crate) fn content_length(headers: &[Header<'_>]) -> Result<Option<u64>> {
     let mut length = None;
     for value in headers.iter().filter(|h| h.name.eq_ignore_ascii_case("content-length")).flat_map(|h| h.value.split(|&b| b == b',')) {
         let digits = value.trim_ascii();

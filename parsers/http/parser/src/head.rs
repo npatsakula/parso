@@ -19,6 +19,12 @@ impl<'i> Framing<'i> {
     pub(crate) fn see(&mut self, header: &Header<'i>, at: usize) -> Result<()> {
         match header.name.len() {
             14 if header.name.eq_ignore_ascii_case("content-length") => {
+                // RFC 9112 §6.3 rule 5: one number, or a list of it;
+                // 19 digits or fewer always fit a u64.
+                let value = header.value;
+                if !(1..=19).contains(&value.len()) || !value.iter().all(u8::is_ascii_digit) {
+                    crate::body::content_length(std::slice::from_ref(header)).map_err(|e| e.with_span(at..at))?;
+                }
                 if self.length.is_some_and(|length| length != header.value) {
                     return Err(Error::duplicate(at, "header", "Content-Length"));
                 }

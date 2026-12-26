@@ -78,7 +78,8 @@
 //!
 //! A head whose headers say the body's length two ways, two
 //! `Content-Length`s of other values or one beside a
-//! `Transfer-Encoding`, is refused, where `httparse` reads it. What the
+//! `Transfer-Encoding`, or a `Content-Length` that is not one number,
+//! is refused, where `httparse` reads it. What the
 //! body is, [`Request::body_kind`] and [`Response::body_kind`] say by
 //! RFC 9112 §6.3; a chunked one is read by [`Chunked`], whose lines are
 //! RFC 9112 §7.1's under every profile.

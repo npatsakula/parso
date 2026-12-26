@@ -7,13 +7,13 @@ use proptest::prelude::*;
 
 fn request_kind(head: &str) -> parso_http::Result<BodyKind> {
     let bytes = format!("{head}\r\n\r\n");
-    let (request, _) = parso_http::request(bytes.as_bytes()).unwrap().value().unwrap();
+    let (request, _) = parso_http::request(bytes.as_bytes())?.value().unwrap();
     request.body_kind()
 }
 
 fn response_kind(head: &str, method: &str) -> parso_http::Result<BodyKind> {
     let bytes = format!("{head}\r\n\r\n");
-    let (response, _) = parso_http::response(bytes.as_bytes()).unwrap().value().unwrap();
+    let (response, _) = parso_http::response(bytes.as_bytes())?.value().unwrap();
     response.body_kind(method)
 }
 
@@ -38,11 +38,12 @@ fn a_requests_body() {
     ] {
         assert_eq!(request_kind(head).unwrap(), kind, "{head}");
     }
+    // Rule 5, refused as the head is read.
     for (head, said) in [
-        ("POST / HTTP/1.1\r\nContent-Length: 5, 6", "at `Content-Length`: expected one length of digits, found `6`"),
-        ("POST / HTTP/1.1\r\nContent-Length: -1", "at `Content-Length`: expected one length of digits, found `-1`"),
-        ("POST / HTTP/1.1\r\nContent-Length: 18446744073709551616", "at `Content-Length`: expected one length of digits, found `18446744073709551616`"),
-        ("POST / HTTP/1.1\r\nContent-Length:", "at `Content-Length`: expected one length of digits, found ``"),
+        ("POST / HTTP/1.1\r\nContent-Length: 5, 6", "at `Content-Length`: syntax error at byte 17: expected one length of digits, found `6`"),
+        ("POST / HTTP/1.1\r\nContent-Length: -1", "at `Content-Length`: syntax error at byte 17: expected one length of digits, found `-1`"),
+        ("POST / HTTP/1.1\r\nContent-Length: 18446744073709551616", "at `Content-Length`: syntax error at byte 17: expected one length of digits, found `18446744073709551616`"),
+        ("POST / HTTP/1.1\r\nContent-Length:", "at `Content-Length`: syntax error at byte 17: expected one length of digits, found ``"),
         // Rule 4: the length of a request whose last coding is another
         // "cannot be determined reliably".
         ("POST / HTTP/1.1\r\nTransfer-Encoding: gzip", "at `Transfer-Encoding`: expected `chunked` as a request's last transfer coding, found `gzip`"),
@@ -67,6 +68,8 @@ fn a_requests_body() {
         ]),
     };
     assert!(request.body_kind().is_err());
+    let request = parso_http::Request { headers: parso_http::Headers(vec![parso_http::Header { name: "Content-Length", value: b"-1" }]), ..request };
+    assert_eq!(request.body_kind().unwrap_err().to_string(), "at `Content-Length`: expected one length of digits, found `-1`");
 }
 
 /// RFC 9112 §6.3's rules for a response, each by its number.

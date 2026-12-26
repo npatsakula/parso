@@ -215,3 +215,22 @@ fn every_cut_of_a_head_agrees_with_a_whole_read() {
         }
     }
 }
+
+/// A `Content-Length` that is not one number is refused at its header,
+/// under each profile, by a request and a response: RFC 9112 §6.3 rule
+/// 5 has a recipient refuse it, and `body_kind` would.
+#[test]
+fn a_malformed_content_length_is_refused_at_the_head() {
+    for value in ["+5", "5 5", "", "18446744073709551616"] {
+        for parser in [STRICT, COMPATIBLE, LENIENT] {
+            let request = format!("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: {value}\r\n\r\n");
+            let e = parser.request(request.as_bytes()).unwrap_err();
+            assert_eq!(e.offset(), Some(25), "{parser:?} {value:?}: {e}");
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {value}\r\n\r\n");
+            let e = parser.response(response.as_bytes()).unwrap_err();
+            assert_eq!(e.offset(), Some(17), "{parser:?} {value:?}: {e}");
+        }
+    }
+    let (head, _) = STRICT.request(b"GET / HTTP/1.1\r\nContent-Length: 5, 5\r\n\r\n").unwrap().value().unwrap();
+    assert_eq!(head.body_kind().unwrap(), parso_http::BodyKind::Length(5));
+}
