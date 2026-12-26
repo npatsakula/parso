@@ -9,8 +9,23 @@
 //! on the token it is shown, a shift is a jump to the state it leads
 //! to, and a reduction reads the state under its rule and jumps by it.
 //!
-//! ```ignore
-//! let handle = Handle::build(&parser)?.with_backend(Arc::new(Cranelift::new()));
+//! ```
+//! use parso_dsl::{handle::Handle, text};
+//! use parso_jit_cranelift::Cranelift;
+//! use std::sync::Arc;
+//!
+//! let parser = text::parser(r#"sum {
+//!     ws  = [' '];
+//!     Num = ['0'..='9']+;
+//!     start expr;
+//!     rule expr { left { expr "+" expr = "add" } Num = "num" }
+//! }"#).unwrap();
+//! let handle = Handle::build(&parser).unwrap().with_backend(Arc::new(Cranelift::new()));
+//! // Off aarch64 macOS the back end declines and `declined` says why;
+//! // the handle then runs the interpreter, with the same results.
+//! println!("declined: {:?}", handle.declined());
+//! assert!(handle.parse("1 + 2 + 3").is_ok());
+//! assert!(handle.parse("1 +").is_err());
 //! ```
 //!
 //! It compiles for aarch64 macOS and declines elsewhere, the handle
