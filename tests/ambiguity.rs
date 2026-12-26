@@ -2,7 +2,7 @@
 //! agree with: the parser (a proof means no sentence has two trees) and
 //! the theorems relating it to LR(1) and to its own lookahead.
 
-use parso_core::cfg::{Ambiguity, Grammar, Sym};
+use parso_core::cfg::{Ambiguity, Grammar, Sym, Tok};
 use parso::lr::Lr;
 use parso_core::nu::NuVerdict;
 use proptest::prelude::*;
@@ -43,6 +43,44 @@ fn proven(g: &G, k: usize) -> bool {
     matches!(g.noncanonically_unambiguous(&'S', k), NuVerdict::Proven)
 }
 
+/// Does a nonterminal derive itself without reading a token: `A → α B β`
+/// with `α`, `β` nullable steps from `A` to `B`, and some step returns.
+fn cycles_without_a_token(g: &G) -> bool {
+    let rules: Vec<(char, &[Sym<char, char, char>])> =
+        g.nodes.values().flat_map(|nts| nts.iter()).flat_map(|(nt, prods)| prods.values().map(|syms| (*nt, syms.as_slice()))).collect();
+    let mut nullable = std::collections::BTreeSet::new();
+    while let Some((nt, _)) = rules.iter().find(|(nt, syms)| {
+        !nullable.contains(nt) && syms.iter().all(|s| matches!(s, Sym::NonTerm(n) if nullable.contains(n)))
+    }) {
+        nullable.insert(*nt);
+    }
+    let null = |s: &Sym<char, char, char>| matches!(s, Sym::NonTerm(n) if nullable.contains(n));
+    let steps: Vec<(char, char)> = rules
+        .iter()
+        .flat_map(|(nt, syms)| (0..syms.len()).filter_map(move |i| match syms[i] {
+            Sym::NonTerm(b) if syms[..i].iter().all(null) && syms[i + 1..].iter().all(null) => Some((*nt, b)),
+            _ => None,
+        }))
+        .collect();
+    NTS.iter().any(|&a| {
+        let mut seen = vec![a];
+        let mut at = 0;
+        while at < seen.len() {
+            let from = seen[at];
+            at += 1;
+            for &(x, b) in &steps {
+                if x == from && b == a {
+                    return true;
+                }
+                if x == from && !seen.contains(&b) {
+                    seen.push(b);
+                }
+            }
+        }
+        false
+    })
+}
+
 /// `PROPTEST_CASES` for a long soak.
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES")
@@ -69,6 +107,28 @@ proptest! {
     fn lr1_implies_noncanonical_with_lookahead(g in grammar()) {
         if Lr::try_compile(&g.checked(&'S').unwrap()).is_some() && !g.language_is_empty(&'S') {
             prop_assert!(proven(&g, 1));
+        }
+    }
+
+    /// The first trees are found without the rest, the parser's first
+    /// in its order, on every string of up to four terminals, of a
+    /// grammar where no nonterminal derives itself without a token. (Where
+    /// one does, the walk cuts the cycle where it meets it, what is met
+    /// first moves with where the walk stops, and the whole forest the
+    /// reference makes can be past what a test waits for.)
+    #[test]
+    fn the_first_trees_are_the_parsers_first(g in grammar()) {
+        if !cycles_without_a_token(&g) {
+            let strings = (0..=4u32).flat_map(|len| (0..1u32 << len).map(move |bits| {
+                (0..len).map(|i| Tok::Exact(if bits >> i & 1 == 0 { 'a' } else { 'b' })).collect::<Vec<Tok<char, char>>>()
+            }));
+            for string in strings {
+                let all = g.parse(&'S', |c: &char| *c, &string);
+                for limit in [1, 2, 3] {
+                    let first = g.parse_up_to(&'S', |c: &char| *c, &string, limit);
+                    prop_assert_eq!(&first[..], &all[..all.len().min(limit)], "{:?} up to {}", string, limit);
+                }
+            }
         }
     }
 

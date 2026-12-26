@@ -80,6 +80,9 @@ fn grammar_text_is_bounded() {
         (Of::Grammar, format!("g {{ ws = [' ']; N = ['0'..='9']+; start e; rule e {{ {} N = \"n\", }} }}", (0..2 * n).map(|i| format!("e \"o{i}\" e = \"b{i}\", ")).collect::<String>())),
         (Of::Bytes, "bytes T { X = 0x01 any{5000}; }".to_string()),
         (Of::Bytes, "bytes T { X = 0x01 any{1000}{1000}{1000}; }".to_string()),
+        // Rules empty and repeated in each other: the ambiguity search
+        // parsed each string to all its trees (4 minutes and 3.7 GB).
+        (Of::Grammar, AMBIGUOUS_EVERYWHERE.to_string()),
     ];
     for (of, src) in cases {
         let what = &src[..src.len().min(60)];
@@ -89,6 +92,30 @@ fn grammar_text_is_bounded() {
         assert!(most < 150 << 20, "{what}: {} MB, {built:?}", most >> 20);
     }
 }
+
+const AMBIGUOUS_EVERYWHERE: &str = r#"g {
+ ws = [' '];
+ Id = ['a'..='b']+;
+ start r0;
+ rule r0 {
+  right { r0 "+" = "p1" }
+  r0 = "p2",
+  r1? Id "(" = "p3",
+   = "p4",
+ }
+ rule r1 {
+   = "p5",
+  r2+ r2 = "p6",
+  Id? = "p7",
+ }
+ rule r2 {
+  right { r2 "if" = "p8" }
+  left { "+" r2 = "p9" }
+  Id r0 Id = "p10",
+  r1 r1+ = "p11",
+   = "p12",
+ }
+}"#;
 
 /// Text that once panicked in the build: a rule that is itself in one
 /// production, a tier's empty production, a class that runs to the

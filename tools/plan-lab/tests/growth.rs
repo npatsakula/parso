@@ -271,3 +271,17 @@ fn a_cbor_indefinite_array_a_byte_at_a_time() {
         assert_eq!(got.unwrap(), Some(()));
     });
 }
+
+/// `s → a^k Id` with `a → ε | ε` has 2^k trees of `Id`: the ambiguity
+/// check asks for two of them, not all, and the build is refused.
+#[test]
+fn an_ambiguous_description_is_refused_for_two_trees() {
+    use parso_dsl::{handle::Handle, text};
+    linear("an ambiguous description", 2, |k| {
+        let src = format!(
+            "g {{ ws = [' ']; Id = ['a'..='z']+; start s; rule s {{ {}Id = \"s\" }} rule a {{ = \"x\", = \"y\" }} }}",
+            "a ".repeat(k)
+        );
+        assert!(Handle::build(&text::parser(&src).unwrap()).is_err(), "k = {k}");
+    });
+}

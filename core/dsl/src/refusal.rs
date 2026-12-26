@@ -72,7 +72,7 @@ pub(crate) fn refusal(
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut notes = Vec::new();
-            let trees = built.parse(&start, |p: &&str| *p, witness);
+            let trees = built.parse_up_to(&start, |p: &&str| *p, witness, 2);
             let mut involved = Vec::new();
             if let [one, two, ..] = trees.as_slice() {
                 let (mut a, mut b) = (said.tree(one, true, false), said.tree(two, true, false));

@@ -685,7 +685,24 @@ where
         convert: impl Fn(&Pl) -> Pn,
         tokens: &[Tok<Ex, Pl>],
     ) -> Vec<Ast<Pl, Nd, Pr>> {
-        let mut walk = Walk { whole: BTreeMap::new(), cut: BTreeMap::new(), in_progress: BTreeMap::new() };
+        self.parse_up_to(start, convert, tokens, usize::MAX)
+    }
+
+    /// The first `limit` of [`Grammar::parse`]'s ASTs, in its order,
+    /// found without making the rest: every forest under the walk keeps
+    /// at most `limit` distinct trees, which are its first, so whether
+    /// an input has two trees costs what two trees cost.
+    pub fn parse_up_to<Pl: Clone + PartialEq>(
+        &self,
+        start: &Nt,
+        convert: impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+        limit: usize,
+    ) -> Vec<Ast<Pl, Nd, Pr>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut walk = Walk { whole: BTreeMap::new(), cut: BTreeMap::new(), in_progress: BTreeMap::new(), limit };
         self.forest(&convert, tokens, 0, tokens.len(), start, &mut walk).0.to_vec()
     }
 
@@ -803,7 +820,7 @@ where
                         reached: len.saturating_sub(1),
                     });
                 }
-                if self.parse::<Pn>(start, |x: &Pn| x.clone(), &string).len() >= 2 {
+                if self.parse_up_to::<Pn>(start, |x: &Pn| x.clone(), &string, 2).len() >= 2 {
                     return Ok(Ambiguity::Ambiguous(string));
                 }
             }
@@ -879,31 +896,11 @@ where
 
         let (node, prods) = self.node_and_prods_of(nt);
         let mut results: Vec<Ast<Pl, Nd, Pr>> = Vec::new();
-        for (prod_key, syms) in prods {
-            let mut derivations: Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)> = Vec::new();
+        for (prod, syms) in prods {
             let mut children = Vec::new();
-            let mut at = Seq { tokens, start, end, children: &mut children, out: &mut derivations, met: &mut met };
-            self.match_seq(convert, syms, start, &mut at, walk);
-            for (reached, mut children) in derivations {
-                if reached != end {
-                    continue;
-                }
-                match prod_key {
-                    Some(prod) => results.push(Ast::NonTerminal {
-                        node: node.clone(),
-                        prod: prod.clone(),
-                        children,
-                    }),
-                    None => {
-                        // Transparent link: exactly one child by validation.
-                        debug_assert_eq!(children.len(), 1);
-                        results.push(
-                            children
-                                .pop()
-                                .expect("validated links have exactly one nonterminal"),
-                        );
-                    }
-                }
+            let mut at = Seq { tokens, start, end, node, prod: prod.as_ref(), children: &mut children, out: &mut results, met: &mut met };
+            if self.match_seq(convert, syms, start, &mut at, walk) {
+                break;
             }
         }
 
@@ -911,7 +908,7 @@ where
             above.remove(nt);
         }
         met.remove(nt);
-        let results: Rc<[Ast<Pl, Nd, Pr>]> = dedup_in_order(results).into();
+        let results: Rc<[Ast<Pl, Nd, Pr>]> = results.into();
         if met.is_empty() {
             walk.whole.insert(keyed.0, results.clone());
         } else {
@@ -921,8 +918,9 @@ where
     }
 
     /// Matches a production's symbols from `pos`, collecting AST children
-    /// (`Payload` and `NonTerm` contribute; `Exact` does not). Full
-    /// matches within the span are appended as `(end, children)`.
+    /// (`Payload` and `NonTerm` contribute; `Exact` does not). A match
+    /// of the whole span is the production's tree, kept where it is new;
+    /// `true` once the walk's limit of trees is kept.
     fn match_seq<Pl: Clone + PartialEq>(
         &self,
         convert: &impl Fn(&Pl) -> Pn,
@@ -930,13 +928,24 @@ where
         pos: usize,
         at: &mut Seq<'_, Ex, Pl, Nd, Pr, Nt>,
         walk: &mut Walk<Pl, Nd, Pr, Nt>,
-    ) {
+    ) -> bool {
         match syms.split_first() {
-            None => at.out.push((pos, at.children.clone())),
-            Some((Sym::Exact(ex), rest)) => {
-                if pos < at.end && matches!(&at.tokens[pos], Tok::Exact(t) if t == ex) {
-                    self.match_seq(convert, rest, pos + 1, at, walk);
+            None if pos == at.end => {
+                let tree = match at.prod {
+                    Some(prod) => Ast::NonTerminal { node: at.node.clone(), prod: prod.clone(), children: at.children.clone() },
+                    // Transparent link: exactly one child by validation.
+                    None => at.children.last().expect("validated links have exactly one nonterminal").clone(),
+                };
+                if !at.out.contains(&tree) {
+                    at.out.push(tree);
                 }
+                at.out.len() >= walk.limit
+            }
+            None => false,
+            Some((Sym::Exact(ex), rest)) => {
+                pos < at.end
+                    && matches!(&at.tokens[pos], Tok::Exact(t) if t == ex)
+                    && self.match_seq(convert, rest, pos + 1, at, walk)
             }
             Some((Sym::Payload(pn), rest)) => {
                 if pos < at.end
@@ -944,9 +953,11 @@ where
                     && convert(pl) == *pn
                 {
                     at.children.push(Ast::Terminal(pl.clone()));
-                    self.match_seq(convert, rest, pos + 1, at, walk);
+                    let enough = self.match_seq(convert, rest, pos + 1, at, walk);
                     at.children.pop();
+                    return enough;
                 }
+                false
             }
             Some((Sym::NonTerm(nt), rest)) => {
                 for sub_end in pos..=at.end {
@@ -956,10 +967,14 @@ where
                     }
                     for ast in sub.iter() {
                         at.children.push(ast.clone());
-                        self.match_seq(convert, rest, sub_end, at, walk);
+                        let enough = self.match_seq(convert, rest, sub_end, at, walk);
                         at.children.pop();
+                        if enough {
+                            return true;
+                        }
                     }
                 }
+                false
             }
         }
     }
@@ -991,16 +1006,21 @@ struct Walk<Pl, Nd, Pr, Nt> {
     whole: BTreeMap<(usize, usize, Nt), Rc<[Ast<Pl, Nd, Pr>]>>,
     cut: BTreeMap<((usize, usize, Nt), Vec<Nt>), (Rc<[Ast<Pl, Nd, Pr>]>, BTreeSet<Nt>)>,
     in_progress: BTreeMap<(usize, usize), BTreeSet<Nt>>,
+    /// The most trees a forest keeps.
+    limit: usize,
 }
 
-/// One production being matched over `tokens[start..end]`: the children
-/// so far, the matches found, and the cuts met over the whole span.
+/// One production being matched over `tokens[start..end]`: its node
+/// and key, the children so far, the nonterminal's trees found, and the
+/// cuts met over the whole span.
 struct Seq<'a, Ex, Pl, Nd, Pr, Nt> {
     tokens: &'a [Tok<Ex, Pl>],
     start: usize,
     end: usize,
+    node: &'a Nd,
+    prod: Option<&'a Pr>,
     children: &'a mut Vec<Ast<Pl, Nd, Pr>>,
-    out: &'a mut Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)>,
+    out: &'a mut Vec<Ast<Pl, Nd, Pr>>,
     met: &'a mut BTreeSet<Nt>,
 }
 /// The default work cap of [`Grammar::check_ambiguity`]: one unit per
@@ -1115,19 +1135,6 @@ where
             _ => Some(acc + 1),
         })
     }
-}
-
-/// Order-preserving deduplication (quadratic; AST counts are tiny).
-fn dedup_in_order<Pl: Clone + PartialEq, Nd: PartialEq, Pr: PartialEq>(
-    results: Vec<Ast<Pl, Nd, Pr>>,
-) -> Vec<Ast<Pl, Nd, Pr>> {
-    let mut out: Vec<Ast<Pl, Nd, Pr>> = Vec::with_capacity(results.len());
-    for r in results {
-        if !out.contains(&r) {
-            out.push(r);
-        }
-    }
-    out
 }
 
 enum ParserEngine<Ex, Pn, Pr, Nd> {
