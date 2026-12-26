@@ -246,10 +246,12 @@
 //! # }
 //! ```
 //!
-//! [`csv::rows`] reads the rows after a header, which must name the
-//! columns in the struct's order; a file with none is [`records`]. The
-//! columns are read by place: a file with more columns, or the same in
-//! another order, is refused at its header and not read by name.
+//! [`csv::rows`] reads the rows after a header, and the header's names
+//! say which column is which field: a file may have its columns in
+//! another order and more of them than the struct has fields, and may
+//! be without one whose field is an `Option`. A field with no column,
+//! or a column named twice, is refused at the header. A file with no
+//! header is [`records`], its cells the fields in order.
 //!
 //! # Reading
 //!

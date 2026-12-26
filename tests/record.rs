@@ -436,7 +436,7 @@ mod csv {
     use parso::record::{records, scan, Print, Scan};
     use std::borrow::Cow;
 
-    #[derive(Scan, Print, Debug, PartialEq)]
+    #[derive(Scan, Print, Debug, PartialEq, Clone)]
     #[scan(csv)]
     struct City<'a> {
         name: Cow<'a, str>,
@@ -533,12 +533,37 @@ mod csv {
         assert_eq!(header("name,Country code,population,latitude,note"), None);
         assert_eq!(
             header("name,country,population,latitude,note\n"),
-            Some("syntax error at byte 5: expected the column `Country code`, found `country`".to_string())
+            Some("syntax error at byte 37: the header has no column `Country code`".to_string())
         );
-        assert_eq!(header("name,Country code\n"), Some("syntax error at byte 17: the row ends before its column `population`".to_string()));
         assert_eq!(
-            header("name,Country code,population,latitude,note,more\n"),
-            Some("syntax error at byte 43: expected no more columns, found `more`".to_string())
+            header("name,Country code,name,population,latitude\n"),
+            Some("syntax error at byte 18: the column `name` is in the header twice".to_string())
         );
+    }
+
+    #[test]
+    fn a_header_says_which_column_is_which_field() {
+        // Another order, columns the type has no field for, and none for `note`, which is an `Option`.
+        let file = "id,population,Country code,name,area,latitude\n\
+                    1,709037,NO,Oslo,454,59.91\n\
+                    2,689545,US,\"Washington, D.C.\",\"177\",38.9\n\
+                    3,many,SE,Stockholm,188,59.33\n\
+                    4,975551,SE,Stockholm\n";
+        let rows: Vec<_> = csv::rows::<City>(file.as_bytes()).unwrap().collect();
+        assert_eq!(
+            rows[0],
+            Ok(City { name: "Oslo".into(), country: "NO", population: 709037, latitude: 59.91, note: None })
+        );
+        assert_eq!(rows[1].as_ref().unwrap().name, "Washington, D.C.");
+        let error = |row: usize| rows[row].as_ref().unwrap_err().to_string();
+        assert_eq!(error(2), "syntax error at byte 117: expected a number, found `many` in `population`");
+        assert_eq!(error(3), "syntax error at byte 166: the row has fewer cells than its header has columns");
+        assert_eq!(rows.len(), 4);
+        let short = csv::rows::<City>(b"name,latitude,population,Country code\nOslo,59.91\n").unwrap().next().unwrap();
+        assert_eq!(short.unwrap_err().to_string(), "syntax error at byte 48: the row ends before its column `population`");
+
+        // The type's own order is read by place, and gives the same.
+        let placed = "name,Country code,population,latitude,note\nOslo,NO,709037,59.91,\n";
+        assert_eq!(csv::rows::<City>(placed.as_bytes()).unwrap().next(), Some(rows[0].clone()));
     }
 }

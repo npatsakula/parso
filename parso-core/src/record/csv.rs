@@ -8,8 +8,9 @@
 //! [`Scan`] read from all of it.
 //!
 //! A row is a `Scan` like any record, so [`scan`](super::scan),
-//! [`records`](super::records) and [`lines`](super::lines) read it;
-//! [`rows`] is `records` after a header that names the columns.
+//! [`records`](super::records) and [`lines`](super::lines) read it, the
+//! cells by place; [`rows`] reads a file under a header, the cells by
+//! the header's names.
 //! `records` reads a row that goes over lines, a newline in quotes; its
 //! `split` and `lines` take a row to be a line.
 
@@ -204,42 +205,106 @@ fn quote(out: &mut Vec<u8>, from: usize) {
     out.push(b'"');
 }
 
-/// A CSV row's columns, which `#[derive(Scan)]` under `#[scan(csv)]`
-/// says of the type: a field's name, or its `#[scan(column = "…")]`.
-pub trait Row {
-    /// The columns' names, in order.
+/// A CSV row, which `#[derive(Scan)]` under `#[scan(csv)]` says of the
+/// type: its columns, and how it is read where a file has them in
+/// another order.
+pub trait Row<'i>: Scan<'i> {
+    /// The columns' names, in the fields' order: a field's name, or its
+    /// `#[scan(column = "…")]`.
     const COLUMNS: &'static [&'static str];
+    /// Which of them a file may be without, the field an `Option`.
+    const OPTIONAL: &'static [bool];
     /// What stands between two cells.
     const DELIMITER: u8;
+
+    /// Reads a row of a file whose columns are `columns`: for each cell
+    /// in turn which of [`Row::COLUMNS`] it is, or a number past them
+    /// all for a cell that is none.
+    fn mapped(input: &'i [u8], at: &mut usize, columns: &[usize]) -> Result<Self, SyntaxError>;
 }
 
-/// The rows of `input` after its header, which must name `T`'s columns
-/// in their order; a byte-order mark before it is passed over. For a
-/// file with no header, [`records`](super::records).
-pub fn rows<'i, T: Scan<'i> + Row>(input: &'i [u8]) -> Result<Records<'i, T>, SyntaxError> {
-    let mut at = if input.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
-    for (place, column) in T::COLUMNS.iter().enumerate() {
-        if place > 0 {
-            delimiter(input, &mut at, T::DELIMITER, column)?;
-        }
-        let cell = cell(input, &mut at, T::DELIMITER)?;
-        let named: Cow<'_, str> = FromCell::from_cell(cell, column)?;
-        if named != *column {
-            return Err(SyntaxError {
-                offset: cell.offset,
-                message: format!("expected the column `{column}`, found `{}`", named.escape_debug()),
-            });
+/// [`delimiter`] in a row read by its header: `column` is which of
+/// `names` the next cell is, or past them for one that is no field.
+#[doc(hidden)]
+#[inline(always)]
+pub fn between(input: &[u8], at: &mut usize, delimiter: u8, names: &[&str], column: usize) -> Result<(), SyntaxError> {
+    if input.get(*at) == Some(&delimiter) {
+        *at += 1;
+        return Ok(());
+    }
+    Err(match names.get(column) {
+        Some(next) => short(*at, next),
+        None => SyntaxError { offset: *at, message: "the row has fewer cells than its header has columns".to_string() },
+    })
+}
+
+/// The error for a field no cell of a mapped row was.
+#[doc(hidden)]
+#[cold]
+pub fn absent(offset: usize, name: &str) -> SyntaxError {
+    SyntaxError { offset, message: format!("the header has no column `{name}`") }
+}
+
+/// The rows of a file with a header, by [`rows`].
+pub struct Rows<'i, T> {
+    records: Records<'i, T>,
+    /// For a header that is not the type's columns in their order,
+    /// which column each of the file's is.
+    columns: Option<Vec<usize>>,
+}
+
+impl<T> Rows<'_, T> {
+    /// Where the next row starts.
+    pub fn offset(&self) -> usize {
+        self.records.offset()
+    }
+}
+
+impl<'i, T: Row<'i>> Iterator for Rows<'i, T> {
+    type Item = Result<T, SyntaxError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &self.columns {
+            None => self.records.step(T::scan),
+            Some(columns) => self.records.step(|input, at| T::mapped(input, at, columns)),
         }
     }
-    if input.get(at) == Some(&T::DELIMITER) {
-        return Err(refused(input, at + 1, "no more columns"));
+}
+
+/// The rows of `input` after its header, a byte-order mark before it
+/// passed over. The header's names say which column is which field: a
+/// file may have its columns in another order and more of them than the
+/// type has fields, and may be without one whose field is an `Option`.
+/// A column named twice, or a field with no column, is refused here.
+/// For a file with no header, [`records`](super::records).
+pub fn rows<'i, T: Row<'i>>(input: &'i [u8]) -> Result<Rows<'i, T>, SyntaxError> {
+    let mut at = if input.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let (mut columns, mut seen) = (Vec::with_capacity(T::COLUMNS.len()), vec![false; T::COLUMNS.len()]);
+    loop {
+        let cell = cell(input, &mut at, T::DELIMITER)?;
+        let named: Cow<'_, str> = FromCell::from_cell(cell, "the header")?;
+        let column = T::COLUMNS.iter().position(|column| *column == named).unwrap_or(usize::MAX);
+        if let Some(seen) = seen.get_mut(column) && std::mem::replace(seen, true) {
+            return Err(SyntaxError { offset: cell.offset, message: format!("the column `{named}` is in the header twice") });
+        }
+        columns.push(column);
+        if input.get(at) != Some(&T::DELIMITER) {
+            break;
+        }
+        at += 1;
+    }
+    if let Some(field) = (0..seen.len()).find(|&field| !seen[field] && !T::OPTIONAL[field]) {
+        return Err(absent(at, T::COLUMNS[field]));
     }
     end(input, &mut at)?;
-    Ok(Records { input, at, marker: PhantomData })
+    // In the type's own order a row is read with no map.
+    let columns = (!columns.iter().copied().eq(0..T::COLUMNS.len())).then_some(columns);
+    Ok(Rows { records: Records { input, at, marker: PhantomData }, columns })
 }
 
 /// Writes `T`'s header, its columns' names and a newline.
-pub fn header<T: Row>(out: &mut Vec<u8>) {
+pub fn header<'i, T: Row<'i>>(out: &mut Vec<u8>) {
     for (place, column) in T::COLUMNS.iter().enumerate() {
         if place > 0 {
             out.push(T::DELIMITER);

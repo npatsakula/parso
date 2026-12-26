@@ -2801,15 +2801,19 @@ a tuple by place, and `serde` into a struct by the header's names.
 
 | reader | in/B | cy/B | MB/s |
 |---|---|---|---|
-| `#[derive(Scan)]`, `#[scan(csv)]` | 28.39 | 5.72 | 740 |
-| `csv`, `ByteRecord` and by hand | 34.74 | 7.10 | 580 |
-| `csv` and `serde`, by place | 39.02 | 7.55 | 541 |
-| `csv` and `serde`, by name | 42.62 | 7.47 | 546 |
+| `#[derive(Scan)]`, `#[scan(csv)]`, the header in the fields' order | 28.90 | 6.04 | 670 |
+| the same, the fields in another order and read by the header's names | 33.45 | 7.02 | 587 |
+| `csv`, `ByteRecord` and by hand | 34.74 | 7.18 | 565 |
+| `csv` and `serde`, by place | 39.02 | 7.60 | 531 |
+| `csv` and `serde`, by name | 42.62 | 7.51 | 537 |
 
 A row is dearer a byte than a log's line because it is seven fields in 45 bytes: about 180
 instructions a cell, most of it the conversions. A number is passed over twice, once for
-where its cell ends and once to read it, which is not looked into. The record reads by
-place and refuses a header in another order, where the last control would read it.
+where its cell ends and once to read it, which is not looked into. Read by the header's
+names a cell is some thirty instructions more, held in an `Option` until its row is whole.
+The first row was 28.39 before `rows` could read by name, some 23 instructions a row less.
+The mapped reader kept out of line and the iterator forced inline were each tried and gave
+nothing back; where the 23 go is not found.
 
 **A variant that isn't the line builds no error.** The enum's log was 20.09 instructions a
 byte and 4.06 cycles when its variants were tried by the readers that say what is wrong, one

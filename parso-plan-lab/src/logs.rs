@@ -96,6 +96,20 @@ pub struct Order<'a> {
     pub note: std::borrow::Cow<'a, str>,
 }
 
+/// [`Order`] with its fields in another order than the file's columns,
+/// so that it is read by the header's names.
+#[derive(Scan, Debug, PartialEq)]
+#[scan(csv)]
+pub struct OrderByName<'a> {
+    pub total: f64,
+    pub note: std::borrow::Cow<'a, str>,
+    pub id: u64,
+    pub coupon: Option<&'a str>,
+    pub customer: std::borrow::Cow<'a, str>,
+    pub items: u32,
+    pub country: &'a str,
+}
+
 /// A generator of lines, the same for a seed.
 pub struct Lines(u64);
 

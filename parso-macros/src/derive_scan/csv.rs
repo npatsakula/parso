@@ -49,30 +49,38 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
     let (r, csv, set) = (quote! { #rt::record }, quote! { #rt::record::csv }, quote! { #rt::lex::ByteSet });
     let life = trait_lifetime(&input.generics);
     let (_, generics, ty) = header(input, &quote! { #r::Scan<#life> });
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let (name, delimiter, made, what) = (&input.ident, row.delimiter, &row.made, &row.what);
-    let reads = row.fields.iter().enumerate().map(|(place, field)| {
-        let (bind, name, ty) = (&field.bind, &field.name, &field.ty);
-        let between = (place > 0).then(|| quote! { #csv::delimiter(input, &mut p, #delimiter, #name)?; });
-        let value = match &field.kind {
-            Kind::With(path) => quote_spanned! {path.span()=> #r::with(__cell.bytes, __cell.offset, #name, #path)? },
-            Kind::WithBytes(path) => {
-                quote_spanned! {path.span()=> #r::with_bytes(__cell.bytes, __cell.offset, #name, #path)? }
-            }
-            _ => quote_spanned! {field.ty.span()=> #csv::FromCell::from_cell(__cell, #name)? },
-        };
-        let value = match &field.none {
-            Some(none) => {
-                let none = bytes(none);
-                quote! {
-                    match __cell.is(#none) {
-                        true => ::core::option::Option::None,
-                        false => ::core::option::Option::Some(#value),
+    let where_clause = &input.generics.where_clause;
+    let (delimiter, made, what) = (row.delimiter, &row.made, &row.what);
+    // What a cell becomes, as its field's type.
+    let values: Vec<TokenStream2> = row
+        .fields
+        .iter()
+        .map(|field| {
+            let name = &field.name;
+            let value = match &field.kind {
+                Kind::With(path) => quote_spanned! {path.span()=> #r::with(__cell.bytes, __cell.offset, #name, #path)? },
+                Kind::WithBytes(path) => {
+                    quote_spanned! {path.span()=> #r::with_bytes(__cell.bytes, __cell.offset, #name, #path)? }
+                }
+                _ => quote_spanned! {field.ty.span()=> #csv::FromCell::from_cell(__cell, #name)? },
+            };
+            match &field.none {
+                Some(none) => {
+                    let none = bytes(none);
+                    quote! {
+                        match __cell.is(#none) {
+                            true => ::core::option::Option::None,
+                            false => ::core::option::Option::Some(#value),
+                        }
                     }
                 }
+                None => value,
             }
-            None => value,
-        };
+        })
+        .collect();
+    let reads = row.fields.iter().zip(&values).enumerate().map(|(place, (field, value))| {
+        let (bind, name, ty) = (&field.bind, &field.name, &field.ty);
+        let between = (place > 0).then(|| quote! { #csv::delimiter(input, &mut p, #delimiter, #name)?; });
         quote! {
             #between
             let #bind: #ty = {
@@ -81,7 +89,26 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
             };
         }
     });
-    let columns = row.fields.iter().map(|f| f.column.as_ref().map_or_else(|| f.name.clone(), |c| c.value()));
+    let columns: Vec<String> =
+        row.fields.iter().map(|f| f.column.as_ref().map_or_else(|| f.name.clone(), |c| c.value())).collect();
+    let optional = row.fields.iter().map(|f| f.none.is_some());
+    // By the header's names: a cell is whichever field its column is, held until the row is whole.
+    let (binds, tys): (Vec<_>, Vec<_>) = row.fields.iter().map(|f| (&f.bind, &f.ty)).unzip();
+    let arms = values.iter().enumerate().map(|(place, value)| {
+        let bind = binds[place];
+        quote! { #place => #bind = ::core::option::Option::Some(#value), }
+    });
+    let whole = row.fields.iter().zip(&columns).map(|(field, column)| {
+        let bind = &field.bind;
+        match field.none.is_some() {
+            true => quote! { let #bind = #bind.unwrap_or(::core::option::Option::None); },
+            false => quote! {
+                let ::core::option::Option::Some(#bind) = #bind else {
+                    return ::core::result::Result::Err(#csv::absent(p, #column));
+                };
+            },
+        }
+    });
     quote! {
         impl #generics #r::Scan<#life> for #ty #where_clause {
             // A first cell is any bytes or none, and a row goes on to its end.
@@ -98,9 +125,33 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
             }
         }
 
-        impl #impl_generics #csv::Row for #name #ty_generics #where_clause {
+        impl #generics #csv::Row<#life> for #ty #where_clause {
             const COLUMNS: &'static [&'static str] = &[#(#columns),*];
+            const OPTIONAL: &'static [bool] = &[#(#optional),*];
             const DELIMITER: u8 = #delimiter;
+
+            #[inline]
+            fn mapped(
+                input: &#life [u8],
+                at: &mut usize,
+                columns: &[usize],
+            ) -> ::core::result::Result<Self, #rt::syntax::SyntaxError> {
+                let mut p = *at;
+                #( let mut #binds: ::core::option::Option<#tys> = ::core::option::Option::None; )*
+                for (__place, &__column) in columns.iter().enumerate() {
+                    if __place > 0 {
+                        #csv::between(input, &mut p, #delimiter, Self::COLUMNS, __column)?;
+                    }
+                    let __cell = #csv::cell(input, &mut p, #delimiter)?;
+                    match __column {
+                        #(#arms)*
+                        _ => {}
+                    }
+                }
+                #(#whole)*
+                *at = p;
+                ::core::result::Result::Ok(#made)
+            }
         }
     }
 }

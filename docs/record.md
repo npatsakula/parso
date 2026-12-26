@@ -134,8 +134,12 @@ emits a cell read a field, `csv::cell`, quoted or not, and makes each into
 its field by `csv::FromCell`: text as it stands, any `Scan` read from the
 whole cell, so every type a pattern takes a cell takes. The row is a `Scan`
 itself, of any first byte, which is what lets `scan`, `records` and `lines`
-read it with nothing new; `csv::rows` is `records` after a header checked
-against the fields' names. The code is `parso-core/src/record/csv.rs` and
+read it with nothing new, the cells by place. `csv::rows` reads a file
+under a header: where the header is the fields in their order it is
+`records`, and where it is not, each of the file's columns is mapped to a
+field or to none once, and a row is read by `Row::mapped`, which the derive
+emits beside `scan`, a cell at a time into whichever field its column is.
+The code is `parso-core/src/record/csv.rs` and
 `parso-macros/src/derive_scan/csv.rs`.
 
 A borrowed field can't hold a quote written twice, there being no bytes in
@@ -150,8 +154,6 @@ three text formats. Figures and controls are in BENCHMARKS.md.
 
 - A record of more than one line, but for a CSV row with a newline in
   quotes, which `records` reads and `split` and `lines` do not.
-- CSV columns by name: a header is checked against the fields in order, so
-  a file with more columns or another order is refused and not mapped.
 - `records` says where by the byte; `line_of` turns it into a line by
   counting.
 - JSON a line is still slower than `serde_json` a line, 0.85 of it by

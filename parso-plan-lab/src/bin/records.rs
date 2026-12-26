@@ -8,7 +8,7 @@
 
 use parso_core::record::records;
 use parso_plan_lab::counters::retired;
-use parso_plan_lab::logs::{Access, App, Event, Lines, Order, Syslog};
+use parso_plan_lab::logs::{Access, App, Event, Lines, Order, OrderByName, Syslog};
 use regex::bytes::Regex;
 use std::hint::black_box;
 use std::net::Ipv4Addr;
@@ -277,6 +277,15 @@ fn main() {
         }
         sum
     });
+    let named = row("orders", "by name", file.len(), passes, || {
+        let mut sum = 0u64;
+        for order in parso_core::record::csv::rows::<OrderByName>(black_box(file.as_bytes())).unwrap() {
+            let o = order.unwrap();
+            sum += sum_of(o.id, &o.customer, o.country, o.items, o.total, o.coupon, &o.note);
+        }
+        sum
+    });
+    assert_eq!(ours, named, "orders: by place and by name read different things");
     let theirs = row("orders", "csv bytes", file.len(), passes, || {
         let mut reader = csv::ReaderBuilder::new().from_reader(black_box(file.as_bytes()));
         let (mut sum, mut record) = (0u64, csv::ByteRecord::new());

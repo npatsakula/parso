@@ -692,11 +692,20 @@ impl<'i, T: Scan<'i>> Iterator for Records<'i, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
+        self.step(T::scan)
+    }
+}
+
+impl<'i, T> Records<'i, T> {
+    /// The next record as `read` reads it, and its end; after one that
+    /// doesn't read, the line after the one it began on.
+    #[inline(always)]
+    fn step(&mut self, read: impl FnOnce(&'i [u8], &mut usize) -> Result<T, SyntaxError>) -> Option<Result<T, SyntaxError>> {
         if self.at == self.input.len() {
             return None;
         }
         let mut at = self.at;
-        let read = T::scan(self.input, &mut at).and_then(|record| end(self.input, &mut at).map(|()| record));
+        let read = read(self.input, &mut at).and_then(|record| end(self.input, &mut at).map(|()| record));
         if read.is_err() {
             at = self.at + line_len(&self.input[self.at..]);
             at = (at + 1).min(self.input.len());
