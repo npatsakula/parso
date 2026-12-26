@@ -94,7 +94,6 @@
 
 #![forbid(unsafe_code)]
 
-use parso_core::lex::Spanned;
 
 mod checks;
 mod dom;
@@ -117,7 +116,6 @@ pub use parso_core::format::Limits;
 pub use parso_xml_derive::{ReadXml, WriteXml};
 pub use write::{write, write_into, WriteValue, WriteXml, Writer};
 
-use grammar::{print_tokens, xmllex};
 
 /// What `#[derive(ReadXml)]` expands to calls of, and what the tests hold
 /// to the scanner. Not an API.
@@ -155,27 +153,6 @@ impl Xml {
         Xml { max_depth: limits.depth_u32() }
     }
 
-    /// The token stream: spans and offsets are bytes, from the
-    /// EMITTED scanner (the runtime tables' equal, pinned by the
-    /// differential; the handle carries no engine of its own — the
-    /// emitted `lex` returns the struct-of-arrays shape, zipped here
-    /// for the public `Spanned` list).
-    pub fn lex(&self, input: &str) -> Result<Vec<Spanned>, Error> {
-        xmllex::structural(input)
-            .map(|s| {
-                s.spans
-                    .iter()
-                    .zip(&s.kinds)
-                    .map(|(&(start, end), &k)| Spanned {
-                        kind: k as usize,
-                        start: start as usize,
-                        len: (end - start) as usize,
-                    })
-                    .collect()
-            })
-            .map_err(error::moded)
-    }
-
     /// The streaming event walk — the flagship path. The document is
     /// lexed once into a materialized batch (the emitted scanner —
     /// equal to this handle's tables by the differential suites, and
@@ -188,11 +165,4 @@ impl Xml {
         Events::new(input, self.max_depth)
     }
 
-    /// `print_tokens` after `lex`: whitespace inside tags normalizes and text comes
-    /// back exactly. `None` is out of reach from a lex, by the second law.
-    pub fn round_trip(&self, input: &str) -> Result<String, Error> {
-        let spans = self.lex(input)?;
-        print_tokens(input, &spans)
-            .ok_or_else(|| Error::custom("a lexed document always prints"))
-    }
 }

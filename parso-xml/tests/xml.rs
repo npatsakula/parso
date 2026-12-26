@@ -564,11 +564,10 @@ fn comment_cdata_pi_boundaries() {
 /// printed text is not the source text.
 #[test]
 fn print_lex_round_trips() {
-    let xml = xml();
     for input in DOCS.iter().chain(TRAPS.iter()) {
-        let Ok(spans) = xml.lex(input) else { continue };
+        let Ok(spans) = parso_xml::grammar::lex(input) else { continue };
         let printed = print_tokens(input, &spans).expect("a lexed document prints");
-        let relexed = xml.lex(&printed).unwrap_or_else(|e| {
+        let relexed = parso_xml::grammar::lex(&printed).unwrap_or_else(|e| {
             panic!("printed output must lex: {input:?} -> {printed:?}: {e}")
         });
         // The separator shifts byte starts by construction; the token
@@ -590,14 +589,13 @@ fn print_lex_round_trips() {
 /// one separator, and text and token-internal whitespace come back exactly.
 #[test]
 fn printing_normalizes_tags_and_keeps_text() {
-    let xml = xml();
     let doc = "<a   b = 'c'  >x   y\t\tz</a  >";
     assert_eq!(
-        print_tokens(doc, &xml.lex(doc).unwrap()).unwrap(),
+        print_tokens(doc, &parso_xml::grammar::lex(doc).unwrap()).unwrap(),
         "<\ta\tb\t=\t'c'\t>x   y\t\tz</\ta\t>",
     );
     let doc = "<a b=\"x  y\"/>";
-    assert!(print_tokens(doc, &xml.lex(doc).unwrap()).unwrap().contains("\"x  y\""));
+    assert!(print_tokens(doc, &parso_xml::grammar::lex(doc).unwrap()).unwrap().contains("\"x  y\""));
 }
 
 // ---------------------------------------------------------------------
@@ -1159,7 +1157,6 @@ fn token_batches_agree_with_the_scanner() {
 #[test]
 fn parse_ast_matches_the_reference_tier() {
     let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
-    let xml = parso_xml::Xml::new();
     let grammar = parso_xml::grammar::xml_grammar::grammar();
     let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_xml::grammar::xml_grammar::START).unwrap();
     let convert = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
@@ -1197,7 +1194,7 @@ fn parse_ast_matches_the_reference_tier() {
     ];
     for doc in docs {
         // The modes refuse some of these before a parser sees them, on both paths.
-        let Ok(spans) = xml.lex(doc) else {
+        let Ok(spans) = parso_xml::grammar::lex(doc) else {
             assert!(by_grammar.parse_ast(doc).is_err(), "{doc}");
             bad += 1;
             continue;

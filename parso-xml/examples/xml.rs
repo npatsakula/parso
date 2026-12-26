@@ -66,7 +66,7 @@ fn main() {
     by_grammar.validate(DOC).expect("the grammar path accepts the sample");
 
     println!("\n== round trip (value-normalizing print) ==");
-    let printed = xml.round_trip(DOC).expect("the sample round-trips");
+    let printed = parso_xml::grammar::round_trip(DOC).expect("the sample round-trips");
     println!("{printed}");
 
     // Zero-copy: a text run that is a single entity-free word borrows.

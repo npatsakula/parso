@@ -220,6 +220,35 @@ grammar! {
     }
 }
 
+/// The token stream: spans and offsets are bytes, from the
+/// EMITTED scanner (the runtime tables' equal, pinned by the
+/// differential; the emitted `lex` returns the struct-of-arrays shape, zipped here
+/// for the public `Spanned` list).
+pub fn lex(input: &str) -> Result<Vec<Spanned>, crate::Error> {
+    xmllex::structural(input)
+        .map(|s| {
+            s.spans
+                .iter()
+                .zip(&s.kinds)
+                .map(|(&(start, end), &k)| Spanned {
+                    kind: k as usize,
+                    start: start as usize,
+                    len: (end - start) as usize,
+                })
+                .collect()
+        })
+        .map_err(crate::error::moded)
+}
+
+/// `print_tokens` after `lex`: whitespace inside tags normalizes and text comes
+/// back exactly. `None` is out of reach from a lex, by the second law.
+pub fn round_trip(input: &str) -> Result<String, crate::Error> {
+    let spans = lex(input)?;
+    print_tokens(input, &spans)
+        .ok_or_else(|| crate::Error::custom("a lexed document always prints"))
+}
+
+
 /// Prints tokens through the modes: one tab between tokens in a mode with
 /// whitespace, nothing in the raw modes, so tag whitespace normalizes while text,
 /// attribute values, comments, CDATA and PIs come back exactly. `None` for a sequence

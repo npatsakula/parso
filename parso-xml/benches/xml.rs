@@ -254,7 +254,7 @@ fn bench_xml(c: &mut Criterion) {
     // The reference tier beside `parse_ast`'s direct-coded one, on this
     // document and on an unpredictable one.
     let reference = |doc: &str| {
-        let spans = xml.lex(doc).unwrap();
+        let spans = parso_xml::grammar::lex(doc).unwrap();
         let tokens = by_grammar.map_tokens(doc, &spans).unwrap();
         lr_ref.parse(&convert_ref, black_box(&tokens)).is_ok()
     };
