@@ -166,13 +166,22 @@ pub(super) fn emit(
     let ctx = Ctx::new(model, ir, runtime, nesting);
     let helpers = ctx.emit_helpers();
     let has_cursor_walk = !ctx.has_subwalks();
-    ctx.batch_input.set(BatchInput::Tokens);
-    let mut batch_fn = ctx.emit_batch(&helpers, is_bytes)?;
-    if has_cursor_walk {
+    let batch_fn = if is_bytes && has_cursor_walk {
+        let mut out = ctx.emit_bytes_tokens_shim();
         ctx.batch_input.set(BatchInput::Cursor);
-        batch_fn.extend(ctx.emit_cursor_batch(&helpers, tokens)?);
+        out.extend(ctx.emit_cursor_batch(&helpers, tokens)?);
         ctx.batch_input.set(BatchInput::Tokens);
-    }
+        out
+    } else {
+        ctx.batch_input.set(BatchInput::Tokens);
+        let mut out = ctx.emit_batch(&helpers, is_bytes)?;
+        if has_cursor_walk {
+            ctx.batch_input.set(BatchInput::Cursor);
+            out.extend(ctx.emit_cursor_batch(&helpers, tokens)?);
+            ctx.batch_input.set(BatchInput::Tokens);
+        }
+        out
+    };
     let session_items = ctx.emit_session(tokens, ignored)?;
     Ok(WalkOut { session_items, batch_fn, has_cursor_walk })
 }
@@ -1693,6 +1702,74 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     // Batch emitter
     // -----------------------------------------------------------------------
 
+    /// Emits `__parso_semantics_tokens` (reusing `__parso_walk_cursor_inner`
+    /// over `ByteSliceAhead`) and the reference `__parso_parse_tokens_lr` for
+    /// byte parsers, avoiding a duplicate `__parso_walk_batch` codegen.
+    fn emit_bytes_tokens_shim(&self) -> TokenStream2 {
+        let start = self.start;
+        let start_ty = self.nt_ret_ty(start);
+        let rt = self.runtime;
+        quote! {
+            /// Parses byte tokens with the semantics via the cursor-fused
+            /// `WalkIr` backend over [`ByteSliceAhead`]. A later LR syntax
+            /// error takes priority over a semantic finding made before it; no
+            /// semantic method runs after a finding.
+            fn __parso_semantics_tokens<'i, S>(
+                input: &'i Text,
+                spans: &[(u32, u32)],
+                kinds: &[u8],
+                state: &mut S,
+            ) -> ::core::result::Result<#start_ty, Error<S::Error>>
+            where
+                S: Semantics<'i>,
+            {
+                let mut __ahead = #rt::read::ByteSliceAhead::new(input, spans, kinds);
+                match __parso_walk_cursor_inner::<false, #rt::read::ByteSliceAhead<'i, '_>, S>(&mut __ahead, state) {
+                    ::core::result::Result::Ok(root) => ::core::result::Result::Ok(root),
+                    ::core::result::Result::Err(__CursorErr::Syntax(_)) => {
+                        ::core::result::Result::Err(__parso_syntax(input, spans, kinds, super::__parso_error(kinds, __ahead.index())))
+                    }
+                    ::core::result::Result::Err(__CursorErr::Finding(e)) => {
+                        if let ::core::result::Result::Err(se) = super::__parso_reduce_kinds(kinds, &mut |_, _| {}) {
+                            return ::core::result::Result::Err(__parso_syntax(input, spans, kinds, se));
+                        }
+                        ::core::result::Result::Err(e)
+                    }
+                }
+            }
+
+            /// Reference LR batch over the fold's storage, kept beside the
+            /// `WalkIr` batch for differential testing and benchmarks.
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            pub fn __parso_parse_tokens_lr<'i, S>(
+                input: &'i Text,
+                spans: &[(u32, u32)],
+                kinds: &[u8],
+                state: &mut S,
+            ) -> ::core::result::Result<#start_ty, Error<S::Error>>
+            where
+                S: Semantics<'i>,
+            {
+                ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
+                let mut build = Build::new(input, spans);
+                let mut first: ::core::option::Option<Error<S::Error>> = ::core::option::Option::None;
+                let found = super::__parso_reduce_kinds(kinds, &mut |rule, end| {
+                    if first.is_none() {
+                        first = build.reduce(rule, end, state).err();
+                    }
+                });
+                if let ::core::result::Result::Err(e) = found {
+                    return ::core::result::Result::Err(__parso_syntax(input, spans, kinds, e));
+                }
+                match first.take() {
+                    ::core::option::Option::Some(e) => ::core::result::Result::Err(e),
+                    ::core::option::Option::None => ::core::result::Result::Ok(build.root()),
+                }
+            }
+        }
+    }
+
     fn emit_batch(&self, helpers: &TokenStream2, is_bytes: bool) -> syn::Result<TokenStream2> {
         let start = self.start;
         let start_ty = self.nt_ret_ty(start);
@@ -3065,7 +3142,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         .iter()
                         .any(|pr| pr.active.iter().any(|ar| self.model.lhs(ar.rule) == target_nt));
                     let can_chain = *chain_depth < MAX_BATCH_CHAIN
-                        && cyc.extra_conts.len() < 64
+                        && cyc.extra_conts.len() < 16
                         && rec_opt.is_some()
                         && !already_held;
 
@@ -8177,10 +8254,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let already_held = all_pending
                         .iter()
                         .any(|pr| pr.active.iter().any(|ar| self.model.lhs(ar.rule) == target_nt));
-                    let can_chain = chain_depth < MAX_BATCH_CHAIN
-                        && sc_state.extra_conts.len() < 32
-                        && rec_opt.is_some()
-                        && !already_held;
+                    let can_chain = false;
+                    let _ = (chain_depth, sc_state.extra_conts.len(), &rec_opt, already_held);
 
                     if can_chain {
                         let rec_r = rec_opt.expect("checked");
@@ -10666,8 +10741,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let already_held = all_pending
                         .iter()
                         .any(|pr| pr.active.iter().any(|ar| self.model.lhs(ar.rule) == target_nt));
-                    let can_chain = chain_depth < MAX_BATCH_CHAIN
-                        && st.extra_conts.len() < 64
+                    let has_commits = self.rule_is_commit.iter().any(|&b| b);
+                    let can_chain = has_commits
+                        && chain_depth < MAX_BATCH_CHAIN
+                        && st.extra_conts.len() < 32
                         && rec_opt.is_some()
                         && !already_held;
 

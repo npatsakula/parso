@@ -598,6 +598,106 @@ impl<'i> Lookahead<'i> for Batch<'i> {
     }
 }
 
+/// Zero-allocation [`Lookahead`] over already-lexed byte tokens
+/// `(input, spans, kinds)`, allowing byte parsers' `parse_tokens` to reuse
+/// `__parso_walk_cursor_inner` instead of emitting a duplicate batch engine.
+pub struct ByteSliceAhead<'i, 'a> {
+    input: &'i [u8],
+    spans: &'a [(u32, u32)],
+    kinds: &'a [u8],
+    pos: usize,
+}
+
+impl<'i, 'a> ByteSliceAhead<'i, 'a> {
+    #[inline(always)]
+    pub fn new(input: &'i [u8], spans: &'a [(u32, u32)], kinds: &'a [u8]) -> Self {
+        ByteSliceAhead { input, spans, kinds, pos: 0 }
+    }
+
+    #[inline(always)]
+    pub fn index(&self) -> usize {
+        self.pos
+    }
+}
+
+impl Kinds for ByteSliceAhead<'_, '_> {
+    #[inline(always)]
+    fn peek_kind(&mut self) -> u8 {
+        self.kinds.get(self.pos).copied().unwrap_or(TK_END)
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        if self.pos < self.kinds.len() {
+            self.pos += 1;
+        }
+    }
+}
+
+impl<'i> Lookahead<'i> for ByteSliceAhead<'i, '_> {
+    type Text = [u8];
+    type Token = Tok;
+
+    #[inline(always)]
+    fn token(&self) -> Tok {
+        if self.pos < self.kinds.len() {
+            let (s, e) = self.spans.get(self.pos).copied().unwrap_or((0, 0));
+            Tok { kind: self.kinds[self.pos], start: s, len: e.saturating_sub(s) }
+        } else {
+            Tok { kind: TK_END, start: self.input.len() as u32, len: 0 }
+        }
+    }
+
+    #[inline(always)]
+    fn kind(&self) -> u8 {
+        self.kinds.get(self.pos).copied().unwrap_or(TK_END)
+    }
+
+    #[inline(always)]
+    fn bump(&mut self) {
+        if self.pos < self.kinds.len() {
+            self.pos += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn pos(&self) -> usize {
+        self.spans.get(self.pos).map_or(self.input.len(), |&(s, _)| s as usize)
+    }
+
+    #[inline(always)]
+    fn kind_of(token: Tok) -> u8 {
+        token.kind
+    }
+
+    #[inline(always)]
+    fn start_of(token: Tok) -> usize {
+        token.start as usize
+    }
+
+    #[inline(always)]
+    fn end_of(token: Tok) -> usize {
+        (token.start + token.len) as usize
+    }
+
+    #[inline(always)]
+    fn text(&self, token: Tok) -> &'i [u8] {
+        let s = token.start as usize;
+        let e = (token.start + token.len) as usize;
+        self.input.get(s..e).unwrap_or_default()
+    }
+
+    #[inline(always)]
+    fn failure(&self) -> Option<Error> {
+        None
+    }
+
+    #[inline(always)]
+    fn found(&self, _token: Tok, words: &str) -> crate::error::Found {
+        crate::error::Found::Named(words.to_string().into())
+    }
+}
+
 /// What a refused `lexer!` leaves in place of its lexer, so that a
 /// grammar over it has one error, the lexer's, and not two.
 pub struct Refused<'i, T: ?Sized>(PhantomData<&'i T>);
