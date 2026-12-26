@@ -284,9 +284,8 @@ const MERGED_STATE_LIMIT: usize = 4096;
 /// because the token languages are pairwise disjoint (lexer check 2).
 /// Measured note: packing the accepting tag into the transition words
 /// (freeing the `accepting` side load) was tried twice and rejected —
-/// the mask lands on the load→state→address critical path (-11%), and
-/// a fixed-array row reference with `first_chunk` costs far more
-/// (-40%). The side table is small, L1-hot, and its load pipelines in
+/// the mask lands on the load→state→address critical path, and a
+/// fixed-array row reference with `first_chunk` costs more still. The side table is small, L1-hot, and its load pipelines in
 /// parallel; one unmodified load per byte is the shape that wins in
 /// safe Rust.
 #[derive(Clone, Debug)]
@@ -314,13 +313,12 @@ pub(crate) struct MergedByteDfa {
 /// class, like a number's digit body — was measured and rejected:
 /// engagement overhead beats the walk savings on the 1–2 digit runs
 /// real documents are full of, and no compile-time signal separates
-/// short-run from long-run grammars. Number extents belong to the
-/// structural-index design, not to automaton run skipping.
+/// short-run from long-run grammars.
 ///
-/// What that measured was a run state's machinery engaged for a class. The
+/// That measured this engine's run machinery engaged for a class. The
 /// scanners printed from the IR pass such a state by its way, a loop over
 /// the bytes of its set (`parso_core::ir::Way::Loop`); this engine's own
-/// walk is as it was.
+/// walk does not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunSkip {
     pub needles: [u8; 3],
@@ -576,8 +574,8 @@ pub struct MergedAutomatonData {
 /// One streaming step over a caller-owned chunk (docs/streaming.md):
 /// pure offsets, no borrowing — the event layer above adds per-call
 /// borrows with the lifetime in its signature. `kind` is the token
-/// index (`usize` — the runtime tier serves grammars beyond the
-/// structural gate's 254-token cap).
+/// index, a `usize`: a lexer built at run time may have more than 254
+/// tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// One maximal-munch token; positions are stream-absolute.

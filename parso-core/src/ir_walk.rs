@@ -1,9 +1,9 @@
-//! The parser's IR as a walk needs it: the LR tables in cells of one
-//! word, for a parser built while a program runs.
+//! The parser's IR: LR tables packed one 64-bit cell per state and
+//! column, for a parser built while a program runs.
 //!
-//! A walk of tables waits on its loads: the state is read from a cell,
-//! the cell from the state. So a cell says all of its step, and a step
-//! is as few loads as the tables allow:
+//! A table-driven parse waits on its loads: the state is read from a
+//! cell, the next cell from the state. So a cell holds everything its
+//! step needs, and a step costs as few loads as the tables allow:
 //!
 //! - a reduction's cell has the rule, its length and its nonterminal;
 //! - a row is a power of two wide, so a state is shifted to its row;
@@ -13,15 +13,15 @@
 //!   no load, and so for the rule after it. A shift's cell and a goto's
 //!   have these rules and the state they end in.
 //!
-//! The last reduces before it has looked at the next token, which a
-//! state left by one rule does on some tokens only. No token is shifted
-//! that the tables refuse, a shift being of a token that may follow
-//! what is on the stack; the walk is refused at the same token, having
-//! written rules more. So where it is refused it says only at which
-//! token, and what could have stood there is said cold: the walk is run
-//! again to that token, no end after it, and gives its stack, which is
-//! the tables' but for the rules the last shift went on through
-//! ([`refused`]).
+//! The last of these reduces without looking at the next token, where
+//! the tables reduce on some tokens only. So on an error the walk may
+//! have written reductions the tables would not; it still fails at the
+//! same token, since it never shifts a token the tables reject. A
+//! failed walk therefore returns only the position of the failing
+//! token. The expected tokens are computed afterwards, off the hot
+//! path: [`refused`] walks the input again up to that token and returns
+//! the stack, which equals the tables' stack except for the rules the
+//! last shift reduced through.
 //!
 //! A [`Backend`] is a way of running the walk: [`Interp`], the walk of
 //! the cells here, or one that compiles them. A handle is given one and
@@ -48,6 +48,9 @@ const STATES: usize = 1 << 21;
 const AFTER: usize = 255;
 const LEN: usize = 1 << 13;
 
+/// LR tables packed for a walk: one 64-bit cell per state and column.
+/// Built from [`Lr`] tables by [`ParseIr::of`]; run by
+/// [`ParseIr::walk`] or by a [`Backend`] that compiles it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseIr {
     /// `[state << col_bits | col]`. A shift is a [`landing`]; a

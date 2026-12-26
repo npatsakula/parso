@@ -24,8 +24,7 @@
 //! Everything here is mechanism: the SWAR primitives and the
 //! run-copying loop are generic over the data, monomorphized per
 //! `EscapeSpec<N>` — the const-generic needles unroll to immediates,
-//! the same machine code the hand-written forms had (A/B-gated, per
-//! BENCHMARKS.md).
+//! the same machine code the hand-written forms had (measured).
 
 /// True when any lane's byte is < `n` (the classic SWAR less-than
 /// test — lane-wise `b - n` wraps past 0x80). `n = 0` yields 0

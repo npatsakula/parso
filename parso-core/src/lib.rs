@@ -1,9 +1,27 @@
-//! parso — runtime-constructible, provably reversible lexers and CFG parsers.
+//! The engine under parso: lexers and context-free parsers built from a
+//! grammar at run time, checked when built, and reversible (tokens print
+//! back to text that lexes to them). The macros and the format crates
+//! are built on it. The ideas come from Askar Safin's Haskell `Lex.hs`.
 //!
-//! A Rust port of the ideas in Askar Safin's Haskell `Lex.hs`:
-//!
-//! * [`re`] — extended regular expressions (with intersection and complement)
-//!   built on Brzozowski derivatives with canonicalizing smart constructors.
+//! * Lexing: [`re`] (regular expressions with intersection and
+//!   complement), [`lex`] (a token set and its construction checks),
+//!   [`modes`] (a stack of modes), [`counted`] (lengths written in the
+//!   input), [`ir`] (the lexer's tables, which every back end runs).
+//! * Parsing: [`cfg`](mod@cfg) (grammars), [`lr`] (LR(1) tables), [`nu`] (an
+//!   ambiguity check beyond LR(1)), [`gplan`] (what one token of
+//!   lookahead decides), [`tape`] (the reductions a parse returns and the
+//!   tree folded from them), [`ir_walk`] (the LR tables as a walk runs
+//!   them), [`compat`] (lexer kinds matched to grammar terminals).
+//! * Reading: [`read`] and [`source`] (a lexer with lookahead, for
+//!   hand-written and generated readers), [`syntax`] (a parse failure as
+//!   an [`error::Error`]), [`stream`] (values from a source that gives
+//!   bytes in pieces), [`format`](mod@format) (the `Format` trait every format
+//!   implements).
+//! * Errors: [`error`] (the one error type), [`diagnostic`] (an error
+//!   drawn under its source line), [`recover`] (a parse that continues
+//!   past errors), [`lossless`] (a tree that keeps layout and comments).
+//! * Helpers the formats share: [`escape`], [`base64`], [`time`],
+//!   [`span`], [`scan`], [`scanner`], [`facts`].
 
 #![forbid(unsafe_code)]
 

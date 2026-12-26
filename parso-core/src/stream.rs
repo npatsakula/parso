@@ -28,8 +28,9 @@
 //! assert_eq!(lines.next(line).unwrap(), None);
 //! ```
 //!
-//! A format's is passed as a closure, its type being of one input's
-//! lifetime: `stream.next(|bytes| parso_msgpack::read_prefix::<Event>(bytes))`.
+//! Pass a format's `read_prefix` in a closure: its type parameter
+//! borrows from one buffer, so it cannot be passed as a plain function:
+//! `stream.next(|bytes| parso_msgpack::read_prefix::<Event>(bytes))`.
 //!
 //! A value [`Buffered::next`] gives owns what it holds, the buffer
 //! moving under it. One that borrows is read by hand with

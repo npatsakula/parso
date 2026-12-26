@@ -157,6 +157,8 @@ impl Tables {
     }
 }
 
+/// One mode of a [`LexIr`]: its token automaton, its whitespace and what
+/// is printed between two tokens. Read with [`LexIr::mode`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModeIr {
     /// What is printed between two tokens; none in a raw mode, whose
@@ -174,6 +176,9 @@ pub struct ModeIr {
     automaton: Tables,
 }
 
+/// A lexer's tables, which every back end runs: one [`ModeIr`] per mode
+/// and what each token does to the mode stack. Built from a checked
+/// lexer by [`LexIr::of_text`], [`LexIr::of_raw`] or [`LexIr::of_modes`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LexIr {
     alphabet: Alphabet,

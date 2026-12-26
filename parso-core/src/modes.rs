@@ -8,7 +8,7 @@
 //! flat space across all modes, so a moded lexer meets a grammar through
 //! the same [`crate::compat::Bridge`] a plain one does.
 //!
-//! The reversibility laws survive; `docs/lexer-modes.md` has the proof.
+//! The reversibility laws hold for a moded lexer too; docs/dsl.md says why.
 //!
 //! * `print(ts) = Some(s)` ⟹ `lex(s) = Ok(ts)`
 //! * `lex(s) = Ok(ts)` ⟹ `print(ts) = Some(s′)`, and `s′` lexes to `ts`

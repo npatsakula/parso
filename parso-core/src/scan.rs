@@ -15,10 +15,9 @@
 //!   body skip, the scalar member walk) close every kernel's tail —
 //!   zero regression risk by construction, and `#[inline]` entries so
 //!   they inline back into the scanners the way the old loops did
-//!   (the recorded extraction anti-result: a shared out-of-line
-//!   `skip_ws` cost +23.4% on xml lex).
+//!   (kept inline: a shared out-of-line `skip_ws` measured slower).
 //!
-//! The survey's regime boundary is baked into the tiering: nobody
+//! The tiers follow where vector scanning pays, as other scanners find: nobody
 //! vector-scans a tiny set over 0–1 byte gaps (simdjson's whitespace
 //! is a classify set its stage 2 never sees; memchr goes scalar below
 //! one vector width; regex-automata accelerates only ≤3-exit states).
@@ -33,8 +32,7 @@
 //! (or the class-table walk, where the exit set is too wide for SWAR
 //! to pay), then a ≤7-byte scalar tail. A plain vector-then-scalar
 //! kernel would be SLOWER than the old inline SWAR-8 for bodies of
-//! 8..width bytes (every json string, every xml attribute) — the
-//! width cliff (the R7 note).
+//! 8..width bytes (every json string, every xml attribute).
 
 use fearless_simd::{dispatch, Level, Simd, SimdBase, SimdMask};
 

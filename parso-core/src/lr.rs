@@ -97,6 +97,9 @@ pub enum Action {
     Error,
 }
 
+/// LR(1) parse tables for a grammar, with states merged by core where
+/// that adds no conflict. Built by [`Lr::try_compile`] or
+/// [`Lr::compile`]; [`Lr::parse_cols`] parses with them.
 pub struct Lr<Ex, Pn, Pr, Nd> {
     terms: Vec<LrTerm<Ex, Pn>>,
     rules: Vec<LrRule<Pr>>,

@@ -5,16 +5,14 @@
 //! compressed, u16 alphabet: the representation is not part of the
 //! contract). `lexer!` emits the impl for a grammar's kind enum at
 //! expansion from the same plan the batch `lex` emission walks; the
-//! fused walk, the simd bridge, and any future consumer are all just
-//! `S: Scanner` consumers.
+//! readers ([`crate::read::TextAhead`]) consume any `S: Scanner`.
 //!
-//! Two rules this module encodes: scanning code/data is **emitted or
-//! static, never runtime-constructed** (the OnceLock interpreter is
-//! the anti-pattern the fused rung caught — receipts in
-//! BENCHMARKS.md); and the alphabet's representation is the
-//! implementation's business. A third, since the pull form went
-//! compiled: **the error guarantee rides the trait** — `scan_one`
-//! returns the engine's own `LexError` (expected set, found byte),
+//! Three rules this module encodes: an implementation's code and data
+//! are **emitted or static** (one that built its tables at run time, in
+//! a `OnceLock`, measured slower; a lexer built at run time is run
+//! through [`crate::ir`] instead); the alphabet's representation is the
+//! implementation's business; and **the error guarantee rides the
+//! trait** — `scan_one` returns the engine's own `LexError` (expected set, found byte),
 //! the same data the batch scanner reports, so no consumer has to
 //! degrade a stuck byte to a generic message.
 

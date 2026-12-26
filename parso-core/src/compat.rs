@@ -6,9 +6,8 @@
 //!
 //! * the grammar-side arrays are parallel and their kinds are a
 //!   permutation of `0..rules.len()` — distinct, in range, covering
-//!   every rule (the check the retired `_ => …` catch-all arms
-//!   silently defeated: a lexer that grows a variant is a
-//!   construction failure, not a silent misparse);
+//!   every rule, so a lexer that grows a variant is a construction
+//!   failure, not a silent misparse;
 //! * the declared terminal set and the grammar's used terminal set
 //!   agree in BOTH directions — no orphan kinds, no unproducible
 //!   terminals;

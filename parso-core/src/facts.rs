@@ -1,32 +1,21 @@
-//! The analysis of a lexer's token set that the emitters and the
-//! reference scanner read: [`TokenFacts`], computed from the automata and
-//! not from the syntax of the `Re` trees.
+//! An analysis of a lexer's token set, [`TokenFacts`], computed from the
+//! automata and not from the syntax of the `Re` trees. parso-dsl's lexer
+//! report reads it.
 //!
-//! `shape`'s syntactic recognizers propose a token's shape, since the
-//! `Re` tree says more than a determinized table; these automata check
-//! each proposal before anything emitted relies on it.
-//!
-//! [`TokenFacts`] is byte-canonical: one [`bytes::ByteDfa`] per token
+//! [`TokenFacts`] is byte-canonical: one byte DFA per token
 //! (the same compilation `compile_bytes` performs), the merged product
-//! when it fits the cap, and the properties the planner dispatches on,
-//! computed once here:
+//! when it fits the cap, and these properties, computed once here:
 //!
 //! * `firsts` — the **exact** productive first-byte set per token:
-//!   the start row filtered by acceptance-reachability. Strictly
-//!   tighter than [`shape::first_ascii`], which over-approximates
-//!   wherever exactness is expensive (`Complement` ⇒ all bytes,
-//!   `Inter` ⇒ intersection of over-approximations) — an
-//!   over-approximation is safe for grouping (it only adds failing
-//!   matchers) but the planner wants the truth.
-//! * `runs` — the one run concept ([`bytes::RunSkip`], pure table
+//!   the start row filtered by acceptance-reachability, so exact also
+//!   under `Complement` and `Inter`.
+//! * `runs` — the one run concept (`RunSkip`, pure table
 //!   reasoning: self-loop everywhere except the exit set) applied per
 //!   token, alongside the merged-table run detection the engine
 //!   already performs.
 //!
 //! Construction shares `compile_bytes`' path: `analyze` returns `None`
-//! exactly when byte compilation fails (state caps). An `Alphabet::Raw`
-//! fork for `Re<u8>` token sets (binary formats, no UTF-8 decoder
-//! dimension) is planned to live here as well.
+//! exactly when byte compilation fails (state caps).
 
 use crate::bytes::{
     detect_run, reaches, ByteDfa, ByteLexer, MergedByteDfa, RunSkip,
@@ -34,27 +23,23 @@ use crate::bytes::{
 use crate::lex::{ByteSet, Lexer};
 use crate::re::Re;
 
-/// Everything the planner needs about a constructed lexer's token set,
-/// computed once. Built from a [`Lexer`] that already passed the six
+/// The analysis of a constructed lexer's token set, computed once. Built from a [`Lexer`] that already passed the six
 /// construction checks (this module adds no gating of its own — it is
 /// analysis, not enforcement).
 #[derive(Debug, Clone)]
 pub struct TokenFacts {
     /// One byte DFA per token, kind order = declaration order (the
-    /// ABI the walkers' `K_*` constants pin). The per-token DFAs are
-    /// the recognizers the simd bridge disposes with (a candidate
-    /// span is verified by walking the token's own automaton — no
-    /// grammar is ever re-described by hand).
+    /// ABI the walkers' `K_*` constants pin).
     pub tokens: Vec<ByteDfa>,
     /// The merged product automaton over `tokens`, when it fit the
-    /// state cap; `None` means the planner's table tiers are off the
-    /// table (same condition as the runtime engine's fallback).
+    /// state cap; `None` where it did not (the same condition as the
+    /// runtime engine's fallback).
     pub(crate) merged: Option<MergedByteDfa>,
     /// Exact productive first bytes per token (see the module docs).
     pub firsts: Vec<ByteSet>,
     /// Per-token run detection over the token's own automaton: the
     /// first state (by id, skipping the dead sink) whose row is a run
-    /// under [`detect_run`] — self-loop on all but ≤ 3 low exit bytes,
+    /// under `detect_run` — self-loop on all but ≤ 3 low exit bytes,
     /// high bytes uniform. `None` where no state qualifies (XML's
     /// `Word`: 11 exits, the needle cap doing its job).
     pub runs: Vec<Option<RunSkip>>,
