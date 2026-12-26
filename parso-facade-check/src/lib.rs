@@ -339,4 +339,128 @@ mod derive_tests {
 /// #[derive(parso::json::ReadJson)]
 /// struct A { #[field = "x"] a: i64 }
 /// ```
+///
+/// A key in the wrong place, said where it goes (`ext` is a newtype's):
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// struct A { #[parso(ext = 7)] a: Vec<u8> }
+/// ```
+///
+/// `transparent` is of a struct of one field:
+///
+/// ```compile_fail
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// #[parso(transparent)]
+/// struct A { a: i64, b: i64 }
+/// ```
+///
+/// Read `from` one type or `try_from` one:
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// #[parso(from = i64, try_from = u64)]
+/// struct A(i64);
+/// ```
+///
+/// Two variants read for an unknown name:
+///
+/// ```compile_fail
+/// #[derive(parso::cbor::ReadCbor)]
+/// enum A { #[parso(other)] B, #[parso(other)] C }
+/// ```
+///
+/// A struct written as an array has no keys to flatten:
+///
+/// ```compile_fail
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// #[parso(array)]
+/// struct A { #[parso(flatten)] b: B }
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// struct B { c: i64 }
+/// ```
+///
+/// MessagePack's extension type is a number of one byte, -128 to 127:
+///
+/// ```compile_fail
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// #[msgpack(ext = 200)]
+/// struct A(Vec<u8>);
+/// ```
+///
+/// An extension's newtype is its data and nothing else, so `ext` is
+/// said alone:
+///
+/// ```compile_fail
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// #[parso(ext = 7, deny_unknown)]
+/// struct A(Vec<u8>);
+/// ```
+///
+/// And it is said of a struct of one unnamed field:
+///
+/// ```compile_fail
+/// #[derive(parso::msgpack::ReadMsgpack)]
+/// #[msgpack(ext = 7)]
+/// struct A { data: Vec<u8> }
+/// ```
+///
+/// DER: an `Option` is OPTIONAL, which a DEFAULT is not:
+///
+/// ```compile_fail
+/// #[derive(parso::der::ReadDer)]
+/// struct A { #[der(default)] a: Option<u32> }
+/// ```
+///
+/// One identifier chooses one variant:
+///
+/// ```compile_fail
+/// #[derive(parso::der::ReadDer)]
+/// enum A {
+///     #[der(oid = "1.2.3")]
+///     B,
+///     #[der(oid = "1.2.3")]
+///     C,
+/// }
+/// ```
+///
+/// A variant chosen by its identifier takes no tag:
+///
+/// ```compile_fail
+/// #[derive(parso::der::ReadDer)]
+/// enum A {
+///     #[der(oid = "1.2.3", explicit = 0)]
+///     B,
+/// }
+/// ```
+///
+/// An identifier is numbers, the first two in their ranges:
+///
+/// ```compile_fail
+/// #[derive(parso::der::ReadDer)]
+/// enum A {
+///     #[der(oid = "1.x.3")]
+///     B,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// const BAD: parso::der::Oid<'static> = parso::der::oid!("3.1");
+/// ```
+///
+/// IMPLICIT replaces a tag a CHOICE does not have:
+///
+/// ```compile_fail
+/// #[derive(parso::der::ReadDer)]
+/// enum Name { A(u32), B(bool) }
+/// #[derive(parso::der::ReadDer)]
+/// struct S { #[der(implicit = 0)] name: Name }
+/// ```
+///
+/// Protobuf: numbered all or none:
+///
+/// ```compile_fail
+/// #[derive(parso::protobuf::ReadProto)]
+/// struct A { #[proto(key = 1)] a: u32, b: u32 }
+/// ```
 pub mod refused {}

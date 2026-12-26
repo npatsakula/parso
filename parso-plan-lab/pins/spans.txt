@@ -1,9 +1,20 @@
 refuse_bytes_end_twice.rs:7:9-7:12 the end token is declared twice
 refuse_bytes_not_prefix_free.rs:6:13-6:17 the lexer fails construction: a `A` can be the start of a `B`, and nothing stands between a byte lexer's tokens, so where the first ends would depend on what follows it
 refuse_bytes_ws.rs:5:9-5:11 a byte lexer has no `ws`: its tokens abut and nothing is skipped between them
+refuse_der_default_oid.rs:15:5-16:6 `1.2.3` chooses `B` already
+refuse_der_default_oid.rs:21:5-22:6 a choice by an object identifier is a SEQUENCE of it and what follows; its variants take no tag
+refuse_der_default_oid.rs:27:11-27:14 `1.x.3` is no object identifier: numbers with dots between
+refuse_der_default_oid.rs:8:8-8:19 an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type
 refuse_der_implicit_choice.rs:11:10-11:17 `Name` has no tag of its own for `IMPLICIT` to replace
 refuse_der_optional_any.rs:13:9-13:16 an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[der(explicit = N)]`
 refuse_der_optional_any.rs:7:12-7:27 an optional ANY takes whatever value comes next: it is the last field, or under a tag, `#[der(explicit = N)]`
+refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, name, alias, skip, skip_if, keep_none, with, flatten, prefix, key, rest, bytes
+refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
+refuse_derive_shared.rs:24:8-24:11 `ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over
+refuse_derive_shared.rs:30:13-30:16 `ext` goes on a struct or an enum, not on a field
+refuse_derive_shared.rs:35:9-35:20 `transparent` is said of a struct of one field (others `skip`ped)
+refuse_derive_shared.rs:43:8-43:12 a type is read `from` one type or `try_from` one, not both
+refuse_derive_shared.rs:49:5-49:6 one variant is `other`, what an unknown name reads as
 refuse_grammar_ambiguous.rs:16:23-16:28 the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees note: it is read as Id '+' (Id '+' Id) and as (Id '+' Id) '+' Id note: one token of lookahead does not decide: after `e '+' e`, with '+' next, the LR(1) tables can end `e → e '+' e` ("add") or read '+', going on in `e → e • '+' e` ("add") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: say how "add" groups by a tier at the head of `rule e { … }`: `left { e '+' e = "add" }` groups it to the left, `right { … }` to the right, and `none { … }` not at all
 refuse_grammar_no_start.rs:12:15-12:22 start names no rule
 refuse_grammar_palindrome.rs:11:19-11:22 another production the same token does not decide: `s → 'a'` ("a")
@@ -24,6 +35,9 @@ refuse_lexer_overlap.rs:7:9-7:11 the lexer fails construction: tokens `Let` and 
 refuse_lexer_unknown_let.rs:7:22-7:25 nothing is named `dot`: say `let dot = …;` on a line before this one
 refuse_lexer_unknown_mode.rs:6:30-6:34 no mode is named `text`
 refuse_lexer_ws_overlap.rs:6:9-6:12 the lexer fails construction: token `Pad` and whitespace can each be read as the start of the other
+refuse_msgpack_ext.rs:14:8-14:13 `ext = N` is said of a struct of one unnamed field, its bytes: `struct Point(Vec<u8>)`
+refuse_msgpack_ext.rs:5:17-5:20 `ext` is a number, -128 to 127
+refuse_msgpack_ext.rs:9:15-9:16 `ext = N` is said alone: the type is an extension's data and nothing else
 refuse_parser_ambiguous.rs:9:23-9:28 the grammar is ambiguous: `Num '+' Num '+' Num` parses to two or more trees note: it is read as Num '+' (Num '+' Num) and as (Num '+' Num) '+' Num note: one token of lookahead does not decide: after `e '+' e`, with '+' next, the LR(1) tables can end `e → e '+' e` ("add") or read '+', going on in `e → e • '+' e` ("add") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: say how "add" groups by a tier at the head of `rule e { … }`: `left { e "+" e = "add" }` groups it to the left, `right { … }` to the right, and `none { … }` not at all
 refuse_parser_ambiguous_word.rs:10:23-10:28 a production of another tree of it: `e → 'not' e` ("not")
 refuse_parser_ambiguous_word.rs:9:25-9:30 the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees note: it is read as ('not' Id) 'and' Id and as 'not' (Id 'and' Id) note: one token of lookahead does not decide: after `'not' e`, with 'and' next, the LR(1) tables can end `e → 'not' e` ("not") or read 'and', going on in `e → e • 'and' e` ("and") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: put them in tiers at the head of `rule e { … }`, the loosest first, each `left`, `right` or `none` as it groups (a prefix operator in a `right` one, a postfix one in a `left`): `left { e "and" e = "and" } right { "not" e = "not" }`; the order of the tiers is how tightly each binds
@@ -37,3 +51,4 @@ refuse_parser_tier_overlap.rs:9:30-9:35 a production of another tree of it: `e �
 refuse_parser_token_overlap.rs:3:1-14:2 cannot find function `structural` in module `token`
 refuse_parser_token_overlap.rs:7:9-7:13 the lexer fails construction: tokens `Id` and `Word` both match some text, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after)
 refuse_parser_unknown_rule.rs:9:16-9:20 `tail` is no rule and no token of the lexer
+types.rs:534:67-534:100 evaluation panicked: an object identifier's first number is 0, 1 or 2

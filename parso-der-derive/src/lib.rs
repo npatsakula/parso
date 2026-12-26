@@ -339,9 +339,10 @@ fn held_by(variant: &syn::Variant) -> syn::Result<(&syn::Type, Tagged)> {
 }
 
 /// Whether an enum is a choice by an object identifier: a variant of it
-/// says `oid`.
+/// says `oid`, whatever it says there, so that an identifier that is
+/// none is refused as such and not as a variant of another choice.
 fn by_oid(data: &syn::DataEnum) -> bool {
-    data.variants.iter().any(|v| marks(&v.attrs, Place::Variant).is_ok_and(|m| m.oid.is_some()))
+    data.variants.iter().any(|v| model::said(&v.attrs, Fmt::Der, Place::Variant, OWN).is_ok_and(|said| said.iter().any(|s| s.key == "oid")))
 }
 
 /// A variant of a choice by an identifier: its identifier's bytes, or
