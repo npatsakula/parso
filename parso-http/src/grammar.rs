@@ -48,7 +48,8 @@ parso_macros::parser! {
         let version = b"HTTP/1." [b'0' b'1'];
 
         RequestLine = tchar+ b' ' target b' ' version nl;
-        StatusLine  = version b' ' digit{3} b' ' text* nl;
+        // A status is 100 to 599 (RFC 9110 §15).
+        StatusLine  = version b' ' [b'1'..=b'5'] digit{2} b' ' text* nl;
         Header      = tchar+ b':' text* nl;
         Blank       = nl;
 

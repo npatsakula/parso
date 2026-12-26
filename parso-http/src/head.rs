@@ -212,7 +212,12 @@ macro_rules! profile {
                                 Some(_) if request => {
                                     return Err(Error::syntax(token.start(), "a request's header on one line", "a line folded onto it"));
                                 }
-                                Some(last) => last.value = input[value_from..end].trim_ascii(),
+                                // A folded header is one line: held to the
+                                // line's limit as a whole.
+                                Some(last) => {
+                                    line_within(last_at, end - last_at, limits)?;
+                                    last.value = input[value_from..end].trim_ascii();
+                                }
                             }
                             cur.bump();
                             continue;

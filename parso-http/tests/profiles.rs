@@ -53,6 +53,11 @@ fn strict_refuses_what_httparse_reads() {
         (b"GET /caf\xc3\xa9 HTTP/1.1\r\n\r\n", true, 0, "§3.2 a target past ASCII"),
         // §4: `status-line = HTTP-version SP status-code SP [ reason-phrase ]`.
         (b"HTTP/1.1 204\r\n\r\n", false, 0, "§4 no space after the status"),
+        // RFC 9110 §15: "All valid status codes are within the range of
+        // 100 to 599".
+        (b"HTTP/1.1 000 X\r\n\r\n", false, 0, "RFC 9110 §15 a status below 100"),
+        (b"HTTP/1.1 099 X\r\n\r\n", false, 0, "RFC 9110 §15 a status below 100"),
+        (b"HTTP/1.1 600 X\r\n\r\n", false, 0, "RFC 9110 §15 a status past 599"),
     ] {
         let n = bytes.len();
         assert_eq!(httparse(bytes, request, false), Ok(Some(n)), "{rule}");
@@ -136,8 +141,32 @@ fn the_default_is_strict() {
     assert!(parso_http::response(b"HTTP/1.1 200\r\n\r\n").is_err());
     let small = STRICT.with_limits(parso_http::Limits { headers: 1, ..parso_http::LIMITS });
     assert!(small.request(b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n").is_err());
-    let small = LENIENT.with_limits(parso_http::Limits { line: 20, ..parso_http::LIMITS });
-    // A fold is a line of its own under `line`.
-    assert!(small.response(b"HTTP/1.1 200 OK\r\nA: 1234567\r\n 1234567890\r\n\r\n").is_ok());
-    assert!(small.response(b"HTTP/1.1 200 OK\r\nA: 1234567\r\n 12345678901234567890\r\n\r\n").is_err());
+    // A folded header is one line under `line`: 12 bytes and a fold
+    // of 13 are 25, newlines with them.
+    let folded = b"HTTP/1.1 200 OK\r\nA: 1234567\r\n 1234567890\r\n\r\n";
+    assert!(LENIENT.with_limits(parso_http::Limits { line: 25, ..parso_http::LIMITS }).response(folded).is_ok());
+    assert!(LENIENT.with_limits(parso_http::Limits { line: 24, ..parso_http::LIMITS }).response(folded).is_err());
+}
+
+/// A folded header is one line, held to the line's limit as a whole: a
+/// header and seven folds of 7,000 bytes each is past 8 KiB.
+#[test]
+fn a_folded_header_is_held_to_the_line_limit() {
+    let mut bytes = b"HTTP/1.1 200 OK\r\nX: a\r\n".to_vec();
+    for _ in 0..7 {
+        bytes.extend(b" ");
+        bytes.extend([b'b'; 7000]);
+        bytes.extend(b"\r\n");
+    }
+    bytes.extend(b"\r\n");
+    let e = LENIENT.response(&bytes).unwrap_err();
+    assert!(matches!(e.kind(), parso_http::ErrorKind::Limit { .. }), "{e}");
+    assert_eq!(e.offset(), Some(17), "{e}");
+    // Under a line limit it fits, it is read.
+    let roomy = LENIENT.with_limits(parso_http::Limits { line: 64 << 10, head: 64 << 10, headers: 100 });
+    let (head, _) = roomy.response(&bytes).unwrap().value().unwrap();
+    assert_eq!(head.headers[0].value.len(), 1 + 2 + 7 * 7003 - 2);
+    // A fold short of the limit is read under the default.
+    let (head, _) = LENIENT.response(b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n").unwrap().value().unwrap();
+    assert_eq!(head.headers[0].value, b"a\r\n b");
 }

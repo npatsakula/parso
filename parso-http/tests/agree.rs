@@ -8,7 +8,8 @@
 //!   both do; where only `httparse` reads one, the head breaks a rule
 //!   RFC 9112 has a recipient refuse, found here by a reading of its
 //!   own: a newline alone (§2.2), a target past ASCII (§3.2), a status
-//!   line with no space after the code (§4).
+//!   line with no space after the code (§4), a status outside 100 to
+//!   599 (RFC 9110 §15).
 
 use parso_http::{Parser, Profile};
 use proptest::prelude::*;
@@ -112,6 +113,9 @@ fn strict_refuses(bytes: &[u8], theirs: &Verdict, request: bool) -> Option<&'sta
     let line = &head[head.iter().position(|&b| b != b'\r' && b != b'\n').unwrap_or(0)..];
     if !request && line.get(12) != Some(&b' ') {
         return Some("§4: a space after the status code");
+    }
+    if !request && !(100..=599).contains(&first.2) {
+        return Some("RFC 9110 §15: a status is 100 to 599");
     }
     None
 }
@@ -280,7 +284,10 @@ fn response(profile: Profile) -> impl Strategy<Value = Vec<u8>> {
         prop::collection::vec(newline(profile), 0..3),
         0..2u8,
         spaces(profile),
-        "[0-9]{3}",
+        match profile {
+            Profile::Strict => "[1-5][0-9]{2}",
+            _ => "[0-9]{3}",
+        },
         spaces(profile),
         reason,
         newline(profile),
