@@ -54,6 +54,7 @@ pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol,
 pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
 pub use parso_format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
+pub use parso_format::TextAt;
 pub use parso_json_derive::{ReadJson, WriteJson};
 pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};

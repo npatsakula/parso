@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapt;
 pub mod base64;
 pub mod escape;
 pub mod time;
@@ -1121,6 +1122,10 @@ mod tests {
         assert_eq!(out, "1\n3\n5\n");
     }
 }
+
+/// A text read out of a value with where it stood in the input:
+/// [`TextAt`].
+pub use crate::adapt::TextAt;
 
 /// A map key written and read as text, where a format's keys are.
 pub use crate::via::{FromTextKey, TextKey};

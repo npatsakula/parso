@@ -77,6 +77,45 @@ fn unescape(body: &str, at: usize) -> Result<Cow<'_, str>, Error> {
     Ok(Cow::Owned(out))
 }
 
+/// Where byte `n` of a string's text stands in `raw`, the input from
+/// its opening quote: the escape that made it, or itself; past the line
+/// a `"""` opens on and what a backslash at a line's end takes away.
+/// For an error of a text with escapes, which is not a piece of the input.
+#[cold]
+pub(crate) fn escaped(raw: &[u8], mut n: usize) -> std::ops::Range<usize> {
+    let quote = raw.first().copied().unwrap_or(b'"');
+    let mut i = match raw.get(1..3) == Some(&[quote, quote][..]) {
+        true => 3 + match raw.get(3..5) {
+            Some(b"\r\n") => 2,
+            Some([b'\n', _]) => 1,
+            _ => 0,
+        },
+        false => 1,
+    };
+    while let Some(&b) = raw.get(i) {
+        let hex = |digits: usize| {
+            let code = raw.get(i + 2..i + 2 + digits).and_then(|h| u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+            (2 + digits, parso_format::adapt::utf8_len(code.unwrap_or(0)))
+        };
+        let (wide, made) = match (b, raw.get(i + 1)) {
+            (b'\\', Some(b'x')) if quote == b'"' => hex(2),
+            (b'\\', Some(b'u')) if quote == b'"' => hex(4),
+            (b'\\', Some(b'U')) if quote == b'"' => hex(8),
+            (b'\\', Some(b' ' | b'\t' | b'\n' | b'\r')) if quote == b'"' => {
+                (1 + raw[i + 1..].iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r')).count(), 0)
+            }
+            (b'\\', Some(_)) if quote == b'"' => (2, 1),
+            _ => (1, 1),
+        };
+        if n < made {
+            return i..i + wide;
+        }
+        n -= made;
+        i += wide;
+    }
+    i..i
+}
+
 /// An integer's token: decimal with a sign or none, or `0x`, `0o`, `0b`,
 /// `_` between digits.
 pub(crate) fn integer(token: &str, at: usize) -> Result<i64, Error> {
@@ -114,5 +153,20 @@ pub(crate) fn float(token: &str, at: usize) -> Result<f64, Error> {
     match parsed.is_infinite() && !token.ends_with("inf") {
         true => Err(Error::range(at, token, "a 64-bit float")),
         false => Ok(parsed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escaped;
+
+    #[test]
+    fn a_byte_of_an_escaped_text_is_at_the_escape_that_made_it() {
+        let at = |raw: &str, n| escaped(raw.as_bytes(), n);
+        assert_eq!((at(r#""a\u00e9\tb" # c"#, 1), at(r#""a\u00e9\tb""#, 2), at(r#""a\u00e9\tb""#, 3), at(r#""a\u00e9\tb""#, 4)), (2..8, 2..8, 8..10, 10..11));
+        assert_eq!((at(r#""\U0001F600b""#, 3), at(r#""\x41b""#, 1), at("'a\\tb'", 2)), (1..11, 5..6, 3..4));
+        // The line `"""` opens on is not the text's, nor what `\` at a line's end takes.
+        assert_eq!((at("\"\"\"\r\na\\\n   \\tb\"\"\"", 0), at("\"\"\"\na\\\n   \\tb\"\"\"", 1), at("\"\"\"\na\\\n   \\tb\"\"\"", 2)), (5..6, 10..12, 12..13));
+        assert_eq!((at("'''\na\\b'''", 2), at("", 0), at("\"\\", 4)), (6..7, 1..1, 2..2));
     }
 }

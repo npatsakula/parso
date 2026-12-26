@@ -79,6 +79,16 @@ impl<'t> Reader<'t> {
         }
     }
 
+    /// Where the value last read stands.
+    pub(crate) fn last(&self) -> usize {
+        self.at
+    }
+
+    /// The input from `at` on, or nothing where the document is of none.
+    pub(crate) fn input_from(&self, at: usize) -> &'t [u8] {
+        self.input.and_then(|input| input.as_bytes().get(at..)).unwrap_or(&[])
+    }
+
     /// The next value, taken.
     pub(crate) fn take(&mut self) -> Result<&'t Node<'t>, Error> {
         let node = match self.next.take() {

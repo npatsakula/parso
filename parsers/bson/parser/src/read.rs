@@ -214,3 +214,5 @@ impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for parso_format::Spanned<T> {
         Ok(parso_format::Spanned { value, span: at..cur.pos() })
     }
 }
+
+parso_format::text_at!(Bson, Reader);

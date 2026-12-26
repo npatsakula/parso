@@ -108,6 +108,31 @@ pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
     }
 }
 
+/// Where byte `n` of a string's text stands in `token`, its bytes from
+/// the opening quote: the escape that made it, or itself. For an error
+/// of a text with escapes, which is not a piece of the input.
+#[cold]
+pub(crate) fn escaped(token: &[u8], mut n: usize) -> std::ops::Range<usize> {
+    let mut i = 1;
+    while let Some(&b) = token.get(i).filter(|&&b| b != b'"') {
+        let (wide, made) = match (b, token.get(i + 1)) {
+            (b'\\', Some(b'u')) => match hex4(token, i + 2) {
+                Ok(0xD800..=0xDBFF) => (12, 4),
+                Ok(code) => (6, parso_format::adapt::utf8_len(code)),
+                Err(_) => (6, 1),
+            },
+            (b'\\', _) => (2, 1),
+            _ => (1, 1),
+        };
+        if n < made {
+            return i..i + wide;
+        }
+        n -= made;
+        i += wide;
+    }
+    i..i
+}
+
 /// Where the next backslash at or after `from` stands. Eight bytes at a
 /// time and then one: most strings are a dozen bytes with none, which a
 /// search set up for long haystacks spends longer starting than looking.
@@ -209,6 +234,15 @@ pub fn write_json_string(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_of_an_escaped_text_is_at_the_escape_that_made_it() {
+        // a, é by `\u`, a pair's four bytes, `\n`, b
+        let token = br#""a\u00e9\ud83d\ude00\nb""#;
+        let at: Vec<_> = (0..=10).map(|n| escaped(token, n)).collect();
+        assert_eq!(at, [1..2, 2..8, 2..8, 8..20, 8..20, 8..20, 8..20, 20..22, 22..23, 23..23, 23..23]);
+        assert_eq!((escaped(b"", 3), escaped(b"\"\\u00", 1)), (1..1, 7..7));
+    }
 
     /// The derived set ≡ the hand set it replaced, byte for byte:
     /// the body-exit needles (from the token's own shape) joined

@@ -306,3 +306,48 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_format::WithRaw<'i, T> {
         Ok(parso_format::WithRaw { value, raw: parso_format::Raw(cur.raw_since(at)) })
     }
 }
+
+/// A string and where it stood. One that says its length is a piece of
+/// the input; of one in chunks, `chunked` below says where a byte is.
+impl<'i> Read<'i, Cbor> for parso_format::TextAt<'i> {
+    const KINDS: u16 = kind::TEXT;
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let text = cur.text()?;
+        Ok(parso_format::TextAt::new(text, at..cur.pos(), cur.raw_since(at), chunked))
+    }
+}
+
+/// Where byte `n` of a string in chunks stands in `raw`, its bytes from
+/// the opening `0x7f`: past each chunk's header, which says its length
+/// in its low five bits or in the one, two, four or eight bytes after.
+#[cold]
+fn chunked(raw: &[u8], mut n: usize) -> std::ops::Range<usize> {
+    let mut i = 1;
+    while let Some(&head) = raw.get(i).filter(|&&b| b != 0xff) {
+        let wide = match head & 0x1f {
+            24..=27 => 1usize << ((head & 0x1f) - 24),
+            _ => 0,
+        };
+        let Some(be) = raw.get(i + 1..i + 1 + wide) else { break };
+        let len = be.iter().fold((head & 0x1f) as usize * usize::from(wide == 0), |len, &b| len << 8 | b as usize);
+        if n < len {
+            return i + 1 + wide + n..i + 2 + wide + n;
+        }
+        n -= len;
+        i = (i + 1 + wide).saturating_add(len);
+    }
+    i..i
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_byte_of_a_string_in_chunks_is_past_the_headers_before_it() {
+        let mut raw = vec![0x7f, 0x62, b'a', b'b', 0x78, 0x03, b'c', b'd', b'e', 0x60, 0xff];
+        let at: Vec<_> = (0..=5).map(|n| super::chunked(&raw, n)).collect();
+        assert_eq!(at, [2..3, 3..4, 6..7, 7..8, 8..9, 10..10]);
+        raw.truncate(5);
+        assert_eq!((super::chunked(&raw, 3), super::chunked(&[0x7f, 0x7b], 0)), (4..4, 1..1));
+    }
+}

@@ -398,3 +398,15 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_format::WithRaw<'i, T> {
         Ok(parso_format::WithRaw { value, raw: parso_format::Raw(cur.raw_since(at).as_bytes()) })
     }
 }
+
+/// A string and where it stood, for a text parsed further: `Text<P>`.
+impl<'i> Read<'i, Json> for parso_format::TextAt<'i> {
+    const KINDS: u16 = kind::TEXT;
+    #[inline]
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.byte_pos();
+        let text = <Cow<'i, str>>::read(cur)?;
+        let raw = cur.raw_since(at).as_bytes();
+        Ok(parso_format::TextAt::new(text, at as usize..at as usize + raw.len(), raw, crate::string::escaped))
+    }
+}

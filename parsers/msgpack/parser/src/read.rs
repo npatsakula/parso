@@ -347,3 +347,5 @@ impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_format::WithRaw<'i, T
         Ok(parso_format::WithRaw { value, raw: parso_format::Raw(cur.raw_since(at)) })
     }
 }
+
+parso_format::text_at!(Msgpack, Reader);

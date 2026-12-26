@@ -169,6 +169,18 @@ impl<'t> Read<'t, Toml> for Cow<'t, str> {
     }
 }
 
+/// A string and where it begins, with the input from there on: what an
+/// error of its text is placed by, `text::escaped` where it has
+/// escapes.
+impl<'t> Read<'t, Toml> for parso_format::TextAt<'t> {
+    const KINDS: u16 = kind::TEXT;
+    fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
+        let text = <&str>::read(cur)?;
+        let at = cur.last();
+        Ok(parso_format::TextAt::new(Cow::Borrowed(text), at..at, cur.input_from(at), crate::text::escaped))
+    }
+}
+
 /// A value and where it begins: a TOML document is read from its tree,
 /// which keeps where each value starts, so the span is empty there.
 impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for parso_format::Spanned<T> {
