@@ -221,3 +221,36 @@ losing to the tables (505 vs 686) to beating them (942 vs 693 MiB/s).
 | token-vec reserve len/8 → len/4 (emitted) | −1.7% json scan, −4.5% dsl | kept — but note the flat samples priced the realloc-memcpy bucket at 0.19 ms while the fix bought tens of µs: growth copies are warm-L3; flat-sample share is not wall-clock share, the same-session A/B arbitrates |
 | packed accept-in-transition | −11% / −40% | reverted: mask on the load→address critical path |
 | runtime group interpreter | 515 → 235 MiB/s | reverted: in front of SWAR |
+
+## The error round (2026-10-30)
+
+Errors learned expected sets — `LexError` carries `expected` (a 256-bit
+`ByteSet`) and `found`, `Lr::parse` returns position + the exact
+action-row, the emitted scanners bake their sets as constants, and the
+facade renders one house format across lex/parse/walk. The performance
+story is that there is almost none, by construction:
+
+- **All computation is cold.** `stuck_error` runs only after a scan
+  already failed (a bounded rescan + a 256-entry row walk, filtered by
+  an acceptance-reachability BFS over the dead automaton); the LR row
+  scan runs once per failed parse. No happy-path line changed.
+- **The one hot-path risk was `Result` width** — `LexError` 8 → 56
+  bytes, `Result` 32 → 64. Measured: wash. The scan/structural groups
+  wobble ±5–9% *between identical-code runs* on this machine today
+  (three consecutive reruns of the same binary bracketed every "delta"
+  the change appeared to show), so no line moved outside the band; the
+  `Box<ByteSet>` fallback stays in the notes, unneeded.
+- **The LR loop is order-sensitive.** The first cut of the error
+  channel loaded the parser state before token classification, keeping
+  it live across the classify call: `parser/lr` +10.9%, 40k tokens
+  +6.7% — a spill per token, ~3.5 ns × 40 k. Restoring the original
+  order (the cold no-column path loads state itself) measured **−9%**
+  against the pre-change baseline: 9.07 → 8.13 µs, 2.07 → 1.80 ms.
+  The error channel itself is free.
+- **`grammar!` checks run once per crate build.** The facade's JSON
+  grammar now goes through the macro: `from_prods` + `validate` +
+  reachability at compile time (LR promotion stays opportunistic).
+  Build time moved below measurement noise for the workspace; the
+  runtime `grammar()` delegate rebuilds the same checked rows in
+  ~microseconds (the whole `Json::new` handle costs 2.78 ms, dominated
+  by lexer DFAs, not grammar rows).

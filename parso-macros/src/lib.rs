@@ -1936,6 +1936,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         let marker = format_ident!("__token_{}", v);
         quote! {
             #[doc(hidden)]
+            #[allow(non_camel_case_types)]
             pub struct #marker;
         }
     });

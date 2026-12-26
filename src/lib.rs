@@ -11,7 +11,9 @@
 //!   minimal-parenthesization reversible printer, ambiguity checking;
 //! * [`json`] (feature `serde`) — serde JSON on the whole stack;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
-//!   at compile time.
+//!   at compile time;
+//! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
+//!   names, validated at compile time, with labels for parse errors.
 
 #![forbid(unsafe_code)]
 

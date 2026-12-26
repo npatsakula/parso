@@ -92,7 +92,6 @@ fn kind_at(input: &str, start: usize) -> usize {
 
 use crate::cfg::Ast;
 use crate::cfg::Grammar;
-use crate::cfg::Sym;
 use crate::cfg::Tok;
 use crate::lex::LexCtorError;
 use crate::lex::LexError;
@@ -180,11 +179,11 @@ pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
     Lexer::new(' ', whitespace(), regexes())
 }
 
-/// The JSON grammar: one node per semantic type. Lists use an explicit
-/// nil/cons/rest shape (ε-productions are fine; the span-forest and
-/// LR(1) engines both handle them). Written in the [`grammar!`] DSL —
-/// constructed and validated at compile time; the payload terminals
-/// are the token names (`Str`/`Num`).
+// The JSON grammar, written in the `grammar!` DSL: one node per
+// semantic type, lists in an explicit nil/cons/rest shape
+// (ε-productions are fine in both engines), payload terminals the
+// token names (`Str`/`Num`). Constructed and validated at compile
+// time.
 crate::grammar! {
     json_grammar {
         tokens jsontok;
@@ -234,7 +233,10 @@ crate::grammar! {
     }
 }
 
-/// The checked grammar (a thin delegate over the DSL module).
+/// The JSON grammar: one node per semantic type. Lists use an explicit
+/// nil/cons/rest shape (ε-productions are fine; the span-forest and
+/// LR(1) engines both handle them). A thin delegate over the
+/// compile-time-checked DSL module.
 pub fn grammar() -> Grammar<char, &'static str, &'static str, &'static str, &'static str> {
     json_grammar::grammar()
 }
@@ -998,10 +1000,6 @@ impl<'de> Stream<'de> {
             start: start as usize,
             len: (end - start) as usize,
         }
-    }
-
-    fn peek(&self) -> Option<Spanned> {
-        (self.pos < self.index.len()).then(|| self.at(self.pos))
     }
 
     /// Control-flow lookahead: the kind alone — one index read and one
