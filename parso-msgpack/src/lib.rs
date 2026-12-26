@@ -60,6 +60,27 @@
 //! What else is here:
 //!
 //! * [`Value`] borrows its strings and bytes from the input.
+//! * [`Ext`] is an extension, its type and its data borrowed;
+//!   [`Timestamp`] the spec's, type -1, in the narrowest of its three
+//!   widths, and a `SystemTime` reads and writes as one. A newtype of
+//!   bytes under `#[msgpack(ext = 7)]` (or `#[parso(ext = 7)]`, which
+//!   the other formats' derives do not know) is an extension of its type:
+//!
+//! ```
+//! use parso_msgpack::{ReadMsgpack, WriteMsgpack};
+//!
+//! #[derive(ReadMsgpack, WriteMsgpack, Debug, PartialEq)]
+//! #[msgpack(ext = 7)]
+//! struct Point(Vec<u8>);
+//!
+//! let bytes = parso_msgpack::write(&Point(vec![1, 2]))?;
+//! assert_eq!(bytes, b"\xd5\x07\x01\x02");
+//! assert_eq!(parso_msgpack::read::<Point>(&bytes)?, Point(vec![1, 2]));
+//!
+//! let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+//! assert_eq!(parso_msgpack::write(&at)?, b"\xd6\xff\x00\x00\x00\x01");
+//! # Ok::<(), parso_msgpack::Error>(())
+//! ```
 //! * [`Reader`] is the cursor a [`Read<'_, Msgpack>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is MessagePack's definition, the tokens and the rules
 //!   in one macro call. A length or a count in the input is followed by
@@ -74,6 +95,7 @@ pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Reader, Record, Token};
+pub use ext::{Ext, Timestamp};
 pub use value::Value;
 pub use write::{encoded_len, write, write_into, write_to};
 
@@ -119,6 +141,23 @@ pub mod __private {
         }
     }
 
+    /// The data of an extension of type `kind`, as a newtype under
+    /// `ext = kind` holds it.
+    pub fn read_ext<'i, T: FromBytes<'i>>(cur: &mut Reader<'i>, kind: i8) -> Result<T, Error> {
+        let (at, found, data) = crate::ext::next_ext(cur, "an extension")?;
+        if found != kind {
+            return Err(Error::mismatch(at, format!("an extension of type {kind}"), format!("one of type {found}")));
+        }
+        T::from_bytes(std::borrow::Cow::Borrowed(data)).ok_or_else(|| Error::mismatch(at, T::wanted(), "data of another length"))
+    }
+
+    pub fn write_ext(out: &mut Vec<u8>, kind: i8, data: Option<&[u8]>) -> Result<(), Error> {
+        match data {
+            Some(d) => crate::grammar::put::ext(out, kind, d),
+            None => Err(Error::custom("an extension's data is bytes, and this is none")),
+        }
+    }
+
     /// A kept pair's bytes, written back as they were.
     #[inline]
     pub fn write_raw(out: &mut Vec<u8>, raw: &[u8]) -> Result<(), Error> {
@@ -128,6 +167,7 @@ pub mod __private {
 }
 
 mod error;
+mod ext;
 pub mod grammar;
 mod read;
 mod reader;

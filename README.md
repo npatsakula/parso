@@ -41,7 +41,7 @@ Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
 | `parso-core` | the engine: lexers, LR tables, the IR and its walks | `parso_core::lr::Lr` |
 | `parso-json` | JSON, by derive or serde | `parso_json::read::<Point>(r#"{"x":1,"y":2}"#)?` |
 | `parso-toml` | TOML | `parso_toml::read::<Config>(text)?` |
-| `parso-msgpack` | MessagePack | `parso_msgpack::write(&point)?` |
+| `parso-msgpack` | MessagePack, extensions, timestamps | `parso_msgpack::write(&point)?` |
 | `parso-cbor` | CBOR, its deterministic encoding (RFC 8949 §4.2.1) written and held to | `parso_cbor::read::<Point>(&bytes)?`, `parso_cbor::write_canonical(&map)?`, `parso_cbor::read_canonical::<Cose>(&bytes)?` |
 | `parso-bson` | BSON, `doc!`, projection, Extended JSON | `parso_bson::project::<Doc>(&bytes, &["a", "b.c"])?` |
 | `parso-der` | ASN.1 DER, X.509 and PEM | `parso_der::read::<x509::Certificate>(&pem::decode_one(text, "CERTIFICATE")?)?` |
