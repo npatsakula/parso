@@ -28,6 +28,9 @@ enum Class {
     Rep,
     Sep,
     Tail,
+    /// A tier of a rule that has them: no type of its own, its
+    /// productions being the rule's.
+    Tier,
 }
 
 fn class_of(name: &str) -> Class {
@@ -38,6 +41,7 @@ fn class_of(name: &str) -> Class {
         Some((_, k)) if k.starts_with("rep") => Class::Rep,
         Some((_, k)) if k.starts_with("sep") => Class::Sep,
         Some((_, k)) if k.starts_with("tail") => Class::Tail,
+        Some((_, k)) if k.starts_with("lvl") => Class::Tier,
         Some(_) => unreachable!("the lowering makes no other names"),
     }
 }
@@ -60,6 +64,9 @@ fn camel(name: &str) -> String {
 struct Cx<'a, 'g> {
     plan: &'a MacroPlan<'g>,
     class: Vec<Class>,
+    /// A tier's rule, and for every other nonterminal itself: whose
+    /// value a nonterminal's is.
+    canon: Vec<u32>,
     /// The rules of each nonterminal, in the grammar's order.
     rules_of: Vec<Vec<u32>>,
     /// For what sugar lowered to: the nonterminal that refers to it.
@@ -100,6 +107,28 @@ enum Place {
 }
 
 impl Cx<'_, '_> {
+    /// A production's symbols, a tier named by its rule.
+    fn syms(&self, r: u32) -> Vec<PlanSym> {
+        let mut syms = self.plan.rule_syms(r);
+        for sym in &mut syms {
+            if let PlanSym::Nt(b) = sym {
+                *b = self.canon[*b as usize];
+            }
+        }
+        syms
+    }
+
+    /// Whose production it is, a tier's being its rule's.
+    fn lhs(&self, r: u32) -> u32 {
+        self.canon[self.plan.rule_lhs(r) as usize]
+    }
+
+    /// The production that takes a tier to the next: it makes nothing,
+    /// the value under it being the rule's already.
+    fn is_next(&self, r: u32) -> bool {
+        self.plan.rule_prod(r).is_some_and(|p| *p == crate::NEXT_TIER)
+    }
+
     /// The production of `a` with this label. Rule numbers follow how
     /// names sort, so position within a nonterminal says nothing.
     fn rule_named(&self, a: u32, label: &str) -> u32 {
@@ -119,13 +148,13 @@ impl Cx<'_, '_> {
         match self.class[a as usize] {
             // `more: body rep`
             Class::Rep => {
-                let mut syms = self.plan.rule_syms(self.rule_named(a, "more"));
+                let mut syms = self.syms(self.rule_named(a, "more"));
                 syms.pop();
                 syms
             }
             // `some: item tail`
             Class::Sep => {
-                let mut syms = self.plan.rule_syms(self.rule_named(a, "some"));
+                let mut syms = self.syms(self.rule_named(a, "some"));
                 syms.pop();
                 syms
             }
@@ -133,7 +162,7 @@ impl Cx<'_, '_> {
             Class::Tail => {
                 let list = self.parent[a as usize].expect("a tail belongs to a list");
                 let n = self.list_item(list).len();
-                let mut syms = self.plan.rule_syms(self.rule_named(a, "more"));
+                let mut syms = self.syms(self.rule_named(a, "more"));
                 syms.pop();
                 syms.split_off(syms.len() - n)
             }
@@ -182,6 +211,7 @@ impl Cx<'_, '_> {
             Class::Rule | Class::Group => Place::In(a),
             Class::Rep | Class::Sep | Class::Tail => Place::Heap,
             Class::Opt => self.place_in(self.parent[a as usize].expect("an option has a parent")),
+            Class::Tier => unreachable!("a tier is named by its rule"),
         }
     }
 
@@ -214,7 +244,7 @@ impl Cx<'_, '_> {
         match self.class[a as usize] {
             Class::Rule | Class::Group => self.enum_ty(a),
             Class::Opt => {
-                let some = self.plan.rule_syms(self.rule_named(a, "some"));
+                let some = self.syms(self.rule_named(a, "some"));
                 if !self.any_carrier(&some) {
                     return quote! { bool };
                 }
@@ -229,6 +259,7 @@ impl Cx<'_, '_> {
                 let body = self.seq_ty(&item, Place::Heap);
                 quote! { ::std::vec::Vec<#body> }
             }
+            Class::Tier => unreachable!("a tier is named by its rule"),
         }
     }
 
@@ -268,20 +299,37 @@ pub(super) fn ast_mod(
     one_pass: bool,
     tokens: &syn::Path,
     spans: &NameSpans<'_>,
+    ignored: &[Ident],
+    nesting: Option<u32>,
 ) -> Result<TokenStream2, String> {
+    // `nesting N;`: how deep each value is goes beside where it started,
+    // and the fold stops at the first one past the limit.
+    let pop_depth = nesting.map(|_| quote! { deep = deep.max(depths.pop().expect("one depth per value")); });
     let nts = plan.nonterminals();
     let n = nts.len();
     let class: Vec<Class> = nts.iter().map(|name| class_of(name)).collect();
+    let canon: Vec<u32> = (0..n)
+        .map(|a| match class[a] {
+            Class::Tier => {
+                let rule = nts[a].split_once('$').expect("a tier is `rule$lvlN`").0;
+                nts.iter().position(|name| *name == rule).expect("a tier's rule is a nonterminal") as u32
+            }
+            _ => a as u32,
+        })
+        .collect();
     let mut rules_of = vec![Vec::new(); n];
     for r in 1..plan.rules() as u32 {
-        rules_of[plan.rule_lhs(r) as usize].push(r);
+        if plan.rule_prod(r).is_some_and(|p| *p == crate::NEXT_TIER) {
+            continue;
+        }
+        rules_of[canon[plan.rule_lhs(r) as usize] as usize].push(r);
     }
     let mut parent = vec![None; n];
     for r in 1..plan.rules() as u32 {
-        let lhs = plan.rule_lhs(r);
+        let lhs = canon[plan.rule_lhs(r) as usize];
         for sym in plan.rule_syms(r) {
             if let PlanSym::Nt(b) = sym {
-                if b != lhs && class[b as usize] != Class::Rule {
+                if b != lhs && !matches!(class[b as usize], Class::Rule | Class::Tier) {
                     parent[b as usize] = Some(lhs);
                 }
             }
@@ -308,13 +356,13 @@ pub(super) fn ast_mod(
         names[a] = type_name;
     }
 
-    let mut cx = Cx { plan, class, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans };
+    let mut cx = Cx { plan, class, canon, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans };
 
     // A separator that carries text would be dropped from a `Vec` of
     // items, and a tree that forgets input is not this one.
     for a in 0..n as u32 {
         if cx.class[a as usize] == Class::Tail {
-            let mut syms = plan.rule_syms(cx.rule_named(a, "more"));
+            let mut syms = cx.syms(cx.rule_named(a, "more"));
             syms.pop();
             let item = cx.list_item(a).len();
             syms.truncate(syms.len() - item);
@@ -332,14 +380,14 @@ pub(super) fn ast_mod(
     // options and not through lists.
     fn held(cx: &Cx<'_, '_>, a: u32, out: &mut BTreeSet<u32>) {
         for &r in &cx.rules_of[a as usize] {
-            for sym in cx.plan.rule_syms(r) {
+            for sym in cx.syms(r) {
                 if let PlanSym::Nt(b) = sym {
                     match cx.class[b as usize] {
                         Class::Rule | Class::Group => {
                             out.insert(b);
                         }
                         Class::Opt => held(cx, b, out),
-                        Class::Rep | Class::Sep | Class::Tail => {}
+                        Class::Rep | Class::Sep | Class::Tail | Class::Tier => {}
                     }
                 }
             }
@@ -383,11 +431,11 @@ pub(super) fn ast_mod(
     loop {
         let mut changed = false;
         for r in 1..plan.rules() as u32 {
-            let lhs = plan.rule_lhs(r) as usize;
+            let lhs = cx.lhs(r) as usize;
             if cx.borrows[lhs] {
                 continue;
             }
-            let any = plan.rule_syms(r).iter().any(|s| match *s {
+            let any = cx.syms(r).iter().any(|s| match *s {
                 PlanSym::Term(col) => matches!(plan.term(col), ExpectedTerm::Payload(_)),
                 PlanSym::Nt(b) => cx.borrows[b as usize],
             });
@@ -421,7 +469,7 @@ pub(super) fn ast_mod(
             }
             let v = cx.variant(label);
             let fields: Vec<_> =
-                plan.rule_syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
+                cx.syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
             let doc = format!("`{}`, production `{label}`.", nts[a as usize]);
             variants.push(if fields.is_empty() {
                 quote! { #[doc = #doc] #v }
@@ -449,8 +497,10 @@ pub(super) fn ast_mod(
     // each value on them started, since a reduction says only where it
     // ended.
     let stack = |a: u32| format_ident!("s{}", a);
-    let stacks: Vec<Ident> = (0..n as u32).map(stack).collect();
-    let stack_fields = (0..n as u32).map(|a| {
+    // A tier's values are its rule's, on its rule's stack.
+    let own = |a: &u32| cx.class[*a as usize] != Class::Tier;
+    let stacks: Vec<Ident> = (0..n as u32).filter(own).map(stack).collect();
+    let stack_fields = (0..n as u32).filter(own).map(|a| {
         let s = stack(a);
         let t = if cx.counted(a) { quote! { usize } } else { cx.ty(a) };
         quote! { #s: ::std::vec::Vec<#t>, }
@@ -462,8 +512,18 @@ pub(super) fn ast_mod(
     let mut arms = Vec::new();
     let mut actions = Vec::new();
     for r in 1..plan.rules() as u32 {
-        let a = plan.rule_lhs(r);
-        let syms = plan.rule_syms(r);
+        let a = cx.lhs(r);
+        let syms = cx.syms(r);
+        if cx.is_next(r) {
+            let (id, act) = (r as u16, action(r));
+            arms.push(quote! { #id => {} });
+            actions.push(quote! {
+                /// A tier's value is the next tier's: nothing to make.
+                #[inline]
+                pub(super) fn #act(&mut self, _end: u32) {}
+            });
+            continue;
+        }
         // Right to left: the values come off their stacks in that order,
         // and a token's index is counted back from the reduction's end.
         let is_list = matches!(cx.class[a as usize], Class::Rep | Class::Sep | Class::Tail);
@@ -499,7 +559,7 @@ pub(super) fn ast_mod(
                     if is_list && !rest_of_this_list && cx.drains(a).is_some() {
                         // An item of a list that takes its items in one
                         // slice: it stays where it is.
-                        takes.push(quote! { pos = starts.pop().expect("one start per value"); });
+                        takes.push(quote! { pos = starts.pop().expect("one start per value"); #pop_depth });
                         continue;
                     }
                     let taken = match cx.drains(b).filter(|_| !rest_of_this_list && cx.class[b as usize] != Class::Tail) {
@@ -521,6 +581,7 @@ pub(super) fn ast_mod(
                     takes.push(quote! {
                         let #v = #taken;
                         pos = starts.pop().expect("one start per value");
+                        #pop_depth
                     });
                     vals[d] = Some(v);
                 }
@@ -554,6 +615,7 @@ pub(super) fn ast_mod(
         };
         let label = plan.rule_prod(r).expect("no nonterminal owns rule 0");
         let value = match cx.class[a as usize] {
+            Class::Tier => unreachable!("a tier is named by its rule"),
             Class::Rule | Class::Group => {
                 let (e, v) = (cx.enum_ident(a), cx.variant(label));
                 let fields = carriers(0..syms.len(), Place::In(a), &cx);
@@ -564,7 +626,7 @@ pub(super) fn ast_mod(
                 }
             }
             Class::Opt => {
-                let some = plan.rule_syms(cx.rule_named(a, "some"));
+                let some = cx.syms(cx.rule_named(a, "some"));
                 match (cx.any_carrier(&some), syms.is_empty()) {
                     (false, empty) => {
                         let flag = !empty;
@@ -604,6 +666,19 @@ pub(super) fn ast_mod(
         };
         let (id, s, act) = (r as u16, stack(a), action(r));
         arms.push(quote! { #id => b.#act(red.end), });
+        let depths_field = nesting.map(|_| quote! { depths, too_deep, });
+        // An enum is a level of the tree; a list or an option is in its holder's.
+        let open_depth = nesting.map(|_| quote! { let mut deep = 0u32; });
+        let close_depth = nesting.map(|limit| {
+            let bump = u32::from(cx.is_enum(a));
+            quote! {
+                let deep = deep + #bump;
+                depths.push(deep);
+                if deep > #limit && too_deep.is_none() {
+                    *too_deep = ::core::option::Option::Some(end);
+                }
+            }
+        });
         let doc = format!(
             "`{}`'s production `{label}` is complete, its last token the one before `end`.",
             nts[a as usize]
@@ -613,10 +688,12 @@ pub(super) fn ast_mod(
             #[inline]
             pub(super) fn #act(&mut self, end: u32) {
                 let (input, spans): (&'i Text, &[(u32, u32)]) = (self.input, self.spans);
-                let Self { starts, #(#stacks,)* .. } = self;
+                let Self { starts, #depths_field #(#stacks,)* .. } = self;
                 let mut pos = end;
+                #open_depth
                 #(#takes)*
                 starts.push(pos);
+                #close_depth
                 #s.push(#value);
             }
         });
@@ -660,13 +737,16 @@ pub(super) fn ast_mod(
     };
     let mut leaf_fns = Vec::new();
     for a in 0..n as u32 {
+        if cx.class[a as usize] == Class::Tier {
+            continue;
+        }
         let (f, t) = (leaf_fn(a), cx.ty(a));
         let body = match cx.class[a as usize] {
             Class::Rule | Class::Group => {
                 let e = cx.enum_ident(a);
                 let arms = cx.rules_of[a as usize].iter().map(|&r| {
                     let v = cx.variant(plan.rule_prod(r).expect("a production"));
-                    let (binds, code) = emit(&plan.rule_syms(r));
+                    let (binds, code) = emit(&cx.syms(r));
                     if binds.is_empty() {
                         quote! { #e::#v => { #code } }
                     } else {
@@ -676,7 +756,7 @@ pub(super) fn ast_mod(
                 quote! { match v { #(#arms)* } }
             }
             Class::Opt => {
-                let (binds, code) = emit(&plan.rule_syms(cx.rule_named(a, "some")));
+                let (binds, code) = emit(&cx.syms(cx.rule_named(a, "some")));
                 if binds.is_empty() {
                     quote! { if *v { #code } }
                 } else {
@@ -695,11 +775,11 @@ pub(super) fn ast_mod(
             }
             Class::Sep => {
                 let item = cx.list_item(a);
-                let some = plan.rule_syms(cx.rule_named(a, "some"));
+                let some = cx.syms(cx.rule_named(a, "some"));
                 let Some(PlanSym::Nt(tail)) = some.last().copied() else {
                     unreachable!("`some` ends in the tail")
                 };
-                let mut between = plan.rule_syms(cx.rule_named(tail, "more"));
+                let mut between = cx.syms(cx.rule_named(tail, "more"));
                 between.truncate(between.len() - 1 - item.len());
                 let (_, sep_code) = emit(&between);
                 let (binds, code) = emit(&item);
@@ -711,7 +791,7 @@ pub(super) fn ast_mod(
                 }
             }
             // A tail is read through its list.
-            Class::Tail => continue,
+            Class::Tail | Class::Tier => continue,
         };
         leaf_fns.push(quote! {
             #[allow(unused_variables, clippy::ptr_arg)]
@@ -732,6 +812,17 @@ pub(super) fn ast_mod(
     };
     let doc_start = format!("The tree of the start rule, `{}`.", nts[start as usize]);
 
+    // A tree too deep is the parse's error, with nothing expected: the
+    // token it is at ends the production that was a level too many.
+    let folded = match nesting {
+        None => quote! { ::core::result::Result::Ok(fold(input, spans, &tape)) },
+        Some(_) => quote! {
+            try_fold(input, spans, &tape).map_err(|end| #runtime::lr::ParseError {
+                pos: (end as usize).saturating_sub(1),
+                expected: ::std::vec::Vec::new(),
+            })
+        },
+    };
     let parse_tokens = if one_pass {
         quote! {
             /// Parses tokens into the tree: `kinds` decide the parse and
@@ -784,10 +875,29 @@ pub(super) fn ast_mod(
                 ::core::assert_eq!(spans.len(), kinds.len(), "one span per kind");
                 let mut tape = ::std::vec::Vec::new();
                 super::parse_kinds(kinds, &mut tape)?;
-                ::core::result::Result::Ok(fold(input, spans, &tape))
+                #folded
             }
         }
     };
+    let (depth_fields, depth_news, depth_stop) = match nesting {
+        Some(_) => (
+            quote! { depths: ::std::vec::Vec<u32>, too_deep: ::core::option::Option<u32>, },
+            quote! { depths: ::std::vec::Vec::new(), too_deep: ::core::option::Option::None, },
+            quote! {
+                if let ::core::option::Option::Some(end) = b.too_deep {
+                    return ::core::result::Result::Err(end);
+                }
+            },
+        ),
+        None => (TokenStream2::new(), TokenStream2::new(), TokenStream2::new()),
+    };
+    let too_deep_said = nesting.map(|_| {
+        quote! {
+            if e.expected.is_empty() {
+                return SyntaxError { offset, message: ::std::string::String::from("nested too deep") };
+            }
+        }
+    });
     let descend = if one_pass {
         let name = format_ident!("__parso_ast_descend");
         let into = quote! { ast::Build<'_, '_> };
@@ -798,6 +908,61 @@ pub(super) fn ast_mod(
         crate::descent::build_fn(plan, start, &name, runtime, &into, &done)
     } else {
         TokenStream2::new()
+    };
+
+    // `ignore`: the tokens no rule sees go before the parse, the two
+    // lists kept in step.
+    let scan = if ignored.is_empty() {
+        quote! {
+            let scanned = {
+                #[allow(unused_imports)]
+                use super::super::*;
+                #tokens::structural(input)
+            };
+            let scan = match scanned {
+                ::core::result::Result::Ok(scan) => scan,
+                ::core::result::Result::Err(e) => return ::core::result::Result::Err(e.into_syntax(input.len())),
+            };
+        }
+    } else {
+        // A comment may be the last thing there is, with nothing to end
+        // it: an input that ends inside one mode, its last token one no
+        // rule sees, is whole. What else is open the rules find.
+        quote! {
+            let scanned = {
+                #[allow(unused_imports)]
+                use super::super::*;
+                #tokens::structural_open(input)
+            };
+            let (mut scan, open) = match scanned {
+                ::core::result::Result::Ok(scan) => scan,
+                ::core::result::Result::Err(e) => return ::core::result::Result::Err(e.into_syntax(input.len())),
+            };
+            {
+                #[allow(unused_imports)]
+                use super::super::*;
+                let ignored = |kind: u8| #(kind == #tokens::#ignored)||*;
+                if open > 1 || (open == 1 && !scan.kinds.last().is_some_and(|kind| ignored(*kind))) {
+                    return ::core::result::Result::Err(SyntaxError {
+                        offset: input.len(),
+                        message: ::std::format!("the input ends with {open} still open"),
+                    });
+                }
+                #[allow(unused_imports)]
+                use super::super::*;
+                let mut kept = 0usize;
+                for at in 0..scan.kinds.len() {
+                    let kind = scan.kinds[at];
+                    if !ignored(kind) {
+                        scan.kinds[kept] = kind;
+                        scan.spans[kept] = scan.spans[at];
+                        kept += 1;
+                    }
+                }
+                scan.kinds.truncate(kept);
+                scan.spans.truncate(kept);
+            }
+        }
     };
 
     Ok(quote! {
@@ -833,15 +998,7 @@ pub(super) fn ast_mod(
             /// what could have stood there, by the grammar's `label`s.
             pub fn parse<'i>(input: &'i Text) -> ::core::result::Result<#root_use, #runtime::syntax::SyntaxError> {
                 use #runtime::syntax::{Lexing, SyntaxError};
-                let scanned = {
-                    #[allow(unused_imports)]
-                    use super::super::*;
-                    #tokens::structural(input)
-                };
-                let scan = match scanned {
-                    ::core::result::Result::Ok(scan) => scan,
-                    ::core::result::Result::Err(e) => return ::core::result::Result::Err(e.into_syntax(input.len())),
-                };
+                #scan
                 parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| {
                     let (offset, found): (usize, ::core::option::Option<&Text>) = match scan.spans.get(e.pos) {
                         ::core::option::Option::Some(&(from, to)) => {
@@ -849,6 +1006,7 @@ pub(super) fn ast_mod(
                         }
                         ::core::option::Option::None => (input.len(), ::core::option::Option::None),
                     };
+                    #too_deep_said
                     let expected: ::std::vec::Vec<::std::string::String> =
                         e.expected.iter().map(super::describe_expected).collect();
                     SyntaxError::unexpected(offset, &expected, found)
@@ -868,14 +1026,30 @@ pub(super) fn ast_mod(
                 spans: &[(u32, u32)],
                 tape: &[#runtime::tape::Reduction],
             ) -> #root_use {
+                match try_fold(input, spans, tape) {
+                    ::core::result::Result::Ok(root) => root,
+                    ::core::result::Result::Err(_) => ::core::panic!("a tree nested past the grammar's `nesting`"),
+                }
+            }
+
+            /// [`fold`], stopped where the tree is nested past the
+            /// grammar's `nesting`, if it says one: the end of the
+            /// production that was a level too many.
+            #[allow(unused_variables, unused_mut, unused_assignments, clippy::let_unit_value)]
+            pub fn try_fold<'i>(
+                input: &'i Text,
+                spans: &[(u32, u32)],
+                tape: &[#runtime::tape::Reduction],
+            ) -> ::core::result::Result<#root_use, u32> {
                 let mut b = Build::new(input, spans);
                 for red in tape {
                     match red.rule {
                         #(#arms)*
                         _ => ::core::unreachable!("a tape holds this grammar's rules"),
                     }
+                    #depth_stop
                 }
-                b.root()
+                ::core::result::Result::Ok(b.root())
             }
 
             /// The tree while it is built: one value stack per
@@ -886,6 +1060,7 @@ pub(super) fn ast_mod(
                 input: &'i Text,
                 spans: &'s [(u32, u32)],
                 starts: ::std::vec::Vec<u32>,
+                #depth_fields
                 #(#stack_fields)*
             }
 
@@ -896,6 +1071,7 @@ pub(super) fn ast_mod(
                         input,
                         spans,
                         starts: ::std::vec::Vec::new(),
+                        #depth_news
                         #(#stacks: ::std::vec::Vec::new(),)*
                     }
                 }

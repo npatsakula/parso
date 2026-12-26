@@ -1,0 +1,204 @@
+//! Nix read into its tree, and what is taken and refused held to `rnix`.
+
+use parso_nix::{Expr, parse};
+
+/// Whether `rnix` takes the text: its parser goes on past an error and
+/// keeps a list of them.
+fn rnix_takes(text: &str) -> bool {
+    rnix::Root::parse(text).errors().is_empty()
+}
+
+const TAKEN: &[&str] = &[
+    "1",
+    "a",
+    "a-b",
+    "a - b",
+    "x: x",
+    "x: y: x + y",
+    "{ a, b ? 2, ... }: a + b",
+    "{ a, b, }: a",
+    "{ }: 1",
+    "{ ... }: 1",
+    "args@{ a, ... }: a",
+    "{ a, ... }@args: a",
+    "{ }",
+    "{ a = 1; b.c = 2; \"d e\" = 3; ${f} = 4; }",
+    "rec { a = 1; b = a; }",
+    "let a = 1; in a",
+    "let in 1",
+    "let { body = 1; }",
+    "with pkgs; [ a b.c (d e) ]",
+    "assert a == b; c",
+    "if a then b else c",
+    "if a then b else if c then d else e",
+    "{ inherit a b; inherit (c) d \"e\"; }",
+    "a.b.c or d",
+    "a.b or c.d or e",
+    "a ? b.c",
+    "a ? b && a ? c",
+    "!a || b && c -> d",
+    "a // b // c",
+    "a ++ b ++ c",
+    "-a + - b",
+    "f -1",
+    "f a b c",
+    "f (-1)",
+    "1 + 2 * 3 - 4 / 5",
+    "1.5 + .5 + 1.e3",
+    "a < b || c >= d",
+    "./a/b + /c/d + ~/e + <nixpkgs/lib> + a/b",
+    "http://example.org/x?y=z",
+    "./a/${b}/c + ./d${e}.f + ~/${g}",
+    "\"\"",
+    "\"a ${b} c\"",
+    "\"a\\n\\\"b\\${c}\"",
+    "\"$a $$ $${b} $\"",
+    "\"${a + \"${b}\"}\"",
+    "''\n  a ${b} c\n  ''$ ''' ''\\n ' $ $$\n''",
+    "''''",
+    "a # comment\n",
+    "a # comment",
+    "# only\na",
+    "/* a * b */ a /**/ /***/",
+    "{ a = 1; } // { b = 2; }",
+    "(x: x) 1",
+    "[ ]",
+    "[ 1 \"a\" ./b { } [ ] (f x) a.b ]",
+    "a.\"b\".${c}",
+    "{ a.b.c = 1; }.a.b.c",
+    "x: { y }: x y",
+    "f { a = 1; } [ 2 ] \"3\"",
+    "builtins.map (x: x * 2) [ 1 2 3 ]",
+    "let f = x: y: x + y; in f 1 2",
+    "{ or = 1; }.or",
+    "a.or or b",
+];
+
+const REFUSED: &[&str] = &[
+    "",
+    "1 +",
+    "a == b == c",
+    "a < b < c",
+    "{ a = 1 }",
+    "{ a }",
+    "[ a, b ]",
+    "let a = 1 in a",
+    "if a then b",
+    "x:",
+    "(a",
+    "a)",
+    "\"abc",
+    "''abc",
+    "{ a = 1; ",
+    "}",
+    "inherit a;",
+    "{ a, b = 1 }: a",
+    "/* open",
+    "a/b/",
+    "import ./a/ (b)",
+];
+
+/// Where the two part: `rnix` takes what the language's own grammar
+/// refuses, `?` twice with no parentheses and a function with no
+/// parentheses as an operand, and we refuse them as that grammar does.
+const OURS_ALONE_REFUSED: &[&str] = &["a ? b ? c", "1 + x: x", "a b: c"];
+
+#[test]
+fn what_is_nix_is_taken_and_what_is_not_is_refused_as_rnix_does() {
+    for text in TAKEN {
+        if let Err(e) = parse(text) {
+            panic!("{text:?}: {e}");
+        }
+        assert!(rnix_takes(text), "{text:?}: rnix refuses it: {:?}", rnix::Root::parse(text).errors());
+    }
+    for text in OURS_ALONE_REFUSED {
+        assert!(parse(text).is_err() && rnix_takes(text), "{text:?}");
+    }
+    let mut parted = Vec::new();
+    for text in REFUSED {
+        assert!(parse(text).is_err(), "{text:?} is taken: {:?}", parse(text));
+        if rnix_takes(text) {
+            parted.push(*text);
+        }
+    }
+    assert!(parted.is_empty(), "rnix takes {parted:?}");
+}
+
+/// The tree with every grouping written, for the operators.
+fn show(e: &Expr<'_>) -> String {
+    let two = |op: &str, a: &Expr<'_>, b: &Expr<'_>| format!("({} {op} {})", show(a), show(b));
+    match e {
+        Expr::Name(n) => n.to_string(),
+        Expr::Int(n) | Expr::Float(n) => n.to_string(),
+        Expr::Paren(a) => show(a),
+        Expr::Implies(a, b) => two("->", a, b),
+        Expr::Or(a, b) => two("||", a, b),
+        Expr::And(a, b) => two("&&", a, b),
+        Expr::Eq(a, b) => two("==", a, b),
+        Expr::Lt(a, b) => two("<", a, b),
+        Expr::Update(a, b) => two("//", a, b),
+        Expr::Add(a, b) => two("+", a, b),
+        Expr::Sub(a, b) => two("-", a, b),
+        Expr::Mul(a, b) => two("*", a, b),
+        Expr::Concat(a, b) => two("++", a, b),
+        Expr::Not(a) => format!("(!{})", show(a)),
+        Expr::Neg(a) => format!("(-{})", show(a)),
+        Expr::Apply(f, x) => format!("({} {})", show(f), show(x)),
+        Expr::Lambda(x, body) => format!("({x}: {})", show(body)),
+        Expr::If(c, a, b) => format!("(if {} then {} else {})", show(c), show(a), show(b)),
+        other => format!("{other:?}"),
+    }
+}
+
+#[test]
+fn operators_group_as_nix_has_them() {
+    let shown = |text: &str| show(&parse(text).unwrap_or_else(|e| panic!("{text}: {e}")));
+    assert_eq!(shown("a -> b -> c"), "(a -> (b -> c))");
+    assert_eq!(shown("a || b && c || d"), "((a || (b && c)) || d)");
+    assert_eq!(shown("!a == b"), "((!a) == b)");
+    assert_eq!(shown("!a // b"), "((!a) // b)");
+    assert_eq!(shown("!a + b"), "(!(a + b))");
+    assert_eq!(shown("a // b // c"), "(a // (b // c))");
+    assert_eq!(shown("a ++ b ++ c"), "(a ++ (b ++ c))");
+    assert_eq!(shown("1 - 2 - 3 * 4"), "((1 - 2) - (3 * 4))");
+    assert_eq!(shown("-a * b"), "((-a) * b)");
+    assert_eq!(shown("f a b + g c"), "(((f a) b) + (g c))");
+    assert_eq!(shown("f -1"), "(f - 1)");
+    assert_eq!(shown("x: y: x y"), "(x: (y: (x y)))");
+    assert_eq!(shown("if a then b else c + d"), "(if a then b else (c + d))");
+    assert_eq!(shown("a < b == c < d"), "((a < b) == (c < d))");
+}
+
+#[test]
+fn the_tree_keeps_what_was_written() {
+    use parso_nix::{Attr, Attrpath, Bind, Part, String as Str};
+    let tree = parse("{ a.b = \"x${y}\"; }").unwrap();
+    let Expr::Set(binds) = tree else { panic!("{tree:?}") };
+    let [Bind::Set(Attrpath::Path(path), value)] = &binds[..] else { panic!("{binds:?}") };
+    assert_eq!(path[..], [Attr::Name("a"), Attr::Name("b")]);
+    let Expr::String(Str::String(parts)) = value else { panic!("{value:?}") };
+    assert_eq!(parts[..], [Part::Chars("x"), Part::Interp(Expr::Name("y"))]);
+}
+
+#[test]
+fn an_error_says_where_and_what_could_stand_there() {
+    let said = |text: &str| parse(text).unwrap_err().to_string();
+    assert!(said("{ a = 1 }").starts_with("syntax error at byte 8: expected ") && said("{ a = 1 }").ends_with("found `}`"));
+    assert!(said("let a = 1; a").starts_with("syntax error at byte 12: expected "), "{}", said("let a = 1; a"));
+    assert_eq!(said("\"abc"), "syntax error at byte 4: the input ends with 1 still open");
+}
+
+/// Nesting is counted where the tree is built, whichever way it nests,
+/// and nothing is built past the limit.
+#[test]
+fn nesting_has_a_limit_and_no_stack_to_overflow() {
+    let deep = |open: &str, close: &str, n: usize| format!("{}1{}", open.repeat(n), close.repeat(n));
+    assert!(parse(&deep("(", ")", 500)).is_ok());
+    assert!(parse(&deep("[", "]", 500)).is_ok());
+    for text in [deep("(", ")", 200_000), deep("[", "]", 200_000), deep("x: ", "", 200_000), deep("!", "", 200_000), deep("", " + 1", 200_000)] {
+        let said = parse(&text).unwrap_err().to_string();
+        assert!(said.ends_with("nested too deep"), "{said}");
+    }
+    // A list is as long as it likes.
+    assert!(parse(&format!("[{}]", " 1".repeat(200_000))).is_ok());
+}

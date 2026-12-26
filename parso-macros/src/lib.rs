@@ -283,13 +283,19 @@ impl Parse for LexerInput {
         let mut ws: Option<Expr> = None;
         let mut tokens = Vec::new();
         let mut thens = Vec::new();
-        let mut modes = Vec::new();
+        let mut modes: Vec<ModeInput> = Vec::new();
+        let mut keywords = false;
         NAMED.with(|named| named.borrow_mut().clear());
         while !content.is_empty() {
             if parse_let(&content)? {
                 continue;
             }
             let ident: Ident = content.parse()?;
+            if ident == "keywords" && content.peek(Token![;]) {
+                content.parse::<Token![;]>()?;
+                keywords = true;
+                continue;
+            }
             if ident == "mode" && content.peek(Ident) {
                 let mode_name: Ident = content.parse()?;
                 let body;
@@ -320,7 +326,37 @@ impl Parse for LexerInput {
         if tokens.is_empty() {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
+        if keywords {
+            let mut exprs: Vec<&mut Expr> = tokens.iter_mut().map(|(_, e)| e).collect();
+            without_keywords(&mut exprs);
+            for mode in &mut modes {
+                let mut exprs: Vec<&mut Expr> = mode.tokens.iter_mut().map(|(_, e, _)| e).collect();
+                without_keywords(&mut exprs);
+            }
+        }
         Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes })
+    }
+}
+
+/// `keywords;`: a token that is one piece of text is taken out of every
+/// other token of its mode that matches it, `Name = ['a'..='z']+` beside
+/// `Let = "let"` being `['a'..='z']+ - "let"`. The tokens are then
+/// disjoint as the checks want them, and no order decides anything.
+fn without_keywords(tokens: &mut [&mut Expr]) {
+    let text = |e: &Expr| match &e.kind {
+        ExprKind::Sym(c) => Some(c.to_string()),
+        ExprKind::Str(s) => Some(s.clone()),
+        _ => None,
+    };
+    let words: Vec<(String, Expr)> = tokens.iter().filter_map(|e| Some((text(e)?, (**e).clone()))).collect();
+    for token in tokens.iter_mut().filter(|e| text(e).is_none()) {
+        let re = to_re(token);
+        let taken: Vec<Expr> = words.iter().filter(|(word, _)| re.matches(word.chars())).map(|(_, e)| e.clone()).collect();
+        if !taken.is_empty() {
+            let mut terms = vec![(**token).clone()];
+            terms.extend(taken);
+            **token = Expr { span: token.span, kind: ExprKind::Diff(terms) };
+        }
     }
 }
 
@@ -1406,6 +1442,21 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 }
             },
         )
+        // Tokens the scan has no shape for, a name with its keywords taken
+        // out: the whole input by [`lex`], which falls to the automaton
+        // where a first byte doesn't settle a token, so that whatever asks
+        // for a lexer's tokens at once has them of any lexer.
+        .unwrap_or_else(|| {
+            quote! {
+                /// The whole input as tokens: [`lex`], this lexer's tokens
+                /// having no shape the one-pass scan takes.
+                pub fn structural(
+                    input: &str,
+                ) -> ::core::result::Result<Structural, #runtime::lex::LexError> {
+                    lex(input)
+                }
+            }
+        })
     };
 
     // Group code: run scans + literal comparisons + the walk-back,
@@ -1918,6 +1969,15 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             }
 
             #structural_code
+
+            /// [`structural`] and how many modes the input ends inside,
+            /// which for a lexer with none is none: what a lexer with
+            /// modes has under this name, so that one caller serves both.
+            pub fn structural_open(
+                input: &str,
+            ) -> ::core::result::Result<(Structural, usize), #runtime::lex::LexError> {
+                structural(input).map(|scan| (scan, 0))
+            }
         }
     };
     if std::env::var_os("PARSO_DUMP").is_some() {
@@ -2390,6 +2450,13 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
                 })
             }
 
+            // What a walk of a mode's tables looks for a run's end with.
+            #[allow(dead_code)]
+            #[inline]
+            fn __PARSO_HAS_ZERO(v: u64) -> bool {
+                v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080 != 0
+            }
+
             #structural_code
 
             /// The byte engine, built once on first use.
@@ -2470,6 +2537,75 @@ enum SeqItem {
     /// `sep(x, ',')` / `sep1(x, ',')` — items with a separator between
     /// them and none after the last; `plus` needs at least one item.
     Sep { item: Vec<SeqItem>, sep: Vec<SeqItem>, plus: bool },
+    /// A tier of a rule that has them, by its nonterminal's name: what a
+    /// production's own rule becomes at its ends, and a tier's name
+    /// wherever it is said.
+    Tier(String),
+}
+
+/// The label of the production that takes a tier to the next one. No
+/// rule can write it.
+const NEXT_TIER: &str = "$next";
+
+/// How the operators of a tier group: `a - b - c` from the left, `a -> b
+/// -> c` from the right, `a == b == c` not at all.
+#[derive(Clone, Copy, PartialEq)]
+enum Assoc {
+    Left,
+    Right,
+    None,
+}
+
+/// `left {`, `right name {`: a tier's opening, if one stands here.
+fn peek_tier(input: ParseStream<'_>) -> Option<Assoc> {
+    let fork = input.fork();
+    let kw: Ident = fork.parse().ok()?;
+    let assoc = match kw.to_string().as_str() {
+        "left" => Assoc::Left,
+        "right" => Assoc::Right,
+        "none" => Assoc::None,
+        _ => return None,
+    };
+    let _: Option<Ident> = fork.parse().ok()?;
+    fork.peek(syn::token::Brace).then_some(assoc)
+}
+
+/// The productions of a rule's body or of a tier's: `seq = "label",`.
+fn parse_alts(body: ParseStream<'_>, label_spans: &mut Vec<(String, proc_macro2::Span)>) -> syn::Result<Vec<(Vec<SeqItem>, String)>> {
+    let mut alts = Vec::new();
+    while !body.is_empty() && peek_tier(body).is_none() {
+        let items = parse_seq(body)?;
+        body.parse::<Token![=]>()?;
+        let prod: syn::LitStr = body.parse()?;
+        if body.peek(Token![,]) {
+            body.parse::<Token![,]>()?;
+        }
+        if !label_spans.iter().any(|(l, _)| *l == prod.value()) {
+            label_spans.push((prod.value(), prod.span()));
+        }
+        alts.push((items, prod.value()));
+    }
+    Ok(alts)
+}
+
+/// Every name in `items` that is a tier's, as that tier.
+fn name_tiers(items: &mut [SeqItem], named: &[(String, String)]) {
+    for item in items {
+        match item {
+            SeqItem::Ref(id) => {
+                if let Some((_, nt)) = named.iter().find(|(name, _)| id == name) {
+                    *item = SeqItem::Tier(nt.clone());
+                }
+            }
+            SeqItem::Char(_) | SeqItem::Tier(_) => {}
+            SeqItem::Opt(inner) | SeqItem::Rep { items: inner, .. } => name_tiers(inner, named),
+            SeqItem::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(alt, named)),
+            SeqItem::Sep { item, sep, .. } => {
+                name_tiers(item, named);
+                name_tiers(sep, named);
+            }
+        }
+    }
 }
 
 struct GrammarInput {
@@ -2487,6 +2623,12 @@ struct GrammarInput {
     skips: Vec<Ident>,
     /// `choose rule, rule;` — rules whose choice of production readers ask for.
     chooses: Vec<Ident>,
+    /// `nesting N;`: how deep the tree may be, past which a parse is
+    /// refused where it would be dropped that deep.
+    nesting: Option<u32>,
+    /// `ignore Token, Token;`: tokens the lexer makes and no rule sees,
+    /// comments, taken out before the tree's parse.
+    ignores: Vec<Ident>,
     /// Where each production's label was first written, for the span of
     /// its `Prod` variant.
     label_spans: Vec<(String, proc_macro2::Span)>,
@@ -2497,6 +2639,9 @@ struct GrammarInput {
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
     reader: Option<proc_macro2::Span>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
+    /// The tiers of rules that have them, the first aside, which is the
+    /// rule: `(nonterminal, rule, productions)`.
+    tiers: Vec<(String, String, Vec<(Vec<SeqItem>, String)>)>,
 }
 
 fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
@@ -2631,12 +2776,17 @@ impl Parse for GrammarInput {
             terminals: Vec::new(),
             skips: Vec::new(),
             chooses: Vec::new(),
+            ignores: Vec::new(),
+            nesting: None,
             ast: None,
             steps: None,
             reader: None,
             rules: Vec::new(),
+            tiers: Vec::new(),
             label_spans: Vec::new(),
         };
+        // A tier that has a name, and the nonterminal it is.
+        let mut named: Vec<(String, String)> = Vec::new();
         while !content.is_empty() {
             let kw: Ident = content.parse()?;
             match kw.to_string().as_str() {
@@ -2666,23 +2816,75 @@ impl Parse for GrammarInput {
                     let rule: Ident = content.parse()?;
                     let body;
                     syn::braced!(body in content);
-                    let mut alts: Vec<(Vec<SeqItem>, String)> = Vec::new();
-                    while !body.is_empty() {
-                        let items = parse_seq(&body)?;
-                        body.parse::<Token![=]>()?;
-                        let prod: syn::LitStr = body.parse()?;
-                        if body.peek(Token![,]) {
-                            body.parse::<Token![,]>()?;
+                    // Tiers, loosest first, each `left { … }`, `right { … }`
+                    // or `none { … }`, and after them the productions that
+                    // are in none, which bind tightest. In a tier a
+                    // production's own rule at its first or last place is
+                    // the tier itself on the side its operators group to
+                    // and the next tier on the other; anywhere else the
+                    // rule is the whole of it.
+                    let mut blocks: Vec<(Assoc, Vec<(Vec<SeqItem>, String)>)> = Vec::new();
+                    let mut names: Vec<Option<Ident>> = Vec::new();
+                    while let Some(assoc) = peek_tier(&body) {
+                        let _: Ident = body.parse()?;
+                        names.push(body.parse()?);
+                        let tier;
+                        let brace = syn::braced!(tier in body);
+                        let alts = parse_alts(&tier, &mut out.label_spans)?;
+                        if alts.is_empty() || !tier.is_empty() {
+                            return Err(syn::Error::new(brace.span.join(), "a tier is productions, at least one, and no tier"));
                         }
-                        if !out.label_spans.iter().any(|(l, _)| *l == prod.value()) {
-                            out.label_spans.push((prod.value(), prod.span()));
-                        }
-                        alts.push((items, prod.value()));
+                        blocks.push((assoc, alts));
+                    }
+                    let alts = parse_alts(&body, &mut out.label_spans)?;
+                    if !body.is_empty() {
+                        return Err(body.error("tiers stand before the productions that are in none"));
                     }
                     if alts.is_empty() {
-                        return Err(syn::Error::new(rule.span(), "a rule needs at least one alternative"));
+                        let what = if blocks.is_empty() {
+                            "a rule needs at least one alternative"
+                        } else {
+                            "after its tiers a rule needs the productions that are in none: what an operand is at its tightest"
+                        };
+                        return Err(syn::Error::new(rule.span(), what));
                     }
-                    out.rules.push((rule, alts));
+                    if blocks.is_empty() {
+                        out.rules.push((rule, alts));
+                        continue;
+                    }
+                    let tier_nt = |i: usize| if i == 0 { rule.to_string() } else { format!("{rule}$lvl{i}") };
+                    let tier_item = |i: usize| if i == 0 { SeqItem::Ref(rule.clone()) } else { SeqItem::Tier(tier_nt(i)) };
+                    for (i, name) in names.iter().enumerate() {
+                        if let Some(name) = name {
+                            if named.iter().any(|(n, _)| name == n) {
+                                return Err(syn::Error::new(name.span(), "two tiers have this name"));
+                            }
+                            named.push((name.to_string(), tier_nt(i)));
+                        }
+                    }
+                    let count = blocks.len();
+                    for (i, (assoc, mut alts)) in blocks.into_iter().enumerate() {
+                        for (items, _) in &mut alts {
+                            let own = |item: &SeqItem| matches!(item, SeqItem::Ref(id) if *id == rule);
+                            if items.len() == 1 && own(&items[0]) {
+                                return Err(syn::Error::new(rule.span(), "a production of a tier that is the rule alone: the next tier is reached without one"));
+                            }
+                            let last = items.len() - 1;
+                            if own(&items[0]) {
+                                items[0] = tier_item(if assoc == Assoc::Left { i } else { i + 1 });
+                            }
+                            if last > 0 && own(&items[last]) {
+                                items[last] = tier_item(if assoc == Assoc::Right { i } else { i + 1 });
+                            }
+                        }
+                        alts.push((vec![tier_item(i + 1)], NEXT_TIER.to_string()));
+                        if i == 0 {
+                            out.rules.push((rule.clone(), alts));
+                        } else {
+                            out.tiers.push((tier_nt(i), rule.to_string(), alts));
+                        }
+                    }
+                    out.tiers.push((tier_nt(count), rule.to_string(), alts));
                 }
                 "terminal" => {
                     let c: syn::LitChar = content.parse()?;
@@ -2713,6 +2915,20 @@ impl Parse for GrammarInput {
                     }
                     content.parse::<Token![;]>()?;
                 }
+                "nesting" => {
+                    let limit: syn::LitInt = content.parse()?;
+                    out.nesting = Some(limit.base10_parse()?);
+                    content.parse::<Token![;]>()?;
+                }
+                "ignore" => {
+                    loop {
+                        out.ignores.push(content.parse()?);
+                        if content.parse::<Token![,]>().is_err() {
+                            break;
+                        }
+                    }
+                    content.parse::<Token![;]>()?;
+                }
                 "choose" => {
                     loop {
                         out.chooses.push(content.parse()?);
@@ -2727,11 +2943,17 @@ impl Parse for GrammarInput {
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal`, `skip`, `choose`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
+                             `terminal`, `skip`, `choose`, `ignore`, `nesting`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
                         ),
                     ));
                 }
             }
+        }
+        for (_, alts) in &mut out.rules {
+            alts.iter_mut().for_each(|(items, _)| name_tiers(items, &named));
+        }
+        for (_, _, alts) in &mut out.tiers {
+            alts.iter_mut().for_each(|(items, _)| name_tiers(items, &named));
         }
         Ok(out)
     }
@@ -2760,6 +2982,7 @@ fn lower_seq(
     for item in items {
         match item {
             SeqItem::Char(c) => syms.push(Sym::Exact(*c)),
+            SeqItem::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
             SeqItem::Ref(id) => {
                 let name = id.to_string();
                 if rule_names.contains(&name) {
@@ -2842,7 +3065,7 @@ fn lower_seq(
 fn collect_ref_spans(items: &[SeqItem], out: &mut Vec<(String, proc_macro2::Span)>) {
     for item in items {
         match item {
-            SeqItem::Char(_) => {}
+            SeqItem::Char(_) | SeqItem::Tier(_) => {}
             SeqItem::Ref(id) => {
                 if !out.iter().any(|(n, _)| id == n) {
                     out.push((id.to_string(), id.span()));
@@ -3053,6 +3276,14 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 &mut counter,
             );
             rows.push((rule_name.clone(), rule_name.clone(), Some(prod.clone()), syms));
+        }
+    }
+    // The tiers of a rule are nonterminals of their own, and what sugar
+    // lowers to in them is named after the rule.
+    for (nt, rule, alts) in &parsed.tiers {
+        for (items, prod) in alts {
+            let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter);
+            rows.push((nt.clone(), nt.clone(), Some(prod.clone()), syms));
         }
     }
 
@@ -3390,7 +3621,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // lexer doesn't have is an error under the name and not under the
     // whole `grammar!`, and an editor goes from it to the token.
     let mut ref_spans: Vec<(String, proc_macro2::Span)> = Vec::new();
-    for (_, alts) in &parsed.rules {
+    for alts in parsed.rules.iter().map(|(_, alts)| alts).chain(parsed.tiers.iter().map(|(_, _, alts)| alts)) {
         for (items, _) in alts {
             collect_ref_spans(items, &mut ref_spans);
         }
@@ -3712,7 +3943,11 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             let rule_spans: Vec<(String, proc_macro2::Span)> =
                 parsed.rules.iter().map(|(rule, _)| (rule.to_string(), rule.span())).collect();
             let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans };
-            match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans) {
+            let ignored: Vec<Ident> = parsed.ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
+            // A limit on nesting is counted by the fold, so the tree is
+            // built from the tape where one is said.
+            let one_pass = one_pass && parsed.nesting.is_none();
+            match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, parsed.nesting) {
                 Ok(m) => m,
                 Err(why) => return syn::Error::new(span, why).to_compile_error(),
             }

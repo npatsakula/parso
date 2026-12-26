@@ -9,13 +9,16 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 
 /// Past this many states the emitted `match` costs more compile time and
-/// code than the tier is worth, so the grammar stays on the tables.
+/// memory than a compiler should be asked for, so the same tables are
+/// written out as data and walked by one loop: a language's grammar,
+/// where a format's is code.
 const MAX_DIRECT_STATES: usize = 2048;
 
 type MacroLr<'g> = Lr<char, &'g str, &'g str, &'g str>;
 
-/// The module items of the direct tier, or `None` past the state limit.
-/// `kind_of` is the pattern for a terminal's lexer kind.
+/// The module items of the direct tier, or `None` for tables past what
+/// their written-out form can number. `kind_of` is the pattern for a
+/// terminal's lexer kind.
 pub(super) fn direct_lr(
     lr: &MacroLr<'_>,
     runtime: &TokenStream2,
@@ -25,7 +28,8 @@ pub(super) fn direct_lr(
 ) -> Option<TokenStream2> {
     let plan = lr.plan();
     let states = plan.states();
-    if states > MAX_DIRECT_STATES {
+    let tabled = states > MAX_DIRECT_STATES;
+    if states >= 0x8000 || plan.rules() >= 0x7FFF || plan.cols() >= 255 {
         return None;
     }
     let goto_fn = |nt: usize| format_ident!("__parso_goto_{}", nt);
@@ -168,31 +172,15 @@ pub(super) fn direct_lr(
     let rules = plan.rules();
     let initial = plan.initial() as u16;
 
-    Some(quote! {
-        #(#kind_consts)*
-
-        const __PARSO_EXPECTED: &[&[#runtime::lr::ExpectedTerm<char, &'static str>]] =
-            &[#(#expected_rows)*];
-        const __PARSO_RULE_SYMS: [&[#runtime::tape::RuleSym]; #rules] = [#(#rule_syms)*];
-        static __PARSO_RULE_NODES: [Node; #rules] = [#(#rule_nodes)*];
-        static __PARSO_RULE_PRODS: [::core::option::Option<Prod>; #rules] = [#(#rule_prods)*];
-
-        /// One rule's shape, by a tape's rule id.
-        pub fn rule_shape(rule: u16) -> #runtime::tape::RuleShape<'static, Node, Prod> {
-            let r = rule as usize;
-            #runtime::tape::RuleShape {
-                node: &__PARSO_RULE_NODES[r],
-                prod: __PARSO_RULE_PRODS[r].as_ref(),
-                syms: __PARSO_RULE_SYMS[r],
-            }
+    // What a state expected, by its number: the direct tier's.
+    let state_expected = (!tabled).then(|| {
+        quote! {
+            const __PARSO_EXPECTED: &[&[#runtime::lr::ExpectedTerm<char, &'static str>]] =
+                &[#(#expected_rows)*];
         }
-
-        /// Every rule shape, indexed by a tape's rule ids, as `Tree::fold`
-        /// and `Tree::to_ast` read them.
-        pub fn rule_shapes() -> [#runtime::tape::RuleShape<'static, Node, Prod>; #rules] {
-            ::core::array::from_fn(|r| rule_shape(r as u16))
-        }
-
+    });
+    let state_error = (!tabled).then(|| {
+        quote! {
         #[cold]
         #[inline(never)]
         fn __parso_error(
@@ -204,7 +192,171 @@ pub(super) fn direct_lr(
                 expected: __PARSO_EXPECTED[state as usize].to_vec(),
             }
         }
+        }
+    });
+    let parse_kinds = if tabled {
+        // A state's row of actions, and of gotos, is one of far fewer
+        // than there are states, the states of canonical LR(1) differing
+        // in what they reduce on and little else: each row once. A state
+        // is then nothing but its two rows, and the walk keeps those and
+        // no number of it: an action or a goto says the rows of the state
+        // it leads to, the stack holds a state's row of gotos, which is
+        // all a reduction asks of what is under it, and an error is said
+        // by the row of actions it stopped in. So a step is two loads one
+        // after the other, the action and the goto, where a state's
+        // number would be looked up for its rows each time.
+        fn rows(states: usize, width: usize, cell: &dyn Fn(usize, usize) -> u32) -> (Vec<u32>, Vec<u32>, Vec<usize>) {
+            let mut seen: std::collections::BTreeMap<Vec<u32>, u32> = std::collections::BTreeMap::new();
+            let (mut of_state, mut cells, mut first) = (Vec::new(), Vec::new(), Vec::new());
+            for s in 0..states {
+                let row: Vec<u32> = (0..width).map(|c| cell(s, c)).collect();
+                let next = seen.len() as u32;
+                let at = *seen.entry(row.clone()).or_insert_with(|| {
+                    cells.extend(row);
+                    first.push(s);
+                    next
+                });
+                of_state.push(at);
+            }
+            (of_state, cells, first)
+        }
+        let (cols, nts) = (plan.cols(), plan.nonterminals());
+        // The rows by what a cell is of: its kind and where it leads, the
+        // rows it leads to filled in once both are numbered.
+        let (action_row, _, action_first) = rows(states, cols, &|s, c| match plan.action(s, c) {
+            Action::Error => 0,
+            Action::Shift(next) => 1 | (next << 2),
+            Action::Reduce(r) => 2 | (r << 2),
+            Action::Accept => 3,
+        });
+        let (goto_row, _, goto_first) = rows(states, nts, &|s, nt| plan.goto(s, nt).map_or(u32::MAX, |next| next));
+        let longest = (0..plan.rules()).map(|r| plan.rule_len(r)).max().unwrap_or(0);
+        if action_first.len() >= 1 << 14 || goto_first.len() >= 1 << 14 || longest >= 1 << 6 || nts >= 1 << 8 || plan.rules() >= 1 << 14 {
+            return None;
+        }
+        // Both rows of a state in one word: actions low, gotos high.
+        let both = |state: u32| action_row[state as usize] | (goto_row[state as usize] << 16);
+        let actions: Vec<u32> = action_first
+            .iter()
+            .flat_map(|&s| (0..cols).map(move |c| (s, c)))
+            .map(|(s, c)| match plan.action(s, c) {
+                Action::Error => 0,
+                // Two bits of kind, then fourteen for each row.
+                Action::Shift(next) => 1 | (action_row[next as usize] << 2) | (goto_row[next as usize] << 16),
+                // Two bits of kind, the rule, how long it is, and whose it is.
+                Action::Reduce(r) => {
+                    let r = r as usize;
+                    let lhs = if plan.rule_is_start(r) { 0 } else { plan.rule_lhs(r) };
+                    2 | ((r as u32) << 2) | ((plan.rule_len(r) as u32) << 16) | ((lhs as u32) << 22)
+                }
+                Action::Accept => 3,
+            })
+            .collect();
+        let gotos: Vec<u32> = goto_first
+            .iter()
+            .flat_map(|&s| (0..nts).map(move |nt| (s, nt)))
+            .map(|(s, nt)| plan.goto(s, nt).map_or(u32::MAX, both))
+            .collect();
+        let eof = (0..cols).find(|&c| matches!(plan.term(c), ExpectedTerm::Eof)).expect("the end of input is a column") as u8;
+        let col_sets = (0..cols).filter(|&c| !matches!(plan.term(c), ExpectedTerm::Eof)).map(|c| {
+            let (k, c) = (kind_const(c), c as u8);
+            quote! { cols[#k as usize] = #c; }
+        });
+        // What could have stood there, by the row of actions: the states
+        // of one row expect the same.
+        let expected_of_row = action_first.iter().map(|&s| {
+            let cells = (0..cols).filter(|&c| !matches!(plan.action(s, c), Action::Error)).map(|c| match plan.term(c) {
+                ExpectedTerm::Eof => quote! { #runtime::lr::ExpectedTerm::Eof },
+                ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
+                ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
+            });
+            quote! { &[#(#cells),*], }
+        });
+        let (n_actions, n_gotos) = (actions.len(), gotos.len());
+        let initial = both(plan.initial());
+        if std::env::var_os("PARSO_DUMP").is_some() {
+            eprintln!(
+                "lr: {states} states walked from tables: {} rows of actions, {} of gotos, {} bytes",
+                action_first.len(),
+                goto_first.len(),
+                4 * (n_actions + n_gotos)
+            );
+        }
+        quote! {
+            /// The grammar's column of a lexer's kind, 255 for a kind no rule names.
+            static __PARSO_COL: [u8; 256] = {
+                let mut cols = [255u8; 256];
+                #(#col_sets)*
+                cols
+            };
+            static __PARSO_ACTIONS: [u32; #n_actions] = [#(#actions),*];
+            static __PARSO_GOTOS: [u32; #n_gotos] = [#(#gotos),*];
+            const __PARSO_ROW_EXPECTED: &[&[#runtime::lr::ExpectedTerm<char, &'static str>]] =
+                &[#(#expected_of_row)*];
 
+            #[cold]
+            #[inline(never)]
+            fn __parso_row_error(
+                row: u32,
+                pos: usize,
+            ) -> #runtime::lr::ParseError<char, &'static str> {
+                #runtime::lr::ParseError {
+                    pos,
+                    expected: __PARSO_ROW_EXPECTED[(row & 0x3FFF) as usize].to_vec(),
+                }
+            }
+
+            /// Parses dense token kinds into a reduce tape, appending to
+            /// `tape`: this grammar's LR(1) tables, written out and walked,
+            /// with the decisions and errors of `Lr::parse`. `pos` in an
+            /// error indexes `kinds`, and a kind this grammar doesn't use
+            /// is an error there. Inputs past `u32::MAX` tokens panic.
+            pub fn parse_kinds(
+                kinds: &[u8],
+                tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>,
+            ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>> {
+                ::core::assert!(kinds.len() <= u32::MAX as usize);
+                // The rows of gotos of the states under the one the walk is in.
+                let mut stack: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(64);
+                // The state the walk is in: its row of actions, and of gotos above it.
+                let mut rows: u32 = #initial;
+                let mut pos = 0usize;
+                let column = |pos: usize| match kinds.get(pos) {
+                    ::core::option::Option::Some(&kind) => __PARSO_COL[kind as usize],
+                    ::core::option::Option::None => #eof,
+                };
+                let mut col = column(0);
+                loop {
+                    if col == 255 {
+                        return ::core::result::Result::Err(__parso_row_error(rows, pos));
+                    }
+                    let action = __PARSO_ACTIONS[(rows & 0x3FFF) as usize * #cols + col as usize];
+                    match action & 3 {
+                        1 => {
+                            stack.push((rows >> 16) as u16);
+                            rows = (action >> 2) & 0x3FFF | (action >> 16) << 16;
+                            pos += 1;
+                            col = column(pos);
+                        }
+                        2 => {
+                            tape.push(#runtime::tape::Reduction { rule: ((action >> 2) & 0x3FFF) as u16, end: pos as u32 });
+                            let len = ((action >> 16) & 0x3F) as usize;
+                            if len == 0 {
+                                stack.push((rows >> 16) as u16);
+                            } else {
+                                stack.truncate(stack.len() + 1 - len);
+                            }
+                            let under = stack[stack.len() - 1] as usize;
+                            rows = __PARSO_GOTOS[under * #nts + (action >> 22) as usize];
+                        }
+                        3 => return ::core::result::Result::Ok(()),
+                        _ => return ::core::result::Result::Err(__parso_row_error(rows, pos)),
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {
         #(#goto_fns)*
 
         /// Parses dense token kinds into a reduce tape, appending to
@@ -229,5 +381,35 @@ pub(super) fn direct_lr(
                 }
             }
         }
+        }
+    };
+
+    Some(quote! {
+        #(#kind_consts)*
+
+        #state_expected
+        const __PARSO_RULE_SYMS: [&[#runtime::tape::RuleSym]; #rules] = [#(#rule_syms)*];
+        static __PARSO_RULE_NODES: [Node; #rules] = [#(#rule_nodes)*];
+        static __PARSO_RULE_PRODS: [::core::option::Option<Prod>; #rules] = [#(#rule_prods)*];
+
+        /// One rule's shape, by a tape's rule id.
+        pub fn rule_shape(rule: u16) -> #runtime::tape::RuleShape<'static, Node, Prod> {
+            let r = rule as usize;
+            #runtime::tape::RuleShape {
+                node: &__PARSO_RULE_NODES[r],
+                prod: __PARSO_RULE_PRODS[r].as_ref(),
+                syms: __PARSO_RULE_SYMS[r],
+            }
+        }
+
+        /// Every rule shape, indexed by a tape's rule ids, as `Tree::fold`
+        /// and `Tree::to_ast` read them.
+        pub fn rule_shapes() -> [#runtime::tape::RuleShape<'static, Node, Prod>; #rules] {
+            ::core::array::from_fn(|r| rule_shape(r as u16))
+        }
+
+        #state_error
+
+        #parse_kinds
     })
 }

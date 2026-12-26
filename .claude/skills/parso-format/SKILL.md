@@ -407,6 +407,17 @@ written by keeping a byte and moving the rest if it is 128 or more.
 Held to `prost`, one struct under both derives: the same bytes out, and
 on damage the same value or the same refusal, with no exceptions.
 
+**parso-nix**: shipped; docs/languages.md is the design. A language is
+one `parser!` with modes: write the operators as tiers in one rule
+(`left { … }`, `right { … }`, `none { … }`, loosest first, atoms last) and
+never as a rule a level; write keywords as the words they are; make
+comments tokens and `ignore` them; say `nesting N;`. Port a flex lexer rule
+by rule, an order among rules being a subtraction. Keep escapes and
+dollars out of a string's text token. Hold it to an existing parser over a
+real corpus and over damaged files (lab bin `nix`), and read every verdict
+that differs: the other parser may be the lenient one. Never raise
+`MAX_DIRECT_STATES`: a grammar past it is walked from tables.
+
 ## The self-improving loop
 
 The engine is normative: when the checks reject a draft, the draft is

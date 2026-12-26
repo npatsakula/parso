@@ -22,6 +22,7 @@ members = [
     "parso-der-derive",
     "parso-protobuf",
     "parso-protobuf-derive",
+    "parso-nix",
     "parso-toml",
     "parso-toml-derive",
     "parso-facade-check",
@@ -38,6 +39,7 @@ parso-toml = { path = "parso-toml", version = "0.1.0", optional = true }
 parso-bson = { path = "parso-bson", version = "0.1.0", optional = true }
 parso-der = { path = "parso-der", version = "0.1.0", optional = true }
 parso-protobuf = { path = "parso-protobuf", version = "0.1.0", optional = true }
+parso-nix = { path = "parso-nix", version = "0.1.0", optional = true }
 
 [features]
 default = []
@@ -52,6 +54,8 @@ serde = ["json"]
 msgpack = ["dep:parso-msgpack", "macros"]
 # `parso_cbor` as `parso::cbor`.
 cbor = ["dep:parso-cbor", "macros"]
+# `parso_nix` as `parso::nix`.
+nix = ["dep:parso-nix", "macros"]
 # `parso_toml` as `parso::toml`.
 toml = ["dep:parso-toml", "macros"]
 # `parso_bson` as `parso::bson`.

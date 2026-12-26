@@ -3140,3 +3140,50 @@ an error is tens of microseconds. Nothing but an error runs it.
 Against 267740a's measurements, 338 rows of the other formats, by instructions: within
 noise but BSON's `walk`, 0.5% to 0.9% more; `apache_builds.cbor` `dom` is one of two
 figures, 21.21 or 22.12, in the base too; rows nothing of ours touches move by 4.4%.
+
+## Nix: a language's grammar, and tables past the direct tier (2026-11-15, M4 Max, parso-plan-lab)
+
+The first figures for `parso-nix`, bin `nix`. The documents are the 34,232 `.nix` files of
+nixpkgs 24.05, 96,648,643 bytes, each parsed by itself, one after another; `rnix` 0.15 is
+the control and the oracle. Both take every file. 5 passes, performance cores, the less
+of two runs:
+
+| stage | instructions a byte | cycles a byte | MB/s |
+|---|---:|---:|---:|
+| `scan` | 24.67 | 6.68 | 598 |
+| `tape` | 30.60 | 17.10 | 235 |
+| `tree` | 105.52 | 34.23 | 117 |
+| `rnix` | 267.75 | 56.43 | 71 |
+
+`scan` is the tokens, `tape` the LR tables alone over tokens lexed before, `tree` the
+whole of `parse`, tokens, tables and the fold into `Expr`; `rnix` is `Root::parse`, a
+tree that keeps every space and comment where ours keeps neither, so the 61% of its
+cycles is not like for like and is there as the size of the thing.
+
+Half of a parse is the tables: 13,157,330 tokens the rules see, 7.35 bytes a token, and
+53,578,203 reductions, 4.07 a token, most of them a tier's production to the next tier,
+an operand passing through as many as sixteen. 17.10 cycles a byte is 126 a token. The
+states are canonical LR(1), 3,324 of them, 2,551 rows of actions and 1,067 of gotos,
+876,464 bytes, which no first-level cache holds.
+
+One thing was changed after the first run. The tables were first a state's number, a
+row of actions looked up by it, the rule's length and left side looked up by the rule,
+the row of gotos by the state under: five or six loads one after another a step. As two
+rows a state and no number, the rule's length and left side in the action's own word,
+a step is two: on the first 9,242 files `tape` 21.55 cycles a byte to 16.31, `tree`
+39.56 to 34.36.
+
+What the direct tier costs past its limit, found the wrong way: with the limit raised
+from 2,048 states to take these 3,324 as a `match` a state, rustc ran past ten minutes
+and 150 GB and was killed by the system. The limit stays, and what is past it is data.
+
+Damage, a character taken out, put in or changed, three times a file, 102,691 inputs:
+102,542 alike, 147 we refuse alone, 2 `rnix` refuses alone. Those read of the 147: a
+function with no parentheses as an operand or an argument, `a ? b` applied, a bracket
+closed by another kind, all of which the language's grammar refuses and `rnix` takes.
+The 2: `lib .1 x`, a float after a name, and `a/"b"`, a division by a string, which
+are Nix and which `rnix` lexes otherwise. One more was ours and is fixed: a path that
+ends in a slash was the path and a division.
+
+TOML, the other reader on the fold these changes touch: `Cargo.lock` `typed` 23.79 cycles
+a byte against 23.90 before.

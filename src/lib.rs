@@ -112,6 +112,8 @@
 //!   re-exported;
 //! * [`toml`] (feature `toml`) — TOML, the `parso-toml` member
 //!   re-exported;
+//! * [`nix`] (feature `nix`) — the Nix expression language, the
+//!   `parso-nix` member re-exported;
 //! * [`bson`] (feature `bson`) — BSON, the `parso-bson` member
 //!   re-exported;
 //! * [`der`] (feature `der`) — ASN.1 DER, the `parso-der` member
@@ -178,6 +180,9 @@ pub use parso_cbor as cbor;
 
 #[cfg(feature = "toml")]
 pub use parso_toml as toml;
+
+#[cfg(feature = "nix")]
+pub use parso_nix as nix;
 
 #[cfg(feature = "bson")]
 pub use parso_bson as bson;
