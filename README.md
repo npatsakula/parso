@@ -131,7 +131,7 @@ while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))
 ```
 
 HTTP heads are RFC 9112's by default and refused once over
-`parso::http::Limits` (header count, head and line length);
+`parso::http::HeadLimits` (header count, head and line length);
 `Parser::new(Profile::Compatible | Profile::Lenient)` reads what `httparse`
 does by default or under its `allow_*` flags. `body_kind()` says how long
 the body is (RFC 9112 §6.3) and `Chunked` reads a chunked one a piece at a

@@ -228,8 +228,8 @@ that keeps its place, which is not built.
 line cut at `Ho st` is no header, but it may yet be a request line, so
 it is waited for and refused at its newline, where `httparse`, which
 knows a header is due, refuses at the space. The same inputs are
-refused. What bounds a head is `parso_http::Limits` (`Parser { profile,
-limits }`; `request` is under `LIMITS`, 100 headers, a head of 64
+refused. What bounds a head is `parso_http::HeadLimits` (`Parser { profile,
+limits }`; `request` is under `HeadLimits::DEFAULT`, 100 headers, a head of 64
 KiB, a line of 8 KiB): each is refused as soon as the bytes that are
 there pass it, whole or cut, so a peer that sends headers forever is an
 `ErrorKind::Limit` at 101 headers or 64 KiB and never an endless

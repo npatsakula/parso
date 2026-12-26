@@ -508,11 +508,11 @@ fn the_default_depths_are_what_they_were() {
 
 #[test]
 fn an_http_head_is_refused_once_over_a_limit() {
-    use parso::http::{request, Buffered, Limits, Parser, Prefix, LIMITS};
-    fn request_with(bytes: &[u8], limits: Limits) -> parso::http::Result<Prefix<parso::http::Request<'_>>> {
+    use parso::http::{request, Buffered, HeadLimits, Parser, Prefix};
+    fn request_with(bytes: &[u8], limits: HeadLimits) -> parso::http::Result<Prefix<parso::http::Request<'_>>> {
         Parser::default().with_limits(limits).request(bytes)
     }
-    fn response_with(bytes: &[u8], limits: Limits) -> parso::http::Result<Prefix<parso::http::Response<'_>>> {
+    fn response_with(bytes: &[u8], limits: HeadLimits) -> parso::http::Result<Prefix<parso::http::Response<'_>>> {
         Parser::default().with_limits(limits).response(bytes)
     }
     let limit = |e: &parso::Error, what: &str, l: usize| matches!(e.kind(), ErrorKind::Limit { what: w, limit } if *w == what && *limit == l);
@@ -525,7 +525,7 @@ fn an_http_head_is_refused_once_over_a_limit() {
         h.into_bytes()
     };
     // Headers: as many as allowed, then one more.
-    let few = Limits { headers: 3, ..LIMITS };
+    let few = HeadLimits { headers: 3, ..HeadLimits::DEFAULT };
     assert!(matches!(request_with(&head(3), few).unwrap(), Prefix::Value(..)));
     let e = request_with(&head(4), few).unwrap_err();
     assert!(limit(&e, "headers", 3), "{e}");
@@ -535,7 +535,7 @@ fn an_http_head_is_refused_once_over_a_limit() {
     assert!(limit(&request(&head(101)).unwrap_err(), "headers", 100));
 
     // A line: whole, and cut once it is past the limit.
-    let short = Limits { line: 20, ..LIMITS };
+    let short = HeadLimits { line: 20, ..HeadLimits::DEFAULT };
     let long = b"GET / HTTP/1.1\r\nX-Long: 0123456789abcdef\r\n\r\n";
     let e = request_with(long, short).unwrap_err();
     assert!(limit(&e, "bytes in a line", 20), "{e}");
@@ -547,7 +547,7 @@ fn an_http_head_is_refused_once_over_a_limit() {
     assert!(limit(&e, "bytes in a line", 20), "{e}");
 
     // A head: whole, and cut.
-    let small = Limits { head: 40, ..LIMITS };
+    let small = HeadLimits { head: 40, ..HeadLimits::DEFAULT };
     assert!(matches!(request_with(&head(2), small).unwrap(), Prefix::Value(_, 34)));
     assert!(limit(&request_with(&head(4), small).unwrap_err(), "bytes in a head", 40));
     assert!(limit(&request_with(&head(4)[..45], small).unwrap_err(), "bytes in a head", 40));
@@ -569,7 +569,7 @@ fn an_http_head_is_refused_once_over_a_limit() {
     let e = stream.next(|b| Ok(request(b)?.map(|_| ()))).unwrap_err();
     assert!(limit(&e, "headers", 100), "{e}");
     let mut stream = Buffered::new(Endless(0));
-    let roomy = Limits { headers: usize::MAX, ..LIMITS };
+    let roomy = HeadLimits { headers: usize::MAX, ..HeadLimits::DEFAULT };
     let e = stream.next(|b| Ok(request_with(b, roomy)?.map(|_| ()))).unwrap_err();
     assert!(limit(&e, "bytes in a head", 64 << 10), "{e}");
     assert!(stream.bytes().len() <= (64 << 10) + 7);

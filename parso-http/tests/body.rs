@@ -2,7 +2,7 @@
 //! read a piece at a time, held to `httparse`'s chunk size where both
 //! read one.
 
-use parso_http::{BodyKind, Buffered, ChunkLimits, Chunked, Piece, Prefix, Status, CHUNK_LIMITS, LIMITS};
+use parso_http::{BodyKind, Buffered, ChunkLimits, Chunked, HeadLimits, Piece, Prefix, Status};
 use proptest::prelude::*;
 
 fn request_kind(head: &str) -> parso_http::Result<BodyKind> {
@@ -61,10 +61,10 @@ fn a_requests_body() {
         method: "POST",
         target: "/",
         minor: 1,
-        headers: vec![
+        headers: parso_http::Headers(vec![
             parso_http::Header { name: "Transfer-Encoding", value: b"chunked" },
             parso_http::Header { name: "Content-Length", value: b"5" },
-        ],
+        ]),
     };
     assert!(request.body_kind().is_err());
 }
@@ -196,13 +196,13 @@ fn chunked_refusals() {
         assert!(message.starts_with(what) || message.contains(what), "{:?}: {message}", String::from_utf8_lossy(bytes));
     }
     // Limits: a chunk's line, the body's data, the trailers.
-    let limits = ChunkLimits { line: 8, body: 10, trailers: parso_http::Limits { headers: 1, ..LIMITS } };
+    let limits = ChunkLimits { line: 8, body: 10, trailers: parso_http::HeadLimits { headers: 1, ..HeadLimits::DEFAULT } };
     let said = |bytes: &[u8]| pieces(Chunked::with_limits(limits), bytes).unwrap_err().to_string();
     assert_eq!(said(b"5;abcdefg\r\n"), "bytes in a chunk's line past the limit of 8 at byte 0");
     assert_eq!(Chunked::with_limits(limits).read(b"5;abcdefgh").unwrap_err().to_string(), "bytes in a line past the limit of 8 at byte 0");
     assert_eq!(said(b"6\r\nabcdef\r\n6\r\nabcdef\r\n0\r\n\r\n"), "bytes in a chunked body past the limit of 10 at byte 2");
     assert_eq!(said(b"0\r\nA: b\r\nC: d\r\n\r\n"), "trailer fields past the limit of 1 at byte 9");
-    assert_eq!(CHUNK_LIMITS, ChunkLimits::default());
+    assert_eq!(ChunkLimits::DEFAULT, ChunkLimits::default());
 }
 
 /// `httparse::parse_chunk_size`'s reading of a line: its length and the

@@ -13,7 +13,7 @@ fn a_request() {
     let (head, took) = COMPATIBLE.request(bytes).unwrap().value().unwrap();
     assert_eq!((head.method, head.target, head.minor), ("POST", "/a/b?c=d%20e", 0));
     assert_eq!(
-        head.headers,
+        *head.headers,
         [
             Header { name: "Host", value: b"example.com" },
             Header { name: "X-Empty", value: b"" },
@@ -22,8 +22,8 @@ fn a_request() {
         ]
     );
     assert_eq!(&bytes[took..], b"body");
-    assert_eq!(head.header("content-length"), Some(&b"4"[..]));
-    assert_eq!(head.header("cookie"), None);
+    assert_eq!(head.headers.value("content-length"), Some(&b"4"[..]));
+    assert_eq!(head.headers.value("cookie"), None);
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn a_response() {
     let bytes = b"HTTP/1.1 404 Not Found\r\nServer: x\r\n\r\n<html>";
     let (head, took) = response(bytes).unwrap().value().unwrap();
     assert_eq!((head.minor, head.status.code(), head.reason), (1, 404, &b"Not Found"[..]));
-    assert_eq!(head.headers, [Header { name: "Server", value: b"x" }]);
+    assert_eq!(*head.headers, [Header { name: "Server", value: b"x" }]);
     assert_eq!(&bytes[took..], b"<html>");
     // A reason left out, with its space and without.
     for line in [&b"HTTP/1.1 204\r\n\r\n"[..], b"HTTP/1.1 204 \n\n"] {
@@ -101,11 +101,11 @@ fn refusals() {
 fn every_header_of_a_name() {
     let bytes = b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nVary: x\r\nset-cookie: b=2\r\n\r\n";
     let (head, _) = response(bytes).unwrap().value().unwrap();
-    assert_eq!(head.header("SET-COOKIE"), Some(&b"a=1"[..]));
-    assert_eq!(head.headers("Set-Cookie").collect::<Vec<_>>(), [&b"a=1"[..], b"b=2"]);
-    assert_eq!(head.headers("Host").count(), 0);
+    assert_eq!(head.headers.value("SET-COOKIE"), Some(&b"a=1"[..]));
+    assert_eq!(head.headers.named("Set-Cookie").collect::<Vec<_>>(), [&b"a=1"[..], b"b=2"]);
+    assert_eq!(head.headers.named("Host").count(), 0);
     let (head, _) = request(b"GET / HTTP/1.1\r\nAccept: a\r\naccept: b\r\n\r\n").unwrap().value().unwrap();
-    assert_eq!(head.headers("accept").collect::<Vec<_>>(), [&b"a"[..], b"b"]);
+    assert_eq!(head.headers.named("accept").collect::<Vec<_>>(), [&b"a"[..], b"b"]);
 }
 
 /// A head whose headers say the body's length two ways is refused, at
@@ -128,5 +128,5 @@ fn a_length_said_two_ways_is_refused() {
     );
     // The same length twice says it one way.
     let (head, _) = request(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length:  3\r\n\r\n").unwrap().value().unwrap();
-    assert_eq!(head.headers("content-length").count(), 2);
+    assert_eq!(head.headers.named("content-length").count(), 2);
 }

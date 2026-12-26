@@ -139,13 +139,13 @@ fn the_default_is_strict() {
     assert_eq!(Profile::default(), Profile::Strict);
     assert!(parso_http::request(b"GET / HTTP/1.1\n\n").is_err());
     assert!(parso_http::response(b"HTTP/1.1 200\r\n\r\n").is_err());
-    let small = STRICT.with_limits(parso_http::Limits { headers: 1, ..parso_http::LIMITS });
+    let small = STRICT.with_limits(parso_http::HeadLimits { headers: 1, ..parso_http::HeadLimits::DEFAULT });
     assert!(small.request(b"GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\n\r\n").is_err());
     // A folded header is one line under `line`: 12 bytes and a fold
     // of 13 are 25, newlines with them.
     let folded = b"HTTP/1.1 200 OK\r\nA: 1234567\r\n 1234567890\r\n\r\n";
-    assert!(LENIENT.with_limits(parso_http::Limits { line: 25, ..parso_http::LIMITS }).response(folded).is_ok());
-    assert!(LENIENT.with_limits(parso_http::Limits { line: 24, ..parso_http::LIMITS }).response(folded).is_err());
+    assert!(LENIENT.with_limits(parso_http::HeadLimits { line: 25, ..parso_http::HeadLimits::DEFAULT }).response(folded).is_ok());
+    assert!(LENIENT.with_limits(parso_http::HeadLimits { line: 24, ..parso_http::HeadLimits::DEFAULT }).response(folded).is_err());
 }
 
 /// A folded header is one line, held to the line's limit as a whole: a
@@ -163,7 +163,7 @@ fn a_folded_header_is_held_to_the_line_limit() {
     assert!(matches!(e.kind(), parso_http::ErrorKind::Limit { .. }), "{e}");
     assert_eq!(e.offset(), Some(17), "{e}");
     // Under a line limit it fits, it is read.
-    let roomy = LENIENT.with_limits(parso_http::Limits { line: 64 << 10, head: 64 << 10, headers: 100 });
+    let roomy = LENIENT.with_limits(parso_http::HeadLimits { line: 64 << 10, head: 64 << 10, headers: 100 });
     let (head, _) = roomy.response(&bytes).unwrap().value().unwrap();
     assert_eq!(head.headers[0].value.len(), 1 + 2 + 7 * 7003 - 2);
     // A fold short of the limit is read under the default.

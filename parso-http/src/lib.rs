@@ -7,7 +7,7 @@
 //! let bytes = b"GET /index.html HTTP/1.1\r\nHost: example.com\r\n\r\nbody";
 //! let (request, took) = parso_http::request(bytes).unwrap().value().expect("a whole head");
 //! assert_eq!((request.method, request.target, request.minor), ("GET", "/index.html", 1));
-//! assert_eq!(request.header("host"), Some(&b"example.com"[..]));
+//! assert_eq!(request.headers.value("host"), Some(&b"example.com"[..]));
 //! assert_eq!(request.body_kind().unwrap(), BodyKind::Empty);
 //! assert_eq!(&bytes[took..], b"body");
 //!
@@ -95,7 +95,7 @@ mod head;
 mod status;
 
 pub use body::BodyKind;
-pub use chunked::{ChunkLimits, Chunked, Extensions, Piece, CHUNK_LIMITS};
+pub use chunked::{ChunkLimits, Chunked, Extensions, Piece};
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use status::Status;
@@ -115,7 +115,7 @@ pub struct Request<'i> {
     pub target: &'i str,
     /// The version's second number: `HTTP/1.1` is 1.
     pub minor: u8,
-    pub headers: Vec<Header<'i>>,
+    pub headers: Headers<'i>,
 }
 
 /// A response's head.
@@ -126,38 +126,32 @@ pub struct Response<'i> {
     pub status: Status,
     /// What follows the status on its line, empty where nothing does.
     pub reason: &'i [u8],
-    pub headers: Vec<Header<'i>>,
+    pub headers: Headers<'i>,
 }
 
-impl<'i> Request<'i> {
+/// A head's headers, in their order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Headers<'i>(pub Vec<Header<'i>>);
+
+impl<'i> Headers<'i> {
     /// The first header of this name, in any case of letters.
-    pub fn header(&self, name: &str) -> Option<&'i [u8]> {
-        headers_named(&self.headers, name).next()
+    pub fn value(&self, name: &str) -> Option<&'i [u8]> {
+        self.named(name).next()
     }
 
     /// Every header of this name, in any case of letters, in their
     /// order: a field said on several lines, as `Set-Cookie` is or a
     /// list split over lines.
-    pub fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
-        headers_named(&self.headers, name)
+    pub fn named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
+        self.0.iter().filter(move |h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value)
     }
 }
 
-impl<'i> Response<'i> {
-    /// The first header of this name, in any case of letters.
-    pub fn header(&self, name: &str) -> Option<&'i [u8]> {
-        headers_named(&self.headers, name).next()
+impl<'i> std::ops::Deref for Headers<'i> {
+    type Target = [Header<'i>];
+    fn deref(&self) -> &[Header<'i>] {
+        &self.0
     }
-
-    /// Every header of this name, in any case of letters, in their
-    /// order, as [`Request::headers`].
-    pub fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
-        headers_named(&self.headers, name)
-    }
-}
-
-fn headers_named<'a, 'i>(headers: &'a [Header<'i>], name: &'a str) -> impl Iterator<Item = &'i [u8]> + 'a {
-    headers.iter().filter(move |h| h.name.eq_ignore_ascii_case(name)).map(|h| h.value)
 }
 
 /// Which language of heads a [`Parser`] reads: the table in the
@@ -183,7 +177,7 @@ pub enum Profile {
 /// sends a head with no end is refused at `head` bytes and not waited
 /// on. A folded header is one line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Limits {
+pub struct HeadLimits {
     /// The most headers.
     pub headers: usize,
     /// The most bytes of a head, the empty line that ends it with them.
@@ -192,17 +186,19 @@ pub struct Limits {
     pub line: usize,
 }
 
-/// What [`request`] and [`response`] read under: 100 headers, a head of
-/// 64 KiB, a line of 8 KiB.
-pub const LIMITS: Limits = Limits { headers: 100, head: 64 << 10, line: 8 << 10 };
+impl HeadLimits {
+    /// What [`request`] and [`response`] read under: 100 headers, a head
+    /// of 64 KiB, a line of 8 KiB.
+    pub const DEFAULT: HeadLimits = HeadLimits { headers: 100, head: 64 << 10, line: 8 << 10 };
+}
 
-impl Default for Limits {
-    fn default() -> Limits {
-        LIMITS
+impl Default for HeadLimits {
+    fn default() -> HeadLimits {
+        HeadLimits::DEFAULT
     }
 }
 
-/// A reading of heads: a [`Profile`] and [`Limits`].
+/// A reading of heads: a [`Profile`] and [`HeadLimits`].
 ///
 /// ```
 /// use parso_http::{Parser, Profile};
@@ -216,17 +212,17 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Parser {
     pub profile: Profile,
-    pub limits: Limits,
+    pub limits: HeadLimits,
 }
 
 impl Parser {
-    /// Under `profile` and [`LIMITS`].
+    /// Under `profile` and [`HeadLimits::DEFAULT`].
     pub const fn new(profile: Profile) -> Parser {
-        Parser { profile, limits: LIMITS }
+        Parser { profile, limits: HeadLimits::DEFAULT }
     }
 
     /// The same under `limits`.
-    pub const fn with_limits(self, limits: Limits) -> Parser {
+    pub const fn with_limits(self, limits: HeadLimits) -> Parser {
         Parser { limits, ..self }
     }
 
@@ -253,15 +249,15 @@ impl Parser {
 }
 
 /// Reads a request's head off the front of `input`, strictly, under
-/// [`LIMITS`]: the head and how many bytes it took, or
+/// [`HeadLimits::DEFAULT`]: the head and how many bytes it took, or
 /// [`Prefix::Needed`] where the input ends before the head does.
 pub fn request(input: &[u8]) -> Result<Prefix<Request<'_>>> {
-    head::strict::request(input, &LIMITS)
+    head::strict::request(input, &HeadLimits::DEFAULT)
 }
 
 /// Reads a response's head off the front of `input`, strictly, under
-/// [`LIMITS`]: the head and how many bytes it took, or
+/// [`HeadLimits::DEFAULT`]: the head and how many bytes it took, or
 /// [`Prefix::Needed`] where the input ends before the head does.
 pub fn response(input: &[u8]) -> Result<Prefix<Response<'_>>> {
-    head::strict::response(input, &LIMITS)
+    head::strict::response(input, &HeadLimits::DEFAULT)
 }

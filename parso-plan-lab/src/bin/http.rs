@@ -184,13 +184,13 @@ fn check(name: &str, request: bool, input: &[u8]) -> usize {
             let mut their = httparse::Request::new(&mut space);
             assert_eq!(their.parse(rest), Ok(httparse::Status::Complete(took)), "{name}: lengths differ");
             assert_eq!((their.method, their.path, their.version), (Some(head.method), Some(head.target), Some(head.minor)), "{name}");
-            (head.target.to_string(), head.headers, took)
+            (head.target.to_string(), head.headers.0, took)
         } else {
             let (head, took) = parso_http::response(rest).unwrap().value().unwrap();
             let mut their = httparse::Response::new(&mut space);
             assert_eq!(their.parse(rest), Ok(httparse::Status::Complete(took)), "{name}: lengths differ");
             assert_eq!((their.code, their.reason.map(str::as_bytes), their.version), (Some(head.status.code()), Some(head.reason), Some(head.minor)), "{name}");
-            (head.status.to_string(), head.headers, took)
+            (head.status.to_string(), head.headers.0, took)
         };
         let mut their = [httparse::EMPTY_HEADER; 64];
         let (_, their) = httparse::parse_headers(&rest[rest[..took].iter().position(|&b| b == b'\n').unwrap() + 1..], &mut their).unwrap().unwrap();

@@ -4,7 +4,7 @@
 use crate::grammar::chunked::token::{K_Blank, K_ChunkLine, K_Header};
 use crate::grammar::chunked::Reader;
 use crate::head::{ascii, line, line_within};
-use crate::{Error, Header, Limits, Prefix, Result, LIMITS};
+use crate::{Error, Header, HeadLimits, Prefix, Result};
 
 /// What a chunked body is refused past.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,16 +15,18 @@ pub struct ChunkLimits {
     /// The most bytes of data, all chunks together.
     pub body: u64,
     /// The trailer section's: its fields, its bytes and a line's.
-    pub trailers: Limits,
+    pub trailers: HeadLimits,
 }
 
-/// What [`Chunked::new`] reads under: a chunk's line of 4 KiB, a body of
-/// any length, the trailers under [`LIMITS`].
-pub const CHUNK_LIMITS: ChunkLimits = ChunkLimits { line: 4 << 10, body: u64::MAX, trailers: LIMITS };
+impl ChunkLimits {
+    /// What [`Chunked::new`] reads under: a chunk's line of 4 KiB, a body
+    /// of any length, the trailers under [`HeadLimits::DEFAULT`].
+    pub const DEFAULT: ChunkLimits = ChunkLimits { line: 4 << 10, body: u64::MAX, trailers: HeadLimits::DEFAULT };
+}
 
 impl Default for ChunkLimits {
     fn default() -> ChunkLimits {
-        CHUNK_LIMITS
+        ChunkLimits::DEFAULT
     }
 }
 
@@ -129,9 +131,9 @@ impl Default for Chunked {
 }
 
 impl Chunked {
-    /// At a body's first byte, under [`CHUNK_LIMITS`].
+    /// At a body's first byte, under [`ChunkLimits::DEFAULT`].
     pub fn new() -> Chunked {
-        Chunked::with_limits(CHUNK_LIMITS)
+        Chunked::with_limits(ChunkLimits::DEFAULT)
     }
 
     /// At a body's first byte, under `limits`.

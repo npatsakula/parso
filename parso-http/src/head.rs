@@ -2,7 +2,7 @@
 //! spelled out for each grammar by `profile!`, its few differences
 //! constants the compiler takes out of the others' code.
 
-use crate::{Error, Header, Limits, Prefix, Request, Response, Result, Status};
+use crate::{Error, Header, HeadLimits, Headers, Prefix, Request, Response, Result, Status};
 
 /// What the headers say of the body's length so far: a head whose
 /// headers would say it two ways is refused, as RFC 9112 §6.3 has a
@@ -37,7 +37,7 @@ impl<'i> Framing<'i> {
 /// A head read whole is held to `head`; one cut, to `head` and the line
 /// it is cut in to `line`: what is there already passes them, so no
 /// more bytes would mend it.
-pub(crate) fn bounded<T>(read: Prefix<T>, input: &[u8], limits: &Limits) -> Result<Prefix<T>> {
+pub(crate) fn bounded<T>(read: Prefix<T>, input: &[u8], limits: &HeadLimits) -> Result<Prefix<T>> {
     match read {
         Prefix::Value(_, took) if took > limits.head => Err(Error::limit(0, "bytes in a head", limits.head)),
         Prefix::Needed(_) if input.len() > limits.head => Err(Error::limit(0, "bytes in a head", limits.head)),
@@ -54,7 +54,7 @@ pub(crate) fn bounded<T>(read: Prefix<T>, input: &[u8], limits: &Limits) -> Resu
 
 /// A line read whole, held to `line`.
 #[inline]
-pub(crate) fn line_within(start: usize, len: usize, limits: &Limits) -> Result<()> {
+pub(crate) fn line_within(start: usize, len: usize, limits: &HeadLimits) -> Result<()> {
     match len > limits.line {
         true => Err(Error::limit(start, "bytes in a line", limits.line)),
         false => Ok(()),
@@ -122,19 +122,19 @@ macro_rules! profile {
             use crate::grammar::$grammar::token::{K_Blank, K_Header $(, $fold)?};
             use crate::grammar::$grammar::Reader;
 
-            pub(crate) fn request<'i>(input: &'i [u8], limits: &Limits) -> Result<Prefix<Request<'i>>> {
+            pub(crate) fn request<'i>(input: &'i [u8], limits: &HeadLimits) -> Result<Prefix<Request<'i>>> {
                 let mut cur = Reader::new(input);
                 let read = read_request(&mut cur, input, limits);
                 bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, limits)
             }
 
-            pub(crate) fn response<'i>(input: &'i [u8], limits: &Limits) -> Result<Prefix<Response<'i>>> {
+            pub(crate) fn response<'i>(input: &'i [u8], limits: &HeadLimits) -> Result<Prefix<Response<'i>>> {
                 let mut cur = Reader::new(input);
                 let read = read_response(&mut cur, input, limits);
                 bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, limits)
             }
 
-            fn read_request<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &Limits) -> Result<(Request<'i>, usize)> {
+            fn read_request<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &HeadLimits) -> Result<(Request<'i>, usize)> {
                 let line = first_line(cur, Prod::request, "a request line", limits)?;
                 // `METHOD target HTTP/1.x`: the method to the first
                 // space, the version the last eight bytes, and spaces
@@ -145,10 +145,10 @@ macro_rules! profile {
                 let (method, target) = (ascii(&line[..space]), ascii(target));
                 let minor = line[line.len() - 1] - b'0';
                 let (headers, took) = headers(cur, input, limits, true)?;
-                Ok((Request { method, target, minor, headers }, took))
+                Ok((Request { method, target, minor, headers: Headers(headers) }, took))
             }
 
-            fn read_response<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &Limits) -> Result<(Response<'i>, usize)> {
+            fn read_response<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &HeadLimits) -> Result<(Response<'i>, usize)> {
                 let line = first_line(cur, Prod::response, "a status line", limits)?;
                 // `HTTP/1.x ddd` and then nothing, or a space and the
                 // reason; more spaces where the grammar lets them, which
@@ -165,12 +165,12 @@ macro_rules! profile {
                     (super::status(&line[9..12]), line.get(13..).unwrap_or_default())
                 };
                 let (headers, took) = headers(cur, input, limits, false)?;
-                Ok((Response { minor, status, reason, headers }, took))
+                Ok((Response { minor, status, reason, headers: Headers(headers) }, took))
             }
 
             /// The head's first line with its newline left off, past the
             /// empty lines before it.
-            fn first_line<'i>(cur: &mut Reader<'i>, wanted: Prod, what: &str, limits: &Limits) -> Result<&'i [u8]> {
+            fn first_line<'i>(cur: &mut Reader<'i>, wanted: Prod, what: &str, limits: &HeadLimits) -> Result<&'i [u8]> {
                 while cur.peek().is_some_and(|token| token.kind == K_Blank) {
                     cur.bump();
                 }
@@ -185,7 +185,7 @@ macro_rules! profile {
             /// The headers and the empty line after them: the headers,
             /// and where the head ends.
             #[allow(unused_variables, unused_mut, unused_assignments)]
-            fn headers<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &Limits, request: bool) -> Result<(Vec<Header<'i>>, usize)> {
+            fn headers<'i>(cur: &mut Reader<'i>, input: &'i [u8], limits: &HeadLimits, request: bool) -> Result<(Vec<Header<'i>>, usize)> {
                 let mut headers = Vec::new();
                 let mut framing = Framing::default();
                 // Where the last header's value begins and the header
