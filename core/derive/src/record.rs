@@ -231,7 +231,11 @@ impl Gen<'_> {
                 [one] => self.field_kinds(one),
                 _ => quote! { #krate::__private::kind::ARRAY },
             },
-            Shape::Named(_) => quote! { #krate::__private::kind::MAP | #krate::__private::kind::ARRAY },
+            // A named shape is a map's, an array's only under `array`.
+            Shape::Named(_) => match self.c.array.is_some() {
+                true => quote! { #krate::__private::kind::MAP | #krate::__private::kind::ARRAY },
+                false => quote! { #krate::__private::kind::MAP },
+            },
         }
     }
 
@@ -518,7 +522,11 @@ impl Gen<'_> {
                 }
             });
         }
-        let longer = if self.c.deny_unknown {
+        // The count is exact where the fields are read by place under
+        // `array` — or by `deny_unknown`, which always held it exact —
+        // and a tuple's fields beside a tag keep the loop their
+        // emission always had, an array there being refused ahead.
+        let longer = if self.c.deny_unknown || self.c.array.is_some() {
             let wanted = format!("an array of {k} for `{shown}`");
             quote! {
                 let __end = cur.pos();
@@ -532,8 +540,26 @@ impl Gen<'_> {
         quote! { #(#each)* #longer }
     }
 
+    /// The `Record::Array` arm of a record's read, `bind` taking the
+    /// slots its fields are read into: by place under `array` or where
+    /// they are a tuple's, and any other struct an array is not — a
+    /// map is, the container's `expecting` saying what it is where the
+    /// type says one.
+    fn array_arm(&self, fields: &[Field], shown: &str, bind: TokenStream2, tuple: bool) -> TokenStream2 {
+        let krate = self.krate();
+        if self.c.array.is_some() || tuple {
+            let by_place = self.by_place(fields, shown);
+            quote! {{ #bind #by_place }}
+        } else {
+            let wanted = self.c.expecting.as_deref().unwrap_or("a map");
+            quote! {{ return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array")); }}
+        }
+    }
+
     /// A record read inline, a struct variant's: the expression that is it.
-    fn record_inline(&self, path: TokenStream2, fields: &[Field], shown: &str, skip_keys: &[String]) -> TokenStream2 {
+    /// `tuple` says the fields are a tuple's, which an array holds by
+    /// place as it always did.
+    fn record_inline(&self, path: TokenStream2, fields: &[Field], shown: &str, skip_keys: &[String], tuple: bool) -> TokenStream2 {
         let krate = self.krate();
         let tys = self.slot_tys(fields);
         let inits = self.slot_inits(fields);
@@ -541,7 +567,7 @@ impl Gen<'_> {
         let offer = self.offer_block(fields);
         let all = self.names(fields);
         let unknown = self.unknown(None, all, skip_keys);
-        let by_place = self.by_place(fields, shown);
+        let array = self.array_arm(fields, shown, quote! { let ( #(#names,)* ) = &mut __s; }, tuple);
         let build = self.build(path, fields);
         quote! {{
             let __at = cur.pos();
@@ -561,10 +587,7 @@ impl Gen<'_> {
                         }
                     }
                 }
-                (#krate::Record::Array, mut __items) => {
-                    let ( #(#names,)* ) = &mut __s;
-                    #by_place
-                }
+                (#krate::Record::Array, mut __items) => #array
             }
             let ( #(#names,)* ) = __s;
             #build
@@ -608,7 +631,7 @@ impl Gen<'_> {
                     }}
                 }
             }
-            Shape::Named(fields) => self.record_inline(path, fields, shown, skip_keys),
+            Shape::Named(fields) => self.record_inline(path, fields, shown, skip_keys, false),
         }
     }
 
@@ -759,7 +782,6 @@ impl Gen<'_> {
         let rest = fields.iter().find(|f| f.rest());
         let names = Self::slot_names(fields);
         let unknown = self.unknown(rest, quote! { #of::names("", &mut __names); }, &[]);
-        let by_place = self.by_place(fields, &self.c.ident.to_string());
         let (rest_decl, rest_set) = match rest {
             Some(f) => {
                 let member = &f.member;
@@ -772,6 +794,7 @@ impl Gen<'_> {
         let own: Vec<Ident> = names.iter().map(|n| format_ident!("{}_own", n)).collect();
         let (tys, inits) = (self.slot_tys(fields), self.slot_inits(fields));
         let offer = self.offer_block(fields);
+        let array = self.array_arm(fields, &self.c.ident.to_string(), quote! { let ( #(#names,)* ) = ( #(&mut #own,)* ); }, false);
         quote! {
             let __at = cur.pos();
             #( let mut #own: #tys = #inits; )*
@@ -790,10 +813,7 @@ impl Gen<'_> {
                         }
                     }
                 }
-                (#krate::Record::Array, mut __items) => {
-                    let ( #(#names,)* ) = ( #(&mut #own,)* );
-                    #by_place
-                }
+                (#krate::Record::Array, mut __items) => #array
             }
             let mut __v = #of::finish(( #(#own,)* ), cur, __at, "")?;
             #rest_set
@@ -860,6 +880,14 @@ impl Gen<'_> {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
         let (tag_pat, content_pat) = (self.text_keys(tag, &self.c.tag_aliases), self.text_keys(content, &self.c.content_aliases));
+        // A key that is neither the tag nor the content is an unknown
+        // field, refused where `deny_unknown` is said: the two names a
+        // key may be, for the error to say.
+        let key_names = quote! {
+            __names.push(::std::string::String::from(#tag));
+            __names.push(::std::string::String::from(#content));
+        };
+        let unknown_key = self.unknown(None, key_names, &[]);
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
                 let vname = &v.name;
@@ -918,7 +946,8 @@ impl Gen<'_> {
                                 let __value_at = cur.pos();
                                 __tag = ::core::option::Option::Some((#tag_value, __value_at));
                             }
-                            _ => cur.skip_value()?,
+                            #content_pat => cur.skip_value()?,
+                            __key => { #unknown_key }
                         }
                     }
                 }
@@ -952,7 +981,8 @@ impl Gen<'_> {
                                 }
                             });
                         }
-                        _ => cur.skip_value()?,
+                        #tag_pat => cur.skip_value()?,
+                        __key => { #unknown_key }
                     }
                 }
             }
@@ -1180,7 +1210,7 @@ impl Gen<'_> {
         let arms = vars.iter().map(|v| {
             let vident = &v.ident;
             let shown = format!("{name}::{vident}");
-            let value = self.record_inline(quote! { #name::#vident }, v.shape.fields(), &shown, &[tag.to_owned()]);
+            let value = self.record_inline(quote! { #name::#vident }, v.shape.fields(), &shown, &[tag.to_owned()], matches!(v.shape, Shape::Tuple(_)));
             let pats = v.read_names().map(|n| Literal::byte_string(n.as_bytes()));
             quote! { #(#pats)|* => #value, }
         });
@@ -1278,7 +1308,7 @@ impl Gen<'_> {
             let vident = &v.ident;
             let value = match v.other {
                 true => quote! {{ cur.skip_value()?; #name::#vident }},
-                false => self.record_inline(quote! { #name::#vident }, v.shape.fields(), &format!("{name}::{vident}"), &[tag.to_owned()]),
+                false => self.record_inline(quote! { #name::#vident }, v.shape.fields(), &format!("{name}::{vident}"), &[tag.to_owned()], matches!(v.shape, Shape::Tuple(_))),
             };
             quote! { #k => #value, }
         });

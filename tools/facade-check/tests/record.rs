@@ -211,13 +211,12 @@ proptest! {
         prop_assert_eq!(&ours, &rmp_serde::to_vec_named(&rec).expect("writes"));
         prop_assert_eq!(&parso::msgpack::read::<Record>(&ours).expect("reads"), &rec);
         prop_assert_eq!(&rmp_serde::from_slice::<Record>(&ours).expect("reads"), &rec);
-        // By position, as `rmp-serde` writes by default, it reads as well.
-        // (A `None` left out of a map is left out of `rmp-serde`'s array
-        // too, which its own read then misplaces: only what it reads back.)
+        // By position, as `rmp-serde` writes by default: refused, a struct
+        // read from an array only under `array` (the review's pb-B1;
+        // `a_shape_is_what_each_serde_crate_writes` below holds the other
+        // side, `compact::Shape` reading both its forms).
         let placed = rmp_serde::to_vec(&rec).expect("writes");
-        if rmp_serde::from_slice::<Record>(&placed).ok().as_ref() == Some(&rec) {
-            prop_assert_eq!(&parso::msgpack::read::<Record>(&placed).expect("reads"), &rec);
-        }
+        prop_assert!(parso::msgpack::read::<Record>(&placed).is_err());
 
         // CBOR: the same pairs, ours in the order of their keys' bytes (RFC
         // 8949 §4.2.1), sorted at expansion, `ciborium`'s in the fields'

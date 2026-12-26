@@ -499,3 +499,56 @@ fn raw_spanned_and_with_raw() {
     assert!(parso::cbor::write(&got).unwrap().windows(cbor(&e.body).len()).any(|w| w == cbor(&e.body)));
 }
 
+every! {
+    struct Pt {
+        x: u32,
+        y: u32,
+    }
+
+    /// A `Pt` held where an array of it stands.
+    struct Held {
+        pt: Pt,
+    }
+
+    #[parso(tag = "t", content = "c", deny_unknown)]
+    #[serde(tag = "t", content = "c", deny_unknown_fields)]
+    enum Adj {
+        N(u32),
+    }
+}
+
+/// A `Pt` as an array and a key an adjacent enum's map does not take.
+#[derive(Serialize)]
+struct Beyond {
+    pt: Vec<u32>,
+    t: &'static str,
+    c: u32,
+    x: u32,
+}
+
+/// A struct is read from a map, an array only under `array` — before,
+/// the shared derive took any struct's fields by place out of one and
+/// passed the items after them over (the review's pb-B1, pb-B4;
+/// MessagePack's own row is its tests/derive.rs).
+#[test]
+fn a_struct_is_read_from_an_array_only_under_array() {
+    let array = parso::cbor::write(&vec![7u32, 8, 9]).unwrap();
+    assert!(parso::cbor::read::<Pt>(&array).is_err());
+    let beyond = Beyond { pt: vec![7, 8, 9], t: "N", c: 7, x: 9 };
+    let bs = bson::serialize_to_vec(&beyond).unwrap();
+    assert!(parso::bson::read::<Held>(&bs).is_err());
+    assert!(parso::toml::read::<Held>("pt = [7, 8, 9]\n").is_err());
+}
+
+/// A key an adjacently tagged enum's map does not take — neither its
+/// tag nor its content — is refused under `deny_unknown`, where before
+/// it was passed over (the review's pc-G7; MessagePack's own row is
+/// its tests/derive.rs).
+#[test]
+fn an_unknown_key_on_an_adjacent_enum_is_refused() {
+    let beyond = Beyond { pt: vec![7, 8, 9], t: "N", c: 7, x: 9 };
+    assert!(parso::cbor::read::<Adj>(&cbor(&beyond)).is_err());
+    assert!(parso::bson::read::<Adj>(&bson::serialize_to_vec(&beyond).unwrap()).is_err());
+    assert!(parso::toml::read::<Adj>("t = \"N\"\nc = 7\nx = 9\n").is_err());
+}
+

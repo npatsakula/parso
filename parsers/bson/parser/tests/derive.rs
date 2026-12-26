@@ -81,20 +81,21 @@ fn fields_absent_unknown_and_twice() {
         "unknown field `b`, perhaps `a` at byte 11"
     );
 
-    // As an element a struct is read from an array too, by place: a
-    // short one leaves the rest absent and a long one is passed over.
+    // As an element a struct is read from an array only under `array`;
+    // before, any array held its fields by place, a short one leaving
+    // the rest absent and a long one passed over (the review's pb-B1).
     #[derive(Debug, PartialEq, ReadBson)]
     struct Holder<'a> {
         #[parso(name = "in")]
         held: Loose<'a>,
     }
     let short = doc(&[("in", Value::Array(vec![seven.clone(), n.clone()]))]);
-    assert_eq!(read::<Holder<'_>>(&short).unwrap().held, got);
+    assert_eq!(refusal::<Holder<'_>>(&short), "at `in`: expected a map, found an array (byte 4)");
     let long = doc(&[("in", Value::Array(vec![seven.clone(), n.clone(), Value::Int32(1), Value::Int32(2), Value::Null, Value::Array(vec![])]))]);
-    assert_eq!(read::<Holder<'_>>(&long).unwrap().held, Loose { id: 7, name: "n", count: 1, level: 2, note: None });
+    assert_eq!(refusal::<Holder<'_>>(&long), "at `in`: expected a map, found an array (byte 4)");
     assert_eq!(
         refusal::<Holder<'_>>(&doc(&[("in", Value::Array(vec![seven]))])),
-        "at `in`: missing field `name` (byte 4)"
+        "at `in`: expected a map, found an array (byte 4)"
     );
     assert_eq!(
         refusal::<Holder<'_>>(&doc(&[("in", n)])),
@@ -124,11 +125,12 @@ fn under_array_a_struct_is_its_fields_in_order() {
     // What `serde` writes for the tuple of them.
     assert_eq!(bytes, bson::serialize_to_vec(&Theirs { placed: (7, "n", Point { x: 1, y: -2 }) }).unwrap());
     assert_eq!(read::<Holder<'_>>(&bytes).unwrap(), holder);
-    // And it is read from a document by name all the same.
+    // And it is read from a document by name all the same, its `at` the
+    // document a `Point` is written as.
     let named = doc(&[(
         "placed",
         Value::Document(vec![
-            ("at".into(), Value::Array(vec![Value::Int32(1), Value::Int32(-2)])),
+            ("at".into(), Value::Document(vec![("x".into(), Value::Int32(1)), ("y".into(), Value::Int32(-2))])),
             ("name".into(), Value::String("n".into())),
             ("id".into(), Value::Int32(7)),
         ]),

@@ -56,14 +56,16 @@ fn fields_absent_unknown_and_twice() {
     let back = write(&got).unwrap();
     assert_eq!(back, rmp_serde::to_vec_named(&got).unwrap());
     assert_eq!(read::<Loose<'_>>(&back).unwrap(), got);
-    // A short array leaves the rest absent; a long one is skipped.
-    assert_eq!(read::<Loose<'_>>(&[0x92, 7, 0xa1, b'n']).unwrap(), got);
+    // A struct is read from a map, an array only under `array` — before,
+    // a short array left the rest absent and a long one was skipped (the
+    // review's pb-B1).
+    assert_eq!(refusal::<Loose<'_>>(&[0x92, 7, 0xa1, b'n']), "expected a map, found an array at byte 0");
     assert_eq!(
-        read::<Loose<'_>>(&[0x96, 7, 0xa1, b'n', 1, 2, 0xc0, 0x91, 0xc3]).unwrap(),
-        Loose { id: 7, name: "n", count: 1, level: 2, note: None }
+        refusal::<Loose<'_>>(&[0x96, 7, 0xa1, b'n', 1, 2, 0xc0, 0x91, 0xc3]),
+        "expected a map, found an array at byte 0"
     );
     assert_eq!(refusal::<Loose<'_>>(&[0x81, 0xa2, b'i', b'd', 7]), "missing field `name` at byte 0");
-    assert_eq!(refusal::<Loose<'_>>(&[0x91, 7]), "missing field `name` at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x91, 7]), "expected a map, found an array at byte 0");
     assert_eq!(
         refusal::<Loose<'_>>(&[0x82, 0xa2, b'i', b'd', 7, 0xa2, b'I', b'D', 8]),
         "field `id` given twice at byte 5"
@@ -91,7 +93,7 @@ fn fields_absent_unknown_and_twice() {
         refusal::<Strict>(&[0x82, 0xa1, b'a', 1, 5, 2]),
         "unknown field `5` at byte 4"
     );
-    assert_eq!(refusal::<Strict>(&[0x92, 1, 2]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
+    assert_eq!(refusal::<Strict>(&[0x92, 1, 2]), "expected a map, found an array at byte 0");
 }
 
 #[test]
@@ -547,6 +549,51 @@ fn a_tagged_enum_from_an_array_names_its_tag() {
     for (e, tag) in [(refusal::<Internal>(&array), "t"), (refusal::<Adjacent>(&array), "t"), (refusal::<Versioned>(&array), "v")] {
         assert!(e.contains(&format!("expected a map with the tag `{tag}`, found an array")), "{e}");
     }
+}
+
+/// A struct is read from a map, an array only under `array` — before,
+/// any struct took its fields by place out of one and passed the items
+/// after them over (the review's pb-B1, pb-B4).
+#[test]
+fn a_struct_is_read_from_an_array_only_under_array() {
+    #[derive(Debug, PartialEq, ReadMsgpack)]
+    struct Pt {
+        x: u32,
+        y: u32,
+    }
+    let array = write(&vec![7u32, 8, 9]).unwrap();
+    // The parent read it as `Ok(Pt { x: 7, y: 8 })`, the 9 passed over.
+    assert_eq!(refusal::<Pt>(&array), "expected a map, found an array at byte 0");
+    // Under `array` the count is exact: a longer one is refused, where
+    // before the items after the fields were passed over.
+    #[derive(Debug, PartialEq, ReadMsgpack)]
+    #[parso(array)]
+    struct Placed {
+        x: u32,
+        y: u32,
+    }
+    assert_eq!(refusal::<Placed>(&array), "expected an array of 2 for `Placed`, found a longer one at byte 3");
+}
+
+/// A key an adjacently tagged enum's map does not take — neither its
+/// tag nor its content — is refused under `deny_unknown`; before, it
+/// was passed over and the map read as `Ok(Held::N(7))` (the review's
+/// pc-G7).
+#[test]
+fn an_unknown_key_on_an_adjacent_enum_is_refused() {
+    #[derive(Debug, PartialEq, ReadMsgpack)]
+    #[parso(tag = "t", content = "c", deny_unknown)]
+    enum Held {
+        N(u32),
+    }
+    #[derive(WriteMsgpack)]
+    struct Tagged {
+        t: &'static str,
+        c: u32,
+        x: u32,
+    }
+    let bytes = write(&Tagged { t: "N", c: 7, x: 9 }).unwrap();
+    assert!(read::<Held>(&bytes).is_err());
 }
 
 /// A field read by its place is skipped both ways (`skip`), and the places

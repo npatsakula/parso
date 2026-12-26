@@ -59,18 +59,18 @@ fn fields_absent_unknown_and_twice() {
     let back = write(&got).unwrap();
     assert_eq!(back, theirs_written(&got));
     assert_eq!(read::<Loose<'_>>(&back).unwrap(), got);
-    // By place: a short array leaves the rest absent; a long one is
-    // skipped; and so with no count.
-    assert_eq!(read::<Loose<'_>>(&[0x82, 7, 0x61, b'n']).unwrap(), got);
-    assert_eq!(read::<Loose<'_>>(&[0x9f, 7, 0x61, b'n', 0xff]).unwrap(), got);
-    let long = Loose { id: 7, name: "n", count: 1, level: 2, note: None };
-    assert_eq!(read::<Loose<'_>>(&[0x86, 7, 0x61, b'n', 1, 2, 0xf6, 0x81, 0xf5]).unwrap(), long);
-    assert_eq!(read::<Loose<'_>>(&[0x9f, 7, 0x61, b'n', 1, 2, 0xf6, 0x9f, 0xf5, 0xff, 0xff]).unwrap(), long);
+    // An array is a struct's only under `array` — before, a short one
+    // left the rest absent and a long one was skipped, with or without
+    // a count (the review's pb-B1).
+    assert_eq!(refusal::<Loose<'_>>(&[0x82, 7, 0x61, b'n']), "expected a map, found an array at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x9f, 7, 0x61, b'n', 0xff]), "expected a map, found an array at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x86, 7, 0x61, b'n', 1, 2, 0xf6, 0x81, 0xf5]), "expected a map, found an array at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x9f, 7, 0x61, b'n', 1, 2, 0xf6, 0x9f, 0xf5, 0xff, 0xff]), "expected a map, found an array at byte 0");
     // A tag before the record or a field's value is passed over.
     assert_eq!(read::<Loose<'_>>(&[0xc1, 0xa2, 0x62, b'i', b'd', 0xc2, 7, 0x64, b'n', b'a', b'm', b'e', 0x61, b'n']).unwrap(), got);
     assert_eq!(refusal::<Loose<'_>>(&[0xa1, 0x62, b'i', b'd', 7]), "missing field `name` at byte 0");
     assert_eq!(refusal::<Loose<'_>>(&[0xbf, 0x62, b'i', b'd', 7, 0xff]), "missing field `name` at byte 0");
-    assert_eq!(refusal::<Loose<'_>>(&[0x81, 7]), "missing field `name` at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x81, 7]), "expected a map, found an array at byte 0");
     assert_eq!(
         refusal::<Loose<'_>>(&[0xa2, 0x62, b'i', b'd', 7, 0x62, b'I', b'D', 8]),
         "field `id` given twice at byte 5"
@@ -92,7 +92,6 @@ fn fields_absent_unknown_and_twice() {
         a: u8,
     }
     assert_eq!(read::<Strict>(&[0xa1, 0x61, b'a', 1]).unwrap(), Strict { a: 1 });
-    assert_eq!(read::<Strict>(&[0x9f, 1, 0xff]).unwrap(), Strict { a: 1 });
     assert_eq!(
         refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 0x61, b'b', 2]),
         "unknown field `b`, perhaps `a` at byte 4"
@@ -101,8 +100,9 @@ fn fields_absent_unknown_and_twice() {
         refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 5, 2]),
         "unknown field `5` at byte 4"
     );
-    assert_eq!(refusal::<Strict>(&[0x82, 1, 2]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
-    assert_eq!(refusal::<Strict>(&[0x9f, 1, 2, 0xff]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
+    assert_eq!(refusal::<Strict>(&[0x9f, 1, 0xff]), "expected a map, found an array at byte 0");
+    assert_eq!(refusal::<Strict>(&[0x82, 1, 2]), "expected a map, found an array at byte 0");
+    assert_eq!(refusal::<Strict>(&[0x9f, 1, 2, 0xff]), "expected a map, found an array at byte 0");
 }
 
 #[test]
@@ -119,8 +119,9 @@ fn under_array_a_struct_is_its_fields_in_order() {
     // What `serde` writes for the tuple of them.
     assert_eq!(bytes, theirs_written(&(7u32, "n", Point { x: 1, y: -2 })));
     assert_eq!(read::<Placed<'_>>(&bytes).unwrap(), placed);
-    // And it is read from a map by name all the same.
-    assert_eq!(read::<Placed<'_>>(b"\xa3\x62at\x82\x01\x21\x64name\x61n\x62id\x07").unwrap(), placed);
+    // And it is read from a map by name all the same, its `at` the map
+    // a `Point` is written as.
+    assert_eq!(read::<Placed<'_>>(b"\xa3\x62at\xa2\x61x\x01\x61y\x21\x64name\x61n\x62id\x07").unwrap(), placed);
 }
 
 #[test]
