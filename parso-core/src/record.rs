@@ -153,49 +153,69 @@ pub fn named(mut e: SyntaxError, name: &str) -> SyntaxError {
 /// Takes a literal, exactly.
 #[inline(always)]
 pub fn literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Result<(), SyntaxError> {
-    if input[*at..].starts_with(literal) {
-        *at += literal.len();
-        return Ok(());
+    match try_literal(input, at, literal) {
+        Some(()) => Ok(()),
+        None => Err(refused(input, *at, &format!("`{}`", String::from_utf8_lossy(literal).escape_debug()))),
     }
-    Err(refused(input, *at, &format!("`{}`", String::from_utf8_lossy(literal).escape_debug())))
+}
+
+/// [`literal`], where one that isn't there is nothing to say: a variant
+/// of an enum that is being tried. The `try_` of each reader here is
+/// that reader with no error built.
+#[inline(always)]
+pub fn try_literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Option<()> {
+    input[*at..].starts_with(literal).then(|| *at += literal.len())
 }
 
 /// Takes one or more spaces or tabs.
 #[inline(always)]
 pub fn space(input: &[u8], at: &mut usize) -> Result<(), SyntaxError> {
+    match try_space(input, at) {
+        Some(()) => Ok(()),
+        None => Err(refused(input, *at, "a space")),
+    }
+}
+
+/// [`space`] with no error built.
+#[inline(always)]
+pub fn try_space(input: &[u8], at: &mut usize) -> Option<()> {
     let from = *at;
     while input.get(*at).is_some_and(|&b| b == b' ' || b == b'\t') {
         *at += 1;
     }
-    if *at == from {
-        return Err(refused(input, from, "a space"));
-    }
-    Ok(())
+    (*at > from).then_some(())
 }
 
 /// The bytes up to `stop` on this line, which is taken too: a field
 /// that the literal after it ends.
 #[inline(always)]
 pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result<&'i [u8], SyntaxError> {
+    match try_until(input, at, stop) {
+        Some(bytes) => Ok(bytes),
+        None => Err(refused(
+            input,
+            *at + line_len(&input[*at..]),
+            &format!("`{}`", String::from_utf8_lossy(stop).escape_debug()),
+        )),
+    }
+}
+
+/// [`until`] with no error built.
+#[inline(always)]
+pub fn try_until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Option<&'i [u8]> {
     let from = *at;
     let first = stop[0];
     let mut i = from;
     loop {
-        match input[i..].iter().position(|&b| b == first || b == b'\n') {
-            Some(found) if input[i + found] == first => {
-                if input[i + found..].starts_with(stop) {
-                    *at = i + found + stop.len();
-                    return Ok(&input[from..i + found]);
-                }
-                i += found + 1;
-            }
-            _ => {
-                return Err(refused(input, input.len().min(from + line_len(&input[from..])), &format!(
-                    "`{}`",
-                    String::from_utf8_lossy(stop).escape_debug()
-                )));
-            }
+        let found = input[i..].iter().position(|&b| b == first || b == b'\n')?;
+        if input[i + found] != first {
+            return None;
         }
+        if input[i + found..].starts_with(stop) {
+            *at = i + found + stop.len();
+            return Some(&input[from..i + found]);
+        }
+        i += found + 1;
     }
 }
 
@@ -203,13 +223,22 @@ pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result
 /// space ends. The space is not taken.
 #[inline(always)]
 pub fn word<'i>(input: &'i [u8], at: &mut usize, name: &str) -> Result<&'i [u8], SyntaxError> {
+    match try_word(input, at) {
+        Some(bytes) => Ok(bytes),
+        None => Err(named(refused(input, *at, "a word"), name)),
+    }
+}
+
+/// [`word`] with no error built.
+#[inline(always)]
+pub fn try_word<'i>(input: &'i [u8], at: &mut usize) -> Option<&'i [u8]> {
     let from = *at;
     let len = input[from..].iter().position(|&b| b == b' ' || b == b'\t' || b == b'\n').unwrap_or(input.len() - from);
     if len == 0 {
-        return Err(named(refused(input, from, "a word"), name));
+        return None;
     }
     *at = from + len;
-    Ok(&input[from..from + len])
+    Some(&input[from..from + len])
 }
 
 fn line_len(line: &[u8]) -> usize {
@@ -238,6 +267,12 @@ pub fn text<'i>(bytes: &'i [u8], offset: usize, name: &str) -> Result<&'i str, S
     }
 }
 
+/// [`text`] with no error built.
+#[inline(always)]
+pub fn try_text(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok()
+}
+
 #[cold]
 fn not_text(offset: usize, name: &str) -> SyntaxError {
     SyntaxError { offset, message: format!("bytes that are not UTF-8 in `{name}`") }
@@ -258,6 +293,37 @@ pub fn with<'i, T, E: std::fmt::Display>(
         Ok(value) => Ok(value),
         Err(e) => Err(SyntaxError { offset, message: format!("{e} in `{name}`") }),
     }
+}
+
+/// [`with`] where what the function refuses is nothing to say.
+#[inline(always)]
+pub fn try_with<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i str) -> Result<T, E>) -> Option<T> {
+    with(try_text(bytes)?).ok()
+}
+
+/// [`field`] with no error built where the field begins with a byte no
+/// `T` does, which is how a variant that isn't there is mostly found out.
+#[inline(always)]
+pub fn try_field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize) -> Option<T> {
+    match input.get(*at) {
+        Some(&first) if T::FIRST.contains(first) => T::scan(input, at).ok(),
+        _ => None,
+    }
+}
+
+/// [`or_none`] with no error built.
+#[inline(always)]
+pub fn try_or_none<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, none: &'static [u8]) -> Option<Option<T>> {
+    match try_literal(input, at, none) {
+        Some(()) => Some(None),
+        None => try_field(input, at).map(Some),
+    }
+}
+
+/// Whether a record can end at `at`: the end of the input or of a line.
+#[inline(always)]
+pub fn at_end(input: &[u8], at: usize) -> bool {
+    matches!(&input[at..], [] | [b'\n', ..] | [b'\r', b'\n', ..])
 }
 
 /// A field that is `T` or the literal `none`: `-` for a size not known.

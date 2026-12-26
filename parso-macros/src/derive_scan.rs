@@ -26,14 +26,36 @@
 //! - `Option<T>` under `#[scan(none = "-")]` is `None` where that
 //!   literal stands.
 //!
-//! What is emitted is calls to `parso_core::record` and, for every
-//! field that ends itself, an assertion checked where the type is
-//! compiled that what follows it is no more of it. Nothing here decides
-//! what a type's bytes are: `FIRST` and `CONTINUE` are asked of the type.
+//! An enum has a pattern a variant, a tuple variant's fields being
+//! `{0}`, `{1}`:
+//!
+//! ```ignore
+//! #[derive(Scan, Print)]
+//! enum Line<'a> {
+//!     #[scan("{time} {level} {message}")]
+//!     Entry { time: &'a str, level: Level, message: &'a str },
+//!     #[scan("--- restart {0} ---")]
+//!     Restart(u32),
+//!     #[scan(other)]
+//!     Other(&'a str),
+//! }
+//! ```
+//!
+//! No two variants may read the same line, and `told_apart` is the
+//! proof of it, from the patterns, asking the types only for their
+//! `FIRST`. `#[scan(other)]` is the variant for what is none of the
+//! rest; `#[scan(ordered)]` on the enum gives the proof up and has the
+//! variants tried in the order written.
+//!
+//! What is emitted is calls to `parso_core::record` and assertions,
+//! checked where the type is compiled: that what follows a field that
+//! ends itself is no more of it, and whatever `told_apart` rests on.
+//! Nothing here decides what a type's bytes are: `FIRST` and `CONTINUE`
+//! are asked of the type.
 
 use crate::derive_model::trait_lifetime;
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, Ident, LitByteStr, LitStr, Type};
 
@@ -121,7 +143,10 @@ impl Kind {
 }
 
 struct Field {
-    ident: Ident,
+    /// What it is bound to where it is read and written: its own name,
+    /// or `__0` for the first of a tuple.
+    bind: Ident,
+    /// What the pattern and an error call it.
     name: String,
     /// The field's type as written.
     ty: Type,
@@ -154,8 +179,11 @@ fn kind_of(ty: &Type) -> Kind {
     }
 }
 
-fn field(f: &syn::Field) -> syn::Result<Field> {
-    let ident = f.ident.clone().expect("a named field");
+fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
+    let (bind, name) = match &f.ident {
+        Some(ident) => (ident.clone(), ident.to_string().trim_start_matches("r#").to_string()),
+        None => (format_ident!("__{}", place), place.to_string()),
+    };
     let (mut none, mut with) = (None, None);
     for attr in f.attrs.iter().filter(|a| a.path().is_ident("scan")) {
         attr.parse_nested_meta(|meta| {
@@ -174,12 +202,12 @@ fn field(f: &syn::Field) -> syn::Result<Field> {
     let value = match (&none, option_inner(&f.ty)) {
         (Some(_), Some(inner)) => inner.clone(),
         (Some(_), None) => {
-            return Err(syn::Error::new(f.ty.span(), format!("`none` is for an `Option`: `{ident}` is always there")));
+            return Err(syn::Error::new(f.ty.span(), format!("`none` is for an `Option`: `{name}` is always there")));
         }
         (None, Some(_)) if with.is_none() => {
             return Err(syn::Error::new(
                 f.ty.span(),
-                format!("what stands where `{ident}` is `None`? Say it: `#[scan(none = \"-\")]`"),
+                format!("what stands where `{name}` is `None`? Say it: `#[scan(none = \"-\")]`"),
             ));
         }
         (None, _) => f.ty.clone(),
@@ -191,18 +219,63 @@ fn field(f: &syn::Field) -> syn::Result<Field> {
     // Text of no bytes is a thing to find; a value that ends itself is never of none.
     let none = match none {
         Some((none, at)) if none.is_empty() && !kind.ended() => {
-            return Err(syn::Error::new(at, format!("a `none` of no bytes: nothing would stand where `{ident}` is `None`")));
+            return Err(syn::Error::new(at, format!("a `none` of no bytes: nothing would stand where `{name}` is `None`")));
         }
         none => none.map(|(none, _)| none),
     };
-    Ok(Field { name: ident.to_string().trim_start_matches("r#").to_string(), ident, ty: f.ty.clone(), value, kind, none })
+    Ok(Field { bind, name, ty: f.ty.clone(), value, kind, none })
 }
 
-/// A record read off a type: its pattern's pieces, and the fields they name.
+/// What `#[scan(…)]` says on a type or a variant.
+#[derive(Default)]
+struct Said {
+    pattern: Option<LitStr>,
+    what: Option<String>,
+    ordered: bool,
+    other: bool,
+}
+
+fn said(attrs: &[syn::Attribute]) -> syn::Result<Said> {
+    let mut said = Said::default();
+    for attr in attrs.iter().filter(|a| a.path().is_ident("scan")) {
+        attr.parse_args_with(|input: syn::parse::ParseStream<'_>| {
+            while !input.is_empty() {
+                if input.peek(LitStr) {
+                    said.pattern = Some(input.parse()?);
+                } else {
+                    let key: Ident = input.parse()?;
+                    if key == "what" {
+                        input.parse::<syn::Token![=]>()?;
+                        said.what = Some(input.parse::<LitStr>()?.value());
+                    } else if key == "ordered" {
+                        said.ordered = true;
+                    } else if key == "other" {
+                        said.other = true;
+                    } else {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "`#[scan(…)]` here is a pattern, `what = \"…\"`, `ordered` on an enum or `other` on a variant",
+                        ));
+                    }
+                }
+                if input.parse::<Option<syn::Token![,]>>()?.is_none() {
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(said)
+}
+
+/// A record read off a struct or a variant: its pattern's pieces, and
+/// the fields they name.
 struct Record {
     segs: Vec<Seg>,
     fields: Vec<Field>,
-    what: String,
+    /// The value as it is made and as it is taken apart: `Name { a, b }`,
+    /// `Name::Variant(__0)`.
+    made: TokenStream2,
 }
 
 impl Record {
@@ -211,49 +284,22 @@ impl Record {
     }
 }
 
-fn record(input: &DeriveInput) -> syn::Result<Record> {
-    let fields = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(named) => named.named.iter().map(field).collect::<syn::Result<Vec<_>>>()?,
-            Fields::Unit => Vec::new(),
-            Fields::Unnamed(_) => {
-                return Err(syn::Error::new(s.fields.span(), "a record's fields are named, as its pattern names them"));
-            }
-        },
-        Data::Enum(_) => return Err(syn::Error::new(input.ident.span(), "an enum is not derived yet: a record is a struct")),
-        Data::Union(_) => return Err(syn::Error::new(input.ident.span(), "a record is a struct")),
+/// The record of `path`, a struct or a variant, with `fields` and the
+/// pattern `pattern`; `owner` is what an error calls it.
+fn record(path: TokenStream2, owner: &Ident, fields: &Fields, pattern: &LitStr) -> syn::Result<Record> {
+    let read = fields.iter().enumerate().map(|(place, f)| field(place, f)).collect::<syn::Result<Vec<_>>>()?;
+    let binds = read.iter().map(|f| &f.bind);
+    let made = match fields {
+        Fields::Named(_) => quote! { #path { #(#binds),* } },
+        Fields::Unnamed(_) => quote! { #path ( #(#binds),* ) },
+        Fields::Unit => path,
     };
-    if let Some(param) = input.generics.type_params().next() {
-        return Err(syn::Error::new(param.span(), "a record of a type parameter is not derived yet"));
-    }
-    if input.generics.lifetimes().count() > 1 {
-        return Err(syn::Error::new(input.generics.span(), "a record borrows from one input: one lifetime"));
-    }
-    let Some(attr) = input.attrs.iter().find(|a| a.path().is_ident("scan")) else {
-        return Err(syn::Error::new(
-            input.ident.span(),
-            "a record needs its pattern: `#[scan(\"{field} literal {field}\")]` on the type",
-        ));
-    };
-    let (pattern, what) = attr.parse_args_with(|input: syn::parse::ParseStream<'_>| {
-        let pattern: LitStr = input.parse()?;
-        let mut what = None;
-        while input.parse::<Option<syn::Token![,]>>()?.is_some() && !input.is_empty() {
-            let key: Ident = input.parse()?;
-            if key != "what" {
-                return Err(syn::Error::new(key.span(), "after the pattern: `what = \"an access record\"`"));
-            }
-            input.parse::<syn::Token![=]>()?;
-            what = Some(input.parse::<LitStr>()?.value());
-        }
-        Ok((pattern, what))
-    })?;
     let at = pattern.span();
     let segs = segments(&pattern.value()).map_err(|e| syn::Error::new(at, e))?;
     for (i, seg) in segs.iter().enumerate() {
         let Seg::Field(name) = seg else { continue };
-        let Some(field) = fields.iter().find(|f| f.name == *name) else {
-            return Err(syn::Error::new(at, format!("`{{{name}}}` is no field of `{}`", input.ident)));
+        let Some(field) = read.iter().find(|f| f.name == *name) else {
+            return Err(syn::Error::new(at, format!("`{{{name}}}` is no field of `{owner}`")));
         };
         if segs[..i].contains(seg) {
             return Err(syn::Error::new(at, format!("`{{{name}}}` is in the pattern twice")));
@@ -268,10 +314,10 @@ fn record(input: &DeriveInput) -> syn::Result<Record> {
             ));
         }
     }
-    if let Some(left) = fields.iter().find(|f| !segs.contains(&Seg::Field(f.name.clone()))) {
-        return Err(syn::Error::new(left.ident.span(), format!("`{}` is not in the pattern: `{{{0}}}`", left.name)));
+    if let Some(left) = read.iter().find(|f| !segs.contains(&Seg::Field(f.name.clone()))) {
+        return Err(syn::Error::new(left.ty.span(), format!("`{}` is not in the pattern: `{{{0}}}`", left.name)));
     }
-    Ok(Record { segs, fields, what: what.unwrap_or_else(|| format!("`{}`", input.ident)) })
+    Ok(Record { segs, fields: read, made })
 }
 
 /// A type with every lifetime in it `'static`, for an assertion outside
@@ -311,16 +357,16 @@ fn shown(lit: &[u8]) -> String {
     format!("`{}`", String::from_utf8_lossy(lit).escape_debug())
 }
 
-/// The set a piece begins with, and what an assertion calls the piece.
-/// `inside` is whether this is said in the `impl`, where the type's
-/// lifetime has its name.
-fn begins(record: &Record, seg: &Seg, rt: &TokenStream2, inside: bool) -> (TokenStream2, String) {
+/// The set a piece begins with, from `from` bytes into it if it is a
+/// literal, and what an assertion calls the piece. `inside` is whether
+/// this is said in the `impl`, where the type's lifetime has its name.
+fn begins(record: &Record, seg: &Seg, from: usize, rt: &TokenStream2, inside: bool) -> (TokenStream2, String) {
     let r = quote! { #rt::record };
     match seg {
         Seg::Space => (quote! { #r::SPACE }, "a space".to_string()),
         Seg::Lit(lit) => {
-            let lit_bytes = bytes(lit);
-            (quote! { #r::first_of(#lit_bytes) }, shown(lit))
+            let first = lit[from];
+            (quote! { #rt::lex::ByteSet::single(#first) }, shown(lit))
         }
         Seg::Field(name) => {
             let field = record.field(name);
@@ -328,7 +374,12 @@ fn begins(record: &Record, seg: &Seg, rt: &TokenStream2, inside: bool) -> (Token
             if field.kind.ended() {
                 return (quote! { #rt::lex::ByteSet::full() }, said);
             }
-            let ty = if inside { let v = &field.value; quote! { #v } } else { anywhere(&field.value) };
+            let ty = if inside {
+                let value = &field.value;
+                quote! { #value }
+            } else {
+                anywhere(&field.value)
+            };
             let first = quote! { <#ty as #r::Scan>::FIRST };
             match &field.none {
                 Some(none) => {
@@ -341,9 +392,26 @@ fn begins(record: &Record, seg: &Seg, rt: &TokenStream2, inside: bool) -> (Token
     }
 }
 
-/// The assertions: each field that ends itself against what follows
-/// it, a space against a field that could begin with one, and a `none`
-/// against the value it stands in for.
+/// The bytes that could make a complete record longer: its last piece's.
+fn continues(record: &Record, rt: &TokenStream2) -> TokenStream2 {
+    let r = quote! { #rt::record };
+    match record.segs.last().expect("a pattern has a piece") {
+        Seg::Lit(_) => quote! { #rt::lex::ByteSet::empty() },
+        Seg::Space => quote! { #r::SPACE },
+        Seg::Field(name) => {
+            let field = record.field(name);
+            let value = &field.value;
+            match field.kind.ended() {
+                true => quote! { #rt::lex::ByteSet::full() },
+                false => quote! { <#value as #r::Scan>::CONTINUE },
+            }
+        }
+    }
+}
+
+/// The assertions of one record: each field that ends itself against
+/// what follows it, a space against a field that could begin with one,
+/// and a `none` against the value it stands in for.
 fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
     let r = quote! { #rt::record };
     let mut out = TokenStream2::new();
@@ -368,7 +436,7 @@ fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
                     });
                 }
                 if let Some(next) = next {
-                    let (first, said) = begins(record, next, rt, false);
+                    let (first, said) = begins(record, next, 0, rt, false);
                     let message = format!(
                         "`{name}` can run into what follows it, {said}: put between them a literal no `{name}` goes on with"
                     );
@@ -395,48 +463,72 @@ fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
     out
 }
 
-/// The body of `scan`: the pieces in order, each a call.
-fn reads(record: &Record, rt: &TokenStream2) -> TokenStream2 {
+/// How a record is read: with an error for what is wrong, or as a
+/// variant being tried, where what is wrong is only that it is another.
+#[derive(Clone, Copy, PartialEq)]
+enum Reading {
+    Saying,
+    Trying,
+}
+
+/// The pieces in order, each a call, the fields left bound. Under
+/// `Saying` a piece that isn't there returns its error by `?`; under
+/// `Trying` it is `None` by `?`.
+fn reads(record: &Record, rt: &TokenStream2, reading: Reading) -> TokenStream2 {
     let r = quote! { #rt::record };
+    let saying = reading == Reading::Saying;
     let mut out = TokenStream2::new();
     // The literal after a field it ended is taken with the field.
     let mut taken = false;
     for (i, seg) in record.segs.iter().enumerate() {
         match seg {
-            Seg::Space => out.extend(quote! { #r::space(input, &mut p)?; }),
+            Seg::Space if saying => out.extend(quote! { #r::space(input, &mut p)?; }),
+            Seg::Space => out.extend(quote! { #r::try_space(input, &mut p)?; }),
             Seg::Lit(_) if std::mem::take(&mut taken) => {}
             Seg::Lit(lit) => {
                 let lit = bytes(lit);
-                out.extend(quote! { #r::literal(input, &mut p, #lit)?; });
+                out.extend(match saying {
+                    true => quote! { #r::literal(input, &mut p, #lit)?; },
+                    false => quote! { #r::try_literal(input, &mut p, #lit)?; },
+                });
             }
             Seg::Field(name) => {
                 let field = record.field(name);
-                let (ident, ty, value) = (&field.ident, &field.ty, &field.value);
+                let (bind, ty, value) = (&field.bind, &field.ty, &field.value);
                 if !field.kind.ended() {
-                    out.extend(match &field.none {
-                        Some(none) => {
-                            let none = bytes(none);
-                            quote! { let #ident: #ty = #r::or_none::<#value>(input, &mut p, #none, #name)?; }
-                        }
-                        None => quote! { let #ident: #ty = #r::field::<#value>(input, &mut p, #name)?; },
+                    let none = field.none.as_deref().map(bytes);
+                    out.extend(match (none, saying) {
+                        (Some(none), true) => quote! { let #bind: #ty = #r::or_none::<#value>(input, &mut p, #none, #name)?; },
+                        (Some(none), false) => quote! { let #bind: #ty = #r::try_or_none::<#value>(input, &mut p, #none)?; },
+                        (None, true) => quote! { let #bind: #ty = #r::field::<#value>(input, &mut p, #name)?; },
+                        (None, false) => quote! { let #bind: #ty = #r::try_field::<#value>(input, &mut p)?; },
                     });
                     continue;
                 }
-                let found = match record.segs.get(i + 1) {
-                    Some(Seg::Space) => quote! { #r::word(input, &mut p, #name)? },
-                    Some(Seg::Lit(stop)) => {
+                let found = match (record.segs.get(i + 1), saying) {
+                    (Some(Seg::Space), true) => quote! { #r::word(input, &mut p, #name)? },
+                    (Some(Seg::Space), false) => quote! { #r::try_word(input, &mut p)? },
+                    (Some(Seg::Lit(stop)), _) => {
                         taken = true;
                         let stop = bytes(stop);
-                        quote! { #r::until(input, &mut p, #stop)? }
+                        match saying {
+                            true => quote! { #r::until(input, &mut p, #stop)? },
+                            false => quote! { #r::try_until(input, &mut p, #stop)? },
+                        }
                     }
-                    None => quote! { #r::rest(input, &mut p) },
-                    Some(Seg::Field(_)) => unreachable!("refused where the record is read off the type"),
+                    (None, _) => quote! { #r::rest(input, &mut p) },
+                    (Some(Seg::Field(_)), _) => unreachable!("refused where the record is read off the type"),
+                };
+                let text = match saying {
+                    true => quote! { #r::text(__bytes, __from, #name)? },
+                    false => quote! { #r::try_text(__bytes)? },
                 };
                 let made = match &field.kind {
                     Kind::Bytes => quote! { __bytes },
-                    Kind::Str => quote! { #r::text(__bytes, __from, #name)? },
-                    Kind::Owned => quote! { ::std::string::String::from(#r::text(__bytes, __from, #name)?) },
-                    Kind::With(path) => quote_spanned! {path.span()=> #r::with(__bytes, __from, #name, #path)? },
+                    Kind::Str => text,
+                    Kind::Owned => quote! { ::std::string::String::from(#text) },
+                    Kind::With(path) if saying => quote_spanned! {path.span()=> #r::with(__bytes, __from, #name, #path)? },
+                    Kind::With(path) => quote_spanned! {path.span()=> #r::try_with(__bytes, #path)? },
                     Kind::Scan => unreachable!("a field that ends itself"),
                 };
                 let made = match &field.none {
@@ -449,7 +541,8 @@ fn reads(record: &Record, rt: &TokenStream2) -> TokenStream2 {
                     None => made,
                 };
                 out.extend(quote! {
-                    let #ident: #ty = {
+                    let #bind: #ty = {
+                        #[allow(unused_variables)]
                         let __from = p;
                         let __bytes: &[u8] = #found;
                         #made
@@ -461,6 +554,127 @@ fn reads(record: &Record, rt: &TokenStream2) -> TokenStream2 {
     out
 }
 
+/// A record written: its pieces in order, the fields bound by reference.
+fn writes(record: &Record, rt: &TokenStream2) -> TokenStream2 {
+    let r = quote! { #rt::record };
+    record
+        .segs
+        .iter()
+        .map(|seg| match seg {
+            Seg::Space => quote! { out.push(b' '); },
+            Seg::Lit(lit) => {
+                let lit = bytes(lit);
+                quote! { out.extend_from_slice(#lit); }
+            }
+            Seg::Field(field) => {
+                let field = record.field(field);
+                let bind = &field.bind;
+                match &field.none {
+                    Some(none) => {
+                        let none = bytes(none);
+                        quote_spanned! {field.ty.span()=>
+                            match #bind {
+                                ::core::option::Option::Some(value) => #r::Print::print(value, out),
+                                ::core::option::Option::None => out.extend_from_slice(#none),
+                            }
+                        }
+                    }
+                    None => quote_spanned! {field.ty.span()=> #r::Print::print(#bind, out); },
+                }
+            }
+        })
+        .collect()
+}
+
+/// How two variants stand to each other, by their patterns.
+enum Told {
+    /// No line is both.
+    Apart,
+    /// No line is both if the two sets share no byte: what the types
+    /// say, asserted where they are known.
+    ApartIf(TokenStream2, TokenStream2, String),
+    /// All of one is the beginning of the other, which goes on with
+    /// the set: the longer is tried first, and the shorter could be
+    /// made longer by those bytes. `true` if the first given is the
+    /// shorter.
+    Prefix(bool, TokenStream2),
+    /// The same pattern.
+    Same,
+    /// Not shown apart: why.
+    Unknown(String),
+}
+
+/// Whether a line can be both `a` and `b`, walking the two patterns
+/// from their starts for as long as they must read the same bytes.
+fn told_apart(a: &Record, b: &Record, rt: &TokenStream2) -> Told {
+    // Where each is: a piece, and how far into it if it is a literal.
+    let (mut i, mut j, mut ai, mut bj) = (0, 0, 0, 0);
+    loop {
+        match (a.segs.get(i), b.segs.get(j)) {
+            (None, None) => return Told::Same,
+            (None, Some(more)) => return Told::Prefix(true, begins(b, more, bj, rt, true).0),
+            (Some(more), None) => return Told::Prefix(false, begins(a, more, ai, rt, true).0),
+            (Some(Seg::Lit(x)), Some(Seg::Lit(y))) => {
+                let n = (x.len() - ai).min(y.len() - bj);
+                if x[ai..ai + n] != y[bj..bj + n] {
+                    return Told::Apart;
+                }
+                (ai, bj) = (ai + n, bj + n);
+                if ai == x.len() {
+                    (i, ai) = (i + 1, 0);
+                }
+                if bj == y.len() {
+                    (j, bj) = (j + 1, 0);
+                }
+            }
+            (Some(Seg::Space), Some(Seg::Space)) => (i, j) = (i + 1, j + 1),
+            // A literal has no space in it.
+            (Some(Seg::Space), Some(Seg::Lit(_))) | (Some(Seg::Lit(_)), Some(Seg::Space)) => return Told::Apart,
+            (Some(x), Some(y)) => {
+                let field_of = |record: &Record, seg: &Seg| match seg {
+                    Seg::Field(name) => record.fields.iter().position(|f| f.name == *name),
+                    _ => None,
+                };
+                let (fa, fb) = (field_of(a, x).map(|f| &a.fields[f]), field_of(b, y).map(|f| &b.fields[f]));
+                if let (Some(fa), Some(fb)) = (fa, fb) {
+                    let same_type = {
+                        let (ta, tb) = (&fa.value, &fb.value);
+                        quote!(#ta).to_string() == quote!(#tb).to_string()
+                    };
+                    // Two fields that must read the same bytes: one type that ends itself,
+                    // or text ended by the same thing.
+                    let alike = fa.none == fb.none
+                        && match (fa.kind.ended(), fb.kind.ended()) {
+                            (false, false) => same_type,
+                            (true, true) => a.segs.get(i + 1) == b.segs.get(j + 1),
+                            _ => false,
+                        };
+                    if alike {
+                        (i, j) = (i + 1, j + 1);
+                        continue;
+                    }
+                }
+                // A word of text where the other has a literal and then a space
+                // too: where both read, the word is the literal.
+                let word = |f: Option<&Field>, after: Option<&Seg>| f.is_some_and(|f| f.kind.ended()) && after == Some(&Seg::Space);
+                if word(fa, a.segs.get(i + 1)) && matches!(y, Seg::Lit(_)) && b.segs.get(j + 1) == Some(&Seg::Space) {
+                    (i, j, bj) = (i + 1, j + 1, 0);
+                    continue;
+                }
+                if word(fb, b.segs.get(j + 1)) && matches!(x, Seg::Lit(_)) && a.segs.get(i + 1) == Some(&Seg::Space) {
+                    (i, j, ai) = (i + 1, j + 1, 0);
+                    continue;
+                }
+                if let Some(text) = [fa, fb].into_iter().flatten().find(|f| f.kind.ended()) {
+                    return Told::Unknown(format!("`{}` is text, and text can be anything", text.name));
+                }
+                let ((first_a, said_a), (first_b, said_b)) = (begins(a, x, ai, rt, false), begins(b, y, bj, rt, false));
+                return Told::ApartIf(first_a, first_b, format!("{said_a} of the one can begin as {said_b} of the other does"));
+            }
+        }
+    }
+}
+
 /// The `impl` header's parts: the trait's lifetime, the generics that
 /// declare it, and the type as it is named.
 fn header(input: &DeriveInput) -> (syn::Lifetime, TokenStream2, TokenStream2) {
@@ -469,83 +683,289 @@ fn header(input: &DeriveInput) -> (syn::Lifetime, TokenStream2, TokenStream2) {
     (life.clone(), quote! { <#life> }, quote! { #name #ty_generics })
 }
 
-fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
-    let record = record(input)?;
+/// A struct's one record, or an enum's, a variant each, in the order
+/// written, with what was said on the type.
+struct Model {
+    records: Vec<Record>,
+    /// The variants' names, for an enum.
+    variants: Option<Vec<Ident>>,
+    /// Which record is `#[scan(other)]`.
+    other: Option<usize>,
+    ordered: bool,
+    what: Option<String>,
+}
+
+fn model(input: &DeriveInput) -> syn::Result<Model> {
+    if let Some(param) = input.generics.type_params().next() {
+        return Err(syn::Error::new(param.span(), "a record of a type parameter is not derived yet"));
+    }
+    if input.generics.lifetimes().count() > 1 {
+        return Err(syn::Error::new(input.generics.span(), "a record borrows from one input: one lifetime"));
+    }
+    let name = &input.ident;
+    let on_type = said(&input.attrs)?;
+    if on_type.other {
+        return Err(syn::Error::new(name.span(), "`other` is a variant's: the one for a line that is none of the rest"));
+    }
+    match &input.data {
+        Data::Struct(s) => {
+            let Some(pattern) = &on_type.pattern else {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "a record needs its pattern: `#[scan(\"{field} literal {field}\")]` on the type",
+                ));
+            };
+            if on_type.ordered {
+                return Err(syn::Error::new(name.span(), "`ordered` is an enum's: a struct is one pattern"));
+            }
+            let record = record(quote! { #name }, name, &s.fields, pattern)?;
+            Ok(Model { records: vec![record], variants: None, other: None, ordered: false, what: on_type.what })
+        }
+        Data::Enum(e) => {
+            if let Some(pattern) = &on_type.pattern {
+                return Err(syn::Error::new(pattern.span(), "an enum's patterns are its variants': `#[scan(\"…\")]` on each"));
+            }
+            if e.variants.is_empty() {
+                return Err(syn::Error::new(name.span(), "an enum of no variants reads nothing"));
+            }
+            let (mut records, mut other) = (Vec::new(), None);
+            for (place, variant) in e.variants.iter().enumerate() {
+                let on = said(&variant.attrs)?;
+                let v = &variant.ident;
+                let pattern = match (on.other, on.pattern) {
+                    (true, None) if variant.fields.len() == 1 && matches!(variant.fields, Fields::Unnamed(_)) => {
+                        if other.replace(place).is_some() {
+                            return Err(syn::Error::new(v.span(), "one variant is `other`: a line is none of the rest once"));
+                        }
+                        LitStr::new("{0}", v.span())
+                    }
+                    (true, _) => {
+                        return Err(syn::Error::new(
+                            v.span(),
+                            format!("`other` is the whole line, in a variant of one field and no pattern: `{v}(&str)`"),
+                        ));
+                    }
+                    (false, Some(pattern)) => pattern,
+                    (false, None) => {
+                        return Err(syn::Error::new(
+                            v.span(),
+                            format!("`{v}` needs its pattern, `#[scan(\"…\")]`, or to be `#[scan(other)]`"),
+                        ));
+                    }
+                };
+                let record = record(quote! { #name::#v }, v, &variant.fields, &pattern)?;
+                if on.other && !record.fields[0].kind.ended() {
+                    return Err(syn::Error::new(
+                        record.fields[0].ty.span(),
+                        format!("`{v}` holds the line as text: a `&str`, or what `#[scan(with = path)]` makes of it"),
+                    ));
+                }
+                records.push(record);
+            }
+            let variants = Some(e.variants.iter().map(|v| v.ident.clone()).collect());
+            Ok(Model { records, variants, other, ordered: on_type.ordered, what: on_type.what })
+        }
+        Data::Union(_) => Err(syn::Error::new(name.span(), "a record is a struct, or an enum of them")),
+    }
+}
+
+/// What the variants' patterns say of each other: the assertions the
+/// proof rests on, the order to try them in, and the bytes a shorter
+/// one could be made a longer one by.
+struct Choice {
+    asserts: TokenStream2,
+    order: Vec<usize>,
+    goes_on: Vec<TokenStream2>,
+}
+
+fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2) -> syn::Result<Choice> {
     let r = quote! { #rt::record };
-    let (life, generics, ty) = header(input);
-    let (first, _) = begins(&record, &record.segs[0], rt, true);
-    let last = match record.segs.last().expect("a pattern has a piece") {
-        Seg::Lit(_) => quote! { #rt::lex::ByteSet::empty() },
-        Seg::Space => quote! { #r::SPACE },
-        Seg::Field(name) => {
-            let field = record.field(name);
-            let value = &field.value;
-            match field.kind.ended() {
-                true => quote! { #rt::lex::ByteSet::full() },
-                false => quote! { <#value as #r::Scan>::CONTINUE },
+    let tried: Vec<usize> = (0..model.records.len()).filter(|&v| model.other != Some(v)).collect();
+    let mut choice = Choice { asserts: TokenStream2::new(), order: tried.clone(), goes_on: Vec::new() };
+    if model.ordered {
+        return Ok(choice);
+    }
+    let hint = "put the one to try first first and say `#[scan(ordered)]` on the enum";
+    for (n, &a) in tried.iter().enumerate() {
+        for &b in &tried[n + 1..] {
+            let (va, vb) = (&variants[a], &variants[b]);
+            match told_apart(&model.records[a], &model.records[b], rt) {
+                Told::Apart => {}
+                Told::ApartIf(first_a, first_b, why) => {
+                    let message = format!("a line can be both `{va}` and `{vb}`: {why}. If that is meant, {hint}");
+                    choice.asserts.extend(quote_spanned! {vb.span()=>
+                        const _: () = ::core::assert!(#r::apart(#first_a, #first_b), #message);
+                    });
+                }
+                Told::Prefix(a_is_shorter, set) => {
+                    // The longer before the shorter, wherever they were written.
+                    let (short, long) = if a_is_shorter { (a, b) } else { (b, a) };
+                    let place = |order: &[usize], v: usize| order.iter().position(|&o| o == v).expect("a tried variant");
+                    let (at_short, at_long) = (place(&choice.order, short), place(&choice.order, long));
+                    if at_long > at_short {
+                        choice.order.remove(at_long);
+                        choice.order.insert(at_short, long);
+                    }
+                    choice.goes_on.push(set);
+                }
+                Told::Same => {
+                    return Err(syn::Error::new(vb.span(), format!("`{va}` and `{vb}` have one pattern: a line is both")));
+                }
+                Told::Unknown(why) => {
+                    return Err(syn::Error::new(
+                        vb.span(),
+                        format!("a line can be both `{va}` and `{vb}`: {why}. If that is meant, {hint}"),
+                    ));
+                }
             }
         }
-    };
-    let (asserts, reads, what) = (assertions(&record, rt), reads(&record, rt), &record.what);
+    }
+    Ok(choice)
+}
+
+fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
+    let model = model(input)?;
+    let (r, set) = (quote! { #rt::record }, quote! { #rt::lex::ByteSet });
+    let (life, generics, ty) = header(input);
     let name = &input.ident;
-    let made = match &input.data {
-        Data::Struct(s) if matches!(s.fields, Fields::Unit) => quote! { #name },
-        _ => {
-            let idents = record.fields.iter().map(|f| &f.ident);
-            quote! { #name { #(#idents),* } }
+    let error = quote! { #rt::syntax::SyntaxError };
+    let asserts: TokenStream2 = model.records.iter().map(|record| assertions(record, rt)).collect();
+    let Some(variants) = &model.variants else {
+        let record = &model.records[0];
+        let (first, _) = begins(record, &record.segs[0], 0, rt, true);
+        let (last, reads, made) = (continues(record, rt), reads(record, rt, Reading::Saying), &record.made);
+        let what = model.what.clone().unwrap_or_else(|| format!("`{name}`"));
+        return Ok(quote! {
+            #asserts
+
+            impl #generics #r::Scan<#life> for #ty {
+                const FIRST: #set = #first;
+                const CONTINUE: #set = #last;
+                const WHAT: &'static str = #what;
+
+                #[inline]
+                fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #error> {
+                    let mut p = *at;
+                    #reads
+                    *at = p;
+                    ::core::result::Result::Ok(#made)
+                }
+            }
+        });
+    };
+    let choice = choice(&model, variants, rt)?;
+    let told = &choice.asserts;
+    let firsts = model.records.iter().map(|record| begins(record, &record.segs[0], 0, rt, true).0);
+    let lasts = model.records.iter().map(|record| continues(record, rt)).chain(choice.goes_on.iter().cloned());
+    // A variant that is its literal alone is what an error can list.
+    let keywords: Option<Vec<String>> = model
+        .records
+        .iter()
+        .map(|record| match record.segs.as_slice() {
+            [Seg::Lit(lit)] => Some(String::from_utf8_lossy(lit).into_owned()),
+            _ => None,
+        })
+        .collect();
+    let what = model.what.clone().unwrap_or_else(|| match keywords.as_deref() {
+        Some([one]) => one.clone(),
+        Some([most @ .., last]) => format!("{} or {last}", most.join(", ")),
+        _ => format!("`{name}`"),
+    });
+    // With an `other`, a variant is the line's only if it is all of it.
+    let whole = model.other.map(|_| quote! { if !#r::at_end(input, p) { return ::core::option::Option::None; } });
+    let tries = choice.order.iter().map(|&v| {
+        let record = &model.records[v];
+        let (reads, made) = (reads(record, rt, Reading::Trying), &record.made);
+        quote! {
+            #[allow(unused_mut)]
+            let mut p = from;
+            if let ::core::option::Option::Some(read) = (|| -> ::core::option::Option<Self> {
+                #reads
+                #whole
+                ::core::option::Option::Some(#made)
+            })() {
+                *at = p;
+                return ::core::result::Result::Ok(read);
+            }
+        }
+    });
+    // What is none of them: the `other`, or the error of the variant
+    // that read furthest, and where none read anything, of the enum.
+    let (last, refusal) = match model.other {
+        Some(other) => {
+            let record = &model.records[other];
+            let (reads, made) = (reads(record, rt, Reading::Saying), &record.made);
+            (quote! { let mut p = from; #reads *at = p; ::core::result::Result::Ok(#made) }, None)
+        }
+        None => {
+            let says = choice.order.iter().map(|&v| {
+                let reads = reads(&model.records[v], rt, Reading::Saying);
+                quote! {
+                    #[allow(unused_variables, unused_mut)]
+                    let said = {
+                        let mut p = from;
+                        (|| -> ::core::result::Result<(), #error> {
+                            #reads
+                            ::core::result::Result::Ok(())
+                        })()
+                    };
+                    if let ::core::result::Result::Err(e) = said {
+                        if e.offset > furthest.as_ref().map_or(from, |f: &#error| f.offset) {
+                            furthest = ::core::option::Option::Some(e);
+                        }
+                    }
+                }
+            });
+            // A function inside `scan`, so that the type has no method of it:
+            // it names the input's lifetime as the `impl` does, for the fields'
+            // types, and nothing else of the `impl` is in its reach.
+            let refusal = quote! {
+                #[cold]
+                #[inline(never)]
+                fn refused #generics (input: &#life [u8], from: usize) -> #error {
+                    let mut furthest = ::core::option::Option::None;
+                    #(#says)*
+                    furthest.unwrap_or_else(|| #r::refused(input, from, #what))
+                }
+            };
+            (quote! { ::core::result::Result::Err(refused(input, from)) }, Some(refusal))
         }
     };
     Ok(quote! {
         #asserts
+        #told
 
         impl #generics #r::Scan<#life> for #ty {
-            const FIRST: #rt::lex::ByteSet = #first;
-            const CONTINUE: #rt::lex::ByteSet = #last;
+            const FIRST: #set = #set::empty() #(.union(#firsts))*;
+            const CONTINUE: #set = #set::empty() #(.union(#lasts))*;
             const WHAT: &'static str = #what;
 
             #[inline]
-            fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #rt::syntax::SyntaxError> {
-                let mut p = *at;
-                #reads
-                *at = p;
-                ::core::result::Result::Ok(#made)
+            fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #error> {
+                #refusal
+                let from = *at;
+                #(#tries)*
+                #last
             }
         }
     })
 }
 
 fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
-    let record = record(input)?;
+    let model = model(input)?;
     let r = quote! { #rt::record };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let name = &input.ident;
-    let writes = record.segs.iter().map(|seg| match seg {
-        Seg::Space => quote! { out.push(b' '); },
-        Seg::Lit(lit) => {
-            let lit = bytes(lit);
-            quote! { out.extend_from_slice(#lit); }
-        }
-        Seg::Field(field) => {
-            let field = record.field(field);
-            let ident = &field.ident;
-            match &field.none {
-                Some(none) => {
-                    let none = bytes(none);
-                    quote_spanned! {field.ty.span()=>
-                        match &self.#ident {
-                            ::core::option::Option::Some(value) => #r::Print::print(value, out),
-                            ::core::option::Option::None => out.extend_from_slice(#none),
-                        }
-                    }
-                }
-                None => quote_spanned! {field.ty.span()=> #r::Print::print(&self.#ident, out); },
-            }
-        }
+    let arms = model.records.iter().map(|record| {
+        let (made, writes) = (&record.made, writes(record, rt));
+        quote! { #made => { #writes } }
     });
     Ok(quote! {
         impl #impl_generics #r::Print for #name #ty_generics #where_clause {
             fn print(&self, out: &mut ::std::vec::Vec<u8>) {
-                #(#writes)*
+                match self {
+                    #(#arms)*
+                }
             }
         }
     })
@@ -643,5 +1063,61 @@ mod tests {
     fn a_lifetime_outside_the_impl_is_static() {
         let ty: Type = syn::parse_quote! { Outer<'a, Inner<'b>, [&'c u8; 2]> };
         assert_eq!(anywhere(&ty).to_string(), quote! { Outer<'static, Inner<'static>, [&'static u8; 2]> }.to_string());
+    }
+
+    /// Two variants with these patterns and fields, and how they are
+    /// told apart, in a word.
+    fn told(a: (&str, TokenStream2), b: (&str, TokenStream2)) -> String {
+        let rt = quote! { ::parso };
+        let of = |(pattern, fields): (&str, TokenStream2)| {
+            let fields: syn::FieldsNamed = syn::parse2(quote! { { #fields } }).unwrap();
+            let owner = Ident::new("V", Span::call_site());
+            let pattern = LitStr::new(pattern, Span::call_site());
+            record(quote! { E::V }, &owner, &Fields::Named(fields), &pattern).unwrap()
+        };
+        match told_apart(&of(a), &of(b), &rt) {
+            Told::Apart => "apart".to_string(),
+            Told::ApartIf(x, y, _) => format!("apart if {x} | {y}").replace(' ', ""),
+            Told::Prefix(first_is_shorter, set) => format!("prefix {first_is_shorter} {set}").replace(' ', ""),
+            Told::Same => "same".to_string(),
+            Told::Unknown(why) => format!("unknown: {why}"),
+        }
+    }
+
+    #[test]
+    fn variants_are_told_apart_by_their_patterns() {
+        let none = TokenStream2::new;
+        // Literals that differ, at once or after what is the same.
+        assert_eq!(told(("GET", none()), ("POST", none())), "apart");
+        assert_eq!(told(("--- restart {n} ---", quote!(n: u32)), ("--- stop ---", none())), "apart");
+        assert_eq!(told(("IN {x}", quote!(x: u8)), ("INFO {x}", quote!(x: u8))), "apart");
+        // All of one the beginning of the other.
+        assert_eq!(told(("INFO", none()), ("INFORM", none())), "prefixtrue::parso::lex::ByteSet::single(82u8)");
+        assert_eq!(told(("up {n}", quote!(n: u32)), ("up", none())), "prefixfalse::parso::record::SPACE");
+        assert_eq!(told(("a b", none()), ("a b", none())), "same");
+        // One type read in the same place, or text ended alike, reads the same bytes: on to what follows.
+        assert_eq!(told(("{n} items", quote!(n: u32)), ("{n} bytes", quote!(n: u32))), "apart");
+        assert_eq!(told(("{k} = {n}", quote!(k: &'a str, n: u32)), ("{k} : {n}", quote!(k: &'a str, n: u32))), "apart");
+        assert_eq!(
+            told(("{k}={n}", quote!(k: &'a str, n: u32)), ("{k}:{n}", quote!(k: &'a str, n: u32))),
+            "unknown: `k` is text, and text can be anything"
+        );
+        // What only the types can say is asked of them.
+        assert_eq!(
+            told(("{n} x", quote!(n: u32)), ("{l} x", quote!(l: Level))),
+            "apartif<u32as::parso::record::Scan>::FIRST|<Levelas::parso::record::Scan>::FIRST"
+        );
+        assert_eq!(
+            told(("#{n}", quote!(n: u32)), ("#x{l}", quote!(l: Level))),
+            "apartif<u32as::parso::record::Scan>::FIRST|::parso::lex::ByteSet::single(120u8)"
+        );
+        // A word of text is the literal the other has there, and what follows decides.
+        assert_eq!(told(("{t} x", quote!(t: &'a str)), ("- x", none())), "same");
+        assert_eq!(told(("{t} x", quote!(t: &'a str)), ("- y", none())), "apart");
+        assert_eq!(
+            told(("{d} {t} {l} [", quote!(d: &'a str, t: &'a str, l: Level)), ("--- restart {n} ---", quote!(n: u32))),
+            "apartif<Levelas::parso::record::Scan>::FIRST|<u32as::parso::record::Scan>::FIRST"
+        );
+        assert_eq!(told(("{t}: x", quote!(t: &'a str)), ("-: x", none())), "unknown: `t` is text, and text can be anything");
     }
 }

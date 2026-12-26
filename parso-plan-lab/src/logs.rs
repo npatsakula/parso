@@ -1,15 +1,11 @@
-//! Three log formats on `parso_core::record`, each written the way a
-//! `#[derive(Scan)]` would write it: the experiment's question is
-//! whether that shape reads real lines, says what is wrong with a bad
-//! one, and is fast. The lines are generated, seeded, in formats that
+//! Four log formats on `parso_core::record`, each a type and its
+//! pattern under `#[derive(Scan)]`: whether that reads real lines, says
+//! what is wrong with a bad one, and is fast. The lines are generated, seeded, in formats that
 //! are real: a web server's combined access log, syslog, an
 //! application's log with a level and a thread, and one whose payload
 //! is JSON.
 
-use parso_core::lex::ByteSet;
-use parso_core::record::{self as r, apart, Print, Scan, SPACE};
 use parso_macros::{Print, Scan};
-use parso_core::syntax::SyntaxError;
 use std::net::Ipv4Addr;
 
 /// A web server's combined access log.
@@ -43,139 +39,28 @@ pub struct Syslog<'a> {
 }
 
 /// A keyword, one of four.
-#[derive(Debug, PartialEq, Clone, Copy)]
+#[derive(Scan, Print, Debug, PartialEq, Clone, Copy)]
 pub enum Level {
+    #[scan("DEBUG")]
     Debug,
+    #[scan("INFO")]
     Info,
+    #[scan("WARN")]
     Warn,
+    #[scan("ERROR")]
     Error,
 }
 
-impl Scan<'_> for Level {
-    const FIRST: ByteSet =
-        ByteSet::single(b'D').union(ByteSet::single(b'I')).union(ByteSet::single(b'W')).union(ByteSet::single(b'E'));
-    /// No level is the start of another.
-    const CONTINUE: ByteSet = ByteSet::empty();
-    const WHAT: &'static str = "DEBUG, INFO, WARN or ERROR";
-
-    #[inline(always)]
-    fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let here = &input[*at..];
-        let (level, len) = match here {
-            [b'I', b'N', b'F', b'O', ..] => (Level::Info, 4),
-            [b'W', b'A', b'R', b'N', ..] => (Level::Warn, 4),
-            [b'E', b'R', b'R', b'O', b'R', ..] => (Level::Error, 5),
-            [b'D', b'E', b'B', b'U', b'G', ..] => (Level::Debug, 5),
-            _ => return Err(r::refused(input, *at, Self::WHAT)),
-        };
-        *at += len;
-        Ok(level)
-    }
-}
-
-impl Print for Level {
-    fn print(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(match self {
-            Level::Debug => b"DEBUG",
-            Level::Info => b"INFO",
-            Level::Warn => b"WARN",
-            Level::Error => b"ERROR",
-        });
-    }
-}
-
 /// An application's log, a line being one of three things.
-#[derive(Debug, PartialEq)]
+#[derive(Scan, Print, Debug, PartialEq)]
 pub enum App<'a> {
-    /// `{date} {time} {level} [{thread}] {logger} - {message}`
+    #[scan("{date} {time} {level} [{thread}] {logger} - {message}")]
     Entry { date: &'a str, time: &'a str, level: Level, thread: &'a str, logger: &'a str, message: &'a str },
-    /// `--- restart {n} ---`
+    #[scan("--- restart {n} ---")]
     Restart { n: u32 },
     /// Anything else: a stack trace's line.
+    #[scan(other)]
     Other(&'a str),
-}
-
-const _: () = assert!(apart(<Level as Scan>::CONTINUE, SPACE), "`level` can run into what follows it");
-const _: () = assert!(apart(<u32 as Scan>::CONTINUE, SPACE), "`n` can run into what follows it");
-
-impl<'i> App<'i> {
-    #[inline]
-    fn entry(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let mut p = *at;
-        let date = { let from = p; r::text(r::word(input, &mut p, "date")?, from, "date") }?;
-        r::space(input, &mut p)?;
-        let time = { let from = p; r::text(r::word(input, &mut p, "time")?, from, "time") }?;
-        r::space(input, &mut p)?;
-        let level = r::field(input, &mut p, "level")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"[")?;
-        let thread = { let from = p; r::text(r::until(input, &mut p, b"]")?, from, "thread") }?;
-        r::space(input, &mut p)?;
-        let logger = { let from = p; r::text(r::word(input, &mut p, "logger")?, from, "logger") }?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"-")?;
-        r::space(input, &mut p)?;
-        let message = { let from = p; r::text(r::rest(input, &mut p), from, "message") }?;
-        *at = p;
-        Ok(App::Entry { date, time, level, thread, logger, message })
-    }
-
-    #[inline]
-    fn restart(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let mut p = *at;
-        r::literal(input, &mut p, b"---")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"restart")?;
-        r::space(input, &mut p)?;
-        let n = r::field(input, &mut p, "n")?;
-        r::space(input, &mut p)?;
-        r::literal(input, &mut p, b"---")?;
-        *at = p;
-        Ok(App::Restart { n })
-    }
-}
-
-impl<'i> Scan<'i> for App<'i> {
-    const FIRST: ByteSet = ByteSet::full();
-    const CONTINUE: ByteSet = ByteSet::full();
-    const WHAT: &'static str = "a log line";
-
-    /// The variants in turn, each from the start of the line and to its
-    /// end, and what is none of them is `Other`.
-    #[inline]
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
-        let ends = |p: usize| matches!(input.get(p), None | Some(b'\n' | b'\r'));
-        let mut p = *at;
-        if let Ok(entry) = App::entry(input, &mut p) {
-            *at = p;
-            return Ok(entry);
-        }
-        let mut p = *at;
-        if let Ok(restart) = App::restart(input, &mut p)
-            && ends(p)
-        {
-            *at = p;
-            return Ok(restart);
-        }
-        let mut p = *at;
-        let other = { let from = p; r::text(r::rest(input, &mut p), from, "the line") }?;
-        *at = p;
-        Ok(App::Other(other))
-    }
-}
-
-impl Print for App<'_> {
-    fn print(&self, out: &mut Vec<u8>) {
-        match self {
-            App::Entry { date, time, level, thread, logger, message } => {
-                out.extend_from_slice(format!("{date} {time} ").as_bytes());
-                level.print(out);
-                out.extend_from_slice(format!(" [{thread}] {logger} - {message}").as_bytes());
-            }
-            App::Restart { n } => out.extend_from_slice(format!("--- restart {n} ---").as_bytes()),
-            App::Other(line) => out.extend_from_slice(line.as_bytes()),
-        }
-    }
 }
 
 /// What an event carries, as JSON.
@@ -333,7 +218,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parso_core::record::{records, scan};
+    use parso_core::record::{records, scan, Print as _};
 
     const ACCESS: &str = "203.0.113.9 - alice [14/Nov/2026:10:02:31 +0000] \"GET /api/items?id=7 HTTP/1.1\" 200 5123 \"-\" \"curl/8.7.1\"";
 

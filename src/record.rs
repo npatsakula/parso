@@ -62,7 +62,7 @@
 //! is the record's, at the field.
 //!
 //! **Any other type ends itself**, and is a [`Scan`]: the integers,
-//! `Ipv4Addr`, another record. `Option<T>` needs the literal that
+//! `Ipv4Addr`, another record, an enum of keywords. `Option<T>` needs the literal that
 //! stands for `None`, `#[scan(none = "-")]`.
 //!
 //! # What is refused
@@ -100,6 +100,80 @@
 //! #[scan("{size}")]
 //! struct Size { #[scan(none = "0")] size: Option<u64> }
 //! ```
+//!
+//! # A line that is one of several
+//!
+//! An enum has a pattern a variant, and a tuple variant's fields are
+//! `{0}`, `{1}`. A variant of nothing but a literal is a keyword, so an
+//! enum of those is a field's type like any other:
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! use parso::record::{records, Scan};
+//!
+//! #[derive(Scan, Debug, PartialEq, Clone, Copy)]
+//! enum Level {
+//!     #[scan("INFO")]
+//!     Info,
+//!     #[scan("WARN")]
+//!     Warn,
+//!     #[scan("ERROR")]
+//!     Error,
+//! }
+//!
+//! #[derive(Scan, Debug, PartialEq)]
+//! enum Line<'a> {
+//!     #[scan("{time} {level} [{thread}] {message}")]
+//!     Entry { time: &'a str, level: Level, thread: &'a str, message: &'a str },
+//!     #[scan("--- restart {0} ---")]
+//!     Restart(u32),
+//!     /// What is none of the rest: a stack trace's line.
+//!     #[scan(other)]
+//!     Other(&'a str),
+//! }
+//!
+//! let log = b"10:02:31 WARN [worker-3] retrying, attempt 2 of 5\n\
+//!             \tat Pool.acquire(Pool.java:71)\n\
+//!             --- restart 12 ---\n";
+//! let lines: Vec<Line> = records(log).collect::<Result<_, _>>().unwrap();
+//! assert_eq!(lines[0], Line::Entry { time: "10:02:31", level: Level::Warn, thread: "worker-3", message: "retrying, attempt 2 of 5" });
+//! assert_eq!(lines[1], Line::Other("\tat Pool.acquire(Pool.java:71)"));
+//! assert_eq!(lines[2], Line::Restart(12));
+//! # }
+//! ```
+//!
+//! No line is two variants, and that is shown where the enum is
+//! compiled, from the patterns: `Entry` and `Restart` above are apart
+//! because where the one has a `Level` the other has a number, and no
+//! `Level` begins as a number does. Where it can't be shown the enum is
+//! refused, with the two variants named and why. Here `# a=1` is both:
+//!
+//! ```compile_fail
+//! #[derive(parso::record::Scan)]
+//! enum Line<'a> {
+//!     #[scan("{key}={value}")]
+//!     Pair { key: &'a str, value: u32 },
+//!     #[scan("# {0}")]
+//!     Comment(&'a str),
+//! }
+//! ```
+//!
+//! ```text
+//! error: a line can be both `Pair` and `Comment`: `key` is text, and text can be anything.
+//!        If that is meant, put the one to try first first and say `#[scan(ordered)]` on the enum
+//! ```
+//!
+//! `#[scan(ordered)]` on the enum gives the proof up: the variants are
+//! tried in the order written and the first that reads is the line.
+//! `#[scan(other)]` is the variant for a line that is none of the rest,
+//! the whole line as text; with one, a line is another variant only if
+//! it is all of that variant. A keyword that is the beginning of
+//! another, `INFO` and `INFORM`, is no ambiguity: the longer is tried
+//! first, and the enum's [`Scan::CONTINUE`] has the `R` in it.
+//!
+//! Where no variant reads, the error is of the one that read furthest,
+//! and where none read a byte, the enum's: `expected INFO, WARN or
+//! ERROR`, or what `#[scan(what = "a level")]` on it says.
 //!
 //! # Reading
 //!

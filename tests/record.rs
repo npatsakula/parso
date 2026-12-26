@@ -109,3 +109,136 @@ fn a_record_begins_and_continues_as_its_ends_do() {
     assert!(Hop::CONTINUE.is_full(), "text to the end of the line can't be followed");
     assert!(Reading::FIRST.is_full(), "text can begin with anything");
 }
+
+/// Keywords, one the beginning of another: the longer is tried first
+/// wherever it is written, and the shorter says what could make it longer.
+#[derive(Scan, Print, Debug, PartialEq, Clone, Copy)]
+enum Level {
+    #[scan("INFO")]
+    Info,
+    #[scan("INFORM")]
+    Inform,
+    #[scan("WARN")]
+    Warn,
+}
+
+#[derive(Scan, Print, Debug, PartialEq)]
+#[scan("{level}: {n}")]
+struct Leveled {
+    level: Level,
+    n: u32,
+}
+
+#[test]
+fn keywords_are_an_enum_and_the_longer_is_tried_first() {
+    assert_eq!(scan::<Level>(b"INFO"), Ok(Level::Info));
+    assert_eq!(scan::<Level>(b"INFORM"), Ok(Level::Inform));
+    assert_eq!(scan::<Leveled>(b"INFORM: 3"), Ok(Leveled { level: Level::Inform, n: 3 }));
+    assert_eq!(printed(&Leveled { level: Level::Warn, n: 7 }), "WARN: 7");
+    // No variant read a byte: the error is the enum's, and lists what it is.
+    assert_eq!(
+        scan::<Level>(b"WARM").unwrap_err().to_string(),
+        "syntax error at byte 0: expected INFO, INFORM or WARN, found `WARM`"
+    );
+    assert_eq!(
+        scan::<Leveled>(b"DEBUG: 1").unwrap_err().to_string(),
+        "syntax error at byte 0: expected INFO, INFORM or WARN, found `DEBUG: 1` in `level`"
+    );
+    // `INFO` could go on with the `R` of `INFORM`, and says so to what it is put before.
+    assert!(Level::CONTINUE.contains(b'R') && !Level::CONTINUE.contains(b'O'));
+    assert!(Level::FIRST.contains(b'I') && Level::FIRST.contains(b'W') && !Level::FIRST.contains(b'D'));
+}
+
+/// A line that is one of several, the patterns proved apart: a literal
+/// against a literal, one type in one place and then what differs, and
+/// what the types say of their first bytes.
+#[derive(Scan, Print, Debug, PartialEq)]
+enum Change<'a> {
+    #[scan("+ {0}")]
+    Added(&'a str),
+    #[scan("~ {0}")]
+    Removed(&'a str),
+    #[scan("@@ {from} items")]
+    Items { from: u32 },
+    #[scan("@@ {from} lines {note}")]
+    Lines { from: u32, note: &'a str },
+    #[scan("{0}")]
+    Mark(Mark),
+    #[scan("{0} {1}")]
+    At(Level, Peer),
+}
+
+#[test]
+fn a_line_is_the_variant_its_pattern_reads() {
+    let text = "+ a line\n~ another\n@@ 12 items\n@@ 12 lines of text\n-- MARK --\nWARN 10.0.0.1:80\n";
+    let lines: Vec<Change> = records(text.as_bytes()).collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        lines,
+        [
+            Change::Added("a line"),
+            Change::Removed("another"),
+            Change::Items { from: 12 },
+            Change::Lines { from: 12, note: "of text" },
+            Change::Mark(Mark),
+            Change::At(Level::Warn, Peer { host: Ipv4Addr::new(10, 0, 0, 1), port: 80 }),
+        ]
+    );
+    let mut back = Vec::new();
+    for line in &lines {
+        line.print(&mut back);
+        back.push(b'\n');
+    }
+    assert_eq!(back, text.as_bytes());
+    // The error is of the variant that read furthest.
+    let error = |line: &str| scan::<Change>(line.as_bytes()).unwrap_err().to_string();
+    assert_eq!(error("@@ 12 pages"), "syntax error at byte 6: expected `items`, found `pages`");
+    assert_eq!(error("@@ x"), "syntax error at byte 3: expected a number, found `x` in `from`");
+    assert_eq!(error("WARN 10.0.0.1"), "syntax error at byte 13: expected `:`, found the end of the record in `1`");
+    assert_eq!(error("? what"), "syntax error at byte 0: expected `Change`, found `? what`");
+}
+
+/// With a variant for what is none of the rest, a line is another
+/// variant only if it is all of that variant.
+#[derive(Scan, Print, Debug, PartialEq)]
+enum Line<'a> {
+    #[scan("set {key}={value}")]
+    Pair { key: &'a str, value: u32 },
+    #[scan("# {0}")]
+    Comment(&'a str),
+    #[scan(other)]
+    Other(&'a str),
+}
+
+/// The proof given up: the first that reads, in the order written.
+#[derive(Scan, Debug, PartialEq)]
+#[scan(ordered, what = "a setting")]
+enum Setting<'a> {
+    #[scan("{0}={1}")]
+    Number(&'a str, u32),
+    #[scan("{0}={1}")]
+    Text(&'a str, &'a str),
+}
+
+#[test]
+fn what_is_none_of_the_rest_and_what_is_tried_in_order() {
+    let text = "set retries=3\nset retries=3 times\n# a note\n\n#not a note\n";
+    let lines: Vec<Line> = records(text.as_bytes()).collect::<Result<_, _>>().unwrap();
+    assert_eq!(
+        lines,
+        [
+            Line::Pair { key: "retries", value: 3 },
+            Line::Other("set retries=3 times"),
+            Line::Comment("a note"),
+            Line::Other(""),
+            Line::Other("#not a note"),
+        ]
+    );
+    assert!(Line::FIRST.is_full() && Line::CONTINUE.is_full());
+    assert_eq!(scan::<Setting>(b"retries=3"), Ok(Setting::Number("retries", 3)));
+    assert_eq!(scan::<Setting>(b"name=parso"), Ok(Setting::Text("name", "parso")));
+    assert_eq!(
+        scan::<Setting>(b"no setting").unwrap_err().to_string(),
+        "syntax error at byte 10: expected `=`, found the end of the record"
+    );
+    assert_eq!(<Setting as Scan>::WHAT, "a setting");
+}
