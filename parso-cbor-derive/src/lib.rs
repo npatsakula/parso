@@ -7,10 +7,9 @@
 
 use parso_derive::record::{self, Format};
 use proc_macro::TokenStream;
-use quote::quote;
 
 fn format() -> Format {
-    Format { krate: quote! { ::parso_cbor }, name: "Cbor" }
+    Format { krate: parso_derive::runtime("parso-cbor", "cbor"), name: "Cbor" }
 }
 
 /// `#[derive(ReadCbor)]`: a struct from a map by its fields' names

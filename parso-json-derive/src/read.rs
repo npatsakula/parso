@@ -40,6 +40,7 @@
 //! cross-derive opacity the untagged gate records), so those are
 //! derive-time errors, never silent.
 
+use crate::KRATE;
 use parso_derive::model::{
     echoed_params, has_deny_unknown, is_untagged, parse_field, parse_tag, parse_variant, trait_lifetime, Field, Var,
     VarKind,
@@ -129,7 +130,7 @@ fn object_walk(
             let store = if f.optional {
                 quote! {
                     #acc = ::core::option::Option::Some(
-                        if ::core::matches!(::parso_json::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::null)) {
+                        if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null)) {
                             let _ = cur.pull_raw();
                             ::core::option::Option::None
                         } else {
@@ -270,7 +271,7 @@ fn object_walk(
                             let raw = cur.borrow_range(ks, ke);
                             if raw.as_bytes().contains(&b'\\') {
                                 let key =
-                                    ::parso_json::__private::unescape(raw)?
+                                    #KRATE::__private::unescape(raw)?
                                         .into_owned();
                                 match key.as_str() {
                                     #( #decoded_arms )*
@@ -357,7 +358,7 @@ fn fixed_array(
                     }
                 };
                 // `[1,]`: what a comma promised isn't there.
-                if ::core::matches!(::parso_json::__private::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::nil)) {
+                if ::core::matches!(#KRATE::__private::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::nil)) {
                     #short
                 }
             }
@@ -403,7 +404,7 @@ fn fixed_array(
 
 /// The grammar's steps, as the emitted code names them.
 fn steps() -> TokenStream2 {
-    quote! { ::parso_json::__private::json_grammar::steps }
+    quote! { #KRATE::__private::json_grammar::steps }
 }
 
 /// `at.accept(held)`, or the error for the token it refused.
@@ -427,7 +428,7 @@ fn accept_key(at: TokenStream2, held: TokenStream2) -> TokenStream2 {
             ::core::result::Result::Ok(next) => next,
             ::core::result::Result::Err((_, found)) => {
                 return ::core::result::Result::Err(
-                    cur.expected_err(found, ::parso_json::__private::json_grammar::choose_pair_expected_text()),
+                    cur.expected_err(found, #KRATE::__private::json_grammar::choose_pair_expected_text()),
                 )
             }
         }
@@ -535,8 +536,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Some(b) => quote! {
             #[allow(dead_code)]
             fn #slow_fn<#generic_params>(
-                cur: &mut ::parso_json::Reader<#trait_life>,
-            ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
+                cur: &mut #KRATE::Reader<#trait_life>,
+            ) -> ::core::result::Result<#name #ty_generics, #KRATE::Error> {
                 #b
             }
         },
@@ -545,11 +546,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         const _: () = {
-            impl<#generic_params> ::parso_json::Read<#trait_life, ::parso_json::Json>
+            impl<#generic_params> #KRATE::Read<#trait_life, #KRATE::Json>
             for #name #ty_generics #where_clause {
                 fn read(
-                    cur: &mut ::parso_json::Reader<#trait_life>,
-                ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
+                    cur: &mut #KRATE::Reader<#trait_life>,
+                ) -> ::core::result::Result<#name #ty_generics, #KRATE::Error> {
                     #read_body
                 }
             }
@@ -856,7 +857,7 @@ fn untagged_body(
     for (k, (vident, ty, _)) in arms.iter().enumerate() {
         let is_last = k + 1 == n;
         let read_one = quote! {
-            <#ty as ::parso_json::Read<#life, ::parso_json::Json>>::read(cur)
+            <#ty as #KRATE::Read<#life, #KRATE::Json>>::read(cur)
         };
         if is_last {
             out = quote! {
@@ -970,7 +971,7 @@ fn enum_body(
             _ => {
                 let raw = cur.borrow_range(ks, ke);
                 let name = if raw.as_bytes().contains(&b'\\') {
-                    ::parso_json::__private::unescape(raw)?.into_owned()
+                    #KRATE::__private::unescape(raw)?.into_owned()
                 } else {
                     raw.to_owned()
                 };
@@ -1079,7 +1080,7 @@ fn enum_body(
             _ => {
                 let raw = cur.borrow_range(ks, ke);
                 let name = if raw.as_bytes().contains(&b'\\') {
-                    ::parso_json::__private::unescape(raw)?.into_owned()
+                    #KRATE::__private::unescape(raw)?.into_owned()
                 } else {
                     raw.to_owned()
                 };
@@ -1292,7 +1293,7 @@ fn tagged_body(
                     || {
                         let raw = cur.borrow_range(ks, ke);
                         raw.as_bytes().contains(&b'\\')
-                            && &*::parso_json::__private::unescape(raw)?
+                            && &*#KRATE::__private::unescape(raw)?
                                 == #tag
                     };
                 if __hit {
@@ -1314,7 +1315,7 @@ fn tagged_body(
                     let ke = v.start + v.len - 1;
                     let raw = cur.borrow_range(ks, ke);
                     let __vname = if raw.as_bytes().contains(&b'\\') {
-                        ::parso_json::__private::unescape(raw)?.into_owned()
+                        #KRATE::__private::unescape(raw)?.into_owned()
                     } else {
                         raw.to_owned()
                     };
@@ -1407,7 +1408,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     {
         return quote! {{
             let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::string))  {
+            if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1442,7 +1443,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         syn::Type::Path(p) => p.clone(),
         _ => {
             return quote! {{
-                <#ty as ::parso_json::Read<#life, ::parso_json::Json>>::read(cur)?
+                <#ty as #KRATE::Read<#life, #KRATE::Json>>::read(cur)?
             }};
         }
     };
@@ -1455,13 +1456,13 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             // An `f64` is read by the crate's own conversion, one pass over
             // the digits where that is exact; every other number by `str`'s.
             let parsed = if id == "f64" {
-                quote! { ::parso_json::__private::parse_f64(cur.text_i(v)).ok_or(()) }
+                quote! { #KRATE::__private::parse_f64(cur.text_i(v)).ok_or(()) }
             } else {
                 quote! { cur.text_i(v).parse::<#t>() }
             };
             quote! {{
                 let v = cur.pull_raw();
-                if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::number))  {
+                if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::number))  {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a number"),
                     );
@@ -1482,9 +1483,9 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }
         "bool" => quote! {{
             let v = cur.pull_raw();
-            match ::parso_json::__private::json_grammar::choose_value(v.kind) {
-                ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::r#true) => true,
-                ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::r#false) => false,
+            match #KRATE::__private::json_grammar::choose_value(v.kind) {
+                ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::r#true) => true,
+                ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::r#false) => false,
                 _ => {
                     return ::core::result::Result::Err(
                         cur.tok_err(v, "expected a boolean"),
@@ -1494,7 +1495,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "String" => quote! {{
             let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::string))  {
+            if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1503,7 +1504,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                 v.start + 1,
                 v.start + v.len - 1,
             );
-            match ::parso_json::__private::unescape(body) {
+            match #KRATE::__private::unescape(body) {
                 ::core::result::Result::Ok(d) => d.into_owned(),
                 ::core::result::Result::Err(e) => {
                     return ::core::result::Result::Err(e)
@@ -1512,7 +1513,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         }},
         "Cow" => quote! {{
             let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::string))  {
+            if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
                     cur.tok_err(v, "expected a string"),
                 );
@@ -1524,7 +1525,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             if !body.as_bytes().contains(&b'\\') {
                 ::std::borrow::Cow::Borrowed(body)
             } else {
-                match ::parso_json::__private::unescape(body) {
+                match #KRATE::__private::unescape(body) {
                     ::core::result::Result::Ok(d) => d,
                     ::core::result::Result::Err(e) => {
                         return ::core::result::Result::Err(e)
@@ -1536,7 +1537,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let inner = generic_arg(&seg);
             let inner_expr = val_expr(life, inner);
             quote! {{
-                if ::core::matches!(::parso_json::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::__private::json_grammar::Prod::null))  {
+                if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null))  {
                     cur.consume_peeked();
                     ::core::option::Option::None
                 } else {
@@ -1590,7 +1591,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             }}
         }
         _ => quote! {{
-            <#ty as ::parso_json::Read<#life, ::parso_json::Json>>::read(cur)?
+            <#ty as #KRATE::Read<#life, #KRATE::Json>>::read(cur)?
         }},
     }
 }

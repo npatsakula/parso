@@ -6,10 +6,9 @@
 
 use parso_derive::record::{self, Format};
 use proc_macro::TokenStream;
-use quote::quote;
 
 fn format() -> Format {
-    Format { krate: quote! { ::parso_toml }, name: "Toml" }
+    Format { krate: parso_derive::runtime("parso-toml", "toml"), name: "Toml" }
 }
 
 /// `#[derive(ReadToml)]`: a struct from a table by its fields' names, an

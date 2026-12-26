@@ -8,10 +8,9 @@
 
 use parso_derive::record::{self, Format};
 use proc_macro::TokenStream;
-use quote::quote;
 
 fn format() -> Format {
-    Format { krate: quote! { ::parso_bson }, name: "Bson" }
+    Format { krate: parso_derive::runtime("parso-bson", "bson"), name: "Bson" }
 }
 
 /// `#[derive(ReadBson)]`: a struct from a map by its fields' names

@@ -58,7 +58,9 @@
 //! The emitted code names the format's own crate by an absolute path,
 //! `::my_ini::…`, as the derives here name `::parso_json::…`; the format
 //! crate re-exports the derive beside its trait, so a user writes
-//! `#[derive(my_ini::ReadIni)]` and never names the derive crate.
+//! `#[derive(my_ini::ReadIni)]` and never names the derive crate. A
+//! format re-exported by a facade crate, as `parso` re-exports
+//! `parso_bson` as `parso::bson`, finds its path by [`runtime`].
 
 #![forbid(unsafe_code)]
 
@@ -96,6 +98,26 @@ pub fn with_stand_in(
         out.extend(stand_in(&input));
     }
     out
+}
+
+/// Where emitted code finds the format's crate `package` (its name in
+/// Cargo, `parso-bson`): by that name where the user depends on it,
+/// renamed or not; through the facade, `::parso::bson` for `module`
+/// `bson`, where the user depends on `parso` alone; and otherwise by
+/// its own name, `::parso_bson`, as the crate's own tests see it.
+pub fn runtime(package: &str, module: &str) -> TokenStream {
+    use proc_macro_crate::{crate_name, FoundCrate};
+    let ident = |name: &str| proc_macro2::Ident::new(name, proc_macro2::Span::call_site());
+    if let Ok(FoundCrate::Name(name)) = crate_name(package) {
+        let name = ident(&name);
+        return quote::quote! { ::#name };
+    }
+    if let Ok(FoundCrate::Name(name)) = crate_name("parso") {
+        let (name, module) = (ident(&name), ident(module));
+        return quote::quote! { ::#name::#module };
+    }
+    let name = ident(&package.replace('-', "_"));
+    quote::quote! { ::#name }
 }
 
 #[cfg(test)]

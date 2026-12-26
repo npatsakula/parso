@@ -10,6 +10,20 @@ use quote::quote;
 mod read;
 mod write;
 
+/// Where emitted code finds `parso_json`: by its name where the user
+/// depends on it, as `parso::json` through the facade otherwise.
+#[derive(Clone, Copy)]
+struct Krate;
+
+impl quote::ToTokens for Krate {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        tokens.extend(parso_derive::runtime("parso-json", "json"));
+    }
+}
+
+const KRATE: Krate = Krate;
+
+
 /// `#[derive(ReadJson)]` — docs/readjson.md: key-dispatch, token-level
 /// skips, duplicates rejected, absent ≠ null (attribute syntax in
 /// `read.rs`).
@@ -32,8 +46,8 @@ fn read_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl<'__parso_i, #params> ::parso_json::Read<'__parso_i, ::parso_json::Json> for #name #ty_generics #where_clause {
-            fn read(_: &mut ::parso_json::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_json::Error> {
+        impl<'__parso_i, #params> #KRATE::Read<'__parso_i, #KRATE::Json> for #name #ty_generics #where_clause {
+            fn read(_: &mut #KRATE::Reader<'__parso_i>) -> ::core::result::Result<Self, #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }
@@ -44,8 +58,8 @@ fn write_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_json::Write<::parso_json::Json> for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut ::std::string::String) -> ::core::result::Result<(), ::parso_json::Error> {
+        impl #impl_generics #KRATE::Write<#KRATE::Json> for #name #ty_generics #where_clause {
+            fn write(&self, _: &mut ::std::string::String) -> ::core::result::Result<(), #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }

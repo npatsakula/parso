@@ -123,7 +123,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     let header = quote! { impl<#life #(, #echoed)*> };
     let this = quote! { #name #ty_generics #where_clause };
-    let krate = quote! { ::parso_protobuf };
+    let krate = KRATE;
     let result = quote! { ::core::result::Result };
     let impls = match &input.data {
         Data::Struct(data) => {
@@ -247,7 +247,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let this = quote! { #name #ty_generics #where_clause };
-    let krate = quote! { ::parso_protobuf };
+    let krate = KRATE;
     let out = quote! { out: &mut ::std::vec::Vec<u8> };
     let impls = match &input.data {
         Data::Struct(data) => {
@@ -350,13 +350,13 @@ fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl<'__parso_i, #params> ::parso_protobuf::Read<'__parso_i, ::parso_protobuf::Proto> for #name #ty_generics #where_clause {
-            fn read(_: &mut ::parso_protobuf::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_protobuf::Error> {
+        impl<'__parso_i, #params> #KRATE::Read<'__parso_i, #KRATE::Proto> for #name #ty_generics #where_clause {
+            fn read(_: &mut #KRATE::Reader<'__parso_i>) -> ::core::result::Result<Self, #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }
 
-        impl<'__parso_i, #params> ::parso_protobuf::Merge<'__parso_i> for #name #ty_generics #where_clause {}
+        impl<'__parso_i, #params> #KRATE::Merge<'__parso_i> for #name #ty_generics #where_clause {}
     }
 }
 
@@ -364,13 +364,27 @@ fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_protobuf::Write<::parso_protobuf::Proto> for #name #ty_generics #where_clause {
+        impl #impl_generics #KRATE::Write<#KRATE::Proto> for #name #ty_generics #where_clause {
             fn write(&self, _: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), ::core::convert::Infallible> {
                 ::core::unimplemented!()
             }
         }
     }
 }
+
+/// Where emitted code finds `parso_protobuf`: by its name where the user
+/// depends on it, as `parso::protobuf` through the facade otherwise.
+#[derive(Clone, Copy)]
+struct Krate;
+
+impl quote::ToTokens for Krate {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        tokens.extend(parso_derive::runtime("parso-protobuf", "protobuf"));
+    }
+}
+
+const KRATE: Krate = Krate;
+
 
 /// `#[derive(ReadProto)]`: a struct from a message's fields by their
 /// numbers, an enum from a number or as the fields of a `oneof`.

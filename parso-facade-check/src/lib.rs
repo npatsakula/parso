@@ -163,3 +163,63 @@ fn a_derived_record_reads_and_writes() {
     count.print(&mut out);
     assert_eq!(out, b"lines=42");
 }
+
+// Each format's derives through the facade alone: what they emit names
+// `::parso::bson` and the like, there being no `parso_bson` to name.
+#[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]
+pub struct InJson {
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq, parso::msgpack::ReadMsgpack, parso::msgpack::WriteMsgpack)]
+pub struct InMsgpack {
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq, parso::cbor::ReadCbor, parso::cbor::WriteCbor)]
+pub struct InCbor {
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq, parso::toml::ReadToml, parso::toml::WriteToml)]
+pub struct InToml {
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq, parso::bson::ReadBson, parso::bson::WriteBson)]
+pub struct InBson {
+    pub name: String,
+}
+
+#[derive(Debug, PartialEq, parso::der::ReadDer, parso::der::WriteDer)]
+pub struct InDer {
+    pub n: i64,
+}
+
+#[derive(Debug, PartialEq, parso::protobuf::ReadProto, parso::protobuf::WriteProto)]
+pub struct InProto {
+    pub n: u32,
+}
+
+#[cfg(test)]
+mod derive_tests {
+    use super::*;
+
+    #[test]
+    fn each_format_derive_reads_what_it_wrote_through_the_facade() {
+        let json = InJson { name: "a".into() };
+        assert_eq!(parso::json::read::<InJson>(&parso::json::write(&json).unwrap()).unwrap(), json);
+        let m = InMsgpack { name: "a".into() };
+        assert_eq!(parso::msgpack::read::<InMsgpack>(&parso::msgpack::write(&m).unwrap()).unwrap(), m);
+        let c = InCbor { name: "a".into() };
+        assert_eq!(parso::cbor::read::<InCbor>(&parso::cbor::write(&c).unwrap()).unwrap(), c);
+        let t = InToml { name: "a".into() };
+        assert_eq!(parso::toml::read::<InToml>(&parso::toml::write(&t).unwrap()).unwrap(), t);
+        let b = InBson { name: "a".into() };
+        assert_eq!(parso::bson::read::<InBson>(&parso::bson::write(&b).unwrap()).unwrap(), b);
+        let d = InDer { n: 7 };
+        assert_eq!(parso::der::read::<InDer>(&parso::der::write(&d).unwrap()).unwrap(), d);
+        let p = InProto { n: 7 };
+        assert_eq!(parso::protobuf::read::<InProto>(&parso::protobuf::write(&p)).unwrap(), p);
+    }
+}

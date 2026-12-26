@@ -9,4 +9,4 @@ publish = false
 # names `parso-core`. The root crate's own tests cannot see this — they
 # depend on `parso-core` directly.
 [dependencies]
-parso = { path = "..", features = ["macros"] }
+parso = { path = "..", features = ["macros", "json", "msgpack", "cbor", "toml", "bson", "der", "protobuf"] }

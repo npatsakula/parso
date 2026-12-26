@@ -51,18 +51,18 @@ fn read_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
     let (optional, inner) = option_inner(ty);
     let wrapped = |of: &syn::Type| match tagged {
         Tagged::Own => quote! { #of },
-        Tagged::Explicit(n) => quote! { ::parso_der::Explicit<#n, #of> },
-        Tagged::Implicit(n) => quote! { ::parso_der::Implicit<#n, #of> },
+        Tagged::Explicit(n) => quote! { #KRATE::Explicit<#n, #of> },
+        Tagged::Implicit(n) => quote! { #KRATE::Implicit<#n, #of> },
     };
     match (tagged, optional, inner) {
-        (Tagged::Own, ..) => quote! { <#ty as ::parso_der::Read<'_, ::parso_der::Der>>::read(cur)? },
+        (Tagged::Own, ..) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur)? },
         (_, true, Some(inner)) => {
             let wrapped = wrapped(&inner);
-            quote! { <::core::option::Option<#wrapped> as ::parso_der::Read<'_, ::parso_der::Der>>::read(cur)?.map(|tagged| tagged.0) }
+            quote! { <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.map(|tagged| tagged.0) }
         }
         _ => {
             let wrapped = wrapped(ty);
-            quote! { <#wrapped as ::parso_der::Read<'_, ::parso_der::Der>>::read(cur)?.0 }
+            quote! { <#wrapped as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.0 }
         }
     }
 }
@@ -70,21 +70,21 @@ fn read_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
 /// Whether a value of `ty` under its tag stands at the cursor.
 fn at_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
     match tagged {
-        Tagged::Own => quote! { <#ty as ::parso_der::At>::at(cur) },
-        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { cur.at(::parso_der::Tag::context(#n)) },
+        Tagged::Own => quote! { <#ty as #KRATE::At>::at(cur) },
+        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { cur.at(#KRATE::Tag::context(#n)) },
     }
 }
 
 /// `value`, a reference, written under its tag.
 fn write_of(value: TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
     let one = |value: TokenStream2| match tagged {
-        Tagged::Own => quote! { ::parso_der::Write::<::parso_der::Der>::write(#value, out)?; },
+        Tagged::Own => quote! { #KRATE::Write::<#KRATE::Der>::write(#value, out)?; },
         Tagged::Explicit(n) => quote! {
-            out.constructed(::parso_der::Tag::context(#n), |out| ::parso_der::Write::<::parso_der::Der>::write(#value, out))?;
+            out.constructed(#KRATE::Tag::context(#n), |out| #KRATE::Write::<#KRATE::Der>::write(#value, out))?;
         },
         Tagged::Implicit(n) => quote! {
-            out.implicit(::parso_der::Tag::context(#n));
-            ::parso_der::Write::<::parso_der::Der>::write(#value, out)?;
+            out.implicit(#KRATE::Tag::context(#n));
+            #KRATE::Write::<#KRATE::Der>::write(#value, out)?;
         },
     };
     match (tagged, option_inner(ty).0) {
@@ -126,9 +126,9 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 Fields::Unit => quote! { #name },
             };
             (
-                quote! { cur.at(::parso_der::Tag::SEQUENCE) },
+                quote! { cur.at(#KRATE::Tag::SEQUENCE) },
                 quote! {
-                    cur.begin(::parso_der::Tag::SEQUENCE)?;
+                    cur.begin(#KRATE::Tag::SEQUENCE)?;
                     #(#reads)*
                     cur.end()?;
                     ::core::result::Result::Ok(#made)
@@ -166,14 +166,14 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
         const _: () = {
-            impl<#life #(, #echoed)*> ::parso_der::Read<#life, ::parso_der::Der> for #name #ty_generics #where_clause {
-                fn read(cur: &mut ::parso_der::Reader<#life>) -> ::core::result::Result<Self, ::parso_der::Error> {
+            impl<#life #(, #echoed)*> #KRATE::Read<#life, #KRATE::Der> for #name #ty_generics #where_clause {
+                fn read(cur: &mut #KRATE::Reader<#life>) -> ::core::result::Result<Self, #KRATE::Error> {
                     #body
                 }
             }
 
-            impl<#life #(, #echoed)*> ::parso_der::At<#life> for #name #ty_generics #where_clause {
-                fn at(cur: &::parso_der::Reader<#life>) -> bool {
+            impl<#life #(, #echoed)*> #KRATE::At<#life> for #name #ty_generics #where_clause {
+                fn at(cur: &#KRATE::Reader<#life>) -> bool {
                     #at
                 }
             }
@@ -215,7 +215,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 writes.push(write_of(value, &field.ty, &tagged));
             }
             quote! {
-                out.constructed(::parso_der::Tag::SEQUENCE, |out| {
+                out.constructed(#KRATE::Tag::SEQUENCE, |out| {
                     #(#writes)*
                     ::core::result::Result::Ok(())
                 })
@@ -243,8 +243,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
         const _: () = {
-            impl #impl_generics ::parso_der::Write<::parso_der::Der> for #name #ty_generics #where_clause {
-                fn write(&self, out: &mut ::parso_der::Writer) -> ::core::result::Result<(), ::parso_der::Error> {
+            impl #impl_generics #KRATE::Write<#KRATE::Der> for #name #ty_generics #where_clause {
+                fn write(&self, out: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
                     #body
                 }
             }
@@ -256,14 +256,14 @@ fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl<'__parso_i, #params> ::parso_der::Read<'__parso_i, ::parso_der::Der> for #name #ty_generics #where_clause {
-            fn read(_: &mut ::parso_der::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_der::Error> {
+        impl<'__parso_i, #params> #KRATE::Read<'__parso_i, #KRATE::Der> for #name #ty_generics #where_clause {
+            fn read(_: &mut #KRATE::Reader<'__parso_i>) -> ::core::result::Result<Self, #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }
 
-        impl<'__parso_i, #params> ::parso_der::At<'__parso_i> for #name #ty_generics #where_clause {
-            fn at(_: &::parso_der::Reader<'__parso_i>) -> bool {
+        impl<'__parso_i, #params> #KRATE::At<'__parso_i> for #name #ty_generics #where_clause {
+            fn at(_: &#KRATE::Reader<'__parso_i>) -> bool {
                 ::core::unimplemented!()
             }
         }
@@ -274,13 +274,27 @@ fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_der::Write<::parso_der::Der> for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut ::parso_der::Writer) -> ::core::result::Result<(), ::parso_der::Error> {
+        impl #impl_generics #KRATE::Write<#KRATE::Der> for #name #ty_generics #where_clause {
+            fn write(&self, _: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }
     }
 }
+
+/// Where emitted code finds `parso_der`: by its name where the user
+/// depends on it, as `parso::der` through the facade otherwise.
+#[derive(Clone, Copy)]
+struct Krate;
+
+impl quote::ToTokens for Krate {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        tokens.extend(parso_derive::runtime("parso-der", "der"));
+    }
+}
+
+const KRATE: Krate = Krate;
+
 
 /// `#[derive(ReadDer)]`: a struct from a `SEQUENCE` of its fields in
 /// order, an enum from the one of its variants that stands there.
