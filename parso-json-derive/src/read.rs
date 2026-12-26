@@ -52,19 +52,13 @@ use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Ident, Variant};
 
 /// Key-signature arms (D2): dispatch by (first content byte, quoted
-/// length), every member of a shared-signature group guarded by an
-/// exact content check (the unguarded-first-arm bug the section law
-/// caught). Returns the `(byte, len)` match arms and their decoded
-/// twins for the escaped cold path.
+/// length), and every arm guarded by the rest of the key's bytes, so a
+/// key of a field's first byte and length that is not its name (`hots`
+/// for `host`) is no field of it. Returns the `(byte, len)` match arms and
+/// their decoded twins for the escaped cold path.
 fn sig_arms(
     entries: Vec<(String, TokenStream2)>,
 ) -> (Vec<TokenStream2>, Vec<TokenStream2>) {
-    let mut sig_counts: std::collections::BTreeMap<(u8, u32), usize> =
-        std::collections::BTreeMap::new();
-    for (n, _) in &entries {
-        let b = n.as_bytes();
-        *sig_counts.entry((b[0], b.len() as u32)).or_insert(0) += 1;
-    }
     let mut arms = Vec::new();
     let mut decoded = Vec::new();
     for (n, body) in entries {
@@ -72,10 +66,18 @@ fn sig_arms(
         let first = b[0];
         // u32: the signature arithmetic is over token offsets
         let len = b.len() as u32;
-        let guard = if sig_counts[&(first, len)] > 1 {
-            quote! { if cur.key_content_is(ks, ke, #n) }
-        } else {
-            quote! {}
+        let rest = syn::LitByteStr::new(&b[1..], proc_macro2::Span::call_site());
+        let guard = match b.len() {
+            1 => quote! {},
+            // A name of a word or less: its bytes as one masked load.
+            2..=8 => {
+                let mut word = [0u8; 8];
+                word[..b.len()].copy_from_slice(b);
+                let word = u64::from_le_bytes(word);
+                let mask = u64::MAX >> (64 - 8 * b.len());
+                quote! { if cur.key_word_is(ks, #word, #mask, #rest) }
+            }
+            _ => quote! { if cur.key_rest_is(ks, #rest) },
         };
         arms.push(quote! { (#first, #len) #guard => { #body } });
         decoded.push(quote! { #n => { #body } });

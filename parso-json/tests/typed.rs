@@ -1388,3 +1388,57 @@ fn an_f32_reads_alone_and_in_containers() {
     assert_eq!(read::<Option<f32>>("null").unwrap(), None);
     assert!(read::<f32>("\"x\"").is_err());
 }
+
+/// A key is its field only if every byte of it is: a key of a field's
+/// first byte and length, `hots` for `host`, is another key. The
+/// dispatch by first byte and length checked the rest only where two
+/// fields shared both, and read `{"hots": …}` into `host`.
+#[test]
+// The derive of an enum of unit variants alone ends its object arm in a
+// statement it never reaches.
+#[allow(unreachable_code)]
+fn a_key_of_a_fields_first_byte_and_length_is_not_that_field() {
+    #[derive(ReadJson, Debug, PartialEq)]
+    struct Server {
+        host: String,
+        port: u16,
+    }
+    #[derive(ReadJson, Debug, PartialEq)]
+    #[deny_unknown]
+    struct Strict {
+        host: String,
+        port: u16,
+    }
+    #[derive(ReadJson, Debug, PartialEq)]
+    enum Mode {
+        Fast,
+        Slow,
+    }
+    assert_eq!(read::<Server>(r#"{"host":"a","port":1}"#).unwrap(), Server { host: "a".into(), port: 1 });
+    for key in ["hots", "hxst", "hostx", "h"] {
+        let text = format!(r#"{{"{key}":"a","port":1}}"#);
+        let e = read::<Server>(&text).unwrap_err();
+        assert!(matches!(e.kind(), parso_json::ErrorKind::Missing { field } if field == "host"), "{key}: {e}");
+        let e = read::<Strict>(&text).unwrap_err();
+        assert!(matches!(e.kind(), parso_json::ErrorKind::Unknown { name, .. } if name == key), "{key}: {e}");
+    }
+    // A key that is the field's only after an escape is still the field.
+    assert_eq!(read::<Server>(r#"{"host":"a","port":1}"#).unwrap().host, "a");
+    // A port of `prot`, and a variant's name of its first byte and length.
+    assert!(read::<Server>(r#"{"host":"a","prot":1}"#).is_err());
+    assert_eq!(read::<Mode>(r#""Fast""#).unwrap(), Mode::Fast);
+    assert!(read::<Mode>(r#""Fxst""#).is_err());
+    assert!(read::<Mode>(r#"{"Sxow":null}"#).is_err());
+    // A key too near the input's end for one word's load, and a name of
+    // more than a word.
+    #[derive(ReadJson, Debug, PartialEq)]
+    struct Short {
+        ab: u8,
+        #[default]
+        long_name: u8,
+    }
+    assert_eq!(read::<Short>(r#"{"ab":1}"#).unwrap(), Short { ab: 1, long_name: 0 });
+    assert!(read::<Short>(r#"{"ax":1}"#).is_err());
+    assert_eq!(read::<Short>(r#"{"ab":1,"long_name":2}"#).unwrap().long_name, 2);
+    assert_eq!(read::<Short>(r#"{"ab":1,"long_nama":2}"#).unwrap().long_name, 0);
+}

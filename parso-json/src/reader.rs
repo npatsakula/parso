@@ -289,6 +289,33 @@ impl<'i> Reader<'i> {
         self.text_range(ks, ke) == lit
     }
 
+    #[doc(hidden)]
+    /// The bytes of a key after its first, from `ks` its first: the rest
+    /// of a field's name, where its first byte and its length are already
+    /// the field's. A rest of a known length is compared as a few loads.
+    #[inline(always)]
+    pub fn key_rest_is<const N: usize>(&self, ks: u32, rest: &[u8; N]) -> bool {
+        let at = ks as usize + 1;
+        match self.src.input().as_bytes().get(at..at + N) {
+            Some(key) => key == rest,
+            None => false,
+        }
+    }
+
+    #[doc(hidden)]
+    /// [`Self::key_rest_is`] for a name of eight bytes or fewer, whose
+    /// first byte and length are already the key's: the eight bytes from
+    /// `ks` under `mask` are the name's `word`, one load where the input
+    /// goes on that far, as it does but for a key at its very end.
+    #[inline(always)]
+    pub fn key_word_is<const N: usize>(&self, ks: u32, word: u64, mask: u64, rest: &[u8; N]) -> bool {
+        let at = ks as usize;
+        match self.src.input().as_bytes().get(at..at + 8) {
+            Some(eight) => u64::from_le_bytes(eight.try_into().unwrap()) & mask == word,
+            None => self.key_rest_is(ks, rest),
+        }
+    }
+
     // --- pulls ------------------------------------------------------
     // Two tiers over one protocol: the RAW tier (register tokens, no
     // Result — the derive's hot path; the ABI receipts in
