@@ -39,8 +39,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use crate::KRATE;
 use quote::{format_ident, quote};
-use parso_derive::model::{self, Fmt, OwnKey, Place, Value};
-use syn::{Data, DeriveInput, Fields, Ident};
+use parso_derive::model::{self, inside, Body, Fmt, OwnKey, Place, Shape, Value, Var};
+use syn::{DeriveInput, Ident};
 
 pub fn expand(input: TokenStream) -> TokenStream {
     let input: DeriveInput = match syn::parse(input) {
@@ -51,28 +51,18 @@ pub fn expand(input: TokenStream) -> TokenStream {
 }
 
 fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let c = container(&input.attrs)?;
-    match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => expand_struct(&input.ident, &f.named, c.deny.is_some(), &c.ns),
-            _ => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs with named fields")),
-        },
-        Data::Enum(e) => match c.deny {
+    let c = container(input)?;
+    match &c.model.body {
+        Body::Struct(Shape::Named(f)) => expand_struct(&input.ident, f, c.deny.is_some(), &c.ns),
+        Body::Struct(_) => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs with named fields")),
+        Body::Enum(vars) => match c.deny {
             Some(a) => Err(syn::Error::new(
                 a,
                 "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
             )),
-            None => expand_enum(&input.ident, e, &c.ns),
+            None => expand_enum(&c, vars),
         },
-        Data::Union(_) => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs and enums")),
     }
-}
-
-/// What the attributes on a field or a variant say.
-pub(crate) struct Marks {
-    pub(crate) attr: bool,
-    pub(crate) text: bool,
-    pub(crate) tag: Option<String>,
 }
 
 /// The keys of `#[xml(...)]` that are XML's alone.
@@ -82,41 +72,42 @@ const OWN: &[OwnKey] = &[
     OwnKey { key: "ns", places: &[Place::Container], valued: true },
 ];
 
-pub(crate) fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
-    let mut m = Marks { attr: false, text: false, tag: None };
-    for s in model::said(attrs, Fmt::Xml, place, OWN)? {
-        match (s.key.as_str(), s.value) {
-            ("attr", _) => m.attr = true,
-            ("text", _) => m.text = true,
-            ("name", Value::Str(n)) => m.tag = Some(n.value()),
-            (key, _) => {
-                return Err(syn::Error::new(s.span, format!("`{key}` is not read from XML: a field is named, an attribute or the text")));
-            }
-        }
-    }
-    Ok(m)
-}
-
-/// What the attributes on a struct or an enum say: `deny_unknown`, where
-/// it is said, and the namespace its element is in.
+/// The type as the model reads it for XML, with what its container says
+/// beside: `deny_unknown`, where it is said, and the namespace its
+/// element is in.
 pub(crate) struct Container {
+    pub(crate) model: model::Container,
     pub(crate) deny: Option<proc_macro2::Span>,
     pub(crate) ns: Option<String>,
 }
 
-pub(crate) fn container(attrs: &[syn::Attribute]) -> syn::Result<Container> {
-    let mut c = Container { deny: None, ns: None };
-    for s in model::said(attrs, Fmt::Xml, Place::Container, OWN)? {
-        match (s.key.as_str(), s.value) {
-            ("deny_unknown", _) => c.deny = Some(s.span),
-            ("ns", Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(uri), .. }))) if !uri.value().is_empty() => {
-                c.ns = Some(uri.value())
-            }
-            ("ns", _) => return Err(syn::Error::new(s.span, "`ns` is a namespace's URI, a string not empty")),
-            (key, _) => return Err(syn::Error::new(s.span, format!("`{key}` is not read from XML; `deny_unknown` and `ns` are"))),
+pub(crate) fn container(input: &DeriveInput) -> syn::Result<Container> {
+    let model = model::parse(input, Fmt::Xml, OWN)?;
+    let deny = model.said.get("deny_unknown").map(|s| s.span);
+    let ns = match model.said.get("ns") {
+        None => None,
+        Some(model::Said { value: Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(uri), .. })), .. }) if !uri.value().is_empty() => {
+            Some(uri.value())
         }
+        Some(s) => return Err(syn::Error::new(s.span, "`ns` is a namespace's URI, a string not empty")),
+    };
+    Ok(Container { model, deny, ns })
+}
+
+/// The element a variant is: its name where one is said, by `name` or
+/// `rename_all`, and otherwise its own with the first letter lowered.
+pub(crate) fn variant_tag(c: &Container, v: &Var) -> syn::Result<String> {
+    if v.said.has("attr") || v.said.has("text") {
+        return Err(syn::Error::new(v.ident.span(), "a variant is an element; `#[xml(attr)]` and `#[xml(text)]` go on a struct's fields"));
     }
-    Ok(c)
+    if v.said.has("name") || c.model.rename_all.is_some() {
+        return Ok(v.name.clone());
+    }
+    let mut chars = v.name.chars();
+    Ok(match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => v.name.clone(),
+    })
 }
 
 /// `const NS` of an impl, where a namespace is said.
@@ -127,18 +118,25 @@ pub(crate) fn ns_const(ns: &Option<String>) -> TokenStream2 {
     }
 }
 
-/// `Wrapper<Inner>` for the named wrapper, as the field's type spells it.
-pub(crate) fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
-    if let syn::Type::Path(p) = ty
-        && let Some(seg) = p.path.segments.last()
-        && seg.ident == wrapper
-        && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
-        && args.args.len() == 1
-        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
-    {
-        return Some(inner);
+
+/// What a field of a struct is of its element.
+pub(crate) enum Role {
+    Attr,
+    Text,
+    Child,
+}
+
+/// What `f` is, `text` saying whether a field before it is the text.
+pub(crate) fn role(f: &model::Field, text: bool) -> syn::Result<Role> {
+    let at = f.ident.span();
+    match (f.said.has("attr"), f.said.has("text")) {
+        (true, true) => Err(syn::Error::new(at, "a field is an attribute or the text, not both")),
+        (true, false) => Ok(Role::Attr),
+        (false, true) if text => Err(syn::Error::new(at, "an element has one text, so one `#[xml(text)]` field")),
+        (false, true) if f.said.has("name") => Err(syn::Error::new(at, "`#[xml(text)]` is the element's own text and has no name")),
+        (false, true) => Ok(Role::Text),
+        (false, false) => Ok(Role::Child),
     }
-    None
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -148,12 +146,7 @@ enum Many {
     All,
 }
 
-fn expand_struct(
-    name: &Ident,
-    fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
-    deny: bool,
-    ns: &Option<String>,
-) -> syn::Result<TokenStream2> {
+fn expand_struct(name: &Ident, fields: &[model::Field], deny: bool, ns: &Option<String>) -> syn::Result<TokenStream2> {
     struct Head {
         field: Ident,
         ty: syn::Type,
@@ -171,35 +164,21 @@ fn expand_struct(
     let mut text: Option<(Ident, syn::Type)> = None;
 
     for f in fields {
-        let m = marks(&f.attrs, Place::Field)?;
-        let field = f.ident.clone().expect("named fields have idents");
-        let own = syn::ext::IdentExt::unraw(&field).to_string();
-        if m.attr && m.text {
-            return Err(syn::Error::new(field.span(), "a field is an attribute or the text, not both"));
-        }
-        if m.attr {
-            let inner = inside(&f.ty, "Option");
-            heads.push(Head {
-                field,
-                ty: inner.unwrap_or(&f.ty).clone(),
-                name: m.tag.unwrap_or(own),
-                optional: inner.is_some(),
-            });
-        } else if m.text {
-            if text.is_some() {
-                return Err(syn::Error::new(field.span(), "an element has one text, so one `#[xml(text)]` field"));
+        let field = f.ident.clone();
+        match role(f, text.is_some())? {
+            Role::Attr => {
+                let inner = inside(&f.ty, "Option");
+                heads.push(Head { field, ty: inner.unwrap_or(&f.ty).clone(), name: f.name.clone(), optional: inner.is_some() });
             }
-            if m.tag.is_some() {
-                return Err(syn::Error::new(field.span(), "`#[xml(text)]` is the element's own text and has no name"));
+            Role::Text => text = Some((field, f.ty.clone())),
+            Role::Child => {
+                let (ty, many) = match (inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
+                    (Some(t), _) => (t, Many::All),
+                    (_, Some(t)) => (t, Many::Maybe),
+                    _ => (&f.ty, Many::One),
+                };
+                children.push(Child { field, ty: ty.clone(), tag: f.name.clone(), many });
             }
-            text = Some((field, f.ty.clone()));
-        } else {
-            let (ty, many) = match (inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
-                (Some(t), _) => (t, Many::All),
-                (_, Some(t)) => (t, Many::Maybe),
-                _ => (&f.ty, Many::One),
-            };
-            children.push(Child { field, ty: ty.clone(), tag: m.tag.unwrap_or(own), many });
         }
     }
     for (i, c) in children.iter().enumerate() {
@@ -442,21 +421,19 @@ fn ns_walk<'t>(ns: &Option<String>, types: impl Iterator<Item = &'t syn::Type>) 
     (found, fns)
 }
 
-fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::Result<TokenStream2> {
+fn expand_enum(c: &Container, vars: &[Var]) -> syn::Result<TokenStream2> {
     struct Variant {
         ident: Ident,
         tag: String,
         ty: Option<syn::Type>,
     }
+    let (name, ns) = (&c.model.ident, &c.ns);
     let mut variants: Vec<Variant> = Vec::new();
-    for v in &data.variants {
-        let m = marks(&v.attrs, Place::Variant)?;
-        if m.attr || m.text {
-            return Err(syn::Error::new(v.ident.span(), "a variant is an element; `#[xml(attr)]` and `#[xml(text)]` go on a struct's fields"));
-        }
-        let ty = match &v.fields {
-            Fields::Unit => None,
-            Fields::Unnamed(f) if f.unnamed.len() == 1 => Some(f.unnamed[0].ty.clone()),
+    for v in vars {
+        let tag = variant_tag(c, v)?;
+        let ty = match &v.shape {
+            Shape::Unit => None,
+            Shape::Tuple(f) if f.len() == 1 => Some(f[0].ty.clone()),
             _ => {
                 return Err(syn::Error::new(
                     v.ident.span(),
@@ -464,20 +441,10 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
                 ))
             }
         };
-        let own = syn::ext::IdentExt::unraw(&v.ident).to_string();
-        let mut chars = own.chars();
-        let lowered = match chars.next() {
-            Some(c) => c.to_lowercase().chain(chars).collect(),
-            None => own.clone(),
-        };
-        let tag = m.tag.unwrap_or(lowered);
         if variants.iter().any(|w| w.tag == tag) {
             return Err(syn::Error::new(v.ident.span(), format!("two variants read the element `{tag}`")));
         }
         variants.push(Variant { ident: v.ident.clone(), tag, ty });
-    }
-    if variants.is_empty() {
-        return Err(syn::Error::new(name.span(), "an enum with no variants reads no element"));
     }
 
     let state_name = format_ident!("__ParsoReadXmlState_{}", name);
@@ -572,14 +539,14 @@ mod tests {
         let cases = [
             ("struct A(u8);", "ReadXml derives on structs with named fields"),
             ("struct A;", "ReadXml derives on structs with named fields"),
-            ("union A { a: u8 }", "ReadXml derives on structs and enums"),
+            ("union A { a: u8 }", "a union is not derived: a struct or an enum is"),
             ("struct A { #[xml(attr, text)] a: String }", "a field is an attribute or the text, not both"),
             ("struct A { #[xml(text)] a: String, #[xml(text)] b: String }", "an element has one text, so one `#[xml(text)]` field"),
             ("struct A { #[xml(text)] #[parso(name = \"t\")] a: String }", "`#[xml(text)]` is the element's own text and has no name"),
             ("struct A { a: String, #[parso(name = \"a\")] b: Vec<String> }", "two fields read the child `a`"),
             ("struct A { #[parso(name(a))] a: String }", "`name` takes a string: `name = …`"),
             ("struct A { #[parso(flatten)] a: String }", "`flatten` is not read from XML: a field is named, an attribute or the text"),
-            ("enum A {}", "an enum with no variants reads no element"),
+            ("enum A {}", "an enum of no variants has no value to read or write"),
             ("enum A { B { c: u8 } }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
             ("enum A { B(u8, u8) }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
             ("enum A { #[xml(text)] B(u8) }", "`text` goes on a field, not on a variant"),
@@ -652,5 +619,10 @@ mod tests {
         assert!(!s.contains("head . only") && !s.contains("ErrorKind :: Unknown"), "{s}");
         let e = expand("enum E { LinearGradient(B), #[parso(name = \"true\")] True, Dict(B) }").unwrap();
         assert!(e.contains("Some (& [\"linearGradient\" , \"true\" , \"dict\"])"), "{e}");
+        // `rename_all` names the fields and the variants, as it does in the other formats.
+        let r = expand("#[parso(rename_all = \"UPPERCASE\")] enum E { LinearGradient(B), #[parso(name = \"T\")] True }").unwrap();
+        assert!(r.contains("Some (& [\"LINEARGRADIENT\" , \"T\"])"), "{r}");
+        let r = expand("#[parso(rename_all = \"camelCase\")] struct A { #[xml(attr)] the_id: u8, the_child: B }").unwrap();
+        assert!(r.contains("head . require (\"theId\")") && r.contains("(head , \"theChild\" ,"), "{r}");
     }
 }

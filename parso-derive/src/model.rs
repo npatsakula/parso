@@ -116,6 +116,32 @@ impl Fmt {
     pub fn keeps_rest(self) -> bool {
         matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)
     }
+
+    /// Whether a struct is a record of its fields by name or key, and an
+    /// enum's variants are told apart by their names, as the model has
+    /// them: not XML's elements and attributes, DER's sequences and
+    /// choices, or protobuf's numbered fields, whose derives say their own.
+    fn by_name(self) -> bool {
+        !matches!(self, Fmt::Xml | Fmt::Der | Fmt::Proto)
+    }
+
+    /// Whether the format's derive reads a shared key where it stands;
+    /// one it does not is refused, said with what the format reads.
+    fn reads(self, key: &str, place: Place) -> Result<(), &'static str> {
+        let (read, instead) = match self {
+            Fmt::Xml if place == Place::Container => {
+                (matches!(key, "deny_unknown" | "rename_all"), "; `deny_unknown`, `rename_all` and `ns` are")
+            }
+            Fmt::Xml => (key == "name", ": a field is named, an attribute or the text"),
+            Fmt::Der => (
+                place == Place::Field && key == "default",
+                ": a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`",
+            ),
+            Fmt::Proto => (place == Place::Field && key == "key", ": a field is numbered, `key = n`, a `oneof`, or `unpacked`"),
+            _ => (true, ""),
+        };
+        if read { Ok(()) } else { Err(instead) }
+    }
 }
 
 /// Every key said of a container, a field or a variant, shared or the
@@ -462,7 +488,9 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
     let name = key.unraw().to_string();
     let span = key.span();
     let valued = input.peek(Token![=]);
-    if ns && let Some(o) = own.iter().find(|o| o.key == name) {
+    // A key both own and shared is the shared one where the own is not said.
+    let shared = KEYS.iter().any(|(k, _, _)| *k == name);
+    if ns && let Some(o) = own.iter().find(|o| o.key == name && (o.places.contains(&place) || !shared)) {
         if !o.places.contains(&place) {
             return Err(misplaced(&name, span, place, o.places));
         }
@@ -544,6 +572,11 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
             }
         }
     };
+    if one_format(&name).is_none()
+        && let Err(instead) = fmt.reads(&name, place)
+    {
+        return Err(syn::Error::new(span, format!("`{name}` is not read from {}{instead}", fmt.shown())));
+    }
     Ok(Said { key: name, span, value, own: ns })
 }
 
@@ -767,7 +800,7 @@ fn parse_field(
             }
             "key" => {
                 if let Value::Int(n, _) = s.value {
-                    key = Some((n, s.span))
+                    key = Some(n)
                 }
             }
             "rest" => field.rest = true,
@@ -776,11 +809,9 @@ fn parse_field(
         }
     }
     field.aliases = own_aliases.unwrap_or(aliases);
-    if let Some((n, span)) = key {
+    if let Some(n) = key {
         if fmt.int_keys() {
             field.key = Some(n);
-        } else if fmt == Fmt::Xml || fmt == Fmt::Der {
-            return Err(syn::Error::new(span, format!("{} names no field by an integer", fmt.shown())));
         } else {
             // A format whose keys are text says the integer's digits.
             name = n.to_string();
@@ -992,7 +1023,9 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         }
         Data::Union(_) => return Err(syn::Error::new(input.ident.span(), "a union is not derived: a struct or an enum is")),
     };
-    check(&c)?;
+    if fmt.by_name() {
+        check(&c)?;
+    }
     Ok(c)
 }
 
@@ -1241,6 +1274,29 @@ mod tests {
             "`ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over"
         );
         assert!(refusal("struct S { #[parso(ext = 7)] a: u8 }", Fmt::Json).starts_with("`ext` goes on a struct or an enum"));
+    }
+
+    /// XML, DER and protobuf read few of the shared keys, and refuse
+    /// the others where they stand, on a type as on a field.
+    #[test]
+    fn a_shared_key_a_format_does_not_read_is_refused() {
+        let refused = |src: &str, fmt| match parse(&syn::parse_str(src).unwrap(), fmt, &[]) {
+            Ok(_) => panic!("accepted: {src}"),
+            Err(e) => e.to_string(),
+        };
+        for (src, fmt, want) in [
+            ("#[parso(transparent)] struct S(u64);", Fmt::Der, "`transparent` is not read from DER: a field is under its own tag"),
+            ("#[parso(rename_all = \"camelCase\")] struct S { a_b: u8 }", Fmt::Proto, "`rename_all` is not read from protobuf"),
+            ("#[parso(deny_unknown)] struct S { a: u8 }", Fmt::Der, "`deny_unknown` is not read from DER"),
+            ("#[parso(tag = \"t\")] enum E { A }", Fmt::Xml, "`tag` is not read from XML; `deny_unknown`, `rename_all` and `ns` are"),
+            ("struct S { #[parso(alias = \"b\")] a: u8 }", Fmt::Xml, "`alias` is not read from XML: a field is named"),
+            ("struct S { #[parso(name = \"b\")] a: u8 }", Fmt::Der, "`name` is not read from DER"),
+        ] {
+            let got = refused(src, fmt);
+            assert!(got.starts_with(want), "{src}: {got}");
+        }
+        let c = parsed("#[parso(rename_all = \"kebab-case\", deny_unknown)] struct S { a_b: u8 }", Fmt::Xml);
+        assert_eq!(c.fields()[0].name, "a-b");
     }
 
     #[test]

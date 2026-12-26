@@ -8,12 +8,12 @@
 //! each, an `Option` none where `None`). An enum is the element of its
 //! variant's name, `Variant(T)` written as `T` and a unit variant empty.
 
-use crate::read::{container, marks};
-use parso_derive::model::Place;
-use proc_macro2::TokenStream as TokenStream2;
+use crate::read::{container, role, variant_tag, Container, Role};
 use crate::KRATE;
+use parso_derive::model::{self, inside, Body, Shape};
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{Data, DeriveInput, Fields};
+use syn::DeriveInput;
 
 pub fn expand(input: TokenStream2) -> TokenStream2 {
     match syn::parse2::<DeriveInput>(input) {
@@ -25,7 +25,7 @@ pub fn expand(input: TokenStream2) -> TokenStream2 {
 pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
     // `deny_unknown` is the read derive's; nothing to the writer, but read
     // all the same.
-    let c = container(&input.attrs)?;
+    let c = container(input)?;
     let name = &input.ident;
     // The element in its namespace: the start tag says it, `xmlns`, where
     // the element it is in has another default.
@@ -35,13 +35,10 @@ pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
     };
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let body = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => write_struct(&f.named, &ns)?,
-            _ => return Err(syn::Error::new(name.span(), "WriteXml derives on structs with named fields")),
-        },
-        Data::Enum(e) => write_enum(name, e, &ns)?,
-        Data::Union(_) => return Err(syn::Error::new(name.span(), "WriteXml derives on structs and enums")),
+    let body = match &c.model.body {
+        Body::Struct(Shape::Named(f)) => write_struct(f, &ns)?,
+        Body::Struct(_) => return Err(syn::Error::new(name.span(), "WriteXml derives on structs with named fields")),
+        Body::Enum(vars) => write_enum(&c, vars, &ns)?,
     };
     Ok(quote! {
         impl #impl_generics #KRATE::WriteXml for #name #ty_generics #where_clause {
@@ -52,38 +49,23 @@ pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
     })
 }
 
-fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>, ns: &TokenStream2) -> syn::Result<TokenStream2> {
+fn write_struct(fields: &[model::Field], ns: &TokenStream2) -> syn::Result<TokenStream2> {
     let mut attrs = Vec::new();
     let mut children = Vec::new();
     let mut text = None;
     for f in fields {
-        let m = marks(&f.attrs, Place::Field)?;
-        let field = f.ident.clone().expect("named fields have idents");
-        let own = syn::ext::IdentExt::unraw(&field).to_string();
-        if m.attr && m.text {
-            return Err(syn::Error::new(field.span(), "a field is an attribute or the text, not both"));
-        }
-        if m.attr {
-            let n = m.tag.unwrap_or(own);
-            attrs.push(match crate::read::inside(&f.ty, "Option") {
+        let (field, n) = (&f.ident, &f.name);
+        match role(f, text.is_some())? {
+            Role::Attr => attrs.push(match inside(&f.ty, "Option") {
                 Some(_) => quote! {
                     if let ::core::option::Option::Some(v) = &self.#field {
                         out.attr(#n, &#KRATE::WriteValue::value_text(v))?;
                     }
                 },
                 None => quote! { out.attr(#n, &#KRATE::WriteValue::value_text(&self.#field))?; },
-            });
-        } else if m.text {
-            if text.is_some() {
-                return Err(syn::Error::new(field.span(), "an element has one text, so one `#[xml(text)]` field"));
-            }
-            if m.tag.is_some() {
-                return Err(syn::Error::new(field.span(), "`#[xml(text)]` is the element's own text and has no name"));
-            }
-            text = Some(quote! { out.text(&#KRATE::WriteValue::value_text(&self.#field))?; });
-        } else {
-            let n = m.tag.unwrap_or(own);
-            children.push(quote! { #KRATE::WriteXml::write(&self.#field, #n, out)?; });
+            }),
+            Role::Text => text = Some(quote! { out.text(&#KRATE::WriteValue::value_text(&self.#field))?; }),
+            Role::Child => children.push(quote! { #KRATE::WriteXml::write(&self.#field, #n, out)?; }),
         }
     }
     Ok(quote! {
@@ -96,35 +78,26 @@ fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>
     })
 }
 
-fn write_enum(name: &syn::Ident, data: &syn::DataEnum, ns: &TokenStream2) -> syn::Result<TokenStream2> {
+fn write_enum(c: &Container, vars: &[model::Var], ns: &TokenStream2) -> syn::Result<TokenStream2> {
+    let name = &c.model.ident;
     let mut arms = Vec::new();
     let mut tags: Vec<String> = Vec::new();
-    for v in &data.variants {
-        let m = marks(&v.attrs, Place::Variant)?;
-        if m.attr || m.text {
-            return Err(syn::Error::new(v.ident.span(), "a variant is an element; `#[xml(attr)]` and `#[xml(text)]` go on a struct's fields"));
-        }
-        let own = syn::ext::IdentExt::unraw(&v.ident).to_string();
-        let mut chars = own.chars();
-        let lowered: String = match chars.next() {
-            Some(c) => c.to_lowercase().chain(chars).collect(),
-            None => own.clone(),
-        };
-        let tag = m.tag.unwrap_or(lowered);
+    for v in vars {
+        let tag = variant_tag(c, v)?;
         if tags.contains(&tag) {
             return Err(syn::Error::new(v.ident.span(), format!("two variants read the element `{tag}`")));
         }
         tags.push(tag.clone());
         let ident = &v.ident;
-        arms.push(match &v.fields {
-            Fields::Unit => quote! {
+        arms.push(match &v.shape {
+            Shape::Unit => quote! {
                 #name::#ident => {
                     #ns
                     out.start(#tag)?;
                     out.end(#tag)
                 }
             },
-            Fields::Unnamed(f) if f.unnamed.len() == 1 => quote! {
+            Shape::Tuple(f) if f.len() == 1 => quote! {
                 #name::#ident(v) => {
                     #ns
                     #KRATE::WriteXml::write(v, #tag, out)
@@ -137,9 +110,6 @@ fn write_enum(name: &syn::Ident, data: &syn::DataEnum, ns: &TokenStream2) -> syn
                 ));
             }
         });
-    }
-    if arms.is_empty() {
-        return Err(syn::Error::new(name.span(), "an enum with no variants reads no element"));
     }
     Ok(quote! {
         let _ = tag;
@@ -163,11 +133,11 @@ mod tests {
     fn refusals_by_name() {
         for (src, why) in [
             ("struct A(u8);", "WriteXml derives on structs with named fields"),
-            ("union A { a: u8 }", "WriteXml derives on structs and enums"),
+            ("union A { a: u8 }", "a union is not derived: a struct or an enum is"),
             ("struct A { #[xml(attr, text)] a: String }", "a field is an attribute or the text, not both"),
             ("struct A { #[xml(text)] a: String, #[xml(text)] b: String }", "an element has one text, so one `#[xml(text)]` field"),
             ("struct A { #[parso(flatten)] a: String }", "`flatten` is not read from XML: a field is named, an attribute or the text"),
-            ("enum A {}", "an enum with no variants reads no element"),
+            ("enum A {}", "an enum of no variants has no value to read or write"),
             ("enum A { Bc(u8), #[parso(name = \"bc\")] D }", "two variants read the element `bc`"),
         ] {
             assert_eq!(expand(src).expect_err(src), why, "{src}");

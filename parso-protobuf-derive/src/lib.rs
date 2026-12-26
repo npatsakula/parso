@@ -16,7 +16,7 @@
 //! whose variants hold a value each is a `oneof`, every variant under
 //! its `#[proto(key = n)]`.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Fmt, OwnKey, Place as MPlace, Value};
+use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Fmt, Keys, OwnKey, Place as MPlace, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -30,59 +30,49 @@ const OWN: &[OwnKey] = &[
     OwnKey { key: "key", places: &[MPlace::Variant], valued: true },
 ];
 
-/// What `#[parso(key = n)]` or `#[proto(...)]` says of a field or a
-/// variant: its number, where `oneof` was said, and whether
-/// `unpacked` was.
-fn said(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<(Option<u32>, Option<proc_macro2::Span>, bool)> {
-    let (mut number, mut oneof, mut unpacked) = (None, None, false);
-    for s in model::said(attrs, Fmt::Proto, place, OWN)? {
-        let n = match (s.key.as_str(), &s.value) {
-            ("oneof", _) => {
-                oneof = Some(s.span);
-                continue;
-            }
-            ("unpacked", _) => {
-                unpacked = true;
-                continue;
-            }
-            ("key", Value::Int(n, _)) => *n,
-            ("key", Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }))) => n.base10_parse::<i64>()?,
-            ("key", _) => return Err(syn::Error::new(s.span, "a field's number, `key = 1`")),
-            (key, _) => {
-                return Err(syn::Error::new(s.span, format!("`{key}` is not read from protobuf: a field is numbered, `key = n`, a `oneof`, or `unpacked`")));
-            }
+/// What a field or a variant says in protobuf's terms.
+struct Said {
+    /// `key = n`, a field's own or a `oneof` variant's.
+    number: Option<u32>,
+    /// Where `oneof` was said.
+    oneof: Option<proc_macro2::Span>,
+    /// A list of numbers written a field each.
+    unpacked: bool,
+}
+
+/// What the model kept of `#[parso(key = n)]` and `#[proto(...)]`.
+fn said(keys: &Keys) -> syn::Result<Said> {
+    let mut out = Said { number: None, oneof: keys.get("oneof").map(|s| s.span), unpacked: keys.has("unpacked") };
+    for s in keys.0.iter().filter(|s| s.key == "key") {
+        let n = match &s.value {
+            Value::Int(n, _) => *n,
+            Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. })) => n.base10_parse::<i64>()?,
+            _ => return Err(syn::Error::new(s.span, "a field's number, `key = 1`")),
         };
         if !(1..1 << 29).contains(&n) {
             return Err(syn::Error::new(s.span, "a field's number is from 1 to 536870911"));
         }
-        if number.replace(n as u32).is_some() {
+        if out.number.replace(n as u32).is_some() {
             return Err(syn::Error::new(s.span, "one number a field"));
         }
     }
-    Ok((number, oneof, unpacked))
-}
-
-fn tag(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<Option<u32>> {
-    Ok(said(attrs, place)?.0)
+    Ok(out)
 }
 
 /// A field of a struct: its number and whether a list of numbers in it
 /// is written a field each, or that it is a `oneof`.
 enum Place {
-    Number(u32, bool),
+    Number { number: u32, unpacked: bool },
     Oneof,
 }
 
-fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
+fn places(fields: &Fields, model: &[model::Field]) -> syn::Result<Vec<Place>> {
     let (mut out, mut next, mut taken) = (Vec::new(), 1u32, Vec::new());
     // Numbers said on some fields and counted on others would make a
     // field's number hang on the one before it: every field or none.
-    let mut read = Vec::new();
-    for field in fields {
-        read.push(said(&field.attrs, MPlace::Field)?);
-    }
-    let numbered = |k: &usize| read[*k].0.is_some();
-    let plain = |k: &usize| read[*k].1.is_none();
+    let read = model.iter().map(|f| said(&f.said)).collect::<syn::Result<Vec<_>>>()?;
+    let numbered = |k: &usize| read[*k].number.is_some();
+    let plain = |k: &usize| read[*k].oneof.is_none();
     if (0..read.len()).filter(plain).any(|k| numbered(&k))
         && let Some(unsaid) = (0..read.len()).filter(plain).find(|k| !numbered(k))
     {
@@ -91,7 +81,7 @@ fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
             "this field has no number where another field says its own: say every field's, `key = n`, or none",
         ));
     }
-    for (field, &(said, oneof, unpacked)) in fields.iter().zip(&read) {
+    for (field, &Said { number: said, oneof, unpacked }) in fields.iter().zip(&read) {
         if let Some(oneof) = oneof {
             if said.is_some() {
                 return Err(syn::Error::new(oneof, "a `oneof` has no number of its own: its variants have theirs"));
@@ -105,7 +95,7 @@ fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
         }
         taken.push(number);
         next = number + 1;
-        out.push(Place::Number(number, unpacked));
+        out.push(Place::Number { number, unpacked });
     }
     Ok(out)
 }
@@ -127,7 +117,7 @@ fn holds_number(variant: &syn::Variant) -> bool {
     }
 }
 
-fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
+fn shape<'a>(data: &'a syn::DataEnum, vars: &[model::Var]) -> syn::Result<Shape<'a>> {
     let unit = |variant: &&syn::Variant| matches!(variant.fields, Fields::Unit);
     let open: Vec<_> = data.variants.iter().filter(|variant| holds_number(variant)).collect();
     let units = data.variants.iter().filter(unit).count();
@@ -152,7 +142,7 @@ fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
         return Ok(Shape::Numbers(out, open.first().map(|variant| &variant.ident)));
     }
     let mut out: Vec<(&syn::Ident, &syn::Type, u32)> = Vec::new();
-    for variant in &data.variants {
+    for (variant, var) in data.variants.iter().zip(vars) {
         let ty = match &variant.fields {
             Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0].ty,
             _ => {
@@ -162,7 +152,7 @@ fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
                 ));
             }
         };
-        let Some(number) = tag(&variant.attrs, MPlace::Variant)? else {
+        let Some(number) = said(&var.said)?.number else {
             return Err(syn::Error::new_spanned(variant, "a `oneof`'s variant is a field of the message: say its number, `#[proto(key = 4)]`"));
         };
         if out.iter().any(|(_, _, taken)| *taken == number) {
@@ -174,10 +164,11 @@ fn shape(data: &syn::DataEnum) -> syn::Result<Shape<'_>> {
 }
 
 fn expand_read(input: TokenStream2) -> TokenStream2 {
-    let input: DeriveInput = match syn::parse2(input) {
-        Ok(input) => input,
+    let c = match parse(input) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
+    let input = &c.input;
     let name = &input.ident;
     let life = trait_lifetime(&input.generics);
     let echoed = echoed_params(&input.generics);
@@ -187,9 +178,9 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let impl_generics = input.generics.split_for_impl().0;
     let krate = KRATE;
     let result = quote! { ::core::result::Result };
-    let impls = match &input.data {
-        Data::Struct(data) => {
-            let places = match places(&data.fields) {
+    let impls = match (&input.data, &c.body) {
+        (Data::Struct(data), Body::Struct(fields)) => {
+            let places = match places(&data.fields, fields.fields()) {
                 Ok(places) => places,
                 Err(e) => return e.to_compile_error(),
             };
@@ -211,7 +202,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     None => quote! { e.in_index(#at) },
                 };
                 match place {
-                    Place::Number(number, _) => {
+                    Place::Number { number, .. } => {
                         arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur).map_err(|e| #step)?, });
                         own.push(*number);
                     }
@@ -226,7 +217,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
                 members.push(member);
             }
-            let distinct = oneof_numbers(&input, &own, &held);
+            let distinct = oneof_numbers(input, &own, &held);
             quote! {
                 #distinct
 
@@ -263,7 +254,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
             }
         }
-        Data::Enum(data) => match shape(data) {
+        (Data::Enum(data), Body::Enum(vars)) => match shape(data, vars) {
             Err(e) => return e.to_compile_error(),
             Ok(Shape::Numbers(variants, open)) => {
                 // The default is the variant of 0, or where none is the
@@ -343,7 +334,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
             }
         },
-        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no message").to_compile_error(),
+        _ => unreachable!("the model refuses a union"),
     };
     quote! { const _: () = { #impls }; }
 }
@@ -406,18 +397,19 @@ fn oneof_numbers(input: &DeriveInput, own: &[u32], held: &[(&syn::Field, String)
 }
 
 fn expand_write(input: TokenStream2) -> TokenStream2 {
-    let input: DeriveInput = match syn::parse2(input) {
-        Ok(input) => input,
+    let c = match parse(input) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
+    let input = &c.input;
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let this = quote! { #name #ty_generics #where_clause };
     let krate = KRATE;
     let out = quote! { out: &mut ::std::vec::Vec<u8> };
-    let impls = match &input.data {
-        Data::Struct(data) => {
-            let places = match places(&data.fields) {
+    let impls = match (&input.data, &c.body) {
+        (Data::Struct(data), Body::Struct(fields)) => {
+            let places = match places(&data.fields, fields.fields()) {
                 Ok(places) => places,
                 Err(e) => return e.to_compile_error(),
             };
@@ -430,8 +422,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                     }
                 };
                 match place {
-                    Place::Number(number, false) => quote! { #krate::WriteField::write(#value, #number, out); },
-                    Place::Number(number, true) => quote! { #krate::__private::unpacked(#value, #number, out); },
+                    Place::Number { number, unpacked: false } => quote! { #krate::WriteField::write(#value, #number, out); },
+                    Place::Number { number, unpacked: true } => quote! { #krate::__private::unpacked(#value, #number, out); },
                     Place::Oneof => quote! { #krate::__private::write_oneof(#value, out); },
                 }
             });
@@ -458,7 +450,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 }
             }
         }
-        Data::Enum(data) => match shape(data) {
+        (Data::Enum(data), Body::Enum(vars)) => match shape(data, vars) {
             Err(e) => return e.to_compile_error(),
             Ok(Shape::Numbers(variants, open)) => {
                 let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
@@ -511,9 +503,14 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 }
             }
         },
-        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no message").to_compile_error(),
+        _ => unreachable!("the model refuses a union"),
     };
     quote! { const _: () = { #impls }; }
+}
+
+/// The type read off `input` for protobuf, every attribute parsed.
+fn parse(input: TokenStream2) -> syn::Result<Container> {
+    model::parse(&syn::parse2(input)?, Fmt::Proto, OWN)
 }
 
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
@@ -628,7 +625,7 @@ mod tests {
         refused(quote! { enum E { A(u32), #[proto(key = 2)] B(u32) } }, "say its number, `#[proto(key = 4)]`");
         refused(quote! { enum E { #[proto(key = 2)] A(u32), #[proto(key = 2)] B(u32) } }, "two variants under the number 2");
         refused(quote! { enum E { A = 1 + 1 } }, "a variant's number written out");
-        refused(quote! { union U { a: u32, b: f32 } }, "a union is no message");
+        refused(quote! { union U { a: u32, b: f32 } }, "a union is not derived");
     }
 
     /// Fields are numbered in order from 1, or each by its `key`, and
@@ -648,6 +645,11 @@ mod tests {
             struct M { #[parso(key = 4)] a: u32, #[proto(oneof)] c: Option<E>, #[parso(key = 9)] d: u32 }
         })
         .to_string();
+        for arm in ["4u32 =>", "9u32 =>"] {
+            assert!(out.contains(arm), "{arm}: {out}");
+        }
+        // A field's number said in protobuf's own namespace is the shared `key`.
+        let out = expand_read(quote! { struct M { #[proto(key = 4)] a: u32, #[parso(key = 9)] d: u32 } }).to_string();
         for arm in ["4u32 =>", "9u32 =>"] {
             assert!(out.contains(arm), "{arm}: {out}");
         }

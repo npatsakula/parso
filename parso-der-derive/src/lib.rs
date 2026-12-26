@@ -13,7 +13,7 @@
 //! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
 //! tag on it is on the value it may hold.
 
-use parso_derive::model::{self, echoed_params, option_inner, trait_lifetime, Fmt, OwnKey, Place, Value};
+use parso_derive::model::{self, echoed_params, option_inner, trait_lifetime, Body, Container, Fmt, Keys, OwnKey, Place, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
@@ -38,15 +38,8 @@ const OWN: &[OwnKey] = &[
 /// What a field or a variant says beside its tag.
 struct Marks {
     tagged: Tagged,
-    /// `DEFAULT`: the value it has where it is absent, and is not written
-    /// as (X.690 §11.5). `default` alone is `Default::default()`.
-    default: Option<TokenStream2>,
     /// The object identifier a variant is chosen by, as its bytes.
     oid: Option<(Vec<u8>, String)>,
-}
-
-fn tagged(attrs: &[syn::Attribute], place: Place) -> syn::Result<Tagged> {
-    marks(attrs, place).map(|m| m.tagged)
 }
 
 /// An object identifier's dotted text as its contents' bytes (X.690
@@ -73,21 +66,15 @@ fn oid_bytes(text: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
+/// DER's own keys of a field or a variant, as the model kept them; a
+/// field's `DEFAULT` (X.690 §11.5) is the model's `default`.
+fn marks(said: &Keys) -> syn::Result<Marks> {
     let mut found = Tagged::Own;
-    let mut default = None;
     let mut oid = None;
-    for s in model::said(attrs, Fmt::Der, place, OWN)? {
+    for s in &said.0 {
         let explicit = match s.key.as_str() {
             "explicit" => true,
             "implicit" => false,
-            "default" if place == Place::Field => {
-                default = Some(match &s.value {
-                    Value::Expr(e) => quote! { #e },
-                    _ => quote! { ::core::default::Default::default() },
-                });
-                continue;
-            }
             "oid" => {
                 let text = match &s.value {
                     Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(t), .. })) => t.value(),
@@ -97,9 +84,7 @@ fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
                 oid = Some((bytes, text));
                 continue;
             }
-            key => {
-                return Err(syn::Error::new(s.span, format!("`{key}` is not read from DER: a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`")));
-            }
+            _ => continue,
         };
         if !matches!(found, Tagged::Own) {
             return Err(syn::Error::new(s.span, "one tag: `#[der(explicit = N)]` or `#[der(implicit = N)]`"));
@@ -111,7 +96,7 @@ fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
         };
         found = if explicit { Tagged::Explicit(number) } else { Tagged::Implicit(number) };
     }
-    Ok(Marks { tagged: found, default, oid })
+    Ok(Marks { tagged: found, oid })
 }
 
 /// The type a value of `ty` is read as, and what makes the value of it.
@@ -166,23 +151,30 @@ fn write_of(value: TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream
     }
 }
 
+/// The type read off `input` for DER, every attribute parsed.
+fn parse(input: TokenStream2) -> syn::Result<Container> {
+    model::parse(&syn::parse2(input)?, Fmt::Der, OWN)
+}
+
 fn expand_read(input: TokenStream2) -> TokenStream2 {
-    let input: DeriveInput = match syn::parse2(input) {
-        Ok(input) => input,
+    let c = match parse(input) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
+    let input = &c.input;
     let name = &input.ident;
     let said = name.to_string();
-    let (at, body) = match &input.data {
-        Data::Struct(data) => {
+    let (at, body) = match (&input.data, &c.body) {
+        (Data::Struct(data), Body::Struct(shape)) => {
             let mut reads = Vec::new();
             let mut names = Vec::new();
             let mut tags: Vec<(bool, String, &syn::Type)> = Vec::new();
-            for (place, field) in data.fields.iter().enumerate() {
-                let Marks { tagged, default, .. } = match marks(&field.attrs, Place::Field) {
-                    Ok(m) => m,
+            for ((place, field), f) in data.fields.iter().enumerate().zip(shape.fields()) {
+                let tagged = match marks(&f.said) {
+                    Ok(m) => m.tagged,
                     Err(e) => return e.to_compile_error(),
                 };
+                let default = f.default.as_ref();
                 let (optional, inner) = option_inner(&field.ty);
                 tags.push((optional || default.is_some(), tag_of(inner.as_ref().unwrap_or(&field.ty), &tagged), &field.ty));
                 if optional && default.is_some() {
@@ -268,16 +260,16 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 },
             )
         }
-        Data::Enum(data) if by_oid(data) => match oid_read(name, data) {
+        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => match oid_read(name, data, vars) {
             Ok(read) => (quote! { cur.at(#KRATE::Tag::SEQUENCE) }, read),
             Err(e) => return e.to_compile_error(),
         },
-        Data::Enum(data) => {
+        (Data::Enum(data), Body::Enum(vars)) => {
             let mut ats = Vec::new();
             let mut arms = Vec::new();
             let mut tags = Vec::new();
-            for (place, variant) in data.variants.iter().enumerate() {
-                let (ty, tagged) = match held_by(variant) {
+            for ((place, variant), var) in data.variants.iter().enumerate().zip(vars) {
+                let (ty, tagged) = match held_by(variant, var) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
@@ -314,17 +306,16 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 },
             )
         }
-        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no value").to_compile_error(),
+        _ => unreachable!("the model refuses a union"),
     };
     let life = trait_lifetime(&input.generics);
     let echoed = echoed_params(&input.generics);
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace, and
     // so is a choice by an identifier; a choice of values has none.
-    let own_tag = match &input.data {
-        Data::Struct(_) => true,
-        Data::Enum(e) => by_oid(e),
-        Data::Union(_) => false,
+    let own_tag = match &c.body {
+        Body::Struct(_) => true,
+        Body::Enum(vars) => by_oid(vars),
     }
         .then(|| quote! { impl #impl_generics #KRATE::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
@@ -371,11 +362,9 @@ fn is_any(ty: &syn::Type) -> bool {
 }
 
 /// The one type a variant holds, and its tag.
-fn held_by(variant: &syn::Variant) -> syn::Result<(&syn::Type, Tagged)> {
+fn held_by<'v>(variant: &'v syn::Variant, var: &model::Var) -> syn::Result<(&'v syn::Type, Tagged)> {
     match &variant.fields {
-        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
-            Ok((&fields.unnamed[0].ty, tagged(&variant.attrs, Place::Variant)?))
-        }
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => Ok((&fields.unnamed[0].ty, marks(&var.said)?.tagged)),
         _ => Err(syn::Error::new_spanned(variant, "a choice's variant holds one value: `Name(Type)`")),
     }
 }
@@ -383,8 +372,8 @@ fn held_by(variant: &syn::Variant) -> syn::Result<(&syn::Type, Tagged)> {
 /// Whether an enum is a choice by an object identifier: a variant of it
 /// says `oid`, whatever it says there, so that an identifier that is
 /// none is refused as such and not as a variant of another choice.
-fn by_oid(data: &syn::DataEnum) -> bool {
-    data.variants.iter().any(|v| model::said(&v.attrs, Fmt::Der, Place::Variant, OWN).is_ok_and(|said| said.iter().any(|s| s.key == "oid")))
+fn by_oid(vars: &[model::Var]) -> bool {
+    vars.iter().any(|v| v.said.has("oid"))
 }
 
 /// A variant of a choice by an identifier: its identifier's bytes, or
@@ -400,11 +389,11 @@ struct ByOid<'a> {
 /// says `oid` and holds nothing (no parameters) or one value (the
 /// parameters, `Option<T>` where they may be absent); the last may say
 /// none and hold the identifier and the rest, `Other(Oid<'a>, Option<Raw<'a>>)`.
-fn by_oid_variants(data: &syn::DataEnum) -> syn::Result<Vec<ByOid<'_>>> {
+fn by_oid_variants<'a>(data: &'a syn::DataEnum, vars: &[model::Var]) -> syn::Result<Vec<ByOid<'a>>> {
     let n = data.variants.len();
     let mut out: Vec<ByOid<'_>> = Vec::new();
-    for (place, v) in data.variants.iter().enumerate() {
-        let m = marks(&v.attrs, Place::Variant)?;
+    for ((place, v), var) in data.variants.iter().enumerate().zip(vars) {
+        let m = marks(&var.said)?;
         if !matches!(m.tagged, Tagged::Own) {
             return Err(syn::Error::new_spanned(v, "a choice by an object identifier is a SEQUENCE of it and what follows; its variants take no tag"));
         }
@@ -433,8 +422,8 @@ fn by_oid_variants(data: &syn::DataEnum) -> syn::Result<Vec<ByOid<'_>>> {
 
 /// A choice by an identifier read: the SEQUENCE, the identifier, the
 /// variant whose `oid` it is and what it holds, and the end.
-fn oid_read(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
-    let vs = by_oid_variants(data)?;
+fn oid_read(name: &syn::Ident, data: &syn::DataEnum, vars: &[model::Var]) -> syn::Result<TokenStream2> {
+    let vs = by_oid_variants(data, vars)?;
     let mut arms = Vec::new();
     let mut other = None;
     for v in &vs {
@@ -476,8 +465,8 @@ fn oid_read(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2
 
 /// A choice by an identifier written: a SEQUENCE of the variant's
 /// identifier and what it holds.
-fn oid_write(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
-    let vs = by_oid_variants(data)?;
+fn oid_write(name: &syn::Ident, data: &syn::DataEnum, vars: &[model::Var]) -> syn::Result<TokenStream2> {
+    let vs = by_oid_variants(data, vars)?;
     let arms = vs.iter().map(|v| {
         let ident = v.ident;
         match (&v.oid, v.rest) {
@@ -510,19 +499,21 @@ fn oid_write(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream
 }
 
 fn expand_write(input: TokenStream2) -> TokenStream2 {
-    let input: DeriveInput = match syn::parse2(input) {
-        Ok(input) => input,
+    let c = match parse(input) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
+    let input = &c.input;
     let name = &input.ident;
-    let body = match &input.data {
-        Data::Struct(data) => {
+    let body = match (&input.data, &c.body) {
+        (Data::Struct(data), Body::Struct(shape)) => {
             let mut writes = Vec::new();
-            for (place, field) in data.fields.iter().enumerate() {
-                let Marks { tagged, default, .. } = match marks(&field.attrs, Place::Field) {
-                    Ok(m) => m,
+            for ((place, field), f) in data.fields.iter().enumerate().zip(shape.fields()) {
+                let tagged = match marks(&f.said) {
+                    Ok(m) => m.tagged,
                     Err(e) => return e.to_compile_error(),
                 };
+                let default = f.default.as_ref();
                 let value = match &field.ident {
                     Some(ident) => quote! { &self.#ident },
                     None => {
@@ -550,14 +541,14 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 })
             }
         }
-        Data::Enum(data) if by_oid(data) => match oid_write(name, data) {
+        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => match oid_write(name, data, vars) {
             Ok(write) => write,
             Err(e) => return e.to_compile_error(),
         },
-        Data::Enum(data) => {
+        (Data::Enum(data), Body::Enum(vars)) => {
             let mut arms = Vec::new();
-            for (place, variant) in data.variants.iter().enumerate() {
-                let (ty, tagged) = match held_by(variant) {
+            for ((place, variant), var) in data.variants.iter().enumerate().zip(vars) {
+                let (ty, tagged) = match held_by(variant, var) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
@@ -579,7 +570,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 ::core::result::Result::Ok(())
             }
         }
-        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no value").to_compile_error(),
+        _ => unreachable!("the model refuses a union"),
     };
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
