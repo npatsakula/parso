@@ -82,7 +82,8 @@ println!("{}", e.render(text.as_bytes())); // the line, and a caret under 70000
 
 An error is also a `parso::Diagnostic`, with a stable code, labels and
 notes, which `parso::diagnostic::render` draws in the layout of
-`ariadne`. `docs/errors.md` says both layers.
+`ariadne`, and the features `ariadne` and `miette` hand to those crates.
+`docs/errors.md` says both layers.
 
 `parso-derive` is what the derives are built from, for a format of your
 own. `parso-plan-lab` holds the benchmarks and the agreement runs against

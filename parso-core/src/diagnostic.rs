@@ -25,6 +25,7 @@
 //! ───╯
 //! ```
 //!
+//! The `ariadne` and `miette` features turn any diagnostic into theirs.
 //! [`lsp_range`] gives a span as an editor's protocol counts it.
 //!
 //! ```
@@ -838,6 +839,113 @@ fn all_labels(diag: &(impl Diagnostic + ?Sized)) -> Vec<(Label, bool)> {
     labels
 }
 
+/// `diag` as an `ariadne::Report` over the source named `name`, its
+/// spans in bytes; written with `report.write((name, Source::from(src)), out)`.
+#[cfg(feature = "ariadne")]
+pub fn to_ariadne<'a>(diag: &(impl Diagnostic + ?Sized), name: &'a str) -> ariadne::Report<'a, (&'a str, Range<usize>)> {
+    let kind = match diag.severity() {
+        Severity::Error => ariadne::ReportKind::Error,
+        Severity::Warning => ariadne::ReportKind::Warning,
+        Severity::Note => ariadne::ReportKind::Advice,
+    };
+    let at = diag.primary().map_or(0..0, |l| l.span);
+    let mut report = ariadne::Report::build(kind, (name, at))
+        .with_config(ariadne::Config::default().with_index_type(ariadne::IndexType::Byte))
+        .with_message(diag.message());
+    if let Some(code) = diag.code() {
+        report = report.with_code(code);
+    }
+    for (label, primary) in all_labels(diag) {
+        let mut l = ariadne::Label::new((name, label.span));
+        if !label.message.is_empty() {
+            l = l.with_message(label.message);
+        }
+        if primary {
+            l = l.with_priority(1);
+        }
+        report = report.with_label(l);
+    }
+    for note in diag.notes() {
+        report = report.with_note(note);
+    }
+    if let Some(help) = diag.help() {
+        report = report.with_help(help);
+    }
+    report.finish()
+}
+
+/// A diagnostic as `miette` reports one: its words, labels and source
+/// taken whole, so it outlives what it was made of.
+#[cfg(feature = "miette")]
+#[derive(Debug)]
+pub struct MietteReport {
+    message: String,
+    code: Option<String>,
+    severity: Severity,
+    help: Option<String>,
+    labels: Vec<miette::LabeledSpan>,
+    source: miette::NamedSource<String>,
+}
+
+/// `diag` over `src`, named `name`, as a `miette::Diagnostic`; its notes
+/// go before its help, `miette` having no notes of its own.
+#[cfg(feature = "miette")]
+pub fn to_miette(diag: &(impl Diagnostic + ?Sized), src: impl Into<String>, name: &str) -> MietteReport {
+    let labels = all_labels(diag)
+        .into_iter()
+        .map(|(l, primary)| {
+            let message = (!l.message.is_empty()).then(|| l.message.into_owned());
+            match primary {
+                true => miette::LabeledSpan::new_primary_with_span(message, l.span),
+                false => miette::LabeledSpan::new_with_span(message, l.span),
+            }
+        })
+        .collect();
+    let mut help: Vec<String> = diag.notes().into_iter().map(|n| format!("note: {n}")).collect();
+    help.extend(diag.help().map(Cow::into_owned));
+    MietteReport {
+        message: diag.message().into_owned(),
+        code: diag.code().map(str::to_string),
+        severity: diag.severity(),
+        help: (!help.is_empty()).then(|| help.join("\n")),
+        labels,
+        source: miette::NamedSource::new(name, src.into()),
+    }
+}
+
+#[cfg(feature = "miette")]
+impl fmt::Display for MietteReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[cfg(feature = "miette")]
+impl std::error::Error for MietteReport {}
+
+#[cfg(feature = "miette")]
+impl miette::Diagnostic for MietteReport {
+    fn code<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        self.code.as_ref().map(|c| Box::new(c) as Box<dyn fmt::Display>)
+    }
+    fn severity(&self) -> Option<miette::Severity> {
+        Some(match self.severity {
+            Severity::Error => miette::Severity::Error,
+            Severity::Warning => miette::Severity::Warning,
+            Severity::Note => miette::Severity::Advice,
+        })
+    }
+    fn help<'a>(&'a self) -> Option<Box<dyn fmt::Display + 'a>> {
+        self.help.as_ref().map(|h| Box::new(h) as Box<dyn fmt::Display>)
+    }
+    fn source_code(&self) -> Option<&dyn miette::SourceCode> {
+        Some(&self.source)
+    }
+    fn labels(&self) -> Option<Box<dyn Iterator<Item = miette::LabeledSpan> + '_>> {
+        Some(Box::new(self.labels.iter().cloned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,6 +1143,38 @@ Error[parso::unknown]: unknown key `x`
             lsp_range(src, b..b + 1),
             LspRange { start: Position { line: 1, character: 2 }, end: Position { line: 1, character: 3 } }
         );
+    }
+
+    #[cfg(feature = "ariadne")]
+    #[test]
+    fn ariadne_draws_the_same_labels() {
+        let src = "a = 1, a = 2\n";
+        let mut e = Error::duplicate(7, "key", "a").with_span(7..8);
+        if let ErrorKind::Duplicate { first, .. } = e.kind_mut() {
+            *first = Some(0..1);
+        }
+        let mut out = Vec::new();
+        to_ariadne(&e, "in.txt")
+            .write(("in.txt", ariadne::Source::from(src)), &mut out)
+            .unwrap();
+        let out = strip(&String::from_utf8(out).unwrap());
+        for part in ["[parso::duplicate] Error: key `a` given twice", "in.txt:1:8", "given again here", "first given here"] {
+            assert!(out.contains(part), "{part}\n{out}");
+        }
+    }
+
+    #[cfg(feature = "miette")]
+    #[test]
+    fn miette_has_the_code_labels_and_source() {
+        use miette::Diagnostic as _;
+        let e = Error::unknown_among(4, "field", "hots", &["host"]).with_span(4..8).in_field("server");
+        let m = to_miette(&e, "x = hots", "in.toml");
+        assert_eq!(m.to_string(), "unknown field `hots`, perhaps `host`");
+        assert_eq!(m.code().unwrap().to_string(), "parso::unknown");
+        assert_eq!(m.help().unwrap().to_string(), "note: in `server`\ndid you mean `host`?");
+        let labels: Vec<_> = m.labels().unwrap().collect();
+        assert_eq!((labels[0].offset(), labels[0].len(), labels[0].primary()), (4, 4, true));
+        assert!(m.source_code().is_some());
     }
 
     #[test]

@@ -130,3 +130,8 @@ an ordered collection of them, sorted by place on asking.
 `diagnostic::lsp_range(src, span)` gives a span as an editor's protocol
 counts it: the line from 0 and the character in UTF-16 units, the
 fields of `lsp_types::Range` without depending on it.
+
+With the feature `ariadne` (`=0.6.0`), `diagnostic::to_ariadne(&diag,
+name)` gives an `ariadne::Report`; with `miette` (`=7.6.0`),
+`diagnostic::to_miette(&diag, src, name)` a `miette::Diagnostic`. Both
+are off by default, and the facade forwards them.

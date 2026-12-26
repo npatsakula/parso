@@ -51,6 +51,10 @@ parso-jit-cranelift = { path = "parso-jit-cranelift", version = "0.1.0", optiona
 
 [features]
 default = []
+# `parso::diagnostic::to_ariadne` and `to_miette`, which draw any
+# diagnostic with those crates; `parso::diagnostic::render` needs neither.
+ariadne = ["parso-core/ariadne"]
+miette = ["parso-core/miette"]
 # The format facades live in their own crates; this re-exports
 # `parso_json` as `parso::json` (the macros are how its scanners are
 # generated).
