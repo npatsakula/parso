@@ -19,6 +19,7 @@
 //!   Value)>)`): duplicate keys and their order survive, and the
 //!   canonical form is stable under `write ∘ read`.
 
+use crate::json_grammar::spelling as sp;
 use std::borrow::Cow;
 
 use crate::typed::{JsonSource, JsonTyped, ReadJson, WriteJson};
@@ -227,38 +228,38 @@ impl<'i> ReadJson<'i> for Value<'i> {
 impl WriteJson for Value<'_> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         match self {
-            Value::Null => out.push_str("null"),
-            Value::Bool(true) => out.push_str("true"),
-            Value::Bool(false) => out.push_str("false"),
+            Value::Null => crate::spell!(out, sp::Null),
+            Value::Bool(true) => crate::spell!(out, sp::True),
+            Value::Bool(false) => crate::spell!(out, sp::False),
             Value::Num(text) => out.push_str(text.as_str()),
             Value::Str(s) => crate::write_json_string(s, out),
             Value::Arr(items) => {
                 out.reserve(items.len().saturating_mul(crate::RECORD_HINT));
-                out.push('[');
+                crate::spell!(out, sp::LBracket);
                 let mut first = true;
                 for v in items {
                     if !first {
-                        out.push(',');
+                        crate::spell!(out, sp::Comma);
                     }
                     first = false;
                     v.write(out)?;
                 }
-                out.push(']');
+                crate::spell!(out, sp::RBracket);
             }
             Value::Obj(entries) => {
                 out.reserve(entries.len().saturating_mul(crate::RECORD_HINT));
-                out.push('{');
+                crate::spell!(out, sp::LBrace);
                 let mut first = true;
                 for (k, v) in entries {
                     if !first {
-                        out.push(',');
+                        crate::spell!(out, sp::Comma);
                     }
                     first = false;
                     crate::write_json_string(k, out);
-                    out.push(':');
+                    crate::spell!(out, sp::Colon);
                     v.write(out)?;
                 }
-                out.push('}');
+                crate::spell!(out, sp::RBrace);
             }
         }
         Ok(())

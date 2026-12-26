@@ -54,11 +54,11 @@ fn field_block(
     };
     let comma = quote! {
         if !first {
-            out.push(',');
+            ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Comma);
         }
         first = false;
         ::parso_json::write_json_string(#json_name, out);
-        out.push(':');
+        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Colon);
     };
     if optional {
         quote! {{
@@ -80,13 +80,13 @@ fn field_block(
 /// blocks.
 fn object_body(blocks: Vec<TokenStream2>) -> TokenStream2 {
     if blocks.is_empty() {
-        return quote! { out.push_str("{}"); };
+        return quote! { ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBrace); ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBrace); };
     }
     quote! {
         let mut first = true;
-        out.push('{');
+        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBrace);
         #(#blocks)*
-        out.push('}');
+        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBrace);
     }
 }
 
@@ -108,7 +108,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
         let mut parts: Vec<TokenStream2> = Vec::new();
         for (k, elem_ty) in tt.elems.iter().enumerate() {
             if k > 0 {
-                parts.push(quote! { out.push(','); });
+                parts.push(quote! { ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Comma); });
             }
             let ek = syn::Index::from(k);
             parts.push(write_expr(
@@ -118,9 +118,9 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
         }
         let elems = quote! { #(#parts)* };
         return quote! {{
-            out.push('[');
+            ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBracket);
             #elems
-            out.push(']');
+            ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBracket);
         }};
     }
     let seg = path.path.segments.last().expect("non-empty path").clone();
@@ -161,7 +161,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
                 match #val {
                     ::core::option::Option::Some(v) => { #some }
                     ::core::option::Option::None => {
-                        out.push_str("null");
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Null);
                     }
                 }
             }}
@@ -184,16 +184,16 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
                     (#val).len()
                         .saturating_mul(::parso_json::RECORD_HINT),
                 );
-                out.push('[');
+                ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBracket);
                 let mut first = true;
                 for v in #val {
                     if !first {
-                        out.push(',');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Comma);
                     }
                     first = false;
                     #elem
                 }
-                out.push(']');
+                ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBracket);
             }}
         }
         _ => quote! {{
@@ -490,11 +490,11 @@ fn tagged_write_body(
         // over a string "value"
         let tag_block = quote! {{
             if !first {
-                out.push(',');
+                ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Comma);
             }
             first = false;
             ::parso_json::write_json_string(#tag, out);
-            out.push(':');
+            ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Colon);
             ::parso_json::write_json_string(#vname, out);
         }};
         match &v.kind {
@@ -577,11 +577,11 @@ fn enum_body(
                 let code = write_expr(quote! { f0 }, ty);
                 quote! {
                     #path(f0) => {
-                        out.push('{');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBrace);
                         ::parso_json::write_json_string(#vname, out);
-                        out.push(':');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Colon);
                         #code
-                        out.push('}');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBrace);
                     }
                 }
             }
@@ -595,7 +595,7 @@ fn enum_body(
                 let mut parts: Vec<TokenStream2> = Vec::new();
                 for (k, ty) in tys.iter().enumerate() {
                     if k > 0 {
-                        parts.push(quote! { out.push(','); });
+                        parts.push(quote! { ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Comma); });
                     }
                     let id = &idents[k];
                     parts.push(write_expr(quote! { #id }, ty));
@@ -603,11 +603,11 @@ fn enum_body(
                 let elems = quote! { #(#parts)* };
                 quote! {
                     #path(#pat) => {
-                        out.push('{');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBrace);
                         ::parso_json::write_json_string(#vname, out);
-                        out.push_str(":[");
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Colon); ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBracket);
                         #elems
-                        out.push_str("]}");
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBracket); ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBrace);
                     }
                 }
             }
@@ -633,11 +633,11 @@ fn enum_body(
                 let inner = object_body(entries.collect());
                 quote! {
                     #path #pat => {
-                        out.push('{');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::LBrace);
                         ::parso_json::write_json_string(#vname, out);
-                        out.push(':');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::Colon);
                         #inner
-                        out.push('}');
+                        ::parso_json::spell!(out, ::parso_json::json_grammar::spelling::RBrace);
                     }
                 }
             }

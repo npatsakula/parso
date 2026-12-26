@@ -283,6 +283,21 @@ where
     b.row(name, "typed", n, tokens, || { black_box(parso_json::read::<T>(black_box(text)).unwrap()); });
     b.row(name, "serde-skip", n, tokens, || { black_box(serde_json::from_str::<serde::de::IgnoredAny>(black_box(text)).unwrap()); });
     b.row(name, "serde-typed", n, tokens, || { black_box(serde_json::from_str::<T>(black_box(text)).unwrap()); });
+    // Writing, by the bytes written: the DOM through `WriteJson`, and serde_json's
+    // own tree through parso's serializer and through serde_json's.
+    let dom = parso_json::read::<parso_json::Value>(text).unwrap();
+    let written = parso_json::write(&dom).unwrap();
+    assert!(parso_json::read::<parso_json::Value>(&written).unwrap() == dom, "{name}: the DOM doesn't write back");
+    b.row(name, "write-dom", written.len(), tokens, || { black_box(parso_json::write(black_box(&dom)).unwrap()); });
+    let tree: serde_json::Value = serde_json::from_str(text).unwrap();
+    let json = parso_json::Json::new().unwrap();
+    let ser = json.to_string(&tree).unwrap();
+    // Only that it is JSON: serde_json reads a float back a unit off without
+    // `float_roundtrip` and spells some floats otherwise, so neither its tree nor its
+    // bytes are something to hold `ser` to here; the suite holds the serializer.
+    assert!(parso_json::read::<parso_json::Value>(&ser).is_ok(), "{name}: the serializer doesn't write JSON");
+    b.row(name, "write-ser", ser.len(), tokens, || { black_box(json.to_string(black_box(&tree)).unwrap()); });
+    b.row(name, "serde-write", ser.len(), tokens, || { black_box(serde_json::to_string(black_box(&tree)).unwrap()); });
 }
 
 fn xml_rows<T>(b: &Bench, name: &str, root: &str, text: &str)

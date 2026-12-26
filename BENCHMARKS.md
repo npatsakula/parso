@@ -2250,3 +2250,62 @@ nanosecond a token, and neither a wider state nor a table changes that by the me
 set for it. Both skips were held to one verdict and one stopping place on each of the
 14 JSON documents and on 300 damaged copies of each one's kinds before timing. No
 library code changes with this.
+
+## Writers spelled by the lexer (2026-11-12, M4 Max, parso-plan-lab)
+
+The JSON writers spelled their own punctuation, `out.push(',')`, in four files. They
+now take each token's text from `json_grammar::spelling`, which the grammar emits from
+the lexer's rules, through `spell!`. The lab's `typed` gained three rows for it, MB/s
+by the bytes written: `write-dom`, a `Value` through `WriteJson`; `write-ser`, a
+`serde_json::Value` through parso's serializer; `serde-write`, the same tree through
+`serde_json::to_string`, which this change doesn't touch and is there as a control.
+
+`write-dom` against 2c85cac by `ab.py --stages write-dom,write-ser,serde-write`, four
+layouts a side, at the median layout, in three forms: `push_str` of the constant; a
+function, `#[inline(always)]`, pushing a `char` when the length is one; and the macro
+that is kept, which makes that `char` in a constant. The base's spread is for the last
+run, as are the two columns after it.
+
+| document | base MB/s | `push_str` | function | macro | spread | `write-ser` | spread | `serde-write` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `twitter` | 2158 | −1.2% | −2.6% | −0.7% | 2.2% | +0.2% | 0.8% | −0.5% |
+| `twitterescaped` | 2150 | −0.9% | −2.4% | −0.6% | 2.2% | +0.1% | 1.1% | +0.4% |
+| `citm_catalog` | 1712 | −2.1% | −1.5% | −0.1% | 5.1% | −0.7% | 1.8% | −1.3% |
+| `canada` | 4162 | −13.0% | −6.0% | −5.7% | 0.6% | −0.9% | 2.3% | +0.4% |
+| `numbers` | 3022 | +1.9% | −1.4% | −1.6% | 1.0% | −1.1% | 3.9% | +0.2% |
+| `mesh` | 1790 | −22.0% | −1.8% | −4.6% | 4.6% | −1.8% | 2.2% | −0.1% |
+| `mesh.pretty` | 2245 | −21.1% | +1.5% | −2.9% | 3.6% | +1.7% | 3.0% | −0.2% |
+| `github_events` | 2377 | −0.9% | −0.9% | +0.3% | 1.3% | +0.4% | 1.3% | +0.2% |
+| `random` | 1351 | −0.4% | −1.2% | −0.2% | 2.7% | +0.3% | 1.7% | +0.9% |
+
+`push_str` of one byte is the cost: 13% to 22% on the three documents that are arrays
+of numbers, a comma a number. In the same run `serde-write` moved +13.2% and +12.3% on
+the two `mesh` documents and −6.2% on `citm_catalog`, in code nobody changed, at
+spreads of 0.9%, 0.6% and 2.6%, so four layouts cover less of a writer's variation
+than of a reader's, and a row here is to be read with its control.
+
+What is left on `canada`, −5.7% at a spread of 0.6%, is not the code. `Value::write`
+disassembled from the first layout of each side is the same 477 lines, instruction for
+instruction, and sits at `…95a8` in one binary and `…b824` in the other; the best
+layout of the four is −0.7%. The function form read −6.0% there and wasn't
+disassembled, so it isn't known to be worse than the macro; the macro is kept for
+leaving nothing to the inliner.
+
+Where the writers stand, the macro's side of that run:
+
+| document | `write-dom` | `write-ser` | `serde-write` |
+|---|---:|---:|---:|
+| `twitter` | 2143 | 1814 | 1852 |
+| `twitterescaped` | 2138 | 1810 | 1857 |
+| `citm_catalog` | 1711 | 1084 | 1608 |
+| `canada` | 3923 | 212 | 1270 |
+| `numbers` | 2974 | 234 | 888 |
+| `mesh` | 1708 | 270 | 658 |
+| `mesh.pretty` | 2179 | 273 | 654 |
+| `github_events` | 2384 | 2102 | 1748 |
+| `random` | 1348 | 1191 | 1400 |
+
+`write-ser` is at 0.17 to 0.42 of `serde-write` on the four documents of floats, and
+that is `write_f64`, core's shortest round trip through a `String` of its own; the DOM
+keeps a number's text and doesn't format. It was so before this change and is a rung
+of its own, as docs/writejson.md already has it.

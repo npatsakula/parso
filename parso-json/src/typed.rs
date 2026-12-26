@@ -28,6 +28,8 @@
 
 use crate::json_grammar::{self as g, Prod};
 use crate::json_grammar::steps as st;
+// What a writer puts out, as the lexer spells it.
+use crate::json_grammar::spelling as sp;
 
 /// A held token read by the position it stands at, or the error for it.
 macro_rules! accept {
@@ -376,7 +378,7 @@ impl<T: WriteJson> WriteJson for Option<T> {
             // null at VALUE positions (mirrors read: None reads back
             // from null inside arrays and nested values).
             ::core::option::Option::None => {
-                out.push_str("null");
+                crate::spell!(out, sp::Null);
             }
             ::core::option::Option::Some(v) => v.write(out)?,
         }
@@ -388,16 +390,16 @@ fn write_map<'a, V: WriteJson + 'a>(
     entries: impl Iterator<Item = (&'a String, &'a V)>,
     out: &mut String,
 ) -> Result<(), Error> {
-    out.push('{');
+    crate::spell!(out, sp::LBrace);
     for (i, (k, v)) in entries.enumerate() {
         if i > 0 {
-            out.push(',');
+            crate::spell!(out, sp::Comma);
         }
         k.write(out)?;
-        out.push(':');
+        crate::spell!(out, sp::Colon);
         v.write(out)?;
     }
-    out.push('}');
+    crate::spell!(out, sp::RBrace);
     Ok(())
 }
 
@@ -417,16 +419,16 @@ impl<V: WriteJson, H> WriteJson for HashMap<String, V, H> {
 impl<T: WriteJson> WriteJson for Vec<T> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         out.reserve(self.len().saturating_mul(crate::RECORD_HINT));
-        out.push('[');
+        crate::spell!(out, sp::LBracket);
         let mut first = true;
         for v in self {
             if !first {
-                out.push(',');
+                crate::spell!(out, sp::Comma);
             }
             first = false;
             v.write(out)?;
         }
-        out.push(']');
+        crate::spell!(out, sp::RBracket);
         Ok(())
     }
 }
@@ -455,7 +457,7 @@ impl<'i> ReadJson<'i> for () {
 
 impl WriteJson for () {
     fn write(&self, out: &mut String) -> Result<(), Error> {
-        out.push_str("[]");
+        crate::spell!(out, sp::LBracket); crate::spell!(out, sp::RBracket);
         Ok(())
     }
 }
@@ -515,13 +517,13 @@ macro_rules! tuple_json {
 
         impl<$T0: WriteJson $(, $T: WriteJson)*> WriteJson for ($T0, $($T,)*) {
             fn write(&self, out: &mut String) -> Result<(), Error> {
-                out.push('[');
+                crate::spell!(out, sp::LBracket);
                 WriteJson::write(&self.0, out)?;
                 $(
-                    out.push(',');
+                    crate::spell!(out, sp::Comma);
                     WriteJson::write(&self.$i, out)?;
                 )*
-                out.push(']');
+                crate::spell!(out, sp::RBracket);
                 Ok(())
             }
         }

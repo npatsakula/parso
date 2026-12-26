@@ -101,6 +101,21 @@ and struct variants only, the same gate as the read side; the tag
 key colliding with a field errors there before it could emit the
 key twice here.
 
+## Punctuation from the lexer
+
+The writers don't spell a token. `lexer!` emits `pub const S_<Token>: &str` for
+every token whose rule is one literal, `grammar!` with `tokens` emits
+`spelling::<Token>` for each exact terminal from it, and the DOM, the typed
+impls, the serializer and the derive write `spell!(out, spelling::Comma)`. A
+terminal whose token is a class or a repetition has no `S_` and its grammar
+doesn't build, so what is written is what the lexer reads or nothing is. One
+test holds each to `Bridge::exact_spelling`, the runtime's word for the same
+thing. `spell!` and not `push_str`: one byte through `push_str` wrote arrays of
+numbers 13% to 22% slower, and the macro makes the `char` in a constant, so the
+DOM's writer is the instructions it was (BENCHMARKS.md, "Writers spelled by the
+lexer"). The quotes of a string stay in `write_json_string`: `Str` is not one
+literal, and its escaper is already the grammar's.
+
 ## Non-goals (recorded)
 
 Maps and char stay on the serde path (this tier mirrors

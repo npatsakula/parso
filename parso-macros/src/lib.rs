@@ -285,6 +285,28 @@ struct Expr {
     kind: ExprKind,
 }
 
+/// `S_<Token>` for every token that is one literal: the text a writer
+/// has to produce for the lexer to read that token back. A token with a
+/// class, a choice or a repetition in it has no one spelling and gets no
+/// const, so naming it is a compile error.
+fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a Expr)>) -> TokenStream2 {
+    let consts = tokens.filter_map(|(v, e)| {
+        let text = match &e.kind {
+            ExprKind::Sym(c) => c.to_string(),
+            ExprKind::Str(s) => s.clone(),
+            _ => return None,
+        };
+        let name = format_ident!("S_{}", v);
+        let doc = format!("How `{v}` is spelled: the token is this text and nothing else.");
+        Some(quote! {
+            #[doc = #doc]
+            #[allow(dead_code, non_upper_case_globals)]
+            pub const #name: &str = #text;
+        })
+    });
+    quote! { #(#consts)* }
+}
+
 enum ExprKind {
     Sym(char),
     Str(String),
@@ -1212,6 +1234,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         })
         .collect();
     let kind_count = variants.len();
+    let s_consts = spelling_consts(parsed.tokens.iter().map(|(n, e)| (n, e)));
 
     let ws_all_ascii = ws_chars.iter().all(|c| (*c as u32) < 128);
     let ws_table: Vec<bool> = (0..256u32)
@@ -1641,6 +1664,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             }
 
             #(#k_consts)*
+            #s_consts
 
             /// The kind count (declaration order — `K_*` spans
             /// `0 .. KIND_COUNT`).
@@ -2238,6 +2262,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         let k = format_ident!("K_{}", v);
         quote! { #name::#v => #k, }
     });
+    let s_consts = spelling_consts(modes.iter().flat_map(|m| m.tokens.iter().map(|t| (t.0, t.1))));
     let markers = variants.iter().map(|v| {
         let marker = format_ident!("__token_{}", v);
         quote! {
@@ -2267,6 +2292,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             }
 
             #(#k_consts)*
+            #s_consts
 
             /// The kind count, across all modes (declaration order).
             #[doc(hidden)]
@@ -3452,8 +3478,40 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             }
         }
     };
+    // ---- how each exact terminal is written: its token's one spelling,
+    // from the lexer, for whoever writes what this grammar reads.
+    let spelling_tier = match parsed.tokens_path.as_ref().filter(|_| !parsed.terminals.is_empty()) {
+        None => TokenStream2::new(),
+        Some(path) => {
+            let consts = parsed.terminals.iter().map(|(c, id)| {
+                let s = format_ident!("S_{}", id);
+                let doc = format!("How the terminal `{c:?}` is written: the text of token `{id}`.");
+                quote! {
+                    #[doc = #doc]
+                    pub const #id: &str = {
+                        #[allow(unused_imports)]
+                        use super::super::*;
+                        #path::#s
+                    };
+                }
+            });
+            quote! {
+                /// The text of each exact terminal, by its token's name: what
+                /// a writer puts out for this grammar to read back. They are
+                /// the lexer's own, so a writer that takes its punctuation
+                /// from here can't spell one the lexer doesn't read, and a
+                /// terminal whose token is not one literal doesn't compile.
+                #[allow(non_upper_case_globals)]
+                pub mod spelling {
+                    #(#consts)*
+                }
+            }
+        }
+    };
     quote! {
         pub mod #module {
+            #spelling_tier
+
             /// The grammar's node vocabulary — also its nonterminal
             /// vocabulary (every row's node IS its nt). The DSL's
             /// spelling, `$` sanitized; [`fmt::Display`](core::fmt::Display)
@@ -4129,6 +4187,10 @@ mod rejection_tests {
         });
         assert!(!out.contains("compile_error"), "{out}");
         assert!(out.contains("fn skip_atom"), "{out}");
+        // Each exact terminal's text, from its token's spelling.
+        assert!(out.contains("pub mod spelling"), "{out}");
+        assert!(out.contains("pub const Plus : & str = {"), "{out}");
+        assert!(out.contains("toks :: S_Plus"), "{out}");
     }
 
     /// Past LR(1): the proof accepts what the tables cannot.
@@ -4326,6 +4388,24 @@ mod plan_attr_tests {
 
     fn expand(src: TokenStream2) -> String {
         expand_lexer(syn::parse2::<LexerInput>(src).expect("parses")).to_string()
+    }
+
+    /// A token that is one literal has its spelling as a const, for a
+    /// writer; one with a class or a repetition in it has none, with
+    /// modes as without, and a grammar gives each exact terminal its
+    /// token's.
+    #[test]
+    fn a_literal_token_has_a_spelling() {
+        let out = expand(quote! { T { ws = [' ']; Id = ['a'..='z']+; Open = '('; Arrow = "->"; Sign = '+' | '-'; } });
+        assert!(out.contains("pub const S_Open : & str = \"(\" ;"), "{out}");
+        assert!(out.contains("pub const S_Arrow : & str = \"->\" ;"), "{out}");
+        assert!(!out.contains("const S_Id") && !out.contains("const S_Sign"), "{out}");
+        let out = expand(quote! {
+            T { ws = [' ']; Open = '<' => push tag; mode tag { ws = [' ']; Name = ['a'..='z']+; Close = "/>" => pop; } }
+        });
+        assert!(out.contains("pub const S_Open : & str = \"<\" ;"), "{out}");
+        assert!(out.contains("pub const S_Close : & str = \"/>\" ;"), "{out}");
+        assert!(!out.contains("const S_Name"), "{out}");
     }
 
     fn numbers(attr: TokenStream2) -> String {

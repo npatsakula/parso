@@ -789,3 +789,27 @@ fn golden_parse_plan() {
     }
     assert_eq!(dump, include_str!("plan_golden_parse.txt"));
 }
+
+/// What the writers put out for a terminal is the lexer's text for its
+/// token, taken from the grammar's `spelling` at compile time; the bridge
+/// derives the same from the token's rule at run time, and the two agree.
+#[test]
+fn writers_spell_as_the_lexer_reads() {
+    use parso_json::json_grammar::spelling as sp;
+    let json = parso_json::Json::new().unwrap();
+    let bridge = json.bridge();
+    for (terminal, text) in [
+        ('{', sp::LBrace),
+        ('}', sp::RBrace),
+        ('[', sp::LBracket),
+        (']', sp::RBracket),
+        (',', sp::Comma),
+        (':', sp::Colon),
+        ('t', sp::True),
+        ('f', sp::False),
+        ('n', sp::Null),
+    ] {
+        assert_eq!(bridge.exact_spelling(terminal), Some(text), "{terminal:?}");
+    }
+    assert_eq!((sp::True, sp::False, sp::Null), ("true", "false", "null"));
+}

@@ -2,6 +2,7 @@
 //! tier's emission half (no JSON structure knowledge beyond the
 //! shared escapers and the `.0` rule).
 
+use crate::json_grammar::spelling as sp;
 use serde::Serialize;
 
 use crate::{escape_into, write_f64, write_i64, write_json_string, write_u64, Error, Result, RECORD_HINT};
@@ -79,7 +80,7 @@ impl<'a> serde::Serializer for Ser<'a> {
     }
 
     fn serialize_none(self) -> Result<()> {
-        self.out.push_str("null");
+        crate::spell!(self.out, sp::Null);
         Ok(())
     }
 
@@ -88,12 +89,12 @@ impl<'a> serde::Serializer for Ser<'a> {
     }
 
     fn serialize_unit(self) -> Result<()> {
-        self.out.push_str("null");
+        crate::spell!(self.out, sp::Null);
         Ok(())
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
-        self.out.push_str("null");
+        crate::spell!(self.out, sp::Null);
         Ok(())
     }
 
@@ -119,11 +120,13 @@ impl<'a> serde::Serializer for Ser<'a> {
         variant: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.out.push_str("{\"");
+        crate::spell!(self.out, sp::LBrace);
+        self.out.push('"');
         escape_into(variant, self.out);
-        self.out.push_str("\":");
+        self.out.push('"');
+        crate::spell!(self.out, sp::Colon);
         value.serialize(Ser { out: &mut *self.out })?;
-        self.out.push('}');
+        crate::spell!(self.out, sp::RBrace);
         Ok(())
     }
 
@@ -135,7 +138,7 @@ impl<'a> serde::Serializer for Ser<'a> {
         if let Some(n) = len {
             self.out.reserve(n.saturating_mul(RECORD_HINT));
         }
-        self.out.push('[');
+        crate::spell!(self.out, sp::LBracket);
         Ok(Compound { out: self.out, first: true })
     }
 
@@ -154,14 +157,17 @@ impl<'a> serde::Serializer for Ser<'a> {
         variant: &'static str,
         _len: usize,
     ) -> Result<VariantTuple<'a>> {
-        self.out.push_str("{\"");
+        crate::spell!(self.out, sp::LBrace);
+        self.out.push('"');
         escape_into(variant, self.out);
-        self.out.push_str("\":[");
+        self.out.push('"');
+        crate::spell!(self.out, sp::Colon);
+        crate::spell!(self.out, sp::LBracket);
         Ok(VariantTuple { out: self.out, first: true })
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<MapCompound<'a>> {
-        self.out.push('{');
+        crate::spell!(self.out, sp::LBrace);
         Ok(MapCompound { out: self.out, first: true })
     }
 
@@ -176,9 +182,12 @@ impl<'a> serde::Serializer for Ser<'a> {
         variant: &'static str,
         _len: usize,
     ) -> Result<VariantStruct<'a>> {
-        self.out.push_str("{\"");
+        crate::spell!(self.out, sp::LBrace);
+        self.out.push('"');
         escape_into(variant, self.out);
-        self.out.push_str("\":{");
+        self.out.push('"');
+        crate::spell!(self.out, sp::Colon);
+        crate::spell!(self.out, sp::LBrace);
         Ok(VariantStruct { out: self.out, first: true })
     }
 }
@@ -192,7 +201,7 @@ pub(crate) struct Compound<'a> {
 impl Compound<'_> {
     fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
         if !self.first {
-            self.out.push(',');
+            crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
         value.serialize(Ser { out: &mut *self.out })
@@ -208,7 +217,7 @@ impl serde::ser::SerializeSeq for Compound<'_> {
     }
 
     fn end(self) -> Result<()> {
-        self.out.push(']');
+        crate::spell!(self.out, sp::RBracket);
         Ok(())
     }
 }
@@ -222,7 +231,7 @@ impl serde::ser::SerializeTuple for Compound<'_> {
     }
 
     fn end(self) -> Result<()> {
-        self.out.push(']');
+        crate::spell!(self.out, sp::RBracket);
         Ok(())
     }
 }
@@ -236,7 +245,7 @@ impl serde::ser::SerializeTupleStruct for Compound<'_> {
     }
 
     fn end(self) -> Result<()> {
-        self.out.push(']');
+        crate::spell!(self.out, sp::RBracket);
         Ok(())
     }
 }
@@ -253,14 +262,14 @@ impl serde::ser::SerializeTupleVariant for VariantTuple<'_> {
 
     fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
         if !self.first {
-            self.out.push(',');
+            crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
         value.serialize(Ser { out: &mut *self.out })
     }
 
     fn end(self) -> Result<()> {
-        self.out.push_str("]}");
+        crate::spell!(self.out, sp::RBracket); crate::spell!(self.out, sp::RBrace);
         Ok(())
     }
 }
@@ -277,11 +286,11 @@ impl serde::ser::SerializeMap for MapCompound<'_> {
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
         if !self.first {
-            self.out.push(',');
+            crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
         key.serialize(KeySer { out: &mut *self.out })?;
-        self.out.push(':');
+        crate::spell!(self.out, sp::Colon);
         Ok(())
     }
 
@@ -290,7 +299,7 @@ impl serde::ser::SerializeMap for MapCompound<'_> {
     }
 
     fn end(self) -> Result<()> {
-        self.out.push('}');
+        crate::spell!(self.out, sp::RBrace);
         Ok(())
     }
 }
@@ -305,17 +314,18 @@ impl serde::ser::SerializeStruct for MapCompound<'_> {
         value: &T,
     ) -> Result<()> {
         if !self.first {
-            self.out.push(',');
+            crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
         self.out.push('"');
         escape_into(key, self.out);
-        self.out.push_str("\":");
+        self.out.push('"');
+        crate::spell!(self.out, sp::Colon);
         value.serialize(Ser { out: &mut *self.out })
     }
 
     fn end(self) -> Result<()> {
-        self.out.push('}');
+        crate::spell!(self.out, sp::RBrace);
         Ok(())
     }
 }
@@ -336,17 +346,18 @@ impl serde::ser::SerializeStructVariant for VariantStruct<'_> {
         value: &T,
     ) -> Result<()> {
         if !self.first {
-            self.out.push(',');
+            crate::spell!(self.out, sp::Comma);
         }
         self.first = false;
         self.out.push('"');
         escape_into(key, self.out);
-        self.out.push_str("\":");
+        self.out.push('"');
+        crate::spell!(self.out, sp::Colon);
         value.serialize(Ser { out: &mut *self.out })
     }
 
     fn end(self) -> Result<()> {
-        self.out.push_str("}}");
+        crate::spell!(self.out, sp::RBrace); crate::spell!(self.out, sp::RBrace);
         Ok(())
     }
 }

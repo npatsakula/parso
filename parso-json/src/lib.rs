@@ -724,6 +724,24 @@ pub fn write_i64(out: &mut String, v: i64) {
     }
 }
 
+/// Writes a token as the lexer spells it, one of `json_grammar::spelling`. A
+/// one-byte token is pushed as a `char` made in a constant, which is the push the
+/// writers did when they spelled punctuation themselves, instruction for
+/// instruction in the DOM's writer; `push_str` of one byte wrote arrays of numbers
+/// 13% to 22% slower.
+#[macro_export]
+macro_rules! spell {
+    ($out:expr, $token:expr) => {{
+        const TOKEN: &str = $token;
+        const FIRST: char = TOKEN.as_bytes()[0] as char;
+        if TOKEN.len() == 1 {
+            $out.push(FIRST)
+        } else {
+            $out.push_str(TOKEN)
+        }
+    }};
+}
+
 /// The float rule (one source for every path): non-finite rejected,
 /// core's shortest-round-trip text, and the `.0` suffix that keeps
 /// integers-as-floats lexing as `Num` on the way back.
