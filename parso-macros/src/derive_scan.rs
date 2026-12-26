@@ -21,7 +21,8 @@
 //!   pattern: a space, the next literal, or the end of the record;
 //! - under `#[scan(with = path)]` a field of any type is ended the same
 //!   way, and `path` makes it of its text: `str::parse`, another
-//!   format's `read`;
+//!   format's `read`; `with_bytes = path` is the same of its bytes, and
+//!   `print = path` is what writes a field whose type is no `Print`;
 //! - any other type ends itself, and is a `Scan`;
 //! - `Option<T>` under `#[scan(none = "-")]` is `None` where that
 //!   literal stands.
@@ -131,6 +132,8 @@ enum Kind {
     Owned,
     /// `#[scan(with = path)]`.
     With(syn::Expr),
+    /// `#[scan(with_bytes = path)]`.
+    WithBytes(syn::Expr),
     /// A type that ends itself.
     Scan,
 }
@@ -155,6 +158,8 @@ struct Field {
     kind: Kind,
     /// `#[scan(none = "…")]`.
     none: Option<Vec<u8>>,
+    /// `#[scan(print = path)]`: what writes it, where `Print` doesn't.
+    print: Option<syn::Expr>,
 }
 
 fn option_inner(ty: &Type) -> Option<&Type> {
@@ -184,7 +189,7 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
         Some(ident) => (ident.clone(), ident.to_string().trim_start_matches("r#").to_string()),
         None => (format_ident!("__{}", place), place.to_string()),
     };
-    let (mut none, mut with) = (None, None);
+    let (mut none, mut with, mut with_bytes, mut print) = (None, None, None, None);
     for attr in f.attrs.iter().filter(|a| a.path().is_ident("scan")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("none") {
@@ -194,8 +199,16 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
             } else if meta.path.is_ident("with") {
                 with = Some(meta.value()?.parse::<syn::Expr>()?);
                 Ok(())
+            } else if meta.path.is_ident("with_bytes") {
+                with_bytes = Some(meta.value()?.parse::<syn::Expr>()?);
+                Ok(())
+            } else if meta.path.is_ident("print") {
+                print = Some(meta.value()?.parse::<syn::Expr>()?);
+                Ok(())
             } else {
-                Err(meta.error("a field's `#[scan(…)]` is `none = \"…\"` or `with = path`"))
+                Err(meta.error(
+                    "a field's `#[scan(…)]` is `none = \"…\"`, `with = path`, `with_bytes = path` or `print = path`",
+                ))
             }
         })?;
     }
@@ -204,7 +217,7 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
         (Some(_), None) => {
             return Err(syn::Error::new(f.ty.span(), format!("`none` is for an `Option`: `{name}` is always there")));
         }
-        (None, Some(_)) if with.is_none() => {
+        (None, Some(_)) if with.is_none() && with_bytes.is_none() => {
             return Err(syn::Error::new(
                 f.ty.span(),
                 format!("what stands where `{name}` is `None`? Say it: `#[scan(none = \"-\")]`"),
@@ -212,9 +225,13 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
         }
         (None, _) => f.ty.clone(),
     };
-    let kind = match with {
-        Some(path) => Kind::With(path),
-        None => kind_of(&value),
+    let kind = match (with, with_bytes) {
+        (Some(_), Some(second)) => {
+            return Err(syn::Error::new(second.span(), format!("`{name}` is made by one function: `with` of its text or `with_bytes`")));
+        }
+        (Some(path), None) => Kind::With(path),
+        (None, Some(path)) => Kind::WithBytes(path),
+        (None, None) => kind_of(&value),
     };
     // Text of no bytes is a thing to find; a value that ends itself is never of none.
     let none = match none {
@@ -223,7 +240,7 @@ fn field(place: usize, f: &syn::Field) -> syn::Result<Field> {
         }
         none => none.map(|(none, _)| none),
     };
-    Ok(Field { bind, name, ty: f.ty.clone(), value, kind, none })
+    Ok(Field { bind, name, ty: f.ty.clone(), value, kind, none, print })
 }
 
 /// What `#[scan(…)]` says on a type or a variant.
@@ -409,11 +426,23 @@ fn continues(record: &Record, rt: &TokenStream2) -> TokenStream2 {
     }
 }
 
+/// One assertion, checked where the type is compiled: an item of its
+/// own beside the `impl`, or, `inside`, for a type with a parameter,
+/// which nothing outside can name, a `const` block in `scan`, checked
+/// for each type the parameter is.
+fn check(span: Span, holds: TokenStream2, message: &str, inside: bool) -> TokenStream2 {
+    match inside {
+        false => quote_spanned! {span=> const _: () = ::core::assert!(#holds, #message); },
+        true => quote_spanned! {span=> const { ::core::assert!(#holds, #message) }; },
+    }
+}
+
 /// The assertions of one record: each field that ends itself against
 /// what follows it, a space against a field that could begin with one,
 /// and a `none` against the value it stands in for.
-fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
+fn assertions(record: &Record, rt: &TokenStream2, inside: bool) -> TokenStream2 {
     let r = quote! { #rt::record };
+    let of = |ty: &Type| if inside { quote! { #ty } } else { anywhere(ty) };
     let mut out = TokenStream2::new();
     for (i, seg) in record.segs.iter().enumerate() {
         let next = record.segs.get(i + 1);
@@ -423,7 +452,7 @@ fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
                 if field.kind.ended() {
                     continue;
                 }
-                let ty = anywhere(&field.value);
+                let ty = of(&field.value);
                 let span = field.ty.span();
                 if let Some(none) = &field.none {
                     let message = format!(
@@ -431,18 +460,14 @@ fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
                         shown(none)
                     );
                     let none = bytes(none);
-                    out.extend(quote_spanned! {span=>
-                        const _: () = ::core::assert!(#r::apart(<#ty as #r::Scan>::FIRST, #r::first_of(#none)), #message);
-                    });
+                    out.extend(check(span, quote! { #r::apart(<#ty as #r::Scan>::FIRST, #r::first_of(#none)) }, &message, inside));
                 }
                 if let Some(next) = next {
-                    let (first, said) = begins(record, next, 0, rt, false);
+                    let (first, said) = begins(record, next, 0, rt, inside);
                     let message = format!(
                         "`{name}` can run into what follows it, {said}: put between them a literal no `{name}` goes on with"
                     );
-                    out.extend(quote_spanned! {span=>
-                        const _: () = ::core::assert!(#r::apart(<#ty as #r::Scan>::CONTINUE, #first), #message);
-                    });
+                    out.extend(check(span, quote! { #r::apart(<#ty as #r::Scan>::CONTINUE, #first) }, &message, inside));
                 }
             }
             Seg::Space => {
@@ -451,11 +476,9 @@ fn assertions(record: &Record, rt: &TokenStream2) -> TokenStream2 {
                 if field.kind.ended() {
                     continue;
                 }
-                let ty = anywhere(&field.value);
+                let ty = of(&field.value);
                 let message = format!("`{name}` can begin with a space, and the space before it takes every one");
-                out.extend(quote_spanned! {field.ty.span()=>
-                    const _: () = ::core::assert!(#r::apart(#r::SPACE, <#ty as #r::Scan>::FIRST), #message);
-                });
+                out.extend(check(field.ty.span(), quote! { #r::apart(#r::SPACE, <#ty as #r::Scan>::FIRST) }, &message, inside));
             }
             Seg::Lit(_) => {}
         }
@@ -529,6 +552,10 @@ fn reads(record: &Record, rt: &TokenStream2, reading: Reading) -> TokenStream2 {
                     Kind::Owned => quote! { ::std::string::String::from(#text) },
                     Kind::With(path) if saying => quote_spanned! {path.span()=> #r::with(__bytes, __from, #name, #path)? },
                     Kind::With(path) => quote_spanned! {path.span()=> #r::try_with(__bytes, #path)? },
+                    Kind::WithBytes(path) if saying => {
+                        quote_spanned! {path.span()=> #r::with_bytes(__bytes, __from, #name, #path)? }
+                    }
+                    Kind::WithBytes(path) => quote_spanned! {path.span()=> #r::try_with_bytes(__bytes, #path)? },
                     Kind::Scan => unreachable!("a field that ends itself"),
                 };
                 let made = match &field.none {
@@ -569,17 +596,21 @@ fn writes(record: &Record, rt: &TokenStream2) -> TokenStream2 {
             Seg::Field(field) => {
                 let field = record.field(field);
                 let bind = &field.bind;
+                let print = match &field.print {
+                    Some(path) => quote_spanned! {path.span()=> #path },
+                    None => quote! { #r::Print::print },
+                };
                 match &field.none {
                     Some(none) => {
                         let none = bytes(none);
                         quote_spanned! {field.ty.span()=>
                             match #bind {
-                                ::core::option::Option::Some(value) => #r::Print::print(value, out),
+                                ::core::option::Option::Some(value) => #print(value, out),
                                 ::core::option::Option::None => out.extend_from_slice(#none),
                             }
                         }
                     }
-                    None => quote_spanned! {field.ty.span()=> #r::Print::print(#bind, out); },
+                    None => quote_spanned! {field.ty.span()=> #print(#bind, out); },
                 }
             }
         })
@@ -606,7 +637,7 @@ enum Told {
 
 /// Whether a line can be both `a` and `b`, walking the two patterns
 /// from their starts for as long as they must read the same bytes.
-fn told_apart(a: &Record, b: &Record, rt: &TokenStream2) -> Told {
+fn told_apart(a: &Record, b: &Record, rt: &TokenStream2, inside: bool) -> Told {
     // Where each is: a piece, and how far into it if it is a literal.
     let (mut i, mut j, mut ai, mut bj) = (0, 0, 0, 0);
     loop {
@@ -668,7 +699,7 @@ fn told_apart(a: &Record, b: &Record, rt: &TokenStream2) -> Told {
                 if let Some(text) = [fa, fb].into_iter().flatten().find(|f| f.kind.ended()) {
                     return Told::Unknown(format!("`{}` is text, and text can be anything", text.name));
                 }
-                let ((first_a, said_a), (first_b, said_b)) = (begins(a, x, ai, rt, false), begins(b, y, bj, rt, false));
+                let ((first_a, said_a), (first_b, said_b)) = (begins(a, x, ai, rt, inside), begins(b, y, bj, rt, inside));
                 return Told::ApartIf(first_a, first_b, format!("{said_a} of the one can begin as {said_b} of the other does"));
             }
         }
@@ -676,11 +707,29 @@ fn told_apart(a: &Record, b: &Record, rt: &TokenStream2) -> Told {
 }
 
 /// The `impl` header's parts: the trait's lifetime, the generics that
-/// declare it, and the type as it is named.
-fn header(input: &DeriveInput) -> (syn::Lifetime, TokenStream2, TokenStream2) {
+/// declare it with the type's own parameters, each type among them
+/// bound by `bound`, and the type as it is named.
+fn header(input: &DeriveInput, bound: &TokenStream2) -> (syn::Lifetime, TokenStream2, TokenStream2) {
     let life = trait_lifetime(&input.generics);
+    let params = input.generics.params.iter().filter_map(|param| match param {
+        syn::GenericParam::Lifetime(_) => None,
+        syn::GenericParam::Type(t) => {
+            let (id, bounds) = (&t.ident, t.bounds.iter());
+            Some(quote! { #id: #(#bounds +)* #bound })
+        }
+        syn::GenericParam::Const(c) => {
+            let (id, ty) = (&c.ident, &c.ty);
+            Some(quote! { const #id: #ty })
+        }
+    });
     let (name, (_, ty_generics, _)) = (&input.ident, input.generics.split_for_impl());
-    (life.clone(), quote! { <#life> }, quote! { #name #ty_generics })
+    (life.clone(), quote! { <#life #(, #params)*> }, quote! { #name #ty_generics })
+}
+
+/// Whether the type has a parameter that is a type: its assertions
+/// are then inside `scan`.
+fn of_a_type(input: &DeriveInput) -> bool {
+    input.generics.type_params().next().is_some()
 }
 
 /// A struct's one record, or an enum's, a variant each, in the order
@@ -696,9 +745,6 @@ struct Model {
 }
 
 fn model(input: &DeriveInput) -> syn::Result<Model> {
-    if let Some(param) = input.generics.type_params().next() {
-        return Err(syn::Error::new(param.span(), "a record of a type parameter is not derived yet"));
-    }
     if input.generics.lifetimes().count() > 1 {
         return Err(syn::Error::new(input.generics.span(), "a record borrows from one input: one lifetime"));
     }
@@ -778,7 +824,7 @@ struct Choice {
     goes_on: Vec<TokenStream2>,
 }
 
-fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2) -> syn::Result<Choice> {
+fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2, inside: bool) -> syn::Result<Choice> {
     let r = quote! { #rt::record };
     let tried: Vec<usize> = (0..model.records.len()).filter(|&v| model.other != Some(v)).collect();
     let mut choice = Choice { asserts: TokenStream2::new(), order: tried.clone(), goes_on: Vec::new() };
@@ -789,13 +835,11 @@ fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2) -> syn::Result<C
     for (n, &a) in tried.iter().enumerate() {
         for &b in &tried[n + 1..] {
             let (va, vb) = (&variants[a], &variants[b]);
-            match told_apart(&model.records[a], &model.records[b], rt) {
+            match told_apart(&model.records[a], &model.records[b], rt, inside) {
                 Told::Apart => {}
                 Told::ApartIf(first_a, first_b, why) => {
                     let message = format!("a line can be both `{va}` and `{vb}`: {why}. If that is meant, {hint}");
-                    choice.asserts.extend(quote_spanned! {vb.span()=>
-                        const _: () = ::core::assert!(#r::apart(#first_a, #first_b), #message);
-                    });
+                    choice.asserts.extend(check(vb.span(), quote! { #r::apart(#first_a, #first_b) }, &message, inside));
                 }
                 Told::Prefix(a_is_shorter, set) => {
                     // The longer before the shorter, wherever they were written.
@@ -826,25 +870,31 @@ fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2) -> syn::Result<C
 fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
     let model = model(input)?;
     let (r, set) = (quote! { #rt::record }, quote! { #rt::lex::ByteSet });
-    let (life, generics, ty) = header(input);
+    let life = trait_lifetime(&input.generics);
+    let (_, generics, ty) = header(input, &quote! { #r::Scan<#life> });
+    let where_clause = &input.generics.where_clause;
     let name = &input.ident;
     let error = quote! { #rt::syntax::SyntaxError };
-    let asserts: TokenStream2 = model.records.iter().map(|record| assertions(record, rt)).collect();
+    let inside = of_a_type(input);
+    let asserts: TokenStream2 = model.records.iter().map(|record| assertions(record, rt, inside)).collect();
+    // Beside the `impl`, or in `scan`.
+    let (beside, within) = if inside { (None, Some(&asserts)) } else { (Some(&asserts), None) };
     let Some(variants) = &model.variants else {
         let record = &model.records[0];
         let (first, _) = begins(record, &record.segs[0], 0, rt, true);
         let (last, reads, made) = (continues(record, rt), reads(record, rt, Reading::Saying), &record.made);
         let what = model.what.clone().unwrap_or_else(|| format!("`{name}`"));
         return Ok(quote! {
-            #asserts
+            #beside
 
-            impl #generics #r::Scan<#life> for #ty {
+            impl #generics #r::Scan<#life> for #ty #where_clause {
                 const FIRST: #set = #first;
                 const CONTINUE: #set = #last;
                 const WHAT: &'static str = #what;
 
                 #[inline]
                 fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #error> {
+                    #within
                     let mut p = *at;
                     #reads
                     *at = p;
@@ -853,8 +903,8 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
             }
         });
     };
-    let choice = choice(&model, variants, rt)?;
-    let told = &choice.asserts;
+    let choice = choice(&model, variants, rt, inside)?;
+    let (told_beside, told_within) = if inside { (None, Some(&choice.asserts)) } else { (Some(&choice.asserts), None) };
     let firsts = model.records.iter().map(|record| begins(record, &record.segs[0], 0, rt, true).0);
     let lasts = model.records.iter().map(|record| continues(record, rt)).chain(choice.goes_on.iter().cloned());
     // A variant that is its literal alone is what an error can list.
@@ -922,20 +972,27 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
             let refusal = quote! {
                 #[cold]
                 #[inline(never)]
-                fn refused #generics (input: &#life [u8], from: usize) -> #error {
+                fn refused #generics (input: &#life [u8], from: usize) -> #error #where_clause {
                     let mut furthest = ::core::option::Option::None;
                     #(#says)*
                     furthest.unwrap_or_else(|| #r::refused(input, from, #what))
                 }
             };
-            (quote! { ::core::result::Result::Err(refused(input, from)) }, Some(refusal))
+            // Named to it, a type the variants don't all hold being one
+            // nothing in the call says.
+            let named = input.generics.params.iter().filter_map(|param| match param {
+                syn::GenericParam::Lifetime(_) => None,
+                syn::GenericParam::Type(t) => Some(&t.ident),
+                syn::GenericParam::Const(c) => Some(&c.ident),
+            });
+            (quote! { ::core::result::Result::Err(refused::<#(#named),*>(input, from)) }, Some(refusal))
         }
     };
     Ok(quote! {
-        #asserts
-        #told
+        #beside
+        #told_beside
 
-        impl #generics #r::Scan<#life> for #ty {
+        impl #generics #r::Scan<#life> for #ty #where_clause {
             const FIRST: #set = #set::empty() #(.union(#firsts))*;
             const CONTINUE: #set = #set::empty() #(.union(#lasts))*;
             const WHAT: &'static str = #what;
@@ -943,6 +1000,8 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
             #[inline]
             fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #error> {
                 #refusal
+                #within
+                #told_within
                 let from = *at;
                 #(#tries)*
                 #last
@@ -951,17 +1010,34 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
     })
 }
 
+/// `Print`'s `impl` header: the type's own parameters, a type among
+/// them being a `Print`.
+fn print_header<'a>(input: &'a DeriveInput, rt: &TokenStream2) -> (TokenStream2, TokenStream2, &'a Option<syn::WhereClause>) {
+    let params = input.generics.params.iter().map(|param| match param {
+        syn::GenericParam::Lifetime(l) => quote! { #l },
+        syn::GenericParam::Type(t) => {
+            let (id, bounds) = (&t.ident, t.bounds.iter());
+            quote! { #id: #(#bounds +)* #rt::record::Print }
+        }
+        syn::GenericParam::Const(c) => {
+            let (id, ty) = (&c.ident, &c.ty);
+            quote! { const #id: #ty }
+        }
+    });
+    let (name, (_, ty_generics, _)) = (&input.ident, input.generics.split_for_impl());
+    (quote! { <#(#params),*> }, quote! { #name #ty_generics }, &input.generics.where_clause)
+}
+
 fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2> {
     let model = model(input)?;
     let r = quote! { #rt::record };
-    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    let name = &input.ident;
+    let (impl_generics, ty, where_clause) = print_header(input, rt);
     let arms = model.records.iter().map(|record| {
         let (made, writes) = (&record.made, writes(record, rt));
         quote! { #made => { #writes } }
     });
     Ok(quote! {
-        impl #impl_generics #r::Print for #name #ty_generics #where_clause {
+        impl #impl_generics #r::Print for #ty #where_clause {
             fn print(&self, out: &mut ::std::vec::Vec<u8>) {
                 match self {
                     #(#arms)*
@@ -980,11 +1056,13 @@ pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
     };
     scan_impl(&input, &rt).unwrap_or_else(|e| {
         let (error, r) = (e.to_compile_error(), quote! { #rt::record });
-        let (life, generics, ty) = header(&input);
+        let life = trait_lifetime(&input.generics);
+        let (_, generics, ty) = header(&input, &quote! { #r::Scan<#life> });
+        let where_clause = &input.generics.where_clause;
         quote! {
             #error
 
-            impl #generics #r::Scan<#life> for #ty {
+            impl #generics #r::Scan<#life> for #ty #where_clause {
                 const FIRST: #rt::lex::ByteSet = #rt::lex::ByteSet::empty();
                 const CONTINUE: #rt::lex::ByteSet = #rt::lex::ByteSet::empty();
                 const WHAT: &'static str = "";
@@ -1005,12 +1083,11 @@ pub(crate) fn expand_print(input: TokenStream2) -> TokenStream2 {
     };
     print_impl(&input, &rt).unwrap_or_else(|e| {
         let (error, r) = (e.to_compile_error(), quote! { #rt::record });
-        let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-        let name = &input.ident;
+        let (impl_generics, ty, where_clause) = print_header(&input, &rt);
         quote! {
             #error
 
-            impl #impl_generics #r::Print for #name #ty_generics #where_clause {
+            impl #impl_generics #r::Print for #ty #where_clause {
                 fn print(&self, _: &mut ::std::vec::Vec<u8>) {
                     ::core::unimplemented!()
                 }
@@ -1075,7 +1152,7 @@ mod tests {
             let pattern = LitStr::new(pattern, Span::call_site());
             record(quote! { E::V }, &owner, &Fields::Named(fields), &pattern).unwrap()
         };
-        match told_apart(&of(a), &of(b), &rt) {
+        match told_apart(&of(a), &of(b), &rt, false) {
             Told::Apart => "apart".to_string(),
             Told::ApartIf(x, y, _) => format!("apart if {x} | {y}").replace(' ', ""),
             Told::Prefix(first_is_shorter, set) => format!("prefix {first_is_shorter} {set}").replace(' ', ""),

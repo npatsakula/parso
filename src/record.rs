@@ -59,7 +59,30 @@
 //! `#[scan(with = path)]` a field of any type is ended the same way,
 //! and `path` is called with its text: `str::parse`, a function of
 //! one's own, `parso::json::read` for a payload that is JSON. Its error
-//! is the record's, at the field.
+//! is the record's, at the field. `with_bytes = path` is the same for a
+//! function of the bytes, which need not be text. To write such a field
+//! where its type is no [`Print`], `print = path` names what does,
+//! [`display`] for a type that is `Display`:
+//!
+//! ```
+//! # #[cfg(feature = "macros")] {
+//! use parso::record::{Print, Scan};
+//! use std::net::SocketAddr;
+//!
+//! #[derive(Scan, Print)]
+//! #[scan("{peer} {state}")]
+//! struct Conn<'a> {
+//!     #[scan(with = str::parse, print = parso::record::display)]
+//!     peer: SocketAddr,
+//!     state: &'a str,
+//! }
+//!
+//! let conn: Conn = parso::record::scan(b"10.0.0.1:443 open").unwrap();
+//! let mut line = Vec::new();
+//! conn.print(&mut line);
+//! assert_eq!(line, b"10.0.0.1:443 open");
+//! # }
+//! ```
 //!
 //! **Any other type ends itself**, and is a [`Scan`]: the integers and
 //! the floats, `bool`, `IpAddr` and its two kinds, another record, an
@@ -102,6 +125,10 @@
 //! #[scan("{size}")]
 //! struct Size { #[scan(none = "0")] size: Option<u64> }
 //! ```
+//!
+//! A record of a type parameter, `struct Setting<'a, T> { key: &'a str,
+//! value: T }`, is asked the same of each type it is made with, and is
+//! refused where that one is used.
 //!
 //! # A line that is one of several
 //!

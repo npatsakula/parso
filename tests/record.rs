@@ -348,10 +348,85 @@ mod json {
         let event: Event = scan(line).unwrap();
         assert_eq!(event, Event { code: 200, payload: Inline(Payload { user: 7, action: "log in} now" }), took: 12, tail: vec![1, 2] });
         assert_eq!(event.payload.action, "log in} now");
+        let mut out = Vec::new();
+        parso::record::Print::print(&Inline(vec![(1u8, "a b")]), &mut out);
+        assert_eq!(out, br#"[[1,"a b"]]"#);
         let error = scan::<Event>(br#"200 {"user":"x","action":"a"} 12ms []"#).unwrap_err();
         assert_eq!(error.offset, 12, "{error}");
         assert!(error.message.ends_with("in `payload`"), "{error}");
         let error = scan::<Event>(br#"200 {"user":1 12ms []"#).unwrap_err();
         assert_eq!(error.to_string(), "syntax error at byte 4: expected a JSON value, found `{\\\"user\\\":1 12ms […` in `payload`");
     }
+}
+
+/// A record of a type parameter: the rule is asked of each type it is.
+#[derive(Scan, Print, Debug, PartialEq)]
+#[scan("{key}={value}")]
+struct Setting2<'a, T> {
+    key: &'a str,
+    value: T,
+}
+
+#[derive(Scan, Print, Debug, PartialEq)]
+enum Either<A, B> {
+    #[scan("left {0}")]
+    Left(A),
+    #[scan("right {0}")]
+    Right(B),
+}
+
+/// A field of a type that is not ours to implement `Print` for, made of
+/// its text and written by `Display`, and one made of its bytes.
+#[derive(Scan, Print, Debug, PartialEq)]
+#[scan("{took} {digest} {peer}")]
+struct Served {
+    #[scan(with = parse_millis, print = print_millis)]
+    took: std::time::Duration,
+    #[scan(with_bytes = hex, print = print_hex)]
+    digest: [u8; 2],
+    #[scan(with = str::parse, print = parso::record::display)]
+    peer: std::net::SocketAddr,
+}
+
+fn parse_millis(text: &str) -> Result<std::time::Duration, String> {
+    let millis = text.strip_suffix("ms").ok_or("a duration is in ms")?;
+    millis.parse().map(std::time::Duration::from_millis).map_err(|_| format!("`{millis}` is no number of ms"))
+}
+
+fn print_millis(took: &std::time::Duration, out: &mut Vec<u8>) {
+    out.extend_from_slice(format!("{}ms", took.as_millis()).as_bytes());
+}
+
+fn hex(bytes: &[u8]) -> Result<[u8; 2], &'static str> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    match bytes {
+        [a, b, c, d] => Ok([digit(*a).zip(digit(*b)), digit(*c).zip(digit(*d))].map(|pair| pair.map(|(hi, lo)| hi << 4 | lo)))
+            .and_then(|[hi, lo]| hi.zip(lo).map(|(hi, lo)| [hi, lo]).ok_or("a digest is hex")),
+        _ => Err("a digest is four hex digits"),
+    }
+}
+
+fn print_hex(digest: &[u8; 2], out: &mut Vec<u8>) {
+    out.extend_from_slice(format!("{:02x}{:02x}", digest[0], digest[1]).as_bytes());
+}
+
+#[test]
+fn a_record_of_a_parameter_and_fields_written_by_a_function() {
+    let number: Setting2<u32> = scan(b"retries=3").unwrap();
+    assert_eq!(number, Setting2 { key: "retries", value: 3 });
+    let nested: Setting2<Either<u8, Peer>> = scan(b"peer=right 10.0.0.1:80").unwrap();
+    assert_eq!(nested.value, Either::Right(Peer { host: Ipv4Addr::new(10, 0, 0, 1), port: 80 }));
+    assert_eq!(printed(&nested), "peer=right 10.0.0.1:80");
+    assert_eq!(scan::<Either<u8, bool>>(b"left 7"), Ok(Either::Left(7)));
+    assert!(<Setting2<u32> as Scan>::CONTINUE.contains(b'1') && <Setting2<bool> as Scan>::CONTINUE.is_empty());
+
+    let served: Served = scan(b"12ms 0aff 10.0.0.1:8080").unwrap();
+    assert_eq!(
+        served,
+        Served { took: std::time::Duration::from_millis(12), digest: [0x0a, 0xff], peer: "10.0.0.1:8080".parse().unwrap() }
+    );
+    assert_eq!(printed(&served), "12ms 0aff 10.0.0.1:8080");
+    let error = |line: &str| scan::<Served>(line.as_bytes()).unwrap_err().to_string();
+    assert_eq!(error("12s 0aff /x"), "syntax error at byte 0: a duration is in ms in `took`");
+    assert_eq!(error("12ms 0afg /x"), "syntax error at byte 5: a digest is hex in `digest`");
 }

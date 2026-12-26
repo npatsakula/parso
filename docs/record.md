@@ -41,7 +41,9 @@ Text does not know where it ends, and is ended by what follows it in the
 pattern: `word` to a space, `until` a literal, `rest` to the end of the
 line. What is made of the bytes is any function's, `#[scan(with = path)]`:
 `str::parse`, another format's `read`. Its error is placed where the field
-stands.
+stands. `with_bytes` hands it the bytes and not text. `Print` being
+ours and such a field's type often not, `#[scan(print = path)]` names what
+writes it, `record::display` for anything `Display`.
 
 The sets are associated constants and not values built at start: nothing
 is initialised, nothing is behind a lock, and a check of two of them is a
@@ -62,6 +64,11 @@ types, it holds for a type the derive never sees inside of and for a
 record inside a record: a record's own `FIRST` and `CONTINUE` are its
 first and last pieces'. Two more are the same rule: a space against a
 field that could begin with one, a `none` against the value it stands for.
+
+A record of a type parameter can't be asked beside its `impl`, there being
+no type yet. Its assertions are `const { … }` blocks inside `scan`, so
+each type it is made with is asked when that `scan` is compiled, and the
+error names the instance, `<Pair<u8, u32> as Scan>::scan`.
 
 ## One of several
 
@@ -126,10 +133,6 @@ three text formats. Figures and controls are in BENCHMARKS.md.
 
 ## Not done
 
-- A field made by `with` of a foreign type can't be printed: `Print` is
-  ours and the type is not. `with` takes text, so no reader of bytes.
-- `Inline` has no `Print`.
-- A record of a type parameter is not derived.
 - A record of more than one line.
 - `records` says where by the byte; `line_of` turns it into a line by
   counting.

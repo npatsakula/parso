@@ -302,6 +302,34 @@ pub fn try_with<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i str) -> Result<
     with(try_text(bytes)?).ok()
 }
 
+/// [`with`] for a function of the bytes themselves, which need not be
+/// text.
+#[inline(always)]
+pub fn with_bytes<'i, T, E: std::fmt::Display>(
+    bytes: &'i [u8],
+    offset: usize,
+    name: &str,
+    with: impl FnOnce(&'i [u8]) -> Result<T, E>,
+) -> Result<T, SyntaxError> {
+    match with(bytes) {
+        Ok(value) => Ok(value),
+        Err(e) => Err(SyntaxError { offset, message: format!("{e} in `{name}`") }),
+    }
+}
+
+/// [`with_bytes`] where what the function refuses is nothing to say.
+#[inline(always)]
+pub fn try_with_bytes<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i [u8]) -> Result<T, E>) -> Option<T> {
+    with(bytes).ok()
+}
+
+/// Writes a value as `Display` shows it: `#[scan(print = display)]` on
+/// a field made by `str::parse`, of a type that is no [`Print`].
+pub fn display<T: std::fmt::Display + ?Sized>(value: &T, out: &mut Vec<u8>) {
+    use std::io::Write;
+    write!(out, "{value}").expect("a vector takes what is written to it");
+}
+
 /// [`field`] with no error built where the field begins with a byte no
 /// `T` does, which is how a variant that isn't there is mostly found out.
 #[inline(always)]

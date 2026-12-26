@@ -1,9 +1,9 @@
 //! A JSON value in a line of other things: a field of a record that
 //! ends itself, since JSON says where a value of it ends.
 
-use crate::{read, ReadJson};
+use crate::{read, ReadJson, WriteJson};
 use parso_core::lex::ByteSet;
-use parso_core::record::{refused, Scan};
+use parso_core::record::{refused, Print, Scan};
 use parso_core::syntax::SyntaxError;
 
 /// A `T` read from the JSON that stands in a record, wherever in the
@@ -108,6 +108,18 @@ impl<'i, T: ReadJson<'i>> Scan<'i> for Inline<T> {
                 Ok(Inline(value))
             }
             Err(e) => Err(SyntaxError { offset: from + e.offset().unwrap_or(0), message: e.what().to_string() }),
+        }
+    }
+}
+
+/// Written as JSON writes it, with no space in it.
+impl<T: WriteJson> Print for Inline<T> {
+    /// Panics where `T`'s own `write` refuses the value, a record's
+    /// writer having no error to give.
+    fn print(&self, out: &mut Vec<u8>) {
+        match crate::write(&self.0) {
+            Ok(json) => out.extend_from_slice(json.as_bytes()),
+            Err(e) => panic!("a value JSON doesn't write: {e}"),
         }
     }
 }
