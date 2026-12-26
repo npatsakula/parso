@@ -65,6 +65,14 @@ pub fn corpora(dir: &Path, manifest: &str) -> Vec<Doc> {
         .collect()
 }
 
+/// A JSON document as MessagePack, every object a map by its keys: what
+/// `rmp-serde` writes for `serde_json`'s tree of it. The MessagePack corpus is
+/// the JSON one through this, in memory.
+pub fn msgpack_of(json: &str) -> Vec<u8> {
+    let tree: serde_json::Value = serde_json::from_str(json).expect("a JSON document");
+    rmp_serde::to_vec_named(&tree).expect("writes")
+}
+
 pub const MANIFEST: &str = include_str!("../corpora.txt");
 
 pub fn median(mut v: Vec<f64>) -> f64 {

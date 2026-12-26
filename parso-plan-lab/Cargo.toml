@@ -11,6 +11,11 @@ publish = false
 [dependencies]
 parso-json = { path = "../parso-json", default-features = false }
 parso-xml = { path = "../parso-xml", default-features = false }
+parso-msgpack = { path = "../parso-msgpack" }
+# What MessagePack is held to and timed beside. The documents are the JSON
+# corpus transcoded in memory, so nothing new is fetched.
+rmp-serde = "1"
+rmpv = "1"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

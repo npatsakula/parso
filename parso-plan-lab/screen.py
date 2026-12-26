@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "target", "plan-lab", os.environ.get("SCREEN_DIR", "screen"))
 CORPORA = os.path.join(ROOT, "parso-plan-lab", "corpora")
 LEXERS = {
-    "json": ("parso-json/src/lib.rs", "    JsonToken {\n"),
+    "json": ("parso-json/src/grammar.rs", "    pub JsonToken {\n"),
 }
 BODY = [("body-dispatch", "dispatch"), ("body-head1", "head1"), ("body-head4", "head4")]
 VARIANTS = [("default", None, "")]

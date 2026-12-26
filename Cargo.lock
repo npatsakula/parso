@@ -626,8 +626,11 @@ dependencies = [
  "parso-core",
  "parso-json",
  "parso-macros",
+ "parso-msgpack",
  "parso-xml",
  "quick-xml",
+ "rmp-serde",
+ "rmpv",
  "serde",
  "serde_json",
 ]
