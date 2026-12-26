@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::cfg::{Checked, Tok};
-use crate::lr::{ExpectedTerm, Lowered, LrSym, LrTerm, ParseError, lower};
+use crate::lr::{Col, ExpectedTerm, Lowered, LrSym, ParseError, RuleId, Term, lower};
 use crate::tape::Reduction;
 
 /// No production: the lookahead can't start this nonterminal here.
@@ -229,10 +229,11 @@ where
         self.predictive[nt as usize]
     }
 
-    /// The production `nt` takes when the next terminal is in `col`.
-    pub fn predicted(&self, nt: u32, col: u32) -> Option<u32> {
-        let r = self.predict[nt as usize * self.cols + col as usize];
-        (r != NONE).then_some(r)
+    /// The production `nt` takes when the next terminal is in `col`,
+    /// by the numbers the tables and a tape share.
+    pub fn predicted(&self, nt: crate::lr::Nt, col: Col) -> Option<RuleId> {
+        let r = self.predict[nt.0 as usize * self.cols + col.0 as usize];
+        (r != NONE).then_some(RuleId(r as u16))
     }
 
     /// The column that stands for the end of input.
@@ -276,13 +277,13 @@ where
     /// The lookaheads that select some production of `nt`, in column
     /// order: what a reader may say it expected there.
     pub fn starts(&self, nt: u32) -> Vec<u32> {
-        (0..self.cols as u32).filter(|&c| self.predicted(nt, c).is_some()).collect()
+        (0..self.cols as u32).filter(|&c| self.predicted(crate::lr::Nt(nt), Col(c)).is_some()).collect()
     }
 
     fn col_of<Pl>(&self, tok: &Tok<Ex, Pl>, convert: &impl Fn(&Pl) -> Pn) -> Option<u32> {
         let term = match tok {
-            Tok::Exact(e) => LrTerm::Exact(e.clone()),
-            Tok::Payload(p) => LrTerm::Payload(convert(p)),
+            Tok::Exact(e) => Term::Exact(e.clone()),
+            Tok::Payload(p) => Term::Payload(convert(p)),
         };
         self.lowered.terms.binary_search(&term).ok().map(|i| i as u32)
     }
@@ -291,10 +292,7 @@ where
         if col == self.lowered.eof_col {
             return ExpectedTerm::Eof;
         }
-        match self.lowered.terms[col as usize].clone() {
-            LrTerm::Exact(e) => ExpectedTerm::Exact(e),
-            LrTerm::Payload(p) => ExpectedTerm::Payload(p),
-        }
+        ExpectedTerm::Term(self.lowered.terms[col as usize].clone())
     }
 
     /// Runs `stack` against the lookahead `col` until it takes the token
@@ -314,14 +312,14 @@ where
                 None => return col == self.lowered.eof_col,
                 Some(Frame::Done(rule)) => {
                     if let Some(tape) = tape.as_deref_mut() {
-                        tape.push(Reduction { rule: rule as u16, end: pos as u32 });
+                        tape.push(Reduction { rule, end: pos as u32 });
                     }
                 }
                 Some(Frame::Sym(LrSym::Term(t))) => return t == col,
                 Some(Frame::Sym(LrSym::Nt(a))) => {
-                    let Some(rule) = self.predicted(a, col) else { return false };
+                    let Some(rule) = self.predicted(crate::lr::Nt(a), Col(col)) else { return false };
                     stack.push(Frame::Done(rule));
-                    let syms = &self.lowered.rules[rule as usize].syms;
+                    let syms = &self.lowered.rules[rule.0 as usize].syms;
                     stack.extend(syms.iter().rev().cloned().map(Frame::Sym));
                 }
             }
@@ -368,7 +366,7 @@ where
 enum Frame {
     Sym(LrSym),
     /// The production whose symbols were pushed above this is complete.
-    Done(u32),
+    Done(RuleId),
 }
 
 /// Transitive closure of a relation over dense indices.
@@ -397,8 +395,8 @@ where
 {
     fn show_term(&self, col: u32) -> String {
         match self.expected(col) {
-            ExpectedTerm::Exact(e) => format!("{e:?}"),
-            ExpectedTerm::Payload(p) => format!("{p:?}"),
+            ExpectedTerm::Term(Term::Exact(e)) => format!("{e:?}"),
+            ExpectedTerm::Term(Term::Payload(p)) => format!("{p:?}"),
             ExpectedTerm::Eof => "end".to_string(),
         }
     }
@@ -423,9 +421,9 @@ where
             let tier = if self.predictive[a] { "predictive" } else { "lr" };
             out.push_str(&format!("  {nt:?}: {tier}\n"));
             // Lookaheads grouped by the production they select, in rule order.
-            let mut by_rule: Vec<(u32, Vec<String>)> = Vec::new();
+            let mut by_rule: Vec<(RuleId, Vec<String>)> = Vec::new();
             for col in 0..self.cols as u32 {
-                let Some(r) = self.predicted(a as u32, col) else { continue };
+                let Some(r) = self.predicted(crate::lr::Nt(a as u32), Col(col)) else { continue };
                 match by_rule.iter_mut().find(|(rule, _)| *rule == r) {
                     Some((_, cols)) => cols.push(self.show_term(col)),
                     None => by_rule.push((r, vec![self.show_term(col)])),
@@ -433,7 +431,7 @@ where
             }
             by_rule.sort_by_key(|(r, _)| *r);
             for (r, cols) in by_rule {
-                out.push_str(&format!("    {} -> {}\n", cols.join(" "), self.rule(r)));
+                out.push_str(&format!("    {} -> {}\n", cols.join(" "), self.rule(r.0 as u32)));
             }
         }
         if !self.conflicts.is_empty() {

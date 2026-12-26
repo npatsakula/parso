@@ -4,7 +4,7 @@
 #![cfg(feature = "macros")]
 
 use parso_core::cfg::{Ast, Grammar, Sym, Tok};
-use parso::lr::ExpectedTerm;
+use parso::lr::{ExpectedTerm, Term};
 
 parso::lexer! {
     Vocab {
@@ -151,9 +151,9 @@ fn failures_name_the_expected_tokens() {
     // `a + ` — a factor was required at the end.
     let err = lr.parse(&convert, &tokens("a + ")).unwrap_err();
     assert_eq!(err.pos, 2, "past the last token");
-    assert!(err.expected.contains(&ExpectedTerm::Payload("Id")));
-    assert!(err.expected.contains(&ExpectedTerm::Payload("Int")));
-    assert!(err.expected.contains(&ExpectedTerm::Exact('(')));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Payload("Id"))));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Payload("Int"))));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Exact('('))));
     // Labels render through the DSL declarations.
     let names: Vec<String> = err
         .expected

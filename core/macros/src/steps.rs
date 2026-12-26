@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use parso_core::gplan::PlanSym;
-use parso_core::lr::ExpectedTerm;
+use parso_core::lr::{Col, ExpectedTerm, Nt, RuleId, Term};
 use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 
@@ -161,7 +161,7 @@ pub(super) fn steps_mod(
             variants.push(quote! { #prod(#first_ty), });
             let pats: Vec<TokenStream2> = starts
                 .iter()
-                .filter(|&&c| plan.predicted(a, c) == Some(r))
+                .filter(|&&c| plan.predicted(Nt(a), Col(c)) == Some(RuleId(r as u16)))
                 .map(|&c| cx.pattern(c))
                 .collect();
             if !pats.is_empty() {
@@ -197,7 +197,7 @@ pub(super) fn steps_mod(
                 let _ = first_ty;
                 let pats: Vec<TokenStream2> = starts
                     .iter()
-                    .filter(|&&c| plan.predicted(a, c) == Some(nil))
+                    .filter(|&&c| plan.predicted(Nt(a), Col(c)) == Some(RuleId(nil as u16)))
                     .map(|&c| cx.pattern(c))
                     .collect();
                 quote! {
@@ -275,7 +275,7 @@ pub(super) fn steps_mod(
                         term_rows.entry(col).or_insert_with(|| row(&refused, &[col], describe(&term)));
                         let pat = cx.pattern(col);
                         match term {
-                            ExpectedTerm::Payload(_) => quote! {
+                            ExpectedTerm::Term(Term::Payload(_)) => quote! {
                                 /// Reads the token that stands here and hands it over
                                 /// with the position after it.
                                 #[inline(always)]

@@ -54,7 +54,7 @@ use parso_core::counted::CountedEngine;
 use parso_core::ir::{CompiledScan, LexIr, NoIr};
 use parso_core::ir_walk::{self, Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
-use parso_core::lr::{ExpectedTerm, Explained, Lr};
+use parso_core::lr::{Col, ExpectedTerm, Explained, Lr, Nt, RuleId, Term};
 use parso_core::modes::ModedLexError;
 // The input's error, beside the crate's own of a grammar.
 use parso_core::error::Error as SyntaxError;
@@ -442,9 +442,9 @@ impl Handle {
         }
         let plan = lr.plan();
         let said: Vec<String> = (0..plan.cols())
-            .map(|col| match plan.term(col) {
-                ExpectedTerm::Exact(c) => grammar.labels.iter().find(|(exact, _)| *exact == c).map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
-                ExpectedTerm::Payload(p) => grammar.token_labels.iter().find(|(token, _)| *token == p).map_or(p, |(_, text)| text.clone()),
+            .map(|col| match plan.term(Col(col as u32)) {
+                ExpectedTerm::Term(Term::Exact(c)) => grammar.labels.iter().find(|(exact, _)| *exact == c).map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
+                ExpectedTerm::Term(Term::Payload(p)) => grammar.token_labels.iter().find(|(token, _)| *token == p).map_or(p, |(_, text)| text.clone()),
                 ExpectedTerm::Eof => "end of input".to_string(),
             })
             .collect();
@@ -452,17 +452,18 @@ impl Handle {
             .iter()
             .map(|name| {
                 let term = match grammar.terminals.iter().find(|terminal| terminal.token.name == *name) {
-                    Some(terminal) => ExpectedTerm::Exact(terminal.exact),
-                    None => ExpectedTerm::Payload(name.clone()),
+                    Some(terminal) => ExpectedTerm::Term(Term::Exact(terminal.exact)),
+                    None => ExpectedTerm::Term(Term::Payload(name.clone())),
                 };
-                (0..plan.cols()).find(|col| plan.term(*col) == term).map_or(u32::MAX, |col| col as u32)
+                (0..plan.cols()).find(|col| plan.term(Col(*col as u32)) == term).map_or(u32::MAX, |col| col as u32)
             })
             .collect();
         let rules = (0..plan.rules())
             .map(|rule| {
+                let rule = RuleId(rule as u16);
                 let lhs = plan.rule_lhs(rule);
                 // The augmented start is no nonterminal's, and is never reduced.
-                let nt = if lhs < plan.nonterminals() { plan.node(lhs).as_str() } else { "" };
+                let nt = if (lhs.0 as usize) < plan.nonterminals() { plan.node(lhs).as_str() } else { "" };
                 let (of, made) = lowered.origin(nt);
                 let (name, sugar) = match made {
                     Made::Tier => (of.to_string(), false),
@@ -580,7 +581,7 @@ impl Handle {
                 // Tables that are no grammar's: they say it in their way.
                 None => {
                     let e = self.parse_kinds(&scan.kinds, &mut tape).expect_err("refused by the walk");
-                    let col_of = |t: &ExpectedTerm<char, String>| (0..self.built.said.len()).find(|&c| plan.term(c) == *t).expect("a column of the tables");
+                    let col_of = |t: &ExpectedTerm<char, String>| (0..self.built.said.len()).find(|&c| plan.term(Col(c as u32)) == *t).expect("a column of the tables");
                     (e.pos, Explained { expected: e.expected.iter().map(col_of).collect(), ..Explained::default() })
                 }
             };
@@ -594,7 +595,7 @@ impl Handle {
         let mut stack: Vec<(u32, u32, u32)> = Vec::new();
         let (rules, nesting) = (&self.built.rules, self.built.nesting);
         for r in &tape {
-            let rule = &rules[r.rule as usize];
+            let rule = &rules[r.rule.0 as usize];
             let (first, mut cursor, mut deep) = (kids.len(), r.end, 0u32);
             for sym in rule.syms.iter().rev() {
                 match sym {
@@ -647,7 +648,7 @@ impl Handle {
 const TOKEN: u32 = 1 << 31;
 
 struct Node {
-    rule: u16,
+    rule: RuleId,
     /// Where its children start in `kids`; they end where the next node's start.
     kids: u32,
     /// Its tokens, from one to before another.
@@ -703,7 +704,7 @@ impl Tree<'_> {
     }
 
     fn of(&self, NodeId(node): NodeId) -> &Rule {
-        &self.handle.built.rules[self.nodes[node as usize].rule as usize]
+        &self.handle.built.rules[self.nodes[node as usize].rule.0 as usize]
     }
 
     /// The rule `node` is a production of.
@@ -890,10 +891,10 @@ impl std::fmt::Debug for At<'_, '_> {
 /// A handle's grammar as its refusals say it.
 impl parso_core::syntax::Names for Handle {
     fn node(&self, nt: usize) -> Cow<'static, str> {
-        self.built.lr.plan().node(nt).clone().into()
+        self.built.lr.plan().node(Nt(nt as u32)).clone().into()
     }
     fn label(&self, rule: usize) -> Option<Cow<'static, str>> {
-        self.built.lr.plan().rule_prod(rule).cloned().map(Into::into)
+        self.built.lr.plan().rule_prod(RuleId(rule as u16)).cloned().map(Into::into)
     }
     fn start(&self) -> Cow<'static, str> {
         let plan = self.built.lr.plan();
@@ -929,7 +930,7 @@ mod tests {
         }"#;
         let handle = Handle::build(&text::parser(calc).unwrap()).unwrap();
         let same = |kinds: &[u32]| {
-            let (mut walked, mut stepped) = (vec![Reduction { rule: 7, end: 7 }], vec![Reduction { rule: 7, end: 7 }]);
+            let (mut walked, mut stepped) = (vec![Reduction { rule: RuleId(7), end: 7 }], vec![Reduction { rule: RuleId(7), end: 7 }]);
             let by_walk = handle.parse_kinds(kinds, &mut walked).map(|()| walked);
             let cols: Vec<u32> = kinds.iter().map(|kind| handle.col(*kind)).collect();
             assert_eq!(by_walk, handle.built.lr.parse_cols(&cols, &mut stepped).map(|()| stepped), "{kinds:?}");

@@ -32,7 +32,7 @@
 //! cell names is one the IR has.
 
 use crate::ir::{CompiledScan, LexIr};
-use crate::lr::{Action, Lr, ParseError};
+use crate::lr::{Action, Col, Lr, Nt, ParseError, RuleId};
 use crate::tape::Reduction;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -86,7 +86,7 @@ pub enum Cell<'a> {
     Shift(Landing<'a>),
     /// `len` states come off, and the state under them is gone on from
     /// by `nt`.
-    Reduce { rule: u16, len: usize, nt: usize },
+    Reduce { rule: RuleId, len: usize, nt: Nt },
     Accept,
 }
 
@@ -166,12 +166,12 @@ pub fn refused<Ex: Ord + Clone, Pn: Ord + Clone, Pr: Ord + Clone, Nd: Ord + Clon
     use crate::lr::Walk;
     let mut stack = stack.to_vec();
     if let (Some(last), [.., under, top]) = (last, &mut stack[..])
-        && let Action::Shift(to) = lr.plan().action(*under as usize, last as usize)
+        && let Action::Shift(to) = lr.plan().action(*under as usize, Col(last))
     {
         *top = to;
     }
     let plan = lr.plan();
-    ParseError { pos, expected: lr.expected_over(plan.cols(), &stack).into_iter().map(|col| plan.term(col)).collect() }
+    ParseError { pos, expected: lr.expected_over(plan.cols(), &stack).into_iter().map(|col| plan.term(Col(col as u32))).collect() }
 }
 
 impl Backend for Interp {
@@ -193,19 +193,19 @@ impl ParseIr {
     pub fn of<Ex: Ord + Clone, Pn: Ord + Clone, Pr: Ord + Clone, Nd: Ord + Clone>(lr: &Lr<Ex, Pn, Pr, Nd>) -> Option<ParseIr> {
         let plan = lr.plan();
         let (states, cols, nts) = (plan.states(), plan.cols(), plan.nonterminals());
-        if states > STATES || plan.rules() > 1 << 16 || (0..plan.rules()).any(|rule| plan.rule_len(rule) >= LEN) {
+        if states > STATES || plan.rules() > 1 << 16 || (0..plan.rules()).any(|rule| plan.rule_len(RuleId(rule as u16)) >= LEN) {
             return None;
         }
         // The rule a state is left by whatever comes next, of one symbol.
         let alone: Vec<Option<u32>> = (0..states)
             .map(|state| {
-                let mut rules = (0..cols).filter_map(|col| match plan.action(state, col) {
+                let mut rules = (0..cols).filter_map(|col| match plan.action(state, Col(col as u32)) {
                     Action::Error => None,
                     Action::Reduce(rule) => Some(Some(rule)),
                     _ => Some(None),
                 });
                 let first = rules.next()??;
-                (rules.all(|rule| rule == Some(first)) && plan.rule_len(first as usize) == 1).then_some(first)
+                (rules.all(|rule| rule == Some(first)) && plan.rule_len(RuleId(first as u16)) == 1).then_some(first)
             })
             .collect();
         let mut after = Vec::new();
@@ -214,8 +214,8 @@ impl ParseIr {
             let mut rules = Vec::new();
             while let Some(rule) = alone[next as usize] {
                 // The augmented start is no nonterminal of the gotos.
-                let nt = plan.rule_lhs(rule as usize);
-                let Some(on) = (nt < nts).then(|| plan.goto(under, nt)).flatten() else { break };
+                let nt = plan.rule_lhs(RuleId(rule as u16));
+                let Some(on) = ((nt.0 as usize) < nts).then(|| plan.goto(under, nt)).flatten() else { break };
                 if rules.len() == AFTER {
                     break;
                 }
@@ -229,18 +229,18 @@ impl ParseIr {
         let mut gotos = vec![0; states << nt_bits];
         for state in 0..states {
             for col in 0..cols {
-                cells[state << col_bits | col] = match plan.action(state, col) {
+                cells[state << col_bits | col] = match plan.action(state, Col(col as u32)) {
                     Action::Error => 0,
                     Action::Shift(next) => land(state, next) | SHIFT,
                     Action::Reduce(rule) => {
                         let rule = rule as usize;
-                        (rule as u64) << 2 | (plan.rule_len(rule) as u64) << 19 | (plan.rule_lhs(rule) as u64) << 32 | REDUCE
+                        (rule as u64) << 2 | (plan.rule_len(RuleId(rule as u16)) as u64) << 19 | (plan.rule_lhs(RuleId(rule as u16)).0 as u64) << 32 | REDUCE
                     }
                     Action::Accept => ACCEPT,
                 };
             }
             for nt in 0..nts {
-                if let Some(next) = plan.goto(state, nt) {
+                if let Some(next) = plan.goto(state, Nt(nt as u32)) {
                     gotos[state << nt_bits | nt] = land(state, next) | SHIFT;
                 }
             }
@@ -270,21 +270,31 @@ impl ParseIr {
         Landing { state: (landing >> 2) as usize & (STATES - 1), rules: &self.after[start..start + rules] }
     }
 
-    pub fn cell(&self, state: usize, col: usize) -> Cell<'_> {
-        assert!(col <= self.eof);
-        let cell = self.cells[state << self.col_bits | col];
+    pub fn cell(&self, state: usize, col: Col) -> Cell<'_> {
+        // A column past the end of input, or a state or a column the
+        // cells have not, is refused and not read past its row.
+        let Some(cell) = (col.0 as usize <= self.eof)
+            .then(|| self.cells.get(state << self.col_bits | col.0 as usize))
+            .flatten()
+            .copied()
+        else {
+            return Cell::Refuse;
+        };
         match cell & KIND {
             SHIFT => Cell::Shift(self.landed(cell)),
-            REDUCE => Cell::Reduce { rule: (cell >> 2) as u16, len: (cell >> 19 & (LEN as u64 - 1)) as usize, nt: (cell >> 32) as usize },
+            REDUCE => Cell::Reduce { rule: RuleId((cell >> 2) as u16), len: (cell >> 19 & (LEN as u64 - 1)) as usize, nt: Nt((cell >> 32) as u32) },
             ACCEPT => Cell::Accept,
             _ => Cell::Refuse,
         }
     }
 
-    /// Where `state` goes on to by a nonterminal, if it does.
-    pub fn goto(&self, state: usize, nt: usize) -> Option<Landing<'_>> {
-        assert!(nt < self.nts);
-        let cell = self.gotos[state << self.nt_bits | nt];
+    /// Where `state` goes on to by a nonterminal, if it does: `None`
+    /// for one the gotos have not, as for a state they have not.
+    pub fn goto(&self, state: usize, nt: Nt) -> Option<Landing<'_>> {
+        let cell = *self
+            .gotos
+            .get(state << self.nt_bits | nt.0 as usize)
+            .filter(|_| (nt.0 as usize) < self.nts)?;
         (cell & KIND == SHIFT).then(|| self.landed(cell))
     }
 
@@ -341,6 +351,23 @@ impl ParseIr {
     /// refuse, `kinds.len()` where it is the end they refuse. What is
     /// written to a tape that is refused is not the tables' own.
     pub fn walk<K: Copy + Into<u32>, C: Copy + Into<u32>>(&self, kinds: &[K], col_of: &[C], tape: &mut Vec<Reduction>) -> Result<(), usize> {
+        self.run(kinds, col_of, tape, true).map(drop)
+    }
+
+    /// [`CompiledWalk::stack`] of the interpreter: the walk run again
+    /// with no end of input after the kinds, its tape thrown away, cold
+    /// — a refusal's stack, asked only where one is said.
+    #[cold]
+    pub(crate) fn stack(&self, kinds: &[u32], col_of: &[u32]) -> Option<Vec<u32>> {
+        self.run(kinds, col_of, &mut Vec::new(), false).ok()
+    }
+
+    /// One walk of `kinds`, each kind's column by `col_of`:
+    /// [`ParseIr::walk`] where `end` is set — the end of input taken
+    /// after the kinds — and [`ParseIr::stack`] where it is not, which
+    /// stops with the stack once every kind is taken. What it writes to
+    /// `tape` is the walk's; `stack`'s is nothing it says.
+    fn run<K: Copy + Into<u32>, C: Copy + Into<u32>>(&self, kinds: &[K], col_of: &[C], tape: &mut Vec<Reduction>, end: bool) -> Result<Vec<u32>, usize> {
         let mut stack: Vec<u32> = Vec::with_capacity(64);
         stack.push(self.initial);
         let mut state = self.initial as usize;
@@ -351,11 +378,12 @@ impl ParseIr {
                     Some(col) if col < self.eof => col,
                     _ => return Err(pos),
                 },
-                None => self.eof,
+                None if end => self.eof,
+                None => return Ok(stack),
             };
             let mut cell = self.cells[state << self.col_bits | col];
             while cell & KIND == REDUCE {
-                tape.push(Reduction { rule: (cell >> 2) as u16, end: pos as u32 });
+                tape.push(Reduction { rule: RuleId((cell >> 2) as u16), end: pos as u32 });
                 stack.truncate(stack.len() - (cell >> 19 & (LEN as u64 - 1)) as usize);
                 let under = *stack.last().expect("the start is under every rule") as usize;
                 state = self.land(self.gotos[under << self.nt_bits | (cell >> 32) as usize], pos, tape);
@@ -368,37 +396,10 @@ impl ParseIr {
                     state = self.land(cell, pos, tape);
                     stack.push(state as u32);
                 }
-                ACCEPT => return Ok(()),
+                ACCEPT => return Ok(stack),
                 _ => return Err(pos),
             }
         }
-    }
-
-    /// [`CompiledWalk::stack`] of the interpreter.
-    pub(crate) fn stack(&self, kinds: &[u32], col_of: &[u32]) -> Option<Vec<u32>> {
-        let mut stack: Vec<u32> = vec![self.initial];
-        let (mut state, mut tape) = (self.initial as usize, Vec::new());
-        for (pos, kind) in kinds.iter().enumerate() {
-            let col = match col_of.get(*kind as usize) {
-                Some(col) if (*col as usize) < self.eof => *col as usize,
-                _ => return None,
-            };
-            let mut cell = self.cells[state << self.col_bits | col];
-            while cell & KIND == REDUCE {
-                stack.truncate(stack.len() - (cell >> 19 & (LEN as u64 - 1)) as usize);
-                let under = *stack.last()? as usize;
-                state = self.land(self.gotos[under << self.nt_bits | (cell >> 32) as usize], pos, &mut tape);
-                stack.push(state as u32);
-                cell = self.cells[state << self.col_bits | col];
-            }
-            if cell & KIND != SHIFT {
-                return None;
-            }
-            state = self.land(cell, pos + 1, &mut tape);
-            stack.push(state as u32);
-            tape.clear();
-        }
-        Some(stack)
     }
 
     #[inline(always)]
@@ -406,7 +407,7 @@ impl ParseIr {
         let rules = (landing >> 24 & 0xFF) as usize;
         if rules != 0 {
             let start = (landing >> 32) as usize;
-            tape.extend(self.after[start..start + rules].iter().map(|rule| Reduction { rule: *rule, end: pos as u32 }));
+            tape.extend(self.after[start..start + rules].iter().map(|rule| Reduction { rule: RuleId(*rule), end: pos as u32 }));
         }
         (landing >> 2) as usize & (STATES - 1)
     }
@@ -473,9 +474,9 @@ mod tests {
         let (steps, on) = ir.census();
         assert!(on > 0 && on < steps, "{on} of {steps}");
         let plan = lr.plan();
-        let col = |c: char| (0..plan.cols() - 1).find(|col| match plan.term(*col) {
-            crate::lr::ExpectedTerm::Exact(e) => e == c,
-            crate::lr::ExpectedTerm::Payload(_) => c == 'n',
+        let col = |c: char| (0..plan.cols() - 1).find(|col| match plan.term(Col(*col as u32)) {
+            crate::lr::ExpectedTerm::Term(crate::lr::Term::Exact(e)) => e == c,
+            crate::lr::ExpectedTerm::Term(crate::lr::Term::Payload(_)) => c == 'n',
             crate::lr::ExpectedTerm::Eof => false,
         });
         // A kind is its column; one kind more has none.
@@ -530,9 +531,9 @@ mod tests {
         // What a back end reads: every cell and goto is of the IR's own.
         for state in 0..ir.states() {
             for col in 0..ir.cols() {
-                match ir.cell(state, col) {
+                match ir.cell(state, Col(col as u32)) {
                     Cell::Shift(to) => assert!(to.state < ir.states() && to.rules.iter().all(|rule| (*rule as usize) < ir.rules)),
-                    Cell::Reduce { rule, nt, .. } => assert!((rule as usize) < ir.rules && ir.nonterminals() > nt),
+                    Cell::Reduce { rule, nt, .. } => assert!((rule.0 as usize) < ir.rules && ir.nonterminals() > nt.0 as usize),
                     Cell::Accept | Cell::Refuse => {}
                 }
             }
@@ -557,5 +558,19 @@ mod tests {
             damage(&mut bad);
             assert!(bad.verify().is_err(), "damage {at} is taken");
         }
+    }
+
+    #[test]
+    fn what_a_reader_has_not_is_refused_not_panicked_on() {
+        let ir = ParseIr::of(&sums()).expect("cells hold it");
+        // A column past the end of input, a state or a column past the
+        // cells, a nonterminal past the gotos: a refusal and no read
+        // past a row.
+        let past = ir.cols() as u32;
+        assert_eq!(ir.cell(0, Col(past)), Cell::Refuse);
+        assert_eq!(ir.cell(ir.states(), Col(0)), Cell::Refuse);
+        assert_eq!(ir.cell(ir.states(), Col(past)), Cell::Refuse);
+        assert_eq!(ir.goto(0, Nt(ir.nonterminals() as u32)), None);
+        assert_eq!(ir.goto(ir.states(), Nt(u32::MAX)), None);
     }
 }

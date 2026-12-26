@@ -35,14 +35,40 @@ type Set = Vec<u64>;
 /// lookaheads of each, in order.
 type Kernel = Vec<((u32, u32), Set)>;
 
-/// A terminal class: `Sym::Exact`/`Sym::Payload` from the grammar,
-/// identified without knowing `convert` (classification happens per
-/// token at parse time).
+/// A terminal class: [`crate::cfg::Sym::Exact`]/[`crate::cfg::Sym::Payload`]
+/// from the grammar, identified without knowing `convert` (classification
+/// happens per token at parse time). The closed vocabulary of the
+/// lexer↔parser bridge as well ([`crate::compat`]), one enum for both.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum LrTerm<Ex, Pn> {
+pub enum Term<Ex, Pn> {
     Exact(Ex),
     Payload(Pn),
 }
+
+impl<Ex: std::fmt::Display, Pn: std::fmt::Display> std::fmt::Display for Term<Ex, Pn> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Term::Exact(e) => write!(f, "'{e}'"),
+            Term::Payload(p) => write!(f, "{p}"),
+        }
+    }
+}
+
+/// A terminal column of the tables: a terminal's number, or the
+/// end-of-input's, one past the last terminal's.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Col(pub u32);
+
+/// A nonterminal's number.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Nt(pub u32);
+
+/// A rule's number, as a tape's reduction names it: [`crate::tape::Reduction`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RuleId(pub u16);
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum LrSym {
@@ -102,7 +128,7 @@ pub enum Action {
 /// [`Lr::compile`]; [`Lr::parse_cols`] parses with them.
 #[derive(Debug)]
 pub struct Lr<Ex, Pn, Pr, Nd> {
-    terms: Vec<LrTerm<Ex, Pn>>,
+    terms: Vec<Term<Ex, Pn>>,
     rules: Vec<LrRule<Pr>>,
     node_of: Vec<Nd>,
     cols: usize,
@@ -138,74 +164,152 @@ impl<Ex: Clone, Pn: Clone, Pr, Nd> LrPlan<'_, Ex, Pn, Pr, Nd> {
     }
 
     /// What a column accepts, which is what an error reports for it.
-    pub fn term(&self, col: usize) -> ExpectedTerm<Ex, Pn> {
-        if col as u32 == self.lr.eof_col {
+    pub fn term(&self, col: Col) -> ExpectedTerm<Ex, Pn> {
+        if col.0 == self.lr.eof_col {
             return ExpectedTerm::Eof;
         }
-        match self.lr.terms[col].clone() {
-            LrTerm::Exact(e) => ExpectedTerm::Exact(e),
-            LrTerm::Payload(p) => ExpectedTerm::Payload(p),
-        }
+        ExpectedTerm::Term(self.lr.terms[col.0 as usize].clone())
     }
 
-    pub fn action(&self, state: usize, col: usize) -> Action {
-        self.lr.actions[state * self.lr.cols + col]
+    pub fn action(&self, state: usize, col: Col) -> Action {
+        self.lr.actions[state * self.lr.cols + col.0 as usize]
     }
 
-    pub fn goto(&self, state: usize, nt: usize) -> Option<u32> {
-        self.lr.gotos[state * self.lr.node_of.len() + nt]
+    pub fn goto(&self, state: usize, nt: Nt) -> Option<u32> {
+        self.lr.gotos[state * self.lr.node_of.len() + nt.0 as usize]
     }
 
     pub fn rules(&self) -> usize {
         self.lr.rules.len()
     }
 
-    pub fn rule_lhs(&self, rule: usize) -> usize {
-        self.lr.rules[rule].lhs as usize
+    pub fn rule_lhs(&self, rule: RuleId) -> Nt {
+        Nt(self.lr.rules[rule.0 as usize].lhs)
     }
 
-    pub fn rule_len(&self, rule: usize) -> usize {
-        self.lr.rules[rule].syms.len()
+    pub fn rule_len(&self, rule: RuleId) -> usize {
+        self.lr.rules[rule.0 as usize].syms.len()
     }
 
-    pub fn rule_prod(&self, rule: usize) -> Option<&Pr> {
-        self.lr.rules[rule].key.as_ref()
+    pub fn rule_prod(&self, rule: RuleId) -> Option<&Pr> {
+        self.lr.rules[rule.0 as usize].key.as_ref()
     }
 
-    pub fn node(&self, nt: usize) -> &Nd {
-        &self.lr.node_of[nt]
+    pub fn node(&self, nt: Nt) -> &Nd {
+        &self.lr.node_of[nt.0 as usize]
     }
 
     /// A rule's symbols, as [`crate::tape::Tree::fold`] needs them.
-    pub fn rule_syms(&self, rule: usize) -> Vec<RuleSym> {
-        self.lr.rules[rule]
+    pub fn rule_syms(&self, rule: RuleId) -> Vec<RuleSym> {
+        self.lr.rules[rule.0 as usize]
             .syms
             .iter()
             .map(|s| match s {
                 LrSym::Nt(_) => RuleSym::Nt,
                 LrSym::Term(t) => match self.lr.terms[*t as usize] {
-                    LrTerm::Exact(_) => RuleSym::Exact,
-                    LrTerm::Payload(_) => RuleSym::Payload,
+                    Term::Exact(_) => RuleSym::Exact,
+                    Term::Payload(_) => RuleSym::Payload,
                 },
             })
             .collect()
     }
 
     /// The start nonterminal: what the augmented start rule is of.
-    pub fn start(&self) -> usize {
+    pub fn start(&self) -> Nt {
         match self.lr.rules[0].syms[..] {
-            [LrSym::Nt(nt), ..] => nt as usize,
+            [LrSym::Nt(nt), ..] => Nt(nt),
             _ => unreachable!("the augmented start is the start rule"),
         }
     }
 
     /// Whether the rule is the augmented start, which is never reduced.
-    pub fn rule_is_start(&self, rule: usize) -> bool {
-        rule == 0
+    pub fn rule_is_start(&self, rule: RuleId) -> bool {
+        rule.0 == 0
+    }
+
+    /// The tables packed by rows: a state is its row of actions, low,
+    /// and its row of gotos, from bit 16, each row there once — the
+    /// states of canonical LR(1) differing in what they reduce on and
+    /// little else. A state is then nothing but its two rows, and the
+    /// walk keeps those and no number of it: an action or a goto says
+    /// the rows of the state it leads to, the stack holds a state's row
+    /// of gotos, which is all a reduction asks of what is under it, and
+    /// an error is said by the row of actions it stopped in. So a step
+    /// is two loads one after the other, the action and the goto, where
+    /// a state's number would be looked up for its rows each time.
+    ///
+    /// `None` where a cell has no bits for the tables: more rows than
+    /// fourteen bits, a rule longer than six of them, or more
+    /// nonterminals or rules than a cell has bits for.
+    pub fn rows(&self) -> Option<PackedRows> {
+        let (states, cols, nts) = (self.states(), self.cols(), self.lr.node_of.len());
+        fn rows(states: usize, width: usize, cell: &dyn Fn(usize, usize) -> u32) -> (Vec<u32>, Vec<usize>) {
+            let mut seen: std::collections::BTreeMap<Vec<u32>, u32> = std::collections::BTreeMap::new();
+            let (mut of_state, mut first) = (Vec::new(), Vec::new());
+            for s in 0..states {
+                let row: Vec<u32> = (0..width).map(|c| cell(s, c)).collect();
+                let next = seen.len() as u32;
+                let at = *seen.entry(row).or_insert_with(|| {
+                    first.push(s);
+                    next
+                });
+                of_state.push(at);
+            }
+            (of_state, first)
+        }
+        // The rows by what a cell is of: its kind and where it leads, the
+        // rows it leads to filled in once both are numbered.
+        let (action_row, action_first) = rows(states, cols, &|s, c| match self.action(s, Col(c as u32)) {
+            Action::Error => 0,
+            Action::Shift(next) => 1 | (next << 2),
+            Action::Reduce(r) => 2 | (r << 2),
+            Action::Accept => 3,
+        });
+        let (goto_row, goto_first) = rows(states, nts, &|s, nt| self.goto(s, Nt(nt as u32)).unwrap_or(u32::MAX));
+        let longest = (0..self.rules()).map(|r| self.rule_len(RuleId(r as u16))).max().unwrap_or(0);
+        if action_first.len() >= 1 << 14 || goto_first.len() >= 1 << 14 || longest >= 1 << 6 || nts >= 1 << 10 || self.rules() >= 1 << 14 {
+            return None;
+        }
+        // Both rows of a state in one word: actions low, gotos high.
+        let both = |state: u32| action_row[state as usize] | (goto_row[state as usize] << 16);
+        let actions: Vec<u32> = action_first
+            .iter()
+            .flat_map(|&s| (0..cols).map(move |c| (s, c)))
+            .map(|(s, c)| match self.action(s, Col(c as u32)) {
+                Action::Error => 0,
+                // Two bits of kind, then fourteen for each row.
+                Action::Shift(next) => 1 | (action_row[next as usize] << 2) | (goto_row[next as usize] << 16),
+                // Two bits of kind, the rule, how long it is, and whose it is.
+                Action::Reduce(r) => {
+                    let rule = RuleId(r as u16);
+                    let lhs = if self.rule_is_start(rule) { 0 } else { self.rule_lhs(rule).0 };
+                    2 | (r << 2) | ((self.rule_len(rule) as u32) << 16) | (lhs << 22)
+                }
+                Action::Accept => 3,
+            })
+            .collect();
+        let gotos: Vec<u32> = goto_first
+            .iter()
+            .flat_map(|&s| (0..nts).map(move |nt| (s, nt)))
+            .map(|(s, nt)| self.goto(s, Nt(nt as u32)).map_or(u32::MAX, both))
+            .collect();
+        Some(PackedRows { actions, gotos, initial: both(self.initial()), action_rows: action_first.len(), goto_rows: goto_first.len() })
     }
 }
 
 impl<Ex: Clone + std::fmt::Debug, Pn: Clone + std::fmt::Debug, Pr, Nd> LrPlan<'_, Ex, Pn, Pr, Nd> {
+    /// A column as the dump writes it: the term said as the enum's own
+/// Debug had it before one terminal enum folded into `ExpectedTerm` —
+/// what the goldens were made of, so a table that did not move does not
+/// move its golden.
+    fn said(&self, col: Col) -> String {
+        match self.term(col) {
+            ExpectedTerm::Term(Term::Exact(e)) => format!("Exact({e:?})"),
+            ExpectedTerm::Term(Term::Payload(p)) => format!("Payload({p:?})"),
+            ExpectedTerm::Eof => "Eof".to_string(),
+        }
+    }
+
     /// One line per state, for `PARSO_DUMP=plan` and the goldens.
     pub fn dump(&self) -> String {
         use std::fmt::Write;
@@ -218,11 +322,11 @@ impl<Ex: Clone + std::fmt::Debug, Pn: Clone + std::fmt::Debug, Pr, Nd> LrPlan<'_
         for s in 0..self.states() {
             write!(out, "{s}:").unwrap();
             for c in 0..self.cols() {
-                match self.action(s, c) {
+                match self.action(s, Col(c as u32)) {
                     Action::Error => {}
-                    Action::Shift(n) => write!(out, " {:?}=s{n}", self.term(c)).unwrap(),
-                    Action::Reduce(r) => write!(out, " {:?}=r{r}", self.term(c)).unwrap(),
-                    Action::Accept => write!(out, " {:?}=acc", self.term(c)).unwrap(),
+                    Action::Shift(n) => write!(out, " {}=s{n}", self.said(Col(c as u32))).unwrap(),
+                    Action::Reduce(r) => write!(out, " {}=r{}", self.said(Col(c as u32)), r).unwrap(),
+                    Action::Accept => write!(out, " {}=acc", self.said(Col(c as u32))).unwrap(),
                 }
             }
             out.push('\n');
@@ -258,11 +362,11 @@ impl<'a, Ex: Clone, Pn: Clone, Pr, Nd> LrPlan<'a, Ex, Pn, Pr, Nd> {
     }
 }
 
-/// A terminal the parser could have accepted where it failed.
+/// A terminal the parser could have accepted where it failed: one the
+/// grammar names, or the end of the input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpectedTerm<Ex, Pn> {
-    Exact(Ex),
-    Payload(Pn),
+    Term(Term<Ex, Pn>),
     Eof,
 }
 
@@ -293,8 +397,8 @@ impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::fmt::Display for ParseError<
             .expected
             .iter()
             .map(|t| match t {
-                ExpectedTerm::Exact(e) => format!("{e:?}"),
-                ExpectedTerm::Payload(p) => format!("{p:?}"),
+                ExpectedTerm::Term(Term::Exact(e)) => format!("{e:?}"),
+                ExpectedTerm::Term(Term::Payload(p)) => format!("{p:?}"),
                 ExpectedTerm::Eof => "end of input".to_string(),
             })
             .collect();
@@ -341,9 +445,9 @@ pub fn whole(name: &str, pos: usize, start: &str) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub enum Step<S> {
     Shift(S),
-    /// How many states come off, the nonterminal gone on by, and the
-    /// rule.
-    Reduce(usize, usize, usize),
+    /// The rule reduced, how many states come off, and the nonterminal
+    /// gone on by.
+    Reduce { rule: RuleId, len: usize, nt: Nt },
     Accept,
     Error,
 }
@@ -427,10 +531,10 @@ pub trait Walk {
                         stack.push((next, i));
                         break;
                     }
-                    Step::Reduce(len, nt, _) => {
+                    Step::Reduce { len, nt, .. } => {
                         let start = if len == 0 { i } else { stack[stack.len() - len].1 };
                         stack.truncate(stack.len() - len);
-                        stack.push((self.goto(stack.last().expect("a state").0, nt), start));
+                        stack.push((self.goto(stack.last().expect("a state").0, nt.0 as usize), start));
                     }
                     Step::Accept | Step::Error => return None,
                 }
@@ -449,12 +553,12 @@ pub trait Walk {
         loop {
             let top = *above.last().unwrap_or(&stack[left - 1]);
             match self.step(top, col) {
-                Step::Reduce(len, nt, _) => {
+                Step::Reduce { len, nt, .. } => {
                     let off = len.min(above.len());
                     above.truncate(above.len() - off);
                     left -= len - off;
                     let under = *above.last().unwrap_or(&stack[left - 1]);
-                    above.push(self.goto(under, nt));
+                    above.push(self.goto(under, nt.0 as usize));
                 }
                 end => return (end, top, left),
             }
@@ -549,7 +653,7 @@ pub trait Walk {
             frames: Option<usize>,
         }
         let said = std::cell::RefCell::new(Vec::<(Frame, Option<usize>)>::new());
-        let reduce = |way: &mut Way<Self::State>, len: usize, nt: usize, rule: usize| {
+        let reduce = |way: &mut Way<Self::State>, len: usize, nt: Nt, rule: RuleId| {
             let off = len.min(way.above.len());
             let cut = way.above.len() - off;
             let fresh = way.above[cut..].iter().any(|e| e.1);
@@ -564,18 +668,18 @@ pub trait Walk {
             // had not finished; a rule of one symbol is only its child.
             if let (true, Some(at), true) = (fresh, start, len > 1) {
                 let mut said = said.borrow_mut();
-                if way.frames.is_none_or(|last| (said[last].0.nt, said[last].0.pos) != (nt, at)) {
-                    said.push((Frame { nt, pos: at, rule }, way.frames));
+                if way.frames.is_none_or(|last| (said[last].0.nt, said[last].0.pos) != (nt.0 as usize, at)) {
+                    said.push((Frame { nt: nt.0 as usize, pos: at, rule: rule.0 as usize }, way.frames));
                     way.frames = Some(said.len() - 1);
                 }
             }
             let under = way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
-            way.above.push((self.goto(under, nt), fresh, start));
+            way.above.push((self.goto(under, nt.0 as usize), fresh, start));
         };
         let top = |way: &Way<Self::State>| way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
         // Of a state, the one reduction it makes whatever comes, if it is
         // so, and the columns it does not refuse; each found once.
-        let mut known: std::collections::HashMap<Self::State, (Option<(usize, usize, usize)>, std::rc::Rc<[usize]>), Fx> = Default::default();
+        let mut known: std::collections::HashMap<Self::State, (Option<(usize, Nt, RuleId)>, std::rc::Rc<[usize]>), Fx> = Default::default();
         let mut of = |state: Self::State| {
             known
                 .entry(state)
@@ -584,7 +688,7 @@ pub trait Walk {
                     for c in 0..cols {
                         match self.step(state, c) {
                             Step::Error => continue,
-                            Step::Reduce(len, nt, rule) if one.is_none_or(|(l, n, _)| (l, n) == (len, nt)) => {
+                            Step::Reduce { len, nt, rule } if one.is_none_or(|(l, n, _)| (l, n) == (len, nt)) => {
                                 one = one.or(Some((len, nt, rule)))
                             }
                             _ => many = true,
@@ -625,7 +729,7 @@ pub trait Walk {
                             over.truncate(over.len() - off);
                             left -= len - off;
                             let under = *over.last().unwrap_or(&states[left - 1]);
-                            over.push(self.goto(under, nt));
+                            over.push(self.goto(under, nt.0 as usize));
                         }
                         let kept = left.min(from.left);
                         if seen.len() >= MOST || seen.contains(&(kept, left - kept + over.len(), *over.last().expect("a state"))) {
@@ -639,7 +743,7 @@ pub trait Walk {
                     match self.step(top(&way), c) {
                         Step::Accept => return unwind(way.frames),
                         Step::Error => break,
-                        Step::Reduce(len, nt, rule) => reduce(&mut way, len, nt, rule),
+                        Step::Reduce { len, nt, rule } => reduce(&mut way, len, nt, rule),
                         Step::Shift(next) => {
                             way.above.push((next, true, None));
                             while let (Some((len, nt, rule)), _) = of(top(&way)) {
@@ -680,7 +784,7 @@ impl<Ex, Pn, Pr, Nd> Walk for Lr<Ex, Pn, Pr, Nd> {
             Action::Shift(next) => Step::Shift(next),
             Action::Reduce(r) => {
                 let rule = &self.rules[r as usize];
-                Step::Reduce(rule.syms.len(), rule.lhs as usize, r as usize)
+                Step::Reduce { rule: RuleId(r as u16), len: rule.syms.len(), nt: Nt(rule.lhs) }
             }
             Action::Accept => Step::Accept,
             Action::Error => Step::Error,
@@ -702,13 +806,16 @@ impl<Ex, Pn, Pr, Nd> Walk for Lr<Ex, Pn, Pr, Nd> {
 /// a reduction, the end; a shift then has the state it leads to, and a
 /// reduction its rule, from bit 16 how long it is and from bit 22 the
 /// nonterminal. A cell of `gotos` is a state.
+///
+/// Built by [`LrPlan::rows`] and [`Rows::baked`]; the fields are the
+/// rows' and no one else's.
 #[derive(Clone, Copy)]
 pub struct Rows<'a> {
-    pub actions: &'a [u32],
-    pub gotos: &'a [u32],
-    pub cols: usize,
-    pub nts: usize,
-    pub initial: u32,
+    actions: &'a [u32],
+    gotos: &'a [u32],
+    cols: usize,
+    nts: usize,
+    initial: u32,
 }
 
 impl Rows<'_> {
@@ -719,6 +826,36 @@ impl Rows<'_> {
     pub(crate) fn state(cell: u32) -> u32 {
         (cell >> 2) & Self::ROW | (cell >> 16) << 16
     }
+
+    /// The columns, the end-of-input's the last.
+    pub(crate) fn cols(&self) -> usize {
+        self.cols
+    }
+}
+
+impl Rows<'static> {
+    /// The tables of what was written out: the rows as statics and the
+    /// word of the state they start in, as [`LrPlan::rows`] packed
+    /// them. The rows' widths are their lengths over their counts —
+    /// every row is as wide as the table — so the numbers the macro
+    /// wrote beside the rows are all it needs to say.
+    pub const fn baked(actions: &'static [u32], gotos: &'static [u32], initial: u32, action_rows: usize, goto_rows: usize) -> Self {
+        Rows { actions, gotos, cols: actions.len() / action_rows, nts: gotos.len() / goto_rows, initial }
+    }
+}
+
+/// The tables as `grammar!` writes them out, owned: each distinct row
+/// of actions and of gotos once, and the word of the state they start
+/// in. What [`LrPlan::rows`] packs and [`Rows::baked`] reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedRows {
+    pub actions: Vec<u32>,
+    pub gotos: Vec<u32>,
+    pub initial: u32,
+    /// How many rows of actions there are, each `cols` wide.
+    pub action_rows: usize,
+    /// How many rows of gotos there are, each `nts` wide.
+    pub goto_rows: usize,
 }
 
 impl Walk for Rows<'_> {
@@ -732,7 +869,7 @@ impl Walk for Rows<'_> {
         let cell = self.actions[(state & Self::ROW) as usize * self.cols + col];
         match cell & 3 {
             1 => Step::Shift(Self::state(cell)),
-            2 => Step::Reduce(((cell >> 16) & 0x3F) as usize, (cell >> 22) as usize, ((cell >> 2) & Self::ROW) as usize),
+            2 => Step::Reduce { rule: RuleId(((cell >> 2) & Self::ROW) as u16), len: ((cell >> 16) & 0x3F) as usize, nt: Nt(cell >> 22) },
             3 => Step::Accept,
             _ => Step::Error,
         }
@@ -752,7 +889,7 @@ impl Walk for Rows<'_> {
 /// test ([`crate::nu`]) walk. `start` is the start nonterminal's
 /// index, what rule 0's one symbol is.
 pub(crate) struct Lowered<Ex, Pn, Pr> {
-    pub terms: Vec<LrTerm<Ex, Pn>>,
+    pub terms: Vec<Term<Ex, Pn>>,
     /// Rule 0 is the augmented start rule.
     pub rules: Vec<LrRule<Pr>>,
     pub n_nts: usize,
@@ -846,7 +983,7 @@ where
     let n_nts = nts.len();
 
     // Terminal classes occurring in the grammar.
-    let mut term_set: BTreeSet<LrTerm<Ex, Pn>> = BTreeSet::new();
+    let mut term_set: BTreeSet<Term<Ex, Pn>> = BTreeSet::new();
     for syms in grammar
         .nodes
         .values()
@@ -856,17 +993,17 @@ where
         for sym in syms {
             match sym {
                 Sym::Exact(e) => {
-                    term_set.insert(LrTerm::Exact(e.clone()));
+                    term_set.insert(Term::Exact(e.clone()));
                 }
                 Sym::Payload(p) => {
-                    term_set.insert(LrTerm::Payload(p.clone()));
+                    term_set.insert(Term::Payload(p.clone()));
                 }
                 Sym::NonTerm(_) => {}
             }
         }
     }
-    let terms: Vec<LrTerm<Ex, Pn>> = term_set.into_iter().collect();
-    let term_idx: BTreeMap<&LrTerm<Ex, Pn>, u32> = terms
+    let terms: Vec<Term<Ex, Pn>> = term_set.into_iter().collect();
+    let term_idx: BTreeMap<&Term<Ex, Pn>, u32> = terms
         .iter()
         .enumerate()
         .map(|(i, t)| (t, i as u32))
@@ -890,8 +1027,8 @@ where
             let mapped = syms
                 .iter()
                 .map(|sym| match sym {
-                    Sym::Exact(e) => LrSym::Term(term_idx[&LrTerm::Exact(e.clone())]),
-                    Sym::Payload(p) => LrSym::Term(term_idx[&LrTerm::Payload(p.clone())]),
+                    Sym::Exact(e) => LrSym::Term(term_idx[&Term::Exact(e.clone())]),
+                    Sym::Payload(p) => LrSym::Term(term_idx[&Term::Payload(p.clone())]),
                     Sym::NonTerm(n) => LrSym::Nt(nt_idx[n]),
                 })
                 .collect();
@@ -972,11 +1109,11 @@ where
         let Lr { terms, rules, node_of, cols, eof_col, actions, gotos, initial } = self;
         let mut map_pn = pn;
         let mut map_pr = pr;
-        let terms: Vec<LrTerm<Ex, Pn2>> = terms
+        let terms: Vec<Term<Ex, Pn2>> = terms
             .iter()
             .map(|term| match term {
-                LrTerm::Exact(e) => LrTerm::Exact(e.clone()),
-                LrTerm::Payload(p) => LrTerm::Payload(map_pn(p)),
+                Term::Exact(e) => Term::Exact(e.clone()),
+                Term::Payload(p) => Term::Payload(map_pn(p)),
             })
             .collect();
         let rules: Vec<LrRule<Pr2>> = rules
@@ -1106,8 +1243,8 @@ where
             let nts: Vec<Nt> = grammar.all_nts().into_iter().cloned().collect();
             let sym = |sym: &LrSym| match sym {
                 LrSym::Term(t) => match &terms[*t as usize] {
-                    LrTerm::Exact(e) => Sym::Exact(e.clone()),
-                    LrTerm::Payload(p) => Sym::Payload(p.clone()),
+                    Term::Exact(e) => Sym::Exact(e.clone()),
+                    Term::Payload(p) => Sym::Payload(p.clone()),
                 },
                 LrSym::Nt(n) => Sym::NonTerm(nts[*n as usize].clone()),
             };
@@ -1120,8 +1257,7 @@ where
             }
             prefix.reverse();
             let lookahead = match terms.get(la) {
-                Some(LrTerm::Exact(e)) => ExpectedTerm::Exact(e.clone()),
-                Some(LrTerm::Payload(p)) => ExpectedTerm::Payload(p.clone()),
+                Some(term) => ExpectedTerm::Term(term.clone()),
                 None => ExpectedTerm::Eof,
             };
             let moves = moves.map(|action| match action {
@@ -1503,12 +1639,13 @@ where
     }
 
     /// The tables walked step by step, a column asked of each state as it
-    /// stands: the walk every other walk is held to, the reference. The
-    /// tokens are their columns, as [`LrPlan::term`] numbers them, one
-    /// that is no terminal's being an error where it stands. `step` is
-    /// told each token taken, `None` and its position, and each rule
-    /// reduced by, `Some(rule)` and the position it ends at.
-    fn steps(&self, cols: &[u32], mut step: impl FnMut(Option<u32>, usize)) -> Result<(), ParseError<Ex, Pn>> {
+    /// stands: the walk every other walk is held to, the reference, run
+    /// over the [`Walk`] the tables themselves are. The tokens are their
+    /// columns, as [`LrPlan::term`] numbers them, one that is no
+    /// terminal's being an error where it stands. `step` is told each
+    /// token taken, `None` and its position, and each rule reduced by,
+    /// `Some(rule)` and the position it ends at.
+    fn steps(&self, cols: &[u32], mut step: impl FnMut(Option<RuleId>, usize)) -> Result<(), ParseError<Ex, Pn>> {
         let mut state_stack = Vec::with_capacity(64);
         state_stack.push(self.initial);
         let mut pos = 0usize;
@@ -1519,22 +1656,19 @@ where
                 None => self.eof_col,
             };
             let state = *state_stack.last().expect("non-empty state stack");
-            match self.actions[state as usize * self.cols + col as usize] {
-                Action::Error => return Err(self.refused_at(cols, pos)),
-                Action::Shift(next) => {
+            match self.step(state, col as usize) {
+                Step::Error => return Err(self.refused_at(cols, pos)),
+                Step::Shift(next) => {
                     state_stack.push(next);
                     step(None, pos);
                     pos += 1;
                 }
-                Action::Accept => return Ok(()),
-                Action::Reduce(r) => {
-                    step(Some(r), pos);
-                    let rule = &self.rules[r as usize];
-                    state_stack.truncate(state_stack.len() - rule.syms.len());
+                Step::Accept => return Ok(()),
+                Step::Reduce { rule, len, nt } => {
+                    step(Some(rule), pos);
+                    state_stack.truncate(state_stack.len() - len);
                     let top = *state_stack.last().expect("non-empty state stack");
-                    let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
-                        .expect("goto exists for reachable reduction");
-                    state_stack.push(next);
+                    state_stack.push(self.goto(top, nt.0 as usize));
                 }
             }
         }
@@ -1547,7 +1681,7 @@ where
     fn refused_at(&self, cols: &[u32], pos: usize) -> ParseError<Ex, Pn> {
         ParseError {
             pos,
-            expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect(),
+            expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(Col(c as u32))).collect(),
         }
     }
 
@@ -1581,7 +1715,7 @@ where
     pub fn parse_cols(&self, cols: &[u32], tape: &mut Vec<Reduction>) -> Result<(), ParseError<Ex, Pn>> {
         self.steps(cols, |rule, pos| {
             if let Some(rule) = rule {
-                tape.push(Reduction { rule: rule as u16, end: pos as u32 });
+                tape.push(Reduction { rule, end: pos as u32 });
             }
         })
     }
@@ -1605,14 +1739,14 @@ where
                 });
                 return;
             };
-            let rule = &self.rules[r as usize];
+            let rule = &self.rules[r.0 as usize];
             let n = rule.syms.len();
             let base = values.len() - n;
             let mut children = Vec::with_capacity(n);
             for (i, sym) in rule.syms.iter().enumerate() {
                 match sym {
                     LrSym::Term(t) => {
-                        if matches!(self.terms[*t as usize], LrTerm::Payload(_)) {
+                        if matches!(self.terms[*t as usize], Term::Payload(_)) {
                             children.push(values[base + i].take().expect("payload terminal value"));
                         }
                     }
@@ -1634,13 +1768,13 @@ where
     }
 
     /// Terminal column of an exact token — compares by reference, no
-    /// clone. `LrTerm::Exact` sorts before `LrTerm::Payload` (variant
+    /// clone. `Term::Exact` sorts before `Term::Payload` (variant
     /// declaration order), which the comparators mirror.
     fn classify_exact(&self, e: &Ex) -> Option<u32> {
         self.terms
             .binary_search_by(|t| match t {
-                LrTerm::Exact(x) => x.cmp(e),
-                LrTerm::Payload(_) => Ordering::Greater,
+                Term::Exact(x) => x.cmp(e),
+                Term::Payload(_) => Ordering::Greater,
             })
             .ok()
             .map(|i| i as u32)
@@ -1649,8 +1783,8 @@ where
     fn classify_payload(&self, p: &Pn) -> Option<u32> {
         self.terms
             .binary_search_by(|t| match t {
-                LrTerm::Exact(_) => Ordering::Less,
-                LrTerm::Payload(x) => x.cmp(p),
+                Term::Exact(_) => Ordering::Less,
+                Term::Payload(x) => x.cmp(p),
             })
             .ok()
             .map(|i| i as u32)
@@ -1664,7 +1798,7 @@ where
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LrParts<Ex, Pn, Pr, Nd> {
     /// Each column's terminal but the end of input's, which is last.
-    pub terms: Vec<ExpectedTerm<Ex, Pn>>,
+    pub terms: Vec<Term<Ex, Pn>>,
     /// Each rule's nonterminal, its production and its symbols, a
     /// terminal's column or, with `true`, a nonterminal's number.
     pub rules: Vec<(u32, Option<Pr>, Vec<(bool, u32)>)>,
@@ -1679,14 +1813,6 @@ pub struct LrParts<Ex, Pn, Pr, Nd> {
 impl<Ex: Clone, Pn: Clone, Pr: Clone, Nd: Clone> Lr<Ex, Pn, Pr, Nd> {
     /// The tables as their parts.
     pub fn to_parts(&self) -> LrParts<Ex, Pn, Pr, Nd> {
-        let terms = self
-            .terms
-            .iter()
-            .map(|term| match term {
-                LrTerm::Exact(e) => ExpectedTerm::Exact(e.clone()),
-                LrTerm::Payload(p) => ExpectedTerm::Payload(p.clone()),
-            })
-            .collect();
         let rules = self
             .rules
             .iter()
@@ -1699,21 +1825,13 @@ impl<Ex: Clone, Pn: Clone, Pr: Clone, Nd: Clone> Lr<Ex, Pn, Pr, Nd> {
             })
             .collect();
         let (actions, gotos) = (self.actions.clone(), self.gotos.clone());
-        LrParts { terms, rules, nodes: self.node_of.clone(), cols: self.cols, actions, gotos, initial: self.initial }
+        LrParts { terms: self.terms.clone(), rules, nodes: self.node_of.clone(), cols: self.cols, actions, gotos, initial: self.initial }
     }
 
     /// The tables of their parts, as [`Lr::to_parts`] gave them: taken
     /// as they are, nothing checked.
     pub fn from_parts(parts: LrParts<Ex, Pn, Pr, Nd>) -> Self {
         let LrParts { terms, rules, nodes, cols, actions, gotos, initial } = parts;
-        let terms: Vec<LrTerm<Ex, Pn>> = terms
-            .into_iter()
-            .map(|term| match term {
-                ExpectedTerm::Exact(e) => LrTerm::Exact(e),
-                ExpectedTerm::Payload(p) => LrTerm::Payload(p),
-                ExpectedTerm::Eof => panic!("the end of input is no column's terminal"),
-            })
-            .collect();
         let rules = rules
             .into_iter()
             .map(|(lhs, key, syms)| {

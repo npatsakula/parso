@@ -136,7 +136,7 @@ enum Drove {
 impl Tables<'_> {
     /// The column of the end of input.
     pub fn eof(&self) -> usize {
-        self.terms.iter().position(|t| matches!(t, ExpectedTerm::Eof)).unwrap_or(self.rows.cols - 1)
+        self.terms.iter().position(|t| matches!(t, ExpectedTerm::Eof)).unwrap_or(self.rows.cols() - 1)
     }
 
     /// The column of a kind; past the columns for a kind no rule names.
@@ -161,7 +161,7 @@ impl Tables<'_> {
     /// [`Tables::drive`], `low` brought down to the fewest states the
     /// stack was taken down to.
     fn drive_low(&self, stack: &mut Vec<u32>, above: &mut Vec<u32>, col: usize, low: &mut usize) -> Drove {
-        if col >= self.rows.cols {
+        if col >= self.rows.cols() {
             return Drove::Refused(*stack.last().expect("a state"));
         }
         match self.rows.settle(stack, above, col) {
@@ -180,7 +180,7 @@ impl Tables<'_> {
     /// The state `kinds` are refused in and where: `None` if the tables
     /// take them whole.
     pub fn refused(&self, kinds: &[u8]) -> Option<(usize, u32)> {
-        let (mut stack, mut above) = (vec![self.rows.initial], Vec::new());
+        let (mut stack, mut above) = (vec![self.rows.initial()], Vec::new());
         let eof = self.eof();
         for at in 0..=kinds.len() {
             let col = kinds.get(at).map_or(eof, |&k| self.column(k));
@@ -205,8 +205,8 @@ impl Tables<'_> {
         let col = |at: usize| kinds.get(at).map_or(eof, |&k| self.column(k));
         let mut out = Recovered { kinds: Vec::with_capacity(kinds.len()), from: Vec::with_capacity(kinds.len()), ..Recovered::default() };
         // A repair puts in the first kind of a column.
-        let kind_of: Vec<Option<u8>> = (0..self.rows.cols).map(|c| self.kind_of(c)).collect();
-        let (mut stack, mut above) = (vec![self.rows.initial], Vec::new());
+        let kind_of: Vec<Option<u8>> = (0..self.rows.cols()).map(|c| self.kind_of(c)).collect();
+        let (mut stack, mut above) = (vec![self.rows.initial()], Vec::new());
         let mut at = 0usize;
         loop {
             match self.drive(&mut stack, &mut above, col(at)) {
@@ -221,7 +221,7 @@ impl Tables<'_> {
                 }
                 Drove::Refused(top) => {
                     let state = Self::key(top);
-                    let expected = self.rows.expected_over(self.rows.cols, &stack);
+                    let expected = self.rows.expected_over(self.rows.cols(), &stack);
                     let edits = if out.repairs.len() < most { self.search(&stack, at, kinds, &kind_of) } else { None };
                     let found = edits.is_some();
                     out.repairs.push(Repair { at, state, expected, edits: edits.clone().unwrap_or_default() });
@@ -264,7 +264,7 @@ impl Tables<'_> {
             for (way, i, edits) in &level {
                 let mut ways: Vec<(Way, usize, Edit)> = Vec::new();
                 on.load(way);
-                for c in self.rows.expected_over(self.rows.cols, &on.work) {
+                for c in self.rows.expected_over(self.rows.cols(), &on.work) {
                     if c == eof || kind_of[c].is_none() {
                         continue;
                     }
@@ -358,7 +358,7 @@ pub struct Grammar<X: ?Sized + 'static, Nd: 'static, Pr: 'static> {
     /// A column as an error says it.
     pub term: fn(&ExpectedTerm<char, &'static str>) -> String,
     pub parse_kinds: fn(&[u8], &mut Vec<Reduction>) -> Result<(), ParseError<char, &'static str>>,
-    pub rule_shape: fn(u16) -> RuleShape<'static, Nd, Pr>,
+    pub rule_shape: fn(crate::lr::RuleId) -> RuleShape<'static, Nd, Pr>,
     /// Every token of a text, kinds and spans; `None` where the lexer
     /// refuses it, or it ends inside a mode its last token, one no rule
     /// sees, does not end.

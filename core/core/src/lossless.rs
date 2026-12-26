@@ -21,6 +21,7 @@
 use std::fmt::{self, Display, Write as _};
 
 use crate::span::Span;
+use crate::lr::RuleId;
 use crate::tape::{Child, Reduction, RuleShape, RuleSym};
 
 /// A stretch of trivia: a token the rules don't see, by its kind, or
@@ -48,7 +49,7 @@ const NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug)]
 struct NodeData {
-    rule: u16,
+    rule: RuleId,
     parent: u32,
     /// Its children in `kids`, `start..end`.
     kids: (u32, u32),
@@ -69,7 +70,7 @@ struct TokenData {
 /// through the grammar's `rule_shape`.
 pub struct Lossless<'i, Nd: 'static, Pr: 'static> {
     input: &'i [u8],
-    shape: fn(u16) -> RuleShape<'static, Nd, Pr>,
+    shape: fn(RuleId) -> RuleShape<'static, Nd, Pr>,
     nodes: Vec<NodeData>,
     kids: Vec<Child>,
     tokens: Vec<TokenData>,
@@ -104,7 +105,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
         spans: &[(u32, u32)],
         role: impl Fn(usize, u8) -> Role,
         tape: &[Reduction],
-        shape: fn(u16) -> RuleShape<'static, Nd, Pr>,
+        shape: fn(RuleId) -> RuleShape<'static, Nd, Pr>,
     ) -> Result<Self, Mismatch> {
         if kinds.len() != spans.len() {
             return Err(Mismatch("one span a kind"));
@@ -240,7 +241,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     }
 
     /// The tape's rule id of `node`.
-    pub fn rule(&self, node: u32) -> u16 {
+    pub fn rule(&self, node: u32) -> RuleId {
         self.nodes[node as usize].rule
     }
 
@@ -380,13 +381,13 @@ mod tests {
 
     // e → e '+' n | n ; n → Num. Rules: 0 `e → e + n` (add), 1 `e → n`
     // (a link), 2 `n → Num` (num).
-    fn shape(rule: u16) -> RuleShape<'static, &'static str, &'static str> {
+    fn shape(rule: RuleId) -> RuleShape<'static, &'static str, &'static str> {
         const ADD: &[RuleSym] = &[RuleSym::Nt, RuleSym::Exact, RuleSym::Nt];
         const LINK: &[RuleSym] = &[RuleSym::Nt];
         const NUM: &[RuleSym] = &[RuleSym::Payload];
         match rule {
-            0 => RuleShape { node: &"e", prod: Some(&"add"), syms: ADD },
-            1 => RuleShape { node: &"e", prod: None, syms: LINK },
+            RuleId(0) => RuleShape { node: &"e", prod: Some(&"add"), syms: ADD },
+            RuleId(1) => RuleShape { node: &"e", prod: None, syms: LINK },
             _ => RuleShape { node: &"n", prod: Some(&"num"), syms: NUM },
         }
     }
@@ -398,10 +399,10 @@ mod tests {
         let kinds = [0u8, 1, 9, 0];
         let spans = [(1, 2), (3, 4), (5, 7), (8, 9)];
         let tape = [
-            Reduction { rule: 2, end: 1 },
-            Reduction { rule: 1, end: 1 },
-            Reduction { rule: 2, end: 3 },
-            Reduction { rule: 0, end: 3 },
+            Reduction { rule: RuleId(2), end: 1 },
+            Reduction { rule: RuleId(1), end: 1 },
+            Reduction { rule: RuleId(2), end: 3 },
+            Reduction { rule: RuleId(0), end: 3 },
         ];
         let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, shape).unwrap();
         assert_eq!(tree.print(), input);
@@ -423,7 +424,7 @@ mod tests {
     fn a_tape_of_another_parse_is_refused() {
         let kinds = [0u8];
         let spans = [(0, 1)];
-        let tape = [Reduction { rule: 0, end: 1 }];
+        let tape = [Reduction { rule: RuleId(0), end: 1 }];
         assert!(Lossless::build(b"1", &kinds, &spans, |_, _| Role::Token, &tape, shape).is_err());
     }
 }

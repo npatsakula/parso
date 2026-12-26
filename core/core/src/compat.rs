@@ -27,21 +27,10 @@ use crate::cfg::{Grammar, Sym};
 use crate::re::Re;
 
 /// A grammar terminal: [`crate::cfg::Sym`] minus `NonTerm` — the
-/// closed vocabulary both sides of the bridge speak.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Term<Ex, Pn> {
-    Exact(Ex),
-    Payload(Pn),
-}
-
-impl<Ex: fmt::Display, Pn: fmt::Display> fmt::Display for Term<Ex, Pn> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Term::Exact(e) => write!(f, "'{e}'"),
-            Term::Payload(p) => write!(f, "{p}"),
-        }
-    }
-}
+/// closed vocabulary both sides of the bridge speak. The tables'
+/// terminal class is the same enum, held under [`crate::lr`].
+#[doc(inline)]
+pub use crate::lr::Term;
 
 /// Why the scanner↔parser bridge could not be proved closed (the
 /// `LexCtorError`/`CfgError` house style: kind indices and both

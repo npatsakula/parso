@@ -479,7 +479,7 @@ fn written_sentences_and_their_damage() {
 #[test]
 fn a_refusal_is_the_plans_row() {
     use follows::steps::*;
-    use parso::lr::ExpectedTerm::{Exact, Payload};
+    use parso::lr::{ExpectedTerm, Term::{Exact, Payload}};
     let all = [words::K_Id, words::K_Num, words::K_Plus, words::K_Star, words::K_Open, words::K_Close, words::K_Comma, words::K_Bang, TK_END, 200];
     for k in all {
         // `choose` on a position and `choose_<rule>` are one row.
@@ -512,11 +512,11 @@ fn a_refusal_is_the_plans_row() {
     let Ok(Choice_s::plus(at)) = begin_s().choose(words::K_Plus) else { panic!("`+` selects `plus`") };
     let Ok(Choice_n::none(at)) = at.enter().choose(cur.peek_kind()) else { panic!("`,` may follow an n") };
     let refused = at.take(&mut cur).expect_err("`,` is no `+`");
-    assert_eq!((refused.expected, refused.words, cur.at), (&[Exact('+')][..], "'+'", 0));
+    assert_eq!((refused.expected, refused.words, cur.at), (&[ExpectedTerm::Term(Exact('+'))][..], "'+'", 0));
     // A payload terminal says its name, or its label where it has one.
     let Ok(Choice_n::id(at)) = begin_n().choose(words::K_Id) else { panic!("an Id starts an n") };
     let refused = at.take(&mut cur).expect_err("`,` is no Id");
-    assert_eq!((refused.expected, refused.words), (&[Payload("Id")][..], "Id"));
+    assert_eq!((refused.expected, refused.words), (&[ExpectedTerm::Term(Payload("Id"))][..], "Id"));
 }
 
 /// A token is handed over by the step that reads it, with the position
@@ -552,8 +552,9 @@ fn a_list_reads_in_a_loop() {
     let mut cur = Cur::new(&kinds);
     let refused = read_tuples::item(&mut cur).expect_err("the tuple isn't closed");
     assert_eq!((cur.at, cur.peek_kind()), (kinds.len(), TK_END));
-    use parso::lr::ExpectedTerm::Exact;
-    assert_eq!(refused.expected, [Exact(')'), Exact(',')]);
+    use parso::lr::Term::Exact;
+    use parso::lr::ExpectedTerm;
+    assert_eq!(refused.expected, [ExpectedTerm::Term(Exact(')')), ExpectedTerm::Term(Exact(','))]);
 }
 
 /// A rule with one production is entered without a look, and a token
@@ -710,9 +711,9 @@ fn choose_is_the_plans_row() {
         let refused_at_once = follows::skip_s(&mut at, &mut Vec::new()).is_err() && at.at == 0;
         assert_eq!(no_s, refused_at_once || k == TK_END, "kind {k}");
     }
-    use parso::lr::ExpectedTerm::{Exact, Payload};
-    assert_eq!(follows::choose_s_expected(), [Exact('('), Exact('+'), Payload("Id")]);
-    assert_eq!(follows::choose_n_expected(), [Exact('+'), Exact(','), Payload("Id")]);
+    use parso::lr::{ExpectedTerm, Term::{Exact, Payload}};
+    assert_eq!(follows::choose_s_expected(), [ExpectedTerm::Term(Exact('(')), ExpectedTerm::Term(Exact('+')), ExpectedTerm::Term(Payload("Id"))]);
+    assert_eq!(follows::choose_n_expected(), [ExpectedTerm::Term(Exact('+')), ExpectedTerm::Term(Exact(',')), ExpectedTerm::Term(Payload("Id"))]);
     assert_eq!(follows::choose_s_expected_text(), "'(', '+' or Id");
     assert_eq!(follows::choose_n_expected_text(), "a name, or nothing");
 }

@@ -12,7 +12,7 @@ use std::fmt;
 use parso_core::cfg::Sym;
 use parso_core::facts::TokenFacts;
 use parso_core::ir::LexIr;
-use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal};
+use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal, Term};
 use parso_core::nu::Certificate;
 use parso_core::re::Re;
 
@@ -235,8 +235,8 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
                 Some(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
                 Some(Refusal::Conflict(conflict)) => {
                     let token = match &conflict.lookahead {
-                        ExpectedTerm::Exact(c) => exact(c),
-                        ExpectedTerm::Payload(name) => name.to_string(),
+                        ExpectedTerm::Term(Term::Exact(c)) => exact(c),
+                        ExpectedTerm::Term(Term::Payload(name)) => name.to_string(),
                         ExpectedTerm::Eof => "the end of input".to_string(),
                     };
                     let moves = conflict.moves.each_ref().map(|one| match one {

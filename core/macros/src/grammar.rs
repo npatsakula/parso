@@ -397,7 +397,7 @@ pub(crate) fn expand_grammar(
     });
     let start_variant = node_of(&start.to_string());
     let label_arms = parsed.labels.iter().map(|(c, text)| {
-        quote! { #runtime::lr::ExpectedTerm::Exact(#c) => ::std::format!("{}", #text), }
+        quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Exact(#c)) => ::std::format!("{}", #text), }
     });
     // Where each token a rule names is first written. What is emitted
     // to ask the lexer's module for it carries that span, so a name the
@@ -414,7 +414,7 @@ pub(crate) fn expand_grammar(
         None => ref_spans.iter().find(|(n, _)| n == name).map_or_else(Span::call_site, |(_, s)| *s),
     };
     let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
-        quote! { #runtime::lr::ExpectedTerm::Payload(#name) => ::std::format!("{}", #text), }
+        quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Payload(#name)) => ::std::format!("{}", #text), }
     });
     // A label of a rule's name is the words an error says it in.
     let rule_label_arms = parsed.token_labels.iter().map(|(name, text)| quote! { #name => ::core::option::Option::Some(#text), });
@@ -501,10 +501,10 @@ pub(crate) fn expand_grammar(
     // tier below names it by.
     let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
         let id = match t {
-            parso_core::lr::ExpectedTerm::Exact(c) => {
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => {
                 parsed.terminals.iter().find(|(x, _)| x == c).expect("strict: every exact terminal is declared").1.to_string()
             }
-            parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Payload(p)) => p.to_string(),
             parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
         };
         token_kind(&id, token_span(&id))
@@ -565,12 +565,12 @@ pub(crate) fn expand_grammar(
         };
         // What `describe_expected` says at run time, said here.
         let describe_term = |t: &parso_core::lr::ExpectedTerm<char, &str>| match t {
-            parso_core::lr::ExpectedTerm::Exact(c) => parsed
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => parsed
                 .labels
                 .iter()
                 .find(|(x, _)| x == c)
                 .map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
-            parso_core::lr::ExpectedTerm::Payload(p) => parsed
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Payload(p)) => parsed
                 .token_labels
                 .iter()
                 .find(|(n, _)| n == p)
@@ -794,8 +794,8 @@ pub(crate) fn expand_grammar(
                 match t {
                     #(#label_arms)*
                     #(#token_label_arms)*
-                    #runtime::lr::ExpectedTerm::Exact(c) => ::std::format!("'{c}'"),
-                    #runtime::lr::ExpectedTerm::Payload(p) => ::std::format!("{p}"),
+                    #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Exact(c)) => ::std::format!("'{c}'"),
+                    #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Payload(p)) => ::std::format!("{p}"),
                     #runtime::lr::ExpectedTerm::Eof => "end of input".to_string(),
                 }
             }

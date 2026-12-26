@@ -691,6 +691,67 @@ fn golden_lr_plan() {
     assert_eq!(dump, include_str!("plan_golden_lr.txt"));
 }
 
+/// The tables as `Rows` pack them — a state its row of actions and its
+/// row of gotos, each row there once, the two the state's number — walk
+/// as the tables do. From the initial, each pair of a packed state and
+/// the state it stands for takes the same step on every column and goes
+/// on by the same nonterminal, in lockstep; the tables being built from
+/// their initial by just those moves, that reaches every state there is.
+#[test]
+fn rows_round_trip() {
+    use parso_core::lr::{Lr, Rows, Step, Walk};
+    use std::collections::{HashSet, VecDeque};
+
+    fn round_trip<Ex: Clone + Ord, Pn: Clone + Ord, Pr: Clone + Ord, Nd: Clone + Ord>(lr: &Lr<Ex, Pn, Pr, Nd>) {
+        let plan = lr.plan();
+        let packed = plan.rows().expect("the tables pack into rows");
+        let rows = Rows::baked(
+            Box::leak(packed.actions.clone().into_boxed_slice()),
+            Box::leak(packed.gotos.clone().into_boxed_slice()),
+            packed.initial,
+            packed.action_rows,
+            packed.goto_rows,
+        );
+        let first = (Walk::initial(&rows), Walk::initial(lr));
+        let mut seen: HashSet<(u32, u32)> = HashSet::from([first]);
+        let mut queue: VecDeque<(u32, u32)> = VecDeque::from([first]);
+        while let Some((packed, state)) = queue.pop_front() {
+            for col in 0..plan.cols() {
+                match (Walk::step(&rows, packed, col), Walk::step(lr, state, col)) {
+                    (Step::Shift(one), Step::Shift(two)) => {
+                        if seen.insert((one, two)) {
+                            queue.push_back((one, two));
+                        }
+                    }
+                    (
+                        Step::Reduce { rule, len, nt },
+                        Step::Reduce { rule: by, len: long, nt: of },
+                    ) => assert_eq!((rule, len, nt), (by, long, of), "state {state}, column {col}"),
+                    (Step::Accept, Step::Accept) | (Step::Error, Step::Error) => {}
+                    (by_rows, by_tables) => {
+                        panic!("state {state}, column {col}: {by_rows:?} against {by_tables:?}")
+                    }
+                }
+            }
+            for nt in 0..plan.nonterminals() {
+                assert_eq!(Walk::goes(&rows, packed, nt), Walk::goes(lr, state, nt), "state {state}, nonterminal {nt}");
+                if Walk::goes(&rows, packed, nt) {
+                    let pair = (Walk::goto(&rows, packed, nt), Walk::goto(lr, state, nt));
+                    if seen.insert(pair) {
+                        queue.push_back(pair);
+                    }
+                }
+            }
+        }
+        let held: HashSet<u32> = seen.iter().map(|pair| pair.1).collect();
+        assert_eq!(held.len(), plan.states(), "every state is walked as its rows");
+    }
+
+    let grammar = parso_json::grammar::json_grammar::grammar();
+    let checked = grammar.checked(&parso_json::grammar::json_grammar::START).unwrap();
+    round_trip(&parso_core::lr::Lr::try_compile(&checked).unwrap());
+}
+
 /// What one token of lookahead decides in the grammar, and where it
 /// doesn't: the plan a top-down walk is emitted from. Regenerate with
 /// `UPDATE_GOLDEN=1 cargo test -p parso-json --test json`; it moves only

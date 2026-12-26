@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use parso_core::gplan::PlanSym;
-use parso_core::lr::ExpectedTerm;
+use parso_core::lr::{ExpectedTerm, Term};
 use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 
@@ -223,7 +223,7 @@ impl Cx<'_, '_> {
     fn carries(&self, sym: &PlanSym) -> bool {
         match *sym {
             PlanSym::Nt(_) => true,
-            PlanSym::Term(col) => matches!(self.plan.term(col), ExpectedTerm::Payload(_)),
+            PlanSym::Term(col) => matches!(self.plan.term(col), ExpectedTerm::Term(Term::Payload(_))),
         }
     }
 
@@ -375,7 +375,7 @@ impl Cx<'_, '_> {
     fn sym_ty(&self, sym: &PlanSym, place: Place) -> Option<TokenStream2> {
         match *sym {
             PlanSym::Term(col) => {
-                matches!(self.plan.term(col), ExpectedTerm::Payload(_)).then(|| quote! { &'i Text })
+                matches!(self.plan.term(col), ExpectedTerm::Term(Term::Payload(_))).then(|| quote! { &'i Text })
             }
             PlanSym::Nt(b) => {
                 let t = self.ty(b);
@@ -660,7 +660,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
                 continue;
             }
             let any = cx.syms(r).iter().any(|s| match *s {
-                PlanSym::Term(col) => matches!(plan.term(col), ExpectedTerm::Payload(_)),
+                PlanSym::Term(col) => matches!(plan.term(col), ExpectedTerm::Term(Term::Payload(_))),
                 PlanSym::Nt(b) => cx.borrows[b as usize],
             });
             if any {
@@ -929,7 +929,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
             match *sym {
                 PlanSym::Term(col) => {
                     takes.push(quote! { pos -= 1; });
-                    if matches!(plan.term(col), ExpectedTerm::Payload(_)) {
+                    if matches!(plan.term(col), ExpectedTerm::Term(Term::Payload(_))) {
                         let v = format_ident!("v{}", d);
                         takes.push(quote! {
                             let #v: &'i Text = {
@@ -1120,8 +1120,8 @@ impl<'a, 'g> AstModel<'a, 'g> {
             let b = format_ident!("b{}", d);
             match *sym {
                 PlanSym::Term(col) => match plan.term(col) {
-                    ExpectedTerm::Exact(c) => code.extend(quote! { out(Leaf::Exact(#c)); }),
-                    ExpectedTerm::Payload(p) => {
+                    ExpectedTerm::Term(Term::Exact(c)) => code.extend(quote! { out(Leaf::Exact(#c)); }),
+                    ExpectedTerm::Term(Term::Payload(p)) => {
                         code.extend(quote! { out(Leaf::Payload(#p, *#b)); });
                         binds.push(b);
                     }
@@ -1641,7 +1641,7 @@ impl<'a, 'g> AstModel<'a, 'g> {
             ) -> ::core::result::Result<#root_use, u32> {
                 let mut b = Build::new(input, spans);
                 for red in tape {
-                    match red.rule {
+                    match red.rule.0 {
                         #(#arms)*
                         _ => ::core::unreachable!("a tape holds this grammar's rules"),
                     }

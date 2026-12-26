@@ -3,6 +3,7 @@
 
 #![cfg(all(target_arch = "aarch64", target_os = "macos"))]
 
+use parso_core::lr::RuleId;
 use parso_core::tape::Reduction;
 use parso_dsl::handle::Handle;
 use parso_dsl::text;
@@ -33,10 +34,10 @@ fn handles(text: &str) -> [Handle; 3] {
 
 fn walked(handle: &Handle, kinds: &[u32]) -> Result<Vec<Reduction>, (usize, String)> {
     // A tape that has something in it already, which a walk leaves.
-    let mut tape = vec![Reduction { rule: 7, end: 7 }];
+    let mut tape = vec![Reduction { rule: RuleId(7), end: 7 }];
     match handle.parse_kinds(kinds, &mut tape) {
         Ok(()) => {
-            assert_eq!(tape[0], Reduction { rule: 7, end: 7 });
+            assert_eq!(tape[0], Reduction { rule: RuleId(7), end: 7 });
             Ok(tape)
         }
         Err(e) => Err((e.pos, format!("{:?}", e.expected))),

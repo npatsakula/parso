@@ -8,7 +8,7 @@
 //! accept, `2 + 2s` to shift to `s` and `3 + 2r` to reduce by `r`; a goto
 //! is 0 for none and `1 + s`; a run of n zeros of either is `zn`.
 
-use parso_core::lr::{Action, ExpectedTerm, LrParts};
+use parso_core::lr::{Action, LrParts, Term};
 
 const MAGIC: &str = "lr1";
 
@@ -57,12 +57,11 @@ pub fn encode<Pn: AsRef<str>, Pr: AsRef<str>, Nd: AsRef<str>>(parts: &LrParts<ch
     num(&mut out, parts.terms.len() as u64);
     for term in &parts.terms {
         match term {
-            ExpectedTerm::Exact(c) => num(&mut out, 2 * u64::from(*c as u32)),
-            ExpectedTerm::Payload(p) => {
+            Term::Exact(c) => num(&mut out, 2 * u64::from(*c as u32)),
+            Term::Payload(p) => {
                 num(&mut out, 1);
                 string(&mut out, p.as_ref());
             }
-            ExpectedTerm::Eof => unreachable!("the end of input is no term of the parts"),
         }
     }
     num(&mut out, parts.nodes.len() as u64);
@@ -152,8 +151,8 @@ pub fn decode(text: &str) -> LrParts<char, String, String, String> {
     let initial = r.num() as u32;
     let terms = (0..r.num())
         .map(|_| match r.num() {
-            1 => ExpectedTerm::Payload(r.string().to_string()),
-            c => ExpectedTerm::Exact(char::from_u32((c / 2) as u32).expect("baked tables: a char")),
+            1 => Term::Payload(r.string().to_string()),
+            c => Term::Exact(char::from_u32((c / 2) as u32).expect("baked tables: a char")),
         })
         .collect();
     let nodes = (0..r.num()).map(|_| r.string().to_string()).collect();

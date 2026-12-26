@@ -47,7 +47,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::cfg::{Ambiguity, Checked, Grammar, Sym, Tok};
-use crate::lr::{Lowered, LrSym, LrTerm, Lr, lower};
+use crate::lr::{Lowered, LrSym, Term, Lr, lower};
 use crate::re::spend;
 
 /// Cap on visited position pairs. Past it the answer is "not proven",
@@ -578,8 +578,8 @@ where
         .iter()
         .map(|s| match s {
             LrSym::Term(t) => match &lowered.terms[*t as usize] {
-                LrTerm::Exact(e) => Sym::Exact(e.clone()),
-                LrTerm::Payload(p) => Sym::Payload(p.clone()),
+                Term::Exact(e) => Sym::Exact(e.clone()),
+                Term::Payload(p) => Sym::Payload(p.clone()),
             },
             LrSym::Nt(n) => Sym::NonTerm(nts[*n as usize].clone()),
         })

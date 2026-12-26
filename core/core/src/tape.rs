@@ -8,6 +8,7 @@
 //! the call stack.
 
 use crate::cfg::Ast;
+use crate::lr::RuleId;
 
 /// One reduction: the rule, and how many tokens had been shifted when it
 /// fired. The count locates the rule's terminals, which a sequence of
@@ -18,7 +19,7 @@ use crate::cfg::Ast;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Reduction {
-    pub rule: u16,
+    pub rule: RuleId,
     pub end: u32,
 }
 
@@ -78,7 +79,7 @@ fn unpack(v: u32) -> Child {
 pub struct Tree {
     /// Per node: its rule and where its children start in `kids`. They
     /// end where the next node's start.
-    nodes: Vec<(u16, u32)>,
+    nodes: Vec<(RuleId, u32)>,
     kids: Vec<u32>,
     root: u32,
     /// The fold's value stack: packed child, first token of its span.
@@ -99,7 +100,7 @@ impl Tree {
         self.stack.clear();
         self.nodes.reserve(tape.len());
         for r in tape {
-            let rule = &rules[r.rule as usize];
+            let rule = &rules[r.rule.0 as usize];
             let at = self.kids.len();
             // Right to left: each symbol's span ends where the next one
             // starts, the last ending at `r.end`.
@@ -145,7 +146,7 @@ impl Tree {
     }
 
     /// The rule that built `node`.
-    pub(crate) fn rule(&self, node: u32) -> u16 {
+    pub(crate) fn rule(&self, node: u32) -> RuleId {
         self.nodes[node as usize].0
     }
 
@@ -167,7 +168,7 @@ impl Tree {
     pub fn visit<T>(
         &self,
         mut token: impl FnMut(u32) -> T,
-        mut node: impl FnMut(u16, &mut Vec<T>) -> T,
+        mut node: impl FnMut(RuleId, &mut Vec<T>) -> T,
     ) -> T {
         let mut values: Vec<Option<T>> = Vec::with_capacity(self.nodes.len());
         let mut args: Vec<T> = Vec::new();
@@ -199,7 +200,7 @@ impl Tree {
         self.visit(
             |t| Ast::Terminal(payload(t)),
             |r, args| {
-                let rule = &rules[r as usize];
+                let rule = &rules[r.0 as usize];
                 Ast::NonTerminal {
                     node: rule.node.clone(),
                     prod: rule.prod.expect("links produce no node").clone(),

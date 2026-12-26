@@ -5,7 +5,7 @@
 //! tables are written out as data beside it for what an error says.
 
 use parso_core::ir_walk::{Cell, Landing, ParseIr};
-use parso_core::lr::{Action, ExpectedTerm, Lr};
+use parso_core::lr::{Col, ExpectedTerm, Lr, Nt, RuleId, Term};
 use parso_core::tape::RuleSym;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -36,6 +36,9 @@ pub(super) fn direct_lr(
     if states >= 0x8000 || plan.rules() >= 0x7FFF || plan.cols() >= 255 {
         return None;
     }
+    // A state's row of actions, and of gotos, each row there once: what
+    // the tables as data are packed into, by `core` and not here.
+    let packed = plan.rows()?;
     // What the `match` of the states is printed from: the IR a handle
     // walks and a JIT compiles, a shift and a goto with the rules of one
     // symbol that follow of themselves.
@@ -46,7 +49,7 @@ pub(super) fn direct_lr(
     let landed = |landing: Landing<'_>| -> TokenStream2 {
         let (rules, next) = (landing.rules, landing.state as u16);
         quote! {
-            #(tape.push(#runtime::tape::Reduction { rule: #rules, end: pos as u32 });)*
+            #(tape.push(#runtime::tape::Reduction { rule: #runtime::lr::RuleId(#rules), end: pos as u32 });)*
             #next
         }
     };
@@ -55,7 +58,7 @@ pub(super) fn direct_lr(
     // import inside `parse_kinds` would let a consumer's own `fn kinds`
     // shadow the parameter of that name.
     let kind_consts = (0..plan.cols()).filter_map(|c| {
-        let term = plan.term(c);
+        let term = plan.term(Col(c as u32));
         if matches!(term, ExpectedTerm::Eof) {
             return None;
         }
@@ -73,8 +76,8 @@ pub(super) fn direct_lr(
     // reduces by this rule.
     let reduce = |rule: usize| -> TokenStream2 {
         let id = rule as u16;
-        let n = plan.rule_len(rule);
-        let goto = goto_fn(plan.rule_lhs(rule));
+        let n = plan.rule_len(RuleId(id));
+        let goto = goto_fn(plan.rule_lhs(RuleId(id)).0 as usize);
         // The stack is the states under the one the walk is in.
         let pop = if n == 0 {
             quote! {
@@ -89,7 +92,7 @@ pub(super) fn direct_lr(
             }
         };
         quote! {
-            tape.push(#runtime::tape::Reduction { rule: #id, end: pos as u32 });
+            tape.push(#runtime::tape::Reduction { rule: #runtime::lr::RuleId(#id), end: pos as u32 });
             #pop
             state = #goto(top, pos, tape);
         }
@@ -100,11 +103,11 @@ pub(super) fn direct_lr(
         // One arm a step: a state reduces by one rule on many tokens.
         let mut by_cell: Vec<(Cell<'_>, Vec<TokenStream2>)> = Vec::new();
         for c in 0..plan.cols() {
-            let cell = ir.cell(s, c);
+            let cell = ir.cell(s, Col(c as u32));
             if cell == Cell::Refuse {
                 continue;
             }
-            let pat = if matches!(plan.term(c), ExpectedTerm::Eof) {
+            let pat = if matches!(plan.term(Col(c as u32)), ExpectedTerm::Eof) {
                 quote! { ::core::option::Option::None }
             } else {
                 let k = kind_const(c);
@@ -128,7 +131,7 @@ pub(super) fn direct_lr(
                 }
             }
             Cell::Reduce { rule, .. } => {
-                let code = reduce(rule as usize);
+                let code = reduce(rule.0 as usize);
                 quote! { #(#pats)|* => { #code } }
             }
             Cell::Accept => quote! { #(#pats)|* => break 'walk ::core::result::Result::Ok(()), },
@@ -148,7 +151,7 @@ pub(super) fn direct_lr(
     let goto_fns = (0..plan.nonterminals()).map(|nt| {
         let name = goto_fn(nt);
         let arms = (0..states).filter_map(|s| {
-            ir.goto(s, nt).map(|landing| {
+            ir.goto(s, Nt(nt as u32)).map(|landing| {
                 let (s, land) = (s as u16, landed(landing));
                 quote! { #s => { #land } }
             })
@@ -166,7 +169,7 @@ pub(super) fn direct_lr(
     });
 
     let rule_syms = (0..plan.rules()).map(|r| {
-        let syms = plan.rule_syms(r).into_iter().map(|s| match s {
+        let syms = plan.rule_syms(RuleId(r as u16)).into_iter().map(|s| match s {
             RuleSym::Exact => quote! { #runtime::tape::RuleSym::Exact },
             RuleSym::Payload => quote! { #runtime::tape::RuleSym::Payload },
             RuleSym::Nt => quote! { #runtime::tape::RuleSym::Nt },
@@ -176,11 +179,11 @@ pub(super) fn direct_lr(
     let rule_nodes = (0..plan.rules()).map(|r| {
         // The augmented start has a synthetic left side and is never
         // reduced, so any node serves for it.
-        let lhs = if plan.rule_is_start(r) { 0 } else { plan.rule_lhs(r) };
-        let v = node_of(plan.node(lhs));
+        let lhs = if plan.rule_is_start(RuleId(r as u16)) { 0 } else { plan.rule_lhs(RuleId(r as u16)).0 as usize };
+        let v = node_of(plan.node(Nt(lhs as u32)));
         quote! { Node::#v, }
     });
-    let rule_prods = (0..plan.rules()).map(|r| match plan.rule_prod(r) {
+    let rule_prods = (0..plan.rules()).map(|r| match plan.rule_prod(RuleId(r as u16)) {
         Some(p) => {
             let v = prod_of(p);
             quote! { ::core::option::Option::Some(Prod::#v), }
@@ -190,94 +193,35 @@ pub(super) fn direct_lr(
     let rules = plan.rules();
     let initial = plan.initial() as u16;
 
-    // A state's row of actions, and of gotos, is one of far fewer
-    // than there are states, the states of canonical LR(1) differing
-    // in what they reduce on and little else: each row once. A state
-    // is then nothing but its two rows, and the walk keeps those and
-    // no number of it: an action or a goto says the rows of the state
-    // it leads to, the stack holds a state's row of gotos, which is
-    // all a reduction asks of what is under it, and an error is said
-    // by the row of actions it stopped in. So a step is two loads one
-    // after the other, the action and the goto, where a state's
-    // number would be looked up for its rows each time.
-    fn rows(states: usize, width: usize, cell: &dyn Fn(usize, usize) -> u32) -> (Vec<u32>, Vec<usize>) {
-        let mut seen: std::collections::BTreeMap<Vec<u32>, u32> = std::collections::BTreeMap::new();
-        let (mut of_state, mut first) = (Vec::new(), Vec::new());
-        for s in 0..states {
-            let row: Vec<u32> = (0..width).map(|c| cell(s, c)).collect();
-            let next = seen.len() as u32;
-            let at = *seen.entry(row).or_insert_with(|| {
-                first.push(s);
-                next
-            });
-            of_state.push(at);
-        }
-        (of_state, first)
-    }
     let (cols, nts) = (plan.cols(), plan.nonterminals());
-    // The rows by what a cell is of: its kind and where it leads, the
-    // rows it leads to filled in once both are numbered.
-    let (action_row, action_first) = rows(states, cols, &|s, c| match plan.action(s, c) {
-        Action::Error => 0,
-        Action::Shift(next) => 1 | (next << 2),
-        Action::Reduce(r) => 2 | (r << 2),
-        Action::Accept => 3,
-    });
-    let (goto_row, goto_first) = rows(states, nts, &|s, nt| plan.goto(s, nt).map_or(u32::MAX, |next| next));
-    let longest = (0..plan.rules()).map(|r| plan.rule_len(r)).max().unwrap_or(0);
-    if action_first.len() >= 1 << 14 || goto_first.len() >= 1 << 14 || longest >= 1 << 6 || nts >= 1 << 10 || plan.rules() >= 1 << 14 {
-        return None;
-    }
-    // Both rows of a state in one word: actions low, gotos high.
-    let both = |state: u32| action_row[state as usize] | (goto_row[state as usize] << 16);
-    let actions: Vec<u32> = action_first
-        .iter()
-        .flat_map(|&s| (0..cols).map(move |c| (s, c)))
-        .map(|(s, c)| match plan.action(s, c) {
-            Action::Error => 0,
-            // Two bits of kind, then fourteen for each row.
-            Action::Shift(next) => 1 | (action_row[next as usize] << 2) | (goto_row[next as usize] << 16),
-            // Two bits of kind, the rule, how long it is, and whose it is.
-            Action::Reduce(r) => {
-                let r = r as usize;
-                let lhs = if plan.rule_is_start(r) { 0 } else { plan.rule_lhs(r) };
-                2 | ((r as u32) << 2) | ((plan.rule_len(r) as u32) << 16) | ((lhs as u32) << 22)
-            }
-            Action::Accept => 3,
-        })
-        .collect();
-    let gotos: Vec<u32> = goto_first
-        .iter()
-        .flat_map(|&s| (0..nts).map(move |nt| (s, nt)))
-        .map(|(s, nt)| plan.goto(s, nt).map_or(u32::MAX, both))
-        .collect();
-    let col_sets = (0..cols).filter(|&c| !matches!(plan.term(c), ExpectedTerm::Eof)).map(|c| {
+    let (actions, gotos, initial_rows) = (&packed.actions, &packed.gotos, packed.initial);
+    let col_sets = (0..cols).filter(|&c| !matches!(plan.term(Col(c as u32)), ExpectedTerm::Eof)).map(|c| {
         let (k, c) = (kind_const(c), c as u8);
         quote! { cols[#k as usize] = #c; }
     });
-    let terms = (0..cols).map(|c| match plan.term(c) {
+    let terms = (0..cols).map(|c| match plan.term(Col(c as u32)) {
         ExpectedTerm::Eof => quote! { #runtime::lr::ExpectedTerm::Eof },
-        ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
-        ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
+        ExpectedTerm::Term(Term::Exact(e)) => quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Exact(#e)) },
+        ExpectedTerm::Term(Term::Payload(p)) => quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Payload(#p)) },
     });
-    let node_names: Vec<&str> = (0..nts).map(|nt| *plan.node(nt)).collect();
+    let node_names: Vec<&str> = (0..nts).map(|nt| *plan.node(Nt(nt as u32))).collect();
     let start_name: &str = plan.node(plan.start());
     // What an error names: of each nonterminal what it begins with and
     // how far down the left corners it is, and of each rule its label.
     let (first, rank) = lr.rule_facts(|name| parso_core::lr::said_rule(name));
     let first = first.iter().map(|cs| quote! { &[#(#cs),*] });
-    let labels = (0..plan.rules()).map(|r| match plan.rule_prod(r) {
-        Some(p) if !plan.rule_is_start(r) => *p,
+    let labels = (0..plan.rules()).map(|r| match plan.rule_prod(RuleId(r as u16)) {
+        Some(p) if !plan.rule_is_start(RuleId(r as u16)) => *p,
         _ => "",
     });
     let (n_actions, n_gotos) = (actions.len(), gotos.len());
-    let initial_rows = both(plan.initial());
+    let (action_rows, goto_rows) = (packed.action_rows, packed.goto_rows);
     if crate::dump::dumping() {
         eprintln!(
             "lr: {states} states, {}: {} rows of actions, {} of gotos, {} bytes",
             if tabled { "its IR walked" } else { "a `match` each" },
-            action_first.len(),
-            goto_first.len(),
+            action_rows,
+            goto_rows,
             4 * (n_actions + n_gotos)
         );
     }
@@ -292,13 +236,13 @@ pub(super) fn direct_lr(
         };
         static __PARSO_ACTIONS: [u32; #n_actions] = [#(#actions),*];
         static __PARSO_GOTOS: [u32; #n_gotos] = [#(#gotos),*];
-        static __PARSO_ROWS: #runtime::lr::Rows<'static> = #runtime::lr::Rows {
-            actions: &__PARSO_ACTIONS,
-            gotos: &__PARSO_GOTOS,
-            cols: #cols,
-            nts: #nts,
-            initial: #initial_rows,
-        };
+        static __PARSO_ROWS: #runtime::lr::Rows<'static> = #runtime::lr::Rows::baked(
+            &__PARSO_ACTIONS,
+            &__PARSO_GOTOS,
+            #initial_rows,
+            #action_rows,
+            #goto_rows,
+        );
         const __PARSO_TERMS: [#runtime::lr::ExpectedTerm<char, &'static str>; #cols] = [#(#terms),*];
         /// Each nonterminal's rule, as an error names what it was parsing.
         #[allow(dead_code)]
@@ -443,8 +387,8 @@ pub(super) fn direct_lr(
         static __PARSO_RULE_PRODS: [::core::option::Option<Prod>; #rules] = [#(#rule_prods)*];
 
         /// One rule's shape, by a tape's rule id.
-        pub fn rule_shape(rule: u16) -> #runtime::tape::RuleShape<'static, Node, Prod> {
-            let r = rule as usize;
+        pub fn rule_shape(rule: #runtime::lr::RuleId) -> #runtime::tape::RuleShape<'static, Node, Prod> {
+            let r = rule.0 as usize;
             #runtime::tape::RuleShape {
                 node: &__PARSO_RULE_NODES[r],
                 prod: __PARSO_RULE_PRODS[r].as_ref(),
@@ -455,7 +399,7 @@ pub(super) fn direct_lr(
         /// Every rule shape, indexed by a tape's rule ids, as `Tree::fold`
         /// and `Tree::to_ast` read them.
         pub fn rule_shapes() -> [#runtime::tape::RuleShape<'static, Node, Prod>; #rules] {
-            ::core::array::from_fn(|r| rule_shape(r as u16))
+            ::core::array::from_fn(|r| rule_shape(#runtime::lr::RuleId(r as u16)))
         }
 
         #parse_kinds

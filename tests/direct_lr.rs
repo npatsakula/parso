@@ -12,7 +12,7 @@
 #![cfg(feature = "macros")]
 
 use parso_core::cfg::{Ast, CfgError, Grammar, Sym, Tok};
-use parso::lr::{ExpectedTerm, Lr, ParseError};
+use parso::lr::{ExpectedTerm, Lr, ParseError, RuleId, Term};
 use parso::tape::{Reduction, RuleShape, RuleSym, Tree};
 use proptest::prelude::*;
 
@@ -219,8 +219,8 @@ macro_rules! differential {
                 let kinds_of = |t: &ExpectedTerm<char, &'static str>| -> Option<u8> {
                     let term = match t {
                         ExpectedTerm::Eof => return None,
-                        ExpectedTerm::Exact(c) => parso_core::compat::Term::Exact(*c),
-                        ExpectedTerm::Payload(p) => parso_core::compat::Term::Payload(*p),
+                        ExpectedTerm::Term(Term::Exact(c)) => parso_core::compat::Term::Exact(*c),
+                        ExpectedTerm::Term(Term::Payload(p)) => parso_core::compat::Term::Payload(*p),
                     };
                     let i = $m::TERMINALS.iter().position(|x| *x == term)?;
                     Some($m::TERMINAL_KINDS[i])
@@ -403,8 +403,8 @@ fn the_tree_rebuilds_lr_parse_on_random_grammars() {
             }
             let pos = toks.len() as u32;
             toks.push(match choices[r.below(choices.len())] {
-                ExpectedTerm::Exact(e) => Tok::Exact(*e),
-                ExpectedTerm::Payload(p) => Tok::Payload((pos, *p)),
+                ExpectedTerm::Term(Term::Exact(e)) => Tok::Exact(*e),
+                ExpectedTerm::Term(Term::Payload(p)) => Tok::Payload((pos, *p)),
                 ExpectedTerm::Eof => unreachable!(),
             });
         }
@@ -417,7 +417,7 @@ fn the_tree_rebuilds_lr_parse_on_random_grammars() {
             (Ok(ast), Ok(())) => {
                 let plan = lr.plan();
                 let syms: Vec<Vec<RuleSym>> =
-                    (0..plan.rules()).map(|r| plan.rule_syms(r)).collect();
+                    (0..plan.rules()).map(|r| plan.rule_syms(RuleId(r as u16))).collect();
                 let shapes: Vec<RuleShape<'_, u8, u8>> = plan.shapes(&syms);
                 let mut tree = Tree::new();
                 tree.fold(&shapes, &tape);
@@ -428,7 +428,7 @@ fn the_tree_rebuilds_lr_parse_on_random_grammars() {
                     });
                 assert_eq!(rebuilt, ast);
                 parsed += 1;
-                links += usize::from(tape.iter().any(|x| shapes[x.rule as usize].prod.is_none()));
+                links += usize::from(tape.iter().any(|x| shapes[x.rule.0 as usize].prod.is_none()));
             }
             (Err(a), Err(b)) => {
                 assert_eq!(a, b);
@@ -469,8 +469,8 @@ fn merged_tables_and_tables_without_units_are_the_canonical_ones() {
                 }
                 let pos = toks.len() as u32;
                 toks.push(match choices[r.below(choices.len())] {
-                    ExpectedTerm::Exact(e) => Tok::Exact(*e),
-                    ExpectedTerm::Payload(p) => Tok::Payload((pos, *p)),
+                    ExpectedTerm::Term(Term::Exact(e)) => Tok::Exact(*e),
+                    ExpectedTerm::Term(Term::Payload(p)) => Tok::Payload((pos, *p)),
                     ExpectedTerm::Eof => unreachable!(),
                 });
             }

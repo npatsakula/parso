@@ -16,7 +16,7 @@
 
 use std::path::Path;
 
-use parso_core::lr::{ExpectedTerm, ParseError};
+use parso_core::lr::{ExpectedTerm, ParseError, Term};
 use parso_core::error::Error as SyntaxError;
 use parso_core::syntax::{unexpected, Lexing};
 use parso_core::tape::Reduction;
@@ -114,8 +114,8 @@ type Refused = (usize, Vec<String>);
 
 fn refused<P: std::fmt::Display>(error: ParseError<char, P>) -> Refused {
     let said = |term: &ExpectedTerm<char, P>| match term {
-        ExpectedTerm::Exact(c) => format!("{c:?}"),
-        ExpectedTerm::Payload(p) => p.to_string(),
+        ExpectedTerm::Term(Term::Exact(c)) => format!("{c:?}"),
+        ExpectedTerm::Term(Term::Payload(p)) => p.to_string(),
         ExpectedTerm::Eof => "the end".to_string(),
     };
     (error.pos, error.expected.iter().map(said).collect())

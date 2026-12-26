@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use parso_core::gplan::{ParsePlan, PlanSym};
-use parso_core::lr::ExpectedTerm;
+use parso_core::lr::{Col, ExpectedTerm, Nt, Term};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 
@@ -75,8 +75,8 @@ pub(super) fn choose_fn(
         None => in_words(starts.iter().map(|&c| describe(&plan.term(c))).collect()),
     };
     let arms = starts.iter().map(|&col| {
-        let rule = plan.predicted(nt, col).expect("a start selects a production");
-        let prod = prod_of(plan.rule_prod(rule).expect("no nonterminal owns rule 0"));
+        let rule = plan.predicted(Nt(nt), Col(col)).expect("a start selects a production");
+        let prod = prod_of(plan.rule_prod(rule.0 as u32).expect("no nonterminal owns rule 0"));
         let pat = if col == plan.eof_col() {
             quote! { #runtime::source::TK_END }
         } else {
@@ -134,8 +134,8 @@ pub(super) fn in_words(mut parts: Vec<String>) -> String {
 
 pub(super) fn expected_term(plan: &MacroPlan<'_>, col: u32, runtime: &TokenStream2) -> TokenStream2 {
     match plan.term(col) {
-        ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
-        ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
+        ExpectedTerm::Term(Term::Exact(e)) => quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Exact(#e)) },
+        ExpectedTerm::Term(Term::Payload(p)) => quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Payload(#p)) },
         ExpectedTerm::Eof => quote! { #runtime::lr::ExpectedTerm::Eof },
     }
 }
@@ -307,8 +307,8 @@ fn machine(
     for &a in &nts {
         let s = entry_state[&a];
         let choices = plan.starts(a).into_iter().map(|col| {
-            let rule = plan.predicted(a, col).expect("a start selects a production");
-            let (pat, body) = (cx.pattern(col), run(rule, 0, Some(col)));
+            let rule = plan.predicted(Nt(a), Col(col)).expect("a start selects a production");
+            let (pat, body) = (cx.pattern(col), run(rule.0 as u32, 0, Some(col)));
             quote! { #pat => { #body } }
         });
         let otherwise = cx.fail(s);
@@ -475,8 +475,8 @@ impl Cx<'_, '_> {
                         pending.push((r, d + 1));
                     }
                     match known {
-                        Some(k) => match plan.predicted(b, k) {
-                            Some(next) => (r, d) = (next, 0),
+                        Some(k) => match plan.predicted(Nt(b), Col(k)) {
+                            Some(next) => (r, d) = (next.0 as u32, 0),
                             None => {
                                 code.extend(self.fail(self.entry_state[&b]));
                                 return code;
@@ -486,9 +486,9 @@ impl Cx<'_, '_> {
                             let starts = plan.starts(b);
                             let each = arms / starts.len().max(1) as u32;
                             let choices = starts.into_iter().map(|col| {
-                                let rule = plan.predicted(b, col).expect("a start selects a production");
+                                let rule = plan.predicted(Nt(b), Col(col)).expect("a start selects a production");
                                 let pat = self.pattern(col);
-                                let body = self.run(rule, 0, Some(col), pending.clone(), reads - 1, each);
+                                let body = self.run(rule.0 as u32, 0, Some(col), pending.clone(), reads - 1, each);
                                 quote! { #pat => { #body } }
                             });
                             let otherwise = self.fail(self.entry_state[&b]);

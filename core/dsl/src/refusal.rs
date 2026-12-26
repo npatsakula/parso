@@ -16,7 +16,7 @@
 use crate::grammar::{Item, Lowered, NEXT_TIER, Sugar};
 use crate::{Error, At};
 use parso_core::cfg::{Ast, Checked, Sym, Tok};
-use parso_core::lr::{ExpectedTerm, Move, Refusal};
+use parso_core::lr::{ExpectedTerm, Move, Refusal, Term};
 use parso_core::nu::{Certificate, Position};
 
 type S<'a> = Sym<char, &'a str, &'a str>;
@@ -398,8 +398,8 @@ impl Said<'_> {
     /// token after a part of it that ends what is read. The dot is where.
     fn goes_on(&self, conflict: &parso_core::lr::Conflict<char, &str, &str>) -> Vec<(String, String, usize)> {
         let next: S<'_> = match &conflict.lookahead {
-            ExpectedTerm::Exact(c) => Sym::Exact(*c),
-            ExpectedTerm::Payload(p) => Sym::Payload(*p),
+            ExpectedTerm::Term(Term::Exact(c)) => Sym::Exact(*c),
+            ExpectedTerm::Term(Term::Payload(p)) => Sym::Payload(*p),
             ExpectedTerm::Eof => return Vec::new(),
         };
         let rows: Vec<(&str, &str, Vec<S<'_>>)> = self
@@ -451,8 +451,8 @@ impl Said<'_> {
     /// token next, and the two things to do.
     fn conflict(&self, conflict: &parso_core::lr::Conflict<char, &str, &str>) -> String {
         let token = match &conflict.lookahead {
-            ExpectedTerm::Exact(c) => self.exact(*c),
-            ExpectedTerm::Payload(p) => p.to_string(),
+            ExpectedTerm::Term(Term::Exact(c)) => self.exact(*c),
+            ExpectedTerm::Term(Term::Payload(p)) => p.to_string(),
             ExpectedTerm::Eof => "the end of input".to_string(),
         };
         let shift = || {

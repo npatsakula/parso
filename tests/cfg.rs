@@ -10,7 +10,7 @@
 //! failure says; and that `Lr::parse` moves subtrees through links
 //! without cloning them.
 
-use parso::lr::ExpectedTerm;
+use parso::lr::{ExpectedTerm, Term};
 use parso_core::cfg::{Ast, Grammar, Sym, Tok};
 use proptest::collection;
 use proptest::prelude::*;
@@ -140,14 +140,14 @@ fn expected_sets_come_from_the_action_row() {
     // `id` or `(`, at the position past the end.
     let err = lr.parse(&|_: &char| "id", &[id('a'), op("+")]).unwrap_err();
     assert_eq!(err.pos, 2);
-    assert!(err.expected.contains(&ExpectedTerm::Payload("id")));
-    assert!(err.expected.contains(&ExpectedTerm::Exact("(")));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Payload("id"))));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Exact("("))));
 
     // `a a` — a second id where an operator or end was required.
     let err = lr.parse(&|_: &char| "id", &[id('a'), id('b')]).unwrap_err();
     assert_eq!(err.pos, 1);
-    assert!(err.expected.contains(&ExpectedTerm::Exact("+")));
-    assert!(err.expected.contains(&ExpectedTerm::Exact("*")));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Exact("+"))));
+    assert!(err.expected.contains(&ExpectedTerm::Term(Term::Exact("*"))));
     assert!(err.expected.contains(&ExpectedTerm::Eof));
 
     // A token outside the grammar's terminals: the row still says what

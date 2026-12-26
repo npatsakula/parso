@@ -73,6 +73,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module, default_libcall_names};
 use parso_core::ir::{CompiledScan, LexIr};
 use parso_core::ir_walk::{Backend, Cell, CompiledWalk, Declined, Interp, Landing, ParseIr};
+use parso_core::lr::{Col, Nt, RuleId};
 use parso_core::tape::Reduction;
 use std::collections::HashMap;
 use std::mem::offset_of;
@@ -330,7 +331,7 @@ impl Compiled {
         let mut room = if checked { 1 } else { kinds.len() * 2 + 64 };
         let mut frame =
             Frame { kinds: kinds.as_ptr(), count: kinds.len(), stack: std::ptr::null_mut(), stack_room: 0, tape: std::ptr::null_mut(), tape_room: 0, pos: 0, sp: 1, tp: 0, end: end as usize };
-        let canary = Reduction { rule: CANARY as u16, end: CANARY };
+        let canary = Reduction { rule: RuleId(CANARY as u16), end: CANARY };
         loop {
             let stack_room = guard.open_stack(&mut stack);
             frame.tape = guard.open(tape, frame.tp, room, canary);
@@ -435,16 +436,16 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
     let end_kind = 1i64 << 32 | eof as i64;
     let cell = |s: usize, kind: usize| match if kind == eof { eof_col } else { col_of[kind] as usize } {
         col if col > eof_col || (col == eof_col && kind != eof) => Cell::Refuse,
-        col => ir.cell(s, col),
+        col => ir.cell(s, Col(col as u32)),
     };
     // The rule a state is left by whatever it is shown.
     let alone = |s: usize| {
-        let mut cells = (0..=eof_col).map(|col| ir.cell(s, col)).filter(|cell| *cell != Cell::Refuse);
+        let mut cells = (0..=eof_col).map(|col| ir.cell(s, Col(col as u32))).filter(|cell| *cell != Cell::Refuse);
         let first = cells.next()?;
         (matches!(first, Cell::Reduce { .. }) && cells.all(|cell| cell == first)).then_some(first)
     };
     // The most rules a goto by a nonterminal writes.
-    let most: Vec<usize> = (0..nts).map(|nt| (0..states).filter_map(|under| ir.goto(under, nt)).map(|to| to.rules.len()).max().unwrap_or(0)).collect();
+    let most: Vec<usize> = (0..nts).map(|nt| (0..states).filter_map(|under| ir.goto(under, Nt(nt as u32))).map(|to| to.rules.len()).max().unwrap_or(0)).collect();
 
     let mut module = module(verify)?;
     let mut sig = module.make_signature();
@@ -550,7 +551,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
         let mut landings: HashMap<(usize, usize), Block> = HashMap::new();
         for nt in 0..nts {
             for under in 0..states {
-                if let Some(Landing { state: to, rules }) = ir.goto(under, nt) {
+                if let Some(Landing { state: to, rules }) = ir.goto(under, Nt(nt as u32)) {
                     let block = b.create_block();
                     b.append_block_param(block, types::I64);
                     landings.insert((under, nt), block);
@@ -633,7 +634,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                     steps.push((cell, block));
                     block
                 }),
-                Cell::Reduce { rule, .. } => *blocks.entry((false, rule as usize, &[])).or_insert_with(|| {
+                Cell::Reduce { rule, .. } => *blocks.entry((false, rule.0 as usize, &[])).or_insert_with(|| {
                     let block = b.create_block();
                     steps.push((cell, block));
                     block
@@ -694,20 +695,21 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                         b.ins().jump(fetch[to], &[]);
                     }
                     Cell::Reduce { rule, len, nt } => {
+                        let nt = nt.0 as usize;
                         if len == 0 {
                             // The state under an empty rule is this one,
                             // and the one it goes to is pushed on it.
                             match landings.get(&(s, nt)) {
                                 Some(landing) => {
-                                    step(&mut b, true, 1 + ir.goto(s, nt).map_or(0, |to| to.rules.len()));
-                                    write(&mut b, &cx, rule);
+                                    step(&mut b, true, 1 + ir.goto(s, Nt(nt as u32)).map_or(0, |to| to.rules.len()));
+                                    write(&mut b, &cx, rule.0);
                                     b.ins().jump(*landing, &[BlockArg::Value(shown)])
                                 }
                                 None => b.ins().jump(refused, &[]),
                             };
                         } else {
                             step(&mut b, false, 1 + most[nt]);
-                            write(&mut b, &cx, rule);
+                            write(&mut b, &cx, rule.0);
                             let top = b.use_var(sp);
                             let top = b.ins().iadd_imm_s(top, -(len as i64));
                             b.def_var(sp, top);

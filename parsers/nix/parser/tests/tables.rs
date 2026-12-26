@@ -93,3 +93,61 @@ fn the_emitted_tables_are_the_reference_tables() {
     }
     assert!(taken > 100 && refused > 1000, "{taken} taken, {refused} refused");
 }
+
+/// The tables as `Rows` pack them — a state its row of actions and its
+/// row of gotos, each row there once, the two the state's number — walk
+/// as the tables do, the tables here the ones `parser!` emits: merged by
+/// core, a tier's step to the next taken out. From the initial, each
+/// pair of a packed state and the state it stands for takes the same
+/// step on every column and goes on by the same nonterminal, in
+/// lockstep; the tables being built from their initial by just those
+/// moves, that reaches every state there is.
+#[test]
+fn rows_round_trip() {
+    use parso_core::lr::{Rows, Step, Walk};
+    use std::collections::{HashSet, VecDeque};
+
+    let grammar = g::grammar();
+    let lr = Lr::try_compile(&grammar.checked(&g::START).unwrap())
+        .expect("LR(1)")
+        .without_units(|prod| prod.is_some_and(|p| p.to_string() == "$next"));
+    let plan = lr.plan();
+    let packed = plan.rows().expect("the tables pack into rows");
+    let rows = Rows::baked(
+        Box::leak(packed.actions.clone().into_boxed_slice()),
+        Box::leak(packed.gotos.clone().into_boxed_slice()),
+        packed.initial,
+        packed.action_rows,
+        packed.goto_rows,
+    );
+    let first = (Walk::initial(&rows), Walk::initial(&lr));
+    let mut seen: HashSet<(u32, u32)> = HashSet::from([first]);
+    let mut queue: VecDeque<(u32, u32)> = VecDeque::from([first]);
+    while let Some((packed, state)) = queue.pop_front() {
+        for col in 0..plan.cols() {
+            match (Walk::step(&rows, packed, col), Walk::step(&lr, state, col)) {
+                (Step::Shift(one), Step::Shift(two)) => {
+                    if seen.insert((one, two)) {
+                        queue.push_back((one, two));
+                    }
+                }
+                (Step::Reduce { rule, len, nt }, Step::Reduce { rule: by, len: long, nt: of }) => {
+                    assert_eq!((rule, len, nt), (by, long, of), "state {state}, column {col}");
+                }
+                (Step::Accept, Step::Accept) | (Step::Error, Step::Error) => {}
+                (by_rows, by_tables) => panic!("state {state}, column {col}: {by_rows:?} against {by_tables:?}"),
+            }
+        }
+        for nt in 0..plan.nonterminals() {
+            assert_eq!(Walk::goes(&rows, packed, nt), Walk::goes(&lr, state, nt), "state {state}, nonterminal {nt}");
+            if Walk::goes(&rows, packed, nt) {
+                let pair = (Walk::goto(&rows, packed, nt), Walk::goto(&lr, state, nt));
+                if seen.insert(pair) {
+                    queue.push_back(pair);
+                }
+            }
+        }
+    }
+    let held: HashSet<u32> = seen.iter().map(|pair| pair.1).collect();
+    assert_eq!(held.len(), plan.states(), "every state is walked as its rows");
+}
