@@ -337,3 +337,20 @@ the band; ratios quoted against the same-session run.)
 - `uses_lr()` is **true** for the xml grammar (pinned by
   `construction_checks_pass`), so the 6.0 ms construct is the 13-DFA
   compile plus LR table construction, not a forest fallback.
+
+### The needle-cap probe (2026-10-30, refused with receipts)
+
+Widening the run-state needle cap 3 → 12 (so XML's 11-exit `Word`
+qualifies for SWAR chunk skipping) measured **lex +95%** (4.27 → 8.13
+ms), emitted +41%. Diagnosis in two experiments before the revert:
+an instrumented state inventory shows exactly three states flip
+(Word's body at 11 needles, both attr-value bodies at 4); and a
+maximal-length single-run document (one 1 MB Word — ideal input, zero
+engagement, zero tail) still scans at **~100 MB/s**. So the loss is
+neither short-run engagement nor the per-byte tail — it is the
+branchy per-needle inner loop itself: 11 XOR/zero-test iterations per
+8-byte chunk don't unroll, and past a handful of needles one table
+load per byte is simply the better codegen. The cap of three is not
+an arbitrary budget; it is where SWAR stops paying. Corollary for
+fix (b): the family emission's Word arm must be a branchless class
+run (the `dsl/emitted` form), never a needle body.
