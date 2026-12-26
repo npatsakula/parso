@@ -7,8 +7,6 @@ mod de;
 mod ser;
 
 #[cfg(test)]
-mod reference;
-#[cfg(test)]
 mod tests;
 
 /// JSON through serde: [`Json::parse`] reads any `Deserialize` type and

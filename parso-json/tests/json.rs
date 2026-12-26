@@ -978,7 +978,7 @@ proptest! {
 
     /// A document serde_json writes, compact or spaced, is read as the
     /// value it is by the serde path and by `Value`, written back to
-    /// text serde_json reads as it, and skipped whole.
+    /// text serde_json reads as it, by both compact, and skipped whole.
     #[test]
     fn a_document_reads_and_writes_as_serde_json_does(doc in document(), pretty in any::<bool>()) {
         let text = if pretty { serde_json::to_string_pretty(&doc) } else { serde_json::to_string(&doc) }.unwrap();
@@ -988,8 +988,10 @@ proptest! {
         prop_assert_eq!(&serde_json::from_str::<serde_json::Value>(&out).unwrap(), &doc);
         // The section law, byte-exact: `Value` keeps its spellings.
         prop_assert_eq!(parso_json::write(&parso_json::read::<parso_json::Value>(&out).unwrap()).unwrap(), out);
+        // The serde writer's text is the value, compact, as `Value` writes it.
         let written = json().to_string(&doc).unwrap();
         prop_assert_eq!(&serde_json::from_str::<serde_json::Value>(&written).unwrap(), &doc);
+        prop_assert_eq!(parso_json::write(&parso_json::read::<parso_json::Value>(&written).unwrap()).unwrap(), written);
         prop_assert!(skips(&text));
     }
 
