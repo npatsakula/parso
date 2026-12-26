@@ -1,13 +1,19 @@
-//! `steps;` against the LR tables: a reader written with nothing but the
-//! positions `grammar!` emits accepts exactly what the tables accept and
-//! stops where they stop.
+//! `steps;` and `skip` against the LR tables: a reader written with
+//! nothing but the positions `grammar!` emits, and the recognizer it
+//! emits for a `skip` rule, accept exactly what the tables accept and
+//! stop where they stop.
+//!
+//! The emitted tiers exist per `grammar!`, so random grammars can't reach
+//! them here; the plan they are emitted from is tested on those in
+//! `tests/gplan.rs`.
 //!
 //! The readers below are what a hand-written reader looks like on steps:
 //! one function per rule that recurses, a loop where the grammar has a
 //! list, `delegated()` where another function read the rule. They decide
 //! nothing; every `match` is on a `Choice_*` the plan filled in. The
-//! grammars are those of `tests/descent.rs`, for the same reasons: lists
-//! that loop, nesting, empty productions, a choice taken on what follows.
+//! grammars cover what changes the emitted code: lists that loop in
+//! place, nesting that has to come back, productions that can be empty,
+//! a choice taken on what follows, and a rule below the start skipped.
 //!
 //! What a reader can't do with steps is in `src/lib.rs`, as doctests
 //! that must not compile.
@@ -61,6 +67,7 @@ parso::grammar! {
         terminal ',' = Comma;
         terminal '!' = Bang;
         skip doc;
+        skip line;
         steps;
         rule doc {
             line* '!' = "doc",
@@ -77,6 +84,11 @@ parso::grammar! {
     }
 }
 
+// An empty production is taken on any kind that may follow its rule
+// somewhere. Here `n` is followed by `+` in one place and `,` in the
+// other, so `( +` passes `n` as empty and then has to be refused at the
+// `,` it doesn't find: the terminal after an empty production is checked
+// against a kind already read.
 parso::grammar! {
     follows {
         tokens words;
@@ -331,9 +343,14 @@ fn kind() -> impl Strategy<Value = u8> {
 /// way or the other, at the token they refuse, wanting something they
 /// list. With the recognizer: the same verdict at the same token, always.
 /// And every token a payload step handed over is a payload token of the
-/// input, in order, none twice.
+/// input, in order, none twice. The recognizer's scratch stack comes back
+/// as it went in, and what it says it expected where it stops is
+/// something the grammar has, and never the whole of what the tables
+/// list when an empty production was passed on the way: `7` in a tuple
+/// may be followed by `!`, and the state that fails is the one after the
+/// optional gave up on it.
 macro_rules! against_the_tables {
-    ($grammar:ident, $read:path, $skip:ident, $kinds:expr) => {{
+    ($grammar:ident, $read:path, $skip:ident, $expected:ident, $kinds:expr) => {{
         let kinds: &[u8] = $kinds;
         let tables = $grammar::parse_kinds(kinds, &mut Vec::new());
         let mut cur = Cur::new(kinds);
@@ -351,8 +368,15 @@ macro_rules! against_the_tables {
             }
         }
         let mut s = KindSlice { kinds, at: 0 };
-        let skipped = $grammar::$skip(&mut s, &mut Vec::new());
+        let mut stack = vec![7u16, 9];
+        let skipped = $grammar::$skip(&mut s, &mut stack);
+        prop_assert_eq!(&stack, &vec![7u16, 9]);
         prop_assert_eq!((skipped.is_ok(), s.at), (ours.is_ok(), cur.at));
+        if let (Err(e), Err(state)) = (&tables, skipped) {
+            let said = $grammar::$expected(state);
+            prop_assert!(!said.is_empty());
+            prop_assert!(e.expected.iter().any(|want| said.contains(want)), "{:?} vs {:?}", said, e.expected);
+        }
         let payload = |k: u8| k == words::K_Id || k == words::K_Num;
         let want: Vec<u32> = (0..cur.at as u32).filter(|&i| payload(kinds[i as usize])).collect();
         let got: Vec<u32> = cur.taken.iter().map(|t| t.start).collect();
@@ -367,7 +391,7 @@ proptest! {
 
     #[test]
     fn tuples_read_what_the_tables_parse(kinds in proptest::collection::vec(kind(), 0..14)) {
-        let _ = against_the_tables!(tuples, read_tuples::item, skip_item, &kinds);
+        let _ = against_the_tables!(tuples, read_tuples::item, skip_item, skip_item_expected, &kinds);
     }
 
     #[test]
@@ -375,12 +399,12 @@ proptest! {
         prop_oneof![Just(words::K_Id), Just(words::K_Plus), Just(words::K_Open), Just(words::K_Close), Just(words::K_Comma)],
         0..10,
     )) {
-        let _ = against_the_tables!(follows, read_follows::s, skip_s, &kinds);
+        let _ = against_the_tables!(follows, read_follows::s, skip_s, skip_s_expected, &kinds);
     }
 
     #[test]
     fn lines_read_what_the_tables_parse(kinds in proptest::collection::vec(kind(), 0..14)) {
-        let _ = against_the_tables!(lines, read_lines::doc, skip_doc, &kinds);
+        let _ = against_the_tables!(lines, read_lines::doc, skip_doc, skip_doc_expected, &kinds);
     }
 
     /// Pulling first reads the same language as looking first: the same
@@ -431,9 +455,9 @@ fn written_sentences_and_their_damage() {
                 k.remove(drop);
             }
             let ok = match which {
-                0 => against_the_tables!(tuples, read_tuples::item, skip_item, &k),
-                1 => against_the_tables!(lines, read_lines::doc, skip_doc, &k),
-                _ => against_the_tables!(follows, read_follows::s, skip_s, &k),
+                0 => against_the_tables!(tuples, read_tuples::item, skip_item, skip_item_expected, &k),
+                1 => against_the_tables!(lines, read_lines::doc, skip_doc, skip_doc_expected, &k),
+                _ => against_the_tables!(follows, read_follows::s, skip_s, skip_s_expected, &k),
             };
             accepted |= ok && drop == kinds.len();
         }
@@ -641,4 +665,102 @@ fn positions_are_zero_sized() {
     assert_eq!(size_of_val(&inner), 0);
     // A choice is which production, and no more.
     assert_eq!(size_of_val(&inner.choose(words::K_Comma).unwrap()), 1);
+}
+
+/// A kind that selected an empty production still has to be the terminal
+/// that comes next.
+#[test]
+fn a_kind_that_follows_elsewhere_is_refused_here() {
+    for (text, stops) in [("( + + )", 1), ("( a + + )", 2), (", +", 0), ("( , ) +", 2)] {
+        let kinds = kinds_of(text);
+        let mut s = KindSlice { kinds: &kinds, at: 0 };
+        assert!(follows::skip_s(&mut s, &mut Vec::new()).is_err(), "{text}");
+        assert_eq!(s.at, stops, "{text}");
+    }
+    for text in ["+", "a +", "( , + )", "( a , ( , a + ) )"] {
+        let kinds = kinds_of(text);
+        let mut s = KindSlice { kinds: &kinds, at: 0 };
+        assert_eq!(follows::skip_s(&mut s, &mut Vec::new()), Ok(()), "{text}");
+        assert_eq!(s.at, kinds.len(), "{text}");
+    }
+}
+
+/// `choose` is the plan's row for a rule: the production a kind begins,
+/// the empty one where the kind may follow, and nothing anywhere else.
+#[test]
+fn choose_is_the_plans_row() {
+    use follows::Prod;
+    let all = [words::K_Id, words::K_Num, words::K_Plus, words::K_Star, words::K_Open, words::K_Close, words::K_Comma, words::K_Bang, TK_END];
+    for k in all {
+        let s = match k {
+            words::K_Id | words::K_Plus => Some(Prod::plus),
+            words::K_Open => Some(Prod::paren),
+            _ => None,
+        };
+        let n = match k {
+            words::K_Id => Some(Prod::id),
+            words::K_Plus | words::K_Comma => Some(Prod::none),
+            _ => None,
+        };
+        let no_s = s.is_none();
+        assert_eq!((follows::choose_s(k), follows::choose_n(k)), (s, n), "kind {k}");
+        // A rule a kind doesn't start is where its recognizer fails on that kind.
+        let kinds = [k];
+        let mut at = KindSlice { kinds: &kinds, at: 0 };
+        let refused_at_once = follows::skip_s(&mut at, &mut Vec::new()).is_err() && at.at == 0;
+        assert_eq!(no_s, refused_at_once || k == TK_END, "kind {k}");
+    }
+    use parso::lr::ExpectedTerm::{Exact, Payload};
+    assert_eq!(follows::choose_s_expected(), [Exact('('), Exact('+'), Payload("Id")]);
+    assert_eq!(follows::choose_n_expected(), [Exact('+'), Exact(','), Payload("Id")]);
+    assert_eq!(follows::choose_s_expected_text(), "'(', '+' or Id");
+    assert_eq!(follows::choose_n_expected_text(), "a name, or nothing");
+}
+
+/// A recognizer for a rule below the start takes one of it and stops,
+/// wherever the stream goes next.
+#[test]
+fn a_rule_below_the_start_is_skipped_alone() {
+    let kinds = kinds_of("a + 1 2 , ( * ! ) * !");
+    let mut s = KindSlice { kinds: &kinds, at: 0 };
+    let mut stack = Vec::new();
+    let mut stops = Vec::new();
+    while lines::skip_line(&mut s, &mut stack).is_ok() {
+        stops.push(s.at);
+    }
+    // `a + 1 2 ,` then `( * ! )` then `*`, and `!` starts no line.
+    assert_eq!(stops, [5, 9, 10]);
+    assert_eq!(s.at, 10);
+    assert!(stack.is_empty());
+}
+
+/// Nesting is on the heap: a recognizer goes as deep as the input does.
+#[test]
+fn nesting_is_on_the_heap() {
+    let depth = 200_000;
+    let mut kinds = vec![words::K_Open; depth];
+    kinds.push(words::K_Id);
+    kinds.extend(std::iter::repeat_n(words::K_Close, depth));
+    let mut s = KindSlice { kinds: &kinds, at: 0 };
+    assert_eq!(tuples::skip_item(&mut s, &mut Vec::new()), Ok(()));
+    assert_eq!(s.at, kinds.len());
+    // One close short: refused at the end of input.
+    kinds.pop();
+    let mut s = KindSlice { kinds: &kinds, at: 0 };
+    assert!(tuples::skip_item(&mut s, &mut Vec::new()).is_err());
+    assert_eq!((s.at, s.peek_kind()), (kinds.len(), TK_END));
+}
+
+/// A kind the grammar never mentions is refused where it stands, not
+/// taken for the end of input.
+#[test]
+fn a_kind_outside_the_grammar_is_refused() {
+    let kinds = [words::K_Open, words::K_Plus, words::K_Close];
+    let mut s = KindSlice { kinds: &kinds, at: 0 };
+    assert!(tuples::skip_item(&mut s, &mut Vec::new()).is_err());
+    assert_eq!(s.at, 1);
+    let kinds = [words::K_Id, 200];
+    let mut s = KindSlice { kinds: &kinds, at: 0 };
+    assert_eq!(tuples::skip_item(&mut s, &mut Vec::new()), Ok(()));
+    assert_eq!(s.at, 1);
 }
