@@ -649,6 +649,7 @@ fn stream(bytes: &LexIr, src: &str, size: usize) -> Result<Vec<Spanned>, ModedLe
                 });
             }
             Step::NeedInput { carry_from } => {
+                assert!(!last, "more input asked for past the last chunk");
                 base = carry_from as usize;
                 upto = (upto + size).min(data.len());
             }
@@ -663,12 +664,17 @@ fn stream(bytes: &LexIr, src: &str, size: usize) -> Result<Vec<Spanned>, ModedLe
     }
 }
 
+/// A lexer of the first draw, or one whose modes `goto` each other.
+fn any_lexer() -> impl Strategy<Value = ModedLexer<char>> {
+    prop_oneof![lexer_strategy(), goto_lexer_strategy()]
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(512))]
+    #![proptest_config(ProptestConfig::with_cases(1024))]
 
     /// `lex(s) = Ok(ts)` ⟹ `print(ts) = Some(s′)` and `lex(s′) = Ok(ts)`.
     #[test]
-    fn whatever_lexes_prints_and_lexes_back(lexer in lexer_strategy(), s in input()) {
+    fn whatever_lexes_prints_and_lexes_back(lexer in any_lexer(), s in input()) {
         if let Ok(tokens) = lexer.lex(s.chars()) {
             let printed = lexer.print(&tokens);
             prop_assert!(printed.is_some(), "{s:?} lexed to {tokens:?}");
@@ -680,7 +686,7 @@ proptest! {
     /// lexer produced: every lexed run, with a token dropped or doubled.
     #[test]
     fn whatever_prints_lexes_back(
-        lexer in lexer_strategy(),
+        lexer in any_lexer(),
         s in input(),
         edit in 0usize..24,
         double in any::<bool>(),
@@ -702,7 +708,7 @@ proptest! {
 
     /// The IR agrees with the reference, verdict and spans.
     #[test]
-    fn the_ir_agrees(lexer in lexer_strategy(), s in input()) {
+    fn the_ir_agrees(lexer in any_lexer(), s in input()) {
         let Ok(ir) = LexIr::of_modes(&lexer) else {
             return Ok(());
         };
@@ -718,73 +724,14 @@ proptest! {
     /// Streaming with the caller's stack matches the resident walk at
     /// every chunk size.
     #[test]
-    fn streaming_agrees_at_every_chunk_size(lexer in lexer_strategy(), s in input()) {
-        let Ok(ir) = LexIr::of_modes(&lexer) else {
-            return Ok(());
-        };
-        // The IR's stream is its whole read.
-        let whole = ir.spans(&s);
-        for size in 1..=s.len().max(1) {
-            match (stream(&ir, &s, size), &whole) {
-                (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
-                    prop_assert_eq!(a.offset, b.offset);
-                }
-                (streamed, whole) => prop_assert_eq!(&streamed, whole, "size {}", size),
-            }
-        }
-    }
-
-    #[test]
-    fn with_goto_whatever_lexes_prints_and_lexes_back(lexer in goto_lexer_strategy(), s in input()) {
-        if let Ok(tokens) = lexer.lex(s.chars()) {
-            let printed = lexer.print(&tokens);
-            prop_assert!(printed.is_some(), "{s:?} lexed to {tokens:?}");
-            prop_assert_eq!(lexer.lex(printed.unwrap()), Ok(tokens));
-        }
-    }
-
-    #[test]
-    fn with_goto_whatever_prints_lexes_back(
-        lexer in goto_lexer_strategy(),
-        s in input(),
-        edit in 0usize..24,
-        double in any::<bool>(),
-    ) {
-        if let Ok(mut tokens) = lexer.lex(s.chars())
-            && !tokens.is_empty()
-        {
-            let at = edit % tokens.len();
-            if double {
-                tokens.insert(at, tokens[at].clone());
-            } else {
-                tokens.remove(at);
-            }
-            if let Some(printed) = lexer.print(&tokens) {
-                prop_assert_eq!(lexer.lex(printed), Ok(tokens));
-            }
-        }
-    }
-
-    #[test]
-    fn with_goto_engines_and_streaming_agree(lexer in goto_lexer_strategy(), s in input()) {
+    fn streaming_agrees_at_every_chunk_size(lexer in any_lexer(), s in input()) {
         let Ok(ir) = LexIr::of_modes(&lexer) else {
             return Ok(());
         };
         let whole = ir.spans(&s);
-        match (lexer.lex_spans(s.chars()), &whole) {
-            (Ok(reference), Ok(fast)) => prop_assert_eq!(&reference, fast),
-            (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
-                prop_assert_eq!(a.offset, b.offset);
-            }
-            (a, b) => prop_assert_eq!(&a, b),
-        }
+        // The IR's stream is its whole read, an error with its expected set.
         for size in 1..=s.len().max(1) {
-            match (stream(&ir, &s, size), &whole) {
-                (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
-                    prop_assert_eq!(a.offset, b.offset);
-                }
-                (streamed, whole) => prop_assert_eq!(&streamed, whole, "size {}", size),
-            }
+            prop_assert_eq!(&stream(&ir, &s, size), &whole, "size {}", size);
         }
     }
 
