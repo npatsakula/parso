@@ -3953,7 +3953,7 @@ impl<'i> cyclic_sep_demo::semantics::Semantics<'i> for SepState {
 #[test]
 fn cyclic_sep_matches_lr_tape_cursor_and_session() {
     let mut wide = String::from("[");
-    for i in 0..2_000 {
+    for i in 0..10_000 {
         if i > 0 {
             wide.push(',');
         }
@@ -3983,7 +3983,7 @@ fn cyclic_sep_matches_lr_tape_cursor_and_session() {
         assert!(matches!(p, cyclic_sep_demo::semantics::Progress::Finished), "session whole on len {}: {p:?}", input.len());
         assert_eq!(sess.take_root(), rl, "session whole vs LR on len {}", input.len());
 
-        // One-token-at-a-time session (skip the 2,000-element input only if slow? No, 2k tokens is fast).
+        // One-token-at-a-time session.
         if input.len() < 128 {
             let mut sess = cyclic_sep_demo::semantics::Parser::new(input, &scan.spans);
             let mut i = 0usize;
@@ -4004,5 +4004,116 @@ fn cyclic_sep_matches_lr_tape_cursor_and_session() {
             }
             assert_eq!(sess.take_root(), rl, "session 1-tok vs LR on {input}");
         }
+    }
+}
+
+// Move-only + nesting-limited cyclic `sep(expr, ",")` verifying zero double-drop / leak.
+parso::parser! {
+    cyclic_sep_move_only {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start expr;
+        semantics;
+        nesting 8;
+        rule expr {
+            "[" sep(expr, ",") "]" = "arr",
+            Num = "num",
+        }
+    }
+}
+
+impl<'i> cyclic_sep_move_only::semantics::Semantics<'i> for OwnDropState {
+    type Error = &'static str;
+    type Expr = OwnDrop;
+    fn expr_arr(&mut self, _: Span, items: Vec<OwnDrop>) -> Result<OwnDrop, &'static str> {
+        let mut s = String::from("[");
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&item.text);
+        }
+        s.push(']');
+        self.log.push(format!("arr:{s}"));
+        Ok(OwnDrop::new(s, &self.alive))
+    }
+    fn expr_num(&mut self, _: Span, text: &'i str) -> Result<OwnDrop, &'static str> {
+        self.log.push(format!("num:{text}"));
+        if self.fail_on == Some(text) {
+            return Err("boom");
+        }
+        Ok(OwnDrop::new(text.to_string(), &self.alive))
+    }
+}
+
+// Acyclic `sep(Num, ",")` delegating to a `TailLoop` tail.
+parso::parser! {
+    acyclic_sep_demo {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start doc;
+        semantics;
+        rule doc {
+            "[" sep(Num, ",") "]" = "arr",
+        }
+    }
+}
+
+struct AcycSepState;
+impl<'i> acyclic_sep_demo::semantics::Semantics<'i> for AcycSepState {
+    type Error = std::convert::Infallible;
+    type Doc = Vec<i64>;
+    fn doc_arr(&mut self, _: Span, items: Vec<&'i str>) -> Result<Vec<i64>, std::convert::Infallible> {
+        Ok(items.into_iter().map(|s| s.parse().unwrap()).collect())
+    }
+}
+
+#[test]
+fn sep_move_only_nesting_and_acyclic_tail_loop() {
+    for input in ["[]", "[1]", "[1,2,3]", "[[1,2],[3,[4,5]],6]"] {
+        let mut sw = OwnDropState::new(None);
+        let rw = cyclic_sep_move_only::semantics::parse(input, &mut sw).unwrap();
+        let scan = cyclic_sep_move_only::token::structural(input).unwrap();
+        let mut sl = OwnDropState::new(None);
+        let rl = cyclic_sep_move_only::semantics::__parso_parse_tokens_lr(input, &scan.spans, &scan.kinds, &mut sl).unwrap();
+        assert_eq!(rw.text, rl.text);
+        assert_eq!(sw.log, sl.log);
+        drop(rw);
+        drop(rl);
+        assert_eq!(sw.alive.get(), 0);
+        assert_eq!(sl.alive.get(), 0);
+    }
+    // Semantic error after seeding first item drops `first` cleanly.
+    let mut se = OwnDropState::new(Some("2"));
+    let err = cyclic_sep_move_only::semantics::parse("[1,2,3]", &mut se).err().unwrap();
+    assert_eq!(err, cyclic_sep_move_only::semantics::Error::Semantic("boom"));
+    assert_eq!(se.alive.get(), 0);
+    assert_eq!(se.log, ["num:1", "num:2"]);
+
+    // Syntax error after seeding first item drops `first` cleanly.
+    let mut ss = OwnDropState::new(None);
+    assert!(matches!(cyclic_sep_move_only::semantics::parse("[1,2,", &mut ss).err().unwrap(), cyclic_sep_move_only::semantics::Error::Syntax(_)));
+    assert_eq!(ss.alive.get(), 0);
+
+    // Nesting limit enforced accurately through seeded sep.
+    let mut sn = OwnDropState::new(None);
+    assert!(matches!(cyclic_sep_move_only::semantics::parse("[[[[[[[[1]]]]]]]]", &mut sn).err().unwrap(), cyclic_sep_move_only::semantics::Error::Syntax(_)));
+    assert_eq!(sn.alive.get(), 0);
+
+    // Acyclic sep + TailLoop.
+    let mut wide = String::from("[");
+    let mut want = Vec::new();
+    for i in 0..10_000i64 {
+        if i > 0 {
+            wide.push(',');
+        }
+        wide.push_str(&i.to_string());
+        want.push(i);
+    }
+    wide.push(']');
+    for (input, exp) in [("[]", vec![]), ("[7]", vec![7]), ("[1,2,3]", vec![1, 2, 3]), (wide.as_str(), want)] {
+        assert_eq!(acyclic_sep_demo::semantics::parse(input, &mut AcycSepState).unwrap(), exp);
+        let mut ahead = acyclic_sep_demo::token::ahead(input);
+        assert_eq!(acyclic_sep_demo::semantics::parse_cursor(&mut ahead, &mut AcycSepState).unwrap(), exp);
     }
 }

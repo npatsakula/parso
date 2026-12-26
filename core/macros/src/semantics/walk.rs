@@ -1028,6 +1028,27 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         self.is_cyclic_list(owner_nt)
     }
 
+    fn frame_is_seeded_sep(&self, fid: u32) -> bool {
+        let fslots = self.ir.frame_slots(fid);
+        let Some(last) = fslots.last() else { return false };
+        let sep_nt = self.model.lhs(last.rule);
+        if !self.is_cyclic_sep(sep_nt)
+            || last.dot as usize + 1 != self.syms_of[last.rule as usize].len()
+            || self.ir.rules[last.rule as usize].bumps_depth
+        {
+            return false;
+        }
+        let PlanSym::Nt(target_nt) = self.syms_of[last.rule as usize][last.dot as usize] else {
+            return false;
+        };
+        self.is_cyclic_list(target_nt)
+            && self
+                .frame_resume_ops(fid)
+                .iter()
+                .find(|op| !matches!(op, Op::Need { .. }))
+                .is_some_and(|op| matches!(*op, Op::Close { rule, .. } if rule == last.rule))
+    }
+
     fn began_ty(&self) -> TokenStream2 {
         match self.bi() {
             BatchInput::Tokens => quote! { u32 },
@@ -2385,12 +2406,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         cyc: &mut CyclicState,
     ) -> TokenStream2 {
         let cty = format_ident!("Cont_{scc}");
-        // Fast path: single unchained frame at slot base 0 (no list sink) reuses `F{frame_id}` directly.
-        if list_sink.is_none() && all_pending.len() == 1 && all_pending[0].active[0].slot == 0 && !all_pending[0].takes_follow {
+        let any_sep_seeded = all_pending.iter().any(|pr| pr.sep_seeded_rule.is_some());
+        // Fast path: single unchained frame at slot base 0 (no list sink, no seeded sep) reuses `F{frame_id}` directly.
+        if list_sink.is_none() && !any_sep_seeded && all_pending.len() == 1 && all_pending[0].active[0].slot == 0 && !all_pending[0].takes_follow {
             let fslots = self.ir.frame_slots(frame_id);
             return self.batch_build_cont(frame_id, fslots, caller_follow);
         }
-        if list_sink.is_none() && all_pending.len() == 1 && all_pending[0].active[0].slot == 0 {
+        if list_sink.is_none() && !any_sep_seeded && all_pending.len() == 1 && all_pending[0].active[0].slot == 0 {
             let fslots = self.ir.frame_slots(frame_id);
             let cf = all_pending[0].follow.as_ref().or(caller_follow);
             return self.batch_build_cont(frame_id, fslots, cf);
@@ -2413,6 +2435,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     if seen.insert(dv.to_string()) {
                         saved_slots.push((dv, quote! { u32 }));
                     }
+                }
+                if pr.sep_seeded_rule == Some((ar.slot, ar.rule)) {
+                    continue;
                 }
                 let syms = &self.syms_of[ar.rule as usize];
                 for (d, ty, _) in &self.carriers_of[ar.rule as usize] {
@@ -2507,7 +2532,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             pr.follow_var.as_ref(),
             pr.takes_follow,
             BatchMode::Cyclic { scc, in_resume },
-            Some((cyc, &pending, r_next, chain_depth, list_sink)),
+            Some((cyc, &pending, r_next, chain_depth, list_sink, pr.sep_seeded_rule)),
         )?;
         code.extend(tail_code);
         Ok(code)
@@ -2522,7 +2547,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         caller_follow_var: Option<&Ident>,
         caller_takes_follow: bool,
         mode: BatchMode,
-        mut cyc_ctx: Option<(&mut CyclicState, &[PendingResume], u16, usize, Option<&ListSink>)>,
+        mut cyc_ctx: Option<(&mut CyclicState, &[PendingResume], u16, usize, Option<&ListSink>, Option<(u16, u32)>)>,
     ) -> syn::Result<TokenStream2> {
         let mut code = TokenStream2::new();
         let rt = self.runtime;
@@ -2796,7 +2821,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         let bv = Self::began_var(slot);
                         code.extend(self.batch_span_bind(&quote! { #bv }));
                     }
-                    let call = self.emit_batch_value(rule, &taken)?;
+                    let call = if cyc_ctx.as_ref().is_some_and(|c| c.5 == Some((slot, rule))) {
+                        let rest_var = Self::slot_var(slot, syms.len() - 1);
+                        quote! { ::core::result::Result::Ok(#rest_var) }
+                    } else {
+                        self.emit_batch_value(rule, &taken)?
+                    };
                     let deep0 = if self.nesting.is_some() {
                         let dv = Self::deep_var(slot);
                         quote! { #dv }
@@ -2872,7 +2902,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     code.extend(quote! { let _ = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; });
                                 }
                                 code.extend(nest_stmt);
-                                if let Some((ref mut cyc, pending, next_slot, chain_depth, list_sink)) = cyc_ctx
+                                if let Some((ref mut cyc, pending, next_slot, chain_depth, list_sink, _)) = cyc_ctx
                                     && !pending.is_empty()
                                 {
                                     let cv = (!self.is_silent_nt(lhs)).then(|| quote! { __out });
@@ -2888,7 +2918,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         cyc,
                                     )?;
                                     code.extend(resumed);
-                                } else if let Some((_, _, _, _, Some(sink))) = cyc_ctx {
+                                } else if let Some((_, _, _, _, Some(sink), _)) = cyc_ctx {
                                     let acc = &sink.acc_var;
                                     let deep_upd = self.nesting.map(|_| {
                                         let dv = sink.deep_var.as_ref().expect("sink deep_var");
@@ -2946,7 +2976,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
                 Op::TailJump { nt, follow } => match mode {
                     BatchMode::Cyclic { in_resume, .. } => {
-                        if let Some((_, pending, _, _, _)) = cyc_ctx.as_ref() {
+                        if let Some((_, pending, _, _, _, _)) = cyc_ctx.as_ref() {
                             debug_assert!(pending.is_empty(), "TailJump cannot run with pending inline resumes");
                         }
                         let cont_kw = if in_resume { quote! { continue 'scc; } } else { quote! { continue 'enter; } };
@@ -3000,7 +3030,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         unreachable!("PushFrame outside Cyclic");
                     };
                     let cont_kw = if in_resume { quote! { continue 'scc; } } else { quote! { continue 'enter; } };
-                    let (cyc, outer_pending, next_slot, chain_depth, list_sink) = cyc_ctx.as_mut().expect("cyc_ctx in Cyclic mode");
+                    let (cyc, outer_pending, next_slot, chain_depth, list_sink, _) = cyc_ctx.as_mut().expect("cyc_ctx in Cyclic mode");
                     let fp = &self.ir.frames[frame_id as usize];
                     let fslots = self.ir.frame_slots(frame_id);
                     debug_assert_eq!(fslots.len(), active.len());
@@ -3010,6 +3040,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         .iter()
                         .map(|&op| Self::shift_op_slots(op, rule_slot_base))
                         .collect();
+                    let seeded_sep = self
+                        .frame_is_seeded_sep(frame_id)
+                        .then(|| *active.last().expect("active rule"));
                     let cur_pr = PendingResume {
                         ops: shifted_r_ops,
                         active: active.clone(),
@@ -3018,6 +3051,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         follow: caller_follow.cloned(),
                         follow_var: caller_follow_var.cloned(),
                         takes_follow: caller_takes_follow,
+                        sep_seeded_rule: seeded_sep.map(|ar| (ar.slot, ar.rule)),
                     };
                     let mut all_pending = outer_pending.to_vec();
                     let cur_max = Self::max_slot_in_ops(&cur_pr.ops, active.iter().map(|a| a.slot).max().unwrap_or(0));
@@ -3045,7 +3079,20 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             *list_sink,
                             *cyc,
                         );
-                        let cap_init = self.cyclic_list_cap_init(target_nt, cur_has_cap);
+                        let cap_init = if let Some(ar) = seeded_sep {
+                            let syms = &self.syms_of[ar.rule as usize];
+                            let mut taken = BTreeMap::new();
+                            for (d, _, _) in &self.carriers_of[ar.rule as usize] {
+                                if *d < syms.len() - 1 {
+                                    let v = Self::slot_var(ar.slot, *d);
+                                    taken.insert(*d, quote! { #v });
+                                }
+                            }
+                            let first_item = self.emit_batch_item_tuple(ar.rule, syms.len() - 1, &taken);
+                            quote! { ::std::vec![#first_item] }
+                        } else {
+                            self.cyclic_list_cap_init(target_nt, cur_has_cap)
+                        };
                         let save_td = self.nesting.map(|_| quote! { cur_tail_deep = 0; });
                         let set_tf = f_set_target.as_ref().map(|e| quote! { follow = #e; });
                         let lvar = format_ident!("ListCont_{target_nt}");
@@ -3099,7 +3146,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         cf_var.as_ref(),
                                         cf_takes,
                                         BatchMode::Cyclic { scc, in_resume },
-                                        Some((*cyc, &all_pending, rec_next, *chain_depth + 1, *list_sink)),
+                                        Some((*cyc, &all_pending, rec_next, *chain_depth + 1, *list_sink, None)),
                                     )?;
                                     prefix.extend(inner);
                                     Ok(prefix)
@@ -3942,7 +3989,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut resume_arms = Vec::new();
         for &fid in &frames {
             let owner_nt = self.model.lhs(self.ir.frame_slots(fid)[0].rule);
-            if self.frame_owner_is_cyclic_list(fid) || list_only_inlined_nts.contains(&owner_nt) {
+            if self.frame_owner_is_cyclic_list(fid) || list_only_inlined_nts.contains(&owner_nt) || self.frame_is_seeded_sep(fid) {
                 continue;
             }
             let fvar = format_ident!("F{fid}");
@@ -3992,7 +4039,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 cf_var.as_ref(),
                 f_takes,
                 BatchMode::Cyclic { scc, in_resume: true },
-                Some((&mut cyc_state, &[], r_next, 0, None)),
+                Some((&mut cyc_state, &[], r_next, 0, None, None)),
             )?;
             let restore_td = self.nesting.map(|_| quote! { cur_tail_deep = saved_tail_deep; });
             let bind_child = if !self.is_silent_nt(child_nt) {
@@ -4125,7 +4172,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     cf_var.as_ref(),
                     item_takes,
                     BatchMode::Cyclic { scc, in_resume: false },
-                    Some((&mut cyc_state, &[], r_next, 0, Some(&sink))),
+                    Some((&mut cyc_state, &[], r_next, 0, Some(&sink), None)),
                 )?);
                 code
             } else {
@@ -4172,6 +4219,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     && fslots[0].rule == item_r
                                     && fslots[0].slot == 0
                                     && fslots[0].dot == 1
+                                    && !self.frame_is_seeded_sep(frame_id)
                             }
                         {
                             let began_init = self.rule_needs_began[item_r as usize]
@@ -4348,7 +4396,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     cf_var.as_ref(),
                     a_takes,
                     BatchMode::Cyclic { scc, in_resume: false },
-                    Some((&mut cyc_state, &[], r_next, 0, None)),
+                    Some((&mut cyc_state, &[], r_next, 0, None, None)),
                 )?);
                 enter_rule_arms.push(quote! { #rlit => { #code } });
             }
@@ -8116,6 +8164,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         follow: caller_follow.cloned(),
                         follow_var: caller_follow_var.cloned(),
                         takes_follow: caller_takes_follow,
+                        sep_seeded_rule: None,
                     };
                     let mut all_pending = pending.to_vec();
                     let cur_max = Self::max_slot_in_ops(&cur_pr.ops, active.iter().map(|a| a.slot).max().unwrap_or(0));
@@ -9785,6 +9834,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 follow: caller_follow.cloned(),
                 follow_var: caller_follow_var.cloned(),
                 takes_follow: caller_takes_follow,
+                sep_seeded_rule: None,
             };
             let mut all_pending = pending.to_vec();
             let cur_max = Self::max_slot_in_ops(&cur_pr.ops, active.iter().map(|a| a.slot).max().unwrap_or(0));
@@ -10275,6 +10325,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     follow: caller_follow.cloned(),
                                     follow_var: caller_follow_var.cloned(),
                                     takes_follow: caller_takes_follow,
+                                    sep_seeded_rule: None,
                                 };
                                 let cur_max = Self::max_slot_in_ops(
                                     &ops[op_idx + 1..],
@@ -10602,6 +10653,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         follow: caller_follow.cloned(),
                         follow_var: caller_follow_var.cloned(),
                         takes_follow: caller_takes_follow,
+                        sep_seeded_rule: None,
                     };
                     let mut all_pending = pending.to_vec();
                     let cur_max = Self::max_slot_in_ops(&cur_pr.ops, active.iter().map(|a| a.slot).max().unwrap_or(0));
@@ -11338,6 +11390,10 @@ struct PendingResume {
     follow: Option<FollowExpr>,
     follow_var: Option<Ident>,
     takes_follow: bool,
+    /// When `Some((slot, rule))`, that `Class::Sep` rule's leading item
+    /// carriers were already moved into the child `ListCont` `Vec` (avoiding
+    /// `Vec::insert(0, first)` and omitting those carriers from `Cont`).
+    sep_seeded_rule: Option<(u16, u32)>,
 }
 
 #[derive(Clone)]

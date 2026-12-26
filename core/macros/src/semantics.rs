@@ -2506,4 +2506,36 @@ mod tests {
             assert!(out.contains(said), "missing `{said}` in:\n{out}");
         }
     }
+
+    #[test]
+    fn cyclic_sep_batch_and_cursor_avoid_insert_zero() {
+        let out = parser(quote! {
+            pub sep_json {
+                ws = [' '];
+                Num = ['0'..='9']+;
+                start value;
+                semantics;
+                rule value {
+                    Num = "num",
+                    "[" sep(value, ",") "]" = "arr",
+                }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        let batch_start = out.find("fn __parso_walk_batch").expect("batch fn");
+        let rest = &out[batch_start..];
+        let batch_end = rest.find("pub fn parse_tokens").unwrap_or(rest.len());
+        let batch_and_cursor = &rest[..batch_end];
+        assert!(
+            !batch_and_cursor.contains("insert (0") && !batch_and_cursor.contains("insert(0"),
+            "batch/cursor must not call Vec::insert(0, ...) for cyclic sep:\n{batch_and_cursor}"
+        );
+        // Also check parse_cursor / __parso_walk_cursor_inner.
+        let cur_start = out.find("fn __parso_walk_cursor_inner").expect("cursor fn");
+        let cur_code = &out[cur_start..];
+        assert!(
+            !cur_code.contains("insert (0") && !cur_code.contains("insert(0"),
+            "cursor walk must not call Vec::insert(0, ...) for cyclic sep:\n{cur_code}"
+        );
+    }
 }
