@@ -105,7 +105,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
         syn::Type::Path(p) => p.clone(),
         _ => {
             return quote! {
-                ::parso_json::WriteJson::write(&(#val), out)?;
+                ::parso_json::Write::<::parso_json::Json>::write(&(#val), out)?;
             };
         }
     };
@@ -204,7 +204,7 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
             }}
         }
         _ => quote! {{
-            ::parso_json::WriteJson::write(&(#val), out)?;
+            ::parso_json::Write::<::parso_json::Json>::write(&(#val), out)?;
         }},
     }
 }
@@ -289,7 +289,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         const _: () = {
-            impl<#(#generic_params),*> ::parso_json::WriteJson
+            impl<#(#generic_params),*> ::parso_json::Write<::parso_json::Json>
             for #name #ty_generics #where_clause {
                 fn write(
                     &self,

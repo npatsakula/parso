@@ -1,21 +1,16 @@
-//! [`ReadCbor`], [`read`], and the trait for the std types.
+//! [`read`], and `Read<'_, Cbor>` for the std types.
 
 use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, half};
 use crate::reader::{utf8, Reader, Token};
-use crate::Error;
+use crate::{Cbor, Error};
+use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-/// A type that reads itself from one value. `'i` is the input's
-/// lifetime: a `&'i str` or `&'i [u8]` field borrows from it.
-pub trait ReadCbor<'i>: Sized {
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error>;
-}
-
 /// Reads one value of `T` and requires the input to end there.
-pub fn read<'i, T: ReadCbor<'i>>(input: &'i [u8]) -> Result<T, Error> {
+pub fn read<'i, T: Read<'i, Cbor>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
     let value = cur.value::<T>()?;
     if !cur.is_done()? {
@@ -31,7 +26,7 @@ pub fn read<'i, T: ReadCbor<'i>>(input: &'i [u8]) -> Result<T, Error> {
 /// that are there. What a stream of values is read by: keep the bytes,
 /// ask again when there are more, drop the ones a value took
 /// (`parso_stream::Buffered`).
-pub fn read_prefix<'i, T: ReadCbor<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
+pub fn read_prefix<'i, T: Read<'i, Cbor>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
     let mut cur = Reader::new(input);
     match cur.value::<T>() {
         Ok(value) => Ok(Some((value, cur.pos()))),
@@ -67,7 +62,7 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
 
 macro_rules! integers {
     ($($t:ty),*) => {$(
-        impl<'i> ReadCbor<'i> for $t {
+        impl<'i> Read<'i, Cbor> for $t {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.item("an integer")?;
@@ -85,7 +80,7 @@ macro_rules! integers {
 integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
 /// A float, or an integer as the float nearest it.
-impl<'i> ReadCbor<'i> for f64 {
+impl<'i> Read<'i, Cbor> for f64 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.item("a number")?;
@@ -105,14 +100,14 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
     }
 }
 
-impl<'i> ReadCbor<'i> for f32 {
+impl<'i> Read<'i, Cbor> for f32 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         f64::read(cur).map(|f| f as f32)
     }
 }
 
-impl<'i> ReadCbor<'i> for bool {
+impl<'i> Read<'i, Cbor> for bool {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("a boolean")? {
@@ -124,7 +119,7 @@ impl<'i> ReadCbor<'i> for bool {
 }
 
 /// Null.
-impl<'i> ReadCbor<'i> for () {
+impl<'i> Read<'i, Cbor> for () {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("null")? {
@@ -137,7 +132,7 @@ impl<'i> ReadCbor<'i> for () {
 /// A string's text, borrowed: one that says its length. A string in
 /// chunks has no bytes in the input that are its text, and is read by
 /// `String` or `Cow<str>`.
-impl<'i> ReadCbor<'i> for &'i str {
+impl<'i> Read<'i, Cbor> for &'i str {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("a string")? {
@@ -151,14 +146,14 @@ impl<'i> ReadCbor<'i> for &'i str {
     }
 }
 
-impl<'i> ReadCbor<'i> for String {
+impl<'i> Read<'i, Cbor> for String {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.text().map(Cow::into_owned)
     }
 }
 
-impl<'i> ReadCbor<'i> for Cow<'i, str> {
+impl<'i> Read<'i, Cbor> for Cow<'i, str> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.text()
@@ -167,7 +162,7 @@ impl<'i> ReadCbor<'i> for Cow<'i, str> {
 
 /// A byte string's bytes, borrowed: one that says its length. A
 /// `Vec<u8>` is an array of integers, as every `Vec` is an array.
-impl<'i> ReadCbor<'i> for &'i [u8] {
+impl<'i> Read<'i, Cbor> for &'i [u8] {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("bytes")? {
@@ -182,7 +177,7 @@ impl<'i> ReadCbor<'i> for &'i [u8] {
 }
 
 /// A byte string, whole or in chunks.
-impl<'i> ReadCbor<'i> for Cow<'i, [u8]> {
+impl<'i> Read<'i, Cbor> for Cow<'i, [u8]> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.bytes()
@@ -190,7 +185,7 @@ impl<'i> ReadCbor<'i> for Cow<'i, [u8]> {
 }
 
 /// Null and undefined are `None`; anything else is `T`.
-impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Option<T> {
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Option<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if let Some(Prod::null | Prod::undefined) = cur.peek_value() {
@@ -201,14 +196,7 @@ impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Option<T> {
     }
 }
 
-impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Box<T> {
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        T::read(cur).map(Box::new)
-    }
-}
-
-impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Vec<T> {
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_array()?;
@@ -221,7 +209,7 @@ impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Vec<T> {
 }
 
 /// A later pair of the same key replaces an earlier one.
-impl<'i, K: ReadCbor<'i> + Ord, V: ReadCbor<'i>> ReadCbor<'i> for BTreeMap<K, V> {
+impl<'i, K: Read<'i, Cbor> + Ord, V: Read<'i, Cbor>> Read<'i, Cbor> for BTreeMap<K, V> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut out = BTreeMap::new();
@@ -234,10 +222,10 @@ impl<'i, K: ReadCbor<'i> + Ord, V: ReadCbor<'i>> ReadCbor<'i> for BTreeMap<K, V>
     }
 }
 
-impl<'i, K, V, S> ReadCbor<'i> for HashMap<K, V, S>
+impl<'i, K, V, S> Read<'i, Cbor> for HashMap<K, V, S>
 where
-    K: ReadCbor<'i> + Eq + Hash,
-    V: ReadCbor<'i>,
+    K: Read<'i, Cbor> + Eq + Hash,
+    V: Read<'i, Cbor>,
     S: BuildHasher + Default,
 {
     #[inline]
@@ -257,7 +245,7 @@ where
 macro_rules! tuples {
     (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
     ($(($($t:ident),+))*) => {$(
-        impl<'i, $($t: ReadCbor<'i>),+> ReadCbor<'i> for ($($t,)+) {
+        impl<'i, $($t: Read<'i, Cbor>),+> Read<'i, Cbor> for ($($t,)+) {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 cur.begin_array_of(tuples!(@len $($t)+))?;

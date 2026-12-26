@@ -1,5 +1,6 @@
 //! A derive for a format whose structs are maps or arrays: what
-//! `ReadMsgpack` and `ReadCbor` are, and their `Write` twins.
+//! `#[derive(ReadMsgpack)]` and `#[derive(ReadCbor)]` are, and their
+//! `Write` twins.
 //!
 //! A struct is written as a map from its fields' names to their values,
 //! or under `#[array]` on the type as an array of the values in order;
@@ -13,17 +14,17 @@
 //! variant as a struct is.
 //!
 //! Nothing here knows a format. What is emitted calls the crate that
-//! [`Format`] names, which is to have, with `Read` and `Write` standing
-//! for the two traits:
+//! [`Format`] names, which is to have, `Marker` being its type that is
+//! the format, `parso_core::format::Format` with `Reader<'i> = Reader<'i>`,
+//! `Error = Error` and `WriteError = Error`, and `Read` and `Write`
+//! `parso_core::format`'s re-exported:
 //!
 //! ```text
-//! krate::{Error, Reader, Record, Read, Write}
+//! krate::{Format, Read, Write, Marker, Error, Reader, Record}
 //! Error::at(offset: usize, what) -> Error
 //! Record::{Map, Array}
-//! Read::read(cur: &mut Reader<'i>) -> Result<Self, Error>
-//! Write::write(&self, out: &mut Out) -> Result<(), Error>
 //! Reader::pos(&self) -> usize
-//! Reader::value<T: Read>(&mut self) -> Result<T, Error>
+//! Reader::value<T: Read<'i, Marker>>(&mut self) -> Result<T, Error>
 //! Reader::skip_value(&mut self) -> Result<(), Error>
 //! Reader::begin_record(&mut self) -> Result<(Record, Items), Error>
 //! Reader::more(&mut self, items: &mut Items) -> Result<bool, Error>
@@ -36,7 +37,7 @@
 //! krate::grammar::put::str(out: &mut Out, text: &str) -> Result<(), Error>
 //! ```
 //!
-//! `Out` is [`Format::out`], a `Vec<u8>` or the format's own.
+//! `Out` is the format's `Writer`, a `Vec<u8>` or a type of its own.
 //!
 //! `Items` is the format's own, a count or whatever else says when a
 //! container is read: `more` takes one item's place and says whether
@@ -62,23 +63,58 @@ use syn::{Data, DeriveInput, Fields, Ident};
 pub struct Format {
     /// Its crate, as emitted code names it: `::parso_msgpack`.
     pub krate: TokenStream2,
-    /// The names of its two traits.
-    pub read: &'static str,
-    pub write: &'static str,
-    /// What `Write::write` writes into: `::std::vec::Vec<u8>` for a
-    /// format that is bytes as they come, a type of the format's own
-    /// for one that has to see a value whole before it writes it.
-    pub out: TokenStream2,
+    /// Its name: the type in that crate that is the format,
+    /// `parso_core::format::Format`, as `Msgpack`; and the derives' after
+    /// `Read` and `Write`, `ReadMsgpack` and `WriteMsgpack`.
+    pub name: &'static str,
 }
 
 impl Format {
-    fn read(&self) -> Ident {
-        Ident::new(self.read, proc_macro2::Span::call_site())
+    /// The type that is the format: `::parso_msgpack::Msgpack`.
+    fn marker(&self) -> TokenStream2 {
+        let (krate, name) = (&self.krate, Ident::new(self.name, proc_macro2::Span::call_site()));
+        quote! { #krate::#name }
     }
 
-    fn write(&self) -> Ident {
-        Ident::new(self.write, proc_macro2::Span::call_site())
+    /// `Read<'life, Marker>`.
+    fn read(&self, life: &TokenStream2) -> TokenStream2 {
+        let (krate, marker) = (&self.krate, self.marker());
+        quote! { #krate::Read<#life, #marker> }
     }
+
+    /// `Write<Marker>`.
+    fn write(&self) -> TokenStream2 {
+        let (krate, marker) = (&self.krate, self.marker());
+        quote! { #krate::Write<#marker> }
+    }
+
+    /// `Write::<Marker>::write`, the call of a field's writer.
+    fn write_fn(&self) -> TokenStream2 {
+        let (krate, marker) = (&self.krate, self.marker());
+        quote! { #krate::Write::<#marker>::write }
+    }
+
+    /// What a value is written into, the format's `Writer`.
+    fn out(&self) -> TokenStream2 {
+        let (krate, marker) = (&self.krate, self.marker());
+        quote! { <#marker as #krate::Format>::Writer }
+    }
+
+    /// A derive's name, `ReadMsgpack`, for its messages.
+    fn derive(&self, which: &str) -> String {
+        format!("{which}{}", self.name)
+    }
+}
+
+/// `#[derive(Read…)]` of `format` whole: [`expand_read`], and where it
+/// refuses the type, [`read_stand_in`] beside the error.
+pub fn derive_read(input: TokenStream2, format: &Format) -> TokenStream2 {
+    crate::with_stand_in(input, |input| expand_read(input, format), |input| read_stand_in(input, format))
+}
+
+/// `#[derive(Write…)]` of `format` whole, as [`derive_read`].
+pub fn derive_write(input: TokenStream2, format: &Format) -> TokenStream2 {
+    crate::with_stand_in(input, |input| expand_write(input, format), |input| write_stand_in(input, format))
 }
 
 /// What both derives read off the type.
@@ -321,13 +357,14 @@ fn read_enum(krate: &TokenStream2, name: &Ident, vars: &[Var], deny_unknown: boo
 
 /// The `Read` derive of `format` for `input`, or the error it is refused with.
 pub fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
-    let (krate, read) = (&format.krate, format.read());
-    let parsed = match parse(input, format.read) {
+    let krate = &format.krate;
+    let parsed = match parse(input, &format.derive("Read")) {
         Ok(parsed) => parsed,
         Err(e) => return e.to_compile_error(),
     };
     let name = &parsed.input.ident;
     let life = trait_lifetime(&parsed.input.generics);
+    let read = format.read(&quote! { #life });
     let echoed = echoed_params(&parsed.input.generics);
     let (_, ty_generics, where_clause) = parsed.input.generics.split_for_impl();
     let body = match &parsed.model {
@@ -338,7 +375,7 @@ pub fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
     };
     quote! {
         const _: () = {
-            impl<#life #(, #echoed)*> #krate::#read<#life>
+            impl<#life #(, #echoed)*> #read
             for #name #ty_generics #where_clause {
                 fn read(
                     cur: &mut #krate::Reader<#life>,
@@ -355,14 +392,14 @@ pub fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
 /// Statements that write fields as a map, or under `array` an array.
 /// `access` is how a field is reached, a reference to it.
 fn write_record(format: &Format, fields: &[Field], array: bool, access: impl Fn(&Ident) -> TokenStream2) -> TokenStream2 {
-    let (krate, write) = (&format.krate, format.write());
+    let (krate, write) = (&format.krate, format.write_fn());
     let count = fields.len();
     let each = fields.iter().map(|f| {
         let (name, value) = (&f.name, access(&f.ident));
         let key = (!array).then(|| quote! { #krate::grammar::put::str(out, #name)?; });
         quote! {
             #key
-            #krate::#write::write(#value, out)?;
+            #write(#value, out)?;
         }
     });
     let open = if array { quote! { array } } else { quote! { map } };
@@ -373,7 +410,7 @@ fn write_record(format: &Format, fields: &[Field], array: bool, access: impl Fn(
 }
 
 fn write_enum(format: &Format, name: &Ident, vars: &[Var], array: bool) -> TokenStream2 {
-    let (krate, write) = (&format.krate, format.write());
+    let (krate, write) = (&format.krate, format.write_fn());
     let arms = vars.iter().map(|v| {
         let (vident, vname) = (&v.ident, &v.name);
         let named = quote! {
@@ -387,7 +424,7 @@ fn write_enum(format: &Format, name: &Ident, vars: &[Var], array: bool) -> Token
             VarKind::Newtype(_) => quote! {
                 #name::#vident(__0) => {
                     #named
-                    #krate::#write::write(__0, out)?;
+                    #write(__0, out)?;
                 }
             },
             VarKind::Tuple(tys) => {
@@ -397,7 +434,7 @@ fn write_enum(format: &Format, name: &Ident, vars: &[Var], array: bool) -> Token
                     #name::#vident(#(#binds),*) => {
                         #named
                         #krate::grammar::put::array(out, #count)?;
-                        #( #krate::#write::write(#binds, out)?; )*
+                        #( #write(#binds, out)?; )*
                     }
                 }
             }
@@ -422,8 +459,8 @@ fn write_enum(format: &Format, name: &Ident, vars: &[Var], array: bool) -> Token
 
 /// The `Write` derive of `format` for `input`.
 pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
-    let (krate, write, out) = (&format.krate, format.write(), &format.out);
-    let parsed = match parse(input, format.write) {
+    let (krate, write, out) = (&format.krate, format.write(), format.out());
+    let parsed = match parse(input, &format.derive("Write")) {
         Ok(parsed) => parsed,
         Err(e) => return e.to_compile_error(),
     };
@@ -435,7 +472,7 @@ pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
     };
     quote! {
         const _: () = {
-            impl #impl_generics #krate::#write for #name #ty_generics #where_clause {
+            impl #impl_generics #write for #name #ty_generics #where_clause {
                 fn write(
                     &self,
                     out: &mut #out,
@@ -451,11 +488,11 @@ pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
 /// What a refused `Read` derive still implements, by a body never
 /// reached: for [`crate::with_stand_in`].
 pub fn read_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
-    let (krate, read) = (&format.krate, format.read());
+    let (krate, read) = (&format.krate, format.read(&quote! { '__parso_i }));
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl<'__parso_i, #params> #krate::#read<'__parso_i> for #name #ty_generics #where_clause {
+        impl<'__parso_i, #params> #read for #name #ty_generics #where_clause {
             fn read(_: &mut #krate::Reader<'__parso_i>) -> ::core::result::Result<Self, #krate::Error> {
                 ::core::unimplemented!()
             }
@@ -465,11 +502,11 @@ pub fn read_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
 
 /// [`read_stand_in`] for the `Write` derive.
 pub fn write_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
-    let (krate, write, out) = (&format.krate, format.write(), &format.out);
+    let (krate, write, out) = (&format.krate, format.write(), format.out());
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics #krate::#write for #name #ty_generics #where_clause {
+        impl #impl_generics #write for #name #ty_generics #where_clause {
             fn write(&self, _: &mut #out) -> ::core::result::Result<(), #krate::Error> {
                 ::core::unimplemented!()
             }
@@ -487,12 +524,16 @@ mod tests {
 
     #[test]
     fn a_refused_derive_still_implements_its_trait() {
-        let format = Format { krate: quote! { ::parso_msgpack }, read: "ReadMsgpack", write: "WriteMsgpack", out: quote! { ::std::vec::Vec<u8> } };
+        let format = Format { krate: quote! { ::parso_msgpack }, name: "Msgpack" };
         let ty: DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
         let r = flat(read_stand_in(&ty, &format));
-        assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_msgpack :: ReadMsgpack < '__parso_i > for P < 'a , T > where T : Copy"), "{r}");
+        assert!(
+            r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_msgpack :: Read < '__parso_i , :: parso_msgpack :: Msgpack > for P < 'a , T > where T : Copy"),
+            "{r}"
+        );
         let w = flat(write_stand_in(&ty, &format));
-        assert!(w.contains("impl < 'a , T : Clone > :: parso_msgpack :: WriteMsgpack for P < 'a , T > where T : Copy"), "{w}");
+        assert!(w.contains("impl < 'a , T : Clone > :: parso_msgpack :: Write < :: parso_msgpack :: Msgpack > for P < 'a , T > where T : Copy"), "{w}");
+        assert!(w.contains("& mut < :: parso_msgpack :: Msgpack as :: parso_msgpack :: Format > :: Writer"), "{w}");
     }
 
 

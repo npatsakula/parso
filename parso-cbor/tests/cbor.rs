@@ -6,7 +6,7 @@
 use ciborium::value::Value as Theirs;
 use parso_cbor::grammar::cbor::token;
 use parso_cbor::grammar::{cbor, half, put};
-use parso_cbor::{read, write, ReadCbor, Reader, Tagged, Value, WriteCbor};
+use parso_cbor::{read, write, Cbor, Read, Reader, Tagged, Value, Write};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::borrow::Cow;
@@ -33,7 +33,7 @@ fn theirs_read<T: DeserializeOwned>(mut input: &[u8]) -> Option<T> {
 /// reader gives the value back from them.
 fn both_ways<T>(value: &T) -> Result<(), TestCaseError>
 where
-    T: WriteCbor + for<'i> ReadCbor<'i> + Serialize + DeserializeOwned + PartialEq + Debug,
+    T: Write<Cbor> + for<'i> Read<'i, Cbor> + Serialize + DeserializeOwned + PartialEq + Debug,
 {
     let ours = write(value).expect("writes");
     let theirs = theirs_written(value);
@@ -430,7 +430,7 @@ fn what_is_put_lexes_as_its_token() {
     }
 }
 
-fn refusal<'i, T: ReadCbor<'i> + Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Cbor> + Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
@@ -674,7 +674,7 @@ fn a_reader_is_driven_by_hand() {
         y: i32,
         tags: Vec<String>,
     }
-    impl<'i> ReadCbor<'i> for Point {
+    impl<'i> Read<'i, Cbor> for Point {
         fn read(cur: &mut Reader<'i>) -> parso_cbor::Result<Self> {
             let mut pairs = cur.begin_map()?;
             let (mut x, mut y, mut tags) = (None, None, Vec::new());

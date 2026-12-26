@@ -17,7 +17,6 @@
 //!
 //! usage: msgpackagree CORPORA_DIR
 use parso_msgpack::grammar::msgpack;
-use parso_msgpack::ReadMsgpack;
 use parso_plan_lab::docs::*;
 use parso_plan_lab::msgpack_of;
 use serde::Deserialize;
@@ -31,7 +30,7 @@ struct Tally {
 }
 
 fn check<T>(name: &str, bytes: &[u8], tally: &mut Tally, say: bool)
-where T: for<'i> ReadMsgpack<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_msgpack::Read<'i, parso_msgpack::Msgpack> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let grammar = msgpack::parse(bytes).is_ok();
     let syntax = {
         let mut rest = bytes;
@@ -75,7 +74,7 @@ where T: for<'i> ReadMsgpack<'i> + for<'de> Deserialize<'de> + PartialEq + std::
 }
 
 fn run<T>(name: &str, bytes: &[u8]) -> bool
-where T: for<'i> ReadMsgpack<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_msgpack::Read<'i, parso_msgpack::Msgpack> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let mut whole = Tally::default();
     check::<T>(name, bytes, &mut whole, true);
     let intact = whole.read == 1 && whole.wrong == 0 && whole.one_sided == 0;

@@ -25,7 +25,7 @@
 //! on the error path only (the hot path carries no path state).
 
 use crate::grammar::json_grammar::steps as st;
-use crate::{Error, ReadJson};
+use crate::{Error, Json, Read};
 use parso_core::lex::Spanned;
 use parso_core::read::{Batch, Lookahead};
 use parso_core::source::{Tok, TK_END};
@@ -529,7 +529,7 @@ impl<'i> Reader<'i> {
         }
     }
 
-    pub fn value<T: ReadJson<'i>>(&mut self) -> Result<T, Error> {
+    pub fn value<T: Read<'i, Json>>(&mut self) -> Result<T, Error> {
         T::read(self)
     }
 

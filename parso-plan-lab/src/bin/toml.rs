@@ -15,7 +15,6 @@
 //! usage: toml CORPORA_DIR [PASSES]
 use parso_plan_lab::docs::*;
 use parso_plan_lab::{counters, toml_of};
-use parso_toml::{ReadToml, WriteToml};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -44,7 +43,7 @@ fn row(doc: &str, stage: &str, size: usize, passes: usize, mut f: impl FnMut()) 
 
 fn rows<T>(name: &str, text: &str, passes: usize)
 where
-    T: for<'t> ReadToml<'t> + WriteToml + serde::Serialize + for<'de> serde::Deserialize<'de> + PartialEq + std::fmt::Debug,
+    T: for<'t> parso_toml::Read<'t, parso_toml::Toml> + parso_toml::Write<parso_toml::Toml> + serde::Serialize + for<'de> serde::Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
     let ours = parso_toml::read::<T>(text).unwrap_or_else(|e| panic!("{name} parso: {e}"));
     let theirs = toml::from_str::<T>(text).unwrap_or_else(|e| panic!("{name} toml: {e}"));

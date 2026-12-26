@@ -10,7 +10,7 @@ use std::time::Instant;
 /// A number's token taken as a reader of `f64` takes it, and a float made of where
 /// it stands, so what is stored is what an `f64` is and nothing is converted.
 struct Kept(#[allow(dead_code)] f64);
-impl<'i> ReadJson<'i> for Kept {
+impl<'i> parso_json::Read<'i, parso_json::Json> for Kept {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
         let t = cur.pull_value()?;
@@ -22,14 +22,14 @@ impl<'i> ReadJson<'i> for Kept {
 }
 /// The same with the conversion, through the trait and not the derive's own arm.
 struct Conv(#[allow(dead_code)] f64);
-impl<'i> ReadJson<'i> for Conv {
+impl<'i> parso_json::Read<'i, parso_json::Json> for Conv {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
-        f64::read(cur).map(Conv)
+        <f64 as parso_json::Read<'_, parso_json::Json>>::read(cur).map(Conv)
     }
 }
 struct Skipped;
-impl<'i> ReadJson<'i> for Skipped {
+impl<'i> parso_json::Read<'i, parso_json::Json> for Skipped {
     fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
         cur.skip_value()?;
         Ok(Skipped)

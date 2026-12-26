@@ -25,7 +25,7 @@ use std::borrow::Cow;
 use crate::number::{parse_f64, write_f64};
 use crate::string::{unescape, write_json_string};
 use crate::write::RECORD_HINT;
-use crate::{Error, ReadJson, Reader, WriteJson};
+use crate::{Error, Json, Read, Reader, Write};
 
 /// A number's token text, **validated by construction** — the enum's
 /// public surface cannot hold garbage. [`NumText::new`] runs the
@@ -135,7 +135,7 @@ macro_rules! step {
 /// follows it. It pulls a token and then asks what it is, as the cursor
 /// is made for; the one look ahead is for an array's first value, which
 /// another call reads.
-impl<'i> ReadJson<'i> for Value<'i> {
+impl<'i> Read<'i, Json> for Value<'i> {
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Value<'i>, Error> {
@@ -225,7 +225,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
     }
 }
 
-impl WriteJson for Value<'_> {
+impl Write<Json> for Value<'_> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         match self {
             Value::Null => crate::spell!(out, sp::Null),

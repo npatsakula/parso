@@ -1,9 +1,18 @@
-//! [`WriteJson`], [`write`], and the trait for the std types.
+//! [`write`], and [`Write`] in JSON for the std types: direct text
+//! emission, no serde dispatch and no tree (docs/writejson.md).
+//!
+//! **The reversibility contract** (the original's `print`):
+//! `read::<T>(write(v)) == v` for every `v: T` this tier reads. Its one
+//! forced consequence: `Option` *fields* in the derive write `None` as
+//! **absent** (read's `Option` fields refuse null, so writing `null`
+//! would break the law); `Option<T>` at *value* positions writes `null`,
+//! mirroring read.
 
 use crate::grammar::json_grammar::spelling as sp;
 use crate::number::{write_f64, write_i64, write_u64};
 use crate::string::write_json_string;
-use crate::Error;
+use crate::{Error, Json};
+use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
 
 /// Writes a token as the lexer spells it, one of `json_grammar::spelling`. A
@@ -29,25 +38,8 @@ macro_rules! spell {
 /// growth).
 pub const RECORD_HINT: usize = 96;
 
-/// The writer twin (docs/writejson.md): a type that writes itself to
-/// one value position by direct text emission — the derive lowers
-/// structs the same way [`ReadJson`]'s does, over the shared helpers
-/// (`write_u64`, `write_f64`, the derived escaper), no serde
-/// dispatch, no tree.
-///
-/// **The reversibility contract** (the original's `print`): the law
-/// is totality-plus-section — `read::<T>(write(v)) == v` for every
-/// `v: T` this tier reads. Its one forced consequence: `Option`
-/// *fields* in the derive write `None` as **absent** (read's Option
-/// fields are null-rejecting, so emitting `null` would break the
-/// section law); `Option<T>` at *value* positions writes `null`,
-/// mirroring read.
-pub trait WriteJson {
-    fn write(&self, out: &mut String) -> Result<(), Error>;
-}
-
 /// Writes one value to a fresh string (the `read` twin).
-pub fn write<T: WriteJson + ?Sized>(value: &T) -> Result<String, Error> {
+pub fn write<T: Write<Json> + ?Sized>(value: &T) -> Result<String, Error> {
     let mut out = String::new();
     value.write(&mut out)?;
     Ok(out)
@@ -55,7 +47,7 @@ pub fn write<T: WriteJson + ?Sized>(value: &T) -> Result<String, Error> {
 
 macro_rules! write_int {
     ($($t:ty => $w:ident),*) => {$(
-        impl WriteJson for $t {
+        impl Write<Json> for $t {
             #[inline]
             fn write(&self, out: &mut String) -> Result<(), Error> {
                 $w(out, *self as _);
@@ -69,20 +61,20 @@ write_int!(u8 => write_u64, u16 => write_u64, u32 => write_u64,
     i8 => write_i64, i16 => write_i64, i32 => write_i64,
     i64 => write_i64, isize => write_i64);
 
-impl WriteJson for f32 {
+impl Write<Json> for f32 {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_f64(out, *self as f64)
     }
 }
-impl WriteJson for f64 {
+impl Write<Json> for f64 {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_f64(out, *self)
     }
 }
 
-impl WriteJson for bool {
+impl Write<Json> for bool {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
         out.push_str(if *self { "true" } else { "false" });
@@ -90,35 +82,22 @@ impl WriteJson for bool {
     }
 }
 
-impl WriteJson for str {
+impl Write<Json> for str {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_json_string(self, out);
         Ok(())
     }
 }
-impl WriteJson for String {
+impl Write<Json> for String {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_json_string(self, out);
         Ok(())
-    }
-}
-impl<'a> WriteJson for std::borrow::Cow<'a, str> {
-    #[inline]
-    fn write(&self, out: &mut String) -> Result<(), Error> {
-        write_json_string(self, out);
-        Ok(())
-    }
-}
-impl<'a, T: WriteJson + ?Sized> WriteJson for &'a T {
-    #[inline]
-    fn write(&self, out: &mut String) -> Result<(), Error> {
-        (**self).write(out)
     }
 }
 
-impl<T: WriteJson> WriteJson for Option<T> {
+impl<T: Write<Json>> Write<Json> for Option<T> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         match self {
             // null at VALUE positions (mirrors read: None reads back
@@ -132,7 +111,7 @@ impl<T: WriteJson> WriteJson for Option<T> {
     }
 }
 
-fn write_map<'a, V: WriteJson + 'a>(
+fn write_map<'a, V: Write<Json> + 'a>(
     entries: impl Iterator<Item = (&'a String, &'a V)>,
     out: &mut String,
 ) -> Result<(), Error> {
@@ -149,20 +128,20 @@ fn write_map<'a, V: WriteJson + 'a>(
     Ok(())
 }
 
-impl<V: WriteJson> WriteJson for BTreeMap<String, V> {
+impl<V: Write<Json>> Write<Json> for BTreeMap<String, V> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_map(self.iter(), out)
     }
 }
 
 /// In the map's own iteration order, so not stable across runs.
-impl<V: WriteJson, H> WriteJson for HashMap<String, V, H> {
+impl<V: Write<Json>, H> Write<Json> for HashMap<String, V, H> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         write_map(self.iter(), out)
     }
 }
 
-impl<T: WriteJson> WriteJson for Vec<T> {
+impl<T: Write<Json>> Write<Json> for Vec<T> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         out.reserve(self.len().saturating_mul(RECORD_HINT));
         crate::spell!(out, sp::LBracket);
@@ -179,7 +158,7 @@ impl<T: WriteJson> WriteJson for Vec<T> {
     }
 }
 
-impl WriteJson for () {
+impl Write<Json> for () {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         crate::spell!(out, sp::LBracket); crate::spell!(out, sp::RBracket);
         Ok(())
@@ -188,13 +167,13 @@ impl WriteJson for () {
 
 macro_rules! tuple_json {
     ($T0:ident 0 $(, $T:ident $i:tt)*) => {
-    impl<$T0: WriteJson $(, $T: WriteJson)*> WriteJson for ($T0, $($T,)*) {
+    impl<$T0: Write<Json> $(, $T: Write<Json>)*> Write<Json> for ($T0, $($T,)*) {
         fn write(&self, out: &mut String) -> Result<(), Error> {
             crate::spell!(out, sp::LBracket);
-            WriteJson::write(&self.0, out)?;
+            Write::<Json>::write(&self.0, out)?;
             $(
                 crate::spell!(out, sp::Comma);
-                WriteJson::write(&self.$i, out)?;
+                Write::<Json>::write(&self.$i, out)?;
             )*
             crate::spell!(out, sp::RBracket);
             Ok(())
@@ -210,10 +189,3 @@ tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7);
-
-impl<T: WriteJson + ?Sized> WriteJson for Box<T> {
-    #[inline]
-    fn write(&self, out: &mut String) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}

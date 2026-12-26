@@ -1,21 +1,16 @@
-//! [`ReadBson`], [`read`], and the trait for the std types.
+//! [`read`], and `Read<'_, Bson>` for the std types.
 
 use crate::grammar::bson::grammar::Prod;
 use crate::grammar::{fixed, string};
 use crate::reader::{Reader, Token};
-use crate::Error;
+use crate::{Bson, Error};
+use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-/// A type that reads itself from one value. `'i` is the input's
-/// lifetime: a `&'i str` field borrows from it.
-pub trait ReadBson<'i>: Sized {
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error>;
-}
-
 /// Reads one document as `T` and requires the input to end there.
-pub fn read<'i, T: ReadBson<'i>>(input: &'i [u8]) -> Result<T, Error> {
+pub fn read<'i, T: Read<'i, Bson>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
     let value = cur.value::<T>()?;
     // Whatever is after it, a document or less than one.
@@ -33,7 +28,7 @@ pub fn read<'i, T: ReadBson<'i>>(input: &'i [u8]) -> Result<T, Error> {
 /// that are there. What a stream of values is read by: keep the bytes,
 /// ask again when there are more, drop the ones a value took
 /// (`parso_stream::Buffered`).
-pub fn read_prefix<'i, T: ReadBson<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
+pub fn read_prefix<'i, T: Read<'i, Bson>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
     let mut cur = Reader::new(input);
     match cur.value::<T>() {
         Ok(value) => Ok(Some((value, cur.pos()))),
@@ -64,7 +59,7 @@ pub(crate) fn text<'i>(cur: &Reader<'i>, token: Token) -> Result<&'i str, Error>
 
 macro_rules! integers {
     ($($t:ty),*) => {$(
-        impl<'i> ReadBson<'i> for $t {
+        impl<'i> Read<'i, Bson> for $t {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_element("an integer")?;
@@ -82,7 +77,7 @@ macro_rules! integers {
 integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
 /// A float, or an integer as the float nearest it.
-impl<'i> ReadBson<'i> for f64 {
+impl<'i> Read<'i, Bson> for f64 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.next_element("a number")?;
@@ -96,14 +91,14 @@ impl<'i> ReadBson<'i> for f64 {
     }
 }
 
-impl<'i> ReadBson<'i> for f32 {
+impl<'i> Read<'i, Bson> for f32 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         f64::read(cur).map(|value| value as f32)
     }
 }
 
-impl<'i> ReadBson<'i> for bool {
+impl<'i> Read<'i, Bson> for bool {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_element("a boolean")? {
@@ -113,7 +108,7 @@ impl<'i> ReadBson<'i> for bool {
     }
 }
 
-impl<'i> ReadBson<'i> for () {
+impl<'i> Read<'i, Bson> for () {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_element("null")? {
             (Prod::null, _) => Ok(()),
@@ -122,7 +117,7 @@ impl<'i> ReadBson<'i> for () {
     }
 }
 
-impl<'i> ReadBson<'i> for &'i str {
+impl<'i> Read<'i, Bson> for &'i str {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_element("a string")? {
@@ -132,28 +127,22 @@ impl<'i> ReadBson<'i> for &'i str {
     }
 }
 
-impl<'i> ReadBson<'i> for String {
+impl<'i> Read<'i, Bson> for String {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <&str>::read(cur).map(str::to_owned)
     }
 }
 
-impl<'i> ReadBson<'i> for Cow<'i, str> {
+impl<'i> Read<'i, Bson> for Cow<'i, str> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <&str>::read(cur).map(Cow::Borrowed)
     }
 }
 
-impl<'i, T: ReadBson<'i>> ReadBson<'i> for Box<T> {
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        T::read(cur).map(Box::new)
-    }
-}
-
 /// Null is `None`.
-impl<'i, T: ReadBson<'i>> ReadBson<'i> for Option<T> {
+impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Option<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.peek_element() == Some(Prod::null) {
@@ -164,7 +153,7 @@ impl<'i, T: ReadBson<'i>> ReadBson<'i> for Option<T> {
     }
 }
 
-impl<'i, T: ReadBson<'i>> ReadBson<'i> for Vec<T> {
+impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Vec<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_array()?;
@@ -177,7 +166,7 @@ impl<'i, T: ReadBson<'i>> ReadBson<'i> for Vec<T> {
 }
 
 /// A document, its names the keys.
-impl<'i, K: From<&'i str> + Ord, V: ReadBson<'i>> ReadBson<'i> for BTreeMap<K, V> {
+impl<'i, K: From<&'i str> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<K, V> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_document()?;
         let mut out = BTreeMap::new();
@@ -189,7 +178,7 @@ impl<'i, K: From<&'i str> + Ord, V: ReadBson<'i>> ReadBson<'i> for BTreeMap<K, V
     }
 }
 
-impl<'i, K: From<&'i str> + Eq + Hash, V: ReadBson<'i>, S: BuildHasher + Default> ReadBson<'i> for HashMap<K, V, S> {
+impl<'i, K: From<&'i str> + Eq + Hash, V: Read<'i, Bson>, S: BuildHasher + Default> Read<'i, Bson> for HashMap<K, V, S> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_document()?;
         let mut out = HashMap::default();
@@ -203,7 +192,7 @@ impl<'i, K: From<&'i str> + Eq + Hash, V: ReadBson<'i>, S: BuildHasher + Default
 
 macro_rules! tuples {
     ($(($len:literal; $($name:ident),+))*) => {$(
-        impl<'i, $($name: ReadBson<'i>),+> ReadBson<'i> for ($($name,)+) {
+        impl<'i, $($name: Read<'i, Bson>),+> Read<'i, Bson> for ($($name,)+) {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 cur.begin_array_of($len)?;
                 let read = ($($name::read(cur)?,)+);

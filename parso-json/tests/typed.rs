@@ -80,7 +80,7 @@ fn traps_are_rejected_with_reasons() {
         Num(f64),
         Nul,
     }
-    impl<'i> ReadJson<'i> for Node {
+    impl<'i> parso_json::Read<'i, Json> for Node {
         fn read(
             cur: &mut parso_json::Reader<'i>,
         ) -> Result<Node, parso_json::Error> {
@@ -1285,7 +1285,7 @@ fn readers_say_what_the_grammar_expected() {
         tags: Vec<u8>,
         pair: (u8, u8),
     }
-    fn msg<T: for<'i> ReadJson<'i> + std::fmt::Debug>(doc: &str) -> String {
+    fn msg<T: for<'i> parso_json::Read<'i, Json> + std::fmt::Debug>(doc: &str) -> String {
         read::<T>(doc).unwrap_err().to_string()
     }
     for (doc, want) in [
@@ -1334,7 +1334,7 @@ fn readers_say_what_the_grammar_expected() {
 #[test]
 fn a_generic_struct_derives_its_writer() {
     #[derive(parso_json::WriteJson)]
-    struct Wrapped<T: parso_json::WriteJson, const N: usize> {
+    struct Wrapped<T: parso_json::Write<Json>, const N: usize> {
         inner: T,
         many: Vec<T>,
     }

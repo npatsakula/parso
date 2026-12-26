@@ -2,7 +2,7 @@
 //! a map of its fields by name, as `serde` has it, an enum a variant's
 //! name and what it holds, and each crate reads what the other wrote.
 
-use parso_cbor::{read, write, ReadCbor, WriteCbor};
+use parso_cbor::{read, write, Cbor, Read, ReadCbor, Write, WriteCbor};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -176,7 +176,7 @@ proptest! {
     }
 }
 
-fn refusal<'i, T: ReadCbor<'i> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Cbor> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
@@ -315,7 +315,7 @@ fn variants_by_their_names() {
 #[test]
 fn a_generic_type_derives() {
     #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
-    struct Page<'a, T: WriteCbor + ReadCbor<'a>> {
+    struct Page<'a, T: Write<Cbor> + Read<'a, Cbor>> {
         title: &'a str,
         items: Vec<T>,
     }

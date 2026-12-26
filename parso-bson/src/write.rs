@@ -1,28 +1,20 @@
-//! [`WriteBson`], [`write`], the [`Writer`], and the trait for the std types.
+//! [`write`], the [`Writer`], and `Write<Bson>` for the std types.
 
 use crate::grammar::put;
-use crate::Error;
-use std::borrow::Cow;
+use crate::{Bson, Error};
+use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
-
-/// A type that writes itself as one value. A document is the only
-/// value that stands by itself: a struct or a map.
-///
-/// The law: `read::<T>(&write(&v)?)? == v`.
-pub trait WriteBson {
-    fn write(&self, out: &mut Writer) -> Result<(), Error>;
-}
 
 /// Writes one document. The failures are a value that is no document
 /// at the top, a name that is no string or holds a zero byte, an
 /// integer past 64 bits with a sign, and a length past 31 bits.
-pub fn write<T: WriteBson + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
+pub fn write<T: Write<Bson> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     let mut out = Writer::new();
     value.write(&mut out)?;
     out.finish()
 }
 
-/// What a [`WriteBson`] writes into: the bytes so far, and for each
+/// What a [`Write<Bson>`](crate::Write) writes into: the bytes so far, and for each
 /// document and array still open where its length is to be written.
 ///
 /// A value in a document comes after its name and one in an array
@@ -168,7 +160,7 @@ impl Writer {
 
 macro_rules! narrow {
     ($($t:ty),*) => {$(
-        impl WriteBson for $t {
+        impl Write<Bson> for $t {
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 put::int32(out, i32::from(*self))
             }
@@ -179,7 +171,7 @@ narrow!(i8, i16, i32, u8, u16);
 
 macro_rules! wide {
     ($($t:ty),*) => {$(
-        impl WriteBson for $t {
+        impl Write<Bson> for $t {
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 match i64::try_from(*self) {
                     Ok(n) => put::int64(out, n),
@@ -193,62 +185,44 @@ macro_rules! wide {
 }
 wide!(i64, isize, u32, u64, usize, i128, u128);
 
-impl WriteBson for f32 {
+impl Write<Bson> for f32 {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::double(out, f64::from(*self))
     }
 }
 
-impl WriteBson for f64 {
+impl Write<Bson> for f64 {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::double(out, *self)
     }
 }
 
-impl WriteBson for bool {
+impl Write<Bson> for bool {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::bool(out, *self)
     }
 }
 
-impl WriteBson for () {
+impl Write<Bson> for () {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::null(out)
     }
 }
 
-impl WriteBson for str {
+impl Write<Bson> for str {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::str(out, self)
     }
 }
 
-impl WriteBson for String {
+impl Write<Bson> for String {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::str(out, self)
-    }
-}
-
-impl<T: WriteBson + ?Sized> WriteBson for &T {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteBson + ?Sized> WriteBson for Box<T> {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteBson + ToOwned + ?Sized> WriteBson for Cow<'_, T> {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
     }
 }
 
 /// `None` is null.
-impl<T: WriteBson> WriteBson for Option<T> {
+impl<T: Write<Bson>> Write<Bson> for Option<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Some(value) => value.write(out),
@@ -257,20 +231,20 @@ impl<T: WriteBson> WriteBson for Option<T> {
     }
 }
 
-impl<T: WriteBson> WriteBson for [T] {
+impl<T: Write<Bson>> Write<Bson> for [T] {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::array(out, self.len())?;
         self.iter().try_for_each(|item| item.write(out))
     }
 }
 
-impl<T: WriteBson> WriteBson for Vec<T> {
+impl<T: Write<Bson>> Write<Bson> for Vec<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         self[..].write(out)
     }
 }
 
-impl<K: WriteBson, V: WriteBson> WriteBson for BTreeMap<K, V> {
+impl<K: Write<Bson>, V: Write<Bson>> Write<Bson> for BTreeMap<K, V> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -280,7 +254,7 @@ impl<K: WriteBson, V: WriteBson> WriteBson for BTreeMap<K, V> {
     }
 }
 
-impl<K: WriteBson, V: WriteBson, S> WriteBson for HashMap<K, V, S> {
+impl<K: Write<Bson>, V: Write<Bson>, S> Write<Bson> for HashMap<K, V, S> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -292,7 +266,7 @@ impl<K: WriteBson, V: WriteBson, S> WriteBson for HashMap<K, V, S> {
 
 macro_rules! tuples {
     ($(($len:literal; $($name:ident $index:tt),+))*) => {$(
-        impl<$($name: WriteBson),+> WriteBson for ($($name,)+) {
+        impl<$($name: Write<Bson>),+> Write<Bson> for ($($name,)+) {
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 put::array(out, $len)?;
                 $( self.$index.write(out)?; )+

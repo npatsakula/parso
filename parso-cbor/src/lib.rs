@@ -1,7 +1,7 @@
 //! CBOR on parso.
 //!
 //! [`read`] and [`write`] go between bytes and the types that implement
-//! [`ReadCbor`] and [`WriteCbor`]: numbers, strings, `Option`, `Vec`,
+//! [`Read`] and [`Write`] for [`Cbor`]: numbers, strings, `Option`, `Vec`,
 //! maps, tuples, and [`Value`] for a document of no particular type.
 //!
 //! ```
@@ -83,7 +83,7 @@
 //!
 //! * [`Value`] borrows its strings and bytes from the input where they
 //!   stand whole in it.
-//! * [`Reader`] is the cursor a [`ReadCbor`] written by hand reads from.
+//! * [`Reader`] is the cursor a [`Read<'_, Cbor>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is CBOR's definition, the tokens and the rules in one
 //!   macro call. A length or a count in the input is followed by the
 //!   lexer made from it, and every reader here goes by its kinds, so
@@ -98,10 +98,25 @@
 
 pub use error::{Error, Result};
 pub use parso_cbor_derive::{ReadCbor, WriteCbor};
-pub use read::{read, read_prefix, ReadCbor};
+pub use parso_core::format::{Format, Read, Write};
+pub use read::{read, read_prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Tagged, Value};
-pub use write::{write, WriteCbor};
+pub use write::write;
+
+/// CBOR as a [`Format`]: a value is read from a [`Reader`] and written
+/// into bytes. A type is read by [`Read<'_, Cbor>`] and written by
+/// [`Write<Cbor>`], which `#[derive(ReadCbor)]` and
+/// `#[derive(WriteCbor)]` write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cbor;
+
+impl Format for Cbor {
+    type Reader<'i> = Reader<'i>;
+    type Writer = Vec<u8>;
+    type Error = Error;
+    type WriteError = Error;
+}
 
 mod error;
 pub mod grammar;

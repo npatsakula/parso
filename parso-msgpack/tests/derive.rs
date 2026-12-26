@@ -2,7 +2,7 @@
 //! a map is `to_vec_named`'s bytes, under `#[array]` it is `to_vec`'s,
 //! and each crate reads what the other wrote.
 
-use parso_msgpack::{read, write, ReadMsgpack, WriteMsgpack};
+use parso_msgpack::{read, write, Msgpack, Read, ReadMsgpack, Write, WriteMsgpack};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -152,7 +152,7 @@ proptest! {
     }
 }
 
-fn refusal<'i, T: ReadMsgpack<'i> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Msgpack> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
@@ -267,7 +267,7 @@ fn variants_by_their_names() {
 #[test]
 fn a_generic_type_derives() {
     #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
-    struct Page<'a, T: WriteMsgpack + ReadMsgpack<'a>> {
+    struct Page<'a, T: Write<Msgpack> + Read<'a, Msgpack>> {
         title: &'a str,
         items: Vec<T>,
     }

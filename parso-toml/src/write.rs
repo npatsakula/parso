@@ -1,4 +1,4 @@
-//! [`WriteToml`], [`write`], [`Writer`], and the trait for the std types.
+//! [`write`], [`Writer`], and `Write<Toml>` for the std types.
 //!
 //! A table's plain values are written before the tables in it, which
 //! are written under headers of their own, so nothing is written until
@@ -6,22 +6,17 @@
 //! writer of bytes would, and the document is written from what it
 //! holds.
 
-use crate::{Datetime, Error};
-use std::borrow::Cow;
+use crate::{Datetime, Error, Toml};
+use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-
-/// A type that writes itself as one value.
-pub trait WriteToml {
-    fn write(&self, out: &mut Writer) -> Result<(), Error>;
-}
 
 /// Writes a document, which is a table: a struct, a map, a
 /// [`Value::Table`](crate::Value).
 ///
 /// What is written reads back as it was, by [`read`](crate::read) and
 /// by any reader of the format.
-pub fn write<T: WriteToml + ?Sized>(value: &T) -> Result<String, Error> {
+pub fn write<T: Write<Toml> + ?Sized>(value: &T) -> Result<String, Error> {
     let mut out = Writer::default();
     value.write(&mut out)?;
     match out.done {
@@ -300,7 +295,7 @@ fn table(out: &mut String, path: &mut String, text: &str, pairs: &[(Text, Made)]
 
 macro_rules! integers {
     ($($t:ty),*) => {$(
-        impl WriteToml for $t {
+        impl Write<Toml> for $t {
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 match i64::try_from(*self) {
                     Ok(n) => out.integer(n),
@@ -312,62 +307,44 @@ macro_rules! integers {
 }
 integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
-impl WriteToml for f64 {
+impl Write<Toml> for f64 {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.float(*self)
     }
 }
 
-impl WriteToml for f32 {
+impl Write<Toml> for f32 {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.float(f64::from(*self))
     }
 }
 
-impl WriteToml for bool {
+impl Write<Toml> for bool {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.boolean(*self)
     }
 }
 
-impl WriteToml for Datetime {
+impl Write<Toml> for Datetime {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.datetime(self)
     }
 }
 
-impl WriteToml for str {
+impl Write<Toml> for str {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.string(self)
     }
 }
 
-impl WriteToml for String {
+impl Write<Toml> for String {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.string(self)
-    }
-}
-
-impl<T: WriteToml + ToOwned + ?Sized> WriteToml for Cow<'_, T> {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteToml + ?Sized> WriteToml for &T {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteToml + ?Sized> WriteToml for Box<T> {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
     }
 }
 
 /// `None` is a key not written; an array can't hold one.
-impl<T: WriteToml> WriteToml for Option<T> {
+impl<T: Write<Toml>> Write<Toml> for Option<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Some(value) => value.write(out),
@@ -376,20 +353,20 @@ impl<T: WriteToml> WriteToml for Option<T> {
     }
 }
 
-impl<T: WriteToml> WriteToml for [T] {
+impl<T: Write<Toml>> Write<Toml> for [T] {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.array(self.len())?;
         self.iter().try_for_each(|item| item.write(out))
     }
 }
 
-impl<T: WriteToml> WriteToml for Vec<T> {
+impl<T: Write<Toml>> Write<Toml> for Vec<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         self.as_slice().write(out)
     }
 }
 
-impl<K: AsRef<str>, V: WriteToml> WriteToml for BTreeMap<K, V> {
+impl<K: AsRef<str>, V: Write<Toml>> Write<Toml> for BTreeMap<K, V> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.table(self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -399,7 +376,7 @@ impl<K: AsRef<str>, V: WriteToml> WriteToml for BTreeMap<K, V> {
     }
 }
 
-impl<K: AsRef<str>, V: WriteToml, S> WriteToml for HashMap<K, V, S> {
+impl<K: AsRef<str>, V: Write<Toml>, S> Write<Toml> for HashMap<K, V, S> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.table(self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -412,7 +389,7 @@ impl<K: AsRef<str>, V: WriteToml, S> WriteToml for HashMap<K, V, S> {
 /// A tuple as an array of as many items.
 macro_rules! tuples {
     ($(($len:literal: $($t:ident $i:tt),+))*) => {$(
-        impl<$($t: WriteToml),+> WriteToml for ($($t,)+) {
+        impl<$($t: Write<Toml>),+> Write<Toml> for ($($t,)+) {
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 out.array($len)?;
                 $( self.$i.write(out)?; )+

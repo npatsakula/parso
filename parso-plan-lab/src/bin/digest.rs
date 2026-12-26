@@ -14,7 +14,7 @@ fn digest(v: &impl Debug) -> u64 {
 /// The typed read of a document that has a struct: the value, or the error with its
 /// offset and path, so two builds can be held to the same messages.
 fn typed(name: &str, text: &str) -> Option<(bool, u64)> {
-    fn one<T: for<'i> parso_json::ReadJson<'i> + Debug>(text: &str) -> Option<(bool, u64)> {
+    fn one<T: for<'i> parso_json::Read<'i, parso_json::Json> + Debug>(text: &str) -> Option<(bool, u64)> {
         let r = parso_json::read::<T>(text).map_err(|e| e.to_string());
         Some((r.is_ok(), digest(&r)))
     }

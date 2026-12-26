@@ -1,4 +1,4 @@
-//! [`Reader`]: the cursor a [`crate::ReadBson`] reads from.
+//! [`Reader`]: the cursor a [`Read<'_, Bson>`](crate::Read) reads from.
 //!
 //! The cursor is the one `parser!` makes of the grammar: a token lexed
 //! ahead, `next_element` and `peek_element` by the grammar's choice of
@@ -41,7 +41,7 @@ pub struct Items(bool);
 impl<'i> Reader<'i> {
     /// Reads one value of `T`.
     #[inline]
-    pub fn value<T: crate::ReadBson<'i>>(&mut self) -> Result<T, Error> {
+    pub fn value<T: crate::Read<'i, crate::Bson>>(&mut self) -> Result<T, Error> {
         T::read(self)
     }
 

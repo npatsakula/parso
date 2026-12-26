@@ -1,7 +1,7 @@
 //! A JSON value in a line of other things: a field of a record that
 //! ends itself, since JSON says where a value of it ends.
 
-use crate::{read, ReadJson, WriteJson};
+use crate::{read, Json, Read, Write};
 use parso_core::lex::ByteSet;
 use parso_record::{refused, Print, Scan};
 use parso_core::syntax::SyntaxError;
@@ -86,7 +86,7 @@ fn extent(input: &[u8], from: usize) -> Option<usize> {
     }
 }
 
-impl<'i, T: ReadJson<'i>> Scan<'i> for Inline<T> {
+impl<'i, T: Read<'i, Json>> Scan<'i> for Inline<T> {
     const FIRST: ByteSet = SCALAR.union(ByteSet::single(b'{')).union(ByteSet::single(b'[')).union(ByteSet::single(b'"'));
     /// A number or a word could be longer; an object, an array and a
     /// string could not, but which of them a `T` is is not known here.
@@ -113,7 +113,7 @@ impl<'i, T: ReadJson<'i>> Scan<'i> for Inline<T> {
 }
 
 /// Written as JSON writes it, with no space in it.
-impl<T: WriteJson> Print for Inline<T> {
+impl<T: Write<Json>> Print for Inline<T> {
     /// Panics where `T`'s own `write` refuses the value, a record's
     /// writer having no error to give.
     fn print(&self, out: &mut Vec<u8>) {

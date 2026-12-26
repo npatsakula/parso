@@ -1,20 +1,15 @@
-//! [`ReadMsgpack`], [`read`], and the trait for the std types.
+//! [`read`], and `Read<'_, Msgpack>` for the std types.
 
 use crate::grammar::msgpack::grammar::Prod;
 use crate::reader::{Reader, Token};
-use crate::Error;
+use crate::{Error, Msgpack};
+use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-/// A type that reads itself from one value. `'i` is the input's
-/// lifetime: a `&'i str` or `&'i [u8]` field borrows from it.
-pub trait ReadMsgpack<'i>: Sized {
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error>;
-}
-
 /// Reads one value of `T` and requires the input to end there.
-pub fn read<'i, T: ReadMsgpack<'i>>(input: &'i [u8]) -> Result<T, Error> {
+pub fn read<'i, T: Read<'i, Msgpack>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
     let value = cur.value::<T>()?;
     if !cur.is_done()? {
@@ -30,7 +25,7 @@ pub fn read<'i, T: ReadMsgpack<'i>>(input: &'i [u8]) -> Result<T, Error> {
 /// that are there. What a stream of values is read by: keep the bytes,
 /// ask again when there are more, drop the ones a value took
 /// (`parso_stream::Buffered`).
-pub fn read_prefix<'i, T: ReadMsgpack<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
+pub fn read_prefix<'i, T: Read<'i, Msgpack>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
     let mut cur = Reader::new(input);
     match cur.value::<T>() {
         Ok(value) => Ok(Some((value, cur.pos()))),
@@ -106,7 +101,7 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
 
 macro_rules! integers {
     ($($t:ty),*) => {$(
-        impl<'i> ReadMsgpack<'i> for $t {
+        impl<'i> Read<'i, Msgpack> for $t {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_value("an integer")?;
@@ -128,7 +123,7 @@ macro_rules! integers {
 integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 /// A float, or an integer as the float nearest it.
-impl<'i> ReadMsgpack<'i> for f64 {
+impl<'i> Read<'i, Msgpack> for f64 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.next_value("a number")?;
@@ -148,14 +143,14 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
     }
 }
 
-impl<'i> ReadMsgpack<'i> for f32 {
+impl<'i> Read<'i, Msgpack> for f32 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         f64::read(cur).map(|f| f as f32)
     }
 }
 
-impl<'i> ReadMsgpack<'i> for bool {
+impl<'i> Read<'i, Msgpack> for bool {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("a boolean")? {
@@ -167,7 +162,7 @@ impl<'i> ReadMsgpack<'i> for bool {
 }
 
 /// Nil.
-impl<'i> ReadMsgpack<'i> for () {
+impl<'i> Read<'i, Msgpack> for () {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("nil")? {
@@ -179,7 +174,7 @@ impl<'i> ReadMsgpack<'i> for () {
 
 /// A string's text, borrowed. MessagePack does not hold a string to
 /// UTF-8; a Rust `str` is, so one that is not is refused here.
-impl<'i> ReadMsgpack<'i> for &'i str {
+impl<'i> Read<'i, Msgpack> for &'i str {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("a string")? {
@@ -190,14 +185,14 @@ impl<'i> ReadMsgpack<'i> for &'i str {
     }
 }
 
-impl<'i> ReadMsgpack<'i> for String {
+impl<'i> Read<'i, Msgpack> for String {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <&str>::read(cur).map(str::to_owned)
     }
 }
 
-impl<'i> ReadMsgpack<'i> for Cow<'i, str> {
+impl<'i> Read<'i, Msgpack> for Cow<'i, str> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <&str>::read(cur).map(Cow::Borrowed)
@@ -206,7 +201,7 @@ impl<'i> ReadMsgpack<'i> for Cow<'i, str> {
 
 /// A `bin` token's bytes, borrowed. A `Vec<u8>` is an array of
 /// integers, as every `Vec` is an array.
-impl<'i> ReadMsgpack<'i> for &'i [u8] {
+impl<'i> Read<'i, Msgpack> for &'i [u8] {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("bytes")? {
@@ -217,7 +212,7 @@ impl<'i> ReadMsgpack<'i> for &'i [u8] {
 }
 
 /// Nil is `None`; anything else is `T`.
-impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Option<T> {
+impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Option<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.peek_value() == Some(Prod::nil) {
@@ -228,14 +223,7 @@ impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Option<T> {
     }
 }
 
-impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Box<T> {
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        T::read(cur).map(Box::new)
-    }
-}
-
-impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Vec<T> {
+impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Vec<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_array()?;
@@ -248,7 +236,7 @@ impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Vec<T> {
 }
 
 /// A later pair of the same key replaces an earlier one.
-impl<'i, K: ReadMsgpack<'i> + Ord, V: ReadMsgpack<'i>> ReadMsgpack<'i> for BTreeMap<K, V> {
+impl<'i, K: Read<'i, Msgpack> + Ord, V: Read<'i, Msgpack>> Read<'i, Msgpack> for BTreeMap<K, V> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut out = BTreeMap::new();
@@ -260,10 +248,10 @@ impl<'i, K: ReadMsgpack<'i> + Ord, V: ReadMsgpack<'i>> ReadMsgpack<'i> for BTree
     }
 }
 
-impl<'i, K, V, S> ReadMsgpack<'i> for HashMap<K, V, S>
+impl<'i, K, V, S> Read<'i, Msgpack> for HashMap<K, V, S>
 where
-    K: ReadMsgpack<'i> + Eq + Hash,
-    V: ReadMsgpack<'i>,
+    K: Read<'i, Msgpack> + Eq + Hash,
+    V: Read<'i, Msgpack>,
     S: BuildHasher + Default,
 {
     #[inline]
@@ -282,7 +270,7 @@ where
 macro_rules! tuples {
     (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
     ($(($($t:ident),+))*) => {$(
-        impl<'i, $($t: ReadMsgpack<'i>),+> ReadMsgpack<'i> for ($($t,)+) {
+        impl<'i, $($t: Read<'i, Msgpack>),+> Read<'i, Msgpack> for ($($t,)+) {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 cur.begin_array_of(tuples!(@len $($t)+))?;

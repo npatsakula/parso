@@ -3,7 +3,7 @@
 //! enum a variant's name and what it holds, and each crate reads what
 //! the other wrote.
 
-use parso_bson::{read, write, ReadBson, Value, WriteBson};
+use parso_bson::{read, write, Bson, Read, ReadBson, Value, Write, WriteBson};
 use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -105,7 +105,7 @@ proptest! {
     }
 }
 
-fn refusal<'i, T: ReadBson<'i> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Bson> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
@@ -295,7 +295,7 @@ fn variants_by_their_names() {
 #[test]
 fn a_generic_type_derives() {
     #[derive(Debug, PartialEq, ReadBson, WriteBson)]
-    struct Page<'a, T: WriteBson + ReadBson<'a>> {
+    struct Page<'a, T: Write<Bson> + Read<'a, Bson>> {
         title: &'a str,
         items: Vec<T>,
     }

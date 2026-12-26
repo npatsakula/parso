@@ -1,7 +1,7 @@
 //! MessagePack on parso.
 //!
 //! [`read`] and [`write`] go between bytes and the types that implement
-//! [`ReadMsgpack`] and [`WriteMsgpack`]: numbers, strings, `Option`,
+//! [`Read`] and [`Write`] for [`Msgpack`]: numbers, strings, `Option`,
 //! `Vec`, maps, tuples, and [`Value`] for a document of no particular
 //! type.
 //!
@@ -57,7 +57,7 @@
 //! What else is here:
 //!
 //! * [`Value`] borrows its strings and bytes from the input.
-//! * [`Reader`] is the cursor a [`ReadMsgpack`] written by hand reads from.
+//! * [`Reader`] is the cursor a [`Read<'_, Msgpack>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is MessagePack's definition, the tokens and the rules
 //!   in one macro call. A length or a count in the input is followed by
 //!   the lexer made from it, and every reader here goes by its kinds, so
@@ -66,11 +66,26 @@
 #![forbid(unsafe_code)]
 
 pub use error::{Error, Result};
-pub use read::{read, read_prefix, ReadMsgpack};
+pub use parso_core::format::{Format, Read, Write};
 pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
+pub use read::{read, read_prefix};
 pub use reader::{Reader, Record, Token};
 pub use value::Value;
-pub use write::{write, WriteMsgpack};
+pub use write::write;
+
+/// MessagePack as a [`Format`]: a value is read from a [`Reader`] and
+/// written into bytes. A type is read by [`Read<'_, Msgpack>`] and
+/// written by [`Write<Msgpack>`], which `#[derive(ReadMsgpack)]` and
+/// `#[derive(WriteMsgpack)]` write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Msgpack;
+
+impl Format for Msgpack {
+    type Reader<'i> = Reader<'i>;
+    type Writer = Vec<u8>;
+    type Error = Error;
+    type WriteError = Error;
+}
 
 mod error;
 pub mod grammar;

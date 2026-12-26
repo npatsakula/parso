@@ -13,28 +13,28 @@ use serde::{Deserialize, Serialize};
 
 /// Every value skipped: the reader's cost with nothing built.
 pub struct Skipped;
-impl<'i> ReadJson<'i> for Skipped {
+impl<'i> parso_json::Read<'i, parso_json::Json> for Skipped {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.skip_value()?;
         Ok(Skipped)
     }
 }
 
-impl<'i> ReadCbor<'i> for Skipped {
+impl<'i> parso_cbor::Read<'i, parso_cbor::Cbor> for Skipped {
     fn read(cur: &mut parso_cbor::Reader<'i>) -> Result<Self, parso_cbor::Error> {
         cur.skip_value()?;
         Ok(Skipped)
     }
 }
 
-impl<'i> ReadBson<'i> for Skipped {
+impl<'i> parso_bson::Read<'i, parso_bson::Bson> for Skipped {
     fn read(cur: &mut parso_bson::Reader<'i>) -> Result<Self, parso_bson::Error> {
         cur.skip_value()?;
         Ok(Skipped)
     }
 }
 
-impl<'i> ReadMsgpack<'i> for Skipped {
+impl<'i> parso_msgpack::Read<'i, parso_msgpack::Msgpack> for Skipped {
     fn read(cur: &mut parso_msgpack::Reader<'i>) -> Result<Self, parso_msgpack::Error> {
         cur.skip_value()?;
         Ok(Skipped)

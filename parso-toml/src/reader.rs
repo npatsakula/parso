@@ -1,4 +1,4 @@
-//! [`Reader`]: a cursor over a document, by which a [`ReadToml`] reads
+//! [`Reader`]: a cursor over a document, by which a [`Read<'_, Toml>`](crate::Read) reads
 //! itself.
 //!
 //! A document is put together before anything is read from it, its
@@ -7,7 +7,7 @@
 //! keys in turn, each before its value.
 
 use crate::document::{Node, Table, What};
-use crate::{Error, ReadToml};
+use crate::{Error, Read, Toml};
 use std::borrow::Cow;
 
 /// Which of the two a struct is read from.
@@ -83,7 +83,7 @@ impl<'t> Reader<'t> {
 
     /// Reads one value of `T`.
     #[inline]
-    pub fn value<T: ReadToml<'t>>(&mut self) -> Result<T, Error> {
+    pub fn value<T: Read<'t, Toml>>(&mut self) -> Result<T, Error> {
         T::read(self)
     }
 

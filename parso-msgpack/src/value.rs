@@ -3,7 +3,7 @@
 use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
 use crate::read::{float, integer, Int};
-use crate::{Error, ReadMsgpack, Reader, WriteMsgpack};
+use crate::{Error, Msgpack, Read, Reader, Write};
 
 /// Any MessagePack value. Strings, bytes and extension data borrow
 /// from the input.
@@ -27,7 +27,7 @@ pub enum Value<'i> {
 }
 
 /// Reads as deep as the lexer lets a document nest, which is 512.
-impl<'i> ReadMsgpack<'i> for Value<'i> {
+impl<'i> Read<'i, Msgpack> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.peek_value() {
             Some(Prod::str) => return <&str>::read(cur).map(Value::Str),
@@ -74,7 +74,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
     }
 }
 
-impl WriteMsgpack for Value<'_> {
+impl Write<Msgpack> for Value<'_> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Value::Nil => put::nil(out),

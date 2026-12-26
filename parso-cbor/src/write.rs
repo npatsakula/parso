@@ -1,24 +1,14 @@
-//! [`WriteCbor`], [`write`], and the trait for the std types.
+//! [`write`], and `Write<Cbor>` for the std types.
 
 use crate::grammar::put;
-use crate::Error;
-use std::borrow::Cow;
+use crate::{Cbor, Error};
+use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
-
-/// A type that writes itself as one value, in the shortest form the
-/// format has for it: an integer or a length in the fewest bytes, a
-/// float in the narrowest width that holds it, a container with its
-/// count. That is the format's preferred serialization.
-///
-/// The law: `read::<T>(&write(&v)?)? == v`.
-pub trait WriteCbor {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error>;
-}
 
 /// Writes one value. The only failures are a type's own: an integer
 /// of 128 bits outside what the format holds, a simple value it keeps
 /// for itself.
-pub fn write<T: WriteCbor + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
+pub fn write<T: Write<Cbor> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     value.write(&mut out)?;
     Ok(out)
@@ -26,7 +16,7 @@ pub fn write<T: WriteCbor + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
 
 macro_rules! unsigned {
     ($($t:ty),*) => {$(
-        impl WriteCbor for $t {
+        impl Write<Cbor> for $t {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
                 put::uint(out, *self as u64);
                 Ok(())
@@ -38,7 +28,7 @@ unsigned!(u8, u16, u32, u64, usize);
 
 macro_rules! signed {
     ($($t:ty),*) => {$(
-        impl WriteCbor for $t {
+        impl Write<Cbor> for $t {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
                 put::int(out, *self as i64);
                 Ok(())
@@ -48,86 +38,69 @@ macro_rules! signed {
 }
 signed!(i8, i16, i32, i64, isize);
 
-impl WriteCbor for f32 {
+impl Write<Cbor> for f32 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::float(out, f64::from(*self));
         Ok(())
     }
 }
 
-impl WriteCbor for f64 {
+impl Write<Cbor> for f64 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::float(out, *self);
         Ok(())
     }
 }
 
-impl WriteCbor for bool {
+impl Write<Cbor> for bool {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::bool(out, *self);
         Ok(())
     }
 }
 
-impl WriteCbor for () {
+impl Write<Cbor> for () {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::null(out);
         Ok(())
     }
 }
 
-impl WriteCbor for str {
+impl Write<Cbor> for str {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::str(out, self)
     }
 }
 
-impl WriteCbor for String {
+impl Write<Cbor> for String {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::str(out, self)
     }
 }
 
-impl WriteCbor for Cow<'_, str> {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        put::str(out, self)
-    }
-}
-
-/// A slice of bytes is a byte string, as [`crate::ReadCbor`] reads
-/// one. A `Vec<u8>` is an array of integers.
-impl WriteCbor for &[u8] {
+/// A slice of bytes is a byte string, as `&[u8]` is read from one; so
+/// are a `&[u8]` and a `Cow<[u8]>`, by what it is behind them. A
+/// `Vec<u8>` is an array of integers.
+impl Write<Cbor> for [u8] {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::bytes(out, self)
     }
 }
 
-impl WriteCbor for Cow<'_, [u8]> {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        put::bytes(out, self)
-    }
-}
-
-impl WriteCbor for i128 {
+impl Write<Cbor> for i128 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::integer(out, *self)
     }
 }
 
-impl WriteCbor for u128 {
+impl Write<Cbor> for u128 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         // What does not fit `i128` is refused as what does and is too large is.
         put::integer(out, i128::try_from(*self).unwrap_or(i128::MAX))
     }
 }
 
-impl WriteCbor for &str {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        put::str(out, self)
-    }
-}
-
-impl<T: WriteCbor> WriteCbor for Option<T> {
+impl<T: Write<Cbor>> Write<Cbor> for Option<T> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Some(value) => value.write(out),
@@ -139,20 +112,14 @@ impl<T: WriteCbor> WriteCbor for Option<T> {
     }
 }
 
-impl<T: WriteCbor + ?Sized> WriteCbor for Box<T> {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteCbor> WriteCbor for Vec<T> {
+impl<T: Write<Cbor>> Write<Cbor> for Vec<T> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::array(out, self.len())?;
         self.iter().try_for_each(|item| item.write(out))
     }
 }
 
-impl<K: WriteCbor, V: WriteCbor> WriteCbor for BTreeMap<K, V> {
+impl<K: Write<Cbor>, V: Write<Cbor>> Write<Cbor> for BTreeMap<K, V> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -162,7 +129,7 @@ impl<K: WriteCbor, V: WriteCbor> WriteCbor for BTreeMap<K, V> {
     }
 }
 
-impl<K: WriteCbor, V: WriteCbor, S> WriteCbor for HashMap<K, V, S> {
+impl<K: Write<Cbor>, V: Write<Cbor>, S> Write<Cbor> for HashMap<K, V, S> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -174,7 +141,7 @@ impl<K: WriteCbor, V: WriteCbor, S> WriteCbor for HashMap<K, V, S> {
 
 macro_rules! tuples {
     ($(($n:literal: $($t:ident $i:tt),+))*) => {$(
-        impl<$($t: WriteCbor),+> WriteCbor for ($($t,)+) {
+        impl<$($t: Write<Cbor>),+> Write<Cbor> for ($($t,)+) {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
                 put::array(out, $n)?;
                 $(self.$i.write(out)?;)+

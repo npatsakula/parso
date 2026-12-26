@@ -3,7 +3,7 @@
 
 use parso_msgpack::grammar::msgpack::token;
 use parso_msgpack::grammar::put;
-use parso_msgpack::{read, write, ReadMsgpack, Reader, Value, WriteMsgpack};
+use parso_msgpack::{read, write, Msgpack, Read, Reader, Value, Write};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -17,7 +17,7 @@ fn cases() -> u32 {
 /// reader gives the value back from them.
 fn both_ways<T>(value: &T) -> Result<(), TestCaseError>
 where
-    T: WriteMsgpack + for<'i> ReadMsgpack<'i> + Serialize + DeserializeOwned + PartialEq + Debug,
+    T: Write<Msgpack> + for<'i> Read<'i, Msgpack> + Serialize + DeserializeOwned + PartialEq + Debug,
 {
     let ours = write(value).expect("writes");
     let theirs = rmp_serde::to_vec(value).expect("writes");
@@ -279,7 +279,7 @@ fn what_is_put_lexes_as_its_token() {
     }
 }
 
-fn refusal<'i, T: ReadMsgpack<'i> + Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Msgpack> + Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
@@ -387,7 +387,7 @@ fn a_reader_is_driven_by_hand() {
         y: i32,
         tags: Vec<String>,
     }
-    impl<'i> ReadMsgpack<'i> for Point {
+    impl<'i> Read<'i, Msgpack> for Point {
         fn read(cur: &mut Reader<'i>) -> parso_msgpack::Result<Self> {
             let pairs = cur.begin_map()?;
             let (mut x, mut y, mut tags) = (None, None, Vec::new());

@@ -39,8 +39,8 @@
 //! * [`ObjectId`], [`DateTime`], [`Timestamp`], [`Binary`],
 //!   [`Decimal128`] and [`Regex`] are the values that are BSON's own, as
 //!   fields of a struct.
-//! * [`Reader`] is the cursor a [`ReadBson`] written by hand reads from,
-//!   and [`Writer`] what a [`WriteBson`] writes into.
+//! * [`Reader`] is the cursor a [`Read<'_, Bson>`](crate::Read) written by hand reads from,
+//!   and [`Writer`] what a [`Write<Bson>`](crate::Write) writes into.
 //! * [`grammar`] is BSON's definition, the tokens and the rules in one
 //!   macro call. A length in the input is followed by the lexer made
 //!   from it, and every reader here goes by its kinds, so bytes the
@@ -53,10 +53,25 @@
 
 pub use error::{Error, Result};
 pub use parso_bson_derive::{ReadBson, WriteBson};
-pub use read::{read, read_prefix, ReadBson};
+pub use parso_core::format::{Format, Read, Write};
+pub use read::{read, read_prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
-pub use write::{write, WriteBson, Writer};
+pub use write::{write, Writer};
+
+/// BSON as a [`Format`]: a value is read from a [`Reader`] and written
+/// into a [`Writer`]. A type is read by [`Read<'_, Bson>`] and written
+/// by [`Write<Bson>`], which `#[derive(ReadBson)]` and
+/// `#[derive(WriteBson)]` write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bson;
+
+impl Format for Bson {
+    type Reader<'i> = Reader<'i>;
+    type Writer = Writer;
+    type Error = Error;
+    type WriteError = Error;
+}
 
 mod error;
 pub mod grammar;

@@ -1,16 +1,11 @@
-//! [`ReadToml`], [`read`], [`Document`], and the trait for the std types.
+//! [`read`], [`Document`], and `Read<'_, Toml>` for the std types.
 
 use crate::document::{self, Node, What};
-use crate::{Datetime, Error, Reader};
+use crate::{Datetime, Error, Reader, Toml};
+use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
-
-/// A type that reads itself from one value. `'t` is the document's
-/// lifetime: a `&'t str` field borrows from it.
-pub trait ReadToml<'t>: Sized {
-    fn read(cur: &mut Reader<'t>) -> Result<Self, Error>;
-}
 
 /// A document read and put together, to be read into types: more than
 /// one, or one that borrows its strings.
@@ -34,12 +29,12 @@ impl<'i> Document<'i> {
     }
 
     /// The document as a `T`.
-    pub fn read<'t, T: ReadToml<'t>>(&'t self) -> Result<T, Error> {
+    pub fn read<'t, T: Read<'t, Toml>>(&'t self) -> Result<T, Error> {
         Reader::new(&self.root).value()
     }
 
     /// The value of a key of the root table as a `T`.
-    pub fn get<'t, T: ReadToml<'t>>(&'t self, key: &str) -> Result<T, Error> {
+    pub fn get<'t, T: Read<'t, Toml>>(&'t self, key: &str) -> Result<T, Error> {
         let What::Table(table) = &self.root.what else {
             unreachable!("a document is a table");
         };
@@ -52,13 +47,13 @@ impl<'i> Document<'i> {
 
 /// Reads a document as a `T` that keeps nothing of it: a type with a
 /// `&str` in it reads from a [`Document`].
-pub fn read<T: for<'t> ReadToml<'t>>(input: &str) -> Result<T, Error> {
+pub fn read<T: for<'t> Read<'t, Toml>>(input: &str) -> Result<T, Error> {
     Document::parse(input)?.read()
 }
 
 macro_rules! integers {
     ($($t:ty),*) => {$(
-        impl<'t> ReadToml<'t> for $t {
+        impl<'t> Read<'t, Toml> for $t {
             fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
                 let node = cur.take()?;
                 let What::Integer(n) = node.what else {
@@ -75,7 +70,7 @@ macro_rules! integers {
 integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 
 /// A float, or an integer as the float nearest it.
-impl<'t> ReadToml<'t> for f64 {
+impl<'t> Read<'t, Toml> for f64 {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -86,13 +81,13 @@ impl<'t> ReadToml<'t> for f64 {
     }
 }
 
-impl<'t> ReadToml<'t> for f32 {
+impl<'t> Read<'t, Toml> for f32 {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         f64::read(cur).map(|f| f as f32)
     }
 }
 
-impl<'t> ReadToml<'t> for bool {
+impl<'t> Read<'t, Toml> for bool {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -102,7 +97,7 @@ impl<'t> ReadToml<'t> for bool {
     }
 }
 
-impl<'t> ReadToml<'t> for Datetime {
+impl<'t> Read<'t, Toml> for Datetime {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -112,7 +107,7 @@ impl<'t> ReadToml<'t> for Datetime {
     }
 }
 
-impl<'t> ReadToml<'t> for &'t str {
+impl<'t> Read<'t, Toml> for &'t str {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match &node.what {
@@ -122,13 +117,13 @@ impl<'t> ReadToml<'t> for &'t str {
     }
 }
 
-impl<'t> ReadToml<'t> for String {
+impl<'t> Read<'t, Toml> for String {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         <&str>::read(cur).map(str::to_owned)
     }
 }
 
-impl<'t> ReadToml<'t> for Cow<'t, str> {
+impl<'t> Read<'t, Toml> for Cow<'t, str> {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         <&str>::read(cur).map(Cow::Borrowed)
     }
@@ -136,19 +131,13 @@ impl<'t> ReadToml<'t> for Cow<'t, str> {
 
 /// The format has no value for nothing: a field that is an `Option` is
 /// `None` where its key is absent, and what is there is `Some`.
-impl<'t, T: ReadToml<'t>> ReadToml<'t> for Option<T> {
+impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Option<T> {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         T::read(cur).map(Some)
     }
 }
 
-impl<'t, T: ReadToml<'t>> ReadToml<'t> for Box<T> {
-    fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
-        T::read(cur).map(Box::new)
-    }
-}
-
-impl<'t, T: ReadToml<'t>> ReadToml<'t> for Vec<T> {
+impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_array()?;
         let mut items = Vec::with_capacity(left);
@@ -160,7 +149,7 @@ impl<'t, T: ReadToml<'t>> ReadToml<'t> for Vec<T> {
 }
 
 /// A table of any keys, each made of its text.
-impl<'t, K: From<&'t str> + Ord, V: ReadToml<'t>> ReadToml<'t> for BTreeMap<K, V> {
+impl<'t, K: From<&'t str> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_table()?;
         let mut map = BTreeMap::new();
@@ -172,10 +161,10 @@ impl<'t, K: From<&'t str> + Ord, V: ReadToml<'t>> ReadToml<'t> for BTreeMap<K, V
     }
 }
 
-impl<'t, K, V, S> ReadToml<'t> for HashMap<K, V, S>
+impl<'t, K, V, S> Read<'t, Toml> for HashMap<K, V, S>
 where
     K: From<&'t str> + Eq + Hash,
-    V: ReadToml<'t>,
+    V: Read<'t, Toml>,
     S: BuildHasher + Default,
 {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
@@ -192,7 +181,7 @@ where
 /// A tuple from an array of as many items.
 macro_rules! tuples {
     ($(($len:literal: $($t:ident),+))*) => {$(
-        impl<'t, $($t: ReadToml<'t>),+> ReadToml<'t> for ($($t,)+) {
+        impl<'t, $($t: Read<'t, Toml>),+> Read<'t, Toml> for ($($t,)+) {
             fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
                 cur.begin_array_of($len)?;
                 Ok(($($t::read(cur)?,)+))

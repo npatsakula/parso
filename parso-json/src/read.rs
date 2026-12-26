@@ -1,27 +1,20 @@
-//! [`ReadJson`], [`read`], and the trait for the std types.
+//! [`read`], and [`Read`] in JSON for the std types. A type reads itself
+//! from one value position; `'i` is the input's lifetime, which fields of
+//! `&'i str` and `Cow<'i, str>` borrow (zero copy where the text has no
+//! escape; `Cow` owns exactly the escaped ones, and `&'i str` refuses
+//! them).
 
 use crate::grammar::json_grammar::{self as g, steps as st, Prod};
 use crate::reader::{accept, Reader};
 use crate::string::unescape;
-use crate::Error;
+use crate::{Error, Json};
+use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 
-/// A type that reads itself from one value position — hand readers
-/// use the driver machinery; the derive generates the walk itself.
-/// `'i` is the input lifetime: fields of `&'i str` / `Cow<'i, str>`
-/// borrow from the source's input (zero copy when the content is
-/// clean; escaped content owns through `Cow`, and `&'i str` rejects
-/// it — the xml tier lesson, one grammar over).
-pub trait ReadJson<'i>: Sized {
-    fn read(
-        cur: &mut Reader<'i>,
-    ) -> Result<Self, Error>;
-}
-
 /// Reads one json value of `T` and requires the input to end there.
-pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
+pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
     let mut cur = Reader::new(input)?;
     let v = cur.value::<T>()?;
     if let Some(t) = cur.next_token()? {
@@ -35,7 +28,7 @@ pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
 
 macro_rules! number_via_parse {
     ($($t:ty),*) => {$(
-        impl<'i> ReadJson<'i> for $t {
+        impl<'i> Read<'i, Json> for $t {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let t = cur.pull_value()?;
                 if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -62,7 +55,7 @@ macro_rules! number_via_parse {
 }
 number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
-impl<'i> ReadJson<'i> for f64 {
+impl<'i> Read<'i, Json> for f64 {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -83,7 +76,7 @@ impl<'i> ReadJson<'i> for f64 {
     }
 }
 
-impl<'i> ReadJson<'i> for bool {
+impl<'i> Read<'i, Json> for bool {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         match g::choose_value(t.kind as u8) {
@@ -94,7 +87,7 @@ impl<'i> ReadJson<'i> for bool {
     }
 }
 
-impl<'i> ReadJson<'i> for String {
+impl<'i> Read<'i, Json> for String {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
@@ -116,7 +109,7 @@ impl<'i> ReadJson<'i> for String {
 
 /// `null` reads `None` at value positions (inside arrays); object
 /// fields are absent-tolerant and null-rejecting through the derive.
-impl<'i, T: ReadJson<'i>> ReadJson<'i> for Option<T> {
+impl<'i, T: Read<'i, Json>> Read<'i, Json> for Option<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {
             cur.consume_peeked();
@@ -127,7 +120,7 @@ impl<'i, T: ReadJson<'i>> ReadJson<'i> for Option<T> {
 }
 
 /// Repeated elements.
-impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
+impl<'i, T: Read<'i, Json>> Read<'i, Json> for Vec<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if !cur.begin_array()? {
             return Ok(Vec::new());
@@ -145,7 +138,7 @@ impl<'i, T: ReadJson<'i>> ReadJson<'i> for Vec<T> {
 /// One object into a map. A repeated key is an error, the same as a repeated field in
 /// a derived struct, where `serde_json` keeps the last one. `insert` hands a repeated
 /// key back.
-fn read_map<'i, V: ReadJson<'i>>(
+fn read_map<'i, V: Read<'i, Json>>(
     cur: &mut Reader<'i>,
     mut insert: impl FnMut(String, V) -> Option<String>,
 ) -> Result<(), Error> {
@@ -166,7 +159,7 @@ fn read_map<'i, V: ReadJson<'i>>(
     }
 }
 
-impl<'i, V: ReadJson<'i>> ReadJson<'i> for BTreeMap<String, V> {
+impl<'i, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<String, V> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::btree_map::Entry;
         let mut out = BTreeMap::new();
@@ -181,7 +174,7 @@ impl<'i, V: ReadJson<'i>> ReadJson<'i> for BTreeMap<String, V> {
     }
 }
 
-impl<'i, V: ReadJson<'i>, H: BuildHasher + Default> ReadJson<'i> for HashMap<String, V, H> {
+impl<'i, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap<String, V, H> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::hash_map::Entry;
         let mut out = HashMap::default();
@@ -196,20 +189,10 @@ impl<'i, V: ReadJson<'i>, H: BuildHasher + Default> ReadJson<'i> for HashMap<Str
     }
 }
 
-/// Recursive types need indirection; `Box` is transparent (serde
-/// treats it the same way).
-impl<'i, T: ReadJson<'i> + ?Sized> ReadJson<'i> for Box<T> {
-    fn read(
-        cur: &mut Reader<'i>,
-    ) -> Result<Self, Error> {
-        Ok(Box::new(T::read(cur)?))
-    }
-}
-
 /// `&'i str`: the zero-copy read — borrowed when the content is
 /// clean, an honest error when it carries escapes (decoded escapes
 /// cannot borrow; `Cow` owns exactly those).
-impl<'i> ReadJson<'i> for &'i str {
+impl<'i> Read<'i, Json> for &'i str {
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Self, Error> {
@@ -234,7 +217,7 @@ impl<'i> ReadJson<'i> for &'i str {
 
 /// `Cow<'i, str>`: borrows when clean, owns exactly the escapes —
 /// tier-two borrowing, json's spelling of the xml lesson.
-impl<'i> ReadJson<'i> for Cow<'i, str> {
+impl<'i> Read<'i, Json> for Cow<'i, str> {
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Self, Error> {
@@ -260,7 +243,7 @@ impl<'i> ReadJson<'i> for Cow<'i, str> {
 // these impls serve every other position. Arity 0..=8; the read
 // side carries the same arity messages as the derive's inline arm,
 // and like it asks the grammar what each separator decides.
-impl<'i> ReadJson<'i> for () {
+impl<'i> Read<'i, Json> for () {
     fn read(
         cur: &mut Reader<'i>,
     ) -> Result<Self, Error> {
@@ -284,7 +267,7 @@ fn tuple_short<'i>(cur: &Reader<'i>, have: usize, want: usize) -> Error {
 
 macro_rules! tuple_json {
     ($n:literal; $T0:ident $e0:ident 0 $(, $T:ident $e:ident $i:tt)*) => {
-        impl<'i, $T0: ReadJson<'i> $(, $T: ReadJson<'i>)*> ReadJson<'i> for ($T0, $($T,)*) {
+        impl<'i, $T0: Read<'i, Json> $(, $T: Read<'i, Json>)*> Read<'i, Json> for ($T0, $($T,)*) {
             fn read(
                 cur: &mut Reader<'i>,
             ) -> Result<Self, Error> {
@@ -302,7 +285,7 @@ macro_rules! tuple_json {
                         st::Choice_elements::cons(before) => before,
                         st::Choice_elements::nil(_) => return Err(tuple_short(cur, 0, $n)),
                     };
-                    let $e0 = <$T0 as ReadJson>::read(cur)?;
+                    let $e0 = <$T0 as Read<'_, Json>>::read(cur)?;
                     let rest = before.delegated().enter();
                     $(
                         let s = st::pull(cur);
@@ -314,7 +297,7 @@ macro_rules! tuple_json {
                         if matches!(g::choose_elements(cur.peek_raw().kind), Some(Prod::nil)) {
                             return Err(tuple_short(cur, $i, $n));
                         }
-                        let $e = <$T as ReadJson>::read(cur)?;
+                        let $e = <$T as Read<'_, Json>>::read(cur)?;
                         let rest = before.delegated().enter();
                     )*
                     let e = st::pull(cur);

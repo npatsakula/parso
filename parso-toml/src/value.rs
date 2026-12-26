@@ -1,7 +1,7 @@
 //! [`Value`]: a document of no particular type.
 
 use crate::document::What;
-use crate::{Datetime, Error, ReadToml, Reader, WriteToml, Writer};
+use crate::{Datetime, Error, Read, Reader, Toml, Write, Writer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -20,7 +20,7 @@ pub enum Value<'t> {
 
 /// Reads as deep as a document nests, which is [`MAX_DEPTH`](crate::MAX_DEPTH)
 /// arrays and inline tables and a table for each part of a key.
-impl<'t> ReadToml<'t> for Value<'t> {
+impl<'t> Read<'t, Toml> for Value<'t> {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         Ok(match &node.what {
@@ -47,7 +47,7 @@ impl<'t> ReadToml<'t> for Value<'t> {
     }
 }
 
-impl WriteToml for Value<'_> {
+impl Write<Toml> for Value<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Value::String(text) => out.string(text),

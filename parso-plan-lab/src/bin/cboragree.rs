@@ -19,7 +19,6 @@
 //!
 //! usage: cboragree CORPORA_DIR
 use parso_cbor::grammar::cbor;
-use parso_cbor::ReadCbor;
 use parso_plan_lab::docs::*;
 use parso_plan_lab::cbor_of;
 use serde::Deserialize;
@@ -33,7 +32,7 @@ struct Tally {
 }
 
 fn check<T>(name: &str, bytes: &[u8], tally: &mut Tally, say: bool)
-where T: for<'i> ReadCbor<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_cbor::Read<'i, parso_cbor::Cbor> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let grammar = cbor::parse(bytes).is_ok();
     let syntax = {
         let mut rest = bytes;
@@ -78,7 +77,7 @@ where T: for<'i> ReadCbor<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt
 }
 
 fn run<T>(name: &str, bytes: &[u8]) -> bool
-where T: for<'i> ReadCbor<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_cbor::Read<'i, parso_cbor::Cbor> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let mut whole = Tally::default();
     check::<T>(name, bytes, &mut whole, true);
     let intact = whole.read == 1 && whole.wrong == 0;

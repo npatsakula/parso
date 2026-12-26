@@ -6,8 +6,7 @@ use bson::{Bson, Document as Theirs};
 use parso_bson::grammar::bson as grammar;
 use parso_bson::grammar::bson::token;
 use parso_bson::{
-    read, write, Binary, DateTime, Decimal128, Document, ObjectId, ReadBson, Reader, Regex, Timestamp, Value,
-    WriteBson,
+    read, write, Binary, DateTime, Decimal128, Document, ObjectId, Read, Reader, Regex, Timestamp, Value, Write,
 };
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
@@ -132,7 +131,7 @@ fn document() -> impl Strategy<Value = Document<'static>> {
 /// give the same bytes, and each reader gives the value back from them.
 fn both_ways<T>(value: T) -> Result<(), TestCaseError>
 where
-    T: WriteBson + for<'i> ReadBson<'i> + Serialize + DeserializeOwned + PartialEq + Debug,
+    T: Write<parso_bson::Bson> + for<'i> Read<'i, parso_bson::Bson> + Serialize + DeserializeOwned + PartialEq + Debug,
 {
     let doc = BTreeMap::from([("v".to_string(), value)]);
     let ours = write(&doc).expect("writes");
@@ -351,7 +350,7 @@ fn the_formats_own_values_are_fields() {
     assert_eq!((stamp.time, stamp.increment), (5, 6));
 }
 
-fn refusal<'i, T: ReadBson<'i> + Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, parso_bson::Bson> + Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 

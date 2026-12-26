@@ -12,7 +12,6 @@
 //! `LAB_INS=1` prints instructions a byte and cycles a byte in place of MB/s, for a
 //! machine that has other work on it: see `Bench::row`.
 #![allow(dead_code, non_snake_case)]
-use parso_json::ReadJson;
 use parso_plan_lab::docs::*;
 use parso_plan_lab::{median, same_debug};
 use parso_xml::{ReadXml, Typed};
@@ -299,7 +298,7 @@ impl Bench<'_> {
 
 fn json_rows<T>(b: &Bench, name: &str, text: &str)
 where
-    T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+    T: for<'i> parso_json::Read<'i, parso_json::Json> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
     let tokens = parso_json::grammar::jsontoken::structural(text).unwrap().spans.len();
     let n = text.len();
@@ -350,7 +349,7 @@ fn cbor_tokens(bytes: &[u8]) -> usize {
 /// struct through `ciborium`; then the struct written, by the bytes written.
 fn cbor_rows<T>(b: &Bench, name: &str, bytes: &[u8])
 where
-    T: for<'i> parso_cbor::ReadCbor<'i> + parso_cbor::WriteCbor + serde::Serialize,
+    T: for<'i> parso_cbor::Read<'i, parso_cbor::Cbor> + parso_cbor::Write<parso_cbor::Cbor> + serde::Serialize,
     T: for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
     let ours = parso_cbor::read::<T>(bytes).unwrap_or_else(|e| panic!("{name} parso: {e}"));
@@ -390,7 +389,7 @@ fn bson_tokens(bytes: &[u8]) -> usize {
 /// crate; then the struct written, by the bytes written.
 fn bson_rows<T>(b: &Bench, name: &str, bytes: &[u8])
 where
-    T: for<'i> parso_bson::ReadBson<'i> + parso_bson::WriteBson + serde::Serialize,
+    T: for<'i> parso_bson::Read<'i, parso_bson::Bson> + parso_bson::Write<parso_bson::Bson> + serde::Serialize,
     T: for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
     let theirs = |bytes: &[u8]| bson::deserialize_from_slice::<T>(bytes).expect("bson reads");
@@ -429,7 +428,7 @@ fn msgpack_tokens(bytes: &[u8]) -> usize {
 /// struct through `rmp-serde`; then the struct written, by the bytes written.
 fn msgpack_rows<T>(b: &Bench, name: &str, bytes: &[u8])
 where
-    T: for<'i> parso_msgpack::ReadMsgpack<'i> + parso_msgpack::WriteMsgpack + serde::Serialize,
+    T: for<'i> parso_msgpack::Read<'i, parso_msgpack::Msgpack> + parso_msgpack::Write<parso_msgpack::Msgpack> + serde::Serialize,
     T: for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
     let ours = parso_msgpack::read::<T>(bytes).unwrap_or_else(|e| panic!("{name} parso: {e}"));
@@ -564,7 +563,7 @@ fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
 }
 
 fn agree_json<T>(name: &str, text: &str)
-where T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_json::Read<'i, parso_json::Json> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let a = parso_json::read::<T>(text).unwrap_or_else(|e| panic!("{name} parso: {e}"));
     let b = serde_json::from_str::<T>(text).unwrap_or_else(|e| panic!("{name} serde: {e}"));
     assert!(same_debug(&a, &b), "{name}: the readers disagree");

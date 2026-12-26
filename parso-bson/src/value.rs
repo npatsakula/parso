@@ -5,7 +5,7 @@
 use crate::grammar::bson::grammar::Prod;
 use crate::grammar::{self, fixed, put};
 use crate::read::text;
-use crate::{Error, ReadBson, Reader, WriteBson, Writer};
+use crate::{Bson, Error, Read, Reader, Write, Writer};
 use std::borrow::Cow;
 
 /// Twelve bytes that name a document.
@@ -83,7 +83,7 @@ fn utf8(bytes: &[u8], token: crate::Token) -> Result<&str, Error> {
 
 macro_rules! one_element {
     ($(($t:ty, $w:ty, $prod:ident, $what:literal, |$cur:ident, $token:ident| $made:expr, |$this:ident, $out:ident| $put:expr))*) => {$(
-        impl<'i> ReadBson<'i> for $t {
+        impl<'i> Read<'i, Bson> for $t {
             fn read($cur: &mut Reader<'i>) -> Result<Self, Error> {
                 match $cur.next_element($what)? {
                     (Prod::$prod, $token) => $made,
@@ -92,7 +92,7 @@ macro_rules! one_element {
             }
         }
 
-        impl WriteBson for $w {
+        impl Write<Bson> for $w {
             fn write(&self, $out: &mut Writer) -> Result<(), Error> {
                 let $this = self;
                 $put
@@ -130,7 +130,7 @@ one_element! {
         |this, out| put::regex(out, &this.pattern, &this.options))
 }
 
-impl<'i> ReadBson<'i> for Value<'i> {
+impl<'i> Read<'i, Bson> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.at_document() {
             return document(cur).map(Value::Document);
@@ -201,7 +201,7 @@ fn document<'i>(cur: &mut Reader<'i>) -> Result<Document<'i>, Error> {
     Ok(out)
 }
 
-impl WriteBson for Value<'_> {
+impl Write<Bson> for Value<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Value::Double(value) => put::double(out, *value),

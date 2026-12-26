@@ -1,7 +1,7 @@
 //! TOML on parso: version 1.1.0 of the format, read and written.
 //!
 //! [`read`] and [`write`] go between a document and the types that
-//! implement [`ReadToml`] and [`WriteToml`]: numbers, strings, `Option`,
+//! implement [`Read`] and [`Write`] for [`Toml`]: numbers, strings, `Option`,
 //! `Vec`, maps, tuples, [`Datetime`], and [`Value`] for a document of no
 //! particular type. A type of your own derives both: a struct is a
 //! table of its fields by name, an enum a variant's name and what it
@@ -80,8 +80,8 @@
 //!
 //! * [`Value`] is any value, and a table's keys in order.
 //! * [`Datetime`] is the format's four kinds of date and time.
-//! * [`Reader`] is the cursor a [`ReadToml`] written by hand reads
-//!   from, and [`Writer`] what a [`WriteToml`] writes into.
+//! * [`Reader`] is the cursor a [`Read<'_, Toml>`](crate::Read) written by hand reads
+//!   from, and [`Writer`] what a [`Write<Toml>`](crate::Write) writes into.
 //! * [`grammar`] is TOML's definition: the tokens, in the four modes a
 //!   key, a value, an array and a comment are read in, and the rules
 //!   over them. What no grammar holds, that a table is defined once and
@@ -99,11 +99,26 @@
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use document::MAX_DEPTH;
 pub use error::{Error, Result};
+pub use parso_core::format::{Format, Read, Write};
 pub use parso_toml_derive::{ReadToml, WriteToml};
-pub use read::{read, Document, ReadToml};
+pub use read::{read, Document};
 pub use reader::{Items, Reader, Record};
 pub use value::Value;
-pub use write::{write, WriteToml, Writer};
+pub use write::{write, Writer};
+
+/// TOML as a [`Format`]: a value is read from a [`Reader`] over a
+/// [`Document`] and written into a [`Writer`]. A type is read by
+/// [`Read<'_, Toml>`] and written by [`Write<Toml>`], which
+/// `#[derive(ReadToml)]` and `#[derive(WriteToml)]` write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Toml;
+
+impl Format for Toml {
+    type Reader<'t> = Reader<'t>;
+    type Writer = Writer;
+    type Error = Error;
+    type WriteError = Error;
+}
 
 mod datetime;
 mod document;

@@ -18,7 +18,7 @@
 //! usage: tomlagree CORPORA_DIR
 use parso_plan_lab::docs::*;
 use parso_plan_lab::toml_of;
-use parso_toml::{Document, ReadToml, Value};
+use parso_toml::{Document, Value};
 use serde::Deserialize;
 
 #[derive(Default)]
@@ -44,7 +44,7 @@ fn same(ours: &Value, theirs: &toml::Value) -> bool {
 }
 
 fn check<T>(name: &str, text: &str, tally: &mut Tally, say: bool)
-where T: for<'t> ReadToml<'t> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'t> parso_toml::Read<'t, parso_toml::Toml> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let doc = Document::parse(text);
     let theirs = toml::from_str::<toml::Table>(text);
     let typed = doc.as_ref().map_err(Clone::clone).and_then(|doc| doc.read::<T>());
@@ -93,7 +93,7 @@ where T: for<'t> ReadToml<'t> + for<'de> Deserialize<'de> + PartialEq + std::fmt
 }
 
 fn run<T>(name: &str, text: &str) -> bool
-where T: for<'t> ReadToml<'t> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'t> parso_toml::Read<'t, parso_toml::Toml> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let mut whole = Tally::default();
     check::<T>(name, text, &mut whole, true);
     let intact = whole.read == 1 && whole.one_sided == 0 && whole.wrong == 0;

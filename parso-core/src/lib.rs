@@ -11,6 +11,7 @@ pub mod cfg;
 pub mod compat;
 pub mod escape;
 pub mod facts;
+pub mod format;
 pub mod gplan;
 pub mod ir;
 pub mod ir_walk;

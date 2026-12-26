@@ -32,7 +32,7 @@ fn read_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl<'__parso_i, #params> ::parso_json::ReadJson<'__parso_i> for #name #ty_generics #where_clause {
+        impl<'__parso_i, #params> ::parso_json::Read<'__parso_i, ::parso_json::Json> for #name #ty_generics #where_clause {
             fn read(_: &mut ::parso_json::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_json::Error> {
                 ::core::unimplemented!()
             }
@@ -44,7 +44,7 @@ fn write_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_json::WriteJson for #name #ty_generics #where_clause {
+        impl #impl_generics ::parso_json::Write<::parso_json::Json> for #name #ty_generics #where_clause {
             fn write(&self, _: &mut ::std::string::String) -> ::core::result::Result<(), ::parso_json::Error> {
                 ::core::unimplemented!()
             }
@@ -64,8 +64,8 @@ mod tests {
     fn a_refused_derive_still_implements_its_trait() {
         let ty: syn::DeriveInput = syn::parse2(quote! { struct P<'a, T: Clone> where T: Copy { x: &'a T } }).unwrap();
         let r = flat(read_stand_in(&ty));
-        assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_json :: ReadJson < '__parso_i > for P < 'a , T > where T : Copy"), "{r}");
+        assert!(r.contains("impl < '__parso_i , 'a , T : Clone > :: parso_json :: Read < '__parso_i , :: parso_json :: Json > for P < 'a , T > where T : Copy"), "{r}");
         let w = flat(write_stand_in(&ty));
-        assert!(w.contains("impl < 'a , T : Clone > :: parso_json :: WriteJson for P < 'a , T > where T : Copy"), "{w}");
+        assert!(w.contains("impl < 'a , T : Clone > :: parso_json :: Write < :: parso_json :: Json > for P < 'a , T > where T : Copy"), "{w}");
     }
 }

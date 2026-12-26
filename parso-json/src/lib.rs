@@ -28,7 +28,7 @@
 //! * [`Value`] is a document of no particular type. It borrows from the
 //!   input and keeps a number as it was written ([`NumText`]).
 //! * [`Json`] reads and writes serde types.
-//! * [`Reader`] is the cursor a [`ReadJson`] written by hand reads from.
+//! * [`Reader`] is the cursor a [`Read<'_, Json>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is JSON's definition: the tokens and the rules, each a
 //!   macro call. Every reader above is derived from it when this crate
 //!   compiles, so nothing is built at run time, and text the grammar
@@ -36,12 +36,22 @@
 
 pub use error::{Error, Result};
 pub use inline::Inline;
+pub use parso_core::format::{Read, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
-pub use read::{read, ReadJson};
+pub use read::read;
 pub use reader::Reader;
 pub use value::{NumText, Value};
 pub use with_serde::{Json, DEFAULT_MAX_DEPTH};
-pub use write::{write, WriteJson};
+pub use write::write;
+
+/// JSON as a [`parso_core::format::Format`]: a value is read from a
+/// [`Reader`] and written into a `String`.
+impl parso_core::format::Format for Json {
+    type Reader<'i> = Reader<'i>;
+    type Writer = String;
+    type Error = Error;
+    type WriteError = Error;
+}
 
 mod error;
 pub mod grammar;

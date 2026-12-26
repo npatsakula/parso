@@ -3,7 +3,7 @@
 use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, put};
 use crate::read::{float, integer};
-use crate::{Error, ReadCbor, Reader, WriteCbor};
+use crate::{Cbor, Error, Read, Reader, Write};
 use std::borrow::Cow;
 
 /// Any CBOR value. Strings and bytes borrow from the input where they
@@ -31,7 +31,7 @@ pub enum Value<'i> {
 
 /// Reads as deep as the lexer lets a document nest, which is 512. A
 /// container that said no count is one that says it when written back.
-impl<'i> ReadCbor<'i> for Value<'i> {
+impl<'i> Read<'i, Cbor> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.peek_value() {
             Some(Prod::tag) => {
@@ -77,7 +77,7 @@ impl<'i> ReadCbor<'i> for Value<'i> {
     }
 }
 
-impl WriteCbor for Value<'_> {
+impl Write<Cbor> for Value<'_> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
             Value::Null => put::null(out),
@@ -113,7 +113,7 @@ impl WriteCbor for Value<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Tagged<T>(pub u64, pub T);
 
-impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Tagged<T> {
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Tagged<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.tag() {
             Some(number) => Ok(Tagged(number, T::read(cur)?)),
@@ -122,7 +122,7 @@ impl<'i, T: ReadCbor<'i>> ReadCbor<'i> for Tagged<T> {
     }
 }
 
-impl<T: WriteCbor> WriteCbor for Tagged<T> {
+impl<T: Write<Cbor>> Write<Cbor> for Tagged<T> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::tag(out, self.0);
         self.1.write(out)

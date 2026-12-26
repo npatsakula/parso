@@ -11,7 +11,6 @@
 //!
 //! usage: jsonagree CORPORA_DIR
 use parso_json::grammar::JsonGrammar;
-use parso_json::ReadJson;
 use parso_plan_lab::docs::*;
 use parso_plan_lab::same_debug;
 use serde::Deserialize;
@@ -32,7 +31,7 @@ struct Tally {
 }
 
 fn check<T>(name: &str, text: &str, tally: &mut Tally, say: bool)
-where T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_json::Read<'i, parso_json::Json> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     // The grammar path's tables, built once a thread: the lab's, not the library's.
     thread_local!(static BY_GRAMMAR: JsonGrammar = JsonGrammar::new().unwrap());
     let grammar = BY_GRAMMAR.with(|g| g.parse_ast(text).is_ok());
@@ -77,7 +76,7 @@ where T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt
 }
 
 fn run<T>(name: &str, text: &str) -> bool
-where T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
+where T: for<'i> parso_json::Read<'i, parso_json::Json> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let mut whole = Tally::default();
     check::<T>(name, text, &mut whole, true);
     let intact = whole.read == 1 && whole.wrong == 0 && whole.lenient == 0;

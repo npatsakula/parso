@@ -545,7 +545,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
     let expanded = quote! {
         const _: () = {
-            impl<#generic_params> ::parso_json::ReadJson<#trait_life>
+            impl<#generic_params> ::parso_json::Read<#trait_life, ::parso_json::Json>
             for #name #ty_generics #where_clause {
                 fn read(
                     cur: &mut ::parso_json::Reader<#trait_life>,
@@ -856,7 +856,7 @@ fn untagged_body(
     for (k, (vident, ty, _)) in arms.iter().enumerate() {
         let is_last = k + 1 == n;
         let read_one = quote! {
-            <#ty as ::parso_json::ReadJson<#life>>::read(cur)
+            <#ty as ::parso_json::Read<#life, ::parso_json::Json>>::read(cur)
         };
         if is_last {
             out = quote! {
@@ -1442,7 +1442,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         syn::Type::Path(p) => p.clone(),
         _ => {
             return quote! {{
-                <#ty as ::parso_json::ReadJson<#life>>::read(cur)?
+                <#ty as ::parso_json::Read<#life, ::parso_json::Json>>::read(cur)?
             }};
         }
     };
@@ -1590,7 +1590,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             }}
         }
         _ => quote! {{
-            <#ty as ::parso_json::ReadJson<#life>>::read(cur)?
+            <#ty as ::parso_json::Read<#life, ::parso_json::Json>>::read(cur)?
         }},
     }
 }
