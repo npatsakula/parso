@@ -105,7 +105,7 @@ Word's 11 exits admit no DFA acceleration on their side either — the
 needle-cap lesson is symmetric. Engine adoption is closed with
 receipts; the SIMD budget stands.
 
-## Next: the SIMD ladder (R7, unstarted)
+## The SIMD ladder (R7): landed, gated, parked off by default
 
 The calibration's verdict points the lever: the headroom is the
 negated-class run (the per-byte `matches!` walk), and the technique is
@@ -115,13 +115,28 @@ Rust ≥ 1.89, workspace at 1.99) with a kernel for run walks and
 multi-needle body skips; selection via a `pub const SIMD: bool =
 cfg!(feature = "simd")` on parso-core that emitted code branches on
 (features of dependencies are invisible to proc macros; a runtime
-const folds). The autovec/SWAR variant is one cheap experiment
-session, expected negative (11 excluded bytes ≈ the needle-12 lesson),
-parked with a receipt if so. Gates: feature off = byte-identical
-emission; feature on must beat the class walk ≥25% on ideal single-run
-input and ≥8% on the real XML doc, or it stays unbuilt-by-default and
-the result is recorded. Microbench first (the E1/E2 discipline:
-ideal-input throughput before any integration); idle machine only.
+const folds). Landed as the pre-registered gates demanded, and the gates decided:
+
+- **Microbench (idle machine)**: the compare-OR kernel reads
+  **15.2 GiB/s against the table walk's 4.0** on the ideal single-run
+  input — 3.8×, far past the 25% bar. The autovec candidate
+  (`chunks_exact` + `contains` per exit) parked itself at
+  1.44 GiB/s, 2.8× *slower* than the scalar table — the needle-cap
+  lesson's receipt, as predicted.
+- **The real document fails the 8% bar**: xml lex-emitted −1.8%
+  (p = 0.00, a small real win), structural within noise, events
+  neutral against its own drifting control. The mechanism is the runs
+  anti-result at a new scale: real-document words are 5–8 bytes —
+  shorter than one vector chunk — so the kernel never engages its
+  vector path and pays a 10-needle linear tail where the table walk
+  paid one load. **No compile-time signal separates short-run from
+  long-run grammars** now has two receipts.
+- **Verdict**: the `simd` feature exists, works (all differentials
+  green with the kernel live), and stays OFF by default; emission
+  without it is byte-identical (dump-verified). Enable it for
+  long-run grammars — logs, base64, minified identifiers. The level
+  is detected once (a `OnceLock` — `Level::new()` is a cpuid query
+  and the call shape is once per token).
 
 ## Anti-results recorded this round (BENCHMARKS.md has the numbers)
 

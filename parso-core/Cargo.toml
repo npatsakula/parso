@@ -2,3 +2,22 @@
 name = "parso-core"
 version = "0.1.0"
 edition = "2024"
+
+[features]
+# The SIMD tier of the run-scan ladder (docs/middle-end.md, R7):
+# OFF by default — the default build stays zero-dependency and its
+# emission byte-identical. Format crates forward their own `simd`
+# feature to this one so the lexer! macro can see it (via
+# CARGO_FEATURE_SIMD) at expansion time.
+simd = ["dep:fearless_simd"]
+
+[dependencies]
+fearless_simd = { version = "1", optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "simd"
+harness = false
+required-features = ["simd"]

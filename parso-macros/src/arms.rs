@@ -264,6 +264,55 @@ fn emit_dfa_walk(
     }
 }
 
+/// The run-scan SIMD tier: when the consuming crate enables its
+/// `simd` feature — visible here as `CARGO_FEATURE_SIMD` at expansion
+/// time, because a dependency's features are invisible to proc
+/// macros, so format crates forward their own `simd` feature to
+/// `parso-core`'s — the class walk becomes one `class_run_end` call:
+/// the compare-OR kernel measured **15.2 GiB/s against the table
+/// walk's 4.0** on the ideal single-run input (the R7 microbench,
+/// docs/middle-end.md). Emission without the feature is byte-
+/// identical by construction: none of this is taken.
+pub(super) fn simd_enabled() -> bool {
+    std::env::var_os("CARGO_FEATURE_SIMD").is_some()
+}
+
+/// The kernel call for a run scan starting at `from` (an expression),
+/// when the exit set fits the compare-OR cap. The cap mirrors
+/// parso-core's `simd::MAX_EXITS` (16) — one vector compare per exit
+/// — which this crate cannot name without the feature, so it is
+/// spelled here.
+fn simd_run_scan(
+    runtime: &TokenStream2,
+    run: &parso_core::shape::Run,
+    from: TokenStream2,
+) -> Option<(TokenStream2, TokenStream2)> {
+    if !simd_enabled() {
+        return None;
+    }
+    let exits: Vec<u8> = (0u8..128)
+        .filter(|b| !run.class.contains(&(*b as char)))
+        .collect();
+    if exits.len() > 16 {
+        return None; // past the kernel's cost bound: the walk stays
+    }
+    let n = exits.len();
+    let high = run.high_continues;
+    Some((
+        quote! {
+            const __PARSO_EXITS: [u8; #n] = [#(#exits),*];
+        },
+        quote! {
+            #from = #runtime::simd::class_run_end(
+                bytes,
+                #from,
+                &__PARSO_EXITS,
+                #high,
+            )
+        },
+    ))
+}
+
 /// The form of the needle body skip a site wants: the structural
 /// arms emit the cfg pair (an avx2 fixed-trip mask accumulation and
 /// the portable SWAR under `#[cfg(not(…))]`, labeled `'chunks` so the
@@ -586,13 +635,18 @@ pub(super) fn structural_arm_code(
                 }
             }
         }
-        StructuralArm::Run(RunShape { class, excluded, high_continues }) => {
+        StructuralArm::Run(run_shape) => {
+            let RunShape { class, excluded, high_continues } = run_shape;
             let m = class_matches(class, quote! { bytes[i] });
             let m = if *high_continues {
                 quote! { (#m || bytes[i] >= 128u8) }
             } else {
                 m
             };
+            // The SIMD tier replaces the whole walk (the kernel owns
+            // the first byte too — the dispatch arm already proved it
+            // a class member, and it is no exit).
+            let simd = simd_run_scan(runtime, run_shape, quote! { i });
             let cases: Vec<(usize, TokenStream2)> = excluded
                 .iter()
                 .map(|e| {
@@ -611,12 +665,22 @@ pub(super) fn structural_arm_code(
                     quote! { i -= 1 },
                 )
             };
-            quote! {
-                #pat => {
-                    i += 1;
+            let walk = if let Some((decls, call)) = simd {
+                quote! {
+                    #decls
+                    i = #call;
+                }
+            } else {
+                quote! {
                     while i < bytes.len() && #m {
                         i += 1;
                     }
+                }
+            };
+            quote! {
+                #pat => {
+                    i += 1;
+                    #walk
                     #shrink_code
                     out.push((start as u32, i as u32));
                     kinds.push(#k as u8);
@@ -1048,6 +1112,7 @@ pub(super) fn emit_group_member(
     m: &parso_core::shape::Member,
     name: &Ident,
     variants: &[&Ident],
+    runtime: &TokenStream2,
 ) -> TokenStream2 {
     use parso_core::shape::Member;
     match m {
@@ -1076,13 +1141,25 @@ pub(super) fn emit_group_member(
                 &cases,
                 quote! { run_len -= 1 },
             );
+            // The SIMD tier replaces the table walk; the kernel owns
+            // the first byte (a zero-length run leaves `best` alone,
+            // same as the walk).
+            let scan = match simd_run_scan(runtime, run, quote! { start }) {
+                Some((decls, call)) => quote! {
+                    #decls
+                    let i = #call;
+                },
+                None => quote! {
+                    let mut i = start;
+                    while i < bytes.len()
+                        && #table_name[bytes[i] as usize]
+                    {
+                        i += 1;
+                    }
+                },
+            };
             quote! {{
-                let mut i = start;
-                while i < bytes.len()
-                    && #table_name[bytes[i] as usize]
-                {
-                    i += 1;
-                }
+                #scan
                 let mut run_len = i - start;
                 #shrink
                 if run_len > best_len {

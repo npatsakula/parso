@@ -7,6 +7,12 @@ edition = "2024"
 parso-core = { path = "../parso-core", version = "0.1.0" }
 parso-macros = { path = "../parso-macros", version = "0.1.0" }
 
+[features]
+# Forwards to parso-core's SIMD run-scan tier — the lexer! macro
+# reads CARGO_FEATURE_SIMD at expansion time (a dependency's features
+# are invisible to proc macros, so the forwarding goes through here).
+simd = ["parso-core/simd"]
+
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
 cpuprofiler = "0.0.4"

@@ -637,7 +637,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             let member_code: Vec<TokenStream2> = group
                 .members
                 .iter()
-                .map(|m| emit_group_member(m, name, &variants))
+                .map(|m| emit_group_member(m, name, &variants, &runtime))
                 .collect();
             quote! {
                 #slot => {

@@ -14,6 +14,8 @@ pub mod re;
 pub mod shape;
 
 mod bytes;
+#[cfg(feature = "simd")]
+pub mod simd;
 pub mod lr;
 pub mod lex;
 #[doc(hidden)]

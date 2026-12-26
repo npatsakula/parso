@@ -462,3 +462,28 @@ the queued next round). What moved, measured:
 - **Calibration bar**: regex-automata's best tier is 3.5–4× behind the
   emitted scanner (table in docs/middle-end.md); the SIMD budget for
   R7 stands on that receipt.
+
+### The SIMD ladder verdict (R7, 2026-10-31, idle machine)
+
+The compare-OR kernel (fearless_simd, native width, one vector
+compare per exit byte, masks folded to one bitmask) against the
+per-byte `[bool;256]` table walk on the ideal single-run input
+(1 MiB, one exit at the end):
+
+| variant | throughput | |
+|---|---|---|
+| table walk (today's emitted form) | 4.0 GiB/s | baseline |
+| autovec `contains` (7b) | 1.44 GiB/s | 2.8× slower — parked |
+| **simd compare-OR** | **15.2 GiB/s** | **3.8×** |
+
+The real XML document fails the pre-registered 8% bar: lex-emitted
+−1.8% (p = 0.00 — a small real win), structural within noise, events
+neutral against its own drifting control (+2.3% on the untouched
+quick-xml control in the same pair). Mechanism: the bench document's
+words are 5–8 bytes — shorter than one vector chunk — so the kernel
+pays its scalar tail (a 10-exit linear scan) where the table walk
+paid one load. "No compile-time signal separates short-run from
+long-run grammars" now has receipts at two scales. The feature stays
+off by default (emission byte-identical without it, dump-verified);
+the differentials run green with the kernel live; the level is
+detected once per process (OnceLock — per-token cpuid was measurable).
