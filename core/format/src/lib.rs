@@ -1167,6 +1167,221 @@ macro_rules! std_writes {
     };
 }
 
+/// `Read<$fmt>` for the std types, of a format whose reader is
+/// `$reader` and takes a value by `$next` — an integer, the `$word` of
+/// the null — and whose arrays are opened by `begin_array`,
+/// `begin_array_of` and `end_array_of` and driven by `more`, its
+/// `lexer` sizing one by `room_for`. What each value is in the format
+/// is the format's own, one closure or function a kind: `$integer` the
+/// taken token's number, which `<$t>::try_from` then fits — the
+/// function itself, or `(arms $unsigned, $negative, $integer)` where
+/// the number is one of an enum's two ranges, each tried as it is;
+/// `$number` an `f64`; `$narrow` an `f32`; `$boolean` a `bool`; `$text`
+/// an `&'i str`, a function (a closure cannot return the lifetime of
+/// what it is given); `$owned` a `String`; `$borrowed` a `Cow<'i,
+/// str>`, a function too; `$is_null` whether the value ahead is the
+/// null `$null`, which `$take_null` then takes; and `$count` how the
+/// array just opened is read, as its items were: `counted`, its count
+/// driving a `for` over as many; `(cap $closure)`, how many it says it
+/// holds at most, the room made for them; or `bare`, no room made.
+/// `$(#[$spare])*` is what the unit and tuple reads take, which not
+/// every format's own had.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! std_reads {
+    ($(#[$spare:meta])* $fmt:ident, $reader:ident, $next:ident, $integer:tt, $number:expr,
+     $narrow:expr, $boolean:expr, $null:path, $word:literal, $text:expr, $owned:expr,
+     $borrowed:expr, $is_null:expr, $take_null:expr, $count:tt $(,)?) => {
+        $crate::std_reads!(@ints $fmt, $reader, $next, $integer,
+            u8 u16 u32 u64 usize u128 i8 i16 i32 i64 isize i128);
+
+        /// A float, or an integer as the float nearest it.
+        impl<'i> $crate::Read<'i, $fmt> for f64 {
+            const KINDS: u16 = $crate::kind::NUMBER;
+            const WRITTEN: u16 = $crate::kind::FLOAT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                ($number)(cur)
+            }
+        }
+
+        impl<'i> $crate::Read<'i, $fmt> for f32 {
+            const KINDS: u16 = $crate::kind::NUMBER;
+            const WRITTEN: u16 = $crate::kind::FLOAT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                ($narrow)(cur)
+            }
+        }
+
+        impl<'i> $crate::Read<'i, $fmt> for bool {
+            const KINDS: u16 = $crate::kind::BOOL;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                ($boolean)(cur)
+            }
+        }
+
+        /// The format's null: nil, or null.
+        impl<'i> $crate::Read<'i, $fmt> for () {
+            const KINDS: u16 = $crate::kind::NULL;
+            $(#[$spare])*
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                match cur.$next($word)? {
+                    ($null, _) => Ok(()),
+                    (_, token) => Err(cur.mismatch(token, $word)),
+                }
+            }
+        }
+
+        /// A string's text, borrowed.
+        impl<'i> $crate::Read<'i, $fmt> for &'i str {
+            const KINDS: u16 = $crate::kind::TEXT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                ($text)(cur)
+            }
+        }
+
+        impl<'i> $crate::Read<'i, $fmt> for String {
+            const KINDS: u16 = $crate::kind::TEXT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                ($owned)(cur)
+            }
+        }
+
+        impl<'i> $crate::Read<'i, $fmt> for ::std::borrow::Cow<'i, str> {
+            const KINDS: u16 = $crate::kind::TEXT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                ($borrowed)(cur)
+            }
+        }
+
+        /// The format's null is `None`; anything else is `T`.
+        impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Option<T> {
+            const KINDS: u16 = $crate::kind::NULL | T::KINDS;
+            const WRITTEN: u16 = $crate::kind::NULL | T::WRITTEN;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                if ($is_null)(cur) {
+                    ($take_null)(cur)?;
+                    return Ok(None);
+                }
+                T::read(cur).map(Some)
+            }
+        }
+
+        $crate::std_reads!(@vec $fmt, $reader, $count);
+
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 1: A 0);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 2: A 0, B 1);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 3: A 0, B 1, C 2);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 4: A 0, B 1, C 2, D 3);
+    };
+    (@ints $fmt:ident, $reader:ident, $next:ident, (arms $unsigned:path, $negative:path, $integer:ident), $($t:ty)+) => {$(
+        impl<'i> $crate::Read<'i, $fmt> for $t {
+            const KINDS: u16 = $crate::kind::INT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let (prod, token) = cur.$next("an integer")?;
+                let Some(n) = $integer(cur, &prod, token) else {
+                    return Err(cur.mismatch(token, "an integer"));
+                };
+                let fits = match n {
+                    $unsigned(n) => <$t>::try_from(n).ok(),
+                    $negative(n) => <$t>::try_from(n).ok(),
+                };
+                match fits {
+                    Some(n) => Ok(n),
+                    None => Err($crate::error::Error::range(token.start(), n, stringify!($t))),
+                }
+            }
+        }
+    )+};
+    (@ints $fmt:ident, $reader:ident, $next:ident, $integer:ident, $($t:ty)+) => {$(
+        impl<'i> $crate::Read<'i, $fmt> for $t {
+            const KINDS: u16 = $crate::kind::INT;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let (prod, token) = cur.$next("an integer")?;
+                let Some(n) = $integer(cur, &prod, token) else {
+                    return Err(cur.mismatch(token, "an integer"));
+                };
+                match <$t>::try_from(n) {
+                    Ok(n) => Ok(n),
+                    Err(_) => Err($crate::error::Error::range(token.start(), n, stringify!($t))),
+                }
+            }
+        }
+    )+};
+    (@vec $fmt:ident, $reader:ident, counted) => {
+        impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Vec<T> {
+            const KINDS: u16 = $crate::kind::ARRAY;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let len = cur.begin_array()?;
+                let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(len));
+                for _ in 0..len {
+                    match T::read(cur) {
+                        Ok(item) => out.push(item),
+                        Err(e) => return Err(e.in_index(out.len())),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    };
+    (@vec $fmt:ident, $reader:ident, (cap $count:expr)) => {
+        impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Vec<T> {
+            const KINDS: u16 = $crate::kind::ARRAY;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let mut items = cur.begin_array()?;
+                let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(($count)(&items)));
+                while cur.more(&mut items)? {
+                    match T::read(cur) {
+                        Ok(item) => out.push(item),
+                        Err(e) => return Err(e.in_index(out.len())),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    };
+    (@vec $fmt:ident, $reader:ident, bare) => {
+        impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Vec<T> {
+            const KINDS: u16 = $crate::kind::ARRAY;
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let mut items = cur.begin_array()?;
+                let mut out = Vec::new();
+                while cur.more(&mut items)? {
+                    match T::read(cur) {
+                        Ok(item) => out.push(item),
+                        Err(e) => return Err(e.in_index(out.len())),
+                    }
+                }
+                Ok(out)
+            }
+        }
+    };
+    (@tuple $(#[$spare:meta])* $fmt:ident, $reader:ident, $n:literal: $($t:ident $i:tt),+) => {
+        /// A tuple is an array of exactly its length.
+        impl<'i, $($t: $crate::Read<'i, $fmt>),+> $crate::Read<'i, $fmt> for ($($t,)+) {
+            const KINDS: u16 = $crate::kind::ARRAY;
+            $(#[$spare])*
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                cur.begin_array_of($n)?;
+                let read = ($($t::read(cur)?,)+);
+                cur.end_array_of($n)?;
+                Ok(read)
+            }
+        }
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,6 +1467,181 @@ mod tests {
         // An integer key's NUL-and-digits spelling is never a text's.
         assert!(!ONE.has_text("1") && ONE.has_text("\u{0}1"));
         assert!(ALL.has_text("anything") && ALL.has_text(""));
+    }
+
+    /// A test format for [`std_reads`]: one byte, one value. `[` and a
+    /// digit open an array of that many values, a digit is an integer,
+    /// `-` is null, `t` and `f` are a boolean, and any other byte is a
+    /// string's one character.
+    struct Bytes;
+
+    impl Format for Bytes {
+        type Reader<'i> = Cursor<'i>;
+        type Writer = Vec<u8>;
+        type WriteError = std::convert::Infallible;
+    }
+
+    /// What a byte of [`Bytes`] is.
+    enum Prod {
+        Array,
+        Int,
+        Null,
+        Bool,
+        Text,
+    }
+
+    /// A value's byte, by its place: the token a reader of [`Bytes`]
+    /// reads by.
+    #[derive(Clone, Copy)]
+    struct Tok(usize);
+
+    impl Tok {
+        fn start(&self) -> usize {
+            self.0
+        }
+    }
+
+    /// A cursor over [`Bytes`], with the inherent methods
+    /// [`std_reads`] expands to: `next_value`, `mismatch`,
+    /// `begin_array`, `more`, `begin_array_of`, `end_array_of`, and
+    /// `lexer`'s `room_for`.
+    struct Cursor<'i> {
+        input: &'i [u8],
+        at: usize,
+    }
+
+    impl<'i> Cursor<'i> {
+        fn next_value(&mut self, what: &'static str) -> Result<(Prod, Tok), parso_core::error::Error> {
+            let Some(&byte) = self.input.get(self.at) else {
+                return Err(parso_core::error::Error::unexpected(self.at, [what.to_owned()], None));
+            };
+            self.at += 1;
+            let prod = match byte {
+                b'[' => Prod::Array,
+                b'-' => Prod::Null,
+                b't' | b'f' => Prod::Bool,
+                b'0'..=b'9' => Prod::Int,
+                _ => Prod::Text,
+            };
+            Ok((prod, Tok(self.at - 1)))
+        }
+
+        fn begin_array(&mut self) -> Result<usize, parso_core::error::Error> {
+            match self.next_value("an array")? {
+                (Prod::Array, _) => match self.next_value("a count")? {
+                    (Prod::Int, token) => Ok(usize::from(self.input[token.start()] - b'0')),
+                    (_, token) => Err(self.mismatch(token, "a count")),
+                },
+                (_, token) => Err(self.mismatch(token, "an array")),
+            }
+        }
+
+        fn more(&mut self, left: &mut usize) -> Result<bool, parso_core::error::Error> {
+            let more = *left > 0;
+            *left -= usize::from(more);
+            Ok(more)
+        }
+
+        fn begin_array_of(&mut self, len: usize) -> Result<(), parso_core::error::Error> {
+            match self.begin_array()? {
+                found if found == len => Ok(()),
+                found => Err(parso_core::error::Error::mismatch(
+                    self.at,
+                    format!("an array of {len}"),
+                    format!("one of {found}"),
+                )),
+            }
+        }
+
+        fn end_array_of(&mut self, _len: usize) -> Result<(), parso_core::error::Error> {
+            Ok(())
+        }
+
+        fn mismatch(&self, token: Tok, what: &'static str) -> parso_core::error::Error {
+            parso_core::error::Error::mismatch(token.start(), what, "another kind of value")
+        }
+
+        fn lexer(&self) -> &Self {
+            self
+        }
+
+        fn room_for<T>(&self, count: usize) -> usize {
+            count
+        }
+    }
+
+    /// The token's number: a digit's value.
+    fn integer_of(cur: &Cursor<'_>, prod: &Prod, token: Tok) -> Option<i64> {
+        match prod {
+            Prod::Int => Some(i64::from(cur.input[token.start()] - b'0')),
+            _ => None,
+        }
+    }
+
+    /// A string's text, borrowed: the closure cannot return the
+    /// lifetime of the cursor it is given, so what the macro reads a
+    /// `&'i str` by is a function.
+    fn text_of<'i>(cur: &mut Cursor<'i>) -> Result<&'i str, parso_core::error::Error> {
+        match cur.next_value("a string")? {
+            (Prod::Text, token) => std::str::from_utf8(&cur.input[token.start()..token.start() + 1]).map_err(
+                |e| parso_core::error::Error::syntax(token.start() + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"),
+            ),
+            (_, token) => Err(cur.mismatch(token, "a string")),
+        }
+    }
+
+    fn borrowed<'i>(cur: &mut Cursor<'i>) -> Result<Cow<'i, str>, parso_core::error::Error> {
+        text_of(cur).map(Cow::Borrowed)
+    }
+
+    crate::std_reads! {
+        #[inline]
+        Bytes, Cursor, next_value,
+        integer_of,
+        |cur: &mut Cursor<'_>| match cur.next_value("a number")? {
+            (Prod::Int, token) => Ok(f64::from(cur.input[token.start()] - b'0')),
+            (_, token) => Err(cur.mismatch(token, "a number")),
+        },
+        |cur: &mut Cursor<'_>| f64::read(cur).map(|wide| wide as f32),
+        |cur: &mut Cursor<'_>| match cur.next_value("a boolean")? {
+            (Prod::Bool, token) => Ok(cur.input[token.start()] == b't'),
+            (_, token) => Err(cur.mismatch(token, "a boolean")),
+        },
+        Prod::Null, "null",
+        text_of,
+        |cur: &mut Cursor<'_>| <&str>::read(cur).map(str::to_owned),
+        borrowed,
+        |cur: &mut Cursor<'_>| cur.input.get(cur.at) == Some(&b'-'),
+        |cur: &mut Cursor<'_>| cur.next_value("null").map(|_| ()),
+        (cap |count: &usize| *count),
+    }
+
+    /// One value of [`Bytes`] read as `T`.
+    fn of<'i, T: Read<'i, Bytes>>(input: &'i str) -> Result<T, parso_core::error::Error> {
+        let mut cur = Cursor { input: input.as_bytes(), at: 0 };
+        T::read(&mut cur)
+    }
+
+    #[test]
+    fn the_std_reads_macro_gives_the_std_types_their_reads() {
+        assert_eq!(of::<u8>("7"), Ok(7));
+        assert_eq!(of::<f64>("7"), Ok(7.0));
+        assert_eq!(of::<f32>("7"), Ok(7.0));
+        assert_eq!(of::<bool>("t"), Ok(true));
+        assert_eq!(of::<()>("-"), Ok(()));
+        assert_eq!(of::<Option<u8>>("-"), Ok(None));
+        assert_eq!(of::<Option<u8>>("5"), Ok(Some(5)));
+        assert_eq!(of::<String>("x"), Ok("x".to_owned()));
+        assert_eq!(of::<Cow<str>>("x"), Ok(Cow::Borrowed("x")));
+        assert_eq!(of::<Vec<u8>>("[3123"), Ok(vec![1, 2, 3]));
+        assert_eq!(of::<(u8, u8)>("[227"), Ok((2, 7)));
+        assert_eq!(of::<(u8, Option<u8>, bool)>("[39-f"), Ok((9, None, false)));
+        // A value of another kind is refused, and so is a tuple's
+        // array of another length and an array whose input ends first.
+        assert!(of::<u8>("x").is_err());
+        assert!(of::<()>("5").is_err());
+        assert!(of::<(u8, u8)>("[3123").is_err());
+        assert!(of::<Vec<u8>>("[3").is_err());
     }
 }
 

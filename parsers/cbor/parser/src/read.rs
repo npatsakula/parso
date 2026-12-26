@@ -2,7 +2,7 @@
 
 use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, half};
-use crate::reader::{utf8, Reader, Token};
+use crate::reader::{utf8, Items, Reader, Token};
 use crate::{Cbor, Error};
 use parso_format::{kind, Read};
 use std::borrow::Cow;
@@ -36,38 +36,43 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
     })
 }
 
-macro_rules! integers {
-    ($($t:ty),*) => {$(
-        impl<'i> Read<'i, Cbor> for $t {
-            const KINDS: u16 = kind::INT;
-            #[inline]
-            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-                let (prod, token) = cur.item("an integer")?;
-                let Some(n) = integer(cur, &prod, token) else {
-                    return Err(cur.mismatch(token, "an integer"));
-                };
-                match <$t>::try_from(n) {
-                    Ok(n) => Ok(n),
-                    Err(_) => Err(Error::range(token.start(), n, stringify!($t))),
-                }
-            }
-        }
-    )*};
-}
-integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
-
-/// A float, or an integer as the float nearest it.
-impl<'i> Read<'i, Cbor> for f64 {
-    const KINDS: u16 = kind::NUMBER;
-    const WRITTEN: u16 = kind::FLOAT;
+// `Read<Cbor>` for the std types, each value's own words one closure in
+// `std_reads!`'s order: the integer's number, the number, the `f32`,
+// the boolean, the string, `Option`'s null, and how many an array says
+// it holds (an indefinite one none), the room made for them.
+parso_format::std_reads! {
     #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+    Cbor, Reader, item,
+    integer,
+    |cur: &mut Reader<'_>| {
         let (prod, token) = cur.item("a number")?;
         match float(cur, &prod, token) {
             Some(f) => Ok(f),
             None => whole_as_float(cur, prod, token),
         }
-    }
+    },
+    |cur: &mut Reader<'_>| {
+        let at = cur.pos();
+        let wide = f64::read(cur)?;
+        let narrow = wide as f32;
+        if f64::from(narrow) == wide || wide.is_nan() {
+            Ok(narrow)
+        } else {
+            Err(not_f32(at, wide))
+        }
+    },
+    |cur: &mut Reader<'_>| match cur.item("a boolean")? {
+        (Prod::r#true, _) => Ok(true),
+        (Prod::r#false, _) => Ok(false),
+        (_, token) => Err(cur.mismatch(token, "a boolean")),
+    },
+    Prod::null, "null",
+    text_of,
+    |cur: &mut Reader<'_>| cur.text().map(Cow::into_owned),
+    borrowed,
+    |cur: &mut Reader<'_>| matches!(cur.peek_value(), Some(Prod::null | Prod::undefined)),
+    |cur: &mut Reader<'_>| cur.next("null"),
+    (cap |items: &Items| items.count().unwrap_or(0)),
 }
 
 /// Out of line, so that a float read is small where it is inlined.
@@ -82,83 +87,25 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
     }
 }
 
-/// A float or an integer that an `f32` holds exactly; one it would
-/// round, or take to infinity, is refused, as an integer is that does
-/// not fit.
-impl<'i> Read<'i, Cbor> for f32 {
-    const KINDS: u16 = kind::NUMBER;
-    const WRITTEN: u16 = kind::FLOAT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        let at = cur.pos();
-        let wide = f64::read(cur)?;
-        let narrow = wide as f32;
-        if f64::from(narrow) == wide || wide.is_nan() {
-            Ok(narrow)
-        } else {
-            Err(not_f32(at, wide))
-        }
-    }
-}
-
 #[cold]
 fn not_f32(at: usize, wide: f64) -> Error {
     Error::range(at, wide, "an f32 exactly")
 }
 
-impl<'i> Read<'i, Cbor> for bool {
-    const KINDS: u16 = kind::BOOL;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.item("a boolean")? {
-            (Prod::r#true, _) => Ok(true),
-            (Prod::r#false, _) => Ok(false),
-            (_, token) => Err(cur.mismatch(token, "a boolean")),
-        }
-    }
-}
-
-/// Null.
-impl<'i> Read<'i, Cbor> for () {
-    const KINDS: u16 = kind::NULL;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.item("null")? {
-            (Prod::null, _) => Ok(()),
-            (_, token) => Err(cur.mismatch(token, "null")),
-        }
-    }
-}
-
 /// A string's text, borrowed: one that says its length. A string in
 /// chunks has no bytes in the input that are its text, and is read by
 /// `String` or `Cow<str>`.
-impl<'i> Read<'i, Cbor> for &'i str {
-    const KINDS: u16 = kind::TEXT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.item("a string")? {
-            (Prod::text, token) => utf8(cur.lexer().body(token), token),
-            (Prod::text_chunks, token) => Err(Error::custom("a string in chunks, which is borrowed: make the field a `Cow<str>` or a `String`").with_span(token.start()..token.start())),
-            (_, token) => Err(cur.mismatch(token, "a string")),
-        }
+fn text_of<'i>(cur: &mut Reader<'i>) -> Result<&'i str, Error> {
+    match cur.item("a string")? {
+        (Prod::text, token) => utf8(cur.lexer().body(token), token),
+        (Prod::text_chunks, token) => Err(Error::custom("a string in chunks, which is borrowed: make the field a `Cow<str>` or a `String`").with_span(token.start()..token.start())),
+        (_, token) => Err(cur.mismatch(token, "a string")),
     }
 }
 
-impl<'i> Read<'i, Cbor> for String {
-    const KINDS: u16 = kind::TEXT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        cur.text().map(Cow::into_owned)
-    }
-}
-
-impl<'i> Read<'i, Cbor> for Cow<'i, str> {
-    const KINDS: u16 = kind::TEXT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        cur.text()
-    }
+/// A string, whole or in chunks.
+fn borrowed<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, str>, Error> {
+    cur.text()
 }
 
 /// A byte string's bytes, borrowed: one that says its length. A
@@ -181,36 +128,6 @@ impl<'i> Read<'i, Cbor> for Cow<'i, [u8]> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.bytes()
-    }
-}
-
-/// Null and undefined are `None`; anything else is `T`.
-impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Option<T> {
-    const KINDS: u16 = kind::NULL | T::KINDS;
-    const WRITTEN: u16 = kind::NULL | T::WRITTEN;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        if let Some(Prod::null | Prod::undefined) = cur.peek_value() {
-            cur.next("null")?;
-            return Ok(None);
-        }
-        T::read(cur).map(Some)
-    }
-}
-
-impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
-    const KINDS: u16 = kind::ARRAY;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        let mut items = cur.begin_array()?;
-        let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(items.count().unwrap_or(0)));
-        while cur.more(&mut items)? {
-            match T::read(cur) {
-                Ok(item) => out.push(item),
-                Err(e) => return Err(e.in_index(out.len())),
-            }
-        }
-        Ok(out)
     }
 }
 
@@ -264,22 +181,6 @@ where
     }
 }
 
-/// A tuple is an array of exactly its length.
-macro_rules! tuples {
-    (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
-    ($(($($t:ident),+))*) => {$(
-        impl<'i, $($t: Read<'i, Cbor>),+> Read<'i, Cbor> for ($($t,)+) {
-            const KINDS: u16 = kind::ARRAY;
-            #[inline]
-            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-                cur.begin_array_of(tuples!(@len $($t)+))?;
-                Ok(($($t::read(cur)?,)+))
-            }
-        }
-    )*};
-}
-tuples! { (A) (A, B) (A, B, C) (A, B, C, D) }
-
 /// A value's bytes as they stood, unread: `Raw`, `Spanned` and `WithRaw`.
 impl<'i> Read<'i, Cbor> for parso_format::Raw<'i> {
     #[inline]
@@ -327,7 +228,7 @@ impl<'i> Read<'i, Cbor> for parso_format::TextAt<'i> {
 #[cold]
 fn chunked(raw: &[u8], mut n: usize) -> std::ops::Range<usize> {
     let mut i = 1;
-    while let Some(&head) = raw.get(i).filter(|&&b| b != 0xff) {
+    while let Some(&head) = raw.get(i).filter(|&b| *b != 0xff) {
         let wide = match head & 0x1f {
             24..=27 => 1usize << ((head & 0x1f) - 24),
             _ => 0,

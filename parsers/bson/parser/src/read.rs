@@ -31,32 +31,14 @@ pub(crate) fn text<'i>(cur: &Reader<'i>, token: Token) -> Result<&'i str, Error>
         .map_err(|e| Error::syntax(token.start() + token.header() + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"))
 }
 
-macro_rules! integers {
-    ($($t:ty),*) => {$(
-        impl<'i> Read<'i, Bson> for $t {
-            const KINDS: u16 = kind::INT;
-            #[inline]
-            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-                let (prod, token) = cur.next_element("an integer")?;
-                let Some(n) = integer(cur, &prod, token) else {
-                    return Err(cur.mismatch(token, "an integer"));
-                };
-                match <$t>::try_from(n) {
-                    Ok(n) => Ok(n),
-                    Err(_) => Err(Error::range(token.start(), n, stringify!($t))),
-                }
-            }
-        }
-    )*};
-}
-integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
-
-/// A float, or an integer as the float nearest it.
-impl<'i> Read<'i, Bson> for f64 {
-    const KINDS: u16 = kind::NUMBER;
-    const WRITTEN: u16 = kind::FLOAT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+// `Read<Bson>` for the std types, each value's own words one closure in
+// `std_reads!`'s order: the integer's number, the number, the `f32`,
+// the boolean, the string, `Option`'s null, and the array read as its
+// items end, no room made.
+parso_format::std_reads! {
+    Bson, Reader, next_element,
+    integer,
+    |cur: &mut Reader<'_>| {
         let (prod, token) = cur.next_element("a number")?;
         match prod {
             Prod::double => Ok(f64::from_le_bytes(fixed(cur.lexer().bytes(token)))),
@@ -65,94 +47,31 @@ impl<'i> Read<'i, Bson> for f64 {
                 None => Err(cur.mismatch(token, "a number")),
             },
         }
+    },
+    |cur: &mut Reader<'_>| <f64 as Read<'_, Bson>>::read(cur).map(|value| value as f32),
+    |cur: &mut Reader<'_>| match cur.next_element("a boolean")? {
+        (Prod::bool, token) => Ok(fixed::<1>(cur.lexer().bytes(token)) == [1]),
+        (_, token) => Err(cur.mismatch(token, "a boolean")),
+    },
+    Prod::null, "null",
+    text_of,
+    |cur: &mut Reader<'_>| <&str as Read<'_, Bson>>::read(cur).map(str::to_owned),
+    borrowed,
+    |cur: &mut Reader<'_>| cur.peek_element() == Some(Prod::null),
+    |cur: &mut Reader<'_>| cur.next_element("null"),
+    bare,
+}
+
+/// The text of the string element ahead.
+fn text_of<'i>(cur: &mut Reader<'i>) -> Result<&'i str, Error> {
+    match cur.next_element("a string")? {
+        (Prod::string, token) => text(cur, token),
+        (_, token) => Err(cur.mismatch(token, "a string")),
     }
 }
 
-impl<'i> Read<'i, Bson> for f32 {
-    const KINDS: u16 = kind::NUMBER;
-    const WRITTEN: u16 = kind::FLOAT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        <f64 as Read<'i, Bson>>::read(cur).map(|value| value as f32)
-    }
-}
-
-impl<'i> Read<'i, Bson> for bool {
-    const KINDS: u16 = kind::BOOL;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.next_element("a boolean")? {
-            (Prod::bool, token) => Ok(fixed::<1>(cur.lexer().bytes(token)) == [1]),
-            (_, token) => Err(cur.mismatch(token, "a boolean")),
-        }
-    }
-}
-
-impl<'i> Read<'i, Bson> for () {
-    const KINDS: u16 = kind::NULL;
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.next_element("null")? {
-            (Prod::null, _) => Ok(()),
-            (_, token) => Err(cur.mismatch(token, "null")),
-        }
-    }
-}
-
-impl<'i> Read<'i, Bson> for &'i str {
-    const KINDS: u16 = kind::TEXT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.next_element("a string")? {
-            (Prod::string, token) => text(cur, token),
-            (_, token) => Err(cur.mismatch(token, "a string")),
-        }
-    }
-}
-
-impl<'i> Read<'i, Bson> for String {
-    const KINDS: u16 = kind::TEXT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        <&'i str as Read<'i, Bson>>::read(cur).map(str::to_owned)
-    }
-}
-
-impl<'i> Read<'i, Bson> for Cow<'i, str> {
-    const KINDS: u16 = kind::TEXT;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        <&'i str as Read<'i, Bson>>::read(cur).map(Cow::Borrowed)
-    }
-}
-
-/// Null is `None`.
-impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Option<T> {
-    const KINDS: u16 = kind::NULL | T::KINDS;
-    const WRITTEN: u16 = kind::NULL | T::WRITTEN;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        if cur.peek_element() == Some(Prod::null) {
-            cur.next_element("null")?;
-            return Ok(None);
-        }
-        T::read(cur).map(Some)
-    }
-}
-
-impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Vec<T> {
-    const KINDS: u16 = kind::ARRAY;
-    #[inline]
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        let mut items = cur.begin_array()?;
-        let mut out = Vec::new();
-        while cur.more(&mut items)? {
-            match T::read(cur) {
-                Ok(item) => out.push(item),
-                Err(e) => return Err(e.in_index(out.len())),
-            }
-        }
-        Ok(out)
-    }
+fn borrowed<'i>(cur: &mut Reader<'i>) -> Result<Cow<'i, str>, Error> {
+    text_of(cur).map(Cow::Borrowed)
 }
 
 /// A document, its names the keys.
@@ -184,26 +103,6 @@ impl<'i, K: parso_format::FromTextKey<'i> + Eq + Hash, V: Read<'i, Bson>, S: Bui
         }
         Ok(out)
     }
-}
-
-macro_rules! tuples {
-    ($(($len:literal; $($name:ident),+))*) => {$(
-        impl<'i, $($name: Read<'i, Bson>),+> Read<'i, Bson> for ($($name,)+) {
-            const KINDS: u16 = kind::ARRAY;
-            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-                cur.begin_array_of($len)?;
-                let read = ($($name::read(cur)?,)+);
-                cur.end_array_of($len)?;
-                Ok(read)
-            }
-        }
-    )*};
-}
-tuples! {
-    (1; A)
-    (2; A, B)
-    (3; A, B, C)
-    (4; A, B, C, D)
 }
 
 /// Where a value stood: `Spanned`. (A value's bytes alone are no
