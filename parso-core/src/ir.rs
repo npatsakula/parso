@@ -214,7 +214,7 @@ impl Automaton {
 
     /// The automaton of merged tables: trimmed, each state given its
     /// way, and numbered plain, passed, final.
-    fn of(merged: &MergedByteDfa, alphabet: Alphabet) -> Automaton {
+    pub(crate) fn of(merged: &MergedByteDfa, alphabet: Alphabet) -> Automaton {
         let n = merged.accepting.len();
         let accepts = |s: usize| merged.accepting[s].is_some();
         // What reaches an accepting state; the rest is dead.
@@ -297,10 +297,13 @@ impl Automaton {
         }
     }
 
-    /// The longest token at `from`: its kind in the mode and where it
-    /// ends.
+    /// The longest token at `from`, its kind in the mode and where it
+    /// ends, and whether a token could go on past the end of `bytes`,
+    /// which the edge of a buffer asks. `whole` is that the bytes are
+    /// whole characters where the automaton is of text: a way that is
+    /// true of whole characters alone is taken only then.
     #[inline(always)]
-    fn token(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    pub(crate) fn token(&self, bytes: &[u8], from: usize, whole: bool) -> (bool, Option<(usize, usize)>) {
         let len = bytes.len();
         let (plain, first_final) = (self.plain as usize, self.first_final as usize);
         let mut state = self.start as usize;
@@ -311,14 +314,14 @@ impl Automaton {
             i += 1;
             if state.wrapping_sub(1) >= plain {
                 if state == 0 {
-                    return best;
+                    return (false, best);
                 }
                 if state >= first_final {
-                    return Some((self.accept[state] as usize - 1, i));
+                    return (false, Some((self.accept[state] as usize - 1, i)));
                 }
                 match self.ways[state - plain - 1] {
                     Way::Needles { needles, n, high } => {
-                        let needles = &needles[..n as usize];
+                        let (needles, high) = (&needles[..n as usize], high && whole);
                         if needles.is_empty() && high {
                             i = len;
                         } else if high {
@@ -363,7 +366,7 @@ impl Automaton {
                 best = Some((kind as usize - 1, i));
             }
         }
-        best
+        (true, best)
     }
 
     /// Where the lexer is stuck at `from`, a token having started there
@@ -454,14 +457,14 @@ impl LexIr {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let mut sep = [0u8; 4];
         let sep = lexer.separator().encode_utf8(&mut sep).as_bytes().into();
-        Ok(LexIr { alphabet: Alphabet::Utf8, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0, Alphabet::Utf8)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+        Ok(LexIr { alphabet: Alphabet::Utf8, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
     }
 
     /// The IR of a lexer of bytes.
     pub fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let sep = Box::new([*lexer.separator()]);
-        Ok(LexIr { alphabet: Alphabet::Raw, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0, Alphabet::Raw)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+        Ok(LexIr { alphabet: Alphabet::Raw, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
     }
 
     /// The IR of a lexer of text with modes.
@@ -473,7 +476,7 @@ impl LexIr {
             .zip(lexer.separators())
             .map(|((bytes, first_kind), sep)| {
                 let mut utf8 = [0u8; 4];
-                ModeIr::of(bytes, sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().into()), *first_kind, Alphabet::Utf8)
+                ModeIr::of(bytes, sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().into()), *first_kind)
             })
             .collect::<Result<Box<[ModeIr]>, NoIr>>()?;
         Ok(LexIr { alphabet: Alphabet::Utf8, modes, then: then.into() })
@@ -562,7 +565,7 @@ impl LexIr {
                 if pos == bytes.len() {
                     return Ok(0);
                 }
-                let Some((kind, end)) = mode.automaton.token(bytes, pos) else {
+                let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, true) else {
                     return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
                 };
                 sink(kind, pos, end);
@@ -579,7 +582,7 @@ impl LexIr {
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
-            let Some((kind, end)) = mode.automaton.token(bytes, pos) else {
+            let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, true) else {
                 return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
             };
             let kind = mode.first_kind as usize + kind;
@@ -663,19 +666,18 @@ impl LexIr {
 }
 
 impl ModeIr {
-    fn of(bytes: &ByteLexer, sep: Option<Box<[u8]>>, first_kind: usize, alphabet: Alphabet) -> Result<ModeIr, NoIr> {
+    fn of(bytes: &ByteLexer, sep: Option<Box<[u8]>>, first_kind: usize) -> Result<ModeIr, NoIr> {
         let ws = match (&bytes.ws_bytes, &sep) {
             (Some(ws), _) => ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))),
             // A raw mode skips nothing.
             (None, None) => ByteSet::empty(),
             (None, Some(_)) => return Err(NoIr::Whitespace),
         };
-        let merged = bytes.merged.as_ref().ok_or(NoIr::States)?;
         let mut skips = Box::new([false; 256]);
         for b in 0..=255u8 {
             skips[b as usize] = ws.contains(b);
         }
-        Ok(ModeIr { sep, ws, skips, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: Automaton::of(merged, alphabet) })
+        Ok(ModeIr { sep, ws, skips, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: bytes.fast.clone().ok_or(NoIr::States)? })
     }
 }
 

@@ -3584,3 +3584,36 @@ a rule: JSON 20 of 51, XML 84 of 178, TOML 114 of 140, MessagePack 57 of 133, Ni
 Not done: the emitted walk does not read this IR, `lr_arms.rs` being as it was; the
 fold, a quarter to a third of a parse, is untouched; a state left by one rule of two
 symbols or more reads the stack.
+
+## The engines built while a program runs scan by the IR's automaton (2026-11-16, M4 Max, parso-plan-lab)
+
+Rung J5 of the IR plan: `ByteLexer` keeps its merged automaton as the IR has it,
+trimmed, each state with its way, and every scan of it is `ir::Automaton::token`: the
+loops of `MergedByteDfa` are gone. `ModedByteLexer` is a `ByteLexer` a mode and the
+counted engine reads its headers by one, so they scan by it too. Whitespace is a table
+of 256 where it was a search of the set a byte. Bin `accel`, cycles a byte on a
+performance core, the least of 5 passes, `ByteLexer::lex_str` or
+`ModedByteLexer::lex_str_open` to a vector of spans, and a handle's `lex` beside:
+
+| document | engine before | engine | handle |
+|---|---:|---:|---:|
+| `canada.json` | 9.44 | 2.81 | 2.81 |
+| `citm_catalog.json` | 6.77 | 1.96 | 1.97 |
+| `twitter.json` | 5.66 | 1.98 | 1.96 |
+| `gsoc-2018.json` | 1.66 | 0.85 | 0.84 |
+| `twitterescaped.json` | 5.72 | 3.89 | 3.94 |
+| `Cargo.lock` | 8.76 | 5.32 | 4.66 |
+| `huge.xml` | 6.87 | 4.70 | 3.52 |
+| `gigantic.svg` | 2.22 | 1.29 | 1.33 |
+| `large.plist` | 7.55 | 6.57 | 5.21 |
+| nixpkgs | 9.73 | 6.91 | 5.72 |
+
+The whitespace table alone took `citm_catalog.json` from 6.07 to 1.96. A lexer with
+modes is behind the handle by its pull of one token a call.
+
+Bytes that are not known to be text, `lex_bytes`, `next_span_at` and the streaming
+`scan_step`, are scanned with the ways that are true of whole characters alone left
+out: a string's body stops at a byte past ASCII and the table takes it. The automaton
+being trimmed, a streaming read has its token where the tables that are not trimmed
+would have asked for more input to find none; where it has no token the error is
+asked of those tables, and they may ask for more, so an error is at the bytes it was.

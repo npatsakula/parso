@@ -135,6 +135,7 @@ impl TokenFacts {
             ws: _,
             tokens,
             merged,
+            ..
         } = engine;
         Some(TokenFacts { tokens, merged, firsts, runs, ws_bytes })
     }

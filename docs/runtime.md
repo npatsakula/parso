@@ -125,5 +125,6 @@ whole step").
 - The Rust the macros emit printed from the IRs, and a JIT: the next
   rungs of the plan.
 - An IR of a lexer over bytes that counts, or of one whose whitespace
-  is no set of ASCII: those are run by the engines that walk a state a
-  byte.
+  is no set of ASCII: those are run by the engines of `parso_core`,
+  which scan a token by the same automaton and keep their own loops
+  around it.

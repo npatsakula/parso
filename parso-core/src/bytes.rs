@@ -37,13 +37,6 @@ use crate::re::Dfa;
 use crate::re::Re;
 
 const LO: u64 = 0x0101_0101_0101_0101;
-const HI: u64 = 0x8080_8080_8080_8080;
-
-/// `true` if `v` contains a zero byte (Bit Twiddling Hacks, the same
-/// identity `memchr` builds on).
-fn has_zero_byte(v: u64) -> bool {
-    v.wrapping_sub(LO) & !v & HI != 0
-}
 
 /// A DFA over bytes: row-major `[state][byte]` transition table,
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
@@ -603,134 +596,6 @@ fn stuck_error_lex(
     }
 }
 
-impl MergedByteDfa {
-    fn scan_at(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
-        self.scan_dead_live(bytes, from).1
-    }
-
-    /// The maximal-munch walk with **edge liveness**: `(live, best)`
-    /// — `live` is true when the automaton was still alive at the
-    /// slice edge (a longer token may exist beyond it), the resident
-    /// loops' EOF answer being the `live` case with the slice as the
-    /// whole input. The streaming tier (`scan_step`) reads the flag.
-    fn scan_dead_live(
-        &self,
-        bytes: &[u8],
-        from: usize,
-    ) -> (bool, Option<(usize, usize)>) {
-        if self.any_runs {
-            self.scan_at_runs(bytes, from)
-        } else {
-            self.scan_at_plain(bytes, from)
-        }
-    }
-
-    /// The tight loop for run-free lexers: one lookup per byte,
-    /// nothing else.
-    fn scan_at_plain(
-        &self,
-        bytes: &[u8],
-        from: usize,
-    ) -> (bool, Option<(usize, usize)>) {
-        let mut state = self.start;
-        let mut best: Option<(usize, usize)> = None; // (kind, byte len)
-        let mut i = from;
-        while i < bytes.len() {
-            state = self.transitions[state as usize * 256 + bytes[i] as usize];
-            if state == 0 {
-                return (false, best);
-            }
-            i += 1;
-            if let Some(kind) = self.accepting[state as usize] {
-                best = Some((kind, i - from));
-            }
-        }
-        (true, best)
-    }
-
-    /// The run-state loop: states with a large self-loop class skip
-    /// chunks of bytes that contain no exit byte.
-    fn scan_at_runs(
-        &self,
-        bytes: &[u8],
-        from: usize,
-    ) -> (bool, Option<(usize, usize)>) {
-        let mut state = self.start;
-        let mut best: Option<(usize, usize)> = None; // (kind, byte len)
-        let mut i = from;
-        while i < bytes.len() {
-            // Run-state fast path. The gate is a register compare —
-            // run states are a suffix of the ids. The form predicts the
-            // run length: needles (open classes, string bodies) mean
-            // long runs and go straight to SWAR chunks; ranges (closed
-            // classes, digit/identifier bodies) mean short runs and
-            // walk a branchless class test — no table load, no
-            // serialized state→address chain, no chunk overhead.
-            if state >= self.first_run {
-                // Manual destructuring and inline tests — this is the
-                // hot path; method calls measured 46% slower here.
-                let RunSkip {
-                    needles,
-                    n,
-                    high_exits,
-                } = *self.runs[state as usize].as_ref().unwrap();
-                let n = n as usize;
-                let mut j = i;
-                'chunks: while j + 8 <= bytes.len() {
-                    let v = u64::from_le_bytes(bytes[j..j + 8].try_into().unwrap());
-                    let mut exit = high_exits && (v & HI) != 0;
-                    let mut k = 0;
-                    while !exit && k < n {
-                        exit |= has_zero_byte(v ^ (needles[k] as u64 * LO));
-                        k += 1;
-                    }
-                    if exit {
-                        break 'chunks;
-                    }
-                    j += 8;
-                }
-                while j < bytes.len() {
-                    let b = bytes[j];
-                    let mut exit = high_exits && b >= 0x80;
-                    let mut k = 0;
-                    while !exit && k < n {
-                        exit |= b == needles[k];
-                        k += 1;
-                    }
-                    if exit {
-                        break;
-                    }
-                    j += 1;
-                }
-                // bytes[i..j) kept the automaton in `state`: an
-                // accepting run state accepted at every position, so
-                // the furthest one is the best.
-                if let Some(kind) = self.accepting[state as usize] {
-                    best = Some((kind, j - from));
-                }
-                if j >= bytes.len() {
-                    return (true, best);
-                }
-                i = j;
-                // Fall through: step the exit byte normally. The step
-                // below is `scan_at_plain`'s loop body, spelled out —
-                // extracting it measured 46 percent slower here (the
-                // run-state comment above); the duplication is the
-                // price of the fast path.
-            }
-            state = self.transitions[state as usize * 256 + bytes[i] as usize];
-            if state == 0 {
-                return (false, best);
-            }
-            i += 1;
-            if let Some(kind) = self.accepting[state as usize] {
-                best = Some((kind, i - from));
-            }
-        }
-        (true, best)
-    }
-}
-
 /// Product-BFS over the per-token byte automata. Returns `None` past
 /// the state cap (caller falls back to the per-token scan) or for an
 /// empty token set.
@@ -886,7 +751,7 @@ fn single_char_ws(ws: &Re<char>) -> Option<Vec<u8>> {
 /// Whitespace-run skipper. For a single whitespace byte, whole 8-byte
 /// chunks are compared against its broadcast (exact, safe SWAR);
 /// otherwise a byte-wise loop over the (small) set.
-fn skip_ws_run(bytes: &[u8], mut pos: usize, ws: &[u8]) -> usize {
+fn skip_ws_run(bytes: &[u8], mut pos: usize, ws: &[u8], skips: &[bool; 256]) -> usize {
     let len = bytes.len();
     if let [only] = ws {
         let needle = *only as u64 * LO;
@@ -899,7 +764,7 @@ fn skip_ws_run(bytes: &[u8], mut pos: usize, ws: &[u8]) -> usize {
             pos += 8;
         }
     }
-    while pos < len && ws.contains(&bytes[pos]) {
+    while pos < len && skips[bytes[pos] as usize] {
         pos += 1;
     }
     pos
@@ -956,6 +821,41 @@ pub struct ByteLexer {
     /// The merged product automaton over `tokens`, when it fits the
     /// state cap (one lookup per byte); otherwise the per-token scan.
     pub(crate) merged: Option<MergedByteDfa>,
+    /// What scans: `merged` as the IR has it, trimmed, each state with
+    /// its way (`crate::ir`).
+    pub(crate) fast: Option<crate::ir::Automaton>,
+    /// Whether the ways are true of any bytes, the lexer being over
+    /// bytes, or of whole characters alone.
+    pub(crate) raw: bool,
+    /// `ws_bytes` as a table, which is what the loop over whitespace reads.
+    skips: Box<[bool; 256]>,
+}
+
+impl ByteLexer {
+    fn with(ws_bytes: Option<Vec<u8>>, ws: ByteDfa, tokens: Vec<ByteDfa>, raw: bool) -> ByteLexer {
+        let merged = compile_merged(&tokens);
+        let alphabet = if raw { crate::ir::Alphabet::Raw } else { crate::ir::Alphabet::Utf8 };
+        let fast = merged.as_ref().map(|merged| crate::ir::Automaton::of(merged, alphabet));
+        let mut skips = Box::new([false; 256]);
+        for b in ws_bytes.iter().flatten() {
+            skips[*b as usize] = true;
+        }
+        ByteLexer { ws_bytes, ws, tokens, merged, fast, raw, skips }
+    }
+
+    /// The longest token at `from`, its kind and its length, and whether
+    /// one could go on past the end of `bytes`. `whole` is that the
+    /// bytes are text.
+    #[inline(always)]
+    fn token(&self, bytes: &[u8], from: usize, whole: bool, states: &mut Vec<u32>) -> (bool, Option<(usize, usize)>) {
+        match &self.fast {
+            Some(fast) => {
+                let (live, best) = fast.token(bytes, from, whole || self.raw);
+                (live, best.map(|(kind, end)| (kind, end - from)))
+            }
+            None => self.scan_tokens_dead_live(bytes, from, states),
+        }
+    }
 }
 
 pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
@@ -974,13 +874,7 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
     {
         return None;
     }
-    let merged = compile_merged(&tokens);
-    Some(ByteLexer {
-        ws_bytes,
-        ws,
-        tokens,
-        merged,
-    })
+    Some(ByteLexer::with(ws_bytes, ws, tokens, false))
 }
 
 /// A byte lexer that skips nothing: `ws` is the empty language, so the
@@ -996,13 +890,7 @@ pub(crate) fn compile_without_ws(tokens: &[Re<char>]) -> Option<ByteLexer> {
         let d = r.compile_dfa().ok()?;
         compiled.push(compile_byte_dfa(&d, &leaves));
     }
-    let merged = compile_merged(&compiled);
-    Some(ByteLexer {
-        ws_bytes: None,
-        ws,
-        tokens: compiled,
-        merged,
-    })
+    Some(ByteLexer::with(None, ws, compiled, false))
 }
 
 /// A `Lexer`-shaped bundle without re-running the checks (the
@@ -1041,16 +929,16 @@ pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
     {
         return None;
     }
-    let merged = compile_merged(&tokens);
-    Some(ByteLexer {
-        ws_bytes,
-        ws,
-        tokens,
-        merged,
-    })
+    Some(ByteLexer::with(ws_bytes, ws, tokens, true))
 }
 
 impl MergedByteDfa {
+    /// Whether the bytes from `from` to the end lead to a state that is
+    /// not the dead one. Cold.
+    fn alive_at_edge(&self, bytes: &[u8], from: usize) -> bool {
+        bytes[from..].iter().try_fold(self.start, |state, b| Some(self.transitions[state as usize * 256 + *b as usize]).filter(|to| *to != 0)).is_some()
+    }
+
     /// The emission view of these tables (single-sourced here: the
     /// engine accessor and the facts accessor both delegate, so the
     /// `lexer!` fallback and the analysis can never drift).
@@ -1077,12 +965,17 @@ impl ByteLexer {
     /// [`Lexer::lex_spans`] with byte-length spans; enforced by
     /// differential tests.
     pub fn lex_str(&self, input: &str) -> Result<Vec<Spanned>, LexError> {
-        self.lex_bytes(input.as_bytes())
+        self.lex(input.as_bytes(), true)
     }
 
     /// Lexes raw bytes — the `Re<u8>` alphabet's entry (same tables,
     /// same errors; the input need not be UTF-8).
     pub fn lex_bytes(&self, bytes: &[u8]) -> Result<Vec<Spanned>, LexError> {
+        self.lex(bytes, false)
+    }
+
+    #[inline(always)]
+    fn lex(&self, bytes: &[u8], whole: bool) -> Result<Vec<Spanned>, LexError> {
         // The hot loop stays inline (a per-token call through
         // `next_span` measured ~25 percent slower); `next_span` remains
         // the pull primitive for on-demand callers.
@@ -1099,7 +992,7 @@ impl ByteLexer {
             // even a one-match extraction costs; recorded as an
             // anti-result next to the `next_span` −25% note.
             pos = match &self.ws_bytes {
-                Some(ws) => skip_ws_run(bytes, pos, ws),
+                Some(ws) => skip_ws_run(bytes, pos, ws, &self.skips),
                 None => {
                     let mut p = pos;
                     while let Some(n) = self.ws.longest_prefix_at(bytes, p)
@@ -1117,10 +1010,7 @@ impl ByteLexer {
             // runs 8 bytes at a time, which beat per-byte group scans
             // by 2.2x measured on a quiet machine — the runtime group
             // consultation that used to sit here is reverted.
-            let matched = match &self.merged {
-                Some(merged) => merged.scan_at(bytes, pos),
-                None => self.scan_tokens_at(bytes, pos, &mut states),
-            };
+            let (_, matched) = self.token(bytes, pos, whole, &mut states);
             match matched {
                 Some((kind, len)) => {
                     out.push(Spanned { kind, start: pos, len });
@@ -1147,7 +1037,7 @@ impl ByteLexer {
         // (Duplicated from `lex_str` deliberately — see the +23.4%
         // anti-result note there.)
         *pos = match &self.ws_bytes {
-            Some(ws) => skip_ws_run(bytes, *pos, ws),
+            Some(ws) => skip_ws_run(bytes, *pos, ws, &self.skips),
             None => {
                 let mut p = *pos;
                 while let Some(n) = self.ws.longest_prefix_at(bytes, p)
@@ -1163,10 +1053,7 @@ impl ByteLexer {
         }
         // 2. Maximal munch: the merged automaton when available, the
         //    per-token scan otherwise (a fresh scratch, cold path).
-        let matched = match &self.merged {
-            Some(merged) => merged.scan_at(bytes, *pos),
-            None => self.scan_tokens_at(bytes, *pos, &mut Vec::new()),
-        };
+        let (_, matched) = self.token(bytes, *pos, true, &mut Vec::new());
         match matched {
             Some((kind, len)) => {
                 let span = Spanned { kind, start: *pos, len };
@@ -1192,10 +1079,7 @@ impl ByteLexer {
         if at >= bytes.len() {
             return Ok(None);
         }
-        let matched = match &self.merged {
-            Some(merged) => merged.scan_at(bytes, at),
-            None => self.scan_tokens_at(bytes, at, &mut Vec::new()),
-        };
+        let (_, matched) = self.token(bytes, at, false, &mut Vec::new());
         match matched {
             Some((kind, len)) => Ok(Some((kind, len))),
             None => Err(stuck_error_lex(&self.merged, &self.tokens, bytes, at)),
@@ -1233,7 +1117,7 @@ impl ByteLexer {
         // resumes skipping wherever it starts.
         let mut i = (*pos - base) as usize;
         i = match &self.ws_bytes {
-            Some(ws) => skip_ws_run(chunk, i, ws),
+            Some(ws) => skip_ws_run(chunk, i, ws, &self.skips),
             None => {
                 let mut p = i;
                 while let Some(n) = self.ws.longest_prefix_at(chunk, p)
@@ -1253,13 +1137,12 @@ impl ByteLexer {
             };
         }
         let token_start = *pos;
-        let (live, best) = match &self.merged {
-            Some(m) => m.scan_dead_live(chunk, i),
-            None => {
-                let mut states = Vec::new();
-                self.scan_tokens_dead_live(chunk, i, &mut states)
-            }
-        };
+        let (live, best) = self.token(chunk, i, false, &mut Vec::new());
+        // The automaton that scans is trimmed, and is dead where no
+        // token can be come to. A token it has is the token; where it
+        // has none, the error says the bytes that could have gone on by
+        // the tables that are not trimmed, which may ask for more.
+        let live = live || best.is_none() && self.merged.as_ref().is_some_and(|merged| merged.alive_at_edge(chunk, i));
         if live && !last {
             // The automaton was still alive at the edge: a longer
             // token may exist beyond it, so the resident answer
@@ -1288,6 +1171,7 @@ impl ByteLexer {
         }
     }
 
+    #[cfg(test)]
     fn scan_tokens_at(
         &self,
         bytes: &[u8],
@@ -1486,7 +1370,7 @@ mod tests {
         for bytes in &inputs {
             for from in 0..=bytes.len() {
                 assert_eq!(
-                    merged.scan_at(bytes, from),
+                    byte.token(bytes, from, true, &mut states).1,
                     byte.scan_tokens_at(bytes, from, &mut states),
                     "merged/per-token divergence on {:?} at {from}",
                     String::from_utf8_lossy(bytes)
@@ -1505,6 +1389,34 @@ mod tests {
                 "byte/char divergence on {text:?}"
             );
         }
+    }
+
+    /// Bytes that are no text, and text cut inside a character, which
+    /// the edge of a buffer gives: the automaton that scans is asked
+    /// with its bytes not said to be whole, and has the token the walk
+    /// of every token's own automaton has; it is alive at the end only
+    /// where that walk is, being trimmed.
+    #[test]
+    fn bytes_that_are_no_text_are_scanned_as_the_tokens_scan_them() {
+        let byte = prefix_sharing_lexer().compile_bytes().unwrap();
+        let alphabet = [b'a', b'<', b'"', b'\\', 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xFF];
+        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..5 {
+            let longer: Vec<Vec<u8>> = inputs.iter().flat_map(|seq| alphabet.iter().map(|b| [&seq[..], &[*b]].concat())).collect();
+            inputs = longer;
+        }
+        let (mut states, mut tokens, mut cut) = (Vec::new(), 0, 0);
+        for bytes in &inputs {
+            // A string's body twelve bytes on, so the words are read.
+            let bytes = [&b"\"aaaaaaaaaaa"[..], bytes].concat();
+            let (live, best) = byte.token(&bytes, 0, false, &mut states);
+            let (all_live, all_best) = byte.scan_tokens_dead_live(&bytes, 0, &mut states);
+            assert_eq!(best, all_best, "{bytes:?}");
+            assert!(all_live || !live, "{bytes:?}");
+            tokens += usize::from(best.is_some());
+            cut += usize::from(live && std::str::from_utf8(&bytes).is_err());
+        }
+        assert!(tokens > 1_000 && cut > 100, "{tokens} tokens, {cut} cut");
     }
 
     #[test]
