@@ -82,6 +82,12 @@
 //!
 //! What else is here:
 //!
+//! * [`Editor`] edits a document where it stands: `set("server.port",
+//!   &8080)`, `insert`, `remove`, and every byte an edit does not touch,
+//!   comments, blank lines, the keys' order, written back as it was.
+//! * [`Overlay`] is a document with environment variables over it,
+//!   `APP_SERVER__PORT=8080`, and says of each value whether the file
+//!   ([`Source::File`], with its span) or a variable gave it.
 //! * [`Value`] is any value, and a table's keys in order.
 //! * [`Datetime`] is the format's four kinds of date and time.
 //! * [`Reader`] is the cursor a [`Read<'_, Toml>`](crate::Read) written by hand reads
@@ -96,12 +102,14 @@
 //! line's end beside the `=` of an inline table's key, which the
 //! format's grammar has no place for and that crate takes.
 //!
-//! Not here: comments and layout kept for a document edited and written
-//! back; a table's keys in the order written; an integer past 64 bits.
+//! Not here: a table's keys in the order written, read into a type or a
+//! [`Value`] (the [`Editor`] keeps them, being the text); an integer past
+//! 64 bits.
 #![forbid(unsafe_code)]
 
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use document::MAX_DEPTH;
+pub use edit::{Editor, Overlay, Source};
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Key, Limits, Read, Write};
 pub use parso_toml_derive::{ReadToml, WriteToml};
@@ -134,6 +142,7 @@ pub mod __private {
 
 mod datetime;
 mod document;
+mod edit;
 mod error;
 pub mod grammar;
 mod read;

@@ -115,6 +115,14 @@ for line in parso::json::lines::<Event>(&ndjson) { /* one Result a line, bad lin
 let port: Option<u16> = parso::json::at(&text, "/servers/0/port")?; // JSON Pointer, nothing else built
 let settings: Settings = parso::json::jsonc::read(&vscode_settings)?; // comments, trailing commas
 
+// TOML edited where it stands: comments, order and spacing of the rest kept to the byte.
+let mut cargo = parso::toml::Editor::parse(manifest)?;
+cargo.set("package.version", "0.2.0")?;
+cargo.remove("dependencies.old")?;
+// Environment over a file, each value saying where it came from.
+let config = parso::toml::Overlay::new(file)?.from_env("APP_")?; // APP_SERVER__PORT=8080
+let port_from = config.source("server.port")?; // Some(Source::Env { var: "APP_SERVER__PORT" })
+
 // Values off a socket: `read_prefix` says how many bytes a value still
 // needs (exact where a header says its length), `Buffered` waits for them
 // and refuses a message past `max_message`.

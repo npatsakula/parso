@@ -421,3 +421,31 @@ tuples! {
     (3: A 0, B 1, C 2)
     (4: A 0, B 1, C 2, D 3)
 }
+
+/// `value` as it stands after `=`, on one line: a table an inline one.
+/// `None` is refused, being nothing to write.
+pub(crate) fn value_text<T: Write<Toml> + ?Sized>(value: &T) -> Result<String, Error> {
+    let mut out = Writer::default();
+    value.write(&mut out)?;
+    match out.done {
+        Some(Made::Nothing) => Err(Error::custom("`None` is no value to put in a document")),
+        Some(made) if out.open.is_empty() => {
+            let mut text = String::new();
+            inline(&mut text, &out.text, &made);
+            Ok(text)
+        }
+        _ => Err(Error::custom("a container was left short of the items it said")),
+    }
+}
+
+/// A key's parts as a line or a header has them, bare where they may be.
+pub(crate) fn key_text<S: AsRef<str>>(parts: &[S]) -> String {
+    let mut out = String::new();
+    for (place, part) in parts.iter().enumerate() {
+        if place > 0 {
+            out.push('.');
+        }
+        key(&mut out, part.as_ref());
+    }
+    out
+}
