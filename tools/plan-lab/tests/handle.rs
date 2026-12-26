@@ -368,7 +368,7 @@ fn nix_is_read_as_emitted() {
     assert!(cases > 250 && taken >= 6 && taken < cases, "{taken} of {cases}");
 
     // A tree a level past the grammar's `nesting`, and one at it.
-    for deep in [2046, 2047, 2048, 2049, 3000] {
+    for deep in [510, 511, 512, 513, 3000] {
         docs.push(format!("{}x{}", "(".repeat(deep), ")".repeat(deep)).into_bytes());
         docs.push(format!("{}x{}", "[".repeat(deep), "]".repeat(deep)).into_bytes());
     }
@@ -382,7 +382,7 @@ fn nix_is_read_as_emitted() {
     println!("{taken} parsed of {cases}");
     assert!(cases > 500 && taken >= 6 && taken < cases, "{taken} of {cases}");
     let too_deep = handle.parse(&format!("{}x{}", "(".repeat(3000), ")".repeat(3000))).err().expect("past the limit");
-    assert_eq!(too_deep.message(), "nesting past the limit of 2048");
+    assert_eq!(too_deep.message(), "nesting past the limit of 512");
 }
 
 /// A handle of Nix made of its tables written out, as a `parser!`'s

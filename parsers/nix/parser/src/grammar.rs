@@ -72,9 +72,10 @@ parser! {
             EndLine = '\n' => pop;
         }
         ignore Hash, Words, EndLine, Block;
-        // A tree is dropped and printed as deep as it nests, so one deeper
-        // than any written by hand is refused.
-        nesting 2048;
+        // A tree is dropped, cloned and printed as deep as it nests, so
+        // one deeper than any written by hand is refused: at 512 a debug
+        // build does all four on a thread of 2 MiB (at 1,300 it overflows).
+        nesting 512;
 
         start expr;
         label Id = "a name";

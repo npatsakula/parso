@@ -246,7 +246,7 @@ fn nesting_has_a_limit_and_no_stack_to_overflow() {
     assert!(parse(&deep("[", "]", 500)).is_ok());
     for text in [deep("(", ")", 200_000), deep("[", "]", 200_000), deep("x: ", "", 200_000), deep("!", "", 200_000), deep("", " + 1", 200_000)] {
         let said = parse(&text).unwrap_err().to_string();
-        assert!(said.starts_with("nesting past the limit of 2048"), "{said}");
+        assert!(said.starts_with("nesting past the limit of 512"), "{said}");
     }
     // A list is as long as it likes.
     assert!(parse(&format!("[{}]", " 1".repeat(200_000))).is_ok());

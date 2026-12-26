@@ -138,6 +138,16 @@ impl<'i> Read<'i, Bson> for Value<'i> {
         if cur.peek_element() == Some(Prod::array) {
             return Vec::read(cur).map(Value::Array);
         }
+        scalar(cur)
+    }
+}
+
+/// A value that is neither a document nor an array: apart from the read
+/// that recurses, whose frame is then a few words in a debug build and
+/// not every arm's here; in an optimized build where it was.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn scalar<'i>(cur: &mut Reader<'i>) -> Result<Value<'i>, Error> {
+    {
         let malformed = |token: crate::Token, what: &str| Error::syntax(token.start(), format!("{what} as its lengths say"), "one that is not");
         let (prod, token) = cur.next_element("a value")?;
         let bytes = cur.lexer().bytes(token);

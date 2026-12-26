@@ -521,6 +521,11 @@ pub struct Limits {
     /// constructed values, messages in messages. One past it is an
     /// [`ErrorKind::Limit`](crate::error::ErrorKind::Limit) of
     /// `"nesting"` at the container that is one too deep.
+    ///
+    /// A value is read, written, cloned, compared, printed and dropped
+    /// by recursion, a frame or a few a level: each format's default
+    /// holds on a thread of 2 MiB in a debug build (its `tests/deep.rs`),
+    /// and a depth raised past it wants a larger stack.
     pub depth: usize,
 }
 
