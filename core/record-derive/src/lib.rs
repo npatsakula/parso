@@ -13,8 +13,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 
-fn format(package: &str, module: &str, name: &'static str, fmt: Fmt) -> Format {
-    Format { krate: parso_derive::runtime(package, module), name, fmt }
+fn format(package: &'static str, module: &'static str, name: &'static str, fmt: Fmt) -> Format {
+    Format { package, module, krate: parso_derive::runtime(package, module), name, fmt }
 }
 
 fn msgpack() -> Format {

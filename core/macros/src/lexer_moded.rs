@@ -8,11 +8,15 @@ use std::sync::Arc;
 
 use parso_dsl::lexer::{Expr, Then};
 
+use crate::Refused;
+use crate::abi::kind_abi;
 use crate::bridge::token_trait;
 use crate::dump::dumping;
 use crate::ir_arms;
-use crate::lexer::{dsl_const, ir_static, literals_static, spelling_consts, to_tokens, ws_skip_code, KindAbi, LexerInput, LexerOut};
-use crate::Refused;
+use crate::lexer::{
+    LexerInput, LexerOut, dsl_const, ir_static, literals_static, named, spelling_consts, to_tokens,
+    ws_skip_code,
+};
 
 /// A mode of a lexer as the place its scanner's code is put: a token
 /// pushed with its flat kind, and the loop gone round or, where the
@@ -220,28 +224,26 @@ pub(crate) fn expand_moded_lexer(
     moded: parso_dsl::lexer::Moded,
     runtime: &TokenStream2,
 ) -> Result<LexerOut, Refused> {
-    struct Lowered<'a> {
-        ws: Option<&'a Expr>,
-        tokens: Vec<(&'a Ident, &'a Expr, &'a Then)>,
+    // The modes as the emission reads them, named by where they stood:
+    // the top level first, then the modes as declared.
+    struct Mode<'m> {
+        ws: Option<&'m Expr>,
+        tokens: Vec<(Ident, Expr, Then)>,
     }
-    let mut modes = vec![Lowered {
-        ws: Some(&parsed.ws),
-        tokens: parsed
-            .tokens
-            .iter()
-            .zip(&parsed.thens)
-            .map(|((n, e), t)| (n, e, t))
-            .collect(),
-    }];
-    for mode in &parsed.modes {
-        modes.push(Lowered {
-            ws: mode.ws.as_ref(),
-            tokens: mode.tokens.iter().map(|(n, e, t)| (n, e, t)).collect(),
-        });
-    }
+    let modes: Vec<Mode> = parsed
+        .lowered
+        .modes
+        .iter()
+        .map(|m| Mode {
+            ws: m.ws.as_ref(),
+            tokens: named(&parsed.spans, &m.tokens),
+        })
+        .collect();
     let ir = parso_core::ir::LexIr::of_modes(&moded.checked).ok();
-    let variants: Vec<&Ident> =
-        modes.iter().flat_map(|m| m.tokens.iter().map(|t| t.0)).collect();
+    let variants: Vec<&Ident> = modes
+        .iter()
+        .flat_map(|m| m.tokens.iter().map(|t| &t.0))
+        .collect();
 
     use parso_core::modes::Transition;
     let transition_codes: Vec<TokenStream2> = moded
@@ -306,19 +308,14 @@ pub(crate) fn expand_moded_lexer(
         .iter()
         .enumerate()
         .map(|(i, v)| quote! { #i => #name::#v, });
-    let k_consts = variants.iter().map(|v| {
-        let k = format_ident!("K_{}", v);
-        quote! {
-            #[doc(hidden)]
-            #[allow(dead_code, non_upper_case_globals)]
-            pub const #k: u8 = #name::#v as u8;
-        }
-    });
-    let kind_index_arms = variants.iter().map(|v| {
-        let k = format_ident!("K_{}", v);
-        quote! { #name::#v => #k, }
-    });
-    let s_consts = spelling_consts(modes.iter().flat_map(|m| m.tokens.iter().map(|t| (t.0, t.1))));
+    // The kind ABI, flat across the modes: one emitter (see `abi`).
+    let abi = kind_abi(name, &variants, true, true);
+    let (k_consts, kind_count, text, kind_index) = (&abi.consts, &abi.count, &abi.text, &abi.index);
+    let s_consts = spelling_consts(
+        modes
+            .iter()
+            .flat_map(|m| m.tokens.iter().map(|t| (&t.0, &t.1))),
+    );
     let token_trait = token_trait(name, &variants);
     let markers = variants.iter().map(|v| {
         let marker = format_ident!("__token_{}", v);
@@ -328,7 +325,6 @@ pub(crate) fn expand_moded_lexer(
             pub struct #marker;
         }
     });
-    let kind_count = variants.len();
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
     let ir_item = ir_static(ir.as_ref(), runtime);
     let literals = literals_static(&parsed.lowered);
@@ -355,27 +351,14 @@ pub(crate) fn expand_moded_lexer(
                 }
             }
 
-            #(#k_consts)*
+            #k_consts
             #s_consts
 
-            /// The kind count, across all modes (declaration order).
-            #[doc(hidden)]
-            #[allow(dead_code)]
-            pub const KIND_COUNT: usize = #kind_count;
+            #kind_count
 
-            /// What this lexer reads.
-            #[allow(dead_code)]
-            pub type Text = str;
+            #text
 
-            impl #name {
-                /// The variant's flat kind (declaration order).
-                #[allow(dead_code)]
-                pub const fn kind_index(self) -> u8 {
-                    match self {
-                        #(#kind_index_arms)*
-                    }
-                }
-            }
+            #kind_index
 
             #literals
 
@@ -398,6 +381,6 @@ pub(crate) fn expand_moded_lexer(
     Ok(LexerOut {
         module: expanded,
         ir: ir.map(Arc::new),
-        kinds: KindAbi { names: variants.iter().map(|v| v.to_string()).collect() },
+        kinds: abi,
     })
 }

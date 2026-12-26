@@ -42,13 +42,14 @@ refuse_derive_shared.rs:25:8-25:27 TOML has no null to tell `Some(None)` from a 
 refuse_derive_shared.rs:31:13-31:21 a `None` written as null (`keep_none`, `required`) is read back as `Some(None)` of an `Option<Option<_>>`
 refuse_derive_shared.rs:38:13-38:21 `required` is said of an `Option` field, which is otherwise `None` when absent
 refuse_derive_shared.rs:44:8-44:11 `ext` is MessagePack's alone; `#[json(...)]` has no such key: say it in `#[msgpack(...)]`, or in `#[parso(...)]`, which the other formats' derives pass over
-refuse_derive_shared.rs:50:13-50:16 `ext` goes on a struct or an enum, not on a field
-refuse_derive_shared.rs:55:9-55:20 `transparent` is said of a struct of one field (others `skip`ped)
-refuse_derive_shared.rs:63:8-63:12 a type is read `from` one type or `try_from` one, not both
-refuse_derive_shared.rs:69:5-69:6 one variant is `other`, what an unknown name reads as
-refuse_derive_shared.rs:77:9-77:13 `repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion
-refuse_derive_shared.rs:84:9-84:18 `tag_alias` is another key of the tag: say `tag = "…"` too
-refuse_derive_shared.rs:93:23-93:31 `validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so
+refuse_derive_shared.rs:50:9-50:14 `crate` names one format's crate, so it goes in that format's own namespace, `#[json(...)]`, and not in `#[parso(...)]`, which every format reads
+refuse_derive_shared.rs:56:13-56:16 `ext` goes on a struct or an enum, not on a field
+refuse_derive_shared.rs:61:9-61:20 `transparent` is said of a struct of one field (others `skip`ped)
+refuse_derive_shared.rs:69:8-69:12 a type is read `from` one type or `try_from` one, not both
+refuse_derive_shared.rs:75:5-75:6 one variant is `other`, what an unknown name reads as
+refuse_derive_shared.rs:83:9-83:13 `repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion
+refuse_derive_shared.rs:90:9-90:18 `tag_alias` is another key of the tag: say `tag = "…"` too
+refuse_derive_shared.rs:99:23-99:31 `validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so
 refuse_flatten.rs:19:5-19:9 evaluation panicked: a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there
 refuse_flatten.rs:32:5-32:6 evaluation panicked: the key `a_x` is read by another field too
 refuse_flatten.rs:40:5-40:6 evaluation panicked: the key `x` is read by another flattened field too

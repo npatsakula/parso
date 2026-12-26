@@ -60,7 +60,7 @@ the key, with the nearest valid key suggested.
 | `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
 | `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds (each type parameter a field read or written names) |
 | `read_bound = "…"`, `write_bound = "…"` | struct, enum | `bound` of the `Read` impl alone, or of the `Write` impl |
-| `crate = path` | struct, enum | the format's crate as the emitted code reaches it, `crate = "my::json"`, where it is a re-export |
+| `crate = path` | struct, enum | the format's crate as the emitted code reaches it, `crate = "my::json"`, where it is a re-export — said in the format's own namespace (`#[json(crate = …)]`): one format's crate is not every format's, so `#[parso(...)]` refuses it |
 | `expecting = "…"` | struct, enum | what an error says was expected where the value is of a kind the type does not read: ``expected a point, found `[` `` |
 | `array` | struct | written as an array of its fields in order |
 | `tag = "…"`, `content = "…"`, `untagged` | enum | how variants are told apart, below |

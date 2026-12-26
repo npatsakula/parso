@@ -48,56 +48,28 @@ use syn::parse::{Parse, ParseStream};
 
 use parso_dsl::grammar::{By, Item as SeqItem, Named, NEXT_TIER};
 
+use crate::abi::KindAbi;
 use crate::bridge::{token_kind, token_queries};
 use crate::dump::{dumping, explaining};
-use crate::lexer::{dsl_const, KindAbi};
+use crate::lexer::dsl_const;
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
 use crate::{ast, descent, file, lr_arms, reader, steps, stub, Refused};
 
 pub(crate) struct GrammarInput {
     name: Ident,
-    tokens_path: Option<syn::Path>,
-    start: Option<Ident>,
-    labels: Vec<(char, String)>,
-    token_labels: Vec<(String, String)>,
-    /// `terminal '<char>' = <Variant>;` — the exact-terminal side of
-    /// the scanner↔parser bridge. PRESENCE-GATED discipline: zero
-    /// declarations keep today's linkage (payload markers only);
-    /// any declaration opts the whole grammar into closure checks.
-    terminals: Vec<(char, Ident)>,
-    /// `skip rule;` — rules that get a recognizer of their own.
-    skips: Vec<Ident>,
-    /// `choose rule, rule;` — rules whose choice of production readers ask for.
-    chooses: Vec<Ident>,
-    /// `nesting N;`: how deep the tree may be, past which a parse is
-    /// refused where it would be dropped that deep.
-    nesting: Option<u32>,
-    /// `tables;`: the LR tables walked as data whatever their size,
-    /// where a grammar of few states is otherwise a `match` a state.
-    tables: bool,
-    /// `ignore Token, Token;`: tokens the lexer makes and no rule sees,
-    /// comments, taken out before the tree's parse.
-    ignores: Vec<Ident>,
-    /// Where each production's label was first written, for the span of
-    /// its `Prod` variant.
-    label_spans: Vec<(String, proc_macro2::Span)>,
-    /// `ast;` — the grammar gets a tree in types of its own.
+    /// `ast;` — the grammar gets a tree in types of its own, which a
+    /// `parser!` has always (see `by_parser`).
     pub(crate) ast: Option<proc_macro2::Span>,
-    /// `ast spans;`, and always in `parser!`: each node of the tree
-    /// carries where it stood.
-    ast_spans: bool,
     /// Written as a `parser!`, which has no tree but the tables'.
     pub(crate) by_parser: bool,
-    /// `steps;`: the productions as positions a reader moves through.
-    steps: Option<proc_macro2::Span>,
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
     pub(crate) reader: Option<proc_macro2::Span>,
     /// The grammar as it is written, which `parso-dsl` lowers and
-    /// checks: every field above is for what is emitted, and says
-    /// again something of this.
+    /// checks: every other field of the emission is read of this,
+    /// named by where it stood.
     pub(crate) model: parso_dsl::grammar::Grammar,
-    spans: Spans,
+    pub(crate) spans: Spans,
     /// For a parser's grammar, what each exact terminal stands for, as
     /// an error shows it.
     pub(crate) spelling: Vec<(char, String)>,
@@ -114,46 +86,14 @@ impl Parse for GrammarInput {
 impl GrammarInput {
     /// What the emission reads of a grammar as `parso-dsl` read it.
     pub(crate) fn of(model: parso_dsl::grammar::Grammar, spans: Spans) -> GrammarInput {
-        let ident = |named: &Named| spans.ident(&named.name, named.pos);
-        let tokens_path = model.tokens.as_ref().map(|path| {
-            let span = spans.span(path.pos);
-            let tokens: TokenStream2 = path.name.parse().expect("a path read is tokens");
-            let tokens = tokens.into_iter().map(|mut token| {
-                token.set_span(span);
-                token
-            });
-            syn::parse2(tokens.collect()).expect("a path read is a path")
-        });
-        // Where each production's label is first said, tiers before the rest of a rule.
-        let mut label_spans: Vec<(String, Span)> = Vec::new();
-        for rule in &model.rules {
-            for alt in rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts) {
-                if !alt.label.is_empty() && !label_spans.iter().any(|(label, _)| *label == alt.label) {
-                    label_spans.push((alt.label.clone(), spans.span(alt.pos)));
-                }
-            }
-        }
         GrammarInput {
             name: spans.ident(&model.name, model.pos),
-            tokens_path,
-            start: model.start.as_ref().map(ident),
-            labels: model.labels.clone(),
-            token_labels: model.token_labels.clone(),
-            terminals: model.terminals.iter().map(|t| (t.exact, ident(&t.token))).collect(),
-            skips: model.skips.iter().map(ident).collect(),
-            chooses: model.chooses.iter().map(ident).collect(),
-            nesting: model.nesting,
-            tables: model.tables,
-            ignores: model.ignores.iter().map(ident).collect(),
-            label_spans,
             ast: model.ast.map(|at| spans.span(at)),
-            ast_spans: model.ast_spans,
-            by_parser: false,
-            steps: model.steps.map(|at| spans.span(at)),
             reader: model.reader.map(|at| spans.span(at)),
+            by_parser: false,
+            spelling: Vec::new(),
             model,
             spans,
-            spelling: Vec::new(),
         }
     }
 }
@@ -225,8 +165,73 @@ pub(crate) fn expand_grammar(
     // engine sees it: its tiers, its start, a rule twice or out of
     // reach, the scanner↔parser bridge's vocabulary.
     let lowered = parsed.model.lower().map_err(|e| parsed.spans.error(&e))?;
-    let start = parsed.start.as_ref().expect("a lowered grammar has its start");
-    let (rows, token_refs, strict_bridge) = (&lowered.rows, &lowered.token_refs, lowered.strict_bridge);
+    // The emission's read of the grammar as `parso-dsl` read it: each
+    // name by where it stood, which is what an error points at.
+    let ident = |named: &Named| parsed.spans.ident(&named.name, named.pos);
+    let tokens_path = parsed.model.tokens.as_ref().map(|path| {
+        let span = parsed.spans.span(path.pos);
+        let tokens: TokenStream2 = path.name.parse().expect("a path read is tokens");
+        let tokens = tokens.into_iter().map(|mut token| {
+            token.set_span(span);
+            token
+        });
+        syn::parse2(tokens.collect()).expect("a path read is a path")
+    });
+    let start = parsed
+        .model
+        .start
+        .as_ref()
+        .map(|n| parsed.spans.ident(&n.name, n.pos))
+        .expect("a lowered grammar has its start");
+    let (labels, token_labels) = (&parsed.model.labels, &parsed.model.token_labels);
+    // `terminal '<char>' = <Variant>;` — the exact-terminal side of
+    // the scanner↔parser bridge. PRESENCE-GATED discipline: zero
+    // declarations keep today's linkage (payload markers only);
+    // any declaration opts the whole grammar into closure checks.
+    let terminals: Vec<(char, Ident)> = parsed
+        .model
+        .terminals
+        .iter()
+        .map(|t| (t.exact, ident(&t.token)))
+        .collect();
+    // `skip rule;`: rules that get a recognizer of their own; `choose
+    // rule;`: rules whose choice of production readers ask for; `ignore
+    // Token;`: tokens the lexer makes and no rule sees, comments, taken
+    // out before the tree's parse.
+    let (skips, chooses, ignores): (Vec<Ident>, Vec<Ident>, Vec<Ident>) = (
+        parsed.model.skips.iter().map(ident).collect(),
+        parsed.model.chooses.iter().map(ident).collect(),
+        parsed.model.ignores.iter().map(ident).collect(),
+    );
+    // `nesting N;`: how deep the tree may be, past which a parse is
+    // refused where it would be dropped that deep; `tables;`: the LR
+    // tables walked as data whatever their size, where a grammar of
+    // few states is otherwise a `match` a state; `ast spans;`: each
+    // node of the tree carries where it stood; `steps;`: the
+    // productions as positions a reader moves through.
+    let (nesting, walked, ast_spans, steps) = (
+        parsed.model.nesting,
+        parsed.model.tables,
+        parsed.model.ast_spans,
+        parsed.model.steps.map(|at| parsed.spans.span(at)),
+    );
+    // Where each production's label is first said, tiers before the
+    // rest of a rule: the span of its `Prod` variant.
+    let mut label_spans: Vec<(String, Span)> = Vec::new();
+    for rule in &parsed.model.rules {
+        for alt in rule
+            .tiers
+            .iter()
+            .flat_map(|tier| &tier.alts)
+            .chain(&rule.alts)
+        {
+            if !alt.label.is_empty() && !label_spans.iter().any(|(label, _)| *label == alt.label) {
+                label_spans.push((alt.label.clone(), parsed.spans.span(alt.pos)));
+            }
+        }
+    }
+    let (rows, token_refs, strict_bridge) =
+        (&lowered.rows, &lowered.token_refs, lowered.strict_bridge);
     // The tokens of the lexer beside it, where the macro knows them: a
     // name of none is refused here, in words, and not by what the
     // emission asks of the lexer's module.
@@ -345,7 +350,11 @@ pub(crate) fn expand_grammar(
     }
     for (_, _, prod, _) in rows {
         if let Some(p) = prod
-            && let Err(e) = vocab(&mut prod_vocab, p, parsed.label_spans.iter().find(|(l, _)| l == p).map(|(_, s)| *s))
+            && let Err(e) = vocab(
+                &mut prod_vocab,
+                p,
+                label_spans.iter().find(|(l, _)| l == p).map(|(_, s)| *s),
+            )
         {
             return Err(e.into());
         }
@@ -396,7 +405,7 @@ pub(crate) fn expand_grammar(
         quote! { Self::#v => f.write_str(#o), }
     });
     let start_variant = node_of(&start.to_string());
-    let label_arms = parsed.labels.iter().map(|(c, text)| {
+    let label_arms = labels.iter().map(|(c, text)| {
         quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Exact(#c)) => ::std::format!("{}", #text), }
     });
     // Where each token a rule names is first written. What is emitted
@@ -409,22 +418,31 @@ pub(crate) fn expand_grammar(
             collect_ref_spans(items, &parsed.spans, &mut ref_spans);
         }
     }
-    let token_span = |name: &str| match parsed.terminals.iter().find(|(_, id)| *id == name) {
+    let token_span = |name: &str| match terminals.iter().find(|(_, id)| *id == name) {
         Some((_, id)) => id.span(),
         None => ref_spans.iter().find(|(n, _)| n == name).map_or_else(Span::call_site, |(_, s)| *s),
     };
-    let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
+    let token_label_arms = token_labels.iter().map(|(name, text)| {
         quote! { #runtime::lr::ExpectedTerm::Term(#runtime::lr::Term::Payload(#name)) => ::std::format!("{}", #text), }
     });
     // A label of a rule's name is the words an error says it in.
-    let rule_label_arms = parsed.token_labels.iter().map(|(name, text)| quote! { #name => ::core::option::Option::Some(#text), });
-    let ref_span = |name: &str| ref_spans.iter().find(|(n, _)| n == name).map_or_else(Span::call_site, |(_, s)| *s);
+    let rule_label_arms = token_labels
+        .iter()
+        .map(|(name, text)| quote! { #name => ::core::option::Option::Some(#text), });
+    let ref_span = |name: &str| {
+        ref_spans
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or_else(Span::call_site, |(_, s)| *s)
+    };
     // Each token the grammar names, asked of the lexer once.
-    let token_markers: Vec<_> = match parsed.tokens_path.as_ref() {
+    let token_markers: Vec<_> = match tokens_path.as_ref() {
         Some(path) => {
             let mut names: Vec<(String, Span)> = Vec::new();
             let named = token_refs.iter().map(|t| (t.clone(), ref_span(t)));
-            for (name, span) in named.chain(parsed.terminals.iter().map(|(_, id)| (id.to_string(), id.span()))) {
+            for (name, span) in
+                named.chain(terminals.iter().map(|(_, id)| (id.to_string(), id.span())))
+            {
                 if !names.iter().any(|(n, _)| *n == name) {
                     names.push((name, span));
                 }
@@ -454,14 +472,18 @@ pub(crate) fn expand_grammar(
             .map(|p| {
                 quote! { #runtime::compat::Term::Payload(#p) }
             })
-            .chain(parsed.terminals.iter().map(|(c, _)| {
+            .chain(terminals.iter().map(|(c, _)| {
                 quote! { #runtime::compat::Term::Exact(#c) }
             }))
             .collect();
         let kind_exprs: Vec<TokenStream2> = payloads
             .iter()
             .map(|p| token_kind(p, ref_span(p)))
-            .chain(parsed.terminals.iter().map(|(_, id)| token_kind(&id.to_string(), id.span())))
+            .chain(
+                terminals
+                    .iter()
+                    .map(|(_, id)| token_kind(&id.to_string(), id.span())),
+            )
             .collect();
         let n = term_exprs.len();
         let tables = vec![quote! {
@@ -489,7 +511,7 @@ pub(crate) fn expand_grammar(
                 parsed.name,
                 n,
                 payloads.len(),
-                parsed.terminals.len(),
+                terminals.len(),
             );
         }
         tables
@@ -501,9 +523,12 @@ pub(crate) fn expand_grammar(
     // tier below names it by.
     let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
         let id = match t {
-            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => {
-                parsed.terminals.iter().find(|(x, _)| x == c).expect("strict: every exact terminal is declared").1.to_string()
-            }
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => terminals
+                .iter()
+                .find(|(x, _)| x == c)
+                .expect("strict: every exact terminal is declared")
+                .1
+                .to_string(),
             parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Payload(p)) => p.to_string(),
             parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
         };
@@ -534,7 +559,14 @@ pub(crate) fn expand_grammar(
                     .0
                     .clone()
             };
-            lr_arms::direct_lr(&lr, parsed.tables, &runtime, &|n: &str| node_of(n).clone(), &prod_of, &kind_of)
+            lr_arms::direct_lr(
+                &lr,
+                walked,
+                &runtime,
+                &|n: &str| node_of(n).clone(),
+                &prod_of,
+                &kind_of,
+            )
         })
     } else {
         None
@@ -543,10 +575,14 @@ pub(crate) fn expand_grammar(
     // asks one for, emitted from the parse plan. A rule one token doesn't
     // decide is refused here with the plan's own conflicts.
     let mut descent_tier = TokenStream2::new();
-    let first_descent =
-        parsed.skips.first().or(parsed.chooses.first()).map(|i| i.span()).or(parsed.steps).or(parsed.reader);
+    let first_descent = skips
+        .first()
+        .or(chooses.first())
+        .map(|i| i.span())
+        .or(steps)
+        .or(parsed.reader);
     if let Some(first) = first_descent {
-        let Some(path) = parsed.tokens_path.as_ref().filter(|_| strict_bridge) else {
+        let Some(path) = tokens_path.as_ref().filter(|_| strict_bridge) else {
             return Err(syn::Error::new(
                 first,
                 "`skip`, `choose`, `steps` and `reader` read the lexer's kinds, so a grammar with any of them \
@@ -565,20 +601,21 @@ pub(crate) fn expand_grammar(
         };
         // What `describe_expected` says at run time, said here.
         let describe_term = |t: &parso_core::lr::ExpectedTerm<char, &str>| match t {
-            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => parsed
-                .labels
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => labels
                 .iter()
                 .find(|(x, _)| x == c)
                 .map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
-            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Payload(p)) => parsed
-                .token_labels
+            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Payload(p)) => token_labels
                 .iter()
                 .find(|(n, _)| n == p)
                 .map_or_else(|| p.to_string(), |(_, text)| text.clone()),
             parso_core::lr::ExpectedTerm::Eof => "end of input".to_string(),
         };
         let mut seen = std::collections::BTreeSet::new();
-        let declared = parsed.skips.iter().map(|r| ("skip", r)).chain(parsed.chooses.iter().map(|r| ("choose", r)));
+        let declared = skips
+            .iter()
+            .map(|r| ("skip", r))
+            .chain(chooses.iter().map(|r| ("choose", r)));
         for (what, rule) in declared {
             let name = rule.to_string();
             let Some(nt) = plan.nonterminals().iter().position(|n| *n == name.as_str()) else {
@@ -593,28 +630,40 @@ pub(crate) fn expand_grammar(
             descent_tier.extend(if what == "skip" {
                 descent::skip_fn(&plan, nt as u32, rule, &runtime)
             } else {
-                let label = parsed.token_labels.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_str());
-                descent::choose_fn(&plan, nt as u32, rule, &runtime, &prod_ident, &describe_term, label)
+                let label = token_labels
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, t)| t.as_str());
+                descent::choose_fn(
+                    &plan,
+                    nt as u32,
+                    rule,
+                    &runtime,
+                    &prod_ident,
+                    &describe_term,
+                    label,
+                )
             });
         }
         if parsed.reader.is_some() {
             let nt_of = |rule: &Ident| {
                 plan.nonterminals().iter().position(|n| *n == rule.to_string().as_str()).expect("checked above") as u32
             };
-            let chosen: Vec<reader::Chosen<'_>> = parsed
-                .chooses
+            let chosen: Vec<reader::Chosen<'_>> = chooses
                 .iter()
                 .map(|rule| reader::Chosen {
                     rule,
                     takes: reader::begins_with_a_token(&plan, nt_of(rule), &mut Vec::new()),
                 })
                 .collect();
-            let skipped: Vec<reader::Skipped<'_>> = parsed
-                .skips
+            let skipped: Vec<reader::Skipped<'_>> = skips
                 .iter()
                 .map(|rule| {
                     let name = rule.to_string();
-                    let words = parsed.token_labels.iter().find(|(n, _)| *n == name).map_or(name.clone(), |(_, t)| t.clone());
+                    let words = token_labels
+                        .iter()
+                        .find(|(n, _)| *n == name)
+                        .map_or(name.clone(), |(_, t)| t.clone());
                     reader::Skipped { rule, words }
                 })
                 .collect();
@@ -628,8 +677,9 @@ pub(crate) fn expand_grammar(
                 &|col| describe_term(&plan.term(col)),
             ));
         }
-        if let Some(span) = parsed.steps {
-            if let Some(nt) = (0..plan.nonterminals().len() as u32).find(|&nt| !plan.predictive(nt)) {
+        if let Some(span) = steps {
+            if let Some(nt) = (0..plan.nonterminals().len() as u32).find(|&nt| !plan.predictive(nt))
+            {
                 return Err(syn::Error::new(
                     span,
                     format!("`steps` needs every rule decided by one token: {}", descent::why_not(&plan, nt)),
@@ -641,8 +691,20 @@ pub(crate) fn expand_grammar(
                 .iter()
                 .position(|n| *n == start_nt)
                 .expect("the start is a rule") as u32;
-            let label_of = |name: &str| parsed.token_labels.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone());
-            descent_tier.extend(steps::steps_mod(&plan, start_ix, &runtime, &prod_ident, &describe_term, &label_of));
+            let label_of = |name: &str| {
+                token_labels
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, t)| t.clone())
+            };
+            descent_tier.extend(steps::steps_mod(
+                &plan,
+                start_ix,
+                &runtime,
+                &prod_ident,
+                &describe_term,
+                &label_of,
+            ));
         }
     }
     // ---- the typed tree: an enum per rule and a fold from the reduce
@@ -671,15 +733,27 @@ pub(crate) fn expand_grammar(
             if one_pass && first_descent.is_none() {
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
-            let tokens = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
-            let rule_spans: Vec<(String, proc_macro2::Span)> =
-                lowered.rules.iter().map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos))).collect();
-            let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans, lowered: &lowered };
-            let ignored: Vec<Ident> = parsed.ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
+            let tokens = tokens_path.as_ref().expect("the direct tier has `tokens`");
+            let rule_spans: Vec<(String, proc_macro2::Span)> = lowered
+                .rules
+                .iter()
+                .map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos)))
+                .collect();
+            let spans = ast::NameSpans {
+                rules: &rule_spans,
+                labels: &label_spans,
+                lowered: &lowered,
+            };
+            let ignored: Vec<Ident> = ignores
+                .iter()
+                .map(|id| Ident::new(&format!("K_{id}"), id.span()))
+                .collect();
             // A limit on nesting is counted by the fold, so the tree is
             // built from the tape where one is said.
-            let one_pass = one_pass && parsed.nesting.is_none();
-            match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, parsed.nesting, parsed.ast_spans) {
+            let one_pass = one_pass && nesting.is_none();
+            match ast::ast_mod(
+                &plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, nesting, ast_spans,
+            ) {
                 Ok(m) => m,
                 Err(why) => return Err(syn::Error::new(span, why).into()),
             }
@@ -687,10 +761,10 @@ pub(crate) fn expand_grammar(
     };
     // ---- how each exact terminal is written: its token's one spelling,
     // from the lexer, for whoever writes what this grammar reads.
-    let spelling_tier = match parsed.tokens_path.as_ref().filter(|_| !parsed.terminals.is_empty()) {
+    let spelling_tier = match tokens_path.as_ref().filter(|_| !terminals.is_empty()) {
         None => TokenStream2::new(),
         Some(path) => {
-            let consts = parsed.terminals.iter().map(|(c, id)| {
+            let consts = terminals.iter().map(|(c, id)| {
                 let s = format_ident!("S_{}", id);
                 let doc = format!("How the terminal `{c:?}` is written: the text of token `{id}`.");
                 quote! {

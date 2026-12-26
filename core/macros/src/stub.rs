@@ -11,6 +11,7 @@
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 
+use crate::abi::kind_abi;
 use crate::head::head;
 
 
@@ -79,9 +80,18 @@ pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident],
         return TokenStream2::new();
     }
     let module = module_of(name);
-    let kinds = variants.iter().map(|v| Ident::new(&format!("K_{v}"), v.span()));
-    let spellings = variants.iter().map(|v| Ident::new(&format!("S_{v}"), v.span()));
-    let markers = variants.iter().map(|v| Ident::new(&format!("__token_{v}"), v.span()));
+    // The kind ABI, its names alone: the count and `kind_index` are
+    // what holds code to the kinds, and a refused lexer holds nothing
+    // to them — the constants stay, for what asks a token's kind of
+    // the module (see `bridge`).
+    let abi = kind_abi(name, &variants.iter().collect::<Vec<_>>(), true, false);
+    let (consts, text) = (&abi.consts, &abi.text);
+    let spellings = variants
+        .iter()
+        .map(|v| Ident::new(&format!("S_{v}"), v.span()));
+    let markers = variants
+        .iter()
+        .map(|v| Ident::new(&format!("__token_{v}"), v.span()));
     let token_trait = crate::bridge::token_trait(name, &variants.iter().collect::<Vec<_>>());
     // What a grammar's `reader` stands on, so that it has no error of
     // its own to add to the lexer's.
@@ -98,11 +108,11 @@ pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident],
         #vis mod #module {
             #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
             pub enum #name { #(#variants),* }
-            #(pub const #kinds: u8 = #name::#variants as u8;)*
+            #consts
             #(#[doc(hidden)] pub struct #markers;)*
             #token_trait
             #(#[doc(hidden)] pub const #spellings: &str = "";)*
-            pub type Text = str;
+            #text
             #ahead
         }
     }

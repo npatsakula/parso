@@ -101,44 +101,56 @@ fn marks(said: &Keys) -> syn::Result<Marks> {
 
 /// The type a value of `ty` is read as, and what makes the value of it.
 /// `step` is what an error read under it has put in front of its path.
-fn read_of(ty: &syn::Type, tagged: &Tagged, step: TokenStream2) -> TokenStream2 {
+fn read_of(
+    krate: &TokenStream2,
+    ty: &syn::Type,
+    tagged: &Tagged,
+    step: TokenStream2,
+) -> TokenStream2 {
     let wrapped = |of: &syn::Type| match tagged {
         Tagged::Own => quote! { #of },
-        Tagged::Explicit(n) => quote! { #KRATE::Explicit<#n, #of> },
-        Tagged::Implicit(n) => quote_spanned! {of.span()=> #KRATE::Implicit<#n, #of> },
+        Tagged::Explicit(n) => quote! { #krate::Explicit<#n, #of> },
+        Tagged::Implicit(n) => quote_spanned! {of.span()=> #krate::Implicit<#n, #of> },
     };
     match (tagged, inside(ty, "Option")) {
-        (Tagged::Own, _) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)? },
+        (Tagged::Own, _) => {
+            quote! { <#ty as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)? }
+        }
         (_, Some(inner)) => {
             let wrapped = wrapped(inner);
-            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)?.map(|tagged| tagged.0) }
+            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?.map(|tagged| tagged.0) }
         }
         _ => {
             // Spanned at the type, where a tag it cannot take is said.
             let wrapped = wrapped(ty);
-            quote_spanned! {ty.span()=> <#wrapped as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)?.0 }
+            quote_spanned! {ty.span()=> <#wrapped as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| #step)?.0 }
         }
     }
 }
 
 /// Whether a value of `ty` under its tag stands at the cursor.
-fn at_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
+fn at_of(krate: &TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
     match tagged {
-        Tagged::Own => quote! { <#ty as #KRATE::At>::at(cur) },
-        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { cur.at(#KRATE::Tag::context(#n)) },
+        Tagged::Own => quote! { <#ty as #krate::At>::at(cur) },
+        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { cur.at(#krate::Tag::context(#n)) },
     }
 }
 
 /// `value`, a reference, written under its tag.
-fn write_of(value: TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
+fn write_of(
+    krate: &TokenStream2,
+    value: TokenStream2,
+    ty: &syn::Type,
+    tagged: &Tagged,
+) -> TokenStream2 {
     let one = |value: TokenStream2| match tagged {
-        Tagged::Own => quote! { #KRATE::Write::<#KRATE::Der>::write(#value, out)?; },
+        Tagged::Own => quote! { #krate::Write::<#krate::Der>::write(#value, out)?; },
         Tagged::Explicit(n) => quote! {
-            out.constructed(#KRATE::Tag::context(#n), |out| #KRATE::Write::<#KRATE::Der>::write(#value, out))?;
+            out.constructed(#krate::Tag::context(#n), |out| #krate::Write::<#krate::Der>::write(#value, out))?;
         },
         Tagged::Implicit(n) => quote! {
-            out.implicit(#KRATE::Tag::context(#n));
-            #KRATE::Write::<#KRATE::Der>::write(#value, out)?;
+            out.implicit(#krate::Tag::context(#n));
+            #krate::Write::<#krate::Der>::write(#value, out)?;
         },
     };
     match (tagged, inside(ty, "Option").is_some()) {
@@ -160,6 +172,10 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
+    // The crate the emitted code names: the type's own
+    // `#[der(crate = path)]` where it says one, `parso-der` or the
+    // facade's `der` otherwise (`Container::krate`, one resolver).
+    let krate = &c.krate("parso-der", "der");
     let input = &c.input;
     let name = &input.ident;
     let said = name.to_string();
@@ -187,7 +203,10 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 let default = f.default.as_ref();
                 let optional = f.optional();
                 let absent = default.is_some() || optional && !matches!(tagged, Tagged::Own);
-                tags.push((tags_of(&field.ty, &tagged, absent, &life), field.ty.span()));
+                tags.push((
+                    tags_of(krate, &field.ty, &tagged, absent, &life),
+                    field.ty.span(),
+                ));
                 if optional && default.is_some() {
                     return syn::Error::new_spanned(
                         &field.ty,
@@ -204,19 +223,19 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                     None => quote! { e.in_index(#place) },
                 };
-                let read = read_of(&field.ty, &tagged, step.clone());
+                let read = read_of(krate, &field.ty, &tagged, step.clone());
                 match default {
                     None => reads.push(quote! { let #held = #read; }),
                     Some(default) => {
                         // Absent, it is the default; written, it is not it
                         // (X.690 §11.5), which DER leaves out.
-                        let (ty, at) = (&field.ty, at_of(&field.ty, &tagged));
+                        let (ty, at) = (&field.ty, at_of(krate, &field.ty, &tagged));
                         reads.push(quote! {
                             let #held: #ty = if #at {
                                 let __at = cur.pos();
                                 let __v: #ty = #read;
                                 if __v == #default {
-                                    let e = #KRATE::__private::written_default(__at);
+                                    let e = #krate::__private::written_default(__at);
                                     return ::core::result::Result::Err(#step);
                                 }
                                 __v
@@ -231,26 +250,28 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     None => quote! { #held },
                 });
             }
-            checks = tag_checks(&tags, true);
+            checks = tag_checks(krate, &tags, true);
             let made = match &data.fields {
                 Fields::Named(_) => quote! { #name { #(#names),* } },
                 Fields::Unnamed(_) => quote! { #name(#(#names),*) },
                 Fields::Unit => quote! { #name },
             };
             (
-                quote! { #KRATE::Tags::of(&[#KRATE::Tag::SEQUENCE]) },
+                quote! { #krate::Tags::of(&[#krate::Tag::SEQUENCE]) },
                 quote! {
-                    cur.begin(#KRATE::Tag::SEQUENCE)?;
+                    cur.begin(#krate::Tag::SEQUENCE)?;
                     #(#reads)*
                     cur.end()?;
                     ::core::result::Result::Ok(#made)
                 },
             )
         }
-        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => match oid_read(name, data, vars) {
-            Ok(read) => (quote! { #KRATE::Tags::of(&[#KRATE::Tag::SEQUENCE]) }, read),
-            Err(e) => return e.to_compile_error(),
-        },
+        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => {
+            match oid_read(krate, name, data, vars) {
+                Ok(read) => (quote! { #krate::Tags::of(&[#krate::Tag::SEQUENCE]) }, read),
+                Err(e) => return e.to_compile_error(),
+            }
+        }
         (Data::Enum(data), Body::Enum(vars)) => {
             let mut arms = Vec::new();
             let mut tags = Vec::new();
@@ -259,18 +280,22 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
-                tags.push((tags_of(ty, &tagged, false, &life), ty.span()));
-                let (ident, at, read) = (&variant.ident, at_of(ty, &tagged), read_of(ty, &tagged, quote! { e }));
+                tags.push((tags_of(krate, ty, &tagged, false, &life), ty.span()));
+                let (ident, at, read) = (
+                    &variant.ident,
+                    at_of(krate, ty, &tagged),
+                    read_of(krate, ty, &tagged, quote! { e }),
+                );
                 arms.push(quote! {
                     if #at {
                         return ::core::result::Result::Ok(#name::#ident(#read));
                     }
                 });
             }
-            checks = tag_checks(&tags, false);
+            checks = tag_checks(krate, &tags, false);
             let each = tags.iter().map(|(t, _)| t);
             (
-                quote! { #KRATE::Tags::NONE #(.union(#each))* },
+                quote! { #krate::Tags::NONE #(.union(#each))* },
                 quote! {
                     #(#arms)*
                     ::core::result::Result::Err(cur.refuse(::core::concat!("`", #said, "`")))
@@ -308,18 +333,18 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         Body::Struct(_) => true,
         Body::Enum(vars) => by_oid(vars),
     }
-        .then(|| quote! { impl #impl_generics #KRATE::OwnTag for #name #ty_generics #where_clause {} });
+    .then(|| quote! { impl #impl_generics #krate::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
         const _: () = {
-            impl<#life #(, #echoed)*> #KRATE::Read<#life, #KRATE::Der> for #name #ty_generics #where_clause {
-                fn read(cur: &mut #KRATE::Reader<#life>) -> ::core::result::Result<Self, #KRATE::Error> {
+            impl<#life #(, #echoed)*> #krate::Read<#life, #krate::Der> for #name #ty_generics #where_clause {
+                fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                     #inside
                     #body
                 }
             }
 
-            impl<#life #(, #echoed)*> #KRATE::At<#life> for #name #ty_generics #where_clause {
-                const FIRST: #KRATE::Tags = #first;
+            impl<#life #(, #echoed)*> #krate::At<#life> for #name #ty_generics #where_clause {
+                const FIRST: #krate::Tags = #first;
             }
 
             #own_tag
@@ -331,10 +356,18 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
 /// The tags a value of `ty` stands under, as its type says them, the
 /// tag on it if one; `absent` where it may be absent and its type does
 /// not say so, under a tag or `DEFAULT`.
-fn tags_of(ty: &syn::Type, tagged: &Tagged, absent: bool, life: &syn::Lifetime) -> TokenStream2 {
+fn tags_of(
+    krate: &TokenStream2,
+    ty: &syn::Type,
+    tagged: &Tagged,
+    absent: bool,
+    life: &syn::Lifetime,
+) -> TokenStream2 {
     let tags = match tagged {
-        Tagged::Own => quote_spanned! {ty.span()=> <#ty as #KRATE::At<#life>>::FIRST },
-        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { #KRATE::__private::Context::<#n>::TAGS },
+        Tagged::Own => quote_spanned! {ty.span()=> <#ty as #krate::At<#life>>::FIRST },
+        Tagged::Explicit(n) | Tagged::Implicit(n) => {
+            quote! { #krate::__private::Context::<#n>::TAGS }
+        }
     };
     if absent { quote! { #tags.or_absent() } } else { tags }
 }
@@ -344,7 +377,11 @@ fn tags_of(ty: &syn::Type, tagged: &Tagged, absent: bool, life: &syn::Lifetime) 
 /// OPTIONAL or DEFAULT fields and of the field after it meet nowhere,
 /// nor a choice's variants'; an ANY, which meets every tag, ends the
 /// struct or the choice. Each is said at the later one.
-fn tag_checks(tags: &[(TokenStream2, proc_macro2::Span)], sequence: bool) -> TokenStream2 {
+fn tag_checks(
+    krate: &TokenStream2,
+    tags: &[(TokenStream2, proc_macro2::Span)],
+    sequence: bool,
+) -> TokenStream2 {
     let n = tags.len();
     let each = tags.iter().map(|(t, _)| t);
     let (any, meet) = match sequence {
@@ -359,12 +396,12 @@ fn tag_checks(tags: &[(TokenStream2, proc_macro2::Span)], sequence: bool) -> Tok
     };
     let checks = tags.iter().enumerate().map(|(k, (_, span))| {
         quote_spanned! {*span=>
-            if #KRATE::__private::any_before_end(&__tags, #k, #sequence) { panic!(#any) }
-            if #KRATE::__private::meets_before(&__tags, #k, #sequence) { panic!(#meet) }
+            if #krate::__private::any_before_end(&__tags, #k, #sequence) { panic!(#any) }
+            if #krate::__private::meets_before(&__tags, #k, #sequence) { panic!(#meet) }
         }
     });
     quote! {
-        let __tags: [#KRATE::Tags; #n] = [#(#each),*];
+        let __tags: [#krate::Tags; #n] = [#(#each),*];
         #(#checks)*
     }
 }
@@ -430,7 +467,12 @@ fn by_oid_variants<'a>(data: &'a syn::DataEnum, vars: &[model::Var]) -> syn::Res
 
 /// A choice by an identifier read: the SEQUENCE, the identifier, the
 /// variant whose `oid` it is and what it holds, and the end.
-fn oid_read(name: &syn::Ident, data: &syn::DataEnum, vars: &[model::Var]) -> syn::Result<TokenStream2> {
+fn oid_read(
+    krate: &TokenStream2,
+    name: &syn::Ident,
+    data: &syn::DataEnum,
+    vars: &[model::Var],
+) -> syn::Result<TokenStream2> {
     let vs = by_oid_variants(data, vars)?;
     let mut arms = Vec::new();
     let mut other = None;
@@ -444,24 +486,26 @@ fn oid_read(name: &syn::Ident, data: &syn::DataEnum, vars: &[model::Var]) -> syn
             (Some((bytes, text)), Some(ty)) => {
                 let bytes = proc_macro2::Literal::byte_string(bytes);
                 arms.push(quote! {
-                    #bytes => #name::#ident(<#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| e.in_field(#text))?),
+                    #bytes => #name::#ident(<#ty as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| e.in_field(#text))?),
                 });
             }
             (None, Some(ty)) => {
                 other = Some(quote! {
-                    _ => #name::#ident(__oid, <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| e.in_field("parameters"))?),
+                    _ => #name::#ident(__oid, <#ty as #krate::Read<'_, #krate::Der>>::read(cur).map_err(|e| e.in_field("parameters"))?),
                 });
             }
             (None, None) => unreachable!("held to its shapes"),
         }
     }
-    let other = other.unwrap_or_else(|| quote! {
-        _ => return ::core::result::Result::Err(#KRATE::__private::unknown_oid(__at, &__oid)),
+    let other = other.unwrap_or_else(|| {
+        quote! {
+            _ => return ::core::result::Result::Err(#krate::__private::unknown_oid(__at, &__oid)),
+        }
     });
     Ok(quote! {
-        cur.begin(#KRATE::Tag::SEQUENCE)?;
+        cur.begin(#krate::Tag::SEQUENCE)?;
         let __at = cur.pos();
-        let __oid = <#KRATE::Oid<'_> as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?;
+        let __oid = <#krate::Oid<'_> as #krate::Read<'_, #krate::Der>>::read(cur)?;
         let __v = match __oid.as_bytes() {
             #(#arms)*
             #other
@@ -473,34 +517,39 @@ fn oid_read(name: &syn::Ident, data: &syn::DataEnum, vars: &[model::Var]) -> syn
 
 /// A choice by an identifier written: a SEQUENCE of the variant's
 /// identifier and what it holds.
-fn oid_write(name: &syn::Ident, data: &syn::DataEnum, vars: &[model::Var]) -> syn::Result<TokenStream2> {
+fn oid_write(
+    krate: &TokenStream2,
+    name: &syn::Ident,
+    data: &syn::DataEnum,
+    vars: &[model::Var],
+) -> syn::Result<TokenStream2> {
     let vs = by_oid_variants(data, vars)?;
     let arms = vs.iter().map(|v| {
         let ident = v.ident;
         match (&v.oid, v.rest) {
             (Some((bytes, _)), None) => {
                 let bytes = proc_macro2::Literal::byte_string(bytes);
-                quote! { #name::#ident => out.primitive(#KRATE::Tag::OBJECT_IDENTIFIER, #bytes), }
+                quote! { #name::#ident => out.primitive(#krate::Tag::OBJECT_IDENTIFIER, #bytes), }
             }
             (Some((bytes, _)), Some(_)) => {
                 let bytes = proc_macro2::Literal::byte_string(bytes);
                 quote! {
                     #name::#ident(held) => {
-                        out.primitive(#KRATE::Tag::OBJECT_IDENTIFIER, #bytes)?;
-                        #KRATE::Write::<#KRATE::Der>::write(held, out)
+                        out.primitive(#krate::Tag::OBJECT_IDENTIFIER, #bytes)?;
+                        #krate::Write::<#krate::Der>::write(held, out)
                     }
                 }
             }
             (None, _) => quote! {
                 #name::#ident(oid, held) => {
-                    #KRATE::Write::<#KRATE::Der>::write(oid, out)?;
-                    #KRATE::Write::<#KRATE::Der>::write(held, out)
+                    #krate::Write::<#krate::Der>::write(oid, out)?;
+                    #krate::Write::<#krate::Der>::write(held, out)
                 }
             },
         }
     });
     Ok(quote! {
-        out.constructed(#KRATE::Tag::SEQUENCE, |out| match self {
+        out.constructed(#krate::Tag::SEQUENCE, |out| match self {
             #(#arms)*
         })
     })
@@ -511,6 +560,9 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
+    // As `expand_read`'s: the type's own `#[der(crate = path)]` where
+    // it says one, the format's crate otherwise.
+    let krate = &c.krate("parso-der", "der");
     let input = &c.input;
     let name = &input.ident;
     let body = match (&input.data, &c.body) {
@@ -529,7 +581,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         quote! { &self.#index }
                     }
                 };
-                let write = write_of(value.clone(), &field.ty, &tagged);
+                let write = write_of(krate, value.clone(), &field.ty, &tagged);
                 writes.push(match default {
                     None => write,
                     Some(default) => {
@@ -543,16 +595,18 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 });
             }
             quote! {
-                out.constructed(#KRATE::Tag::SEQUENCE, |out| {
+                out.constructed(#krate::Tag::SEQUENCE, |out| {
                     #(#writes)*
                     ::core::result::Result::Ok(())
                 })
             }
         }
-        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => match oid_write(name, data, vars) {
-            Ok(write) => write,
-            Err(e) => return e.to_compile_error(),
-        },
+        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => {
+            match oid_write(krate, name, data, vars) {
+                Ok(write) => write,
+                Err(e) => return e.to_compile_error(),
+            }
+        }
         (Data::Enum(data), Body::Enum(vars)) => {
             let mut arms = Vec::new();
             for (variant, var) in data.variants.iter().zip(vars) {
@@ -560,7 +614,10 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
-                let (ident, write) = (&variant.ident, write_of(quote! { held }, ty, &tagged));
+                let (ident, write) = (
+                    &variant.ident,
+                    write_of(krate, quote! { held }, ty, &tagged),
+                );
                 arms.push(quote! { #name::#ident(held) => { #write } });
             }
             quote! {
@@ -575,8 +632,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
         const _: () = {
-            impl #impl_generics #KRATE::Write<#KRATE::Der> for #name #ty_generics #where_clause {
-                fn write(&self, out: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
+            impl #impl_generics #krate::Write<#krate::Der> for #name #ty_generics #where_clause {
+                fn write(&self, out: &mut #krate::Writer) -> ::core::result::Result<(), #krate::Error> {
                     #body
                 }
             }
@@ -585,24 +642,36 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
 }
 
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
+    let krate = krate();
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    let mut out = parso_derive::read_stand_in(input, &KRATE, "Der");
+    let mut out = parso_derive::read_stand_in(input, &krate, "Der");
     out.extend(quote! {
-        impl<'__parso_i, #params> #KRATE::At<'__parso_i> for #name #ty_generics #where_clause {
-            const FIRST: #KRATE::Tags = #KRATE::Tags::NONE;
+        impl<'__parso_i, #params> #krate::At<'__parso_i> for #name #ty_generics #where_clause {
+            const FIRST: #krate::Tags = #krate::Tags::NONE;
         }
     });
     out
 }
 
 fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
-    parso_derive::write_stand_in(input, &KRATE, "Der", quote! { #KRATE::Writer }, quote! { #KRATE::Error })
+    let krate = krate();
+    parso_derive::write_stand_in(
+        input,
+        &krate,
+        "Der",
+        quote! { #krate::Writer },
+        quote! { #krate::Error },
+    )
 }
 
 /// Where emitted code finds `parso_der`: by its name where the user
-/// depends on it, as `parso::der` through the facade otherwise.
-const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-der", module: "der" };
+/// depends on it, as `parso::der` through the facade otherwise — or
+/// the type's own `#[der(crate = path)]`, which `expand_read` and
+/// `expand_write` thread through what they emit.
+fn krate() -> TokenStream2 {
+    parso_derive::runtime("parso-der", "der")
+}
 
 /// `#[derive(ReadDer)]`: a struct from a `SEQUENCE` of its fields in
 /// order, an enum from the one of its variants that stands there.

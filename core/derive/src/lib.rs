@@ -101,7 +101,10 @@ pub fn with_stand_in(
 /// Cargo, `parso-bson`): by that name where the user depends on it,
 /// renamed or not; through the facade, `::parso::bson` for `module`
 /// `bson`, where the user depends on `parso` alone; and otherwise by
-/// its own name, `::parso_bson`, as the crate's own tests see it.
+/// its own name, `::parso_bson`, as the crate's own tests see it. A
+/// `module` of `""` is the crate itself and not a module of it in the
+/// facade — `::parso` there, `::parso_bson` by its name — which is
+/// how the runtime and the record tier name theirs.
 ///
 /// Finding it reads the manifests, so the answer is kept for the crate
 /// being compiled and every later expansion in it takes it from there.
@@ -115,10 +118,16 @@ pub fn runtime(package: &str, module: &str) -> TokenStream {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let kept = FOUND.with_borrow(|f| f.iter().find(|(m, p, _)| *m == manifest && p == package).map(|(.., path)| path.clone()));
     let path = kept.unwrap_or_else(|| {
+        // The facade's `module` of the crate, where it is reached
+        // through the facade and not by its own name.
+        let through = |facade: String| match module {
+            "" => vec![facade],
+            _ => vec![facade, module.to_owned()],
+        };
         let path = if let Ok(FoundCrate::Name(name)) = crate_name(package) {
             vec![name]
         } else if let Ok(FoundCrate::Name(name)) = crate_name("parso") {
-            vec![name, module.to_owned()]
+            through(name)
         } else {
             vec![package.replace('-', "_")]
         };
@@ -127,38 +136,6 @@ pub fn runtime(package: &str, module: &str) -> TokenStream {
     });
     let path = path.iter().map(|name| proc_macro2::Ident::new(name, proc_macro2::Span::call_site()));
     quote::quote! { #(::#path)* }
-}
-
-thread_local! {
-    /// `crate = path` of the type being derived, as text (a token stream
-    /// does not outlive its macro's call), which [`Runtime`] names in
-    /// place of the crate found, until the next type's attributes are read.
-    static OWN_CRATE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-}
-
-/// The path [`Runtime`] names from here, the type's `crate = path`, or
-/// none, the crate found.
-pub fn name_runtime(path: Option<String>) {
-    OWN_CRATE.with_borrow_mut(|own| *own = path);
-}
-
-/// A format's crate as emitted code names it, [`runtime`]'s path: a
-/// constant a derive interpolates where it needs the crate.
-#[derive(Clone, Copy)]
-pub struct Runtime {
-    /// Its name in Cargo, `parso-json`.
-    pub package: &'static str,
-    /// Its module in the facade, `json`.
-    pub module: &'static str,
-}
-
-impl quote::ToTokens for Runtime {
-    fn to_tokens(&self, tokens: &mut TokenStream) {
-        if let Some(Ok(own)) = OWN_CRATE.with_borrow(|own| own.as_deref().map(str::parse::<TokenStream>)) {
-            return tokens.extend(own);
-        }
-        tokens.extend(runtime(self.package, self.module));
-    }
 }
 
 /// What a refused `Read` derive still implements, by a body never

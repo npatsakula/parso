@@ -8,21 +8,30 @@
 //! each, an `Option` none where `None`). An enum is the element of its
 //! variant's name, `Variant(T)` written as `T` and a unit variant empty.
 
-use crate::read::{container, role, variant_tag, Container, Role};
-use crate::KRATE;
-use parso_derive::model::{self, inside, Body, Shape};
+use crate::read::{Container, Role, container, role, variant_tag};
+use parso_derive::model::{self, Body, Shape, inside};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::DeriveInput;
 
 pub fn expand(input: TokenStream2) -> TokenStream2 {
     match syn::parse2::<DeriveInput>(input) {
-        Ok(input) => expand_input(&input).unwrap_or_else(|e| e.to_compile_error()),
+        Ok(input) => match container(&input) {
+            // The crate the emitted code names: the type's own
+            // `#[xml(crate = path)]` where it says one, `parso-xml` or
+            // the facade's `xml` otherwise (`Container::krate`, one
+            // resolver).
+            Ok(c) => {
+                let krate = c.model.krate("parso-xml", "xml");
+                expand_input(&krate, &input).unwrap_or_else(|e| e.to_compile_error())
+            }
+            Err(e) => e.to_compile_error(),
+        },
         Err(e) => e.to_compile_error(),
     }
 }
 
-pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
+pub(crate) fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Result<TokenStream2> {
     // `deny_unknown` is the read derive's; nothing to the writer, but read
     // all the same.
     let c = container(input)?;
@@ -36,20 +45,29 @@ pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let body = match &c.model.body {
-        Body::Struct(Shape::Named(f)) => write_struct(f, &ns)?,
-        Body::Struct(_) => return Err(syn::Error::new(name.span(), "WriteXml derives on structs with named fields")),
-        Body::Enum(vars) => write_enum(&c, vars, &ns)?,
+        Body::Struct(Shape::Named(f)) => write_struct(krate, f, &ns)?,
+        Body::Struct(_) => {
+            return Err(syn::Error::new(
+                name.span(),
+                "WriteXml derives on structs with named fields",
+            ));
+        }
+        Body::Enum(vars) => write_enum(krate, &c, vars, &ns)?,
     };
     Ok(quote! {
-        impl #impl_generics #KRATE::WriteXml for #name #ty_generics #where_clause {
-            fn write(&self, tag: &str, out: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
+        impl #impl_generics #krate::WriteXml for #name #ty_generics #where_clause {
+            fn write(&self, tag: &str, out: &mut #krate::Writer) -> ::core::result::Result<(), #krate::Error> {
                 #body
             }
         }
     })
 }
 
-fn write_struct(fields: &[model::Field], ns: &TokenStream2) -> syn::Result<TokenStream2> {
+fn write_struct(
+    krate: &TokenStream2,
+    fields: &[model::Field],
+    ns: &TokenStream2,
+) -> syn::Result<TokenStream2> {
     let mut attrs = Vec::new();
     let mut children = Vec::new();
     let mut text = None;
@@ -66,14 +84,20 @@ fn write_struct(fields: &[model::Field], ns: &TokenStream2) -> syn::Result<Token
                 attrs.push(match inside(&f.ty, "Option") {
                     Some(_) => quote! {
                         if let ::core::option::Option::Some(v) = &self.#field {
-                            out.attr(#n, &#KRATE::WriteValue::value_text(v))?;
+                            out.attr(#n, &#krate::WriteValue::value_text(v))?;
                         }
                     },
-                    None => quote! { out.attr(#n, &#KRATE::WriteValue::value_text(&self.#field))?; },
+                    None => {
+                        quote! { out.attr(#n, &#krate::WriteValue::value_text(&self.#field))?; }
+                    }
                 })
             }
-            Role::Text => text = Some(quote! { out.text(&#KRATE::WriteValue::value_text(&self.#field))?; }),
-            Role::Child => children.push(quote! { #KRATE::WriteXml::write(&self.#field, #n, out)?; }),
+            Role::Text => {
+                text = Some(quote! { out.text(&#krate::WriteValue::value_text(&self.#field))?; })
+            }
+            Role::Child => {
+                children.push(quote! { #krate::WriteXml::write(&self.#field, #n, out)?; })
+            }
         }
     }
     Ok(quote! {
@@ -86,7 +110,12 @@ fn write_struct(fields: &[model::Field], ns: &TokenStream2) -> syn::Result<Token
     })
 }
 
-fn write_enum(c: &Container, vars: &[model::Var], ns: &TokenStream2) -> syn::Result<TokenStream2> {
+fn write_enum(
+    krate: &TokenStream2,
+    c: &Container,
+    vars: &[model::Var],
+    ns: &TokenStream2,
+) -> syn::Result<TokenStream2> {
     let name = &c.model.ident;
     let mut arms = Vec::new();
     let mut tags: Vec<String> = Vec::new();
@@ -108,7 +137,7 @@ fn write_enum(c: &Container, vars: &[model::Var], ns: &TokenStream2) -> syn::Res
             Shape::Tuple(f) if f.len() == 1 => quote! {
                 #name::#ident(v) => {
                     #ns
-                    #KRATE::WriteXml::write(v, #tag, out)
+                    #krate::WriteXml::write(v, #tag, out)
                 }
             },
             _ => {
@@ -133,7 +162,10 @@ mod tests {
 
     fn expand(src: &str) -> Result<String, String> {
         let input: DeriveInput = syn::parse_str(src).expect("the test's own source parses");
-        expand_input(&input).map(|t| t.to_string()).map_err(|e| e.to_string())
+        let krate = container(&input).map_err(|e| e.to_string())?.model.krate("parso-xml", "xml");
+        expand_input(&krate, &input)
+            .map(|t| t.to_string())
+            .map_err(|e| e.to_string())
     }
 
     /// What the write derive won't write, said as the read derive says it.

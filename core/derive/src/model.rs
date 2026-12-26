@@ -132,7 +132,12 @@ impl Fmt {
 
     /// Whether the format's derive reads a shared key where it stands;
     /// one it does not is refused, said with what the format reads.
+    /// `crate` is excepted: every format's own key, refused only in the
+    /// shared namespace (see `one`), never its own.
     fn reads(self, key: &str, place: Place) -> Result<(), &'static str> {
+        if key == "crate" {
+            return Ok(());
+        }
         let (read, instead) = match self {
             Fmt::Xml if place == Place::Container => {
                 (matches!(key, "deny_unknown" | "rename_all"), "; `deny_unknown`, `rename_all` and `ns` are")
@@ -433,6 +438,16 @@ pub struct Container {
 }
 
 impl Container {
+    /// The crate the emitted code names for this type: its own
+    /// `crate = path` where the type says one, [`crate::runtime`]'s
+    /// path for `package`/`module` otherwise — one resolver, the
+    /// package first and the facade after.
+    pub fn krate(&self, package: &str, module: &str) -> TokenStream2 {
+        self.krate
+            .as_ref()
+            .map_or_else(|| crate::runtime(package, module), |p| quote! { #p })
+    }
+
     /// The container as a read (`read`) or a write sees it: a field
     /// `skip_read` or `skip_write` in that direction is a `skip`.
     pub fn directed(mut self, read: bool) -> Container {
@@ -707,6 +722,20 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
     let key = Ident::parse_any(input)?;
     let name = key.unraw().to_string();
     let span = key.span();
+    // `crate = path` is the format's own key: how the emitted code
+    // names that format's crate. One path would be one crate for every
+    // format at once, which the shared namespace is, so it is refused
+    // there, said where the format's own namespace is.
+    if !ns && name == "crate" {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`crate` names one format's crate, so it goes in that format's own \
+                 namespace, `#[{}(...)]`, and not in `#[parso(...)]`, which every format reads",
+                fmt.ns()
+            ),
+        ));
+    }
     let valued = input.peek(Token![=]);
     // A key both own and shared is the shared one where the own is not said.
     let shared = KEYS.iter().any(|(k, _, _)| *k == name);
@@ -1279,7 +1308,6 @@ fn parse_variant(
 /// and what cannot be read back refused. `own` are the keys of the
 /// format's own namespace that are its alone.
 pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Container> {
-    crate::name_runtime(None);
     let (mut rename_all, mut rename_all_fields, mut alias_all) = ((None, None), None, None);
     let mut c = Container {
         input: input.clone(),
@@ -1376,7 +1404,6 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             _ => {}
         }
     }
-    crate::name_runtime(c.krate.as_ref().map(|p| quote! { #p }.to_string()));
     c.rename_all = rename_all.0;
     for (aliases, of, what) in [(&c.tag_aliases, tag.is_some(), "tag"), (&c.content_aliases, content.is_some(), "content")] {
         if !aliases.is_empty() && !of {
@@ -1898,6 +1925,7 @@ mod tests {
             ("#[parso(transparent)] struct S { a: Option<std::rc::Rc<Self>>, #[parso(skip)] b: u8 }", "this type holds only itself"),
             ("#[parso(untagged)] enum E { V(Option<u8>, #[parso(skip)] u8), W(String) }", "TOML has no null to write this variant's `None` as"),
             ("#[parso] struct S { a: u8 }", "write it as `#[parso(...)]`"),
+            ("#[parso(crate = \"x\")] struct S { a: u8 }", "`crate` names one format's crate, so it goes in that format's own namespace, `#[toml(...)]`"),
             ("#[parso(rename_all = \"Title\")] struct S { a: u8 }", "unknown rename_all convention"),
         ] {
             let got = refusal(src, Fmt::Toml);

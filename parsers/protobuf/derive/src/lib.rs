@@ -176,7 +176,11 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let header = quote! { impl<#life #(, #echoed)*> };
     let this = quote! { #name #ty_generics #where_clause };
     let impl_generics = input.generics.split_for_impl().0;
-    let krate = KRATE;
+    // The crate the emitted code names: the type's own
+    // `#[proto(crate = path)]` where it says one, `parso-protobuf` or
+    // the facade's `protobuf` otherwise (`Container::krate`, one
+    // resolver).
+    let krate = &c.krate("parso-protobuf", "protobuf");
     let result = quote! { ::core::result::Result };
     let impls = match (&input.data, &c.body) {
         (Data::Struct(data), Body::Struct(fields)) => {
@@ -217,7 +221,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
                 members.push(member);
             }
-            let (distinct, held) = oneof_numbers(input, &own, &held, &life);
+            let (distinct, held) = oneof_numbers(krate, input, &own, &held, &life);
             quote! {
                 #distinct
 
@@ -347,12 +351,18 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
 /// parameters, which no constant outside can name, a statement for
 /// `Merge::merge` over `merged`, its lifetime, held where the type is
 /// built with its parameters said (`cargo build`, not `cargo check`).
-fn oneof_numbers(input: &DeriveInput, own: &[u32], held: &[(&syn::Field, String)], merged: &syn::Lifetime) -> (TokenStream2, TokenStream2) {
+fn oneof_numbers(
+    krate: &TokenStream2,
+    input: &DeriveInput,
+    own: &[u32],
+    held: &[(&syn::Field, String)],
+    merged: &syn::Lifetime,
+) -> (TokenStream2, TokenStream2) {
     if held.is_empty() {
         return (TokenStream2::new(), TokenStream2::new());
     }
-    let generic = input.generics.type_params().next().is_some() || input.generics.const_params().next().is_some();
-    let krate = KRATE;
+    let generic = input.generics.type_params().next().is_some()
+        || input.generics.const_params().next().is_some();
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let life = match input.generics.lifetimes().next() {
@@ -415,7 +425,9 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let this = quote! { #name #ty_generics #where_clause };
-    let krate = KRATE;
+    // As `expand_read`'s: the type's own `#[proto(crate = path)]`
+    // where it says one, the format's crate otherwise.
+    let krate = &c.krate("parso-protobuf", "protobuf");
     let out = quote! { out: &mut ::std::vec::Vec<u8> };
     let impls = match (&input.data, &c.body) {
         (Data::Struct(data), Body::Struct(fields)) => {
@@ -524,20 +536,30 @@ fn parse(input: TokenStream2) -> syn::Result<Container> {
 }
 
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
+    let krate = krate();
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    let mut out = parso_derive::read_stand_in(input, &KRATE, "Proto");
-    out.extend(quote! { impl<'__parso_i, #params> #KRATE::Merge<'__parso_i> for #name #ty_generics #where_clause {} });
+    let mut out = parso_derive::read_stand_in(input, &krate, "Proto");
+    out.extend(quote! { impl<'__parso_i, #params> #krate::Merge<'__parso_i> for #name #ty_generics #where_clause {} });
     out
 }
 
 fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
-    parso_derive::write_stand_in(input, &KRATE, "Proto", quote! { ::std::vec::Vec<u8> }, quote! { ::core::convert::Infallible })
+    let krate = krate();
+    parso_derive::write_stand_in(
+        input,
+        &krate,
+        "Proto",
+        quote! { ::std::vec::Vec<u8> },
+        quote! { ::core::convert::Infallible },
+    )
 }
 
 /// Where emitted code finds `parso_protobuf`: by its name where the user
 /// depends on it, as `parso::protobuf` through the facade otherwise.
-const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-protobuf", module: "protobuf" };
+fn krate() -> TokenStream2 {
+    parso_derive::runtime("parso-protobuf", "protobuf")
+}
 
 /// `#[derive(ReadProto)]`: a struct from a message's fields by their
 /// numbers, an enum from a number or as the fields of a `oneof`.
@@ -564,7 +586,7 @@ pub fn derive_write_proto(input: TokenStream) -> TokenStream {
 /// `parso_protobuf::wkt`'s. Read by parso: no `protoc`, no build script.
 #[proc_macro]
 pub fn include_proto(input: TokenStream) -> TokenStream {
-    parso_protobuf_schema::include_proto(input.into(), quote! { #KRATE }).into()
+    parso_protobuf_schema::include_proto(input.into(), krate()).into()
 }
 
 /// The well-known types' Rust, as `parso_protobuf::wkt` has it; with
@@ -572,7 +594,7 @@ pub fn include_proto(input: TokenStream) -> TokenStream {
 #[doc(hidden)]
 #[proc_macro]
 pub fn __well_known(input: TokenStream) -> TokenStream {
-    parso_protobuf_schema::well_known(input.into(), quote! { #KRATE }).into()
+    parso_protobuf_schema::well_known(input.into(), krate()).into()
 }
 
 #[cfg(test)]

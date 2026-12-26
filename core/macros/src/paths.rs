@@ -1,36 +1,41 @@
-//! Where the crates the emitted code names are, each resolved from what
-//! the user's crate depends on: the runtime, the record tier, and
-//! `parso_dsl`.
+//! Where the crates the emitted code names are, each resolved from
+//! what the user's crate depends on: the runtime, the record tier,
+//! and `parso_dsl` — all by `parso_derive::runtime`, the one
+//! resolver, a package first and the `parso` facade after it, each of
+//! these saying only what it adds to what that found.
 
-use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 
-// ---------------------------------------------------------------------
-// The macro
+/// Whether the crate being compiled depends on `package`, or on the
+/// facade `parso` that stands for it — the two ways `runtime`
+/// resolves a crate — and, where it has neither, how each search said
+/// so, for the words of a refusal: a crate with `parso-macros`
+/// itself, and not through `parso`, has nothing of the three to name.
+fn neither(package: &str) -> Option<String> {
+    use proc_macro_crate::{FoundCrate, crate_name};
+    let (of_package, of_facade) = (crate_name(package), crate_name("parso"));
+    let found = |found: &Result<FoundCrate, proc_macro_crate::Error>| {
+        matches!(found, Ok(FoundCrate::Name(_) | FoundCrate::Itself))
+    };
+    (!found(&of_package) && !found(&of_facade))
+        .then(|| format!("(parso: {of_facade:?}, {package}: {of_package:?})"))
+}
 
-/// Resolves where the runtime's modules are for emitted code: the
-/// facade's hidden `__private` (the user may have renamed the `parso`
-/// dependency), or `parso-core` itself.
-///
-/// Inside our own workspace the facade is `Itself`, where `::parso`
-/// does not resolve — but `parso-core` is always a dependency there,
-/// so fall through to it.
+/// Where the runtime's modules are for emitted code: the facade's
+/// hidden `__private` (the user may have renamed the `parso`
+/// dependency), or `parso-core` itself where the crate depends on that
+/// alone, as the workspace's own crates do.
 pub(crate) fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
-    let parso_lookup = proc_macro_crate::crate_name("parso");
-    let core_lookup = proc_macro_crate::crate_name("parso-core");
-    match (&parso_lookup, &core_lookup) {
-        (Ok(proc_macro_crate::FoundCrate::Name(name)), _)
-        | (_, Ok(proc_macro_crate::FoundCrate::Name(name))) => {
-            let ident = Ident::new(name, proc_macro2::Span::call_site());
-            Ok(quote! { ::#ident::__private })
-        }
-        _ => Err(syn::Error::new(
+    // The package first, then the facade: `runtime`, the one resolver.
+    // The runtime's modules live in `__private` whichever was found.
+    let krate = parso_derive::runtime("parso-core", "");
+    match neither("parso-core") {
+        Some(neither) => Err(syn::Error::new(
             proc_macro2::Span::call_site(),
-            format!(
-                "parso: cannot resolve the runtime crate \
-                 (parso: {parso_lookup:?}, parso-core: {core_lookup:?})"
-            ),
+            format!("parso: cannot resolve the runtime crate {neither}"),
         )),
+        None => Ok(quote! { #krate::__private }),
     }
 }
 
@@ -38,22 +43,16 @@ pub(crate) fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
 /// emit: `record` of the facade where the user names that, the crate
 /// itself in our own workspace.
 pub(crate) fn resolve_record() -> Result<TokenStream2, syn::Error> {
-    use proc_macro_crate::FoundCrate;
-    if let Ok(FoundCrate::Name(name)) = proc_macro_crate::crate_name("parso") {
-        let ident = Ident::new(&name, proc_macro2::Span::call_site());
-        return Ok(quote! { ::#ident::record::__private });
-    }
-    match proc_macro_crate::crate_name("parso-record") {
-        Ok(FoundCrate::Name(name)) => {
-            let ident = Ident::new(&name, proc_macro2::Span::call_site());
-            Ok(quote! { ::#ident::__private })
-        }
-        // Its own tests and examples, which see it by its name.
-        Ok(FoundCrate::Itself) => Ok(quote! { ::parso_record::__private }),
-        Err(e) => Err(syn::Error::new(
+    // The crate, and its `__private` within: as the runtime's.
+    let krate = parso_derive::runtime("parso-record", "record");
+    match neither("parso-record") {
+        Some(neither) => Err(syn::Error::new(
             proc_macro2::Span::call_site(),
-            format!("parso: cannot resolve the record tier's crate, `parso` or `parso-record` ({e})"),
+            format!(
+                "parso: cannot resolve the record tier's crate, `parso` or `parso-record` {neither}"
+            ),
         )),
+        None => Ok(quote! { #krate::__private }),
     }
 }
 
@@ -61,16 +60,5 @@ pub(crate) fn resolve_record() -> Result<TokenStream2, syn::Error> {
 /// crate itself where it is a dependency. `None` for a crate that has
 /// neither, which then has no `handle()`.
 pub(crate) fn resolve_dsl() -> Option<TokenStream2> {
-    use proc_macro_crate::FoundCrate;
-    if let Ok(FoundCrate::Name(name)) = proc_macro_crate::crate_name("parso") {
-        let ident = Ident::new(&name, Span::call_site());
-        return Some(quote! { ::#ident::dsl });
-    }
-    match proc_macro_crate::crate_name("parso-dsl") {
-        Ok(FoundCrate::Name(name)) => {
-            let ident = Ident::new(&name, Span::call_site());
-            Some(quote! { ::#ident })
-        }
-        _ => None,
-    }
+    (neither("parso-dsl").is_none()).then(|| parso_derive::runtime("parso-dsl", "dsl"))
 }

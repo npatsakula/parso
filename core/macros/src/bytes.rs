@@ -43,9 +43,10 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::Ident;
 
-use crate::lexer::{KindAbi, LexerOut};
-use crate::spans::Spans;
 use crate::Refused;
+use crate::abi::kind_abi;
+use crate::lexer::LexerOut;
+use crate::spans::Spans;
 use parso_core::counted::{Count, CountFrom, Then, Written};
 use parso_dsl::bytes::{Bytes, LoweredForm};
 
@@ -59,29 +60,17 @@ pub(crate) fn is_byte_lexer(input: &TokenStream2) -> bool {
     })
 }
 
-/// One form of a token: `header [bytes(…) | items(…)]`, as lowered.
-pub(crate) struct FormInput {
-    pub(crate) header: Bytes,
-    pub(crate) then: Then,
-}
-
+/// The forms of the tokens as the engine is built from them
+/// (`parso_dsl::bytes::LoweredForm`): a header and what follows it.
 pub(crate) struct ByteLexerInput {
     pub(crate) vis: syn::Visibility,
     pub(crate) name: Ident,
-    pub(crate) tokens: Vec<(Ident, Vec<FormInput>)>,
-    pub(crate) end: Option<Ident>,
-    /// The end token's own bytes, `end End = 0xFF;`: what closes a
-    /// container of `items(..)`.
-    pub(crate) close: Option<FormInput>,
-    /// `top Doc = …;`: the token that stands outside every container,
-    /// by its place among `tokens`, where it has no forms.
-    pub(crate) top: Option<(usize, FormInput)>,
-    /// What all of the above was read off: the lexer as `parso-dsl`
-    /// lowers it, which the checks are run on.
-    lowered: parso_dsl::bytes::Lowered,
-    spans: Spans,
+    /// The lexer as `parso-dsl` lowers it, which the checks are run on
+    /// and the emission reads of, each token named by where it stood.
+    pub(crate) lowered: parso_dsl::bytes::Lowered,
+    pub(crate) spans: Spans,
     /// The lexer as it is written, for `DSL`.
-    model: parso_dsl::bytes::Lexer,
+    pub(crate) model: parso_dsl::bytes::Lexer,
 }
 
 /// The same expression built at run time.
@@ -157,14 +146,9 @@ impl ByteSource {
     pub(crate) fn input(self) -> syn::Result<ByteLexerInput> {
         let ByteSource { vis, name, model, spans } = self;
         let lowered = model.lower().map_err(|e| spans.error(&e))?;
-        let form = |form: &LoweredForm| FormInput { header: form.header.clone(), then: form.then };
         Ok(ByteLexerInput {
             vis,
             name,
-            tokens: lowered.tokens.iter().map(|t| (spans.ident(&t.name, t.pos), t.forms.iter().map(form).collect())).collect(),
-            end: lowered.end.as_ref().map(|(name, pos)| spans.ident(name, *pos)),
-            close: lowered.close.as_ref().map(form),
-            top: lowered.top.as_ref().map(|(kind, top)| (*kind, form(top))),
             lowered,
             spans,
             model,
@@ -172,14 +156,38 @@ impl ByteSource {
     }
 }
 
+/// The tokens, named by where they stood: the emission's read of the
+/// lowered lexer's tokens and its end token.
+fn tokens(parsed: &ByteLexerInput) -> (Vec<(Ident, Vec<&LoweredForm>)>, Option<Ident>) {
+    let tokens = parsed
+        .lowered
+        .tokens
+        .iter()
+        .map(|t| (parsed.spans.ident(&t.name, t.pos), t.forms.iter().collect()))
+        .collect();
+    let end = parsed
+        .lowered
+        .end
+        .as_ref()
+        .map(|(name, pos)| parsed.spans.ident(name, *pos));
+    (tokens, end)
+}
+
 /// The forms in declaration order, with the token each is of.
-fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &FormInput)> {
+fn forms(parsed: &ByteLexerInput) -> Vec<(usize, &LoweredForm)> {
     parsed
+        .lowered
         .tokens
         .iter()
         .enumerate()
-        .flat_map(|(kind, (_, forms))| forms.iter().map(move |form| (kind, form)))
-        .chain(parsed.close.iter().map(|form| (parsed.tokens.len(), form)))
+        .flat_map(|(kind, t)| t.forms.iter().map(move |form| (kind, form)))
+        .chain(
+            parsed
+                .lowered
+                .close
+                .iter()
+                .map(|form| (parsed.lowered.tokens.len(), form)),
+        )
         .collect()
 }
 
@@ -289,26 +297,48 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
     {
         eprint!("{report}");
     }
-    let ByteLexerInput { vis, name, tokens, end, top, .. } = &parsed;
+    let ByteLexerInput {
+        vis, name, lowered, ..
+    } = &parsed;
     let listed = forms(&parsed);
-    let lexer = match parsed.lowered.checked() {
+    let lexer = match lowered.checked() {
         Ok(lexer) => lexer,
         Err(e) => return Err(parsed.spans.error(&e).into()),
     };
+    // The tokens, named by where they stood, and the end token's name;
+    // the top token and the end token's own bytes as the lexer was
+    // lowered.
+    let (tokens, end) = tokens(&parsed);
+    let top = lowered.top.as_ref();
 
     let module = Ident::new(&name.to_string().to_lowercase(), name.span());
     let counted = quote! { #runtime::counted };
     let re = quote! { #runtime::re::Re::<u8> };
     let variants: Vec<&Ident> = tokens.iter().map(|(v, _)| v).chain(end.iter()).collect();
     let indices: Vec<usize> = (0..variants.len()).collect();
-    let kinds: Vec<Ident> = variants.iter().map(|v| format_ident!("K_{}", v)).collect();
-    let markers: Vec<Ident> = variants.iter().map(|v| format_ident!("__token_{}", v)).collect();
+    let markers: Vec<Ident> = variants
+        .iter()
+        .map(|v| format_ident!("__token_{}", v))
+        .collect();
     let token_trait = crate::bridge::token_trait(name, &variants);
-    let kind_count = variants.len();
+    // The kind ABI, one emitter however else this expansion differs
+    // (see `abi`): a lexer of bytes, whose module already allows the
+    // constants' case.
+    let abi = kind_abi(name, &variants, false, true);
+    let (k_consts, kind_count, text, kind_index) = (&abi.consts, &abi.count, &abi.text, &abi.index);
     let end_kind = tokens.len();
 
     let spellings = tokens.iter().filter_map(|(v, forms)| {
-        let [FormInput { header, then: Then::Plain, .. }] = &forms[..] else { return None };
+        let [
+            LoweredForm {
+                header,
+                then: Then::Plain,
+                ..
+            },
+        ] = &forms[..]
+        else {
+            return None;
+        };
         let text = header.literal()?;
         let spelled = format_ident!("S_{}", v);
         let doc = format!("How `{v}` is spelled: the token is these bytes and nothing else.");
@@ -560,24 +590,15 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
             )*
             #token_trait
 
-            #(
-                #[doc(hidden)]
-                #[allow(dead_code)]
-                pub const #kinds: u8 = #name::#variants as u8;
-            )*
+            #k_consts
 
             #(#spellings)*
 
-            /// What this lexer reads.
-            #[allow(dead_code)]
-            pub type Text = [u8];
+            #text
 
             #end_spelling
 
-            /// The kind count: `K_*` spans `0 .. KIND_COUNT`.
-            #[doc(hidden)]
-            #[allow(dead_code)]
-            pub const KIND_COUNT: usize = #kind_count;
+            #kind_count
 
             /// Token index → variant.
             #[inline]
@@ -588,13 +609,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
                 }
             }
 
-            impl #name {
-                /// The variant's kind index, declaration order.
-                #[allow(dead_code)]
-                pub const fn kind_index(self) -> u8 {
-                    self as u8
-                }
-            }
+            #kind_index
 
             /// A whole input's tokens: byte spans with each token's
             /// kind beside it. An end token is an empty span where its
@@ -670,7 +685,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
         module: expanded,
         // A lexer of bytes has no IR: its scanner is its own tables.
         ir: None,
-        kinds: KindAbi { names: variants.iter().map(|v| v.to_string()).collect() },
+        kinds: abi,
     })
 }
 
@@ -702,7 +717,7 @@ mod tests {
     #[test]
     fn a_field_is_the_bytes_its_header_ends_with() {
         let parsed = parse("bytes T { S = 0xD9 bytes(u8) | 0xDA bytes(u16 + 1) | [0xA0..=0xBF] bytes(tag & 0x1F); }").unwrap();
-        let forms = &parsed.tokens[0].1;
+        let forms = &parsed.lowered.tokens[0].forms;
         let any = |n| Bytes::Times(Box::new(Bytes::Any), n);
         assert_eq!(forms[0].header, Bytes::Concat(vec![Bytes::Text(vec![0xD9]), any(1)]));
         assert_eq!(forms[0].then, Then::Bytes(Count::field(1)));
@@ -715,15 +730,24 @@ mod tests {
     #[test]
     fn a_count_is_times_and_plus_a_constant() {
         let parsed = parse("bytes T { M = [0x80..=0x8F] items(2 * (tag & 0x0F)) | 0xDE items(2 * u16); N = 0xC0; end E; }").unwrap();
-        let forms = &parsed.tokens[0].1;
+        let forms = &parsed.lowered.tokens[0].forms;
         assert_eq!(forms[0].then, Then::Items(Count::tag(0x0F).times(2)));
         assert_eq!(forms[1].then, Then::Items(Count::field(2).times(2)));
         let parsed = parse("bytes T { A = 0x9F items(..) | 0x9B items(u64); G = 0xC0 items(1); N = 0; end E = 0xFF; }").unwrap();
-        assert_eq!(parsed.tokens[0].1[0].then, Then::OPEN);
-        assert_eq!(parsed.tokens[0].1[1].then, Then::Items(Count::field(8)));
-        assert_eq!(parsed.tokens[1].1[0].then, Then::Items(Count::tag(0).plus(1)));
-        assert_eq!(parsed.close.as_ref().unwrap().then, Then::CLOSE);
-        assert_eq!(parsed.end.as_ref().unwrap(), "E");
+        assert_eq!(parsed.lowered.tokens[0].forms[0].then, Then::OPEN);
+        assert_eq!(
+            parsed.lowered.tokens[0].forms[1].then,
+            Then::Items(Count::field(8))
+        );
+        assert_eq!(
+            parsed.lowered.tokens[1].forms[0].then,
+            Then::Items(Count::tag(0).plus(1))
+        );
+        assert_eq!(parsed.lowered.close.as_ref().unwrap().then, Then::CLOSE);
+        assert_eq!(
+            parsed.lowered.end.as_ref().map(|(name, _)| name.as_str()),
+            Some("E")
+        );
     }
 
     #[test]
@@ -781,14 +805,29 @@ mod tests {
             "bytes T { top D = extent(u32le - 4); A = 0x30 extent(u8) | 0x31 extent(u24); B = 0x02 bytes(varint + 1); S = 0; end E; }",
         )
         .unwrap();
-        let (kind, top) = parsed.top.as_ref().unwrap();
-        assert_eq!((*kind, top.then), (0, Then::extent(Count::little(4).plus(-4))));
+        let (kind, top) = parsed.lowered.top.as_ref().unwrap();
+        assert_eq!(
+            (*kind, top.then),
+            (0, Then::extent(Count::little(4).plus(-4)))
+        );
         // A top token's header is its field and nothing before it.
-        assert_eq!(top.header, Bytes::Concat(vec![Bytes::Times(Box::new(Bytes::Any), 4)]));
-        assert!(parsed.tokens[0].1.is_empty());
-        assert_eq!(parsed.tokens[1].1[0].then.as_extent(), Some(Count::field(1)));
-        assert_eq!(parsed.tokens[1].1[1].then.as_extent(), Some(Count::field(3)));
-        assert_eq!(parsed.tokens[2].1[0].then, Then::Bytes(Count::varint().plus(1)));
+        assert_eq!(
+            top.header,
+            Bytes::Concat(vec![Bytes::Times(Box::new(Bytes::Any), 4)])
+        );
+        assert!(parsed.lowered.tokens[0].forms.is_empty());
+        assert_eq!(
+            parsed.lowered.tokens[1].forms[0].then.as_extent(),
+            Some(Count::field(1))
+        );
+        assert_eq!(
+            parsed.lowered.tokens[1].forms[1].then.as_extent(),
+            Some(Count::field(3))
+        );
+        assert_eq!(
+            parsed.lowered.tokens[2].forms[0].then,
+            Then::Bytes(Count::varint().plus(1))
+        );
         // A varint is no fixed number of bytes: tables of the automaton, and a
         // scanner that says it has what a plain one has not.
         let out = expanded("bytes T { A = 0x30 extent(u8); B = 0x02 bytes(varint); end E; }");
@@ -821,28 +860,49 @@ mod tests {
         assert!(refused("bytes T { A = extent(tag & 0x0F); end E; }").contains("can be no bytes at all"));
 
         // A part with a name is what it names.
-        let named = parse("bytes T { let name = [^0x00]* 0x00; A = 0x01 name any; B = 0x02 name; }").unwrap();
-        let plain = parse("bytes T { A = 0x01 [^0x00]* 0x00 any; B = 0x02 [^0x00]* 0x00; }").unwrap();
-        assert_eq!(named.tokens[0].1[0].header.re(), plain.tokens[0].1[0].header.re());
-        assert_eq!(named.tokens.len(), 2);
+        let named =
+            parse("bytes T { let name = [^0x00]* 0x00; A = 0x01 name any; B = 0x02 name; }")
+                .unwrap();
+        let plain =
+            parse("bytes T { A = 0x01 [^0x00]* 0x00 any; B = 0x02 [^0x00]* 0x00; }").unwrap();
+        assert_eq!(
+            named.lowered.tokens[0].forms[0].header.re(),
+            plain.lowered.tokens[0].forms[0].header.re()
+        );
+        assert_eq!(named.lowered.tokens.len(), 2);
         assert!(refused("bytes T { A = 0x01 name; let name = 0x00; }").contains("`let name = …;`"));
         assert!(refused("bytes T { let n = 0x00; let n = 0x01; A = n; }").contains("`n` is named twice"));
 
         // `{..n}` is up to that many.
         let upto = parse("bytes T { A = 0x01 [0x80..=0xFF]{..2} 0x00; }").unwrap();
         let spelled = parse("bytes T { A = 0x01 ([0x80..=0xFF] [0x80..=0xFF]?)? 0x00; }").unwrap();
-        assert!(upto.tokens[0].1[0].header.re().equivalent_over(&spelled.tokens[0].1[0].header.re(), Some(&0x02)));
+        assert!(
+            upto.lowered.tokens[0].forms[0]
+                .header
+                .re()
+                .equivalent_over(&spelled.lowered.tokens[0].forms[0].header.re(), Some(&0x02))
+        );
 
         // `last`: the count's field is bytes the header was written
         // with, and the header is no longer for it.
         let last = parse("bytes T { A = 0x30 [0x00..=0x7F] extent(last) | 0x30 0x82 [0x01..=0xFF] any extent(last u16); B = 0x02 bytes(u8); end E; }").unwrap();
-        let forms = &last.tokens[0].1;
+        let forms = &last.lowered.tokens[0].forms;
         assert_eq!(forms[0].then.as_extent(), Some(Count::field(1)));
         assert_eq!(forms[1].then.as_extent(), Some(Count::field(2)));
-        let written = parse("bytes T { A = 0x30 [0x00..=0x7F] | 0x30 0x82 [0x01..=0xFF] any; }").unwrap();
-        assert_eq!(forms[0].header.re(), written.tokens[0].1[0].header.re());
-        assert_eq!(forms[1].header.re(), written.tokens[0].1[1].header.re());
-        assert!(refused("bytes T { A = 0x30 any bytes(last varint); }").contains("`last` is before a field"));
+        let written =
+            parse("bytes T { A = 0x30 [0x00..=0x7F] | 0x30 0x82 [0x01..=0xFF] any; }").unwrap();
+        assert_eq!(
+            forms[0].header.re(),
+            written.lowered.tokens[0].forms[0].header.re()
+        );
+        assert_eq!(
+            forms[1].header.re(),
+            written.lowered.tokens[0].forms[1].header.re()
+        );
+        assert!(
+            refused("bytes T { A = 0x30 any bytes(last varint); }")
+                .contains("`last` is before a field")
+        );
     }
 
     #[test]

@@ -57,7 +57,13 @@ use syn::{DeriveInput, Ident};
 
 /// The format a derive is for.
 pub struct Format {
-    /// Its crate, as emitted code names it: `::parso_msgpack`.
+    /// Its name in Cargo, `parso-msgpack`.
+    pub package: &'static str,
+    /// Its module in the facade, `msgpack`.
+    pub module: &'static str,
+    /// Its crate, as emitted code names it: `::parso_msgpack`, or the
+    /// type's own `crate = path` where it says one (see
+    /// [`Container::krate`], which a container-holding caller resolves).
     pub krate: TokenStream2,
     /// Its name: the type in that crate that is the format,
     /// `parso_format::Format`, as `Msgpack`; and the derives' after
@@ -1734,8 +1740,16 @@ pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
 /// derive that looks at it first, as MessagePack's for `ext`.
 pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
     let c = &c.clone().directed(true);
-    let own = c.krate.as_ref().map(|p| Format { krate: quote! { #p }, name: format.name, fmt: format.fmt });
-    let format = own.as_ref().unwrap_or(format);
+    // The type's own `crate = path` where it says one, the format's
+    // crate otherwise: `Container::krate`, the one resolver.
+    let own = Format {
+        krate: c.krate(format.package, format.module),
+        package: format.package,
+        module: format.module,
+        name: format.name,
+        fmt: format.fmt,
+    };
+    let format = &own;
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.read_impl();
     quote! { const _: () = { #out }; }
 }
@@ -1743,8 +1757,15 @@ pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
 /// [`read_of`] for the `Write` derive.
 pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
     let c = &c.clone().directed(false);
-    let own = c.krate.as_ref().map(|p| Format { krate: quote! { #p }, name: format.name, fmt: format.fmt });
-    let format = own.as_ref().unwrap_or(format);
+    // As `read_of`'s: the type's own crate where it says one.
+    let own = Format {
+        krate: c.krate(format.package, format.module),
+        package: format.package,
+        module: format.module,
+        name: format.name,
+        fmt: format.fmt,
+    };
+    let format = &own;
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.write_impl();
     quote! { const _: () = { #out }; }
 }
@@ -1766,7 +1787,7 @@ mod tests {
     use super::*;
 
     fn msgpack() -> Format {
-        Format { krate: quote! { ::parso_msgpack }, name: "Msgpack", fmt: Fmt::Msgpack }
+        Format { package: "parso-msgpack", module: "msgpack", krate: quote! { ::parso_msgpack }, name: "Msgpack", fmt: Fmt::Msgpack }
     }
 
     #[test]

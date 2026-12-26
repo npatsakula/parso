@@ -33,16 +33,17 @@
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use quote::{quote, quote_spanned};
 
+use crate::Refused;
+use crate::abi::KindAbi;
 use crate::bytes;
 use crate::file;
 use crate::grammar::{expand_grammar, GrammarInput, GrammarOut};
 use crate::handle;
 use crate::head::head;
-use crate::lexer::{expand_lexer, KindAbi, LexerOut, LexerSource};
+use crate::lexer::{LexerOut, LexerSource, expand_lexer};
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
 use crate::stub;
-use crate::Refused;
 
 /// The module both halves go in, with the tree and `parse` at its top.
 pub(crate) fn wrap(
@@ -157,7 +158,7 @@ pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused
     // The kind ABI of the lexer's half, which the grammar's vocabulary
     // is held to — the half's where it expanded, the split's where it
     // was refused and so has none of its own.
-    let split_abi = KindAbi { names: known.clone() };
+    let split_abi = KindAbi::named(known.clone());
     let abi = match &lexer {
         Ok(out) => &out.kinds,
         Err(_) => &split_abi,

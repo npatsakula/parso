@@ -44,6 +44,12 @@ struct RequiredPlain {
 #[json(ext = 7)]
 struct JsonExt(Vec<u8>);
 
+// `crate` is every format's own key, none's in the shared namespace:
+// one crate path would be every format's at once.
+#[derive(ReadJson)]
+#[parso(crate = "x")]
+struct CrateShared(i64);
+
 // A newtype's key on a field.
 #[derive(ReadJson)]
 struct ExtOnField {

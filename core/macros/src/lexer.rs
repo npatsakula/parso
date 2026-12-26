@@ -9,6 +9,7 @@ use syn::parse::{Parse, ParseStream};
 
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
 
+use crate::abi::{KindAbi, kind_abi};
 use crate::bridge::token_trait;
 use crate::dump::{dumping, dumping_ir, explaining};
 use crate::head::macro_head;
@@ -17,13 +18,6 @@ use crate::lexer_moded::expand_moded_lexer;
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
 use crate::{bytes, file, stub, Refused};
-
-/// The kind ABI a lexer's expansion emitted: the tokens' names, which
-/// a grammar's vocabulary is held to — `K_*` by name (see `bridge`).
-pub(crate) struct KindAbi {
-    /// The tokens' names, in declaration order.
-    pub(crate) names: Vec<String>,
-}
 
 /// What a lexer's expansion gave: the module it emitted, the `IR` it
 /// has where it has one, and its kind ABI. The seam a grammar's
@@ -53,20 +47,21 @@ pub(crate) struct LexerInput {
     pub(crate) overrides: Option<usize>,
     pub(crate) vis: syn::Visibility,
     pub(crate) name: Ident,
-    pub(crate) ws: Expr,
-    /// (variant name, expression) in declaration order.
-    pub(crate) tokens: Vec<(Ident, Expr)>,
-    /// Parallel to `tokens`: what each does to the mode stack.
-    pub(crate) thens: Vec<Then>,
-    /// `mode x { … }` blocks, in declaration order. A lexer with none,
-    /// and no `=>` either, takes the plain path untouched.
-    pub(crate) modes: Vec<ModeInput>,
-    /// What all of the above was read off: the lexer as `parso-dsl`
-    /// lowers it, which the checks are run on.
+    /// The lexer as `parso-dsl` lowers it, which the checks are run on
+    /// and the emission reads of, each token named by where it stood.
     pub(crate) lowered: parso_dsl::lexer::Lowered,
-    spans: Spans,
+    pub(crate) spans: Spans,
     /// The lexer as it is written, for `DSL`.
     pub(crate) model: parso_dsl::lexer::Lexer,
+}
+
+/// The tokens of a mode, named by where they stood: what the emission
+/// reads of the lowered lexer.
+pub(crate) fn named(spans: &Spans, tokens: &[parso_dsl::lexer::Token]) -> Vec<(Ident, Expr, Then)> {
+    tokens
+        .iter()
+        .map(|t| (spans.ident(&t.name, t.pos), t.expr.clone(), t.then.clone()))
+        .collect()
 }
 
 /// `DSL`, the item every expansion has: its own description, as text
@@ -120,13 +115,6 @@ pub(crate) fn dsl_const(what: &str, text: &str) -> TokenStream2 {
     }
 }
 
-/// A `mode x { … }` block.
-pub(crate) struct ModeInput {
-    /// `None` is a raw mode: nothing is skipped, its tokens abut.
-    pub(crate) ws: Option<Expr>,
-    pub(crate) tokens: Vec<(Ident, Expr, Then)>,
-}
-
 /// A lexer as it was read, before anything is made of it.
 pub(crate) struct LexerSource {
     pub(crate) overrides: Option<usize>,
@@ -160,21 +148,14 @@ impl LexerSource {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
         let lowered = model.lower().map_err(|e| spans.error(&e))?;
-        let named = |tokens: &[parso_dsl::lexer::Token]| -> Vec<(Ident, Expr, Then)> {
-            tokens.iter().map(|t| (spans.ident(&t.name, t.pos), t.expr.clone(), t.then.clone())).collect()
-        };
-        let (main, rest) = lowered.modes.split_first().expect("the top level is a mode");
-        let (mut tokens, mut thens) = (Vec::new(), Vec::new());
-        for (ident, expr, then) in named(&main.tokens) {
-            tokens.push((ident, expr));
-            thens.push(then);
-        }
-        let modes = rest
-            .iter()
-            .map(|mode| ModeInput { ws: mode.ws.clone(), tokens: named(&mode.tokens) })
-            .collect();
-        let ws = main.ws.clone().expect("the top level has whitespace");
-        Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes, lowered, spans, model })
+        Ok(LexerInput {
+            overrides,
+            vis,
+            name,
+            lowered,
+            spans,
+            model,
+        })
     }
 }
 
@@ -414,40 +395,28 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     let name = &parsed.name;
     // The module carries the name's span, so an editor goes from `module::…` to the DSL.
     let module = Ident::new(&name.to_string().to_lowercase(), name.span());
-    let variants: Vec<&Ident> = parsed.tokens.iter().map(|(n, _)| n).collect();
-    let runtime_regexes: Vec<TokenStream2> =
-        parsed.tokens.iter().map(|(_, e)| to_tokens(e, &runtime)).collect();
-    let runtime_ws = to_tokens(&parsed.ws, &runtime);
+    // The top mode's tokens, named by where they stood, and its
+    // whitespace: what the emission reads of the lowered lexer.
+    let main = &parsed.lowered.modes[0];
+    let tokens = named(&parsed.spans, &main.tokens);
+    let ws = main.ws.as_ref().expect("the top level has whitespace");
+    let variants: Vec<&Ident> = tokens.iter().map(|(n, _, _)| n).collect();
+    let runtime_regexes: Vec<TokenStream2> = tokens
+        .iter()
+        .map(|(_, e, _)| to_tokens(e, &runtime))
+        .collect();
+    let runtime_ws = to_tokens(ws, &runtime);
     let kind_arms: Vec<TokenStream2> = variants
         .iter()
         .enumerate()
         .map(|(i, v)| quote! { #i => #name::#v, })
         .collect();
-    // The named kind ABI: the enum's own discriminants, spelled —
-    // `K_X` IS `X as u8`, sourced from the enum (declaration order),
-    // never an agreeing literal. Patterns cannot contain casts, so
-    // const paths are how raw kinds match names; every other use
-    // takes the enum directly.
-    let k_consts: Vec<TokenStream2> = variants
-        .iter()
-        .map(|v| {
-            let k = format_ident!("K_{}", v);
-            quote! {
-                #[doc(hidden)]
-                #[allow(dead_code, non_upper_case_globals)]
-                pub const #k: u8 = #name::#v as u8;
-            }
-        })
-        .collect();
-    let kind_index_arms: Vec<TokenStream2> = variants
-        .iter()
-        .map(|v| {
-            let k = format_ident!("K_{}", v);
-            quote! { #name::#v => #k, }
-        })
-        .collect();
-    let kind_count = variants.len();
-    let s_consts = spelling_consts(parsed.tokens.iter().map(|(n, e)| (n, e)));
+    // The named kind ABI: `K_*`, the count, what the lexer reads, and
+    // `kind_index` — one emitter, however else this expansion differs
+    // (see `abi`).
+    let abi = kind_abi(name, &variants, true, true);
+    let (k_consts, kind_count, text, kind_index) = (&abi.consts, &abi.count, &abi.text, &abi.index);
+    let s_consts = spelling_consts(tokens.iter().map(|(n, e, _)| (n, e)));
 
     let ws_all_ascii = ws_chars.iter().all(|c| (*c as u32) < 128);
     let ws_table: Vec<bool> = (0..256u32)
@@ -634,29 +603,14 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
                 pub kinds: ::std::vec::Vec<u8>,
             }
 
-            #(#k_consts)*
+            #k_consts
             #s_consts
 
-            /// The kind count (declaration order — `K_*` spans
-            /// `0 .. KIND_COUNT`).
-            #[doc(hidden)]
-            #[allow(dead_code)]
-            pub const KIND_COUNT: usize = #kind_count;
+            #kind_count
 
-            /// What this lexer reads.
-            #[allow(dead_code)]
-            pub type Text = str;
+            #text
 
-            impl #name {
-                /// The variant's kind index (declaration order — the
-                /// ABI the `K_*` constants spell).
-                #[allow(dead_code)]
-                pub const fn kind_index(self) -> u8 {
-                    match self {
-                        #(#kind_index_arms)*
-                    }
-                }
-            }
+            #kind_index
 
             #literals
 
@@ -877,6 +831,6 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     Ok(LexerOut {
         module: expanded,
         ir: ir.map(Arc::new),
-        kinds: KindAbi { names: variants.iter().map(|v| v.to_string()).collect() },
+        kinds: abi,
     })
 }

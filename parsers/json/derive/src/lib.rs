@@ -11,8 +11,12 @@ mod read;
 mod write;
 
 /// Where emitted code finds `parso_json`: by its name where the user
-/// depends on it, as `parso::json` through the facade otherwise.
-const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-json", module: "json" };
+/// depends on it, as `parso::json` through the facade otherwise — or
+/// the type's own `#[json(crate = path)]`, which `read` and `write`
+/// thread through what they emit.
+fn krate() -> proc_macro2::TokenStream {
+    parso_derive::runtime("parso-json", "json")
+}
 
 /// Implements `Read<'_, Json>`: a struct from an object, its fields by
 /// name in any order, an unknown key skipped and a repeated one refused,
@@ -20,24 +24,47 @@ const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-jso
 /// writes it, or as `#[parso(tag = "…")]` or `#[parso(untagged)]` say.
 /// The attributes are in `docs/derive.md`, rendered as
 /// `parso::guide::derive`.
-#[proc_macro_derive(ReadJson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
+#[proc_macro_derive(
+    ReadJson,
+    attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto)
+)]
 pub fn derive_read_json(input: TokenStream) -> TokenStream {
-    parso_derive::with_stand_in(input.into(), |input| read::expand(input.into()).into(), read_stand_in).into()
+    parso_derive::with_stand_in(
+        input.into(),
+        |input| read::expand(input.into()).into(),
+        read_stand_in,
+    )
+    .into()
 }
 
 /// Implements `Write<Json>`: compact text that `ReadJson` reads back
 /// to the same value, fields in declaration order and a `None` field
 /// left out. The attributes are `ReadJson`'s (`docs/derive.md`).
-#[proc_macro_derive(WriteJson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
+#[proc_macro_derive(
+    WriteJson,
+    attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto)
+)]
 pub fn derive_write_json(input: TokenStream) -> TokenStream {
-    parso_derive::with_stand_in(input.into(), |input| write::expand(input.into()).into(), write_stand_in).into()
+    parso_derive::with_stand_in(
+        input.into(),
+        |input| write::expand(input.into()).into(),
+        write_stand_in,
+    )
+    .into()
 }
 
 /// What a refused `ReadJson` still implements, by a body never reached.
 fn read_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
-    parso_derive::read_stand_in(input, &KRATE, "Json")
+    parso_derive::read_stand_in(input, &krate(), "Json")
 }
 
 fn write_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
-    parso_derive::write_stand_in(input, &KRATE, "Json", quote! { ::std::string::String }, quote! { #KRATE::Error })
+    let krate = krate();
+    parso_derive::write_stand_in(
+        input,
+        &krate,
+        "Json",
+        quote! { ::std::string::String },
+        quote! { #krate::Error },
+    )
 }

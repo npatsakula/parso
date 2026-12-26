@@ -111,7 +111,8 @@ mod again {
 }
 
 /// `read_bound` and `write_bound` replace the inferred bounds of one
-/// impl; `crate` names the format's crate as the emitted code reaches it.
+/// impl; `crate`, in the format's own namespace, names the format's
+/// crate as the emitted code reaches it.
 #[test]
 fn bounds_of_one_direction_and_the_crate() {
     #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
@@ -134,8 +135,7 @@ fn bounds_of_one_direction_and_the_crate() {
     assert_eq!(json::write(&v).unwrap(), r#"{"v":"7"}"#);
 
     #[derive(Debug, PartialEq, again::json::ReadJson, again::json::WriteJson, msgpack::ReadMsgpack)]
-    #[parso(crate = "crate::again::json")]
-    #[msgpack(crate = "::parso::msgpack")]
+    #[json(crate = "crate::again::json")]
     struct Via {
         a: u32,
     }

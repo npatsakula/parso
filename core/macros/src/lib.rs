@@ -6,6 +6,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 
+mod abi;
 mod ast;
 mod bridge;
 mod bytes;
@@ -51,7 +52,10 @@ pub(crate) struct Refused {
 
 impl From<syn::Error> for Refused {
     fn from(e: syn::Error) -> Refused {
-        Refused { out: e.to_compile_error(), stayed: TokenStream2::new() }
+        Refused {
+            out: e.to_compile_error(),
+            stayed: TokenStream2::new(),
+        }
     }
 }
 
