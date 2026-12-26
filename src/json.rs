@@ -13,6 +13,7 @@
 //! grammatical JSON in the first place — nothing downstream re-checks
 //! them.
 
+use std::fmt::Write as _;
 use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde::Serialize;
@@ -253,15 +254,13 @@ impl Json {
         Ok(value)
     }
 
-    /// Serializes any serde type to canonical JSON through the
-    /// reversible printer (one space between tokens).
+    /// Serializes any serde type to JSON, streaming: tokens are
+    /// appended as the `Serialize` walk proceeds, no intermediate tree
+    /// (the AST/print path is kept as a test reference, pinned equal).
     pub fn to_string<T: ?Sized + Serialize>(&self, value: &T) -> Result<String, Error> {
-        let ast = value.serialize(Ser)?;
-        let tokens = self
-            .grammar
-            .print(&"value", convert_own, &ast)
-            .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
-        render(tokens)
+        let mut out = String::new();
+        value.serialize(Ser { out: &mut out })?;
+        Ok(out)
     }
 
     /// The lexer this handle was built from (already checked).
@@ -331,38 +330,12 @@ pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T, Error> {
 /// printer (one space between tokens) — the convenience form; prefer
 /// [`Json`] when serializing more than once.
 pub fn to_string<T: ?Sized + Serialize>(value: &T) -> Result<String, Error> {
-    let ast = value.serialize(Ser)?;
-    let tokens = grammar()
-        .print(&"value", convert_own, &ast)
-        .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
-    render(tokens)
+    let mut out = String::new();
+    value.serialize(Ser { out: &mut out })?;
+    Ok(out)
 }
 
 /// Renders printed tokens as JSON text.
-fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
-    let mut out = String::new();
-    for token in tokens {
-        match token {
-            Tok::Exact('{') => out.push('{'),
-            Tok::Exact('}') => out.push('}'),
-            Tok::Exact('[') => out.push('['),
-            Tok::Exact(']') => out.push(']'),
-            Tok::Exact(',') => out.push(','),
-            Tok::Exact(':') => out.push(':'),
-            Tok::Exact('t') => out.push_str("true"),
-            Tok::Exact('f') => out.push_str("false"),
-            Tok::Exact('n') => out.push_str("null"),
-            Tok::Exact(c) => out.push(c),
-            Tok::Payload(JsonTokOwn::Str(s)) => {
-                out.push('"');
-                escape_into(&s, &mut out);
-                out.push('"');
-            }
-            Tok::Payload(JsonTokOwn::Num(s)) => out.push_str(&s),
-        }
-    }
-    Ok(out)
-}
 
 // ---------------------------------------------------------------------
 // Errors
@@ -657,15 +630,23 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
 }
 
 fn visit_number<'de, V: serde::de::Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value> {
-    if let Ok(i) = raw.parse::<i64>() {
-        // Negative zero stays a float, matching the oracle's `-0.0`.
-        if i == 0 && raw.starts_with('-') {
-            return visitor.visit_f64(-0.0);
+    // One structural scan decides integer vs float, then a single
+    // targeted parse — no failed-parse attempts along the way.
+    let bytes = raw.as_bytes();
+    let is_float = bytes.iter().any(|&b| b == b'.' || b == b'e' || b == b'E');
+    if !is_float {
+        if bytes.first() == Some(&b'-') {
+            if let Ok(i) = raw.parse::<i64>() {
+                // Negative zero stays a float, matching the oracle.
+                if i == 0 {
+                    return visitor.visit_f64(-0.0);
+                }
+                return visitor.visit_i64(i);
+            }
+        } else if let Ok(u) = raw.parse::<u64>() {
+            return visitor.visit_u64(u);
         }
-        return visitor.visit_i64(i);
-    }
-    if let Ok(u) = raw.parse::<u64>() {
-        return visitor.visit_u64(u);
+        // Integer overflow: fall through to the float parse.
     }
     match raw.parse::<f64>() {
         Ok(f) if f.is_finite() => visitor.visit_f64(f),
@@ -917,122 +898,12 @@ impl<'de, 'a> serde::Deserializer<'de> for StrDeserializer<'a> {
 }
 
 // ---------------------------------------------------------------------
-// Serialization: serde into the named AST, then the reversible printer
-
-type AstOwn = Ast<JsonTokOwn, &'static str, &'static str>;
-
-#[derive(Debug, Clone, PartialEq)]
-enum JsonTokOwn {
-    Str(String),
-    Num(String),
-}
-
-fn convert_own(t: &JsonTokOwn) -> &'static str {
-    match t {
-        JsonTokOwn::Str(_) => "str",
-        JsonTokOwn::Num(_) => "num",
-    }
-}
-
-fn value_ast(prod: &'static str, children: Vec<AstOwn>) -> AstOwn {
-    Ast::NonTerminal {
-        node: "value",
-        prod,
-        children,
-    }
-}
-
-fn terminal_str(s: String) -> AstOwn {
-    value_ast("string", vec![Ast::Terminal(JsonTokOwn::Str(s))])
-}
-
-fn terminal_num(s: String) -> AstOwn {
-    value_ast("number", vec![Ast::Terminal(JsonTokOwn::Num(s))])
-}
-
-/// Right-folds items into the nil/cons/more chain the grammar prints.
-fn elements_chain(items: Vec<AstOwn>) -> AstOwn {
-    // Built right-to-left with pure moves: each cons is referenced
-    // exactly once (cloning the accumulated chain would be quadratic).
-    let nil_rest = || Ast::NonTerminal {
-        node: "elements_rest",
-        prod: "nil",
-        children: vec![],
-    };
-    let mut rest: Option<AstOwn> = None;
-    let mut elements = Ast::NonTerminal {
-        node: "elements",
-        prod: "nil",
-        children: vec![],
-    };
-    for (i, item) in items.into_iter().enumerate().rev() {
-        // The head cons belongs to `elements`; a cons after a comma
-        // belongs to `elements1`.
-        let node = if i == 0 { "elements" } else { "elements1" };
-        let r = rest.take().unwrap_or_else(nil_rest);
-        let cons = Ast::NonTerminal {
-            node,
-            prod: "cons",
-            children: vec![item, r],
-        };
-        if i == 0 {
-            elements = cons;
-        } else {
-            // more = [E ',', N elements1] → one child.
-            rest = Some(Ast::NonTerminal {
-                node: "elements_rest",
-                prod: "more",
-                children: vec![cons],
-            });
-        }
-    }
-    elements
-}
-
-fn members_chain(pairs: Vec<AstOwn>) -> AstOwn {
-    // Built right-to-left with pure moves (cloning would be quadratic).
-    let nil_rest = || Ast::NonTerminal {
-        node: "members_rest",
-        prod: "nil",
-        children: vec![],
-    };
-    let mut rest: Option<AstOwn> = None;
-    let mut members = Ast::NonTerminal {
-        node: "members",
-        prod: "nil",
-        children: vec![],
-    };
-    for (i, pair) in pairs.into_iter().enumerate().rev() {
-        // The head cons belongs to `members`; a cons after a comma
-        // belongs to `members1`.
-        let node = if i == 0 { "members" } else { "members1" };
-        let r = rest.take().unwrap_or_else(nil_rest);
-        let cons = Ast::NonTerminal {
-            node,
-            prod: "cons",
-            children: vec![pair, r],
-        };
-        if i == 0 {
-            members = cons;
-        } else {
-            rest = Some(Ast::NonTerminal {
-                node: "members_rest",
-                prod: "more",
-                children: vec![cons],
-            });
-        }
-    }
-    members
-}
-
-fn pair_ast(key: String, value: AstOwn) -> AstOwn {
-    // pair = [P str, E ':', N value] → children = [key, value].
-    Ast::NonTerminal {
-        node: "pair",
-        prod: "pair",
-        children: vec![Ast::Terminal(JsonTokOwn::Str(key)), value],
-    }
-}
+// Serialization: streaming
+//
+// Tokens are appended as the `Serialize` walk proceeds — document
+// order is exactly output order, so nothing is buffered beyond the
+// output string. The former AST-then-print serializer is preserved
+// below as a test reference; the two outputs are pinned byte-equal.
 
 /// Formats a float so it keeps its float-ness through a round trip
 /// (`1.0` prints as `1.0`, not `1`).
@@ -1045,100 +916,116 @@ fn float_text(f: f64) -> String {
     }
 }
 
-struct Ser;
+struct Ser<'a> {
+    out: &'a mut String,
+}
 
-impl serde::Serializer for Ser {
-    type Ok = AstOwn;
+impl<'a> serde::Serializer for Ser<'a> {
+    type Ok = ();
     type Error = Error;
-    type SerializeSeq = SeqSer;
-    type SerializeTuple = SeqSer;
-    type SerializeTupleStruct = SeqSer;
-    type SerializeTupleVariant = TupleVariantSer;
-    type SerializeMap = MapSer;
-    type SerializeStruct = MapSer;
-    type SerializeStructVariant = StructVariantSer;
+    type SerializeSeq = Compound<'a>;
+    type SerializeTuple = Compound<'a>;
+    type SerializeTupleStruct = Compound<'a>;
+    type SerializeTupleVariant = VariantTuple<'a>;
+    type SerializeMap = MapCompound<'a>;
+    type SerializeStruct = MapCompound<'a>;
+    type SerializeStructVariant = VariantStruct<'a>;
 
-    fn serialize_bool(self, v: bool) -> Result<AstOwn> {
-        Ok(value_ast(if v { "true" } else { "false" }, vec![]))
+    fn serialize_bool(self, v: bool) -> Result<()> {
+        self.out.push_str(if v { "true" } else { "false" });
+        Ok(())
     }
 
-    fn serialize_i8(self, v: i8) -> Result<AstOwn> {
-        self.serialize_i64(v as i64)
+    fn serialize_i8(self, v: i8) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_i16(self, v: i16) -> Result<AstOwn> {
-        self.serialize_i64(v as i64)
+    fn serialize_i16(self, v: i16) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_i32(self, v: i32) -> Result<AstOwn> {
-        self.serialize_i64(v as i64)
+    fn serialize_i32(self, v: i32) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_i64(self, v: i64) -> Result<AstOwn> {
-        Ok(terminal_num(v.to_string()))
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_u8(self, v: u8) -> Result<AstOwn> {
-        self.serialize_u64(v as u64)
+    fn serialize_u8(self, v: u8) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_u16(self, v: u16) -> Result<AstOwn> {
-        self.serialize_u64(v as u64)
+    fn serialize_u16(self, v: u16) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_u32(self, v: u32) -> Result<AstOwn> {
-        self.serialize_u64(v as u64)
+    fn serialize_u32(self, v: u32) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_u64(self, v: u64) -> Result<AstOwn> {
-        Ok(terminal_num(v.to_string()))
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        write!(self.out, "{v}").map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
-    fn serialize_f32(self, v: f32) -> Result<AstOwn> {
+    fn serialize_f32(self, v: f32) -> Result<()> {
         self.serialize_f64(v as f64)
     }
-    fn serialize_f64(self, v: f64) -> Result<AstOwn> {
+    fn serialize_f64(self, v: f64) -> Result<()> {
         if !v.is_finite() {
             return Err(Error::custom("floats must be finite"));
         }
-        Ok(terminal_num(float_text(v)))
+        write!(self.out, "{}", float_text(v)).map_err(|e| Error::custom(e.to_string()))?;
+        Ok(())
     }
 
-    fn serialize_char(self, v: char) -> Result<AstOwn> {
+    fn serialize_char(self, v: char) -> Result<()> {
         self.serialize_str(&v.to_string())
     }
 
-    fn serialize_str(self, v: &str) -> Result<AstOwn> {
-        Ok(terminal_str(v.to_string()))
+    fn serialize_str(self, v: &str) -> Result<()> {
+        self.out.push('"');
+        escape_into(v, self.out);
+        self.out.push('"');
+        Ok(())
     }
 
-    fn serialize_bytes(self, _v: &[u8]) -> Result<AstOwn> {
+    fn serialize_bytes(self, _v: &[u8]) -> Result<()> {
         Err(Error::custom("bytes are not JSON"))
     }
 
-    fn serialize_none(self) -> Result<AstOwn> {
-        Ok(value_ast("null", vec![]))
+    fn serialize_none(self) -> Result<()> {
+        self.out.push_str("null");
+        Ok(())
     }
 
-    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<AstOwn> {
-        value.serialize(self)
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<()> {
+        value.serialize(Ser { out: self.out })
     }
 
-    fn serialize_unit(self) -> Result<AstOwn> {
-        Ok(value_ast("null", vec![]))
+    fn serialize_unit(self) -> Result<()> {
+        self.out.push_str("null");
+        Ok(())
     }
 
-    fn serialize_unit_struct(self, _name: &'static str) -> Result<AstOwn> {
-        Ok(value_ast("null", vec![]))
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
+        self.out.push_str("null");
+        Ok(())
     }
 
-    fn serialize_unit_variant(
-        self,
-        _name: &'static str,
-        _index: u32,
-        variant: &'static str,
-    ) -> Result<AstOwn> {
-        Ok(terminal_str(variant.to_string()))
+    fn serialize_unit_variant(self, _name: &'static str, _index: u32, variant: &'static str) -> Result<()> {
+        self.out.push('"');
+        escape_into(variant, self.out);
+        self.out.push('"');
+        Ok(())
     }
 
     fn serialize_newtype_struct<T: ?Sized + Serialize>(
         self,
         _name: &'static str,
         value: &T,
-    ) -> Result<AstOwn> {
-        value.serialize(self)
+    ) -> Result<()> {
+        value.serialize(Ser { out: self.out })
     }
 
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -1147,21 +1034,25 @@ impl serde::Serializer for Ser {
         _index: u32,
         variant: &'static str,
         value: &T,
-    ) -> Result<AstOwn> {
-        let inner = value.serialize(Ser)?;
-        let members = members_chain(vec![pair_ast(variant.to_string(), inner)]);
-        Ok(value_ast("object", vec![members]))
+    ) -> Result<()> {
+        self.out.push_str("{\"");
+        escape_into(variant, self.out);
+        self.out.push_str("\":");
+        value.serialize(Ser { out: &mut *self.out })?;
+        self.out.push('}');
+        Ok(())
     }
 
-    fn serialize_seq(self, _len: Option<usize>) -> Result<SeqSer> {
-        Ok(SeqSer { items: Vec::new() })
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'a>> {
+        self.out.push('[');
+        Ok(Compound { out: self.out, first: true })
     }
 
-    fn serialize_tuple(self, len: usize) -> Result<SeqSer> {
+    fn serialize_tuple(self, len: usize) -> Result<Compound<'a>> {
         self.serialize_seq(Some(len))
     }
 
-    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<SeqSer> {
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<Compound<'a>> {
         self.serialize_seq(Some(len))
     }
 
@@ -1170,22 +1061,20 @@ impl serde::Serializer for Ser {
         _name: &'static str,
         _index: u32,
         variant: &'static str,
-        len: usize,
-    ) -> Result<TupleVariantSer> {
-        Ok(TupleVariantSer {
-            variant: variant.to_string(),
-            items: Vec::with_capacity(len),
-        })
+        _len: usize,
+    ) -> Result<VariantTuple<'a>> {
+        self.out.push_str("{\"");
+        escape_into(variant, self.out);
+        self.out.push_str("\":[");
+        Ok(VariantTuple { out: self.out, first: true })
     }
 
-    fn serialize_map(self, _len: Option<usize>) -> Result<MapSer> {
-        Ok(MapSer {
-            pairs: Vec::new(),
-            key: None,
-        })
+    fn serialize_map(self, _len: Option<usize>) -> Result<MapCompound<'a>> {
+        self.out.push('{');
+        Ok(MapCompound { out: self.out, first: true })
     }
 
-    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapSer> {
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapCompound<'a>> {
         self.serialize_map(None)
     }
 
@@ -1195,138 +1084,128 @@ impl serde::Serializer for Ser {
         _index: u32,
         variant: &'static str,
         _len: usize,
-    ) -> Result<StructVariantSer> {
-        Ok(StructVariantSer {
-            variant: variant.to_string(),
-            pairs: Vec::new(),
-        })
+    ) -> Result<VariantStruct<'a>> {
+        self.out.push_str("{\"");
+        escape_into(variant, self.out);
+        self.out.push_str("\":{");
+        Ok(VariantStruct { out: self.out, first: true })
     }
 }
 
-struct SeqSer {
-    items: Vec<AstOwn>,
+/// Arrays and tuples: `[a, b, c]`.
+struct Compound<'a> {
+    out: &'a mut String,
+    first: bool,
 }
 
-impl SeqSer {
-    fn finish(self) -> AstOwn {
-        value_ast("array", vec![elements_chain(self.items)])
+impl Compound<'_> {
+    fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        if !self.first {
+            self.out.push(',');
+        }
+        self.first = false;
+        value.serialize(Ser { out: &mut *self.out })
     }
 }
 
-impl serde::ser::SerializeSeq for SeqSer {
-    type Ok = AstOwn;
+impl serde::ser::SerializeSeq for Compound<'_> {
+    type Ok = ();
     type Error = Error;
 
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        self.items.push(value.serialize(Ser)?);
-        Ok(())
+        self.element(value)
     }
 
-    fn end(self) -> Result<AstOwn> {
-        Ok(self.finish())
+    fn end(self) -> Result<()> {
+        self.out.push(']');
+        Ok(())
     }
 }
 
-impl serde::ser::SerializeTuple for SeqSer {
-    type Ok = AstOwn;
+impl serde::ser::SerializeTuple for Compound<'_> {
+    type Ok = ();
     type Error = Error;
 
     fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        serde::ser::SerializeSeq::serialize_element(self, value)
+        self.element(value)
     }
 
-    fn end(self) -> Result<AstOwn> {
-        serde::ser::SerializeSeq::end(self)
-    }
-}
-
-impl serde::ser::SerializeTupleStruct for SeqSer {
-    type Ok = AstOwn;
-    type Error = Error;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        serde::ser::SerializeSeq::serialize_element(self, value)
-    }
-
-    fn end(self) -> Result<AstOwn> {
-        serde::ser::SerializeSeq::end(self)
-    }
-}
-
-struct TupleVariantSer {
-    variant: String,
-    items: Vec<AstOwn>,
-}
-
-impl serde::ser::SerializeTupleVariant for TupleVariantSer {
-    type Ok = AstOwn;
-    type Error = Error;
-
-    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        self.items.push(value.serialize(Ser)?);
+    fn end(self) -> Result<()> {
+        self.out.push(']');
         Ok(())
     }
+}
 
-    fn end(self) -> Result<AstOwn> {
-        let array = value_ast("array", vec![elements_chain(self.items)]);
-        let members = members_chain(vec![pair_ast(self.variant, array)]);
-        Ok(value_ast("object", vec![members]))
+impl serde::ser::SerializeTupleStruct for Compound<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        self.element(value)
+    }
+
+    fn end(self) -> Result<()> {
+        self.out.push(']');
+        Ok(())
     }
 }
 
-struct MapSer {
-    pairs: Vec<(AstOwn, AstOwn)>,
-    key: Option<AstOwn>,
+/// Tuple variants: `{"V": [a, b]}`.
+struct VariantTuple<'a> {
+    out: &'a mut String,
+    first: bool,
 }
 
-impl MapSer {
-    fn finish(self) -> AstOwn {
-        let pairs: Vec<AstOwn> = self
-            .pairs
-            .into_iter()
-            .map(|(k, v)| match k {
-                Ast::Terminal(JsonTokOwn::Str(key)) => pair_ast(key, v),
-                _ => unreachable!("keys are validated strings"),
-            })
-            .collect();
-        value_ast("object", vec![members_chain(pairs)])
+impl serde::ser::SerializeTupleVariant for VariantTuple<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        if !self.first {
+            self.out.push(',');
+        }
+        self.first = false;
+        value.serialize(Ser { out: &mut *self.out })
+    }
+
+    fn end(self) -> Result<()> {
+        self.out.push_str("]}");
+        Ok(())
     }
 }
 
-impl serde::ser::SerializeMap for MapSer {
-    type Ok = AstOwn;
+/// Objects and structs: `{"k": v}`.
+struct MapCompound<'a> {
+    out: &'a mut String,
+    first: bool,
+}
+
+impl serde::ser::SerializeMap for MapCompound<'_> {
+    type Ok = ();
     type Error = Error;
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
-        let ast = key.serialize(Ser)?;
-        match ast {
-            // Keys serialize as value/string nodes; store the bare
-            // terminal the pair node carries.
-            Ast::NonTerminal { prod: "string", children, .. } if matches!(
-                children.first(),
-                Some(Ast::Terminal(JsonTokOwn::Str(_)))
-            ) =>
-            {
-                self.key = Some(children[0].clone());
-                Ok(())
-            }
-            _ => Err(Error::custom("object keys must be strings")),
+        if !self.first {
+            self.out.push(',');
         }
+        self.first = false;
+        key.serialize(KeySer { out: &mut *self.out })?;
+        self.out.push(':');
+        Ok(())
     }
 
     fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        let key = self.key.take().expect("serialize_key first");
-        self.pairs.push((key, value.serialize(Ser)?));
-        Ok(())
+        value.serialize(Ser { out: &mut *self.out })
     }
 
-    fn end(self) -> Result<AstOwn> {
-        Ok(self.finish())
+    fn end(self) -> Result<()> {
+        self.out.push('}');
+        Ok(())
     }
 }
 
-impl serde::ser::SerializeStruct for MapSer {
-    type Ok = AstOwn;
+impl serde::ser::SerializeStruct for MapCompound<'_> {
+    type Ok = ();
     type Error = Error;
 
     fn serialize_field<T: ?Sized + Serialize>(
@@ -1334,42 +1213,811 @@ impl serde::ser::SerializeStruct for MapSer {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.pairs
-            .push((Ast::Terminal(JsonTokOwn::Str(key.to_string())), value.serialize(Ser)?));
-        Ok(())
-    }
-
-    fn end(self) -> Result<AstOwn> {
-        Ok(self.finish())
-    }
-}
-
-struct StructVariantSer {
-    variant: String,
-    pairs: Vec<(AstOwn, AstOwn)>,
-}
-
-impl serde::ser::SerializeStructVariant for StructVariantSer {
-    type Ok = AstOwn;
-    type Error = Error;
-
-    fn serialize_field<T: ?Sized + Serialize>(
-        &mut self,
-        key: &'static str,
-        value: &T,
-    ) -> Result<()> {
-        self.pairs
-            .push((Ast::Terminal(JsonTokOwn::Str(key.to_string())), value.serialize(Ser)?));
-        Ok(())
-    }
-
-    fn end(mut self) -> Result<AstOwn> {
-        let inner = MapSer {
-            pairs: std::mem::take(&mut self.pairs),
-            key: None,
+        if !self.first {
+            self.out.push(',');
         }
-        .finish();
-        let members = members_chain(vec![pair_ast(self.variant.clone(), inner)]);
-        Ok(value_ast("object", vec![members]))
+        self.first = false;
+        self.out.push('"');
+        escape_into(key, self.out);
+        self.out.push_str("\":");
+        value.serialize(Ser { out: &mut *self.out })
+    }
+
+    fn end(self) -> Result<()> {
+        self.out.push('}');
+        Ok(())
+    }
+}
+
+/// Struct variants: `{"V": {…}}`.
+struct VariantStruct<'a> {
+    out: &'a mut String,
+    first: bool,
+}
+
+impl serde::ser::SerializeStructVariant for VariantStruct<'_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        if !self.first {
+            self.out.push(',');
+        }
+        self.first = false;
+        self.out.push('"');
+        escape_into(key, self.out);
+        self.out.push_str("\":");
+        value.serialize(Ser { out: &mut *self.out })
+    }
+
+    fn end(self) -> Result<()> {
+        self.out.push_str("}}");
+        Ok(())
+    }
+}
+
+/// Map keys: strings only.
+struct KeySer<'a> {
+    out: &'a mut String,
+}
+
+impl<'a> serde::Serializer for KeySer<'a> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Never;
+    type SerializeTuple = Never;
+    type SerializeTupleStruct = Never;
+    type SerializeTupleVariant = Never;
+    type SerializeMap = Never;
+    type SerializeStruct = Never;
+    type SerializeStructVariant = Never;
+
+    fn serialize_bool(self, _v: bool) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_i8(self, _v: i8) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_i16(self, _v: i16) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_i32(self, _v: i32) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_i64(self, _v: i64) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_u8(self, _v: u8) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_u16(self, _v: u16) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_u32(self, _v: u32) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_u64(self, _v: u64) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_f32(self, _v: f32) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_f64(self, _v: f64) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_char(self, v: char) -> Result<()> {
+        let s = v.to_string();
+        self.serialize_str(&s)
+    }
+    fn serialize_str(self, v: &str) -> Result<()> {
+        self.out.push('"');
+        escape_into(v, self.out);
+        self.out.push('"');
+        Ok(())
+    }
+    fn serialize_bytes(self, _v: &[u8]) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_none(self) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, _value: &T) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_unit(self) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        _variant: &'static str,
+    ) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _value: &T,
+    ) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        _variant: &'static str,
+        _value: &T,
+    ) -> Result<()> {
+        key_reject()
+    }
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Never> {
+        key_reject()
+    }
+    fn serialize_tuple(self, _len: usize) -> Result<Never> {
+        key_reject()
+    }
+    fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Never> {
+        key_reject()
+    }
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Never> {
+        key_reject()
+    }
+    fn serialize_map(self, _len: Option<usize>) -> Result<Never> {
+        key_reject()
+    }
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<Never> {
+        key_reject()
+    }
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        _variant: &'static str,
+        _len: usize,
+    ) -> Result<Never> {
+        key_reject()
+    }
+
+}
+
+fn key_reject<T>() -> Result<T> {
+    Err(Error::custom("object keys must be strings"))
+}
+
+/// Placeholder for `KeySer`'s never-produced container types.
+enum Never {}
+
+impl serde::ser::SerializeSeq for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+impl serde::ser::SerializeTuple for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+impl serde::ser::SerializeTupleStruct for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+impl serde::ser::SerializeTupleVariant for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+impl serde::ser::SerializeMap for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, _key: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+impl serde::ser::SerializeStruct for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, _key: &'static str, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+impl serde::ser::SerializeStructVariant for Never {
+    type Ok = ();
+    type Error = Error;
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, _key: &'static str, _value: &T) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+    fn end(self) -> Result<()> {
+        Err(Error::custom("object keys must be strings"))
+    }
+}
+
+#[cfg(test)]
+mod reference {
+    use super::*;
+
+    fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
+        let mut out = String::new();
+        for token in tokens {
+            match token {
+                Tok::Exact('{') => out.push('{'),
+                Tok::Exact('}') => out.push('}'),
+                Tok::Exact('[') => out.push('['),
+                Tok::Exact(']') => out.push(']'),
+                Tok::Exact(',') => out.push(','),
+                Tok::Exact(':') => out.push(':'),
+                Tok::Exact('t') => out.push_str("true"),
+                Tok::Exact('f') => out.push_str("false"),
+                Tok::Exact('n') => out.push_str("null"),
+                Tok::Exact(c) => out.push(c),
+                Tok::Payload(JsonTokOwn::Str(s)) => {
+                    out.push('"');
+                    escape_into(&s, &mut out);
+                    out.push('"');
+                }
+                Tok::Payload(JsonTokOwn::Num(s)) => out.push_str(&s),
+            }
+        }
+        Ok(out)
+    }
+
+
+
+    type AstOwn = Ast<JsonTokOwn, &'static str, &'static str>;
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum JsonTokOwn {
+        Str(String),
+        Num(String),
+    }
+
+    fn convert_own(t: &JsonTokOwn) -> &'static str {
+        match t {
+            JsonTokOwn::Str(_) => "str",
+            JsonTokOwn::Num(_) => "num",
+        }
+    }
+
+    fn value_ast(prod: &'static str, children: Vec<AstOwn>) -> AstOwn {
+        Ast::NonTerminal {
+            node: "value",
+            prod,
+            children,
+        }
+    }
+
+    fn terminal_str(s: String) -> AstOwn {
+        value_ast("string", vec![Ast::Terminal(JsonTokOwn::Str(s))])
+    }
+
+    fn terminal_num(s: String) -> AstOwn {
+        value_ast("number", vec![Ast::Terminal(JsonTokOwn::Num(s))])
+    }
+
+    /// Right-folds items into the nil/cons/more chain the grammar prints.
+    fn elements_chain(items: Vec<AstOwn>) -> AstOwn {
+        // Built right-to-left with pure moves: each cons is referenced
+        // exactly once (cloning the accumulated chain would be quadratic).
+        let nil_rest = || Ast::NonTerminal {
+            node: "elements_rest",
+            prod: "nil",
+            children: vec![],
+        };
+        let mut rest: Option<AstOwn> = None;
+        let mut elements = Ast::NonTerminal {
+            node: "elements",
+            prod: "nil",
+            children: vec![],
+        };
+        for (i, item) in items.into_iter().enumerate().rev() {
+            // The head cons belongs to `elements`; a cons after a comma
+            // belongs to `elements1`.
+            let node = if i == 0 { "elements" } else { "elements1" };
+            let r = rest.take().unwrap_or_else(nil_rest);
+            let cons = Ast::NonTerminal {
+                node,
+                prod: "cons",
+                children: vec![item, r],
+            };
+            if i == 0 {
+                elements = cons;
+            } else {
+                // more = [E ',', N elements1] → one child.
+                rest = Some(Ast::NonTerminal {
+                    node: "elements_rest",
+                    prod: "more",
+                    children: vec![cons],
+                });
+            }
+        }
+        elements
+    }
+
+    fn members_chain(pairs: Vec<AstOwn>) -> AstOwn {
+        // Built right-to-left with pure moves (cloning would be quadratic).
+        let nil_rest = || Ast::NonTerminal {
+            node: "members_rest",
+            prod: "nil",
+            children: vec![],
+        };
+        let mut rest: Option<AstOwn> = None;
+        let mut members = Ast::NonTerminal {
+            node: "members",
+            prod: "nil",
+            children: vec![],
+        };
+        for (i, pair) in pairs.into_iter().enumerate().rev() {
+            // The head cons belongs to `members`; a cons after a comma
+            // belongs to `members1`.
+            let node = if i == 0 { "members" } else { "members1" };
+            let r = rest.take().unwrap_or_else(nil_rest);
+            let cons = Ast::NonTerminal {
+                node,
+                prod: "cons",
+                children: vec![pair, r],
+            };
+            if i == 0 {
+                members = cons;
+            } else {
+                rest = Some(Ast::NonTerminal {
+                    node: "members_rest",
+                    prod: "more",
+                    children: vec![cons],
+                });
+            }
+        }
+        members
+    }
+
+    fn pair_ast(key: String, value: AstOwn) -> AstOwn {
+        // pair = [P str, E ':', N value] → children = [key, value].
+        Ast::NonTerminal {
+            node: "pair",
+            prod: "pair",
+            children: vec![Ast::Terminal(JsonTokOwn::Str(key)), value],
+        }
+    }
+
+    struct RefSer;
+
+    impl serde::Serializer for RefSer {
+        type Ok = AstOwn;
+        type Error = Error;
+        type SerializeSeq = SeqSer;
+        type SerializeTuple = SeqSer;
+        type SerializeTupleStruct = SeqSer;
+        type SerializeTupleVariant = TupleVariantSer;
+        type SerializeMap = MapSer;
+        type SerializeStruct = MapSer;
+        type SerializeStructVariant = StructVariantSer;
+
+        fn serialize_bool(self, v: bool) -> Result<AstOwn> {
+            Ok(value_ast(if v { "true" } else { "false" }, vec![]))
+        }
+
+        fn serialize_i8(self, v: i8) -> Result<AstOwn> {
+            self.serialize_i64(v as i64)
+        }
+        fn serialize_i16(self, v: i16) -> Result<AstOwn> {
+            self.serialize_i64(v as i64)
+        }
+        fn serialize_i32(self, v: i32) -> Result<AstOwn> {
+            self.serialize_i64(v as i64)
+        }
+        fn serialize_i64(self, v: i64) -> Result<AstOwn> {
+            Ok(terminal_num(v.to_string()))
+        }
+        fn serialize_u8(self, v: u8) -> Result<AstOwn> {
+            self.serialize_u64(v as u64)
+        }
+        fn serialize_u16(self, v: u16) -> Result<AstOwn> {
+            self.serialize_u64(v as u64)
+        }
+        fn serialize_u32(self, v: u32) -> Result<AstOwn> {
+            self.serialize_u64(v as u64)
+        }
+        fn serialize_u64(self, v: u64) -> Result<AstOwn> {
+            Ok(terminal_num(v.to_string()))
+        }
+        fn serialize_f32(self, v: f32) -> Result<AstOwn> {
+            self.serialize_f64(v as f64)
+        }
+        fn serialize_f64(self, v: f64) -> Result<AstOwn> {
+            if !v.is_finite() {
+                return Err(Error::custom("floats must be finite"));
+            }
+            Ok(terminal_num(float_text(v)))
+        }
+
+        fn serialize_char(self, v: char) -> Result<AstOwn> {
+            self.serialize_str(&v.to_string())
+        }
+
+        fn serialize_str(self, v: &str) -> Result<AstOwn> {
+            Ok(terminal_str(v.to_string()))
+        }
+
+        fn serialize_bytes(self, _v: &[u8]) -> Result<AstOwn> {
+            Err(Error::custom("bytes are not JSON"))
+        }
+
+        fn serialize_none(self) -> Result<AstOwn> {
+            Ok(value_ast("null", vec![]))
+        }
+
+        fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<AstOwn> {
+            value.serialize(self)
+        }
+
+        fn serialize_unit(self) -> Result<AstOwn> {
+            Ok(value_ast("null", vec![]))
+        }
+
+        fn serialize_unit_struct(self, _name: &'static str) -> Result<AstOwn> {
+            Ok(value_ast("null", vec![]))
+        }
+
+        fn serialize_unit_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            variant: &'static str,
+        ) -> Result<AstOwn> {
+            Ok(terminal_str(variant.to_string()))
+        }
+
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            value: &T,
+        ) -> Result<AstOwn> {
+            value.serialize(self)
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            _index: u32,
+            variant: &'static str,
+            value: &T,
+        ) -> Result<AstOwn> {
+            let inner = value.serialize(RefSer)?;
+            let members = members_chain(vec![pair_ast(variant.to_string(), inner)]);
+            Ok(value_ast("object", vec![members]))
+        }
+
+        fn serialize_seq(self, _len: Option<usize>) -> Result<SeqSer> {
+            Ok(SeqSer { items: Vec::new() })
+        }
+
+        fn serialize_tuple(self, len: usize) -> Result<SeqSer> {
+            self.serialize_seq(Some(len))
+        }
+
+        fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<SeqSer> {
+            self.serialize_seq(Some(len))
+        }
+
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            variant: &'static str,
+            len: usize,
+        ) -> Result<TupleVariantSer> {
+            Ok(TupleVariantSer {
+                variant: variant.to_string(),
+                items: Vec::with_capacity(len),
+            })
+        }
+
+        fn serialize_map(self, _len: Option<usize>) -> Result<MapSer> {
+            Ok(MapSer {
+                pairs: Vec::new(),
+                key: None,
+            })
+        }
+
+        fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapSer> {
+            self.serialize_map(None)
+        }
+
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            variant: &'static str,
+            _len: usize,
+        ) -> Result<StructVariantSer> {
+            Ok(StructVariantSer {
+                variant: variant.to_string(),
+                pairs: Vec::new(),
+            })
+        }
+    }
+
+    struct SeqSer {
+        items: Vec<AstOwn>,
+    }
+
+    impl SeqSer {
+        fn finish(self) -> AstOwn {
+            value_ast("array", vec![elements_chain(self.items)])
+        }
+    }
+
+    impl serde::ser::SerializeSeq for SeqSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+            self.items.push(value.serialize(RefSer)?);
+            Ok(())
+        }
+
+        fn end(self) -> Result<AstOwn> {
+            Ok(self.finish())
+        }
+    }
+
+    impl serde::ser::SerializeTuple for SeqSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+            serde::ser::SerializeSeq::serialize_element(self, value)
+        }
+
+        fn end(self) -> Result<AstOwn> {
+            serde::ser::SerializeSeq::end(self)
+        }
+    }
+
+    impl serde::ser::SerializeTupleStruct for SeqSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+            serde::ser::SerializeSeq::serialize_element(self, value)
+        }
+
+        fn end(self) -> Result<AstOwn> {
+            serde::ser::SerializeSeq::end(self)
+        }
+    }
+
+    struct TupleVariantSer {
+        variant: String,
+        items: Vec<AstOwn>,
+    }
+
+    impl serde::ser::SerializeTupleVariant for TupleVariantSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+            self.items.push(value.serialize(RefSer)?);
+            Ok(())
+        }
+
+        fn end(self) -> Result<AstOwn> {
+            let array = value_ast("array", vec![elements_chain(self.items)]);
+            let members = members_chain(vec![pair_ast(self.variant, array)]);
+            Ok(value_ast("object", vec![members]))
+        }
+    }
+
+    struct MapSer {
+        pairs: Vec<(AstOwn, AstOwn)>,
+        key: Option<AstOwn>,
+    }
+
+    impl MapSer {
+        fn finish(self) -> AstOwn {
+            let pairs: Vec<AstOwn> = self
+                .pairs
+                .into_iter()
+                .map(|(k, v)| match k {
+                    Ast::Terminal(JsonTokOwn::Str(key)) => pair_ast(key, v),
+                    _ => unreachable!("keys are validated strings"),
+                })
+                .collect();
+            value_ast("object", vec![members_chain(pairs)])
+        }
+    }
+
+    impl serde::ser::SerializeMap for MapSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
+            let ast = key.serialize(RefSer)?;
+            match ast {
+                // Keys serialize as value/string nodes; store the bare
+                // terminal the pair node carries.
+                Ast::NonTerminal { prod: "string", children, .. } if matches!(
+                    children.first(),
+                    Some(Ast::Terminal(JsonTokOwn::Str(_)))
+                ) =>
+                {
+                    self.key = Some(children[0].clone());
+                    Ok(())
+                }
+                _ => Err(Error::custom("object keys must be strings")),
+            }
+        }
+
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+            let key = self.key.take().expect("serialize_key first");
+            self.pairs.push((key, value.serialize(RefSer)?));
+            Ok(())
+        }
+
+        fn end(self) -> Result<AstOwn> {
+            Ok(self.finish())
+        }
+    }
+
+    impl serde::ser::SerializeStruct for MapSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<()> {
+            self.pairs
+                .push((Ast::Terminal(JsonTokOwn::Str(key.to_string())), value.serialize(RefSer)?));
+            Ok(())
+        }
+
+        fn end(self) -> Result<AstOwn> {
+            Ok(self.finish())
+        }
+    }
+
+    struct StructVariantSer {
+        variant: String,
+        pairs: Vec<(AstOwn, AstOwn)>,
+    }
+
+    impl serde::ser::SerializeStructVariant for StructVariantSer {
+        type Ok = AstOwn;
+        type Error = Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(
+            &mut self,
+            key: &'static str,
+            value: &T,
+        ) -> Result<()> {
+            self.pairs
+                .push((Ast::Terminal(JsonTokOwn::Str(key.to_string())), value.serialize(RefSer)?));
+            Ok(())
+        }
+
+        fn end(mut self) -> Result<AstOwn> {
+            let inner = MapSer {
+                pairs: std::mem::take(&mut self.pairs),
+                key: None,
+            }
+            .finish();
+            let members = members_chain(vec![pair_ast(self.variant.clone(), inner)]);
+            Ok(value_ast("object", vec![members]))
+        }
+    }
+
+    /// The reference serializer: build the named AST, print through
+    /// the reversible grammar, render. Pinned byte-equal to the
+    /// streaming path by test.
+    pub(super) fn to_string_reference<T: ?Sized + Serialize>(
+        value: &T,
+    ) -> Result<String, Error> {
+        let ast = value.serialize(RefSer)?;
+        let tokens = grammar()
+            .print(&"value", convert_own, &ast)
+            .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
+        render(tokens)
+    }
+}
+
+#[cfg(test)]
+mod serializer_tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    enum Shape {
+        Circle(f64),
+        Rect { w: u64, h: u64 },
+        Unit,
+        Pair(i32, String),
+    }
+
+    #[test]
+    fn streaming_matches_print_reference() {
+        let values = vec![
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(0),
+            serde_json::json!(-0.0),
+            serde_json::json!(42),
+            serde_json::json!(-17),
+            serde_json::json!(3.25),
+            serde_json::json!(-2.5e10),
+            serde_json::json!(1e-3),
+            serde_json::json!(1.0),
+            serde_json::json!(""),
+            serde_json::json!("hello"),
+            serde_json::json!("a\nb\t\"\\/\u{1F600}"),
+            serde_json::json!("é中"),
+            serde_json::json!([]),
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!([1, [2, [3, []]], null]),
+            serde_json::json!({}),
+            serde_json::json!({"a": 1}),
+            serde_json::json!({"a": {"b": [true, false, null]}}),
+        ];
+        for v in values {
+            assert_eq!(
+                to_string(&v).unwrap(),
+                reference::to_string_reference(&v).unwrap(),
+                "divergence on {v}"
+            );
+        }
+        for shape in [
+            Shape::Circle(2.5),
+            Shape::Rect { w: 3, h: 4 },
+            Shape::Unit,
+            Shape::Pair(-1, "x".to_string()),
+        ] {
+            assert_eq!(
+                to_string(&shape).unwrap(),
+                reference::to_string_reference(&shape).unwrap()
+            );
+        }
     }
 }
