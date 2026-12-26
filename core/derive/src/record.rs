@@ -852,6 +852,35 @@ impl Gen<'_> {
             quote! { (::core::option::Option::None, #(#pats)|*) => #name::#vident, }
         });
         let known = vars.iter().filter(|v| !v.other).flat_map(|v| v.read_names().map(|n| Literal::byte_string(n.as_bytes())).collect::<Vec<_>>());
+        // The tag as text, or, where a variant has an `index`, as a key:
+        // an integer or text, the variant's name either way.
+        let tag_value = match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
+            false => quote! { cur.value::<::std::borrow::Cow<#life, str>>()? },
+            true => {
+                if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
+                    return syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error();
+                }
+                let each = vars.iter().filter(|v| !v.other).map(|v| {
+                    let (pats, vname) = (self.var_pats(v), &v.name);
+                    quote! { #(#pats)|* => ::std::borrow::Cow::Borrowed(#vname), }
+                });
+                let unknown = match vars.iter().find(|v| v.other) {
+                    Some(o) => {
+                        let oname = &o.name;
+                        quote! { _ => ::std::borrow::Cow::Borrowed(#oname), }
+                    }
+                    None => {
+                        let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+                        quote! {
+                            __other => return ::core::result::Result::Err(
+                                #krate::Error::unknown_among(__value_at, "variant", &__other.shown(), &[#(#names),*]),
+                            ),
+                        }
+                    }
+                };
+                quote! { match cur.key()? { #(#each)* #unknown } }
+            }
+        };
         let unknown = match vars.iter().find(|v| v.other) {
             Some(o) => {
                 let id = &o.ident;
@@ -884,7 +913,7 @@ impl Gen<'_> {
                                     return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
                                 }
                                 let __value_at = cur.pos();
-                                __tag = ::core::option::Option::Some((cur.value::<::std::borrow::Cow<#life, str>>()?, __value_at));
+                                __tag = ::core::option::Option::Some((#tag_value, __value_at));
                             }
                             _ => cur.skip_value()?,
                         }

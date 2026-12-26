@@ -364,6 +364,7 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
                 (quote! { #vname }, pat)
             }
         };
+        let named = tag_value(v, &vname);
         let tag_block = quote! {{
             if !first {
                 #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma);
@@ -371,7 +372,7 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
             first = false;
             #KRATE::__private::write_json_string(#tag, out);
             #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Colon);
-            #KRATE::__private::write_json_string(#vname, out);
+            #named
         }};
         let mut blocks = vec![tag_block];
         if !Container::holds_name(v) {
@@ -390,6 +391,18 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
 
 /// The externally tagged four-form `match`; struct variants use the
 /// shared `object_body`.
+/// A variant's tag: its `index` as a number where it has one, else its
+/// name (`text`) as a string.
+fn tag_value(v: &Var, text: &TokenStream2) -> TokenStream2 {
+    match v.index {
+        Some(i) => {
+            let digits = i.to_string();
+            quote! { out.push_str(#digits); }
+        }
+        None => quote! { #KRATE::__private::write_json_string(#text, out); },
+    }
+}
+
 /// `tag = "t", content = "c"`: `{"t": name, "c": what it holds}`, a
 /// unit variant's the tag alone.
 fn adjacent_write_body(name: &Ident, vars: &[Var], tag: &str, content: &str, by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> TokenStream2 {
@@ -400,6 +413,7 @@ fn adjacent_write_body(name: &Ident, vars: &[Var], tag: &str, content: &str, by_
             true => (quote! { (__n) }, quote! { ::core::convert::AsRef::<str>::as_ref(__n) }),
             false => (bind(v), quote! { #vname }),
         };
+        let named = tag_value(v, &named);
         let held = match &v.shape {
             _ if Container::holds_name(v) => quote! {},
             MShape::Unit => quote! {},
@@ -427,7 +441,7 @@ fn adjacent_write_body(name: &Ident, vars: &[Var], tag: &str, content: &str, by_
                 #KRATE::spell!(out, #sp::LBrace);
                 #KRATE::__private::write_json_string(#tag, out);
                 #KRATE::spell!(out, #sp::Colon);
-                #KRATE::__private::write_json_string(#named, out);
+                #named
                 #held
                 #KRATE::spell!(out, #sp::RBrace);
             }

@@ -470,3 +470,20 @@ fn an_adjacently_tagged_enum_holds_its_value_beside_the_tag() {
     let e = read::<Msg>(&write(&NoContent { t: "Count".to_string() }).unwrap()).unwrap_err();
     assert!(e.to_string().contains("`c`"), "{e}");
 }
+
+/// An adjacently tagged enum's tag is the variant's `index` where it has
+/// one, written and read as an integer (the review's j29).
+#[test]
+fn an_adjacent_tag_is_the_variant_index() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(tag = "t", content = "c")]
+    enum Op {
+        #[msgpack(index = 0)]
+        Stop,
+        #[msgpack(index = 7)]
+        Push(i32),
+    }
+    for op in [Op::Stop, Op::Push(5)] {
+        assert_eq!(read::<Op>(&write(&op).unwrap()).unwrap(), op);
+    }
+}

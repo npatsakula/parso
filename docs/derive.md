@@ -60,7 +60,7 @@ the key, with the nearest valid key suggested.
 | `array` | struct | written as an array of its fields in order |
 | `tag = "…"`, `content = "…"`, `untagged` | enum | how variants are told apart, below |
 | `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |
-| `index = n` | variant | an integer that names the variant (MessagePack, CBOR) |
+| `index = n` | variant | an integer that names the variant (MessagePack, CBOR; in JSON the `tag`'s value) |
 | `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
 | `skip` | variant | never read, and an error when written |
 | `default` | variant | under `tag`, what a map without the tag reads as |
@@ -90,7 +90,7 @@ MessagePack's encoding, so the other derives ignore it in
 is an error). Keys that change what data is read or written are refused
 where a format cannot honour them: `keep_none` and `required` in TOML (no null), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
-string), `index` outside MessagePack and CBOR, and `allow_undecided`
+string), `index` outside MessagePack, CBOR and a tagged JSON enum, and `allow_undecided`
 outside JSON; say such a key in the namespace of the format that reads
 it (`#[cbor(index = 1)]`) when other formats derive the type too. XML reads only `name`, `rename_all`,
 `deny_unknown` and its own keys; DER only `default` on a field;
@@ -211,7 +211,9 @@ assert_eq!(parso::json::read::<Vec<Id>>(r#"[7, "x"]"#).unwrap(), [Id::Num(7), Id
 In MessagePack, CBOR and protobuf `key = n` makes a field's key the
 integer `n`, as in COSE and CWT; `index = n` does the same for a
 variant's name. Say it in the format's own namespace when other formats
-should keep the name. `array` writes a struct as an array of its field
+should keep the name. JSON has no integer keys, but under `tag` an
+`index` is the tag's value, `{"version":1,…}`; there every variant but
+`other` has one. `array` writes a struct as an array of its field
 values in order, and such a struct is read from either form.
 
 ```rust

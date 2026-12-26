@@ -141,8 +141,8 @@ impl Fmt {
                     ": it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart",
                 ),
                 "index" => (
-                    self.int_keys(),
-                    ": a variant is named by an integer in MessagePack and CBOR alone, said in `#[msgpack(...)]` or `#[cbor(...)]`",
+                    self.int_keys() || self == Fmt::Json,
+                    ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON",
                 ),
                 "bytes" => (self.has_bytes(), ", which has no byte string: `bytes` is for MessagePack, CBOR and BSON"),
                 _ => (true, ""),
@@ -1294,6 +1294,21 @@ fn check(c: &Container) -> syn::Result<()> {
                     return Err(syn::Error::new(v.span, format!("`{prev}` and `{}` have one index, {i}", v.ident)));
                 }
             }
+            // JSON has no integer keys: there an `index` is the value of a
+            // tag, and of every variant's or none's, so the tag is a number.
+            if c.fmt == Fmt::Json
+                && let Some(v) = vars.iter().find(|v| v.index.is_some())
+            {
+                if !matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..)) {
+                    return Err(syn::Error::new(v.span, "in JSON a variant's `index` is the value of its `tag`: it is of an enum with `tag = \"…\"`"));
+                }
+                if let Some(w) = vars.iter().find(|w| !w.other && w.index.is_none()) {
+                    return Err(syn::Error::new(w.span, format!("in JSON the tag is a number where a variant has an `index`, so each has one: `{}` has none", w.ident)));
+                }
+                if let Some(o) = vars.iter().find(|o| Container::holds_name(o)) {
+                    return Err(syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`"));
+                }
+            }
             let defaults: Vec<&Var> = vars.iter().filter(|v| v.default).collect();
             if let Some(v) = defaults.first()
                 && !matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..))
@@ -1597,7 +1612,7 @@ mod tests {
             ("struct S { #[parso(name = \"b\")] a: u8 }", Fmt::Der, "`name` is not read from DER"),
             ("#[parso(untagged, allow_undecided)] enum E { A(u8) }", Fmt::Cbor, "`allow_undecided` is not read from CBOR: it is JSON's"),
             ("#[parso(untagged, allow_undecided)] enum E { A(u8) }", Fmt::Toml, "`allow_undecided` is not read from TOML: it is JSON's"),
-            ("enum E { #[parso(index = 1)] A }", Fmt::Json, "`index` is not read from JSON: a variant is named by an integer"),
+            ("enum E { #[parso(index = 1)] A }", Fmt::Json, "in JSON a variant's `index` is the value of its `tag`"),
             ("enum E { #[bson(index = 1)] A }", Fmt::Bson, "`index` is not read from BSON: a variant is named by an integer"),
             ("struct S { #[parso(bytes)] a: Vec<u8> }", Fmt::Json, "`bytes` is not read from JSON, which has no byte string"),
             ("struct S { #[toml(bytes)] a: Vec<u8> }", Fmt::Toml, "`bytes` is not read from TOML, which has no byte string"),

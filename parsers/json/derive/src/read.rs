@@ -1316,6 +1316,37 @@ fn enum_body(
 /// field, never an unknown-field error. serde buffers the whole
 /// object into a `Content` tree to do this; the walk scans twice
 /// and allocates nothing.
+/// Where the variants have an `index` (the model has made it every
+/// one's), the tag's value read as an integer and made the variant's
+/// name: an unknown number the `other` variant's, or an error.
+fn index_tag(vars: &[Var]) -> Option<TokenStream2> {
+    vars.iter().find(|v| v.index.is_some())?;
+    let names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
+    let each = vars.iter().filter(|v| !v.other).map(|v| {
+        let (i, vname) = (proc_macro2::Literal::i64_unsuffixed(v.index.expect("each has one")), &v.name);
+        quote! { #i => ::std::string::String::from(#vname), }
+    });
+    let unknown = match vars.iter().find(|v| v.other) {
+        Some(o) => {
+            let oname = &o.name;
+            quote! { _ => ::std::string::String::from(#oname), }
+        }
+        None => quote! {
+            __n => return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                what: "variant",
+                nearest: ::core::option::Option::None,
+                name: ::std::format!("{__n} (of {})", [#( #names ),*].join(", ")),
+            })),
+        },
+    };
+    Some(quote! {
+        match cur.value::<i64>()? {
+            #(#each)*
+            #unknown
+        }
+    })
+}
+
 /// `tag = "t", content = "c"`: the tag found first, anywhere in the
 /// object, then the object read again from its start for the content,
 /// read as the variant holds it; a unit variant has none. Any other key
@@ -1371,6 +1402,10 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
             })),
         },
     };
+    let tag_value = match index_tag(vars) {
+        Some(index) => index,
+        None => quote! { cur.value::<::std::string::String>()? },
+    };
     let other_key = match deny {
         true => quote! {
             return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
@@ -1394,7 +1429,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, t
                             first: ::core::option::Option::None,
                         }));
                     }
-                    __tag = ::core::option::Option::Some(cur.value::<::std::string::String>()?);
+                    __tag = ::core::option::Option::Some(#tag_value);
                 } else {
                     cur.skip_value()?;
                 }
@@ -1533,6 +1568,36 @@ fn tagged_body(
     let name = accept(quote! { name }, quote! { v });
     let close_empty = accept(quote! { close }, quote! { t });
     let close_after = accept(quote! { close }, quote! { s });
+    // The tag's value: where the variants have an `index`, that number.
+    let read_name = match index_tag(vars) {
+        Some(index) => quote! { __tag = ::core::option::Option::Some(#index); },
+        None => quote! {
+                    let v = #st::pull(cur);
+                    let ::core::result::Result::Ok(#st::Choice_value::string(name)) = #st::begin_value().choose(v.kind()) else {
+                        return ::core::result::Result::Err(
+                            cur.tok_err(v.tok(), "a variant name"),
+                        );
+                    };
+                    let (v, _) = #name;
+                    let ks = v.start + 1;
+                    let ke = v.start + v.len - 1;
+                    let raw = cur.borrow_range(ks, ke);
+                    let __vname = if raw.as_bytes().contains(&b'\\') {
+                        #KRATE::__private::unescape(raw)?.into_owned()
+                    } else {
+                        raw.to_owned()
+                    };
+                    match (cur.byte_at(ks), ke - ks) {
+                        #( #validate_arms )*
+                        _ => {
+                            match __vname.as_str() {
+                                #( #validate_decoded )*
+                                _ => { #unknown_tag }
+                            }
+                        }
+                    }
+        },
+    };
     Ok(quote! {
         let __mark = cur.checkpoint();
         // ---- pass 1: find the tag (values skipped at the token
@@ -1585,30 +1650,7 @@ fn tagged_body(
                             }),
                         );
                     }
-                    let v = #st::pull(cur);
-                    let ::core::result::Result::Ok(#st::Choice_value::string(name)) = #st::begin_value().choose(v.kind()) else {
-                        return ::core::result::Result::Err(
-                            cur.tok_err(v.tok(), "a variant name"),
-                        );
-                    };
-                    let (v, _) = #name;
-                    let ks = v.start + 1;
-                    let ke = v.start + v.len - 1;
-                    let raw = cur.borrow_range(ks, ke);
-                    let __vname = if raw.as_bytes().contains(&b'\\') {
-                        #KRATE::__private::unescape(raw)?.into_owned()
-                    } else {
-                        raw.to_owned()
-                    };
-                    match (cur.byte_at(ks), ke - ks) {
-                        #( #validate_arms )*
-                        _ => {
-                            match __vname.as_str() {
-                                #( #validate_decoded )*
-                                _ => { #unknown_tag }
-                            }
-                        }
-                    }
+                    #read_name
                 } else {
                     cur.skip_value()?;
                 }

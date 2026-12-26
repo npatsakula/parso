@@ -1848,3 +1848,38 @@ fn an_adjacently_tagged_enum_holds_its_value_beside_the_tag() {
     let e = read::<Msg>(&parso_json::write(&NoContent { t: "Count".to_string() }).unwrap()).unwrap_err();
     assert!(e.to_string().contains("`c`"), "{e}");
 }
+
+/// Under a `tag`, a variant's `index` is the tag's value, a number —
+/// before, `index` was refused in JSON (the review's j29).
+#[test]
+fn a_tag_is_the_variant_index_as_a_number() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(tag = "version")]
+    enum Doc {
+        #[parso(index = 1)]
+        V1 { text: String },
+        #[parso(index = 2)]
+        V2 { text: String, lang: String },
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(tag = "t", content = "c")]
+    enum Op {
+        #[parso(index = 0)]
+        Stop,
+        #[parso(index = 7)]
+        Push(i32),
+        #[parso(other, index = -1)]
+        Unknown,
+    }
+    let v1 = Doc::V1 { text: "a".to_string() };
+    assert_eq!(parso_json::write(&v1).unwrap(), r#"{"version":1,"text":"a"}"#);
+    assert_eq!(read::<Doc>(r#"{"text":"b","lang":"x","version":2}"#).unwrap(), Doc::V2 { text: "b".to_string(), lang: "x".to_string() });
+    let e = read::<Doc>(r#"{"version":3,"text":"a"}"#).unwrap_err();
+    assert!(e.to_string().contains("3 (of V1, V2)"), "{e}");
+    assert!(read::<Doc>(r#"{"version":"V1","text":"a"}"#).is_err());
+    assert_eq!(parso_json::write(&Op::Push(5)).unwrap(), r#"{"t":7,"c":5}"#);
+    for op in [Op::Stop, Op::Push(5)] {
+        assert_eq!(read::<Op>(&parso_json::write(&op).unwrap()).unwrap(), op);
+    }
+    assert_eq!(read::<Op>(r#"{"t":9,"c":[1]}"#).unwrap(), Op::Unknown);
+}
