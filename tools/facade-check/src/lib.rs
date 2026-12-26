@@ -67,7 +67,7 @@ fn moded_output_resolves_through_the_facade_too() {
 fn the_facade_alone_lexes_and_parses() {
     let tokens = vocab::lexer().lex("a + b".chars()).expect("lexes");
     assert_eq!(tokens.len(), 3);
-    assert!(sum::grammar().compile(&sum::START).unwrap().uses_lr());
+    assert!(sum::grammar().checked(&sum::START).unwrap().lr().is_some());
 }
 
 #[test]

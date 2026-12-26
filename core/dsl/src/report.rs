@@ -16,7 +16,7 @@ use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal};
 use parso_core::nu::Certificate;
 use parso_core::re::Re;
 
-use crate::grammar::{Grammar, NEXT_TIER};
+use crate::grammar::{By, Grammar, NEXT_TIER};
 use crate::parser::{Parser, Tokens, split};
 use crate::{Error, bytes, lexer};
 
@@ -198,6 +198,7 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
     let lowered = grammar.lower()?;
     let built = lowered.built()?;
     let start = lowered.start.as_str();
+    let checked = built.checked(&start).map_err(|e| Error::new(lowered.pos, format!("the grammar fails validation: {e}")))?;
     let exact = |c: &char| match spelling.iter().find(|(exact, _)| exact == c) {
         Some((_, shown)) => shown.clone(),
         None => format!("'{c}'"),
@@ -212,50 +213,68 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
             .collect();
         words.join(" ")
     };
-    let plan = built.parse_plan(&start);
+    let plan = checked.plan();
     let nonterminals = plan.nonterminals().len();
     let undecided: Vec<String> =
         plan.nonterminals().iter().enumerate().filter(|(nt, _)| !plan.predictive(*nt as u32)).map(|(_, name)| name.to_string()).collect();
 
-    // The construction once: the counts, the proof and the refusal.
-    let checked = built.checked(&start).map_err(|e| Error::new(lowered.pos, format!("the grammar fails validation: {e}")))?;
-    let built_tables = Lr::compile(&checked);
-    let lr1 = built_tables.is_ok();
-    let tables = match built_tables {
-        Ok((merged, canonical)) => {
-            let (columns, merged_states) = (merged.plan().cols(), merged.plan().states());
-            let walked = merged.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
-            let ir = parso_core::ir_walk::ParseIr::of(&walked).map(|ir| ir.census());
-            let walked = walked.plan().states();
-            Ok(Tables { canonical, merged: merged_states, walked, columns, cells: walked * (columns + nonterminals), ir })
-        }
-        Err(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
-        Err(Refusal::Conflict(conflict)) => {
-            let token = match &conflict.lookahead {
-                ExpectedTerm::Exact(c) => exact(c),
-                ExpectedTerm::Payload(name) => name.to_string(),
-                ExpectedTerm::Eof => "the end of input".to_string(),
-            };
-            let moves = conflict.moves.each_ref().map(|one| match one {
-                Move::Shift => "it is read".to_string(),
-                Move::Accept => "the input ends".to_string(),
-                Move::Reduce { lhs, rhs } if rhs.is_empty() => format!("an empty `{lhs}` ends"),
-                Move::Reduce { lhs, rhs } => format!("`{lhs} → {}` ends", shown(rhs)),
-            });
-            let after = match conflict.prefix.is_empty() {
-                true => "at the start".to_string(),
-                false => format!("after `{}`", shown(&conflict.prefix)),
-            };
-            Err(format!("{after}, {token} does not decide: {} or {}", moves[0], moves[1]))
+    // The construction, the proof and the refusal, one call: the tables
+    // compiled once, the certificate of what that leaves, and the
+    // refusal saying where the construction stopped from that run and
+    // not by diagnosing again.
+    let tables_of = |lr: Option<Lr<char, &str, &str, &str>>, canonical: usize, stopped: Option<&Refusal<char, &str, &str>>| -> Result<Tables, String> {
+        match lr {
+            Some(merged) => {
+                let (columns, merged_states) = (merged.plan().cols(), merged.plan().states());
+                let walked = merged.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+                let ir = parso_core::ir_walk::ParseIr::of(&walked).map(|ir| ir.census());
+                let walked = walked.plan().states();
+                Ok(Tables { canonical, merged: merged_states, walked, columns, cells: walked * (columns + nonterminals), ir })
+            }
+            None => match stopped {
+                Some(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
+                Some(Refusal::Conflict(conflict)) => {
+                    let token = match &conflict.lookahead {
+                        ExpectedTerm::Exact(c) => exact(c),
+                        ExpectedTerm::Payload(name) => name.to_string(),
+                        ExpectedTerm::Eof => "the end of input".to_string(),
+                    };
+                    let moves = conflict.moves.each_ref().map(|one| match one {
+                        Move::Shift => "it is read".to_string(),
+                        Move::Accept => "the input ends".to_string(),
+                        Move::Reduce { lhs, rhs } if rhs.is_empty() => format!("an empty `{lhs}` ends"),
+                        Move::Reduce { lhs, rhs } => format!("`{lhs} → {}` ends", shown(rhs)),
+                    });
+                    let after = match conflict.prefix.is_empty() {
+                        true => "at the start".to_string(),
+                        false => format!("after `{}`", shown(&conflict.prefix)),
+                    };
+                    Err(format!("{after}, {token} does not decide: {} or {}", moves[0], moves[1]))
+                }
+                // Only a grammar that did not build has neither; the
+                // report refused it above.
+                None => Err("the grammar did not build".to_string()),
+            },
         }
     };
-    let certificate = built.certify_given(&start, lr1);
-    let certificate = match (&certificate, lowered.refusal(&built, &certificate, spelling)) {
-        (_, Some(refusal)) => Err(refusal.message),
-        (Certificate::Noncanonical { lookahead }, _) => {
-            Ok(format!("unambiguous by the noncanonical test with {lookahead} of lookahead; parsed by the forest and not by tables"))
+    let (certificate, tables) = match lowered.prove(spelling, By::Forest) {
+        Ok(proven) => {
+            let certificate = match &proven.certificate {
+                Certificate::Noncanonical { lookahead } => Ok(format!(
+                    "unambiguous by the noncanonical test with {lookahead} of lookahead; parsed by the forest and not by tables"
+                )),
+                _ => Ok("unambiguous, being LR(1); parsed in one pass".to_string()),
+            };
+            let stopped = proven.refused_at().cloned();
+            let canonical = proven.canonical_states();
+            (certificate, tables_of(proven.tables(), canonical, stopped.as_ref()))
         }
-        _ => Ok("unambiguous, being LR(1); parsed in one pass".to_string()),
+        Err(refused) => {
+            let message = refused.error.message.clone();
+            let stopped = refused.refused_at().cloned();
+            let canonical = refused.canonical_states();
+            (Err(message), tables_of(refused.tables(), canonical, stopped.as_ref()))
+        }
     };
     Ok(GrammarReport { name: lowered.name.clone(), nonterminals, productions: lowered.rows.len(), tables, undecided, certificate })
 }

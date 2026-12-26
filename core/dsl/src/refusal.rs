@@ -13,10 +13,10 @@
 //! None of it is worked out for a grammar that is proven: only a
 //! refusal pays for it.
 
-use crate::grammar::{Built, Item, Lowered, NEXT_TIER, Sugar};
+use crate::grammar::{Item, Lowered, NEXT_TIER, Sugar};
 use crate::{Error, At};
-use parso_core::cfg::{Ast, Sym, Tok};
-use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal};
+use parso_core::cfg::{Ast, Checked, Sym, Tok};
+use parso_core::lr::{ExpectedTerm, Move, Refusal};
 use parso_core::nu::{Certificate, Position};
 
 type S<'a> = Sym<char, &'a str, &'a str>;
@@ -24,19 +24,21 @@ type S<'a> = Sym<char, &'a str, &'a str>;
 /// A production, by its nonterminal and label.
 type Prod = (String, String);
 
+/// What a grammar is refused for, said in the words its author wrote it
+/// in. `conflict` is where the LR(1) construction stopped, as
+/// [`Lowered::prove`](crate::grammar::Lowered::prove) ran it: said only
+/// of a grammar that is refused.
 pub(crate) fn refusal(
     lowered: &Lowered,
-    built: &Built<'_>,
+    built: &Checked<'_, char, &str, &str, &str, &str>,
     certificate: &Certificate<char, &str, &str>,
     spelling: &[(char, String)],
     tables: Option<&str>,
+    conflict: Option<&Refusal<char, &str, &str>>,
 ) -> Option<Error> {
     let said = Said { lowered, spelling };
     let permissive = "the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest \
                       engine is the permissive tier";
-    let start = lowered.start.as_str();
-    // Said only of a grammar that is refused: what the tables stop at.
-    let conflict = || built.checked(&start).ok().and_then(|checked| Lr::diagnose(&checked));
     match certificate {
         Certificate::Lr1 => None,
         // Proven, but what parses it is the LR(1) tables: where they stop.
@@ -44,9 +46,9 @@ pub(crate) fn refusal(
             let instead = tables?;
             let mut notes = Vec::new();
             let mut involved = Vec::new();
-            if let Some(Refusal::Conflict(c)) = conflict() {
-                notes.push(said.conflict(&c));
-                involved = said.moved(&c);
+            if let Some(Refusal::Conflict(c)) = conflict {
+                notes.push(said.conflict(c));
+                involved = said.moved(c);
             }
             notes.push(format!("the grammar is proven unambiguous, and {instead}"));
             let help = said.help(&involved, "the next token", false);
@@ -72,7 +74,7 @@ pub(crate) fn refusal(
                 .collect::<Vec<_>>()
                 .join(" ");
             let mut notes = Vec::new();
-            let trees = built.parse_up_to(&start, |p: &&str| *p, witness, 2);
+            let trees = built.grammar().parse_up_to(built.start(), |p: &&str| *p, witness, 2);
             let mut involved = Vec::new();
             if let [one, two, ..] = trees.as_slice() {
                 let (mut a, mut b) = (said.tree(one, true, false), said.tree(two, true, false));
@@ -82,8 +84,7 @@ pub(crate) fn refusal(
                 notes.push(format!("it is read as\n    {a}\n  and as\n    {b}"));
                 involved = said.diverge(one, two);
             }
-            let refusal = conflict();
-            if let Some(Refusal::Conflict(c)) = &refusal {
+            if let Some(Refusal::Conflict(c)) = conflict {
                 notes.push(said.conflict(c));
                 if involved.is_empty() {
                     involved = said.moved(c);
@@ -109,10 +110,10 @@ pub(crate) fn refusal(
             );
             let mut notes = Vec::new();
             let mut involved = Vec::new();
-            match conflict() {
+            match conflict {
                 Some(Refusal::Conflict(c)) => {
-                    notes.push(said.conflict(&c));
-                    involved = said.moved(&c);
+                    notes.push(said.conflict(c));
+                    involved = said.moved(c);
                 }
                 Some(Refusal::States(states)) => {
                     notes.push(format!("the LR(1) construction was stopped at {states} states"))

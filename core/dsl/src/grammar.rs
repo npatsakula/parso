@@ -1,7 +1,8 @@
 //! A grammar: rules over a lexer's tokens, their operators in tiers.
 
 use crate::{Error, At};
-use parso_core::cfg::{Grammar as Checked, Sym};
+use parso_core::cfg::{Checked, Sym};
+use parso_core::lr::{Lr, Refusal};
 use parso_core::nu::Certificate;
 use std::collections::BTreeSet;
 
@@ -800,8 +801,9 @@ impl Grammar {
     }
 }
 
-/// The engine's grammar over a lowered grammar's own names.
-pub type Built<'a> = Checked<char, &'a str, &'a str, &'a str, &'a str>;
+/// The engine's grammar over a lowered grammar's own names: what every
+/// proof and table is of.
+pub(crate) type Built<'a> = parso_core::cfg::Grammar<char, &'a str, &'a str, &'a str, &'a str>;
 
 fn sym_ref(s: &Sym<char, String, String>) -> Sym<char, &str, &str> {
     match s {
@@ -811,14 +813,67 @@ fn sym_ref(s: &Sym<char, String, String>) -> Sym<char, &str, &str> {
     }
 }
 
+/// What a grammar is served by: the forest engine, or the LR(1)
+/// tables — and, where the tables are asked for, what is said of a
+/// grammar that is proven unambiguous but not LR(1).
+#[derive(Clone, Copy)]
+pub enum By {
+    /// The forest engine may serve it: a grammar proven unambiguous by
+    /// any proof — LR(1) or the noncanonical test — is taken.
+    Forest,
+    /// The tables serve it, and nothing else: a grammar that is not
+    /// LR(1) is refused, `instead` said of what would parse it.
+    Tables(&'static str),
+}
+
+/// The LR(1) construction run once: the tables and the canonical state
+/// count where it gave them, or where it stopped. What a report says
+/// of the tables, and what a refusal says of where they stop.
+#[derive(Debug)]
+struct Construction<'a> {
+    /// The tables, where the construction gave them — a grammar can be
+    /// refused (an empty language) with tables that build.
+    lr: Option<Lr<char, &'a str, &'a str, &'a str>>,
+    /// The canonical states the tables are merged from, where it gave
+    /// them.
+    canonical: usize,
+    /// Where the construction stopped, where it gave no tables.
+    refusal: Option<Refusal<char, &'a str, &'a str>>,
+}
+
+/// A grammar proved unambiguous: the grammar it was proved of, the
+/// certificate of what proved it, and the construction's own result —
+/// the tables where it gave them, where it stopped where it did not.
+#[derive(Debug)]
+pub struct Proven<'a> {
+    /// The grammar, over the lowered grammar's own names: what every
+    /// proof and table here is of.
+    grammar: parso_core::cfg::Grammar<char, &'a str, &'a str, &'a str, &'a str>,
+    start: &'a str,
+    pub certificate: Certificate<char, &'a str, &'a str>,
+    construction: Construction<'a>,
+}
+
+/// A grammar refused: why, in the grammar's own words, and what was
+/// known of it when it was — the certificate, and the construction's
+/// own result where the grammar built.
+#[derive(Debug)]
+pub struct Unproven<'a> {
+    /// The refusal.
+    pub error: Error,
+    /// What was established: `None` where the grammar did not build.
+    pub certificate: Option<Certificate<char, &'a str, &'a str>>,
+    construction: Construction<'a>,
+}
+
 impl Lowered {
     /// The grammar built and validated: the same engine a program runs.
-    pub fn built(&self) -> Result<Built<'_>, Error> {
+    pub(crate) fn built(&self) -> Result<Built<'_>, Error> {
         let rows = self
             .rows
             .iter()
             .map(|(node, nt, prod, syms)| (node.as_str(), nt.as_str(), prod.as_deref(), syms.iter().map(sym_ref).collect()));
-        let grammar: Built<'_> = match Checked::from_prods(rows) {
+        let grammar = match parso_core::cfg::Grammar::from_prods(rows) {
             Ok(g) => g,
             Err(e) => return Err(Error::new(self.pos, format!("the grammar fails construction: {e}"))),
         };
@@ -828,37 +883,106 @@ impl Lowered {
         Ok(grammar)
     }
 
-    /// What a certificate refuses the grammar for, if it does, said in
-    /// the grammar's own words.
+    /// The grammar's whole proof, one call: the grammar built and
+    /// checked, the LR(1) construction run once, the certificate of
+    /// what that leaves, and the refusal — in the grammar's own words —
+    /// of a grammar that is not proven, or, `by` the tables, that they
+    /// do not serve.
     ///
-    /// An ambiguous grammar is refused when it is built, never resolved
-    /// silently. A grammar that derives nothing is refused first. One
-    /// whose LR(1) tables have no conflict is unambiguous and needs no
-    /// more. One with a conflict, or past the state limit, must pass a
-    /// stronger test that looks further ahead than one token; what no
-    /// test clears is refused, with an input that has two trees where
-    /// the search finds one. A search that finds none within its bound
-    /// is not taken as proof.
+    /// An ambiguous grammar is refused, never resolved silently. A
+    /// grammar that derives nothing is refused first. One whose LR(1)
+    /// tables have no conflict is unambiguous and needs no more. One
+    /// with a conflict, or past the state limit, must pass a stronger
+    /// test that looks further ahead than one token; what no test
+    /// clears is refused, with an input that has two trees where the
+    /// search finds one. A search that finds none within its bound is
+    /// not taken as proof.
     ///
-    /// `built` is [`Lowered::built`]'s, whose tables and parses say
-    /// why; `spelling` is what a parser's exact terminals stand for,
-    /// each as it is to be shown; one that has none is shown as its
-    /// character. Nothing is worked out for a grammar that is proven.
-    pub fn refusal(&self, built: &Built<'_>, certificate: &Certificate<char, &str, &str>, spelling: &[(char, String)]) -> Option<Error> {
-        crate::refusal::refusal(self, built, certificate, spelling, None)
+    /// `spelling` is what a parser's exact terminals stand for, each as
+    /// it is to be shown; one that has none is shown as its character.
+    /// Nothing is worked out for a grammar that is proven.
+    pub fn prove(&self, spelling: &[(char, String)], by: By) -> Result<Proven<'_>, Unproven<'_>> {
+        let none = || Construction { lr: None, canonical: 0, refusal: None };
+        let rows = self
+            .rows
+            .iter()
+            .map(|(node, nt, prod, syms)| (node.as_str(), nt.as_str(), prod.as_deref(), syms.iter().map(sym_ref).collect()));
+        let grammar = match parso_core::cfg::Grammar::from_prods(rows) {
+            Ok(grammar) => grammar,
+            Err(e) => return Err(Unproven { error: Error::new(self.pos, format!("the grammar fails construction: {e}")), certificate: None, construction: none() }),
+        };
+        let start = self.start.as_str();
+        let built = match grammar.checked(&start) {
+            Ok(built) => built,
+            Err(e) => return Err(Unproven { error: Error::new(self.pos, format!("the grammar fails validation: {e}")), certificate: None, construction: none() }),
+        };
+        // The construction once, for the tables, the certificate and
+        // whatever a refusal says of where it stopped.
+        let construction = match Lr::compile(&built) {
+            Ok((lr, canonical)) => Construction { lr: Some(lr), canonical, refusal: None },
+            Err(refusal) => Construction { lr: None, canonical: 0, refusal: Some(refusal) },
+        };
+        let certificate = built.certify(construction.lr.is_some());
+        let instead = match by {
+            By::Forest => None,
+            By::Tables(instead) => Some(instead),
+        };
+        match crate::refusal::refusal(self, &built, &certificate, spelling, instead, construction.refusal.as_ref()) {
+            Some(error) => Err(Unproven { error, certificate: Some(certificate), construction }),
+            None => Ok(Proven { grammar, start: self.start.as_str(), certificate, construction }),
+        }
+    }
+}
+
+impl<'a> Proven<'a> {
+    /// The grammar, checked: what every proof and table here is of. The
+    /// grammar is the one `prove` checked and holds; this is that
+    /// checked view of it, made again.
+    pub fn built(&self) -> Checked<'_, char, &'a str, &'a str, &'a str, &'a str> {
+        self.grammar.checked(&self.start).expect("the grammar was checked when it was proved")
     }
 
-    /// [`Lowered::refusal`] of a grammar whose tree LR(1) tables build,
-    /// a parser's and a handle's: one proven unambiguous and not LR(1)
-    /// is refused too, where the tables stop, `instead` said of what
-    /// would parse it.
-    pub fn refusal_by_tables(
-        &self,
-        built: &Built<'_>,
-        certificate: &Certificate<char, &str, &str>,
-        spelling: &[(char, String)],
-        instead: &str,
-    ) -> Option<Error> {
-        crate::refusal::refusal(self, built, certificate, spelling, Some(instead))
+    /// The parse plan of the grammar: what one token of lookahead
+    /// decides in it, and where it doesn't.
+    pub fn plan(&self) -> parso_core::gplan::ParsePlan<char, &'a str, &'a str, &'a str> {
+        self.built().plan()
+    }
+
+    /// The LR(1) tables, where the construction gave them.
+    pub fn tables(self) -> Option<Lr<char, &'a str, &'a str, &'a str>> {
+        self.construction.lr
+    }
+
+    /// The canonical states the tables are merged from; 0 where the
+    /// construction gave none.
+    pub fn canonical_states(&self) -> usize {
+        self.construction.canonical
+    }
+
+    /// Where the LR(1) construction stopped, where the grammar is
+    /// proven unambiguous and the tables do not serve it.
+    pub fn refused_at(&self) -> Option<&Refusal<char, &'a str, &'a str>> {
+        self.construction.refusal.as_ref()
+    }
+}
+
+impl<'a> Unproven<'a> {
+    /// Where the LR(1) construction stopped, where it did: what `not
+    /// LR(1)` says of the grammar. `None` where the grammar did not
+    /// build.
+    pub fn refused_at(&self) -> Option<&Refusal<char, &'a str, &'a str>> {
+        self.construction.refusal.as_ref()
+    }
+
+    /// The LR(1) tables, where the construction gave them: a grammar
+    /// can be refused — an empty language — with tables that build.
+    pub fn tables(self) -> Option<Lr<char, &'a str, &'a str, &'a str>> {
+        self.construction.lr
+    }
+
+    /// The canonical states the tables are merged from, where the
+    /// construction gave them.
+    pub fn canonical_states(&self) -> usize {
+        self.construction.canonical
     }
 }

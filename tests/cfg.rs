@@ -71,17 +71,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
     /// Whatever parses, prints, and re-parses to itself, by the grammar
-    /// and by the compiled parser.
+    /// and by the tables.
     #[test]
     fn parses_round_trip(tokens in tokens_strat()) {
         let g = doc_grammar();
-        let compiled = g.compile(&"expr").unwrap();
+        let lr = g.checked(&"expr").unwrap().lr().unwrap();
         let conv = |_: &char| "id";
         for ast in g.parse(&"expr", conv, &tokens) {
             let printed = g.print(&"expr", conv, &ast).expect("parsed AST must print");
             let reparsed = g.parse(&"expr", conv, &printed);
             prop_assert!(reparsed.contains(&ast), "re-parse lost the AST");
-            prop_assert_eq!(compiled.parse(conv, &printed), vec![ast]);
+            prop_assert_eq!(lr.parse(&conv, &printed), Ok(ast));
         }
     }
 
@@ -109,23 +109,25 @@ proptest! {
         }
     }
 
-    /// The compiled LR(1) engine returns exactly what the span-forest
-    /// returns, on random token streams (valid or not).
+    /// The LR(1) tables return exactly what the span-forest returns, on
+    /// random token streams (valid or not).
     #[test]
     fn lr_engine_matches_forest(tokens in tokens_strat()) {
         let g = doc_grammar();
         let conv = |_: &char| "id";
-        let compiled = g.compile(&"expr").unwrap();
-        prop_assert!(compiled.uses_lr(), "doc grammar should promote");
+        let lr = g.checked(&"expr").unwrap().lr().expect("doc grammar should promote");
         prop_assert_eq!(
-            compiled.parse(conv, &tokens),
+            match lr.parse(&conv, &tokens) {
+                Ok(ast) => vec![ast],
+                Err(_) => Vec::new(),
+            },
             g.parse(&"expr", conv, &tokens)
         );
     }
 }
 
 fn lr() -> parso::lr::Lr<&'static str, &'static str, &'static str, &'static str> {
-    parso::lr::Lr::try_compile(&doc_grammar().checked(&"expr").unwrap()).unwrap()
+    doc_grammar().checked(&"expr").unwrap().lr().unwrap()
 }
 
 #[test]
@@ -175,10 +177,10 @@ fn forest_fallback_keeps_no_parse() {
         ("s", "s", Some("ifelse"), vec![e("if"), n("s"), e("else"), n("s")]),
     ])
     .unwrap();
-    let parser = grammar.compile(&"s").unwrap();
-    let parsed = parser.parse(|_: &char| "a", &[T::Payload('x')]);
+    assert!(grammar.checked(&"s").unwrap().lr().is_none());
+    let parsed = grammar.parse(&"s", |_: &char| "a", &[T::Payload('x')]);
     assert_eq!(parsed.len(), 1);
-    let empty = parser.parse(|_: &char| "a", &[T::Exact("if")]);
+    let empty = grammar.parse(&"s", |_: &char| "a", &[T::Exact("if")]);
     assert!(empty.is_empty(), "no parse stays the forest contract");
 }
 
@@ -228,7 +230,7 @@ fn plus_count(ast: &Ast<Counted, &str, &str>) -> usize {
 
 #[test]
 fn links_move_subtrees_without_cloning() {
-    let lr = parso::lr::Lr::try_compile(&doc_grammar().checked(&"expr").unwrap()).unwrap();
+    let lr = doc_grammar().checked(&"expr").unwrap().lr().unwrap();
     for depth in [1, 10, 100, 1000] {
         let tokens = nested(depth);
         CLONES.with(|c| c.set(0));

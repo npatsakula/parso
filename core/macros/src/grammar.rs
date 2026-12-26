@@ -46,7 +46,7 @@ use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 
-use parso_dsl::grammar::{Item as SeqItem, Named, NEXT_TIER};
+use parso_dsl::grammar::{By, Item as SeqItem, Named, NEXT_TIER};
 
 use crate::bridge::{token_kind, token_queries};
 use crate::dump::{dumping, explaining};
@@ -238,47 +238,39 @@ pub(crate) fn expand_grammar(
 
     // Compile-time construction: the same engine the runtime uses.
     use parso_core::cfg::Sym;
-    let grammar = match lowered.built() {
-        Ok(grammar) => grammar,
-        Err(e) => return Err(parsed.spans.error(&e).into()),
-    };
     let start_str = start.to_string();
     // The ambiguity stance: what no proof clears is a COMPILE ERROR,
-    // in `parso-dsl`'s words (`Lowered::refusal`).
+    // in `parso-dsl`'s words — one call (`Lowered::prove`): the grammar
+    // built and checked, the LR(1) construction run once, the
+    // certificate, the refusal.
     let dump = dumping();
     if explaining()
         && let Ok(report) = parso_dsl::report::grammar(&parsed.model, &parsed.spelling)
     {
         eprint!("{report}");
     }
+    // A tree folded from the tables' tape wants the tables.
+    let by = match parsed.ast {
+        Some(_) => By::Tables(match parsed.by_parser {
+            true => "a `parser!` builds its tree by LR(1) tables only",
+            false => "a `grammar!` without `ast` parses it by the forest engine",
+        }),
+        None => By::Forest,
+    };
+    let proven = match lowered.prove(&parsed.spelling, by) {
+        Ok(proven) => proven,
+        Err(unproven) => return Err(parsed.spans.error(&unproven.error).into()),
+    };
     let start_nt = start_str.as_str();
-    // The parse plan, made once where a tier asks for it.
-    let plan_once = std::cell::OnceCell::new();
-    let plan = || plan_once.get_or_init(|| grammar.parse_plan(&start_nt));
+    // The parse plan, of the grammar as proved.
+    let plan = proven.plan();
     if dump {
         // What one token decides top-down, beside the verdict below.
         // Nonterminals print in name order here: this grammar is the
         // macro's own, over strings.
-        eprint!("grammar {}: {}", parsed.name, plan().dump());
+        eprint!("grammar {}: {}", parsed.name, plan.dump());
     }
-    // The LR(1) tables built once: the proof first, the direct tier's after.
-    let lr = grammar.checked(&start_nt).ok().and_then(|checked| parso_core::lr::Lr::try_compile(&checked));
-    let certificate = grammar.certify_given(&start_nt, lr.is_some());
-    // A tree folded from the tables' tape wants the tables.
-    let refused = match parsed.ast {
-        Some(_) => {
-            let instead = match parsed.by_parser {
-                true => "a `parser!` builds its tree by LR(1) tables only",
-                false => "a `grammar!` without `ast` parses it by the forest engine",
-            };
-            lowered.refusal_by_tables(&grammar, &certificate, &parsed.spelling, instead)
-        }
-        None => lowered.refusal(&grammar, &certificate, &parsed.spelling),
-    };
-    if let Some(e) = refused {
-        return Err(parsed.spans.error(&e).into());
-    }
-    match certificate {
+    match &proven.certificate {
         parso_core::nu::Certificate::Lr1 if dump => {
             eprintln!(
                 "grammar {}: LR(1)-clean — unambiguous by construction",
@@ -295,6 +287,8 @@ pub(crate) fn expand_grammar(
         }
         _ => {}
     }
+    // The LR(1) tables, the proof's own: the direct tier's.
+    let lr = proven.tables();
 
     // ---- the typed vocabulary --------------------------------------
     // One enum for the node AND nonterminal namespaces (they coincide:
@@ -560,7 +554,6 @@ pub(crate) fn expand_grammar(
             )
             .into());
         };
-        let plan = plan();
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
         let prod_ident = |p: &str| {
             prod_vocab
@@ -666,7 +659,6 @@ pub(crate) fn expand_grammar(
             .into());
         }
         Some(span) => {
-            let plan = plan();
             let start_ix = plan
                 .nonterminals()
                 .iter()

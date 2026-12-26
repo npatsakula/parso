@@ -182,7 +182,7 @@ fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
 /// rides the promoted engine, not the span forest.
 #[test]
 fn the_grammar_is_lr() {
-    assert!(parso_xml::grammar::xml_grammar::grammar().compile(&parso_xml::grammar::xml_grammar::START).unwrap().uses_lr());
+    assert!(parso_xml::grammar::xml_grammar::grammar().checked(&parso_xml::grammar::xml_grammar::START).unwrap().lr().is_some());
 }
 
 // ---------------------------------------------------------------------
@@ -1104,7 +1104,7 @@ fn parse_ast_matches_the_reference_tier() {
 #[test]
 fn golden_parse_plan() {
     let grammar = parso_xml::grammar::xml_grammar::grammar();
-    let dump = grammar.parse_plan(&parso_xml::grammar::xml_grammar::START).dump();
+    let dump = grammar.checked(&parso_xml::grammar::xml_grammar::START).unwrap().plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
         return;

@@ -57,7 +57,7 @@ fn cases() -> u32 {
 
 /// Both parsers on one input: the verdict, the tape, the error.
 fn same(g: &G, tokens: &[Tok<char, char>]) -> Result<bool, TestCaseError> {
-    let plan = g.parse_plan(&'S');
+    let plan = g.checked(&'S').unwrap().plan();
     let lr = Lr::try_compile(&g.checked(&'S').unwrap()).expect("LL(1) grammars are LR(1)");
     let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     let a = plan.parse_reference(&convert, tokens, &mut ours);
@@ -76,7 +76,7 @@ proptest! {
     /// has tables to be checked against.
     #[test]
     fn predictive_implies_lr1(g in grammar()) {
-        if g.parse_plan(&'S').is_ll1() && !g.language_is_empty(&'S') {
+        if g.checked(&'S').unwrap().plan().is_ll1() && !g.language_is_empty(&'S') {
             prop_assert!(Lr::try_compile(&g.checked(&'S').unwrap()).is_some());
         }
     }
@@ -85,7 +85,7 @@ proptest! {
     /// included, and the same position and expected set on a failure.
     #[test]
     fn the_reference_parse_is_the_lr_parse(g in grammar(), tokens in sentence()) {
-        if g.parse_plan(&'S').is_ll1() && !g.language_is_empty(&'S') {
+        if g.checked(&'S').unwrap().plan().is_ll1() && !g.language_is_empty(&'S') {
             same(&g, &tokens)?;
         }
     }
@@ -94,7 +94,7 @@ proptest! {
     /// the start reaches every nonterminal that has one.
     #[test]
     fn conflicts_are_why_a_grammar_is_not_predictive(g in grammar()) {
-        let plan = g.parse_plan(&'S');
+        let plan = g.checked(&'S').unwrap().plan();
         if plan.conflicts().is_empty() {
             prop_assert!(plan.is_ll1());
         }
@@ -112,7 +112,7 @@ fn the_generator_is_not_vacuous() {
     let (mut predictive, mut accepted, mut refused) = (0, 0, 0);
     for _ in 0..2000 {
         let g = grammar().new_tree(&mut runner).unwrap().current();
-        if g.language_is_empty(&'S') || !g.parse_plan(&'S').is_ll1() {
+        if g.language_is_empty(&'S') || !g.checked(&'S').unwrap().plan().is_ll1() {
             continue;
         }
         predictive += 1;
@@ -142,19 +142,19 @@ fn g(rows: &[(char, &str, &str)]) -> G {
 #[test]
 fn conflicts_name_their_reason() {
     // Two productions starting with the same token.
-    let plan = g(&[('S', "one", "ab"), ('S', "two", "ac")]).parse_plan(&'S');
+    let plan = g(&[('S', "one", "ab"), ('S', "two", "ac")]).checked(&'S').unwrap().plan();
     assert!(matches!(plan.conflicts(), [Conflict::FirstFirst { .. }]), "{}", plan.dump());
     // An empty production where its own first token may follow.
-    let plan = g(&[('S', "s", "Aa"), ('A', "some", "a"), ('A', "none", "")]).parse_plan(&'S');
+    let plan = g(&[('S', "s", "Aa"), ('A', "some", "a"), ('A', "none", "")]).checked(&'S').unwrap().plan();
     assert!(matches!(plan.conflicts(), [Conflict::FirstFollow { .. }]), "{}", plan.dump());
     // Left recursion, which the tables take and a descent can't.
     let left = g(&[('S', "more", "Sa"), ('S', "one", "a")]);
-    let plan = left.parse_plan(&'S');
+    let plan = left.checked(&'S').unwrap().plan();
     assert!(plan.conflicts().iter().any(|c| matches!(c, Conflict::LeftRecursive { .. })), "{}", plan.dump());
     assert!(!plan.is_ll1());
     assert!(Lr::try_compile(&left.checked(&'S').unwrap()).is_some());
     // The same list written the other way round is predictive.
-    let plan = g(&[('S', "more", "aS"), ('S', "none", "")]).parse_plan(&'S');
+    let plan = g(&[('S', "more", "aS"), ('S', "none", "")]).checked(&'S').unwrap().plan();
     assert!(plan.is_ll1(), "{}", plan.dump());
 }
 
@@ -169,7 +169,7 @@ fn predictive_is_per_nonterminal() {
         ('B', "more", "cB"),
         ('B', "none", ""),
     ]);
-    let plan = grammar.parse_plan(&'S');
+    let plan = grammar.checked(&'S').unwrap().plan();
     let at = |nt: char| plan.nonterminals().iter().position(|n| *n == nt).unwrap() as u32;
     assert!(!plan.predictive(at('S')));
     assert!(plan.predictive(at('A')));

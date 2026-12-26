@@ -3,7 +3,7 @@
 
 use parso_core::cfg::Sym;
 use parso_core::nu::Certificate;
-use parso_dsl::grammar::{Alt, Lowered, NEXT_TIER};
+use parso_dsl::grammar::{Alt, By, Lowered, NEXT_TIER};
 use parso_dsl::{text, At};
 
 fn lowered(src: &str) -> Lowered {
@@ -54,10 +54,8 @@ fn tiers_are_nonterminals() {
     assert_eq!(rows(&lowered, "e$lvl3"), pairs(&[("num", "Num"), ("paren", "'(' e$lvl1 ')'")]));
     assert_eq!(lowered.token_refs, ["Num"]);
 
-    let built = lowered.built().unwrap();
-    let certificate = built.certify(&"e");
-    assert_eq!(certificate, Certificate::Lr1);
-    assert_eq!(lowered.refusal(&built, &certificate, &[]), None);
+    let proven = lowered.prove(&[], By::Forest).ok().unwrap();
+    assert_eq!(proven.certificate, Certificate::Lr1);
 }
 
 /// `x?`, `x*`, `x+`, `(a | b)` and `sep(x, ',')` are nonterminals named
@@ -119,8 +117,7 @@ fn a_refusal_stands_where_it_was_said() {
 fn an_ambiguous_grammar_is_refused_with_its_witness() {
     let src = r#"g { start e; rule e { e '+' e = "add", Id = "one", } }"#;
     let lowered = lowered(src);
-    let built = lowered.built().unwrap();
-    let refusal = lowered.refusal(&built, &built.certify(&"e"), &[]).unwrap();
+    let refusal = lowered.prove(&[], By::Forest).err().unwrap().error;
     // At the production, which stands where its label does.
     assert!(src[refusal.at.at as usize..].starts_with("\"add\""));
     // A refusal's place is compared: the same words elsewhere are another.
@@ -145,8 +142,7 @@ fn an_ambiguous_grammar_is_refused_with_its_witness() {
 #[test]
 fn a_conflict_is_said_in_the_grammars_words() {
     let lowered = lowered(r#"g { start s; rule s { Id* Id = "one", Id* Id Id = "two", } }"#);
-    let built = lowered.built().unwrap();
-    let all = lowered.refusal(&built, &built.certify(&"s"), &[]).unwrap().to_string();
+    let all = lowered.prove(&[], By::Forest).err().unwrap().error.to_string();
     assert!(!all.contains('$'), "{all}");
     assert!(all.contains("Id*"), "{all}");
 }

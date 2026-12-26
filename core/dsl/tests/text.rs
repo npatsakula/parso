@@ -3,7 +3,7 @@
 use parso_core::nu::Certificate;
 use parso_dsl::lexer::Built;
 use parso_dsl::bytes::{Action, Bytes};
-use parso_dsl::grammar::{Assoc, Item};
+use parso_dsl::grammar::{Assoc, By, Item};
 use parso_dsl::lexer::ExprKind;
 use parso_dsl::parser::{split, Tokens};
 use parso_dsl::{print, text};
@@ -67,7 +67,7 @@ fn a_parser_is_read_from_text() {
     let Built::Plain(plain) = tokens.lower().unwrap().build().unwrap() else { panic!("a lexer of no modes") };
     assert_eq!(plain.checked.lex("let x = f(1, 2.5) ^ 2".chars()).map(|tokens| tokens.len()), Ok(11));
     let lowered = halves.grammar.lower().unwrap();
-    assert_eq!(lowered.built().unwrap().certify(&"expr"), Certificate::Lr1);
+    assert_eq!(lowered.prove(&[], By::Forest).unwrap().certificate, Certificate::Lr1);
 }
 
 /// A lexer over bytes and a grammar beside it, each from its own text.

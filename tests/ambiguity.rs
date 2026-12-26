@@ -40,14 +40,14 @@ fn grammar() -> impl Strategy<Value = G> {
 }
 
 fn proven(g: &G, k: usize) -> bool {
-    matches!(g.noncanonically_unambiguous(&'S', k), NuVerdict::Proven)
+    matches!(g.noncanonically_unambiguous(&g.checked(&'S').unwrap(), k), NuVerdict::Proven)
 }
 
 /// Does a nonterminal derive itself without reading a token: `A → α B β`
 /// with `α`, `β` nullable steps from `A` to `B`, and some step returns.
 fn cycles_without_a_token(g: &G) -> bool {
     let rules: Vec<(char, &[Sym<char, char, char>])> =
-        g.nodes.values().flat_map(|nts| nts.iter()).flat_map(|(nt, prods)| prods.values().map(|syms| (*nt, syms.as_slice()))).collect();
+        g.rows().map(|(_, nt, _, syms)| (*nt, syms)).collect();
     let mut nullable = std::collections::BTreeSet::new();
     while let Some((nt, _)) = rules.iter().find(|(nt, syms)| {
         !nullable.contains(nt) && syms.iter().all(|s| matches!(s, Sym::NonTerm(n) if nullable.contains(n)))

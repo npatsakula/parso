@@ -420,10 +420,12 @@ shows an input it would break on.
    names, not the tokens a rule only matches. Print the lossless tree, or
    build the text from the typed tree by hand.
 
-`parso_core::cfg::Grammar::compile` is the tier that checks nothing of
-the kind: it validates a grammar's shape and parses by LR(1) tables where
-they build and by the forest engine where not, and it does not prove the
-grammar unambiguous. A parse there returns every tree.
+`parso_core::cfg::Grammar` is the tier that checks nothing of the kind:
+its forest `parse` returns every tree a grammar allows, and nothing is
+proved unambiguous. What builds anything of a grammar — the LR(1)
+tables, the proofs, the parse plan — is `Grammar::checked`, a grammar
+and its start that `validate` passed: a type that carries the check, so
+the rest is built only of what was checked.
 
 ## Readers written by hand
 

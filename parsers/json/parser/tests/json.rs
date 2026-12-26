@@ -36,7 +36,7 @@ enum Shape {
 /// The grammar rides the LR tables, not the span forest.
 #[test]
 fn the_grammar_is_lr() {
-    assert!(parso_json::grammar::json_grammar::grammar().compile(&parso_json::grammar::json_grammar::START).unwrap().uses_lr());
+    assert!(parso_json::grammar::json_grammar::grammar().checked(&parso_json::grammar::json_grammar::START).unwrap().lr().is_some());
 }
 
 const DOCS: &[&str] = &[
@@ -698,7 +698,7 @@ fn golden_lr_plan() {
 #[test]
 fn golden_parse_plan() {
     let grammar = parso_json::grammar::json_grammar::grammar();
-    let dump = grammar.parse_plan(&parso_json::grammar::json_grammar::START).dump();
+    let dump = grammar.checked(&parso_json::grammar::json_grammar::START).unwrap().plan().dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
         return;

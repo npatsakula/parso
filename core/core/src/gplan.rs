@@ -26,7 +26,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::cfg::{Grammar, Tok};
+use crate::cfg::{Checked, Tok};
 use crate::lr::{ExpectedTerm, Lowered, LrSym, LrTerm, ParseError, lower};
 use crate::tape::Reduction;
 
@@ -77,7 +77,7 @@ pub struct ParsePlan<Ex, Pn, Nt, Pr> {
     predictive: Vec<bool>,
 }
 
-impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+impl<'g, Ex, Pn, Nt, Pr, Nd> Checked<'g, Ex, Pn, Nt, Pr, Nd>
 where
     Ex: Ord + Clone,
     Pn: Ord + Clone,
@@ -85,11 +85,11 @@ where
     Pr: Ord + Clone,
     Nd: Ord + Clone,
 {
-    /// The parse plan from `start`. Precondition: `validate` passed.
-    pub fn parse_plan(&self, start: &Nt) -> ParsePlan<Ex, Pn, Nt, Pr> {
-        let nts: Vec<Nt> = self.all_nts().into_iter().cloned().collect();
-        let start = nts.binary_search(start).expect("the start is a nonterminal") as u32;
-        ParsePlan::new(lower(self, &nts[start as usize]), nts, start)
+    /// The parse plan of the checked grammar: what one token of
+    /// lookahead decides in it, and where it doesn't.
+    pub fn plan(&self) -> ParsePlan<Ex, Pn, Nt, Pr> {
+        let nts: Vec<Nt> = self.grammar().all_nts().into_iter().cloned().collect();
+        ParsePlan::new(lower(self), nts)
     }
 }
 
@@ -98,7 +98,8 @@ where
     Ex: Ord + Clone,
     Pn: Ord + Clone,
 {
-    fn new(lowered: Lowered<Ex, Pn, Pr>, nts: Vec<Nt>, start: u32) -> Self {
+    fn new(lowered: Lowered<Ex, Pn, Pr>, nts: Vec<Nt>) -> Self {
+        let start = lowered.start;
         let n = lowered.n_nts;
         let eof = lowered.eof_col;
         let cols = eof as usize + 1;

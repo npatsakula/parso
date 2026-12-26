@@ -21,7 +21,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use crate::cfg::{Ast, Checked, Grammar, Sym, Tok};
+use crate::cfg::{Ast, Checked, Sym, Tok};
 use crate::tape::{Reduction, RuleShape, RuleSym};
 
 /// Cap on automaton size; beyond this the grammar is simply not
@@ -50,7 +50,7 @@ pub(crate) enum LrSym {
     Nt(u32),
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct LrRule<Pr> {
     pub lhs: u32,
     pub key: Option<Pr>,
@@ -100,6 +100,7 @@ pub enum Action {
 /// LR(1) parse tables for a grammar, with states merged by core where
 /// that adds no conflict. Built by [`Lr::try_compile`] or
 /// [`Lr::compile`]; [`Lr::parse_cols`] parses with them.
+#[derive(Debug)]
 pub struct Lr<Ex, Pn, Pr, Nd> {
     terms: Vec<LrTerm<Ex, Pn>>,
     rules: Vec<LrRule<Pr>>,
@@ -748,12 +749,15 @@ impl Walk for Rows<'_> {
 
 /// A grammar lowered to dense indices, with its nullable and FIRST
 /// facts — what both the LR(1) tables and the noncanonical unambiguity
-/// test ([`crate::nu`]) walk.
+/// test ([`crate::nu`]) walk. `start` is the start nonterminal's
+/// index, what rule 0's one symbol is.
 pub(crate) struct Lowered<Ex, Pn, Pr> {
     pub terms: Vec<LrTerm<Ex, Pn>>,
     /// Rule 0 is the augmented start rule.
     pub rules: Vec<LrRule<Pr>>,
     pub n_nts: usize,
+    /// The start nonterminal's index among `n_nts`.
+    pub start: u32,
     /// The end-of-input column, one past the last terminal.
     pub eof_col: u32,
     pub nullable: Vec<bool>,
@@ -822,8 +826,7 @@ impl<Ex, Pn, Pr> Lowered<Ex, Pn, Pr> {
 }
 
 pub(crate) fn lower<Ex, Pn, Nt, Pr, Nd>(
-    grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
-    start: &Nt,
+    checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>,
 ) -> Lowered<Ex, Pn, Pr>
 where
     Ex: Ord + Clone,
@@ -832,6 +835,7 @@ where
     Pr: Ord + Clone,
     Nd: Ord + Clone,
 {
+    let (grammar, start) = (checked.grammar(), checked.start());
     // Nonterminal indices, sorted for determinism.
     let nts: Vec<Nt> = grammar.all_nts().into_iter().cloned().collect();
     let nt_idx: BTreeMap<&Nt, u32> = nts
@@ -871,10 +875,11 @@ where
 
     // Rules. Rule 0 is the augmented start rule; its reduction is
     // reported as `Accept`, never taken as a normal reduce.
+    let start = nt_idx[start];
     let mut rules: Vec<LrRule<Pr>> = vec![LrRule {
         lhs: n_nts as u32,
         key: None,
-        syms: vec![LrSym::Nt(nt_idx[start])],
+        syms: vec![LrSym::Nt(start)],
     }];
     for (nt, prods) in grammar
         .nodes
@@ -904,6 +909,7 @@ where
         terms,
         rules,
         n_nts,
+        start,
         eof_col,
         nullable,
         first,
@@ -949,13 +955,83 @@ where
         Self::canonical(checked).ok().map(|(lr, _)| lr)
     }
 
+    /// The tables over other names: the payload, production and node
+    /// names mapped, every number and cell as it was. A handle holds
+    /// its tables over owned names, of a grammar whose rows borrow.
+    pub fn map_names<Pn2, Pr2, Nd2>(
+        &self,
+        pn: impl FnMut(&Pn) -> Pn2,
+        pr: impl FnMut(&Pr) -> Pr2,
+        mut nd: impl FnMut(&Nd) -> Nd2,
+    ) -> Lr<Ex, Pn2, Pr2, Nd2>
+    where
+        Pn: Clone,
+        Pr: Clone,
+        Nd: Clone,
+    {
+        let Lr { terms, rules, node_of, cols, eof_col, actions, gotos, initial } = self;
+        let mut map_pn = pn;
+        let mut map_pr = pr;
+        let terms: Vec<LrTerm<Ex, Pn2>> = terms
+            .iter()
+            .map(|term| match term {
+                LrTerm::Exact(e) => LrTerm::Exact(e.clone()),
+                LrTerm::Payload(p) => LrTerm::Payload(map_pn(p)),
+            })
+            .collect();
+        let rules: Vec<LrRule<Pr2>> = rules
+            .iter()
+            .map(|rule| LrRule { lhs: rule.lhs, key: rule.key.as_ref().map(&mut map_pr), syms: rule.syms.clone() })
+            .collect();
+        let node_of: Vec<Nd2> = node_of.iter().map(&mut nd).collect();
+        Lr { terms, rules, node_of, cols: *cols, eof_col: *eof_col, actions: actions.clone(), gotos: gotos.clone(), initial: *initial }
+    }
+}
+
+impl<'g, Ex, Pn, Nt, Pr, Nd> Checked<'g, Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// The LR(1) tables, where the canonical construction gives them
+    /// ([`Lr::try_compile`]): the states the canonical ones merged by
+    /// core.
+    pub fn lr(&self) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        Lr::try_compile(self)
+    }
+
+    /// The canonical tables, a state an item set
+    /// ([`Lr::try_compile_canonical`]): what [`Checked::lr`] decides
+    /// on and is held to.
+    pub fn lr_canonical(&self) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        Lr::try_compile_canonical(self)
+    }
+
+    /// Why [`Checked::lr`] gives no tables, where it gives none
+    /// ([`Lr::diagnose`]): the conflict the construction stops at
+    /// first, with what is read to reach it.
+    pub fn diagnose(&self) -> Option<Refusal<Ex, Pn, Nt>> {
+        Lr::diagnose(self)
+    }
+}
+
+impl<Ex, Pn, Pr, Nd> Lr<Ex, Pn, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
     /// The canonical tables and each state's core, its items without
     /// their lookaheads.
     #[allow(clippy::type_complexity)]
     fn canonical<Nt: Ord + Clone>(
         checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>,
     ) -> Result<(Lr<Ex, Pn, Pr, Nd>, Vec<Vec<(u32, u32)>>), Refusal<Ex, Pn, Nt>> {
-        let (grammar, start) = (checked.grammar(), checked.start());
+        let grammar = checked.grammar();
         let Lowered {
             terms,
             rules,
@@ -963,12 +1039,17 @@ where
             eof_col,
             nullable,
             first,
-        } = lower(grammar, start);
-        let node_of: Vec<Nd> = grammar
-            .all_nts()
-            .into_iter()
-            .map(|nt| grammar.node_and_prods_of(nt).0.clone())
+            ..
+        } = lower(checked);
+        // The nonterminals, each with its node, in the order the
+        // indices number them (`all_nts` order: the names sorted).
+        let mut with_node: Vec<(&Nt, &Nd)> = grammar
+            .nodes
+            .iter()
+            .flat_map(|(nd, nts)| nts.keys().map(move |nt| (nt, nd)))
             .collect();
+        with_node.sort_by_key(|(nt, _)| *nt);
+        let node_of: Vec<Nd> = with_node.into_iter().map(|(_, nd)| nd.clone()).collect();
         let cols = terms.len() + 1;
 
         // States via BFS. A state is its kernel, the items it was

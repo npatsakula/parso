@@ -47,7 +47,7 @@ fn a_lexer_and_a_grammar_are_read_from_files() {
     assert_eq!(scan.kinds, [words::K_Id, words::K_Int, words::K_Int]);
     assert!(lists::DSL.contains("start list;"), "{}", lists::DSL);
     assert_eq!(lists::START.to_string(), "list");
-    assert!(lists::grammar().compile(&lists::START).is_ok());
+    assert!(lists::grammar().checked(&lists::START).is_ok_and(|checked| checked.lr().is_some()));
 }
 
 /// `handle()` parses as the handle built of the description: the same

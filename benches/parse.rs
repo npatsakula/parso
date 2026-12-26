@@ -82,8 +82,7 @@ fn random_tokens(count: usize, seed: u64) -> Vec<T> {
 
 fn bench_parse(c: &mut Criterion) {
     let grammar = doc_grammar();
-    let compiled = grammar.compile(&"expr").unwrap();
-    assert!(compiled.uses_lr());
+    let compiled = grammar.checked(&"expr").unwrap().lr().unwrap();
     let conv = |_: &char| "id";
     // The span-forest reference is O(n³)-with-cloning — a 2k-token
     // parse already takes minutes. Keep the shared comparison at an
@@ -102,19 +101,19 @@ fn bench_parse(c: &mut Criterion) {
         b.iter(|| grammar.parse(&"expr", conv, black_box(&input)))
     });
     group.bench_function("lr", |b| {
-        b.iter(|| compiled.parse(conv, black_box(&input)))
+        b.iter(|| compiled.parse(&conv, black_box(&input)))
     });
 
     // LR alone on a much larger input, to show linear scaling.
     let big = tokens(20_000);
     group.throughput(Throughput::Elements(big.len() as u64));
     group.bench_function("lr/40k-tokens", |b| {
-        b.iter(|| compiled.parse(conv, black_box(&big)))
+        b.iter(|| compiled.parse(&conv, black_box(&big)))
     });
     let random = random_tokens(40_000, 0x9E37_79B9_7F4A_7C15);
     group.throughput(Throughput::Elements(random.len() as u64));
     group.bench_function("lr/40k-random", |b| {
-        b.iter(|| compiled.parse(conv, black_box(&random)))
+        b.iter(|| compiled.parse(&conv, black_box(&random)))
     });
     group.finish();
 }

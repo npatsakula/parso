@@ -223,9 +223,12 @@ pub(crate) type Prods<Ex, Pn, Nt, Pr> = BTreeMap<Option<Pr>, Vec<Sym<Ex, Pn, Nt>
 pub(crate) type NodeNts<Ex, Pn, Nt, Pr> = BTreeMap<Nt, Prods<Ex, Pn, Nt, Pr>>;
 
 /// A context-free grammar: `node → nonterminal → production → symbols`.
+/// The nodes are the crate's own: a grammar is built by
+/// [`Grammar::from_prods`] and read through its methods, and what
+/// needs its shape checked takes [`Grammar::checked`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grammar<Ex, Pn, Nt, Pr, Nd> {
-    pub nodes: BTreeMap<Nd, NodeNts<Ex, Pn, Nt, Pr>>,
+    pub(crate) nodes: BTreeMap<Nd, NodeNts<Ex, Pn, Nt, Pr>>,
 }
 
 impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
@@ -406,7 +409,19 @@ where
 
 /// A grammar and its start that [`Grammar::validate`] passed: every
 /// nonterminal named is one of the grammar's, and so is the start.
-#[derive(Debug)]
+/// The LR(1) tables ([`Checked::lr`]), the proofs and the parse plan
+/// ([`Checked::plan`]) are built only of this — a grammar and a start
+/// apart do not reach them.
+///
+/// ```compile_fail
+/// # use parso_core::cfg::Grammar;
+/// let grammar: Grammar<char, &str, &str, &str, &str> =
+///     Grammar::from_prods([]).unwrap();
+/// // The grammar and its start apart are not the checked grammar the
+/// // tables take.
+/// parso_core::lr::Lr::try_compile(&grammar, &"start");
+/// ```
+#[derive(Debug, Clone, Copy)]
 pub struct Checked<'g, Ex, Pn, Nt, Pr, Nd> {
     grammar: &'g Grammar<Ex, Pn, Nt, Pr, Nd>,
     start: &'g Nt,
@@ -419,6 +434,19 @@ impl<'g, Ex, Pn, Nt, Pr, Nd> Checked<'g, Ex, Pn, Nt, Pr, Nd> {
 
     pub fn start(&self) -> &'g Nt {
         self.start
+    }
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd> {
+    /// Every production as `(node, nonterminal, production, symbols)`:
+    /// the rows [`Grammar::from_prods`] took, read back — a read of the
+    /// grammar's shape, what the analyses walk. The nodes themselves are
+    /// the crate's own: a grammar is built by [`Grammar::from_prods`]
+    /// and read through its methods.
+    pub fn rows(&self) -> impl Iterator<Item = (&Nd, &Nt, Option<&Pr>, &[Sym<Ex, Pn, Nt>])> {
+        self.nodes.iter().flat_map(|(node, nts)| {
+            nts.iter().flat_map(move |(nt, prods)| prods.iter().map(move |(prod, syms)| (node, nt, prod.as_ref(), syms.as_slice())))
+        })
     }
 }
 
@@ -444,6 +472,11 @@ pub enum PrintError<Nd, Nt, Pr> {
     /// `PNoProd` — the AST's production name is not a production of
     /// this node.
     NoProd(Nd, Pr),
+    /// `PUnvalidated` — the grammar is not one `validate` passed: a
+    /// production resolves to neither its nonterminal's nor the link
+    /// that moves it on, or a link carries a payload. Only such a
+    /// grammar meets these; a validated one is an error here never.
+    Unvalidated,
     /// `PTerminal` — printing a bare terminal as the whole tree.
     Terminal,
 }
@@ -464,6 +497,9 @@ where
             PrintError::TooMany => write!(f, "too many AST children for this production"),
             PrintError::NoProd(nd, pr) => {
                 write!(f, "production `{pr}` is not a production of node `{nd}`")
+            }
+            PrintError::Unvalidated => {
+                write!(f, "the grammar did not pass `validate`: its shape is not what the printer walks")
             }
             PrintError::Terminal => write!(f, "cannot print a bare terminal as the tree"),
         }
@@ -488,7 +524,9 @@ where
 {
     /// Prints an AST back to tokens, starting at `start`.
     ///
-    /// Precondition: `validate` passed for this grammar. The printer
+    /// Precondition: `validate` passed for this grammar — a grammar that
+    /// did not is an error ([`PrintError::Unvalidated`]), never a panic.
+    /// The printer
     /// walks the node's link cycle to place each subtree at the
     /// nonterminal that can express it — emitting the link's literal
     /// tokens (the parentheses) only when needed, which is exactly
@@ -571,7 +609,10 @@ where
                             asts,
                         });
                     } else {
-                        unreachable!("validated grammars always resolve the production here")
+                        // The production is of this node but neither at
+                        // this nonterminal nor moved on by a link: a
+                        // grammar `validate` did not pass.
+                        return Err(PrintError::Unvalidated);
                     }
                 }
                 Frame::Syms { syms, mut i, mut ai, asts } => {
@@ -625,7 +666,10 @@ where
                                 i += 1;
                             }
                             Sym::Payload(_) => {
-                                unreachable!("validated links carry no payload symbols")
+                                // A link of a payload: a grammar
+                                // `validate` did not pass
+                                // (`LinkContainsInfo`).
+                                return Err(PrintError::Unvalidated);
                             }
                             Sym::NonTerm(next_nt) => {
                                 let rest = Frame::Link {
@@ -662,7 +706,9 @@ where
     Nd: Ord + Clone,
 {
     /// Parses `tokens` starting from `start`, returning **all distinct**
-    /// ASTs. Precondition: `validate` passed (unknown nonterminals panic).
+    /// ASTs. A nonterminal the grammar does not name has no productions
+    /// and no tree — `validate` refuses such a grammar first; a grammar
+    /// that is checked never meets one ([`Grammar::checked`]).
     ///
     /// Multiple results mean the grammar is ambiguous on this input —
     /// ambiguity is surfaced, never hidden by ordering. An empty result
@@ -892,10 +938,14 @@ where
         if let Some(done) = walk.cut.get(&keyed) {
             return done.clone();
         }
+        // A nonterminal the grammar does not name — a grammar
+        // `validate` did not pass — has no productions and no tree.
+        let Some((node, prods)) = self.node_and_prods_of(nt) else {
+            return (Rc::from([]), BTreeSet::new());
+        };
         above.insert(nt.clone());
         let mut met = BTreeSet::new();
 
-        let (node, prods) = self.node_and_prods_of(nt);
         let mut results: Vec<Ast<Pl, Nd, Pr>> = Vec::new();
         for (prod, syms) in prods {
             let mut children = Vec::new();
@@ -932,12 +982,17 @@ where
     ) -> bool {
         match syms.split_first() {
             None if pos == at.end => {
+                // A transparent link is its one nonterminal's subtree
+                // (`validate` holds it to exactly one); a link of no
+                // nonterminal — a grammar `validate` did not pass —
+                // makes no tree.
                 let tree = match at.prod {
-                    Some(prod) => Ast::NonTerminal { node: at.node.clone(), prod: prod.clone(), children: at.children.clone() },
-                    // Transparent link: exactly one child by validation.
-                    None => at.children.last().expect("validated links have exactly one nonterminal").clone(),
+                    Some(prod) => Some(Ast::NonTerminal { node: at.node.clone(), prod: prod.clone(), children: at.children.clone() }),
+                    None => at.children.last().cloned(),
                 };
-                if !at.out.contains(&tree) {
+                if let Some(tree) = tree
+                    && !at.out.contains(&tree)
+                {
                     at.out.push(tree);
                 }
                 at.out.len() >= walk.limit
@@ -989,12 +1044,12 @@ where
     Pr: Ord,
     Nd: Ord,
 {
-    /// The node containing `nt`, and its productions.
-    pub(crate) fn node_and_prods_of(&self, nt: &Nt) -> (&Nd, &Prods<Ex, Pn, Nt, Pr>) {
+    /// The node containing `nt`, and its productions; `None` where the
+    /// grammar names no such nonterminal.
+    pub(crate) fn node_and_prods_of(&self, nt: &Nt) -> Option<(&Nd, &Prods<Ex, Pn, Nt, Pr>)> {
         self.nodes
             .iter()
             .find_map(|(nd, nts)| nts.get(nt).map(|prods| (nd, prods)))
-            .expect("nonterminal not in grammar (validate first)")
     }
 }
 
@@ -1135,93 +1190,6 @@ where
             Sym::NonTerm(n) => self.shortest.get(n).map(|l| acc + l),
             _ => Some(acc + 1),
         })
-    }
-}
-
-enum ParserEngine<Ex, Pn, Pr, Nd> {
-    Lr(crate::lr::Lr<Ex, Pn, Pr, Nd>),
-    Forest,
-}
-
-/// A parser compiled once from a validated grammar — the parser half of
-/// `contextFree`'s return value (parse many inputs, print many ASTs,
-/// without re-running grammar analysis).
-///
-/// Attempts **LR(1) promotion**: if the grammar is conflict-free under
-/// canonical LR(1), parsing is a table-driven O(n) loop; otherwise the
-/// span-forest engine is used. Both engines return identical results —
-/// promotion only succeeds on grammars where every parse is unique, so
-/// the compiled parser never changes observable behavior, only speed.
-pub struct Parser<'a, Ex, Pn, Nt, Pr, Nd> {
-    grammar: &'a Grammar<Ex, Pn, Nt, Pr, Nd>,
-    start: Nt,
-    engine: ParserEngine<Ex, Pn, Pr, Nd>,
-}
-
-impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
-where
-    Ex: Ord + Clone,
-    Pn: Ord + Clone,
-    Nt: Ord + Clone,
-    Pr: Ord + Clone,
-    Nd: Ord + Clone,
-{
-    /// Validates and compiles: run this once, then parse many inputs
-    /// with the returned [`Parser`].
-    pub fn compile(
-        &self,
-        start: &Nt,
-    ) -> Result<Parser<'_, Ex, Pn, Nt, Pr, Nd>, CfgError<Nt, Pr, Nd>> {
-        let checked = self.checked(start)?;
-        let engine = match crate::lr::Lr::try_compile(&checked) {
-            Some(lr) => ParserEngine::Lr(lr),
-            None => ParserEngine::Forest,
-        };
-        Ok(Parser {
-            grammar: self,
-            start: start.clone(),
-            engine,
-        })
-    }
-}
-
-impl<Ex, Pn, Nt, Pr, Nd> Parser<'_, Ex, Pn, Nt, Pr, Nd>
-where
-    Ex: Ord + Clone,
-    Pn: Ord + Clone,
-    Nt: Ord + Clone + fmt::Debug,
-    Pr: Ord + Clone,
-    Nd: Ord + Clone,
-{
-    /// Whether LR(1) promotion succeeded (diagnostics; results are
-    /// engine-independent either way).
-    pub fn uses_lr(&self) -> bool {
-        matches!(self.engine, ParserEngine::Lr(_))
-    }
-
-    /// Parses `tokens` from the compiled start symbol — same results as
-    /// [`Grammar::parse`]. The LR engine's failures carry position and
-    /// expected terminals internally; this surface keeps the
-    /// forest-compatible `Vec` (empty = no parse) — use
-    /// [`Grammar::compile`] + [`crate::lr::Lr::parse`] for the errors.
-    pub fn parse<Pl: Clone + PartialEq>(
-        &self,
-        convert: impl Fn(&Pl) -> Pn,
-        tokens: &[Tok<Ex, Pl>],
-    ) -> Vec<Ast<Pl, Nd, Pr>> {
-        match &self.engine {
-            ParserEngine::Lr(lr) => lr.parse(&convert, tokens).into_iter().collect(),
-            ParserEngine::Forest => self.grammar.parse(&self.start, convert, tokens),
-        }
-    }
-
-    /// Prints an AST — same results as [`Grammar::print`].
-    pub fn print<Pl: Clone>(
-        &self,
-        convert: impl Fn(&Pl) -> Pn,
-        ast: &Ast<Pl, Nd, Pr>,
-    ) -> Result<Vec<Tok<Ex, Pl>>, PrintError<Nd, Nt, Pr>> {
-        self.grammar.print(&self.start, convert, ast)
     }
 }
 
@@ -1930,7 +1898,7 @@ mod tests {
     #[test]
     fn the_posts_fixed_grammar_is_clean() {
         let g = pts("t3");
-        assert!(g.compile(&"t0").unwrap().uses_lr());
+        assert!(g.checked(&"t0").unwrap().lr().is_some());
         assert_eq!(g.check_ambiguity(&"t0", 8), Ok(Ambiguity::SeemsUnambiguous));
     }
 
@@ -1975,7 +1943,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // Compiled parser / LR promotion
+    // The tables, of a checked grammar
 
     fn o_test_grammar() -> G {
         G::from_prods([
@@ -2009,8 +1977,8 @@ mod tests {
 
     #[test]
     fn lr_promotion_eligibility() {
-        assert!(expr_grammar().compile(&"expr").unwrap().uses_lr());
-        assert!(o_test_grammar().compile(&"A0").unwrap().uses_lr());
+        assert!(expr_grammar().checked(&"expr").unwrap().lr().is_some());
+        assert!(o_test_grammar().checked(&"A0").unwrap().lr().is_some());
 
         // Nullable grammar still promotes.
         let g = G::from_prods([
@@ -2019,7 +1987,7 @@ mod tests {
             ("e", "e", Some("pair"), vec![e("("), n("e"), e(")")]),
         ])
         .unwrap();
-        assert!(g.compile(&"e").unwrap().uses_lr());
+        assert!(g.checked(&"e").unwrap().lr().is_some());
 
         // The ambiguous e → e + e | id has shift/reduce conflicts.
         let g = G::from_prods([
@@ -2027,12 +1995,12 @@ mod tests {
             ("e", "e", Some("id"), vec![p("id")]),
         ])
         .unwrap();
-        assert!(!g.compile(&"e").unwrap().uses_lr());
+        assert!(g.checked(&"e").unwrap().lr().is_none());
     }
 
     #[test]
     /// The doc grammar's is a property in tests/cfg.rs.
-    fn compiled_parser_matches_forest_exhaustively() {
+    fn the_tables_match_the_forest_exhaustively() {
         let cases: Vec<(G, &'static str, Vec<T>)> = vec![
             (
                 o_test_grammar(),
@@ -2054,14 +2022,16 @@ mod tests {
         ];
         for (grammar, start, alphabet) in cases {
             let conv = |_: &&'static str| "id";
-            let compiled = grammar.compile(&start).unwrap();
-            assert!(
-                compiled.uses_lr(),
-                "expected LR promotion for this grammar"
-            );
+            let lr = grammar.checked(&start).unwrap().lr().expect("LR promotion for this grammar");
             for tokens in all_sequences(&alphabet, 4) {
+                // The tables' one parse, as the forest's trees: the
+                // empty `Vec` where the tables are refused.
+                let by_tables = match lr.parse(&conv, &tokens) {
+                    Ok(ast) => vec![ast],
+                    Err(_) => Vec::new(),
+                };
                 assert_eq!(
-                    compiled.parse(conv, &tokens),
+                    by_tables,
                     grammar.parse(&start, conv, &tokens),
                     "engine divergence on {tokens:?}"
                 );
@@ -2070,23 +2040,18 @@ mod tests {
     }
 
     #[test]
-    fn compiled_parser_forest_fallback_matches() {
-        // Ambiguous grammar: LR fails, the compiled parser uses the
-        // forest, and both-return-two-ASTs behavior is preserved.
+    fn an_ambiguous_grammar_keeps_both_trees_by_the_forest() {
+        // Ambiguous grammar: no tables (`checked.lr()` is `None`), the
+        // forest keeps both-ASTs behavior.
         let g = G::from_prods([
             ("e", "e", Some("plus"), vec![n("e"), e("+"), n("e")]),
             ("e", "e", Some("id"), vec![p("id")]),
         ])
         .unwrap();
-        let compiled = g.compile(&"e").unwrap();
-        assert!(!compiled.uses_lr());
+        assert!(g.checked(&"e").unwrap().lr().is_none());
         let conv = |_: &&'static str| "id";
         let tokens = parse_toks(&[pe("id"), ex("+"), pe("id"), ex("+"), pe("id")]);
-        assert_eq!(compiled.parse(conv, &tokens).len(), 2);
-        assert_eq!(
-            compiled.parse(conv, &tokens),
-            g.parse(&"e", conv, &tokens)
-        );
+        assert_eq!(g.parse(&"e", conv, &tokens).len(), 2);
     }
 
     #[test]
@@ -2095,7 +2060,7 @@ mod tests {
         // the native stack (and recursive equality too). The worklist
         // printer and the iterative LR parser handle it.
         let g = expr_grammar();
-        let compiled = g.compile(&"expr").unwrap();
+        let lr = g.checked(&"expr").unwrap().lr().unwrap();
         let conv = |_: &&'static str| "id";
         let mut ast = id("a");
         for _ in 0..100_000 {
@@ -2104,8 +2069,7 @@ mod tests {
         let printed = g.print(&"expr", conv, &ast).unwrap();
         assert_eq!(printed.len(), 200_001);
 
-        let reparsed = compiled.parse(conv, &printed);
-        assert_eq!(reparsed.len(), 1);
+        let reparsed = lr.parse(&conv, &printed).expect("the printed tree parses back");
 
         // Iterative node count instead of recursive equality.
         fn count_nodes(t: &A) -> usize {
@@ -2122,7 +2086,7 @@ mod tests {
             }
             n
         }
-        assert_eq!(count_nodes(&reparsed[0]), count_nodes(&ast));
+        assert_eq!(count_nodes(&reparsed), count_nodes(&ast));
         // Dropping a tree this deep recurses in drop glue (the known
         // remaining recursion — arena ASTs would fix it); keep the test
         // about print/parse by skipping it.

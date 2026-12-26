@@ -165,10 +165,9 @@ fn listed<'t, 'i>(mut list: &'t Tree<'i>) -> Vec<&'t Tree<'i>> {
 /// Lexes and parses: the value, or `None` where either refuses.
 fn read(lexer: &CountedLexer, g: &G, input: &[u8]) -> Option<Value> {
     let spans = lexer.lex(input).ok()?;
-    let parser = g.compile(&"value").expect("valid");
-    let trees = parser.parse(|leaf: &Leaf<'_>| leaf.0, &tokens(input, &spans));
-    assert!(trees.len() <= 1, "LR(1) gives one tree");
-    trees.first().map(value_of)
+    let lr = g.checked(&"value").expect("valid").lr().expect("LR(1)");
+    let tree = lr.parse(&|leaf: &Leaf<'_>| leaf.0, &tokens(input, &spans)).ok()?;
+    Some(value_of(&tree))
 }
 
 /// What `rmpv` reads, if it reads all of the input.
@@ -288,10 +287,11 @@ fn damage(bytes: &mut Vec<u8>, hits: Vec<Hit>, mut each: impl FnMut(&[u8]) -> Re
 #[test]
 fn one_token_decides_the_grammar_and_the_tables_build() {
     let g = grammar();
-    assert!(matches!(g.certify(&"value"), Certificate::Lr1));
-    let plan = g.parse_plan(&"value");
+    let checked = g.checked(&"value").unwrap();
+    assert!(matches!(Grammar::certify(&checked), Certificate::Lr1));
+    let plan = checked.plan();
     assert!(plan.is_ll1(), "{:?}", plan.conflicts());
-    assert!(g.compile(&"value").expect("valid").uses_lr());
+    assert!(checked.lr().is_some());
 }
 
 proptest! {

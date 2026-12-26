@@ -63,7 +63,7 @@ use parso_core::tape::{Reduction, RuleSym};
 
 use std::borrow::Cow;
 
-use crate::grammar::{Grammar, Made, NEXT_TIER, Row};
+use crate::grammar::{By, Grammar, Made, NEXT_TIER};
 use crate::parser::{Parser, Split, Tokens, split};
 use crate::{Error, Pos, text};
 use std::sync::Arc;
@@ -378,27 +378,31 @@ impl Handle {
             _ => lexer_of(tokens, None)?,
         };
         // The grammar is held to what the macro holds it to: its names
-        // first, at the name, and then its proof.
+        // first, at the name, and then its proof — one call, the
+        // construction run once — under one budget, so that a grammar
+        // from anyone is built or refused in bounded time.
         let lowered = grammar.lower()?;
         if let Some(unknown) = grammar.unknown(&names) {
             return Err(unknown);
         }
-        let built = lowered.built()?;
-        // The tables, of the same rows in the same order as the macro's,
-        // built once: the proof is that they are.
-        let rows: Vec<Row> = lowered.rows.clone();
-        let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
-        // The tables, the proof and what is said of a refusal, under one
-        // budget: a grammar from anyone is built or refused in bounded time.
         let proved = parso_core::re::bounded_by(GRAMMAR_WORK, || {
-            let lr = owned.checked(&lowered.start).ok().and_then(|checked| Lr::try_compile(&checked));
-            let certificate = built.certify_given(&lowered.start.as_str(), lr.is_some());
-            match lowered.refusal_by_tables(&built, &certificate, spelling, "a handle parses by LR(1) tables only") {
-                Some(refusal) => Err(refusal),
-                None => Ok(lr.expect("a grammar that is not LR(1) is refused")),
-            }
+            lowered.prove(spelling, By::Tables("a handle parses by LR(1) tables only"))
         });
-        let lr = proved.ok_or_else(|| Error::new(lowered.pos, "building the grammar is past the limit of work"))??;
+        let proven = match proved {
+            Some(Ok(proven)) => proven,
+            Some(Err(refused)) => return Err(refused.error),
+            None => return Err(Error::new(lowered.pos, "building the grammar is past the limit of work")),
+        };
+        // The tables over the grammar's own names as the handle holds
+        // them, `String`s, mapped from the proof's, which borrow — the
+        // same rows in the same order as the macro's, which is the
+        // proof that they are these. `By::Tables` refused every grammar
+        // the tables do not serve: this is the one case the type cannot
+        // rule out.
+        let lr = proven
+            .tables()
+            .ok_or_else(|| Error::new(lowered.pos, "a handle parses by LR(1) tables only"))?
+            .map_names(|p: &&str| p.to_string(), |p: &&str| p.to_string(), |n: &&str| n.to_string());
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
         Handle::assemble(Parts { parser, tokens, grammar, lowered: &lowered, names, lexer, lr }, backend)
     }

@@ -511,8 +511,7 @@ fn adjacency_follows_a_goto_into_a_raw_mode() {
 
 fn parse_template(src: &str) -> Vec<String> {
     let grammar = tpl_grammar::grammar();
-    let parser = grammar.compile(&tpl_grammar::START).unwrap();
-    assert!(parser.uses_lr());
+    let parser = grammar.checked(&tpl_grammar::START).unwrap().lr().expect("LR(1)");
     let bridge = Bridge::new(
         &grammar,
         tpl::lexer().regexes(),
@@ -530,7 +529,7 @@ fn parse_template(src: &str) -> Vec<String> {
         })
         .collect();
     parser
-        .parse(|x: &(&'static str, String)| x.0, &tokens)
+        .parse(&|x: &(&'static str, String)| x.0, &tokens)
         .iter()
         .map(|ast| format!("{ast:?}"))
         .collect()

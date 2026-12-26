@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::cfg::{Ambiguity, Grammar, Sym, Tok};
+use crate::cfg::{Ambiguity, Checked, Grammar, Sym, Tok};
 use crate::lr::{Lowered, LrSym, LrTerm, Lr, lower};
 use crate::re::spend;
 
@@ -138,13 +138,14 @@ where
     Nd: Ord + Clone,
 {
     /// Runs the noncanonical unambiguity test with `lookahead` symbols
-    /// of position lookahead (0 or 1; anything larger is treated as 1).
+    /// of position lookahead (0 or 1; anything larger is treated as 1),
+    /// of the grammar `checked` holds.
     pub fn noncanonically_unambiguous(
         &self,
-        start: &Nt,
+        checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>,
         lookahead: usize,
     ) -> NuVerdict<Ex, Pn, Nt> {
-        let lowered = lower(self, start);
+        let lowered = lower(checked);
         let nts: Vec<Nt> = self.all_nts().into_iter().cloned().collect();
         run(&lowered, &nts, lookahead > 0)
     }
@@ -157,21 +158,32 @@ where
     /// proofs. A clean search is not one, which is exactly the point:
     /// it is what makes a grammar ambiguous at nine tokens look fine at
     /// eight.
-    pub fn certify(&self, start: &Nt) -> Certificate<Ex, Pn, Nt>
+    pub fn certify(checked: &Checked<'_, Ex, Pn, Nt, Pr, Nd>) -> Certificate<Ex, Pn, Nt>
     where
         Pn: PartialEq,
     {
-        self.certify_given(start, self.checked(start).is_ok_and(|checked| Lr::diagnose(&checked).is_none()))
+        checked.certify(Lr::diagnose(checked).is_none())
     }
+}
 
+impl<'g, Ex, Pn, Nt, Pr, Nd> Checked<'g, Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone + fmt::Debug,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
     /// [`Grammar::certify`] of a grammar whose LR(1) construction was
     /// run already, by the caller that keeps the tables: `lr1` is
     /// whether it gave them.
-    pub fn certify_given(&self, start: &Nt, lr1: bool) -> Certificate<Ex, Pn, Nt>
+    pub fn certify(&self, lr1: bool) -> Certificate<Ex, Pn, Nt>
     where
         Pn: PartialEq,
     {
-        if self.language_is_empty(start) {
+        let grammar = self.grammar();
+        let start = self.start();
+        if grammar.language_is_empty(start) {
             return Certificate::EmptyLanguage;
         }
         if lr1 {
@@ -179,14 +191,14 @@ where
         }
         let mut conflict = None;
         for lookahead in 0..=1 {
-            match self.noncanonically_unambiguous(start, lookahead) {
+            match grammar.noncanonically_unambiguous(self, lookahead) {
                 NuVerdict::Proven => return Certificate::Noncanonical { lookahead },
                 // The later, finer run's conflict is the sharper report.
                 NuVerdict::Unproven { conflict: c } => conflict = Some(c),
                 NuVerdict::OverBudget => {}
             }
         }
-        let searched = match self.check_ambiguity(start, CERTIFY_SEARCH_LIMIT) {
+        let searched = match grammar.check_ambiguity(start, CERTIFY_SEARCH_LIMIT) {
             Ok(Ambiguity::Ambiguous(witness)) => return Certificate::Ambiguous(witness),
             Ok(Ambiguity::Inconclusive { reached }) => reached,
             _ => CERTIFY_SEARCH_LIMIT,
@@ -608,7 +620,7 @@ mod tests {
     }
 
     fn proven(g: &G, k: usize) -> bool {
-        matches!(g.noncanonically_unambiguous(&"S", k), NuVerdict::Proven)
+        matches!(g.noncanonically_unambiguous(&g.checked(&"S").unwrap(), k), NuVerdict::Proven)
     }
 
     fn g3(n: usize) -> G {
@@ -785,7 +797,7 @@ mod tests {
         ]);
         assert!(Lr::try_compile(&lr2.checked(&"S").unwrap()).is_none());
         assert!(proven(&lr2, 0));
-        assert_eq!(lr2.certify(&"S"), Certificate::Noncanonical { lookahead: 0 });
+        assert_eq!(Grammar::certify(&lr2.checked(&"S").unwrap()), Certificate::Noncanonical { lookahead: 0 });
     }
 
     /// `parse` deduplicates over the least fixed point and calls this
@@ -802,14 +814,14 @@ mod tests {
     #[test]
     fn certify_walks_the_ladder() {
         let lr1 = g(&[("S", &["a", "S"]), ("S", &["b"])]);
-        assert_eq!(lr1.certify(&"S"), Certificate::Lr1);
+        assert_eq!(Grammar::certify(&lr1.checked(&"S").unwrap()), Certificate::Lr1);
 
         let empty = g(&[("S", &["a", "S"])]);
-        assert_eq!(empty.certify(&"S"), Certificate::EmptyLanguage);
+        assert_eq!(Grammar::certify(&empty.checked(&"S").unwrap()), Certificate::EmptyLanguage);
 
         let assoc = g(&[("S", &["S", "+", "S"]), ("S", &["id"])]);
         assert_eq!(
-            assoc.certify(&"S"),
+            Grammar::certify(&assoc.checked(&"S").unwrap()),
             Certificate::Ambiguous(vec![
                 Tok::Exact("id"),
                 Tok::Exact("+"),
@@ -826,7 +838,7 @@ mod tests {
             ("S", &["b"]),
             ("S", &[]),
         ]);
-        let Certificate::Unproven { conflict, searched } = pal.certify(&"S") else {
+        let Certificate::Unproven { conflict, searched } = Grammar::certify(&pal.checked(&"S").unwrap()) else {
             panic!("palindromes have no proof and no witness");
         };
         assert_eq!(searched, CERTIFY_SEARCH_LIMIT);
@@ -837,7 +849,7 @@ mod tests {
     #[test]
     fn positions_render_with_the_dot() {
         let rr = g(&[("S", &["B"]), ("S", &["C"]), ("B", &["a"]), ("C", &["a"])]);
-        let NuVerdict::Unproven { conflict: (x, y) } = rr.noncanonically_unambiguous(&"S", 0)
+        let NuVerdict::Unproven { conflict: (x, y) } = rr.noncanonically_unambiguous(&rr.checked(&"S").unwrap(), 0)
         else {
             panic!("reduce/reduce");
         };

@@ -53,24 +53,20 @@ where
     Nd: std::fmt::Display + Ord,
 {
     let mut out = Vec::new();
-    for (node, nts) in &g.nodes {
-        for (nt, prods) in nts {
-            for (prod, syms) in prods {
-                let syms: Vec<String> = syms
-                    .iter()
-                    .map(|s| match s {
-                        Sym::Exact(c) => format!("'{c}'"),
-                        Sym::Payload(p) => p.to_string(),
-                        Sym::NonTerm(n) => n.to_string(),
-                    })
-                    .collect();
-                out.push(format!(
-                    "{node} / {nt} / {} / {}",
-                    prod.as_ref().map_or("-".to_string(), |p| p.to_string()),
-                    syms.join(" "),
-                ));
-            }
-        }
+    for (node, nt, prod, syms) in g.rows() {
+        let syms: Vec<String> = syms
+            .iter()
+            .map(|s| match s {
+                Sym::Exact(c) => format!("'{c}'"),
+                Sym::Payload(p) => p.to_string(),
+                Sym::NonTerm(n) => n.to_string(),
+            })
+            .collect();
+        out.push(format!(
+            "{node} / {nt} / {} / {}",
+            prod.map_or("-".to_string(), |p| p.to_string()),
+            syms.join(" "),
+        ));
     }
     // The typed vocabulary's `Ord` is declaration order; the string
     // twin's is alphabetical — the projection exists for EQUALITY,
@@ -130,36 +126,28 @@ fn lowers_to_the_hand_built_grammar_exactly() {
 
 #[test]
 fn parses_and_prints_like_the_twin() {
-    let dsl_grammar = calc::grammar();
-    let dsl = dsl_grammar.compile(&calc::START).unwrap();
-    let hand_grammar = hand_calc();
-    let hand = hand_grammar.compile(&"expr").unwrap();
-    assert!(dsl.uses_lr() && hand.uses_lr());
+    let dsl = calc::grammar().checked(&calc::START).unwrap().lr().unwrap();
+    let hand = hand_calc().checked(&"expr").unwrap().lr().unwrap();
     // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
+    let calc = calc::grammar();
     assert_eq!(
-        calc::grammar().noncanonically_unambiguous(&calc::START, 1),
+        calc.noncanonically_unambiguous(&calc.checked(&calc::START).unwrap(), 1),
         parso_core::nu::NuVerdict::Proven
     );
     for text in ["a + b * c", "a", "( a + b ) * c", "1 + ( 2 * x ) + y"] {
         let toks = tokens(text);
-        let a = dsl.parse(convert, &toks);
-        let b = hand.parse(convert, &toks);
-        let sa: Vec<_> = a.iter().map(show).collect();
-        let sb: Vec<_> = b.iter().map(show).collect();
-        assert_eq!(sa, sb, "ast divergence on {text}");
-        assert_eq!(a.len(), 1, "one parse on {text}");
+        let a = dsl.parse(&convert, &toks).expect("the dsl grammar parses");
+        let b = hand.parse(&convert, &toks).expect("the hand grammar parses");
+        assert_eq!(show(&a), show(&b), "ast divergence on {text}");
         // And the printer closes the loop.
-        let printed = dsl.print(convert, &a[0]).unwrap();
+        let printed = calc.print(&calc::START, convert, &a).unwrap();
         assert_eq!(printed, toks, "print round trip on {text}");
     }
 }
 
 #[test]
 fn failures_name_the_expected_tokens() {
-    let dsl_grammar = calc::grammar();
-    let dsl = dsl_grammar.compile(&calc::START).unwrap();
-    let lr = parso::lr::Lr::try_compile(&calc::grammar().checked(&calc::START).unwrap()).unwrap();
-    let _ = dsl;
+    let lr = calc::grammar().checked(&calc::START).unwrap().lr().unwrap();
     // `a + ` — a factor was required at the end.
     let err = lr.parse(&convert, &tokens("a + ")).unwrap_err();
     assert_eq!(err.pos, 2, "past the last token");
@@ -203,19 +191,17 @@ fn sugar_lowers_to_its_desugared_twin() {
     assert_eq!(rows_of(&lists::grammar()), rows_of(&hand));
     // The sugar stays LR(1)-clean: the construction-time ambiguity
     // stance costs these grammars nothing (promotion is the proof).
-    assert!(
-        lists::grammar().compile(&lists::START).unwrap().uses_lr(),
-        "the sugar grammar must stay LR(1)-promotable"
-    );
-    // And it parses what the sugar promises.
     let lists_grammar = lists::grammar();
-    let parser = lists_grammar.compile(&lists::START).unwrap();
+    let lr = lists_grammar.checked(&lists::START).unwrap().lr();
+    assert!(lr.is_some(), "the sugar grammar must stay LR(1)-promotable");
+    // And it parses what the sugar promises.
+    let lr = lr.unwrap();
     let conv = |_: &char| "Id";
     let toks = |t: &str| tokens(t);
-    assert_eq!(parser.parse(conv, &toks("x")).len(), 1);
-    assert_eq!(parser.parse(conv, &toks("; x")).len(), 1);
-    assert_eq!(parser.parse(conv, &toks("x ; y ; z")).len(), 1);
-    assert!(parser.parse(conv, &toks("x ;")).is_empty(), "no trailing separator");
+    assert!(lr.parse(&conv, &toks("x")).is_ok());
+    assert!(lr.parse(&conv, &toks("; x")).is_ok());
+    assert!(lr.parse(&conv, &toks("x ; y ; z")).is_ok());
+    assert!(lr.parse(&conv, &toks("x ;")).is_err(), "no trailing separator");
 }
 
 parso::grammar! {
@@ -256,11 +242,10 @@ fn postfix_and_separated_lists_lower_to_their_twin() {
     .unwrap();
     assert_eq!(rows_of(&separated::grammar()), rows_of(&hand));
     let grammar = separated::grammar();
-    let parser = grammar.compile(&separated::START).unwrap();
-    assert!(parser.uses_lr(), "the lists must stay LR(1)-promotable");
-    let reads = |t: &str| parser.parse(convert, &tokens(t)).len();
+    let lr = grammar.checked(&separated::START).unwrap().lr().expect("the lists must stay LR(1)-promotable");
+    let reads = |t: &str| lr.parse(&convert, &tokens(t)).is_ok();
     for ok in ["()", "(a)", "(a + b + c)", "(a) x y", "(a) 1", "() x 1", "((1))", "((1 * 2 * 3) + a)"] {
-        assert_eq!(reads(ok), 1, "{ok}");
+        assert!(reads(ok), "{ok}");
     }
     for (bad, why) in [
         ("(a +)", "a separator and then nothing"),
@@ -272,7 +257,7 @@ fn postfix_and_separated_lists_lower_to_their_twin() {
         ("() 1 x", "the optional comes last"),
         ("() 1 2", "an optional is one at most"),
     ] {
-        assert_eq!(reads(bad), 0, "{bad}: {why}");
+        assert!(!reads(bad), "{bad}: {why}");
     }
 }
 
@@ -328,7 +313,7 @@ fn groups_become_fresh_nonterminals() {
     assert_eq!(rows_of(&grouped::grammar()), rows_of(&hand));
     // Same stance pin as `lists`: promotion proves unambiguity.
     assert!(
-        grouped::grammar().compile(&grouped::START).unwrap().uses_lr(),
+        grouped::grammar().checked(&grouped::START).unwrap().lr().is_some(),
         "the group grammar must stay LR(1)-promotable"
     );
 }

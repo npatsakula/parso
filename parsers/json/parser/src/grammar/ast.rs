@@ -74,8 +74,8 @@ impl JsonGrammar {
     /// Validates the grammar, proves the bridge and compiles the tables.
     pub fn new() -> Result<JsonGrammar, Error> {
         let grammar = json_grammar::grammar();
-        grammar
-            .validate(&json_grammar::START)
+        let checked = grammar
+            .checked(&json_grammar::START)
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
         // The closure proof (C1): the DSL's declared mapping vs the
         // runtime lexer's rules and the grammar's vocabulary —
@@ -88,7 +88,7 @@ impl JsonGrammar {
             &json_grammar::TERMINAL_KINDS,
         )
         .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
-        let lr = grammar.checked(&json_grammar::START).ok().and_then(|checked| parso_core::lr::Lr::try_compile(&checked));
+        let lr = checked.lr();
         Ok(JsonGrammar { grammar, lr, bridge })
     }
 

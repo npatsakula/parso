@@ -5,20 +5,21 @@
 //! `handle [PASSES]`: for JSON, TOML and Nix, the least of PASSES
 //! (default 5) of each stage: the description read from its text, the
 //! lexer lowered and held to its checks, its automata over bytes, the
-//! grammar lowered and built, its certificate, its tables; then the
-//! whole of `Handle`'s construction, which is all of them. Then MB/s of
-//! the handle's `lex` and of the emitted scanner, and of its `parse`
-//! and of the emitted parser, on the corpora that are there: JSON's
-//! grammar emits no tree, so its emitted column is the scanner and the
-//! reductions; Nix's is the tree in its types. Under `LAB_INS=1` the
-//! building stages are millions of instructions retired, not ms.
+//! grammar lowered, its proof — one call: built and checked, the LR(1)
+//! construction run once, the certificate — and its tables taken from
+//! that; then the whole of `Handle`'s construction, which is all of
+//! them. Then MB/s of the handle's `lex` and of the emitted scanner,
+//! and of its `parse` and of the emitted parser, on the corpora that
+//! are there: JSON's grammar emits no tree, so its emitted column is
+//! the scanner and the reductions; Nix's is the tree in its types.
+//! Under `LAB_INS=1` the building stages are millions of instructions
+//! retired, not ms.
 
 use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
-use parso_core::lr::Lr;
-use parso_dsl::grammar::{Grammar, NEXT_TIER};
+use parso_dsl::grammar::{By, Grammar, NEXT_TIER};
 use parso_dsl::handle::Handle;
 use parso_dsl::parser::{Tokens, split};
 use parso_dsl::lexer::Built;
@@ -44,8 +45,6 @@ fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar),
     let (lexer, grammar) = read();
     let lowered = lexer.lower().unwrap();
     let grammar_lowered = grammar.lower().unwrap();
-    let built = grammar_lowered.built().unwrap();
-    let start = grammar_lowered.start.as_str();
     let row = [
         least(passes, || drop(black_box(read()))),
         least(passes, || { black_box(lexer.lower().unwrap().build().is_ok()); }),
@@ -58,11 +57,13 @@ fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar),
             }),
         },
         least(passes, || {
-            black_box(grammar.lower().unwrap().built().is_ok());
+            black_box(grammar.lower().is_ok());
         }),
-        least(passes, || drop(black_box(built.certify(&start)))),
         least(passes, || {
-            let lr = Lr::try_compile(&built.checked(&start).unwrap()).unwrap().without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+            drop(black_box(grammar_lowered.prove(&[], By::Forest)));
+        }),
+        least(passes, || {
+            let lr = grammar_lowered.prove(&[], By::Tables("")).ok().and_then(|proven| proven.tables()).unwrap().without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
             black_box(lr.plan().states());
         }),
         least(passes, || {
@@ -107,7 +108,7 @@ fn rate(passes: usize, docs: &[String], run: &dyn Fn(&str) -> usize) -> f64 {
 fn main() {
     let passes = std::env::args().nth(1).and_then(|passes| passes.parse().ok()).unwrap_or(5);
     let unit = if std::env::var_os("LAB_INS").is_some() { "M ins" } else { "ms" };
-    println!("building, {unit:<5} read  checks automata  grammar  certify   tables    handle");
+    println!("building, {unit:<5} read  checks automata  grammar  prove     tables    handle");
     {
         use parso_json::grammar::{json_grammar, jsontoken};
         let read = || (text::lexer(jsontoken::DSL).unwrap(), text::grammar(json_grammar::DSL).unwrap());
