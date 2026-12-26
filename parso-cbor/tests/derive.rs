@@ -5,11 +5,8 @@
 use parso_cbor::{read, read_canonical, write, write_canonical, Cbor, Read, ReadCbor, WriteCbor};
 use serde::{Deserialize, Serialize};
 
-fn theirs_written<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut out = Vec::new();
-    ciborium::into_writer(value, &mut out).expect("writes");
-    out
-}
+mod common;
+use common::*;
 
 #[derive(Debug, Clone, PartialEq, ReadCbor, WriteCbor, Serialize, Deserialize)]
 struct Point {
