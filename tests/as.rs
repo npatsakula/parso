@@ -9,6 +9,8 @@
 //! span the example's placed error showed, the composed adapter's error
 //! the message and span the example's did.
 
+#![cfg(feature = "macros")]
+
 // The adapter the rows read through, the plan's prototype `D/p-l1`: a
 // third-party-style stamp parsed by a `parser!` grammar, its adapter
 // naming `parso::format` alone — no format crate, no offsets.

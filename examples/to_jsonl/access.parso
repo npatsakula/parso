@@ -1,0 +1,21 @@
+access {
+    ws     = [' ' '\t'];
+    Ip     = ['0'..='9']+ '.' ['0'..='9']+ '.' ['0'..='9']+ '.' ['0'..='9']+;
+    Path   = '/' ['a'..='z' 'A'..='Z' '0'..='9' '/' '_' '-' '.']*;
+    Float  = ['0'..='9']+ '.' ['0'..='9']+;
+    Int    = ['0'..='9']+;
+    Bool   = "true" | "false";
+    Method = ['A'..='Z']+;
+
+    label Ip     = "an IPv4 address";
+    label Method = "an HTTP method";
+    label Path   = "a request path";
+    label Int    = "an integer";
+    label Float  = "a number";
+    label Bool   = "a boolean";
+
+    start record;
+    rule record {
+        Ip Method Path Int Int Float Bool
+    }
+}

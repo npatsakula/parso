@@ -60,30 +60,29 @@ default = []
 # diagnostic with those crates; `parso::diagnostic::render` needs neither.
 ariadne = ["parso-core/ariadne"]
 miette = ["parso-core/miette"]
-# The format facades live in their own crates; this re-exports
-# `parso_json` as `parso::json` (the macros are how its scanners are
-# generated).
-json = ["dep:parso-json", "macros"]
+# The format facades live in their own crates; each feature re-exports
+# its format crate (including its derives) without pulling in `macros`.
+json = ["dep:parso-json"]
 # `parso_msgpack` as `parso::msgpack`.
-msgpack = ["dep:parso-msgpack", "macros"]
+msgpack = ["dep:parso-msgpack"]
 # `parso_cbor` as `parso::cbor`.
-cbor = ["dep:parso-cbor", "macros"]
+cbor = ["dep:parso-cbor"]
 # `parso_nix` as `parso::nix`.
-nix = ["dep:parso-nix", "macros"]
+nix = ["dep:parso-nix"]
 # `parso_http` as `parso::http`.
-http = ["dep:parso-http", "macros"]
+http = ["dep:parso-http"]
 # `parso_toml` as `parso::toml`.
-toml = ["dep:parso-toml", "macros"]
+toml = ["dep:parso-toml"]
 # `parso_bson` as `parso::bson`.
-bson = ["dep:parso-bson", "macros"]
+bson = ["dep:parso-bson"]
 # MongoDB's Extended JSON on `parso::bson::Value`.
 bson-extjson = ["bson", "parso-bson/extjson"]
 # `parso_der` as `parso::der`.
-der = ["dep:parso-der", "macros"]
+der = ["dep:parso-der"]
 # `parso_protobuf` as `parso::protobuf`.
-protobuf = ["dep:parso-protobuf", "macros"]
+protobuf = ["dep:parso-protobuf"]
 # `parso_xml` as `parso::xml`.
-xml = ["dep:parso-xml", "macros"]
+xml = ["dep:parso-xml"]
 macros = ["dep:parso-macros", "dep:parso-record-derive"]
 # `parso::stream::Buffered::next_async`, the stream of values over a
 # tokio `AsyncRead`: off by default, tokio's version pinned.
@@ -127,6 +126,11 @@ required-features = ["macros"]
 name = "logs"
 required-features = ["macros"]
 
+[[example]]
+name = "to_jsonl"
+required-features = ["jit", "json"]
+test = true
+
 [[bench]]
 name = "dsl"
 harness = false
@@ -134,6 +138,30 @@ required-features = ["macros"]
 
 [profile.release]
 debug = 1
+
+# Fast test profile: compiles far faster than `--release` (especially large
+# macro expansions like `parso-nix`) while running heavy test suites 15-25x
+# faster than debug and avoiding debug stack overflows.
+# Usage: `cargo test --profile test-fast ...`
+[profile.test-fast]
+inherits = "test"
+opt-level = 1
+debug = "line-tables-only"
+
+# Optimize heavy JIT/property-test dependencies even in normal `cargo test`
+# without slowing down workspace crate compilation or losing debug info.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.cranelift-jit]
+opt-level = 2
+[profile.dev.package.cranelift-module]
+opt-level = 2
+[profile.dev.package.regalloc2]
+opt-level = 2
+[profile.dev.package.proptest]
+opt-level = 2
 
 [lints.rust]
 # `--cfg gperf` builds the benches' profiler hook (benches/support/gperf.rs).

@@ -1,0 +1,11 @@
+{
+  "fields": [
+    { "name": "client", "token": "Ip" },
+    { "name": "method", "token": "Method" },
+    { "name": "path", "token": "Path" },
+    { "name": "status", "token": "Int", "occurrence": 0, "type": "integer" },
+    { "name": "bytes", "token": "Int", "occurrence": 1, "type": "integer" },
+    { "name": "latency_ms", "token": "Float", "type": "number" },
+    { "name": "cached", "token": "Bool", "type": "boolean" }
+  ]
+}
