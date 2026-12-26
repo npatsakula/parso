@@ -97,11 +97,17 @@ not have it.)
 4. **`#[derive(ReadXml)]`** — only after the hand-written traits have
    proven their shape: expression-valued attributes, `as =` adapters,
    the deser precedent for both.
-5. **The deser oracle**: where semantics intersect, run deser's XML
-   suite against ours and record divergences as decisions (namespace
-   matching first among them — deser matches by namespace, quick-xml
-   ignores namespaces, our v1 matches local names; the note records
-   the revisit, not the choice).
+5. **External fixtures, not external oracles**: deser's XML test
+   documents (Apache-2.0/MIT) join the trap corpus as *inputs* —
+   real-world weird documents for the trap suite, verdicts ours. An
+   output comparison against deser would be meaningless: two partial
+   implementations of XML with different subsets and different
+   opinions diverge by design, and every divergence would mean only
+   that. Oracles must share the specification; ours are the six
+   checks, the print∘lex round-trip, and the differentials between
+   our own tiers. (Namespace matching remains a recorded decision to
+   revisit: deser matches by namespace, quick-xml ignores them, our
+   v1 matches local names.)
 
 ## Non-goals (recorded, not forever)
 
