@@ -175,10 +175,7 @@ impl Write<Der> for OctetString<'_> {
 
 impl Write<Der> for BitString<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        let mut body = Vec::with_capacity(1 + self.bytes.len());
-        body.push(self.unused);
-        body.extend_from_slice(&self.bytes);
-        out.primitive(Tag::BIT_STRING, &body)
+        out.primitive_prefixed(Tag::BIT_STRING, self.unused, &self.bytes)
     }
 }
 
@@ -491,6 +488,7 @@ impl<'i, T: At<'i>> At<'i> for WithRaw<'i, T> {
 /// Any value as a tree: a primitive one its tag and bytes, a
 /// constructed one its tag and the values in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(u64)]
 pub enum Value<'i> {
     Primitive(Tag, Cow<'i, [u8]>),
     Constructed(Tag, Vec<Value<'i>>),

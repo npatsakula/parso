@@ -97,6 +97,7 @@ pub type Document<'i> = Vec<(Cow<'i, str>, Value<'i>)>;
 
 /// Any value. Text and bytes are borrowed from the input.
 #[derive(Clone, Debug, PartialEq)]
+#[repr(u64)]
 pub enum Value<'i> {
     Double(f64),
     String(Cow<'i, str>),
@@ -199,7 +200,7 @@ impl<'i> Read<'i, Bson> for Value<'i> {
         if cur.at_top_document_unfiltered() {
             use crate::grammar::bson::semantics;
             use parso_core::read::Lookahead as _;
-            return match semantics::parse_one(cur.lexer_mut(), &mut DocBuilder) {
+            return match semantics::parse_one(cur.lexer_mut(), &mut DocBuilder { in_array: false }) {
                 Ok(doc) => Ok(Value::Document(doc)),
                 Err(semantics::Error::Semantic(e)) => Err(e),
                 Err(semantics::Error::Syntax(e)) => {
@@ -220,7 +221,44 @@ impl<'i> Read<'i, Bson> for Value<'i> {
     }
 }
 
-struct DocBuilder;
+struct DocBuilder {
+    in_array: bool,
+}
+
+impl DocBuilder {
+    #[inline(always)]
+    fn key<'i>(&self, name: &'i [u8], at: usize) -> Result<Cow<'i, str>, Error> {
+        if self.in_array {
+            Ok(Cow::Borrowed(""))
+        } else {
+            bson_utf8(name, at).map(Cow::Borrowed)
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn bad_utf8(at: usize) -> Error {
+    Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_counted_str(at: usize) -> Error {
+    Error::syntax(at, "a zero byte after a string, which its length counts", "another byte")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_pointer(at: usize) -> Error {
+    Error::syntax(at, "the pointer as its lengths say", "one that is not")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_scoped(at: usize, what: &'static str) -> Error {
+    Error::syntax(at, what, "one that is not")
+}
 
 #[inline(always)]
 fn bson_name_and_body(bytes: &[u8]) -> (&[u8], &[u8]) {
@@ -231,158 +269,176 @@ fn bson_name_and_body(bytes: &[u8]) -> (&[u8], &[u8]) {
 
 #[inline(always)]
 fn bson_utf8(bytes: &[u8], at: usize) -> Result<&str, Error> {
-    std::str::from_utf8(bytes).map_err(|e| Error::syntax(at + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"))
+    std::str::from_utf8(bytes).map_err(|e| bad_utf8(at + e.valid_up_to()))
 }
 
 #[inline(always)]
-fn bson_counted_str(bytes: &[u8], start: usize) -> Result<&str, Error> {
+fn bson_counted_str(bytes: &[u8], start: usize) -> Result<(&[u8], &str), Error> {
     let (name, rest) = bson_name_and_body(bytes);
     let body = &rest[4..];
-    let text = grammar::string(body).ok_or_else(|| Error::syntax(start, "a zero byte after a string, which its length counts", "another byte"))?;
-    bson_utf8(text, start + 1 + name.len() + 1 + 4)
-}
-
-#[inline(always)]
-fn bson_to_doc<'i>(elems: Vec<(&'i [u8], usize, Value<'i>)>) -> Result<Document<'i>, Error> {
-    let mut out = Vec::with_capacity(elems.len());
-    for (name, name_at, val) in elems {
-        let key = std::str::from_utf8(name).map_err(|e| Error::syntax(name_at + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"))?;
-        out.push((Cow::Borrowed(key), val));
-    }
-    Ok(out)
+    let text = grammar::string(body).ok_or_else(|| bad_counted_str(start))?;
+    let s = bson_utf8(text, start + 1 + name.len() + 1 + 4)?;
+    Ok((name, s))
 }
 
 impl<'i> crate::grammar::bson::semantics::Semantics<'i> for DocBuilder {
     type Error = Error;
     type Document = Document<'i>;
-    type Element = (&'i [u8], usize, Value<'i>);
+    type Element = (Cow<'i, str>, Value<'i>);
+    type EnterSub = (Cow<'i, str>, bool);
+    type EnterArray = (Cow<'i, str>, bool);
 
     #[inline(always)]
-    fn document_document(&mut self, _: parso_core::span::Span, _doc: &'i [u8], elems: Vec<(&'i [u8], usize, Value<'i>)>) -> Result<Document<'i>, Error> {
-        bson_to_doc(elems)
+    fn document_document(&mut self, _: parso_core::span::Span, _doc: &'i [u8], elems: Vec<(Cow<'i, str>, Value<'i>)>) -> Result<Document<'i>, Error> {
+        Ok(elems)
     }
 
     #[inline(always)]
-    fn element_double(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Double(f64::from_le_bytes(fixed(b)))))
+    fn enter_sub(&mut self, span: parso_core::span::Span, hdr: &'i [u8]) -> Result<(Cow<'i, str>, bool), Error> {
+        let key = self.key(grammar::name(hdr), span.start as usize + 1)?;
+        let prev = self.in_array;
+        self.in_array = false;
+        Ok((key, prev))
     }
 
     #[inline(always)]
-    fn element_string(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        let s = bson_counted_str(b, span.start as usize)?;
-        Ok((grammar::name(b), span.start as usize + 1, Value::String(Cow::Borrowed(s))))
+    fn enter_array(&mut self, span: parso_core::span::Span, hdr: &'i [u8]) -> Result<(Cow<'i, str>, bool), Error> {
+        let key = self.key(grammar::name(hdr), span.start as usize + 1)?;
+        let prev = self.in_array;
+        self.in_array = true;
+        Ok((key, prev))
     }
 
     #[inline(always)]
-    fn element_sub(&mut self, span: parso_core::span::Span, hdr: &'i [u8], elems: Vec<(&'i [u8], usize, Value<'i>)>) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(hdr), span.start as usize + 1, Value::Document(bson_to_doc(elems)?)))
+    fn element_double(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Double(f64::from_le_bytes(fixed(b)))))
     }
 
     #[inline(always)]
-    fn element_array(&mut self, span: parso_core::span::Span, hdr: &'i [u8], elems: Vec<(&'i [u8], usize, Value<'i>)>) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        let vals = elems.into_iter().map(|(_, _, v)| v).collect();
-        Ok((grammar::name(hdr), span.start as usize + 1, Value::Array(vals)))
+    fn element_string(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        let (name, s) = bson_counted_str(b, span.start as usize)?;
+        Ok((self.key(name, span.start as usize + 1)?, Value::String(Cow::Borrowed(s))))
     }
 
     #[inline(always)]
-    fn element_binary(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
+    fn element_sub(&mut self, _: parso_core::span::Span, (key, prev): (Cow<'i, str>, bool), elems: Vec<(Cow<'i, str>, Value<'i>)>) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        self.in_array = prev;
+        Ok((key, Value::Document(elems)))
+    }
+
+    #[inline(always)]
+    fn element_array(&mut self, _: parso_core::span::Span, (key, prev): (Cow<'i, str>, bool), elems: Vec<(Cow<'i, str>, Value<'i>)>) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        self.in_array = prev;
+        let vals = elems.into_iter().map(|(_, v)| v).collect();
+        Ok((key, Value::Array(vals)))
+    }
+
+    #[inline(always)]
+    fn element_binary(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
         let (name, rest) = bson_name_and_body(b);
         let (subtype, bytes) = grammar::binary(&rest[4..]);
-        Ok((name, span.start as usize + 1, Value::Binary(Binary { subtype, bytes: Cow::Borrowed(bytes) })))
+        Ok((self.key(name, span.start as usize + 1)?, Value::Binary(Binary { subtype, bytes: Cow::Borrowed(bytes) })))
     }
 
     #[inline(always)]
-    fn element_undefined(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Undefined))
+    fn element_undefined(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Undefined))
     }
 
     #[inline(always)]
-    fn element_oid(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::ObjectId(ObjectId(fixed(b)))))
+    fn element_oid(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::ObjectId(ObjectId(fixed(b)))))
     }
 
     #[inline(always)]
-    fn element_bool(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Boolean(fixed::<1>(b) == [1])))
+    fn element_bool(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Boolean(fixed::<1>(b) == [1])))
     }
 
     #[inline(always)]
-    fn element_date(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::DateTime(DateTime(i64::from_le_bytes(fixed(b))))))
+    fn element_date(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::DateTime(DateTime(i64::from_le_bytes(fixed(b))))))
     }
 
     #[inline(always)]
-    fn element_null(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Null))
+    fn element_null(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Null))
     }
 
     #[inline(always)]
-    fn element_regex(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        let name = grammar::name(b);
-        let (pattern, options) = grammar::regex(b);
-        let at = span.start as usize;
-        Ok((name, at + 1, Value::Regex(Regex { pattern: Cow::Borrowed(bson_utf8(pattern, at)?), options: Cow::Borrowed(bson_utf8(options, at)?) })))
-    }
-
-    #[inline(always)]
-    fn element_pointer(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
+    fn element_regex(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
         let (name, rest) = bson_name_and_body(b);
         let at = span.start as usize;
-        let (ns, id) = grammar::pointer(&rest[4..]).ok_or_else(|| Error::syntax(at, "the pointer as its lengths say", "one that is not"))?;
-        Ok((name, at + 1, Value::DbPointer(Cow::Borrowed(bson_utf8(ns, at)?), ObjectId(id))))
+        let plen = rest.iter().position(|&c| c == 0).expect("pattern ends in NUL by lexer");
+        let pattern = &rest[..plen];
+        let after_p = &rest[plen + 1..];
+        let olen = after_p.iter().position(|&c| c == 0).expect("options end in NUL by lexer");
+        let options = &after_p[..olen];
+        let pattern = Cow::Borrowed(bson_utf8(pattern, at)?);
+        let options = Cow::Borrowed(bson_utf8(options, at)?);
+        Ok((self.key(name, at + 1)?, Value::Regex(Regex { pattern, options })))
     }
 
     #[inline(always)]
-    fn element_code(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        let s = bson_counted_str(b, span.start as usize)?;
-        Ok((grammar::name(b), span.start as usize + 1, Value::JavaScript(Cow::Borrowed(s))))
-    }
-
-    #[inline(always)]
-    fn element_symbol(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        let s = bson_counted_str(b, span.start as usize)?;
-        Ok((grammar::name(b), span.start as usize + 1, Value::Symbol(Cow::Borrowed(s))))
-    }
-
-    #[inline(always)]
-    fn element_scoped(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
+    fn element_pointer(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
         let (name, rest) = bson_name_and_body(b);
         let at = span.start as usize;
-        let (code, scope) = grammar::scoped(&rest[4..]).ok_or_else(|| Error::syntax(at, "the code with a scope as its lengths say", "one that is not"))?;
+        let (ns, id) = grammar::pointer(&rest[4..]).ok_or_else(|| bad_pointer(at))?;
+        let ns = Cow::Borrowed(bson_utf8(ns, at)?);
+        Ok((self.key(name, at + 1)?, Value::DbPointer(ns, ObjectId(id))))
+    }
+
+    #[inline(always)]
+    fn element_code(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        let (name, s) = bson_counted_str(b, span.start as usize)?;
+        Ok((self.key(name, span.start as usize + 1)?, Value::JavaScript(Cow::Borrowed(s))))
+    }
+
+    #[inline(always)]
+    fn element_symbol(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        let (name, s) = bson_counted_str(b, span.start as usize)?;
+        Ok((self.key(name, span.start as usize + 1)?, Value::Symbol(Cow::Borrowed(s))))
+    }
+
+    #[inline(always)]
+    fn element_scoped(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        let (name, rest) = bson_name_and_body(b);
+        let at = span.start as usize;
+        let (code, scope) = grammar::scoped(&rest[4..]).ok_or_else(|| bad_scoped(at, "the code with a scope as its lengths say"))?;
         let js = JavaScriptWithScope::new(Cow::Borrowed(bson_utf8(code, at)?), Cow::Borrowed(scope))
-            .map_err(|_| Error::syntax(at, "the scope of the code as its lengths say", "one that is not"))?;
-        Ok((name, at + 1, Value::JavaScriptWithScope(js)))
+            .map_err(|_| bad_scoped(at, "the scope of the code as its lengths say"))?;
+        Ok((self.key(name, at + 1)?, Value::JavaScriptWithScope(js)))
     }
 
     #[inline(always)]
-    fn element_int32(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Int32(i32::from_le_bytes(fixed(b)))))
+    fn element_int32(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Int32(i32::from_le_bytes(fixed(b)))))
     }
 
     #[inline(always)]
-    fn element_stamp(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
+    fn element_stamp(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
         let both = u64::from_le_bytes(fixed(b));
-        Ok((grammar::name(b), span.start as usize + 1, Value::Timestamp(Timestamp { time: (both >> 32) as u32, increment: both as u32 })))
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Timestamp(Timestamp { time: (both >> 32) as u32, increment: both as u32 })))
     }
 
     #[inline(always)]
-    fn element_int64(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Int64(i64::from_le_bytes(fixed(b)))))
+    fn element_int64(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Int64(i64::from_le_bytes(fixed(b)))))
     }
 
     #[inline(always)]
-    fn element_decimal(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::Decimal128(Decimal128(fixed(b)))))
+    fn element_decimal(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::Decimal128(Decimal128(fixed(b)))))
     }
 
     #[inline(always)]
-    fn element_max_key(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::MaxKey))
+    fn element_max_key(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::MaxKey))
     }
 
     #[inline(always)]
-    fn element_min_key(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(&'i [u8], usize, Value<'i>), Error> {
-        Ok((grammar::name(b), span.start as usize + 1, Value::MinKey))
+    fn element_min_key(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<(Cow<'i, str>, Value<'i>), Error> {
+        Ok((self.key(grammar::name(b), span.start as usize + 1)?, Value::MinKey))
     }
 }
 

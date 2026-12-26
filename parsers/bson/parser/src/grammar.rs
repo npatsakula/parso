@@ -93,8 +93,8 @@ parso_macros::parser! {
         rule element {
             Double                = "double",
             Str                   = "string",
-            Sub element* Stop End = "sub",
-            Arr element* Stop End = "array",
+            Sub @enter_sub element* Stop End = "sub",
+            Arr @enter_array element* Stop End = "array",
             Bin                   = "binary",
             Undefined             = "undefined",
             Oid                   = "oid",

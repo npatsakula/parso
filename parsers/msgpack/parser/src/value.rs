@@ -12,6 +12,7 @@ use std::borrow::Cow;
 /// Any MessagePack value. Strings, bytes and extension data borrow
 /// from the input.
 #[derive(Clone, Debug, PartialEq)]
+#[repr(u64)]
 pub enum Value<'i> {
     Nil,
     Bool(bool),
@@ -104,6 +105,18 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn bad_len() -> ! {
+    unreachable!("length checked by lexer")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_utf8(at: usize) -> Error {
+    Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8")
+}
+
 struct ValueBuilder;
 
 impl<'i> crate::grammar::msgpack::semantics::Semantics<'i> for ValueBuilder {
@@ -128,62 +141,74 @@ impl<'i> crate::grammar::msgpack::semantics::Semantics<'i> for ValueBuilder {
 
     #[inline(always)]
     fn value_pos_fix(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::Unsigned(u64::from(b[0])))))
+        let &[b0] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(b0)))))
     }
 
     #[inline(always)]
     fn value_neg_fix(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::Negative(i64::from(b[0] as i8)))))
+        let &[b0] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::Negative(i64::from(b0 as i8)))))
     }
 
     #[inline(always)]
     fn value_u8(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::Unsigned(u64::from(b[1])))))
+        let &[_, b1] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(b1)))))
     }
 
     #[inline(always)]
     fn value_u16(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::Unsigned(u64::from(u16::from_be_bytes([b[1], b[2]]))))))
+        let &[_, b1, b2] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(u16::from_be_bytes([b1, b2]))))))
     }
 
     #[inline(always)]
     fn value_u32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::Unsigned(u64::from(u32::from_be_bytes([b[1], b[2], b[3], b[4]]))))))
+        let &[_, b1, b2, b3, b4] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(u32::from_be_bytes([b1, b2, b3, b4]))))))
     }
 
     #[inline(always)]
     fn value_u64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::Unsigned(u64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))))
+        let &[_, b1, b2, b3, b4, b5, b6, b7, b8] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from_be_bytes([b1, b2, b3, b4, b5, b6, b7, b8])))))
     }
 
     #[inline(always)]
     fn value_i8(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::signed(i64::from(b[1] as i8)))))
+        let &[_, b1] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::signed(i64::from(b1 as i8)))))
     }
 
     #[inline(always)]
     fn value_i16(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::signed(i64::from(i16::from_be_bytes([b[1], b[2]]))))))
+        let &[_, b1, b2] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::signed(i64::from(i16::from_be_bytes([b1, b2]))))))
     }
 
     #[inline(always)]
     fn value_i32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::signed(i64::from(i32::from_be_bytes([b[1], b[2], b[3], b[4]]))))))
+        let &[_, b1, b2, b3, b4] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::signed(i64::from(i32::from_be_bytes([b1, b2, b3, b4]))))))
     }
 
     #[inline(always)]
     fn value_i64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Int(Integer(Int::signed(i64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))))
+        let &[_, b1, b2, b3, b4, b5, b6, b7, b8] = b else { bad_len() };
+        Ok(Value::Int(Integer(Int::signed(i64::from_be_bytes([b1, b2, b3, b4, b5, b6, b7, b8])))))
     }
 
     #[inline(always)]
     fn value_f32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::F32(f32::from_be_bytes([b[1], b[2], b[3], b[4]])))
+        let &[_, b1, b2, b3, b4] = b else { bad_len() };
+        Ok(Value::F32(f32::from_be_bytes([b1, b2, b3, b4])))
     }
 
     #[inline(always)]
     fn value_f64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::F64(f64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))
+        let &[_, b1, b2, b3, b4, b5, b6, b7, b8] = b else { bad_len() };
+        Ok(Value::F64(f64::from_be_bytes([b1, b2, b3, b4, b5, b6, b7, b8])))
     }
 
     #[inline(always)]
@@ -194,9 +219,7 @@ impl<'i> crate::grammar::msgpack::semantics::Semantics<'i> for ValueBuilder {
             0xDB => 5,
             _ => 1,
         };
-        let text = std::str::from_utf8(&b[hdr..]).map_err(|_| {
-            Error::syntax(span.start as usize + hdr, "UTF-8 text", "bytes that are not UTF-8")
-        })?;
+        let text = std::str::from_utf8(&b[hdr..]).map_err(|_| bad_utf8(span.start as usize + hdr))?;
         Ok(Value::Str(text))
     }
 
@@ -212,7 +235,8 @@ impl<'i> crate::grammar::msgpack::semantics::Semantics<'i> for ValueBuilder {
 
     #[inline(always)]
     fn value_fix_ext(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Ext(b[1] as i8, &b[2..]))
+        let &[_, ty, ref rest @ ..] = b else { bad_len() };
+        Ok(Value::Ext(ty as i8, rest))
     }
 
     #[inline(always)]

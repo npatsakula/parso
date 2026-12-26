@@ -118,13 +118,14 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn primitive(&mut self, tag: Tag) -> Result<&'i [u8], Error> {
         let want = self.implicit.take().unwrap_or(tag);
-        match self.peek_tag() {
-            Some((found, false)) if found == want => {
-                let token = self.cur.next("a value")?;
-                Ok(self.cur.lexer().body(token))
-            }
-            _ => Err(self.mismatch(want, false)),
+        if self.cur.peek_value() == Some(Prod::primitive)
+            && let Some(token) = self.cur.peek()
+            && crate::grammar::tag(self.cur.lexer().bytes(token)) == want
+        {
+            let token = self.cur.next("a value")?;
+            return Ok(self.cur.lexer().body(token));
         }
+        Err(self.mismatch(want, false))
     }
 
     /// Takes the opening of a constructed value under `tag`; the
@@ -132,10 +133,13 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin(&mut self, tag: Tag) -> Result<(), Error> {
         let want = self.implicit.take().unwrap_or(tag);
-        match self.peek_tag() {
-            Some((found, true)) if found == want => self.cur.next("a value").map(|_| ()),
-            _ => Err(self.mismatch(want, true)),
+        if self.cur.peek_value() == Some(Prod::constructed)
+            && let Some(token) = self.cur.peek()
+            && crate::grammar::tag(self.cur.lexer().bytes(token)) == want
+        {
+            return self.cur.next("a value").map(|_| ());
         }
+        Err(self.mismatch(want, true))
     }
 
     /// Whether the constructed value being read has one more in it.

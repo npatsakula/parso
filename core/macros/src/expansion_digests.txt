@@ -1,4 +1,4 @@
-parsers/bson/parser/src/grammar.rs 0 parser! 1011170 bytes f674eafa97478a33
+parsers/bson/parser/src/grammar.rs 0 parser! 1029023 bytes 20c483b1283d6189
 parsers/cbor/parser/src/grammar.rs 0 parser! 1747069 bytes 63e4683aef1d6274
 parsers/der/parser/src/grammar.rs 0 parser! 319697 bytes 98d7e4d594a47375
 parsers/http/parser/src/grammar.rs 0 parser! 147305 bytes 65a667c09734afd7

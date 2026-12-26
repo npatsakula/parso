@@ -211,6 +211,9 @@ pub mod put {
             (n, rest) = (n + 1, rest >> 7);
         }
         said[n] = rest as u8;
-        out.splice(at..at + 1, said[..=n].iter().copied());
+        let old_len = out.len();
+        out.resize(old_len + n, 0);
+        out.copy_within(at + 1..old_len, at + 1 + n);
+        out[at..at + 1 + n].copy_from_slice(&said[..=n]);
     }
 }

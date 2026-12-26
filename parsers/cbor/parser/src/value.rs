@@ -11,6 +11,7 @@ use std::borrow::Cow;
 /// Any CBOR value. Strings and bytes borrow from the input where they
 /// are whole there, and are owned where they were in chunks.
 #[derive(Clone, Debug, PartialEq)]
+#[repr(u64)]
 pub enum Value<'i> {
     Null,
     Undefined,
@@ -70,6 +71,18 @@ fn split_body(b: &[u8]) -> (usize, &[u8]) {
     (hdr, &b[hdr..])
 }
 
+#[cold]
+#[inline(never)]
+fn bad_len() -> ! {
+    unreachable!("length checked by lexer")
+}
+
+#[cold]
+#[inline(never)]
+fn bad_utf8(at: usize) -> Error {
+    Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8")
+}
+
 #[derive(Default)]
 struct ValueBuilder {
     chunk_err: Option<&'static str>,
@@ -106,9 +119,7 @@ impl<'i> crate::grammar::cbor::semantics::Semantics<'i> for ValueBuilder {
     #[inline(always)]
     fn value_text(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
         let (hdr, body) = split_body(b);
-        let text = std::str::from_utf8(body).map_err(|e| {
-            Error::syntax(span.start as usize + hdr + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")
-        })?;
+        let text = std::str::from_utf8(body).map_err(|e| bad_utf8(span.start as usize + hdr + e.valid_up_to()))?;
         Ok(Value::Text(Cow::Borrowed(text)))
     }
 
@@ -154,17 +165,20 @@ impl<'i> crate::grammar::cbor::semantics::Semantics<'i> for ValueBuilder {
 
     #[inline(always)]
     fn value_f16(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Float(crate::grammar::half(u16::from_be_bytes([b[1], b[2]]))))
+        let &[_, b1, b2] = b else { bad_len() };
+        Ok(Value::Float(crate::grammar::half(u16::from_be_bytes([b1, b2]))))
     }
 
     #[inline(always)]
     fn value_f32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Float(f64::from(f32::from_be_bytes([b[1], b[2], b[3], b[4]]))))
+        let &[_, b1, b2, b3, b4] = b else { bad_len() };
+        Ok(Value::Float(f64::from(f32::from_be_bytes([b1, b2, b3, b4]))))
     }
 
     #[inline(always)]
     fn value_f64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
-        Ok(Value::Float(f64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))
+        let &[_, b1, b2, b3, b4, b5, b6, b7, b8] = b else { bad_len() };
+        Ok(Value::Float(f64::from_be_bytes([b1, b2, b3, b4, b5, b6, b7, b8])))
     }
 
     #[cold]
@@ -182,7 +196,8 @@ impl<'i> crate::grammar::cbor::semantics::Semantics<'i> for ValueBuilder {
     #[cold]
     fn value_bytes_chunks(&mut self, _: parso_core::span::Span, _open: (), chunks: Vec<&'i [u8]>) -> Result<Value<'i>, Error> {
         self.chunk_err = None;
-        let mut joined = Vec::new();
+        let total = chunks.iter().map(|c| split_body(c).1.len()).sum();
+        let mut joined = Vec::with_capacity(total);
         for c in chunks {
             joined.extend_from_slice(split_body(c).1);
         }
@@ -192,17 +207,16 @@ impl<'i> crate::grammar::cbor::semantics::Semantics<'i> for ValueBuilder {
     #[cold]
     fn value_text_chunks(&mut self, span: parso_core::span::Span, _open: (), chunks: Vec<&'i [u8]>) -> Result<Value<'i>, Error> {
         self.chunk_err = None;
-        let mut joined = Vec::new();
+        let total = chunks.iter().map(|c| split_body(c).1.len()).sum();
+        let mut joined = String::with_capacity(total);
         let mut at = span.start as usize + 1;
         for c in chunks {
             let (hdr, body) = split_body(c);
-            std::str::from_utf8(body).map_err(|e| {
-                Error::syntax(at + hdr + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")
-            })?;
-            joined.extend_from_slice(body);
+            let s = std::str::from_utf8(body).map_err(|e| bad_utf8(at + hdr + e.valid_up_to()))?;
+            joined.push_str(s);
             at += c.len();
         }
-        Ok(Value::Text(Cow::Owned(String::from_utf8(joined).expect("each chunk was UTF-8"))))
+        Ok(Value::Text(Cow::Owned(joined)))
     }
 
     #[inline(always)]

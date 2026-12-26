@@ -153,6 +153,18 @@ impl fmt::Display for Tag {
 /// over its identifier and length header.
 #[inline]
 pub fn split_prim(token: &[u8]) -> (Tag, &[u8]) {
+    if let &[first, len_byte, ref rest @ ..] = token
+        && (first & 0x1F) != 0x1F
+        && len_byte < 0x80
+    {
+        let class = match first >> 6 {
+            0 => Class::Universal,
+            1 => Class::Application,
+            2 => Class::Context,
+            _ => Class::Private,
+        };
+        return (Tag { class, number: u32::from(first & 0x1F) }, rest);
+    }
     let first = token[0];
     let class = match first >> 6 {
         0 => Class::Universal,
@@ -263,13 +275,20 @@ pub fn signed(body: &[u8]) -> Result<i128, IntegerError> {
 /// [`signed`] reads, and a zero byte before sixteen more.
 #[inline]
 pub fn unsigned(body: &[u8]) -> Result<u128, IntegerError> {
-    match integer(body)? {
-        [0x00, rest @ ..] if rest.len() == 16 => Ok(rest.iter().fold(0, |n, &byte| n << 8 | u128::from(byte))),
-        _ => {
-            let n = signed(body)?;
-            u128::try_from(n).map_err(|_| IntegerError::Negative(n))
-        }
+    let body = integer(body)?;
+    if let [0x00, rest @ ..] = body
+        && rest.len() == 16
+    {
+        return Ok(rest.iter().fold(0u128, |n, &byte| n << 8 | u128::from(byte)));
     }
+    if body.len() > 16 {
+        return Err(IntegerError::Wide(body.len()));
+    }
+    if body[0] & 0x80 != 0 {
+        let n = body.iter().fold(-1i128, |n, &byte| n << 8 | i128::from(byte));
+        return Err(IntegerError::Negative(n));
+    }
+    Ok(body.iter().fold(0u128, |n, &byte| n << 8 | u128::from(byte)))
 }
 
 /// The bytes written: an identifier, a length, and the fewest bytes

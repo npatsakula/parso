@@ -57,6 +57,18 @@ impl Writer {
         Ok(())
     }
 
+    /// A primitive value whose body begins with a single prefix byte.
+    pub fn primitive_prefixed(&mut self, tag: Tag, prefix: u8, body: &[u8]) -> Result<(), Error> {
+        let tag = self.implicit.take().unwrap_or(tag);
+        put::identifier(&mut self.out, tag, false);
+        let len = 1usize.checked_add(body.len()).ok_or_else(|| Error::custom("a value of more than 4 GiB"))?;
+        put::length(&mut self.out, len)?;
+        self.out.reserve(len);
+        self.out.push(prefix);
+        self.out.extend_from_slice(body);
+        Ok(())
+    }
+
     /// A constructed value: its identifier, what `body` writes, and
     /// the length of that before it. One past the depth the reader
     /// reads is refused.
@@ -80,7 +92,10 @@ impl Writer {
             self.out[mark] = len as u8;
         } else {
             let (said, n) = put::length_bytes(len)?;
-            self.out.splice(mark..=mark, said[..n].iter().copied());
+            let old_len = self.out.len();
+            self.out.resize(old_len + n - 1, 0);
+            self.out.copy_within(mark + 1..old_len, mark + n);
+            self.out[mark..mark + n].copy_from_slice(&said[..n]);
         }
         Ok(())
     }
