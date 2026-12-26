@@ -1,0 +1,80 @@
+//! What the shared attributes refuse beside refuse_derive_shared.rs, each
+//! at the key that says it.
+
+use parso::cbor::ReadCbor;
+use parso::json::{ReadJson, WriteJson};
+use parso::msgpack::ReadMsgpack;
+use parso::protobuf::ReadProto;
+use parso::toml::ReadToml;
+
+// A format's own namespace is held to the same keys.
+#[derive(ReadJson)]
+struct OwnName {
+    #[json(name = 3)]
+    a: i64,
+}
+
+// `prefix` is of a `flatten`.
+#[derive(ReadJson)]
+struct Prefixed {
+    #[parso(prefix = "x_")]
+    a: i64,
+}
+
+// TOML keeps no raw bytes for `rest`.
+#[derive(ReadToml)]
+struct TomlRest<'i> {
+    #[parso(rest)]
+    a: parso::format::Rest<'i>,
+}
+
+// Two fields of one name.
+#[derive(ReadCbor)]
+struct SameName {
+    #[parso(name = "x")]
+    a: i64,
+    x: i64,
+}
+
+// An enum both untagged and tagged.
+#[derive(ReadMsgpack)]
+#[parso(untagged, tag = "t")]
+enum Both {
+    B(i64),
+}
+
+// A tagged enum's variant with no fields to write beside the tag.
+#[derive(WriteJson)]
+#[parso(tag = "t")]
+enum Tagged {
+    B(i64),
+}
+
+// The bare attributes of before are gone.
+#[derive(ReadJson)]
+struct Bare {
+    #[field = "x"]
+    a: i64,
+}
+
+// A struct written as an array has no keys to flatten.
+#[derive(ReadMsgpack)]
+#[parso(array)]
+struct Array {
+    #[parso(flatten)]
+    b: Inner,
+}
+#[derive(ReadMsgpack)]
+struct Inner {
+    c: i64,
+}
+
+// Protobuf: numbered all or none.
+#[derive(ReadProto)]
+struct Numbered {
+    #[proto(key = 1)]
+    a: u32,
+    b: u32,
+}
+
+fn main() {}

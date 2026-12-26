@@ -224,8 +224,9 @@ mod derive_tests {
     }
 }
 
-/// What the derives refuse, each a compile error at the attribute that
-/// says it (`tests/matrix.rs` holds what they take).
+/// What the derives take through the facade (`tests/matrix.rs` holds the
+/// rest); what they refuse is pinned, message and place, by
+/// parso-refusals' examples, but for what `cargo check` cannot see.
 ///
 /// What the shared attributes say compiles in every map format:
 ///
@@ -266,200 +267,9 @@ mod derive_tests {
 /// assert_eq!(parso::msgpack::read::<Point>(&[0xD5, 7, 1, 2]).unwrap(), p);
 /// ```
 ///
-/// In another format's own namespace it is refused, nothing there
-/// reading it:
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// #[json(ext = 7)]
-/// struct Point(Vec<u8>);
-/// ```
-///
-/// TOML has no null, so a `None` cannot be kept:
-///
-/// ```compile_fail
-/// #[derive(parso::toml::WriteToml)]
-/// struct A { #[parso(keep_none)] a: Option<i64> }
-/// ```
-///
-/// A key no derive reads, with the one meant offered:
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// struct A { #[parso(nmae = "x")] a: i64 }
-/// ```
-///
-/// A format's own namespace is held to the same keys:
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// struct A { #[json(name = 3)] a: i64 }
-/// ```
-///
-/// `prefix` is of a `flatten`:
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// struct A { #[parso(prefix = "x_")] a: i64 }
-/// ```
-///
-/// TOML keeps no raw bytes for `rest`:
-///
-/// ```compile_fail
-/// #[derive(parso::toml::ReadToml)]
-/// struct A<'i> { #[parso(rest)] a: parso::format::Rest<'i> }
-/// ```
-///
-/// Two fields of one name:
-///
-/// ```compile_fail
-/// #[derive(parso::cbor::ReadCbor)]
-/// struct A { #[parso(name = "x")] a: i64, x: i64 }
-/// ```
-///
-/// An enum both untagged and tagged:
-///
-/// ```compile_fail
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// #[parso(untagged, tag = "t")]
-/// enum A { B(i64) }
-/// ```
-///
-/// A tagged enum's variant with no fields to write beside the tag:
-///
-/// ```compile_fail
-/// #[derive(parso::json::WriteJson)]
-/// #[parso(tag = "t")]
-/// enum A { B(i64) }
-/// ```
-///
-/// The bare attributes of before are gone:
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// struct A { #[field = "x"] a: i64 }
-/// ```
-///
-/// A key in the wrong place, said where it goes (`ext` is a newtype's):
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// struct A { #[parso(ext = 7)] a: Vec<u8> }
-/// ```
-///
-/// `transparent` is of a struct of one field:
-///
-/// ```compile_fail
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// #[parso(transparent)]
-/// struct A { a: i64, b: i64 }
-/// ```
-///
-/// Read `from` one type or `try_from` one:
-///
-/// ```compile_fail
-/// #[derive(parso::json::ReadJson)]
-/// #[parso(from = i64, try_from = u64)]
-/// struct A(i64);
-/// ```
-///
-/// Two variants read for an unknown name:
-///
-/// ```compile_fail
-/// #[derive(parso::cbor::ReadCbor)]
-/// enum A { #[parso(other)] B, #[parso(other)] C }
-/// ```
-///
-/// A struct written as an array has no keys to flatten:
-///
-/// ```compile_fail
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// #[parso(array)]
-/// struct A { #[parso(flatten)] b: B }
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// struct B { c: i64 }
-/// ```
-///
-/// MessagePack's extension type is a number of one byte, -128 to 127:
-///
-/// ```compile_fail
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// #[msgpack(ext = 200)]
-/// struct A(Vec<u8>);
-/// ```
-///
-/// An extension's newtype is its data and nothing else, so `ext` is
-/// said alone:
-///
-/// ```compile_fail
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// #[parso(ext = 7, deny_unknown)]
-/// struct A(Vec<u8>);
-/// ```
-///
-/// And it is said of a struct of one unnamed field:
-///
-/// ```compile_fail
-/// #[derive(parso::msgpack::ReadMsgpack)]
-/// #[msgpack(ext = 7)]
-/// struct A { data: Vec<u8> }
-/// ```
-///
-/// DER: an `Option` is OPTIONAL, which a DEFAULT is not:
-///
-/// ```compile_fail
-/// #[derive(parso::der::ReadDer)]
-/// struct A { #[der(default)] a: Option<u32> }
-/// ```
-///
-/// One identifier chooses one variant:
-///
-/// ```compile_fail
-/// #[derive(parso::der::ReadDer)]
-/// enum A {
-///     #[der(oid = "1.2.3")]
-///     B,
-///     #[der(oid = "1.2.3")]
-///     C,
-/// }
-/// ```
-///
-/// A variant chosen by its identifier takes no tag:
-///
-/// ```compile_fail
-/// #[derive(parso::der::ReadDer)]
-/// enum A {
-///     #[der(oid = "1.2.3", explicit = 0)]
-///     B,
-/// }
-/// ```
-///
-/// An identifier is numbers, the first two in their ranges:
-///
-/// ```compile_fail
-/// #[derive(parso::der::ReadDer)]
-/// enum A {
-///     #[der(oid = "1.x.3")]
-///     B,
-/// }
-/// ```
-///
-/// ```compile_fail
-/// const BAD: parso::der::Oid<'static> = parso::der::oid!("3.1");
-/// ```
-///
-/// IMPLICIT replaces a tag a CHOICE does not have:
-///
-/// ```compile_fail
-/// #[derive(parso::der::ReadDer)]
-/// enum Name { A(u32), B(bool) }
-/// #[derive(parso::der::ReadDer)]
-/// struct S { #[der(implicit = 0)] name: Name }
-/// ```
-///
 /// A struct of type parameters is held to its flattened keys where it
 /// is built with them said, the checks being of its read, which
-/// `cargo check` does not build (the refusal pins hold the others):
+/// `cargo check`, and so the refusal pins, does not build:
 ///
 /// ```compile_fail
 /// #[derive(parso::json::ReadJson)]
@@ -477,12 +287,5 @@ mod derive_tests {
 /// #[derive(parso::protobuf::ReadProto)]
 /// struct M<T> where T: Default + for<'a> parso::protobuf::ReadField<'a> { count: T, #[proto(oneof)] pick: Option<Pick> }
 /// let _ = parso::protobuf::read::<M<i32>>(&[]);
-/// ```
-///
-/// Protobuf: numbered all or none:
-///
-/// ```compile_fail
-/// #[derive(parso::protobuf::ReadProto)]
-/// struct A { #[proto(key = 1)] a: u32, b: u32 }
 /// ```
 pub mod refused {}
