@@ -16,7 +16,7 @@
 //! whose variants hold a value each is a `oneof`, every variant under
 //! its `#[proto(key = n)]`.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Fmt, Keys, OwnKey, Place as MPlace, Value};
+use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Direction, Fmt, Keys, OwnKey, Place as MPlace, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -164,7 +164,7 @@ fn shape<'a>(data: &'a syn::DataEnum, vars: &[model::Var]) -> syn::Result<Shape<
 }
 
 fn expand_read(input: TokenStream2) -> TokenStream2 {
-    let c = match parse(input) {
+    let c = match parse(input, Direction::Read) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
@@ -183,8 +183,8 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let krate = &c.krate("parso-protobuf", "protobuf");
     let result = quote! { ::core::result::Result };
     let impls = match (&input.data, &c.body) {
-        (Data::Struct(data), Body::Struct(fields)) => {
-            let places = match places(&data.fields, fields.fields()) {
+        (Data::Struct(data), Body::Struct { shape, .. }) => {
+            let places = match places(&data.fields, shape.fields()) {
                 Ok(places) => places,
                 Err(e) => return e.to_compile_error(),
             };
@@ -259,7 +259,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
             }
         }
-        (Data::Enum(data), Body::Enum(vars)) => match shape(data, vars) {
+        (Data::Enum(data), Body::Enum { vars, .. }) => match shape(data, vars) {
             Err(e) => return e.to_compile_error(),
             Ok(Shape::Numbers(variants, open)) => {
                 // The default is the variant of 0, or where none is the
@@ -417,7 +417,7 @@ fn oneof_numbers(
 }
 
 fn expand_write(input: TokenStream2) -> TokenStream2 {
-    let c = match parse(input) {
+    let c = match parse(input, Direction::Write) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
@@ -430,8 +430,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let krate = &c.krate("parso-protobuf", "protobuf");
     let out = quote! { out: &mut ::std::vec::Vec<u8> };
     let impls = match (&input.data, &c.body) {
-        (Data::Struct(data), Body::Struct(fields)) => {
-            let places = match places(&data.fields, fields.fields()) {
+        (Data::Struct(data), Body::Struct { shape, .. }) => {
+            let places = match places(&data.fields, shape.fields()) {
                 Ok(places) => places,
                 Err(e) => return e.to_compile_error(),
             };
@@ -472,7 +472,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 }
             }
         }
-        (Data::Enum(data), Body::Enum(vars)) => match shape(data, vars) {
+        (Data::Enum(data), Body::Enum { vars, .. }) => match shape(data, vars) {
             Err(e) => return e.to_compile_error(),
             Ok(Shape::Numbers(variants, open)) => {
                 let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
@@ -530,9 +530,10 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     quote! { const _: () = { #impls }; }
 }
 
-/// The type read off `input` for protobuf, every attribute parsed.
-fn parse(input: TokenStream2) -> syn::Result<Container> {
-    model::parse(&syn::parse2(input)?, Fmt::Proto, OWN)
+/// The type read off `input` for protobuf, every attribute parsed, in
+/// one direction.
+fn parse(input: TokenStream2, dir: Direction) -> syn::Result<Container> {
+    model::parse(&syn::parse2(input)?, Fmt::Proto, OWN, dir)
 }
 
 fn read_stand_in(input: &DeriveInput) -> TokenStream2 {

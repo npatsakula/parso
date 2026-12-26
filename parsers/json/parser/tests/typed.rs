@@ -1707,6 +1707,29 @@ fn a_field_is_read_with_a_module_or_as_another_type() {
     }
 }
 
+/// A field read by its place, skipped one way alone: the value is read
+/// and dropped, so the places after it stay theirs — before, the model
+/// refused it.
+#[test]
+fn a_field_read_by_its_place_skipped_one_way_reads_and_drops() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(array)]
+    struct OneWay {
+        a: u32,
+        #[parso(skip_read)]
+        b: u32,
+        c: u32,
+    }
+    let out = parso_json::write(&OneWay { a: 1, b: 2, c: 3 }).unwrap();
+    let back = read::<OneWay>(&out).unwrap();
+    assert_eq!((back.a, back.b, back.c), (1, 0, 3), "b's value dropped, c keeps its place: {back:?}");
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Tuple(u32, #[parso(skip_read)] u32, u32);
+    let out = parso_json::write(&Tuple(1, 2, 3)).unwrap();
+    let back = read::<Tuple>(&out).unwrap();
+    assert_eq!((back.0, back.1, back.2), (1, 0, 3), "the tuple's second place dropped: {back:?}");
+}
+
 /// `skip_read` and `skip_write` skip a field one way; a type parameter
 /// only skipped fields name is bound by nothing — before, both keys were
 /// refused and `T: Read` was asked of a `T` no read touches.

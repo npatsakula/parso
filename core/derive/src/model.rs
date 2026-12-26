@@ -195,8 +195,8 @@ pub struct Field {
     pub aliases: Vec<String>,
     /// The name it is written by where that is not `name`, which it is
     /// read by: `rename_all(read = …, write = …)`. A write's
-    /// [`Container::directed`] makes it the name.
-    pub write_name: Option<String>,
+    /// direction, applied by [`parse`], makes it the name.
+    pub(crate) write_name: Option<String>,
     /// What an absent field is: `default` alone is `Default::default()`.
     pub default: Option<syn::Expr>,
     /// Whether it is read by a key of its own, and if not what it is.
@@ -208,9 +208,10 @@ pub struct Field {
     /// An `Option` whose key must be there: absent is an error, not `None`.
     pub required: bool,
     /// Skipped in one direction alone, `skip_read` or `skip_write`: what
-    /// [`Container::directed`] makes a `skip` of.
-    pub skip_read: bool,
-    pub skip_write: bool,
+    /// [`parse`]'s direction makes a `skip` of, `placed` where the field
+    /// is read by its place.
+    pub(crate) skip_read: bool,
+    pub(crate) skip_write: bool,
     /// Read by `module::read` and written by `module::write`.
     pub with: Option<syn::Path>,
     /// Read as another type and made this one, `From` or `TryFrom`, the
@@ -236,8 +237,11 @@ pub struct Field {
 pub enum Role {
     /// Read and written under its name or key.
     Keyed,
-    /// Neither read nor written: it is its default.
-    Skip,
+    /// Neither read nor written: it is its default. `placed` where the
+    /// field is read by its place and skipped in one direction alone:
+    /// the value is there — the other direction writes it — so a read
+    /// consumes it and drops it, and the places after it stay theirs.
+    Skip { placed: bool },
     /// Its fields are the record's own, under the prefix.
     Flatten(String),
     /// The keys no field takes, kept.
@@ -251,7 +255,13 @@ impl Field {
     }
 
     pub fn skip(&self) -> bool {
-        self.role == Role::Skip
+        matches!(self.role, Role::Skip { .. })
+    }
+
+    /// Whether a read consumes the value and drops it: a field skipped
+    /// in this direction alone, read by its place.
+    pub fn placed(&self) -> bool {
+        matches!(self.role, Role::Skip { placed: true })
     }
 
     pub fn rest(&self) -> bool {
@@ -260,7 +270,7 @@ impl Field {
 
     /// Whether a read keeps a slot for it: read by its key, or flattened.
     pub fn slotted(&self) -> bool {
-        !matches!(self.role, Role::Skip | Role::Rest)
+        !matches!(self.role, Role::Skip { .. } | Role::Rest)
     }
 
     /// The prefix of a flattened field's fields' names.
@@ -345,7 +355,7 @@ pub struct Var {
     pub ident: Ident,
     pub name: String,
     /// As [`Field::write_name`].
-    pub write_name: Option<String>,
+    pub(crate) write_name: Option<String>,
     pub aliases: Vec<String>,
     /// `index = n`: the integer that names it where a format has them.
     pub index: Option<i64>,
@@ -381,13 +391,83 @@ pub enum Tagging {
     Adjacent(String, String),
 }
 
-#[derive(Clone)]
-pub enum Body {
-    Struct(Shape),
-    Enum(Vec<Var>),
+/// Which half of a type's round-trip a derive is, the read's or the
+/// write's. [`parse`] applies it — a field `skip_read` or `skip_write`
+/// skipped in that direction alone, the write name of a
+/// `rename_all(read = …, write = …)` the name a write sees, the
+/// `bound` of that direction the bounds — so the container a derive
+/// holds is one direction's, and what the other direction says was
+/// checked before it was made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Read,
+    Write,
 }
 
-/// The type a derive is for, as the attributes describe it.
+/// The body of a type, carrying what the format makes of it: how a
+/// struct is laid out and what its absent fields take, and how an
+/// enum's variants are told apart.
+#[derive(Clone)]
+pub enum Body {
+    /// A struct.
+    Struct {
+        shape: Shape,
+        /// How the struct's fields are laid out, one direction's: the
+        /// [`Direction`] of [`parse`] decides which fields are places
+        /// in it, and with them whether the struct is its one field.
+        layout: Layout,
+        /// `default` on the container: the value an absent field takes
+        /// its default from, the type's `Default`.
+        default: Option<syn::Expr>,
+    },
+    /// An enum.
+    Enum {
+        vars: Vec<Var>,
+        /// How the variants are told apart.
+        repr: Repr,
+        /// The variants `skip`ped, taken out of `vars` by [`parse`]'s
+        /// direction: a write of one is refused, not read.
+        skipped: Vec<Ident>,
+    },
+}
+
+/// How a struct's fields are laid out in the format.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Layout {
+    /// A map of the fields by their names or keys.
+    Map,
+    /// An array of the fields in their places' order: `array`, a tuple.
+    Array,
+    /// The struct is its one field, at its place among `Shape`'s
+    /// fields: a `transparent` struct, a tuple of one field that is a
+    /// place the other direction holds.
+    Newtype(usize),
+}
+
+/// How an enum's variants are told apart.
+#[derive(Clone)]
+pub enum Repr {
+    /// By their names, as a serde enum, or by a tag among their fields.
+    Tagged {
+        tagging: Tagging,
+        /// Other keys the tag, and the content, are read by:
+        /// `tag_alias`, `content_alias`.
+        tag_aliases: Vec<String>,
+        content_aliases: Vec<String>,
+    },
+    /// An enum of unit variants read and written as their
+    /// discriminants, `E::A as i64` (`repr`): by no name or tag.
+    Discriminant,
+}
+
+/// The tagging an enum has that says none of `tag`, `untagged` and
+/// `content`, and what a struct is said to have none of: what
+/// [`Container::tagging`] answers of them.
+const EXTERNAL: Tagging = Tagging::External;
+
+/// The type a derive is for, as the attributes describe it, in one
+/// direction (see [`Direction`]): where every key it says stands, its
+/// `said` holds.
 #[derive(Clone)]
 pub struct Container {
     pub input: DeriveInput,
@@ -395,11 +475,6 @@ pub struct Container {
     pub ident: Ident,
     pub rename_all: Option<Case>,
     pub deny_unknown: bool,
-    /// `default` on the container: the value an absent field takes its
-    /// default from, the type's `Default`.
-    pub default: Option<syn::Expr>,
-    /// Where `transparent` was said.
-    pub transparent: Option<Span>,
     pub from: Option<syn::Type>,
     pub try_from: Option<syn::Type>,
     pub into: Option<syn::Type>,
@@ -408,21 +483,11 @@ pub struct Container {
     /// `bound = "…"`: the bounds the impl has, in place of the derive's.
     pub bound: Option<Vec<syn::WherePredicate>>,
     /// `read_bound`, `write_bound`: `bound` of one direction, which
-    /// [`Container::directed`] makes it.
-    pub read_bound: Option<Vec<syn::WherePredicate>>,
-    pub write_bound: Option<Vec<syn::WherePredicate>>,
+    /// [`parse`]'s direction makes the `bound`.
+    pub(crate) read_bound: Option<Vec<syn::WherePredicate>>,
+    pub(crate) write_bound: Option<Vec<syn::WherePredicate>>,
     /// `crate = path`: the format's crate as the emitted code names it.
     pub krate: Option<syn::Path>,
-    pub tagging: Tagging,
-    /// Other keys the tag, and the content, are read by: `tag_alias`,
-    /// `content_alias`.
-    pub tag_aliases: Vec<String>,
-    pub content_aliases: Vec<String>,
-    /// Where `array` was said.
-    pub array: Option<Span>,
-    /// Where `repr` was said: an enum of unit variants read and written
-    /// as their discriminants, `E::A as i64`.
-    pub repr: Option<Span>,
     /// `expecting = "…"`: what an error says was expected where the value
     /// is of a kind the type does not read.
     pub expecting: Option<String>,
@@ -433,8 +498,6 @@ pub struct Container {
     /// already tell apart, and where their payloads meet:
     /// [`crate::untagged`]'s, found by [`check`].
     pub untagged: Vec<crate::untagged::Pair>,
-    /// The variants `skip`ped, taken out of `body` by [`Container::directed`].
-    pub skipped: Vec<Ident>,
 }
 
 impl Container {
@@ -448,36 +511,138 @@ impl Container {
             .map_or_else(|| crate::runtime(package, module), |p| quote! { #p })
     }
 
-    /// The container as a read (`read`) or a write sees it: a field
-    /// `skip_read` or `skip_write` in that direction is a `skip`.
-    pub fn directed(mut self, read: bool) -> Container {
+    /// The enum's tagging, an enum told apart by its discriminants
+    /// having the external one a struct has none of at all.
+    pub fn tagging(&self) -> &Tagging {
+        match &self.body {
+            Body::Enum { repr: Repr::Tagged { tagging, .. }, .. } => tagging,
+            _ => &EXTERNAL,
+        }
+    }
+
+    /// The keys the tag is read by beside itself, `tag_alias`.
+    pub fn tag_aliases(&self) -> &[String] {
+        match &self.body {
+            Body::Enum { repr: Repr::Tagged { tag_aliases, .. }, .. } => tag_aliases,
+            _ => &[],
+        }
+    }
+
+    /// The keys the content is read by beside itself, `content_alias`.
+    pub fn content_aliases(&self) -> &[String] {
+        match &self.body {
+            Body::Enum { repr: Repr::Tagged { content_aliases, .. }, .. } => content_aliases,
+            _ => &[],
+        }
+    }
+
+    /// Whether `array` was said, the struct's fields laid out as an
+    /// array of them in order: of a struct, for an enum has no fields
+    /// of its own and is refused it.
+    pub fn array(&self) -> bool {
+        self.said.has("array")
+    }
+
+    /// Whether the enum is `repr`, its variants read and written as
+    /// their discriminants.
+    pub fn repr(&self) -> bool {
+        matches!(&self.body, Body::Enum { repr: Repr::Discriminant, .. })
+    }
+
+    /// `default` on the container: the value an absent field takes its
+    /// default from, the type's `Default`. An enum has no fields of
+    /// its own, so none.
+    pub fn default(&self) -> Option<&syn::Expr> {
+        match &self.body {
+            Body::Struct { default, .. } => default.as_ref(),
+            Body::Enum { .. } => None,
+        }
+    }
+
+    /// The variants `skip`ped, out of the body.
+    pub fn skipped(&self) -> &[Ident] {
+        match &self.body {
+            Body::Enum { skipped, .. } => skipped,
+            Body::Struct { .. } => &[],
+        }
+    }
+
+    /// The container as one direction's derive sees it, [`parse`]'s
+    /// last step: a field `skip_read` or `skip_write` in that
+    /// direction a `skip` — of a field read by its place, `placed`,
+    /// its value read and dropped — the write name the name, the
+    /// bounds of that direction the bounds, and a `skip`ped variant
+    /// out of the body.
+    fn direct(mut self, dir: Direction) -> Container {
         // A skipped variant is none of the enum's here; a write of one is
         // refused by [`Container::skipped_arms`].
-        if let Body::Enum(vars) = &mut self.body {
-            self.skipped = vars.iter().filter(|v| v.skip).map(|v| v.ident.clone()).collect();
+        if let Body::Enum { vars, skipped, .. } = &mut self.body {
+            *skipped = vars.iter().filter(|v| v.skip).map(|v| v.ident.clone()).collect();
             vars.retain(|v| !v.skip);
         }
+        // A field read by its place: the struct's under `array`, or a
+        // tuple's, the struct's own or a variant's.
+        let array = self.said.has("array");
         let shapes: Vec<&mut Shape> = match &mut self.body {
-            Body::Struct(s) => vec![s],
-            Body::Enum(vars) => vars.iter_mut().map(|v| &mut v.shape).collect(),
+            Body::Struct { shape, .. } => vec![shape],
+            Body::Enum { vars, .. } => vars.iter_mut().map(|v| &mut v.shape).collect(),
         };
-        for f in shapes.into_iter().flat_map(Shape::fields_mut) {
-            if (read && f.skip_read) || (!read && f.skip_write) {
-                f.role = Role::Skip;
-            }
-            if let Some(w) = f.write_name.take().filter(|_| !read) {
-                f.name = w;
+        for s in shapes {
+            let by_place = matches!(*s, Shape::Tuple(_)) || array;
+            for f in s.fields_mut() {
+                if (dir == Direction::Read && f.skip_read) || (dir == Direction::Write && f.skip_write) {
+                    // A plain `skip` beside a one-way key is a skip both
+                    // ways, as the plain one says: no place held.
+                    let plain = f.skip();
+                    f.role = Role::Skip {
+                        placed: dir == Direction::Read
+                            && !plain
+                            && f.skip_read != f.skip_write
+                            && by_place,
+                    };
+                }
+                if dir == Direction::Write
+                    && let Some(w) = f.write_name.take()
+                {
+                    f.name = w;
+                }
             }
         }
-        if let (Body::Enum(vars), false) = (&mut self.body, read) {
+        if let (Body::Enum { vars, .. }, Direction::Write) = (&mut self.body, dir) {
             for v in vars {
                 if let Some(w) = v.write_name.take() {
                     v.name = w;
                 }
             }
         }
-        if let Some(b) = if read { self.read_bound.take() } else { self.write_bound.take() } {
+        if let Some(b) = match dir {
+            Direction::Read => self.read_bound.take(),
+            Direction::Write => self.write_bound.take(),
+        } {
             self.bound = Some(b);
+        }
+        // The layout, of the fields that direction makes places: one
+        // skipped that way alone is still a place — the other direction
+        // writes it — and a tuple of one such is the value the other
+        // direction writes bare.
+        let transparent = self.said.has("transparent");
+        if let Body::Struct { shape, layout, .. } = &mut self.body {
+            let placed = |f: &Field| !f.skip() || f.placed();
+            *layout = match shape {
+                Shape::Unit => Layout::Map,
+                Shape::Tuple(fields) => match fields.iter().enumerate().filter(|(_, f)| placed(f)).map(|(i, _)| i).collect::<Vec<_>>()[..] {
+                    [at] => Layout::Newtype(at),
+                    _ => Layout::Array,
+                },
+                Shape::Named(fields) => match (array, transparent) {
+                    (true, _) => Layout::Array,
+                    (_, true) => match fields.iter().enumerate().filter(|(_, f)| !f.skip()).map(|(i, _)| i).collect::<Vec<_>>()[..] {
+                        [at] => Layout::Newtype(at),
+                        _ => Layout::Map,
+                    },
+                    _ => Layout::Map,
+                },
+            };
         }
         self
     }
@@ -491,7 +656,7 @@ impl Container {
     /// `error` the format's `Error` type.
     pub fn skipped_arms(&self, error: &TokenStream2) -> TokenStream2 {
         let name = &self.ident;
-        let arms = self.skipped.iter().map(|v| {
+        let arms = self.skipped().iter().map(|v| {
             let said = format!("the variant `{name}::{v}` is skipped, not written");
             quote! { #name::#v { .. } => return ::core::result::Result::Err(#error::custom(#said)), }
         });
@@ -506,7 +671,7 @@ impl Container {
     /// read's where the enum's names are not split by
     /// `rename_all(read = …, write = …)`.
     pub fn other_guard(&self, error: &TokenStream2) -> TokenStream2 {
-        let Body::Enum(vars) = &self.body else { return quote! {} };
+        let Body::Enum { vars, .. } = &self.body else { return quote! {} };
         let name = &self.ident;
         let arms = vars.iter().filter(|v| !v.other).map(|v| {
             let id = &v.ident;
@@ -529,15 +694,15 @@ impl Container {
     /// Every field of the struct or of each variant.
     pub(crate) fn every_field(&self) -> Vec<&Field> {
         match &self.body {
-            Body::Struct(s) => s.fields().iter().collect(),
-            Body::Enum(vars) => vars.iter().flat_map(|v| v.shape.fields()).collect(),
+            Body::Struct { shape, .. } => shape.fields().iter().collect(),
+            Body::Enum { vars, .. } => vars.iter().flat_map(|v| v.shape.fields()).collect(),
         }
     }
 
     pub fn fields(&self) -> &[Field] {
         match &self.body {
-            Body::Struct(s) => s.fields(),
-            Body::Enum(_) => &[],
+            Body::Struct { shape, .. } => shape.fields(),
+            Body::Enum { .. } => &[],
         }
     }
 
@@ -554,28 +719,33 @@ impl Container {
             })
         }
         let fields: Vec<&Field> = match &self.body {
-            Body::Struct(s) => s.fields().iter().collect(),
-            Body::Enum(vars) => vars.iter().flat_map(|v| v.shape.fields()).collect(),
+            Body::Struct { shape, .. } => shape.fields().iter().collect(),
+            Body::Enum { vars, .. } => vars.iter().flat_map(|v| v.shape.fields()).collect(),
         };
         fields.iter().any(|f| names(quote::ToTokens::to_token_stream(&f.ty), &self.ident))
     }
+}
 
-    /// The one field a `transparent` struct, or one of one field, is.
-    pub fn only_field(&self) -> Option<&Field> {
-        let mut read = self.fields().iter().filter(|f| !f.skip());
-        let one = read.next()?;
-        read.next().is_none().then_some(one)
-    }
+/// The one field a `transparent` struct, or one of one field, is:
+/// [`check`]'s, which runs before [`parse`] applies a direction, of
+/// the fields not `skip`ped either way.
+fn only_field(c: &Container) -> Option<&Field> {
+    let Body::Struct { shape, .. } = &c.body else { return None };
+    let mut read = shape.fields().iter().filter(|f| !f.skip());
+    let one = read.next()?;
+    read.next().is_none().then_some(one)
+}
 
-    /// The field a struct is read and written as, being `transparent` or
-    /// a tuple of one field (others `skip`ped).
-    pub fn newtype(&self) -> Option<&Field> {
-        let one = match &self.body {
-            Body::Struct(Shape::Tuple(f)) => f.iter().filter(|f| !f.skip()).count() == 1,
-            _ => false,
-        };
-        (self.transparent.is_some() || one).then(|| self.only_field()).flatten()
-    }
+/// The field a struct is read and written as, before a direction is
+/// applied: `transparent`, or a tuple of one field not `skip`ped
+/// either way — [`check`]'s view, the recursion it refuses held of.
+fn the_newtype(c: &Container) -> Option<&Field> {
+    let Body::Struct { shape, .. } = &c.body else { return None };
+    let one = match shape {
+        Shape::Tuple(f) => f.iter().filter(|f| !f.skip()).count() == 1,
+        _ => c.said.has("transparent"),
+    };
+    one.then(|| only_field(c)).flatten()
 }
 
 // ---- parsing the attributes ------------------------------------------
@@ -1239,7 +1409,7 @@ fn parse_field(
     }
     field.role = match (skip, flatten, rest) {
         (false, false, false) => Role::Keyed,
-        (true, false, false) => Role::Skip,
+        (true, false, false) => Role::Skip { placed: false },
         (false, true, false) => Role::Flatten(prefix.map(|(p, _)| p).unwrap_or_default()),
         (false, false, true) => Role::Rest,
         _ => return Err(syn::Error::new(field.span, "a field is one of `flatten`, `rest` and `skip`, not more")),
@@ -1340,10 +1510,12 @@ fn parse_variant(
     Ok(Var { ident: v.ident.clone(), name, write_name, aliases, index, other, skip, default, shape, span: v.span(), said })
 }
 
-/// The container read off `input` for `fmt`: every attribute parsed,
-/// and what cannot be read back refused. `own` are the keys of the
-/// format's own namespace that are its alone.
-pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Container> {
+/// The container read off `input` for `fmt`, in the direction `dir`:
+/// every attribute parsed, what cannot be read back refused, and the
+/// direction applied — a field `skip_read` or `skip_write` in it
+/// alone a `skip`, the write names the names a write sees. `own` are
+/// the keys of the format's own namespace that are its alone.
+pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey], dir: Direction) -> syn::Result<Container> {
     let (mut rename_all, mut rename_all_fields, mut alias_all) = ((None, None), None, None);
     let mut c = Container {
         input: input.clone(),
@@ -1351,8 +1523,6 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         ident: input.ident.clone(),
         rename_all: None,
         deny_unknown: false,
-        default: None,
-        transparent: None,
         from: None,
         try_from: None,
         into: None,
@@ -1361,19 +1531,14 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         read_bound: None,
         write_bound: None,
         krate: None,
-        tagging: Tagging::External,
-        tag_aliases: Vec::new(),
-        content_aliases: Vec::new(),
-        array: None,
-        repr: None,
         expecting: None,
         allow_undecided: false,
         said: Keys::default(),
-        body: Body::Struct(Shape::Unit),
+        body: Body::Struct { shape: Shape::Unit, layout: Layout::Map, default: None },
         untagged: Vec::new(),
-        skipped: Vec::new(),
     };
     let (mut tag, mut untagged, mut content) = (None, None, None::<(String, proc_macro2::Span)>);
+    let (mut tag_aliases, mut content_aliases, mut default) = (Vec::new(), Vec::new(), None);
     let mut alias_at: Option<(String, Span)> = None;
     c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
     for s in c.said.0.clone() {
@@ -1392,12 +1557,11 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             "crate" => c.krate = if let Value::Path(p) = s.value { Some(p) } else { None },
             "deny_unknown" => c.deny_unknown = true,
             "default" => {
-                c.default = Some(match s.value {
+                default = Some(match s.value {
                     Value::Expr(e) => e,
                     _ => default_expr(),
                 })
             }
-            "transparent" => c.transparent = Some(s.span),
             "from" => c.from = if let Value::Type(t) = s.value { Some(t) } else { None },
             "try_from" => c.try_from = if let Value::Type(t) = s.value { Some(t) } else { None },
             "into" => c.into = if let Value::Type(t) = s.value { Some(t) } else { None },
@@ -1429,27 +1593,32 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 if lit.value().is_empty() {
                     return Err(syn::Error::new_spanned(lit, "a key cannot be empty"));
                 }
-                if s.key == "tag_alias" { c.tag_aliases.push(lit.value()) } else { c.content_aliases.push(lit.value()) }
+                if s.key == "tag_alias" { tag_aliases.push(lit.value()) } else { content_aliases.push(lit.value()) }
                 alias_at.get_or_insert((s.key.clone(), s.span));
             }
-            "array" => c.array = Some(s.span),
-            "repr" => c.repr = Some(s.span),
             "expecting" => c.expecting = Some(str_of(&s.value)),
             "allow_undecided" => c.allow_undecided = true,
-            // MessagePack's `ext`, and the format's own keys, are the
-            // derive's to read from `said`.
+            // `transparent`, `array`, `repr` and the format's own keys
+            // are the body's and the derive's, read from `said` where
+            // they stand.
             _ => {}
         }
     }
     c.rename_all = rename_all.0;
-    for (aliases, of, what) in [(&c.tag_aliases, tag.is_some(), "tag"), (&c.content_aliases, content.is_some(), "content")] {
+    for (aliases, of, what) in [
+        (&tag_aliases, tag.is_some(), "tag"),
+        (&content_aliases, content.is_some(), "content"),
+    ] {
         if !aliases.is_empty() && !of {
             let span = alias_at.as_ref().map_or(input.ident.span(), |(_, span)| *span);
             return Err(syn::Error::new(span, format!("`{what}_alias` is another key of the {what}: say `{what} = \"…\"` too")));
         }
     }
     let tagged_at = tag.as_ref().map(|(_, span)| *span).or(untagged);
-    c.tagging = match (tag, untagged) {
+    // The tag or `untagged` said: the enum named, which a `repr`'s
+    // discriminants are not told by.
+    let named = tag.is_some() || untagged.is_some();
+    let tagging = match (tag, untagged) {
         (Some(_), Some(span)) => {
             return Err(syn::Error::new(
                 span,
@@ -1457,8 +1626,8 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             ));
         }
         (Some((t, _)), None) => match content {
-            Some((c, span)) if c == t => return Err(syn::Error::new(span, "the content key is the tag's: the two are keys of one map")),
-            Some((c, _)) => Tagging::Adjacent(t, c),
+            Some((ct, span)) if ct == t => return Err(syn::Error::new(span, "the content key is the tag's: the two are keys of one map")),
+            Some((ct, _)) => Tagging::Adjacent(t, ct),
             None => Tagging::Internal(t),
         },
         (None, Some(_)) | (None, None) if content.is_some() => {
@@ -1476,22 +1645,27 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             if let Some(span) = tagged_at.or(rename_all_fields.map(|(_, span)| span)) {
                 return Err(syn::Error::new(span, "`tag`, `untagged` and `rename_all_fields` are said of an enum"));
             }
-            Body::Struct(parse_fields(&s.fields, Naming::of(rename_all, alias_all), fmt, own)?)
+            Body::Struct {
+                shape: parse_fields(&s.fields, Naming::of(rename_all, alias_all), fmt, own)?,
+                // `direct`, of the direction's skips, computes it.
+                layout: Layout::Map,
+                default,
+            }
         }
         Data::Enum(e) => {
             if e.variants.is_empty() && fmt != Fmt::Proto {
                 return Err(syn::Error::new(input.ident.span(), "an enum of no variants has no value to read or write"));
             }
-            if let Some(span) = c.transparent {
-                return Err(syn::Error::new(span, "`transparent` is said of a struct of one field"));
+            if let Some(s) = c.said.get("transparent") {
+                return Err(syn::Error::new(s.span, "`transparent` is said of a struct of one field"));
             }
             // `array` and `default` say what a struct's fields are: an
             // enum has none of its own, its variants told apart another
             // way (a variant's own `default` is what a map without the
             // `tag` reads as).
-            if let Some(span) = c.array {
+            if let Some(s) = c.said.get("array") {
                 return Err(syn::Error::new(
-                    span,
+                    s.span,
                     "`array` writes a struct as an array of its fields in order: it is said of a struct, not an enum",
                 ));
             }
@@ -1501,15 +1675,25 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                     "`default` on a container is the `Default` a struct's absent fields take from: an enum has no fields of its own (a variant's `default` is what a map without the `tag` reads as)",
                 ));
             }
-            let fields_naming = Naming::of(rename_all_fields.map_or((None, None), |(c, _)| c), None);
-            Body::Enum(e.variants.iter().map(|v| parse_variant(v, Naming::of(rename_all, alias_all), fields_naming, fmt, own)).collect::<syn::Result<_>>()?)
+            let fields_naming = Naming::of(rename_all_fields.map_or((None, None), |(cv, _)| cv), None);
+            let vars = e
+                .variants
+                .iter()
+                .map(|v| parse_variant(v, Naming::of(rename_all, alias_all), fields_naming, fmt, own))
+                .collect::<syn::Result<_>>()?;
+            let repr = match c.said.get("repr") {
+                // The units-only and no-tag check below is of it.
+                Some(_) => Repr::Discriminant,
+                None => Repr::Tagged { tagging, tag_aliases, content_aliases },
+            };
+            Body::Enum { vars, repr, skipped: Vec::new() }
         }
         Data::Union(_) => return Err(syn::Error::new(input.ident.span(), "a union is not derived: a struct or an enum is")),
     };
     // Under a `tag`, a variant that holds one value has that value's
     // fields beside the tag: its one field is flattened.
     if fmt.by_name()
-        && let (Body::Enum(vars), Tagging::Internal(_)) = (&mut c.body, &c.tagging)
+        && let Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::Internal(_), .. }, .. } = &mut c.body
     {
         for v in vars.iter_mut().filter(|v| !v.other) {
             if let Shape::Tuple(fields) = &mut v.shape
@@ -1521,16 +1705,16 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             }
         }
     }
-    if let Some(span) = c.repr {
-        let units = matches!(&c.body, Body::Enum(vars) if vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other));
-        if !units || c.tagging != Tagging::External || c.from.is_some() || c.try_from.is_some() || c.into.is_some() {
-            return Err(syn::Error::new(span, "`repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion"));
+    if let Some(s) = c.said.get("repr") {
+        let units = matches!(&c.body, Body::Enum { vars, .. } if vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other));
+        if !units || named || c.from.is_some() || c.try_from.is_some() || c.into.is_some() {
+            return Err(syn::Error::new(s.span, "`repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion"));
         }
     }
     if fmt.by_name() {
         check(&mut c)?;
     }
-    Ok(c)
+    Ok(c.direct(dir))
 }
 
 /// What cannot be read back as written is refused, and the untagged
@@ -1542,8 +1726,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
     // format with no null to write it as refuses the combination at
     // the `default` key. Set before the untagged pairs are found, for
     // a kept `None` is a key always written.
-    if c.default.is_some()
-        && let Body::Struct(shape) = &mut c.body
+    if let Body::Struct { default: Some(_), shape, .. } = &mut c.body
         && shape.fields().iter().any(|f| f.optional() && f.is_keyed())
     {
         if !c.fmt.has_null() {
@@ -1557,34 +1740,21 @@ fn check(c: &mut Container) -> syn::Result<()> {
             f.keep_none = true;
         }
     }
-    // A read and a write count places each on its own side, so a field
-    // skipped one way alone would move the places after it the other.
-    let shapes: Vec<&Shape> = match &c.body {
-        Body::Struct(s) => vec![s],
-        Body::Enum(vars) => vars.iter().map(|v| &v.shape).collect(),
-    };
-    for f in shapes.into_iter().filter(|s| c.array.is_some() || matches!(s, Shape::Tuple(_))).flat_map(Shape::fields) {
-        if let Some(s) = f.said.get("skip_read").or(f.said.get("skip_write")).filter(|_| f.skip_read != f.skip_write && !f.skip()) {
-            return Err(syn::Error::new(s.span, "a field read by its place is skipped both ways or not at all: `skip`"));
-        }
-    }
     match &c.body {
-        Body::Struct(shape) => {
+        Body::Struct { shape, .. } => {
             distinct_fields(&c.ident, shape.fields())?;
-            if let Some(f) = c.newtype()
+            if let Some(f) = the_newtype(c)
                 && holds_only(&f.ty, &c.ident)
             {
                 return Err(syn::Error::new_spanned(&f.ty, "this type holds only itself: reading it would never end"));
             }
-            if let Some(span) = c.transparent
-                && c.only_field().is_none()
-            {
-                return Err(syn::Error::new(span, "`transparent` is said of a struct of one field (others `skip`ped)"));
+            if let Some(s) = c.said.get("transparent").filter(|_| only_field(c).is_none()) {
+                return Err(syn::Error::new(s.span, "`transparent` is said of a struct of one field (others `skip`ped)"));
             }
             // `transparent` stands alone: the struct is read and written
             // as its one field, and nothing the container says beside it
             // holds of it.
-            if c.transparent.is_some() {
+            if c.said.has("transparent") {
                 for (key, why) in [
                     ("array", "the struct would be written as an array of its fields and as its one field, and it cannot be both"),
                     ("rename_all", "the struct is read and written as its one field, so no key of its own is there to rename"),
@@ -1605,12 +1775,12 @@ fn check(c: &mut Container) -> syn::Result<()> {
                 if !matches!(shape, Shape::Named(_)) {
                     return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of the fields of a struct of named fields"));
                 }
-                if c.array.is_some() {
+                if c.array() {
                     return Err(syn::Error::new(f.span, "a struct written as an array has no keys to `flatten` or keep in `rest`"));
                 }
             }
         }
-        Body::Enum(vars) => {
+        Body::Enum { vars, .. } => {
             let mut seen = std::collections::BTreeMap::new();
             for v in vars {
                 for n in v.read_names() {
@@ -1646,7 +1816,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
             if c.fmt == Fmt::Json
                 && let Some(v) = vars.iter().find(|v| v.index.is_some())
             {
-                if !matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..)) {
+                if !matches!(c.tagging(), Tagging::Internal(_) | Tagging::Adjacent(..)) {
                     return Err(syn::Error::new(v.span, "in JSON a variant's `index` is the value of its `tag`: it is of an enum with `tag = \"…\"`"));
                 }
                 if let Some(w) = vars.iter().find(|w| !w.other && w.index.is_none()) {
@@ -1657,7 +1827,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
             // text: an `index` — an integer key, or in JSON the tag's
             // value — names a variant by no text it could hold. The
             // model refuses it, the write derive's check as the read's.
-            if matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..))
+            if matches!(c.tagging(), Tagging::Internal(_) | Tagging::Adjacent(..))
                 && (c.fmt == Fmt::Json || c.fmt.int_keys())
                 && vars.iter().any(|v| v.index.is_some())
                 && let Some(o) = vars.iter().find(|o| Container::holds_name(o))
@@ -1666,7 +1836,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
             }
             let defaults: Vec<&Var> = vars.iter().filter(|v| v.default).collect();
             if let Some(v) = defaults.first()
-                && !matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..))
+                && !matches!(c.tagging(), Tagging::Internal(_) | Tagging::Adjacent(..))
             {
                 return Err(syn::Error::new(v.span, "a `default` variant is what a map without the `tag` reads as: it is of an enum with `tag`"));
             }
@@ -1677,7 +1847,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
             if others.len() > 1 {
                 return Err(syn::Error::new(others[1].span, "one variant is `other`, what an unknown name reads as"));
             }
-            if let Tagging::Internal(_) = &c.tagging {
+            if let Tagging::Internal(_) = c.tagging() {
                 for v in vars {
                     if let Shape::Tuple(_) = &v.shape
                         && !Container::holds_name(v)
@@ -1694,11 +1864,11 @@ fn check(c: &mut Container) -> syn::Result<()> {
             // by: a field read or written by one of them would be read
             // where that key is and written twice.
             let mut held: Vec<(&str, &str)> = Vec::new();
-            if let Tagging::Internal(tag) | Tagging::Adjacent(tag, _) = &c.tagging {
-                held.extend(std::iter::once(tag.as_str()).chain(c.tag_aliases.iter().map(String::as_str)).map(|k| (k, "tag")));
+            if let Tagging::Internal(tag) | Tagging::Adjacent(tag, _) = c.tagging() {
+                held.extend(std::iter::once(tag.as_str()).chain(c.tag_aliases().iter().map(String::as_str)).map(|k| (k, "tag")));
             }
-            if let Tagging::Adjacent(_, content) = &c.tagging {
-                held.extend(std::iter::once(content.as_str()).chain(c.content_aliases.iter().map(String::as_str)).map(|k| (k, "content")));
+            if let Tagging::Adjacent(_, content) = c.tagging() {
+                held.extend(std::iter::once(content.as_str()).chain(c.content_aliases().iter().map(String::as_str)).map(|k| (k, "content")));
             }
             for v in vars {
                 for f in v.shape.fields() {
@@ -1716,7 +1886,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
                     }
                 }
             }
-            if c.tagging == Tagging::Untagged {
+            if c.tagging() == &Tagging::Untagged {
                 for v in vars {
                     if v.other {
                         return Err(syn::Error::new(v.span, "an untagged enum has no names, so none is `other`"));
@@ -1848,14 +2018,14 @@ mod tests {
     use super::*;
 
     fn refusal(src: &str, fmt: Fmt) -> String {
-        match parse(&syn::parse_str(src).unwrap(), fmt, &[]) {
+        match parse(&syn::parse_str(src).unwrap(), fmt, &[], Direction::Read) {
             Ok(_) => panic!("accepted: {src}"),
             Err(e) => e.to_string(),
         }
     }
 
     fn parsed(src: &str, fmt: Fmt) -> Container {
-        parse(&syn::parse_str(src).unwrap(), fmt, &[]).unwrap_or_else(|e| panic!("{src}: {e}"))
+        parse(&syn::parse_str(src).unwrap(), fmt, &[], Direction::Read).unwrap_or_else(|e| panic!("{src}: {e}"))
     }
 
     #[test]
@@ -1868,6 +2038,38 @@ mod tests {
         // The shared integer key is its digits where keys are text.
         let c = parsed("struct S { #[parso(key = 7)] x: u8 }", Fmt::Toml);
         assert_eq!(c.fields()[0].name, "7");
+    }
+
+    /// A container is one direction's, made so at parse: a
+    /// `rename_all(read = …, write = …)`'s write name is the name the
+    /// write direction sees, its read name the read's.
+    #[test]
+    fn a_container_is_one_direction_s_from_parse() {
+        let src = "#[parso(rename_all(write = \"camelCase\"))] struct S { a_b: u8 }";
+        let c = parse(&syn::parse_str(src).unwrap(), Fmt::Json, &[], Direction::Write).unwrap();
+        assert_eq!(c.fields()[0].name, "aB");
+        let c = parse(&syn::parse_str(src).unwrap(), Fmt::Json, &[], Direction::Read).unwrap();
+        assert_eq!(c.fields()[0].name, "a_b");
+    }
+
+    /// A field read by its place, skipped in the read direction alone,
+    /// is `placed`: its value read and dropped, the places after it
+    /// theirs. A plain `skip` beside a one-way key is a skip both ways,
+    /// as the plain one says, and a field read by its name holds no
+    /// place to consume.
+    #[test]
+    fn a_by_place_skip_one_way_alone_is_placed() {
+        let field = |src: &str, dir: Direction| {
+            let c = parse(&syn::parse_str(src).unwrap(), Fmt::Json, &[], dir).unwrap();
+            let f = &c.fields()[0];
+            (f.skip(), f.placed())
+        };
+        assert_eq!(field("struct S(#[parso(skip_read)] u8);", Direction::Read), (true, true), "read and drop");
+        assert_eq!(field("struct S(#[parso(skip_read)] u8);", Direction::Write), (false, false), "written");
+        assert_eq!(field("struct S(#[parso(skip_write)] u8);", Direction::Read), (false, false), "read");
+        assert_eq!(field("struct S(#[parso(skip_write)] u8);", Direction::Write), (true, false), "unwritten, no value consumed");
+        assert_eq!(field("struct S(#[parso(skip, skip_read)] u8);", Direction::Read), (true, false), "a plain `skip` beside a one-way key: both ways");
+        assert_eq!(field("struct S { #[parso(skip_read)] a: u8 }", Direction::Read), (true, false), "by its name: its default");
     }
 
     #[test]
@@ -1904,9 +2106,6 @@ mod tests {
             ("struct S { #[parso(rest)] a: u8 }", "TOML keeps no fields as their bytes"),
             ("enum E { #[parso(other)] A(u8, u8) }", "`other` is said of a variant of no fields"),
             ("#[parso(array)] struct S { #[parso(flatten)] a: u8 }", "a struct written as an array"),
-            ("#[parso(array)] struct S { a: u8, #[parso(skip_read)] b: u8, c: u8 }", "a field read by its place is skipped both ways or not at all"),
-            ("struct S(u8, #[parso(skip_write)] u8);", "a field read by its place is skipped both ways or not at all"),
-            ("enum E { V(u8, #[parso(skip_read)] u8) }", "a field read by its place is skipped both ways or not at all"),
             ("enum E { V(Option<u8>) }", "TOML has no null to write this variant's `None` as"),
             ("struct S(Box<S>);", "this type holds only itself: reading it would never end"),
             ("#[parso(transparent)] struct S { a: Option<std::rc::Rc<Self>>, #[parso(skip)] b: u8 }", "this type holds only itself"),
@@ -2009,7 +2208,7 @@ mod tests {
     /// the others where they stand, on a type as on a field.
     #[test]
     fn a_shared_key_a_format_does_not_read_is_refused() {
-        let refused = |src: &str, fmt| match parse(&syn::parse_str(src).unwrap(), fmt, &[]) {
+        let refused = |src: &str, fmt| match parse(&syn::parse_str(src).unwrap(), fmt, &[], Direction::Read) {
             Ok(_) => panic!("accepted: {src}"),
             Err(e) => e.to_string(),
         };
@@ -2100,7 +2299,7 @@ mod tests {
     #[test]
     fn an_enum_s_rename_all_names_its_variants_alone() {
         let names = |src: &str| {
-            let Body::Enum(vars) = parsed(src, Fmt::Json).body else { unreachable!() };
+            let Body::Enum { vars, .. } = parsed(src, Fmt::Json).body else { unreachable!() };
             vars.iter().map(|v| (v.name.clone(), v.shape.fields().iter().map(|f| f.name.clone()).collect())).collect::<Vec<(String, Vec<String>)>>()
         };
         let pair = |v: &str, f: &str| (v.to_string(), vec![f.to_string()]);

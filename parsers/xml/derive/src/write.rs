@@ -9,14 +9,14 @@
 //! variant's name, `Variant(T)` written as `T` and a unit variant empty.
 
 use crate::read::{Container, Role, container, role, variant_tag};
-use parso_derive::model::{self, Body, Shape, inside};
+use parso_derive::model::{self, Body, Direction, Shape, inside};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::DeriveInput;
 
 pub fn expand(input: TokenStream2) -> TokenStream2 {
     match syn::parse2::<DeriveInput>(input) {
-        Ok(input) => match container(&input) {
+        Ok(input) => match container(&input, Direction::Write) {
             // The crate the emitted code names: the type's own
             // `#[xml(crate = path)]` where it says one, `parso-xml` or
             // the facade's `xml` otherwise (`Container::krate`, one
@@ -34,7 +34,7 @@ pub fn expand(input: TokenStream2) -> TokenStream2 {
 pub(crate) fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Result<TokenStream2> {
     // `deny_unknown` is the read derive's; nothing to the writer, but read
     // all the same.
-    let c = container(input)?;
+    let c = container(input, Direction::Write)?;
     let name = &input.ident;
     // The element in its namespace: the start tag says it, `xmlns`, where
     // the element it is in has another default.
@@ -45,14 +45,14 @@ pub(crate) fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Re
 
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let body = match &c.model.body {
-        Body::Struct(Shape::Named(f)) => write_struct(krate, f, &ns)?,
-        Body::Struct(_) => {
+        Body::Struct { shape: Shape::Named(f), .. } => write_struct(krate, f, &ns)?,
+        Body::Struct { .. } => {
             return Err(syn::Error::new(
                 name.span(),
                 "WriteXml derives on structs with named fields",
             ));
         }
-        Body::Enum(vars) => write_enum(krate, &c, vars, &ns)?,
+        Body::Enum { vars, .. } => write_enum(krate, &c, vars, &ns)?,
     };
     Ok(quote! {
         impl #impl_generics #krate::WriteXml for #name #ty_generics #where_clause {
@@ -162,7 +162,7 @@ mod tests {
 
     fn expand(src: &str) -> Result<String, String> {
         let input: DeriveInput = syn::parse_str(src).expect("the test's own source parses");
-        let krate = container(&input).map_err(|e| e.to_string())?.model.krate("parso-xml", "xml");
+        let krate = container(&input, Direction::Write).map_err(|e| e.to_string())?.model.krate("parso-xml", "xml");
         expand_input(&krate, &input)
             .map(|t| t.to_string())
             .map_err(|e| e.to_string())

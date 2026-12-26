@@ -13,7 +13,7 @@
 //! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
 //! tag on it is on the value it may hold.
 
-use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Fmt, Keys, OwnKey, Place, Value};
+use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Direction, Fmt, Keys, OwnKey, Place, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
@@ -162,13 +162,14 @@ fn write_of(
     }
 }
 
-/// The type read off `input` for DER, every attribute parsed.
-fn parse(input: TokenStream2) -> syn::Result<Container> {
-    model::parse(&syn::parse2(input)?, Fmt::Der, OWN)
+/// The type read off `input` for DER, every attribute parsed, in one
+/// direction.
+fn parse(input: TokenStream2, dir: Direction) -> syn::Result<Container> {
+    model::parse(&syn::parse2(input)?, Fmt::Der, OWN, dir)
 }
 
 fn expand_read(input: TokenStream2) -> TokenStream2 {
-    let c = match parse(input) {
+    let c = match parse(input, Direction::Read) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
@@ -191,7 +192,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let life = if generic { life } else { outer };
     let mut checks = TokenStream2::new();
     let (first, body) = match (&input.data, &c.body) {
-        (Data::Struct(data), Body::Struct(shape)) => {
+        (Data::Struct(data), Body::Struct { shape, .. }) => {
             let mut reads = Vec::new();
             let mut names = Vec::new();
             let mut tags = Vec::new();
@@ -266,13 +267,13 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 },
             )
         }
-        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => {
+        (Data::Enum(data), Body::Enum { vars, .. }) if by_oid(vars) => {
             match oid_read(krate, name, data, vars) {
                 Ok(read) => (quote! { #krate::Tags::of(&[#krate::Tag::SEQUENCE]) }, read),
                 Err(e) => return e.to_compile_error(),
             }
         }
-        (Data::Enum(data), Body::Enum(vars)) => {
+        (Data::Enum(data), Body::Enum { vars, .. }) => {
             let mut arms = Vec::new();
             let mut tags = Vec::new();
             for (variant, var) in data.variants.iter().zip(vars) {
@@ -330,8 +331,8 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace, and
     // so is a choice by an identifier; a choice of values has none.
     let own_tag = match &c.body {
-        Body::Struct(_) => true,
-        Body::Enum(vars) => by_oid(vars),
+        Body::Struct { .. } => true,
+        Body::Enum { vars, .. } => by_oid(vars),
     }
     .then(|| quote! { impl #impl_generics #krate::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
@@ -556,7 +557,7 @@ fn oid_write(
 }
 
 fn expand_write(input: TokenStream2) -> TokenStream2 {
-    let c = match parse(input) {
+    let c = match parse(input, Direction::Write) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error(),
     };
@@ -566,7 +567,7 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
     let input = &c.input;
     let name = &input.ident;
     let body = match (&input.data, &c.body) {
-        (Data::Struct(data), Body::Struct(shape)) => {
+        (Data::Struct(data), Body::Struct { shape, .. }) => {
             let mut writes = Vec::new();
             for ((place, field), f) in data.fields.iter().enumerate().zip(shape.fields()) {
                 let tagged = match marks(&f.said) {
@@ -601,13 +602,13 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 })
             }
         }
-        (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => {
+        (Data::Enum(data), Body::Enum { vars, .. }) if by_oid(vars) => {
             match oid_write(krate, name, data, vars) {
                 Ok(write) => write,
                 Err(e) => return e.to_compile_error(),
             }
         }
-        (Data::Enum(data), Body::Enum(vars)) => {
+        (Data::Enum(data), Body::Enum { vars, .. }) => {
             let mut arms = Vec::new();
             for (variant, var) in data.variants.iter().zip(vars) {
                 let (ty, tagged) = match held_by(variant, var) {

@@ -25,7 +25,7 @@
 //! A format's derive crate is then its emission and little else:
 //!
 //! ```
-//! use parso_derive::model::{self, Fmt};
+//! use parso_derive::model::{self, Direction, Fmt};
 //! use quote::quote;
 //!
 //! // What `#[proc_macro_derive(ReadIni, attributes(parso, toml))]`
@@ -35,7 +35,7 @@
 //!         Ok(input) => input,
 //!         Err(e) => return e.to_compile_error(),
 //!     };
-//!     let c = match model::parse(&input, Fmt::Toml, &[]) {
+//!     let c = match model::parse(&input, Fmt::Toml, &[], Direction::Read) {
 //!         Ok(c) => c,
 //!         Err(e) => return e.to_compile_error(),
 //!     };

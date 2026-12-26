@@ -8,7 +8,7 @@
 //! `const _` block (serde's hygiene pattern); paths are absolute,
 //! `::parso_xml::` or `::parso::xml::` through the facade, or the type's own `#[xml(crate = path)]`.
 
-use parso_derive::model::{self, Body, Fmt, OwnKey, Place, Shape, Value, Var, inside};
+use parso_derive::model::{self, Body, Direction, Fmt, OwnKey, Place, Shape, Value, Var, inside};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -22,7 +22,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
     // The crate the emitted code names: the type's own
     // `#[xml(crate = path)]` where it says one, `parso-xml` or the
     // facade's `xml` otherwise (`Container::krate`, one resolver).
-    match container(&input) {
+    match container(&input, Direction::Read) {
         Ok(c) => {
             let krate = c.model.krate("parso-xml", "xml");
             expand_input(&krate, &input)
@@ -34,16 +34,16 @@ pub fn expand(input: TokenStream) -> TokenStream {
 }
 
 fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Result<TokenStream2> {
-    let c = container(input)?;
+    let c = container(input, Direction::Read)?;
     match &c.model.body {
-        Body::Struct(Shape::Named(f)) => {
+        Body::Struct { shape: Shape::Named(f), .. } => {
             expand_struct(krate, &input.ident, f, c.deny.is_some(), &c.ns)
         }
-        Body::Struct(_) => Err(syn::Error::new(
+        Body::Struct { .. } => Err(syn::Error::new(
             input.ident.span(),
             "ReadXml derives on structs with named fields",
         )),
-        Body::Enum(vars) => match c.deny {
+        Body::Enum { vars, .. } => match c.deny {
             Some(a) => Err(syn::Error::new(
                 a,
                 "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
@@ -69,8 +69,8 @@ pub(crate) struct Container {
     pub(crate) ns: Option<String>,
 }
 
-pub(crate) fn container(input: &DeriveInput) -> syn::Result<Container> {
-    let model = model::parse(input, Fmt::Xml, OWN)?;
+pub(crate) fn container(input: &DeriveInput, dir: Direction) -> syn::Result<Container> {
+    let model = model::parse(input, Fmt::Xml, OWN, dir)?;
     let deny = model.said.get("deny_unknown").map(|s| s.span);
     let ns = match model.said.get("ns") {
         None => None,
@@ -566,7 +566,7 @@ mod tests {
 
     fn expand(src: &str) -> Result<String, String> {
         let input: DeriveInput = syn::parse_str(src).expect("the test's own source parses");
-        let krate = container(&input).map_err(|e| e.to_string())?.model.krate("parso-xml", "xml");
+        let krate = container(&input, Direction::Read).map_err(|e| e.to_string())?.model.krate("parso-xml", "xml");
         expand_input(&krate, &input)
             .map(|t| t.to_string())
             .map_err(|e| e.to_string())

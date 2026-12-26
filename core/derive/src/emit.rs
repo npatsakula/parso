@@ -8,7 +8,7 @@
 //! type is read, what a unit's kinds are, the message of a field that
 //! is missing.
 
-use crate::model::{Body, Container, Field, Names, Shape, Tagging, Var};
+use crate::model::{Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::spanned::Spanned as _;
@@ -19,7 +19,7 @@ use syn::Ident;
 /// reader's position in the format's spelling, `span` the span from
 /// `__at` to where the other type's read ended.
 pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, at: &TokenStream2, span: &TokenStream2) -> Option<TokenStream2> {
-    if let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) {
+    if let Body::Enum { vars, repr: Repr::Discriminant, .. } = &c.body {
         let (name, ids) = (&c.ident, vars.iter().map(|v| &v.ident));
         return Some(quote! {
             let __at = #at;
@@ -43,7 +43,7 @@ pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, 
 /// format's write of a value: its discriminant written. `None` for
 /// another.
 pub fn repr_write(c: &Container, write: &TokenStream2, error: &TokenStream2) -> Option<TokenStream2> {
-    let (Some(_), Body::Enum(vars)) = (c.repr, &c.body) else { return None };
+    let Body::Enum { vars, repr: Repr::Discriminant, .. } = &c.body else { return None };
     let ids = vars.iter().map(|v| &v.ident);
     let skipped = c.skipped_arms(error);
     Some(quote! {
@@ -103,8 +103,8 @@ pub fn validated_read(f: &Field, krate: &TokenStream2, read: impl Fn(&syn::Type)
     })
 }
 
-/// A newtype read (`Container::newtype`): `only` by `read`, an expression
-/// of its type, the others their `place_default`.
+/// A newtype read (`Layout::Newtype`'s field): `only` by `read`, an
+/// expression of its type, the others their `place_default`.
 pub fn newtype_read(c: &Container, only: &Field, read: impl Fn(&Field) -> TokenStream2) -> TokenStream2 {
     let members = c.fields().iter().map(|f| {
         let member = &f.member;
@@ -188,7 +188,7 @@ pub fn keys(
     // written. The fields of a write's container are already its write
     // names, and no alias is written.
     let tag_own: Vec<String> = match (tag, names) {
-        (Some(t), Names::Read) => std::iter::once(t.to_owned()).chain(c.tag_aliases.iter().cloned()).collect(),
+        (Some(t), Names::Read) => std::iter::once(t.to_owned()).chain(c.tag_aliases().iter().cloned()).collect(),
         (Some(t), Names::Write) => vec![t.to_owned()],
         (None, _) => Vec::new(),
     };
@@ -297,10 +297,13 @@ pub fn bind(v: &Var) -> TokenStream2 {
     quote! { { #(#binds),* } }
 }
 
-/// The kinds of value the field's read takes, `Read::KINDS`'s bits.
+/// The kinds of value the field's read takes, `Read::KINDS`'s bits: any
+/// value, where the field is read another way — its `with` module, `from`
+/// or `try_from`, `bytes`, or skipped in this direction alone by its
+/// place, its value read and dropped.
 pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let ty = &f.ty;
-    match f.with.is_some() || f.from.is_some() || f.bytes {
+    match f.placed() || f.with.is_some() || f.from.is_some() || f.bytes {
         true => quote! { #krate::__private::kind::ANY },
         false => quote! { <#ty as #read>::KINDS },
     }
@@ -318,9 +321,11 @@ pub fn shape_kinds(krate: &TokenStream2, c: &Container, read: &TokenStream2, uni
     match shape {
         Shape::Unit => unit.clone(),
         Shape::Tuple(fields) => {
+            // A field skipped this direction alone by its place is held:
+            // its value read and dropped.
             let held: Vec<&Field> = match raw {
                 true => fields.iter().collect(),
-                false => fields.iter().filter(|f| !f.skip()).collect(),
+                false => fields.iter().filter(|f| !f.skip() || f.placed()).collect(),
             };
             match &held[..] {
                 [one] => field_kinds(krate, one, read),
@@ -328,7 +333,7 @@ pub fn shape_kinds(krate: &TokenStream2, c: &Container, read: &TokenStream2, uni
             }
         }
         // A named shape is a map's, an array's only under `array`.
-        Shape::Named(_) => match c.array.is_some() {
+        Shape::Named(_) => match c.array() {
             true => quote! { #kind::MAP | #kind::ARRAY },
             false => quote! { #kind::MAP },
         },
@@ -345,15 +350,15 @@ pub fn container_kinds(c: &Container, krate: &TokenStream2, read: &TokenStream2,
     if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
         return quote! { <#from as #read>::KINDS };
     }
-    if c.repr.is_some() {
+    if c.repr() {
         return quote! { #kind::NUMBER };
     }
     match &c.body {
-        Body::Struct(shape) => match c.newtype() {
-            Some(only) => field_kinds(krate, only, read),
-            None => shape_kinds(krate, c, read, unit, false, shape),
+        Body::Struct { shape, layout, .. } => match layout {
+            Layout::Newtype(at) => field_kinds(krate, &shape.fields()[*at], read),
+            _ => shape_kinds(krate, c, read, unit, false, shape),
         },
-        Body::Enum(vars) => match &c.tagging {
+        Body::Enum { vars, .. } => match c.tagging() {
             _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
             Tagging::Untagged => {
                 let each = vars.iter().map(|v| shape_kinds(krate, c, read, unit, raw, &v.shape));
@@ -463,8 +468,8 @@ pub fn absent(f: &Field, default: bool, missing: impl FnOnce(&str) -> TokenStrea
 /// than their words.
 pub fn unknown_variant(c: &Container, krate: &TokenStream2, at: &TokenStream2, shown: &TokenStream2) -> TokenStream2 {
     let names: Vec<&str> = match &c.body {
-        Body::Enum(vars) => vars.iter().map(|v| v.name.as_str()).collect(),
-        Body::Struct(_) => Vec::new(),
+        Body::Enum { vars, .. } => vars.iter().map(|v| v.name.as_str()).collect(),
+        Body::Struct { .. } => Vec::new(),
     };
     let enum_name = c.ident.to_string();
     quote! { #krate::Error::unknown_variant(#at, #shown, #enum_name, &[#(#names),*]) }
@@ -508,9 +513,9 @@ mod tests {
 
     #[test]
     fn bounds_are_added_or_said() {
-        let c = crate::model::parse(&syn::parse_str("struct S<T> { a: T }").unwrap(), crate::model::Fmt::Json, &[]).unwrap();
+        let c = crate::model::parse(&syn::parse_str("struct S<T> { a: T }").unwrap(), crate::model::Fmt::Json, &[], crate::model::Direction::Read).unwrap();
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : X ,");
-        let c = crate::model::parse(&syn::parse_str("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }").unwrap(), crate::model::Fmt::Json, &[]).unwrap();
+        let c = crate::model::parse(&syn::parse_str("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }").unwrap(), crate::model::Fmt::Json, &[], crate::model::Direction::Read).unwrap();
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : Y ,");
     }
 }

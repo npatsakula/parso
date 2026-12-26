@@ -8,7 +8,7 @@
 //! body, so the braces and commas are written in one place.
 
 use parso_derive::emit;
-use parso_derive::model::{self, Body, Container, Field, Fmt, Shape as MShape, Tagging, Var};
+use parso_derive::model::{self, Body, Container, Direction, Field, Fmt, Layout, Shape as MShape, Tagging, Var};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -221,8 +221,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let c = match model::parse(&input, Fmt::Json, &[]) {
-        Ok(c) => c.directed(false),
+    let c = match model::parse(&input, Fmt::Json, &[], Direction::Write) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
     };
     // As `read`'s: the type's own `#[json(crate = path)]` where it says
@@ -264,14 +264,16 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
         }
     } else {
         match &c.body {
-            Body::Struct(shape) => {
-                let one = c.newtype();
-                match (one, shape) {
-                    (Some(only), _) => value_of(krate, only, by_self(only), &only.ty),
-                    (None, MShape::Named(fields)) if c.array.is_some() => {
+            Body::Struct { shape, layout, .. } => match layout {
+                Layout::Newtype(at) => {
+                    let only = &shape.fields()[*at];
+                    value_of(krate, only, by_self(only), &only.ty)
+                }
+                _ => match shape {
+                    MShape::Named(fields) if c.array() => {
                         array_body(krate, fields, &by_self)
                     }
-                    (None, MShape::Named(fields)) => {
+                    MShape::Named(fields) => {
                         let blocks: Vec<TokenStream2> = fields
                             .iter()
                             .map(|f| field_block(krate, f, by_self(f)))
@@ -317,13 +319,13 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
                                 .collect(),
                         )
                     }
-                    (None, MShape::Tuple(fields)) => array_body(krate, fields, &by_self),
-                    (None, MShape::Unit) => {
+                    MShape::Tuple(fields) => array_body(krate, fields, &by_self),
+                    MShape::Unit => {
                         quote! { #krate::spell!(out, #krate::__private::json_grammar::spelling::Null); }
                     }
-                }
-            }
-            Body::Enum(vars) => {
+                },
+            },
+            Body::Enum { vars, .. } => {
                 let skipped = c.skipped_arms(&quote! { #krate::Error });
                 // The keys' checks of the struct variants that have a
                 // flattened field, each variant's alone, and under a
@@ -335,7 +337,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
                     &life,
                     |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#krate::Json>> },
                     false,
-                    match &c.tagging {
+                    match c.tagging() {
                         Tagging::Internal(tag) => Some(tag.as_str()),
                         _ => None,
                     },
@@ -343,7 +345,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
                 );
                 vheld = held;
                 vchecks = checks;
-                match &c.tagging {
+                match c.tagging() {
                     Tagging::Untagged => untagged_body(krate, name, vars, &by_bind, &skipped)?,
                     Tagging::Internal(tag) => {
                         fields_impl = tagged_write_fields(krate, c, vars, tag, &by_bind, &skipped);
@@ -564,7 +566,7 @@ fn tagged_write_fields(
             }
         });
     }
-    let skipped_count = match c.skipped.is_empty() {
+    let skipped_count = match c.skipped().is_empty() {
         true => quote! {},
         false => quote! { _ => 0usize, },
     };
@@ -738,8 +740,8 @@ mod keys_tests {
 
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[]) {
-            Ok(c) => c.directed(false),
+        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Write) {
+            Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
         let krate = c.krate("parso-json", "json");

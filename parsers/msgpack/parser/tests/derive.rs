@@ -287,6 +287,38 @@ fn a_field_is_read_with_a_module_or_as_another_type() {
     }
 }
 
+/// A field read by its place, skipped one way alone: the value is
+/// read and dropped, so the places after it stay theirs — before, the
+/// model refused it, and a read of `S { a: 1, b: 2, c: 3 }` would have
+/// given `S { a: 1, b: 0, c: 2 }`.
+#[test]
+fn a_field_read_by_its_place_skipped_one_way_reads_and_drops() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(array)]
+    struct OneWay {
+        a: u32,
+        #[parso(skip_read)]
+        b: u32,
+        c: u32,
+    }
+    let out = write(&OneWay { a: 1, b: 2, c: 3 }).unwrap();
+    let back = read::<OneWay>(&out).unwrap();
+    assert_eq!((back.a, back.b, back.c), (1, 0, 3), "b's value dropped, c keeps its place: {back:?}");
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Tuple(u32, #[parso(skip_read)] u32, u32);
+    let out = write(&Tuple(1, 2, 3)).unwrap();
+    let back = read::<Tuple>(&out).unwrap();
+    assert_eq!((back.0, back.1, back.2), (1, 0, 3), "the tuple's second place dropped: {back:?}");
+    // One that is not written: the read holds its place, which the
+    // write does not make — as a named field's, the value is the
+    // reader's to be given.
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Wrote(u32, #[parso(skip_write)] u32, u32);
+    let out = write(&Wrote(1, 2, 3)).unwrap();
+    let e = read::<Wrote>(&out).unwrap_err().to_string();
+    assert!(e.contains("an array of 3") && e.contains("one of 2"), "the write made two places: {e}");
+}
+
 /// `skip_read` and `skip_write` skip a field one way; a type parameter
 /// only skipped fields name is bound by nothing — before, both keys were
 /// refused and `T: Read` was asked of a `T` no read touches.

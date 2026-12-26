@@ -51,7 +51,7 @@
 //! ```
 
 use crate::emit;
-use crate::model::{self, trait_lifetime, Body, Container, Field, Fmt, Shape, Tagging, Var};
+use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Fmt, Layout, Shape, Tagging, Var};
 use crate::untagged::{Leaf, Pair};
 use proc_macro2::{Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote, ToTokens as _};
@@ -114,9 +114,9 @@ pub fn derive_write(input: TokenStream2, format: &Format) -> TokenStream2 {
     crate::with_stand_in(input, |input| expand_write(input, format), |input| write_stand_in(input, format))
 }
 
-fn parse(input: TokenStream2, format: &Format) -> syn::Result<Container> {
+fn parse(input: TokenStream2, format: &Format, dir: Direction) -> syn::Result<Container> {
     let input: DeriveInput = syn::parse2(input)?;
-    model::parse(&input, format.fmt, &[])
+    model::parse(&input, format.fmt, &[], dir)
 }
 
 /// What the emission of one derive works with.
@@ -393,7 +393,7 @@ impl Gen<'_> {
             });
             quote! { #path { #(#members),* } }
         };
-        let default = self.c.default.as_ref().filter(|_| matches!(self.c.body, Body::Struct(_)));
+        let default = self.c.default();
         let slots: Vec<TokenStream2> =
             fields.iter().filter(|f| f.slotted()).enumerate().filter(|(_, f)| f.read_alone()).map(|(k, _)| slot(k).into_token_stream()).collect();
         let built = emit::with_default(default, fields, &slots, members);
@@ -464,11 +464,25 @@ impl Gen<'_> {
             };
         }
         let mut k = 0usize;
+        let mut places = 0usize;
         let mut each = Vec::new();
         for f in fields {
+            if f.placed() {
+                // A field skipped this direction alone, read by its
+                // place: the value consumed and dropped, so the places
+                // after it stay theirs.
+                places += 1;
+                each.push(quote! {
+                    if cur.more(&mut __items)? {
+                        cur.skip_value()?;
+                    }
+                });
+                continue;
+            }
             if !f.slotted() {
                 continue;
             }
+            places += 1;
             let s = slot(k);
             k += 1;
             let read = self.read_in_field(f);
@@ -482,8 +496,8 @@ impl Gen<'_> {
         // `array` — or by `deny_unknown`, which always held it exact —
         // and a tuple's fields beside a tag keep the loop their
         // emission always had, an array there being refused ahead.
-        let longer = if self.c.deny_unknown || self.c.array.is_some() {
-            let wanted = format!("an array of {k} for `{shown}`");
+        let longer = if self.c.deny_unknown || self.c.array() {
+            let wanted = format!("an array of {places} for `{shown}`");
             quote! {
                 let __end = cur.pos();
                 if cur.more(&mut __items)? {
@@ -503,7 +517,7 @@ impl Gen<'_> {
     /// type says one.
     fn array_arm(&self, fields: &[Field], shown: &str, bind: TokenStream2, tuple: bool) -> TokenStream2 {
         let krate = self.krate();
-        if self.c.array.is_some() || tuple {
+        if self.c.array() || tuple {
             let by_place = self.by_place(fields, shown);
             quote! {{ #bind #by_place }}
         } else {
@@ -561,12 +575,18 @@ impl Gen<'_> {
             }}
             }
             Shape::Tuple(fields) => {
-                let read: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
+                // A field skipped this direction alone is still a place:
+                // its value read and dropped, so the places after it stay
+                // theirs.
+                let read: Vec<&Field> = fields.iter().filter(|f| !f.skip() || f.placed()).collect();
                 let members = fields.iter().map(|f| {
                     let member = &f.member;
                     if f.skip() {
                         let d = f.place_default();
-                        quote! { #member: #d }
+                        match f.placed() {
+                            true => quote! { #member: { cur.skip_value()?; #d } },
+                            false => quote! { #member: #d },
+                        }
                     } else {
                         let r = self.read_value(f);
                         quote! { #member: #r? }
@@ -618,26 +638,32 @@ impl Gen<'_> {
             via
         } else {
             match &c.body {
-                Body::Struct(shape) => {
-                    let one = c.newtype();
-                    match (one, shape) {
-                        (Some(only), _) => emit::newtype_read(c, only, |f| {
+                Body::Struct { shape, layout, .. } => match layout {
+                    Layout::Newtype(at) => emit::newtype_read(c, &shape.fields()[*at], |f| match f.placed() {
+                        // Its value read and dropped, the field its default.
+                        true => {
+                            let d = f.place_default();
+                            quote! { { cur.skip_value()?; #d } }
+                        }
+                        false => {
                             let r = self.read_value(f);
                             quote! { #r? }
-                        }),
-                        (None, Shape::Named(fields)) => {
+                        }
+                    }),
+                    _ => match shape {
+                        Shape::Named(fields) => {
                             let held;
                             (fields_impl, held) = self.fields_impl(fields, &header, &ty_generics, &where_clause);
                             let read = self.struct_read(fields);
                             quote! { #held #read }
                         }
-                        (None, shape) => {
+                        shape => {
                             let v = self.read_shape(quote! { Self }, shape, &name.to_string(), &[]);
                             quote! { ::core::result::Result::Ok(#v) }
                         }
-                    }
-                }
-                Body::Enum(vars) => {
+                    },
+                },
+                Body::Enum { vars, .. } => {
                     // The keys' checks of the struct variants that have
                     // a flattened field, each variant's alone, and under
                     // a `tag` the tag's assert against what they read.
@@ -648,16 +674,16 @@ impl Gen<'_> {
                         &quote! { #life },
                         |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> },
                         ints,
-                        match &c.tagging {
+                        match c.tagging() {
                             Tagging::Internal(tag) => Some(tag.as_str()),
                             _ => None,
                         },
                         model::Names::Read,
                     );
-                    if let Tagging::Internal(tag) = &c.tagging {
+                    if let Tagging::Internal(tag) = c.tagging() {
                         fields_impl = self.tagged_fields_impl(vars, tag, &header, &ty_generics, &where_clause);
                     }
-                    let v = match &c.tagging {
+                    let v = match c.tagging() {
                         Tagging::External => self.read_external(vars),
                         Tagging::Internal(tag) => self.read_internal(vars, tag),
                         Tagging::Adjacent(tag, content) => self.read_adjacent(vars, tag, content),
@@ -841,7 +867,7 @@ impl Gen<'_> {
         let wanted = format!("a map with the tag `{tag}`");
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
-        let (tag_pat, content_pat) = (self.text_keys(tag, &self.c.tag_aliases), self.text_keys(content, &self.c.content_aliases));
+        let (tag_pat, content_pat) = (self.text_keys(tag, self.c.tag_aliases()), self.text_keys(content, self.c.content_aliases()));
         // A key that is neither the tag nor the content is an unknown
         // field, refused where `deny_unknown` is said: the two names a
         // key may be, for the error to say.
@@ -990,7 +1016,7 @@ impl Gen<'_> {
     fn tagged_fields_impl(&self, vars: &[Var], tag: &str, header: &TokenStream2, ty_generics: &syn::TypeGenerics, where_clause: &TokenStream2) -> TokenStream2 {
         let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
         let name = &self.c.ident;
-        let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
+        let tag_pat = self.text_keys(tag, self.c.tag_aliases());
         let tag_name = self.tag_name(vars);
         let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
@@ -1145,7 +1171,7 @@ impl Gen<'_> {
         let wanted = format!("a map with the tag `{tag}`");
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
-        let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
+        let tag_pat = self.text_keys(tag, self.c.tag_aliases());
         // A map without the tag is the `default` variant, where one is.
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
@@ -1235,7 +1261,7 @@ impl Gen<'_> {
             None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
         };
         let name = &self.c.ident;
-        let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
+        let tag_pat = self.text_keys(tag, self.c.tag_aliases());
         let which = vars.iter().enumerate().filter(|(_, v)| !v.other).map(|(k, v)| {
             let pats = self.var_pats(v);
             quote! { #(#pats)|* => #k, }
@@ -1385,7 +1411,7 @@ impl Gen<'_> {
             Leaf::Any => quote! { #kind::ANY },
             Leaf::Unit => quote! { <() as #read>::KINDS },
             // A named shape is a map's, an array's only under `array`.
-            Leaf::Map => match self.c.array.is_some() {
+            Leaf::Map => match self.c.array() {
                 true => quote! { #kind::MAP | #kind::ARRAY },
                 false => quote! { #kind::MAP },
             },
@@ -1484,7 +1510,7 @@ impl Gen<'_> {
     /// A record written whole: as a map, or under `array` an array.
     fn write_record(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &TokenStream2)>) -> TokenStream2 {
         let krate = self.krate();
-        if self.c.array.is_some() && tag.is_none() {
+        if self.c.array() && tag.is_none() {
             return self.write_array(fields, access);
         }
         let (count, stmts) = self.write_map(fields, access, tag);
@@ -1548,11 +1574,13 @@ impl Gen<'_> {
             }
         } else {
             match &c.body {
-                Body::Struct(shape) => {
-                    let one = c.newtype();
-                    match (one, shape) {
-                        (Some(only), _) => self.write_value(only, &by_self(only)),
-                        (None, Shape::Named(fields)) => {
+                Body::Struct { shape, layout, .. } => match layout {
+                    Layout::Newtype(at) => {
+                        let only = &shape.fields()[*at];
+                        self.write_value(only, &by_self(only))
+                    }
+                    _ => match shape {
+                        Shape::Named(fields) => {
                             let (count, stmts) = self.write_map(fields, &by_self, None);
                             // The keys it writes, and each flattened
                             // field's check that no field before it
@@ -1585,7 +1613,7 @@ impl Gen<'_> {
                                     }
                                 }
                             };
-                            if c.array.is_some() {
+                            if c.array() {
                                 self.write_array(fields, &by_self)
                             } else {
                                 quote! {
@@ -1594,10 +1622,10 @@ impl Gen<'_> {
                                 }
                             }
                         }
-                        (None, shape) => self.write_shape(shape, &by_self),
-                    }
-                }
-                Body::Enum(vars) => {
+                        shape => self.write_shape(shape, &by_self),
+                    },
+                },
+                Body::Enum { vars, .. } => {
                     // The keys' checks of the struct variants that have
                     // a flattened field, each variant's alone, and under
                     // a `tag` the tag's assert against what they write.
@@ -1608,7 +1636,7 @@ impl Gen<'_> {
                         &quote! { 'static },
                         |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#marker>> },
                         ints,
-                        match &c.tagging {
+                        match c.tagging() {
                             Tagging::Internal(tag) => Some(tag.as_str()),
                             _ => None,
                         },
@@ -1616,7 +1644,7 @@ impl Gen<'_> {
                     );
                     vchecks = checks;
                     vheld = held;
-                    if let Tagging::Internal(tag) = &c.tagging {
+                    if let Tagging::Internal(tag) = c.tagging() {
                         let (count, stmts) = self.tagged_write_fields(vars, tag, &by_bind);
                         // The keys every variant writes beside the tag —
                         // the union, as the read's `Fields` holds it:
@@ -1711,7 +1739,7 @@ impl Gen<'_> {
             writes.push(quote! { #name::#vident #pat => { #guard #stmts } });
         }
         let skipped = self.c.skipped_arms(&quote! { #krate::Error });
-        let skipped_count = match self.c.skipped.is_empty() {
+        let skipped_count = match self.c.skipped().is_empty() {
             true => quote! {},
             false => quote! { _ => 0usize, },
         };
@@ -1728,7 +1756,7 @@ impl Gen<'_> {
                 // refused where a variant is read by it.
                 let guard = self.c.other_guard(&quote! { #krate::Error });
                 let named = quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; };
-                let body = match &self.c.tagging {
+                let body = match self.c.tagging() {
                     Tagging::Internal(tag) | Tagging::Adjacent(tag, _) => self.write_record(&[], by_bind, Some((tag, &named))),
                     _ => named,
                 };
@@ -1742,7 +1770,7 @@ impl Gen<'_> {
                 }
                 _ => quote! { #krate::grammar::put::str(out, #vname)?; },
             };
-            let body = match &self.c.tagging {
+            let body = match self.c.tagging() {
                 Tagging::External => match &v.shape {
                     Shape::Unit => named,
                     shape => {
@@ -1817,18 +1845,17 @@ fn head(major: u8, n: u64) -> Vec<u8> {
 
 /// The `Read` derive of `format` for `input`, or the error it is refused with.
 pub fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
-    parse(input, format).map_or_else(|e| e.to_compile_error(), |c| read_of(&c, format))
+    parse(input, format, Direction::Read).map_or_else(|e| e.to_compile_error(), |c| read_of(&c, format))
 }
 
 /// The `Write` derive of `format` for `input`.
 pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
-    parse(input, format).map_or_else(|e| e.to_compile_error(), |c| write_of(&c, format))
+    parse(input, format, Direction::Write).map_or_else(|e| e.to_compile_error(), |c| write_of(&c, format))
 }
 
 /// The `Read` derive of a container already read off its type, for a
 /// derive that looks at it first, as MessagePack's for `ext`.
 pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
-    let c = &c.clone().directed(true);
     // The type's own `crate = path` where it says one, the format's
     // crate otherwise: `Container::krate`, the one resolver.
     let own = Format {
@@ -1845,7 +1872,6 @@ pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
 
 /// [`read_of`] for the `Write` derive.
 pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
-    let c = &c.clone().directed(false);
     // As `read_of`'s: the type's own crate where it says one.
     let own = Format {
         krate: c.krate(format.package, format.module),
@@ -2165,5 +2191,4 @@ mod tests {
         }
     }
 }
-
 

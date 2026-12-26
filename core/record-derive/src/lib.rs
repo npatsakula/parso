@@ -7,7 +7,7 @@
 //! and its namespace; MessagePack's adds `ext = N` on a newtype of bytes,
 //! an extension of type `N` whose data they are.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Fmt, Shape, Value};
+use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Direction, Fmt, Shape, Value};
 use parso_derive::record::{self, Format};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -88,7 +88,11 @@ pub fn derive_write_msgpack(input: TokenStream) -> TokenStream {
 /// the record derive's otherwise.
 fn expand_msgpack(input: TokenStream2, read: bool) -> TokenStream2 {
     let f = msgpack();
-    let c = syn::parse2(input).and_then(|input| model::parse(&input, Fmt::Msgpack, &[]));
+    let dir = match read {
+        true => Direction::Read,
+        false => Direction::Write,
+    };
+    let c = syn::parse2(input).and_then(|input| model::parse(&input, Fmt::Msgpack, &[], dir));
     let made = c.and_then(|c| {
         Ok(match ext(&c)? {
             Some(kind) if read => ext_read(&c, &f.krate, kind),
@@ -110,7 +114,7 @@ fn ext(c: &Container) -> syn::Result<Option<i8>> {
         return Err(syn::Error::new(at, "`ext = N` is said alone: the type is an extension's data and nothing else"));
     }
     match &c.body {
-        Body::Struct(Shape::Tuple(f)) if f.len() == 1 => Ok(Some(kind)),
+        Body::Struct { shape: Shape::Tuple(f), .. } if f.len() == 1 => Ok(Some(kind)),
         _ => Err(syn::Error::new(c.ident.span(), "`ext = N` is said of a struct of one unnamed field, its bytes: `struct Point(Vec<u8>)`")),
     }
 }

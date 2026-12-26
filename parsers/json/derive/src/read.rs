@@ -28,7 +28,8 @@
 
 use parso_derive::emit;
 use parso_derive::model::{
-    self, echoed_params, trait_lifetime, Body, Container, Field, Fmt, Shape as MShape, Tagging, Var,
+    self, echoed_params, trait_lifetime, Body, Container, Direction, Field, Fmt, Layout,
+    Shape as MShape, Tagging, Var,
 };
 use parso_derive::untagged::{Leaf, Pair};
 use proc_macro::TokenStream;
@@ -560,8 +561,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let c = match model::parse(&input, Fmt::Json, &[]) {
-        Ok(c) => c.directed(true),
+    let c = match model::parse(&input, Fmt::Json, &[], Direction::Read) {
+        Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
     };
     // The crate the emitted code names: the type's own
@@ -600,20 +601,20 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
     // The keys' checks of the struct variants that have a flattened
     // field, each variant's alone, and under a `tag` the tag's assert.
     let (vchecks, vheld) = match &c.body {
-        Body::Enum(vars) => model::variant_keys(
+        Body::Enum { vars, .. } => model::variant_keys(
             c,
             vars,
             &quote! { #krate::__private },
             &quote! { #life },
             |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #krate::Json>> },
             false,
-            match &c.tagging {
+            match c.tagging() {
                 Tagging::Internal(tag) => Some(tag.as_str()),
                 _ => None,
             },
             model::Names::Read,
         ),
-        Body::Struct(_) => (quote! {}, quote! {}),
+        Body::Struct { .. } => (quote! {}, quote! {}),
     };
     let via = emit::read_via(
         c,
@@ -626,15 +627,19 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         via
     } else {
         match &c.body {
-            Body::Struct(shape) => {
-                let one = c.newtype();
-                match (one, shape) {
-                    (Some(only), _) => {
-                        emit::newtype_read(c, only, |f| field_read(krate, &life, f))
+            Body::Struct { shape, layout, .. } => match layout {
+                Layout::Newtype(at) => emit::newtype_read(c, &shape.fields()[*at], |f| match f.placed() {
+                    // Its value read and dropped, the field its default.
+                    true => {
+                        let d = f.place_default();
+                        quote! { { cur.skip_value()?; #d } }
                     }
+                    false => field_read(krate, &life, f),
+                }),
+                _ => match shape {
                     // Written as an array, and read from either form, as the
                     // formats with a derive of their own read every struct.
-                    (None, MShape::Named(fields)) if c.array.is_some() => {
+                    MShape::Named(fields) if c.array() => {
                         let held;
                         (fields_impl, held) = fields_impl_of( krate,
                             c,
@@ -652,7 +657,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                             fields,
                             c.deny_unknown,
                             &[],
-                            c.default.as_ref(),
+                            c.default(),
                         );
                         quote! {
                             #held
@@ -662,7 +667,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                             ::core::result::Result::Ok(#read)
                         }
                     }
-                    (None, MShape::Named(fields)) => {
+                    MShape::Named(fields) => {
                         let held;
                         (fields_impl, held) = fields_impl_of( krate,
                             c,
@@ -678,26 +683,26 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                             fields,
                             c.deny_unknown,
                             &[],
-                            c.default.as_ref(),
+                            c.default(),
                         );
                         quote! { #held #read }
                     }
-                    (None, MShape::Tuple(fields)) => {
+                    MShape::Tuple(fields) => {
                         let read =
                             tuple_read(krate, &life, quote! { Self }, fields, &format!("`{name}`"));
                         quote! { ::core::result::Result::Ok(#read) }
                     }
                     // As it is written: `null`.
-                    (None, MShape::Unit) => quote! {
+                    MShape::Unit => quote! {
                         let v = cur.pull_raw();
                         if !::core::matches!(#krate::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#krate::__private::json_grammar::Prod::null)) {
                             return ::core::result::Result::Err(cur.type_err(v, "null"));
                         }
                         ::core::result::Result::Ok(Self)
                     },
-                }
-            }
-            Body::Enum(vars) => match &c.tagging {
+                },
+            },
+            Body::Enum { vars, .. } => match c.tagging() {
                 Tagging::Untagged => {
                     untagged_body(c, krate, &life, name, vars, &c.untagged, c.allow_undecided, c.deny_unknown)?
                 }
@@ -717,7 +722,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                         vars,
                         c.deny_unknown,
                         tag,
-                        &c.tag_aliases,
+                        c.tag_aliases(),
                     )?
                 }
                 Tagging::Adjacent(tag, content) => adjacent_body( krate,
@@ -725,8 +730,8 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     name,
                     vars,
                     c.deny_unknown,
-                    (tag, &c.tag_aliases),
-                    (content, &c.content_aliases),
+                    (tag, c.tag_aliases()),
+                    (content, c.content_aliases()),
                 ),
                 Tagging::External => enum_body(krate, &life, name, vars, c.deny_unknown)?,
             },
@@ -766,10 +771,18 @@ fn tuple_read(
     fields: &[Field],
     what: &str,
 ) -> TokenStream2 {
-    let read: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
+    // A field skipped this direction alone is still a place: its
+    // value read and dropped, so the places after it stay theirs.
+    let read: Vec<&Field> = fields.iter().filter(|f| !f.skip() || f.placed()).collect();
     let n = read.len();
     let binds: Vec<Ident> = (0..n).map(|k| format_ident!("e{k}")).collect();
-    let elems: Vec<TokenStream2> = read.iter().map(|f| field_read(krate, life, f)).collect();
+    let elems: Vec<TokenStream2> = read
+        .iter()
+        .map(|f| match f.placed() {
+            true => quote! { cur.skip_value()? },
+            false => field_read(krate, life, f),
+        })
+        .collect();
     let mut k = 0usize;
     let members: Vec<TokenStream2> = fields
         .iter()
@@ -777,6 +790,10 @@ fn tuple_read(
             let member = &f.member;
             if f.skip() {
                 let d = f.place_default();
+                if f.placed() {
+                    // The value its bind holds is dropped.
+                    k += 1;
+                }
                 quote! { #member: #d }
             } else {
                 let b = &binds[k];
@@ -953,7 +970,7 @@ fn tagged_fields_impl(
 ) -> TokenStream2 {
     let name = &c.ident;
     let tag_keys = std::iter::once(tag)
-        .chain(c.tag_aliases.iter().map(String::as_str))
+        .chain(c.tag_aliases().iter().map(String::as_str))
         .map(|k| {
             let k = proc_macro2::Literal::byte_string(k.as_bytes());
             quote! { #krate::__private::Key::Text(#k) }
@@ -1113,7 +1130,7 @@ fn fields_impl_of(
         offers,
         names,
         built,
-    } = slots_of(krate, c.default.as_ref(), life, fields, quote! { Self });
+    } = slots_of(krate, c.default(), life, fields, quote! { Self });
     let (keys, checks, held) = emit::keys(
         c,
         fields,
@@ -2333,13 +2350,13 @@ mod untagged_gate_tests {
     /// pattern).
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[]) {
-            Ok(c) => c.directed(true),
+        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Read) {
+            Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
         let krate = c.krate("parso-json", "json");
         let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
-        let Body::Enum(vars) = &c.body else {
+        let Body::Enum { vars, .. } = &c.body else {
             panic!("test inputs are enums")
         };
         untagged_body(
@@ -2571,13 +2588,14 @@ mod tag_gate_tests {
     /// what the model refuses is said as the lowering's error.
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[]) {
-            Ok(c) => c.directed(true),
+        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Read) {
+            Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
         let krate = c.krate("parso-json", "json");
         let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
-        let (Body::Enum(vars), Tagging::Internal(tag)) = (&c.body, &c.tagging) else {
+        let Body::Enum { vars, repr: model::Repr::Tagged { tagging: Tagging::Internal(tag), tag_aliases, .. }, .. } = &c.body
+        else {
             panic!("tagged enums")
         };
         tagged_body(
@@ -2587,7 +2605,7 @@ mod tag_gate_tests {
             vars,
             c.deny_unknown,
             tag,
-            &c.tag_aliases,
+            tag_aliases,
         )
         .map(|t| t.to_string())
         .unwrap_or_else(|err| format!("error: {}", err))
@@ -2725,9 +2743,12 @@ mod digest_tests {
     /// crate resolved as the walk resolves it.
     fn expanded(src: proc_macro2::TokenStream, read: bool) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = model::parse(&input, Fmt::Json, &[])
-            .unwrap_or_else(|e| panic!("a fixture is refused: {e}"))
-            .directed(read);
+        let dir = match read {
+            true => model::Direction::Read,
+            false => model::Direction::Write,
+        };
+        let c = model::parse(&input, Fmt::Json, &[], dir)
+            .unwrap_or_else(|e| panic!("a fixture is refused: {e}"));
         let krate = c.krate("parso-json", "json");
         let out = match read {
             true => expand_container(&krate, &c),
@@ -2776,8 +2797,8 @@ mod keys_tests {
 
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = match model::parse(&input, Fmt::Json, &[]) {
-            Ok(c) => c.directed(true),
+        let c = match model::parse(&input, Fmt::Json, &[], model::Direction::Read) {
+            Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
         let krate = c.krate("parso-json", "json");
@@ -2826,8 +2847,8 @@ mod keys_tests {
             }
         };
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
-        let c = model::parse(&input, Fmt::Json, &[]).unwrap().directed(true);
-        let parso_derive::model::Body::Enum(vars) = &c.body else { panic!("test inputs are enums") };
+        let c = model::parse(&input, Fmt::Json, &[], model::Direction::Read).unwrap();
+        let parso_derive::model::Body::Enum { vars, .. } = &c.body else { panic!("test inputs are enums") };
         let all: Vec<parso_derive::model::Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
         let (keys, _, _) = emit::keys(
             &c,

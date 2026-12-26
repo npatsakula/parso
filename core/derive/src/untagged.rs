@@ -14,7 +14,7 @@
 //! does not read; two tuple variants of different counts — is left out
 //! of [`pairs`] altogether, and no format is asked about it.
 
-use crate::model::{Body, Container, Field, Shape, Tagging, Var};
+use crate::model::{Body, Container, Field, Repr, Shape, Tagging, Var};
 use syn::Ident;
 
 /// What one side of a meeting place is: a type the format's own
@@ -60,7 +60,9 @@ pub struct Pair {
 /// not already tell apart, in declaration order.
 pub fn pairs(c: &Container) -> Vec<Pair> {
     let vars: Vec<&Var> = match &c.body {
-        Body::Enum(vars) if c.tagging == Tagging::Untagged => vars.iter().filter(|v| !v.skip).collect(),
+        Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::Untagged, .. }, .. } => {
+            vars.iter().filter(|v| !v.skip).collect()
+        }
         _ => return Vec::new(),
     };
     let mut out = Vec::new();

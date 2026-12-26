@@ -45,7 +45,7 @@ the key, with the nearest valid key suggested.
 | `default`, `default = expr` | field | an absent field is `Default::default()` or `expr`; an `Option` field with one (or under the struct's `default`) keeps its `None`, written as null, so it reads back; not on a field read by its place, which is always there |
 | `default` | struct | absent fields are taken from the type's `Default` value |
 | `skip` | field | neither read nor written; it gets its default |
-| `skip_read`, `skip_write` | field | not read (it gets its default), or not written; not of a field read by its place (`array`, a tuple), which is `skip`ped both ways or not at all |
+| `skip_read`, `skip_write` | field | not read (it gets its default), or not written; of a field read by its place (`array`, a tuple) skipped one way alone, the value is read and dropped, so the places after it stay theirs |
 | `skip_if = path` | field | not written when `path(&field)` returns `true`; not beside `flatten` or `rest`, whose pairs are not the field's one |
 | `keep_none` | field | a `None` is written as null instead of left out |
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
