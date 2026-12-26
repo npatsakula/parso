@@ -219,6 +219,87 @@ fn sugar_lowers_to_its_desugared_twin() {
 }
 
 parso::grammar! {
+    separated {
+        start doc;
+        rule doc {
+            '(' sep(item, '+') ')' Id* Int? = "doc",
+        }
+        rule item {
+            Id = "id",
+            '(' sep1(Int, '*') ')' = "ints",
+        }
+    }
+}
+
+/// Postfix on a bare symbol and the separated lists lower to rows a
+/// reader could have written: the list behind one nonterminal, what
+/// follows the first item behind another.
+#[test]
+fn postfix_and_separated_lists_lower_to_their_twin() {
+    use Sym::{Exact as e, NonTerm as n, Payload as p};
+    let hand: G = G::from_prods([
+        ("doc", "doc", Some("doc"), vec![e('('), n("doc$sep1"), e(')'), n("doc$rep2"), n("doc$opt3")]),
+        ("doc$sep1", "doc$sep1", Some("empty"), vec![]),
+        ("doc$sep1", "doc$sep1", Some("some"), vec![n("item"), n("doc$tail1")]),
+        ("doc$tail1", "doc$tail1", Some("empty"), vec![]),
+        ("doc$tail1", "doc$tail1", Some("more"), vec![e('+'), n("item"), n("doc$tail1")]),
+        ("doc$rep2", "doc$rep2", Some("empty"), vec![]),
+        ("doc$rep2", "doc$rep2", Some("more"), vec![p("Id"), n("doc$rep2")]),
+        ("doc$opt3", "doc$opt3", Some("empty"), vec![]),
+        ("doc$opt3", "doc$opt3", Some("some"), vec![p("Int")]),
+        ("item", "item", Some("id"), vec![p("Id")]),
+        ("item", "item", Some("ints"), vec![e('('), n("item$sep4"), e(')')]),
+        ("item$sep4", "item$sep4", Some("some"), vec![p("Int"), n("item$tail4")]),
+        ("item$tail4", "item$tail4", Some("empty"), vec![]),
+        ("item$tail4", "item$tail4", Some("more"), vec![e('*'), p("Int"), n("item$tail4")]),
+    ])
+    .unwrap();
+    assert_eq!(rows_of(&separated::grammar()), rows_of(&hand));
+    let grammar = separated::grammar();
+    let parser = grammar.compile(&separated::START).unwrap();
+    assert!(parser.uses_lr(), "the lists must stay LR(1)-promotable");
+    let reads = |t: &str| parser.parse(convert, &tokens(t)).len();
+    for ok in ["()", "(a)", "(a + b + c)", "(a) x y", "(a) 1", "() x 1", "((1))", "((1 * 2 * 3) + a)"] {
+        assert_eq!(reads(ok), 1, "{ok}");
+    }
+    for (bad, why) in [
+        ("(a +)", "a separator and then nothing"),
+        ("(+ a)", "a separator first"),
+        ("(a + + b)", "two separators"),
+        ("(a b)", "no separator"),
+        ("(())", "sep1 needs an item"),
+        ("((1 *))", "sep1 takes no trailing separator either"),
+        ("() 1 x", "the optional comes last"),
+        ("() 1 2", "an optional is one at most"),
+    ] {
+        assert_eq!(reads(bad), 0, "{bad}: {why}");
+    }
+}
+
+parso::grammar! {
+    spelled {
+        start doc;
+        rule doc {
+            ( Id ( ';' Id )* )? ( Int | '+' )? = "doc",
+        }
+    }
+}
+parso::grammar! {
+    bracketed {
+        start doc;
+        rule doc {
+            [ Id ( ';' Id )* ] [ ( Int | '+' ) ] = "doc",
+        }
+    }
+}
+
+/// `( … )?` is `[ … ]` under another spelling.
+#[test]
+fn an_optional_group_is_the_bracket_form() {
+    assert_eq!(rows_of(&spelled::grammar()), rows_of(&bracketed::grammar()));
+}
+
+parso::grammar! {
     grouped {
         start item;
         rule item {

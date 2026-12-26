@@ -189,7 +189,9 @@ parso::lexer! {                       // parso_macros::lexer! in members
 - `grammar!`: `tokens <module>; start <rule>; label T = "…";` then
   `rule name { seq = "prod", … }`; items are `'c'`, token/rule
   idents, `[ x ]` optional, `( x )*`/`( x )+`, `( a | b )` groups
-  (fresh nt). **Multi-char punctuation needs a single-char `Exact`
+  (fresh nt), postfix `x*`/`x+`/`x?` on a bare symbol, and
+  `sep(x, ',')`/`sep1(x, ',')` for separated lists with no trailing
+  separator. **Multi-char punctuation needs a single-char `Exact`
   terminal via convert** (json maps `true`→`t`; xml maps `</`→`\`,
   `/>`→`?`), **paired with a `label`** so expected-sets render `</`
   not `\` — and give same-shape tokens distinct labels (both quote

@@ -2335,7 +2335,12 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
 // `Sym::Payload(name)` — the token is proven to exist by the marker
 // type `lexer!` emits. Sugar: `[ x ]` optional, `( … )*` / `( … )+`
 // repetition and `( a | b )` groups — each wraps in a fresh
-// nonterminal (`empty`/`some`, `one`/`more`, `alt0`/`alt1`…). Every
+// nonterminal (`empty`/`some`, `one`/`more`, `alt0`/`alt1`…). A bare
+// symbol takes the postfix directly (`x*`, `x+`, `x?`) and a group
+// takes `?` too. `sep(x, ',')` is items with a separator between them
+// and none after the last, `sep1` the same with at least one item:
+// the list is one fresh nonterminal (`empty`/`some`) and what follows
+// its first item another (`empty`/`more`). Every
 // alternative names its production; the node is the rule. `Grammar`
 // construction, validation and LR promotion all run here in the macro:
 // failures become compile errors at the offending rule.
@@ -2359,12 +2364,15 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
 enum SeqItem {
     Char(char),
     Ref(Ident),
-    /// `[ … ]` — optional.
+    /// `[ … ]`, `x?`, `( … )?` — optional.
     Opt(Vec<SeqItem>),
-    /// `( … )*` / `( … )+` over the first alternative's items.
+    /// `( … )*` / `( … )+`, `x*` / `x+`.
     Rep { items: Vec<SeqItem>, plus: bool },
     /// `( a | b )` — wraps in a fresh nonterminal.
     Group(Vec<Vec<SeqItem>>),
+    /// `sep(x, ',')` / `sep1(x, ',')` — items with a separator between
+    /// them and none after the last; `plus` needs at least one item.
+    Sep { item: Vec<SeqItem>, sep: Vec<SeqItem>, plus: bool },
 }
 
 struct GrammarInput {
@@ -2423,6 +2431,13 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
                     ));
                 }
                 items.push(SeqItem::Rep { items: all.remove(0), plus });
+            } else if input.peek(Token![?]) {
+                input.parse::<Token![?]>()?;
+                items.push(SeqItem::Opt(if alts.len() > 1 {
+                    vec![SeqItem::Group(alts)]
+                } else {
+                    alts.remove(0)
+                }));
             } else if alts.len() > 1 {
                 items.push(SeqItem::Group(alts));
             } else {
@@ -2430,12 +2445,66 @@ fn parse_seq(input: ParseStream<'_>) -> syn::Result<Vec<SeqItem>> {
             }
         } else if input.peek(syn::LitChar) {
             let c: syn::LitChar = input.parse()?;
-            items.push(SeqItem::Char(c.value()));
+            items.push(postfix(input, SeqItem::Char(c.value()))?);
+        } else if let Some(plus) = peek_sep(input) {
+            input.parse::<Ident>()?;
+            let content;
+            syn::parenthesized!(content in input);
+            let item = parse_seq(&content)?;
+            if item.is_empty() {
+                return Err(content.error("a separated list needs an item before the `,`"));
+            }
+            if !content.peek(Token![,]) {
+                return Err(content.error("expected `,` and then the separator"));
+            }
+            content.parse::<Token![,]>()?;
+            let sep = parse_seq(&content)?;
+            if sep.is_empty() {
+                return Err(content.error(
+                    "a separated list needs a separator; for none, write `x*` or `x+`",
+                ));
+            }
+            if !content.is_empty() {
+                return Err(content.error("expected `)` after the separator"));
+            }
+            items.push(SeqItem::Sep { item, sep, plus });
         } else {
-            items.push(SeqItem::Ref(input.parse()?));
+            let id: Ident = input.parse()?;
+            items.push(postfix(input, SeqItem::Ref(id))?);
         }
     }
     Ok(items)
+}
+
+/// `sep(` or `sep1(` next: a separated list, and whether it needs an item.
+/// A rule may still be called `sep`; only the call shape is taken.
+fn peek_sep(input: ParseStream<'_>) -> Option<bool> {
+    let fork = input.fork();
+    let id: Ident = fork.parse().ok()?;
+    if !fork.peek(syn::token::Paren) {
+        return None;
+    }
+    match id.to_string().as_str() {
+        "sep" => Some(false),
+        "sep1" => Some(true),
+        _ => None,
+    }
+}
+
+/// One symbol with its postfix, if any: `x*`, `x+`, `x?`.
+fn postfix(input: ParseStream<'_>, item: SeqItem) -> syn::Result<SeqItem> {
+    if input.peek(Token![*]) {
+        input.parse::<Token![*]>()?;
+        Ok(SeqItem::Rep { items: vec![item], plus: false })
+    } else if input.peek(Token![+]) {
+        input.parse::<Token![+]>()?;
+        Ok(SeqItem::Rep { items: vec![item], plus: true })
+    } else if input.peek(Token![?]) {
+        input.parse::<Token![?]>()?;
+        Ok(SeqItem::Opt(vec![item]))
+    } else {
+        Ok(item)
+    }
 }
 
 impl Parse for GrammarInput {
@@ -2570,6 +2639,29 @@ fn lower_seq(
                     rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
                 }
                 rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
+                syms.push(Sym::NonTerm(nt));
+            }
+            SeqItem::Sep { item, sep, plus } => {
+                // `x (s x)*` behind one nonterminal, the tail behind
+                // another: after a separator an item has to follow, so
+                // no trailing separator, and one token of lookahead
+                // tells every production apart.
+                let n = fresh(counter);
+                let nt = format!("{rule}$sep{n}");
+                let tail = format!("{rule}$tail{n}");
+                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter);
+                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter);
+                let mut more = between;
+                more.extend(body.iter().cloned());
+                more.push(Sym::NonTerm(tail.clone()));
+                rows.push((tail.clone(), tail.clone(), Some("empty".into()), vec![]));
+                rows.push((tail.clone(), tail.clone(), Some("more".into()), more));
+                let mut some = body;
+                some.push(Sym::NonTerm(tail));
+                if !*plus {
+                    rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
+                }
+                rows.push((nt.clone(), nt.clone(), Some("some".into()), some));
                 syms.push(Sym::NonTerm(nt));
             }
             SeqItem::Group(alts) => {
@@ -3545,6 +3637,52 @@ mod rejection_tests {
             }
         });
         assert!(!out.contains("compile_error"), "{out}");
+    }
+
+    fn refusal(src: proc_macro2::TokenStream) -> String {
+        match syn::parse2::<GrammarInput>(src) {
+            Ok(_) => panic!("parses"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// A separated list says what it is missing.
+    #[test]
+    fn malformed_separated_lists_are_refused_by_name() {
+        let e = refusal(quote! { g { start s; rule s { sep(, ';') = "s", } } });
+        assert!(e.contains("needs an item"), "{e}");
+        let e = refusal(quote! { g { start s; rule s { sep(Id) = "s", } } });
+        assert!(e.contains("then the separator"), "{e}");
+        let e = refusal(quote! { g { start s; rule s { sep1(Id, ) = "s", } } });
+        assert!(e.contains("needs a separator"), "{e}");
+        let e = refusal(quote! { g { start s; rule s { sep(Id, ';', Id) = "s", } } });
+        assert!(e.contains("after the separator"), "{e}");
+    }
+
+    /// A rule can still be called `sep`: only the call shape is the list.
+    #[test]
+    fn a_rule_named_sep_is_still_a_rule() {
+        let out = expand(quote! {
+            g {
+                start s;
+                rule s { sep ';' sep = "two", }
+                rule sep { Id = "id", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+    }
+
+    /// A list of things that can be empty has two readings of nothing,
+    /// and sugar doesn't hide that from the proof.
+    #[test]
+    fn a_star_over_an_optional_is_still_ambiguous() {
+        let out = expand(quote! {
+            g {
+                start s;
+                rule s { ( Id? )* = "s", }
+            }
+        });
+        assert!(out.contains("compile_error"), "{out}");
     }
 
     /// Past LR(1): the proof accepts what the tables cannot.
