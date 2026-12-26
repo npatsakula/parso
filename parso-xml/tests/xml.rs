@@ -765,12 +765,15 @@ fn structural_matches_lex() {
     for doc in DOCS.iter().chain(TRAPS.iter()) {
         match (xmllex::structural(doc), xmllex::lex(doc)) {
             (Ok(a), Ok(b)) => {
-                assert_eq!(a.len(), b.len(), "count on {doc:?}");
-                for ((s, e), (k, r)) in a.iter().zip(b.iter()) {
+                assert_eq!(a.spans.len(), b.len(), "count on {doc:?}");
+                assert_eq!(a.kinds.len(), b.len(), "kinds count on {doc:?}");
+                for (i, ((s, e), (k, r))) in
+                    a.spans.iter().zip(b.iter()).enumerate()
+                {
                     assert_eq!(*s as usize, r.start, "start on {doc:?}");
                     assert_eq!(*e as usize, r.end, "end on {doc:?}");
                     assert_eq!(
-                        xmllex::kind_at(doc, *s as usize),
+                        xmllex::kind_of(a.kinds[i] as usize),
                         *k,
                         "kind on {doc:?}"
                     );

@@ -520,10 +520,11 @@ fn family_arm_code(
     use parso_core::shape::{Family, FamilyBranch};
     let plen = f.prefix.len();
     let bare: TokenStream2 = match f.bare {
-        Some(_) => {
+        Some(kind) => {
             let end = plen;
             quote! {
                 out.push((start as u32, (start + #end) as u32));
+                kinds.push(#kind as u8);
                 i += #end;
                 continue 'outer;
             }
@@ -542,7 +543,7 @@ fn family_arm_code(
     for b in &f.branches {
         let lead = Family::branch_lead(b) as u32 as u8;
         let body = match b {
-            FamilyBranch::Lit { kind: _, lit } => {
+            FamilyBranch::Lit { kind, lit } => {
                 let lb = lit_bytes(lit);
                 let len = lit.len();
                 let total = plen + len;
@@ -551,6 +552,7 @@ fn family_arm_code(
                         && bytes[start + #plen..start + #total] == *#lb
                     {
                         out.push((start as u32, (start + #total) as u32));
+                        kinds.push(#kind as u8);
                         i += #total;
                         continue 'outer;
                     }
@@ -584,6 +586,7 @@ fn family_arm_code(
                         }
                         if let ::core::option::Option::Some(end) = last {
                             out.push((start as u32, end as u32));
+                            kinds.push(#kind as u8);
                             i = end;
                             continue 'outer;
                         }
@@ -624,8 +627,9 @@ fn nested_dispatch(
     // ancestor's: maximal munch falls all the way back (`<!-- x` at
     // EOF degrades to `<` plus words, exactly like the tables).
     let bare: TokenStream2 = match f.bare {
-        Some(_) => quote! {
+        Some(kind) => quote! {
             out.push((start as u32, (start + #plen) as u32));
+            kinds.push(#kind as u8);
             i += #plen;
             continue 'outer;
         },
@@ -635,7 +639,7 @@ fn nested_dispatch(
     for b in &f.branches {
         let lead = Family::branch_lead(b) as u32 as u8;
         let body = match b {
-            FamilyBranch::Lit { kind: _, lit } => {
+            FamilyBranch::Lit { kind, lit } => {
                 let lb = lit_bytes(lit);
                 let len = lit.len();
                 let total = plen + len;
@@ -644,6 +648,7 @@ fn nested_dispatch(
                         && bytes[start + #plen..start + #total] == *#lb
                     {
                         out.push((start as u32, (start + #total) as u32));
+                        kinds.push(#kind as u8);
                         i += #total;
                         continue 'outer;
                     }
@@ -673,6 +678,7 @@ fn nested_dispatch(
                         }
                         if let ::core::option::Option::Some(end) = last {
                             out.push((start as u32, end as u32));
+                            kinds.push(#kind as u8);
                             i = end;
                             continue 'outer;
                         }
@@ -697,107 +703,6 @@ fn nested_dispatch(
         }
     }
 }
-
-
-/// Emits `kind_at` match arms for family-dispatched first bytes: a
-/// trie walk over the input bytes, kinds at every completion point.
-fn family_kind_arms(
-    arms: &[parso_core::shape::StructuralArm],
-    runtime: &TokenStream2,
-) -> Vec<TokenStream2> {
-    use parso_core::shape::StructuralArm;
-    // The walk runs the SAME trials as the scan: literals compare,
-    // delimited branches walk their baked automaton, failures fall
-    // back to the bare token — a degraded `<!--` position is `Lt`,
-    // not `Comment`. Variants resolve through `kind_of`.
-    fn walk(
-        f: &parso_core::shape::Family,
-        outer_bare: Option<usize>,
-        runtime: &TokenStream2,
-    ) -> TokenStream2 {
-        use parso_core::shape::{Family, FamilyBranch};
-        let plen = f.prefix.len();
-        let bare_kind = f.bare.or(outer_bare).unwrap_or(0);
-        let bare = quote! { kind_of(#bare_kind) };
-        let mut arms: Vec<TokenStream2> = Vec::new();
-        for br in &f.branches {
-            let lead = Family::branch_lead(br) as u32 as u8;
-            let body = match br {
-                FamilyBranch::Lit { kind, lit } => {
-                    let len = lit.len();
-                    let lb = lit_bytes(lit);
-                    let total = plen + len;
-                    quote! {
-                        if b.len() - (start + #plen) >= #len
-                            && b[start + #plen..start + #total] == *#lb
-                        {
-                            kind_of(#kind)
-                        } else {
-                            #bare
-                        }
-                    }
-                }
-                FamilyBranch::Delimited { kind, d } => {
-                    let (decls, table, acc, dstart) =
-                        dfa_consts(d, &format!("k{kind}"), runtime, false);
-                    let open_b = lit_bytes(&d.open);
-                    let open_len = d.open.len();
-                    let open_end = plen + open_len;
-                    quote! {
-                        #decls
-                        if b.len() - (start + #plen) >= #open_len
-                            && b[start + #plen..start + #open_end] == *#open_b
-                        {
-                            let mut st: u32 = #dstart;
-                            let mut j = start + #open_end;
-                            let mut last = ::core::option::Option::None::<usize>;
-                            while j < b.len() {
-                                let ns = #table[st as usize * 256 + b[j] as usize];
-                                if ns == 0 { break; }
-                                st = ns;
-                                j += 1;
-                                if #acc[st as usize] {
-                                    last = ::core::option::Option::Some(j);
-                                }
-                            }
-                            if last.is_some() {
-                                kind_of(#kind)
-                            } else {
-                                #bare
-                            }
-                        } else {
-                            #bare
-                        }
-                    }
-                }
-                FamilyBranch::Nested(inner) => {
-                    walk(inner, f.bare.or(outer_bare), runtime)
-                }
-            };
-            arms.push(quote! { #lead => { #body } });
-        }
-        quote! {
-            if start + #plen < b.len() {
-                match b[start + #plen] {
-                    #(#arms)*
-                    _ => { #bare }
-                }
-            } else {
-                #bare
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for arm in arms {
-        if let StructuralArm::Family(f) = arm {
-            let first = f.prefix[0] as u32 as u8;
-            let body = walk(f, None, runtime);
-            out.push(quote! { #first => { #body } });
-        }
-    }
-    out
-}
-
 fn structural_arm_code(
     arm: &parso_core::shape::StructuralArm,
     dispatch: &[u8; 256],
@@ -814,6 +719,7 @@ fn structural_arm_code(
                 quote! {
                     #pat => {
                         out.push((start as u32, start as u32 + 1));
+                        kinds.push(#k as u8);
                         i += 1;
                         continue 'outer;
                     }
@@ -834,6 +740,7 @@ fn structural_arm_code(
                         const LITS: [&[u8]; 1] = [#arr];
                         if #cond {
                             out.push((start as u32, (start + #n) as u32));
+                            kinds.push(#k as u8);
                             i += #n;
                         } else {
                             return ::core::result::Result::Err(
@@ -888,6 +795,7 @@ fn structural_arm_code(
                     }
                     #shrink_code
                     out.push((start as u32, i as u32));
+                    kinds.push(#k as u8);
                     continue 'outer;
                 }
             }
@@ -924,6 +832,7 @@ fn structural_arm_code(
                             }
                             if let ::core::option::Option::Some(end) = last {
                                 out.push((start as u32, end as u32));
+                                kinds.push(#k as u8);
                                 i = end;
                                 continue 'outer;
                             }
@@ -1055,6 +964,7 @@ fn structural_arm_code(
                             if #close_cond {
                                 j += #close_n;
                                 out.push((start as u32, j as u32));
+                                kinds.push(#k as u8);
                                 i = j;
                                 continue 'outer;
                             }
@@ -1088,6 +998,7 @@ fn structural_arm_code(
                     {
                         j = p + #close_n;
                         out.push((start as u32, j as u32));
+                        kinds.push(#k as u8);
                         i = j;
                         continue 'outer;
                     }
@@ -1171,6 +1082,7 @@ fn structural_arm_code(
                         if #close_cond {
                             j += #close_n;
                             out.push((start as u32, j as u32));
+                            kinds.push(#k as u8);
                             i = j;
                             continue 'outer;
                         }
@@ -1317,6 +1229,7 @@ fn structural_arm_code(
                 #pat => {
                     #(#body)*
                     out.push((start as u32, i as u32));
+                    kinds.push(#k as u8);
                     continue 'outer;
                 }
             }
@@ -1509,9 +1422,6 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             ws_chars.iter().map(|c| *c as u32 as u8).collect();
         parso_core::shape::structural_arms(&lowered, &ws_bytes).map(
             |(arms, dispatch)| {
-                let kind_table: Vec<u8> = (0..256usize)
-                    .map(|b| if dispatch[b] != 0 { dispatch[b] - 1 } else { 0 })
-                    .collect();
                 let arm_code: Vec<TokenStream2> = arms
                     .iter()
                     .enumerate()
@@ -1534,26 +1444,35 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     .map(|b| b as u8)
                     .collect();
                 let starts_set = byte_set_expr(&runtime, starts);
-                let family_kind_arms =
-                    family_kind_arms(&arms, &runtime);
                 quote! {
                     /// simdjson-style stage 1 for this grammar (the
                     /// shape gate ran at compile time), emitted as
                     /// code — constant arms, no descriptor to
                     /// interpret: one validating pass, one
-                    /// `(start, end)` pair per token, eight bytes
-                    /// each; kinds from first bytes through
-                    /// [`STRUCTURAL_KIND`]. Errors carry token-start
-                    /// offsets, the same convention as [`lex`].
+                    /// `(start, end)` pair per token (eight bytes)
+                    /// with the token's kind beside it — the kind the
+                    /// scan itself resolved, so no second walk and no
+                    /// first-byte tables exist to drift from it.
+                    /// Errors carry token-start offsets, the same
+                    /// convention as [`lex`].
                     pub fn structural(
                         input: &str,
                     ) -> ::core::result::Result<
-                        ::std::vec::Vec<(u32, u32)>,
+                        Structural,
                         #runtime::lex::LexError,
                     > {
                         let bytes = input.as_bytes();
                         let mut out = ::std::vec::Vec::with_capacity(
                             bytes.len() / 3 + 1,
+                        );
+                        // One byte per token — the dense grammars
+                        // (json: a token every ~1.6 bytes) blow the
+                        // spans heuristic and pay a mid-scan realloc
+                        // otherwise; a full-length reserve is one
+                        // byte of input per byte of input and never
+                        // grows.
+                        let mut kinds = ::std::vec::Vec::with_capacity(
+                            bytes.len(),
                         );
                         let mut i = 0usize;
                         'outer: while i < bytes.len() {
@@ -1581,27 +1500,23 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                                 }
                             }
                         }
-                        ::core::result::Result::Ok(out)
+                        ::core::result::Result::Ok(Structural {
+                            spans: out,
+                            kinds,
+                        })
                     }
 
-                    /// First byte → token index for singleton
-                    /// bytes; a family byte carries the family's arm
-                    /// index (the kind needs the trie walk below).
-                    #[allow(non_upper_case_globals)]
-                    pub const STRUCTURAL_KIND: [u8; 256] =
-                        [#(#kind_table),*];
-
-                    /// The kind of the token starting at `start`.
-                    /// Family bytes walk the trie on the input;
-                    /// everything else is one table lookup.
-                    pub fn kind_at(input: &str, start: usize) -> #name {
-                        let b = input.as_bytes();
-                        match b[start] {
-                            #(#family_kind_arms)*
-                            _ => kind_of(
-                                STRUCTURAL_KIND[b[start] as usize] as usize,
-                            ),
-                        }
+                    /// The stage-1 result: byte spans with each
+                    /// token's kind beside it (struct-of-arrays —
+                    /// `kinds` is one byte per token, the gate caps
+                    /// tokens at 254; map through [`kind_of`]).
+                    #[derive(Clone, Debug)]
+                    pub struct Structural {
+                        /// `(start, end)` byte pairs, eight bytes
+                        /// each.
+                        pub spans: ::std::vec::Vec<(u32, u32)>,
+                        /// The kind of every span, index form.
+                        pub kinds: ::std::vec::Vec<u8>,
                     }
                 }
             },
@@ -2147,8 +2062,10 @@ pub fn lexer(input: TokenStream) -> TokenStream {
 
             #swar_helper
 
+            /// Token index → variant (the index form `structural`'s
+            /// `kinds` carries).
             #[inline]
-            fn kind_of(kind: usize) -> #name {
+            pub fn kind_of(kind: usize) -> #name {
                 match kind {
                     #(#kind_arms)*
                     _ => ::core::unreachable!("kind indices come from the macro"),

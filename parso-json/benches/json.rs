@@ -322,12 +322,12 @@ fn bench_json(c: &mut Criterion) {
     // scanner). Sanity: one position per token, escapes included.
     let probe = r#"[{"a":"x\"y","b":-1.5e3,"c":true,"d":null,"e":false}]"#;
     assert_eq!(
-        parso_json::scan_structural(probe).unwrap().len(),
+        parso_json::scan_structural(probe).unwrap().spans.len(),
         parso_json::scan(probe).unwrap().len(),
         "the structural pass must produce one position per token"
     );
     assert_eq!(
-        parso_json::scan_structural(&big).unwrap().len(),
+        parso_json::scan_structural(&big).unwrap().spans.len(),
         parso_json::scan(&big).unwrap().len(),
         "the structural pass must produce one position per token"
     );

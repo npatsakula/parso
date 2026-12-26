@@ -67,27 +67,22 @@ pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
 
 /// The structural index, emitted by our own macro for this grammar
 /// (the shape gate passed at compile time): one validating pass, one
-/// `(start, end)` pair per token. `scan` above stays as the
-/// compat/reference path; parity is pinned by the differential suites.
-fn structural_index(input: &str) -> Result<Vec<(u32, u32)>, LexError> {
+/// `(start, end)` pair per token with the token's kind beside it —
+/// the kind the scan itself resolved, no first-byte tables to drift.
+/// `scan` above stays as the compat/reference path; parity is pinned
+/// by the differential suites.
+fn structural_index(input: &str) -> Result<jsontok::Structural, LexError> {
     jsontok::structural(input)
 }
 
 /// The macro-emitted structural pass (simdjson-style stage 1) for this
-/// grammar: one validating pass, one `(start, end)` pair per token.
-/// The streaming path's scanner, published for benchmarking and
-/// direct use.
+/// grammar: one validating pass, one `(start, end)` pair per token,
+/// kinds beside. The streaming path's scanner, published for
+/// benchmarking and direct use.
 pub fn scan_structural(
     input: &str,
-) -> Result<Vec<(u32, u32)>, LexError> {
+) -> Result<jsontok::Structural, LexError> {
     jsontok::structural(input)
-}
-
-/// Kind of the token at `start`. The `K_*` constants are the lexer's
-/// regex order, which is the DSL order, which is what the macro's
-/// `STRUCTURAL_KIND` table indexes — one table load.
-fn kind_at(input: &str, start: usize) -> usize {
-    jsontok::STRUCTURAL_KIND[input.as_bytes()[start] as usize] as usize
 }
 
 use parso_macros::grammar;
@@ -383,10 +378,11 @@ impl Json {
     /// streaming: no AST is materialized (see the deserialization
     /// section), and structural errors carry byte offsets.
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
-        let index = structural_index(input).map_err(Error::from_lex)?;
+        let idx = structural_index(input).map_err(Error::from_lex)?;
         let mut stream = Stream {
             input,
-            index,
+            index: idx.spans,
+            kinds: idx.kinds,
             pos: 0,
             depth: 0,
             max_depth: self.max_depth,
@@ -568,12 +564,14 @@ pub struct Entry {
 /// (the derive default), duplicates last-wins, missing fields error.
 pub fn read_entries(input: &str) -> Result<Vec<Entry>> {
     let b = input.as_bytes();
-    let index = structural_index(input).map_err(Error::from_lex)?;
+    let structural = structural_index(input).map_err(Error::from_lex)?;
+    let index = structural.spans;
     // Past the last token: a kind that matches nothing, so every
     // expect-path errors with the end-of-input offset.
     const K_EOF: usize = 200;
-    let kind =
-        |p: usize| index.get(p).map_or(K_EOF, |&(s, _)| kind_at(input, s as usize));
+    let kind = |p: usize| {
+        structural.kinds.get(p).map_or(K_EOF, |&k| k as usize)
+    };
     let err = |p: usize, what: &str| {
         let offset = index
             .get(p)
@@ -982,9 +980,10 @@ fn escape_into(s: &str, out: &mut String) {
 
 struct Stream<'de> {
     input: &'de str,
-    /// The structural index: one `(start, end)` pair per token; the
-    /// kind comes from the byte at `start` (first-byte disjointness).
+    /// The structural index: one `(start, end)` pair per token, with
+    /// the kind the scan resolved for it (token index form).
     index: Vec<(u32, u32)>,
+    kinds: Vec<u8>,
     pos: usize,
     /// Current container nesting; `deserialize_any` on `[`/`{` is the
     /// recursion point (visitors recurse through the accessors).
@@ -999,18 +998,17 @@ impl<'de> Stream<'de> {
     fn at(&self, i: usize) -> Spanned {
         let (start, end) = self.index[i];
         Spanned {
-            kind: kind_at(self.input, start as usize),
+            kind: self.kinds[i] as usize,
             start: start as usize,
             len: (end - start) as usize,
         }
     }
 
-    /// Control-flow lookahead: the kind alone — one index read and one
-    /// table load, no span constructed. Most walk decisions need
-    /// nothing else; spans are built only where text is consumed.
+    /// Control-flow lookahead: the kind alone — one index read, no
+    /// span constructed. Most walk decisions need nothing else; spans
+    /// are built only where text is consumed.
     fn peek_kind(&self) -> Option<usize> {
-        let &(s, _) = self.index.get(self.pos)?;
-        Some(kind_at(self.input, s as usize))
+        self.kinds.get(self.pos).map(|&k| k as usize)
     }
 
     /// The token at the cursor as a full span, advancing past it.

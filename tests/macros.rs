@@ -546,12 +546,15 @@ fn structural_scan_matches_lex() {
     for doc in docs.iter().chain(traps.iter()) {
         match (data::structural(doc), data::lex(doc)) {
             (Ok(a), Ok(b)) => {
-                assert_eq!(a.len(), b.len(), "count on {doc:?}");
-                for ((s, e), (k, r)) in a.iter().zip(b.iter()) {
+                assert_eq!(a.spans.len(), b.len(), "count on {doc:?}");
+                assert_eq!(a.kinds.len(), b.len(), "kinds count on {doc:?}");
+                for (i, ((s, e), (k, r))) in
+                    a.spans.iter().zip(b.iter()).enumerate()
+                {
                     assert_eq!(*s as usize, r.start, "start on {doc:?}");
                     assert_eq!(*e as usize, r.end, "end on {doc:?}");
                     assert_eq!(
-                        data::kind_at(doc, *s as usize),
+                        data::kind_of(a.kinds[i] as usize),
                         *k,
                         "kind on {doc:?}"
                     );
@@ -666,8 +669,12 @@ fn sql_quote_escapes_agree_across_paths() {
             (x, y) => panic!("verdict divergence on {doc:?}: {x:?} vs {y:?}"),
         }
         match (&b, &c) {
-            (Ok(x), Ok(y)) => assert_eq!(x.len(), y.len(), "count on {doc:?}"),
-            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "lex vs structural on {doc:?}"),
+            (Ok(x), Ok(y)) => {
+                assert_eq!(x.len(), y.spans.len(), "count on {doc:?}")
+            }
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1, e2, "lex vs structural on {doc:?}")
+            }
             (x, y) => panic!("verdict divergence on {doc:?}: {x:?} vs {y:?}"),
         }
     }
