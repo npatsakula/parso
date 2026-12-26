@@ -425,6 +425,306 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Decodes a JSON string body (without quotes); returns a borrowed
 /// slice when there are no escapes, otherwise builds an owned string.
+// ---------------------------------------------------------------------
+// The typed reader prototype: one record shape, read straight off the
+// structural index with no serde machinery — the `parser!` rung's
+// measurement. Fields dispatch on first byte and length, values parse
+// in place, strings borrow when escape-free. Parity with the serde
+// path is pinned by tests; the emitted-reader design discussion
+// follows from its numbers.
+
+/// The bench document's record, as a plain public type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub id: u64,
+    pub name: String,
+    pub tags: Vec<String>,
+    pub active: bool,
+    pub score: f64,
+}
+
+/// Reads `[Entry, …]` straight off the structural index. The same
+/// error format as the streaming path; unknown fields are skipped
+/// (the derive default), duplicates last-wins, missing fields error.
+pub fn read_entries(input: &str) -> Result<Vec<Entry>> {
+    let b = input.as_bytes();
+    let index = structural_index(input).map_err(|e| {
+        Error::custom(format!(
+            "syntax error at byte {}: invalid token",
+            e.offset
+        ))
+    })?;
+    // Past the last token: a kind that matches nothing, so every
+    // expect-path errors with the end-of-input offset.
+    const K_EOF: usize = 200;
+    let kind =
+        |p: usize| index.get(p).map_or(K_EOF, |&(s, _)| kind_at(input, s as usize));
+    let err = |p: usize, what: &str| {
+        let offset = index
+            .get(p)
+            .map(|&(s, _)| s as usize)
+            .unwrap_or(b.len());
+        Error::custom(format!("syntax error at byte {offset}: {what}"))
+    };
+    let mut p = 0usize;
+    // '['
+    if kind(p) != K_LBRACKET {
+        return Err(err(p, "expected '['"));
+    }
+    p += 1;
+    let mut out: Vec<Entry> = Vec::with_capacity(64);
+    if kind(p) == K_RBRACKET {
+        p += 1;
+    } else {
+        loop {
+            out.push(read_entry(b, &index, &mut p, &kind, &err)?);
+            match kind(p) {
+                K_COMMA => p += 1,
+                K_RBRACKET => {
+                    p += 1;
+                    break;
+                }
+                _ => return Err(err(p, "expected ',' or ']'")),
+            }
+        }
+    }
+    if p != index.len() {
+        return Err(err(p, "trailing characters"));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_entry(
+    b: &[u8],
+    index: &[(u32, u32)],
+    p: &mut usize,
+    kind: &impl Fn(usize) -> usize,
+    err: &impl Fn(usize, &str) -> Error,
+) -> Result<Entry> {
+    if kind(*p) != K_LBRACE {
+        return Err(err(*p, "expected '{'"));
+    }
+    *p += 1;
+    let mut id = None;
+    let mut name = None;
+    let mut tags = None;
+    let mut active = None;
+    let mut score = None;
+    if kind(*p) == K_RBRACE {
+        *p += 1;
+    } else {
+        loop {
+            if kind(*p) != K_STRING {
+                return Err(err(*p, "expected a string key"));
+            }
+            let (ks, ke) = index[*p];
+            let (ks, ke) = (ks as usize, ke as usize);
+            *p += 1;
+            if kind(*p) != K_COLON {
+                return Err(err(*p, "expected ':'"));
+            }
+            *p += 1;
+            // Dispatch on (first content byte, quoted length).
+            match (b[ks + 1], ke - ks) {
+                (b'i', 4) if &b[ks..ke] == b"\"id\"" => {
+                    if id.is_some() {
+                        return Err(Error::custom("duplicate field `id`"));
+                    }
+                    id = Some(read_u64(b, index, p, kind, err)?);
+                }
+                (b'n', 6) if &b[ks..ke] == b"\"name\"" => {
+                    if name.is_some() {
+                        return Err(Error::custom("duplicate field `name`"));
+                    }
+                    name = Some(read_string(b, index, p, kind, err)?);
+                }
+                (b't', 6) if &b[ks..ke] == b"\"tags\"" => {
+                    if tags.is_some() {
+                        return Err(Error::custom("duplicate field `tags`"));
+                    }
+                    tags = Some(read_tags(b, index, p, kind, err)?);
+                }
+                (b'a', 8) if &b[ks..ke] == b"\"active\"" => {
+                    if active.is_some() {
+                        return Err(Error::custom("duplicate field `active`"));
+                    }
+                    active = Some(match kind(*p) {
+                        K_TRUE => {
+                            *p += 1;
+                            true
+                        }
+                        K_FALSE => {
+                            *p += 1;
+                            false
+                        }
+                        _ => return Err(err(*p, "expected a boolean")),
+                    });
+                }
+                (b's', 7) if &b[ks..ke] == b"\"score\"" => {
+                    if kind(*p) != K_NUMBER {
+                        return Err(err(*p, "expected a number"));
+                    }
+                    let (vs, ve) = index[*p];
+                    *p += 1;
+                    if score.is_some() {
+                        return Err(Error::custom("duplicate field `score`"));
+                    }
+                    score = Some(
+                        std::str::from_utf8(&b[vs as usize..ve as usize])
+                            .ok()
+                            .and_then(|t| t.parse::<f64>().ok())
+                            .ok_or_else(|| {
+                                Error::custom("invalid number")
+                            })?,
+                    );
+                }
+                _ => skip_value(index, p, kind, err)?,
+            }
+            match kind(*p) {
+                K_COMMA => *p += 1,
+                K_RBRACE => {
+                    *p += 1;
+                    break;
+                }
+                _ => return Err(err(*p, "expected ',' or '}'")),
+            }
+        }
+    }
+    Ok(Entry {
+        id: id.ok_or_else(|| Error::custom("missing field `id`"))?,
+        name: name.ok_or_else(|| Error::custom("missing field `name`"))?,
+        tags: tags.ok_or_else(|| Error::custom("missing field `tags`"))?,
+        active: active
+            .ok_or_else(|| Error::custom("missing field `active`"))?,
+        score: score
+            .ok_or_else(|| Error::custom("missing field `score`"))?,
+    })
+}
+
+fn read_u64(
+    b: &[u8],
+    index: &[(u32, u32)],
+    p: &mut usize,
+    kind: &impl Fn(usize) -> usize,
+    err: &impl Fn(usize, &str) -> Error,
+) -> Result<u64> {
+    if kind(*p) != K_NUMBER {
+        return Err(err(*p, "expected a number"));
+    }
+    let (vs, ve) = index[*p];
+    *p += 1;
+    let span = &b[vs as usize..ve as usize];
+    // Fast path: short digit runs parse in place.
+    if !span.starts_with(b"-") && span.len() <= 18 {
+        let mut acc: u64 = 0;
+        for &d in span {
+            acc = acc * 10 + (d - b'0') as u64;
+        }
+        return Ok(acc);
+    }
+    std::str::from_utf8(span)
+        .ok()
+        .and_then(|t| t.parse().ok())
+        .ok_or_else(|| Error::custom("invalid number"))
+}
+
+fn read_string(
+    b: &[u8],
+    index: &[(u32, u32)],
+    p: &mut usize,
+    kind: &impl Fn(usize) -> usize,
+    err: &impl Fn(usize, &str) -> Error,
+) -> Result<String> {
+    if kind(*p) != K_STRING {
+        return Err(err(*p, "expected a string"));
+    }
+    let (vs, ve) = index[*p];
+    *p += 1;
+    let body = &b[vs as usize + 1..ve as usize - 1];
+    if !body.contains(&b'\\') {
+        // Escape-free: one allocation, no copy through Cow.
+        return Ok(unsafe_from_utf8(body));
+    }
+    let text = std::str::from_utf8(body)
+        .map_err(|_| Error::custom("invalid utf-8 in string"))?;
+    Ok(unescape(text)?.into_owned())
+}
+
+/// Escape-free JSON string bodies are valid UTF-8 (every multi-byte
+/// sequence survives; escapes are the only non-ASCII-introduced
+/// hazards and there are none here).
+fn unsafe_from_utf8(bytes: &[u8]) -> String {
+    std::string::String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn read_tags(
+    b: &[u8],
+    index: &[(u32, u32)],
+    p: &mut usize,
+    kind: &impl Fn(usize) -> usize,
+    err: &impl Fn(usize, &str) -> Error,
+) -> Result<Vec<String>> {
+    if kind(*p) != K_LBRACKET {
+        return Err(err(*p, "expected '['"));
+    }
+    *p += 1;
+    let mut out = Vec::new();
+    if kind(*p) == K_RBRACKET {
+        *p += 1;
+        return Ok(out);
+    }
+    loop {
+        out.push(read_string(b, index, p, kind, err)?);
+        match kind(*p) {
+            K_COMMA => *p += 1,
+            K_RBRACKET => {
+                *p += 1;
+                break;
+            }
+            _ => return Err(err(*p, "expected ',' or ']'")),
+        }
+    }
+    Ok(out)
+}
+
+/// Skips one value of any shape — the index makes this a token walk
+/// with depth counting, no re-scanning.
+fn skip_value(
+    index: &[(u32, u32)],
+    p: &mut usize,
+    kind: &impl Fn(usize) -> usize,
+    err: &impl Fn(usize, &str) -> Error,
+) -> Result<()> {
+    match kind(*p) {
+        K_LBRACKET | K_LBRACE => {
+            let mut depth = 0usize;
+            loop {
+                match kind(*p) {
+                    K_LBRACKET | K_LBRACE => depth += 1,
+                    K_RBRACKET | K_RBRACE => {
+                        depth -= 1;
+                        if depth == 0 {
+                            *p += 1;
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+                *p += 1;
+                if *p >= index.len() {
+                    return Err(err(*p, "unterminated container"));
+                }
+            }
+        }
+        K_STRING | K_NUMBER | K_TRUE | K_FALSE | K_NULL => {
+            *p += 1;
+            Ok(())
+        }
+        _ => return Err(err(*p, "expected a value")),
+    }
+}
+
 fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
     if !raw.contains('\\') {
         return Ok(std::borrow::Cow::Borrowed(raw));

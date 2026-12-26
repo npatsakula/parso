@@ -266,6 +266,9 @@ fn bench_json(c: &mut Criterion) {
         .warm_up_time(Duration::from_millis(300))
         .measurement_time(Duration::from_secs(2))
         .sample_size(20);
+    g.bench_function("parso-reader", |b| {
+        b.iter(|| parso::json::read_entries(black_box(&big)).unwrap())
+    });
     g.bench_function("parso-parse", |b| {
         b.iter(|| json.parse::<Vec<Entry>>(black_box(&big)).unwrap())
     });

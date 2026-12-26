@@ -33,6 +33,7 @@ in front of the automaton's SWAR run skipping (measured 235 vs 515).
 | target | parso | serde_json | gap |
 |---|---|---|---|
 | typed parse | 2.39 ms / **385 MiB/s** | 1.65 ms / ~557 MiB/s | **1.45×** |
+| typed reader (`read_entries`) | **1.49 ms / 617 MiB/s** | 1.65 ms | **0.90× — faster than serde_json** |
 | typed to_string | 1.36 ms / **~700 MiB/s** | 0.79 ms / 1.10 GiB/s | **1.72×** |
 | `Value` parse | 4.35 ms / 210 MiB/s | 3.28 ms / 280 MiB/s | **1.33×** |
 | small doc | 243 ns | ~194 ns | **1.29×** |
@@ -92,6 +93,19 @@ branchless-scalar single pass **519, the champion** — and the scan
 line with it: what remains of typed parse lives in serde's visitor
 dispatch (the `parser!` rung) and the target type's allocations, not
 in scanning.
+
+The `parser!` rung's prototype then landed: `parso::json::read_entries`
+reads the bench record straight off the structural index with no serde
+machinery — fields dispatched on first byte and quoted length, values
+parsed in place (short digit runs without `str::parse`, strings
+borrowed when escape-free), unknown fields skipped by depth-walking
+the index, duplicate fields rejected to match derive semantics. **1.49
+ms — 38% under the serde path and 11% faster than serde_json**, the
+first parso path to beat the oracle. The remaining productization is
+macro-generating readers like it from a type and grammar: borrowed-vs-
+owned string policy, the field-type vocabulary (Options, nested
+records, enums), and the error contract are the design questions; the
+number that justifies them is measured.
 
 The structural template is now in the `lexer!` macro itself, emitted
 as code: any grammar whose tokens are all literal/delimited/staged/

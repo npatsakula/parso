@@ -270,3 +270,57 @@ fn generated_scanner_agrees_with_checked_engine() {
         }
     }
 }
+
+#[test]
+fn typed_reader_agrees_with_the_serde_path() {
+    // The `parser!` prototype: same records through the serde walk and
+    // the direct reader — escapes, reordered fields, unknown-field
+    // skipping, duplicates, empty arrays.
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Mirror {
+        id: u64,
+        name: String,
+        tags: Vec<String>,
+        active: bool,
+        score: f64,
+    }
+    let json = json();
+    let docs = [
+        r#"[{"id": 7, "name": "user7", "tags": ["a", "b", "c"], "active": true, "score": 7.25}]"#,
+        "[]",
+        r#"[{"name":"x","id":1,"score":0.5,"active":false,"tags":[]}]"#,
+        r#"[{"id": 0, "name": "a\"b", "tags": ["x\"y"], "active": false, "score": -2.5e1}]"#,
+        r#"[{"id": 1, "extra": {"nested": [1, 2]}, "name": "n", "tags": ["t"], "active": true, "score": 0}]"#,
+    ];
+    for doc in docs {
+        let via_serde: Vec<Mirror> = json.parse(doc).unwrap();
+        let via_reader = parso::json::read_entries(doc).unwrap();
+        assert_eq!(via_serde.len(), via_reader.len(), "count on {doc}");
+        for (m, r) in via_serde.iter().zip(via_reader.iter()) {
+            assert_eq!(
+                (m.id, &m.name, &m.tags, m.active, m.score),
+                (r.id, &r.name, &r.tags, r.active, r.score),
+                "divergence on {doc}"
+            );
+        }
+    }
+    // Both reject malformed shapes.
+    for bad in [
+        r#"[{"name": "n", "tags": [], "active": true, "score": 1}]"#,
+        r#"[{"id": "x", "name": "n", "tags": [], "active": true, "score": 1}]"#,
+        "[",
+        r#"[{"id": 1}]"#,
+        r#"[{"id": 1, "name": "n", "tags": ["t"], "active": true, "score": 1},]"#,
+        // serde's derive rejects duplicate fields; the reader matches.
+        r#"[{"id": 1, "id": 2, "name": "n", "tags": ["t"], "active": true, "score": 1}]"#,
+    ] {
+        assert!(
+            parso::json::read_entries(bad).is_err(),
+            "reader should reject {bad}"
+        );
+        assert!(
+            json.parse::<Vec<Mirror>>(bad).is_err(),
+            "serde path should reject {bad}"
+        );
+    }
+}
