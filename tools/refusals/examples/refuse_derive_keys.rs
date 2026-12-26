@@ -137,3 +137,10 @@ struct OneWay {
 
 #[derive(ReadJson)]
 struct OneWayTuple(u32, #[parso(skip_write)] u32, u32);
+
+// TOML has no null: `V(None)` would be written as an empty table, which
+// its own reader refuses.
+#[derive(ReadToml)]
+enum NoNull {
+    V(Option<i64>),
+}

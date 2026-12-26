@@ -104,7 +104,7 @@ is `{"80": "http"}`. The traits are `parso::format::TextKey` and
 MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`
 is an error). Keys that change what data is read or written are refused
-where a format cannot honour them: `keep_none` and `required` in TOML (no null), `rest`
+where a format cannot honour them: `keep_none` and `required` in TOML (no null, nor a variant whose one value is an `Option` but under a `tag`), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
 string), `index` outside MessagePack, CBOR and a tagged JSON enum, and `allow_undecided`
 outside JSON; say such a key in the namespace of the format that reads

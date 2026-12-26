@@ -1475,6 +1475,14 @@ fn check(c: &Container) -> syn::Result<()> {
                 if let Shape::Named(fields) = &v.shape {
                     distinct_fields(&v.ident, fields)?;
                 }
+                // The one value is the variant's: its `None` would be written
+                // as nothing. Under a `tag` it was flattened beside the tag.
+                let mut kept = v.shape.fields().iter().filter(|f| !f.skip());
+                if let (Shape::Tuple(_), Some(one), None, false) = (&v.shape, kept.next(), kept.next(), c.fmt.has_null())
+                    && one.optional()
+                {
+                    return Err(syn::Error::new_spanned(&one.ty, format!("{} has no null to write this variant's `None` as", c.fmt.shown())));
+                }
             }
             let mut idx = std::collections::BTreeMap::new();
             for v in vars {
@@ -1839,12 +1847,23 @@ mod tests {
             ("#[parso(array)] struct S { a: u8, #[parso(skip_read)] b: u8, c: u8 }", "a field read by its place is skipped both ways or not at all"),
             ("struct S(u8, #[parso(skip_write)] u8);", "a field read by its place is skipped both ways or not at all"),
             ("enum E { V(u8, #[parso(skip_read)] u8) }", "a field read by its place is skipped both ways or not at all"),
+            ("enum E { V(Option<u8>) }", "TOML has no null to write this variant's `None` as"),
+            ("#[parso(untagged)] enum E { V(Option<u8>, #[parso(skip)] u8), W(String) }", "TOML has no null to write this variant's `None` as"),
             ("#[parso] struct S { a: u8 }", "write it as `#[parso(...)]`"),
             ("#[parso(rename_all = \"Title\")] struct S { a: u8 }", "unknown rename_all convention"),
         ] {
             let got = refusal(src, Fmt::Toml);
             assert!(got.contains(want), "{src}: {got}");
         }
+    }
+
+    /// A variant whose one value is an `Option` is written as null where
+    /// it is `None`: refused where the format has none, but under a `tag`,
+    /// where the value's fields stand beside the tag.
+    #[test]
+    fn a_variant_of_an_option_is_written_where_there_is_null() {
+        parsed("enum E { V(Option<u8>) }", Fmt::Msgpack);
+        parsed("#[parso(tag = \"t\")] enum E { V(Option<I>) }", Fmt::Toml);
     }
 
     /// `ext` is MessagePack's: passed over in `#[parso(...)]` by every
