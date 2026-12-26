@@ -11,7 +11,7 @@
 
 use parso_core::counted::{Count, CountFrom, Written};
 
-use crate::grammar::{Alt, Assoc, Grammar, Item, Named, Rule, Terminal, Tier};
+use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Rule, Terminal, Tier};
 use crate::lexer::{Expr, ExprKind, Then};
 use crate::parser::{Extension, Parser, Tokens};
 use crate::tree::{self, Cursor, Delim, Kind, Lit, Tree, number};
@@ -730,24 +730,36 @@ fn peek_tier(input: &Cursor<'_>) -> Option<Assoc> {
 fn alts(body: &mut Cursor<'_>, text: bool) -> Result<Vec<Alt>, Error> {
     let mut alts = Vec::new();
     while !body.is_empty() && peek_tier(body).is_none() {
+        let at = body.pos();
         let items = seq(body, text)?;
-        body.punct("=")?;
-        let (label, pos) = body.string()?;
+        // A rule's only production may go without a label.
+        let (label, pos) = match body.eat("=") {
+            Some(_) => body.string()?,
+            None if body.is_empty() || body.peek(",") => (String::new(), at),
+            None => {
+                body.punct("=")?;
+                unreachable!("there is no `=`")
+            }
+        };
         body.eat(",");
         alts.push(Alt { items, label, pos });
     }
     Ok(alts)
 }
 
-/// `sep(` or `sep1(` next: a separated list, and whether it needs an item.
-fn peek_sep(input: &Cursor<'_>) -> Option<bool> {
+/// `sep(`, `sep1(`, `sep_trailing(` or `sep1_trailing(` next: a
+/// separated list, whether it needs an item, and whether a separator may
+/// end it.
+fn peek_sep(input: &Cursor<'_>) -> Option<(bool, bool)> {
     let word = input.name(0)?;
     if input.inside(1, Delim::Paren).is_none() {
         return None;
     }
     match word {
-        "sep" => Some(false),
-        "sep1" => Some(true),
+        "sep" => Some((false, false)),
+        "sep1" => Some((true, false)),
+        "sep_trailing" => Some((false, true)),
+        "sep1_trailing" => Some((true, true)),
         _ => None,
     }
 }
@@ -768,38 +780,74 @@ fn postfix(input: &mut Cursor<'_>, item: Item) -> Item {
 fn seq(input: &mut Cursor<'_>, text: bool) -> Result<Vec<Item>, Error> {
     let mut items = Vec::new();
     while !(input.is_empty() || input.peek("=") || input.peek(",") || input.peek("|")) {
+        // `name:item`: the next symbol, named.
+        let field = match input.peek_field() {
+            true => {
+                let (name, pos) = (input.word(0).expect("peeked").to_string(), input.pos());
+                input.skip(2);
+                Some(Named { name, pos })
+            }
+            false => None,
+        };
+        let before = items.len();
+        seq_one(input, text, &mut items)?;
+        if let Some(name) = field {
+            if items.len() != before + 1 {
+                return Err(Error::new(name.pos, format!("`{}:` names one symbol", name.name)));
+            }
+            let item = items.pop().expect("one");
+            items.push(Item::Named(name, Box::new(item)));
+        }
+    }
+    Ok(items)
+}
+
+/// One symbol and its postfix onto `items`; a group of one alternative
+/// with no postfix is its items.
+fn seq_one(input: &mut Cursor<'_>, text: bool, items: &mut Vec<Item>) -> Result<(), Error> {
+    {
+        if input.is_empty() || input.peek("=") || input.peek(",") || input.peek("|") {
+            return Err(input.error("expected a symbol"));
+        }
         if input.peek_group(Delim::Bracket) {
             let (mut content, _) = input.group(Delim::Bracket)?;
             items.push(Item::Opt(seq(&mut content, text)?));
         } else if input.peek_group(Delim::Paren) {
             let (mut content, _) = input.group(Delim::Paren)?;
-            let mut alts: Vec<Vec<Item>> = vec![Vec::new()];
+            let mut alts: Vec<Choice> = vec![Choice::new(Vec::new())];
             while !content.is_empty() {
                 if content.eat("|").is_some() {
-                    alts.push(Vec::new());
+                    alts.push(Choice::new(Vec::new()));
+                    continue;
+                }
+                // `a = "label"`: the alternative's name in the group's enum.
+                if content.eat("=").is_some() {
+                    let (name, pos) = content.string()?;
+                    alts.last_mut().expect("one at least").label = Some(Named { name, pos });
                     continue;
                 }
                 let part = seq(&mut content, text)?;
                 if part.is_empty() {
                     return Err(content.error("expected a symbol, `|` or `)`"));
                 }
-                alts.last_mut().expect("one at least").extend(part);
+                alts.last_mut().expect("one at least").items.extend(part);
             }
+            let labelled = alts.iter().any(|alt| alt.label.is_some());
             if input.peek("*") || input.peek("+") {
                 let plus = input.eat("+").is_some();
                 if !plus {
                     input.punct("*")?;
                 }
-                if alts.len() > 1 {
+                if alts.len() > 1 || labelled {
                     return Err(Error::new(input.pos(), "repetition groups cannot contain `|`"));
                 }
-                items.push(Item::Rep { items: alts.remove(0), plus });
+                items.push(Item::Rep { items: alts.remove(0).items, plus });
             } else if input.eat("?").is_some() {
-                items.push(Item::Opt(if alts.len() > 1 { vec![Item::Group(alts)] } else { alts.remove(0) }));
-            } else if alts.len() > 1 {
+                items.push(Item::Opt(if alts.len() > 1 || labelled { vec![Item::Group(alts)] } else { alts.remove(0).items }));
+            } else if alts.len() > 1 || labelled {
                 items.push(Item::Group(alts));
             } else {
-                items.extend(alts.remove(0));
+                items.extend(alts.remove(0).items);
             }
         } else if text && (input.peek_char() || input.peek_str()) {
             // A parser's rule says text as itself, in either quotes.
@@ -814,7 +862,7 @@ fn seq(input: &mut Cursor<'_>, text: bool) -> Result<Vec<Item>, Error> {
             let (c, _) = input.char()?;
             let item = postfix(input, Item::Char(c));
             items.push(item);
-        } else if let Some(plus) = peek_sep(input) {
+        } else if let Some((plus, trailing)) = peek_sep(input) {
             input.skip(1);
             let (mut content, _) = input.group(Delim::Paren)?;
             let item = seq(&mut content, text)?;
@@ -831,14 +879,14 @@ fn seq(input: &mut Cursor<'_>, text: bool) -> Result<Vec<Item>, Error> {
             if !content.is_empty() {
                 return Err(content.error("expected `)` after the separator"));
             }
-            items.push(Item::Sep { item, sep, plus });
+            items.push(Item::Sep { item, sep, plus, trailing });
         } else {
             let (name, at) = input.ident()?;
             let item = postfix(input, Item::Ref(name, at));
             items.push(item);
         }
     }
-    Ok(items)
+    Ok(())
 }
 
 /// `a::b::C`, as it is written with no blanks.

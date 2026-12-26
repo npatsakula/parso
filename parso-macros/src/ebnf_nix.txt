@@ -1,7 +1,4 @@
-expr       ::= Id ":" expr
-             | pattern ":" expr
-             | pattern "@" Id ":" expr
-             | Id "@" pattern ":" expr
+expr       ::= param ":" expr
              | "assert" expr ";" expr
              | "with" expr ";" expr
              | "let" bind* "in" expr
@@ -63,17 +60,16 @@ expr_17    ::= Id
              | "rec" Open bind* Close
              | "let" Open bind* Close
              | "[" select* "]"
+param      ::= Id
+             | pattern
+             | pattern "@" Id
+             | Id "@" pattern
 pattern    ::= Open Close
-             | Open formals Close
-formals    ::= "..."
-             | formal
-             | formal ","
-             | formal "," formals
-formal     ::= Id
-             | Id "?" expr
+             | Open formal ("," formal)* (",")? Close
+             | Open (formal ",")* "..." Close
+formal     ::= Id ("?" expr)?
 bind       ::= attrpath "=" expr ";"
-             | "inherit" attr* ";"
-             | "inherit" "(" expr ")" attr* ";"
+             | "inherit" ("(" expr ")")? attr* ";"
 attrpath   ::= attr ("." attr)*
 attr       ::= Id
              | "or"

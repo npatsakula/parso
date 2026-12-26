@@ -522,6 +522,11 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// A word and a `:` alone after it: a symbol's name, `cond:expr`.
+    pub fn peek_field(&self) -> bool {
+        self.word(0).is_some() && matches!(self.kind(1), Some(Kind::Punct(':', false)))
+    }
+
     /// Whether `punct` is next: its characters with nothing between them.
     pub fn peek(&self, punct: &str) -> bool {
         let last = punct.chars().count() - 1;

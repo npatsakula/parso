@@ -48,9 +48,10 @@ use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
+use syn::ext::IdentExt as _;
 use syn::{Ident, Lit, Token};
 
-use parso_dsl::grammar::{Alt, Assoc, Item as SeqItem, Named, Rule, Terminal, Tier, NEXT_TIER};
+use parso_dsl::grammar::{Alt, Assoc, Choice, Item as SeqItem, Named, Rule, Terminal, Tier, NEXT_TIER};
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
 use parso_dsl::Pos;
 
@@ -1789,7 +1790,16 @@ fn parse_alts(
     // The string after `=` is the production's label, whatever a rule may say.
     let mut alts = Vec::new();
     while !body.is_empty() && peek_tier(body).is_none() {
+        let at = body.span();
         let items = parse_seq(body, spans)?;
+        // A rule's only production may go without a label.
+        if !body.peek(Token![=]) && (body.is_empty() || body.peek(Token![,])) {
+            if body.peek(Token![,]) {
+                body.parse::<Token![,]>()?;
+            }
+            alts.push(Alt { items, label: String::new(), pos: spans.at(at) });
+            continue;
+        }
         body.parse::<Token![=]>()?;
         let prod: syn::LitStr = body.parse()?;
         if body.peek(Token![,]) {
@@ -1860,6 +1870,34 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
         || input.peek(Token![,])
         || input.peek(Token![|]))
     {
+        // `name:item`: the next symbol, named. A keyword may name one.
+        let field = if input.peek(Ident::peek_any) && input.peek2(Token![:]) && !input.peek2(Token![::]) {
+            let name = input.call(Ident::parse_any)?;
+            input.parse::<Token![:]>()?;
+            Some(named(spans, &name))
+        } else {
+            None
+        };
+        let before = items.len();
+        parse_one(input, spans, &mut items)?;
+        if let Some(name) = field {
+            if items.len() != before + 1 {
+                return Err(syn::Error::new(spans.span(name.pos), format!("`{}:` names one symbol", name.name)));
+            }
+            let item = items.pop().expect("one");
+            items.push(SeqItem::Named(name, Box::new(item)));
+        }
+    }
+    Ok(items)
+}
+
+/// One symbol and its postfix onto `items`; a group of one alternative
+/// with no postfix is its items.
+fn parse_one(input: ParseStream<'_>, spans: &mut Spans, items: &mut Vec<SeqItem>) -> syn::Result<()> {
+    {
+        if input.is_empty() || input.peek(Token![=]) || input.peek(Token![,]) || input.peek(Token![|]) {
+            return Err(input.error("expected a symbol"));
+        }
         if input.peek(syn::token::Bracket) {
             let content;
             syn::bracketed!(content in input);
@@ -1867,24 +1905,32 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
         } else if input.peek(syn::token::Paren) {
             let content;
             syn::parenthesized!(content in input);
-            let mut alts: Vec<Vec<SeqItem>> = vec![Vec::new()];
+            let mut alts: Vec<Choice> = vec![Choice::new(Vec::new())];
             while !content.is_empty() {
                 if content.peek(Token![|]) {
                     content.parse::<Token![|]>()?;
-                    alts.push(Vec::new());
+                    alts.push(Choice::new(Vec::new()));
                     continue;
                 }
                 let mut inner = Vec::new();
                 while !content.is_empty() && !content.peek(Token![|]) {
-                    // At `=` or `,` nothing more is a symbol: said, and not gone round for ever.
+                    // `a = "label"`: the alternative's name in the group's enum.
+                    if content.peek(Token![=]) {
+                        content.parse::<Token![=]>()?;
+                        let label: syn::LitStr = content.parse()?;
+                        alts.last_mut().unwrap().label = Some(Named { name: label.value(), pos: spans.at(label.span()) });
+                        continue;
+                    }
+                    // At `,` nothing more is a symbol: said, and not gone round for ever.
                     let part = parse_seq(&content, spans)?;
                     if part.is_empty() {
                         return Err(content.error("expected a symbol, `|` or `)`"));
                     }
                     inner.extend(part);
                 }
-                alts.last_mut().unwrap().extend(inner);
+                alts.last_mut().unwrap().items.extend(inner);
             }
+            let labelled = alts.iter().any(|alt| alt.label.is_some());
             if input.peek(Token![*]) || input.peek(Token![+]) {
                 let plus = input.peek(Token![+]);
                 if plus {
@@ -1893,24 +1939,24 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
                     input.parse::<Token![*]>()?;
                 }
                 let mut all = alts;
-                if all.len() > 1 {
+                if all.len() > 1 || labelled {
                     return Err(syn::Error::new(
                         input.span(),
                         "repetition groups cannot contain `|`",
                     ));
                 }
-                items.push(SeqItem::Rep { items: all.remove(0), plus });
+                items.push(SeqItem::Rep { items: all.remove(0).items, plus });
             } else if input.peek(Token![?]) {
                 input.parse::<Token![?]>()?;
-                items.push(SeqItem::Opt(if alts.len() > 1 {
+                items.push(SeqItem::Opt(if alts.len() > 1 || labelled {
                     vec![SeqItem::Group(alts)]
                 } else {
-                    alts.remove(0)
+                    alts.remove(0).items
                 }));
-            } else if alts.len() > 1 {
+            } else if alts.len() > 1 || labelled {
                 items.push(SeqItem::Group(alts));
             } else {
-                items.extend(alts.remove(0));
+                items.extend(alts.remove(0).items);
             }
         } else if spans.text && (input.peek(syn::LitChar) || input.peek(syn::LitStr)) {
             // A parser's rule says text as itself, in either quotes.
@@ -1923,7 +1969,7 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
         } else if input.peek(syn::LitChar) {
             let c: syn::LitChar = input.parse()?;
             items.push(postfix(input, SeqItem::Char(c.value()))?);
-        } else if let Some(plus) = peek_sep(input) {
+        } else if let Some((plus, trailing)) = peek_sep(input) {
             input.parse::<Ident>()?;
             let content;
             syn::parenthesized!(content in input);
@@ -1944,26 +1990,29 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
             if !content.is_empty() {
                 return Err(content.error("expected `)` after the separator"));
             }
-            items.push(SeqItem::Sep { item, sep, plus });
+            items.push(SeqItem::Sep { item, sep, plus, trailing });
         } else {
             let id: Ident = input.parse()?;
             items.push(postfix(input, SeqItem::Ref(id.to_string(), spans.at(id.span())))?);
         }
     }
-    Ok(items)
+    Ok(())
 }
 
-/// `sep(` or `sep1(` next: a separated list, and whether it needs an item.
-/// A rule may still be called `sep`; only the call shape is taken.
-fn peek_sep(input: ParseStream<'_>) -> Option<bool> {
+/// `sep(`, `sep1(`, `sep_trailing(` or `sep1_trailing(` next: a
+/// separated list, whether it needs an item, and whether a separator may
+/// end it. A rule may still be called `sep`; only the call shape is taken.
+fn peek_sep(input: ParseStream<'_>) -> Option<(bool, bool)> {
     let fork = input.fork();
     let id: Ident = fork.parse().ok()?;
     if !fork.peek(syn::token::Paren) {
         return None;
     }
     match id.to_string().as_str() {
-        "sep" => Some(false),
-        "sep1" => Some(true),
+        "sep" => Some((false, false)),
+        "sep1" => Some((true, false)),
+        "sep_trailing" => Some((false, true)),
+        "sep1_trailing" => Some((true, true)),
         _ => None,
     }
 }
@@ -2211,7 +2260,8 @@ fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, pr
                 }
             }
             SeqItem::Opt(inner) | SeqItem::Rep { items: inner, .. } => collect_ref_spans(inner, spans, out),
-            SeqItem::Group(alts) => alts.iter().for_each(|alt| collect_ref_spans(alt, spans, out)),
+            SeqItem::Group(alts) => alts.iter().for_each(|alt| collect_ref_spans(&alt.items, spans, out)),
+            SeqItem::Named(_, inner) => collect_ref_spans(std::slice::from_ref(&**inner), spans, out),
             SeqItem::Sep { item, sep, .. } => {
                 collect_ref_spans(item, spans, out);
                 collect_ref_spans(sep, spans, out);
@@ -2874,7 +2924,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             let tokens = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
             let rule_spans: Vec<(String, proc_macro2::Span)> =
                 lowered.rules.iter().map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos))).collect();
-            let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans };
+            let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans, fields: &lowered.fields };
             let ignored: Vec<Ident> = parsed.ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
             // A limit on nesting is counted by the fold, so the tree is
             // built from the tape where one is said.
@@ -3028,6 +3078,10 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
 /// (illegal in identifiers) becomes `_`, keywords ride `r#` (json's
 /// `"true"`/`"false"` prods) — Display still renders the original.
 fn variant_of(name: &str) -> proc_macro2::Ident {
+    // A rule's only production, which has no label.
+    if name.is_empty() {
+        return proc_macro2::Ident::new("__only", Span::call_site());
+    }
     let sanitized = name.replace('$', "_");
     if let Ok(id) = syn::parse_str::<proc_macro2::Ident>(&sanitized) {
         return id;
@@ -4269,7 +4323,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 80, "the 84 expansions less the four with `#[plan]`");
+        assert_eq!(seen, 82, "the 86 expansions less the four with `#[plan]`");
     }
 
     /// `text` read by `parso_dsl::text`, as the macro of `name` would be given it.
@@ -4340,7 +4394,7 @@ mod expansion_digests {
     #[test]
     fn text_is_read_as_the_macros_read_it() {
         let all = written();
-        assert_eq!(all.len(), 80);
+        assert_eq!(all.len(), 82);
         for (name, raw, file) in &all {
             assert!(agree(name, raw, file), "{file}: refused");
             let printed = printed(&loaded(name, raw).unwrap());

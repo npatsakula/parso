@@ -15,7 +15,7 @@
 //!         label Num = "a number";
 //!         start list;
 //!         rule list {
-//!             "[" sep(item, ",") "]" = "list",
+//!             "[" items:sep(item, ",") "]"
 //!         }
 //!         rule item {
 //!             Num  = "num",
@@ -24,14 +24,15 @@
 //!     }
 //! }
 //!
-//! use list::{ItemKind, ListKind};
+//! use list::ItemKind;
 //! let text = "[1, [2, 3]]";
+//! // `list`, of one production with no label, is a struct of what its
+//! // production names; `item` is a struct of where it stood and its
+//! // `kind`, an enum of its productions.
 //! let tree = list::parse(text).unwrap();
-//! let ListKind::List(items) = &tree.kind;
-//! assert_eq!(items[0].kind, ItemKind::Num("1"));
-//! assert!(matches!(items[1].kind, ItemKind::Nested(_)));
-//! // Each node is a struct of where it stood and its `kind`.
-//! assert_eq!(&text[items[1].span().range()], "[2, 3]");
+//! assert_eq!(tree.items[0].kind, ItemKind::Num("1"));
+//! assert!(matches!(tree.items[1].kind, ItemKind::Nested(_)));
+//! assert_eq!(&text[tree.items[1].span().range()], "[2, 3]");
 //!
 //! let error = list::parse("[1, ]").unwrap_err();
 //! // What could stand there is a rule, `item`; the `list` that is the

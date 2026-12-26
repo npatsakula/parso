@@ -75,6 +75,46 @@ parso::grammar! {
     }
 }
 
+// Names on symbols: a production that names them is a struct variant,
+// a rule of one production with no label a struct, and a group's
+// alternatives labelled as a rule's productions are.
+parso::parser! {
+    pub named {
+        ws  = [' ' '\n'];
+        Num = ['0'..='9']+;
+        Id  = ['a'..='z']+;
+        start expr;
+        rule expr {
+            right { "if" cond:expr "then" then:expr "else" else:expr = "if" }
+            left  { lhs:expr op:("+" = "plus" | "-" = "minus") rhs:expr = "binary" }
+            Num                = "num",
+            name:Id            = "var",
+            "(" expr ")"       = "paren",
+            call:call          = "call",
+        }
+        rule call {
+            func:Id "(" args:sep(expr, ",") ")"
+        }
+    }
+}
+
+// A separator after the last item, if one likes.
+parso::parser! {
+    pub trailing {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        start list;
+        rule list {
+            "[" items:sep_trailing(Num, ",") "]" = "any",
+            "(" items:sep1_trailing(item, ";") ")" = "some",
+        }
+        rule item {
+            Num = "num",
+            list = "list",
+        }
+    }
+}
+
 const TEXTS: [&str; 13] = [
     "1", "x", "1 + 2", "1 + 2 * 3 - x", "(1)", "((a + b) * c)", "@x := 3", "@ @ := 3", "@x = 3", "1 +", "+ 1",
     "(1 + 2", "1 $ 2",
@@ -111,6 +151,59 @@ fn every_node_has_its_span() {
     assert_eq!(&text[inner.span().range()], "1 + 2");
     let AtomKind::Id(x) = atom.kind else { panic!() };
     assert_eq!(parso::Span::within(text, x).range(), 11..12);
+}
+
+/// A named symbol is a field, a rule of one unlabelled production a
+/// struct, a group named by its field and its alternatives by their labels.
+#[test]
+fn names_make_fields_and_structs() {
+    use named::{Call, ExprKind, ExprOp, ExprOpKind};
+    let text = "if f(1, x) then a - 2 else 3";
+    let tree = named::parse(text).unwrap();
+    let ExprKind::If { cond, then, r#else } = &tree.kind else { panic!("{tree:?}") };
+    let ExprKind::Call { call: Call { func, args, span } } = &cond.kind else { panic!("{cond:?}") };
+    assert_eq!((*func, args.len(), &text[span.range()]), ("f", 2, "f(1, x)"));
+    assert!(matches!(args[1].kind, ExprKind::Var { name: "x" }));
+    let ExprKind::Binary { lhs, op, rhs } = &then.kind else { panic!("{then:?}") };
+    assert!(matches!((&lhs.kind, &rhs.kind), (ExprKind::Var { name: "a" }, ExprKind::Num("2"))));
+    assert_eq!(*op, ExprOp::from(ExprOpKind::Minus));
+    assert_eq!(&text[op.span().range()], "-");
+    assert!(matches!(r#else.kind, ExprKind::Num("3")));
+    // The leaves are the sentence, names or none.
+    let mut leaves = 0;
+    named::leaves(&tree, &mut |_| leaves += 1);
+    assert_eq!(leaves, 13);
+    // Names are said back as they were written, and read back.
+    assert!(named::DSL.contains("\"if\" cond:expr \"then\" then:expr \"else\" else:expr = \"if\","), "{}", named::DSL);
+    assert!(named::DSL.contains("lhs:expr op:(\"+\" = \"plus\" | \"-\" = \"minus\") rhs:expr = \"binary\","), "{}", named::DSL);
+    assert!(named::DSL.contains("rule call {\n        func:Id \"(\" args:sep(expr, \",\") \")\",\n    }"), "{}", named::DSL);
+    use parso::dsl::{print, text};
+    assert_eq!(print::parser(&text::parser(named::DSL).unwrap()), named::DSL);
+}
+
+#[test]
+fn a_list_may_end_in_its_separator() {
+    use trailing::ListKind;
+    let items = |text: &str| match trailing::parse(text).map(|tree| tree.kind) {
+        Ok(ListKind::Any { items }) => Ok(items.len()),
+        Ok(ListKind::Some { items }) => Ok(items.len()),
+        Err(e) => Err(e.to_string()),
+    };
+    assert_eq!(items("[]"), Ok(0));
+    assert_eq!(items("[1]"), Ok(1));
+    assert_eq!(items("[1, 2]"), Ok(2));
+    assert_eq!(items("[1, 2,]"), Ok(2));
+    assert_eq!(items("(1; [2,]; 3;)"), Ok(3));
+    assert_eq!(items("(1)"), Ok(1));
+    assert!(items("[,]").is_err() && items("[1,,]").is_err() && items("()").is_err() && items("(;)").is_err());
+    // The leaves have the separators between the items; one after the
+    // last is not kept.
+    let mut leaves = Vec::new();
+    trailing::leaves(&trailing::parse("[1, 2,]").unwrap(), &mut |leaf| leaves.push(format!("{leaf:?}")));
+    assert_eq!(leaves.len(), 5, "{leaves:?}");
+    assert!(trailing::DSL.contains("sep_trailing(Num, \",\")") && trailing::DSL.contains("sep1_trailing(item, \";\")"), "{}", trailing::DSL);
+    use parso::dsl::{print, text};
+    assert_eq!(print::parser(&text::parser(trailing::DSL).unwrap()), trailing::DSL);
 }
 
 /// One macro reads what the two read, to the same leaves, and refuses

@@ -13,7 +13,7 @@ parso::parser! {
         Num = ['0'..='9']+;
         start list;
         rule list {
-            "[" sep(item, ",") "]" = "list",
+            "[" items:sep(item, ",") "]"
         }
         rule item {
             Num  = "num",
@@ -22,10 +22,11 @@ parso::parser! {
     }
 }
 
+// `list`, one production and no label, is a struct of its named
+// symbols; `item`, two, an enum; every node says where it stood.
 let tree = list::parse("[1, [2, 3]]").unwrap();
-let list::ListKind::List(items) = &tree.kind;
-assert_eq!(items[0].kind, list::ItemKind::Num("1"));
-assert_eq!(items[1].span().range(), 4..10); // every node says where it stood
+assert_eq!(tree.items[0].kind, list::ItemKind::Num("1"));
+assert_eq!(tree.items[1].span().range(), 4..10);
 ```
 
 ## Crates

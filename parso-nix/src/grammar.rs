@@ -97,14 +97,11 @@ parser! {
         // Loosest first. What is in no tier is an operand at its tightest.
         rule expr {
             right {
-                Id ":" expr                             = "lambda",
-                pattern ":" expr                        = "lambda_set",
-                pattern "@" Id ":" expr                 = "lambda_set_as",
-                Id "@" pattern ":" expr                 = "lambda_as_set",
-                "assert" expr ";" expr                  = "assert",
-                "with" expr ";" expr                    = "with",
-                "let" bind* "in" expr                   = "let",
-                "if" expr "then" expr "else" expr       = "if",
+                param:param ":" body:expr                           = "lambda",
+                "assert" cond:expr ";" body:expr                    = "assert",
+                "with" env:expr ";" body:expr                       = "with",
+                "let" binds:bind* "in" body:expr                    = "let",
+                "if" cond:expr "then" then:expr "else" else:expr    = "if",
             }
             left  { expr "|>" expr = "pipe" }
             right { expr "<|" expr = "pipe_back" }
@@ -122,8 +119,8 @@ parser! {
             right { "-" expr = "neg" }
             left  { expr select = "apply" }
             right select {
-                expr "." attrpath                       = "select",
-                expr "." attrpath "or" expr             = "select_or",
+                of:expr "." path:attrpath                       = "select",
+                of:expr "." path:attrpath "or" default:expr     = "select_or",
                 // `f or`, as old code has it: `or` a name.
                 expr "or"                               = "or_name",
             }
@@ -144,28 +141,30 @@ parser! {
             "let" Open bind* Close                      = "let_set",
             "[" select* "]"                             = "list",
         }
-        // What a function of a set takes: its braces, before `:` or `@`.
-        rule pattern {
-            Open Close                                  = "none",
-            Open formals Close                          = "some",
+        // What a function takes: a name, a set's pattern, or both, the
+        // name on either side of `@`.
+        rule param {
+            name:Id                                     = "name",
+            pattern:pattern                             = "pattern",
+            pattern:pattern "@" name:Id                 = "pattern_at",
+            name:Id "@" pattern:pattern                 = "at_pattern",
         }
-        rule formals {
-            "..."                                       = "rest",
-            formal                                      = "last",
-            formal ","                                  = "last_comma",
-            formal "," formals                          = "more",
+        // A set's pattern: its braces, the names in them, a comma after
+        // the last if it likes, and `...` after a comma or alone.
+        rule pattern {
+            Open Close                                          = "empty",
+            Open formals:sep1_trailing(formal, ",") Close       = "formals",
+            Open formals:(formal ",")* "..." Close              = "rest",
         }
         rule formal {
-            Id                                          = "name",
-            Id "?" expr                                 = "default",
+            name:Id default:("?" expr)?
         }
         rule bind {
-            attrpath "=" expr ";"                       = "set",
-            "inherit" attr* ";"                         = "inherit",
-            "inherit" "(" expr ")" attr* ";"            = "inherit_from",
+            path:attrpath "=" value:expr ";"                    = "set",
+            "inherit" from:("(" expr ")")? attrs:attr* ";"      = "inherit",
         }
         rule attrpath {
-            sep1(attr, ".")                             = "path",
+            attrs:sep1(attr, ".")
         }
         rule attr {
             Id                                          = "name",
@@ -174,7 +173,7 @@ parser! {
             Splice expr Close                           = "dynamic",
         }
         rule string {
-            Quote part* EndQuote                        = "string",
+            Quote parts:part* EndQuote
         }
         rule part {
             Chars                                       = "chars",

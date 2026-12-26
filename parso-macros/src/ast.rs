@@ -28,6 +28,10 @@ enum Class {
     Rep,
     Sep,
     Tail,
+    /// `sep_trailing(x, s)`, `sep1_trailing(x, s)`: items with a
+    /// separator between them and one after the last if it likes,
+    /// `empty`, `one: x`, `last: x s`, `more: x s self`.
+    Trail,
     /// A tier of a rule that has them: no type of its own, its
     /// productions being the rule's.
     Tier,
@@ -39,6 +43,7 @@ fn class_of(name: &str) -> Class {
         Some((_, k)) if k.starts_with("grp") => Class::Group,
         Some((_, k)) if k.starts_with("opt") => Class::Opt,
         Some((_, k)) if k.starts_with("rep") => Class::Rep,
+        Some((_, k)) if k.starts_with("trail") => Class::Trail,
         Some((_, k)) if k.starts_with("sep") => Class::Sep,
         Some((_, k)) if k.starts_with("tail") => Class::Tail,
         Some((_, k)) if k.starts_with("lvl") => Class::Tier,
@@ -95,6 +100,20 @@ struct Cx<'a, 'g> {
 pub(super) struct NameSpans<'a> {
     pub rules: &'a [(String, proc_macro2::Span)],
     pub labels: &'a [(String, proc_macro2::Span)],
+    /// What the symbols of each production that names them are named:
+    /// `(nonterminal, production, a name a symbol)`.
+    pub fields: &'a [(String, String, Vec<Option<String>>)],
+}
+
+/// A field's name as Rust has it: a keyword raw, `r#in`.
+fn field_ident(name: &str) -> Result<Ident, String> {
+    if matches!(name, "self" | "Self" | "super" | "crate" | "_") {
+        return Err(format!("`ast`: `{name}` can't name a field"));
+    }
+    Ok(match syn::parse_str::<Ident>(name) {
+        Ok(id) => id,
+        Err(_) => Ident::new_raw(name, proc_macro2::Span::call_site()),
+    })
 }
 
 fn spanned(name: &str, at: Option<&(String, proc_macro2::Span)>) -> Ident {
@@ -155,6 +174,8 @@ impl Cx<'_, '_> {
                 syms.pop();
                 syms
             }
+            // `one: x`
+            Class::Trail => self.syms(self.rule_named(a, "one")),
             // `some: item tail`
             Class::Sep => {
                 let mut syms = self.syms(self.rule_named(a, "some"));
@@ -179,7 +200,7 @@ impl Cx<'_, '_> {
     /// of them, so the fold counts them and takes the lot as one slice.
     /// Any other list is pushed item by item and turned round.
     fn drains(&self, a: u32) -> Option<u32> {
-        if !matches!(self.class[a as usize], Class::Rep | Class::Sep | Class::Tail) {
+        if !matches!(self.class[a as usize], Class::Rep | Class::Sep | Class::Tail | Class::Trail) {
             return None;
         }
         match self.list_item(a)[..] {
@@ -191,7 +212,7 @@ impl Cx<'_, '_> {
     /// What the fold keeps on a list's stack: a count where it counts,
     /// the list itself otherwise.
     fn counted(&self, a: u32) -> bool {
-        matches!(self.class[a as usize], Class::Rep | Class::Sep | Class::Tail)
+        matches!(self.class[a as usize], Class::Rep | Class::Sep | Class::Tail | Class::Trail)
             && (!self.any_carrier(&self.list_item(a)) || self.drains(a).is_some())
     }
 
@@ -212,7 +233,7 @@ impl Cx<'_, '_> {
     fn place_in(&self, a: u32) -> Place {
         match self.class[a as usize] {
             Class::Rule | Class::Group => Place::In(a),
-            Class::Rep | Class::Sep | Class::Tail => Place::Heap,
+            Class::Rep | Class::Sep | Class::Tail | Class::Trail => Place::Heap,
             Class::Opt => self.place_in(self.parent[a as usize].expect("an option has a parent")),
             Class::Tier => unreachable!("a tier is named by its rule"),
         }
@@ -256,6 +277,34 @@ impl Cx<'_, '_> {
         }
     }
 
+    /// The names of production `r`'s symbols, where it names them.
+    fn names(&self, r: u32) -> Option<&[Option<String>]> {
+        let nt = &self.plan.nonterminals()[self.plan.rule_lhs(r) as usize];
+        let label = self.plan.rule_prod(r)?;
+        self.spans.fields.iter().find(|(n, l, _)| n == nt && l == label).map(|(_, _, names)| &names[..])
+    }
+
+    /// A rule of one production with no label: a struct of its fields,
+    /// where a rule of more is an enum.
+    fn is_struct(&self, a: u32) -> bool {
+        self.class[a as usize] == Class::Rule
+            && matches!(self.rules_of[a as usize][..], [r] if self.plan.rule_prod(r).is_some_and(|l| l.is_empty()))
+    }
+
+    /// The field of each carrier of production `r`, in order, where it
+    /// names them; `None` where it names none.
+    fn field_idents(&self, r: u32) -> Option<Vec<Ident>> {
+        let names = self.names(r)?;
+        Some(
+            self.syms(r)
+                .iter()
+                .zip(names)
+                .filter(|(sym, _)| self.carries(sym))
+                .map(|(_, name)| field_ident(name.as_deref().expect("checked: every carrier is named")).expect("checked"))
+                .collect(),
+        )
+    }
+
     /// Whether `holder` keeps `inner` behind a box.
     fn needs_box(&self, inner: u32, holder: u32) -> bool {
         self.boxed.contains(&(holder, inner))
@@ -273,7 +322,7 @@ impl Cx<'_, '_> {
                 let body = self.seq_ty(&some, self.place_in(a));
                 quote! { ::core::option::Option<#body> }
             }
-            Class::Rep | Class::Sep | Class::Tail => {
+            Class::Rep | Class::Sep | Class::Tail | Class::Trail => {
                 let item = self.list_item(a);
                 if !self.any_carrier(&item) {
                     return quote! { usize };
@@ -359,16 +408,44 @@ pub(super) fn ast_mod(
         }
     }
 
+    // A group a field holds is named by the field: `op:( … )` in rule
+    // `expr` is `ExprOp`, where no other group would be.
+    let mut group_names: Vec<Option<String>> = vec![None; n];
+    {
+        let mut proposed: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for r in 1..plan.rules() as u32 {
+            let nt = &nts[plan.rule_lhs(r) as usize];
+            let Some(label) = plan.rule_prod(r) else { continue };
+            let Some((_, _, fields)) = spans.fields.iter().find(|(n, l, _)| n == nt && l == label) else { continue };
+            for (sym, name) in plan.rule_syms(r).iter().zip(fields) {
+                if let (PlanSym::Nt(b), Some(name)) = (sym, name)
+                    && class[*b as usize] == Class::Group
+                {
+                    let rule = nts[*b as usize].split_once('$').expect("a group is `rule$grpN`").0;
+                    proposed.entry(format!("{}{}", camel(rule), camel(name))).or_default().push(*b as usize);
+                }
+            }
+        }
+        for (name, groups) in proposed {
+            if let [only] = groups[..] {
+                group_names[only] = Some(name);
+            }
+        }
+    }
+
     // Names, and that no two types share one.
     let mut names = vec![String::new(); n];
     let mut taken: BTreeMap<String, &str> = BTreeMap::new();
     for (a, name) in nts.iter().enumerate() {
         let type_name = match class[a] {
             Class::Rule => camel(name),
-            Class::Group => {
-                let (rule, kind) = name.split_once('$').expect("a group is `rule$grpN`");
-                format!("{}Group{}", camel(rule), &kind["grp".len()..])
-            }
+            Class::Group => match &group_names[a] {
+                Some(named) => named.clone(),
+                None => {
+                    let (rule, kind) = name.split_once('$').expect("a group is `rule$grpN`");
+                    format!("{}Group{}", camel(rule), &kind["grp".len()..])
+                }
+            },
             _ => continue,
         };
         let kind = spanned.then(|| format!("{type_name}Kind"));
@@ -390,6 +467,18 @@ pub(super) fn ast_mod(
     // A separator that carries text would be dropped from a `Vec` of
     // items, and a tree that forgets input is not this one.
     for a in 0..n as u32 {
+        if cx.class[a as usize] == Class::Trail {
+            let mut syms = cx.syms(cx.rule_named(a, "more"));
+            syms.pop();
+            let between = syms.split_off(cx.list_item(a).len());
+            if cx.any_carrier(&between) {
+                let rule = nts[a as usize].split_once('$').expect("fresh").0;
+                return Err(format!(
+                    "`ast`: a `sep_trailing` list in rule `{rule}` has a separator that carries text or a \
+                     rule, which a `Vec` of items would drop; write the list out as rules"
+                ));
+            }
+        }
         if cx.class[a as usize] == Class::Tail {
             let mut syms = cx.syms(cx.rule_named(a, "more"));
             syms.pop();
@@ -416,7 +505,7 @@ pub(super) fn ast_mod(
                             out.insert(b);
                         }
                         Class::Opt => held(cx, b, out),
-                        Class::Rep | Class::Sep | Class::Tail | Class::Tier => {}
+                        Class::Rep | Class::Sep | Class::Tail | Class::Trail | Class::Tier => {}
                     }
                 }
             }
@@ -478,6 +567,52 @@ pub(super) fn ast_mod(
         }
     }
 
+    // ---- what names a production's symbols have: every carrier or none,
+    // and nothing that carries nothing.
+    for a in 0..n as u32 {
+        if !cx.is_enum(a) {
+            continue;
+        }
+        let rule = nts[a as usize].split_once('$').map_or(nts[a as usize], |(rule, _)| rule);
+        for &r in &cx.rules_of[a as usize] {
+            let label = plan.rule_prod(r).expect("a production");
+            let syms = cx.syms(r);
+            match cx.names(r) {
+                Some(names) => {
+                    for (sym, name) in syms.iter().zip(names) {
+                        match (cx.carries(sym), name) {
+                            (false, Some(name)) => {
+                                return Err(format!(
+                                    "`ast`: `{name}` names a symbol of `{rule}` that carries nothing: an exact terminal is in no field"
+                                ));
+                            }
+                            (true, None) => {
+                                let which = if label.is_empty() { format!("`{rule}`") } else { format!("production `{label}` of `{rule}`") };
+                                return Err(format!(
+                                    "`ast`: {which} names some of its symbols and not all that carry something: name each, `name:symbol`, or none"
+                                ));
+                            }
+                            (true, Some(name)) => {
+                                field_ident(name)?;
+                                if spanned && cx.is_struct(a) && name == "span" {
+                                    return Err(format!("`ast`: `span` is the node's own, and no field of `{rule}`"));
+                                }
+                            }
+                            (false, None) => {}
+                        }
+                    }
+                }
+                None if cx.is_struct(a) && cx.any_carrier(&syms) => {
+                    return Err(format!(
+                        "`ast`: `{rule}` has one production and no label, so it is a struct: name what it holds, \
+                         `name:symbol`, or label the production, `= \"{rule}\"`"
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+
     // ---- the types
     let mut types = Vec::new();
     for a in 0..n as u32 {
@@ -485,6 +620,51 @@ pub(super) fn ast_mod(
             continue;
         }
         let ty = cx.enum_ty(a);
+        if cx.is_struct(a) {
+            let r = cx.rules_of[a as usize][0];
+            let names = cx.field_idents(r).unwrap_or_default();
+            let tys: Vec<_> = cx.syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
+            let doc = format!("Rule `{}`, of one production.", nts[a as usize]);
+            let lt = cx.borrows[a as usize].then(|| quote! { <'i> });
+            types.push(if spanned {
+                quote! {
+                    #[doc = #doc]
+                    ///
+                    /// Two are equal when their fields are, wherever they stood.
+                    #[derive(Clone, Debug)]
+                    pub struct #ty {
+                        /// Where it stood: its first token's first byte to its
+                        /// last token's end.
+                        pub span: Span,
+                        #(pub #names: #tys,)*
+                    }
+
+                    impl #lt #ty {
+                        /// Where it stood: its first token's first byte to its
+                        /// last token's end.
+                        #[inline]
+                        pub fn span(&self) -> Span {
+                            self.span
+                        }
+                    }
+
+                    impl #lt ::core::cmp::PartialEq for #ty {
+                        fn eq(&self, other: &Self) -> bool {
+                            true #(&& self.#names == other.#names)*
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    #[doc = #doc]
+                    #[derive(Clone, Debug, PartialEq)]
+                    pub struct #ty {
+                        #(pub #names: #tys,)*
+                    }
+                }
+            });
+            continue;
+        }
         let mut seen = BTreeSet::new();
         let mut variants = Vec::new();
         for &r in &cx.rules_of[a as usize] {
@@ -500,10 +680,10 @@ pub(super) fn ast_mod(
             let fields: Vec<_> =
                 cx.syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
             let doc = format!("`{}`, production `{label}`.", nts[a as usize]);
-            variants.push(if fields.is_empty() {
-                quote! { #[doc = #doc] #v }
-            } else {
-                quote! { #[doc = #doc] #v(#(#fields),*) }
+            variants.push(match cx.field_idents(r) {
+                _ if fields.is_empty() => quote! { #[doc = #doc] #v },
+                Some(names) => quote! { #[doc = #doc] #v { #(#names: #fields),* } },
+                None => quote! { #[doc = #doc] #v(#(#fields),*) },
             });
         }
         let doc = match cx.class[a as usize] {
@@ -601,7 +781,7 @@ pub(super) fn ast_mod(
         }
         // Right to left: the values come off their stacks in that order,
         // and a token's index is counted back from the reduction's end.
-        let is_list = matches!(cx.class[a as usize], Class::Rep | Class::Sep | Class::Tail);
+        let is_list = matches!(cx.class[a as usize], Class::Rep | Class::Sep | Class::Tail | Class::Trail);
         // `more: … self` in a repetition or a tail, `some: item tail` in
         // a list. Nothing else can end in either: a repetition is named
         // only by its own `more`, a tail only by its list and itself.
@@ -669,7 +849,7 @@ pub(super) fn ast_mod(
             match syms[d] {
                 PlanSym::Term(_) => quote! { #v },
                 PlanSym::Nt(b) => match cx.class[b as usize] {
-                    Class::Rep | Class::Sep if !cx.counted(b) => {
+                    Class::Rep | Class::Sep | Class::Trail if !cx.counted(b) => {
                         quote! { { let mut l = #v; l.reverse(); l } }
                     }
                     Class::Rule | Class::Group => match place {
@@ -694,27 +874,31 @@ pub(super) fn ast_mod(
             Class::Rule | Class::Group => {
                 let (e, k, v) = (cx.enum_ident(a), cx.kind_ident(a), cx.variant(label));
                 let fields = carriers(0..syms.len(), Place::In(a), &cx);
-                let kind = if fields.is_empty() {
-                    quote! { #k::#v }
-                } else {
-                    quote! { #k::#v(#(#fields),*) }
-                };
-                match spanned {
-                    // From the first token's start to the last one's end;
-                    // a production of none is empty where the one before
-                    // it ends.
-                    true => quote! {
-                        #e {
-                            span: if pos < end {
-                                Span::new(spans[pos as usize].0, spans[end as usize - 1].1)
-                            } else {
-                                let at = if end == 0 { 0 } else { spans[end as usize - 1].1 };
-                                Span::new(at, at)
-                            },
-                            kind: #kind,
-                        }
+                let names = cx.field_idents(r);
+                // From the first token's start to the last one's end; a
+                // production of none is empty where the one before it ends.
+                let span = quote! {
+                    span: if pos < end {
+                        Span::new(spans[pos as usize].0, spans[end as usize - 1].1)
+                    } else {
+                        let at = if end == 0 { 0 } else { spans[end as usize - 1].1 };
+                        Span::new(at, at)
                     },
-                    false => kind,
+                };
+                if cx.is_struct(a) {
+                    let names = names.unwrap_or_default();
+                    let span = spanned.then_some(span);
+                    quote! { #e { #span #(#names: #fields,)* } }
+                } else {
+                    let kind = match names {
+                        _ if fields.is_empty() => quote! { #k::#v },
+                        Some(names) => quote! { #k::#v { #(#names: #fields),* } },
+                        None => quote! { #k::#v(#(#fields),*) },
+                    };
+                    match spanned {
+                        true => quote! { #e { #span kind: #kind } },
+                        false => kind,
+                    }
                 }
             }
             Class::Opt => {
@@ -734,7 +918,7 @@ pub(super) fn ast_mod(
             // A list is a count where its items need no keeping or keep
             // themselves; otherwise it is built back to front, as the
             // reductions come, and turned round once by whoever holds it.
-            Class::Rep | Class::Sep | Class::Tail => {
+            Class::Rep | Class::Sep | Class::Tail | Class::Trail => {
                 let counts = cx.counted(a);
                 // Everything before the continuation is the item: a tail's
                 // separator is there too and carries nothing, which is
@@ -834,15 +1018,22 @@ pub(super) fn ast_mod(
         }
         let (f, t) = (leaf_fn(a), cx.ty(a));
         let body = match cx.class[a as usize] {
+            Class::Rule | Class::Group if cx.is_struct(a) => {
+                let r = cx.rules_of[a as usize][0];
+                let (binds, code) = emit(&cx.syms(r));
+                let names = cx.field_idents(r).unwrap_or_default();
+                let e = cx.enum_ident(a);
+                quote! { let #e { #(#names: #binds,)* .. } = v; #code }
+            }
             Class::Rule | Class::Group => {
                 let e = cx.kind_ident(a);
                 let arms = cx.rules_of[a as usize].iter().map(|&r| {
                     let v = cx.variant(plan.rule_prod(r).expect("a production"));
                     let (binds, code) = emit(&cx.syms(r));
-                    if binds.is_empty() {
-                        quote! { #e::#v => { #code } }
-                    } else {
-                        quote! { #e::#v(#(#binds),*) => { #code } }
+                    match cx.field_idents(r) {
+                        _ if binds.is_empty() => quote! { #e::#v => { #code } },
+                        Some(names) => quote! { #e::#v { #(#names: #binds),* } => { #code } },
+                        None => quote! { #e::#v(#(#binds),*) => { #code } },
                     }
                 });
                 let v = match spanned {
@@ -867,6 +1058,22 @@ pub(super) fn ast_mod(
                 } else {
                     let pat = pattern(&binds);
                     quote! { for #pat in v { #code } }
+                }
+            }
+            // Separators between the items: one after the last is not
+            // kept, the list being a `Vec` of items.
+            Class::Trail => {
+                let item = cx.list_item(a);
+                let mut between = cx.syms(cx.rule_named(a, "more"));
+                between.truncate(between.len() - 1);
+                let between = between.split_off(item.len());
+                let (_, sep_code) = emit(&between);
+                let (binds, code) = emit(&item);
+                if binds.is_empty() {
+                    quote! { for i in 0..*v { if i > 0 { #sep_code } #code } }
+                } else {
+                    let pat = pattern(&binds);
+                    quote! { for (i, #pat) in v.iter().enumerate() { if i > 0 { #sep_code } #code } }
                 }
             }
             Class::Sep => {
@@ -1237,4 +1444,49 @@ pub(super) fn ast_mod(
             #parse_tokens
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use quote::quote;
+
+    fn refused(rules: proc_macro2::TokenStream) -> String {
+        let out = crate::parser_tokens(quote! {
+            pub p {
+                ws = [' '];
+                Id = ['a'..='z']+;
+                start s;
+                #rules
+            }
+        })
+        .to_string();
+        assert!(out.contains("compile_error"), "{out}");
+        out
+    }
+
+    #[test]
+    fn names_are_on_every_carrier_or_none() {
+        let out = refused(quote! { rule s { a:Id Id = "two", Id = "one" } });
+        assert!(out.contains("production `two` of `s` names some of its symbols and not all that carry something"), "{out}");
+        let out = refused(quote! { rule s { o:"(" a:Id ")" = "paren", Id = "one" } });
+        assert!(out.contains("`o` names a symbol of `s` that carries nothing"), "{out}");
+    }
+
+    #[test]
+    fn a_rule_of_one_unlabelled_production_is_a_struct_of_named_fields() {
+        let out = refused(quote! { rule s { "(" Id ")" } });
+        assert!(out.contains("`s` has one production and no label, so it is a struct: name what it holds"), "{out}");
+        let out = refused(quote! { rule s { "(" span:Id ")" } });
+        assert!(out.contains("`span` is the node's own"), "{out}");
+        let out = refused(quote! { rule s { Id, "(" Id ")" = "paren" } });
+        assert!(out.contains("a production with no label is its rule's only one"), "{out}");
+    }
+
+    #[test]
+    fn a_name_is_on_a_production_s_own_symbols() {
+        let out = refused(quote! { rule s { [a:Id] = "opt" } });
+        assert!(out.contains("`a` names a part of a list or an option"), "{out}");
+        let out = refused(quote! { rule s { a:Id a:Id = "two" } });
+        assert!(out.contains("`a` names two symbols of one production"), "{out}");
+    }
 }

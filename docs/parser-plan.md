@@ -285,8 +285,22 @@ What a symbol becomes:
 | `x?`, `[ … ]` | `Option<…>`, or `bool` where nothing inside carries anything |
 | `x*`, `x+` | `Vec<…>`, or `usize` likewise |
 | `sep(x, s)`, `sep1(x, s)` | `Vec<…>` of the items, or `usize` |
+| `sep_trailing(x, s)`, `sep1_trailing(x, s)` | the same; a separator after the last is taken and not kept |
 | `( a \| b )` | an enum `<Rule>Group<n>`, `Alt0`, `Alt1`, … |
+| `( a = "plus" \| b = "minus" )` | the variants `Plus`, `Minus` |
+| `op:( … )` | the group's enum is `<Rule><Field>`, `ExprOp`, where no other is |
 | several things in one of those | a tuple |
+| `name:x` in a production | a field: the variant is `Variant { name: …, … }` |
+| a rule's one production, with no `= "label"` | a struct of its fields, `pub struct Call { func, args }` |
+
+A production names every symbol that carries something or none: an exact
+terminal carries nothing and is no field, and a production that names
+some of its carriers and not the others is refused, as is a name inside
+a list or an option (`x:[ … ]` names the whole). A keyword is a field as
+Rust has it, raw: `"else" else:expr` is `r#else`. A rule of one production
+may leave it without a label, and is then a struct whose every carrier is
+named; `rule call { func:Id "(" args:sep(expr, ",") ")" }` is `Call { span,
+func, args }`. A rule of more productions labels each.
 
 Names are the DSL's in camel case: rule `members_rest` is `MembersRest`,
 production `"true"` is `True`. Two rules or two productions that land on

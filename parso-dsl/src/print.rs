@@ -348,12 +348,24 @@ fn items(items: &[Item], out: &mut String) {
                     if i > 0 {
                         out.push_str(" | ");
                     }
-                    self::items(alt, out);
+                    self::items(&alt.items, out);
+                    if let Some(label) = &alt.label {
+                        write!(out, " = {:?}", label.name).unwrap();
+                    }
                 }
                 out.push(')');
             }
-            Item::Sep { item, sep, plus } => {
-                out.push_str(if *plus { "sep1(" } else { "sep(" });
+            Item::Named(name, inner) => {
+                write!(out, "{}:", name.name).unwrap();
+                self::items(std::slice::from_ref(&**inner), out);
+            }
+            Item::Sep { item, sep, plus, trailing } => {
+                out.push_str(match (plus, trailing) {
+                    (false, false) => "sep(",
+                    (true, false) => "sep1(",
+                    (false, true) => "sep_trailing(",
+                    (true, true) => "sep1_trailing(",
+                });
                 self::items(item, out);
                 out.push_str(", ");
                 self::items(sep, out);
@@ -368,10 +380,16 @@ fn alts(alts: &[Alt], indent: &str, out: &mut String) {
         out.push_str(indent);
         let before = out.len();
         items(&alt.items, out);
-        if out.len() > before {
-            out.push(' ');
+        // A rule's only production may have no label.
+        match alt.label.is_empty() {
+            true => out.push_str(",\n"),
+            false => {
+                if out.len() > before {
+                    out.push(' ');
+                }
+                writeln!(out, "= {:?},", alt.label).unwrap();
+            }
         }
-        writeln!(out, "= {:?},", alt.label).unwrap();
     }
 }
 

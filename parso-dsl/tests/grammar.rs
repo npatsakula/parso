@@ -3,7 +3,7 @@
 
 use parso_core::cfg::Sym;
 use parso_core::nu::Certificate;
-use parso_dsl::grammar::{Alt, Assoc, Grammar, Item, Named, Rule, Terminal, Tier, NEXT_TIER};
+use parso_dsl::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Rule, Terminal, Tier, NEXT_TIER};
 use parso_dsl::Pos;
 
 fn name(name: &str, pos: u32) -> Named {
@@ -100,8 +100,8 @@ fn sugar_is_rows_named_after_the_rule() {
         Item::Opt(vec![r("A")]),
         Item::Rep { items: vec![r("B")], plus: false },
         Item::Rep { items: vec![r("C")], plus: true },
-        Item::Group(vec![vec![r("D")], vec![r("E")]]),
-        Item::Sep { item: vec![r("F")], sep: vec![Item::Char(',')], plus: false },
+        Item::Group(vec![Choice::new(vec![r("D")]), Choice::new(vec![r("E")])]),
+        Item::Sep { item: vec![r("F")], sep: vec![Item::Char(',')], plus: false, trailing: false },
     ];
     let lowered = grammar("s", vec![rule("s", 1, vec![alt(items, "all")])]).lower().unwrap();
     assert_eq!(rows(&lowered, "s"), pairs(&[("all", "s$opt1 s$rep2 s$rep3 s$grp4 s$sep5")]));

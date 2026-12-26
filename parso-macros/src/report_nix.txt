@@ -2,7 +2,6 @@ lexer Token
   mode main: 56 tokens; one automaton of 429 states
     emitted: the automaton as code, a state a block
     Colon       alone a byte a step, 9 states
-    At          alone a byte a step, 9 states
     Assert      alone a byte a step, 29 states
     Semi        alone a byte a step, 9 states
     With        alone a byte a step, 21 states
@@ -37,8 +36,9 @@ lexer Token
     Rec         alone a byte a step, 17 states
     LBracket    alone a byte a step, 9 states
     RBracket    alone a byte a step, 9 states
-    DotDotDot   alone a byte a step, 17 states
+    At          alone a byte a step, 9 states
     Comma       alone a byte a step, 9 states
+    DotDotDot   alone a byte a step, 17 states
     Eq          alone a byte a step, 9 states
     Inherit     alone a byte a step, 33 states
     Id          alone a byte a step, 105 states
@@ -83,8 +83,8 @@ lexer Token
     EndLine  alone a byte a step, 9 states
   at run time, by the IR: 169 states, 19 passed by a way of their own, 39 final
 grammar grammar
-  38 nonterminals, 117 productions
-  LR(1): 3324 states canonical, 206 merged, 719 walked; 70 columns, 77652 cells
-  at run time, by the IR: 9202 shifts and gotos, 1376 on through a rule with nothing read
-  one token does not decide from the top, at attr, attrpath, attrpath$sep4, attrpath$tail4 and 34 more: parsed by the tables
+  41 nonterminals, 120 productions
+  LR(1): 3259 states canonical, 202 merged, 664 walked; 70 columns, 73704 cells
+  at run time, by the IR: 8370 shifts and gotos, 1274 on through a rule with nothing read
+  one token does not decide from the top, at attr, attrpath, attrpath$sep7, attrpath$tail7 and 37 more: parsed by the tables
   unambiguous, being LR(1); parsed in one pass

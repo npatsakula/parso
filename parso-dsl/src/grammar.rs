@@ -19,11 +19,16 @@ pub enum Item {
     Opt(Vec<Item>),
     /// `( … )*` / `( … )+`, `x*` / `x+`.
     Rep { items: Vec<Item>, plus: bool },
-    /// `( a | b )` — wraps in a fresh nonterminal.
-    Group(Vec<Vec<Item>>),
+    /// `( a | b )` — wraps in a fresh nonterminal; `( a = "x" | b = "y" )`
+    /// names its alternatives as a rule's productions are named.
+    Group(Vec<Choice>),
+    /// `name:item` — a symbol of a production with a name, which makes
+    /// the production a struct in the typed tree: a field of that name.
+    Named(Named, Box<Item>),
     /// `sep(x, ',')` / `sep1(x, ',')` — items with a separator between
     /// them and none after the last; `plus` needs at least one item.
-    Sep { item: Vec<Item>, sep: Vec<Item>, plus: bool },
+    /// `sep_trailing`, `sep1_trailing`: one after the last if it likes.
+    Sep { item: Vec<Item>, sep: Vec<Item>, plus: bool, trailing: bool },
     /// A tier of a rule that has them, by its nonterminal's name: what a
     /// production's own rule becomes at its ends, and a tier's name
     /// wherever it is said. Only a lowered grammar has these.
@@ -43,13 +48,38 @@ pub enum Assoc {
     None,
 }
 
-/// `items = "label"`
+/// `items = "label"`, or `items` alone where it is its rule's only
+/// production: the label is then empty, and the rule's type in a tree a
+/// struct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Alt {
     pub items: Vec<Item>,
     pub label: String,
     /// Where the label stands.
     pub pos: Pos,
+}
+
+/// One alternative of a group: its items, and the label it may have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub items: Vec<Item>,
+    pub label: Option<Named>,
+}
+
+impl Choice {
+    pub fn new(items: Vec<Item>) -> Choice {
+        Choice { items, label: None }
+    }
+}
+
+impl Item {
+    /// The item a name is on, or the item itself.
+    pub fn unnamed(&self) -> &Item {
+        match self {
+            Item::Named(_, inner) => inner,
+            other => other,
+        }
+    }
 }
 
 /// `left { … }`, `right name { … }`, `none { … }`
@@ -139,6 +169,8 @@ pub struct Lowered {
     /// Whether the grammar is held to its lexer's kinds: it declares a
     /// terminal, or asks for a reader over a lexer.
     pub strict_bridge: bool,
+    /// The names of the symbols of each production that names them.
+    pub fields: Fields,
 }
 
 /// Every name in `items` that is a tier's, as that tier.
@@ -152,14 +184,80 @@ fn name_tiers(items: &mut [Item], named: &[(String, String)]) {
             }
             Item::Char(_) | Item::Tier(_) | Item::Text(..) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => name_tiers(inner, named),
-            Item::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(alt, named)),
+            Item::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(&mut alt.items, named)),
             Item::Sep { item, sep, .. } => {
                 name_tiers(item, named);
                 name_tiers(sep, named);
             }
+            Item::Named(_, inner) => name_tiers(std::slice::from_mut(&mut **inner), named),
         }
     }
 }
+
+/// The names a production's own symbols have, one a symbol; empty where
+/// none has one.
+fn names_of(items: &[Item]) -> Vec<Option<String>> {
+    if !items.iter().any(|item| matches!(item, Item::Named(..))) {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .map(|item| match item {
+            Item::Named(name, _) => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Names stand on a production's own symbols and a group's
+/// alternatives', once each, and nowhere deeper.
+fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
+    let mut seen: Vec<&str> = Vec::new();
+    for item in items {
+        match item {
+            Item::Named(name, inner) => {
+                if !own {
+                    return Err(Error::new(
+                        name.pos,
+                        format!("`{}` names a part of a list or an option: name the whole of it, `{}:[ … ]`, `{}:( … )*`", name.name, name.name, name.name),
+                    ));
+                }
+                if seen.contains(&name.name.as_str()) {
+                    return Err(Error::new(name.pos, format!("`{}` names two symbols of one production", name.name)));
+                }
+                seen.push(&name.name);
+                if let Item::Named(again, _) = &**inner {
+                    return Err(Error::new(again.pos, "a symbol has one name"));
+                }
+                check_names(std::slice::from_ref(&**inner), false)?;
+            }
+            Item::Char(_) | Item::Ref(..) | Item::Text(..) | Item::Tier(_) => {}
+            Item::Opt(inner) | Item::Rep { items: inner, .. } => check_names(inner, false)?,
+            Item::Sep { item, sep, .. } => {
+                check_names(item, false)?;
+                check_names(sep, false)?;
+            }
+            Item::Group(alts) => {
+                let mut labels: Vec<&str> = Vec::new();
+                for alt in alts {
+                    if let Some(label) = &alt.label {
+                        if labels.contains(&label.name.as_str()) {
+                            return Err(Error::new(label.pos, format!("two alternatives of a group are `{}`", label.name)));
+                        }
+                        labels.push(&label.name);
+                    }
+                    check_names(&alt.items, true)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a production's symbols are named, by its nonterminal and label:
+/// `(nonterminal, production, a name or none a symbol)`, for the
+/// productions that name any.
+pub type Fields = Vec<(String, String, Vec<Option<String>>)>;
 
 fn fresh(counter: &mut usize) -> usize {
     *counter += 1;
@@ -174,10 +272,14 @@ fn lower_seq(
     rule_names: &BTreeSet<String>,
     token_refs: &mut Vec<String>,
     counter: &mut usize,
+    fields: &mut Fields,
 ) -> Vec<Sym<char, String, String>> {
     let mut syms = Vec::new();
     for item in items {
         match item {
+            Item::Named(_, inner) => {
+                syms.extend(lower_seq(std::slice::from_ref(&**inner), rule, rows, rule_names, token_refs, counter, fields));
+            }
             Item::Char(c) => syms.push(Sym::Exact(*c)),
             Item::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
             Item::Text(text, _) => unreachable!("{text:?} in a grammar: `lower` refuses it"),
@@ -191,14 +293,14 @@ fn lower_seq(
             }
             Item::Opt(inner) => {
                 let nt = format!("{rule}$opt{}", fresh(counter));
-                let body = lower_seq(inner, rule, rows, rule_names, token_refs, counter);
+                let body = lower_seq(inner, rule, rows, rule_names, token_refs, counter, fields);
                 rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
                 rows.push((nt.clone(), nt.clone(), Some("some".into()), body));
                 syms.push(Sym::NonTerm(nt));
             }
             Item::Rep { items: inner, plus } => {
                 let nt = format!("{rule}$rep{}", fresh(counter));
-                let body = lower_seq(inner, rule, rows, rule_names, token_refs, counter);
+                let body = lower_seq(inner, rule, rows, rule_names, token_refs, counter, fields);
                 let mut more = body.clone();
                 more.push(Sym::NonTerm(nt.clone()));
                 if *plus {
@@ -209,7 +311,27 @@ fn lower_seq(
                 rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
                 syms.push(Sym::NonTerm(nt));
             }
-            Item::Sep { item, sep, plus } => {
+            Item::Sep { item, sep, plus, trailing: true } => {
+                // `x`, `x s` or `x s self`, right to left: after a
+                // separator an item or the list's end, which one token
+                // tells apart. `sep_trailing` may be nothing and has no
+                // `x s`, which `x s self` with nothing after is.
+                let nt = format!("{rule}$trail{}", fresh(counter));
+                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter, fields);
+                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter, fields);
+                let mut last = body.clone();
+                last.extend(between);
+                let mut more = last.clone();
+                more.push(Sym::NonTerm(nt.clone()));
+                match plus {
+                    true => rows.push((nt.clone(), nt.clone(), Some("last".into()), last)),
+                    false => rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![])),
+                }
+                rows.push((nt.clone(), nt.clone(), Some("one".into()), body));
+                rows.push((nt.clone(), nt.clone(), Some("more".into()), more));
+                syms.push(Sym::NonTerm(nt));
+            }
+            Item::Sep { item, sep, plus, trailing: false } => {
                 // `x (s x)*` behind one nonterminal, the tail behind
                 // another: after a separator an item has to follow, so
                 // no trailing separator, and one token of lookahead
@@ -217,8 +339,8 @@ fn lower_seq(
                 let n = fresh(counter);
                 let nt = format!("{rule}$sep{n}");
                 let tail = format!("{rule}$tail{n}");
-                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter);
-                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter);
+                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter, fields);
+                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter, fields);
                 let mut more = between;
                 more.extend(body.iter().cloned());
                 more.push(Sym::NonTerm(tail.clone()));
@@ -240,8 +362,13 @@ fn lower_seq(
                 // name.
                 let nt = format!("{rule}$grp{}", fresh(counter));
                 for (i, alt) in alts.iter().enumerate() {
-                    let body = lower_seq(alt, rule, rows, rule_names, token_refs, counter);
-                    rows.push((nt.clone(), nt.clone(), Some(format!("alt{i}")), body));
+                    let body = lower_seq(&alt.items, rule, rows, rule_names, token_refs, counter, fields);
+                    let label = alt.label.as_ref().map_or_else(|| format!("alt{i}"), |label| label.name.clone());
+                    let names = names_of(&alt.items);
+                    if !names.is_empty() {
+                        fields.push((nt.clone(), label.clone(), names));
+                    }
+                    rows.push((nt.clone(), nt.clone(), Some(label), body));
                 }
                 syms.push(Sym::NonTerm(nt));
             }
@@ -292,7 +419,12 @@ impl Grammar {
             for (i, tier) in rule.tiers.iter().enumerate() {
                 let mut alts = plain(&tier.alts);
                 for (items, _) in &mut alts {
-                    let own = |item: &Item| matches!(item, Item::Ref(id, _) if *id == rule.name);
+                    let own = |item: &Item| matches!(item.unnamed(), Item::Ref(id, _) if *id == rule.name);
+                    // The tier in place of the rule, under its name if it has one.
+                    let put = |item: &mut Item, tier: Item| match item {
+                        Item::Named(_, inner) => **inner = tier,
+                        other => *other = tier,
+                    };
                     if items.len() == 1 && own(&items[0]) {
                         return Err(Error::new(
                             rule.pos,
@@ -301,10 +433,10 @@ impl Grammar {
                     }
                     let last = items.len() - 1;
                     if own(&items[0]) {
-                        items[0] = tier_item(if tier.assoc == Assoc::Left { i } else { i + 1 });
+                        put(&mut items[0], tier_item(if tier.assoc == Assoc::Left { i } else { i + 1 }));
                     }
                     if last > 0 && own(&items[last]) {
-                        items[last] = tier_item(if tier.assoc == Assoc::Right { i } else { i + 1 });
+                        put(&mut items[last], tier_item(if tier.assoc == Assoc::Right { i } else { i + 1 }));
                     }
                 }
                 alts.push((vec![tier_item(i + 1)], NEXT_TIER.to_string()));
@@ -333,13 +465,26 @@ impl Grammar {
                 Item::Text(_, pos) => Some(*pos),
                 Item::Char(_) | Item::Ref(..) | Item::Tier(_) => None,
                 Item::Opt(inner) | Item::Rep { items: inner, .. } => text(inner),
-                Item::Group(alts) => alts.iter().find_map(|alt| text(alt)),
+                Item::Group(alts) => alts.iter().find_map(|alt| text(&alt.items)),
                 Item::Sep { item, sep, .. } => text(item).or_else(|| text(sep)),
+                Item::Named(_, inner) => text(std::slice::from_ref(&**inner)),
             })
         }
         let alts = self.rules.iter().flat_map(|rule| rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts));
         if let Some(pos) = alts.clone().find_map(|alt| text(&alt.items)) {
             return Err(Error::new(pos, "text in a rule is a parser's: a grammar names a token, or a character a `terminal` declares"));
+        }
+        for rule in &self.rules {
+            let all = || rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts);
+            if all().count() > 1 && all().any(|alt| alt.label.is_empty()) {
+                return Err(Error::new(
+                    rule.pos,
+                    format!("a production with no label is its rule's only one: label each of `{}`'s, `= \"name\"`", rule.name),
+                ));
+            }
+            for alt in all() {
+                check_names(&alt.items, true)?;
+            }
         }
         let (rules, tiers) = self.tiers()?;
         let Some(start) = &self.start else {
@@ -395,13 +540,18 @@ impl Grammar {
         let mut rows: Vec<Row> = Vec::new();
         let mut token_refs: Vec<String> = Vec::new();
         let mut counter = 0usize;
+        let mut fields: Fields = Vec::new();
         for (rule, pos, alts) in &rules {
             let mut seen_prods = BTreeSet::new();
             for (items, prod) in alts {
                 if !seen_prods.insert(prod.clone()) {
                     return Err(Error::new(*pos, format!("duplicate production `{prod}` in rule `{rule}`")));
                 }
-                let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter);
+                let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter, &mut fields);
+                let names = names_of(items);
+                if !names.is_empty() {
+                    fields.push((rule.clone(), prod.clone(), names));
+                }
                 rows.push((rule.clone(), rule.clone(), Some(prod.clone()), syms));
             }
         }
@@ -409,7 +559,11 @@ impl Grammar {
         // lowers to in them is named after the rule.
         for (nt, rule, alts) in &tiers {
             for (items, prod) in alts {
-                let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter);
+                let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter, &mut fields);
+                let names = names_of(items);
+                if !names.is_empty() {
+                    fields.push((nt.clone(), prod.clone(), names));
+                }
                 rows.push((nt.clone(), nt.clone(), Some(prod.clone()), syms));
             }
         }
@@ -479,7 +633,7 @@ impl Grammar {
                 }
             }
         }
-        Ok(Lowered { name: self.name.clone(), pos: self.pos, start: start.name.clone(), rules, tiers, rows, token_refs, strict_bridge })
+        Ok(Lowered { name: self.name.clone(), pos: self.pos, start: start.name.clone(), rules, tiers, rows, token_refs, strict_bridge, fields })
     }
 }
 

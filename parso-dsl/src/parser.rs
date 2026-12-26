@@ -7,7 +7,7 @@
 //! error calls it by.
 
 use crate::bytes::{Action, Bytes};
-use crate::grammar::{Alt, Assoc, Grammar, Item, Named, Terminal};
+use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Terminal};
 use crate::lexer::{Expr, ExprKind, Let, Mode, Then, Token};
 use crate::{Error, Pos};
 
@@ -176,10 +176,14 @@ impl Rewrite<'_> {
                 },
                 Item::Opt(inner) => Item::Opt(self.items(inner)),
                 Item::Rep { items, plus } => Item::Rep { items: self.items(items), plus: *plus },
-                Item::Group(alts) => Item::Group(alts.iter().map(|alt| self.items(alt)).collect()),
-                Item::Sep { item, sep, plus } => {
+                Item::Group(alts) => Item::Group(alts.iter().map(|alt| Choice { items: self.items(&alt.items), label: alt.label.clone() }).collect()),
+                Item::Named(name, inner) => {
+                    let mut inner = self.items(std::slice::from_ref(&**inner));
+                    Item::Named(name.clone(), Box::new(inner.pop().expect("one item is one")))
+                }
+                Item::Sep { item, sep, plus, trailing } => {
                     let item = self.items(item);
-                    Item::Sep { item, sep: self.items(sep), plus: *plus }
+                    Item::Sep { item, sep: self.items(sep), plus: *plus, trailing: *trailing }
                 }
                 Item::Text(..) | Item::Char(_) | Item::Tier(_) => item.clone(),
             });

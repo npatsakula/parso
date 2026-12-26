@@ -121,14 +121,15 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
         }
         // One thing under a postfix stands bare; more are in parentheses.
         let group = |inner: &[Item], out: &mut String| match inner {
-            [Item::Char(_) | Item::Text(..) | Item::Ref(..) | Item::Tier(_) | Item::Group(_)] => self::items(inner, None, out),
+            [Item::Char(_) | Item::Text(..) | Item::Ref(..) | Item::Tier(_) | Item::Group(_) | Item::Named(..)] => self::items(inner, None, out),
             _ => {
                 out.push('(');
                 self::items(inner, None, out);
                 out.push(')');
             }
         };
-        match item {
+        // A name is the tree's, not the language's.
+        match item.unnamed() {
             Item::Char(c) => quoted(&c.to_string(), out),
             Item::Text(text, _) => quoted(text, out),
             Item::Ref(name, _) => match own {
@@ -151,11 +152,12 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
                     if i > 0 {
                         out.push_str(" | ");
                     }
-                    self::items(alt, None, out);
+                    self::items(&alt.items, None, out);
                 }
                 out.push(')');
             }
-            Item::Sep { item, sep, plus } => {
+            Item::Named(..) => unreachable!("seen through above"),
+            Item::Sep { item, sep, plus, trailing } => {
                 // `x (s x)*`, and all of it optional where none is one.
                 if !*plus {
                     out.push('(');
@@ -166,6 +168,11 @@ fn items(items: &[Item], own: Option<(&str, &str, &str)>, out: &mut String) {
                 out.push(' ');
                 self::items(item, None, out);
                 out.push_str(")*");
+                if *trailing {
+                    out.push_str(" (");
+                    self::items(sep, None, out);
+                    out.push_str(")?");
+                }
                 if !*plus {
                     out.push_str(")?");
                 }

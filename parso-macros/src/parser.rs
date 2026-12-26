@@ -321,9 +321,19 @@ impl Rewrite<'_> {
     fn sequence(&mut self, stream: TokenStream2, top: bool) -> TokenStream2 {
         let mut out = Vec::new();
         let mut after_eq = false;
-        for t in stream {
-            let label = top && after_eq;
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        for (at, t) in tokens.iter().cloned().enumerate() {
+            // A group's alternatives are labelled as a rule's productions are.
+            let label = after_eq;
             after_eq = matches!(&t, TokenTree::Punct(p) if p.as_char() == '=');
+            // `name:item`: the name stays a name.
+            let field = matches!(&t, TokenTree::Ident(_))
+                && matches!(tokens.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == ':' && p.spacing() == proc_macro2::Spacing::Alone);
+            if field {
+                out.push(t);
+                continue;
+            }
+            let _ = top;
             out.push(match t {
                 // A tier's braces hold productions as the rule's do.
                 TokenTree::Group(g) => {

@@ -1,7 +1,7 @@
 //! Nix read into its tree, and what is taken and refused held to `rnix`.
 
 use parso_nix::{Expr, parse};
-use parso_nix::syntax::ExprKind;
+use parso_nix::syntax::{ExprKind, ParamKind};
 
 /// Whether `rnix` takes the text: its parser goes on past an error and
 /// keeps a list of them.
@@ -145,8 +145,11 @@ fn show(e: &Expr<'_>) -> String {
         ExprKind::Not(a) => format!("(!{})", show(a)),
         ExprKind::Neg(a) => format!("(-{})", show(a)),
         ExprKind::Apply(f, x) => format!("({} {})", show(f), show(x)),
-        ExprKind::Lambda(x, body) => format!("({x}: {})", show(body)),
-        ExprKind::If(c, a, b) => format!("(if {} then {} else {})", show(c), show(a), show(b)),
+        ExprKind::Lambda { param, body } => match &param.kind {
+            ParamKind::Name { name } => format!("({name}: {})", show(body)),
+            _ => format!("({:?}: {})", param.kind, show(body)),
+        },
+        ExprKind::If { cond, then, r#else } => format!("(if {} then {} else {})", show(cond), show(then), show(r#else)),
         other => format!("{other:?}"),
     }
 }
@@ -172,21 +175,50 @@ fn operators_group_as_nix_has_them() {
 
 #[test]
 fn the_tree_keeps_what_was_written() {
-    use parso_nix::syntax::{Attr, AttrKind, AttrpathKind, BindKind, Part, PartKind, StringKind};
+    use parso_nix::syntax::{Attr, AttrKind, BindKind, Part, PartKind};
     let text = "{ a.b = \"x${y}\"; }";
     let tree = parse(text).unwrap();
     let ExprKind::Set(binds) = &tree.kind else { panic!("{tree:?}") };
     let [bind] = &binds[..] else { panic!("{binds:?}") };
-    let BindKind::Set(path, value) = &bind.kind else { panic!("{binds:?}") };
-    let AttrpathKind::Path(path) = &path.kind else { unreachable!() };
-    assert_eq!(path[..], [Attr::from(AttrKind::Name("a")), Attr::from(AttrKind::Name("b"))]);
+    let BindKind::Set { path, value } = &bind.kind else { panic!("{binds:?}") };
+    assert_eq!(path.attrs[..], [Attr::from(AttrKind::Name("a")), Attr::from(AttrKind::Name("b"))]);
     let ExprKind::String(string) = &value.kind else { panic!("{value:?}") };
-    let StringKind::String(parts) = &string.kind;
-    assert_eq!(parts[..], [Part::from(PartKind::Chars("x")), Part::from(PartKind::Interp(Expr::from(ExprKind::Name("y"))))]);
+    assert_eq!(string.parts[..], [Part::from(PartKind::Chars("x")), Part::from(PartKind::Interp(Expr::from(ExprKind::Name("y"))))]);
     // Each node where it stood.
     assert_eq!(&text[bind.span().range()], "a.b = \"x${y}\";");
     assert_eq!(&text[value.span().range()], "\"x${y}\"");
-    assert_eq!(&text[parts[1].span().range()], "${y}");
+    assert_eq!(&text[string.parts[1].span().range()], "${y}");
+}
+
+/// A function is one variant whatever it takes: a name, a pattern, or
+/// both; a pattern's names are a list, a comma after the last and `...`
+/// as they were written.
+#[test]
+fn a_function_takes_a_name_a_pattern_or_both() {
+    use parso_nix::syntax::{Formal, PatternKind};
+    fn param(text: &'static str) -> ParamKind<'static> {
+        match parse(text).unwrap().kind {
+            ExprKind::Lambda { param, .. } => param.kind,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(param("x: x"), ParamKind::Name { name: "x" });
+    let ParamKind::Pattern { pattern } = param("{ a, b ? 2, }: a") else { panic!() };
+    let PatternKind::Formals { formals } = &pattern.kind else { panic!("{pattern:?}") };
+    let [Formal { name: "a", default: None, .. }, Formal { name: "b", default: Some(two), .. }] = &formals[..] else { panic!("{formals:?}") };
+    assert_eq!(two.kind, ExprKind::Int("2"));
+    let ParamKind::PatternAt { pattern, name: "args" } = param("{ a, ... }@args: a") else { panic!() };
+    assert!(matches!(&pattern.kind, PatternKind::Rest { formals } if formals.len() == 1));
+    let ParamKind::AtPattern { name: "args", pattern } = param("args@{ ... }: 1") else { panic!() };
+    assert!(matches!(&pattern.kind, PatternKind::Rest { formals } if formals.is_empty()));
+    assert!(matches!(param("{ }: 1"), ParamKind::Pattern { pattern } if pattern.kind == PatternKind::Empty));
+    // One `inherit`, from a set or not.
+    let tree = parse("{ inherit a; inherit (b) c d; }").unwrap();
+    let ExprKind::Set(binds) = &tree.kind else { panic!() };
+    let parso_nix::syntax::BindKind::Inherit { from: None, attrs } = &binds[0].kind else { panic!("{binds:?}") };
+    assert_eq!(attrs.len(), 1);
+    let parso_nix::syntax::BindKind::Inherit { from: Some(b), attrs } = &binds[1].kind else { panic!("{binds:?}") };
+    assert_eq!((&b.kind, attrs.len()), (&ExprKind::Name("b"), 2));
 }
 
 #[test]
@@ -229,7 +261,7 @@ mod a_glob_of_the_root {
     fn shadows_nothing_of_std() {
         let text: String = String::from("a.b");
         let tree: Expr = parse(&text).unwrap();
-        assert!(matches!(tree.kind, syntax::ExprKind::Select(..)), "{tree:?}");
+        assert!(matches!(tree.kind, syntax::ExprKind::Select { .. }), "{tree:?}");
         let _: Option<parso_nix::Error> = parse("{").err();
     }
 }

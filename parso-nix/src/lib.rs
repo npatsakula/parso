@@ -2,13 +2,16 @@
 //!
 //! ```
 //! use parso_nix::{Expr, parse};
-//! use parso_nix::syntax::{BindKind, ExprKind};
+//! use parso_nix::syntax::{BindKind, ExprKind, ParamKind};
 //!
 //! let text = "{ pkgs, ... }: { name = \"hello-${pkgs.version}\"; }";
 //! let tree = parse(text).unwrap();
-//! let ExprKind::LambdaSet(_, body) = tree.kind else { panic!() };
+//! let ExprKind::Lambda { param, body } = tree.kind else { panic!() };
+//! assert!(matches!(param.kind, ParamKind::Pattern { .. }));
 //! let ExprKind::Set(binds) = body.kind else { panic!() };
-//! assert!(matches!(binds[0].kind, BindKind::Set(..)));
+//! let BindKind::Set { path, value } = &binds[0].kind else { panic!() };
+//! assert_eq!(path.attrs.len(), 1);
+//! assert!(matches!(value.kind, ExprKind::String(_)));
 //! // Every node says where it stood.
 //! assert_eq!(&text[binds[0].span().range()], "name = \"hello-${pkgs.version}\";");
 //!
@@ -22,9 +25,15 @@
 //! leaves and `}` comes back to, and the rules. An expression is one
 //! rule, [`Expr`], its operators in tiers from the loosest, a function, to
 //! the tightest, a selection, each tier `left`, `right` or `none` by how
-//! its operators group; every other rule is an enum of its own, in
-//! [`syntax`]: [`Bind`](syntax::Bind), [`Attr`](syntax::Attr),
-//! [`Part`](syntax::Part). Text is kept as it is written, an escape as its two
+//! its operators group; every other rule is a type of its own, in
+//! [`syntax`]: [`Param`](syntax::Param), [`Pattern`](syntax::Pattern),
+//! [`Bind`](syntax::Bind), [`Attr`](syntax::Attr), [`Part`](syntax::Part),
+//! and of one production the structs [`Formal`](syntax::Formal),
+//! [`Attrpath`](syntax::Attrpath) and [`String`](syntax::String). Each is
+//! a struct of its [`Span`](syntax::Span) and, where the rule has several
+//! productions, its `kind`; what a production names is a field:
+//! `ExprKind::If { cond, then, r#else }`, `ExprKind::Lambda { param, body
+//! }` whatever the function takes. Text is kept as it is written, an escape as its two
 //! characters and an indented string's lines with their indentation:
 //! what they mean is for whoever evaluates.
 //!

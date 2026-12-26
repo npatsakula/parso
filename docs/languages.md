@@ -40,7 +40,11 @@ holds selections and no applications, `[ f x ]` being two items.
 
 The tree is one enum for the rule, a variant a production, whichever tier
 it is in: `ExprKind::Add(Box<Expr>, Box<Expr>)`, each `Expr` a struct of
-its `span` and its `kind`. Nothing of the tiers shows.
+its `span` and its `kind`. Nothing of the tiers shows. A production that
+names its symbols is a struct variant: `"if" cond:expr "then" then:expr
+"else" else:expr = "if"` is `ExprKind::If { cond, then, r#else }`, and a
+rule of one production with no label is a struct, `rule formal { name:Id
+default:("?" expr)? }` Nix's `Formal { span, name, default }`.
 
 What it lowers to is the stratified grammar a careful author would write:
 a nonterminal a tier, `expr$lvlN`, and a production from each to the next.
