@@ -29,3 +29,26 @@ fn elements_built_past_the_depth_are_refused_by_the_write() {
         }
     });
 }
+
+/// A start refused past the depth leaves the writer as it was: the
+/// innermost element is still open and takes an attribute, and the
+/// document closes. Before, the refusal closed the open tag and pushed
+/// its frame, and the attribute had no start tag to go on.
+#[test]
+fn a_refused_start_leaves_the_writer_as_it_was() {
+    small(|| {
+        let limit = Limits::DEFAULT.depth;
+        let mut w = parso_xml::Writer::new();
+        for _ in 0..limit {
+            w.start("a").unwrap();
+        }
+        assert!(w.start("a").is_err());
+        w.attr("x", "1").expect("the innermost start tag is still open");
+        for _ in 0..limit {
+            w.end("a").unwrap();
+        }
+        let text = w.into_string();
+        assert!(text.ends_with("</a>"), "{text}");
+        assert!(text.contains("<a x=\"1\"/>"), "{text}");
+    });
+}

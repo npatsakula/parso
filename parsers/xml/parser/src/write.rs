@@ -76,12 +76,14 @@ impl Writer {
     /// `<tag`, its attributes to come: the element is written `<tag/>` if
     /// [`Writer::end`] comes before any content.
     pub fn start(&mut self, tag: &str) -> Result<(), Error> {
-        name(tag)?;
-        self.content();
-        // Each element open but this one, as deep as the reader reads.
-        if self.defaults.len() >= crate::Limits::DEFAULT.depth {
+        // Each element open but this one, as deep as the reader reads,
+        // said before anything of it is written: a caller that catches
+        // the refusal finds the writer as it was.
+        if self.defaults.len() + usize::from(self.open) >= crate::Limits::DEFAULT.depth {
             return Err(parso_core::format::nest::too_deep(crate::Limits::DEFAULT.depth));
         }
+        name(tag)?;
+        self.content();
         self.out.push('<');
         self.out.push_str(tag);
         self.open = true;

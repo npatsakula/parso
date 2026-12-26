@@ -72,8 +72,9 @@ impl Writer {
         let mark = self.out.len();
         self.out.push(0);
         self.depth += 1;
-        body(self)?;
+        let body = body(self);
         self.depth -= 1;
+        body?;
         let len = self.out.len() - mark - 1;
         if len < 0x80 {
             self.out[mark] = len as u8;

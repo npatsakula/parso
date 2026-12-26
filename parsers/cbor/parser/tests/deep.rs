@@ -88,7 +88,6 @@ fn a_value_built_past_the_depth_is_refused_by_the_write() {
     });
 }
 
-
 /// A type that holds itself.
 #[derive(Debug, PartialEq, parso_cbor::ReadCbor, parso_cbor::WriteCbor)]
 struct N {

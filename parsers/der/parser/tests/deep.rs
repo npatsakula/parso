@@ -28,3 +28,24 @@ fn a_value_built_past_the_depth_is_refused_by_the_write() {
         }
     });
 }
+
+/// `depth` constructed values, one in the next.
+fn chain(w: &mut parso_der::Writer, depth: usize) -> Result<(), parso_der::Error> {
+    match depth {
+        0 => Ok(()),
+        _ => w.constructed(Tag::SEQUENCE, |w| chain(w, depth - 1)),
+    }
+}
+
+/// A body that fails leaves the writer's depth as it was: the limit
+/// still writes after a failure one level in. Before, the failed
+/// body's level stayed counted, and the limit was one short of it.
+#[test]
+fn a_failed_constructed_leaves_the_depth_it_had() {
+    small(|| {
+        let limit = parso_der::Der::LIMITS.depth;
+        let mut w = parso_der::Writer::new();
+        assert!(w.constructed(Tag::SEQUENCE, |_| Err(parso_der::Error::custom("stop"))).is_err());
+        chain(&mut w, limit).expect("the limit still writes after a failure");
+    });
+}
