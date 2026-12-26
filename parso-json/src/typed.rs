@@ -1508,19 +1508,19 @@ impl<T: WriteJson + ?Sized> WriteJson for Box<T> {
 // The kind ABI, single-sourced from the DSL's emission (rung 1's
 // named consts) — patterns need const paths, so the cast lives in
 // each item; never a hand number.
-pub(crate) const K_STRING: usize = crate::jsontok::K_Str as usize;
-pub(crate) const K_NUMBER: usize = crate::jsontok::K_Num as usize;
-pub(crate) const K_LBRACE: usize = crate::jsontok::K_LBrace as usize;
-pub(crate) const K_RBRACE: usize = crate::jsontok::K_RBrace as usize;
+pub(crate) const K_STRING: usize = crate::jsontoken::K_Str as usize;
+pub(crate) const K_NUMBER: usize = crate::jsontoken::K_Num as usize;
+pub(crate) const K_LBRACE: usize = crate::jsontoken::K_LBrace as usize;
+pub(crate) const K_RBRACE: usize = crate::jsontoken::K_RBrace as usize;
 pub(crate) const K_LBRACKET: usize =
-    crate::jsontok::K_LBracket as usize;
+    crate::jsontoken::K_LBracket as usize;
 pub(crate) const K_RBRACKET: usize =
-    crate::jsontok::K_RBracket as usize;
-pub(crate) const K_COMMA: usize = crate::jsontok::K_Comma as usize;
-pub(crate) const K_COLON: usize = crate::jsontok::K_Colon as usize;
-pub(crate) const K_TRUE: usize = crate::jsontok::K_True as usize;
-pub(crate) const K_FALSE: usize = crate::jsontok::K_False as usize;
-pub(crate) const K_NULL: usize = crate::jsontok::K_Null as usize;
+    crate::jsontoken::K_RBracket as usize;
+pub(crate) const K_COMMA: usize = crate::jsontoken::K_Comma as usize;
+pub(crate) const K_COLON: usize = crate::jsontoken::K_Colon as usize;
+pub(crate) const K_TRUE: usize = crate::jsontoken::K_True as usize;
+pub(crate) const K_FALSE: usize = crate::jsontoken::K_False as usize;
+pub(crate) const K_NULL: usize = crate::jsontoken::K_Null as usize;
 
 /// The depth-error sentinel: err_at's path reconstruction runs at the
 /// ERROR index — the driver never mutates the source for errors (all

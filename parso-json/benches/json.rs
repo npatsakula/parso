@@ -297,7 +297,7 @@ fn bench_json(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2))
         .sample_size(20);
     g.bench_function("parso-reader", |b| {
-        b.iter(|| parso_json::read_entries(black_box(&big)).unwrap())
+        b.iter(|| parso_json::oracle::read_entries(black_box(&big)).unwrap())
     });
     // The native typed tier (docs/readjson.md): the same shape, no
     // serde visitors anywhere in the read path. The cow variant is

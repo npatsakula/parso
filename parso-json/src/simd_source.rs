@@ -45,7 +45,7 @@ use parso_core::simd_bridge::BridgeFacts;
 use std::sync::OnceLock;
 
 /// The grammar's baked scanner (the compiled one-token core).
-use crate::jsontok::JsonTok as Sc;
+use crate::jsontoken::JsonToken as Sc;
 
 /// The bridge facts, built once per process from the DSL description
 /// (`lexer!` emits `__parso_facts` for exactly this).
@@ -53,7 +53,7 @@ static FACTS: OnceLock<Option<BridgeFacts>> = OnceLock::new();
 
 fn facts() -> Option<&'static BridgeFacts> {
     FACTS
-        .get_or_init(|| crate::jsontok::__parso_facts())
+        .get_or_init(|| crate::jsontoken::__parso_facts())
         .as_ref()
 }
 

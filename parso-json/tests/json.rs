@@ -321,7 +321,7 @@ fn typed_reader_agrees_with_the_serde_path() {
     ];
     for doc in docs {
         let via_serde: Vec<Mirror> = json.parse(doc).unwrap();
-        let via_reader = parso_json::read_entries(doc).unwrap();
+        let via_reader = parso_json::oracle::read_entries(doc).unwrap();
         assert_eq!(via_serde.len(), via_reader.len(), "count on {doc}");
         for (m, r) in via_serde.iter().zip(via_reader.iter()) {
             assert_eq!(
@@ -342,7 +342,7 @@ fn typed_reader_agrees_with_the_serde_path() {
         r#"[{"id": 1, "id": 2, "name": "n", "tags": ["t"], "active": true, "score": 1}]"#,
     ] {
         assert!(
-            parso_json::read_entries(bad).is_err(),
+            parso_json::oracle::read_entries(bad).is_err(),
             "reader should reject {bad}"
         );
         assert!(

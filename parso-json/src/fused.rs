@@ -17,7 +17,7 @@ use parso_core::scanner::Scanner;
 
 /// The grammar's baked scanner (lexer! emitted the tables at
 /// expansion — static data, no runtime construction).
-use crate::jsontok::JsonTok as Sc;
+use crate::jsontoken::JsonToken as Sc;
 
 /// The path stack the walk maintains: per-container frames (keys and
 /// array indices), pushed and popped as the walk opens them — cheaper

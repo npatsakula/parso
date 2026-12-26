@@ -44,7 +44,7 @@ impl<'i> NumText<'i> {
         use parso_core::scanner::Scanner;
         // the grammar's baked scanner (the same compiled one-token
         // core the fused cursor rides)
-        type Tok = crate::jsontok::JsonTok;
+        type Tok = crate::jsontoken::JsonToken;
         match Tok::scan_one(s.as_bytes(), 0) {
             Ok((1, len)) if len == s.len() => {
                 Some(NumText(Cow::Owned(s.to_owned())))
@@ -121,21 +121,21 @@ impl<'i> ReadJson<'i> for Value<'i> {
         }
         // the kinds, exhaustively: a new token kind is a COMPILE
         // ERROR here until the DOM classifies it
-        match crate::jsontok::kind_of(t.kind as usize) {
+        match crate::jsontoken::kind_of(t.kind as usize) {
             // the structural four, named — never a silent `_`
-            crate::jsontok::JsonTok::RBrace
-            | crate::jsontok::JsonTok::RBracket
-            | crate::jsontok::JsonTok::Comma
-            | crate::jsontok::JsonTok::Colon => {
+            crate::jsontoken::JsonToken::RBrace
+            | crate::jsontoken::JsonToken::RBracket
+            | crate::jsontoken::JsonToken::Comma
+            | crate::jsontoken::JsonToken::Colon => {
                 Err(cur.tok_err(t, "expected a value"))
             }
-            crate::jsontok::JsonTok::Null => Ok(Value::Null),
-            crate::jsontok::JsonTok::True => Ok(Value::Bool(true)),
-            crate::jsontok::JsonTok::False => Ok(Value::Bool(false)),
-            crate::jsontok::JsonTok::Num => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(
+            crate::jsontoken::JsonToken::Null => Ok(Value::Null),
+            crate::jsontoken::JsonToken::True => Ok(Value::Bool(true)),
+            crate::jsontoken::JsonToken::False => Ok(Value::Bool(false)),
+            crate::jsontoken::JsonToken::Num => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(
                 cur.text_i(t),
             )))),
-            crate::jsontok::JsonTok::Str => {
+            crate::jsontoken::JsonToken::Str => {
                 let body =
                     cur.borrow_range(t.start + 1, t.start + t.len - 1);
                 if !body.as_bytes().contains(&b'\\') {
@@ -146,7 +146,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                     ))
                 }
             }
-            crate::jsontok::JsonTok::LBracket => {
+            crate::jsontoken::JsonToken::LBracket => {
                 // '['
                 cur.f_enter("")?;
                 let mut out = Vec::new();
@@ -167,7 +167,7 @@ impl<'i> ReadJson<'i> for Value<'i> {
                 cur.f_exit();
                 Ok(Value::Arr(out))
             }
-            crate::jsontok::JsonTok::LBrace => {
+            crate::jsontoken::JsonToken::LBrace => {
                 // '{'
                 cur.f_enter("")?;
                 let mut out = Vec::new();
