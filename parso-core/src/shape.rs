@@ -146,7 +146,6 @@ pub enum Member {
     Run { kind: usize, run: Run },
     Lit { kind: usize, lit: Vec<char> },
     Delimited { kind: usize, d: Delimited },
-    Staged { kind: usize, staged: Staged },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1183,11 +1182,6 @@ pub fn scan(group: &Group, bytes: &[u8], start: usize) -> Option<(usize, usize)>
             }
             Member::Delimited { kind, d } => {
                 if let Some(len) = scan_delimited(d, bytes, start) {
-                    consider(*kind, len, &mut best);
-                }
-            }
-            Member::Staged { kind, staged } => {
-                if let Some(len) = scan_staged(staged, bytes, start) {
                     consider(*kind, len, &mut best);
                 }
             }

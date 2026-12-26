@@ -420,7 +420,8 @@ fn arm_pattern(dispatch: &[u8; 256], k: usize) -> TokenStream2 {
 fn dfa_consts(
     d: &parso_core::shape::Delimited,
     tag: &str,
-    runtime_lex: &TokenStream2,
+    runtime: &TokenStream2,
+    with_expected: bool,
 ) -> (TokenStream2, TokenStream2, TokenStream2, u32) {
     use parso_core::shape::BodyScan;
     let BodyScan::Dfa(dfa) = &d.body else {
@@ -438,61 +439,71 @@ fn dfa_consts(
         }
     }
     let acc: Vec<bool> = (0..n).map(|st| dfa.is_accepting(st as u32)).collect();
-    // Per-state expected set: bytes whose transition is live and can
-    // still reach acceptance — the same productive-row computation
-    // `stuck_error` performs on the merged tables, so a failed walk
-    // errors identically to the lex path.
-    let reaches = |from: u32| -> bool {
-        if dfa.is_accepting(from) {
-            return true;
-        }
-        let mut seen = vec![false; n];
-        seen[from as usize] = true;
-        let mut stack = vec![from];
-        while let Some(st) = stack.pop() {
-            for b in 0..256u32 {
-                let ch = char::from_u32(b).unwrap_or(probe);
-                let nx = dfa.step_sym(st, &ch);
-                if nx != 0 && !seen[nx as usize] {
-                    if dfa.is_accepting(nx) {
-                        return true;
-                    }
-                    seen[nx as usize] = true;
-                    stack.push(nx);
-                }
-            }
-        }
-        false
-    };
-    let expected: Vec<TokenStream2> = (0..n)
-        .map(|st| {
-            // Expected bytes at a scan position: high bytes count
-            // only as UTF-8 leads (input is `&str`-backed; a scan
-            // position always starts a char).
-            let live: Vec<u8> = (0..256u32)
-                .filter(|&b| {
-                    if (0x80..0xc2).contains(&b) || b > 0xf4 {
-                        return false;
-                    }
-                    let ch = char::from_u32(b).unwrap_or(probe);
-                    let nx = dfa.step_sym(st as u32, &ch);
-                    nx != 0 && reaches(nx)
-                })
-                .map(|b| b as u8)
-                .collect();
-            byte_set_expr(&quote! { ::parso_core }, live)
-        })
-        .collect();
     let tname = format_ident!("__PARSO_FAM_T_{tag}");
     let aname = format_ident!("__PARSO_FAM_A_{tag}");
-    let ename = format_ident!("__PARSO_FAM_E_{tag}");
+    // Per-state expected set, baked only where a failure site reads
+    // it (the standalone arm): bytes whose transition is live and can
+    // still reach acceptance — the same productive-row computation
+    // `stuck_error` performs on the merged tables, so a failed walk
+    // errors identically to the lex path. Family branches and the
+    // kind walk fall back to the bare token instead of erroring, so
+    // they bake (and compute) no E at all.
+    let expected_decl = if with_expected {
+        let reaches = |from: u32| -> bool {
+            if dfa.is_accepting(from) {
+                return true;
+            }
+            let mut seen = vec![false; n];
+            seen[from as usize] = true;
+            let mut stack = vec![from];
+            while let Some(st) = stack.pop() {
+                for b in 0..256u32 {
+                    let ch = char::from_u32(b).unwrap_or(probe);
+                    let nx = dfa.step_sym(st, &ch);
+                    if nx != 0 && !seen[nx as usize] {
+                        if dfa.is_accepting(nx) {
+                            return true;
+                        }
+                        seen[nx as usize] = true;
+                        stack.push(nx);
+                    }
+                }
+            }
+            false
+        };
+        let expected: Vec<TokenStream2> = (0..n)
+            .map(|st| {
+                // Expected bytes at a scan position: high bytes count
+                // only as UTF-8 leads (input is `&str`-backed; a scan
+                // position always starts a char).
+                let live: Vec<u8> = (0..256u32)
+                    .filter(|&b| {
+                        if (0x80..0xc2).contains(&b) || b > 0xf4 {
+                            return false;
+                        }
+                        let ch = char::from_u32(b).unwrap_or(probe);
+                        let nx = dfa.step_sym(st as u32, &ch);
+                        nx != 0 && reaches(nx)
+                    })
+                    .map(|b| b as u8)
+                    .collect();
+                byte_set_expr(runtime, live)
+            })
+            .collect();
+        let ename = format_ident!("__PARSO_FAM_E_{tag}");
+        quote! {
+            #[allow(non_upper_case_globals)]
+            const #ename: [#runtime::lex::ByteSet; #n] = [#(#expected),*];
+        }
+    } else {
+        quote! {}
+    };
     let decls = quote! {
         #[allow(non_upper_case_globals)]
         const #tname: [u32; #n * 256] = [#(#table),*];
         #[allow(non_upper_case_globals)]
         const #aname: [bool; #n] = [#(#acc),*];
-        #[allow(non_upper_case_globals)]
-        const #ename: [#runtime_lex::ByteSet; #n] = [#(#expected),*];
+        #expected_decl
     };
     (decls, quote! { #tname }, quote! { #aname }, dfa.start())
 }
@@ -506,10 +517,10 @@ fn family_arm_code(
     pat: &TokenStream2,
     runtime: &TokenStream2,
 ) -> TokenStream2 {
-    use parso_core::shape::{BodyScan, Family, FamilyBranch};
+    use parso_core::shape::{Family, FamilyBranch};
     let plen = f.prefix.len();
     let bare: TokenStream2 = match f.bare {
-        Some(kind) => {
+        Some(_) => {
             let end = plen;
             quote! {
                 out.push((start as u32, (start + #end) as u32));
@@ -531,7 +542,7 @@ fn family_arm_code(
     for b in &f.branches {
         let lead = Family::branch_lead(b) as u32 as u8;
         let body = match b {
-            FamilyBranch::Lit { kind, lit } => {
+            FamilyBranch::Lit { kind: _, lit } => {
                 let lb = lit_bytes(lit);
                 let len = lit.len();
                 let total = plen + len;
@@ -548,7 +559,7 @@ fn family_arm_code(
             }
             FamilyBranch::Delimited { kind, d } => {
                 let (decls, table, acc, dstart) =
-                    dfa_consts(d, &format!("{kind}"), &quote! { #runtime :: lex });
+                    dfa_consts(d, &format!("{kind}"), runtime, false);
                 let open_b = lit_bytes(&d.open);
                 let open_len = d.open.len();
                 let open_end = plen + open_len;
@@ -586,12 +597,6 @@ fn family_arm_code(
         };
         arms.push(quote! { #lead => { #body } });
     }
-    let guard = if f.branches.is_empty() {
-        quote! { if false { match 0u8 { _ => {} } } }
-    } else {
-        quote! {}
-    };
-    let _ = guard;
     quote! {
         #pat => {
             if start + #plen < bytes.len() {
@@ -630,7 +635,7 @@ fn nested_dispatch(
     for b in &f.branches {
         let lead = Family::branch_lead(b) as u32 as u8;
         let body = match b {
-            FamilyBranch::Lit { kind, lit } => {
+            FamilyBranch::Lit { kind: _, lit } => {
                 let lb = lit_bytes(lit);
                 let len = lit.len();
                 let total = plen + len;
@@ -647,7 +652,7 @@ fn nested_dispatch(
             }
             FamilyBranch::Delimited { kind, d } => {
                 let (decls, table, acc, dstart) =
-                    dfa_consts(d, &format!("{kind}"), &quote! { #runtime :: lex });
+                    dfa_consts(d, &format!("{kind}"), runtime, false);
                 let open_b = lit_bytes(&d.open);
                 let open_len = d.open.len();
                 let open_end = plen + open_len;
@@ -698,13 +703,18 @@ fn nested_dispatch(
 /// trie walk over the input bytes, kinds at every completion point.
 fn family_kind_arms(
     arms: &[parso_core::shape::StructuralArm],
+    runtime: &TokenStream2,
 ) -> Vec<TokenStream2> {
-    use parso_core::shape::{Family, FamilyBranch, StructuralArm};
+    use parso_core::shape::StructuralArm;
     // The walk runs the SAME trials as the scan: literals compare,
     // delimited branches walk their baked automaton, failures fall
     // back to the bare token — a degraded `<!--` position is `Lt`,
     // not `Comment`. Variants resolve through `kind_of`.
-    fn walk(f: &Family, outer_bare: Option<usize>) -> TokenStream2 {
+    fn walk(
+        f: &parso_core::shape::Family,
+        outer_bare: Option<usize>,
+        runtime: &TokenStream2,
+    ) -> TokenStream2 {
         use parso_core::shape::{Family, FamilyBranch};
         let plen = f.prefix.len();
         let bare_kind = f.bare.or(outer_bare).unwrap_or(0);
@@ -729,7 +739,7 @@ fn family_kind_arms(
                 }
                 FamilyBranch::Delimited { kind, d } => {
                     let (decls, table, acc, dstart) =
-                        dfa_consts(d, &format!("k{kind}"), &quote! { ::parso_core :: lex });
+                        dfa_consts(d, &format!("k{kind}"), runtime, false);
                     let open_b = lit_bytes(&d.open);
                     let open_len = d.open.len();
                     let open_end = plen + open_len;
@@ -761,7 +771,7 @@ fn family_kind_arms(
                     }
                 }
                 FamilyBranch::Nested(inner) => {
-                    walk(inner, f.bare.or(outer_bare))
+                    walk(inner, f.bare.or(outer_bare), runtime)
                 }
             };
             arms.push(quote! { #lead => { #body } });
@@ -781,7 +791,7 @@ fn family_kind_arms(
     for arm in arms {
         if let StructuralArm::Family(f) = arm {
             let first = f.prefix[0] as u32 as u8;
-            let body = walk(f, None);
+            let body = walk(f, None, runtime);
             out.push(quote! { #first => { #body } });
         }
     }
@@ -891,7 +901,7 @@ fn structural_arm_code(
                 // death state's productive row — the same set the
                 // tables' stuck_error computes.
                 let (decls, table, acc, dstart) =
-                    dfa_consts(d, "std", &quote! { #runtime :: lex });
+                    dfa_consts(d, "std", runtime, true);
                 let open_b = lit_bytes(&d.open);
                 let open_n = d.open.len();
                 return quote! {
@@ -1525,7 +1535,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     .collect();
                 let starts_set = byte_set_expr(&runtime, starts);
                 let family_kind_arms =
-                    family_kind_arms(&arms);
+                    family_kind_arms(&arms, &runtime);
                 quote! {
                     /// simdjson-style stage 1 for this grammar (the
                     /// shape gate ran at compile time), emitted as
@@ -1614,27 +1624,6 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                         let variant = &variants[*kind];
                         let table_name =
                             format_ident!("__PARSO_CLASS_{}", variants[*kind]);
-                        let excluded: Vec<&Vec<char>> = run.excluded.iter().collect();
-                        let exclusion_checks: Vec<TokenStream2> = run
-                            .excluded
-                            .iter()
-                            .map(|e| {
-                                let len = e.len();
-                                let text: String = e.iter().collect();
-                                quote! {
-                                    if best_len < #len
-                                        && #len <= run_len
-                                        && run_len == #len
-                                        && bytes[start..start + #len]
-                                            == #text.as_bytes()
-                                    {
-                                        // excluded at this length; the
-                                        // walk-back steps down
-                                    }
-                                }
-                            })
-                            .collect();
-                        let _ = excluded;
                         // Walk-back as a loop over the exclusion lengths.
                         let exclusion_lens: Vec<usize> =
                             run.excluded.iter().map(|e| e.len()).collect();
@@ -1643,7 +1632,6 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                             .iter()
                             .map(|e| e.iter().collect())
                             .collect();
-                        let _ = exclusion_checks;
                         quote! {{
                             let mut i = start;
                             while i < bytes.len()
@@ -1682,242 +1670,6 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                             {
                                 best_len = #len;
                                 best = ::core::option::Option::Some(#name::#variant);
-                            }
-                        }}
-                    }
-                    parso_core::shape::Member::Staged { kind, staged } => {
-                        let variant = &variants[*kind];
-
-                        // Collect and dedupe the stage classes as tables.
-                        let mut classes: Vec<Vec<char>> = Vec::new();
-                        let class_ident = |cs: &Vec<char>,
-                                               classes: &mut Vec<Vec<char>>|
-                         -> Ident {
-                            if let Some(i) =
-                                classes.iter().position(|c| c == cs)
-                            {
-                                return format_ident!(
-                                    "__PARSO_N{}_T{}",
-                                    variant,
-                                    i
-                                );
-                            }
-                            classes.push(cs.clone());
-                            format_ident!(
-                                "__PARSO_N{}_T{}",
-                                variant,
-                                classes.len() - 1
-                            )
-                        };
-                        // Gather class idents per stage part first, so
-                        // the table consts can be emitted alongside.
-                        enum StageShape {
-                            OptChar(Ident),
-                            Run(Ident),
-                            FirstDigit { lit: char, head: Ident, rest: Ident },
-                            OptSeq(Vec<(SeqShape, Ident)>),
-                        }
-                        enum SeqShape {
-                            Char,
-                            OptChar,
-                            Run { min1: bool },
-                        }
-                        let mut shapes: Vec<StageShape> = Vec::new();
-                        for stage in &staged.stages {
-                            match stage {
-                                parso_core::shape::Stage::OptChar(cs) => {
-                                    shapes.push(StageShape::OptChar(
-                                        class_ident(cs, &mut classes),
-                                    ));
-                                }
-                                parso_core::shape::Stage::Run(cs) => {
-                                    shapes.push(StageShape::Run(class_ident(
-                                        cs,
-                                        &mut classes,
-                                    )));
-                                }
-                                parso_core::shape::Stage::FirstDigit {
-                                    lit,
-                                    head,
-                                    rest,
-                                } => {
-                                    let h = class_ident(head, &mut classes);
-                                    let r = class_ident(rest, &mut classes);
-                                    shapes.push(StageShape::FirstDigit {
-                                        lit: *lit,
-                                        head: h,
-                                        rest: r,
-                                    });
-                                }
-                                parso_core::shape::Stage::OptSeq(parts) => {
-                                    let mut seq = Vec::new();
-                                    for p in parts {
-                                        match p {
-                                            parso_core::shape::SeqPart::Char(cs) => {
-                                                seq.push((
-                                                    SeqShape::Char,
-                                                    class_ident(cs, &mut classes),
-                                                ));
-                                            }
-                                            parso_core::shape::SeqPart::OptChar(cs) => {
-                                                seq.push((
-                                                    SeqShape::OptChar,
-                                                    class_ident(cs, &mut classes),
-                                                ));
-                                            }
-                                            parso_core::shape::SeqPart::Run {
-                                                class,
-                                                min1,
-                                            } => {
-                                                seq.push((
-                                                    SeqShape::Run { min1: *min1 },
-                                                    class_ident(class, &mut classes),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    shapes.push(StageShape::OptSeq(seq));
-                                }
-                            }
-                        }
-
-                        // Emit the stage code.
-                        let stage_code: Vec<TokenStream2> = shapes
-                            .iter()
-                            .map(|shape| match shape {
-                                StageShape::OptChar(t) => quote! {
-                                    if i < bytes.len()
-                                        && #t[bytes[i] as usize]
-                                    {
-                                        i += 1;
-                                    }
-                                },
-                                StageShape::Run(t) => quote! {
-                                    if i < bytes.len()
-                                        && #t[bytes[i] as usize]
-                                    {
-                                        i += 1;
-                                        while i < bytes.len()
-                                            && #t[bytes[i] as usize]
-                                        {
-                                            i += 1;
-                                        }
-                                    } else {
-                                        break 'scan;
-                                    }
-                                },
-                                StageShape::FirstDigit { lit, head, rest } => {
-                                    let lit_b = *lit as u32 as u8;
-                                    quote! {
-                                        if i < bytes.len()
-                                            && bytes[i] == #lit_b
-                                        {
-                                            i += 1;
-                                        } else if i < bytes.len()
-                                            && #head[bytes[i] as usize]
-                                        {
-                                            i += 1;
-                                            while i < bytes.len()
-                                                && #rest[bytes[i] as usize]
-                                            {
-                                                i += 1;
-                                            }
-                                        } else {
-                                            break 'scan;
-                                        }
-                                    }
-                                }
-                                StageShape::OptSeq(parts) => {
-                                    let part_code: Vec<TokenStream2> = parts
-                                        .iter()
-                                        .map(|(shape, t)| match shape {
-                                            SeqShape::Char => quote! {
-                                                if j < bytes.len()
-                                                    && #t[bytes[j] as usize]
-                                                {
-                                                    j += 1;
-                                                } else {
-                                                    break 'trial;
-                                                }
-                                            },
-                                            SeqShape::OptChar => quote! {
-                                                if j < bytes.len()
-                                                    && #t[bytes[j] as usize]
-                                                {
-                                                    j += 1;
-                                                }
-                                            },
-                                            SeqShape::Run { min1: true } => quote! {
-                                                if j < bytes.len()
-                                                    && #t[bytes[j] as usize]
-                                                {
-                                                    j += 1;
-                                                    while j < bytes.len()
-                                                        && #t[bytes[j] as usize]
-                                                    {
-                                                        j += 1;
-                                                    }
-                                                } else {
-                                                    break 'trial;
-                                                }
-                                            },
-                                            SeqShape::Run { min1: false } => quote! {
-                                                while j < bytes.len()
-                                                    && #t[bytes[j] as usize]
-                                                {
-                                                    j += 1;
-                                                }
-                                            },
-                                        })
-                                        .collect();
-                                    quote! {
-                                        'trial: {
-                                            let mut j = i;
-                                            #(#part_code)*
-                                            i = j;
-                                        }
-                                    }
-                                }
-                            })
-                            .collect();
-
-                        let staged_tables: Vec<TokenStream2> = classes
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, cs)| {
-                                let name = format_ident!(
-                                    "__PARSO_N{}_T{}",
-                                    variant,
-                                    idx
-                                );
-                                let table: Vec<bool> = (0..256u32)
-                                    .map(|b| {
-                                        cs.contains(
-                                            &char::from_u32(b)
-                                                .expect("ascii"),
-                                        )
-                                    })
-                                    .collect();
-                                quote! {
-                                    #[allow(non_upper_case_globals)]
-                                    const #name: [bool; 256] =
-                                        [#(#table),*];
-                                }
-                            })
-                            .collect();
-
-                        quote! {{
-                            #(#staged_tables)*
-                            let mut i = start;
-                            'scan: {
-                                #(#stage_code)*
-                                let len = i - start;
-                                if len > best_len {
-                                    best_len = len;
-                                    best = ::core::option::Option::Some(
-                                        #name::#variant,
-                                    );
-                                }
                             }
                         }}
                     }
