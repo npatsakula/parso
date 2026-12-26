@@ -21,14 +21,7 @@
 use std::fmt::{self, Display, Write as _};
 
 use crate::span::Span;
-use crate::tape::{Reduction, RuleShape, RuleSym};
-
-/// A child in a [`Lossless`] tree: a node or a token, each by its index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Element {
-    Node(u32),
-    Token(u32),
-}
+use crate::tape::{Child, Reduction, RuleShape, RuleSym};
 
 /// A stretch of trivia: a token the rules don't see, by its kind, or
 /// bytes no token covers (`kind: None`), the layout a lexer skips; or,
@@ -78,10 +71,10 @@ pub struct Lossless<'i, Nd: 'static, Pr: 'static> {
     input: &'i [u8],
     shape: fn(u16) -> RuleShape<'static, Nd, Pr>,
     nodes: Vec<NodeData>,
-    kids: Vec<Element>,
+    kids: Vec<Child>,
     tokens: Vec<TokenData>,
     trivia: Vec<Piece>,
-    root: Element,
+    root: Child,
 }
 
 /// Why a scan and a tape make no tree: they are not of one parse.
@@ -154,9 +147,9 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
 
         // The fold, every symbol a child.
         let mut nodes: Vec<NodeData> = Vec::with_capacity(tape.len());
-        let mut kids: Vec<Element> = Vec::with_capacity(tape.len() + tokens.len());
-        let mut stack: Vec<(Element, u32)> = Vec::new();
-        let mut scratch: Vec<Element> = Vec::new();
+        let mut kids: Vec<Child> = Vec::with_capacity(tape.len() + tokens.len());
+        let mut stack: Vec<(Child, u32)> = Vec::new();
+        let mut scratch: Vec<Child> = Vec::new();
         for r in tape {
             let rule = shape(r.rule);
             if r.end as usize > tokens.len() {
@@ -168,7 +161,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
                 match sym {
                     RuleSym::Exact | RuleSym::Payload => {
                         cursor = cursor.checked_sub(1).ok_or(Mismatch("a terminal before the first token"))?;
-                        scratch.push(Element::Token(cursor));
+                        scratch.push(Child::Token(cursor));
                     }
                     RuleSym::Nt => {
                         let (child, start) = stack.pop().ok_or(Mismatch("a rule of more than there is"))?;
@@ -183,7 +176,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
                 let begin = kids.len() as u32;
                 kids.extend_from_slice(&scratch);
                 nodes.push(NodeData { rule: r.rule, parent: NONE, kids: (begin, kids.len() as u32), tokens: (cursor, r.end) });
-                stack.push((Element::Node(id), cursor));
+                stack.push((Child::Node(id), cursor));
             } else {
                 if scratch.len() != 1 {
                     return Err(Mismatch("a link of other than one symbol"));
@@ -202,15 +195,15 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
             let (from, to) = nodes[id].kids;
             for k in from..to {
                 match kids[k as usize] {
-                    Element::Node(n) => nodes[n as usize].parent = id as u32,
-                    Element::Token(t) => {
+                    Child::Node(n) => nodes[n as usize].parent = id as u32,
+                    Child::Token(t) => {
                         tokens[t as usize].parent = id as u32;
                         owned += 1;
                     }
                 }
             }
         }
-        let loose = matches!(root, Element::Token(_)) as usize;
+        let loose = matches!(root, Child::Token(_)) as usize;
         if owned + loose != tokens.len() {
             return Err(Mismatch("a token in no node"));
         }
@@ -222,7 +215,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
         self.input
     }
 
-    pub fn root(&self) -> Element {
+    pub fn root(&self) -> Child {
         self.root
     }
 
@@ -252,16 +245,16 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     }
 
     /// The children of `node`, left to right, tokens with them.
-    pub fn children(&self, node: u32) -> &[Element] {
+    pub fn children(&self, node: u32) -> &[Child] {
         let (from, to) = self.nodes[node as usize].kids;
         &self.kids[from as usize..to as usize]
     }
 
     /// The node `element` is a child of; `None` for the root.
-    pub fn parent(&self, element: Element) -> Option<u32> {
+    pub fn parent(&self, element: Child) -> Option<u32> {
         let parent = match element {
-            Element::Node(n) => self.nodes[n as usize].parent,
-            Element::Token(t) => self.tokens[t as usize].parent,
+            Child::Node(n) => self.nodes[n as usize].parent,
+            Child::Token(t) => self.tokens[t as usize].parent,
         };
         (parent != NONE).then_some(parent)
     }
@@ -301,10 +294,10 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     /// Where `element` stands, its first token's start to its last one's
     /// end, no trivia; a node of no tokens is empty where the token
     /// before it ends.
-    pub fn span(&self, element: Element) -> Span {
+    pub fn span(&self, element: Child) -> Span {
         match element {
-            Element::Token(t) => self.tokens[t as usize].span,
-            Element::Node(n) => {
+            Child::Token(t) => self.tokens[t as usize].span,
+            Child::Node(n) => {
                 let (first, end) = self.nodes[n as usize].tokens;
                 if first < end {
                     Span::new(self.tokens[first as usize].span.start, self.tokens[end as usize - 1].span.end)
@@ -321,7 +314,7 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
     pub fn print(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.input.len());
         self.walk(|element| {
-            if let Element::Token(t) = element {
+            if let Child::Token(t) = element {
                 for piece in self.leading(t) {
                     out.extend_from_slice(&self.input[piece.span.range()]);
                 }
@@ -336,11 +329,11 @@ impl<'i, Nd: 'static, Pr: 'static> Lossless<'i, Nd, Pr> {
 
     /// Every element in document order, parents before their children,
     /// with no recursion.
-    pub fn walk(&self, mut visit: impl FnMut(Element)) {
+    pub fn walk(&self, mut visit: impl FnMut(Child)) {
         let mut stack = vec![self.root];
         while let Some(element) = stack.pop() {
             visit(element);
-            if let Element::Node(n) = element {
+            if let Child::Node(n) = element {
                 stack.extend(self.children(n).iter().rev());
             }
         }
@@ -352,7 +345,7 @@ impl<Nd: Display + 'static, Pr: Display + 'static> Lossless<'_, Nd, Pr> {
     /// `(rule:production …)`, a token its text quoted, trivia not shown.
     pub fn sexp(&self) -> String {
         let mut out = String::new();
-        let mut stack: Vec<(Element, usize, bool)> = vec![(self.root, 0, false)];
+        let mut stack: Vec<(Child, usize, bool)> = vec![(self.root, 0, false)];
         while let Some((element, depth, close)) = stack.pop() {
             if close {
                 out.push(')');
@@ -365,10 +358,10 @@ impl<Nd: Display + 'static, Pr: Display + 'static> Lossless<'_, Nd, Pr> {
                 out.push_str("  ");
             }
             match element {
-                Element::Token(t) => {
+                Child::Token(t) => {
                     let _ = write!(out, "{:?}", String::from_utf8_lossy(self.token_text(t)));
                 }
-                Element::Node(n) => {
+                Child::Node(n) => {
                     let _ = write!(out, "({}:{}", self.kind(n), self.prod(n));
                     stack.push((element, depth, true));
                     for &child in self.children(n).iter().rev() {
@@ -413,17 +406,17 @@ mod tests {
         let tree = Lossless::build(input, &kinds, &spans, |_, k| if k == 9 { Role::Trivia } else { Role::Token }, &tape, shape).unwrap();
         assert_eq!(tree.print(), input);
         assert_eq!(tree.sexp(), "(e:add\n  (n:num\n    \"1\")\n  \"+\"\n  (n:num\n    \"2\"))");
-        let Element::Node(root) = tree.root() else { panic!() };
+        let Child::Node(root) = tree.root() else { panic!() };
         assert_eq!(tree.span(tree.root()), Span::new(1, 9));
-        assert_eq!(tree.parent(Element::Token(1)), Some(root));
+        assert_eq!(tree.parent(Child::Token(1)), Some(root));
         assert_eq!(tree.parent(tree.root()), None);
         // The comment and the newline before `2` are its; the space at the end the tree's.
         assert_eq!(tree.leading(2), &[Piece { kind: None, span: Span::new(4, 5), skipped: false }, Piece { kind: Some(9), span: Span::new(5, 7), skipped: false }, Piece { kind: None, span: Span::new(7, 8), skipped: false }]);
         assert_eq!(tree.leading(0), &[Piece { kind: None, span: Span::new(0, 1), skipped: false }]);
         assert_eq!(tree.trailing(), &[Piece { kind: None, span: Span::new(9, 10), skipped: false }]);
-        let Element::Node(two) = tree.children(root)[2] else { panic!() };
-        assert_eq!(tree.parent(Element::Node(two)), Some(root));
-        assert_eq!(tree.parent(Element::Token(2)), Some(two));
+        let Child::Node(two) = tree.children(root)[2] else { panic!() };
+        assert_eq!(tree.parent(Child::Node(two)), Some(root));
+        assert_eq!(tree.parent(Child::Token(2)), Some(two));
     }
 
     #[test]

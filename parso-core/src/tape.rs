@@ -42,8 +42,10 @@ pub struct RuleShape<'a, Nd, Pr> {
     pub syms: &'a [RuleSym],
 }
 
-/// A child of a [`Tree`] node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A child of a node, of a [`Tree`] or a
+/// [`Lossless`](crate::lossless::Lossless) tree: a token or a node, each
+/// by its index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Child {
     /// The token at this index in the input's token array.
     Token(u32),

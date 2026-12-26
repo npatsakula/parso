@@ -303,7 +303,7 @@ fn a_refusal_is_drawn_with_its_innermost_rule() {
 
 #[test]
 fn the_lossless_tree_prints_back_what_was_written() {
-    use parso_core::lossless::Element;
+    use parso_core::tape::Child;
     let text = "# head\n{ a = 1; /* b */ b = [ 1 2 ];\n  c = x: x; } # tail";
     let tree = parso_nix::lossless(text).unwrap();
     assert_eq!(tree.print(), text.as_bytes());
@@ -311,7 +311,7 @@ fn the_lossless_tree_prints_back_what_was_written() {
     // leading trivia of the token after it, the last one the tree's.
     let mut tokens = 0;
     tree.walk(|e| {
-        if let Element::Token(t) = e {
+        if let Child::Token(t) = e {
             tokens += 1;
             assert!(tree.parent(e).is_some(), "token {t}");
         }
