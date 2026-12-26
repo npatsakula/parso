@@ -31,8 +31,8 @@ assert_eq!(tree.items[1].span().range(), 4..10);
 
 ## Crates
 
-Depend on `parso` with a format's feature (`json`, `toml`, `msgpack`,
-`cbor`, `bson`, `der`, `protobuf`, `http`, `nix`) and name it as
+Depend on `parso` with a format's feature (`json`, `xml`, `toml`,
+`msgpack`, `cbor`, `bson`, `der`, `protobuf`, `http`, `nix`) and name it as
 `parso::json` and so on, or on the format's crate alone.
 
 | crate | what | in one line |
@@ -136,18 +136,31 @@ HTTP heads are RFC 9112's by default and refused once over
 does by default or under its `allow_*` flags. `body_kind()` says how long
 the body is (RFC 9112 §6.3) and `Chunked` reads a chunked one a piece at a
 time. With the `tokio` feature (off by default, tokio pinned),
-`Buffered::next_async` is the same loop over a tokio `AsyncRead`. `docs/streaming.md` and
-`docs/writejson.md` say how.
+`Buffered::next_async` is the same loop over a tokio `AsyncRead`.
+`docs/streaming.md` says how.
 
 `parso-derive` is what the derives are built from, for a format of your
 own. `parso-plan-lab` holds the benchmarks and the agreement runs against
 other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,
 `toml`, `prost`, `httparse`, `rnix`).
 
-## More
+## Reading order
 
-`docs/` says how each part works: `runtime.md` the engine, `lexer-modes.md`
-modes, `ir.md` the IR and its back ends, `streaming.md` reading from a
-stream, `readjson.md` and `writejson.md` the JSON derive, `typed.md` the
-typed tree, `errors.md` the error and its diagnostic. Each format crate's own documentation says what it reads and
-what it refuses.
+1. This README.
+2. [`docs/dsl.md`](docs/dsl.md): the language of `lexer!`, `grammar!` and
+   `parser!`, with examples (also `parso::guide::language`).
+3. [`docs/derive.md`](docs/derive.md): every `#[parso(…)]` attribute of the
+   format derives (also `parso::guide::derive`).
+4. [`docs/runtime.md`](docs/runtime.md): parsers built while a program
+   runs, their back ends and the `parso` command.
+5. [`docs/errors.md`](docs/errors.md): the error type and its diagnostics.
+6. [`docs/streaming.md`](docs/streaming.md): reading values from a socket
+   or a long input in pieces.
+7. [`BENCHMARKS.md`](BENCHMARKS.md): how speed is measured and the current
+   figures.
+
+How it works inside: [`docs/readers.md`](docs/readers.md) (what a grammar
+emits for a reader written by hand), [`docs/counted.md`](docs/counted.md)
+(lexers of binary formats), [`docs/ir.md`](docs/ir.md) (the IR every back
+end runs). Each format crate's documentation says what it reads and what
+it refuses.
