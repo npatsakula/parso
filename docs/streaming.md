@@ -120,18 +120,22 @@ bench document is 2.25 MB in, ~4.5 MB of spans). Streaming: a window
 bounded by the largest open token plus run lookahead — KB-scale for
 real documents, and zero parser-side allocation by construction.
 
-## The rung plan
+## The rungs (all landed, 2026-10-31)
 
-1. `scan_step` on the byte engine (a re-shaping of `next_span`'s
-   loop: stop-at-chunk-edge instead of stop-at-EOF, the `NeedInput`
-   rule) with the acceptance differential: chunked at adversarial
-   sizes (1, 7, 8, 9, 64, 4096, …) vs `lex_str` — spans, kinds, and
-   errors byte-equal modulo stream-absolute offsets.
-2. The event-layer adapter (`next_event<'b>`), Tier-2 borrowed text
-   included, over `scan_step`.
-3. Convenience drivers as adapters (a `Read` loop, an owned-event
-   collector) — provided, optional, above the primitive.
+1. **`scan_step` on the byte engine** — the maximal-munch walks carry
+   edge liveness; the acceptance differential drives thirteen
+   adversarial chunk sizes over 209 documents × three grammars
+   against `lex_str`, both stuck flavors pinned.
+2. **The event adapter** — `Xml::events_stream()` / `next_event_step`
+   with Tier-2 borrowed text riding the window; the differential
+   drives nine chunk sizes over the whole xml corpus and traps. On
+   its way to green it caught five streaming divergences and one
+   resident bug (2a's probe swallowing an entity-first run's leading
+   entity raw) — the differentials keep paying for the architecture.
+3. **The driver as an adapter** — `examples/stream_file.rs`: a `Read`
+   loop over a caller-owned 8 KiB window with keep-and-grow, one
+   println per event. Not library surface, on purpose.
 
 The emitted batch path stays resident-only; streaming rides the
-runtime tables tier first, and an emitted streaming variant is a
-later measured question, not an assumption.
+runtime tables tier. An emitted streaming variant remains a measured
+question for later, not an assumption.
