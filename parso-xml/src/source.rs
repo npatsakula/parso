@@ -212,7 +212,7 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
 /// array-of-structs intermediate it used to remap profiled at a tenth
 /// of the events walk.
 fn emitted_batch(input: &str) -> Result<(Vec<(u32, u32)>, Vec<u8>), Error> {
-    crate::xmllex::lex(input)
+    crate::xmllex::structural(input)
         .map(|s| (s.spans, s.kinds))
         .map_err(Error::from_lex)
 }

@@ -523,6 +523,14 @@ impl<'p, S: EventSource> Typed<'p, S> {
             let outcome: Result<Option<Any>, String> = match self
                 .next_raw_at()?
             {
+                // A self-closing tag has no end tag to wait for.
+                Some((Event::StartTag { name, self_closing: true, .. }, at)) => {
+                    Ok(Some(Any::Element {
+                        name: name.to_string(),
+                        at,
+                        children: Vec::new(),
+                    }))
+                }
                 Some((Event::StartTag { name, .. }, at)) => {
                     open.push((name.to_string(), at, Vec::new()));
                     Ok(None)

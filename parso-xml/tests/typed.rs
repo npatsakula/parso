@@ -336,3 +336,27 @@ fn any_reads_through_the_streaming_driver() {
             if name == "p" && children.len() == 3
     ));
 }
+
+// A self-closing child used to stay open, so the capture swallowed the end
+// tags after it and the reader failed further up.
+#[test]
+fn any_captures_a_self_closing_child() {
+    #[derive(ReadXml, Debug)]
+    struct Holder {
+        f: Any,
+        b: u64,
+    }
+    let xml = Xml::new().unwrap();
+    let doc = "<r><f>t<x/><y><z/></y></f><b>1</b></r>";
+    let h = Typed::new(xml.events(doc)).element::<Holder>("r").unwrap();
+    assert_eq!(h.b, 1);
+    let Any::Element { children, .. } = h.f else { panic!("an element") };
+    let names: Vec<_> = children
+        .iter()
+        .map(|c| match c {
+            Any::Element { name, children, .. } => format!("{name}/{}", children.len()),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(names, ["Text { text: \"t\", at: 6 }", "x/0", "y/1"]);
+}

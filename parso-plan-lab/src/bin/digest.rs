@@ -20,7 +20,21 @@ fn runs(grammar: &str, text: &str) -> Vec<(&'static str, String, u64)> {
         _ => {
             let s = parso_xml::xmllex::structural(text).map(|s| (s.spans, s.kinds));
             let l = parso_xml::xmllex::lex(text).map(|s| (s.spans, s.kinds));
-            vec![show("structural", s.is_ok(), digest(&s)), show("lex", l.is_ok(), digest(&l))]
+            let xml = parso_xml::Xml::new().unwrap();
+            let mut ev = xml.events(text);
+            let mut seen = Vec::new();
+            let e = loop {
+                match ev.next_event() {
+                    Ok(Some(x)) => seen.push(format!("{x:?}")),
+                    Ok(None) => break Ok(seen),
+                    Err(e) => break Err((seen, format!("{e:?}"))),
+                }
+            };
+            vec![
+                show("structural", s.is_ok(), digest(&s)),
+                show("lex", l.is_ok(), digest(&l)),
+                show("events", e.is_ok(), digest(&e)),
+            ]
         }
     }
 }

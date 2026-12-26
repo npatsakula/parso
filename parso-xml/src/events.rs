@@ -229,7 +229,7 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     /// (does not consume). In the raw regime: one accessor, one index
     /// read, no buffering. Over a pull tier: pulls into the buffer.
     fn peek(&mut self) -> Result<Option<Spanned>, Error> {
-        if self.pending.front().is_none() {
+        if self.in_raw || self.pending.front().is_none() {
             self.enter_raw();
             if self.in_raw {
                 let Some((pairs, kinds)) = self.src.raw() else {
@@ -247,17 +247,22 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
     /// Consumes one peeked token: the buffered one (pull tiers), or
     /// the raw index bump (nothing was buffered).
     fn consume(&mut self) {
-        if self.pending.pop_front().is_none() && self.in_raw {
+        if self.in_raw {
             self.raw_i += 1;
+        } else {
+            self.pending.pop_front();
         }
     }
 
     /// The next token, or `None` at end of input.
     fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        if let Some(s) = self.pending.pop_front() {
-            return Ok(Some(s));
+        // Nothing is ever buffered once raw, so this comes first.
+        if !self.in_raw {
+            if let Some(s) = self.pending.pop_front() {
+                return Ok(Some(s));
+            }
+            self.enter_raw();
         }
-        self.enter_raw();
         if self.in_raw {
             let Some((pairs, kinds)) = self.src.raw() else {
                 unreachable!("raw arrays, once exposed, never disappear")
@@ -761,9 +766,8 @@ pub(crate) fn expand_entity(tok: &str, offset: usize) -> Result<char> {
 /// Borrows when there is nothing to do.
 pub(crate) fn attr_value<'a>(quoted: &'a str, offset: usize) -> Result<Cow<'a, str>, Error> {
     let body = &quoted[1..quoted.len() - 1];
-    if !body.as_bytes().contains(&b'&')
-        && !body.as_bytes().iter().any(|&b| matches!(b, b'\t' | b'\n' | b'\r'))
-    {
+    let needles = [b'&', b'\t', b'\n', b'\r'];
+    if parso_core::scan::find_any_of::<2>(body.as_bytes(), 0, &needles) >= body.len() {
         return Ok(Cow::Borrowed(body));
     }
     let mut out = String::with_capacity(body.len());

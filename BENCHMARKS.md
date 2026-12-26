@@ -1444,7 +1444,8 @@ bytes on most, numbers 1.5–14 characters, whitespace is 0–71% of bytes. Two 
 files, `large.plist` and `sample_rss.xml`, are rejected and left out of the numbers
 above. That is `parso-xml`'s documented choice of reversible quoted values over bare
 quotes in text, pinned in its tests, and not a defect here: `<a>Let's</a>` is
-well-formed XML that it refuses. Two of eight real files hit it.
+well-formed XML that it refuses. Two of eight real files fail to lex for it; the
+event walk refuses more, see the typed section below.
 
 ### Speed decisions, and where XML's scan time went
 
@@ -1524,3 +1525,53 @@ a word walk's next position is computed from the load. That would also explain
 SWAR's +126% on short numbers. It is not tested yet.
 
 All of this is one M4 Max.
+
+### Typed reads on real documents
+
+`typed` in the lab reads real files through `ReadJson` and `ReadXml`, with serde_json
+and quick-xml beside them as a yardstick only, the same structs, and each pair checked
+to agree first. The stages nest: scan, then the cursor with every value skipped, then
+the values. One layout, so the 7% floor applies to any single comparison.
+
+| MB/s | scan | + cursor | typed | scan / cursor / values | serde_json | serde_json, exact floats |
+|---|---:|---:|---:|---:|---:|---:|
+| `citm_catalog` | 2,915 | 2,269 | 2,035 | 70 / 20 / 10% | 1,731 | |
+| `github_events` | 3,713 | 2,767 | 2,272 | 61 / 21 / 18% | 2,001 | |
+| `twitter` | 2,899 | 2,350 | 2,007 | 69 / 16 / 15% | 1,990 | |
+| `mesh.pretty` | 2,271 | 1,899 | 1,263 | 56 / 11 / 33% | 1,519 | 1,220 |
+| `twitterescaped` | 2,147 | 1,698 | 1,179 | 55 / 15 / 30% | 1,394 | |
+| `random` | 2,393 | 1,616 | 831 | 35 / 17 / 49% | 761 | |
+| `mesh` | 1,851 | 1,340 | 795 | 43 / 16 / 41% | 976 | 945 |
+| `numbers` | 2,234 | 1,729 | 767 | 34 / 10 / 56% | 1,224 | 1,112 |
+| `canada` | 2,247 | 1,689 | 665 | 30 / 10 / 61% | 780 | 521 |
+
+The last column is from a separate run with `float_roundtrip`, parso at 822, 690, 854
+and 1,347 there, so compare it within that run. The "1.45× serde_json" from generated
+documents is 0.63–1.18× here, but most of the number gap is rounding: serde_json's
+default isn't exact, and with it exact parso leads on `canada` and `mesh.pretty` and
+trails on `numbers` and `mesh`. The cursor is a flat 29 instructions per token on all
+nine files. A float fast path for mantissas up to 2^53 moved nothing (`canada` +0%,
+`numbers` −4%), so it was removed: `str::parse` already takes that path.
+
+**The XML event walk,** from `lex` batches and a double attribute walk to `structural`
+batches, one `find_any_of` per attribute and a raw-first token pull. Event streams and
+errors digest-equal on the real documents and 200 damages of each:
+
+| MB/s | events before | events after | quick-xml events | typed before | typed after | quick-xml serde |
+|---|---:|---:|---:|---:|---:|---:|
+| `medium.svg` | 614 | 1,437 | 3,577 | | | |
+| `libreoffice_document.fodt` | 582 | 858 | 1,955 | | | |
+| `rpm_primary.xml` | 527 | 663 | 1,461 | 420 | 495 | 728 |
+
+After the first two changes, a profile puts scan at 35–40% of the walk and malloc at
+about 8%, mostly `Vec<Attr>`, which is in the public event type.
+
+**Five of eight real XML files can't be read this way:** `huge.xml`, `rpm_other.xml`,
+`large.plist` and `sample_rss.xml` have bare quotes in text, `gigantic.svg` has a
+`<!DOCTYPE`. Both are documented choices in `parso-xml/src/lib.rs`, not defects, but
+they decide more than speed does for this path. Two files aren't enough to call the
+XML typed numbers general.
+
+Reading real data also showed that `Option` fields reject `null` by design, `ReadJson`
+has no map impl, and `ReadXml` takes children in document order with no skip type, so
+the structs here avoid nullable fields and capture skipped children through `mixed`.

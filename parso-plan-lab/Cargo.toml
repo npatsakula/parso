@@ -12,6 +12,9 @@ publish = false
 parso-json = { path = "../parso-json", default-features = false }
 parso-xml = { path = "../parso-xml", default-features = false }
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+quick-xml = { version = "0.37", features = ["serialize"] }
 
 # Forwarded rather than inherited, so `--workspace --no-default-features`
 # still builds the formats without their mask tier: a plain dependency here
