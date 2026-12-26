@@ -4,8 +4,9 @@
 //! Never wall time. A cost that is quadratic in the input is sixteen.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{self, Acquire, Relaxed, Release}};
 
 /// The allocator, counting the bytes held, the most held at once, and
 /// every byte ever asked for.
@@ -16,13 +17,17 @@ static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let held = HELD.fetch_add(layout.size(), Relaxed) + layout.size();
-        MOST.fetch_max(held, Relaxed);
-        TOTAL.fetch_add(layout.size(), Relaxed);
+        if MEASURE.with(Cell::get) {
+            let held = HELD.fetch_add(layout.size(), Relaxed) + layout.size();
+            MOST.fetch_max(held, Relaxed);
+            TOTAL.fetch_add(layout.size(), Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        HELD.fetch_sub(layout.size(), Relaxed);
+        if MEASURE.with(Cell::get) {
+            HELD.fetch_sub(layout.size(), Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -30,10 +35,74 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOC: Counting = Counting;
 
-/// One measurement at a time: the counters are the process's, so a test
-/// holds this through `linear` (which takes it) or around its own `cost`
+/// Whether this thread's allocations are being measured: the counting
+/// allocator counts only a measuring thread's, so another thread's work
+/// in flight — a test's set-up, the harness's own — can neither add to
+/// a window nor hold a baseline high and free it inside one, which once
+/// gave the trailers' peak as a clean zero and bson's as a third of its
+/// truth (seen under a loaded machine, twice in verify runs).
+std::thread_local! {
+    static MEASURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// One measurement at a time: the instructions counter is the
+/// process's — a waiter woken to spin on the holder's core is booked to
+/// the open window, so the lock parks rather than spins — and a test
+/// holds it through `linear` (which takes it) or around its own `cost`
 /// and any set-up beside it.
-static ONE: Mutex<()> = Mutex::new(());
+///
+/// The lock is hand-rolled on `park`, not a `std::sync::Mutex`: a
+/// contended mutex wakes and spins on its holder's core, and the
+/// instruction counter is the process's — a waiter's spin is booked to
+/// whichever window is open, and the growth rows waver past their bounds
+/// under load (seen twice on a busy machine: bson extjson scope's
+/// instructions 5.2x, the trailers' peak a clean zero). A waiter here
+/// sleeps until unparked, and its one `swap` is a handful of
+/// instructions.
+static ONE: Serial = Serial::new();
+
+/// The lock of [`ONE`]: `held` taken by `swap`, the waiters parked.
+struct Serial {
+    held: AtomicBool,
+    waiters: Mutex<Vec<std::thread::Thread>>,
+}
+
+/// [`ONE`] held: released by `Drop`.
+struct Held<'a>(&'a Serial);
+
+impl Serial {
+    const fn new() -> Serial {
+        Serial { held: AtomicBool::new(false), waiters: Mutex::new(Vec::new()) }
+    }
+
+    /// Takes the lock, parking where it is held: a spurious wake tries
+    /// again, and a taker that slips past a woken waiter re-parks it.
+    fn lock(&self) -> Held<'_> {
+        if !self.held.swap(true, Ordering::Acquire) {
+            return Held(self);
+        }
+        loop {
+            let me = std::thread::current();
+            {
+                let mut waiting = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.held.swap(true, Ordering::Acquire) {
+                    return Held(self);
+                }
+                waiting.push(me);
+            }
+            std::thread::park();
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        self.0.held.store(false, Ordering::Release);
+        if let Some(next) = self.0.waiters.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            next.unpark();
+        }
+    }
+}
 
 fn instructions() -> u64 {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -50,7 +119,9 @@ fn cost(run: &mut dyn FnMut()) -> (u64, usize, usize) {
         let held = HELD.load(Relaxed);
         MOST.store(held, Relaxed);
         let (total, before) = (TOTAL.load(Relaxed), instructions());
+        MEASURE.with(|m| m.set(true));
         run();
+        MEASURE.with(|m| m.set(false));
         let spent = (instructions() - before, TOTAL.load(Relaxed) - total, MOST.load(Relaxed) - held);
         least = (least.0.min(spent.0), least.1.min(spent.1), least.2.min(spent.2));
     }
@@ -64,7 +135,7 @@ fn cost(run: &mut dyn FnMut()) -> (u64, usize, usize) {
 /// (each floored at 1 KiB's worth, below which noise rules); a quadratic
 /// cost is sixteen.
 fn linear(name: &str, n: usize, mut run: impl FnMut(usize)) {
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE.lock();
     let costs = [n, 4 * n, 16 * n].map(|k| cost(&mut || run(k)));
     eprintln!("{name}: (instructions, bytes, peak) at n, 4n, 16n: {costs:?}");
     let within = |a: u64, b: u64| b <= 5 * a.max(1 << 10);
@@ -97,7 +168,7 @@ fn xml_streaming_deep_names() {
     };
     {
         // Under the lock, so its work is not counted to another test's run.
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.lock();
         let doc = nested(1000);
         let mut resident = Xml::with_limits(Limits::depth(1000)).events(&doc);
         let mut want = Vec::new();
@@ -163,7 +234,7 @@ fn bson_extjson_scope() {
 #[test]
 fn room_for_a_count_is_capped_in_bytes() {
     let (levels, size) = (500, 256 << 10);
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE.lock();
     let mut doc = Vec::with_capacity(size);
     for _ in 0..levels {
         let left = (size - doc.len() - 5) as u32;
@@ -297,7 +368,7 @@ fn json_unknown_variant_name() {
         let doc = format!("\"{}\"", "x".repeat(n));
         assert!(parso_json::read::<Shape>(&doc).is_err());
     });
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = ONE.lock();
     let doc = format!("\"{}\"", "x".repeat(1_600_000));
     let (_, _, peak) = cost(&mut || assert!(parso_json::read::<Shape>(&doc).is_err()));
     // The reader's token buffers are reserved by the input's length, and
@@ -320,7 +391,7 @@ fn jit_scan_backup() {
     // the compilation's temporaries, freed while another test measures,
     // left that test's baseline high and its peak a clean zero.
     let scan = {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.lock();
         let name = Re::set('a'..='z').plus();
         let path = Re::set(('a'..='z').chain(['.'])).plus().concat(Re::sym('/'));
         let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', Re::sym(' '), vec![name, Re::sym('.'), path]).unwrap()).unwrap();
