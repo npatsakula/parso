@@ -363,143 +363,6 @@ fn ws_chars(expr: &Expr) -> syn::Result<Vec<char>> {
 }
 
 // ---------------------------------------------------------------------
-// Shape analysis for specialized codegen
-//
-// Bytes whose first-byte ownership is *unique* to one token can skip
-// the table engine entirely: any match at such a byte must start with
-// it, so the sole owner's longest match is the maximal munch. That
-// uniqueness argument is the whole correctness proof; shared bytes
-// (keyword vs identifier, `==` vs `=`) fall back to the merged tables.
-
-/// The ASCII first-byte table of an expression. Exact for every
-/// constructor except `Diff` (over-approximates to the minuend's
-/// first set), which only ever shrinks the unique set — the safe
-/// direction.
-fn first_ascii(expr: &Expr) -> [bool; 128] {
-    let mut t = [false; 128];
-    fn rec(e: &Expr, t: &mut [bool; 128]) {
-        match &e.kind {
-            ExprKind::Sym(c) => {
-                if (*c as u32) < 128 {
-                    t[*c as u32 as usize] = true;
-                }
-            }
-            ExprKind::Str(s) => {
-                if let Some(c) = s.chars().next()
-                    && (c as u32) < 128
-                {
-                    t[c as u32 as usize] = true;
-                }
-            }
-            ExprKind::Class(ranges, false) => {
-                for &(lo, hi) in ranges {
-                    let mut c = lo as u32;
-                    while c <= hi as u32 && c < 128 {
-                        t[c as usize] = true;
-                        c += 1;
-                    }
-                }
-            }
-            ExprKind::Class(ranges, true) => {
-                for b in 0..128 {
-                    let c = char::from_u32(b as u32).expect("ascii");
-                    let member = ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
-                    t[b] = !member;
-                }
-            }
-            ExprKind::Concat(parts) => {
-                for p in parts {
-                    rec(p, t);
-                    if !to_re(p).nullable() {
-                        break;
-                    }
-                }
-            }
-            ExprKind::Alt(parts) => {
-                for p in parts {
-                    rec(p, t);
-                }
-            }
-            ExprKind::Diff(parts) => rec(&parts[0], t),
-            ExprKind::Star(inner) | ExprKind::Plus(inner) | ExprKind::Opt(inner) => rec(inner, t),
-        }
-    }
-    rec(expr, &mut t);
-    t
-}
-
-/// The single-character class of an expression, if it is one
-/// (ASCII-only: non-ASCII classes do not specialize).
-fn char_class(e: &Expr) -> Option<Vec<char>> {
-    match &e.kind {
-        ExprKind::Sym(c) if (*c as u32) < 128 => Some(vec![*c]),
-        ExprKind::Class(ranges, false) => {
-            let chars = expand_ranges(ranges);
-            (chars.iter().all(|c| (*c as u32) < 128)).then_some(chars)
-        }
-        ExprKind::Alt(parts) => {
-            let mut out = Vec::new();
-            for p in parts {
-                out.extend(char_class(p)?);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-enum Shape {
-    /// A run of an ASCII class: `C+`, or `[A][B]*` with A ⊆ B.
-    Run(Vec<char>),
-    /// A fixed literal.
-    Literal(String),
-    /// Anything else: the merged-table fallback.
-    Other,
-}
-
-fn shape(e: &Expr) -> Shape {
-    match &e.kind {
-        ExprKind::Str(s) => Shape::Literal(s.clone()),
-        ExprKind::Plus(inner) => char_class(inner).map_or(Shape::Other, Shape::Run),
-        ExprKind::Concat(parts) => {
-            if parts.len() == 2
-                && let ExprKind::Star(inner) = &parts[1].kind
-                && let (Some(a), Some(b)) = (char_class(&parts[0]), char_class(inner))
-                && a.iter().all(|c| b.contains(c))
-            {
-                Shape::Run(b)
-            } else {
-                Shape::Other
-            }
-        }
-        ExprKind::Diff(parts) => shape(&parts[0]),
-        _ => Shape::Other,
-    }
-}
-
-/// First bytes of the string literals subtracted from an expression
-/// (`a - "let"`): at those bytes the subtraction can change the match,
-/// so they never specialize even when uniquely owned.
-fn excluded_literal_bytes(e: &Expr) -> Vec<u8> {
-    fn rec(e: &Expr, out: &mut Vec<u8>) {
-        if let ExprKind::Diff(parts) = &e.kind {
-            rec(&parts[0], out);
-            for sub in &parts[1..] {
-                if let ExprKind::Str(s) = &sub.kind
-                    && let Some(c) = s.chars().next()
-                    && (c as u32) < 128
-                {
-                    out.push(c as u32 as u8);
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    rec(e, &mut out);
-    out
-}
-
-// ---------------------------------------------------------------------
 // The macro
 
 #[proc_macro]
@@ -523,7 +386,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     // Compile-time checking: run the real construction checks on the
     // lowered expressions.
     let ws_re = to_re(&parsed.ws);
-    let regexes: Vec<Re<char>> = parsed.tokens.iter().map(|(_, e)| to_re(e)).collect();
+    let lowered: Vec<Re<char>> = parsed.tokens.iter().map(|(_, e)| to_re(e)).collect();
+    let regexes = lowered.clone();
     let ws_chars = match ws_chars(&parsed.ws) {
         Ok(c) => c,
         Err(e) => return e.to_compile_error().into(),
@@ -541,55 +405,11 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     }
 
     // -----------------------------------------------------------------
-    // Slot planning: which tokens specialize at which uniquely-owned
-    // first bytes.
-    let firsts: Vec<[bool; 128]> = parsed.tokens.iter().map(|(_, e)| first_ascii(e)).collect();
-    let mut owner_count = [0u8; 128];
-    for t in &firsts {
-        for (b, &owned) in t.iter().enumerate() {
-            if owned {
-                owner_count[b] += 1;
-            }
-        }
-    }
-
-    struct Slot {
-        variant: Ident,
-        shape: Shape,
-        /// The uniquely-owned ASCII bytes this slot handles (after
-        /// removing excluded-literal starts).
-        bytes: Vec<u8>,
-    }
-    let mut slots: Vec<Slot> = Vec::new();
-    for (kind, (variant, expr)) in parsed.tokens.iter().enumerate() {
-        let shape = shape(expr);
-        let excluded = excluded_literal_bytes(expr);
-        let bytes: Vec<u8> = (0..128u32)
-            .filter(|&b| {
-                owner_count[b as usize] == 1
-                    && firsts[kind][b as usize]
-                    && !excluded.contains(&(b as u8))
-            })
-            .map(|b| b as u8)
-            .collect();
-        if !bytes.is_empty()
-            && !matches!(shape, Shape::Other)
-        {
-            slots.push(Slot { variant: variant.clone(), shape, bytes });
-        }
-    }
-    let dispatch: Vec<u8> = (0..256u32)
-        .map(|b| {
-            if b < 128 {
-                slots
-                    .iter()
-                    .position(|s| s.bytes.contains(&(b as u8)))
-                    .map_or(0, |i| (i + 1) as u8)
-            } else {
-                0
-            }
-        })
-        .collect();
+    // Group planning: the same planner the runtime uses, over the
+    // lowered regexes — one shape analysis, two consumers. Groups with
+    // any Other-shaped member or a non-ASCII shape emit nothing and
+    // fall back to the tables.
+    let plan = parso_core::shape::plan(&lowered);
 
     // -----------------------------------------------------------------
     // Emission.
@@ -607,7 +427,6 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         .map(|(i, v)| quote! { #i => #name::#v, })
         .collect();
 
-    // Whitespace fast loop: only when every ws char is ASCII.
     let ws_all_ascii = ws_chars.iter().all(|c| (*c as u32) < 128);
     let ws_table: Vec<bool> = (0..256u32)
         .map(|b| {
@@ -616,65 +435,137 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 && ws_chars.contains(&char::from_u32(b).expect("ascii"))
         })
         .collect();
+    let dispatch: Vec<u8> = plan.dispatch.clone();
 
-    // Per-slot code.
-    let slot_arms: Vec<TokenStream2> = slots
+    // Group code: run scans + literal comparisons + the walk-back,
+    // exactly the algorithm of `shape::scan`, unrolled per group.
+    let group_arms: Vec<TokenStream2> = plan
+        .groups
         .iter()
         .enumerate()
-        .map(|(i, slot)| {
-            let slot_id = (i + 1) as u8;
-            let variant = &slot.variant;
-            match &slot.shape {
-                Shape::Run(_) => {
-                    // The class table const is emitted alongside; the
-                    // arm just indexes it.
-                    let table_name = format_ident!("__PARSO_CLASS_{}", slot.variant);
-                    quote! {
-                        #slot_id => {
-                            let mut i = start + 1;
+        .map(|(g, group)| {
+            let slot = (g + 1) as u8;
+            let member_code: Vec<TokenStream2> = group
+                .members
+                .iter()
+                .map(|m| match m {
+                    parso_core::shape::Member::Run { kind, run } => {
+                        let variant = &variants[*kind];
+                        let table_name =
+                            format_ident!("__PARSO_CLASS_{}", variants[*kind]);
+                        let excluded: Vec<&Vec<char>> = run.excluded.iter().collect();
+                        let exclusion_checks: Vec<TokenStream2> = run
+                            .excluded
+                            .iter()
+                            .map(|e| {
+                                let len = e.len();
+                                let text: String = e.iter().collect();
+                                quote! {
+                                    if best_len < #len
+                                        && #len <= run_len
+                                        && run_len == #len
+                                        && bytes[start..start + #len]
+                                            == #text.as_bytes()
+                                    {
+                                        // excluded at this length; the
+                                        // walk-back steps down
+                                    }
+                                }
+                            })
+                            .collect();
+                        let _ = excluded;
+                        // Walk-back as a loop over the exclusion lengths.
+                        let exclusion_lens: Vec<usize> =
+                            run.excluded.iter().map(|e| e.len()).collect();
+                        let exclusion_strs: Vec<String> = run
+                            .excluded
+                            .iter()
+                            .map(|e| e.iter().collect())
+                            .collect();
+                        let _ = exclusion_checks;
+                        quote! {{
+                            let mut i = start;
                             while i < bytes.len()
                                 && #table_name[bytes[i] as usize]
                             {
                                 i += 1;
                             }
-                            out.push((#name::#variant, start..i));
-                            pos = i;
-                            continue 'outer;
-                        }
-                    }
-                }
-                Shape::Literal(lit) => {
-                    let len = lit.len();
-                    quote! {
-                        #slot_id => {
-                            if bytes[start..].starts_with(#lit.as_bytes()) {
-                                let end = start + #len;
-                                out.push((#name::#variant, start..end));
-                                pos = end;
-                                continue 'outer;
+                            let mut run_len = i - start;
+                            'walk: while run_len > 0 {
+                                #(
+                                    if run_len == #exclusion_lens
+                                        && &bytes[start..start + run_len]
+                                            == #exclusion_strs.as_bytes()
+                                    {
+                                        run_len -= 1;
+                                        continue 'walk;
+                                    }
+                                )*
+                                break;
                             }
-                            // No match: the fallback below is correct
-                            // (though ownership says it cannot happen).
-                        }
+                            if run_len > best_len {
+                                best_len = run_len;
+                                best = ::core::option::Option::Some(#name::#variant);
+                            }
+                        }}
                     }
+                    parso_core::shape::Member::Lit { kind, lit } => {
+                        let variant = &variants[*kind];
+                        let text: String = lit.iter().collect();
+                        let len = lit.len();
+                        quote! {{
+                            if #len > best_len
+                                && bytes.len() - start >= #len
+                                && &bytes[start..start + #len]
+                                    == #text.as_bytes()
+                            {
+                                best_len = #len;
+                                best = ::core::option::Option::Some(#name::#variant);
+                            }
+                        }}
+                    }
+                })
+                .collect();
+            quote! {
+                #slot => {
+                    let mut best: ::core::option::Option<#name> =
+                        ::core::option::Option::None;
+                    let mut best_len = 0usize;
+                    #(#member_code)*
+                    if let Some(kind) = best {
+                        out.push((kind, start..start + best_len));
+                        pos = start + best_len;
+                        continue 'outer;
+                    }
+                    // No member matched: fall through to the tables.
                 }
-                Shape::Other => quote! {},
             }
         })
         .collect();
 
-    // Run-class tables as consts.
-    let class_tables: Vec<TokenStream2> = slots
+    // Class-table consts for every run member.
+    let mut emitted_tables: Vec<(Ident, Vec<bool>)> = Vec::new();
+    for group in &plan.groups {
+        for m in &group.members {
+            if let parso_core::shape::Member::Run { kind, run } = m {
+                let table_name = format_ident!("__PARSO_CLASS_{}", variants[*kind]);
+                let table: Vec<bool> = (0..256u32)
+                    .map(|b| {
+                        b < 128
+                            && run
+                                .class
+                                .contains(&char::from_u32(b).expect("ascii"))
+                    })
+                    .collect();
+                if !emitted_tables.iter().any(|(n, _)| *n == table_name) {
+                    emitted_tables.push((table_name, table));
+                }
+            }
+        }
+    }
+    let class_tables: Vec<TokenStream2> = emitted_tables
         .iter()
-        .filter(|s| matches!(s.shape, Shape::Run(_)))
-        .map(|slot| {
-            let table_name = format_ident!("__PARSO_CLASS_{}", slot.variant);
-            let Shape::Run(class) = &slot.shape else {
-                unreachable!();
-            };
-            let table: Vec<bool> = (0..256u32)
-                .map(|b| b < 128 && class.contains(&char::from_u32(b).expect("ascii")))
-                .collect();
+        .map(|(table_name, table)| {
             quote! {
                 #[allow(non_upper_case_globals)]
                 const #table_name: [bool; 256] = [#(#table),*];
@@ -716,7 +607,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                 #runtime::lex::LexError,
             > {
                 let bytes = input.as_bytes();
-                let mut out = ::std::vec::Vec::with_capacity(bytes.len() / 8 + 1);
+                let mut out =
+                    ::std::vec::Vec::with_capacity(bytes.len() / 8 + 1);
                 let mut pos = 0usize;
                 'outer: loop {
                     while pos < bytes.len() && WS[bytes[pos] as usize] {
@@ -727,7 +619,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                     }
                     let start = pos;
                     match DISPATCH[bytes[pos] as usize] {
-                        #(#slot_arms)*
+                        #(#group_arms)*
                         _ => {}
                     }
                     // Fallback: maximal munch through the merged tables.

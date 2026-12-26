@@ -9,6 +9,7 @@
 
 pub mod cfg;
 pub mod re;
+pub mod shape;
 
 #[cfg(feature = "serde")]
 pub mod json;

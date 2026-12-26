@@ -129,3 +129,66 @@ proptest! {
         );
     }
 }
+
+/// Realistic token sets exercise the group fast path (runs with
+/// keyword subtraction, shared first bytes) far more than random
+/// regexes do: fixed grammars × random soup.
+fn realistic_prop_body(
+    regexes: Vec<parso::re::Re<char>>,
+    ws: parso::re::Re<char>,
+    input: &[char],
+) -> Result<(), proptest::test_runner::TestCaseError> {
+    let byte = parso::lex::Lexer::new(' ', ws, regexes).unwrap();
+    let reference = parso::lex::Lexer::new_reference(' ', byte.whitespace().clone(), byte.regexes().to_vec()).unwrap();
+    let text: String = input.iter().collect();
+    let a = byte.lex_spans(text.chars());
+    let b = reference.lex_spans(text.chars());
+    prop_assert_eq!(a, b, "divergence");
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    #[test]
+    fn byte_groups_agree_on_realistic_grammars(
+        which in 0..3usize,
+        input in proptest::collection::vec(
+            prop_oneof![
+                Just('a'), Just('b'), Just('e'), Just('i'), Just('l'), Just('n'),
+                Just('t'), Just('x'), Just('z'), Just('0'), Just('4'), Just('9'),
+                Just('='), Just(';'), Just(' '), Just('λ'),
+            ], 0..40)
+    ) {
+        use parso::re::Re;
+        let s = |k: &str| Re::string(k.chars());
+        let letters = Re::set('a'..='z');
+        let mk_ident = |kws: &[&str]| {
+            let mut id = letters.clone().concat(
+                Re::set(('a'..='z').chain('0'..='9')).star());
+            for k in kws {
+                id = id.inter(s(k).complement());
+            }
+            id
+        };
+        let (regexes, ws) = match which {
+            0 => (vec![
+                    mk_ident(&["let", "in"]),
+                    Re::set('0'..='9').plus(),
+                    s("let"), s("in"), s("=="), s("="), s(";"),
+                 ], Re::set([' ', '\n'])),
+            1 => (vec![
+                    mk_ident(&["if", "else", "while"]),
+                    Re::set('0'..='9').plus(),
+                    s("if"), s("else"), s("while"),
+                    s("<="), s("<"), s("<>"),
+                 ], Re::set([' '])),
+            _ => (vec![
+                    mk_ident(&[]),
+                    Re::set('0'..='9').plus(),
+                    s(":"), s("::"), s("::="),
+                 ], Re::set([' ', '\t'])),
+        };
+        realistic_prop_body(regexes, ws, &input)?
+    }
+}
