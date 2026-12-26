@@ -124,6 +124,56 @@ pub trait Ends {
     fn clear(&mut self);
 }
 
+use vstd::prelude::*;
+
+verus! {
+
+pub(crate) open spec fn buffered_inv(buf_len: usize, start: usize, end: usize) -> bool {
+    start <= end && end <= buf_len
+}
+
+#[inline(always)]
+pub(crate) fn buffered_consume_step(
+    buf_len: usize,
+    start: usize,
+    end: usize,
+    taken: usize,
+    n: usize,
+) -> (res: (usize, usize))
+    requires
+        buffered_inv(buf_len, start, end),
+        n <= end - start,
+        taken <= usize::MAX - n,
+    ensures
+        buffered_inv(buf_len, res.0, end),
+        res.0 == start + n,
+        res.1 == taken + n,
+        end - res.0 == (end - start) - n,
+    no_unwind
+{
+    (start + n, taken + n)
+}
+
+#[inline(always)]
+pub(crate) fn buffered_read_step(
+    buf_len: usize,
+    start: usize,
+    end: usize,
+    read_n: usize,
+) -> (new_end: usize)
+    requires
+        buffered_inv(buf_len, start, end),
+        read_n <= buf_len - end,
+    ensures
+        buffered_inv(buf_len, start, new_end),
+        new_end == end + read_n,
+    no_unwind
+{
+    end + read_n
+}
+
+} // verus!
+
 /// A source's bytes kept until values are read of them.
 pub struct Buffered<R> {
     source: R,
@@ -183,8 +233,9 @@ impl<R> Buffered<R> {
         if let Some(ends) = &mut self.ends {
             ends.clear();
         }
-        self.start += n;
-        self.taken += n;
+        let (new_start, new_taken) = buffered_consume_step(self.buf.len(), self.start, self.end, self.taken, n);
+        self.start = new_start;
+        self.taken = new_taken;
     }
 
     /// The source, and the bytes read from it that no value took.

@@ -98,7 +98,7 @@ pub struct Count {
 
 /// The most a count is read as: more than any input holds, and under
 /// what `times` and `plus` could carry past a `u64`.
-const WRITTEN_MOST: u64 = u64::MAX >> 9;
+
 
 impl Count {
     pub const fn tag(mask: u8) -> Self {
@@ -170,23 +170,48 @@ impl Count {
     }
 }
 
+use vstd::prelude::*;
+
+verus! {
+
+const WRITTEN_MOST: u64 = 0x007F_FFFF_FFFF_FFFFu64;
+
 /// The varint `header` ends with, read from its last byte back to the
 /// byte before its first, which has no high bit, or to the header's start.
 #[inline]
-fn varint(header: &[u8]) -> u64 {
-    let mut bytes = header.iter().rev();
-    let mut n = u64::from(*bytes.next().expect("a header is not empty"));
-    for &b in bytes {
+fn varint(header: &[u8]) -> (res: u64)
+    requires
+        header@.len() >= 1,
+    ensures
+        res <= WRITTEN_MOST,
+    no_unwind
+{
+    let mut i = header.len() - 1;
+    let mut n: u64 = header[i] as u64;
+    while i > 0
+        invariant
+            0 <= i < header@.len(),
+        decreases i,
+    {
+        i -= 1;
+        let b = header[i];
         if b < 0x80 {
             break;
         }
         if n > WRITTEN_MOST >> 7 {
             return WRITTEN_MOST;
         }
-        n = n << 7 | u64::from(b & 0x7F);
+        proof {
+            assert((n << 7u64) | ((b & 0x7Fu8) as u64) <= u64::MAX) by (bit_vector)
+                requires
+                    n <= (WRITTEN_MOST >> 7u64);
+        }
+        n = (n << 7) | ((b & 0x7F) as u64);
     }
-    n.min(WRITTEN_MOST)
+    if n < WRITTEN_MOST { n } else { WRITTEN_MOST }
 }
+
+} // verus!
 
 /// What follows a header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

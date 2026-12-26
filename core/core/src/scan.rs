@@ -33,12 +33,178 @@
 //! 8..width bytes (every JSON string, every XML attribute).
 
 use fearless_simd::{dispatch, Level, Simd, SimdBase, SimdMask};
+use vstd::prelude::*;
 
 // ---------------------------------------------------------------------
 // The SWAR helpers (the 8-byte middle layer; dependency-free).
 
-const ONES: u64 = 0x0101_0101_0101_0101;
-const HIGH: u64 = 0x8080_8080_8080_8080;
+verus! {
+
+pub(crate) const ONES: u64 = 0x0101_0101_0101_0101;
+pub(crate) const HIGH: u64 = 0x8080_8080_8080_8080;
+
+pub open spec fn byte_in_range(byte: u8, lo: u8, hi: u8) -> bool {
+    lo <= byte && byte <= hi
+}
+
+pub open spec fn span_class_ok(class: &[bool; 256], lo: u8, hi: u8, holes: &[u8]) -> bool {
+    forall|byte: u8|
+        byte_in_range(byte, lo, hi) && !holes@.contains(byte) ==> #[trigger] class@[byte as int]
+}
+
+pub(crate) open spec fn range_word_flags(w: u64, lo: u8, hi: u8) -> u64 {
+    let below: u64 = mul(ONES, lo as u64);
+    let above: u64 = mul(ONES, (0x7F - hi) as u64);
+    (w | w.wrapping_sub(below) | w.wrapping_add(above)) & HIGH
+}
+
+pub(crate) open spec fn range_word_first(flags: u64) -> int {
+    (vstd::std_specs::bits::u64_trailing_zeros(flags) / 8) as int
+}
+
+/// The exhaustive counterpart is `scan::proofs::range_flags_find_the_first_exit_for_every_word`.
+#[verifier::external_body]
+proof fn range_word_correct(w: u64, word: [u8; 8], lo: u8, hi: u8)
+    requires
+        w == vstd::bytes::spec_u64_from_le_bytes(word@),
+        lo <= hi,
+        hi < 0x80,
+    ensures
+        range_word_flags(w, lo, hi) == 0 ==> forall|lane: int|
+            0 <= lane < 8 ==> byte_in_range(#[trigger] word@[lane], lo, hi),
+        range_word_flags(w, lo, hi) != 0 ==> {
+            let first = range_word_first(range_word_flags(w, lo, hi));
+            &&& 0 <= first < 8
+            &&& !byte_in_range(word@[first], lo, hi)
+            &&& forall|lane: int| 0 <= lane < first ==> byte_in_range(#[trigger] word@[lane], lo, hi)
+        },
+{
+}
+
+pub(crate) open spec fn zero_word_flags(v: u64) -> u64 {
+    v.wrapping_sub(ONES) & !v & HIGH
+}
+
+pub(crate) open spec fn hole_word_flags(w: u64, holes: Seq<u8>) -> u64
+    decreases holes.len(),
+{
+    if holes.len() == 0 {
+        0
+    } else {
+        let x = w ^ mul(holes[0] as u64, ONES);
+        zero_word_flags(x) | hole_word_flags(w, holes.drop_first())
+    }
+}
+
+pub(crate) open spec fn span_word_flags(w: u64, lo: u8, hi: u8, holes: Seq<u8>) -> u64 {
+    range_word_flags(w, lo, hi) | hole_word_flags(w, holes)
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn span_flags(w: u64, lo: u8, hi: u8, holes: &[u8]) -> (result: u64)
+    requires
+        lo <= hi,
+        hi < 0x80,
+        holes.len() <= 8,
+    ensures
+        result == span_word_flags(w, lo, hi, holes@)
+    no_unwind
+{
+    let below = ONES * lo as u64;
+    let above = ONES * (0x7F - hi) as u64;
+    let mut flags = (w | w.wrapping_sub(below) | w.wrapping_add(above)) & HIGH;
+    for &hole in holes {
+        let x = w ^ (hole as u64).wrapping_mul(ONES);
+        flags |= x.wrapping_sub(ONES) & !x & HIGH;
+    }
+    flags
+}
+
+/// The exhaustive counterparts are the `span_flags_*` Kani harnesses.
+#[verifier::external_body]
+proof fn span_word_correct(w: u64, word: [u8; 8], holes: &[u8], lo: u8, hi: u8)
+    requires
+        w == vstd::bytes::spec_u64_from_le_bytes(word@),
+        holes.len() <= 8,
+        lo <= hi,
+        hi < 0x80,
+    ensures
+        span_word_flags(w, lo, hi, holes@) == 0 ==> forall|lane: int|
+            0 <= lane < 8 ==> {
+                &&& byte_in_range(#[trigger] word@[lane], lo, hi)
+                &&& !holes@.contains(word@[lane])
+            },
+        span_word_flags(w, lo, hi, holes@) != 0 ==> {
+            let first = range_word_first(span_word_flags(w, lo, hi, holes@));
+            &&& 0 <= first < 8
+            &&& (!byte_in_range(word@[first], lo, hi) || holes@.contains(word@[first]))
+            &&& forall|lane: int| 0 <= lane < first ==> {
+                &&& byte_in_range(#[trigger] word@[lane], lo, hi)
+                &&& !holes@.contains(word@[lane])
+            }
+        },
+{
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn word_at(bytes: &[u8], i: usize) -> (word: [u8; 8])
+    requires
+        i + 8 <= bytes.len(),
+    ensures
+        word@ == bytes@.subrange(i as int, (i + 8) as int)
+    no_unwind
+{
+    bytes[i..i + 8].try_into().unwrap()
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn span_head<const HEAD: usize>(
+    bytes: &[u8],
+    from: usize,
+    class: &[bool; 256],
+) -> (result: (usize, bool))
+    requires
+        from <= bytes.len(),
+    ensures
+        from <= result.0 <= bytes.len(),
+        forall|j: int| from <= j < result.0 ==> class@[#[trigger] bytes@[j] as int],
+        result.1 && result.0 < bytes.len() ==> !class@[bytes@[result.0 as int] as int]
+    no_unwind
+{
+    let mut i = from;
+    for _ in 0..HEAD {
+        if !(i < bytes.len() && class[bytes[i] as usize]) {
+            return (i, true);
+        }
+        i += 1;
+    }
+    (i, false)
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn in_range(byte: u8, lo: u8, hi: u8) -> (result: bool)
+    ensures
+        result == byte_in_range(byte, lo, hi)
+    no_unwind
+{
+    (lo..=hi).contains(&byte)
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn trailing_zeros(v: u64) -> (result: u32)
+    ensures
+        result == vstd::std_specs::bits::u64_trailing_zeros(v)
+    no_unwind
+{
+    v.trailing_zeros()
+}
+
+} // verus!
 
 /// Whether `v` holds any zero byte (the classic zero-detect).
 #[inline(always)]
@@ -69,6 +235,8 @@ fn member_marks(v: u64, members: &[u8]) -> u64 {
 // ---------------------------------------------------------------------
 // range_run_end
 
+verus! {
+
 /// Index of the first byte at/after `from` outside `lo..=hi`, or
 /// `bytes.len()`: up to `HEAD` bytes singly, then a word at a time. How
 /// many is the caller's choice.
@@ -83,35 +251,105 @@ pub fn range_run_end<const HEAD: usize>(
     from: usize,
     lo: u8,
     hi: u8,
-) -> usize {
+) -> (result: usize)
+    requires
+        from <= bytes.len(),
+        bytes.len() <= usize::MAX - 8,
+        lo <= hi,
+        hi < 0x80,
+    ensures
+        from <= result <= bytes.len(),
+        forall|j: int| from <= j < result ==> byte_in_range(#[trigger] bytes@[j], lo, hi),
+        result < bytes.len() ==> !byte_in_range(bytes@[result as int], lo, hi)
+    no_unwind
+{
     debug_assert!(lo <= hi && hi < 0x80);
     let below = ONES * lo as u64;
     let above = ONES * (0x7F - hi) as u64;
     let mut i = from;
     let mut head = HEAD;
-    while head > 0 && i < bytes.len() && (lo..=hi).contains(&bytes[i]) {
+    while head > 0 && i < bytes.len() && in_range(bytes[i], lo, hi)
+        invariant
+            from <= i <= bytes.len(),
+            head <= HEAD,
+            i == from + (HEAD - head),
+            forall|j: int| from <= j < i ==> byte_in_range(#[trigger] bytes@[j], lo, hi),
+        decreases head,
+    {
         i += 1;
         head -= 1;
     }
     if head > 0 {
         return i;
     }
-    while i + 8 <= bytes.len() {
-        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+    while i + 8 <= bytes.len()
+        invariant
+            from <= i <= bytes.len(),
+            i <= usize::MAX - 8,
+            bytes.len() <= usize::MAX - 8,
+            lo <= hi,
+            hi < 0x80,
+            below == mul(ONES, lo as u64),
+            above == mul(ONES, (0x7F - hi) as u64),
+            forall|j: int| from <= j < i ==> byte_in_range(#[trigger] bytes@[j], lo, hi),
+        decreases bytes.len() - i,
+    {
+        let word = word_at(bytes, i);
+        let w = u64::from_le_bytes(word);
         let flags = (w | w.wrapping_sub(below) | w.wrapping_add(above)) & HIGH;
+        proof {
+            range_word_correct(w, word, lo, hi);
+            assert(flags == range_word_flags(w, lo, hi));
+            assert(w == vstd::bytes::spec_u64_from_le_bytes(word@));
+            assert(word@ =~= bytes@.subrange(i as int, (i + 8) as int));
+            assert(forall|lane: int| 0 <= lane < 8 ==> word@[lane] == bytes@[i + lane]);
+        }
         if flags != 0 {
-            return i + (flags.trailing_zeros() / 8) as usize;
+            let first = (trailing_zeros(flags) / 8) as usize;
+            proof {
+                assert(first as int == range_word_first(flags));
+                assert forall|j: int| from <= j < i + first
+                    implies byte_in_range(#[trigger] bytes@[j], lo, hi) by {
+                    if j >= i {
+                        let lane = j - i;
+                        assert(0 <= lane < first);
+                        assert(byte_in_range(word@[lane], lo, hi));
+                        assert(word@[lane] == bytes@[j]);
+                    }
+                }
+            }
+            return i + first;
+        }
+        proof {
+            assert forall|j: int| from <= j < i + 8
+                implies byte_in_range(#[trigger] bytes@[j], lo, hi) by {
+                if j >= i {
+                    let lane = j - i;
+                    assert(0 <= lane < 8);
+                    assert(byte_in_range(word@[lane], lo, hi));
+                    assert(word@[lane] == bytes@[j]);
+                }
+            }
         }
         i += 8;
     }
-    while i < bytes.len() && (lo..=hi).contains(&bytes[i]) {
+    while i < bytes.len() && in_range(bytes[i], lo, hi)
+        invariant
+            from <= i <= bytes.len(),
+            forall|j: int| from <= j < i ==> byte_in_range(#[trigger] bytes@[j], lo, hi),
+        decreases bytes.len() - i,
+    {
         i += 1;
     }
     i
 }
 
+} // verus!
+
 // ---------------------------------------------------------------------
 // span_run_end
+
+verus! {
 
 /// Index of the first byte at/after `from` that `class` has not, or
 /// `bytes.len()`: the body of a string that may hold nearly any
@@ -124,39 +362,104 @@ pub fn range_run_end<const HEAD: usize>(
 /// each exact at its lowest, so the lowest of both is. `hi` must be
 /// ASCII, and `class` must have every byte of `lo..=hi` that is no hole.
 #[inline]
-pub fn span_run_end<const HEAD: usize>(bytes: &[u8], from: usize, class: &[bool; 256], lo: u8, hi: u8, holes: &[u8]) -> usize {
+pub fn span_run_end<const HEAD: usize>(
+    bytes: &[u8],
+    from: usize,
+    class: &[bool; 256],
+    lo: u8,
+    hi: u8,
+    holes: &[u8],
+) -> (result: usize)
+    requires
+        from <= bytes.len(),
+        bytes.len() <= usize::MAX - 8,
+        lo <= hi,
+        hi < 0x80,
+        holes.len() <= 8,
+        span_class_ok(class, lo, hi, holes),
+    ensures
+        from <= result <= bytes.len(),
+        forall|j: int| from <= j < result ==> class@[#[trigger] bytes@[j] as int],
+        result < bytes.len() ==> !class@[bytes@[result as int] as int]
+    no_unwind
+{
     debug_assert!(lo <= hi && hi < 0x80);
-    let below = ONES * lo as u64;
-    let above = ONES * (0x7F - hi) as u64;
-    let mut i = from;
-    for _ in 0..HEAD {
-        if !(i < bytes.len() && class[bytes[i] as usize]) {
-            return i;
-        }
-        i += 1;
+    let (mut i, stopped) = span_head::<HEAD>(bytes, from, class);
+    if stopped {
+        return i;
     }
-    while i + 8 <= bytes.len() {
-        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-        let mut flags = (w | w.wrapping_sub(below) | w.wrapping_add(above)) & HIGH;
-        for &hole in holes {
-            let x = w ^ (hole as u64).wrapping_mul(ONES);
-            flags |= x.wrapping_sub(ONES) & !x & HIGH;
+    while i + 8 <= bytes.len()
+        invariant
+            from <= i <= bytes.len(),
+            i <= usize::MAX - 8,
+            bytes.len() <= usize::MAX - 8,
+            lo <= hi,
+            hi < 0x80,
+            holes.len() <= 8,
+            span_class_ok(class, lo, hi, holes),
+            forall|j: int| from <= j < i ==> class@[#[trigger] bytes@[j] as int],
+        decreases bytes.len() - i,
+    {
+        let word = word_at(bytes, i);
+        let w = u64::from_le_bytes(word);
+        let flags = span_flags(w, lo, hi, holes);
+        proof {
+            span_word_correct(w, word, holes, lo, hi);
+            assert(flags == span_word_flags(w, lo, hi, holes@));
+            assert(w == vstd::bytes::spec_u64_from_le_bytes(word@));
+            assert(word@ =~= bytes@.subrange(i as int, (i + 8) as int));
+            assert(forall|lane: int| 0 <= lane < 8 ==> word@[lane] == bytes@[i + lane]);
         }
         if flags == 0 {
+            proof {
+                assert forall|j: int| from <= j < i + 8
+                    implies class@[#[trigger] bytes@[j] as int] by {
+                    if j >= i {
+                        let lane = j - i;
+                        assert(0 <= lane < 8);
+                        assert(byte_in_range(word@[lane], lo, hi));
+                        assert(!holes@.contains(word@[lane]));
+                        assert(class@[word@[lane] as int]);
+                        assert(word@[lane] == bytes@[j]);
+                    }
+                }
+            }
             i += 8;
             continue;
         }
-        i += (flags.trailing_zeros() / 8) as usize;
+        let first = (trailing_zeros(flags) / 8) as usize;
+        proof {
+            assert(first as int == range_word_first(flags));
+            assert forall|j: int| from <= j < i + first
+                implies class@[#[trigger] bytes@[j] as int] by {
+                if j >= i {
+                    let lane = j - i;
+                    assert(0 <= lane < first);
+                    assert(byte_in_range(word@[lane], lo, hi));
+                    assert(!holes@.contains(word@[lane]));
+                    assert(class@[word@[lane] as int]);
+                    assert(word@[lane] == bytes@[j]);
+                }
+            }
+        }
+        i += first;
         if !class[bytes[i] as usize] {
             return i;
         }
         i += 1;
     }
-    while i < bytes.len() && class[bytes[i] as usize] {
+    while i < bytes.len() && class[bytes[i] as usize]
+        invariant
+            from <= i <= bytes.len(),
+            forall|j: int| from <= j < i ==> class@[#[trigger] bytes@[j] as int],
+        decreases bytes.len() - i,
+    {
         i += 1;
     }
     i
 }
+
+} // verus!
 
 // ---------------------------------------------------------------------
 // find_any_of
@@ -330,6 +633,9 @@ fn first_not_in_set_vec<S: Simd>(
     }
     first_not_in_set_swar(bytes, i, members)
 }
+
+#[cfg(kani)]
+mod proofs;
 
 // ---------------------------------------------------------------------
 // Tests: edge ladders per kernel, plus proptest differentials against
