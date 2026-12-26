@@ -284,6 +284,18 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
             }
         }
     };
+    // A type that holds itself is written a level deeper, as deep as
+    // the reader reads: built deeper by hand it is refused, not the
+    // stack's end. Any other pays nothing.
+    let body = match c.holds_itself() {
+        true => quote! {
+            #KRATE::__private::nest::deeper(<#KRATE::Json as #KRATE::Format>::LIMITS.depth, || {
+                #body
+                ::core::result::Result::Ok(())
+            })?;
+        },
+        false => body,
+    };
     Ok(quote! {
         const _: () = {
             impl #impl_generics #write_trait for #name #ty_generics #where_clause {

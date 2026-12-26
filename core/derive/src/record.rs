@@ -1568,6 +1568,18 @@ impl Gen<'_> {
                 }
             }
         };
+        // A type that holds itself is written a level deeper, as deep as
+        // the reader reads: built deeper by hand it is refused, not the
+        // stack's end. Any other pays nothing.
+        let body = match self.f.fmt.nests_on_thread() && c.holds_itself() {
+            true => quote! {
+                #krate::__private::nest::deeper(<#marker as #krate::Format>::LIMITS.depth, || {
+                    #body
+                    ::core::result::Result::Ok(())
+                })?;
+            },
+            false => body,
+        };
         quote! {
             impl #impl_generics #write_trait for #name #ty_generics #where_clause {
                 #[allow(unused_variables, clippy::all)]

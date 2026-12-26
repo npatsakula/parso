@@ -691,9 +691,36 @@ pub mod sink {
 /// reader reads, so a value built deeper by hand is an error and not the
 /// stack's end. MessagePack's and CBOR's `Value` count down a level a
 /// container, and a writer that keeps what it has open (TOML's, DER's,
-/// XML's) counts there.
+/// XML's) counts there; a derived write of a type that holds itself
+/// into a bare buffer (JSON's, MessagePack's, CBOR's) counts on the
+/// thread, by [`deeper`].
 pub mod nest {
     use crate::error::{Error, ErrorKind};
+    use std::cell::Cell;
+
+    std::thread_local!(static DEPTH: Cell<usize> = const { Cell::new(0) });
+
+    /// `write` a level deeper than the write it is in, refused where
+    /// that is past `limit`: what a derived write of a type that holds
+    /// itself goes through, its buffer counting nothing.
+    #[inline]
+    pub fn deeper<R>(limit: usize, write: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+        let depth = DEPTH.get();
+        if depth >= limit {
+            return Err(too_deep(limit));
+        }
+        DEPTH.set(depth + 1);
+        // Put back however `write` ends, a panic caught too.
+        struct Back(usize);
+        impl Drop for Back {
+            #[inline]
+            fn drop(&mut self) {
+                DEPTH.set(self.0);
+            }
+        }
+        let _back = Back(depth);
+        write()
+    }
 
     /// The error of a write past `limit`: an
     /// [`ErrorKind::Limit`] of `"nesting"`, at no byte.

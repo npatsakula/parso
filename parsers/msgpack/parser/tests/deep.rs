@@ -51,3 +51,32 @@ fn a_value_built_past_the_depth_is_refused_by_the_write() {
     });
 }
 
+
+/// A type that holds itself.
+#[derive(Debug, PartialEq, parso_msgpack::ReadMsgpack, parso_msgpack::WriteMsgpack)]
+struct N {
+    next: Option<Box<N>>,
+    v: u8,
+}
+
+/// A type that holds itself, built by hand one past the depth the
+/// reader reads, or 100,000 deep, is refused by its derived write on a
+/// thread of 1 MiB; at the depth it is written and read back. A deeper
+/// one took the stack down before.
+#[test]
+fn a_type_that_holds_itself_built_past_the_depth_is_refused_by_the_write() {
+    small(|| {
+        let limit = parso_msgpack::Limits::COUNTED.depth;
+        let nested = |depth: usize| (1..depth).fold(N { next: None, v: 1 }, |n, _| N { next: Some(Box::new(n)), v: 1 });
+        let at = nested(limit);
+        let written = parso_msgpack::write(&at).unwrap();
+        assert_eq!(parso_msgpack::read::<N>(&written).unwrap(), at);
+        for depth in [limit + 1, 100_000] {
+            let n = nested(depth);
+            let e = parso_msgpack::write(&n).unwrap_err();
+            assert!(matches!(e.kind(), parso_msgpack::ErrorKind::Limit { limit: l, .. } if *l == limit), "{e}");
+            // Its drop is the derived one, which recurses: Rust's own.
+            std::mem::forget(n);
+        }
+    });
+}

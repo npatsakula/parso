@@ -168,7 +168,7 @@ impl Format for Cbor {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_core::format::{kind, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
+    pub use parso_core::format::{kind, nest, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
     use crate::{Error, Reader};
 
     /// A byte string, or a null where the type has one.

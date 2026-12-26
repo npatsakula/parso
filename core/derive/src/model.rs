@@ -103,6 +103,14 @@ impl Fmt {
         matches!(self, Fmt::Cbor)
     }
 
+    /// Whether a derived write counts its nesting on the thread
+    /// (`parso_core::format::nest`): a format whose writer is a bare
+    /// buffer. The others' writers count what they have open, and
+    /// protobuf's write cannot fail.
+    pub fn nests_on_thread(self) -> bool {
+        matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor)
+    }
+
     /// Whether a type spelt as bytes, `Vec<u8>` and the like, is written
     /// as the format's byte string.
     pub fn has_bytes(self) -> bool {
@@ -488,6 +496,25 @@ impl Container {
             Body::Struct(s) => s.fields(),
             Body::Enum(_) => &[],
         }
+    }
+
+    /// Whether a field's type names the type itself, `Option<Box<Self>>`
+    /// or `Vec<Node>`: one that holds itself, and so can be built as deep
+    /// as memory goes. A type that holds itself through another is not
+    /// seen.
+    pub fn holds_itself(&self) -> bool {
+        fn names(tokens: proc_macro2::TokenStream, name: &syn::Ident) -> bool {
+            tokens.into_iter().any(|t| match t {
+                proc_macro2::TokenTree::Ident(i) => i == *name || i == "Self",
+                proc_macro2::TokenTree::Group(g) => names(g.stream(), name),
+                _ => false,
+            })
+        }
+        let fields: Vec<&Field> = match &self.body {
+            Body::Struct(s) => s.fields().iter().collect(),
+            Body::Enum(vars) => vars.iter().flat_map(|v| v.shape.fields()).collect(),
+        };
+        fields.iter().any(|f| names(quote::ToTokens::to_token_stream(&f.ty), &self.ident))
     }
 
     /// The one field a `transparent` struct, or one of one field, is.
