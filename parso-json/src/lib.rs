@@ -75,7 +75,7 @@ pub use simd_source::MaskSource;
 pub use fused::{FusedCursor, FusedSource};
 pub use typed::{
     read, write, unescape_value, BatchSource, JsonSource, JsonTyped,
-    ReadJson, StructuralSource, WriteJson, EOF_KIND,
+    ReadJson, StructuralSource, TokSource, WriteJson, EOF_KIND,
 };
 pub use parso_macros::{ReadJson, WriteJson};
 /// The scanner's named kind ABI (u8), published for the derive's

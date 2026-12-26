@@ -37,7 +37,7 @@
 //! is the third: lazy, with the register protocol.
 
 use crate::fused::PathFrames;
-use crate::typed::{JsonSource, Tok, TK_END};
+use crate::typed::{Tok, TokSource, TK_END};
 use crate::{Error, Spanned};
 use parso_core::scanner::Scanner;
 use parso_core::simd::{classify_sets, ClassifyChunk};
@@ -169,7 +169,7 @@ impl<'a> MaskSource<'a> {
     }
 }
 
-impl<'a> JsonSource<'a> for MaskSource<'a> {
+impl<'a> TokSource<'a, Error> for MaskSource<'a> {
     fn next_tok(&mut self) -> Tok {
         let b = self.input.as_bytes();
         // ws skip — the baked table, inline per site.

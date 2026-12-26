@@ -343,7 +343,7 @@ fn bench_json(c: &mut Criterion) {
         // pulls — rung (b) made `scan_one` compiled).
         g.bench_function("fused-tokens", |b| {
             b.iter(|| {
-                use parso_json::JsonSource;
+                use parso_json::TokSource;
                 let mut s =
                     parso_json::FusedSource::new(black_box(&big)).unwrap();
                 let mut n = 0usize;

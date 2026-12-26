@@ -11,7 +11,7 @@
 //! verdicts — because both derive from the same automata; that
 //! equality is the rung's differential.
 
-use crate::typed::{JsonSource, Tok, TK_END};
+use crate::typed::{Tok, TokSource, TK_END};
 use crate::{Error, Spanned};
 use parso_core::scanner::Scanner;
 
@@ -312,7 +312,7 @@ impl<'i> FusedSource<'i> {
     }
 }
 
-impl<'a> JsonSource<'a> for FusedSource<'a> {
+impl<'a> TokSource<'a, Error> for FusedSource<'a> {
     #[inline]
     fn next_tok(&mut self) -> Tok {
         self.cursor.next_tok()

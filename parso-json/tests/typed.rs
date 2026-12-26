@@ -4,6 +4,9 @@
 //! nesting), and the path-error pins.
 
 use parso_json::read;
+// the trait methods ride the core protocol now — the defining trait
+// must be in scope for calls on the concrete sources
+use parso_json::TokSource;
 use parso_json::{Json, ReadJson};
 use serde::Deserialize;
 

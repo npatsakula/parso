@@ -25,90 +25,22 @@ use std::borrow::Cow;
 /// generated kind check fails against it; errors say "end of input".
 pub const EOF_KIND: u8 = 11;
 
-/// One value at a time, and — for the derived lowering — everything
-/// the generated walk needs to be the parser. `'i` is the INPUT
-/// lifetime: borrowing reads (`&'i str`, `Cow<'i, str>`) are sound
-/// exactly as long as the source's input — the residency contract,
-/// encoded in the types. The streaming driver's window gives a
-/// shorter `'i`, and a borrowing struct simply will not compile held
-/// across refills.
-/// The register token: kind + span, 12 bytes, `Copy` — the hot pull
-/// protocol. `kind == ` [`TK_END`] means no token (end of input, or
-/// the source recorded the lexer's own error — [`JsonSource::
-/// take_sticky`] hands it up, the same `LexError` data the batch
-/// paths report). Small enough to return in registers: no sret
-/// memory round-trip, no per-pull `Result`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Tok {
-    pub kind: u8,
-    pub start: u32,
-    pub len: u32,
-}
+// The pull protocol lives in parso-core now — one source trait, every
+// format's pull tier over it (json's four sources today, xml's token
+// tier next); json re-exports the token record and binds the error
+// parameter.
+pub use parso_core::source::{Tok, TokSource, TK_END};
 
-/// No token: end of input or a stuck byte (the construction gate caps
-/// kinds at 254, so 255 is a total sentinel — the same argument as
-/// the scanner's `FIRST_KIND`).
-pub const TK_END: u8 = 255;
+/// The json binding of the pull protocol: [`TokSource`] with the
+/// crate's own error at its one touchpoint (`take_sticky`). A local
+/// alias trait, blanket-implemented over the binding — bounds and
+/// impls must name a trait, and `type` aliases cannot serve there —
+/// carrying the historical name the derives emit
+/// (`::parso_json::JsonSource<'i>`); the protocol itself is
+/// format-blind.
+pub trait JsonSource<'i>: TokSource<'i, Error> {}
 
-impl Tok {
-    #[inline]
-    pub fn is_end(self) -> bool {
-        self.kind == TK_END
-    }
-}
-
-/// One token in registers, or the recorded failure — the sticky-error
-/// protocol (simdjson's validate-at-read, our spelling): the hot pull
-/// never crosses a `Result`, and every error still surfaces exactly
-/// once with the batch paths' own data.
-pub trait JsonSource<'i> {
-    /// Pulls one token. Infallible on the hot path: end-of-input and
-    /// lexer failure both return [`TK_END`]; the failure is recorded
-    /// and fetched via [`Self::take_sticky`].
-    fn next_tok(&mut self) -> Tok;
-    /// The recorded lexer failure, when the last [`Self::next_tok`]
-    /// returned `TK_END` because the scanner got stuck. Idempotent.
-    fn take_sticky(&mut self) -> Option<Error> {
-        None
-    }
-    /// Clears a recorded failure (the untagged tier's rewind: a
-    /// failed variant try must not poison the retry). No-ops on the
-    /// batch sources (they never stick).
-    fn clear_sticky(&mut self) {}
-    /// The maintained path stack's depth (a rewind checkpoint).
-    fn frame_mark(&self) -> usize {
-        0
-    }
-    /// Truncates the maintained path stack to a checkpoint (and the
-    /// depth with it). No-ops on the batch sources.
-    fn frame_truncate(&mut self, _len: usize) {}
-    fn offset(&self) -> usize;
-    fn text(&self, span: Spanned) -> &str;
-    /// The raw protocol the lowering targets.
-    fn pairs(&self) -> &[(u32, u32)];
-    fn kinds(&self) -> &[u8];
-    fn input(&self) -> &'i str;
-    fn index(&self) -> usize;
-    fn set_index(&mut self, i: usize);
-    /// The path at `at`, reconstructed by walking the spans up to it
-    /// — the cold side of the lazy-path rule.
-    fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
-        let _ = at;
-        Vec::new()
-    }
-    // --- frame hooks (the fused walk's maintained path; batch
-    // sources reconstruct instead and take the no-ops). The keys are
-    // `&'static str` by construction — the lowering's every call site
-    // is a field-name literal — so the maintained path is
-    // allocation-free. ---
-    fn push_frame(&mut self, _key: &'static str) {}
-    fn pop_frame(&mut self) {}
-    fn set_frame_key(&mut self, _key: &'static str) {}
-    /// The runtime-key twin (a DOM's keys are not literals; the
-    /// batch sources ignore it — they reconstruct paths from spans).
-    fn set_frame_key_dyn(&mut self, _key: &str) {}
-    fn bump_frame(&mut self) {}
-}
+impl<'i, S: TokSource<'i, Error>> JsonSource<'i> for S {}
 
 /// The structural source: the simdjson-style stage 1 — spans and
 /// kinds (`read_entries`' substrate).
@@ -131,7 +63,7 @@ impl<'a> StructuralSource<'a> {
     }
 }
 
-impl<'i, 'a: 'i> JsonSource<'i> for StructuralSource<'a> {
+impl<'i, 'a: 'i> TokSource<'i, Error> for StructuralSource<'a> {
     #[inline]
     fn next_tok(&mut self) -> Tok {
         match self.spans.get(self.i) {
@@ -261,7 +193,7 @@ impl<'a> BatchSource<'a> {
     }
 }
 
-impl<'i, 'a: 'i> JsonSource<'i> for BatchSource<'a> {
+impl<'i, 'a: 'i> TokSource<'i, Error> for BatchSource<'a> {
     fn next_tok(&mut self) -> Tok {
         match self.pairs.get(self.i) {
             Some(&(s, e)) => {

@@ -20,6 +20,7 @@ mod bytes;
 pub mod simd;
 pub mod scanner;
 pub mod simd_bridge;
+pub mod source;
 pub mod lr;
 pub mod lex;
 #[doc(hidden)]
