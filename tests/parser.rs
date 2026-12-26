@@ -414,3 +414,17 @@ fn a_reader_by_hand_and_the_grammar_agree_on_what_is_in_the_language() {
     }
     assert!(taken > 100, "{taken}");
 }
+
+#[test]
+fn every_parser_reads_past_its_errors_and_keeps_every_byte() {
+    let text = "1 +  (2 * x";
+    let r = calc::parse_recovering(text);
+    let said: Vec<String> = r.errors.iter().map(|e| e.to_string()).collect();
+    // The first error is `parse`'s, its help the repair.
+    assert_eq!(said, [format!("{}; the parse went on as if: insert ')' here", calc::parse(text).unwrap_err())]);
+    assert!(r.tree.is_some());
+    assert_eq!(r.lossless.unwrap().print(), text.as_bytes());
+    let whole = calc::lossless("1 + 2 ").unwrap();
+    assert_eq!((whole.print(), whole.tokens()), (b"1 + 2 ".to_vec(), 3));
+    assert_eq!(calc::lossless(text).err().map(|e| e.to_string()), calc::parse(text).err().map(|e| e.to_string()));
+}

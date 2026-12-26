@@ -27,11 +27,13 @@ The message is computed from it; only `Custom` holds free text.
 | `Unknown` | `what`, `name`, `nearest` | ``unknown field `hots`, perhaps `host` `` |
 | `Duplicate` | `what`, `name`, `first` | ``key `a` given twice`` |
 | `Limit` | `what`, `limit` | `nesting past the limit of 128` |
+| `Io` | `kind`, `message` | the source's or sink's I/O error, as `write_to`, `read_from` and `Buffered` give it |
 | `Custom` | `message` | what a hand-written read said |
 
 `Expected` is what could have stood there: the grammar's `Names`, its
 `Rules { rules, tokens }` where a rule stands for tokens, the
-lexer's `Bytes` (a `ByteSet`, all 256 of them kept), `More { count, unit,
+lexer's `Bytes` (a `ByteSet`, all 256 of them kept), a `Token` where a
+lexer that reads characters does not say which, `More { count, unit,
 of }` where a length ran past the input, or a `Rule` in words. `Found` is
 `End`, the `Byte` the lexer stopped at, the input's `Text`, or something
 `Named`. `Open` is what the input ended inside and where it opened;
@@ -186,8 +188,11 @@ Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to t
 
 `parso::recover` parses on past each error from a grammar's tables
 alone, as an emitted parser has them (`__parso_tables()`, cold and
-emitted for every LR grammar). Where the tables refuse a token the
-repair is the fewest edits there, each putting in a token the state
+emitted for every LR grammar); every `parser!`, and every `grammar!`
+with `ast;`, has it as `parse_recovering(text)` beside `lossless(text)`,
+both the runtime's `recover::Grammar` that the grammar emits as
+`RECOVER`. Where the tables refuse a token the repair is the fewest
+edits there, each putting in a token the state
 takes or leaving out the one refused, after which the next three tokens
 are taken: CPCT+'s search cut to edits at the error, at most three edits
 and 20,000 ways tried; inserting is tried before deleting. Where none is
@@ -216,9 +221,11 @@ Error[parso::eof]: expected '.' or '=', found end of input inside `bind`
    | Help: a `let` ends with `in` and the body its bindings are for: `let a = 1; in a`
 ```
 
-`parso_nix::parse_recovering(text)` gives every error, 32 at most, in
-`Diagnostics`, each with the catalogue's help or the repair (`the parse
-went on as if: insert ']' here`), and where every one was repaired the
+`parse_recovering(text)` gives every error, 32 at most, in
+`Diagnostics`, each with the repair as its help (`the parse went on as
+if: insert ']' here`), or where a catalogue is given its message
+(`RECOVER.recovering(text, parse(text), Some(catalogue), …)`, as
+`parso_nix::parse_recovering` reads it), and where every one was repaired the
 typed tree and the lossless tree of the text as repaired: a token put in
 is there of no bytes where it would stand (`Lossless::missing`), one
 left out is trivia marked `skipped`, so the lossless tree still prints
@@ -243,7 +250,7 @@ pub trait Diagnostic {
 
 `Error`'s codes are stable: `parso::syntax`, `parso::eof`,
 `parso::type`, `parso::range`, `parso::missing`, `parso::unknown`,
-`parso::duplicate`, `parso::limit`, `parso::custom`. Its primary label is
+`parso::duplicate`, `parso::limit`, `parso::io`, `parso::custom`. Its primary label is
 on its span; an `Eof` has a second label, "opened here", on what is
 still open; a `Duplicate` one on the first occurrence; a syntax error
 one, "in this `list` (`expr`)", where the innermost rule it was in

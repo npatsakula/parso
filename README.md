@@ -67,9 +67,9 @@ assert_eq!(parso_json::write(&p)?, r#"{"x":1,"y":2}"#);
 Every reader returns one error type, `parso::Error`, a pointer wide. Its
 `kind()` is data, each kind holding its evidence: `Syntax { expected,
 found, contexts }`, `Eof { expected, open }`, `Type { expected, found }`,
-`Range { value, target }`, `Missing { field }`, `Unknown { name, nearest
-}`, `Duplicate { name, first }`, `Limit { what, limit }`, and `Custom`,
-the one of free text; with it the bytes it is at and the path of fields
+`Range { value, target }`, `Missing { field }`, `Unknown { what, name,
+nearest }`, `Duplicate { what, name, first }`, `Limit { what, limit }`,
+`Io { kind, message }`, and `Custom`, the one of free text; with it the bytes it is at and the path of fields
 to it. The message is computed from that:
 
 ```rust

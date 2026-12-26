@@ -19,8 +19,20 @@
 //! its end, and its message is said of every input refused in the state
 //! the sentence is. [`Tables::catalogue`] checks every entry still
 //! reaches an error at its end, and that no two reach one state.
+//!
+//! **A parser's.** What `parser!` emits a grammar with a tree as,
+//! `RECOVER`, is a [`Grammar`]: its `parse_recovering` and `lossless`
+//! are [`Grammar::recovering`] and [`Grammar::lossless`], and with a
+//! catalogue of its own a format says its errors by [`Grammar::said`].
 
-use crate::lr::{ExpectedTerm, Rows, Step, Walk};
+use crate::diagnostic::Diagnostics;
+use crate::error::{Error, ErrorKind, Found as Shown};
+use crate::lossless::{Lossless, Role};
+use crate::lr::{ExpectedTerm, ParseError, Rows, Step, Walk};
+use crate::syntax::Found;
+use crate::tape::{Reduction, RuleShape};
+use std::borrow::Cow;
+use std::ops::{Index, Range};
 
 /// Tokens taken after a repair for it to be one.
 pub const AHEAD: usize = 3;
@@ -291,4 +303,202 @@ impl<'m> Catalogue<'m> {
     pub fn is_empty(&self) -> bool {
         self.keyed.is_empty()
     }
+}
+
+/// What a parser's tree is read with past its errors and kept whole by,
+/// as `parser!` emits it for a lexer of a text `X`, `str` or `[u8]`: its
+/// tables and its walk, its rules' shapes, and its lexer's tokens with
+/// the kinds no rule sees among them. Its `parse_recovering` and
+/// `lossless` are [`Grammar::recovering`] and [`Grammar::lossless`].
+pub struct Grammar<X: ?Sized + 'static, Nd: 'static, Pr: 'static> {
+    pub tables: fn() -> Tables<'static>,
+    /// A column as an error says it.
+    pub term: fn(&ExpectedTerm<char, &'static str>) -> String,
+    pub parse_kinds: fn(&[u8], &mut Vec<Reduction>) -> Result<(), ParseError<char, &'static str>>,
+    pub rule_shape: fn(u16) -> RuleShape<'static, Nd, Pr>,
+    /// Every token of a text, kinds and spans; `None` where the lexer
+    /// refuses it, or it ends inside a mode its last token, one no rule
+    /// sees, does not end.
+    pub tokens: fn(&X) -> Option<(Vec<u8>, Vec<(u32, u32)>)>,
+    /// The kinds no rule sees.
+    pub ignored: &'static [u8],
+}
+
+/// What [`Grammar::recovering`] makes of a text: the tree, where every
+/// error was repaired, and an error for each.
+pub struct Repaired<'i, T, Nd: 'static, Pr: 'static> {
+    /// The tree of the text as repaired: a token a repair put in is
+    /// there as text of no bytes where it would stand, one it left out
+    /// is not. `None` where an error had no repair.
+    pub tree: Option<T>,
+    /// The lossless tree of the text as repaired, every byte of the text
+    /// in it: a token put in is [`missing`](Lossless::missing), one left
+    /// out a [`skipped`](crate::lossless::Piece::skipped) piece of trivia.
+    pub lossless: Option<Lossless<'i, Nd, Pr>>,
+    /// The errors, in order, each with its help: the catalogue's message
+    /// for its state, or the repair.
+    pub errors: Diagnostics<Error>,
+}
+
+impl<X, Nd, Pr> Grammar<X, Nd, Pr>
+where
+    X: ?Sized + AsRef<[u8]> + Found + Index<Range<usize>, Output = X>,
+{
+    /// The kinds of `input` the rules see.
+    pub fn kinds(&self, input: &X) -> Option<Vec<u8>> {
+        let (kinds, _) = (self.tokens)(input)?;
+        Some(kinds.into_iter().filter(|k| !self.ignored.contains(k)).collect())
+    }
+
+    /// The lossless tree of `input`: a node a production as the grammar
+    /// was lowered, every token in it, each piece the rules don't see
+    /// the leading trivia of the token after it, and what follows the
+    /// last token the tree's trailing trivia. Refused, the error is
+    /// `parse`'s, the input read again.
+    pub fn lossless<'i>(&self, input: &'i X, parse: impl FnOnce() -> Option<Error>) -> Result<Lossless<'i, Nd, Pr>, Error> {
+        let built = (|| {
+            let (kinds, spans) = (self.tokens)(input)?;
+            let seen: Vec<u8> = kinds.iter().copied().filter(|k| !self.ignored.contains(k)).collect();
+            let mut tape = Vec::new();
+            (self.parse_kinds)(&seen, &mut tape).ok()?;
+            let role = |_, k| if self.ignored.contains(&k) { Role::Trivia } else { Role::Token };
+            Lossless::build(input.as_ref(), &kinds, &spans, role, &tape, self.rule_shape).ok()
+        })();
+        // Past a typed tree's nesting the lossless one is still built:
+        // its walks do not recurse.
+        built.ok_or_else(|| parse().unwrap_or_else(|| Error::custom("the lossless tree is not the typed tree's")))
+    }
+
+    /// `e`, a parse's error of `input`, with `catalogue`'s message for
+    /// the state it was refused in as its help, if it has one.
+    #[cold]
+    pub fn said(&self, input: &X, catalogue: &Catalogue<'static>, e: Error) -> Error {
+        if !matches!(e.kind(), ErrorKind::Syntax { .. } | ErrorKind::Eof { .. }) {
+            return e;
+        }
+        let Some(kinds) = self.kinds(input) else { return e };
+        match (self.tables)().refused(&kinds).and_then(|(_, state)| catalogue.message(state)) {
+            Some(help) => e.with_help(help),
+            None => e,
+        }
+    }
+
+    /// Reads `input` going on past its errors, 32 at most: each repaired
+    /// by the fewest tokens put in or left out where it was found, after
+    /// which the parse goes on. `parsed` is the parse of `input`, its
+    /// error the first, and `tree` the tree of tokens, by their spans and
+    /// kinds; the help of an error is `catalogue`'s message for its state
+    /// or else the repair. A text `parsed` takes is read as it is, with
+    /// no errors.
+    pub fn recovering<'i, T>(
+        &self,
+        input: &'i X,
+        parsed: Result<T, Error>,
+        catalogue: Option<&Catalogue<'static>>,
+        tree: impl FnOnce(&[(u32, u32)], &[u8]) -> Option<T>,
+    ) -> Repaired<'i, T, Nd, Pr> {
+        let mut errors = Diagnostics::new();
+        let first = match parsed {
+            Ok(tree) => {
+                let lossless = self.lossless(input, || None).ok();
+                return Repaired { tree: Some(tree), lossless, errors };
+            }
+            Err(e) => e,
+        };
+        let Some((all_kinds, all_spans)) = (self.tokens)(input) else {
+            errors.push(first);
+            return Repaired { tree: None, lossless: None, errors };
+        };
+        let ignored = |k: u8| self.ignored.contains(&k);
+        let (kinds, spans): (Vec<u8>, Vec<(u32, u32)>) =
+            all_kinds.iter().zip(&all_spans).filter(|(k, _)| !ignored(**k)).map(|(k, s)| (*k, *s)).unzip();
+        let tables = (self.tables)();
+        let recovered = tables.recover(&kinds, 32);
+        let said = |c: usize| (self.term)(&tables.terms[c]);
+        let text = |at: usize| spans.get(at).map(|&(from, to)| &input[from as usize..to as usize]);
+        for (i, repair) in recovered.repairs.iter().enumerate() {
+            let offset = spans.get(repair.at).map_or(input.as_ref().len(), |&(from, _)| from as usize);
+            let error = match i {
+                0 => first.clone(),
+                _ => crate::syntax::unexpected(offset, repair.expected.iter().map(|c| said(*c)).collect(), text(repair.at)),
+            };
+            let help = match catalogue.and_then(|c| c.message(repair.state)) {
+                Some(message) => Some(Cow::Borrowed(message)),
+                None if repair.edits.is_empty() => None,
+                None => Some(Cow::Owned(repair_said(&repair.edits, said, text(repair.at)))),
+            };
+            errors.push(match (help, error.help_text()) {
+                (Some(help), None) => error.with_help(help),
+                _ => error,
+            });
+        }
+        if !recovered.whole {
+            return Repaired { tree: None, lossless: None, errors };
+        }
+        // The repaired tokens' spans: one put in stands, of no bytes,
+        // where the next token kept starts, or at the end.
+        let mut next = input.as_ref().len() as u32;
+        let mut at = vec![0u32; recovered.from.len()];
+        for (i, from) in recovered.from.iter().enumerate().rev() {
+            at[i] = match from {
+                Some(j) => {
+                    next = spans[*j as usize].0;
+                    next
+                }
+                None => next,
+            };
+        }
+        let repaired: Vec<(u32, u32)> = recovered.from.iter().zip(&at).map(|(from, &a)| from.map_or((a, a), |j| spans[j as usize])).collect();
+        let tree = tree(&repaired, &recovered.kinds);
+        // The whole scan with the repairs in it, for the lossless tree.
+        let mut all: Vec<(u8, (u32, u32), Role)> = Vec::with_capacity(all_kinds.len() + 4);
+        let mut kept = recovered.from.iter().zip(&recovered.kinds).zip(&repaired).peekable();
+        let mut j = 0u32;
+        for (&kind, &span) in all_kinds.iter().zip(&all_spans) {
+            if ignored(kind) {
+                all.push((kind, span, Role::Trivia));
+                continue;
+            }
+            while let Some(((None, &k), &s)) = kept.peek().map(|((f, k), s)| ((**f, *k), *s)) {
+                all.push((k, s, Role::Token));
+                kept.next();
+            }
+            if recovered.deleted.contains(&j) {
+                all.push((kind, span, Role::Skipped));
+            } else {
+                all.push((kind, span, Role::Token));
+                kept.next();
+            }
+            j += 1;
+        }
+        for ((_, &k), &s) in kept {
+            all.push((k, s, Role::Token));
+        }
+        let lossless = {
+            let (kinds, rest): (Vec<u8>, Vec<((u32, u32), Role)>) = all.into_iter().map(|(k, s, r)| (k, (s, r))).unzip();
+            let (spans, roles): (Vec<(u32, u32)>, Vec<Role>) = rest.into_iter().unzip();
+            let mut tape = Vec::new();
+            (self.parse_kinds)(&recovered.kinds, &mut tape).ok().and_then(|()| {
+                Lossless::build(input.as_ref(), &kinds, &spans, |i, _| roles[i], &tape, self.rule_shape).ok()
+            })
+        };
+        Repaired { tree, lossless, errors }
+    }
+}
+
+/// A repair as a help says it: `insert `;``, `delete `)``.
+fn repair_said<X: ?Sized + Found>(edits: &[Edit], said: impl Fn(usize) -> String, found: Option<&X>) -> String {
+    let mut out = Vec::new();
+    let inserted: Vec<String> = edits.iter().filter_map(|e| match e { Edit::Insert(c) => Some(said(*c)), Edit::Delete => None }).collect();
+    if !inserted.is_empty() {
+        out.push(format!("insert {} here", inserted.join(", ")));
+    }
+    let deleted = edits.iter().filter(|e| matches!(e, Edit::Delete)).count();
+    if deleted > 0 {
+        out.push(match (deleted, found.map(Found::found)) {
+            (1, Some(Shown::Text(found))) => format!("delete `{found}`"),
+            (n, _) => format!("delete {n} tokens from here"),
+        });
+    }
+    format!("the parse went on as if: {}", out.join(", then "))
 }

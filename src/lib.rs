@@ -183,6 +183,7 @@ pub use parso_core::lex;
 pub use parso_core::lr;
 pub use parso_core::modes;
 pub use parso_core::read;
+pub use parso_core::recover;
 pub mod record;
 pub use parso_core::source;
 pub use parso_core::lossless;

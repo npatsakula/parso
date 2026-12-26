@@ -42,8 +42,8 @@ fn checked() -> (Vec<(Vec<u8>, &'static str)>, Vec<String>) {
     let mut entries = Vec::new();
     let mut wrong = Vec::new();
     for (sentence, message) in ENTRIES {
-        match crate::seen(sentence) {
-            Some((kinds, _, _)) => entries.push((kinds, *message)),
+        match crate::syntax::RECOVER.kinds(sentence) {
+            Some(kinds) => entries.push((kinds, *message)),
             None => wrong.push(format!("{sentence:?} is refused by the lexer")),
         }
     }

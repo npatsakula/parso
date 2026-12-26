@@ -1383,6 +1383,58 @@ pub(super) fn ast_mod(
             parse_tokens_as::<Span>(input, spans, kinds)
         }
     });
+    // What a parse past its errors and the lossless tree are read with,
+    // the work the runtime's: the lexer's every token, those no rule
+    // sees among them.
+    let tokens_of = match ignored.is_empty() {
+        true => quote! { #tokens::structural(input).ok()? },
+        false => quote! {{
+            let (scan, open) = #tokens::structural_open(input).ok()?;
+            if open > 1 || (open == 1 && !scan.kinds.last().is_some_and(|kind| IGNORED.contains(kind))) {
+                return ::core::option::Option::None;
+            }
+            scan
+        }},
+    };
+    let recovering = quote! {
+        const IGNORED: &[u8] = {
+            #[allow(unused_imports)]
+            use super::super::*;
+            &[#(#tokens::#ignored),*]
+        };
+
+        /// The parse past its errors and the lossless tree of this
+        /// grammar, as its [`parse_recovering`] and [`lossless`] read
+        /// them: with a catalogue of messages, its `recovering` and `said`.
+        pub static RECOVER: #runtime::recover::Grammar<Text, super::Node, super::Prod> = #runtime::recover::Grammar {
+            tables: super::__parso_tables,
+            term: super::describe_expected,
+            parse_kinds: super::parse_kinds,
+            rule_shape: super::rule_shape,
+            tokens: |input| {
+                #[allow(unused_imports)]
+                use super::super::*;
+                let scan = #tokens_of;
+                ::core::option::Option::Some((scan.kinds, scan.spans))
+            },
+            ignored: IGNORED,
+        };
+
+        /// Reads `input` going on past its errors, 32 at most, each
+        /// repaired by the fewest tokens put in or left out where it was
+        /// found: the tree as repaired, its lossless tree, and an error
+        /// each, the first [`parse`]'s.
+        pub fn parse_recovering<'i>(input: &'i Text) -> #runtime::recover::Repaired<'i, #root_span, super::Node, super::Prod> {
+            RECOVER.recovering(input, parse(input), ::core::option::Option::None, |spans, kinds| parse_tokens(input, spans, kinds).ok())
+        }
+
+        /// The tree of `input` with every token, comment and space in
+        /// it, which prints back to the input byte for byte; refused as
+        /// [`parse`] refuses.
+        pub fn lossless(input: &Text) -> ::core::result::Result<#runtime::lossless::Lossless<'_, super::Node, super::Prod>, #runtime::error::Error> {
+            RECOVER.lossless(input, || parse(input).err())
+        }
+    };
     let parse_as_use = spanned.then(|| quote! { pub use self::ast::parse_as; });
     Ok(quote! {
         #descend
@@ -1549,6 +1601,8 @@ pub(super) fn ast_mod(
             }
 
             #parse_tokens
+
+            #recovering
 
             #spanned_entries
         }
