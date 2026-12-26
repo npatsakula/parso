@@ -1,13 +1,10 @@
-//! The middle-end's canonical analysis: everything downstream — the
-//! planner, the arm emitters, the reference scanner, the error sets —
-//! derives from [`TokenFacts`], not from the syntax of the `Re` trees.
+//! The analysis of a lexer's token set that the emitters and the
+//! reference scanner read: [`TokenFacts`], computed from the automata and
+//! not from the syntax of the `Re` trees.
 //!
-//! The division of labor (the redesign's core principle): **recognizers
-//! propose, the DFA disposes.** `shape`'s syntactic recognizers stay —
-//! the `Re` tree is more informative than any determinized table — but
-//! their proposals are verified against these automata before any
-//! emission trusts them, replacing soundness conditions that used to
-//! live in prose.
+//! `shape`'s syntactic recognizers propose a token's shape, since the
+//! `Re` tree says more than a determinized table; these automata check
+//! each proposal before anything emitted relies on it.
 //!
 //! [`TokenFacts`] is byte-canonical: one [`bytes::ByteDfa`] per token
 //! (the same compilation `compile_bytes` performs), the merged product

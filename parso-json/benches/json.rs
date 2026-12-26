@@ -53,7 +53,7 @@ fn big_doc(entries: usize) -> String {
 
 /// A small seeded generator, so random corpora are the same every run.
 /// `big_doc` repeats one shape, which the branch predictor learns, so
-/// verdicts need these too (docs/codegen-revision.md).
+/// verdicts need these too.
 struct Rng(u64);
 
 impl Rng {

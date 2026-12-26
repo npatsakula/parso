@@ -1,6 +1,5 @@
-//! The scanner↔parser bridge (docs/middle-end.md): the construction
-//! check that proves the token-kind↔terminal mapping TOTAL — rung 1
-//! of the compatibility program (C1, closure). The mapping itself
+//! The bridge between a lexer's token kinds and a grammar's terminals:
+//! the construction check that proves the mapping total. The mapping itself
 //! cannot be inferred (a kind is a bare index into the lexer's rules;
 //! a terminal's char is free vocabulary — `'t'` for the `true` rule),
 //! so the DSL declares it once and [`Bridge::new`] PROVES it:

@@ -1,7 +1,5 @@
-//! `#[derive(ReadJson)]` (docs/readjson.md, docs/fused-walk.md rung
-//! 2) — the lowering compiler, PULL MODE: the generated walk pulls
-//! tokens into registers from the cursor (no index arithmetic over a
-//! materialized batch — the fused tier), hands the cursor down
+//! `#[derive(ReadJson)]`: the generated walk pulls tokens from the
+//! cursor one at a time, hands the cursor down
 //! sequentially for nested reads, and maintains the path through the
 //! source's frame hooks. The walk is derived from the field list and
 //! types, and its syntax from the grammar: an object, an array and a pair

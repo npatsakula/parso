@@ -175,7 +175,7 @@ fn doc(kb: usize) -> String {
 
 /// A small seeded generator, so random corpora are the same every run.
 /// The periodic documents let the branch predictor learn the input, so
-/// every verdict needs these too (docs/codegen-revision.md).
+/// every verdict needs these too.
 struct Rng(u64);
 
 impl Rng {
