@@ -65,151 +65,19 @@ pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
     })
 }
 
-/// The structural index — simdjson's stage-1 architecture for the
-/// streaming path: one validating pass producing `(start, end)` pairs,
-/// eight bytes per token instead of twenty-four, no automaton, no
-/// token kinds stored (the byte at `start` determines the kind).
-/// `scan` above stays as the compat/reference path; parity is pinned
-/// by the differential suites.
+/// The structural index, emitted by our own macro for this grammar
+/// (the shape gate passed at compile time): one validating pass, one
+/// `(start, end)` pair per token. `scan` above stays as the
+/// compat/reference path; parity is pinned by the differential suites.
 fn structural_index(input: &str) -> Result<Vec<(u32, u32)>, LexError> {
-    let b = input.as_bytes();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(b.len() / 4 + 1);
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        match c {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'"' => {
-                // Escape-aware skip to the close; the walk unescapes.
-                let mut j = i + 1;
-                loop {
-                    if j >= b.len() {
-                        return Err(LexError { offset: i });
-                    }
-                    match b[j] {
-                        b'\\' => j += 2,
-                        b'"' => {
-                            j += 1;
-                            break;
-                        }
-                        _ => j += 1,
-                    }
-                }
-                out.push((i as u32, j as u32));
-                i = j;
-            }
-            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
-                out.push((i as u32, i as u32 + 1));
-                i += 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                let len = number_len(b, i).ok_or(LexError { offset: i })?;
-                out.push((i as u32, (i + len) as u32));
-                i += len;
-            }
-            b't' => {
-                if b[i..].starts_with(b"true") {
-                    out.push((i as u32, i as u32 + 4));
-                    i += 4;
-                } else {
-                    return Err(LexError { offset: i });
-                }
-            }
-            b'f' => {
-                if b[i..].starts_with(b"false") {
-                    out.push((i as u32, i as u32 + 5));
-                    i += 5;
-                } else {
-                    return Err(LexError { offset: i });
-                }
-            }
-            b'n' => {
-                if b[i..].starts_with(b"null") {
-                    out.push((i as u32, i as u32 + 4));
-                    i += 4;
-                } else {
-                    return Err(LexError { offset: i });
-                }
-            }
-            _ => return Err(LexError { offset: i }),
-        }
-    }
-    Ok(out)
+    jsontok::structural(input)
 }
 
-/// Longest valid number per the grammar (the `Num` token):
-/// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ((e|E) (+|-)? [0-9]+)?` —
-/// maximal munch with backtracking, so `1e` is the number `1` (the
-/// `e` then fails as a token, exactly like the engine's per-byte
-/// maximal munch).
-fn number_len(b: &[u8], start: usize) -> Option<usize> {
-    let digit =
-        |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
-    let mut i = start;
-    if b.get(i) == Some(&b'-') {
-        i += 1;
-    }
-    match b.get(i) {
-        Some(&c) if c == b'0' => i += 1,
-        Some(&c) if c.is_ascii_digit() => {
-            i += 1;
-            while digit(i) {
-                i += 1;
-            }
-        }
-        _ => return None,
-    }
-    let mut len = i - start;
-    if b.get(i) == Some(&b'.') && digit(i + 1) {
-        i += 2;
-        while digit(i) {
-            i += 1;
-        }
-        len = i - start;
-    }
-    if matches!(b.get(i), Some(&b'e') | Some(&b'E')) {
-        let mut j = i + 1;
-        if matches!(b.get(j), Some(&b'+') | Some(&b'-')) {
-            j += 1;
-        }
-        if digit(j) {
-            j += 1;
-            while digit(j) {
-                j += 1;
-            }
-            len = j - start;
-        }
-    }
-    Some(len)
-}
-
-/// Kind of the token at `start` — from its first byte alone, which is
-/// exactly what the grammar's first-byte disjointness guarantees. A
-/// 256-entry table: a match with byte ranges compiled to a comparison
-/// chain and measured 11% of the whole parse.
-const KIND_TABLE: [u8; 256] = {
-    let mut t = [K_NULL as u8; 256];
-    t[b'"' as usize] = K_STRING as u8;
-    t[b'{' as usize] = K_LBRACE as u8;
-    t[b'}' as usize] = K_RBRACE as u8;
-    t[b'[' as usize] = K_LBRACKET as u8;
-    t[b']' as usize] = K_RBRACKET as u8;
-    t[b',' as usize] = K_COMMA as u8;
-    t[b':' as usize] = K_COLON as u8;
-    t[b't' as usize] = K_TRUE as u8;
-    t[b'f' as usize] = K_FALSE as u8;
-    t[b'-' as usize] = K_NUMBER as u8;
-    let mut i = b'0' as usize;
-    while i <= b'9' as usize {
-        t[i] = K_NUMBER as u8;
-        i += 1;
-    }
-    t
-};
-
-#[inline]
-fn kind_at(b: &[u8], start: usize) -> usize {
-    KIND_TABLE[b[start] as usize] as usize
+/// Kind of the token at `start`. The `K_*` constants are the lexer's
+/// regex order, which is the DSL order, which is what the macro's
+/// `STRUCTURAL_KIND` table indexes — one table load.
+fn kind_at(input: &str, start: usize) -> usize {
+    jsontok::STRUCTURAL_KIND[input.as_bytes()[start] as usize] as usize
 }
 
 use crate::cfg::Ast;
@@ -651,7 +519,7 @@ impl<'de> Stream<'de> {
     fn at(&self, i: usize) -> Spanned {
         let (start, end) = self.index[i];
         Spanned {
-            kind: kind_at(self.input.as_bytes(), start as usize),
+            kind: kind_at(self.input, start as usize),
             start: start as usize,
             len: (end - start) as usize,
         }
@@ -666,7 +534,7 @@ impl<'de> Stream<'de> {
     /// nothing else; spans are built only where text is consumed.
     fn peek_kind(&self) -> Option<usize> {
         let &(s, _) = self.index.get(self.pos)?;
-        Some(KIND_TABLE[self.input.as_bytes()[s as usize] as usize] as usize)
+        Some(kind_at(self.input, s as usize))
     }
 
     /// The token at the cursor as a full span, advancing past it.

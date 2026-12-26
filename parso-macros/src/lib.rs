@@ -289,6 +289,378 @@ fn to_re(expr: &Expr) -> Re<char> {
     }
 }
 
+
+// ---------------------------------------------------------------------
+// Structural-arm emission: the shape data compiled to constant
+// patterns — classes become `matches!` ranges, literals byte strings,
+// every arm straight-line code with no descriptor to interpret.
+
+fn byte_ranges(mut bs: Vec<u8>) -> Vec<(u8, u8)> {
+    bs.sort_unstable();
+    bs.dedup();
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < bs.len() {
+        let lo = bs[k];
+        let mut hi = lo;
+        while k + 1 < bs.len() && bs[k + 1] == hi + 1 {
+            k += 1;
+            hi = bs[k];
+        }
+        out.push((lo, hi));
+        k += 1;
+    }
+    out
+}
+
+/// `matches!(#x, 48u8..=57u8 | 65u8)` from a char class.
+fn class_matches(chars: &[char], x: TokenStream2) -> TokenStream2 {
+    let bs: Vec<u8> =
+        chars.iter().map(|c| *c as u32 as u8).collect();
+    let pats: Vec<TokenStream2> = byte_ranges(bs)
+        .into_iter()
+        .map(|(lo, hi)| {
+            if lo == hi {
+                quote! { #lo }
+            } else {
+                quote! { #lo..=#hi }
+            }
+        })
+        .collect();
+    quote! { matches!(#x, #(#pats)|*) }
+}
+
+/// `matches!(#x, …)` from raw needle bytes.
+fn byte_matches(bytes: &[u8], x: TokenStream2) -> TokenStream2 {
+    let pats: Vec<TokenStream2> = byte_ranges(bytes.to_vec())
+        .into_iter()
+        .map(|(lo, hi)| {
+            if lo == hi {
+                quote! { #lo }
+            } else {
+                quote! { #lo..=#hi }
+            }
+        })
+        .collect();
+    quote! { matches!(#x, #(#pats)|*) }
+}
+
+fn lit_bytes(chars: &[char]) -> syn::LitByteStr {
+    let v: Vec<u8> = chars.iter().map(|c| *c as u32 as u8).collect();
+    syn::LitByteStr::new(&v, proc_macro2::Span::call_site())
+}
+
+/// The match-arm pattern for a token's first bytes.
+fn arm_pattern(dispatch: &[u8; 256], k: usize) -> TokenStream2 {
+    let bs: Vec<u8> = (0..128u32)
+        .filter(|&b| dispatch[b as usize] == (k + 1) as u8)
+        .map(|b| b as u8)
+        .collect();
+    let pats: Vec<TokenStream2> = byte_ranges(bs)
+        .into_iter()
+        .map(|(lo, hi)| {
+            if lo == hi {
+                quote! { #lo }
+            } else {
+                quote! { #lo..=#hi }
+            }
+        })
+        .collect();
+    quote! { #(#pats)|* }
+}
+
+/// One `structural` match arm: push the extent and advance, or fail
+/// with the token-start offset.
+fn structural_arm_code(
+    arm: &parso_core::shape::StructuralArm,
+    dispatch: &[u8; 256],
+    k: usize,
+    runtime: &TokenStream2,
+) -> TokenStream2 {
+    use parso_core::shape::{
+        Escape, Run as RunShape, SeqPart, Stage, StructuralArm,
+    };
+    let pat = arm_pattern(dispatch, k);
+    let err = quote! {
+        return ::core::result::Result::Err(
+            #runtime::lex::LexError { offset: start },
+        )
+    };
+    match arm {
+        StructuralArm::Lit(lit) => {
+            if lit.len() == 1 {
+                quote! {
+                    #pat => {
+                        out.push((start as u32, start as u32 + 1));
+                        i += 1;
+                        continue 'outer;
+                    }
+                }
+            } else {
+                let b = lit_bytes(lit);
+                let n = lit.len();
+                quote! {
+                    #pat => {
+                        if bytes[i..].starts_with(#b) {
+                            out.push((start as u32, (start + #n) as u32));
+                            i += #n;
+                        } else {
+                            #err
+                        }
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        StructuralArm::Run(RunShape { class, excluded }) => {
+            let m = class_matches(class, quote! { bytes[i] });
+            let mut shrink = quote! {};
+            for e in excluded {
+                let eb = lit_bytes(e);
+                let el = e.len();
+                shrink = quote! {
+                    #shrink
+                    if i - start == #el && bytes[start..i] == *#eb {
+                        i -= 1;
+                        continue 'shrink;
+                    }
+                };
+            }
+            let has_excl = !excluded.is_empty();
+            let shrink_code = if has_excl {
+                quote! {
+                    'shrink: while i > start {
+                        #shrink
+                        break;
+                    }
+                }
+            } else {
+                quote! {}
+            };
+            quote! {
+                #pat => {
+                    i += 1;
+                    while i < bytes.len() && #m {
+                        i += 1;
+                    }
+                    #shrink_code
+                    out.push((start as u32, i as u32));
+                    continue 'outer;
+                }
+            }
+        }
+        StructuralArm::Delimited(d) => {
+            let open = lit_bytes(&d.open);
+            let open_n = d.open.len();
+            let close = lit_bytes(&d.close);
+            let close_n = d.close.len();
+            let needle = byte_matches(&d.needles, quote! { bytes[j] });
+            let esc_block = match &d.escapes {
+                Some((esc0, kinds)) => {
+                    let e0 = *esc0 as u32 as u8;
+                    let mut checks = Vec::new();
+                    for kind in kinds {
+                        match kind {
+                            Escape::Simple(f) => {
+                                let m =
+                                    class_matches(f, quote! { bytes[j + 1] });
+                                checks.push(quote! {
+                                    if j + 1 < bytes.len() && #m {
+                                        j += 2;
+                                        continue 'scan;
+                                    }
+                                });
+                            }
+                            Escape::Hex {
+                                marker,
+                                digits,
+                                count,
+                            } => {
+                                let mk = *marker as u32 as u8;
+                                let n = count;
+                                let dm = class_matches(
+                                    digits,
+                                    quote! { bytes[j + 2 + k] },
+                                );
+                                checks.push(quote! {
+                                    if j + 2 + #n <= bytes.len()
+                                        && bytes[j + 1] == #mk
+                                        && (0..#n).all(|k| #dm)
+                                    {
+                                        j += 2 + #n;
+                                        continue 'scan;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    quote! {
+                        if bytes[j] == #e0 {
+                            #(#checks)*
+                            // A locally-failed escape is not fatal when
+                            // esc₀ == close₀ (SQL `''`): the close
+                            // verify decides.
+                            if bytes[j..].starts_with(#close) {
+                                j += #close_n;
+                                out.push((start as u32, j as u32));
+                                i = j;
+                                continue 'outer;
+                            }
+                            #err
+                        }
+                    }
+                }
+                None => quote! {},
+            };
+            quote! {
+                #pat => {
+                    if !bytes[i..].starts_with(#open) {
+                        #err
+                    }
+                    let mut j = i + #open_n;
+                    'scan: loop {
+                        while j < bytes.len() && !(#needle) {
+                            j += 1;
+                        }
+                        if j >= bytes.len() {
+                            #err
+                        }
+                        #esc_block
+                        if bytes[j..].starts_with(#close) {
+                            j += #close_n;
+                            out.push((start as u32, j as u32));
+                            i = j;
+                            continue 'outer;
+                        }
+                        #err
+                    }
+                }
+            }
+        }
+        StructuralArm::Staged(st) => {
+            let mut body: Vec<TokenStream2> = Vec::new();
+            for stage in &st.stages {
+                match stage {
+                    Stage::OptChar(cs) => {
+                        let m = class_matches(cs, quote! { bytes[i] });
+                        body.push(quote! {
+                            if i < bytes.len() && #m {
+                                i += 1;
+                            }
+                        });
+                    }
+                    Stage::Run(cs) => {
+                        let m = class_matches(cs, quote! { bytes[i] });
+                        body.push(quote! {
+                            if i < bytes.len() && #m {
+                                i += 1;
+                                while i < bytes.len() && #m {
+                                    i += 1;
+                                }
+                            } else {
+                                #err
+                            }
+                        });
+                    }
+                    Stage::FirstDigit { lit, head, rest } => {
+                        let l = *lit as u32 as u8;
+                        let hm = class_matches(head, quote! { bytes[i] });
+                        let rm = class_matches(rest, quote! { bytes[i] });
+                        body.push(quote! {
+                            if i < bytes.len() && bytes[i] == #l {
+                                i += 1;
+                            } else if i < bytes.len() && #hm {
+                                i += 1;
+                                while i < bytes.len() && #rm {
+                                    i += 1;
+                                }
+                            } else {
+                                #err
+                            }
+                        });
+                    }
+                    Stage::OptSeq(parts) => {
+                        let mut pbody: Vec<TokenStream2> = Vec::new();
+                        for part in parts {
+                            match part {
+                                SeqPart::Char(cs) => {
+                                    let m = class_matches(
+                                        cs,
+                                        quote! { bytes[j] },
+                                    );
+                                    pbody.push(quote! {
+                                        if j < bytes.len() && #m {
+                                            j += 1;
+                                        } else {
+                                            break 'parts;
+                                        }
+                                    });
+                                }
+                                SeqPart::OptChar(cs) => {
+                                    let m = class_matches(
+                                        cs,
+                                        quote! { bytes[j] },
+                                    );
+                                    pbody.push(quote! {
+                                        if j < bytes.len() && #m {
+                                            j += 1;
+                                        }
+                                    });
+                                }
+                                SeqPart::Run { class, min1 } => {
+                                    let m = class_matches(
+                                        class,
+                                        quote! { bytes[j] },
+                                    );
+                                    if *min1 {
+                                        pbody.push(quote! {
+                                            if j < bytes.len() && #m {
+                                                j += 1;
+                                                while j < bytes.len()
+                                                    && #m
+                                                {
+                                                    j += 1;
+                                                }
+                                            } else {
+                                                break 'parts;
+                                            }
+                                        });
+                                    } else {
+                                        pbody.push(quote! {
+                                            if j < bytes.len() && #m {
+                                                j += 1;
+                                                while j < bytes.len()
+                                                    && #m
+                                                {
+                                                    j += 1;
+                                                }
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        body.push(quote! {
+                            'parts: {
+                                let mut j = i;
+                                #(#pbody)*
+                                i = j;
+                            }
+                        });
+                    }
+                }
+            }
+            quote! {
+                #pat => {
+                    #(#body)*
+                    out.push((start as u32, i as u32));
+                    continue 'outer;
+                }
+            }
+        }
+    }
+}
+
 fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     match &expr.kind {
         ExprKind::Sym(c) => quote! { #runtime::re::Re::sym(#c) },
@@ -472,66 +844,85 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     let structural_code = {
         let ws_bytes: Vec<u8> =
             ws_chars.iter().map(|c| *c as u32 as u8).collect();
-        parso_core::shape::structural_plan(&lowered, &ws_bytes).map(|s| {
-            let kind_table: Vec<u8> = (0..256usize)
-                .map(|b| {
-                    if b < 128 && s.dispatch[b] != 0 {
-                        s.dispatch[b] - 1
-                    } else {
-                        0
+        parso_core::shape::structural_arms(&lowered, &ws_bytes).map(
+            |(arms, dispatch)| {
+                let kind_table: Vec<u8> = (0..256usize)
+                    .map(|b| {
+                        if b < 128 && dispatch[b] != 0 {
+                            dispatch[b] - 1
+                        } else {
+                            0
+                        }
+                    })
+                    .collect();
+                let arm_code: Vec<TokenStream2> = arms
+                    .iter()
+                    .enumerate()
+                    .map(|(k, arm)| {
+                        structural_arm_code(arm, &dispatch, k, &runtime)
+                    })
+                    .collect();
+                quote! {
+                    /// simdjson-style stage 1 for this grammar (the
+                    /// shape gate ran at compile time), emitted as
+                    /// code — constant arms, no descriptor to
+                    /// interpret: one validating pass, one
+                    /// `(start, end)` pair per token, eight bytes
+                    /// each; kinds from first bytes through
+                    /// [`STRUCTURAL_KIND`]. Errors carry token-start
+                    /// offsets, the same convention as [`lex`].
+                    pub fn structural(
+                        input: &str,
+                    ) -> ::core::result::Result<
+                        ::std::vec::Vec<(u32, u32)>,
+                        #runtime::lex::LexError,
+                    > {
+                        let bytes = input.as_bytes();
+                        let mut out = ::std::vec::Vec::with_capacity(
+                            bytes.len() / 4 + 1,
+                        );
+                        let mut i = 0usize;
+                        'outer: while i < bytes.len() {
+                            while i < bytes.len()
+                                && WS[bytes[i] as usize]
+                            {
+                                i += 1;
+                            }
+                            if i >= bytes.len() {
+                                break;
+                            }
+                            let start = i;
+                            match bytes[i] {
+                                #(#arm_code)*
+                                _ => return ::core::result::Result::Err(
+                                    #runtime::lex::LexError {
+                                        offset: start,
+                                    },
+                                ),
+                            }
+                        }
+                        ::core::result::Result::Ok(out)
                     }
-                })
-                .collect();
-            let ws_lit = ws_bytes.clone();
-            quote! {
-                static __PARSO_STRUCTURAL:
-                    ::std::sync::OnceLock<#runtime::shape::Structural>
-                    = ::std::sync::OnceLock::new();
 
-                /// simdjson-style stage 1 for this grammar (the shape
-                /// gate ran at compile time): one validating pass, one
-                /// `(start, end)` pair per token, eight bytes each;
-                /// kinds come from first bytes through
-                /// [`STRUCTURAL_KIND`]. Errors carry token-start
-                /// offsets, the same convention as [`lex`].
-                pub fn structural(
-                    input: &str,
-                ) -> ::core::result::Result<
-                    ::std::vec::Vec<(u32, u32)>,
-                    #runtime::lex::LexError,
-                > {
-                    #runtime::shape::structural_scan(
-                        __PARSO_STRUCTURAL.get_or_init(|| {
-                            #runtime::shape::structural_plan(
-                                &::std::vec![#(#runtime_regexes),*],
-                                &[#(#ws_lit),*],
-                            )
-                            .expect(
-                                "the grammar is structural: \
-                                 checked at compile time",
-                            )
-                        }),
-                        input,
-                    )
+                    /// First byte → token index; first bytes are
+                    /// pairwise disjoint (the compile-time gate), so
+                    /// one lookup decides the kind of the token at
+                    /// any start.
+                    #[allow(non_upper_case_globals)]
+                    pub const STRUCTURAL_KIND: [u8; 256] =
+                        [#(#kind_table),*];
+
+                    /// The kind of the token starting at `start`.
+                    pub fn kind_at(input: &str, start: usize) -> #name {
+                        kind_of(
+                            STRUCTURAL_KIND
+                                [input.as_bytes()[start] as usize]
+                                as usize,
+                        )
+                    }
                 }
-
-                /// First byte → token index; first bytes are pairwise
-                /// disjoint (the compile-time gate), so one lookup
-                /// decides the kind of the token at any start.
-                #[allow(non_upper_case_globals)]
-                pub const STRUCTURAL_KIND: [u8; 256] =
-                    [#(#kind_table),*];
-
-                /// The kind of the token starting at `start`.
-                pub fn kind_at(input: &str, start: usize) -> #name {
-                    kind_of(
-                        STRUCTURAL_KIND
-                            [input.as_bytes()[start] as usize]
-                            as usize,
-                    )
-                }
-            }
-        })
+            },
+        )
     };
 
     // Group code: run scans + literal comparisons + the walk-back,
