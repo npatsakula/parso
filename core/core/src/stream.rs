@@ -170,18 +170,19 @@ impl<R> Buffered<R> {
         (self.source, buf)
     }
 
-    /// Makes room for `want` bytes kept, past what is: what is kept
-    /// moves to the buffer's front, so nothing may be borrowed of it
-    /// across this.
-    fn room(&mut self, want: usize) {
+    /// Makes room past what is kept: what is kept moves to the buffer's
+    /// front, so nothing may be borrowed of it across this. The buffer
+    /// grows by doubling what came, never to what a header says is
+    /// coming, so a header that says more than comes costs what came.
+    fn room(&mut self) {
         if self.start > 0 {
             self.buf.copy_within(self.start..self.end, 0);
             self.end -= self.start;
             self.start = 0;
         }
-        if self.end == self.buf.len() || want > self.buf.len() {
-            let grown = (self.end * 2).max(CHUNK).min(self.max_message.max(CHUNK));
-            self.buf.resize(grown.max(want).max(self.buf.len()), 0);
+        if self.end == self.buf.len() {
+            let grown = (self.end * 2).max(CHUNK).min(self.max_message.max(CHUNK)).max(self.end + 1);
+            self.buf.resize(grown, 0);
         }
     }
 
@@ -247,7 +248,7 @@ impl<R> Buffered<R> {
     /// The slice of the buffer a read of the source fills, room made
     /// for `want` kept and no more than a value may take.
     fn space(&mut self, want: usize) -> std::ops::Range<usize> {
-        self.room(want);
+        self.room();
         self.end..self.buf.len().min(self.start.saturating_add(self.max_message.max(want)))
     }
 
@@ -338,6 +339,29 @@ impl<R: tokio::io::AsyncRead + Unpin> Buffered<R> {
                 read => return self.came(read),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bounds {
+    use super::*;
+
+    /// A header that says 64 MiB are coming, and five bytes that come:
+    /// the buffer holds what came, not what was said.
+    #[test]
+    fn a_header_is_not_taken_at_its_word() {
+        let said = |b: &[u8]| -> Result<Prefix<()>, Error> { Ok(Prefix::Needed(if b.is_empty() { 5 } else { 64 << 20 })) };
+        let mut stream = Buffered::new(&[0xdb, 0x03, 0xff, 0xff, 0xff][..]);
+        let e = stream.next(said).unwrap_err();
+        assert!(matches!(e.kind(), crate::error::ErrorKind::Eof { .. }), "{e}");
+        assert!(stream.buf.len() <= CHUNK, "{} bytes held", stream.buf.len());
+        // Bytes that do come are all kept, the buffer doubling for them.
+        let bytes = vec![7u8; 3 << 20];
+        let mut stream = Buffered::new(&bytes[..]);
+        let e = stream.next(said).unwrap_err();
+        assert!(matches!(e.kind(), crate::error::ErrorKind::Eof { .. }), "{e}");
+        assert_eq!(stream.bytes().len(), 3 << 20);
+        assert!(stream.buf.len() <= 2 * (3 << 20), "{} bytes held", stream.buf.len());
     }
 }
 
