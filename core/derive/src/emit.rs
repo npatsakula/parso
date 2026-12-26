@@ -299,13 +299,43 @@ pub fn bind(v: &Var) -> TokenStream2 {
 
 /// The kinds of value the field's read takes, `Read::KINDS`'s bits: any
 /// value, where the field is read another way — its `with` module, `from`
-/// or `try_from`, `bytes`, or skipped in this direction alone by its
-/// place, its value read and dropped.
+/// or `try_from`, or skipped in this direction alone by its place, its
+/// value read and dropped. A field the format reads as its byte string
+/// takes the bytes kind, an `Option` of one a null too.
 pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
-    let ty = &f.ty;
-    match f.placed() || f.with.is_some() || f.from.is_some() || f.bytes {
-        true => quote! { #krate::__private::kind::ANY },
-        false => quote! { <#ty as #read>::KINDS },
+    let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
+    if f.placed() || f.with.is_some() || f.from.is_some() {
+        return quote! { #kind::ANY };
+    }
+    if f.bytes {
+        return bytes_kinds(&kind, f);
+    }
+    quote! { <#ty as #read>::KINDS }
+}
+
+/// The kinds of value the field's write makes, `Read::WRITTEN`'s bits:
+/// any value, where the field is written another way — its `with`
+/// module, `from`, `try_from` or `into`. A field the format writes as
+/// its byte string makes the bytes kind, an `Option` of one a null
+/// too. A field skipped for reading alone is written as any other.
+pub fn field_written(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
+    let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
+    if f.with.is_some() || f.from.is_some() || f.into.is_some() {
+        return quote! { #kind::ANY };
+    }
+    if f.bytes {
+        return bytes_kinds(&kind, f);
+    }
+    quote! { <#ty as #read>::WRITTEN }
+}
+
+/// The kinds of a field the format reads and writes as its own byte
+/// string, `null` where an `Option` of one reads a null as `None` and
+/// writes it.
+fn bytes_kinds(kind: &TokenStream2, f: &Field) -> TokenStream2 {
+    match f.optional() {
+        true => quote! { #kind::BYTES | #kind::NULL },
+        false => quote! { #kind::BYTES },
     }
 }
 
@@ -340,6 +370,41 @@ pub fn shape_kinds(krate: &TokenStream2, c: &Container, read: &TokenStream2, uni
     }
 }
 
+/// The kinds of value a shape's write makes, one variant of an
+/// untagged enum's or a struct's own: `unit` what a unit's are — the
+/// write's twin of what [`shape_kinds`] is told — `raw` whether a
+/// tuple of one field is its value even where the field is `skip`ped,
+/// and a named shape a map's, an array's only under `array`, which is
+/// the only form it is written in. What the fields of a named shape
+/// write is not asked: the consts stay shallow, a shape's written
+/// being its own.
+pub fn shape_written(krate: &TokenStream2, c: &Container, read: &TokenStream2, unit: &TokenStream2, raw: bool, shape: &Shape) -> TokenStream2 {
+    let kind = quote! { #krate::__private::kind };
+    match shape {
+        Shape::Unit => unit.clone(),
+        Shape::Tuple(fields) => {
+            // The fields the write makes: not one skipped that way
+            // alone, and one skipped for reading still written, by its
+            // place — `raw` all of them, a tuple of one field the
+            // value even where the field is skipped (JSON's untagged
+            // writes it so).
+            let held: Vec<&Field> = match raw {
+                true => fields.iter().collect(),
+                false => fields.iter().filter(|f| (!f.skip() || f.placed()) && !f.skip_write).collect(),
+            };
+            match &held[..] {
+                [one] => field_written(krate, one, read),
+                _ => quote! { #kind::ARRAY },
+            }
+        }
+        // A named shape is written a map, an array only under `array`.
+        Shape::Named(_) => match c.array() {
+            true => quote! { #kind::ARRAY },
+            false => quote! { #kind::MAP },
+        },
+    }
+}
+
 /// The kinds of value a container's read takes, its `Read::KINDS`'s
 /// bits: what an untagged enum that holds it tries its variants by.
 /// `unit`, `raw` and `external` as [`shape_kinds`] takes the first two
@@ -362,6 +427,43 @@ pub fn container_kinds(c: &Container, krate: &TokenStream2, read: &TokenStream2,
             _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
             Tagging::Untagged => {
                 let each = vars.iter().map(|v| shape_kinds(krate, c, read, unit, raw, &v.shape));
+                quote! { 0 #(| #each)* }
+            }
+            Tagging::Internal(_) | Tagging::Adjacent(..) => quote! { #kind::MAP },
+            Tagging::External => external.clone(),
+        },
+    }
+}
+
+/// The kinds of value a container's write makes, its `Read::WRITTEN`'s
+/// bits: what an untagged enum's order check holds the later variant
+/// of a pair by. A type `into` another is written as it, which is not
+/// the model's to see — any value — and one read `from` or `try_from`
+/// another is written as what that one writes. `unit` and `raw` as
+/// [`shape_written`] takes them, `external` what an externally tagged
+/// enum writes: its variants named by text, or by an integer where the
+/// format's keys may be one, and what a variant holds the map of one
+/// pair.
+pub fn container_written(c: &Container, krate: &TokenStream2, read: &TokenStream2, unit: &TokenStream2, external: &TokenStream2, raw: bool) -> TokenStream2 {
+    let kind = quote! { #krate::__private::kind };
+    if c.into.is_some() {
+        return quote! { #kind::ANY };
+    }
+    if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
+        return quote! { <#from as #read>::WRITTEN };
+    }
+    if c.repr() {
+        return quote! { #kind::INT };
+    }
+    match &c.body {
+        Body::Struct { shape, layout, .. } => match layout {
+            Layout::Newtype(at) => field_written(krate, &shape.fields()[*at], read),
+            _ => shape_written(krate, c, read, unit, raw, shape),
+        },
+        Body::Enum { vars, .. } => match c.tagging() {
+            _ if vars.iter().any(|v| v.other) => quote! { #kind::ANY },
+            Tagging::Untagged => {
+                let each = vars.iter().map(|v| shape_written(krate, c, read, unit, raw, &v.shape));
                 quote! { 0 #(| #each)* }
             }
             Tagging::Internal(_) | Tagging::Adjacent(..) => quote! { #kind::MAP },

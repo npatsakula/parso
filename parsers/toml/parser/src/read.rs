@@ -70,7 +70,7 @@ pub fn read_with<T: for<'t> Read<'t, Toml>>(input: &str, limits: crate::Limits) 
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'t> Read<'t, Toml> for $t {
-            const KINDS: u16 = kind::NUMBER;
+            const KINDS: u16 = kind::INT;
             fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
                 let node = cur.take()?;
                 let What::Integer(n) = node.what else {
@@ -89,6 +89,7 @@ integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 /// A float, or an integer as the float nearest it.
 impl<'t> Read<'t, Toml> for f64 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let node = cur.take()?;
         match node.what {
@@ -101,6 +102,7 @@ impl<'t> Read<'t, Toml> for f64 {
 
 impl<'t> Read<'t, Toml> for f32 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         f64::read(cur).map(|f| f as f32)
     }
@@ -196,6 +198,8 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for parso_format::Spanned<T> {
 /// `None` where its key is absent, and what is there is `Some`.
 impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
+    // TOML writes no null: a `None` is an absent key, not a value.
+    const WRITTEN: u16 = T::WRITTEN;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         T::read(cur).map(Some)
     }

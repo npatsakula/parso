@@ -119,7 +119,8 @@ impl<'i> Reader<'i> {
     }
 
     /// The kind of the value ahead, [`kind`]'s bits: what an untagged
-    /// enum tries its variants by. Any where nothing is ahead.
+    /// enum tries its variants by. Any where nothing is ahead. A number
+    /// is the integer kind or the float kind, what writes it says.
     pub fn value_kind(&self) -> u16 {
         if self.at_document() {
             return kind::MAP;
@@ -127,7 +128,8 @@ impl<'i> Reader<'i> {
         match self.peek_element() {
             Some(Prod::null | Prod::undefined) => kind::NULL,
             Some(Prod::bool) => kind::BOOL,
-            Some(Prod::double | Prod::int32 | Prod::int64 | Prod::decimal) => kind::NUMBER,
+            Some(Prod::double | Prod::decimal) => kind::FLOAT,
+            Some(Prod::int32 | Prod::int64) => kind::INT,
             Some(Prod::string) => kind::TEXT,
             Some(Prod::binary) => kind::BYTES,
             Some(Prod::array) => kind::ARRAY,

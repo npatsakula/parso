@@ -880,25 +880,39 @@ pub trait Read<'i, F: Format>: Sized {
     /// untagged enum goes by to try only the variants that may read the
     /// value ahead. Any kind unless the type says.
     const KINDS: u16 = kind::ANY;
+    /// The kinds of value its write makes, [`kind`]'s bits: what an
+    /// untagged enum's order check holds the later variant of a pair
+    /// by — the kinds it writes against the kinds the earlier one
+    /// reads. The kinds it reads, where the type says no less: what a
+    /// type writes it can itself read.
+    const WRITTEN: u16 = Self::KINDS;
 
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, parso_core::error::Error>;
 }
 
 /// The kinds of value a format's reader tells apart before it reads
-/// one, a bit each: a type's [`Read::KINDS`], and what a reader says of
-/// the value ahead, where nothing ahead is [`ANY`](kind::ANY).
+/// one, a bit each: a type's [`Read::KINDS`] says the kinds it is read
+/// from and its [`Read::WRITTEN`] the kinds its write makes, a reader
+/// says of the value ahead the kind it is, and where nothing is ahead
+/// it says [`ANY`](kind::ANY).
 pub mod kind {
     pub const NULL: u16 = 1;
     pub const BOOL: u16 = 1 << 1;
-    /// An integer or a float.
-    pub const NUMBER: u16 = 1 << 2;
+    /// An integer: what an integer type reads and writes, and half of
+    /// what any number is.
+    pub const INT: u16 = 1 << 2;
+    /// A float: what a float type writes, and the other half of what
+    /// any number is — a float type reads both halves.
+    pub const FLOAT: u16 = 1 << 8;
+    /// An integer or a float: what a number is.
+    pub const NUMBER: u16 = INT | FLOAT;
     pub const TEXT: u16 = 1 << 3;
     pub const BYTES: u16 = 1 << 4;
     pub const ARRAY: u16 = 1 << 5;
     pub const MAP: u16 = 1 << 6;
     /// What none of the above is: an extension, a tag, a date.
     pub const OTHER: u16 = 1 << 7;
-    pub const ANY: u16 = 0xFF;
+    pub const ANY: u16 = 0x1FF;
 }
 
 /// A type written in the format `F`.
@@ -912,6 +926,11 @@ pub trait Write<F: Format> {
 }
 
 impl<'i, F: Format, T: Read<'i, F>> Read<'i, F> for Box<T> {
+    // Kinds and written stay `ANY`, not `T`'s: an untagged enum that
+    // holds itself through a `Box` — `enum Loop { Again(Box<Loop>),
+    // Byte(u8) }` — says its own kinds through the `Box`, and the
+    // consts of that cycle do not evaluate (E0391). An `Option`, which
+    // cannot hold the enum alone, passes its `T`'s through.
     #[inline]
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, parso_core::error::Error> {
         T::read(cur).map(Box::new)

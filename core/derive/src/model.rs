@@ -2406,6 +2406,16 @@ mod tests {
         // leaves the pair undecided; a `skip`ped variant is no pair's.
         let c = parsed("#[parso(untagged)] enum E { U(u64), F(f64) }", &MSGPACK);
         assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Ty(_), crate::untagged::Leaf::Ty(_), key)] if key.is_empty()));
+        // A field the format reads as its byte string meets as one,
+        // the kind of it the format's: an `Option` of one a null too.
+        let c = parsed("#[parso(untagged)] enum E { A(u8), B(Vec<u8>) }", &MSGPACK);
+        assert!(
+            matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Bytes { .. }, crate::untagged::Leaf::Ty(_), key)] if key.is_empty()),
+            "a byte string is the format's own kind: {:?}",
+            c.untagged[0].leaves.len()
+        );
+        let c = parsed("#[parso(untagged)] enum E { A(u8), B(Option<Vec<u8>>) }", &MSGPACK);
+        assert!(matches!(&c.untagged[0].leaves[..], [(crate::untagged::Leaf::Bytes { null: true }, _, _)]));
         let c = parsed("#[parso(untagged)] enum E { P(u8, bool), Q(u8, i64) }", &MSGPACK);
         assert_eq!(c.untagged[0].leaves.len(), 2, "place by place");
         let c = parsed("#[parso(untagged)] enum E { P(u8, u8), Q(u8) }", &MSGPACK);

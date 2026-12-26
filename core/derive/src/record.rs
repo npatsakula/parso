@@ -32,7 +32,8 @@
 //! finding the tag first and then reading the map again from its start;
 //! `untagged`, the first variant whose payload reads, of those whose
 //! `Read::KINDS` take the kind of value ahead, the tries a level of
-//! nesting and what they read again bounded. A name no variant has is
+//! nesting and what they read again bounded, their order held by
+//! `Read::WRITTEN` against `Read::KINDS`. A name no variant has is
 //! the `other` variant where one is.
 //!
 //! What is emitted calls the crate that [`Format`] names, which is to
@@ -188,6 +189,13 @@ impl Gen<'_> {
     fn unit_kinds(&self) -> TokenStream2 {
         let read = self.read_trait();
         quote! { <() as #read>::KINDS }
+    }
+
+    /// The kinds of value a `()` writes, `<() as Read>::WRITTEN`: what
+    /// [`emit::shape_written`] is told a unit's are.
+    fn unit_written(&self) -> TokenStream2 {
+        let read = self.read_trait();
+        quote! { <() as #read>::WRITTEN }
     }
 
     /// `<#ty as Read<'i, Marker>>`, the trait the kinds helpers take.
@@ -634,6 +642,17 @@ impl Gen<'_> {
             &quote! { #kind::TEXT | #kind::NUMBER | #kind::MAP },
             false,
         );
+        let written = emit::container_written(
+            c,
+            krate,
+            &read_trait,
+            &self.unit_written(),
+            // Written, a variant is named by text, or by an integer
+            // where the format's keys may be one, and what it holds is
+            // the map of one pair.
+            &quote! { #kind::TEXT | #kind::INT | #kind::MAP },
+            false,
+        );
         let via = emit::read_via(c, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
         let body = if let Some(via) = via {
             via
@@ -698,6 +717,7 @@ impl Gen<'_> {
         quote! {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
+                const WRITTEN: u16 = #written;
                 #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
                 fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                     #vheld
@@ -1333,10 +1353,13 @@ impl Gen<'_> {
     ///
     /// Before them, the order the model found is held by kind: for
     /// every pair of variants, some leaf of it where the kinds of what
-    /// the later writes are none the earlier reads — an inline `const`
-    /// of `assert!`, evaluated where the read is, `E0080` at the later
-    /// variant where no leaf tells them apart. `allow_undecided` takes
-    /// the enum at its word instead.
+    /// the later writes — its `Read::WRITTEN` — are none the earlier
+    /// reads, its `Read::KINDS` — an inline `const` of `assert!`,
+    /// evaluated where the read is, `E0080` at the later variant where
+    /// no leaf tells them apart; a generic enum's leaves are its
+    /// parameters', so the check is made where the parameters are
+    /// known, under `cargo build` alone. `allow_undecided` takes the
+    /// enum at its word instead.
     fn read_untagged(&self, vars: &[Var]) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
@@ -1376,11 +1399,11 @@ impl Gen<'_> {
 
     /// One pair of an untagged enum's variants, held by kind: the
     /// assert is that some leaf of it tells them apart — the kinds of
-    /// what the later variant writes there are none the earlier reads —
-    /// said at the later variant.
+    /// what the later variant writes there, its `WRITTEN`, are none
+    /// the earlier reads, its `KINDS` — said at the later variant.
     fn pair_check(&self, p: &Pair) -> TokenStream2 {
         let told = p.leaves.iter().map(|(write, read, _)| {
-            let (wk, rj) = (self.leaf_kinds(write), self.leaf_kinds(read));
+            let (wk, rj) = (self.leaf_written(write), self.leaf_kinds(read));
             quote! { ((#wk) & (#rj) == 0u16) }
         });
         let told = match p.leaves.is_empty() {
@@ -1388,11 +1411,11 @@ impl Gen<'_> {
             true => quote! { false },
             false => quote! { #(#told)||* },
         };
-        let (earlier, later) = (&p.earlier, &p.later);
+        let (name, earlier, later) = (&self.c.ident, &p.earlier, &p.later);
         let msg = format!(
-            "untagged variants `{earlier}` and `{later}` are not told apart by kind: what `{later}` writes \
-             may read back as `{earlier}`; put `{later}` first, make what they hold read different kinds, \
-             or say `#[parso(allow_undecided)]`"
+            "untagged variant `{later}` of `{name}` is shadowed by `{earlier}`: `{earlier}` reads a kind of \
+             value `{later}` writes and is tried first, so what `{later}` writes may read back as `{earlier}`; \
+             put `{later}` first, make it hold another kind of value, or say `#[parso(allow_undecided)]` on the enum"
         );
         quote::quote_spanned! { later.span()=>
             const { ::core::assert!(#told, #msg); }
@@ -1409,11 +1432,41 @@ impl Gen<'_> {
         let kind = quote! { #krate::__private::kind };
         match leaf {
             Leaf::Ty(ty) => quote! { <#ty as #read>::KINDS },
+            Leaf::Bytes { null } => match null {
+                true => quote! { #kind::BYTES | #kind::NULL },
+                false => quote! { #kind::BYTES },
+            },
             Leaf::Any => quote! { #kind::ANY },
             Leaf::Unit => quote! { <() as #read>::KINDS },
             // A named shape is a map's, an array's only under `array`.
             Leaf::Map => match self.c.array() {
                 true => quote! { #kind::MAP | #kind::ARRAY },
+                false => quote! { #kind::MAP },
+            },
+            Leaf::Array => quote! { #kind::ARRAY },
+        }
+    }
+
+    /// The kinds of value a leaf of an untagged pair writes: a type's
+    /// `Read::WRITTEN`, `ANY` for one the derive cannot see into, and
+    /// a shape's own — a map's, an array's, a unit's — as
+    /// [`emit::shape_written`] says them.
+    fn leaf_written(&self, leaf: &Leaf) -> TokenStream2 {
+        let (krate, life) = (self.krate(), &self.life);
+        let read = self.f.read(&quote! { #life });
+        let kind = quote! { #krate::__private::kind };
+        match leaf {
+            Leaf::Ty(ty) => quote! { <#ty as #read>::WRITTEN },
+            Leaf::Bytes { null } => match null {
+                true => quote! { #kind::BYTES | #kind::NULL },
+                false => quote! { #kind::BYTES },
+            },
+            Leaf::Any => quote! { #kind::ANY },
+            Leaf::Unit => quote! { <() as #read>::WRITTEN },
+            // Written, a named shape is a map, an array only under
+            // `array`, which is the only form it is written in.
+            Leaf::Map => match self.c.array() {
+                true => quote! { #kind::ARRAY },
                 false => quote! { #kind::MAP },
             },
             Leaf::Array => quote! { #kind::ARRAY },
@@ -2093,20 +2146,22 @@ mod tests {
         )
         .to_string();
         assert!(
-            out.contains("untagged variants `A` and `B` are not told apart by kind") && out.contains("what `B` writes may read back as `A`"),
+            out.contains("untagged variant `B` of `E` is shadowed by `A`") && out.contains("what `B` writes may read back as `A`"),
             "{out}"
         );
         // A pair the kinds tell apart is asserted the same way, and the
-        // assert holds: nothing of `S`'s kinds reads as `N`'s.
+        // assert holds: nothing of `S`'s kinds reads as `N`'s. The
+        // write's kinds stand beside the read's.
         let out = expand_read(quote! { #[parso(untagged)] enum E { N(u64), S(String) } }, &msgpack()).to_string();
         assert!(out.contains("const {"), "the assert stands whether or not it fires: {out}");
+        assert!(out.contains("WRITTEN"), "the write's kinds beside the read's: {out}");
         // The opt-out stands where it is said.
         let out = expand_read(
             quote! { #[parso(untagged, allow_undecided)] enum E { A { a: Option<u8> }, B { b: Option<u8> } } },
             &msgpack(),
         )
         .to_string();
-        assert!(!out.contains("not told apart by kind"), "{out}");
+        assert!(!out.contains("is shadowed by"), "{out}");
     }
 
     /// A write's keys are checked as a read's: `WriteFields::KEYS`,

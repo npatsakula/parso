@@ -224,7 +224,8 @@ impl<'t> Reader<'t> {
     }
 
     /// The kind of the value ahead, [`kind`]'s bits: what an untagged
-    /// enum tries its variants by. Any where none is ahead.
+    /// enum tries its variants by. Any where none is ahead. A number is
+    /// the integer kind or the float kind, what writes it says.
     pub fn value_kind(&self) -> u16 {
         let node = match (self.next, self.open.last()) {
             (Some(node), _) => node,
@@ -236,7 +237,8 @@ impl<'t> Reader<'t> {
         };
         match node.what {
             What::String(_) => kind::TEXT,
-            What::Integer(_) | What::Float(_) => kind::NUMBER,
+            What::Integer(_) => kind::INT,
+            What::Float(_) => kind::FLOAT,
             What::Boolean(_) => kind::BOOL,
             What::Datetime(_) => kind::OTHER,
             What::Array(_) => kind::ARRAY,

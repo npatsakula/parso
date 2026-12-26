@@ -598,6 +598,19 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         // where the field is skipped: the walk reads it so.
         true,
     );
+    let written = emit::container_written(
+        c,
+        krate,
+        &read_trait,
+        // The write's unit: the null literal, as the walk's is.
+        &quote! { #kind::NULL },
+        // Written, a variant is named by text, and what it holds is
+        // the object of one pair: no number.
+        &quote! { #kind::TEXT | #kind::MAP },
+        // An untagged variant's tuple of one field is its value even
+        // where the field is skipped: the write writes it so.
+        true,
+    );
     // The keys' checks of the struct variants that have a flattened
     // field, each variant's alone, and under a `tag` the tag's assert.
     let (vchecks, vheld) = match &c.body {
@@ -749,6 +762,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         const _: () = {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
+                const WRITTEN: u16 = #written;
                 #[allow(unused_variables, unreachable_code, clippy::all)]
                 fn read(
                     cur: &mut #krate::Reader<#life>,
@@ -1357,6 +1371,9 @@ fn leaf_gate(write: &Leaf, read: &Leaf) -> Gate {
         Leaf::Unit => Shape::Null,
         // The shape arms below meet a map or an array as the shape.
         Leaf::Map | Leaf::Array => Shape::Unknown,
+        // A byte string is a format's own that JSON does not have: the
+        // model refuses such a field before a leaf is made of it.
+        Leaf::Bytes { .. } => Shape::Unknown,
     };
     match (write, read) {
         // The model's leaf for two objects whose keys are all they
@@ -2807,6 +2824,7 @@ mod digest_tests {
         };
         out.unwrap_or_else(|e| e.to_compile_error()).to_string()
     }
+
 
     #[test]
     #[ignore]

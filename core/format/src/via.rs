@@ -38,6 +38,7 @@ macro_rules! shared {
     ($($p:ident),*) => {$(
         impl<'i, F: Format, T: Read<'i, F>> Read<'i, F> for $p<T> {
             const KINDS: u16 = T::KINDS;
+            const WRITTEN: u16 = T::WRITTEN;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 T::read(cur).map($p::new)
             }
@@ -58,6 +59,7 @@ macro_rules! held {
     ($($p:ty, $t:ident $(: $b:path)?, |$v:ident| $make:expr, |$s:ident| $get:expr;)*) => {$(
         impl<'i, F: Format, $t: Read<'i, F> $(+ $b)?> Read<'i, F> for $p {
             const KINDS: u16 = $t::KINDS;
+            const WRITTEN: u16 = $t::WRITTEN;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 $t::read(cur).map(|$v| $make)
             }
@@ -87,6 +89,7 @@ macro_rules! unsized_of {
             Cow<'i, str>: Read<'i, F>,
         {
             const KINDS: u16 = kind::TEXT;
+            const WRITTEN: u16 = kind::TEXT;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 Cow::<str>::read(cur).map(|text| $p::from(&*text))
             }
@@ -97,6 +100,7 @@ macro_rules! unsized_of {
             Vec<T>: Read<'i, F>,
         {
             const KINDS: u16 = <Vec<T> as Read<'i, F>>::KINDS;
+            const WRITTEN: u16 = <Vec<T> as Read<'i, F>>::WRITTEN;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 Vec::<T>::read(cur).map($p::from)
             }
@@ -186,7 +190,7 @@ macro_rules! nonzero {
         where
             Spanned<$int>: Read<'i, F>,
         {
-            const KINDS: u16 = kind::NUMBER;
+            const KINDS: u16 = kind::INT;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 via::<F, $int, _>(cur, |n| <$nz>::new(n).ok_or_else(|| "expected a number other than 0".to_string()))
             }
@@ -210,6 +214,7 @@ where
     (): Read<'i, F>,
 {
     const KINDS: u16 = <() as Read<'i, F>>::KINDS;
+    const WRITTEN: u16 = <() as Read<'i, F>>::WRITTEN;
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
         <()>::read(cur).map(|()| PhantomData)
     }

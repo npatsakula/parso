@@ -34,7 +34,7 @@ pub(crate) fn text<'i>(cur: &Reader<'i>, token: Token) -> Result<&'i str, Error>
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Bson> for $t {
-            const KINDS: u16 = kind::NUMBER;
+            const KINDS: u16 = kind::INT;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_element("an integer")?;
@@ -54,6 +54,7 @@ integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 /// A float, or an integer as the float nearest it.
 impl<'i> Read<'i, Bson> for f64 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.next_element("a number")?;
@@ -69,6 +70,7 @@ impl<'i> Read<'i, Bson> for f64 {
 
 impl<'i> Read<'i, Bson> for f32 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         <f64 as Read<'i, Bson>>::read(cur).map(|value| value as f32)
@@ -126,6 +128,7 @@ impl<'i> Read<'i, Bson> for Cow<'i, str> {
 /// Null is `None`.
 impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
+    const WRITTEN: u16 = kind::NULL | T::WRITTEN;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.peek_element() == Some(Prod::null) {

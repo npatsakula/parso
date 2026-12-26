@@ -39,7 +39,7 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Cbor> for $t {
-            const KINDS: u16 = kind::NUMBER;
+            const KINDS: u16 = kind::INT;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.item("an integer")?;
@@ -59,6 +59,7 @@ integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 /// A float, or an integer as the float nearest it.
 impl<'i> Read<'i, Cbor> for f64 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.item("a number")?;
@@ -86,6 +87,7 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
 /// not fit.
 impl<'i> Read<'i, Cbor> for f32 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
@@ -185,6 +187,7 @@ impl<'i> Read<'i, Cbor> for Cow<'i, [u8]> {
 /// Null and undefined are `None`; anything else is `T`.
 impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
+    const WRITTEN: u16 = kind::NULL | T::WRITTEN;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if let Some(Prod::null | Prod::undefined) = cur.peek_value() {

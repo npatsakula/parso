@@ -1,10 +1,15 @@
 //! The untagged order check of the record formats: a pair of variants
-//! no leaf of which tells apart by kind — what the later one writes may
-//! read back as the earlier one — is refused in the read itself, an
-//! inline `const`'s `assert!` (E0080) at the later variant, unless the
-//! enum says `#[parso(allow_undecided)]`. The parent compiled every
-//! one of these and what the later variant wrote read back as the
-//! earlier one: `B { b: Some(1) }` as `A { a: None }`.
+//! no leaf of which tells apart by kind — the kinds of value the later
+//! one writes, its `Read::WRITTEN`, being none the earlier one reads,
+//! its `Read::KINDS` — is refused in the read itself, an inline
+//! `const`'s `assert!` (E0080) at the later variant, unless the enum
+//! says `#[parso(allow_undecided)]`. The parent compiled every one of
+//! these and what the later variant wrote read back as the earlier
+//! one: `B { b: Some(1) }` as `A { a: None }`. The integer-and-float
+//! case the kinds now tell apart — `U(u64)` before `F(f64)` — lives in
+//! the round trips of `tools/facade-check/tests/untagged.rs`, and the
+//! pair that is still shadowed in the other order in
+//! `refuse_untagged_kinds.rs`.
 
 use parso::bson::ReadBson;
 use parso::cbor::ReadCbor;
@@ -18,15 +23,6 @@ use parso::toml::ReadToml;
 enum Opt {
     A { a: Option<u8> },
     B { b: Option<u8> },
-}
-
-// MessagePack: an integer and a float are one kind, NUMBER, until
-// `Read::WRITTEN` splits it (mu_05).
-#[derive(ReadMsgpack)]
-#[parso(untagged)]
-enum Num {
-    U(u64),
-    F(f64),
 }
 
 // MessagePack: an `Option` reads everything its plain does (mu_11).

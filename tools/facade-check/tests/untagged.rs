@@ -3,9 +3,12 @@
 //! what the tries read again bounded, so a hostile input costs time in
 //! proportion to its length; a value cut short is no value yet. The
 //! order is held by kind — an inline `const` in the read, `E0080` at
-//! the later variant where no leaf of a pair tells it apart — so a pair
-//! the kinds cannot decide says `allow_undecided`, as JSON's always
-//! have.
+//! the later variant where no leaf of a pair tells it apart, a leaf
+//! telling it apart where the kinds of value the later variant writes
+//! are none the earlier reads — so a pair the kinds cannot decide says
+//! `allow_undecided`, as JSON's always have. An integer and a float
+//! are told apart so: integers write the integer kind, floats the
+//! float kind, and the kinds say of each only what it reads.
 
 use parso::error::ErrorKind;
 
@@ -69,6 +72,71 @@ records! {
     enum Cut {
         Point(P),
         Number(u32),
+    }
+}
+
+records! {
+    /// An integer and a float, the later writing a kind of value the
+    /// earlier does not read: `F` writes only the float kind and `I`
+    /// reads only the integer kind, so what `F` writes never reads
+    /// back as `I` — told apart without `allow_undecided`, which a
+    /// check that held the pair by what each reads alone (one NUMBER)
+    /// needed.
+    #[parso(untagged)]
+    enum IF {
+        I(u64),
+        F(f64),
+    }
+
+    /// A generic enum: the kinds of its pair's leaves are `T`'s, so
+    /// the `const` that holds its order is evaluated where `T` is
+    /// known — under `cargo build` alone, `cargo check` never
+    /// monomorphizing — and here `T` is `String`, whose kinds an
+    /// array's never meet.
+    #[parso(untagged)]
+    enum G<T> {
+        One(T),
+        Many(Vec<T>),
+    }
+
+    /// Three payloads of kinds that meet none of them: an array, a
+    /// text and an integer.
+    #[parso(untagged)]
+    enum BSN {
+        B(Vec<u8>),
+        S(String),
+        N(u32),
+    }
+
+    /// Two struct variants the structure itself tells apart: `A`
+    /// requires `x`, which `B` does not write.
+    #[parso(untagged)]
+    enum Two {
+        A { x: u8 },
+        B { y: String },
+    }
+
+    /// A pair no leaf tells apart — both write a map of optional keys
+    /// — so the enum says so, and the reads below never write a `B`.
+    #[parso(untagged)]
+    #[parso(allow_undecided)]
+    enum Und {
+        A { a: Option<u8> },
+        B { b: Option<u8> },
+    }
+
+    /// A struct that holds itself through an `Option` and a `Box`:
+    /// the consts of the struct are its own shape's — a map — and
+    /// nothing of the fields' is asked of it.
+    struct N {
+        next: Option<Box<N>>,
+        v: u8,
+    }
+
+    /// A document of the formats whose root is one: the values under
+    /// one key.
+    struct Wrap<T> {
+        vs: Vec<T>,
     }
 }
 
@@ -139,6 +207,40 @@ fn an_untagged_value_cut_short_is_no_value_yet() {
     assert_eq!(parso::cbor::read_prefix::<Cut>(&bytes).unwrap().value(), Some((v.clone(), bytes.len())));
     let n = Cut::Number(7);
     assert_eq!(parso::msgpack::read::<Cut>(&parso::msgpack::write(&n).unwrap()).unwrap(), n);
+}
+
+/// Every record format round trips the values the kinds tell apart,
+/// and the recursive struct and the generic enum compile with the
+/// consts the order check holds.
+#[test]
+fn pairs_the_written_kinds_tell_apart_round_trip_in_every_record_format() {
+    let ifs = vec![IF::I(7), IF::F(2.5)];
+    let gs = vec![G::One("x".to_owned()), G::Many(vec!["y".to_owned()])];
+    let bsns = vec![BSN::B(vec![1, 2]), BSN::S("s".to_owned()), BSN::N(3)];
+    let twos = vec![Two::A { x: 4 }, Two::B { y: "t".to_owned() }];
+    let unds = vec![Und::A { a: Some(5) }, Und::A { a: None }];
+    let ns = vec![
+        N { next: None, v: 1 },
+        N { next: Some(Box::new(N { next: None, v: 2 })), v: 3 },
+    ];
+    macro_rules! all {
+        ($ty:ty, $values:expr) => {
+            let made = parso::msgpack::write(&$values).unwrap();
+            assert_eq!(parso::msgpack::read::<Vec<$ty>>(&made).unwrap(), $values, "msgpack");
+            let made = parso::cbor::write(&$values).unwrap();
+            assert_eq!(parso::cbor::read::<Vec<$ty>>(&made).unwrap(), $values, "cbor");
+            let made = parso::bson::write(&Wrap { vs: $values.clone() }).unwrap();
+            assert_eq!(parso::bson::read::<Wrap<$ty>>(&made).unwrap().vs, $values, "bson");
+            let made = parso::toml::write(&Wrap { vs: $values.clone() }).unwrap();
+            assert_eq!(parso::toml::read::<Wrap<$ty>>(&made).unwrap().vs, $values, "toml");
+        };
+    }
+    all!(IF, ifs);
+    all!(G<String>, gs);
+    all!(BSN, bsns);
+    all!(Two, twos);
+    all!(Und, unds);
+    all!(N, ns);
 }
 
 #[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]

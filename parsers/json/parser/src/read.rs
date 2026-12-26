@@ -72,7 +72,7 @@ fn mistyped(cur: &Reader<'_>, t: parso_core::lex::Spanned, expected: &'static st
 macro_rules! number_via_parse {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Json> for $t {
-            const KINDS: u16 = kind::NUMBER;
+            const KINDS: u16 = kind::INT;
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let t = cur.pull_value()?;
                 if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -99,6 +99,7 @@ impl<'i> Read<'i, Json> for std::time::SystemTime {
 
 impl<'i> Read<'i, Json> for f64 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -115,6 +116,7 @@ impl<'i> Read<'i, Json> for f64 {
 /// not by way of an `f64`, as `f64`'s is the `f64` nearest it.
 impl<'i> Read<'i, Json> for f32 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
@@ -159,6 +161,7 @@ impl<'i> Read<'i, Json> for String {
 /// struct's `Option` field is `None` where absent and where `null`.
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
+    const WRITTEN: u16 = kind::NULL | T::WRITTEN;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {
             cur.consume_peeked();

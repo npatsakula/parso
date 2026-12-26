@@ -103,7 +103,7 @@ pub(crate) fn float(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<f64> 
 macro_rules! integers {
     ($($t:ty),*) => {$(
         impl<'i> Read<'i, Msgpack> for $t {
-            const KINDS: u16 = kind::NUMBER;
+            const KINDS: u16 = kind::INT;
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_value("an integer")?;
@@ -127,6 +127,7 @@ integers!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
 /// A float, or an integer as the float nearest it.
 impl<'i> Read<'i, Msgpack> for f64 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let (prod, token) = cur.next_value("a number")?;
@@ -155,6 +156,7 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
 /// round, or take to infinity, is refused, as CBOR refuses it.
 impl<'i> Read<'i, Msgpack> for f32 {
     const KINDS: u16 = kind::NUMBER;
+    const WRITTEN: u16 = kind::FLOAT;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
@@ -243,6 +245,7 @@ impl<'i> Read<'i, Msgpack> for &'i [u8] {
 /// Nil is `None`; anything else is `T`.
 impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
+    const WRITTEN: u16 = kind::NULL | T::WRITTEN;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.peek_value() == Some(Prod::nil) {

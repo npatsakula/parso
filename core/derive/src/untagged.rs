@@ -4,7 +4,9 @@
 //! format — what the later variant writes against what the earlier one
 //! reads, [`model::check`] calling [`pairs`] at its end — and each
 //! format says of the meeting places what its own analysis can: JSON
-//! the shapes of the values, a record format their `Read::KINDS`.
+//! the shapes of the values, a record format what the later one
+//! writes there against what the earlier one reads, its
+//! `Read::WRITTEN` against its `Read::KINDS`.
 //!
 //! An untagged enum reads the first variant that takes the value, so
 //! for variants j < k, nothing variant k writes may be read by j. A
@@ -30,8 +32,14 @@ pub enum Leaf {
     /// A field's type, walked by the format's own analysis.
     Ty(syn::Type),
     /// A field read and written another way — `with`, `from`,
-    /// `try_from`, `into` or `bytes` — whose payload is not the
-    /// model's to know.
+    /// `try_from` or `into` — whose payload is not the model's to
+    /// know. A field the format reads and writes as its own byte
+    /// string is [`Leaf::Bytes`]: the kind of it is the format's.
+    Bytes {
+        /// Whether a null meets it too, an `Option` of a byte string
+        /// reading one as `None` and writing it.
+        null: bool,
+    },
     Any,
     /// The payload of a unit variant.
     Unit,
@@ -190,11 +198,15 @@ fn tuple_fields(fields: &[Field], writing: bool) -> Vec<&Field> {
         .collect()
 }
 
-/// What a field is to the meeting: its type, or one the derive cannot
-/// see into — `with`, `from`, `try_from`, `into` or `bytes`.
+/// What a field is to the meeting: its type, the format's byte string
+/// where the field is read as one, or a type the derive cannot see
+/// into — `with`, `from`, `try_from` or `into`.
 fn leaf_of(f: &Field) -> Leaf {
-    match f.with.is_some() || f.from.is_some() || f.into.is_some() || f.bytes {
-        true => Leaf::Any,
-        false => Leaf::Ty(f.ty.clone()),
+    if f.with.is_some() || f.from.is_some() || f.into.is_some() {
+        return Leaf::Any;
     }
+    if f.bytes {
+        return Leaf::Bytes { null: f.optional() };
+    }
+    Leaf::Ty(f.ty.clone())
 }
