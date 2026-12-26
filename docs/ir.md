@@ -2,7 +2,7 @@
 
 What a lexer and a grammar mean, as data, and what every way of running
 them reads. For someone changing a back end or adding one. What it costs
-is in BENCHMARKS.md, under the sections named here.
+is in BENCHMARKS.md.
 
 ```
   lexer! / grammar! / parser!          text::parser, Handle::extend
@@ -84,10 +84,9 @@ a cell (`ParseIr::cell`) says a whole step: `Refuse`, `Shift(Landing)`,
 too.
 
 A `Landing` is the state a shift or a goto ends in and the rules
-written on the way. Where a state is left by one rule alone whatever
-comes next, and the rule is of one symbol, the state under it is the
-one the walk is in already: the rule is written and the next state gone
-to with no load. That is the fold, and why a walk may write rules
+written on the way. If a state always reduces by the same one-symbol
+rule, whatever the next token, the walk writes that rule and moves to the
+goto target immediately, without looking at the token. That is the fold, and why a walk may write rules
 before it has looked at the next token. On an accepted input the tape
 is the tables' to the rule. On a refused one it has rules more, and is
 the caller's to drop.
@@ -203,13 +202,5 @@ caller keeps the stack of modes by `then`. docs/streaming.md.
   cycles on a performance core, `LAB_COMPILE=1` compile times.
 - `python3 parso-plan-lab/ab.py BASE HEAD --bin typed|tree` screens a
   change to emitted code against its base.
-- BENCHMARKS.md, in order: "A handle lexes by the lexer's IR", "A
-  handle walks the tables by cells that say a whole step", "The engines
-  built while a program runs scan by the IR's automaton", "A handle's
-  walk compiled by Cranelift", "The emitted walk is printed from the
-  IR", "A handle's lexer compiled by Cranelift", "XML's, TOML's and
-  Nix's scanners printed from their IR", "JSON's scanner printed from
-  its IR too, and `arms.rs` gone", "The counted lexers' headers printed
-  from their IR", "A refused input, lexed once", "A refused walk said
-  from its stack, and a full buffer gone on with", "Whitespace of
-  comments, and a mode past the cap, compiled".
+- BENCHMARKS.md, "Parsers built at run time": the current figures; the
+  measurements behind each part of the IR are in its git history.

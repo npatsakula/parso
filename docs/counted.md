@@ -1,8 +1,7 @@
-# Counted lexers — design note
+# Counted lexers
 
-How parso reads a format whose tokens say how long they are and how many
-things follow them, or for how many bytes: MessagePack first and then CBOR,
-built November 2026, and after them the containers that say a length.
+How parso reads a binary format whose tokens say how long they are and how
+many things follow them, or for how many bytes.
 The code is `parso-core/src/counted.rs`, the DSL `parso-macros/src/bytes.rs`,
 the formats `parso-msgpack`, `parso-cbor`, `parso-bson`, `parso-der` and
 `parso-protobuf`.
@@ -14,11 +13,6 @@ stand. `str16` is a tag, two bytes of length, and that many bytes: a regex
 can't follow a number it has just read. `array16` is a tag, a count, and
 that many values: a grammar can't count to a number in a token, every rule
 being of fixed length and every decision being on a token's kind.
-
-The first design sent every such form to a walker written by hand, which
-is most of a real document. A counted symbol in the grammar's IR would have
-gone through the LR builder, FIRST and FOLLOW, the ambiguity proof, the
-forest, the printer, `skip`, `steps` and the tree.
 
 ## The decision: the lexer counts
 
@@ -78,13 +72,11 @@ a byte long this once, and counts the container in the one around it. A
 break where the innermost frame counts its items, or where none is open, is
 an error at the break; input that ends first is an error at the opening.
 
-In the lexer the two are not cases of their own. What follows a header is
-one of three things, and a token is read by a `match` on them that is in
-line wherever a token is taken; with two more arms every MessagePack row
-of the lab was 5% to 20% more instructions, a format that has neither. So
-`Then::OPEN` and `Then::CLOSE` are counts no form can have, ones multiplied
-by zero, which read as a container of no items: the one branch that is
-already the rare one looks for them, and the rest is as it was.
+In the lexer the two are not cases of their own: two more arms in the
+`match` a token is read by, inlined wherever a token is taken, measured
+slower on MessagePack, which has neither. `Then::OPEN` and `Then::CLOSE` are
+encoded as impossible counts (multiplier 0). They take the existing branch
+for empty containers, so the common path gets no new branch.
 
 The grammar says both the same way, `Array value* End` and `ArrayOpen
 value* End`, and a string in chunks is `TextOpen Text* End`, so that a chunk
@@ -141,12 +133,10 @@ it there, and what it does there, out of line, is read the top form.
 
 ### Counts that are no big-endian field
 
-A little-endian field and a varint are two more ways to read a count,
-and with `extent` three more cases in the code a token is read by. Written
-out as cases they cost MessagePack and CBOR 15% to 27% more instructions a
-token, formats with none of them; 13% with the row of the first-byte table
-kept at eight bytes, the constant added a byte with its sign and not two.
-So, as with the container of no count, they are not cases: a little-endian
+A little-endian field and a varint are two more ways to read a count, and
+with `extent` three more cases in the code a token is read by; written out
+as cases they measured slower on MessagePack and CBOR, which have none of
+them. So, as with the container of no count, they are not cases: a little-endian
 field and a varint are widths no field has, `CountFrom::little`,
 `CountFrom::VARINT`, and a container of bytes is a count multiplied by
 zero, `Then::extent`; and a lexer says of itself whether it has any,
@@ -232,8 +222,7 @@ first byte doesn't settle its length, BSON's tag and then a name up to a
 zero byte, is found by the headers' automaton printed as code, so write
 what follows a header of a known width as a count and not as bytes of the
 header: `0x01 name bytes(8)` is the name's run and one step, where
-`0x01 name any{8}` is eight states more. On BSON's documents of numbers
-that was half the scan (BENCHMARKS.md).
+`0x01 name any{8}` is eight states more.
 
 A field said by itself is bytes more, any bytes: `0xDA bytes(u16)` is a
 header of three. `last` before it is the same field in the bytes the
@@ -262,8 +251,8 @@ Two facts of a lexer, neither of a format:
   `CountedLexer::headers_ir`: its automaton printed as code as a text
   lexer's is, a state a block and a run its way (docs/runtime.md), or,
   for headers that are a prefix code with no run in them, DER's and
-  protobuf's, walked by a table a byte made of it, which was measured the
-  faster on protobuf's documents; the IR a constant beside it for the
+  protobuf's, walked by a table a byte made of it, which measured faster
+  there; the IR a constant beside it for the
   error: that scanner is a type of no size and
   nothing is built at run time. An automaton past the state limit, or
   more than 255 forms, is the same IR, `counted::ByIr`, walked by its
@@ -277,7 +266,7 @@ Two facts of a lexer, neither of a format:
 
 A reader keeps one token lexed ahead, so what a value is is a field's
 read: `counted::Ahead`, which `lexer!` gives every byte lexer as
-`Ahead`, and the grammar's `Reader` stands on; see docs/reader.md.
+`Ahead`, and the grammar's `Reader` stands on; see docs/readers.md.
 
 ## A reader may waive an end
 
@@ -304,16 +293,15 @@ is a number counted down.
 
 A container still costs a frame pushed and popped where a reader that
 counts for itself keeps a number in a register, and a token is a row
-looked up where such a reader is a `match` on the tag. On documents of
-many small containers, arrays of two floats, maps of small integers,
-that leaves a typed read at about 0.8 of `rmp-serde`; on the rest it is
-level or ahead. BENCHMARKS.md has the figures.
+looked up where such a reader is a `match` on the tag. So on documents of
+many small containers (canada's arrays of two floats, citm_catalog's maps
+of small integers) a typed MessagePack read takes more instructions than
+`rmp-serde`'s, and on the rest fewer; BENCHMARKS.md has the figures.
 
 ## Not done
 
-Streaming input: a `bytes(n)` token is known to end `n` bytes on, so the
-`Step` protocol of docs/streaming.md has what it needs, and nothing drives
-it yet. Bytes entered where the token was the last item of a container
+Streaming is by values off the front of a buffer, `read_prefix`
+(docs/streaming.md). Bytes entered where the token was the last item of a container
 that counts its items: that container's end is owed and would come
 first, and no format here has the two together. A grammar's printer writes the end token as no bytes, so a
 tree of a container that said no count prints as nothing that lexes back;
