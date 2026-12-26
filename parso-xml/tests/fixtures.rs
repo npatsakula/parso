@@ -1,0 +1,43 @@
+// External fixtures: XML document literals extracted from
+// deser-xml's test suite (mitsuhiko/deser, Apache-2.0). Inputs
+// only — the verdicts are ours (docs/typed.md rung 5: external
+// fixtures, not external oracles).
+
+pub const FIXTURES: &[&str] = &[
+    "<a> <b>1</b>\n  <c>2</c> </a>",
+    "<a><b>1</b><c/><b>2</b></a>",
+    "<p>x <b>y</b> z</p>",
+    "<?xml version=\"1.0\"?>\n<!-- c --><!DOCTYPE a><a><?pi x?>1<!-- c -->2</a>\n",
+    "<a>a &amp; b &lt;&#x41;&#66;&gt; <![CDATA[<c>]]></a>",
+    "<a>x\\r\ny</a>",
+    "<a x=\"1 &amp;\n2&#10;\"/>",
+    "<a>&custom;</a>",
+    "<order><item sku=",
+    "<a><name>x</name><name>y</name></a>",
+    "<a><x>1</x><y>2</y></a>",
+    "<a><x>1</x><y>2</y><x>3</x></a>",
+    "<drawing>\n                 <shape><circle r=",
+    "<e><x>1</x><tag>a</tag><kind>click</kind><tag>b</tag></e>",
+    "<v>42</v>",
+    "<a><x:b>1</x:b></a>",
+    "<order>\n  <item><qty>1</qty></item>\n  <item><qty>x</qty></item>\n</order>",
+    "<a><b><c/></b></a>",
+    "<m>\n                 <count unit=",
+    "<m><count><a/><b/></count></m>",
+    "<m><count>1<b/>2</count></m>",
+    "<p><price currency=",
+    "<config><options/></config>",
+    "<p>x <b>y</b> z <b>w</b></p>",
+    "<p>only text</p>",
+    "<p>see <a href=",
+    "<p>x <i>y</i></p>",
+    "<p><b>x</b> <b>y</b>\n</p>",
+    "<p> <b>x</b></p>",
+    "<doc>a\n  <list>\n    <item>1</item>\n    <item>2</item>\n  </list>\n</doc>",
+    "<doc>\n  <p><b>x</b> <b>y</b></p>\n  <after>1</after>\n</doc>",
+    "<p>x <b>y</b></p>",
+    "<doc>\n  <p>x <b>y</b> <b>z</b></p>\n  some text\n  <p>w</p>\n</doc>",
+    "<doc> \n </doc>",
+    "<doc><p><b>y</b> <b>z</b></p> </doc>",
+    "<e>a <b>x</b> <b>y</b> c</e>",
+];

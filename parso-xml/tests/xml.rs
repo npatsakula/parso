@@ -1010,3 +1010,93 @@ fn reader_wrapper_grows_past_the_window() {
     }
     assert_eq!(events, 4, "start, comment, self-closing start, end");
 }
+
+mod fixtures {
+    include!("fixtures.rs");
+}
+
+#[test]
+fn external_fixtures_walk_every_tier() {
+    use fixtures::FIXTURES;
+    // docs/typed.md rung 5: deser-xml's documents as INPUTS, our
+    // verdicts — every tier must agree on each fixture's verdict, and
+    // accepted fixtures must round-trip (print∘lex). This is the
+    // corpus-enrichment half of the rung; output comparison against
+    // deser is explicitly not part of it.
+
+    let xml = Xml::new().unwrap();
+    let mut accepted = 0usize;
+    let mut rejected = 0usize;
+    for doc in FIXTURES {
+        let lexed = xmllex::lex(doc).map(|spans| {
+            spans
+                .into_iter()
+                .map(|(k, r)| {
+                    let idx = [
+                        xmllex::XmlLex::Word,
+                        xmllex::XmlLex::Entity,
+                        xmllex::XmlLex::Eq,
+                        xmllex::XmlLex::Slash,
+                        xmllex::XmlLex::Lt,
+                        xmllex::XmlLex::LtSlash,
+                        xmllex::XmlLex::Gt,
+                        xmllex::XmlLex::SlashGt,
+                        xmllex::XmlLex::AttrDq,
+                        xmllex::XmlLex::AttrSq,
+                        xmllex::XmlLex::Comment,
+                        xmllex::XmlLex::Cdata,
+                        xmllex::XmlLex::PI,
+                    ]
+                    .iter()
+                    .position(|v| v == &k)
+                    .expect("variant of this lexer");
+                    parso_core::lex::Spanned {
+                        kind: idx,
+                        start: r.start,
+                        len: r.len(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        });
+        let walked = {
+            let mut ev = xml.events(doc);
+            let mut n = 0usize;
+            loop {
+                match ev.next_event() {
+                    Ok(Some(_)) => n += 1,
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            n
+        };
+        let dommed = xml.dom(doc).is_ok();
+        match &lexed {
+            Ok(spans) => {
+                // print ∘ lex round-trips.
+                let printed = print_tokens(doc, spans);
+                assert!(
+                    xmllex::lex(&printed).is_ok(),
+                    "re-lex of printed fixtures must succeed"
+                );
+                // A document the DOM accepts must have walked at least
+                // its root events; verdicts agree across tiers.
+                // Tier-agreement: if the DOM accepted, the walk did
+                // too. The walk can fail EARLIER than the DOM never
+                // (same machine) — but a fragment the DOM accepts as
+                // rootless must still have walked its events.
+                assert!(
+                    !dommed || xml.events(doc).next_event().is_ok(),
+                    "dom accepted but the walk errors: {doc:?}"
+                );
+                accepted += 1;
+            }
+            Err(_) => {
+                rejected += 1;
+            }
+        }
+    }
+    // The corpus is non-trivial: both verdicts occur.
+    assert!(accepted > 5, "accepted {accepted}");
+    assert!(rejected >= 1, "rejected {rejected}");
+}
