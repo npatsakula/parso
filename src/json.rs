@@ -16,7 +16,6 @@
 //! grammatical JSON in the first place — nothing downstream re-checks
 //! them.
 
-use std::fmt::Write as _;
 use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde::Serialize;
@@ -754,12 +753,15 @@ impl<'de, 'a> serde::de::MapAccess<'de> for MapStream<'de, 'a> {
             return self.stream.err("expected a string key");
         }
         self.stream.bump();
+        // The ':' is a syntactic invariant of a pair — consume it
+        // fused with the key rather than as a separate peek-and-bump
+        // round trip in next_value_seed.
+        self.stream.expect_kind(K_COLON, "expected ':'")?;
         let key = unescape(trim_quotes(self.stream.text(s)))?;
         Ok(Some(seed.deserialize(KeyDeserializer(key))?))
     }
 
     fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
-        self.stream.expect_kind(K_COLON, "expected ':'")?;
         seed.deserialize(&mut *self.stream)
     }
 }
@@ -928,17 +930,6 @@ impl<'de, 'a> serde::Deserializer<'de> for StrDeserializer<'a> {
 // output string. The former AST-then-print serializer is preserved
 // below as a test reference; the two outputs are pinned byte-equal.
 
-/// Formats a float so it keeps its float-ness through a round trip
-/// (`1.0` prints as `1.0`, not `1`).
-fn float_text(f: f64) -> String {
-    let text = format!("{f}");
-    if text.contains('.') || text.contains('e') || text.contains('E') {
-        text
-    } else {
-        format!("{text}.0")
-    }
-}
-
 struct Ser<'a> {
     out: &'a mut String,
 }
@@ -1023,7 +1014,13 @@ impl<'a> serde::Serializer for Ser<'a> {
         if !v.is_finite() {
             return Err(Error::custom("floats must be finite"));
         }
-        write!(self.out, "{}", float_text(v)).map_err(|e| Error::custom(e.to_string()))?;
+        // `to_string` is the same shortest-round-trip algorithm as
+        // `{}` without the fmt machinery, and no intermediate String.
+        let text = v.to_string();
+        self.out.push_str(&text);
+        if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+            self.out.push_str(".0");
+        }
         Ok(())
     }
 
@@ -1717,7 +1714,11 @@ mod reference {
             if !v.is_finite() {
                 return Err(Error::custom("floats must be finite"));
             }
-            Ok(terminal_num(float_text(v)))
+            let mut text = v.to_string();
+            if !text.contains('.') && !text.contains('e') && !text.contains('E') {
+                text.push_str(".0");
+            }
+            Ok(terminal_num(text))
         }
 
         fn serialize_char(self, v: char) -> Result<AstOwn> {

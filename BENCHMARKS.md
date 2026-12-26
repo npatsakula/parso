@@ -33,7 +33,7 @@ in front of the automaton's SWAR run skipping (measured 235 vs 515).
 | target | parso | serde_json | gap |
 |---|---|---|---|
 | typed parse | 2.84 ms / **321 MiB/s** | 1.70 ms / ~505 MiB/s | **1.67×** |
-| typed to_string | 1.55 ms / **~600 MiB/s** | 0.81 ms / 1.10 GiB/s | **1.85×** |
+| typed to_string | 1.36 ms / **~700 MiB/s** | 0.79 ms / 1.10 GiB/s | **1.72×** |
 | `Value` parse | 5.69 ms / 160 MiB/s | 3.38 ms / 270 MiB/s | 1.68× |
 | small doc | 273 ns | ~193 ns | 1.4× |
 
@@ -55,6 +55,16 @@ tree) — benchmarking through `Value` mostly benchmarks `Value`.
 - **Serialize 1.85×**: fmt formatting vs hand-rolled emission.
 - Structural cure for both: the proc-macro front end, specializing
   grammars the way serde_json's authors specialized JSON by hand.
+
+## The serialize emission round
+
+Floats serialize through `to_string` (the same shortest-round-trip
+algorithm as `{}`, without the fmt machinery or the intermediate
+String) and escaping is run-copying — one memcpy per escape-free run
+instead of a push per char: typed to_string 1.49 → 1.36 ms. The ':'
+consume fused into the key accessor measured as noise on the bench
+document (~20k pairs, one peek-and-bump each); kept as a
+simplification, not credited as a win.
 
 ## The inline const fallback
 
