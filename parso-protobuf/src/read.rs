@@ -352,7 +352,37 @@ pub fn merge_message<'i, T: Merge<'i>>(held: &mut T, cur: &mut Reader<'i>) -> Re
 /// The fields of a message that are one of several, an enum of them:
 /// reads the field ahead if its number is one of the enum's.
 pub trait ReadOneof<'i>: Sized {
+    /// Its variants' numbers, which no other field of a message that
+    /// holds it has.
+    const NUMBERS: &'static [u32];
+
     fn read(number: u32, cur: &mut Reader<'i>) -> Result<Option<Self>, Error>;
+}
+
+/// Whether `numbers` has `n`, at compile time.
+#[doc(hidden)]
+pub const fn has(numbers: &[u32], n: u32) -> bool {
+    let mut i = 0;
+    while i < numbers.len() {
+        if numbers[i] == n {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `a` and `b` have a number in common, at compile time.
+#[doc(hidden)]
+pub const fn meet(a: &[u32], b: &[u32]) -> bool {
+    let mut i = 0;
+    while i < a.len() {
+        if has(b, a[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The field ahead into `held` if it is one of `T`'s: whether it was.

@@ -175,6 +175,6 @@ mod write;
 /// What the derives' code calls.
 #[doc(hidden)]
 pub mod __private {
-    pub use crate::read::{merge_message, message as read_message, oneof as read_oneof};
+    pub use crate::read::{has, meet, merge_message, message as read_message, oneof as read_oneof};
     pub use crate::write::{always, message as write_message, oneof as write_oneof, unpacked};
 }

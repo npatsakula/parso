@@ -194,6 +194,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 Err(e) => return e.to_compile_error(),
             };
             let (mut arms, mut oneofs, mut members) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut own, mut held) = (Vec::new(), Vec::new());
             for (at, (field, place)) in data.fields.iter().zip(&places).enumerate() {
                 let member = match &field.ident {
                     Some(ident) => syn::Member::Named(ident.clone()),
@@ -212,14 +213,23 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 match place {
                     Place::Number(number, _) => {
                         arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur).map_err(|e| #step)?, });
+                        own.push(*number);
                     }
                     Place::Oneof => {
                         oneofs.push(quote! { if #krate::__private::read_oneof(&mut self.#member, number, cur)? {} else });
+                        let shown = match &field.ident {
+                            Some(ident) => ident.to_string(),
+                            None => at.to_string(),
+                        };
+                        held.push((field, shown));
                     }
                 }
                 members.push(member);
             }
+            let distinct = oneof_numbers(&input, &own, &held);
             quote! {
+                #distinct
+
                 #header #krate::Read<#life, #krate::Proto> for #this {
                     fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
                         let mut message = #name { #(#members: ::core::default::Default::default()),* };
@@ -318,8 +328,11 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 let arms = variants.iter().map(|(ident, ty, number)| {
                     quote! { #number => #name::#ident(<#ty as #krate::ReadValue>::read(cur)?), }
                 });
+                let numbers = variants.iter().map(|(_, _, number)| number);
                 quote! {
                     #header #krate::ReadOneof<#life> for #this {
+                        const NUMBERS: &'static [u32] = &[#(#numbers),*];
+
                         fn read(number: u32, cur: &mut #krate::Reader<#life>) -> #result<::core::option::Option<Self>, #krate::Error> {
                             #result::Ok(::core::option::Option::Some(match number {
                                 #(#arms)*
@@ -333,6 +346,63 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         Data::Union(_) => return syn::Error::new_spanned(name, "a union is no message").to_compile_error(),
     };
     quote! { const _: () = { #impls }; }
+}
+
+/// A check, when the program is compiled, that no `oneof` of a struct
+/// has a number of a field of it or of another `oneof` of it: the field
+/// would be read where its number is the oneof's and written beside it.
+/// Not made for a struct of type parameters.
+fn oneof_numbers(input: &DeriveInput, own: &[u32], held: &[(&syn::Field, String)]) -> TokenStream2 {
+    if held.is_empty() || input.generics.type_params().next().is_some() || input.generics.const_params().next().is_some() {
+        return TokenStream2::new();
+    }
+    let krate = KRATE;
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    let life = match input.generics.lifetimes().next() {
+        Some(l) => {
+            let l = &l.lifetime;
+            quote! { #l }
+        }
+        None => quote! { 'static },
+    };
+    let statics = input.generics.lifetimes().map(|_| quote! { 'static });
+    let numbers = |field: &syn::Field| {
+        let inner = match &field.ty {
+            syn::Type::Path(p) if p.qself.is_none() && p.path.segments.last().is_some_and(|s| s.ident == "Option") => {
+                match &p.path.segments.last().unwrap().arguments {
+                    syn::PathArguments::AngleBracketed(a) => match a.args.first() {
+                        Some(syn::GenericArgument::Type(t)) => t.clone(),
+                        _ => field.ty.clone(),
+                    },
+                    _ => field.ty.clone(),
+                }
+            }
+            ty => ty.clone(),
+        };
+        quote! { <#inner as #krate::ReadOneof<#life>>::NUMBERS }
+    };
+    let mut checks = Vec::new();
+    for (k, (field, shown)) in held.iter().enumerate() {
+        let of = numbers(field);
+        let span = field.ident.as_ref().map_or_else(|| syn::spanned::Spanned::span(&field.ty), |i| i.span());
+        for n in own {
+            let said = format!("the `oneof` `{shown}` has the number {n}, which a field of the message has: each would be read as the other");
+            checks.push(quote::quote_spanned! { span => if #krate::__private::has(#of, #n) { panic!(#said) } });
+        }
+        for (before, before_shown) in &held[..k] {
+            let other = numbers(before);
+            let said = format!("the `oneof`s `{before_shown}` and `{shown}` have a number in common: each would be read as the other");
+            checks.push(quote::quote_spanned! { span => if #krate::__private::meet(#other, #of) { panic!(#said) } });
+        }
+    }
+    quote! {
+        impl #impl_generics #name #ty_generics #where_clause {
+            #[doc(hidden)]
+            const __PARSO_ONEOF_NUMBERS: () = { #(#checks)* };
+        }
+        const _: () = #name::<#(#statics),*>::__PARSO_ONEOF_NUMBERS;
+    }
 }
 
 fn expand_write(input: TokenStream2) -> TokenStream2 {
