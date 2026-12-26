@@ -701,3 +701,56 @@ fn parso_value_round_trips_and_matches_serde() {
     assert_eq!(parso_json::write(&v).unwrap(), "1e3");
     assert_eq!(v.as_f64(), Some(1000.0));
 }
+
+
+// ---------------------------------------------------------------------
+// NumText: the number text is VALIDATED BY CONSTRUCTION — the
+// grammar's own recognizer at the door (scan_one, the compiled
+// one-token core), never a hand-written number grammar. The public
+// surface cannot hold garbage: there is no unchecked way in.
+#[test]
+fn numtext_validates_through_the_grammar_itself() {
+    // accepted: exactly one Num token covering the whole text
+    for ok in [
+        "0", "-0", "42", "-17", "3.25", "-2.5e10", "1e-3", "1E+3",
+        "1e3", "0.25",
+    ] {
+        assert!(
+            parso_json::NumText::new(ok).is_some(),
+            "{ok:?} must lex as one Num token"
+        );
+    }
+    // rejected: not the grammar's numbers
+    for bad in [
+        "", "abc", "1.", "1e", "01", ".5", "+1", "1.2.3", " 1", "1 ",
+        "0x1", "-", "1e+", "tru",
+    ] {
+        assert!(
+            parso_json::NumText::new(bad).is_none(),
+            "{bad:?} must not construct"
+        );
+    }
+    // maximal-munch alignment: "01" lexes Num("0") Num("1") — two
+    // tokens — so it rejects exactly like the walk-level two-Num pin
+    assert!(parso_json::NumText::new("01").is_none());
+
+    // the DOM round-trip keeps spellings (the read path's texts come
+    // pre-proven by the scanner — the internal constructor)
+    let v = parso_json::read::<parso_json::Value>("1e3").unwrap();
+    let parso_json::Value::Num(t) = &v else { panic!() };
+    assert_eq!(t.as_str(), "1e3");
+
+    // the checked float constructor is grammar-valid by construction
+    // (write_f64's own spelling — the .0 rule included)
+    let n = parso_json::Value::num(-2.5e10).unwrap();
+    assert_eq!(
+        parso_json::write(&n).unwrap(),
+        parso_json::write(&-2.5e10f64).unwrap()
+    );
+    assert_eq!(
+        parso_json::NumText::new(&parso_json::write(&n).unwrap())
+            .is_some(),
+        true,
+        "write_f64's output is grammar-valid by construction"
+    );
+}

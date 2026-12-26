@@ -93,7 +93,7 @@ mod fused;
 mod typed;
 mod serde_de;
 mod value;
-pub use value::Value;
+pub use value::{NumText, Value};
 #[cfg(feature = "simd")]
 pub use simd_source::MaskSource;
 pub use fused::{FusedCursor, FusedSource};

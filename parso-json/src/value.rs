@@ -7,11 +7,14 @@
 //!
 //! Two shape decisions, both reversibility-driven:
 //!
-//! * **numbers keep their token text** (`Num(String)`): `1e3` reads
+//! * **numbers keep their token text** (`Num(NumText)`): `1e3` reads
 //!   as `Num("1e3")` and writes back as `1e3` — the DOM round-trips
 //!   byte-exactly where a `f64` backing would re-format (serde_json
-//!   reads `1e3` to `1000.0`). The text is scanner-validated on
-//!   read; constructing `Value::Num` by hand is trusted (documented).
+//!   reads `1e3` to `1000.0`). And the text is VALIDATED BY
+//!   CONSTRUCTION: `NumText::new` runs the grammar's own recognizer
+//!   (`scan_one` — the compiled one-token core, never a hand-written
+//!   number grammar), so the public surface cannot hold garbage;
+//!   the read path's texts arrive pre-proven by the scanner.
 //! * **objects are order-preserving vectors** (`Obj(Vec<(String,
 //!   Value)>)`): duplicate keys and their order survive, and the
 //!   canonical form is stable under `write ∘ read`.
@@ -21,6 +24,53 @@ use std::borrow::Cow;
 use crate::typed::{JsonSource, JsonTyped, ReadJson, WriteJson};
 use crate::Error;
 
+/// A number's token text, **validated by construction** — the enum's
+/// public surface cannot hold garbage. [`NumText::new`] runs the
+/// grammar's own recognizer (`JsonTok::scan_one`, the compiled
+/// one-token core — never a hand-written number grammar) and accepts
+/// only texts that lex as exactly one `Num` token. The read path
+/// uses the internal [`NumText::from_scanner`] (the scanner already
+/// proved the token); there is no unchecked public way in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NumText<'i>(Cow<'i, str>);
+
+impl<'i> NumText<'i> {
+    /// Validates `s` through the grammar's own recognizer: accepted
+    /// iff it lexes as exactly one `Num` token covering all of `s`
+    /// (`"0"`, `"-2.5e10"`, `"1E+3"` yes; `"abc"`, `"1."`, `"01"`,
+    /// `"+1"` no — the scanner's maximal munch makes `"01"` two
+    /// tokens, so it rejects exactly like the walk does).
+    pub fn new(s: &str) -> Option<NumText<'static>> {
+        use parso_core::scanner::Scanner;
+        // the grammar's baked scanner (the same compiled one-token
+        // core the fused cursor rides)
+        type Tok = crate::jsontok::JsonTok;
+        match Tok::scan_one(s.as_bytes(), 0) {
+            Ok((1, len)) if len == s.len() => {
+                Some(NumText(Cow::Owned(s.to_owned())))
+            }
+            _ => None,
+        }
+    }
+
+    /// The read path's constructor — the scanner already proved the
+    /// token this text came from.
+    pub(crate) fn from_scanner(text: Cow<'i, str>) -> NumText<'i> {
+        NumText(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for NumText<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 /// A JSON value. `'i` is the input lifetime: clean strings and
 /// number spellings borrow from the document (the crate's borrowing
 /// tier applied to the DOM — zero copy); escaped content owns
@@ -29,9 +79,9 @@ use crate::Error;
 pub enum Value<'i> {
     Null,
     Bool(bool),
-    /// The number's token text (scanner-validated on read; trusted
-    /// when constructed by hand).
-    Num(Cow<'i, str>),
+    /// The number's token text — validated by construction
+    /// ([`NumText`]; the grammar's own recognizer at the door).
+    Num(NumText<'i>),
     Str(Cow<'i, str>),
     Arr(Vec<Value<'i>>),
     /// Order-preserving entries; duplicates allowed.
@@ -44,14 +94,15 @@ impl Value<'_> {
     pub fn num(v: f64) -> Result<Value<'static>, Error> {
         let mut out = String::new();
         crate::write_f64(&mut out, v)?;
-        Ok(Value::Num(Cow::Owned(out)))
+        // write_f64's output is grammar-valid by construction
+        Ok(Value::Num(NumText::from_scanner(Cow::Owned(out))))
     }
 
     /// The number as `f64` (parses the token text; `inf` for
     /// out-of-range magnitudes — matching `str::parse`).
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Num(t) => t.parse::<f64>().ok(),
+            Value::Num(t) => t.as_str().parse::<f64>().ok(),
             _ => None,
         }
     }
@@ -66,7 +117,9 @@ impl<'i> ReadJson<'i> for Value<'i> {
             10 => Ok(Value::Null), // null
             8 => Ok(Value::Bool(true)),
             9 => Ok(Value::Bool(false)),
-            1 => Ok(Value::Num(std::borrow::Cow::Borrowed(cur.text_i(t)))),
+            1 => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(
+                cur.text_i(t),
+            )))),
             0 => {
                 let body =
                     cur.borrow_range(t.start + 1, t.start + t.len - 1);
@@ -152,7 +205,7 @@ impl WriteJson for Value<'_> {
             Value::Null => out.push_str("null"),
             Value::Bool(true) => out.push_str("true"),
             Value::Bool(false) => out.push_str("false"),
-            Value::Num(text) => out.push_str(text),
+            Value::Num(text) => out.push_str(text.as_str()),
             Value::Str(s) => crate::write_json_string(s, out),
             Value::Arr(items) => {
                 out.reserve(items.len().saturating_mul(crate::RECORD_HINT));
