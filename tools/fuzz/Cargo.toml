@@ -1,0 +1,26 @@
+[package]
+name = "parso-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A small mutational fuzzer over every format's read paths, run by hand
+# (`cargo run --release -- all 600`): a panic is written to
+# `panic-<format>-<n>.bin` and said. Not run by verify, so a workspace of
+# its own and no member of parso's.
+[workspace]
+
+[dependencies]
+parso-core = { path = "../../core/core" }
+parso-json = { path = "../../parsers/json/parser" }
+parso-xml = { path = "../../parsers/xml/parser" }
+parso-der = { path = "../../parsers/der/parser" }
+parso-protobuf = { path = "../../parsers/protobuf/parser" }
+parso-msgpack = { path = "../../parsers/msgpack/parser" }
+parso-cbor = { path = "../../parsers/cbor/parser" }
+parso-bson = { path = "../../parsers/bson/parser" }
+parso-toml = { path = "../../parsers/toml/parser" }
+parso-http = { path = "../../parsers/http/parser" }
+
+[profile.release]
+debug = 1
