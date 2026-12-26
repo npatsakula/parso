@@ -782,21 +782,76 @@ fn hex4(chars: &mut std::str::Chars<'_>) -> Result<u32> {
     Ok(v)
 }
 
+/// True when any lane's byte is < `n` (the classic SWAR
+/// less-than test — lane-wise `b - n` wraps past 0x80).
+#[inline]
+fn has_less_than(v: u64, n: u8) -> u64 {
+    let n = (n as u64).wrapping_mul(0x0101_0101_0101_0101);
+    (v.wrapping_sub(n)) & !v & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn swar_zero_at(v: u64, needle: u8) -> u64 {
+    let n = (needle as u64).wrapping_mul(0x0101_0101_0101_0101);
+    (v ^ n).wrapping_sub(0x0101_0101_0101_0101)
+        & !(v ^ n)
+        & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn needs_escape(b: u8) -> bool {
+    b < 0x20 || b == b'"' || b == b'\\'
+}
+
 fn escape_into(s: &str, out: &mut String) {
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+    let b = s.as_bytes();
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        // Whole 8-byte chunks containing nothing that needs escaping
+        // extend the plain run — strings are most of a JSON document
+        // and almost never need escapes.
+        if i + 8 <= b.len()
+            && {
+                let v = u64::from_le_bytes(
+                    b[i..i + 8].try_into().unwrap(),
+                );
+                has_less_than(v, 0x20) | swar_zero_at(v, b'"')
+                    | swar_zero_at(v, b'\\')
+                    == 0
             }
-            c => out.push(c),
+        {
+            i += 8;
+            continue;
         }
+        if !needs_escape(b[i]) {
+            i += 1;
+            continue;
+        }
+        // Flush the plain run, then the escape.
+        if run < i {
+            out.push_str(&s[run..i]);
+        }
+        run = i + 1;
+        match b[i] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x0a => out.push_str("\\n"),
+            0x0d => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            c => {
+                out.push_str("\\u00");
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push(HEX[(c >> 4) as usize] as char);
+                out.push(HEX[(c & 0xf) as usize] as char);
+            }
+        }
+        i += 1;
+    }
+    if run < b.len() {
+        out.push_str(&s[run..]);
     }
 }
 
@@ -1442,7 +1497,14 @@ impl<'a> serde::Serializer for Ser<'a> {
         Ok(())
     }
 
-    fn serialize_seq(self, _len: Option<usize>) -> Result<Compound<'a>> {
+    fn serialize_seq(self, len: Option<usize>) -> Result<Compound<'a>> {
+        // Records serialize to ~100 bytes each; reserving by element
+        // count avoids the doubling copies of growing a megabyte-scale
+        // document (measured ~9% of typed to_string in growth plus
+        // memcpy).
+        if let Some(n) = len {
+            self.out.reserve(n.saturating_mul(96));
+        }
         self.out.push('[');
         Ok(Compound { out: self.out, first: true })
     }

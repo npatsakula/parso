@@ -34,7 +34,7 @@ in front of the automaton's SWAR run skipping (measured 235 vs 515).
 |---|---|---|---|
 | typed parse | 2.39 ms / **385 MiB/s** | 1.65 ms / ~557 MiB/s | **1.45×** |
 | typed reader (`read_entries`) | **1.49 ms / 617 MiB/s** | 1.65 ms | **0.90× — faster than serde_json** |
-| typed to_string | 1.36 ms / **~700 MiB/s** | 0.79 ms / 1.10 GiB/s | **1.72×** |
+| typed to_string | 1.37 ms / **~670 MiB/s** | 0.77 ms | **1.79× — the serde-path floor** |
 | `Value` parse | 4.35 ms / 210 MiB/s | 3.28 ms / 280 MiB/s | **1.33×** |
 | small doc | 243 ns | ~194 ns | **1.29×** |
 
@@ -174,8 +174,16 @@ first-byte-disjoint literals plus runs, which covers JSON and most
 practical lexers — is the named next rung. Tuning the automaton cannot
 remove a load→address dependency chain; replacing the walk can.
 
-- **Serialize 1.72×**: fmt-adjacent float formatting vs ryu-class
-  emission; remaining cost sits in serde's `Serialize` machinery.
+- **Serialize 1.79×, at the serde-path floor** (profiled): floats
+  ~21% (core's Grisu via `to_string` — the std-only shortest-
+  round-trip; serde_json has ryu, a dependency we don't take),
+  serde's `Serialize` dispatch ~30%, string writing ~30% (the bench
+  document's strings are 3–8 bytes — per-string overhead, not
+  per-byte, so the SWAR escape rewrite that landed for long-string
+  documents measures flat here; the runs lesson's fourth
+  appearance). Crossing the floor means the hand-shaped writer the
+  `parser!` decision declined; the `read_entries` analog would
+  serialize at reader-class speed.
 
 ## The serialize emission round
 
