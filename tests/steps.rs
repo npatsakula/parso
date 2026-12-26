@@ -152,19 +152,16 @@ mod read_tuples {
                 let at = at.take(cur)?;
                 let close = match at.enter().choose(cur.peek_kind())? {
                     Choice_item_sep2::empty(close) => close,
-                    Choice_item_sep2::some(at) => {
-                        item(cur)?;
-                        // The list comes round to one type: nothing nests
-                        // however long it is.
-                        let mut tail = at.delegated().enter();
+                    Choice_item_sep2::some(first) => {
+                        // After a comma is where the list began, an item
+                        // and a tail to come, and it is the same type: the
+                        // loop has one head and reads an item in one place.
+                        let mut before_item = first;
                         loop {
-                            match tail.choose(cur.peek_kind())? {
+                            item(cur)?;
+                            match before_item.delegated().enter().choose(cur.peek_kind())? {
                                 Choice_item_tail2::empty(close) => break close,
-                                Choice_item_tail2::more(at) => {
-                                    let at = at.take(cur)?;
-                                    item(cur)?;
-                                    tail = at.delegated().enter();
-                                }
+                                Choice_item_tail2::more(at) => before_item = at.take(cur)?,
                             }
                         }
                     }

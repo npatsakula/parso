@@ -133,6 +133,12 @@ every rule predictive, not only the ones a reader names.
 - Every place inside a production is a type, `At_<rule>_<prod>_<n><K>`,
   before the production's symbol `n`. It is zero-sized, not `Copy`, and
   its field is the module's, so a reader can't make one or keep one.
+- Two places with the same symbols left to read are one type, named for
+  the first by rule. After its comma, `',' pair rest` is where
+  `pair rest` starts, so the two places a separated list reads an item
+  from are one position and a reader's loop has one head and one body.
+  Without it the body of a derived struct, the whole match on its keys,
+  would be written once for the first member and once for the rest.
 - The one way on from a position reads what the grammar has there. An
   exact terminal: `take(cur) -> Result<Next, &Refused>`. A payload
   terminal: `take(cur) -> Result<(Tok, Next), &Refused>`, the token

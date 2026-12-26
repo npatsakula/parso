@@ -3947,14 +3947,24 @@ mod rejection_tests {
         });
         assert!(!out.contains("compile_error"), "{out}");
         assert!(out.contains("pub mod steps"), "{out}");
+        let has = |ty: &str| out.contains(&format!("pub struct {ty} < K >")) || out.contains(&format!("pub enum {ty} < K >"));
         for ty in [
             "Enter_e", "Choice_e", "At_e_e_0", "At_e_e_1", "At_e_list_0", "At_e_list_1", "At_e_list_2",
-            "Enter_t", "Choice_t", "At_t_more_0", "At_t_more_1", "At_t_more_2",
+            "Enter_t", "Choice_t", "At_t_more_0",
             "Enter_e_sep1", "Choice_e_sep1", "At_e_sep1_some_0", "At_e_sep1_some_1",
-            "Enter_e_tail1", "At_e_tail1_more_0", "At_e_tail1_more_1", "At_e_tail1_more_2",
+            "Enter_e_tail1", "At_e_tail1_more_0",
         ] {
-            assert!(out.contains(&format!("pub struct {ty} < K >")) || out.contains(&format!("pub enum {ty} < K >")), "{ty} in {out}");
+            assert!(has(ty), "{ty} in {out}");
         }
+        // Places with the same symbols left to read are one type, the first
+        // by rule: after its comma a tail is where the list began, and
+        // after its `+` a `t` is where `e` began.
+        for ty in ["At_e_tail1_more_1", "At_e_tail1_more_2", "At_t_more_1", "At_t_more_2"] {
+            assert!(!has(ty), "{ty} in {out}");
+        }
+        assert!(out.contains("-> :: core :: result :: Result < At_e_sep1_some_0 < K > , & 'static Refused >"), "{out}");
+        assert!(out.contains("-> :: core :: result :: Result < At_e_e_0 < K > , & 'static Refused >"), "{out}");
+        assert!(out.contains("more (At_e_tail1_more_0 < K >) ,"), "{out}");
         // An empty production has no position: its variant is what is owed.
         assert!(out.contains("none (K) ,"), "{out}");
         assert!(!out.contains("At_t_none"), "{out}");

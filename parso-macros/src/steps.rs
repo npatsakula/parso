@@ -8,6 +8,9 @@
 //! the module can make one, so a token is read once, in order, or the
 //! reader doesn't get the value it has to give back.
 //!
+//! Two places with the same symbols left to read are one type, named for
+//! the first: after its comma `',' item rest` is where `item rest` starts.
+//!
 //! Every position carries `K`, what the reader is owed when the
 //! production it stands in is done: the position after the nonterminal
 //! in the production that entered this one, or [`Root`] at the top. A
@@ -34,6 +37,11 @@ struct Cx<'a, 'g> {
     plan: &'a MacroPlan<'g>,
     runtime: &'a TokenStream2,
     prod_of: &'a dyn Fn(&str) -> Ident,
+    /// The place each place is the same type as: the first, in the plan's
+    /// order, with the same symbols left to read. `',' pair rest` after
+    /// its comma and `pair rest` at its start are one position, so a
+    /// reader's loop over a separated list has one type at its head.
+    same: BTreeMap<(u32, usize), (u32, usize)>,
 }
 
 impl Cx<'_, '_> {
@@ -46,6 +54,7 @@ impl Cx<'_, '_> {
     }
 
     fn at(&self, r: u32, d: usize) -> Ident {
+        let (r, d) = self.same[&(r, d)];
         format_ident!("At_{}_{}_{}", self.nt_name(self.plan.rule_lhs(r)), self.prod(r), d)
     }
 
@@ -92,11 +101,27 @@ pub(super) fn steps_mod(
     label_of: &dyn Fn(&str) -> Option<String>,
 ) -> TokenStream2 {
     assert!(plan.is_ll1(), "the caller checks");
-    let cx = Cx { plan, runtime, prod_of };
     let mut rules_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for r in 1..plan.rules() as u32 {
         rules_of.entry(plan.rule_lhs(r)).or_default().push(r);
     }
+    let mut first_with: Vec<(Vec<PlanSym>, (u32, usize))> = Vec::new();
+    let mut same = BTreeMap::new();
+    for &r in rules_of.values().flatten() {
+        let syms = plan.rule_syms(r);
+        for d in 0..syms.len() {
+            let left = &syms[d..];
+            let at = match first_with.iter().find(|(l, _)| l == left) {
+                Some(&(_, at)) => at,
+                None => {
+                    first_with.push((left.to_vec(), (r, d)));
+                    (r, d)
+                }
+            };
+            same.insert((r, d), at);
+        }
+    }
+    let cx = Cx { plan, runtime, prod_of, same };
     let k_ty = quote! { K };
     let k = quote! { self.0 };
     let mut items = Vec::new();
@@ -180,6 +205,9 @@ pub(super) fn steps_mod(
         for &r in rules {
             let syms = plan.rule_syms(r);
             for (d, sym) in syms.iter().enumerate() {
+                if cx.same[&(r, d)] != (r, d) {
+                    continue;
+                }
                 let at = cx.at(r, d);
                 let (next_ty, next) = cx.place(r, d + 1, &k_ty, &k);
                 let prod = plan.rule_prod(r).expect("no nonterminal owns rule 0");
@@ -245,7 +273,14 @@ pub(super) fn steps_mod(
                         }
                     }
                 };
-                let doc = format!("In `{name}`'s production `{prod}`, before its symbol {d}.");
+                let also = cx.same.iter().filter(|&(&here, &first)| first == (r, d) && here != first).count();
+                let doc = format!(
+                    "In `{name}`'s production `{prod}`, before its symbol {d}{}.",
+                    match also {
+                        0 => String::new(),
+                        n => format!(", and the {n} other places with the same symbols left to read"),
+                    }
+                );
                 items.push(quote! {
                     #[doc = #doc]
                     #[must_use = "a position that isn't moved on from is a token that isn't read"]
