@@ -2392,7 +2392,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             let tokens = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
             let rule_spans: Vec<(String, proc_macro2::Span)> =
                 lowered.rules.iter().map(|(rule, pos, _)| (rule.clone(), parsed.spans.span(*pos))).collect();
-            let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans, fields: &lowered.fields };
+            let spans = ast::NameSpans { rules: &rule_spans, labels: &parsed.label_spans, lowered: &lowered };
             let ignored: Vec<Ident> = parsed.ignores.iter().map(|id| Ident::new(&format!("K_{id}"), id.span())).collect();
             // A limit on nesting is counted by the fold, so the tree is
             // built from the tape where one is said.

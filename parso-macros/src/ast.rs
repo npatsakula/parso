@@ -17,9 +17,10 @@ use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 
 use crate::descent::MacroPlan;
+use parso_dsl::grammar::{Lowered, Made};
 
-/// What a nonterminal is, read off its name: the DSL's own rules have
-/// plain names and everything it lowers sugar to has `rule$kindN`.
+/// What a nonterminal is, as the lowering says it ([`Made`]), a group's
+/// number aside.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Class {
     Rule,
@@ -37,17 +38,16 @@ enum Class {
     Tier,
 }
 
-fn class_of(name: &str) -> Class {
-    match name.split_once('$') {
-        None => Class::Rule,
-        Some((_, k)) if k.starts_with("grp") => Class::Group,
-        Some((_, k)) if k.starts_with("opt") => Class::Opt,
-        Some((_, k)) if k.starts_with("rep") => Class::Rep,
-        Some((_, k)) if k.starts_with("trail") => Class::Trail,
-        Some((_, k)) if k.starts_with("sep") => Class::Sep,
-        Some((_, k)) if k.starts_with("tail") => Class::Tail,
-        Some((_, k)) if k.starts_with("lvl") => Class::Tier,
-        Some(_) => unreachable!("the lowering makes no other names"),
+fn class_of(made: Made) -> Class {
+    match made {
+        Made::Rule => Class::Rule,
+        Made::Group(_) => Class::Group,
+        Made::Opt => Class::Opt,
+        Made::Rep => Class::Rep,
+        Made::Trail => Class::Trail,
+        Made::Sep => Class::Sep,
+        Made::Tail => Class::Tail,
+        Made::Tier => Class::Tier,
     }
 }
 
@@ -103,9 +103,10 @@ struct Cx<'a, 'g> {
 pub(super) struct NameSpans<'a> {
     pub rules: &'a [(String, proc_macro2::Span)],
     pub labels: &'a [(String, proc_macro2::Span)],
-    /// What the symbols of each production that names them are named:
-    /// `(nonterminal, production, a name a symbol)`.
-    pub fields: &'a [(String, String, Vec<Option<String>>)],
+    /// The grammar lowered: what each nonterminal is and of which rule
+    /// (`Lowered::origin`), and what the symbols of each production that
+    /// names them are named (`Lowered::fields`).
+    pub lowered: &'a Lowered,
 }
 
 /// A field's name as Rust has it: a keyword raw, `r#in`.
@@ -318,7 +319,7 @@ impl Cx<'_, '_> {
     fn names(&self, r: u32) -> Option<&[Option<String>]> {
         let nt = &self.plan.nonterminals()[self.plan.rule_lhs(r) as usize];
         let label = self.plan.rule_prod(r)?;
-        self.spans.fields.iter().find(|(n, l, _)| n == nt && l == label).map(|(_, _, names)| &names[..])
+        self.spans.lowered.fields.iter().find(|(n, l, _)| n == nt && l == label).map(|(_, _, names)| &names[..])
     }
 
     /// A rule of one production with no label: a struct of its fields,
@@ -416,11 +417,12 @@ pub(super) fn ast_mod(
     let pop_depth = nesting.map(|_| quote! { deep = deep.max(depths.pop().expect("one depth per value")); });
     let nts = plan.nonterminals();
     let n = nts.len();
-    let class: Vec<Class> = nts.iter().map(|name| class_of(name)).collect();
+    let origin: Vec<(&str, Made)> = nts.iter().map(|name| spans.lowered.origin(name)).collect();
+    let class: Vec<Class> = origin.iter().map(|&(_, made)| class_of(made)).collect();
     let canon: Vec<u32> = (0..n)
         .map(|a| match class[a] {
             Class::Tier => {
-                let rule = nts[a].split_once('$').expect("a tier is `rule$lvlN`").0;
+                let rule = origin[a].0;
                 nts.iter().position(|name| *name == rule).expect("a tier's rule is a nonterminal") as u32
             }
             _ => a as u32,
@@ -453,12 +455,12 @@ pub(super) fn ast_mod(
         for r in 1..plan.rules() as u32 {
             let nt = &nts[plan.rule_lhs(r) as usize];
             let Some(label) = plan.rule_prod(r) else { continue };
-            let Some((_, _, fields)) = spans.fields.iter().find(|(n, l, _)| n == nt && l == label) else { continue };
+            let Some((_, _, fields)) = spans.lowered.fields.iter().find(|(n, l, _)| n == nt && l == label) else { continue };
             for (sym, name) in plan.rule_syms(r).iter().zip(fields) {
                 if let (PlanSym::Nt(b), Some(name)) = (sym, name)
                     && class[*b as usize] == Class::Group
                 {
-                    let rule = nts[*b as usize].split_once('$').expect("a group is `rule$grpN`").0;
+                    let rule = origin[*b as usize].0;
                     proposed.entry(format!("{}{}", camel(rule), camel(name))).or_default().push(*b as usize);
                 }
             }
@@ -478,10 +480,10 @@ pub(super) fn ast_mod(
             Class::Rule => camel(name),
             Class::Group => match &group_names[a] {
                 Some(named) => named.clone(),
-                None => {
-                    let (rule, kind) = name.split_once('$').expect("a group is `rule$grpN`");
-                    format!("{}Group{}", camel(rule), &kind["grp".len()..])
-                }
+                None => match origin[a] {
+                    (rule, Made::Group(n)) => format!("{}Group{n}", camel(rule)),
+                    _ => unreachable!("a group's class is of `Made::Group`"),
+                },
             },
             _ => continue,
         };
@@ -511,7 +513,7 @@ pub(super) fn ast_mod(
             syms.pop();
             let between = syms.split_off(cx.list_item(a).len());
             if cx.any_carrier(&between) {
-                let rule = nts[a as usize].split_once('$').expect("fresh").0;
+                let rule = origin[a as usize].0;
                 return Err(format!(
                     "`ast`: a `sep_trailing` list in rule `{rule}` has a separator that carries text or a \
                      rule, which a `Vec` of items would drop; write the list out as rules"
@@ -524,7 +526,7 @@ pub(super) fn ast_mod(
             let item = cx.list_item(a).len();
             syms.truncate(syms.len() - item);
             if cx.any_carrier(&syms) {
-                let rule = nts[a as usize].split_once('$').expect("fresh").0;
+                let rule = origin[a as usize].0;
                 return Err(format!(
                     "`ast`: a `sep` list in rule `{rule}` has a separator that carries text or a \
                      rule, which a `Vec` of items would drop; write the list out as rules"
@@ -612,7 +614,7 @@ pub(super) fn ast_mod(
         if !cx.is_enum(a) {
             continue;
         }
-        let rule = nts[a as usize].split_once('$').map_or(nts[a as usize], |(rule, _)| rule);
+        let rule = origin[a as usize].0;
         for &r in &cx.rules_of[a as usize] {
             let label = plan.rule_prod(r).expect("a production");
             let syms = cx.syms(r);
@@ -736,7 +738,7 @@ pub(super) fn ast_mod(
             Class::Rule => format!("Rule `{}`.", nts[a as usize]),
             _ => format!(
                 "A group in rule `{}`, one variant per alternative.",
-                nts[a as usize].split_once('$').expect("fresh").0
+                origin[a as usize].0
             ),
         };
         if spanned {

@@ -189,13 +189,51 @@ pub struct Place {
 }
 
 /// A nonterminal of `x?`, `x*`, `x+`, a group or `sep`: the item as it
-/// is written, and the production it is written in, by nonterminal and
-/// label.
+/// is written, the production it is written in, by nonterminal and
+/// label, the rule, and what of the item it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sugar {
     pub nt: String,
     pub item: Item,
     pub owner: (String, String),
+    pub rule: String,
+    pub made: Made,
+}
+
+/// What a nonterminal of a lowered grammar is: a rule, a tier of one
+/// past its first, or what the lowering made of an item of one. Its name
+/// says the same, `rule$grp3`, for the eye and for the emitted names;
+/// what it is is read here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    Rule,
+    Tier,
+    /// `x?`, `[x]`: `empty`, `some`.
+    Opt,
+    /// `x*`, `x+`: `empty` or `one`, `more`.
+    Rep,
+    /// `sep(x, s)`: `empty`, `some: x tail`.
+    Sep,
+    /// What follows a `sep`'s first item: `empty`, `more: s x tail`.
+    Tail,
+    /// `sep_trailing(x, s)`: `empty` or `last: x s`, `one: x`, `more: x s self`.
+    Trail,
+    /// `( a | b )`, a production an alternative; its number among the
+    /// rule's made nonterminals.
+    Group(usize),
+}
+
+impl Lowered {
+    /// What the nonterminal `nt` is, and the rule it is of.
+    pub fn origin<'a>(&'a self, nt: &'a str) -> (&'a str, Made) {
+        if let Some(sugar) = self.sugar.iter().find(|sugar| sugar.nt == nt) {
+            return (&sugar.rule, sugar.made);
+        }
+        match self.tiers.iter().find(|(tier, _, _)| tier == nt) {
+            Some((_, rule, _)) => (rule, Made::Tier),
+            None => (nt, Made::Rule),
+        }
+    }
 }
 
 /// Every name in `items` that is a tier's, as that tier.
@@ -302,8 +340,8 @@ fn lower_seq(
     counter: &mut usize,
     fields: &mut Fields,
 ) -> Vec<Sym<char, String, String>> {
-    let made = |nt: &String, item: &Item, sugar: &mut Vec<Sugar>| {
-        sugar.push(Sugar { nt: nt.clone(), item: item.clone(), owner: owner.clone() })
+    let made = |nt: &String, item: &Item, kind: Made, sugar: &mut Vec<Sugar>| {
+        sugar.push(Sugar { nt: nt.clone(), item: item.clone(), owner: owner.clone(), rule: rule.to_string(), made: kind })
     };
     let mut syms = Vec::new();
     for item in items {
@@ -324,7 +362,7 @@ fn lower_seq(
             }
             Item::Opt(inner) => {
                 let nt = format!("{rule}$opt{}", fresh(counter));
-                made(&nt, item, sugar);
+                made(&nt, item, Made::Opt, sugar);
                 let body = lower_seq(inner, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
                 rows.push((nt.clone(), nt.clone(), Some("some".into()), body));
@@ -332,7 +370,7 @@ fn lower_seq(
             }
             Item::Rep { items: inner, plus } => {
                 let nt = format!("{rule}$rep{}", fresh(counter));
-                made(&nt, item, sugar);
+                made(&nt, item, Made::Rep, sugar);
                 let body = lower_seq(inner, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let mut more = body.clone();
                 more.push(Sym::NonTerm(nt.clone()));
@@ -350,7 +388,7 @@ fn lower_seq(
                 // tells apart. `sep_trailing` may be nothing and has no
                 // `x s`, which `x s self` with nothing after is.
                 let nt = format!("{rule}$trail{}", fresh(counter));
-                made(&nt, &Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: true }, sugar);
+                made(&nt, &Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: true }, Made::Trail, sugar);
                 let body = lower_seq(item, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let between = lower_seq(sep, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let mut last = body.clone();
@@ -374,8 +412,8 @@ fn lower_seq(
                 let nt = format!("{rule}$sep{n}");
                 let tail = format!("{rule}$tail{n}");
                 let whole = Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: false };
-                made(&nt, &whole, sugar);
-                made(&tail, &whole, sugar);
+                made(&nt, &whole, Made::Sep, sugar);
+                made(&tail, &whole, Made::Tail, sugar);
                 let body = lower_seq(item, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let between = lower_seq(sep, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let mut more = between;
@@ -397,8 +435,9 @@ fn lower_seq(
                 // keys productions by (node, prod), so two symbol
                 // sequences cannot share the enclosing rule's prod
                 // name.
-                let nt = format!("{rule}$grp{}", fresh(counter));
-                made(&nt, item, sugar);
+                let n = fresh(counter);
+                let nt = format!("{rule}$grp{n}");
+                made(&nt, item, Made::Group(n), sugar);
                 for (i, alt) in alts.iter().enumerate() {
                     let body = lower_seq(&alt.items, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                     let label = alt.label.as_ref().map_or_else(|| format!("alt{i}"), |label| label.name.clone());

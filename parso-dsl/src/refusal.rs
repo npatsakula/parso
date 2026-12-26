@@ -154,10 +154,7 @@ impl Said<'_> {
 
     /// The rule a nonterminal is written in: a tier's or the sugar's.
     fn rule_of<'n>(&'n self, nt: &'n str) -> &'n str {
-        match self.lowered.tiers.iter().find(|(tier, _, _)| tier == nt) {
-            Some((_, rule, _)) => rule,
-            None => nt.split_once('$').map_or(nt, |(rule, _)| rule),
-        }
+        self.lowered.origin(nt).0
     }
 
     /// A nonterminal as it is written: a rule by its name, a tier by its

@@ -26,7 +26,7 @@ use parso_core::error::Error as SyntaxError;
 use parso_core::syntax::{Found, Lexing};
 use parso_core::tape::{Child, Reduction, RuleSym};
 
-use crate::grammar::{Grammar, NEXT_TIER, Row};
+use crate::grammar::{Grammar, Made, NEXT_TIER, Row};
 use crate::parser::{Parser, Split, Tokens, split};
 use crate::{Error, Pos, text};
 use std::sync::Arc;
@@ -333,11 +333,13 @@ impl Handle {
                 let lhs = plan.rule_lhs(rule);
                 // The augmented start is no nonterminal's, and is never reduced.
                 let nt = if lhs < plan.nonterminals() { plan.node(lhs).as_str() } else { "" };
-                let (name, sugar) = match lowered.tiers.iter().find(|(tier, _, _)| tier == nt) {
-                    Some((_, rule, _)) => (rule.clone(), false),
-                    None => (nt.to_string(), nt.contains('$')),
+                let (of, made) = lowered.origin(nt);
+                let (name, sugar) = match made {
+                    Made::Tier => (of.to_string(), false),
+                    Made::Rule => (nt.to_string(), false),
+                    _ => (nt.to_string(), true),
                 };
-                let level = !sugar || nt.split_once('$').is_some_and(|(_, made)| made.starts_with("grp"));
+                let level = !sugar || matches!(made, Made::Group(_));
                 Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
             })
             .collect();

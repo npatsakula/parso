@@ -318,12 +318,18 @@ pub fn said_rule(name: &str) -> bool {
     name.split_once('$').is_none_or(|(_, tier)| tier.starts_with("lvl"))
 }
 
+/// The rule a nonterminal is of, by its name: a nonterminal a grammar
+/// made of a rule, a tier or a helper, is named `rule$what`, as
+/// `parso-dsl` lowers one, and is said as the rule.
+pub fn rule_of(name: &str) -> &str {
+    name.split_once('$').map_or(name, |(rule, _)| rule)
+}
+
 /// Whether the outermost frame, of the nonterminal `name` from the token
 /// `pos`, is the input as a whole, which an error leaves unsaid: of the
 /// start rule `start`, or a tier of it, from the first token.
 pub fn whole(name: &str, pos: usize, start: &str) -> bool {
-    let rule = |n: &str| n.split_once('$').map_or(n, |(rule, _)| rule).len();
-    pos == 0 && name[..rule(name)] == start[..rule(start)]
+    pos == 0 && rule_of(name) == rule_of(start)
 }
 
 /// One step of tables, as [`Walk`] reads it: `S` is whatever names a

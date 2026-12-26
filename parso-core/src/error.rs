@@ -285,11 +285,10 @@ impl Error {
         // itself, tier in tier, one rule from where the outermost began.
         let mut kept: Vec<Context> = Vec::with_capacity(rules.len());
         for mut c in rules {
-            if let Some(cut) = c.rule.find('$') {
-                match &mut c.rule {
-                    Cow::Borrowed(s) => *s = &s[..cut],
-                    Cow::Owned(s) => s.truncate(cut),
-                }
+            let cut = crate::lr::rule_of(&c.rule).len();
+            match &mut c.rule {
+                Cow::Borrowed(s) => *s = &s[..cut],
+                Cow::Owned(s) => s.truncate(cut),
             }
             match kept.last_mut() {
                 Some(last) if last.rule == c.rule => {

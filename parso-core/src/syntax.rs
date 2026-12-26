@@ -29,7 +29,7 @@ pub fn unexpected_rules<'r, T: Found + ?Sized>(
     use std::borrow::Cow;
     let (mut names, mut said): (Vec<Cow<'static, str>>, Vec<Cow<'static, str>>) = (Vec::new(), Vec::new());
     for rule in rules {
-        let rule = rule.split_once('$').map_or(rule, |(rule, _)| rule);
+        let rule = crate::lr::rule_of(rule);
         match words(rule) {
             Some(words) if !said.contains(&words) => said.push(words),
             Some(_) => {}
