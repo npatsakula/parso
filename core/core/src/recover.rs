@@ -89,6 +89,43 @@ pub struct Recovered {
     pub whole: bool,
 }
 
+/// A stack a repair's search tries: how many states of the stack at
+/// the error it keeps, and its own above them.
+type Way = (usize, Vec<u32>);
+
+/// One stack the ways are loaded on: `work[..same]` is `base[..same]`,
+/// `same` brought down by what drives it.
+struct On<'b> {
+    base: &'b [u32],
+    work: Vec<u32>,
+    same: usize,
+}
+
+impl On<'_> {
+    /// `work` is the stack `way` is.
+    fn load(&mut self, (keep, own): &Way) {
+        if self.same < *keep {
+            self.work.truncate(self.same);
+            self.work.extend_from_slice(&self.base[self.same..*keep]);
+        } else {
+            self.work.truncate(*keep);
+        }
+        self.same = *keep;
+        self.work.extend_from_slice(own);
+    }
+
+    /// The way `work` is now: what it keeps of `base` is as much as it
+    /// has the same, so a stack is one way however it was come to.
+    fn way(&mut self) -> Way {
+        let mut kept = self.same.min(self.work.len());
+        while kept < self.work.len().min(self.base.len()) && self.work[kept] == self.base[kept] {
+            kept += 1;
+        }
+        self.same = kept;
+        (kept, self.work[kept..].to_vec())
+    }
+}
+
 enum Drove {
     Shifted,
     Accepted,
@@ -117,11 +154,19 @@ impl Tables<'_> {
     /// reductions are made on `above`, beside `stack`, which they change
     /// only once the column is shifted.
     fn drive(&self, stack: &mut Vec<u32>, above: &mut Vec<u32>, col: usize) -> Drove {
+        let mut low = usize::MAX;
+        self.drive_low(stack, above, col, &mut low)
+    }
+
+    /// [`Tables::drive`], `low` brought down to the fewest states the
+    /// stack was taken down to.
+    fn drive_low(&self, stack: &mut Vec<u32>, above: &mut Vec<u32>, col: usize, low: &mut usize) -> Drove {
         if col >= self.rows.cols {
             return Drove::Refused(*stack.last().expect("a state"));
         }
         match self.rows.settle(stack, above, col) {
             (Step::Shift(next), _, left) => {
+                *low = (*low).min(left);
                 stack.truncate(left);
                 stack.extend_from_slice(above);
                 stack.push(next);
@@ -202,56 +247,55 @@ impl Tables<'_> {
         }
     }
 
-    /// The fewest edits at `at` after which the parse goes on.
+    /// The fewest edits at `at` after which the parse goes on. A way
+    /// tried is the stack at the error up to a point and its own states
+    /// above that, loaded on one stack, so a way costs its own states and
+    /// not the stack's depth.
     fn search(&self, stack: &[u32], at: usize, kinds: &[u8], kind_of: &[Option<u8>]) -> Option<Vec<Edit>> {
         let eof = self.eof();
         let col = |i: usize| kinds.get(i).map_or(eof, |&k| self.column(k));
-        let (mut probe, mut above) = (Vec::new(), Vec::new());
-        // Whether the parse takes `AHEAD` tokens from `i`, or the rest.
-        let mut goes = |stack: &[u32], i: usize| {
-            probe.clear();
-            probe.extend_from_slice(stack);
-            for j in i..i + AHEAD {
-                match self.drive(&mut probe, &mut above, col(j)) {
-                    Drove::Shifted => {}
-                    Drove::Accepted => return true,
-                    Drove::Refused(_) => return false,
-                }
-            }
-            true
-        };
-        let mut over = Vec::new();
-        let mut level: Vec<(Vec<u32>, usize, Vec<Edit>)> = vec![(stack.to_vec(), at, Vec::new())];
+        let mut on = On { base: stack, work: stack.to_vec(), same: stack.len() };
+        let mut above = Vec::new();
+        let mut level: Vec<(Way, usize, Vec<Edit>)> = vec![((stack.len(), Vec::new()), at, Vec::new())];
         let mut tried = 0usize;
         let mut seen = std::collections::HashSet::new();
         for _ in 0..MOST_EDITS {
             let mut next = Vec::new();
-            for (stack, i, edits) in &level {
-                let mut ways: Vec<(Vec<u32>, usize, Edit)> = Vec::new();
-                for c in self.rows.expected_over(self.rows.cols, stack) {
+            for (way, i, edits) in &level {
+                let mut ways: Vec<(Way, usize, Edit)> = Vec::new();
+                on.load(way);
+                for c in self.rows.expected_over(self.rows.cols, &on.work) {
                     if c == eof || kind_of[c].is_none() {
                         continue;
                     }
-                    let mut s = stack.clone();
-                    if let Drove::Shifted = self.drive(&mut s, &mut over, c) {
-                        ways.push((s, *i, Edit::Insert(c)));
+                    on.load(way);
+                    if let Drove::Shifted = self.drive_low(&mut on.work, &mut above, c, &mut on.same) {
+                        ways.push((on.way(), *i, Edit::Insert(c)));
                     }
                 }
                 if *i < kinds.len() {
-                    ways.push((stack.clone(), i + 1, Edit::Delete));
+                    ways.push((way.clone(), i + 1, Edit::Delete));
                 }
-                for (s, j, edit) in ways {
+                for (way, j, edit) in ways {
                     tried += 1;
                     if tried > MOST_TRIED {
                         return None;
                     }
                     let mut edits = edits.clone();
                     edits.push(edit);
-                    if goes(&s, j) {
+                    // Whether the parse takes `AHEAD` tokens from `j`, or the rest.
+                    on.load(&way);
+                    let goes = (j..j + AHEAD).try_for_each(|k| match self.drive_low(&mut on.work, &mut above, col(k), &mut on.same) {
+                        Drove::Shifted => Ok(()),
+                        Drove::Accepted => Err(true),
+                        Drove::Refused(_) => Err(false),
+                    });
+                    on.way();
+                    if goes.err().unwrap_or(true) {
                         return Some(edits);
                     }
-                    if seen.insert((s.clone(), j)) {
-                        next.push((s, j, edits));
+                    if seen.insert((way.clone(), j)) {
+                        next.push((way, j, edits));
                     }
                 }
             }
