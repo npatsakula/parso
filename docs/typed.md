@@ -1,0 +1,122 @@
+# The typed layer — design note
+
+Typed deserialization over parso's event streams, for XML first.
+Anchored 2026-10-31, after the streaming stack (`docs/streaming.md`)
+and informed by deser (lucumr.pocoo.org/2026/9/29/deser — Ronacher's
+serde alternative): its diagnosis of serde's structural mistakes and
+its independently-convergent architecture validate the substrate; its
+best ideas shape the layer; its costs name what we refuse to pay.
+
+## What deser gets right that we take
+
+- **Events as the format↔type interface, streaming-first, heap-side
+  state.** deser's "fed input as it arrives" push-driver is our
+  `Step`/`EventStep` pull — convergent evolution from opposite ends.
+- **Adapters as types.** serde cannot express `Vec<DisplayFromStr>`
+  because adapters there are functions, not types. Ours are wrapper
+  types composing over one trait — the composability to build for.
+- **Middleware layers** (path tracking, limits, redaction) between
+  the stream and the types, not built-in policies — our `max_depth`
+  becomes a layer like deser's nesting limit, "independent of your
+  stack space."
+- **Lossless buffering.** Where the typed layer must buffer (mixed
+  content), the buffer carries spans — positions survive, the way
+  deser records events "together with everything the format knew."
+- **Errors as `at byte N (path: library.book[3].title)`.** We have
+  the offset everywhere, engine-computed and differentially pinned;
+  the path is the layer's one missing piece.
+
+## What we deliberately do not take
+
+- **The `unsafe` sink chain.** Our lending `next_event` (probe/tail
+  split) already solved the borrowed-event shape safely;
+  `#![forbid(unsafe_code)]` holds through the typed layer.
+- **The dynamic-dispatch tax.** deser reports ~10% slower than serde
+  on JSON average; our typed path is 1.45× *faster* than serde_json.
+  The design keeps monomorphized generics over a pull cursor — trait
+  objects appear nowhere in the read path.
+- **A universal data model as the contract.** deser's atoms/maps/
+  sequences fixed model is exactly the stability trap that caught
+  serde. Our contract stays the per-format event stream; typed traits
+  are XML-shaped (`FromXml`), json keeps its own typed tier, and a
+  shared layer emerges only where it earns itself. Non-self-
+  describing formats are not papered over (msgpack's tag stream is
+  self-describing enough; its length-driven bodies are the reader
+  rung's business, per `docs/streaming.md`).
+- **Push.** deser pushes events into sinks; we pull. Pull composes
+  with our engine, needs no arena of sinks, and the driver state is
+  already a struct, not a call stack.
+
+## The shape
+
+```rust
+/// One event at a time, borrowed — implemented by the streaming
+/// driver (ReaderEvents) and the resident walker (Events): the typed
+/// layer works over either, and that is the whole point.
+trait EventSource {
+    fn next_event(&mut self) -> Result<Option<Event<'_>>, Error>;
+    fn offset(&self) -> usize; // stream-absolute, for error positions
+}
+
+/// A type that reads itself from one element. Primitives and adapters
+/// implement it; adapters are wrapper types, so they compose:
+/// `Vec<NonEmpty<u64>>`, `Option<DateTime>` — the deser lesson.
+trait ReadXml: Sized {
+    fn read<S: EventSource>(cur: &mut Typed<S>) -> Result<Self, Error>;
+}
+```
+
+`Typed<S>` is the driver: raw primitives (`start`, `attr`, `child`,
+`text`, `end`) over the source, plus the layer state — the `Path`
+(stack of tags/indices) rendered into every error beside the offset,
+and the depth/count limit as a layer a caller adds, not a constant we
+bake. Mixed content (v1's honest gap): capture ignores it unless a
+type asks, and the asking form is span-preserving — the lossless rule.
+
+Recursion: document nesting cannot deepen our call stack — reads
+recurse by *type*, which is compile-bounded; the `Any`/mixed capture
+forms iterate instead. (deser's stack critique is about document-
+driven recursion through untagged buffering; typed-from-structs does
+not have it.)
+
+## Rungs
+
+1. **`EventSource` + the two adapters** (streaming driver, resident
+   walker). Differential: both sources feed identical typed results
+   over the corpus — the resident/stream parity extended one tier up.
+2. **The `Typed` driver**: primitives, `Path`, offset-carrying
+   errors, hand-written `ReadXml` (integers, strings, bool, `Cow`
+   text) and the first adapters (`Option`, `Vec`, `NonEmpty`,
+   `FromStr`). Acceptance: a hand-typed read of the bench document's
+   `book` against the DOM path — content and verdicts equal — and
+   error pins of the `at byte N (path: library.book[3].pages)` form.
+   Bench: the typed read against the events walk (same band; the
+   typed layer must pay for nothing it does not read).
+3. **Mixed content + `Any`**: span-preserving capture, the lossless
+   rule applied; errors keep positions through the buffer.
+4. **`#[derive(ReadXml)]`** — only after the hand-written traits have
+   proven their shape: expression-valued attributes, `as =` adapters,
+   the deser precedent for both.
+5. **The deser oracle**: where semantics intersect, run deser's XML
+   suite against ours and record divergences as decisions (namespace
+   matching first among them — deser matches by namespace, quick-xml
+   ignores namespaces, our v1 matches local names; the note records
+   the revisit, not the choice).
+
+## Non-goals (recorded, not forever)
+
+A serde bridge (deser ships one; ours can come late and thin), CSV/
+TOML/YAML families, and derive-before-hand-experience. The json typed
+tier keeps its serde shape — unifying it under `ReadXml` is a
+measured question only if a third format makes the shared layer earn
+itself.
+
+## Risks
+
+- **Lifetime complexity**: `'b` from the window through adapters into
+  owned types — the `Cow` boundaries must stay few and explicit.
+- **Path-tracking cost**: per-event path maintenance must be lazy
+  (rendered on error, not maintained eagerly) — a bench gate at rung 2.
+- **Mixed-content semantics**: the one place XML resists typing; the
+  span-preserving buffer is the compromise, and it must not leak into
+  the fast paths.
