@@ -207,6 +207,17 @@ PROVED:
   gating a grammar that was never the scanner's (structural
   declined vs planned — the golden now pins the real plan).
 
+**Semantic actions in `grammar!` are a recorded non-goal** (the
+lalrpop question, 2026-11-02): actions are one-way — the `Ast` is
+the two-way proof object (`print(parse(s))` is pinned byte-equal to
+every writer off the same tree). The action tier already exists as
+the derives, the *checked* version: a declarative shape lowered to
+a walk with a derived write-inverse and acceptance gates, where a
+lalrpop action is unchecked code that would bypass every gate. And
+performance runs the other way — the fast tiers skip the tree
+entirely (the register-protocol walks); actions would upgrade the
+oracle tier, which is the slowest path in the stack.
+
 Out of scope, recorded for the next rungs: C2 (lexical totality —
 `L(G) ∩ ¬dom(S) = ∅` over the product CFG + `language_is_empty`),
 C3 (adjacency round-trip — the maximal-munch proof over the LR
