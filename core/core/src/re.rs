@@ -16,6 +16,290 @@ use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use vstd::prelude::*;
+
+verus! {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DfaCertError {
+    BadDimensions,
+    BadDeadOrStart,
+    TargetOutOfBounds,
+}
+
+pub(crate) open spec fn wf_dfa_tables(
+    transitions: Seq<u32>,
+    accepting: Seq<bool>,
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    start: u32,
+) -> bool {
+    let n = accepting.len();
+    n >= 1
+        && n_classes == (n_leaf_classes as int) + (if other_class_exists { 1int } else { 0int })
+        && transitions.len() == n * n_classes
+        && transitions.len() <= usize::MAX
+        && (start as int) < n
+        && !accepting[0]
+        && (forall|c: int| 0 <= c < n_classes ==> transitions[c] == 0)
+        && (forall|i: int| 0 <= i < transitions.len() ==> (transitions[i] as int) < n)
+}
+
+pub(crate) fn verify_dfa_tables(
+    transitions: &[u32],
+    accepting: &[bool],
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    start: u32,
+) -> (res: Result<(), DfaCertError>)
+    ensures
+        res is Ok ==> wf_dfa_tables(
+            transitions@,
+            accepting@,
+            n_leaf_classes,
+            other_class_exists,
+            n_classes,
+            start,
+        ),
+    no_unwind
+{
+    let n = accepting.len();
+    let expected_classes = (n_leaf_classes as usize).checked_add(if other_class_exists { 1 } else { 0 });
+    match expected_classes {
+        Some(ec) if ec == n_classes => {}
+        _ => return Err(DfaCertError::BadDimensions),
+    }
+    if n == 0 {
+        return Err(DfaCertError::BadDimensions);
+    }
+    match n.checked_mul(n_classes) {
+        Some(len) if len == transitions.len() => {}
+        _ => return Err(DfaCertError::BadDimensions),
+    }
+    if (start as usize) >= n || accepting[0] {
+        return Err(DfaCertError::BadDeadOrStart);
+    }
+    proof {
+        assert((n as int) * (n_classes as int) >= (n_classes as int)) by (nonlinear_arith)
+            requires n >= 1, n_classes >= 0;
+    }
+    let mut c: usize = 0;
+    while c < n_classes
+        invariant
+            0 <= c <= n_classes,
+            transitions@.len() == n * n_classes,
+            n_classes <= transitions@.len(),
+            n >= 1,
+            forall|j: int| 0 <= j < c ==> transitions@[j] == 0,
+        decreases n_classes - c,
+    {
+        if transitions[c] != 0 {
+            return Err(DfaCertError::BadDeadOrStart);
+        }
+        c += 1;
+    }
+    let mut i: usize = 0;
+    while i < transitions.len()
+        invariant
+            0 <= i <= transitions@.len(),
+            forall|j: int| 0 <= j < i ==> (transitions@[j] as int) < n,
+        decreases transitions@.len() - i,
+    {
+        if (transitions[i] as usize) >= n {
+            return Err(DfaCertError::TargetOutOfBounds);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Abstract Brzozowski derivative language semantics: a word `w` is matched by
+/// `r` iff repeated derivation by each symbol of `w` yields a nullable regex.
+pub(crate) open spec fn re_matches_spec<R, T>(
+    nullable: spec_fn(R) -> bool,
+    derive: spec_fn(R, T) -> R,
+    r: R,
+    word: Seq<T>,
+) -> bool
+    decreases word.len(),
+{
+    if word.len() == 0 {
+        nullable(r)
+    } else {
+        re_matches_spec(nullable, derive, derive(r, word[0]), word.subrange(1, word.len() as int))
+    }
+}
+
+/// Abstract DFA execution over an alphabet `T` partitioned into `n_classes`
+/// equivalence classes via `class_of`.
+pub(crate) open spec fn dfa_run_spec<T>(
+    transitions: Seq<u32>,
+    n_classes: usize,
+    class_of: spec_fn(T) -> int,
+    state: int,
+    word: Seq<T>,
+) -> int
+    decreases word.len(),
+{
+    if word.len() == 0 {
+        state
+    } else {
+        let next = transitions[state * (n_classes as int) + class_of(word[0])] as int;
+        dfa_run_spec(transitions, n_classes, class_of, next, word.subrange(1, word.len() as int))
+    }
+}
+
+/// Bisimulation certificate relating each DFA state `s` to its derivative `Re`
+/// `cert_re[s]`, with equivalence-class partitioning `class_of` and
+/// representatives `reps`.
+pub(crate) open spec fn dfa_bisimulates_re<R, T>(
+    nullable: spec_fn(R) -> bool,
+    derive: spec_fn(R, T) -> R,
+    class_of: spec_fn(T) -> int,
+    reps: Seq<T>,
+    transitions: Seq<u32>,
+    accepting: Seq<bool>,
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    start: u32,
+    cert_re: Seq<R>,
+) -> bool {
+    let n = accepting.len();
+    wf_dfa_tables(transitions, accepting, n_leaf_classes, other_class_exists, n_classes, start)
+        && cert_re.len() == n
+        && reps.len() == n_classes
+        && (forall|sym: T| 0 <= #[trigger] class_of(sym) < n_classes)
+        && (forall|s: int| 0 <= s < n ==> accepting[s] == nullable(cert_re[s]))
+        && (forall|s: int, sym: T| 0 <= s < n ==>
+            #[trigger] derive(cert_re[s], sym) == derive(cert_re[s], reps[class_of(sym)]))
+        && (forall|s: int, c: int| 0 <= s < n && 0 <= c < n_classes ==>
+            cert_re[#[trigger] transitions[s * (n_classes as int) + c] as int]
+                == derive(cert_re[s], reps[c]))
+}
+
+pub(crate) proof fn lemma_dfa_bisim_from_state<R, T>(
+    nullable: spec_fn(R) -> bool,
+    derive: spec_fn(R, T) -> R,
+    class_of: spec_fn(T) -> int,
+    reps: Seq<T>,
+    transitions: Seq<u32>,
+    accepting: Seq<bool>,
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    start: u32,
+    cert_re: Seq<R>,
+    s: int,
+    word: Seq<T>,
+)
+    requires
+        dfa_bisimulates_re(
+            nullable,
+            derive,
+            class_of,
+            reps,
+            transitions,
+            accepting,
+            n_leaf_classes,
+            other_class_exists,
+            n_classes,
+            start,
+            cert_re,
+        ),
+        0 <= s < accepting.len(),
+    ensures
+        ({
+            let end_s = dfa_run_spec(transitions, n_classes, class_of, s, word);
+            0 <= end_s < accepting.len()
+                && accepting[end_s] == re_matches_spec(nullable, derive, cert_re[s], word)
+        }),
+    decreases word.len(),
+{
+    if word.len() > 0 {
+        let sym = word[0];
+        let c = class_of(sym);
+        assert(s * (n_classes as int) + c < accepting.len() * (n_classes as int)) by (nonlinear_arith)
+            requires 0 <= s < accepting.len(), 0 <= c < n_classes;
+        let next = transitions[s * (n_classes as int) + c] as int;
+        assert(derive(cert_re[s], sym) == derive(cert_re[s], reps[c]));
+        assert(cert_re[next] == derive(cert_re[s], reps[c]));
+        lemma_dfa_bisim_from_state(
+            nullable,
+            derive,
+            class_of,
+            reps,
+            transitions,
+            accepting,
+            n_leaf_classes,
+            other_class_exists,
+            n_classes,
+            start,
+            cert_re,
+            next,
+            word.subrange(1, word.len() as int),
+        );
+    }
+}
+
+/// Language equivalence: any compiled DFA satisfying the Brzozowski
+/// bisimulation certificate recognizes the exact same language as `cert_re[start]`
+/// over all words `word: Seq<T>`.
+pub(crate) proof fn lemma_dfa_cert_language_equiv<R, T>(
+    nullable: spec_fn(R) -> bool,
+    derive: spec_fn(R, T) -> R,
+    class_of: spec_fn(T) -> int,
+    reps: Seq<T>,
+    transitions: Seq<u32>,
+    accepting: Seq<bool>,
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    start: u32,
+    cert_re: Seq<R>,
+    word: Seq<T>,
+)
+    requires
+        dfa_bisimulates_re(
+            nullable,
+            derive,
+            class_of,
+            reps,
+            transitions,
+            accepting,
+            n_leaf_classes,
+            other_class_exists,
+            n_classes,
+            start,
+            cert_re,
+        ),
+    ensures
+        ({
+            let end_s = dfa_run_spec(transitions, n_classes, class_of, start as int, word);
+            0 <= end_s < accepting.len()
+                && accepting[end_s] == re_matches_spec(nullable, derive, cert_re[start as int], word)
+        }),
+{
+    lemma_dfa_bisim_from_state(
+        nullable,
+        derive,
+        class_of,
+        reps,
+        transitions,
+        accepting,
+        n_leaf_classes,
+        other_class_exists,
+        n_classes,
+        start,
+        cert_re,
+        start as int,
+        word,
+    );
+}
+
+} // verus!
 
 /// The members of a character class, shared: a derivative keeps what
 /// follows the symbol it reads, and a class of thousands of characters
@@ -868,13 +1152,28 @@ impl<T: Probe> Re<T> {
 
         let mut transitions: Vec<u32> = Vec::new();
         let mut accepting: Vec<bool> = Vec::new();
+        let mut cert_re: Vec<Re<T>> = Vec::new();
         // States are numbered as met and their rows made in that order.
         while let Some(state) = pending.pop_front() {
             accepting.push(state.nullable());
             for representative in &representatives {
                 transitions.push(intern(state.derive(representative), &mut pending, &mut index)?);
             }
+            cert_re.push(state);
         }
+
+        verify_dfa_bisim_cert(
+            self,
+            &representatives,
+            &transitions,
+            &accepting,
+            n_leaf_classes,
+            other_class_exists,
+            n_classes,
+            start,
+            &cert_re,
+        )
+        .map_err(|_| DfaCompileError::LimitExceeded(DFA_STATE_LIMIT))?;
 
         Ok(Dfa {
             class_of_leaf: self
@@ -891,6 +1190,44 @@ impl<T: Probe> Re<T> {
             start,
         })
     }
+}
+
+/// Concrete construction-time bisimulation certificate validator for `Re<T>::compile_dfa`.
+/// Independently verifies table shape/bounds (via Verus-proved `verify_dfa_tables`),
+/// dead/start `Re` bindings, `nullable()`, and every `(state, representative)` derivative
+/// transition, removing `BTreeMap`/`pending` interning from the trust boundary.
+fn verify_dfa_bisim_cert<T: Clone + Ord>(
+    root: &Re<T>,
+    representatives: &[T],
+    transitions: &[u32],
+    accepting: &[bool],
+    n_leaf_classes: u32,
+    other_class_exists: bool,
+    n_classes: usize,
+    start: u32,
+    cert_re: &[Re<T>],
+) -> Result<(), DfaCertError> {
+    verify_dfa_tables(transitions, accepting, n_leaf_classes, other_class_exists, n_classes, start)?;
+    let n = accepting.len();
+    if cert_re.len() != n || representatives.len() != n_classes {
+        return Err(DfaCertError::BadDimensions);
+    }
+    if cert_re[0] != Re::Empty || cert_re[start as usize] != *root {
+        return Err(DfaCertError::BadDeadOrStart);
+    }
+    for s in 0..n {
+        if accepting[s] != cert_re[s].nullable() {
+            return Err(DfaCertError::BadDeadOrStart);
+        }
+        let row = s * n_classes;
+        for c in 0..n_classes {
+            let target = transitions[row + c] as usize;
+            if cert_re[target] != cert_re[s].derive(&representatives[c]) {
+                return Err(DfaCertError::TargetOutOfBounds);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

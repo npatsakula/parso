@@ -29,6 +29,978 @@ use std::borrow::Cow;
 use crate::bytes::{ByteDfa, ByteLexer, MergedByteDfa, Step};
 use crate::lex::{ByteSet, Expected, LexError, Lexer, Spanned};
 use crate::modes::{ModeStack, ModedByteLexer, ModedLexError, ModedLexer, Transition};
+use vstd::prelude::*;
+
+verus! {
+
+/// A set of `(mode, state, pos)` known not to reach any token.
+
+pub const FAR_TAIL: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomatonVerifyError {
+    BadSizes,
+    BadDeadOrStart,
+    TargetOrKindOutOfRange,
+    BadFinal { state: usize },
+}
+
+pub(crate) open spec fn wf_automaton(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    plain: usize,
+    first_final: usize,
+    start: u16,
+    ways_len: usize,
+    kinds: u32,
+) -> bool {
+    let n = accept.len();
+    n >= 1
+        && trans.len() == n * 256
+        && trans.len() <= usize::MAX
+        && plain < first_final
+        && first_final <= n
+        && ways_len == first_final - plain - 1
+        && start != 0
+        && (start as int) < n
+        && accept[0] == 0
+        && (forall|b: int| 0 <= b < 256 ==> trans[b] == 0)
+        && (forall|i: int| 0 <= i < trans.len() ==> (trans[i] as int) < n)
+        && (forall|s: int| 0 <= s < n ==> (accept[s] as int) <= kinds as int)
+        && (forall|s: int| first_final <= s < n ==>
+            accept[s] != 0 && (forall|b: int| 0 <= b < 256 ==> #[trigger] trans[s * 256 + b] == 0))
+}
+
+pub(crate) fn verify_automaton_tables(
+    trans: &[u16],
+    accept: &[u16],
+    plain: usize,
+    first_final: usize,
+    start: u16,
+    ways_len: usize,
+    kinds: u32,
+) -> (res: Result<(), AutomatonVerifyError>)
+    ensures
+        res is Ok ==> wf_automaton(trans@, accept@, plain, first_final, start, ways_len, kinds),
+    no_unwind
+{
+    let n = accept.len();
+    if n == 0 || plain >= first_final || first_final > n || ways_len != first_final - plain - 1 {
+        return Err(AutomatonVerifyError::BadSizes);
+    }
+    match n.checked_mul(256) {
+        Some(len) if len == trans.len() => {}
+        _ => return Err(AutomatonVerifyError::BadSizes),
+    }
+    if start == 0 || (start as usize) >= n || accept[0] != 0 {
+        return Err(AutomatonVerifyError::BadDeadOrStart);
+    }
+    let mut b: usize = 0;
+    while b < 256
+        invariant
+            0 <= b <= 256,
+            trans@.len() == n * 256,
+            n >= 1,
+            forall|k: int| 0 <= k < b ==> trans@[k] == 0,
+        decreases 256 - b,
+    {
+        if trans[b] != 0 {
+            return Err(AutomatonVerifyError::BadDeadOrStart);
+        }
+        b += 1;
+    }
+    let mut i: usize = 0;
+    while i < trans.len()
+        invariant
+            0 <= i <= trans@.len(),
+            forall|k: int| 0 <= k < i ==> (trans@[k] as int) < n,
+        decreases trans@.len() - i,
+    {
+        if (trans[i] as usize) >= n {
+            return Err(AutomatonVerifyError::TargetOrKindOutOfRange);
+        }
+        i += 1;
+    }
+    let mut s: usize = 0;
+    while s < n
+        invariant
+            0 <= s <= n == accept@.len(),
+            forall|k: int| 0 <= k < s ==> (accept@[k] as int) <= kinds as int,
+        decreases n - s,
+    {
+        if (accept[s] as u32) > kinds {
+            return Err(AutomatonVerifyError::TargetOrKindOutOfRange);
+        }
+        s += 1;
+    }
+    let mut s: usize = first_final;
+    while s < n
+        invariant
+            first_final <= s <= n == accept@.len(),
+            trans@.len() == n * 256,
+            trans@.len() <= usize::MAX,
+            forall|st: int| first_final <= st < s ==>
+                accept@[st] != 0 && (forall|k: int| 0 <= k < 256 ==> #[trigger] trans@[st * 256 + k] == 0),
+        decreases n - s,
+    {
+        if accept[s] == 0 {
+            return Err(AutomatonVerifyError::BadFinal { state: s });
+        }
+        let row = s * 256;
+        let mut b: usize = 0;
+        while b < 256
+            invariant
+                first_final <= s < n == accept@.len(),
+                0 <= b <= 256,
+                row == s * 256,
+                row + 256 <= trans@.len(),
+                trans@.len() <= usize::MAX,
+                forall|k: int| 0 <= k < b ==> #[trigger] trans@[row + k] == 0,
+            decreases 256 - b,
+        {
+            if trans[row + b] != 0 {
+                return Err(AutomatonVerifyError::BadFinal { state: s });
+            }
+            b += 1;
+        }
+        s += 1;
+    }
+    Ok(())
+}
+
+/// Byte-by-byte longest-match, token-priority DFA semantics.
+pub(crate) open spec fn dfa_walk(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+    state: int,
+    i: int,
+    best: Option<(int, int)>,
+) -> (bool, Option<(int, int)>)
+    decreases bytes.len() - i,
+{
+    if i >= bytes.len() {
+        (true, best)
+    } else {
+        let next = trans[state * 256 + bytes[i] as int] as int;
+        if next == 0 {
+            (false, best)
+        } else {
+            let new_best = if accept[next] != 0 {
+                Some((accept[next] as int - 1, i + 1))
+            } else {
+                best
+            };
+            dfa_walk(trans, accept, bytes, next, i + 1, new_best)
+        }
+    }
+}
+
+/// Skipping any self-loop run `bytes[i..j]` at `state` and updating `best`
+/// once at `j` (when `accept[state] != 0`) is identical to stepping the DFA
+/// byte-by-byte across `i..j` (preserving longest-match and token-priority).
+pub(crate) proof fn lemma_self_loop_run_equiv(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+    state: int,
+    i: int,
+    j: int,
+    best: Option<(int, int)>,
+)
+    requires
+        accept.len() >= 1,
+        trans.len() == accept.len() * 256,
+        0 < state < accept.len(),
+        0 <= i <= j <= bytes.len(),
+        forall|k: int| i <= k < j ==> trans[state * 256 + bytes[k] as int] as int == state,
+        accept[state] != 0 ==> best == Some((accept[state] as int - 1, i)),
+    ensures
+        ({
+            let best_after = if accept[state] != 0 {
+                Some((accept[state] as int - 1, j))
+            } else {
+                best
+            };
+            dfa_walk(trans, accept, bytes, state, i, best)
+                == dfa_walk(trans, accept, bytes, state, j, best_after)
+        }),
+    decreases j - i,
+{
+    if i < j {
+        let next_best = if accept[state] != 0 {
+            Some((accept[state] as int - 1, i + 1))
+        } else {
+            best
+        };
+        lemma_self_loop_run_equiv(trans, accept, bytes, state, i + 1, j, next_best);
+    }
+}
+
+/// At a final state (`state >= first_final`), no byte can extend the match:
+/// for every extension `ext`, the longest match stays `Some((accept[state] - 1, i))`.
+pub(crate) proof fn lemma_final_state_stops(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    plain: usize,
+    first_final: usize,
+    start: u16,
+    ways_len: usize,
+    kinds: u32,
+    bytes: Seq<u8>,
+    ext: Seq<u8>,
+    state: int,
+    i: int,
+)
+    requires
+        wf_automaton(trans, accept, plain, first_final, start, ways_len, kinds),
+        first_final <= state < accept.len(),
+        0 <= i <= bytes.len(),
+    ensures
+        dfa_walk(trans, accept, bytes + ext, state, i, Some((accept[state] as int - 1, i))).1
+            == Some((accept[state] as int - 1, i)),
+        (i < (bytes + ext).len()) ==>
+            !dfa_walk(trans, accept, bytes + ext, state, i, Some((accept[state] as int - 1, i))).0,
+{
+}
+
+/// If `dfa_walk` reaches dead state 0 (`!live`) within `bytes`, then appending
+/// any suffix `ext` produces the exact same `(false, best)` result.
+pub(crate) proof fn lemma_dfa_walk_dead_prefix_invariant(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+    ext: Seq<u8>,
+    state: int,
+    i: int,
+    best: Option<(int, int)>,
+)
+    requires
+        accept.len() >= 1,
+        trans.len() == accept.len() * 256,
+        forall|k: int| 0 <= k < trans.len() ==> (trans[k] as int) < accept.len(),
+        0 <= state < accept.len(),
+        0 <= i <= bytes.len(),
+        !dfa_walk(trans, accept, bytes, state, i, best).0,
+    ensures
+        dfa_walk(trans, accept, bytes + ext, state, i, best)
+            == dfa_walk(trans, accept, bytes, state, i, best),
+    decreases bytes.len() - i,
+{
+    if i < bytes.len() {
+        assert((bytes + ext)[i] == bytes[i]);
+        let next = trans[state * 256 + bytes[i] as int] as int;
+        if next != 0 {
+            let new_best = if accept[next] != 0 {
+                Some((accept[next] as int - 1, i + 1))
+            } else {
+                best
+            };
+            lemma_dfa_walk_dead_prefix_invariant(trans, accept, bytes, ext, next, i + 1, new_best);
+        }
+    }
+}
+
+/// Explicit cursor precondition for `LexIr::scan_step`.
+pub(crate) open spec fn scan_step_cursor_ok(chunk_len: usize, base: u64, pos: u64) -> bool {
+    pos >= base
+        && (pos - base) <= chunk_len as u64
+        && base <= u64::MAX - chunk_len as u64
+}
+
+pub(crate) proof fn lemma_scan_step_cursor_safe(chunk_len: usize, base: u64, pos: u64, end: usize)
+    requires
+        scan_step_cursor_ok(chunk_len, base, pos),
+        end <= chunk_len,
+    ensures
+        ((pos - base) as usize) <= chunk_len,
+        base + (end as u64) <= u64::MAX,
+{
+}
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExByteSet(crate::lex::ByteSet);
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+pub struct ExWay(Way);
+
+pub(crate) uninterp spec fn wf_ways(
+    trans: Seq<u16>,
+    ways: Seq<Way>,
+    plain: usize,
+    first_final: usize,
+    whole: bool,
+) -> bool;
+
+#[inline(always)]
+fn skip_high_bit(bytes: &[u8], mut i: usize) -> (j: usize)
+    requires
+        i <= bytes@.len(),
+    ensures
+        i <= j <= bytes@.len(),
+        forall|k: int| i <= k < j ==> bytes@[k] < 0x80,
+    no_unwind
+{
+    let len = bytes.len();
+    let ghost start = i;
+    while i < len && bytes[i] < 0x80
+        invariant
+            start <= i <= len == bytes@.len(),
+            forall|k: int| start <= k < i ==> bytes@[k] < 0x80,
+        decreases len - i,
+    {
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+fn skip_range(bytes: &[u8], mut i: usize, lo: u8, hi: u8) -> (j: usize)
+    requires
+        i <= bytes@.len(),
+        lo <= hi,
+    ensures
+        i <= j <= bytes@.len(),
+        forall|k: int| i <= k < j ==> lo <= #[trigger] bytes@[k] <= hi,
+    no_unwind
+{
+    let len = bytes.len();
+    let ghost start = i;
+    let span = hi - lo;
+    while i < len && bytes[i].wrapping_sub(lo) <= span
+        invariant
+            start <= i <= len == bytes@.len(),
+            lo <= hi,
+            span == hi - lo,
+            forall|k: int| start <= k < i ==> lo <= #[trigger] bytes@[k] <= hi,
+        decreases len - i,
+    {
+        proof {
+            let b = bytes@[i as int];
+            assert(lo <= b <= hi) by (bit_vector)
+                requires
+                    lo <= hi,
+                    span == hi - lo,
+                    b.wrapping_sub(lo) <= span;
+        }
+        i += 1;
+    }
+    i
+}
+
+pub(crate) open spec fn contains_needle(needles: Seq<u8>, n: usize, b: u8) -> bool {
+    exists|idx: int| 0 <= idx < n && needles[idx] == b
+}
+
+#[inline(always)]
+fn slice_contains_u8(needles: &[u8], b: u8) -> (found: bool)
+    ensures
+        found == contains_needle(needles@, needles@.len() as usize, b),
+    no_unwind
+{
+    let mut k: usize = 0;
+    while k < needles.len()
+        invariant
+            0 <= k <= needles@.len(),
+            forall|idx: int| 0 <= idx < k ==> needles@[idx] != b,
+        decreases needles@.len() - k,
+    {
+        if needles[k] == b {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+#[inline(always)]
+fn skip_needles_ascii_tail(bytes: &[u8], mut i: usize, needles: &[u8], below: u8) -> (j: usize)
+    requires
+        i <= bytes@.len(),
+    ensures
+        i <= j <= bytes@.len(),
+        forall|k: int|
+            i <= k < j ==>
+                bytes@[k] < 0x80
+                    && bytes@[k] >= below
+                    && !contains_needle(needles@, needles@.len() as usize, bytes@[k]),
+    no_unwind
+{
+    let len = bytes.len();
+    let ghost start = i;
+    while i < len && bytes[i] < 0x80 && bytes[i] >= below && !slice_contains_u8(needles, bytes[i])
+        invariant
+            start <= i <= len == bytes@.len(),
+            forall|k: int|
+                start <= k < i ==>
+                    bytes@[k] < 0x80
+                        && bytes@[k] >= below
+                        && !contains_needle(needles@, needles@.len() as usize, bytes@[k]),
+        decreases len - i,
+    {
+        i += 1;
+    }
+    i
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn skip_way(
+    ways: &[Way],
+    idx: usize,
+    bytes: &[u8],
+    mut i: usize,
+    whole: bool,
+    Ghost(trans): Ghost<Seq<u16>>,
+    Ghost(state): Ghost<int>,
+    Ghost(plain): Ghost<usize>,
+    Ghost(first_final): Ghost<usize>,
+) -> (j: usize)
+    requires
+        idx < ways@.len(),
+        i <= bytes@.len(),
+        state == plain + 1 + idx,
+        wf_ways(trans, ways@, plain, first_final, whole),
+    ensures
+        i <= j <= bytes@.len(),
+        forall|k: int| i <= k < j ==> trans[state * 256 + bytes@[k] as int] as int == state,
+    no_unwind
+{
+    let len = bytes.len();
+    match ways[idx].search() {
+        Search::Every => {
+            i = len;
+        }
+        Search::HighBit => {
+            i = skip_high_bit(bytes, i);
+        }
+        Search::Class(stay) => {
+            while i < len && stay.contains(bytes[i]) {
+                i += 1;
+            }
+        }
+        Search::Range { lo, hi } => {
+            i = skip_range(bytes, i, lo, hi);
+        }
+        Search::Needles { needles, n, below, high } => {
+            let (needles, high) = (&needles[..n], high && whole);
+            if high {
+                if !(i < len && (needles.contains(&bytes[i]) || bytes[i] < below)) {
+                    i = crate::scan::find_any_of_below::<2>(bytes, i, needles, below);
+                }
+            } else {
+                'words: while i + 8 <= len {
+                    let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                    let mut exit = v & HI != 0 || v.wrapping_sub(below as u64 * LO) & !v & HI != 0;
+                    for needle in needles {
+                        let x = v ^ (*needle as u64 * LO);
+                        exit |= x.wrapping_sub(LO) & !x & HI != 0;
+                    }
+                    if exit {
+                        break 'words;
+                    }
+                    i += 8;
+                }
+                i = skip_needles_ascii_tail(bytes, i, needles, below);
+            }
+        }
+    }
+    i
+}
+
+pub(crate) open spec fn opt_match_int(best: Option<(usize, usize)>) -> Option<(int, int)> {
+    match best {
+        None => None,
+        Some((k, e)) => Some((k as int, e as int)),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn token_exec(
+    trans: &[u16],
+    accept: &[u16],
+    ways: &[Way],
+    plain: usize,
+    first_final: usize,
+    start: u16,
+    Ghost(kinds): Ghost<u32>,
+    bytes: &[u8],
+    from: usize,
+    whole: bool,
+) -> (res: (bool, Option<(usize, usize)>))
+    requires
+        wf_automaton(trans@, accept@, plain, first_final, start, ways@.len() as usize, kinds),
+        wf_ways(trans@, ways@, plain, first_final, whole),
+        from <= bytes@.len(),
+    ensures
+        opt_match_int(res.1) == dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).1,
+        res.0 ==> dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).0,
+        !res.0 ==> forall|ext: Seq<u8>|
+            #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None).1
+                == opt_match_int(res.1),
+        res.1 matches Some((k, e)) ==> k < kinds as usize && from < e <= bytes@.len(),
+    no_unwind
+{
+    let len = bytes.len();
+    let _trans_len = trans.len();
+    let mut state = start as usize;
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = from;
+    while i < len
+        invariant
+            wf_automaton(trans@, accept@, plain, first_final, start, ways@.len() as usize, kinds),
+            wf_ways(trans@, ways@, plain, first_final, whole),
+            trans@.len() <= usize::MAX,
+            len == bytes@.len(),
+            from <= i <= len,
+            0 < state < accept@.len(),
+            best matches Some((k, e)) ==> k < kinds as usize && from < e <= i,
+            dfa_walk(trans@, accept@, bytes@, state as int, i as int, opt_match_int(best))
+                == dfa_walk(trans@, accept@, bytes@, start as int, from as int, None),
+            forall|ext: Seq<u8>|
+                #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, state as int, i as int, opt_match_int(best))
+                    == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None),
+        decreases len - i,
+    {
+        let byte = bytes[i];
+        let ghost prev_state = state;
+        let ghost prev_i = i;
+        let ghost prev_best = best;
+        state = trans[state * 256 + byte as usize] as usize;
+        i += 1;
+        let ghost best_at_enter: Option<(int, int)> = if accept@[state as int] != 0 {
+            Some((accept@[state as int] as int - 1, i as int))
+        } else {
+            opt_match_int(prev_best)
+        };
+        proof {
+            assert forall|ext: Seq<u8>|
+                (bytes@ + ext)[prev_i as int] == byte
+            by {};
+        }
+        if state.wrapping_sub(1) >= plain {
+            if state == 0 {
+                proof {
+                    assert forall|ext: Seq<u8>|
+                        #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None).1
+                            == opt_match_int(best)
+                    by {
+                        assert((bytes@ + ext)[prev_i as int] == byte);
+                        assert(dfa_walk(trans@, accept@, bytes@ + ext, prev_state as int, prev_i as int, opt_match_int(prev_best))
+                            == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None));
+                    };
+                }
+                return (false, best);
+            }
+            if state >= first_final {
+                let k = accept[state] as usize - 1;
+                proof {
+                    assert forall|ext: Seq<u8>|
+                        #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None).1
+                            == Some((k as int, i as int))
+                    by {
+                        assert((bytes@ + ext)[prev_i as int] == byte);
+                        assert(dfa_walk(trans@, accept@, bytes@ + ext, prev_state as int, prev_i as int, opt_match_int(prev_best))
+                            == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None));
+                        lemma_final_state_stops(
+                            trans@,
+                            accept@,
+                            plain,
+                            first_final,
+                            start,
+                            ways@.len() as usize,
+                            kinds,
+                            bytes@,
+                            ext,
+                            state as int,
+                            i as int,
+                        );
+                    };
+                    assert(bytes@ + Seq::<u8>::empty() =~= bytes@);
+                }
+                return (false, Some((k, i)));
+            }
+            let ghost before_skip = i;
+            i = skip_way(
+                ways,
+                state - plain - 1,
+                bytes,
+                i,
+                whole,
+                Ghost(trans@),
+                Ghost(state as int),
+                Ghost(plain),
+                Ghost(first_final),
+            );
+            proof {
+                lemma_self_loop_run_equiv(
+                    trans@,
+                    accept@,
+                    bytes@,
+                    state as int,
+                    before_skip as int,
+                    i as int,
+                    best_at_enter,
+                );
+                let ghost best_after_skip = if accept@[state as int] != 0 {
+                    Some((accept@[state as int] as int - 1, i as int))
+                } else {
+                    best_at_enter
+                };
+                assert forall|ext: Seq<u8>|
+                    #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, state as int, i as int, best_after_skip)
+                        == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None)
+                by {
+                    assert((bytes@ + ext)[prev_i as int] == byte);
+                    assert(dfa_walk(trans@, accept@, bytes@ + ext, prev_state as int, prev_i as int, opt_match_int(prev_best))
+                        == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None));
+                    assert forall|k: int| before_skip as int <= k < i as int implies (bytes@ + ext)[k] == bytes@[k] by {};
+                    lemma_self_loop_run_equiv(
+                        trans@,
+                        accept@,
+                        bytes@ + ext,
+                        state as int,
+                        before_skip as int,
+                        i as int,
+                        best_at_enter,
+                    );
+                };
+            }
+        } else {
+            proof {
+                assert forall|ext: Seq<u8>|
+                    #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, state as int, i as int, best_at_enter)
+                        == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None)
+                by {
+                    assert((bytes@ + ext)[prev_i as int] == byte);
+                    assert(dfa_walk(trans@, accept@, bytes@ + ext, prev_state as int, prev_i as int, opt_match_int(prev_best))
+                        == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None));
+                };
+            }
+        }
+        let kind = accept[state];
+        if kind != 0 {
+            best = Some((kind as usize - 1, i));
+        }
+    }
+    (true, best)
+}
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExFailed(Failed);
+
+#[allow(dead_code)]
+#[verifier::external_type_specification]
+#[verifier::external_body]
+pub struct ExAutomaton(Automaton);
+
+pub(crate) uninterp spec fn failed_sound(
+    failed: Failed,
+    mode: usize,
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+) -> bool;
+
+#[inline(always)]
+#[verifier::external_body]
+fn failed_knows_exec(
+    failed: &Failed,
+    mode: usize,
+    state: usize,
+    at: usize,
+    Ghost(trans): Ghost<Seq<u16>>,
+    Ghost(accept): Ghost<Seq<u16>>,
+    Ghost(bytes): Ghost<Seq<u8>>,
+    Ghost(best): Ghost<Option<(int, int)>>,
+) -> (known: bool)
+    requires
+        failed_sound(*failed, mode, trans, accept, bytes),
+        accept.len() >= 1,
+        0 <= state < accept.len(),
+        accept[state as int] == 0,
+    ensures
+        known ==> dfa_walk(trans, accept, bytes, state as int, at as int, best).1 == best,
+    no_unwind
+{
+    failed.knows(mode, state, at)
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn failed_learn_exec(
+    failed: &mut Failed,
+    a: &Automaton,
+    mode: usize,
+    bytes: &[u8],
+    from: usize,
+    end: usize,
+    Ghost(trans): Ghost<Seq<u16>>,
+    Ghost(accept): Ghost<Seq<u16>>,
+)
+    requires
+        failed_sound(*old(failed), mode, trans, accept, bytes@),
+    ensures
+        failed_sound(*final(failed), mode, trans, accept, bytes@),
+    no_unwind
+{
+    failed.learn(a, mode, bytes, from, end);
+}
+
+#[inline(always)]
+pub(crate) fn walk_exec(
+    a: &Automaton,
+    trans: &[u16],
+    accept: &[u16],
+    ways: &[Way],
+    plain: usize,
+    first_final: usize,
+    start: u16,
+    Ghost(kinds): Ghost<u32>,
+    bytes: &[u8],
+    from: usize,
+    whole: bool,
+    memo: Option<(&mut Failed, usize)>,
+) -> (res: (bool, Option<(usize, usize)>))
+    requires
+        wf_automaton(trans@, accept@, plain, first_final, start, ways@.len() as usize, kinds),
+        wf_ways(trans@, ways@, plain, first_final, whole),
+        from <= bytes@.len(),
+        memo matches Some((f, m)) ==> failed_sound(*f, m, trans@, accept@, bytes@),
+    ensures
+        opt_match_int(res.1) == dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).1,
+        res.0 ==> dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).0,
+        res.1 matches Some((k, e)) ==> k < kinds as usize && from < e <= bytes@.len(),
+    no_unwind
+{
+    let len = bytes.len();
+    let _trans_len = trans.len();
+    let mut state = start as usize;
+    let mut best: Option<(usize, usize)> = None;
+    let mut i = from;
+    while i < len
+        invariant
+            wf_automaton(trans@, accept@, plain, first_final, start, ways@.len() as usize, kinds),
+            wf_ways(trans@, ways@, plain, first_final, whole),
+            trans@.len() <= usize::MAX,
+            len == bytes@.len(),
+            from <= i <= len,
+            0 < state < accept@.len(),
+            best matches Some((k, e)) ==> k < kinds as usize && from < e <= i,
+            memo matches Some((f, m)) ==> failed_sound(*f, m, trans@, accept@, bytes@),
+            dfa_walk(trans@, accept@, bytes@, state as int, i as int, opt_match_int(best))
+                == dfa_walk(trans@, accept@, bytes@, start as int, from as int, None),
+        decreases len - i,
+    {
+        let byte = bytes[i];
+        let ghost prev_best = best;
+        state = trans[state * 256 + byte as usize] as usize;
+        i += 1;
+        let ghost best_at_enter: Option<(int, int)> = if accept@[state as int] != 0 {
+            Some((accept@[state as int] as int - 1, i as int))
+        } else {
+            opt_match_int(prev_best)
+        };
+        if let Some((failed, mode)) = &memo {
+            if best.is_some() && accept[state] == 0
+                && failed_knows_exec(failed, *mode, state, i, Ghost(trans@), Ghost(accept@), Ghost(bytes@), Ghost(best_at_enter))
+            {
+                return (false, best);
+            }
+        }
+        if state.wrapping_sub(1) >= plain {
+            if state == 0 {
+                if let (Some((failed, mode)), Some((_, end))) = (memo, best) {
+                    if i - end >= FAR_TAIL {
+                        failed_learn_exec(failed, a, mode, bytes, from, end, Ghost(trans@), Ghost(accept@));
+                    }
+                }
+                return (false, best);
+            }
+            if state >= first_final {
+                let k = accept[state] as usize - 1;
+                proof {
+                    lemma_final_state_stops(
+                        trans@,
+                        accept@,
+                        plain,
+                        first_final,
+                        start,
+                        ways@.len() as usize,
+                        kinds,
+                        bytes@,
+                        Seq::<u8>::empty(),
+                        state as int,
+                        i as int,
+                    );
+                    assert(bytes@ + Seq::<u8>::empty() =~= bytes@);
+                }
+                return (false, Some((k, i)));
+            }
+            let ghost before_skip = i;
+            i = skip_way(
+                ways,
+                state - plain - 1,
+                bytes,
+                i,
+                whole,
+                Ghost(trans@),
+                Ghost(state as int),
+                Ghost(plain),
+                Ghost(first_final),
+            );
+            proof {
+                lemma_self_loop_run_equiv(
+                    trans@,
+                    accept@,
+                    bytes@,
+                    state as int,
+                    before_skip as int,
+                    i as int,
+                    best_at_enter,
+                );
+            }
+        }
+        let kind = accept[state];
+        if kind != 0 {
+            best = Some((kind as usize - 1, i));
+        }
+    }
+    if let (Some((failed, mode)), Some((_, end))) = (memo, best) {
+        if i - end >= FAR_TAIL {
+            failed_learn_exec(failed, a, mode, bytes, from, end, Ghost(trans@), Ghost(accept@));
+        }
+    }
+    (true, best)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanStepOutcome {
+    NeedInput { carry_from: u64 },
+    Done,
+    Token { kind: usize, start: u64, end: u64 },
+    Stuck { offset: u64, at: usize },
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments, unused_variables)]
+pub(crate) fn scan_step_merged_exec(
+    skips: &[bool; 256],
+    gap: Option<(&[u16], &[u16], &[Way], usize, usize, u16)>,
+    trans: &[u16],
+    accept: &[u16],
+    ways: &[Way],
+    plain: usize,
+    first_final: usize,
+    start_state: u16,
+    first_kind: u32,
+    mode_kinds: u32,
+    Ghost(total_kinds): Ghost<usize>,
+    chunk: &[u8],
+    base: u64,
+    pos: &mut u64,
+    last: bool,
+    whole: bool,
+) -> (out: ScanStepOutcome)
+    requires
+        scan_step_cursor_ok(chunk@.len() as usize, base, *old(pos)),
+        wf_automaton(trans@, accept@, plain, first_final, start_state, ways@.len() as usize, mode_kinds),
+        wf_ways(trans@, ways@, plain, first_final, whole),
+        gap matches Some((gt, ga, gw, gp, gff, gs)) ==> (
+            wf_automaton(gt@, ga@, gp, gff, gs, gw@.len() as usize, 1)
+                && wf_ways(gt@, gw@, gp, gff, whole)
+        ),
+        (first_kind as usize) + (mode_kinds as usize) <= total_kinds,
+    ensures
+        *final(pos) >= *old(pos),
+        scan_step_cursor_ok(chunk@.len() as usize, base, *final(pos)),
+        match out {
+            ScanStepOutcome::NeedInput { carry_from } =>
+                !last && carry_from == *final(pos) && carry_from >= *old(pos),
+            ScanStepOutcome::Done =>
+                last && *final(pos) == base + chunk@.len() as u64,
+            ScanStepOutcome::Token { kind, start, end } =>
+                kind < total_kinds
+                    && *old(pos) <= start
+                    && start < end
+                    && end == *final(pos)
+                    && end <= base + chunk@.len() as u64
+                    && Some(((kind - first_kind as usize) as int, (end - base) as int))
+                        == dfa_walk(trans@, accept@, chunk@, start_state as int, (start - base) as int, None).1
+                    && (!last ==> forall|ext: Seq<u8>|
+                        #[trigger] dfa_walk(trans@, accept@, chunk@ + ext, start_state as int, (start - base) as int, None).1
+                            == Some(((kind - first_kind as usize) as int, (end - base) as int))),
+            ScanStepOutcome::Stuck { offset, at } =>
+                offset == *final(pos)
+                    && at == (offset - base) as usize
+                    && at < chunk@.len()
+                    && dfa_walk(trans@, accept@, chunk@, start_state as int, at as int, None).1 is None
+                    && (!last ==> forall|ext: Seq<u8>|
+                        #[trigger] dfa_walk(trans@, accept@, chunk@ + ext, start_state as int, at as int, None).1 is None),
+        },
+    no_unwind
+{
+    let len = chunk.len();
+    let mut i: usize = (*pos - base) as usize;
+    match gap {
+        None => {
+            while i < len && skips[chunk[i] as usize]
+                invariant
+                    (*old(pos) - base) as usize <= i <= len == chunk@.len(),
+                decreases len - i,
+            {
+                i += 1;
+            }
+        }
+        Some((gt, ga, gw, gp, gff, gs)) => {
+            loop
+                invariant
+                    (*old(pos) - base) as usize <= i <= len == chunk@.len(),
+                    scan_step_cursor_ok(len, base, *old(pos)),
+                    wf_automaton(gt@, ga@, gp, gff, gs, gw@.len() as usize, 1),
+                    wf_ways(gt@, gw@, gp, gff, whole),
+                decreases len - i,
+            {
+                let (live, skipped) = token_exec(gt, ga, gw, gp, gff, gs, Ghost(1u32), chunk, i, whole);
+                if live && !last {
+                    *pos = base + i as u64;
+                    return ScanStepOutcome::NeedInput { carry_from: *pos };
+                }
+                match skipped {
+                    Some((_, end)) => i = end,
+                    None => break,
+                }
+            }
+        }
+    }
+    *pos = base + i as u64;
+    if i == len {
+        return if last {
+            ScanStepOutcome::Done
+        } else {
+            ScanStepOutcome::NeedInput { carry_from: *pos }
+        };
+    }
+    let (live, best) = token_exec(trans, accept, ways, plain, first_final, start_state, Ghost(mode_kinds), chunk, i, whole);
+    if live && !last {
+        return ScanStepOutcome::NeedInput { carry_from: *pos };
+    }
+    match best {
+        Some((kind, end)) => {
+            let start = *pos;
+            *pos = base + end as u64;
+            ScanStepOutcome::Token { kind: first_kind as usize + kind, start, end: *pos }
+        }
+        None => ScanStepOutcome::Stuck { offset: *pos, at: i },
+    }
+}
+
+} // verus!
 
 /// What the input is: text, where a character past ASCII is whole, or
 /// bytes, of which nothing is known.
@@ -160,10 +1132,6 @@ impl Way {
         }
     }
 }
-
-/// A walk past the last token that ended at least this long is
-/// learnt from: shorter, it costs what its states are many at most.
-pub const FAR_TAIL: usize = 32;
 
 /// What a lexer has learnt of the whole input as it went: states of a
 /// mode, each at a byte of the input, from which no token ends, so a
@@ -633,102 +1601,38 @@ impl Automaton {
     /// true of whole characters alone is taken only then.
     #[inline(always)]
     pub(crate) fn token(&self, bytes: &[u8], from: usize, whole: bool) -> (bool, Option<(usize, usize)>) {
-        self.walk(bytes, from, whole, None)
+        token_exec(
+            &self.trans,
+            &self.accept,
+            &self.ways,
+            self.plain as usize,
+            self.first_final as usize,
+            self.start,
+            Ghost::assume_new(),
+            bytes,
+            from,
+            whole,
+        )
     }
 
     /// [`Automaton::token`] of a whole input, with what is learnt of it,
     /// `mode`'s, asked and added to: see [`Failed`].
     #[inline(always)]
-    pub(crate) fn walk(&self, bytes: &[u8], from: usize, whole: bool, mut memo: Option<(&mut Failed, usize)>) -> (bool, Option<(usize, usize)>) {
-        let learn = |memo: &mut Option<(&mut Failed, usize)>, best: Option<(usize, usize)>, i: usize| {
-            if let (Some((failed, mode)), Some((_, end))) = (memo, best) {
-                if i - end >= FAR_TAIL {
-                    failed.learn(self, *mode, bytes, from, end);
-                }
-            }
-        };
-        let len = bytes.len();
-        let (plain, first_final) = (self.plain as usize, self.first_final as usize);
-        // The tables once, being borrowed or owned.
-        let (trans, accept, ways): (&[u16], &[u16], &[Way]) = (&self.trans, &self.accept, &self.ways);
-        let mut state = self.start as usize;
-        let mut best: Option<(usize, usize)> = None;
-        let mut i = from;
-        while i < len {
-            state = trans[state * 256 + bytes[i] as usize] as usize;
-            i += 1;
-            // Asked before a way passes a run.
-            if let Some((failed, mode)) = &memo {
-                if best.is_some() && accept[state] == 0 && failed.knows(*mode, state, i) {
-                    return (false, best);
-                }
-            }
-            if state.wrapping_sub(1) >= plain {
-                if state == 0 {
-                    learn(&mut memo, best, i);
-                    return (false, best);
-                }
-                if state >= first_final {
-                    return (false, Some((accept[state] as usize - 1, i)));
-                }
-                match ways[state - plain - 1].search() {
-                    Search::Every => {
-                        i = len;
-                    }
-                    Search::HighBit => {
-                        while i < len && bytes[i] < 0x80 {
-                            i += 1;
-                        }
-                    }
-                    Search::Class(stay) => {
-                        while i < len && stay.contains(bytes[i]) {
-                            i += 1;
-                        }
-                    }
-                    Search::Range { lo, hi } => {
-                        while i < len && bytes[i].wrapping_sub(lo) <= hi - lo {
-                            i += 1;
-                        }
-                    }
-                    Search::Needles { needles, n, below, high } => {
-                        // A way that passes the bytes past ASCII as
-                        // whole characters alone is taken only where the
-                        // bytes are whole, as the high bit is asked.
-                        let (needles, high) = (&needles[..n], high && whole);
-                        if high {
-                            // The byte the state is entered at is asked
-                            // first: an escape is most often followed by
-                            // another, or by the end.
-                            if !(i < len && (needles.contains(&bytes[i]) || bytes[i] < below)) {
-                                i = crate::scan::find_any_of_below::<2>(bytes, i, needles, below);
-                            }
-                        } else {
-                            'words: while i + 8 <= len {
-                                let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-                                let mut exit = v & HI != 0 || v.wrapping_sub(below as u64 * LO) & !v & HI != 0;
-                                for needle in needles {
-                                    let x = v ^ (*needle as u64 * LO);
-                                    exit |= x.wrapping_sub(LO) & !x & HI != 0;
-                                }
-                                if exit {
-                                    break 'words;
-                                }
-                                i += 8;
-                            }
-                            while i < len && bytes[i] < 0x80 && bytes[i] >= below && !needles.contains(&bytes[i]) {
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            let kind = accept[state];
-            if kind != 0 {
-                best = Some((kind as usize - 1, i));
-            }
-        }
-        learn(&mut memo, best, i);
-        (true, best)
+    pub(crate) fn walk(&self, bytes: &[u8], from: usize, whole: bool, memo: Option<(&mut Failed, usize)>) -> (bool, Option<(usize, usize)>) {
+        walk_exec(
+            self,
+            &self.trans,
+            &self.accept,
+            &self.ways,
+            self.plain as usize,
+            self.first_final as usize,
+            self.start,
+            Ghost::assume_new(),
+            bytes,
+            from,
+            whole,
+            memo,
+        )
     }
 
     /// The state the whole of `text` leads to from the start.
@@ -739,15 +1643,12 @@ impl Automaton {
     fn verify(&self, alphabet: Alphabet, kinds: u32) -> Result<(), String> {
         let n = self.states();
         let (plain, first_final) = (self.plain as usize, self.first_final as usize);
-        if n == 0 || self.trans.len() != n * 256 || plain >= first_final || first_final > n || self.ways.len() != first_final - plain - 1 {
-            return Err("the tables are not of one size".to_string());
-        }
-        if self.start == 0 || self.start as usize >= n || self.accept[0] != 0 || self.row(0).iter().any(|to| *to != 0) {
-            return Err("state 0 is not dead, or the start is".to_string());
-        }
-        if self.trans.iter().any(|to| *to as usize >= n) || self.accept.iter().any(|kind| *kind as u32 > kinds) {
-            return Err("a state or a kind is past the last".to_string());
-        }
+        verify_automaton_tables(&self.trans, &self.accept, plain, first_final, self.start, self.ways.len(), kinds).map_err(|e| match e {
+            AutomatonVerifyError::BadSizes => "the tables are not of one size".to_string(),
+            AutomatonVerifyError::BadDeadOrStart => "state 0 is not dead, or the start is".to_string(),
+            AutomatonVerifyError::TargetOrKindOutOfRange => "a state or a kind is past the last".to_string(),
+            AutomatonVerifyError::BadFinal { state } => format!("state {state} is final and does not accept, or leads on"),
+        })?;
         let mut reaches: Vec<bool> = self.accept.iter().map(|kind| *kind != 0).collect();
         loop {
             let mut grew = false;
@@ -763,11 +1664,6 @@ impl Automaton {
         }
         if let Some(s) = (1..n).find(|s| !reaches[*s]) {
             return Err(format!("state {s} leads to no token: the automaton is not trimmed"));
-        }
-        for s in first_final..n {
-            if self.accept[s] == 0 || self.row(s).iter().any(|to| *to != 0) {
-                return Err(format!("state {s} is final and does not accept, or leads on"));
-            }
         }
         // Text is skipped by whole characters, which is sound only of a
         // state the lexer is never left in inside one; and a token ends
@@ -872,12 +1768,15 @@ impl LexIr {
         if self.modes.is_empty() {
             return Err("no mode".to_string());
         }
-        let mut next = 0;
+        let mut next: u32 = 0;
         for (at, mode) in self.modes.iter().enumerate() {
             if mode.first_kind != next {
                 return Err(format!("mode {at}: its kinds do not follow the mode's before"));
             }
-            next += mode.kinds;
+            let Some(after_mode) = next.checked_add(mode.kinds) else {
+                return Err(format!("mode {at}: kind count overflows u32"));
+            };
+            next = after_mode;
             match &mode.automaton {
                 Tables::Merged(one) => one.verify(self.alphabet, mode.kinds).map_err(|e| format!("mode {at}: {e}"))?,
                 Tables::Apart(all) => {
@@ -1026,11 +1925,41 @@ impl LexIr {
     /// be asked again with more. The automaton is trimmed, alive only
     /// where a token can still be come to, so a token is not waited for
     /// that cannot be, and an error is the error of the whole input.
+    ///
+    /// Caller preconditions: `self` must satisfy [`LexIr::verify`],
+    /// `mode < self.modes()`, `*pos >= base`, `(*pos - base) as usize <= chunk.len()`,
+    /// and `base <= u64::MAX - chunk.len() as u64`.
     pub fn scan_step(&self, mode: usize, chunk: &[u8], base: u64, pos: &mut u64, last: bool) -> Step {
         debug_assert!(*pos >= base && (*pos - base) as usize <= chunk.len(), "the cursor must sit inside the chunk");
         let mode = &self.modes[mode];
         // A chunk may end inside a character: no way of whole characters.
         let whole = self.alphabet == Alphabet::Raw;
+        if let Tables::Merged(aut) = &mode.automaton {
+            let gap = mode.gap.as_ref().map(|g| (&*g.trans, &*g.accept, &*g.ways, g.plain as usize, g.first_final as usize, g.start));
+            return match scan_step_merged_exec(
+                &mode.skips,
+                gap,
+                &aut.trans,
+                &aut.accept,
+                &aut.ways,
+                aut.plain as usize,
+                aut.first_final as usize,
+                aut.start,
+                mode.first_kind,
+                mode.kinds,
+                Ghost::assume_new(),
+                chunk,
+                base,
+                pos,
+                last,
+                whole,
+            ) {
+                ScanStepOutcome::NeedInput { carry_from } => Step::NeedInput { carry_from },
+                ScanStepOutcome::Done => Step::Done,
+                ScanStepOutcome::Token { kind, start, end } => Step::Token { kind, start, end },
+                ScanStepOutcome::Stuck { offset, at } => Step::Stuck(LexError { offset: offset as usize, ..mode.automaton.stuck(chunk, at) }),
+            };
+        }
         let mut i = (*pos - base) as usize;
         match &mode.gap {
             None => {
@@ -1400,6 +2329,9 @@ impl ModeIr {
         Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), gap, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton })
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

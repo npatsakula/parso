@@ -26,6 +26,922 @@ use crate::lex::LexError;
 use crate::lex::Lexer;
 use crate::re::Dfa;
 use crate::re::Re;
+use vstd::prelude::*;
+
+verus! {
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MergedCertError {
+    BadDimensions,
+    BadComponent,
+    BadDeadOrStart,
+    BadCertState,
+    BadTransition,
+    BadAccept,
+}
+
+pub(crate) open spec fn wf_byte_dfa(trans: Seq<u32>, accept: Seq<bool>, start: u32) -> bool {
+    let n = accept.len();
+    n >= 1
+        && trans.len() == n * 256
+        && trans.len() <= usize::MAX
+        && (start as int) < n
+        && !accept[0]
+        && (forall|b: int| 0 <= b < 256 ==> trans[b] == 0)
+        && (forall|i: int| 0 <= i < trans.len() ==> (trans[i] as int) < n)
+}
+
+pub(crate) open spec fn byte_dfa_run(trans: Seq<u32>, state: int, word: Seq<u8>) -> int
+    decreases word.len(),
+{
+    if word.len() == 0 {
+        state
+    } else {
+        let next = trans[state * 256 + word[0] as int] as int;
+        byte_dfa_run(trans, next, word.subrange(1, word.len() as int))
+    }
+}
+
+pub(crate) open spec fn merged_simulates_components(
+    comp_trans: Seq<&[u32]>,
+    comp_accept: Seq<&[bool]>,
+    comp_start: Seq<u32>,
+    merged_trans: Seq<u32>,
+    merged_accept: Seq<Option<usize>>,
+    merged_start: u32,
+    cert: Seq<u32>,
+) -> bool {
+    let k = comp_trans.len();
+    let m_states = merged_accept.len();
+    k >= 1
+        && comp_accept.len() == k
+        && comp_start.len() == k
+        && m_states >= 1
+        && merged_trans.len() == m_states * 256
+        && merged_trans.len() <= usize::MAX
+        && cert.len() == m_states * k
+        && cert.len() <= usize::MAX
+        && (merged_start as int) < m_states
+        && merged_accept[0] is None
+        && (forall|b: int| 0 <= b < 256 ==> merged_trans[b] == 0)
+        && (forall|c: int| 0 <= c < k ==>
+            wf_byte_dfa(comp_trans[c]@, comp_accept[c]@, comp_start[c]))
+        && (forall|c: int| 0 <= c < k ==>
+            cert[c] == 0 && cert[(merged_start as int) * k + c] == comp_start[c])
+        && (forall|m: int, c: int| 0 <= m < m_states && 0 <= c < k ==>
+            (#[trigger] cert[m * k + c] as int) < comp_accept[c]@.len())
+        && (forall|m: int, b: int| 0 <= m < m_states && 0 <= b < 256 ==> {
+            let m_next = (#[trigger] merged_trans[m * 256 + b]) as int;
+            m_next < m_states
+                && (forall|c: int| 0 <= c < k ==>
+                    (#[trigger] cert[m_next * k + c])
+                        == comp_trans[c]@[(cert[m * k + c] as int) * 256 + b])
+        })
+        && (forall|m: int| 0 <= m < m_states ==> match #[trigger] merged_accept[m] {
+            Some(kind) => (kind as int) < k
+                && comp_accept[kind as int]@[cert[m * k + kind as int] as int]
+                && (forall|c: int| 0 <= c < k && c != kind as int ==>
+                    !comp_accept[c]@[cert[m * k + c] as int]),
+            None => forall|c: int| 0 <= c < k ==>
+                !comp_accept[c]@[cert[m * k + c] as int],
+        })
+}
+
+pub(crate) proof fn lemma_merged_cert_state_sim(
+    comp_trans: Seq<&[u32]>,
+    comp_accept: Seq<&[bool]>,
+    comp_start: Seq<u32>,
+    merged_trans: Seq<u32>,
+    merged_accept: Seq<Option<usize>>,
+    merged_start: u32,
+    cert: Seq<u32>,
+    m: int,
+    word: Seq<u8>,
+)
+    requires
+        merged_simulates_components(
+            comp_trans,
+            comp_accept,
+            comp_start,
+            merged_trans,
+            merged_accept,
+            merged_start,
+            cert,
+        ),
+        0 <= m < merged_accept.len(),
+    ensures
+        ({
+            let m_end = byte_dfa_run(merged_trans, m, word);
+            let k = comp_trans.len();
+            0 <= m_end < merged_accept.len()
+                && (forall|c: int| 0 <= c < k ==>
+                    cert[m_end * k + c] as int
+                        == byte_dfa_run(comp_trans[c]@, cert[m * k + c] as int, word))
+        }),
+    decreases word.len(),
+{
+    if word.len() > 0 {
+        let b = word[0] as int;
+        let m_next = merged_trans[m * 256 + b] as int;
+        lemma_merged_cert_state_sim(
+            comp_trans,
+            comp_accept,
+            comp_start,
+            merged_trans,
+            merged_accept,
+            merged_start,
+            cert,
+            m_next,
+            word.subrange(1, word.len() as int),
+        );
+    }
+}
+
+/// Soundness of `verify_merged_cert`: for any byte word `word`, the merged DFA
+/// accepts `word` with `Some(kind)` iff component `kind` accepts `word` and
+/// every other component rejects `word`; it returns `None` iff every component
+/// rejects `word`.
+pub(crate) proof fn lemma_merged_cert_sound(
+    comp_trans: Seq<&[u32]>,
+    comp_accept: Seq<&[bool]>,
+    comp_start: Seq<u32>,
+    merged_trans: Seq<u32>,
+    merged_accept: Seq<Option<usize>>,
+    merged_start: u32,
+    cert: Seq<u32>,
+    word: Seq<u8>,
+)
+    requires
+        merged_simulates_components(
+            comp_trans,
+            comp_accept,
+            comp_start,
+            merged_trans,
+            merged_accept,
+            merged_start,
+            cert,
+        ),
+    ensures
+        ({
+            let m_end = byte_dfa_run(merged_trans, merged_start as int, word);
+            let k = comp_trans.len();
+            0 <= m_end < merged_accept.len()
+                && match merged_accept[m_end] {
+                    Some(kind) => (kind as int) < k
+                        && comp_accept[kind as int]@[byte_dfa_run(comp_trans[kind as int]@, comp_start[kind as int] as int, word)]
+                        && (forall|c: int| 0 <= c < k && c != kind as int ==>
+                            !comp_accept[c]@[byte_dfa_run(comp_trans[c]@, comp_start[c] as int, word)]),
+                    None => forall|c: int| 0 <= c < k ==>
+                        !comp_accept[c]@[byte_dfa_run(comp_trans[c]@, comp_start[c] as int, word)],
+                }
+        }),
+{
+    lemma_merged_cert_state_sim(
+        comp_trans,
+        comp_accept,
+        comp_start,
+        merged_trans,
+        merged_accept,
+        merged_start,
+        cert,
+        merged_start as int,
+        word,
+    );
+}
+
+pub(crate) fn verify_merged_cert(
+    comp_trans: &[&[u32]],
+    comp_accept: &[&[bool]],
+    comp_start: &[u32],
+    merged_trans: &[u32],
+    merged_accept: &[Option<usize>],
+    merged_start: u32,
+    cert: &[u32],
+) -> (res: Result<(), MergedCertError>)
+    ensures
+        res is Ok ==> merged_simulates_components(
+            comp_trans@,
+            comp_accept@,
+            comp_start@,
+            merged_trans@,
+            merged_accept@,
+            merged_start,
+            cert@,
+        ),
+    no_unwind
+{
+    let k = comp_trans.len();
+    let m_states = merged_accept.len();
+    if k == 0 || comp_accept.len() != k || comp_start.len() != k || m_states == 0 {
+        return Err(MergedCertError::BadDimensions);
+    }
+    match m_states.checked_mul(256) {
+        Some(len) if len == merged_trans.len() => {}
+        _ => return Err(MergedCertError::BadDimensions),
+    }
+    match m_states.checked_mul(k) {
+        Some(len) if len == cert.len() => {}
+        _ => return Err(MergedCertError::BadDimensions),
+    }
+    if (merged_start as usize) >= m_states || merged_accept[0].is_some() {
+        return Err(MergedCertError::BadDeadOrStart);
+    }
+    let mut b: usize = 0;
+    while b < 256
+        invariant
+            0 <= b <= 256,
+            merged_trans@.len() == m_states * 256,
+            m_states >= 1,
+            forall|j: int| 0 <= j < b ==> merged_trans@[j] == 0,
+        decreases 256 - b,
+    {
+        if merged_trans[b] != 0 {
+            return Err(MergedCertError::BadDeadOrStart);
+        }
+        b += 1;
+    }
+
+    // Validate each component ByteDfa.
+    let mut c: usize = 0;
+    while c < k
+        invariant
+            0 <= c <= k == comp_trans@.len(),
+            comp_accept@.len() == k,
+            comp_start@.len() == k,
+            forall|ci: int| 0 <= ci < c ==>
+                wf_byte_dfa(comp_trans@[ci]@, comp_accept@[ci]@, comp_start@[ci]),
+        decreases k - c,
+    {
+        let ct = comp_trans[c];
+        let ca = comp_accept[c];
+        let cs = comp_start[c];
+        let cn = ca.len();
+        if cn == 0 || (cs as usize) >= cn || ca[0] {
+            return Err(MergedCertError::BadComponent);
+        }
+        match cn.checked_mul(256) {
+            Some(len) if len == ct.len() => {}
+            _ => return Err(MergedCertError::BadComponent),
+        }
+        let mut cb: usize = 0;
+        while cb < 256
+            invariant
+                0 <= cb <= 256,
+                ct@.len() == cn * 256,
+                cn >= 1,
+                forall|j: int| 0 <= j < cb ==> ct@[j] == 0,
+            decreases 256 - cb,
+        {
+            if ct[cb] != 0 {
+                return Err(MergedCertError::BadComponent);
+            }
+            cb += 1;
+        }
+        let mut ti: usize = 0;
+        while ti < ct.len()
+            invariant
+                0 <= ti <= ct@.len(),
+                forall|j: int| 0 <= j < ti ==> (ct@[j] as int) < cn,
+            decreases ct@.len() - ti,
+        {
+            if (ct[ti] as usize) >= cn {
+                return Err(MergedCertError::BadComponent);
+            }
+            ti += 1;
+        }
+        c += 1;
+    }
+
+    // Validate dead state 0 and start state certificate entries.
+    proof {
+        assert((merged_start as int) * (k as int) + (k as int) <= (m_states as int) * (k as int)) by (nonlinear_arith)
+            requires
+                (merged_start as usize) < m_states,
+                k >= 1;
+    }
+    let start_row = (merged_start as usize) * k;
+    let mut c: usize = 0;
+    while c < k
+        invariant
+            0 <= c <= k == comp_start@.len(),
+            k >= 1,
+            cert@.len() == m_states * k,
+            cert@.len() <= usize::MAX,
+            start_row == (merged_start as int) * (k as int),
+            start_row + k <= cert@.len(),
+            forall|ci: int| 0 <= ci < c ==> cert@[ci] == 0,
+            forall|ci: int| 0 <= ci < c ==> cert@[(merged_start as int) * (k as int) + ci] == comp_start@[ci],
+        decreases k - c,
+    {
+        if cert[c] != 0 {
+            return Err(MergedCertError::BadDeadOrStart);
+        }
+        if cert[start_row + c] != comp_start[c] {
+            return Err(MergedCertError::BadDeadOrStart);
+        }
+        c += 1;
+    }
+
+    // Validate every certificate state is in bounds for its component.
+    let mut m: usize = 0;
+    while m < m_states
+        invariant
+            0 <= m <= m_states,
+            k >= 1,
+            cert@.len() == m_states * k,
+            cert@.len() <= usize::MAX,
+            comp_accept@.len() == k,
+            forall|mi: int, ci: int| 0 <= mi < m && 0 <= ci < k ==>
+                (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+        decreases m_states - m,
+    {
+        proof {
+            assert((m as int) * (k as int) + (k as int) <= (m_states as int) * (k as int)) by (nonlinear_arith)
+                requires m < m_states, k >= 1;
+        }
+        let m_row = m * k;
+        let mut c: usize = 0;
+        while c < k
+            invariant
+                0 <= m < m_states,
+                0 <= c <= k == comp_accept@.len(),
+                k >= 1,
+                m_row == m * k,
+                m_row + k <= cert@.len(),
+                cert@.len() <= usize::MAX,
+                forall|ci: int| 0 <= ci < c ==>
+                    (#[trigger] cert@[m_row + ci] as int) < comp_accept@[ci]@.len(),
+            decreases k - c,
+        {
+            if (cert[m_row + c] as usize) >= comp_accept[c].len() {
+                return Err(MergedCertError::BadCertState);
+            }
+            c += 1;
+        }
+        m += 1;
+    }
+
+    // Validate transitions simulate every component.
+    let mut m: usize = 0;
+    while m < m_states
+        invariant
+            0 <= m <= m_states,
+            k >= 1,
+            merged_trans@.len() == m_states * 256,
+            merged_trans@.len() <= usize::MAX,
+            cert@.len() == m_states * k,
+            cert@.len() <= usize::MAX,
+            comp_trans@.len() == k,
+            comp_accept@.len() == k,
+            comp_start@.len() == k,
+            forall|ci: int| 0 <= ci < k ==>
+                wf_byte_dfa(comp_trans@[ci]@, comp_accept@[ci]@, comp_start@[ci]),
+            forall|mi: int, ci: int| 0 <= mi < m_states && 0 <= ci < k ==>
+                (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+            forall|mi: int, bi: int| 0 <= mi < m && 0 <= bi < 256 ==> {
+                let m_next = (#[trigger] merged_trans@[mi * 256 + bi]) as int;
+                m_next < m_states
+                    && (forall|ci: int| 0 <= ci < k ==>
+                        (#[trigger] cert@[m_next * k + ci])
+                            == comp_trans@[ci]@[(cert@[mi * k + ci] as int) * 256 + bi])
+            },
+        decreases m_states - m,
+    {
+        proof {
+            assert((m as int) * (k as int) + (k as int) <= (m_states as int) * (k as int)) by (nonlinear_arith)
+                requires m < m_states, k >= 1;
+        }
+        let m_row = m * k;
+        let t_row = m * 256;
+        let mut b: usize = 0;
+        while b < 256
+            invariant
+                0 <= m < m_states,
+                0 <= b <= 256,
+                k >= 1,
+                m_row == m * k,
+                m_row + k <= cert@.len(),
+                t_row == m * 256,
+                t_row + 256 <= merged_trans@.len(),
+                merged_trans@.len() <= usize::MAX,
+                cert@.len() == m_states * k,
+                cert@.len() <= usize::MAX,
+                comp_trans@.len() == k,
+                comp_accept@.len() == k,
+                comp_start@.len() == k,
+                forall|ci: int| 0 <= ci < k ==>
+                    wf_byte_dfa(comp_trans@[ci]@, comp_accept@[ci]@, comp_start@[ci]),
+                forall|mi: int, ci: int| 0 <= mi < m_states && 0 <= ci < k ==>
+                    (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+                forall|bi: int| 0 <= bi < b ==> {
+                    let m_next = (#[trigger] merged_trans@[t_row + bi]) as int;
+                    m_next < m_states
+                        && (forall|ci: int| 0 <= ci < k ==>
+                            (#[trigger] cert@[m_next * k + ci])
+                                == comp_trans@[ci]@[(cert@[m_row + ci] as int) * 256 + bi])
+                },
+            decreases 256 - b,
+        {
+            let m_next = merged_trans[t_row + b] as usize;
+            if m_next >= m_states {
+                return Err(MergedCertError::BadTransition);
+            }
+            proof {
+                assert((m_next as int) * (k as int) + (k as int) <= (m_states as int) * (k as int)) by (nonlinear_arith)
+                    requires m_next < m_states, k >= 1;
+            }
+            let next_row = m_next * k;
+            let mut c: usize = 0;
+            while c < k
+                invariant
+                    0 <= m < m_states,
+                    0 <= b < 256,
+                    0 <= m_next < m_states,
+                    0 <= c <= k == comp_trans@.len(),
+                    k >= 1,
+                    comp_accept@.len() == k,
+                    comp_start@.len() == k,
+                    m_row == m * k,
+                    m_row + k <= cert@.len(),
+                    next_row == m_next * k,
+                    next_row + k <= cert@.len(),
+                    cert@.len() <= usize::MAX,
+                    forall|ci: int| 0 <= ci < k ==>
+                        wf_byte_dfa(comp_trans@[ci]@, comp_accept@[ci]@, comp_start@[ci]),
+                    forall|mi: int, ci: int| 0 <= mi < m_states && 0 <= ci < k ==>
+                        (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+                    forall|ci: int| 0 <= ci < c ==>
+                        (#[trigger] cert@[next_row + ci])
+                            == comp_trans@[ci]@[(cert@[m_row + ci] as int) * 256 + b],
+                decreases k - c,
+            {
+                let cs = cert[m_row + c] as usize;
+                let ct = comp_trans[c];
+                proof {
+                    let _ = comp_start@[c as int];
+                    assert(wf_byte_dfa(ct@, comp_accept@[c as int]@, comp_start@[c as int]));
+                }
+                if cert[next_row + c] != ct[cs * 256 + b] {
+                    return Err(MergedCertError::BadTransition);
+                }
+                c += 1;
+            }
+            b += 1;
+        }
+        m += 1;
+    }
+
+    // Validate acceptance tags and pairwise disjointness.
+    let mut m: usize = 0;
+    while m < m_states
+        invariant
+            0 <= m <= m_states == merged_accept@.len(),
+            k >= 1,
+            cert@.len() == m_states * k,
+            cert@.len() <= usize::MAX,
+            comp_accept@.len() == k,
+            forall|mi: int, ci: int| 0 <= mi < m_states && 0 <= ci < k ==>
+                (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+            forall|mi: int| 0 <= mi < m ==> match #[trigger] merged_accept@[mi] {
+                Some(kind) => (kind as int) < k
+                    && comp_accept@[kind as int]@[cert@[mi * k + kind as int] as int]
+                    && (forall|ci: int| 0 <= ci < k && ci != kind as int ==>
+                        !comp_accept@[ci]@[cert@[mi * k + ci] as int]),
+                None => forall|ci: int| 0 <= ci < k ==>
+                    !comp_accept@[ci]@[cert@[mi * k + ci] as int],
+            },
+        decreases m_states - m,
+    {
+        proof {
+            assert((m as int) * (k as int) + (k as int) <= (m_states as int) * (k as int)) by (nonlinear_arith)
+                requires m < m_states, k >= 1;
+        }
+        let m_row = m * k;
+        match merged_accept[m] {
+            Some(kind) => {
+                if kind >= k || !comp_accept[kind][cert[m_row + kind] as usize] {
+                    return Err(MergedCertError::BadAccept);
+                }
+                let mut c: usize = 0;
+                while c < k
+                    invariant
+                        0 <= m < m_states,
+                        0 <= c <= k == comp_accept@.len(),
+                        kind < k,
+                        m_row == m * k,
+                        m_row + k <= cert@.len(),
+                        cert@.len() <= usize::MAX,
+                        forall|mi: int, ci: int| 0 <= mi < m_states && 0 <= ci < k ==>
+                            (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+                        forall|ci: int| 0 <= ci < c && ci != kind as int ==>
+                            !comp_accept@[ci]@[cert@[m_row + ci] as int],
+                    decreases k - c,
+                {
+                    if c != kind && comp_accept[c][cert[m_row + c] as usize] {
+                        return Err(MergedCertError::BadAccept);
+                    }
+                    c += 1;
+                }
+            }
+            None => {
+                let mut c: usize = 0;
+                while c < k
+                    invariant
+                        0 <= m < m_states,
+                        0 <= c <= k == comp_accept@.len(),
+                        m_row == m * k,
+                        m_row + k <= cert@.len(),
+                        cert@.len() <= usize::MAX,
+                        forall|mi: int, ci: int| 0 <= mi < m_states && 0 <= ci < k ==>
+                            (#[trigger] cert@[mi * k + ci] as int) < comp_accept@[ci]@.len(),
+                        forall|ci: int| 0 <= ci < c ==>
+                            !comp_accept@[ci]@[cert@[m_row + ci] as int],
+                    decreases k - c,
+                {
+                    if comp_accept[c][cert[m_row + c] as usize] {
+                        return Err(MergedCertError::BadAccept);
+                    }
+                    c += 1;
+                }
+            }
+        }
+        m += 1;
+    }
+
+    Ok(())
+}
+
+/// A state whose row self-loops on a class large enough to scan with
+/// SWAR chunks: at most 3 exact exit bytes, and bytes ≥ 0x80 behaving
+/// uniformly (string bodies: everything but the close quote and the
+/// escape mark continues).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunSkip {
+    pub needles: [u8; 3],
+    pub n: u8,
+    /// The low bytes `0..below` exit too, as the IR's `Way::Needles`
+    /// has them; 0 of a row `detect_run` takes.
+    pub below: u8,
+    pub high_exits: bool,
+}
+
+pub(crate) open spec fn run_skip_passes(rs: RunSkip, b: u8) -> bool {
+    if b >= 0x80 {
+        !rs.high_exits
+    } else {
+        b >= rs.below
+            && (forall|k: int| 0 <= k < rs.n as int ==> rs.needles@[k] != b)
+    }
+}
+
+/// Detects a run state from the table row: exits among the low bytes
+/// must fit 3 needles, and high bytes must exit uniformly (all or
+/// none). Pure table reasoning — `trans(s, b) == s` for every skipped
+/// byte, so skipping is sound by construction.
+pub(crate) fn detect_run(
+    transitions: &[u32],
+    row_base: usize,
+    s: u32,
+) -> (res: Option<RunSkip>)
+    requires
+        row_base + 256 <= transitions@.len(),
+        transitions@.len() <= usize::MAX,
+    ensures
+        res matches Some(rs) ==> (
+            rs.n <= 3
+                && rs.below == 0
+                && (forall|b: u8| run_skip_passes(rs, b) ==> #[trigger] transitions@[row_base + b as int] == s)
+        ),
+    no_unwind
+{
+    let mut needles = [0u8, 0u8, 0u8];
+    let mut n: usize = 0;
+    let mut high_stays = false;
+    let mut high_exits = false;
+    let mut b: usize = 0;
+    while b < 256
+        invariant
+            0 <= b <= 256,
+            row_base + 256 <= transitions@.len(),
+            transitions@.len() <= usize::MAX,
+            n <= 3,
+            forall|j: int| 0 <= j < b && j < 0x80 && #[trigger] transitions@[row_base + j] != s ==>
+                (n >= 1 && needles@[0] == j as u8)
+                    || (n >= 2 && needles@[1] == j as u8)
+                    || (n >= 3 && needles@[2] == j as u8),
+            forall|j: int| 0 <= j < b && j >= 0x80 ==> (
+                (#[trigger] transitions@[row_base + j] != s ==> high_exits)
+                    && (transitions@[row_base + j] == s ==> high_stays)
+            ),
+        decreases 256 - b,
+    {
+        let exits = transitions[row_base + b] != s;
+        if b >= 0x80 {
+            if exits {
+                high_exits = true;
+            } else {
+                high_stays = true;
+            }
+        } else if exits {
+            if n == 3 {
+                return None;
+            }
+            needles[n] = b as u8;
+            n += 1;
+        }
+        b += 1;
+    }
+    if high_exits && high_stays {
+        return None;
+    }
+    let rs = RunSkip {
+        needles,
+        n: n as u8,
+        below: 0,
+        high_exits,
+    };
+    proof {
+        assert forall|b: u8| run_skip_passes(rs, b) implies #[trigger] transitions@[row_base + b as int] == s by {
+            if b < 0x80 && transitions@[row_base + b as int] != s {
+                if n >= 1 && needles@[0] == b {
+                    assert(rs.needles@[0] != b);
+                } else if n >= 2 && needles@[1] == b {
+                    assert(rs.needles@[1] != b);
+                } else if n >= 3 && needles@[2] == b {
+                    assert(rs.needles@[2] != b);
+                }
+            }
+        };
+    }
+    Some(rs)
+}
+
+/// Validates that a lowered UTF-8 `ByteDfa` is well-formed and only accepts at
+/// codepoint boundaries (`at_boundary[s] == true`).
+pub(crate) fn verify_utf8_byte_dfa_boundaries(
+    trans: &[u32],
+    accept: &[bool],
+    start: u32,
+    at_boundary: &[bool],
+) -> (ok: bool)
+    ensures
+        ok ==> (
+            wf_byte_dfa(trans@, accept@, start)
+                && at_boundary@.len() == accept@.len()
+                && at_boundary@[start as int]
+                && (forall|s: int| 0 <= s < accept@.len() && accept@[s] ==> at_boundary@[s])
+        ),
+    no_unwind
+{
+    let n = accept.len();
+    if n == 0 || (start as usize) >= n || accept[0] || at_boundary.len() != n || !at_boundary[start as usize] {
+        return false;
+    }
+    match n.checked_mul(256) {
+        Some(len) if len == trans.len() => {}
+        _ => return false,
+    }
+    let mut b: usize = 0;
+    while b < 256
+        invariant
+            0 <= b <= 256,
+            trans@.len() == n * 256,
+            n >= 1,
+            forall|j: int| 0 <= j < b ==> trans@[j] == 0,
+        decreases 256 - b,
+    {
+        if trans[b] != 0 {
+            return false;
+        }
+        b += 1;
+    }
+    let mut i: usize = 0;
+    while i < trans.len()
+        invariant
+            0 <= i <= trans@.len(),
+            forall|j: int| 0 <= j < i ==> (trans@[j] as int) < n,
+        decreases trans@.len() - i,
+    {
+        if (trans[i] as usize) >= n {
+            return false;
+        }
+        i += 1;
+    }
+    let mut s: usize = 0;
+    while s < n
+        invariant
+            0 <= s <= n == accept@.len(),
+            at_boundary@.len() == n,
+            forall|j: int| 0 <= j < s && accept@[j] ==> at_boundary@[j],
+        decreases n - s,
+    {
+        if accept[s] && !at_boundary[s] {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+pub(crate) proof fn lemma_byte_dfa_run_concat(
+    trans: Seq<u32>,
+    accept: Seq<bool>,
+    start: u32,
+    state: int,
+    u: Seq<u8>,
+    v: Seq<u8>,
+)
+    requires
+        wf_byte_dfa(trans, accept, start),
+        0 <= state < accept.len(),
+    ensures
+        0 <= byte_dfa_run(trans, state, u) < accept.len(),
+        byte_dfa_run(trans, state, u + v) == byte_dfa_run(trans, byte_dfa_run(trans, state, u), v),
+    decreases u.len(),
+{
+    if u.len() == 0 {
+        assert(u + v =~= v);
+    } else {
+        let b = u[0] as int;
+        assert((u + v)[0] == u[0]);
+        assert((u + v).subrange(1, (u + v).len() as int) =~= u.subrange(1, u.len() as int) + v);
+        assert(state * 256 + b < accept.len() * 256) by (nonlinear_arith)
+            requires 0 <= state < accept.len(), 0 <= b < 256;
+        let next = trans[state * 256 + b] as int;
+        lemma_byte_dfa_run_concat(trans, accept, start, next, u.subrange(1, u.len() as int), v);
+    }
+}
+
+pub(crate) open spec fn encode_utf8_seq(
+    utf8_bytes: spec_fn(char) -> Seq<u8>,
+    chars: Seq<char>,
+) -> Seq<u8>
+    decreases chars.len(),
+{
+    if chars.len() == 0 {
+        Seq::<u8>::empty()
+    } else {
+        utf8_bytes(chars[0]) + encode_utf8_seq(utf8_bytes, chars.subrange(1, chars.len() as int))
+    }
+}
+
+pub(crate) open spec fn char_dfa_run(
+    char_step: spec_fn(int, char) -> int,
+    cs: int,
+    chars: Seq<char>,
+) -> int
+    decreases chars.len(),
+{
+    if chars.len() == 0 {
+        cs
+    } else {
+        char_dfa_run(char_step, char_step(cs, chars[0]), chars.subrange(1, chars.len() as int))
+    }
+}
+
+/// Codepoint-step bisimulation certificate relating a lowered UTF-8 `ByteDfa`
+/// to its source character DFA over all valid Unicode scalar values.
+pub(crate) open spec fn utf8_byte_dfa_simulates_char_dfa(
+    trans: Seq<u32>,
+    accept: Seq<bool>,
+    start: u32,
+    at_boundary: Seq<bool>,
+    char_state: Seq<u32>,
+    char_step: spec_fn(int, char) -> int,
+    char_accept: Seq<bool>,
+    char_start: u32,
+    utf8_bytes: spec_fn(char) -> Seq<u8>,
+) -> bool {
+    let n = accept.len();
+    wf_byte_dfa(trans, accept, start)
+        && at_boundary.len() == n
+        && char_state.len() == n
+        && at_boundary[start as int]
+        && char_state[start as int] == char_start
+        && char_state[0] == 0
+        && (forall|bs: int| 0 <= bs < n ==>
+            (char_state[bs] as int) < char_accept.len()
+                && accept[bs] == (at_boundary[bs] && char_accept[char_state[bs] as int]))
+        && (forall|bs: int, ch: char| 0 <= bs < n && at_boundary[bs] ==> {
+            let bs_next = #[trigger] byte_dfa_run(trans, bs, utf8_bytes(ch));
+            0 <= bs_next < n
+                && at_boundary[bs_next]
+                && char_state[bs_next] as int == char_step(char_state[bs] as int, ch)
+        })
+}
+
+pub(crate) proof fn lemma_utf8_byte_dfa_state_sim(
+    trans: Seq<u32>,
+    accept: Seq<bool>,
+    start: u32,
+    at_boundary: Seq<bool>,
+    char_state: Seq<u32>,
+    char_step: spec_fn(int, char) -> int,
+    char_accept: Seq<bool>,
+    char_start: u32,
+    utf8_bytes: spec_fn(char) -> Seq<u8>,
+    bs: int,
+    chars: Seq<char>,
+)
+    requires
+        utf8_byte_dfa_simulates_char_dfa(
+            trans,
+            accept,
+            start,
+            at_boundary,
+            char_state,
+            char_step,
+            char_accept,
+            char_start,
+            utf8_bytes,
+        ),
+        0 <= bs < accept.len(),
+        at_boundary[bs],
+    ensures
+        ({
+            let bs_end = byte_dfa_run(trans, bs, encode_utf8_seq(utf8_bytes, chars));
+            0 <= bs_end < accept.len()
+                && at_boundary[bs_end]
+                && char_state[bs_end] as int == char_dfa_run(char_step, char_state[bs] as int, chars)
+        }),
+    decreases chars.len(),
+{
+    if chars.len() > 0 {
+        let ch = chars[0];
+        let tail = chars.subrange(1, chars.len() as int);
+        let u = utf8_bytes(ch);
+        let v = encode_utf8_seq(utf8_bytes, tail);
+        lemma_byte_dfa_run_concat(trans, accept, start, bs, u, v);
+        let bs_next = byte_dfa_run(trans, bs, u);
+        lemma_utf8_byte_dfa_state_sim(
+            trans,
+            accept,
+            start,
+            at_boundary,
+            char_state,
+            char_step,
+            char_accept,
+            char_start,
+            utf8_bytes,
+            bs_next,
+            tail,
+        );
+    }
+}
+
+/// Valid-UTF-8 language equivalence: for every Unicode character sequence `chars`,
+/// the lowered `ByteDfa` accepts `encode_utf8_seq(chars)` iff the source character
+/// DFA accepts `chars`.
+pub(crate) proof fn lemma_utf8_byte_dfa_language_equiv(
+    trans: Seq<u32>,
+    accept: Seq<bool>,
+    start: u32,
+    at_boundary: Seq<bool>,
+    char_state: Seq<u32>,
+    char_step: spec_fn(int, char) -> int,
+    char_accept: Seq<bool>,
+    char_start: u32,
+    utf8_bytes: spec_fn(char) -> Seq<u8>,
+    chars: Seq<char>,
+)
+    requires
+        utf8_byte_dfa_simulates_char_dfa(
+            trans,
+            accept,
+            start,
+            at_boundary,
+            char_state,
+            char_step,
+            char_accept,
+            char_start,
+            utf8_bytes,
+        ),
+    ensures
+        ({
+            let bs_end = byte_dfa_run(trans, start as int, encode_utf8_seq(utf8_bytes, chars));
+            let cs_end = char_dfa_run(char_step, char_start as int, chars);
+            0 <= bs_end < accept.len()
+                && at_boundary[bs_end]
+                && 0 <= cs_end < char_accept.len()
+                && accept[bs_end] == char_accept[cs_end]
+        }),
+{
+    lemma_utf8_byte_dfa_state_sim(
+        trans,
+        accept,
+        start,
+        at_boundary,
+        char_state,
+        char_step,
+        char_accept,
+        char_start,
+        utf8_bytes,
+        start as int,
+        chars,
+    );
+}
+
+} // verus!
 
 /// A DFA over bytes: row-major `[state][byte]` transition table,
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
@@ -265,6 +1181,26 @@ fn compile_byte_dfa(char_dfa: &Dfa<char>, leaves: &BTreeSet<char>) -> ByteDfa {
         cursor += 1;
     }
 
+    let at_boundary: Vec<bool> = states.iter().map(|k| k.pending.is_none()).collect();
+    let char_state: Vec<u32> = states.iter().map(|k| k.cs).collect();
+    assert!(verify_utf8_byte_dfa_boundaries(&transitions, &accepting, start_id, &at_boundary));
+    // Construction-time codepoint-step simulation check over every leaf and `other_rep`.
+    debug_assert_eq!(char_state[0], 0);
+    debug_assert_eq!(char_state[start_id as usize], char_dfa.start());
+    for bs in 0..states.len() {
+        debug_assert_eq!(accepting[bs], at_boundary[bs] && char_dfa.is_accepting(char_state[bs]));
+        if at_boundary[bs] {
+            for c in leaves.iter().copied().chain(std::iter::once(other_rep)) {
+                let mut buf = [0u8; 4];
+                let mut cur = bs as u32;
+                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                    cur = transitions[cur as usize * 256 + b as usize];
+                }
+                debug_assert!(at_boundary[cur as usize]);
+                debug_assert_eq!(char_state[cur as usize], char_dfa.step_sym(char_state[bs], &c));
+            }
+        }
+    }
     ByteDfa {
         transitions,
         accepting,
@@ -375,69 +1311,6 @@ pub(crate) struct MergedByteDfa {
     pub(crate) start: u32,
 }
 
-/// A state whose row self-loops on a class large enough to scan with
-/// SWAR chunks: at most 3 exact exit bytes, and bytes ≥ 0x80 behaving
-/// uniformly (string bodies: everything but the close quote and the
-/// escape mark continues).
-///
-/// The complementary shape — a state continuing only inside a compact
-/// class, like a number's digit body — was measured and rejected:
-/// engagement overhead beats the walk savings on the 1–2 digit runs
-/// real documents are full of, and no compile-time signal separates
-/// short-run from long-run grammars.
-///
-/// Nothing of the engine's own walk reads this: a run is a fact
-/// [`crate::facts::TokenFacts`] reports of a token's own automaton.
-/// The scanners printed from the IR pass such a state by its way, a
-/// loop over the bytes of its set (`parso_core::ir::Way::Loop`); the
-/// engine's walk does not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RunSkip {
-    pub needles: [u8; 3],
-    pub n: u8,
-    /// The low bytes `0..below` exit too, as the IR's `Way::Needles`
-    /// has them; 0 of a row `detect_run` takes.
-    pub below: u8,
-    pub high_exits: bool,
-}
-
-/// Detects a run state from the table row: exits among the low bytes
-/// must fit 3 needles, and high bytes must exit uniformly (all or
-/// none). Pure table reasoning — `trans(s, b) == s` for every skipped
-/// byte, so skipping is sound by construction.
-pub(crate) fn detect_run(
-    transitions: &[u32],
-    row_base: usize,
-    s: u32,
-) -> Option<RunSkip> {
-    let mut needles = [0u8; 3];
-    let mut n = 0usize;
-    let mut high_stays = false;
-    let mut high_exits = false;
-    for b in 0..=u8::MAX {
-        let exits = transitions[row_base + b as usize] != s;
-        if b >= 0x80 {
-            high_exits |= exits;
-            high_stays |= !exits;
-        } else if exits {
-            if n == needles.len() {
-                return None; // too many low exit bytes for SWAR needles
-            }
-            needles[n] = b;
-            n += 1;
-        }
-    }
-    if high_exits && high_stays {
-        return None; // mixed high-byte behavior: not chunk-testable
-    }
-    Some(RunSkip {
-        needles,
-        n: n as u8,
-        below: 0,
-        high_exits,
-    })
-}
-
 /// Whether any accepting state is reachable from `from` by non-dead
 /// transitions (live-row filtering; cold path). The tag accessor is
 /// generic — the merged tables use `u32` kind+1 tags, single component
@@ -538,6 +1411,24 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
         }
         cursor += 1;
     }
+
+    let comp_trans: Vec<&[u32]> = tokens.iter().map(|d| d.transitions.as_slice()).collect();
+    let comp_accept: Vec<&[bool]> = tokens.iter().map(|d| d.accepting.as_slice()).collect();
+    let comp_start: Vec<u32> = tokens.iter().map(|d| d.start).collect();
+    let mut cert: Vec<u32> = Vec::with_capacity(states.len() * n);
+    for tuple in &states {
+        cert.extend_from_slice(tuple);
+    }
+    verify_merged_cert(
+        &comp_trans,
+        &comp_accept,
+        &comp_start,
+        &transitions,
+        &accepting,
+        start,
+        &cert,
+    )
+    .ok()?;
 
     Some(MergedByteDfa { transitions, accepting, start })
 }
@@ -681,6 +1572,9 @@ pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
     }
     Some(ByteLexer::with(ws_bytes, ws, tokens, true))
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {
