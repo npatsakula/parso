@@ -56,6 +56,35 @@ pub fn plan(regexes: &[Re<char>], ws: &[u8], mode: Mode) -> Option<Planned> {
     }
 }
 
+/// Plans with the **exact** productive first bytes from the canonical
+/// analysis ([`crate::facts`]) — the route the macro takes (it already
+/// holds the checked lexer). Equivalent to [`plan`] wherever the
+/// syntactic view was already exact — the golden tests assert both
+/// routes dump identically over the real grammars — and tighter where
+/// [`shape::first_ascii`] over-approximates (`Complement` admits all
+/// bytes, `Inter` intersects the over-approximations), which can only
+/// shrink groups: fewer failing matchers to trial, never a missing
+/// one.
+pub fn plan_verified(
+    lexer: &crate::lex::Lexer<char>,
+    regexes: &[Re<char>],
+    ws: &[u8],
+    mode: Mode,
+) -> Option<Planned> {
+    let facts = crate::facts::TokenFacts::analyze(lexer)?;
+    let firsts = facts.ascii_firsts();
+    match mode {
+        Mode::Lex => Some(Planned::Groups(shape::plan_with_firsts(
+            regexes, &firsts,
+        ))),
+        Mode::Structural => {
+            let (arms, dispatch) =
+                shape::structural_arms_with_firsts(regexes, ws, &firsts)?;
+            Some(Planned::Structural { arms, dispatch })
+        }
+    }
+}
+
 impl Planned {
     /// The mode this plan serves.
     pub fn mode(&self) -> Mode {

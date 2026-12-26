@@ -4,7 +4,6 @@
 //! proposals); these snapshots are the no-move gate — the plan itself
 //! moves only with a recorded reason.
 
-use parso::planner::{plan, Mode};
 use parso::re::Re;
 use std::ops::RangeInclusive;
 
@@ -162,16 +161,52 @@ fn sql() -> Vec<Re<char>> {
     vec![string, Re::set('a'..='z').plus()]
 }
 
-fn dump(grammar: &str, regexes: &[Re<char>], ws: &[u8]) -> String {
+use parso::lex::Lexer;
+use parso::planner::{plan, plan_verified, Mode};
+
+fn checked(regexes: &[Re<char>], ws_chars: &[char]) -> Lexer<char> {
+    let mut sorted = ws_chars.to_vec();
+    sorted.sort_unstable();
+    Lexer::new(sorted[0], Re::set(ws_chars.iter().copied()), regexes.to_vec())
+        .expect("the transcriptions construct")
+}
+
+fn dump(grammar: &str, regexes: &[Re<char>], ws_chars: &[char]) -> String {
+    let lexer = checked(regexes, ws_chars);
+    let ws: Vec<u8> = ws_chars.iter().map(|c| *c as u32 as u8).collect();
     let mut out = String::new();
     for mode in [Mode::Lex, Mode::Structural] {
-        match plan(regexes, ws, mode) {
+        // The route the macro takes: exact firsts, syntactic fallback.
+        let p = plan_verified(&lexer, regexes, &ws, mode)
+            .or_else(|| plan(regexes, &ws, mode));
+        match p {
             Some(p) => out.push_str(&p.dump()),
             None => out.push_str(&format!("plan: {mode:?} declined\n")),
         }
     }
     let _ = grammar;
     out
+}
+
+/// The no-move gate, structural form: over the real grammars the
+/// exact-firsts route and the syntactic route plan identically — the
+/// goldens pin the dump, this pins the equivalence of the routes.
+#[test]
+fn verified_route_matches_syntactic_on_the_real_grammars() {
+    let cases: Vec<(&str, Vec<Re<char>>, Vec<char>)> = vec![
+        ("json", json(), vec![' ']),
+        ("xml", xml(), vec![' ', '\t', '\n', '\r']),
+        ("sql", sql(), vec![' ']),
+    ];
+    for (name, regexes, ws_chars) in &cases {
+        let lexer = checked(regexes, ws_chars);
+        let ws: Vec<u8> = ws_chars.iter().map(|c| *c as u32 as u8).collect();
+        for mode in [Mode::Lex, Mode::Structural] {
+            let a = plan(regexes, &ws, mode).map(|p| p.dump());
+            let b = plan_verified(&lexer, regexes, &ws, mode).map(|p| p.dump());
+            assert_eq!(a, b, "{name} {mode:?} routes must agree");
+        }
+    }
 }
 
 fn golden(name: &str) -> &'static str {
@@ -195,15 +230,15 @@ fn check_or_update(name: &str, d: &str) {
 
 #[test]
 fn golden_json() {
-    check_or_update("json", &dump("json", &json(), b" "));
+    check_or_update("json", &dump("json", &json(), &[' ']));
 }
 
 #[test]
 fn golden_xml() {
-    check_or_update("xml", &dump("xml", &xml(), b" \t\n\r"));
+    check_or_update("xml", &dump("xml", &xml(), &[' ', '\t', '\n', '\r']));
 }
 
 #[test]
 fn golden_sql() {
-    check_or_update("sql", &dump("sql", &sql(), b" "));
+    check_or_update("sql", &dump("sql", &sql(), &[' ']));
 }

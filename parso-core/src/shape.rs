@@ -811,8 +811,16 @@ pub fn member(kind: usize, re: &Re<char>) -> Option<Member> {
 
 /// Plans groups over the token regexes: a byte dispatches to a group
 /// when every token that can start there has a Run or Literal matcher.
+/// First bytes come from the over-approximating syntactic view
+/// ([`first_ascii`]) — [`plan_with_firsts`] takes them as a parameter
+/// (the planner passes the exact productive sets from [`crate::facts`]).
 pub fn plan(regexes: &[Re<char>]) -> Plan {
     let firsts: Vec<[bool; 128]> = regexes.iter().map(first_ascii).collect();
+    plan_with_firsts(regexes, &firsts)
+}
+
+/// [`plan`] over caller-supplied first-byte tables.
+pub fn plan_with_firsts(regexes: &[Re<char>], firsts: &[[bool; 128]]) -> Plan {
     let members: Vec<Option<Member>> = regexes
         .iter()
         .enumerate()
@@ -1071,10 +1079,20 @@ pub fn structural_arms(
     regexes: &[Re<char>],
     ws: &[u8],
 ) -> Option<(Vec<StructuralArm>, [u8; 256])> {
+    let firsts: Vec<[bool; 128]> = regexes.iter().map(first_ascii).collect();
+    structural_arms_with_firsts(regexes, ws, &firsts)
+}
+
+/// [`structural_arms`] over caller-supplied first-byte tables — the
+/// planner passes the exact productive sets from [`crate::facts`].
+pub fn structural_arms_with_firsts(
+    regexes: &[Re<char>],
+    ws: &[u8],
+    firsts: &[[bool; 128]],
+) -> Option<(Vec<StructuralArm>, [u8; 256])> {
     if regexes.len() > 254 || ws.iter().any(|&b| b >= 0x80) {
         return None;
     }
-    let firsts: Vec<[bool; 128]> = regexes.iter().map(first_ascii).collect();
     let mut arms: Vec<StructuralArm> = Vec::with_capacity(regexes.len());
     for re in regexes {
         let arm = if let Some(lit) = literal(re) {

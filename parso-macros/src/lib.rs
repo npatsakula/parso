@@ -419,32 +419,50 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     let mut sorted = ws_chars.clone();
     sorted.sort_unstable();
     let ws_out = sorted[0];
-    if let Err(e) = Lexer::new(ws_out, ws_re, regexes) {
-        return syn::Error::new(
-            parsed.name.span(),
-            format!("the lexer fails construction: {e}"),
-        )
-        .to_compile_error()
-        .into();
-    }
+    // The checked lexer, built once: the construction checks run here,
+    // and the same instance feeds the merged-automaton emission and
+    // the verified planner (exact firsts from the canonical analysis).
+    let checked = match Lexer::new(ws_out, ws_re, regexes) {
+        Ok(l) => l,
+        Err(e) => {
+            return syn::Error::new(
+                parsed.name.span(),
+                format!("the lexer fails construction: {e}"),
+            )
+            .to_compile_error()
+            .into();
+        }
+    };
     // The merged automaton for inline emission: when it fit the state
     // cap, the fallback becomes const tables and the runtime engine is
     // not built at all; otherwise the runtime fallback stays.
-    let merged_tables = Lexer::new(ws_out, to_re(&parsed.ws), lowered.clone())
-        .ok()
-        .and_then(|l| l.compile_bytes())
+    let merged_tables = checked
+        .compile_bytes()
         .and_then(|b| b.merged_automaton_data());
 
     // -----------------------------------------------------------------
     // Planning: the middle-end's single entry, over the lowered
-    // regexes — one analysis, two modes. `PARSO_DUMP=plan` prints the
-    // decisions (groups, arms, which gate declined what) so a lexer's
-    // plan can be read without expanding the module.
+    // regexes — one analysis, two modes, exact firsts from facts.
+    // `PARSO_DUMP=plan` prints the decisions (groups, arms, which gate
+    // declined what) so a lexer's plan can be read without expanding
+    // the module.
     let ws_bytes: Vec<u8> =
         ws_chars.iter().map(|c| *c as u32 as u8).collect();
-    let lex_plan =
-        parso_core::planner::plan(&lowered, &ws_bytes, parso_core::planner::Mode::Lex)
-            .expect("the lex mode always plans");
+    let lex_plan = match parso_core::planner::plan_verified(
+        &checked,
+        &lowered,
+        &ws_bytes,
+        parso_core::planner::Mode::Lex,
+    ) {
+        Some(p) => p,
+        // Byte analysis failed (state caps) — the syntactic view.
+        None => parso_core::planner::plan(
+            &lowered,
+            &ws_bytes,
+            parso_core::planner::Mode::Lex,
+        )
+        .expect("the lex mode always plans"),
+    };
     if std::env::var_os("PARSO_DUMP").is_some() {
         eprintln!("{}", lex_plan.dump());
     }
@@ -485,11 +503,19 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     // the module also emits the simdjson-style stage-1 scan: one
     // validating pass, one (start, end) pair per token.
     let structural_code = {
-        parso_core::planner::plan(
+        parso_core::planner::plan_verified(
+            &checked,
             &lowered,
             &ws_bytes,
             parso_core::planner::Mode::Structural,
         )
+        .or_else(|| {
+            parso_core::planner::plan(
+                &lowered,
+                &ws_bytes,
+                parso_core::planner::Mode::Structural,
+            )
+        })
         .map(|planned| {
             if std::env::var_os("PARSO_DUMP").is_some() {
                 eprintln!("{}", planned.dump());
