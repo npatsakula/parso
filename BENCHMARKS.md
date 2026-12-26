@@ -3617,3 +3617,83 @@ out: a string's body stops at a byte past ASCII and the table takes it. The auto
 being trimmed, a streaming read has its token where the tables that are not trimmed
 would have asked for more input to find none; where it has no token the error is
 asked of those tables, and they may ask for more, so an error is at the bytes it was.
+
+## A lexer and a grammar's tables compiled while a program runs, a spike (2026-11-16, M4 Max, parso-jit-lab)
+
+Rung J8 of the IR plan. `parso-jit-lab` is a package of its own and no member of the
+workspace, the one place with `unsafe`: Cranelift 0.137.1 compiles JSON's lexer, 38
+states, a state a block, its row a chain of compares or a jump table, its way a loop
+in line, a string's body by words of eight bytes; and JSON's LR(1) tables, 28 states,
+a state a block that branches on the token it is shown. The code calls nothing. It is
+held to the interpreter's tokens and the emitted scanner's on 14 documents and 5,600
+of them cut short, and to `ParseIr::walk`'s tape on 5,600 damaged streams of kinds.
+The least of 9 passes, a machine with other work; `jit/em` is the compiled code over
+the Rust the macros emit.
+
+The lexer, to a vector of kinds and a vector of spans:
+
+| document | ins interp | ins jit | ins emitted | jit/em | cycles interp | cycles jit | cycles emitted | jit/em |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `apache_builds.json` | 13.01 | 8.24 | 7.29 | 1.13 | 1.94 | 2.28 | 1.38 | 1.65 |
+| `canada.json` | 20.91 | 13.10 | 10.35 | 1.27 | 2.85 | 2.80 | 1.42 | 1.97 |
+| `citm_catalog.json` | 11.91 | 10.99 | 8.46 | 1.30 | 2.05 | 4.48 | 1.50 | 2.99 |
+| `github_events.json` | 10.47 | 6.98 | 5.98 | 1.17 | 1.75 | 1.88 | 1.11 | 1.69 |
+| `gsoc-2018.json` | 4.94 | 4.16 | 2.94 | 1.41 | 0.81 | 0.99 | 0.55 | 1.81 |
+| `instruments.json` | 15.47 | 11.10 | 9.67 | 1.15 | 2.59 | 3.86 | 1.70 | 2.27 |
+| `marine_ik.json` | 24.49 | 15.63 | 14.99 | 1.04 | 3.69 | 4.52 | 2.34 | 1.93 |
+| `mesh.json` | 25.02 | 15.43 | 14.18 | 1.09 | 3.48 | 3.63 | 2.22 | 1.64 |
+| `mesh.pretty.json` | 14.86 | 12.36 | 9.48 | 1.30 | 2.46 | 4.11 | 1.65 | 2.50 |
+| `numbers.json` | 19.92 | 12.86 | 9.87 | 1.30 | 2.71 | 3.04 | 1.74 | 1.75 |
+| `random.json` | 19.70 | 9.89 | 10.14 | 0.97 | 2.90 | 2.29 | 1.68 | 1.37 |
+| `twitter.json` | 12.16 | 8.05 | 6.95 | 1.16 | 1.99 | 2.66 | 1.23 | 2.17 |
+| `twitterescaped.json` | 21.39 | 11.35 | 9.19 | 1.24 | 3.98 | 2.16 | 1.42 | 1.52 |
+| `update-center.json` | 14.32 | 7.11 | 7.16 | 0.99 | 2.44 | 1.56 | 1.41 | 1.11 |
+
+The threshold was 1.15 of the emitted scanner by instructions. Six documents of
+fourteen are within it and eight are not, and by cycles none but `update-center.json`
+is: the compiled lexer is slower than the interpreter on eight. Where a string's body
+is most of the bytes it is at the emitted scanner's cost; where tokens are short or
+whitespace is long it waits, one jump by a table for every token's first byte and
+whitespace and digits a byte at a time. The first figures, before a token's first byte
+was read once, whitespace's table handed in a register and an accepting state left
+with no look at what was remembered, were 1.05 to 1.50 by instructions.
+
+The walk of the tables over a document's kinds, a byte of the document:
+
+| document | ins interp | ins jit | ins emitted | jit/em | cycles interp | cycles jit | cycles emitted | jit/em |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `apache_builds.json` | 8.03 | 3.67 | 6.96 | 0.53 | 2.53 | 0.38 | 0.99 | 0.39 |
+| `canada.json` | 14.58 | 6.79 | 13.01 | 0.52 | 4.81 | 0.69 | 1.66 | 0.42 |
+| `citm_catalog.json` | 6.64 | 3.05 | 5.60 | 0.54 | 2.33 | 0.35 | 0.80 | 0.43 |
+| `github_events.json` | 5.99 | 2.68 | 5.29 | 0.51 | 2.01 | 0.33 | 0.81 | 0.40 |
+| `gsoc-2018.json` | 1.77 | 0.81 | 1.53 | 0.53 | 0.60 | 0.08 | 0.22 | 0.38 |
+| `instruments.json` | 9.72 | 4.50 | 8.52 | 0.53 | 3.21 | 0.48 | 1.27 | 0.38 |
+| `marine_ik.json` | 20.08 | 9.21 | 18.92 | 0.49 | 6.29 | 0.95 | 2.93 | 0.32 |
+| `mesh.json` | 20.10 | 9.47 | 18.66 | 0.51 | 5.05 | 0.95 | 2.55 | 0.37 |
+| `mesh.pretty.json` | 9.29 | 4.35 | 8.70 | 0.50 | 2.34 | 0.43 | 1.15 | 0.38 |
+| `numbers.json` | 12.94 | 6.00 | 12.05 | 0.50 | 3.08 | 0.60 | 1.60 | 0.38 |
+| `random.json` | 13.64 | 6.29 | 11.86 | 0.53 | 4.58 | 0.67 | 1.62 | 0.41 |
+| `twitter.json` | 6.82 | 3.15 | 6.00 | 0.52 | 2.33 | 0.37 | 0.89 | 0.41 |
+| `twitterescaped.json` | 7.66 | 3.53 | 6.74 | 0.52 | 2.61 | 0.41 | 1.00 | 0.41 |
+| `update-center.json` | 9.40 | 4.32 | 8.17 | 0.53 | 3.23 | 0.49 | 1.21 | 0.41 |
+
+The compiled walk is at a half of the emitted walk's instructions and four tenths of
+its cycles, and a seventh of the interpreter's cycles. It writes a tape of its own
+form into room made before it runs, where the emitted walk pushes to a vector, so
+part of that is the tape and not the walk.
+
+What compiling costs, Nix, the least of 9: the lexer's 4 modes of 169 states in 14.2
+ms to 128,256 bytes of code, 19.0 with Cranelift's verifier on; the walk of 719 states
+in 226 ms to 1,006,864 bytes, 267 with the verifier; beside them a handle of Nix, its
+checks, automata and tables, is built in 207 ms. JSON's lexer is 6 to 10 ms and 14,804
+bytes, its walk 3 ms and 4,104. Nix's compiled code is held on 34,232 files of nixpkgs,
+every one lexed as the interpreter lexes it and walked to the handle's tape; its walk
+is 2.15 cycles a byte of the files where the interpreter's is 5.49, 10.38 instructions
+for 15.95; its lexer, a call a token with the stack of modes kept in Rust, is 4.74
+cycles for 5.15 and 20.24 instructions for 20.13, which is nothing gained.
+
+Threads: 16 of them, 3,000 rounds each, half compiling a lexer, running it and freeing
+its module, half running one compiled before, 24,000 modules made and freed beside
+code that runs: held, 9.0 s. `cranelift-jit` maps its memory writable and then
+executable by `mprotect`, with no `MAP_JIT`, which a process under the hardened
+runtime is refused.
