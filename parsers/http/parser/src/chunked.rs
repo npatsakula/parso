@@ -259,7 +259,7 @@ impl Chunked {
         if input.len() - start > most {
             return Err(Error::limit(start, "bytes in a line", most));
         }
-        if input.len() > self.limits.line + 2 + self.limits.trailers.head {
+        if input.len() > self.limits.line.saturating_add(2).saturating_add(self.limits.trailers.head) {
             return Err(Error::limit(0, "bytes in a trailer section", self.limits.trailers.head));
         }
         Ok(Prefix::Needed(needed))

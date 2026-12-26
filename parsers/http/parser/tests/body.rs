@@ -205,6 +205,15 @@ fn chunked_refusals() {
     assert_eq!(ChunkLimits::DEFAULT, ChunkLimits::default());
 }
 
+/// A chunk's line of no limit: 70 KiB of it unfinished is waited on,
+/// the limits added without overflow.
+#[test]
+fn a_line_of_no_limit_is_waited_on() {
+    let limits = ChunkLimits { line: usize::MAX, ..ChunkLimits::DEFAULT };
+    let line = [&b"5;"[..], &[b'a'; 70 << 10]].concat();
+    assert_eq!(Chunked::with_limits(limits).read(&line).unwrap(), Prefix::Needed(line.len() + 1));
+}
+
 /// `httparse::parse_chunk_size`'s reading of a line: its length and the
 /// size, where it reads one.
 fn their_size(line: &[u8]) -> Option<(usize, u64)> {
