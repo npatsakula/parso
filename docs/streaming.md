@@ -30,7 +30,9 @@ Stage 1 — pure offsets, no borrowing at all:
 ```rust
 enum Step {
     /// One maximal-munch token; positions are stream-absolute.
-    Token { kind: u8, start: u64, end: u64 },
+    /// (`kind` is `usize` — the runtime tier serves grammars beyond
+    /// the structural gate's 254-token cap.)
+    Token { kind: usize, start: u64, end: u64 },
     /// A token was still live at the chunk edge: keep the bytes from
     /// `carry_from` (the token's start), obtain more, call again with
     /// the same `base`. The caller's only obligation.
@@ -43,10 +45,13 @@ enum Step {
 }
 
 /// One step over one chunk. `base` is the stream offset of
-/// `chunk[0]`; `last` says no more input will ever arrive (EOF
-/// semantics — unterminated tokens degrade exactly as the resident
-/// engine degrades them at end of input).
-fn scan_step(&mut self, chunk: &[u8], base: u64, last: bool) -> Step;
+/// `chunk[0]`; `pos` is the stream-absolute cursor (kept by the
+/// caller, inside `base..=base + chunk.len()` — the engine stays
+/// stateless and reusable across documents); `last` says no more
+/// input will ever arrive (EOF semantics — unterminated tokens
+/// degrade exactly as the resident engine degrades them at end of
+/// input).
+fn scan_step(&self, chunk: &[u8], base: u64, pos: &mut u64, last: bool) -> Step;
 ```
 
 Stage 2 — events borrow the window, per call:

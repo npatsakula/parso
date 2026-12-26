@@ -570,6 +570,19 @@ fn stuck_error_lex(
 
 impl MergedByteDfa {
     fn scan_at(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+        self.scan_dead_live(bytes, from).1
+    }
+
+    /// The maximal-munch walk with **edge liveness**: `(live, best)`
+    /// — `live` is true when the automaton was still alive at the
+    /// slice edge (a longer token may exist beyond it), the resident
+    /// loops' EOF answer being the `live` case with the slice as the
+    /// whole input. The streaming tier (`scan_step`) reads the flag.
+    fn scan_dead_live(
+        &self,
+        bytes: &[u8],
+        from: usize,
+    ) -> (bool, Option<(usize, usize)>) {
         if self.any_runs {
             self.scan_at_runs(bytes, from)
         } else {
@@ -579,26 +592,34 @@ impl MergedByteDfa {
 
     /// The tight loop for run-free lexers: one lookup per byte,
     /// nothing else.
-    fn scan_at_plain(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    fn scan_at_plain(
+        &self,
+        bytes: &[u8],
+        from: usize,
+    ) -> (bool, Option<(usize, usize)>) {
         let mut state = self.start;
         let mut best: Option<(usize, usize)> = None; // (kind, byte len)
         let mut i = from;
         while i < bytes.len() {
             state = self.transitions[state as usize * 256 + bytes[i] as usize];
             if state == 0 {
-                break;
+                return (false, best);
             }
             i += 1;
             if let Some(kind) = self.accepting[state as usize] {
                 best = Some((kind, i - from));
             }
         }
-        best
+        (true, best)
     }
 
     /// The run-state loop: states with a large self-loop class skip
     /// chunks of bytes that contain no exit byte.
-    fn scan_at_runs(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    fn scan_at_runs(
+        &self,
+        bytes: &[u8],
+        from: usize,
+    ) -> (bool, Option<(usize, usize)>) {
         let mut state = self.start;
         let mut best: Option<(usize, usize)> = None; // (kind, byte len)
         let mut i = from;
@@ -653,7 +674,7 @@ impl MergedByteDfa {
                     best = Some((kind, j - from));
                 }
                 if j >= bytes.len() {
-                    return best;
+                    return (true, best);
                 }
                 i = j;
                 // Fall through: step the exit byte normally. The step
@@ -664,14 +685,14 @@ impl MergedByteDfa {
             }
             state = self.transitions[state as usize * 256 + bytes[i] as usize];
             if state == 0 {
-                break;
+                return (false, best);
             }
             i += 1;
             if let Some(kind) = self.accepting[state as usize] {
                 best = Some((kind, i - from));
             }
         }
-        best
+        (true, best)
     }
 }
 
@@ -869,6 +890,25 @@ pub struct MergedAutomatonData {
     pub start: u32,
 }
 
+/// One streaming step over a caller-owned chunk (docs/streaming.md):
+/// pure offsets, no borrowing — the event layer above adds per-call
+/// borrows with the lifetime in its signature. `kind` is the token
+/// index (`usize` — the runtime tier serves grammars beyond the
+/// structural gate's 254-token cap).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// One maximal-munch token; positions are stream-absolute.
+    Token { kind: usize, start: u64, end: u64 },
+    /// A token was still live at the chunk edge: keep the bytes from
+    /// `carry_from`, obtain more, call again.
+    NeedInput { carry_from: u64 },
+    /// Everything consumed (final chunks only).
+    Done,
+    /// No token starts here — the resident engine's error, with a
+    /// stream-absolute offset.
+    Stuck(LexError),
+}
+
 /// A byte-level fast lexer compiled from a [`Lexer<char>`]; see the
 /// [module](self) docs for the construction. Construct via
 /// [`Lexer::compile_bytes`].
@@ -1051,15 +1091,113 @@ impl ByteLexer {
         }
     }
 
+    /// One streaming step over a caller-owned chunk
+    /// (docs/streaming.md — the type-level contract: this engine owns
+    /// no buffer). `base` is the stream offset of `chunk[0]`; `pos`
+    /// is the stream-absolute cursor and must lie within
+    /// `base..=base + chunk.len()`; `last` declares that no more
+    /// input will ever arrive past this chunk (EOF semantics —
+    /// unterminated tokens take the same degraded maximal munch the
+    /// resident engine takes at end of input).
+    ///
+    /// The caller's only obligation is on
+    /// [`Step::NeedInput`]: keep the bytes from `carry_from` (an
+    /// empty keep when the cursor already sits at the chunk edge),
+    /// obtain more, and call again — retrying a straddling token from
+    /// its start is exact because maximal munch is a pure function of
+    /// (bytes, start).
+    pub fn scan_step(
+        &self,
+        chunk: &[u8],
+        base: u64,
+        pos: &mut u64,
+        last: bool,
+    ) -> Step {
+        debug_assert!(
+            *pos >= base && (*pos - base) as usize <= chunk.len(),
+            "the cursor must sit inside the chunk"
+        );
+        // Whitespace is consumed as seen: a ws run cut at the chunk
+        // edge needs no carry — ws is no token, and the next chunk
+        // resumes skipping wherever it starts.
+        let mut i = (*pos - base) as usize;
+        i = match &self.ws_bytes {
+            Some(ws) => skip_ws_run(chunk, i, ws),
+            None => {
+                let mut p = i;
+                while let Some(n) = self.ws.longest_prefix_at(chunk, p)
+                    && n > 0
+                {
+                    p += n;
+                }
+                p
+            }
+        };
+        *pos = base + i as u64;
+        if i == chunk.len() {
+            return if last {
+                Step::Done
+            } else {
+                Step::NeedInput { carry_from: *pos }
+            };
+        }
+        let token_start = *pos;
+        let (live, best) = match &self.merged {
+            Some(m) => m.scan_dead_live(chunk, i),
+            None => {
+                let mut states = Vec::new();
+                self.scan_tokens_dead_live(chunk, i, &mut states)
+            }
+        };
+        if live && !last {
+            // The automaton was still alive at the edge: a longer
+            // token may exist beyond it, so the resident answer
+            // (best-so-far) is not yet final.
+            return Step::NeedInput {
+                carry_from: token_start,
+            };
+        }
+        match best {
+            Some((kind, len)) => {
+                *pos = token_start + len as u64;
+                Step::Token {
+                    kind,
+                    start: token_start,
+                    end: token_start + len as u64,
+                }
+            }
+            None => {
+                let mut err =
+                    stuck_error_lex(&self.merged, &self.tokens, chunk, i);
+                // The error paths report chunk-relative offsets; the
+                // streaming contract is stream-absolute.
+                err.offset = token_start as usize;
+                Step::Stuck(err)
+            }
+        }
+    }
+
     fn scan_tokens_at(
         &self,
         bytes: &[u8],
         from: usize,
         states: &mut Vec<u32>,
     ) -> Option<(usize, usize)> {
+        self.scan_tokens_dead_live(bytes, from, states).1
+    }
+
+    /// The per-token lockstep walk with edge liveness (see
+    /// [`MergedByteDfa::scan_dead_live`]) — dead only when every
+    /// component is dead.
+    fn scan_tokens_dead_live(
+        &self,
+        bytes: &[u8],
+        from: usize,
+        states: &mut Vec<u32>,
+    ) -> (bool, Option<(usize, usize)>) {
         let dfas = &self.tokens;
         if dfas.is_empty() {
-            return None;
+            return (false, None);
         }
         states.clear();
         states.extend(dfas.iter().map(|d| d.start));
@@ -1083,11 +1221,11 @@ impl ByteLexer {
                 }
             }
             if !any_alive {
-                break;
+                return (false, best);
             }
             i += 1;
         }
-        best
+        (true, best)
     }
 }
 
