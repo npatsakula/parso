@@ -163,6 +163,7 @@ fn bson_extjson_scope() {
 #[test]
 fn room_for_a_count_is_capped_in_bytes() {
     let (levels, size) = (500, 256 << 10);
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut doc = Vec::with_capacity(size);
     for _ in 0..levels {
         let left = (size - doc.len() - 5) as u32;
@@ -170,7 +171,6 @@ fn room_for_a_count_is_capped_in_bytes() {
         doc.extend(left.to_be_bytes());
     }
     doc.resize(size, 0xc0);
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let (_, _, peak) = cost(&mut || drop(parso_msgpack::read::<parso_msgpack::Value>(&doc)));
     eprintln!("msgpack nested counts: peak {peak} bytes of a {size}-byte input");
     assert!(peak <= 64 * size + levels * parso_core::counted::ROOM, "peak {peak}");
@@ -316,10 +316,16 @@ fn jit_scan_backup() {
     use parso_core::ir_walk::Backend;
     use parso_core::lex::Lexer;
     use parso_core::re::Re;
-    let name = Re::set('a'..='z').plus();
-    let path = Re::set(('a'..='z').chain(['.'])).plus().concat(Re::sym('/'));
-    let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', Re::sym(' '), vec![name, Re::sym('.'), path]).unwrap()).unwrap();
-    let scan = parso_jit_cranelift::Cranelift::new().scan(&std::sync::Arc::new(ir), &[false; 3]).unwrap();
+    // Under the lock, so its work is not counted to another test's run:
+    // the compilation's temporaries, freed while another test measures,
+    // left that test's baseline high and its peak a clean zero.
+    let scan = {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let name = Re::set('a'..='z').plus();
+        let path = Re::set(('a'..='z').chain(['.'])).plus().concat(Re::sym('/'));
+        let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', Re::sym(' '), vec![name, Re::sym('.'), path]).unwrap()).unwrap();
+        parso_jit_cranelift::Cranelift::new().scan(&std::sync::Arc::new(ir), &[false; 3]).unwrap()
+    };
     linear("jit scan backup", 4_000, |n| {
         let text = format!("x{}", ".a".repeat(n));
         let (mut kinds, mut spans) = (Vec::new(), Vec::new());
