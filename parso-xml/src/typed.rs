@@ -59,6 +59,9 @@ impl<R: std::io::Read> EventSource for crate::ReaderEvents<'_, R> {
 /// pulled event — valid for the head phase only.
 pub struct ElementHead<'e> {
     pub name: &'e str,
+    /// The `<` offset — state that wants it (the `Any` capture) takes
+    /// it owned across the phases.
+    pub at: usize,
     attrs: &'e [Attr<'e>],
 }
 
@@ -238,7 +241,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 format!("expected <{want}>, found <{name}>")));
         }
         path.push(PathSeg { tag: want, index: None });
-        let state = match T::head(&ElementHead { name, attrs }) {
+        let state = match T::head(&ElementHead { name, at, attrs }) {
             Ok(st) => st,
             Err(e) => {
                 // anchor before the pop: the failing element belongs
@@ -286,11 +289,17 @@ impl<'p, S: EventSource> Typed<'p, S> {
         Ok(v)
     }
 
-    /// The raw next event (lending) — the escape hatch for content
-    /// the typed methods do not shape (CDATA today, `Any` and mixed
-    /// capture later, per docs/typed.md rung 3).
-    pub fn next_raw(&mut self) -> Result<Option<Event<'_>>, Error> {
-        self.src.next_event()
+    /// The raw next event with its stream-absolute offset (lending)
+    /// — the escape hatch for content the typed methods do not shape:
+    /// CDATA adapters, and rung 3's span-preserving `Any` capture.
+    pub fn next_raw_at(
+        &mut self,
+    ) -> Result<Option<(Event<'_>, usize)>, Error> {
+        let at = self.src.offset();
+        match self.src.next_event()? {
+            Some(e) => Ok(Some((e, at))),
+            None => Ok(None),
+        }
     }
 
     /// The element's text (lending — borrowed until the next pull).
@@ -341,7 +350,11 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     });
                     index += 1;
                     let state =
-                        match T::head(&ElementHead { name, attrs: &attrs[..] }) {
+                        match T::head(&ElementHead {
+                            name,
+                            at,
+                            attrs: &attrs[..],
+                        }) {
                             Ok(st) => st,
                             Err(e) => {
                                 let anchored = anchor(path, at, e);
@@ -445,11 +458,12 @@ impl ReadXml for Cdata {
         if closed {
             return Err(cur.error_here("expected a verbatim body"));
         }
-        let content: Result<String, String> = match cur.next_raw()? {
-            Some(Event::Cdata(t)) => Ok(t.to_string()),
-            Some(Event::Text(t)) => Ok(t.into_owned()),
-            Some(Event::EndTag { .. }) => Ok(String::new()),
-            Some(other) => {
+        let content: Result<String, String> =
+            match cur.next_raw_at()? {
+            Some((Event::Cdata(t), _)) => Ok(t.to_string()),
+            Some((Event::Text(t), _)) => Ok(t.into_owned()),
+            Some((Event::EndTag { .. }, _)) => Ok(String::new()),
+            Some((other, _)) => {
                 Err(format!("expected verbatim content, found {other:?}"))
             }
             None => Err("expected verbatim content".to_string()),
@@ -462,5 +476,97 @@ impl ReadXml for Cdata {
         // (body_and_end consumes it) — a body never eats its own
         // close. The parity differential caught the double consume.
         Ok(Cdata(content))
+    }
+}
+
+// ---------------------------------------------------------------------
+// Rung 3: `Any` — the span-preserving capture. Mixed content is the
+// one place XML resists typing; the lossless rule says the buffer
+// keeps what the format knew, and for us that is byte offsets: every
+// captured node carries its own, so positions survive the capture.
+
+/// A captured content node — text, verbatim blocks, or a whole
+/// element, recursively. Every node knows where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Any {
+    Text { text: String, at: usize },
+    Cdata { text: String, at: usize },
+    Comment { text: String, at: usize },
+    Element { name: String, at: usize, children: Vec<Any> },
+}
+
+impl ReadXml for Any {
+    type State = (String, usize);
+    fn head(h: &ElementHead<'_>) -> Result<(String, usize), Error> {
+        Ok((h.name.to_string(), h.at))
+    }
+    fn body<S: EventSource>(
+        cur: &mut Typed<S>,
+        (name, at): (String, usize),
+        closed: bool,
+    ) -> Result<Any, Error> {
+        let children = if closed { Vec::new() } else { cur.mixed()? };
+        Ok(Any::Element { name, at, children })
+    }
+}
+
+impl<'p, S: EventSource> Typed<'p, S> {
+    /// Captures the current element's content — mixed or not — until
+    /// its end tag, consumed here (the enclosing `element` tolerates
+    /// it, the `end_consumed` protocol). Iterative: document nesting
+    /// cannot deepen our call stack (docs/typed.md), the capture
+    /// keeps its own stack of open children.
+    pub fn mixed(&mut self) -> Result<Vec<Any>, Error> {
+        let mut roots: Vec<Any> = Vec::new();
+        let mut open: Vec<(String, usize, Vec<Any>)> = Vec::new();
+        loop {
+            let outcome: Result<Option<Any>, String> = match self
+                .next_raw_at()?
+            {
+                Some((Event::StartTag { name, .. }, at)) => {
+                    open.push((name.to_string(), at, Vec::new()));
+                    Ok(None)
+                }
+                Some((Event::EndTag { .. }, _)) => {
+                    match open.pop() {
+                        Some((name, at, children)) => Ok(Some(
+                            Any::Element { name, at, children },
+                        )),
+                        // The enclosing element's close: mixed's
+                        // contract ends here, the wrapper's begins.
+                        None => {
+                            self.end_consumed = true;
+                            return Ok(roots);
+                        }
+                    }
+                }
+                Some((Event::Text(t), at)) => Ok(Some(Any::Text {
+                    text: t.into_owned(),
+                    at,
+                })),
+                Some((Event::Cdata(t), at)) => Ok(Some(Any::Cdata {
+                    text: t.to_string(),
+                    at,
+                })),
+                Some((Event::Comment(t), at)) => Ok(Some(Any::Comment {
+                    text: t.to_string(),
+                    at,
+                })),
+                Some((other, _)) => Err(format!(
+                    "unexpected {other:?} in mixed content"
+                )),
+                None => Err("expected the end tag".to_string()),
+            };
+            match outcome {
+                Ok(Some(node)) => {
+                    match open.last_mut() {
+                        Some((.., children)) => children.push(node),
+                        None => roots.push(node),
+                    }
+                }
+                Ok(None) => {}
+                Err(msg) => return Err(self.error_here(msg)),
+            }
+        }
     }
 }

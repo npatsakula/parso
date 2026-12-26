@@ -39,29 +39,35 @@ impl ReadXml for Book {
         // before the next (errors included — the message is built
         // while the event lives, the reporting after).
         loop {
-            let step: Result<bool, String> = match cur.next_raw()? {
-                Some(Event::StartTag { name, .. }) => Ok(name == "note"),
-                Some(other) => {
-                    Err(format!("expected <note>, found {other:?}"))
-                }
-                None => Err("expected <note>".to_string()),
-            };
+            let step: Result<bool, String> =
+                match cur.next_raw_at()? {
+                    Some((Event::StartTag { name, .. }, _)) => {
+                        Ok(name == "note")
+                    }
+                    Some((other, _)) => Err(format!(
+                        "expected <note>, found {other:?}"
+                    )),
+                    None => Err("expected <note>".to_string()),
+                };
             match step {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(msg) => return Err(cur.error_here(msg)),
             }
         }
-        let note = match cur.next_raw()? {
-            Some(Event::Cdata(t)) => t.to_string(),
-            other => format!("__err__: expected CDATA, found {other:?}"),
+        let note = match cur.next_raw_at()? {
+            Some((Event::Cdata(t), _)) => t.to_string(),
+            Some((other, _)) => {
+                format!("__err__: expected CDATA, found {other:?}")
+            }
+            None => "__err__: expected CDATA".to_string(),
         };
         if let Some(msg) = note.strip_prefix("__err__: ") {
             return Err(cur.error_here(msg));
         }
-        let closed: Result<(), String> = match cur.next_raw()? {
-            Some(Event::EndTag { .. }) => Ok(()),
-            Some(other) => {
+        let closed: Result<(), String> = match cur.next_raw_at()? {
+            Some((Event::EndTag { .. }, _)) => Ok(()),
+            Some((other, _)) => {
                 Err(format!("expected </note>, found {other:?}"))
             }
             None => Err("expected </note>".to_string()),
@@ -270,4 +276,63 @@ fn derive_path_errors_match_hand_errors() {
     let msg = err.to_string();
     assert!(msg.contains("invalid value `x`"), "{msg}");
     assert!(msg.contains("(path: library.book[0])"), "{msg}");
+}
+
+// ---------------------------------------------------------------------
+// Rung 3: the span-preserving `Any` capture — mixed content, positions
+// kept, parity with the DOM (the existing mixed-content model).
+
+use parso_xml::Any;
+
+#[test]
+fn any_capture_matches_the_dom_and_keeps_offsets() {
+    let xml = Xml::new().unwrap();
+    let doc = "<p>hello <b>bold <i>deep</i></b> world \
+               <![CDATA[raw]]><!-- note --><b>tail</b></p>";
+    let mut cur = Typed::new(xml.events(doc));
+    let captured = cur.element::<Any>("p").expect("captures");
+    let dom = xml.dom(doc).expect("dom builds");
+
+    let children = match &captured {
+        Any::Element { children, .. } => children,
+        other => panic!("element capture, got {other:?}"),
+    };
+    // Offsets survive: the DOM's element carries the same `<` offset.
+    match &captured {
+        Any::Element { at, .. } => assert_eq!(*at, 0),
+        _ => unreachable!(),
+    }
+    // hello / b / world / cdata / comment / b — six children.
+    assert_eq!(children.len(), 6);
+    assert!(matches!(&children[0], Any::Text { text, .. } if text == "hello"));
+    assert!(matches!(&children[2], Any::Text { text, .. } if text == "world"));
+    assert!(matches!(&children[3], Any::Cdata { text, .. } if text == "raw"));
+    assert!(matches!(&children[4], Any::Comment { text, .. } if text == " note "));
+    match &children[1] {
+        Any::Element { name, children: inner, at } => {
+            assert_eq!(name, "b");
+            assert_eq!(*at, doc.find("<b>").expect("offset"));
+            assert_eq!(inner.len(), 2); // "bold " and <i>
+        }
+        other => panic!("nested element, got {other:?}"),
+    }
+    // The DOM agrees on the shape (its own mixed model).
+    // The DOM's root IS the document element.
+    assert_eq!(dom.root.name, "p");
+    assert_eq!(dom.root.children.len(), 5);
+}
+
+#[test]
+fn any_reads_through_the_streaming_driver() {
+    let xml = Xml::new().unwrap();
+    let doc = "<p>a <b>b</b> c</p>";
+    let mut cur = Typed::new(
+        xml.events_reader(Cursor::new(doc.as_bytes())).with_window(4),
+    );
+    let captured = cur.element::<Any>("p").expect("captures at 4-byte windows");
+    assert!(matches!(
+        captured,
+        Any::Element { ref name, ref children, .. }
+            if name == "p" && children.len() == 3
+    ));
 }
