@@ -27,7 +27,7 @@ fn main() {
     doc.push(']');
     println!("doc: {} bytes", doc.len());
 
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     let iters = 200;
 
     // Warm everything.
@@ -37,7 +37,7 @@ fn main() {
 
     let full = time(iters, || json.parse::<Vec<Entry>>(&doc).unwrap().len());
     let value = time(iters, || json.parse::<serde_json::Value>(&doc).unwrap().to_string().len());
-    let byte_lexer = json.lexer().compile_bytes().unwrap();
+    let byte_lexer = parso_json::lexer().compile_bytes().unwrap();
     let lex = time(iters, || byte_lexer.lex_str(&doc).unwrap().len());
 
     let spans = byte_lexer.lex_str(&doc).unwrap();

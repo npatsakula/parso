@@ -96,7 +96,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
     let text = doc(6_000);
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     println!("document: {} bytes", text.len());
 
     // ---- Token histogram: what the scanner produces ----

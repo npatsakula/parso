@@ -6,10 +6,12 @@
 //! `grammar!` whose mixed-content shape the grammar validator and the
 //! LR promoter both signed off on).
 //!
-//! The [`Xml`] handle is the API: construct once (lexer checks, byte
-//! tables, grammar validation, LR promotion), parse many times. The
-//! free functions ([`events`], [`dom`]) construct a fresh `Xml` per
-//! call and pay the construction cost every time.
+//! The [`Xml`] handle is the API, and it is the nesting limit and no
+//! more: the lexer checks, the tables and the grammar's answers are all
+//! made when this crate compiles, so a handle costs nothing to make and
+//! the free functions ([`events`], [`dom`]) are the same thing with the
+//! default limit. The grammar itself as a parser, the reference the
+//! walks are held to, is [`XmlGrammar`].
 //!
 //! # The token set, in modes
 //!
@@ -60,21 +62,20 @@
 //! where, and the event walks ask it at every token (`syntax.rs`, through
 //! the `choose_*` functions `grammar!` emits), so they refuse what it
 //! refuses. What a CFG cannot say is in `checks.rs`, once, for the walks
-//! as they go and for [`Xml::validate`] over the parsed AST: matching
+//! as they go and for [`XmlGrammar::validate`] over the parsed AST: matching
 //! end-tag names, unique attributes, a processing instruction's target,
 //! references that name a character, a nesting limit.
 
 #![forbid(unsafe_code)]
 
-use parso_core::cfg::Ast;
 use parso_core::cfg::Grammar;
-use parso_core::cfg::Tok;
 use parso_core::lex::LexError;
 use parso_core::lex::Spanned;
 use parso_core::modes::{ModedLexError, ModedLexer};
 use parso_macros::grammar;
 use parso_macros::lexer;
 
+mod ast;
 mod checks;
 mod dom;
 mod events;
@@ -82,6 +83,7 @@ mod source;
 mod stream;
 mod syntax;
 mod typed;
+pub use ast::{XmlGrammar, XmlTok};
 pub use dom::{Document, Element, Node, dom};
 pub use events::{Attr, Event, EventCursor, Events, OwnedEvents, events};
 pub use source::{BatchSource, ScanTokSource};
@@ -317,158 +319,13 @@ pub fn grammar(
     xml_grammar::grammar()
 }
 
-/// An XML payload token: the tokens whose text the consumer reads.
-/// The names double as the payload names the CFG matches on. A DOCTYPE's
-/// tokens are all [`XmlTok::Doctype`], since nothing reads them.
-#[derive(Debug, Clone, PartialEq)]
-pub enum XmlTok<'a> {
-    Name(&'a str),
-    EndName(&'a str),
-    Text(&'a str),
-    Entity(&'a str),
-    AttrDq(&'a str),
-    AttrSq(&'a str),
-    Comment(&'a str),
-    TopComment(&'a str),
-    Cdata(&'a str),
-    PI(&'a str),
-    TopPI(&'a str),
-    Doctype(&'static str, &'a str),
-}
-
-impl Xml {
-    /// Maps byte-engine spans to CFG tokens through the PROVED
-    /// bridge. The dispatch is on the EMITTED KIND ENUM — one
-    /// variant per token, total by macro construction — so a token
-    /// added to the lexer is a COMPILE ERROR here until this facade
-    /// grows its arm (never a string match on payload names, never
-    /// a catch-all: the old `_ => Tok::Exact('?')` folded `SlashGt`
-    /// and any lexer-grown kind into `/>`'s stand-in). Payload arms
-    /// build this facade's own exhaustive `XmlTok`; the exact arms
-    /// take their char from the BRIDGE's proved kind→terminal data —
-    /// the grammar's free vocabulary (`</` is its `\`, `/>` its
-    /// `?`) is never spelled in code. Published for benchmarks and
-    /// direct use.
-    pub fn map_tokens<'a>(
-        &self,
-        input: &'a str,
-        spans: &[Spanned],
-    ) -> Result<Vec<Tok<char, XmlTok<'a>>>, Error> {
-        use parso_core::compat::Term;
-        use xmllex::XmlLex as K;
-        let mut out = Vec::with_capacity(spans.len());
-        for s in spans {
-            let text = &input[s.start..s.start + s.len];
-            // the kind is inside the proved mapping (the bridge's
-            // own totality — kinds beyond it cannot come from the
-            // scanner this handle lexed with)
-            let term = self.bridge.term_of(s.kind).ok_or_else(|| {
-                Error::custom(format!(
-                    "token kind {} is outside the proved bridge",
-                    s.kind
-                ))
-            })?;
-            let t = match xmllex::kind_of(s.kind) {
-                K::Name => Tok::Payload(XmlTok::Name(text)),
-                K::EndName => Tok::Payload(XmlTok::EndName(text)),
-                K::Text => Tok::Payload(XmlTok::Text(text)),
-                K::Entity => Tok::Payload(XmlTok::Entity(text)),
-                K::AttrDq => Tok::Payload(XmlTok::AttrDq(text)),
-                K::AttrSq => Tok::Payload(XmlTok::AttrSq(text)),
-                K::Comment => Tok::Payload(XmlTok::Comment(text)),
-                K::TopComment => Tok::Payload(XmlTok::TopComment(text)),
-                K::Cdata => Tok::Payload(XmlTok::Cdata(text)),
-                K::PI => Tok::Payload(XmlTok::PI(text)),
-                K::TopPI => Tok::Payload(XmlTok::TopPI(text)),
-                K::DocText => Tok::Payload(XmlTok::Doctype("DocText", text)),
-                K::DocDq => Tok::Payload(XmlTok::Doctype("DocDq", text)),
-                K::DocSq => Tok::Payload(XmlTok::Doctype("DocSq", text)),
-                K::SubText => Tok::Payload(XmlTok::Doctype("SubText", text)),
-                K::SubDq => Tok::Payload(XmlTok::Doctype("SubDq", text)),
-                K::SubSq => Tok::Payload(XmlTok::Doctype("SubSq", text)),
-                K::SubComment => Tok::Payload(XmlTok::Doctype("SubComment", text)),
-                K::SubPI => Tok::Payload(XmlTok::Doctype("SubPI", text)),
-                K::Open | K::Child | K::Closing | K::Empty | K::Enter | K::End
-                | K::Eq | K::DocOpen | K::DocEnd | K::Subset | K::SubEnd | K::SubGt
-                | K::SubEntity | K::SubElement | K::SubAttlist | K::SubNotation => match term {
-                    Term::Exact(c) => Tok::Exact(*c),
-                    Term::Payload(_) => {
-                        return Err(Error::custom(format!(
-                            "kind {} is declared exact in the \
-                             bridge but carries a payload — the \
-                             declarations drifted from the facade",
-                            s.kind
-                        )))
-                    }
-                },
-            };
-            out.push(t);
-        }
-        Ok(out)
-    }
-}
-
-/// Renders an LR failure in the house format: the byte offset of the
-/// offending token (input end when the grammar wanted more), the
-/// expected-terminal row named through the DSL's labels, and what was
-/// found.
-fn lr_error(
-    input: &str,
-    spans: &[Spanned],
-    pe: &parso_core::lr::ParseError<char, &'static str>,
-) -> Error {
-    let offset = spans
-        .get(pe.pos)
-        .map(|s| s.start)
-        .unwrap_or(input.len());
-    let found = spans
-        .get(pe.pos)
-        .map(|s| {
-            let text = &input[s.start..s.start + s.len];
-            format!("found `{}`", text.escape_debug())
-        })
-        .unwrap_or_else(|| "found end of input".to_string());
-    let mut parts: Vec<String> = pe
-        .expected
-        .iter()
-        .map(xml_grammar::describe_expected)
-        .collect();
-    if parts.len() > 6 {
-        parts.truncate(6);
-        parts.push("...".to_string());
-    }
-    let list = parts
-        .iter()
-        .enumerate()
-        .fold(String::new(), |acc, (i, p)| {
-            if i == 0 {
-                p.clone()
-            } else if i + 1 == parts.len() {
-                format!("{acc} or {p}")
-            } else {
-                format!("{acc}, {p}")
-            }
-        });
-    Error::syntax(offset, format!("expected {list}, {found}"))
-}
-
-/// A reusable XML parser: all construction — the six lexer checks, the
-/// byte-level tables, grammar validation, LR(1) compilation — happens
-/// once in [`Xml::new`]; [`Xml::events`], [`Xml::dom`] and
-/// [`Xml::parse_ast`] reuse everything.
+/// The XML reader: [`Xml::events`] walks a document as events,
+/// [`Xml::dom`] builds a tree, [`Xml::events_reader`] streams from a
+/// byte source, and [`Typed`] over any of them reads types that derive
+/// [`ReadXml`]. The handle is the nesting limit and nothing else, so
+/// making one costs nothing and there is nothing to share or build once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Xml {
-    grammar: Grammar<
-        char,
-        &'static str,
-        xml_grammar::Node,
-        xml_grammar::Prod,
-        xml_grammar::Node,
-    >,
-    /// The PROVED scanner↔parser bridge (C1): kind↔terminal bijection
-    /// plus derived print spellings, closed at construction — a
-    /// drifted mapping is a construction failure, never a silent
-    /// misparse (`</` lexed but read as `?`'s stand-in, say).
-    bridge: parso_core::compat::Bridge<&'static str>,
     max_depth: u32,
 }
 
@@ -476,58 +333,21 @@ pub struct Xml {
 /// the event stream iteratively, but consumers of the events recurse.
 pub const DEFAULT_MAX_DEPTH: u32 = 128;
 
+impl Default for Xml {
+    fn default() -> Xml {
+        Xml::new()
+    }
+}
+
 impl Xml {
-    /// Builds and validates everything once, with
-    /// [`DEFAULT_MAX_DEPTH`] nesting.
-    pub fn new() -> Result<Xml, Error> {
+    /// A handle with [`DEFAULT_MAX_DEPTH`] nesting.
+    pub const fn new() -> Xml {
         Xml::with_max_depth(DEFAULT_MAX_DEPTH)
     }
 
-    /// Like [`Xml::new`], with an explicit nesting limit.
-    /// The shared default handle: construction is DETERMINISTIC (the
-    /// DSL's checks ran at expansion, the bridge proof holds for this
-    /// build), so the default-depth handle is built once and lent.
-    pub fn shared() -> &'static Xml {
-        static SHARED: std::sync::OnceLock<Xml> =
-            std::sync::OnceLock::new();
-        SHARED.get_or_init(|| {
-            Xml::with_max_depth(DEFAULT_MAX_DEPTH)
-                .expect("construction is deterministic: \
-                         validated at expansion, bridge proved")
-        })
-    }
-
-    pub fn with_max_depth(max_depth: u32) -> Result<Xml, Error> {
-        let grammar = grammar();
-        grammar
-            .validate(&xml_grammar::START)
-            .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
-        // The closure proof (C1): the declared mapping vs the runtime
-        // lexer's rules and the grammar's vocabulary — bijection both
-        // directions, every exact terminal's spelling derived from
-        // its rule (`LtSlash` prints "</", the grammar's `\`).
-        let bridge = parso_core::compat::Bridge::new(
-            &grammar,
-            xmllex::lexer().regexes(),
-            &xml_grammar::TERMINALS,
-            &xml_grammar::TERMINAL_KINDS,
-        )
-        .map_err(|e| {
-            Error::custom(format!("scanner↔parser bridge failed: {e}"))
-        })?;
-        Ok(Xml {
-            grammar,
-            bridge,
-            max_depth,
-        })
-    }
-
-    /// The PROVED scanner↔parser bridge — kind→terminal lookup and
-    /// the rule-derived print spellings, for consumers and tests.
-    pub fn bridge(
-        &self,
-    ) -> &parso_core::compat::Bridge<&'static str> {
-        &self.bridge
+    /// A handle with an explicit nesting limit.
+    pub const fn with_max_depth(max_depth: u32) -> Xml {
+        Xml { max_depth }
     }
 
     /// The token stream: spans and offsets are bytes, from the
@@ -563,68 +383,12 @@ impl Xml {
         Events::new(input, self.max_depth)
     }
 
-    /// Lexes and parses to the named-AST form, the deserialization
-    /// half of [`Xml::validate`]. The AST carries no byte offsets, so
-    /// its structural errors render from the LR row.
-    pub fn parse_ast<'a>(
-        &self,
-        input: &'a str,
-    ) -> Result<Ast<XmlTok<'a>, xml_grammar::Node, xml_grammar::Prod>, Error> {
-        // Ending inside a mode is left to the parser, which can say what it expected.
-        let scanned = xmllex::structural_open(input).map_err(Error::from_moded)?.0;
-        let spans: Vec<Spanned> = scanned
-            .spans
-            .iter()
-            .zip(&scanned.kinds)
-            .map(|(&(start, end), &k)| Spanned {
-                kind: k as usize,
-                start: start as usize,
-                len: (end - start) as usize,
-            })
-            .collect();
-        let tokens = self.map_tokens(input, &spans)?;
-        // The direct-coded tier: same decisions and errors as `Lr::parse`
-        // (tests/direct_lr.rs), and the grammar is LR(1) by its own pin.
-        let kinds: Vec<u8> = spans.iter().map(|s| s.kind as u8).collect();
-        let mut tape = Vec::with_capacity(kinds.len() * 2);
-        if let Err(pe) = xml_grammar::parse_kinds(&kinds, &mut tape) {
-            return Err(lr_error(input, &spans, &pe));
-        }
-        let shapes = xml_grammar::rule_shapes();
-        let mut tree = parso_core::tape::Tree::new();
-        tree.fold(&shapes, &tape);
-        Ok(tree.to_ast(&shapes, |t| match &tokens[t as usize] {
-            Tok::Payload(p) => p.clone(),
-            Tok::Exact(_) => unreachable!("exact terminals are not children"),
-        }))
-    }
-
-    /// The grammar path's full verdict: parse, then check what a CFG
-    /// cannot express and the event walk refuses (end-tag name equality,
-    /// attribute uniqueness, character references in range, a processing
-    /// instruction's target, the nesting limit).
-    pub fn validate(&self, input: &str) -> Result<(), Error> {
-        let ast = self.parse_ast(input)?;
-        checks::check(&ast, 0, self.max_depth)
-    }
-
-    /// The lexer this handle was built from (already checked).
-    pub fn lexer(&self) -> &'static ModedLexer<char> {
-        lexer()
-    }
-
     /// `print_tokens` after `lex`: whitespace inside tags normalizes and text comes
     /// back exactly. `None` is out of reach from a lex, by the second law.
     pub fn round_trip(&self, input: &str) -> Result<String, Error> {
         let spans = self.lex(input)?;
         print_tokens(input, &spans)
             .ok_or_else(|| Error::custom("a lexed document always prints"))
-    }
-}
-
-impl Default for Xml {
-    fn default() -> Self {
-        Xml::new().expect("the XML token set satisfies all six checks")
     }
 }
 

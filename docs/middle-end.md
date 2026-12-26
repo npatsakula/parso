@@ -200,7 +200,7 @@ PROVED:
   spellings from the rules themselves (`shape::literal`; an exact
   terminal over a non-literal rule errors — the section law cannot
   drift through a hand spelling table).
-- **The facade** (`Json::new`) runs the proof at every handle
+- **The grammar path** (`JsonGrammar::new`) runs the proof at every handle
   construction; `map_tokens` and the reference printer read the
   proved data. All six hand copies are gone; the plan fixture
   became a checked mirror and its first run caught the goldens

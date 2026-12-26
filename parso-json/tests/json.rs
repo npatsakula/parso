@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 fn json() -> parso_json::Json {
-    parso_json::Json::new().unwrap()
+    parso_json::Json::new()
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -164,25 +164,25 @@ fn syntax_errors_carry_byte_offsets() {
 
 #[test]
 fn ast_path_names_what_was_expected() {
+    let by_grammar = parso_json::JsonGrammar::new().unwrap();
     // The LR failures render from the action-table row: friendly names
     // for the JSON vocabulary, the offending byte, capped lists.
-    let json = json();
-    let err = json.parse_ast("[1,]").unwrap_err().to_string();
+    let err = by_grammar.parse_ast("[1,]").unwrap_err().to_string();
     assert!(
         err.contains("syntax error at byte 3: expected") && err.contains("found `]`"),
         "got: {err}"
     );
-    let err = json.parse_ast("[1] 2").unwrap_err().to_string();
+    let err = by_grammar.parse_ast("[1] 2").unwrap_err().to_string();
     assert!(
         err.contains("expected end of input, found `2`"),
         "got: {err}"
     );
-    let err = json.parse_ast("{\"a\" 1}").unwrap_err().to_string();
+    let err = by_grammar.parse_ast("{\"a\" 1}").unwrap_err().to_string();
     assert!(
         err.contains("byte 5: expected ':', found `1`"),
         "got: {err}"
     );
-    let err = json.parse_ast("[1,2").unwrap_err().to_string();
+    let err = by_grammar.parse_ast("[1,2").unwrap_err().to_string();
     assert!(
         err.contains("expected ',' or ']', found end of input"),
         "got: {err}"
@@ -197,10 +197,11 @@ fn serialization_rejects_non_json() {
 
 #[test]
 fn streaming_agrees_with_the_ast_path() {
+    let by_grammar = parso_json::JsonGrammar::new().unwrap();
     // The streaming deserializer and the LR/AST parser are the same
     // language: every document (and every malformed one) must get the
     // same accept/reject verdict from both.
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     let mut inputs: Vec<&str> = DOCS.to_vec();
     inputs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}", "[",
@@ -216,7 +217,7 @@ fn streaming_agrees_with_the_ast_path() {
         "[truu]", "[falsee]", "[nul]",
     ]);
     for input in inputs {
-        let ast_ok = json.parse_ast(input).is_ok();
+        let ast_ok = by_grammar.parse_ast(input).is_ok();
         let stream_ok = json.parse::<serde_json::Value>(input).is_ok();
         assert_eq!(
             ast_ok, stream_ok,
@@ -227,7 +228,7 @@ fn streaming_agrees_with_the_ast_path() {
 
 #[test]
 fn nesting_limit_guards_untrusted_input() {
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     // 100 deep parses; 200 exceeds the default limit of 128 — an
     // error, not a stack overflow.
     let ok = format!("{}{}", "[".repeat(100), "]".repeat(100));
@@ -248,7 +249,7 @@ fn nesting_limit_guards_untrusted_input() {
     assert!(json.parse::<serde_json::Value>(&enum_deep).is_err());
 
     // Configurable.
-    let generous = parso_json::Json::with_max_depth(300).unwrap();
+    let generous = parso_json::Json::with_max_depth(300);
     assert!(generous.parse::<serde_json::Value>(&deep).is_ok());
 }
 
@@ -280,8 +281,7 @@ fn borrowed_fields_parse_zero_copy() {
 fn generated_scanner_agrees_with_checked_engine() {
     // The lexer!-generated scanner must agree byte-for-byte with the
     // runtime table engine (spans, kinds, error offsets).
-    let json = json();
-    let engine = json.lexer().compile_bytes().unwrap();
+    let engine = parso_json::lexer().compile_bytes().unwrap();
     let mut docs: Vec<&str> = DOCS.to_vec();
     docs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}",
@@ -367,8 +367,7 @@ fn typed_reader_agrees_with_the_serde_path() {
 // drives the whole enumeration.
 #[test]
 fn unescape_agrees_with_the_str_automaton() {
-    let json = json();
-    let engine = json.lexer().compile_bytes().unwrap();
+    let engine = parso_json::lexer().compile_bytes().unwrap();
 
     let lexes_one = |doc: &str| -> bool {
         engine
@@ -795,9 +794,9 @@ fn golden_parse_plan() {
 /// derives the same from the token's rule at run time, and the two agree.
 #[test]
 fn writers_spell_as_the_lexer_reads() {
+    let by_grammar = parso_json::JsonGrammar::new().unwrap();
     use parso_json::json_grammar::spelling as sp;
-    let json = parso_json::Json::new().unwrap();
-    let bridge = json.bridge();
+    let bridge = by_grammar.bridge();
     for (terminal, text) in [
         ('{', sp::LBrace),
         ('}', sp::RBrace),
@@ -947,8 +946,7 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
 /// spaces and one by a tab, and the two must give the same tokens.
 #[test]
 fn the_scan_is_the_table_engines() {
-    let json = json();
-    let engine = json.lexer().compile_bytes().unwrap();
+    let engine = parso_json::lexer().compile_bytes().unwrap();
     let mut rng = Lcg(0x5eed_1de7);
     let (mut indented, mut refused) = (0, 0);
     for case in 0..6_000 {

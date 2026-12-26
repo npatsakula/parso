@@ -19,7 +19,7 @@ use parso_xml::Event;
 use parso_xml::Xml;
 
 fn xml() -> Xml {
-    Xml::new().unwrap()
+    Xml::new()
 }
 
 /// Well-formed documents exercising every token kind: entities, both quote kinds, comments, CDATA, PIs
@@ -440,6 +440,7 @@ fn lex_traps_pin_exact_expectations() {
 /// these documents, through DOCS; this pins what the events say.
 #[test]
 fn text_is_exact_and_a_doctype_is_skipped() {
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
     let texts = |doc: &str| -> Vec<String> {
         let xml = xml();
         let mut ev = xml.events(doc);
@@ -471,7 +472,7 @@ fn text_is_exact_and_a_doctype_is_skipped() {
             starts += matches!(e, Event::StartTag { .. }) as usize;
         }
         assert_eq!(starts, 1, "{doc}");
-        xml.validate(doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
+        by_grammar.validate(doc).unwrap_or_else(|e| panic!("{doc}: {e}"));
     }
 
     for doc in ["<!DOCTYPE a><!DOCTYPE b><a/>", "<a/><!DOCTYPE a>"] {
@@ -485,7 +486,7 @@ fn text_is_exact_and_a_doctype_is_skipped() {
             }
         };
         assert!(walked.is_err(), "{doc}");
-        assert!(xml.validate(doc).is_err(), "{doc}");
+        assert!(by_grammar.validate(doc).is_err(), "{doc}");
     }
 }
 
@@ -784,7 +785,7 @@ fn nesting_limit_guards_untrusted_input() {
     let deep = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
     let err = walk_all(&xml, &deep).unwrap_err();
     assert!(err.to_string().contains("nesting limit"), "got: {err}");
-    let generous = Xml::with_max_depth(300).unwrap();
+    let generous = Xml::with_max_depth(300);
     assert!(walk_all(&generous, &deep).is_ok());
     // The DOM builder is iterative but its consumers are not: the same
     // limit governs dom().
@@ -801,10 +802,11 @@ fn nesting_limit_guards_untrusted_input() {
 /// keeps the two paths one language.
 #[test]
 fn event_walk_and_grammar_path_agree_on_every_verdict() {
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
     let xml = xml();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let walked = walk_all(&xml, input).is_ok();
-        let grammared = xml.validate(input).is_ok();
+        let grammared = by_grammar.validate(input).is_ok();
         assert_eq!(
             walked, grammared,
             "accept/reject divergence on {input:?}: walk={walked}"
@@ -821,14 +823,15 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
     // The nesting limit is the handle's, so both paths hold to it: at the
     // limit both read, one past it neither does.
     for (limit, depth) in [(128, 128), (128, 129), (3, 3), (3, 4), (1, 1), (1, 2)] {
-        let xml = Xml::with_max_depth(limit).unwrap();
+        let xml = Xml::with_max_depth(limit);
+        let by_grammar = parso_xml::XmlGrammar::with_max_depth(limit).unwrap();
         let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
         let walked = walk_all(&xml, &doc).is_ok();
         assert_eq!(walked, depth <= limit as usize, "limit {limit}, depth {depth}");
-        assert_eq!(xml.validate(&doc).is_ok(), walked, "limit {limit}, depth {depth}");
+        assert_eq!(by_grammar.validate(&doc).is_ok(), walked, "limit {limit}, depth {depth}");
         // An empty element opens nothing.
         let flat = format!("{}<b/>{}", "<a>".repeat(limit as usize), "</a>".repeat(limit as usize));
-        assert!(walk_all(&xml, &flat).is_ok() && xml.validate(&flat).is_ok(), "limit {limit}");
+        assert!(walk_all(&xml, &flat).is_ok() && by_grammar.validate(&flat).is_ok(), "limit {limit}");
     }
 }
 
@@ -836,24 +839,25 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
 /// path's LR errors render the vocabulary through the labels.
 #[test]
 fn grammar_errors_name_what_was_expected() {
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
     let xml = xml();
-    let err = xml.validate("<a b>").unwrap_err().to_string();
+    let err = by_grammar.validate("<a b>").unwrap_err().to_string();
     // The `=` has a label now, the words the walks' steps say, so the
     // grammar path and the walks name it alike.
     assert!(
         err.contains("expected '=' after an attribute name, found `>`"),
         "got: {err}"
     );
-    let err = xml.validate("<a b=>").unwrap_err().to_string();
+    let err = by_grammar.validate("<a b=>").unwrap_err().to_string();
     assert!(
         err.contains("expected a double-quoted value or a single-quoted value, found `>`"),
         "got: {err}"
     );
     // Text at the top level has no token now, so the scan refuses it first.
-    let err = xml.validate("tail<a/>").unwrap_err().to_string();
+    let err = by_grammar.validate("tail<a/>").unwrap_err().to_string();
     assert!(err.contains("byte 0") && err.contains("found `t`"), "got: {err}");
     for doc in DOCS {
-        assert_eq!(xml.dom(doc).is_ok(), xml.validate(doc).is_ok(), "on {doc:?}");
+        assert_eq!(xml.dom(doc).is_ok(), by_grammar.validate(doc).is_ok(), "on {doc:?}");
     }
 }
 
@@ -863,7 +867,7 @@ fn grammar_errors_name_what_was_expected() {
 #[test]
 fn text_borrowing_tiers() {
     use std::borrow::Cow;
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     fn first_text<'a>(xml: &Xml, doc: &'a str) -> Cow<'a, str> {
         let mut ev = xml.events(doc);
         ev.next_event().unwrap(); // StartTag
@@ -943,7 +947,7 @@ fn streaming_events_match_resident() {
         }
     }
 
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     for doc in DOCS.iter().chain(TRAPS.iter()) {
         let mut resident = Vec::new();
         let mut resident_err = None;
@@ -1007,7 +1011,7 @@ fn reader_wrapper_matches_resident() {
         }
     }
 
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     for doc in DOCS.iter().chain(TRAPS.iter()) {
         let mut resident = Vec::new();
         let mut resident_err = None;
@@ -1058,7 +1062,7 @@ fn reader_wrapper_grows_past_the_window() {
         + &"token longer than any window. ".repeat(12)
         + " -->";
     let doc = format!("<a>{long}<b/></a>");
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let mut r = xml
         .events_reader(Cursor::new(doc.as_bytes()))
         .with_window(64);
@@ -1082,7 +1086,7 @@ fn external_fixtures_walk_every_tier() {
     // corpus-enrichment half of the rung; output comparison against
     // deser is explicitly not part of it.
 
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let mut accepted = 0usize;
     let mut rejected = 0usize;
     for doc in FIXTURES {
@@ -1146,10 +1150,10 @@ fn external_fixtures_walk_every_tier() {
 /// vocabulary included (`\\`'s token is `Closing`, spelled `</`).
 #[test]
 fn the_bridge_proves_at_construction() {
-    let xml = parso_xml::Xml::new().expect("the bridge closes");
-    assert_eq!(xml.bridge().exact_spelling('\\'), Some("</"));
-    assert_eq!(xml.bridge().exact_spelling('?'), Some("/>"));
-    assert_eq!(xml.bridge().exact_spelling('W'), None);
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    assert_eq!(by_grammar.bridge().exact_spelling('\\'), Some("</"));
+    assert_eq!(by_grammar.bridge().exact_spelling('?'), Some("/>"));
+    assert_eq!(by_grammar.bridge().exact_spelling('W'), None);
 }
 
 /// The token tier beneath the events: the batch (the emitted scanner's whole-document
@@ -1207,7 +1211,8 @@ fn token_sources_agree_with_the_scanner() {
 /// on trees and on the errors it renders.
 #[test]
 fn parse_ast_matches_the_reference_tier() {
-    let xml = parso_xml::Xml::new().unwrap();
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let xml = parso_xml::Xml::new();
     let grammar = parso_xml::grammar();
     let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_xml::xml_grammar::START).unwrap();
     let convert = |t: &parso_xml::XmlTok<'_>| -> &'static str {
@@ -1246,12 +1251,12 @@ fn parse_ast_matches_the_reference_tier() {
     for doc in docs {
         // The modes refuse some of these before a parser sees them, on both paths.
         let Ok(spans) = xml.lex(doc) else {
-            assert!(xml.parse_ast(doc).is_err(), "{doc}");
+            assert!(by_grammar.parse_ast(doc).is_err(), "{doc}");
             bad += 1;
             continue;
         };
-        let tokens = xml.map_tokens(doc, &spans).unwrap();
-        match (xml.parse_ast(doc), lr.parse(&convert, &tokens)) {
+        let tokens = by_grammar.map_tokens(doc, &spans).unwrap();
+        match (by_grammar.parse_ast(doc), lr.parse(&convert, &tokens)) {
             (Ok(a), Ok(b)) => {
                 assert_eq!(a, b, "{doc}");
                 ok += 1;

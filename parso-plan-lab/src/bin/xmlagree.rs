@@ -110,8 +110,9 @@ fn first_difference(a: &[String], b: &[String]) -> String {
 }
 
 fn main() {
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
     let dir = std::env::args().nth(1).expect("corpora directory");
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let mut failed = false;
     for d in corpora(dir.as_ref(), MANIFEST) {
         if d.grammar != "xml" {
@@ -141,7 +142,7 @@ fn main() {
             failed = true;
             "STREAMING DIFFERS"
         };
-        let grammar = xml.validate(&d.text);
+        let grammar = by_grammar.validate(&d.text);
         let parse = if grammar.is_ok() == err.is_none() {
             "grammar same"
         } else {
@@ -177,7 +178,7 @@ fn main() {
             }
             let r = resident(&xml, &t);
             let s = streaming(&xml, &t, 1 + next(4096));
-            let g = xml.validate(&t).is_ok();
+            let g = by_grammar.validate(&t).is_ok();
             if r.1.is_some() { bad += 1 } else { ok += 1 }
             if r != s || g != r.1.is_none() {
                 wrong += 1;

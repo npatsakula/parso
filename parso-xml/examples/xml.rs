@@ -21,7 +21,8 @@ const DOC: &str = "\
 ";
 
 fn main() {
-    let xml = Xml::new().expect("the XML token set satisfies all six checks");
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let xml = Xml::new();
     println!("== events ==");
     let mut events = xml.events(DOC);
     let mut depth = 0usize;
@@ -62,7 +63,7 @@ fn main() {
     print_element(&dom.root, 0);
 
     println!("\n== grammar path ==");
-    xml.validate(DOC).expect("the grammar path accepts the sample");
+    by_grammar.validate(DOC).expect("the grammar path accepts the sample");
 
     println!("\n== round trip (value-normalizing print) ==");
     let printed = xml.round_trip(DOC).expect("the sample round-trips");
@@ -70,7 +71,7 @@ fn main() {
 
     // Zero-copy: a text run that is a single entity-free word borrows.
     let doc = "<a>hello</a>";
-    let handle = Xml::new().unwrap();
+    let handle = Xml::new();
     let mut ev = handle.events(doc);
     let _ = ev.next_event(); // StartTag
     match ev.next_event().unwrap() {

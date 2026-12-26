@@ -10,7 +10,7 @@
 //! * a struct reads the same through both derives, or fails through both.
 //!
 //! usage: jsonagree CORPORA_DIR
-use parso_json::{Json, ReadJson};
+use parso_json::{JsonGrammar, ReadJson};
 use parso_plan_lab::docs::*;
 use parso_plan_lab::same_debug;
 use serde::Deserialize;
@@ -32,7 +32,9 @@ struct Tally {
 
 fn check<T>(name: &str, text: &str, tally: &mut Tally, say: bool)
 where T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
-    let grammar = Json::shared().parse_ast(text).is_ok();
+    // The grammar path's tables, built once a thread: the lab's, not the library's.
+    thread_local!(static BY_GRAMMAR: JsonGrammar = JsonGrammar::new().unwrap());
+    let grammar = BY_GRAMMAR.with(|g| g.parse_ast(text).is_ok());
     let syntax = serde_json::from_str::<IgnoredAny>(text).is_ok();
     let skipped = parso_json::read::<Skipped>(text).is_ok();
     let typed = parso_json::read::<T>(text);

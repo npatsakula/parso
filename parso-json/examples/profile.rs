@@ -25,7 +25,7 @@ fn main() {
     }
     doc.push(']');
 
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     for _ in 0..300 {
         let entries: Vec<Entry> = json.parse(&doc).unwrap();
         std::hint::black_box(entries.len());

@@ -449,7 +449,7 @@ impl StreamEvents {
 ///
 /// ```no_run
 /// # fn main() -> Result<(), parso_xml::Error> {
-/// # let xml = parso_xml::Xml::new().unwrap();
+/// # let xml = parso_xml::Xml::new();
 /// # let file = std::fs::File::open("doc.xml").expect("open");
 /// let mut r = xml.events_reader(file);
 /// while let Some(ev) = r.next_event()? {

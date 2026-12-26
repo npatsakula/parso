@@ -46,7 +46,7 @@ fn runs(grammar: &str, name: &str, text: &str) -> Vec<(&'static str, String, u64
         }
         _ => {
             let s = parso_xml::xmllex::structural(text).map(|s| (s.spans, s.kinds));
-            let xml = parso_xml::Xml::new().unwrap();
+            let xml = parso_xml::Xml::new();
             let mut ev = xml.events(text);
             let mut seen = Vec::new();
             let e = loop {

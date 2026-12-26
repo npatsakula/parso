@@ -290,7 +290,7 @@ where
     assert!(parso_json::read::<parso_json::Value>(&written).unwrap() == dom, "{name}: the DOM doesn't write back");
     b.row(name, "write-dom", written.len(), tokens, || { black_box(parso_json::write(black_box(&dom)).unwrap()); });
     let tree: serde_json::Value = serde_json::from_str(text).unwrap();
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     let ser = json.to_string(&tree).unwrap();
     // Only that it is JSON: serde_json reads a float back a unit off without
     // `float_roundtrip` and spells some floats otherwise, so neither its tree nor its
@@ -316,7 +316,8 @@ fn xml_rows<T>(b: &Bench, name: &str, root: &str, text: &str)
 where
     T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
-    let xml = parso_xml::Xml::new().unwrap();
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let xml = parso_xml::Xml::new();
     let tokens = parso_xml::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
     b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
@@ -326,7 +327,7 @@ where
         while let Some(e) = ev.next_event().unwrap() { black_box(&e); c += 1; }
         black_box(c);
     });
-    b.row(name, "grammar", n, tokens, || { black_box(xml.validate(black_box(text)).unwrap()); });
+    b.row(name, "grammar", n, tokens, || { black_box(by_grammar.validate(black_box(text)).unwrap()); });
     b.row(name, "typed", n, tokens, || {
         let mut cur = Typed::new(xml.events(black_box(text)));
         black_box(cur.element::<T>(root).unwrap());
@@ -350,7 +351,7 @@ where
 /// The rows for a document read without a struct; only the capture's where `typed`
 /// rows already gave the others.
 fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
-    let xml = parso_xml::Xml::new().unwrap();
+    let xml = parso_xml::Xml::new();
     let mut ev = xml.events(text);
     loop {
         match ev.next_event() {
@@ -382,9 +383,10 @@ fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
             }
         }
     };
-    let xml_deep = parso_xml::Xml::with_max_depth(4096).unwrap();
+    let xml_deep = parso_xml::Xml::with_max_depth(4096);
+    let by_grammar_deep = parso_xml::XmlGrammar::with_max_depth(4096).unwrap();
     if !typed_above {
-        b.row(name, "grammar", n, tokens, || { black_box(xml_deep.validate(black_box(text)).unwrap()); });
+        b.row(name, "grammar", n, tokens, || { black_box(by_grammar_deep.validate(black_box(text)).unwrap()); });
     }
     b.row(name, "any", n, tokens, || {
         let mut cur = Typed::new(xml_deep.events(black_box(text)));
@@ -411,7 +413,7 @@ where T: for<'i> ReadJson<'i> + for<'de> Deserialize<'de> + PartialEq + std::fmt
 
 fn agree_xml<T>(name: &str, root: &str, text: &str)
 where T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
-    let xml = parso_xml::Xml::new().unwrap();
+    let xml = parso_xml::Xml::new();
     let a = Typed::new(xml.events(text)).element::<T>(root).unwrap_or_else(|e| panic!("{name} parso: {e}"));
     let b = quick_xml::de::from_str::<T>(text).unwrap_or_else(|e| panic!("{name} quick-xml: {e}"));
     if a == b {

@@ -161,8 +161,9 @@ fn count_events_quick(input: &str) -> usize {
 }
 
 fn bench_xml(c: &mut Criterion) {
+    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
     let text = doc(6_000); // ~1.1 MB
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     // Sanity: both readers see the document.
     assert!(count_events_xml(&xml, &text) > 100_000);
     assert!(count_events_quick(&text) > 100_000);
@@ -259,25 +260,25 @@ fn bench_xml(c: &mut Criterion) {
     // document and on an unpredictable one.
     let reference = |doc: &str| {
         let spans = xml.lex(doc).unwrap();
-        let tokens = xml.map_tokens(doc, &spans).unwrap();
+        let tokens = by_grammar.map_tokens(doc, &spans).unwrap();
         lr_ref.parse(&convert_ref, black_box(&tokens)).is_ok()
     };
     group.bench_function("ast-lr", |b| b.iter(|| reference(black_box(&text))));
     let random = random_xml(text.len(), 0x9E37_79B9_7F4A_7C15);
-    assert!(xml.parse_ast(&random).is_ok());
+    assert!(by_grammar.parse_ast(&random).is_ok());
     group.throughput(Throughput::Bytes(random.len() as u64));
     group.bench_function("random/ast", |b| {
-        b.iter(|| xml.parse_ast(black_box(&random)).is_ok())
+        b.iter(|| by_grammar.parse_ast(black_box(&random)).is_ok())
     });
     group.bench_function("random/ast-lr", |b| {
         b.iter(|| reference(black_box(&random)))
     });
     group.throughput(Throughput::Bytes(text.len() as u64));
     group.bench_function("ast", |b| {
-        b.iter(|| xml.parse_ast(black_box(&text)).is_ok())
+        b.iter(|| by_grammar.parse_ast(black_box(&text)).is_ok())
     });
     group.throughput(Throughput::Elements(1));
-    group.bench_function("construct", |b| b.iter(|| Xml::new().unwrap()));
+    group.bench_function("construct", |b| b.iter(|| parso_xml::XmlGrammar::new().unwrap()));
     group.finish();
 }
 

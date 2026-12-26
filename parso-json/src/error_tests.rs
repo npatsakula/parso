@@ -17,7 +17,7 @@ fn error_kinds_render_in_the_house_format() {
 fn lex_failures_carry_the_engine_expected_set() {
     // The facade no longer flattens a lex error into "invalid
     // token": the engine's set and found byte flow through.
-    let json = crate::Json::new().unwrap();
+    let json = crate::Json::new();
     let err = json.parse::<serde_json::Value>("\"a\\q\"").unwrap_err();
     let text = err.to_string();
     assert!(

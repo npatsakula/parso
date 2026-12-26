@@ -40,10 +40,9 @@ impl Xml {
     }
 }
 
-/// Parses a whole document to the DOM, constructing the handle per
-/// call.
+/// Parses a whole document to the DOM, with the default nesting limit.
 pub fn dom(input: &str) -> Result<Document<'_>, Error> {
-    Xml::new()?.dom(input)
+    Xml::new().dom(input)
 }
 
 /// A DOM node: an element or a text run. Mixed content is the natural

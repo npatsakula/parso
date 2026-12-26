@@ -29,7 +29,7 @@ const DOCS: &[&str] = &[
 
 #[test]
 fn native_reads_match_serde_values() {
-    let json = Json::new().unwrap();
+    let json = Json::new();
     for doc in DOCS {
         let native: Result<Entry, _> = read(doc);
         let serde_path: Result<Entry, _> = json.parse(doc);
@@ -590,7 +590,7 @@ enum Shape {
 
 #[test]
 fn enum_reads_match_the_serde_path() {
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     let docs = [
         "\"Unit\"".to_string(),
         r#"{"Circle":2.5}"#.to_string(),
@@ -635,7 +635,7 @@ fn enum_reads_match_the_serde_path() {
 
 #[test]
 fn enum_traps_are_rejected_with_reasons() {
-    let json = parso_json::Json::new().unwrap();
+    let json = parso_json::Json::new();
     // (doc, expected substring of OUR message)
     let traps: &[(&str, &str)] = &[
         ("42", "expected an enum"),
@@ -1492,15 +1492,15 @@ const MALFORMED_UNDER_AN_UNKNOWN_KEY: &[&str] = &[
 /// grammar accepts, skipped values included.
 #[test]
 fn a_struct_is_only_read_out_of_json() {
-    let json = Json::new().unwrap();
+    let by_grammar = parso_json::JsonGrammar::new().unwrap();
     for doc in MALFORMED_UNDER_AN_UNKNOWN_KEY {
-        assert!(json.parse_ast(doc).is_err(), "the grammar reads {doc}");
+        assert!(by_grammar.parse_ast(doc).is_err(), "the grammar reads {doc}");
         assert!(serde_json::from_str::<Entry>(doc).is_err(), "serde_json reads {doc}");
         assert!(read::<Entry>(doc).is_err(), "the derive reads {doc}, which isn't JSON");
     }
     // The same documents with the value in order all read.
     for doc in DOCS {
-        assert_eq!(read::<Entry>(doc).is_ok(), json.parse_ast(doc).is_ok() && !doc.starts_with('['), "{doc}");
+        assert_eq!(read::<Entry>(doc).is_ok(), by_grammar.parse_ast(doc).is_ok() && !doc.starts_with('['), "{doc}");
     }
 }
 

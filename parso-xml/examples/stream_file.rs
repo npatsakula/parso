@@ -17,7 +17,7 @@ fn main() {
         std::process::exit(2);
     });
     let mut file = std::fs::File::open(&path).expect("open");
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let mut cur = xml.events_stream();
 
     // The caller-owned window: everything the contract needs lives in

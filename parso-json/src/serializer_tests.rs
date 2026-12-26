@@ -35,7 +35,7 @@ fn streaming_matches_print_reference() {
         serde_json::json!({"a": 1}),
         serde_json::json!({"a": {"b": [true, false, null]}}),
     ];
-    let json = Json::new().unwrap();
+    let json = Json::new();
     for v in values {
         assert_eq!(
             json.to_string(&v).unwrap(),

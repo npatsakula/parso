@@ -4,8 +4,10 @@
 //! conflict-free, so it parses on the promoted O(n) engine), and
 //! serialization through the reversible printer.
 //!
-//! The [`Json`] handle is the API: construct once (checks, byte
-//! tables, LR tables), parse and serialize many times.
+//! [`read`] and [`write`] are the API for types that derive [`ReadJson`]
+//! and [`WriteJson`], and [`Json`] the one for serde types. Neither
+//! builds anything at run time: the checks, the tables and the grammar's
+//! answers are all made when this crate compiles.
 //!
 //! What the construction-time validation buys: invalid escapes
 //! (`"a\q"`), leading-zero numbers (`01`) and stray `-` fail **at lex
@@ -13,10 +15,9 @@
 //! grammatical JSON in the first place — nothing downstream re-checks
 //! them.
 
+pub use ast::{JsonGrammar, JsonTok};
 pub use fused::{FusedCursor, FusedSource};
-use parso_core::cfg::Ast;
 use parso_core::cfg::Grammar;
-use parso_core::cfg::Tok;
 use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
 use parso_core::lex::Spanned;
@@ -42,6 +43,7 @@ mod reference;
 #[cfg(test)]
 mod serializer_tests;
 
+mod ast;
 mod fused;
 mod serde_de;
 mod serde_ser;
@@ -202,44 +204,6 @@ pub fn grammar(
     json_grammar::grammar()
 }
 
-/// A JSON token's payload: either a string's or a number's raw text.
-/// The variant is the payload *name* the CFG matches on
-/// (`Str`/`Num`), so string and number tokens route to different
-/// grammar symbols even though both carry `&str` text.
-#[derive(Debug, Clone, PartialEq)]
-pub enum JsonTok<'a> {
-    Str(&'a str),
-    Num(&'a str),
-}
-
-fn convert(t: &JsonTok<'_>) -> &'static str {
-    match t {
-        JsonTok::Str(_) => "Str",
-        JsonTok::Num(_) => "Num",
-    }
-}
-
-/// Renders an LR failure in the house format: the byte offset of the
-/// offending token (input end when the grammar wanted more), the
-/// expected-terminal row — friendly names for the JSON vocabulary,
-/// capped at six — and what was found.
-fn lr_error(
-    input: &str,
-    spans: &[Spanned],
-    pe: &parso_core::lr::ParseError<char, &'static str>,
-) -> Error {
-    let offset = spans.get(pe.pos).map(|s| s.start).unwrap_or(input.len());
-    let found = spans
-        .get(pe.pos)
-        .map(|s| {
-            let text = &input[s.start..s.start + s.len];
-            format!("found `{}`", text.escape_debug())
-        })
-        .unwrap_or_else(|| "found end of input".to_string());
-    let list = expected_list(&pe.expected);
-    Error::syntax(offset, format!("expected {list}, {found}"))
-}
-
 /// An expected set in words, through the grammar's `label`s: `a`, `a or
 /// b`, `a, b or c`, cut at six.
 pub(crate) fn expected_list(
@@ -261,117 +225,37 @@ pub(crate) fn expected_list(
     })
 }
 
-/// A reusable JSON parser: all construction — the six lexer checks,
-/// the byte-level tables, grammar validation, the bridge proof, LR(1)
-/// compilation — happens once in [`Json::new`] (or, for the default
-/// depth, never more than once per process via [`Json::shared`]);
-/// [`Json::parse`] and [`Json::to_string`] reuse everything.
+/// JSON through serde: [`Json::parse`] reads any `Deserialize` type and
+/// [`Json::to_string`] writes any `Serialize` one. The handle is the
+/// nesting limit and nothing else, so making one costs nothing and there
+/// is nothing to share or build once. For types of your own without
+/// serde, derive [`ReadJson`] and [`WriteJson`] and call [`read`] and
+/// [`write`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Json {
-    grammar: Grammar<
-        char,
-        &'static str,
-        json_grammar::Node,
-        json_grammar::Prod,
-        json_grammar::Node,
-    >,
-    lr: Option<
-        parso_core::lr::Lr<
-            char,
-            &'static str,
-            json_grammar::Prod,
-            json_grammar::Node,
-        >,
-    >,
-    /// The PROVED scanner↔parser bridge (C1): the kind↔terminal
-    /// bijection plus the derived print spellings — closed at
-    /// construction below, so a drifted mapping is a construction
-    /// failure, never a silent misparse.
-    bridge: parso_core::compat::Bridge<&'static str>,
-    /// Nesting limit: the streaming recursion goes through serde
-    /// visitors, so unbounded depth would overflow the stack — the
-    /// same reason serde_json caps at 128.
+    /// Nesting limit: the reader recurses, so unbounded depth would
+    /// overflow the stack — the same reason serde_json caps at 128.
     max_depth: u32,
 }
 
 /// The default nesting limit, matching serde_json.
 pub const DEFAULT_MAX_DEPTH: u32 = 128;
 
+impl Default for Json {
+    fn default() -> Json {
+        Json::new()
+    }
+}
+
 impl Json {
-    /// Builds and validates everything once, with
-    /// [`DEFAULT_MAX_DEPTH`] nesting.
-    pub fn new() -> Result<Json, Error> {
+    /// A handle with [`DEFAULT_MAX_DEPTH`] nesting.
+    pub const fn new() -> Json {
         Json::with_max_depth(DEFAULT_MAX_DEPTH)
     }
 
-    /// Like [`Json::new`], with an explicit nesting limit.
-    /// The shared default handle: construction is DETERMINISTIC (the
-    /// DSL's checks ran at expansion, the bridge proof holds for this
-    /// build), so the default-depth handle is built once and lent.
-    pub fn shared() -> &'static Json {
-        static SHARED: std::sync::OnceLock<Json> = std::sync::OnceLock::new();
-        SHARED.get_or_init(|| {
-            Json::with_max_depth(DEFAULT_MAX_DEPTH).expect(
-                "construction is deterministic: \
-                         validated at expansion, bridge proved",
-            )
-        })
-    }
-
-    pub fn with_max_depth(max_depth: u32) -> Result<Json, Error> {
-        let grammar = grammar();
-        grammar
-            .validate(&json_grammar::START)
-            .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
-        // The closure proof (C1): the DSL's declared mapping vs the
-        // runtime lexer's rules and the grammar's vocabulary —
-        // bijection both directions, spellings derived from the
-        // rules. A drifted mapping dies HERE.
-        let bridge = parso_core::compat::Bridge::new(
-            &grammar,
-            jsontoken::lexer().regexes(),
-            &json_grammar::TERMINALS,
-            &json_grammar::TERMINAL_KINDS,
-        )
-        .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
-        let lr = parso_core::lr::Lr::try_compile(&grammar, &json_grammar::START);
-        Ok(Json {
-            grammar,
-            lr,
-            bridge,
-            max_depth,
-        })
-    }
-
-    /// The PROVED scanner↔parser bridge — kind→terminal lookup and
-    /// the rule-derived print spellings, for consumers and tests.
-    pub fn bridge(&self) -> &parso_core::compat::Bridge<&'static str> {
-        &self.bridge
-    }
-
-    /// Lexes and parses a whole document to the named-AST form (the
-    /// deserialization-free half of [`Json::parse`]).
-    pub fn parse_ast<'a>(
-        &self,
-        input: &'a str,
-    ) -> Result<
-        Ast<JsonTok<'a>, json_grammar::Node, json_grammar::Prod>,
-        Error,
-    > {
-        // The emitted scanner (the runtime tables' equal, pinned by
-        // the differential; the handle carries no engine of its own).
-        let spans: Vec<Spanned> = scan(input).map_err(Error::from_lex)?;
-        let tokens: Vec<Tok<char, JsonTok<'_>>> = self.map_tokens(input, &spans)?;
-        let mut asts = match &self.lr {
-            Some(lr) => match lr.parse(&convert, &tokens) {
-                Ok(ast) => vec![ast],
-                Err(pe) => return Err(lr_error(input, &spans, &pe)),
-            },
-            None => self.grammar.parse(&json_grammar::START, convert, &tokens),
-        };
-        if asts.len() != 1 {
-            return Err(Error::custom("syntax error: not a single JSON value"));
-        }
-        Ok(asts.pop().expect("len == 1"))
+    /// A handle with an explicit nesting limit.
+    pub const fn with_max_depth(max_depth: u32) -> Json {
+        Json { max_depth }
     }
 
     /// Deserializes any serde type from JSON, parso underneath —
@@ -398,94 +282,6 @@ impl Json {
         let mut out = String::new();
         value.serialize(serde_ser::Ser { out: &mut out })?;
         Ok(out)
-    }
-
-    /// The lexer this handle was built from (already checked,
-    /// cached — the macro's own `OnceLock`).
-    pub fn lexer(&self) -> &'static Lexer<char> {
-        lexer()
-    }
-}
-
-impl Json {
-    /// Spans → grammar tokens, through the PROVED bridge. The
-    /// dispatch is on the EMITTED KIND ENUM — one variant per token,
-    /// total by macro construction — so a token added to the lexer
-    /// is a COMPILE ERROR here until this facade grows its arm
-    /// (never a string match on payload names, never a catch-all:
-    /// the retired `_ => Tok::Exact('n')` arm would have parsed a
-    /// lexer-grown kind as null). The exact arms take their char
-    /// from the BRIDGE's proved kind→terminal data — the grammar's
-    /// vocabulary (`'t'` for the `true` token) is never spelled in
-    /// code. Published for benchmarks and direct use.
-    pub fn map_tokens<'a>(
-        &self,
-        input: &'a str,
-        spans: &[Spanned],
-    ) -> Result<Vec<Tok<char, JsonTok<'a>>>, Error> {
-        use jsontoken::JsonToken as K;
-        use parso_core::compat::Term;
-        let mut out = Vec::with_capacity(spans.len());
-        for s in spans {
-            let text = &input[s.start..s.start + s.len];
-            // the kind is inside the proved mapping (the bridge's
-            // own totality)
-            let term = self.bridge.term_of(s.kind).ok_or_else(|| {
-                Error::custom(format!(
-                    "token kind {} is outside the proved bridge",
-                    s.kind
-                ))
-            })?;
-            let t = match jsontoken::kind_of(s.kind) {
-                K::Str => Tok::Payload(JsonTok::Str(text)),
-                K::Num => Tok::Payload(JsonTok::Num(text)),
-                K::LBrace
-                | K::RBrace
-                | K::LBracket
-                | K::RBracket
-                | K::Comma
-                | K::Colon
-                | K::True
-                | K::False
-                | K::Null => match term {
-                    Term::Exact(c) => Tok::Exact(*c),
-                    Term::Payload(_) => {
-                        return Err(Error::custom(format!(
-                            "kind {} is declared exact in the \
-                             bridge but carries a payload — the \
-                             declarations drifted from the facade",
-                            s.kind
-                        )));
-                    }
-                },
-            };
-            out.push(t);
-        }
-        Ok(out)
-    }
-}
-
-/// A typed facade over [`Json`]: build once for your type, parse many.
-/// `JsonParser::<Point>::new()?.parse(text)`
-pub struct JsonParser<T> {
-    inner: Json,
-    _marker: std::marker::PhantomData<fn() -> T>,
-}
-
-impl<T: serde::de::DeserializeOwned> JsonParser<T> {
-    pub fn new() -> Result<Self, Error> {
-        Ok(JsonParser {
-            inner: Json::new()?,
-            _marker: std::marker::PhantomData,
-        })
-    }
-
-    pub fn parse(&self, input: &str) -> Result<T, Error> {
-        self.inner.parse(input)
-    }
-
-    pub fn to_json_string<S: ?Sized + Serialize>(&self, value: &S) -> Result<String, Error> {
-        self.inner.to_string(value)
     }
 }
 

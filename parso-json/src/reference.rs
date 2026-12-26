@@ -3,18 +3,19 @@
 //! bridge — pinned byte-equal to the streaming path.
 
 use super::*;
+use parso_core::cfg::{Ast, Tok};
 
 fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
     // The exact-terminal spellings come from the PROVED bridge —
     // derived from the lexer's own rules at handle construction,
     // never a hand `'t' => "true"` table (the section law's
     // weakest link, closed).
-    let json = crate::Json::new()?;
+    let json = crate::JsonGrammar::new()?;
     let mut out = String::new();
     for token in tokens {
         match token {
             Tok::Exact(c) => out.push_str(
-                json.bridge
+                json.bridge()
                     .exact_spelling(c)
                     .expect("the bridge proved print spellings"),
             ),

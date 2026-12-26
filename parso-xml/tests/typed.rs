@@ -134,7 +134,7 @@ fn read_streaming(xml: &Xml, doc: &str) -> Result<Library, Error> {
 
 #[test]
 fn both_sources_read_the_same_library() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = doc(50);
     let a = read_resident(&xml, &doc).expect("resident reads");
     let b = read_streaming(&xml, &doc).expect("streaming reads");
@@ -148,7 +148,7 @@ fn both_sources_read_the_same_library() {
 
 #[test]
 fn typed_reads_agree_with_the_dom() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = doc(10);
     let lib = read_resident(&xml, &doc).expect("reads");
     let dom = xml.dom(&doc).expect("dom builds");
@@ -190,7 +190,7 @@ fn typed_reads_agree_with_the_dom() {
 
 #[test]
 fn path_errors_carry_offsets_and_paths() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
 
     // A bad attribute: anchored at the element, path through the index.
     let bad = "<library><book id=\"x\"><title>t</title></book></library>";
@@ -241,7 +241,7 @@ struct DerivedLibrary {
 
 #[test]
 fn derive_matches_the_hand_written_reader() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = doc(50);
     let hand = read_resident(&xml, &doc).expect("hand reads");
     let derived_resident = {
@@ -267,7 +267,7 @@ fn derive_matches_the_hand_written_reader() {
 
 #[test]
 fn derive_path_errors_match_hand_errors() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let bad = "<library><book id=\"x\"><title>t</title></book></library>";
     let mut cur = Typed::new(xml.events(bad));
     let err = cur
@@ -286,7 +286,7 @@ use parso_xml::Any;
 
 #[test]
 fn any_capture_matches_the_dom_and_keeps_offsets() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = "<p>hello <b>bold <i>deep</i></b> world \
                <![CDATA[raw]]><!-- note --><b>tail</b></p>";
     let mut cur = Typed::new(xml.events(doc));
@@ -324,7 +324,7 @@ fn any_capture_matches_the_dom_and_keeps_offsets() {
 
 #[test]
 fn any_reads_through_the_streaming_driver() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = "<p>a <b>b</b> c</p>";
     let mut cur = Typed::new(
         xml.events_reader(Cursor::new(doc.as_bytes())).with_window(4),
@@ -346,7 +346,7 @@ fn any_captures_a_self_closing_child() {
         f: Any,
         b: u64,
     }
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = "<r><f>t<x/><y><z/></y></f><b>1</b></r>";
     let h = Typed::new(xml.events(doc)).element::<Holder>("r").unwrap();
     assert_eq!(h.b, 1);
@@ -372,7 +372,7 @@ struct Indented {
 
 #[test]
 fn indentation_is_dropped_and_positions_point_past_it() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = "<r>\n  <name> kept </name>\n  <items>a</items>\n  <items>b</items>\n</r>\n";
     let read = Typed::new(xml.events(doc)).element::<Indented>("r").unwrap();
     let want = Indented { name: " kept ".to_string(), items: vec!["a".to_string(), "b".to_string()] };
@@ -409,7 +409,7 @@ fn indentation_is_dropped_and_positions_point_past_it() {
 /// `Any` is the exact capture: blank text is content in mixed content, as in the DOM.
 #[test]
 fn any_keeps_blank_text() {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = "<p><b>x</b> <i>y</i></p>";
     let captured = Typed::new(xml.events(doc)).element::<Any>("p").unwrap();
     let Any::Element { children, .. } = &captured else { panic!("{captured:?}") };
@@ -445,7 +445,7 @@ fn skip_passes_over_an_element() {
         b: Skipped,
         c: String,
     }
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let doc = "<r>\n <a>x<a/><a><!-- c -->y &amp; z</a><![CDATA[</a>]]></a>\n <b/>\n <c>kept</c>\n</r>";
     let want = Doc { a: Skipped, b: Skipped, c: "kept".to_string() };
     assert_eq!(Typed::new(xml.events(doc)).element::<Doc>("r").unwrap(), want);
@@ -491,7 +491,7 @@ enum Mark {
 }
 
 fn shelf(doc: &str) -> Result<Shelf, parso_xml::Error> {
-    Typed::new(Xml::new().unwrap().events(doc)).element::<Shelf>("shelf")
+    Typed::new(Xml::new().events(doc)).element::<Shelf>("shelf")
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn children_are_read_by_name() {
         marks: vec![Mark::Star(3), Mark::DogEar(String::new()), Mark::Flagged(entry(9, None, "f")), Mark::Empty, Mark::Empty],
     };
     assert_eq!(shelf(doc).unwrap(), want);
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     for window in [1, 7, 64, 4096] {
         let streamed = Typed::new(xml.events_reader(doc.as_bytes()).with_window(window)).element::<Shelf>("shelf");
         assert_eq!(streamed.unwrap(), want, "window {window}");
@@ -560,7 +560,7 @@ fn what_a_reader_by_name_refuses() {
             Err(e) => assert!(e.to_string().contains(needle), "{why}: {e}"),
         }
         // The streaming driver refuses what the resident one does.
-        let streamed = Typed::new(Xml::new().unwrap().events_reader(doc.as_bytes()).with_window(5)).element::<Shelf>("shelf");
+        let streamed = Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(5)).element::<Shelf>("shelf");
         assert!(streamed.is_err(), "{why}");
     }
     // A child no field names is passed over wherever it stands, in an element read for
@@ -625,7 +625,7 @@ fn generated_shelves_read_as_what_was_written() {
         Mark(Mark),
         Nothing,
     }
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let mut r = Rng(0x5eed);
     let (mut optional, mut unasked, mut total) = (0, 0, 0);
     for case in 0..3_000 {
@@ -746,7 +746,7 @@ fn as_strict(lax: LaxShelf) -> StrictShelf {
 }
 
 fn both(doc: &str) -> (Result<StrictShelf, Error>, Result<LaxShelf, Error>) {
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     (Typed::new(xml.events(doc)).element("shelf"), Typed::new(xml.events(doc)).element("shelf"))
 }
 
@@ -787,7 +787,7 @@ fn a_strict_reader_names_what_it_wasnt_asked_for() {
             Ok(read) => panic!("{why}: read {read:?}"),
             Err(e) => assert!(e.to_string().contains(needle), "{why}: {e}"),
         }
-        let streamed = Typed::new(Xml::new().unwrap().events_reader(doc.as_bytes()).with_window(5)).element::<StrictShelf>("shelf");
+        let streamed = Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(5)).element::<StrictShelf>("shelf");
         assert!(streamed.unwrap_err().to_string().contains(needle), "{why}, streamed");
     }
     // Strictness is the struct's own: `Entry` isn't strict, so what it passes over
@@ -808,7 +808,7 @@ fn strict_is_lax_where_nothing_is_unasked() {
             ((self.0 >> 33) as usize) % n
         }
     }
-    let xml = Xml::new().unwrap();
+    let xml = Xml::new();
     let mut r = Rng(0x5eed_517c);
     let (mut clean, mut refused) = (0, 0);
     for case in 0..4_000 {

@@ -17,7 +17,7 @@ use crate::Error;
 /// The crate alias (one error type).
 use crate::Result;
 use serde::de::{
-    self, DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer,
+    DeserializeSeed, Deserializer, EnumAccess, IntoDeserializer,
     MapAccess, SeqAccess, VariantAccess, Visitor,
 };
 
