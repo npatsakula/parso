@@ -71,12 +71,20 @@ impl Count {
 
     /// The count a matched header holds. Wider than any field, so
     /// `times` and `plus` can't overflow it.
+    #[inline]
     pub fn read(&self, header: &[u8]) -> u64 {
         let written = match self.from {
             CountFrom::Tag(mask) => u64::from(header[0] & mask),
-            CountFrom::Field(width) => header[header.len() - usize::from(width)..]
-                .iter()
-                .fold(0u64, |n, &b| n << 8 | u64::from(b)),
+            CountFrom::Field(width) => {
+                let field = &header[header.len() - usize::from(width)..];
+                // The widths formats have, each one load; any other by the byte.
+                match *field {
+                    [a] => u64::from(a),
+                    [a, b] => u64::from(u16::from_be_bytes([a, b])),
+                    [a, b, c, d] => u64::from(u32::from_be_bytes([a, b, c, d])),
+                    _ => field.iter().fold(0u64, |n, &b| n << 8 | u64::from(b)),
+                }
+            }
         };
         written * u64::from(self.times) + u64::from(self.plus)
     }
@@ -322,8 +330,9 @@ impl CountedLexer {
             if !rest.equivalent_over(&every, u8::fresh_not_in(&used).as_ref()) {
                 return None;
             }
+            let form = &self.forms[form];
             table[usize::from(b)] =
-                FirstByte { form: u16::try_from(form + 1).ok()?, header: 1 + more as u8 };
+                FirstByte { kind: u8::try_from(form.kind).ok()?, header: 1 + more as u8, then: form.then };
         }
         Some(table)
     }
@@ -354,17 +363,19 @@ pub struct CountedEngine {
     end: usize,
 }
 
-/// What a first byte settles: the form it starts, counted from one,
-/// zero being none, and the length of that form's header.
+/// What a first byte settles, in one row so that a token is one
+/// lookup: the kind of the form it starts, the length of that form's
+/// header, zero for a byte that starts none, and what follows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirstByte {
-    pub form: u16,
+    pub kind: u8,
     pub header: u8,
+    pub then: Then,
 }
 
 impl FirstByte {
     /// A byte no token starts with.
-    pub const NONE: FirstByte = FirstByte { form: 0, header: 0 };
+    pub const NONE: FirstByte = FirstByte { kind: 0, header: 0, then: Then::Plain };
 }
 
 /// [`CountedLexer::first_bytes`]: a row a byte.
@@ -374,41 +385,37 @@ pub type FirstBytes = [FirstByte; 256];
 #[inline(always)]
 fn header_by_first(
     first: &FirstBytes,
-    forms: &[(usize, Then)],
     input: &[u8],
     at: usize,
 ) -> Result<(usize, Then, usize), LexError> {
     let row = first[usize::from(input[at])];
     let len = usize::from(row.header);
-    if row.form == 0 || input.len() - at < len {
+    if len == 0 || input.len() - at < len {
         return Err(cut_or_unknown(first, input, at));
     }
-    let (kind, then) = forms[usize::from(row.form) - 1];
-    Ok((kind, then, len))
+    Ok((usize::from(row.kind), row.then, len))
 }
 
 /// A byte that starts nothing, or a header the input ends inside.
 #[cold]
 fn cut_or_unknown(first: &FirstBytes, input: &[u8], at: usize) -> LexError {
-    if first[usize::from(input[at])].form != 0 {
+    if first[usize::from(input[at])].header != 0 {
         return LexError { offset: at, expected: Expected::Bytes(ByteSet::full()), found: None };
     }
     let mut starts = ByteSet::empty();
     for b in 0..=255u8 {
-        if first[usize::from(b)].form != 0 {
+        if first[usize::from(b)].header != 0 {
             starts = starts.union(ByteSet::single(b));
         }
     }
     LexError { offset: at, expected: Expected::Bytes(starts), found: Some(input[at]) }
 }
 
-/// A counted lexer whose headers a first byte settles, as two tables:
+/// A counted lexer whose headers a first byte settles, as one table:
 /// what `lexer!` emits for one, with nothing built at run time.
 #[derive(Clone, Copy, Debug)]
 pub struct Tabled {
     pub first: &'static FirstBytes,
-    /// Kind and what follows, by form.
-    pub forms: &'static [(usize, Then)],
     /// The kind of the end token.
     pub end: usize,
 }
@@ -432,7 +439,7 @@ impl Headers for Tabled {
 
     #[inline(always)]
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
-        header_by_first(self.first, self.forms, input, at)
+        header_by_first(self.first, input, at)
     }
 }
 
@@ -494,7 +501,7 @@ impl Headers for CountedEngine {
     #[inline]
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
         if let Some(first) = &self.first {
-            return header_by_first(first, &self.forms, input, at);
+            return header_by_first(first, input, at);
         }
         let (form, len) = self.headers.next_span_at(input, at)?.expect("not at the end");
         let (kind, then) = self.forms[form];
@@ -508,6 +515,12 @@ pub struct Cursor<'a, H> {
     headers: &'a H,
     input: &'a [u8],
     pos: usize,
+    /// The innermost open container: the items it is still owed and
+    /// where it opened. Outside every container, more items than any
+    /// input has, so one test serves both.
+    owed: u64,
+    opened: usize,
+    /// The same of each container around it, outermost first.
     frames: Vec<(u64, usize)>,
     /// Containers that have filled and whose end is yet to be handed out.
     ends: usize,
@@ -520,22 +533,37 @@ pub struct Cursor<'a, H> {
 
 impl<'a, H: Headers> Cursor<'a, H> {
     pub fn new(headers: &'a H, input: &'a [u8], max_depth: usize) -> Self {
-        Cursor { headers, input, pos: 0, frames: Vec::new(), ends: 0, header: 0, count: 0, max_depth, failed: false }
+        Cursor {
+            headers,
+            input,
+            pos: 0,
+            owed: u64::MAX,
+            opened: 0,
+            frames: Vec::new(),
+            ends: 0,
+            header: 0,
+            count: 0,
+            max_depth,
+            failed: false,
+        }
     }
 
     /// Where the next token starts.
+    #[inline]
     pub fn pos(&self) -> usize {
         self.pos
     }
 
     /// The length of the last token's header: what stands before the
     /// bytes it counted. Zero for an end.
+    #[inline]
     pub fn header(&self) -> usize {
         self.header
     }
 
     /// The count the last token's header held, the bytes after it or
     /// the items it opened. Zero for a token that counts nothing.
+    #[inline]
     pub fn counted(&self) -> u64 {
         self.count
     }
@@ -548,6 +576,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     /// The next token, an end among them, or `None` after the last.
     /// Input that stops inside a container is an error at the
     /// innermost one open.
+    #[inline]
     pub fn next_token(&mut self) -> Result<Option<Spanned>, CountedError> {
         if self.ends > 0 {
             self.ends -= 1;
@@ -556,10 +585,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
         }
         let start = self.pos;
         if start == self.input.len() {
-            return match self.frames.last() {
-                Some(&(missing, offset)) => Err(CountedError::TruncatedItems { offset, missing }),
-                None => Ok(None),
-            };
+            return self.at_the_end();
         }
         let (kind, then, header) =
             self.headers.header(self.input, start).map_err(CountedError::Stuck)?;
@@ -589,7 +615,8 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 } else if self.frames.len() == self.max_depth {
                     return Err(CountedError::TooDeep { offset: start });
                 } else {
-                    self.frames.push((n, start));
+                    self.frames.push((self.owed, self.opened));
+                    (self.owed, self.opened) = (n, start);
                 }
             }
         }
@@ -597,16 +624,22 @@ impl<'a, H: Headers> Cursor<'a, H> {
         Ok(Some(Spanned { kind, start, len }))
     }
 
+    #[cold]
+    fn at_the_end(&self) -> Result<Option<Spanned>, CountedError> {
+        if self.frames.is_empty() {
+            return Ok(None);
+        }
+        Err(CountedError::TruncatedItems { offset: self.opened, missing: self.owed })
+    }
+
     /// One item is complete; so is every container it was the last of.
     #[inline]
     fn item_done(&mut self) {
-        while let Some((owed, _)) = self.frames.last_mut() {
-            *owed -= 1;
-            if *owed > 0 {
-                break;
-            }
-            self.frames.pop();
+        self.owed -= 1;
+        while self.owed == 0 {
             self.ends += 1;
+            (self.owed, self.opened) = self.frames.pop().expect("a container that filled was open");
+            self.owed -= 1;
         }
     }
 }

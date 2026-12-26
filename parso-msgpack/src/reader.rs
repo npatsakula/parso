@@ -9,17 +9,47 @@ use crate::Error;
 use parso_core::counted::Cursor;
 use parso_core::source::{Kinds, TK_END};
 
-/// One token and where it is.
+/// One token and where it is. Sixteen bytes: every place fits `u32`,
+/// the lexer refusing input past four gigabytes, and so does a count,
+/// the lexer refusing one the input can't hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
+    start: u32,
+    len: u32,
+    count: u32,
+    header: u8,
     /// The token's kind, one of the lexer's.
     pub kind: u8,
-    pub start: usize,
-    pub len: usize,
+}
+
+impl Token {
+    fn none(at: usize) -> Token {
+        Token { start: at as u32, len: 0, count: 0, header: 0, kind: TK_END }
+    }
+
+    /// Where the token starts.
+    #[inline]
+    pub fn start(self) -> usize {
+        self.start as usize
+    }
+
+    /// How many bytes it is, the tag and all.
+    #[inline]
+    pub fn len(self) -> usize {
+        self.len as usize
+    }
+
     /// The length of the tag and any count: what stands before the bytes.
-    pub header: usize,
+    #[inline]
+    pub fn header(self) -> usize {
+        usize::from(self.header)
+    }
+
     /// The count the header held: bytes after it, or items.
-    pub count: u64,
+    #[inline]
+    pub fn count(self) -> usize {
+        self.count as usize
+    }
 }
 
 /// How a struct's fields stand in the input: by name or by place.
@@ -38,20 +68,60 @@ pub enum Record {
 pub struct Reader<'i> {
     input: &'i [u8],
     cursor: Cursor<'i, Scanner>,
-    peeked: Option<Token>,
-    /// The lexer's error, kept for a caller that only saw a kind.
+    /// The next token, lexed ahead. Its kind is [`TK_END`] past the
+    /// last one and where the lexer failed.
+    ahead: Token,
+    /// The lexer's error, for whoever asks for the token it has not got.
     failed: Option<Error>,
     skip_stack: Vec<u16>,
 }
 
 impl<'i> Reader<'i> {
     pub fn new(input: &'i [u8]) -> Reader<'i> {
-        Reader { input, cursor: token::cursor(input), peeked: None, failed: None, skip_stack: Vec::new() }
+        let ahead = Token::none(0);
+        let mut reader =
+            Reader { input, cursor: token::cursor(input), ahead, failed: None, skip_stack: Vec::new() };
+        reader.bump();
+        reader
+    }
+
+    /// Lexes the token after the one ahead. One call a token: what
+    /// takes a token is inlined into its caller down to this.
+    #[inline(never)]
+    fn bump(&mut self) {
+        match self.cursor.next_token() {
+            Ok(Some(span)) => {
+                self.ahead = Token {
+                    start: span.start as u32,
+                    len: span.len as u32,
+                    count: self.cursor.counted() as u32,
+                    header: self.cursor.header() as u8,
+                    kind: span.kind as u8,
+                };
+            }
+            ended => self.ended(ended.err()),
+        }
+    }
+
+    #[cold]
+    fn ended(&mut self, failed: Option<parso_core::counted::CountedError>) {
+        self.ahead = Token::none(self.cursor.pos());
+        self.failed = failed.map(Error::from_lex);
+    }
+
+    /// Why there is no token ahead.
+    #[cold]
+    fn no_token(&self) -> Error {
+        match &self.failed {
+            Some(lexing) => lexing.clone(),
+            None => Error::at(self.input.len(), "expected a value, found end of input"),
+        }
     }
 
     /// Where the next token starts.
+    #[inline]
     pub fn pos(&self) -> usize {
-        self.peeked.map_or(self.cursor.pos(), |t| t.start)
+        self.ahead.start()
     }
 
     /// An error at the next token.
@@ -60,31 +130,24 @@ impl<'i> Reader<'i> {
     }
 
     /// The next token without taking it, or `None` at the end of input.
+    #[inline]
     pub fn peek(&mut self) -> Result<Option<Token>, Error> {
-        if self.peeked.is_none() {
-            let Some(span) = self.cursor.next_token().map_err(Error::from_lex)? else {
-                return Ok(None);
-            };
-            self.peeked = Some(Token {
-                kind: span.kind as u8,
-                start: span.start,
-                len: span.len,
-                header: self.cursor.header(),
-                count: self.cursor.counted(),
-            });
+        match (self.ahead.kind, &self.failed) {
+            (TK_END, Some(lexing)) => Err(lexing.clone()),
+            (TK_END, None) => Ok(None),
+            _ => Ok(Some(self.ahead)),
         }
-        Ok(self.peeked)
     }
 
     /// Takes the next token of a value. The end of input is an error.
+    #[inline(always)]
     pub fn next(&mut self) -> Result<Token, Error> {
-        match self.peek()? {
-            Some(token) => {
-                self.peeked = None;
-                Ok(token)
-            }
-            None => Err(Error::at(self.input.len(), "expected a value, found end of input")),
+        let token = self.ahead;
+        if token.kind == TK_END {
+            return Err(self.no_token());
         }
+        self.bump();
+        Ok(token)
     }
 
     /// Whether anything is left. For [`crate::read`], which wants one
@@ -95,6 +158,7 @@ impl<'i> Reader<'i> {
 
     /// The production of `value` the next token begins, taken; `what`
     /// is said of a token that begins none, the end of a container.
+    #[inline(always)]
     pub fn next_value(&mut self, what: &str) -> Result<(Prod, Token), Error> {
         let token = self.next()?;
         match g::choose_value(token.kind) {
@@ -105,38 +169,47 @@ impl<'i> Reader<'i> {
 
     /// The production the next token begins, not taken: `None` at the
     /// end of a container or of the input.
+    #[inline]
     pub fn peek_value(&mut self) -> Result<Option<Prod>, Error> {
-        Ok(self.peek()?.and_then(|token| g::choose_value(token.kind)))
+        match g::choose_value(self.ahead.kind) {
+            None if self.failed.is_some() => Err(self.no_token()),
+            prod => Ok(prod),
+        }
     }
 
     /// `expected <what>, found <the token>`, at the token.
+    #[cold]
     pub fn unexpected(&self, token: Token, what: &str) -> Error {
         let found = match g::choose_value(token.kind) {
             None => "the end of a container".to_string(),
             Some(prod) => describe(prod).to_string(),
         };
-        Error::at(token.start, format!("expected {what}, found {found}"))
+        Error::at(token.start(), format!("expected {what}, found {found}"))
     }
 
     /// A token's bytes after its header, the tag and any count: a
     /// string's text, an extension's type and data. Nothing for a token
     /// of fixed width, whose header is all of it; see [`Reader::after_tag`].
+    #[inline]
     pub fn body(&self, token: Token) -> &'i [u8] {
-        &self.input[token.start + token.header..token.start + token.len]
+        &self.input[token.start() + token.header()..token.start() + token.len()]
     }
 
     /// A token's bytes after its tag, the first: a number's big-endian
     /// bytes, a fixed extension's type and data.
+    #[inline]
     pub fn after_tag(&self, token: Token) -> &'i [u8] {
         &self.bytes(token)[1..]
     }
 
     /// A token's whole bytes, tag included.
+    #[inline]
     pub fn bytes(&self, token: Token) -> &'i [u8] {
-        &self.input[token.start..token.start + token.len]
+        &self.input[token.start()..token.start() + token.len()]
     }
 
     /// Reads one value of `T`.
+    #[inline]
     pub fn value<T: crate::ReadMsgpack<'i>>(&mut self) -> Result<T, Error> {
         T::read(self)
     }
@@ -144,7 +217,7 @@ impl<'i> Reader<'i> {
     /// Takes an array's opening and gives the number of its values.
     pub fn begin_array(&mut self) -> Result<usize, Error> {
         match self.next_value("an array")? {
-            (Prod::array, token) => Ok(token.count as usize),
+            (Prod::array, token) => Ok(token.count()),
             (_, token) => Err(self.unexpected(token, "an array")),
         }
     }
@@ -152,8 +225,18 @@ impl<'i> Reader<'i> {
     /// Takes a map's opening and gives the number of its pairs.
     pub fn begin_map(&mut self) -> Result<usize, Error> {
         match self.next_value("a map")? {
-            (Prod::map, token) => Ok(token.count as usize / 2),
+            (Prod::map, token) => Ok(token.count() / 2),
             (_, token) => Err(self.unexpected(token, "a map")),
+        }
+    }
+
+    /// Takes a string and gives its bytes as they are, not held to
+    /// UTF-8: a key, to be matched against names that are.
+    #[inline]
+    pub fn key(&mut self) -> Result<&'i [u8], Error> {
+        match self.next_value("a string")? {
+            (Prod::str, token) => Ok(self.body(token)),
+            (_, token) => Err(self.unexpected(token, "a string")),
         }
     }
 
@@ -183,18 +266,20 @@ impl<'i> Reader<'i> {
     }
 
     /// Whether the container being read has no more values.
+    #[inline]
     pub fn at_end(&mut self) -> Result<bool, Error> {
-        Ok(matches!(self.peek()?, Some(token) if token.kind == token::K_End))
+        Ok(self.ahead.kind == token::K_End)
     }
 
     /// Takes the end of the container being read. A value still there
     /// is an error: the container is longer than what read it expects.
+    #[inline]
     pub fn end(&mut self, what: &str) -> Result<(), Error> {
         let token = self.next()?;
         if token.kind == token::K_End {
             return Ok(());
         }
-        Err(Error::at(token.start, format!("{what} has more in it than was expected")))
+        Err(Error::at(token.start(), format!("{what} has more in it than was expected")))
     }
 
     /// How many values to make room for when a container says `count`:
@@ -209,13 +294,10 @@ impl<'i> Reader<'i> {
         let mut stack = std::mem::take(&mut self.skip_stack);
         let skipped = g::skip_value(self, &mut stack);
         self.skip_stack = stack;
-        match (skipped, self.failed.take()) {
-            (Ok(()), None) => Ok(()),
-            (_, Some(lexing)) => Err(lexing),
-            (Err(_), None) => match self.peek()? {
-                Some(token) => Err(self.unexpected(token, "a value")),
-                None => Err(Error::at(self.input.len(), "expected a value, found end of input")),
-            },
+        match skipped {
+            Ok(()) => Ok(()),
+            Err(_) if self.ahead.kind == TK_END => Err(self.no_token()),
+            Err(_) => Err(self.unexpected(self.ahead, "a value")),
         }
     }
 }
@@ -237,23 +319,18 @@ fn describe(prod: Prod) -> &'static str {
     }
 }
 
-/// The kinds alone, for the grammar's recognizers. A lexing error ends
-/// them and is kept in the reader.
+/// The kinds alone, for the grammar's recognizers: the token ahead,
+/// which is [`TK_END`] where there is none.
 impl Kinds for Reader<'_> {
     #[inline]
     fn peek_kind(&mut self) -> u8 {
-        match self.peek() {
-            Ok(Some(token)) => token.kind,
-            Ok(None) => TK_END,
-            Err(e) => {
-                self.failed.get_or_insert(e);
-                TK_END
-            }
-        }
+        self.ahead.kind
     }
 
     #[inline]
     fn advance(&mut self) {
-        self.peeked = None;
+        if self.ahead.kind != TK_END {
+            self.bump();
+        }
     }
 }

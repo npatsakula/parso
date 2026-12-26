@@ -392,10 +392,10 @@ fn the_tables_say_what_a_cut_header_was_owed() {
 #[test]
 fn a_first_byte_settles_a_header_or_the_table_is_not_offered() {
     let first = msgpack().first_bytes().expect("a tag and bytes of any value, every form");
-    assert_eq!(first[0xc1].form, 0);
+    assert_eq!(first[0xc1].header, 0);
     assert_eq!(first[0xd8].header, 18, "fixext16: tag, type, sixteen");
     assert_eq!(first[0xdb].header, 5, "str32: tag and four of length");
-    assert_eq!(first.iter().filter(|row| row.form != 0).count(), 255);
+    assert_eq!(first.iter().filter(|row| row.header != 0).count(), 255);
     let plain = |kind, header| Form { kind, header, then: Then::Plain };
     // The second byte tells the two apart.
     let two = vec![plain(0, Re::string([1, 2])), plain(1, Re::string([1, 3]))];
@@ -406,7 +406,7 @@ fn a_first_byte_settles_a_header_or_the_table_is_not_offered() {
     // One length after `1`, another after `2`: settled.
     let lengths = vec![plain(0, fixed(1, 2)), plain(0, fixed(2, 5))];
     let first = CountedLexer::new(1, lengths).unwrap().first_bytes().unwrap();
-    assert_eq!((first[1].header, first[2].header, first[3].form), (3, 6, 0));
+    assert_eq!((first[1].header, first[2].header, first[3].header), (3, 6, 0));
 }
 
 #[test]
@@ -552,7 +552,7 @@ mod emitted {
         assert_eq!(msgpack::kind_of(END), Msgpack::End);
         assert_eq!(Msgpack::Map.kind_index(), msgpack::K_Map);
         assert_eq!(msgpack::S_Nil, [0xc0]);
-        // Two tables and no engine: the scanner is a `Tabled`.
+        // A table and no engine: the scanner is a `Tabled`.
         let _: &parso::counted::Tabled = msgpack::scanner();
         assert_eq!(msgpack::lexer().end_kind(), END);
     }

@@ -4,7 +4,12 @@ use parso_core::counted::CountedError;
 
 /// Why a read or a write failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error {
+pub struct Error(Box<Inner>);
+
+/// Boxed, so that a `Result` of a small value is small: every read
+/// returns one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Inner {
     offset: Option<usize>,
     what: String,
 }
@@ -14,12 +19,13 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
     pub(crate) fn custom(what: impl Into<String>) -> Error {
-        Error { offset: None, what: what.into() }
+        Error(Box::new(Inner { offset: None, what: what.into() }))
     }
 
     /// An error at a byte of the input, as [`crate::Reader::pos`] gives one.
+    #[cold]
     pub fn at(offset: usize, what: impl Into<String>) -> Error {
-        Error { offset: Some(offset), what: what.into() }
+        Error(Box::new(Inner { offset: Some(offset), what: what.into() }))
     }
 
     pub(crate) fn from_lex(e: CountedError) -> Error {
@@ -28,15 +34,15 @@ impl Error {
 
     /// The byte this error is at, when it has one.
     pub fn offset(&self) -> Option<usize> {
-        self.offset
+        self.0.offset
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.offset {
-            Some(offset) => write!(f, "syntax error at byte {offset}: {}", self.what),
-            None => f.write_str(&self.what),
+        match self.0.offset {
+            Some(offset) => write!(f, "syntax error at byte {offset}: {}", self.0.what),
+            None => f.write_str(&self.0.what),
         }
     }
 }

@@ -500,25 +500,23 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     let form_kinds: Vec<usize> = listed.iter().map(|(kind, _)| *kind).collect();
     let form_headers: Vec<TokenStream2> = listed.iter().map(|(_, form)| form.header.tokens(&re)).collect();
     let form_thens: Vec<TokenStream2> = listed.iter().map(|(_, form)| then_tokens(form.then, &counted)).collect();
-    let form_count = listed.len();
 
-    // The scanner: two tables where a first byte settles a header, the
+    // The scanner: a table where a first byte settles a header, the
     // run-time engine where it doesn't.
     let scanner = match lexer.first_bytes() {
         Some(first) => {
             let rows = first.iter().map(|row| {
-                let (form, header) = (row.form, row.header);
-                quote! { #counted::FirstByte { form: #form, header: #header } }
+                let (kind, header, then) = (row.kind, row.header, then_tokens(row.then, &counted));
+                quote! { #counted::FirstByte { kind: #kind, header: #header, then: #then } }
             });
             quote! {
                 static FIRST: #counted::FirstBytes = [#(#rows),*];
-                static FORMS: [(usize, #counted::Then); #form_count] = [#((#form_kinds, #form_thens)),*];
-                static SCANNER: Scanner = #counted::Tabled { first: &FIRST, forms: &FORMS, end: #end_kind };
+                static SCANNER: Scanner = #counted::Tabled { first: &FIRST, end: #end_kind };
 
                 /// What finds a token's header: a table by first byte.
                 pub type Scanner = #counted::Tabled;
 
-                /// The scanner, two tables.
+                /// The scanner, one table.
                 #[inline]
                 pub fn scanner() -> &'static Scanner {
                     &SCANNER
@@ -697,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn a_first_byte_that_settles_headers_is_two_tables() {
+    fn a_first_byte_that_settles_headers_is_a_table() {
         let out = expanded("pub bytes T { A = 0x01 any{2}; B = [0x02 0x03] bytes(tag & 0x03); }");
         assert!(out.contains("static FIRST"), "{out}");
         assert!(!out.contains("LazyLock < Scanner >"), "{out}");

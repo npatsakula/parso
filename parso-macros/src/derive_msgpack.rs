@@ -125,7 +125,9 @@ fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: 
     let slots: Vec<Ident> = (0..fields.len()).map(|i| format_ident!("__f{i}")).collect();
     let tys = fields.iter().map(|f| &f.ty);
     let by_name = fields.iter().zip(&slots).map(|(f, slot)| {
-        let names = std::iter::once(&f.name).chain(&f.aliases);
+        let names = std::iter::once(&f.name)
+            .chain(&f.aliases)
+            .map(|name| proc_macro2::Literal::byte_string(name.as_bytes()));
         let twice = format!("`{shown}` has its field `{}` twice", f.name);
         quote! {
             #(#names)|* => {
@@ -140,7 +142,10 @@ fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: 
         let message = format!("`{shown}` has no field `{{}}`");
         quote! {
             __other => return ::core::result::Result::Err(
-                ::parso_msgpack::Error::at(__key_at, ::std::format!(#message, __other)),
+                ::parso_msgpack::Error::at(
+                    __key_at,
+                    ::std::format!(#message, ::std::string::String::from_utf8_lossy(__other)),
+                ),
             ),
         }
     } else {
@@ -188,7 +193,7 @@ fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: 
             ::parso_msgpack::Record::Map => {
                 while !cur.at_end()? {
                     let __key_at = cur.pos();
-                    match cur.value::<&str>()? {
+                    match cur.key()? {
                         #(#by_name)*
                         #unknown
                     }

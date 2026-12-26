@@ -2,7 +2,7 @@
 
 use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
-use crate::read::{float, integer};
+use crate::read::{float, integer, Int};
 use crate::{Error, ReadMsgpack, Reader, WriteMsgpack};
 
 /// Any MessagePack value. Strings, bytes and extension data borrow
@@ -34,9 +34,9 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
         }
         let (prod, token) = cur.next_value("a value")?;
         if let Some(n) = integer(cur, &prod, token) {
-            return Ok(match i64::try_from(n) {
-                Ok(n) => Value::Int(n),
-                Err(_) => Value::UInt(n as u64),
+            return Ok(match n {
+                Int::Negative(n) => Value::Int(n),
+                Int::Unsigned(n) => i64::try_from(n).map_or(Value::UInt(n), Value::Int),
             });
         }
         let body = cur.body(token);
@@ -52,7 +52,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
                 Value::Ext(body[0] as i8, &body[1..])
             }
             Prod::array => {
-                let mut items = Vec::with_capacity(cur.room_for(token.count as usize));
+                let mut items = Vec::with_capacity(cur.room_for(token.count()));
                 while !cur.at_end()? {
                     items.push(Value::read(cur)?);
                 }
@@ -60,7 +60,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
                 Value::Array(items)
             }
             Prod::map => {
-                let mut pairs = Vec::with_capacity(cur.room_for(token.count as usize / 2));
+                let mut pairs = Vec::with_capacity(cur.room_for(token.count() / 2));
                 while !cur.at_end()? {
                     let key = Value::read(cur)?;
                     pairs.push((key, Value::read(cur)?));
