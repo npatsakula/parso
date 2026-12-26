@@ -571,7 +571,7 @@ fn reads(record: &Record, rt: &TokenStream2, reading: Reading) -> TokenStream2 {
                 };
                 let text = match saying {
                     true => quote! { #r::text(__bytes, __from, #name)? },
-                    false => quote! { #r::try_text(__bytes)? },
+                    false => quote! { ::core::str::from_utf8(__bytes).ok()? },
                 };
                 let made = match &field.kind {
                     Kind::Bytes => quote! { __bytes },

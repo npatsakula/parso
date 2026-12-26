@@ -112,272 +112,278 @@ impl Print for String {
     }
 }
 
-/// A space in a record's pattern: one or more of these.
-pub const SPACE: ByteSet = ByteSet::single(b' ').union(ByteSet::single(b'\t'));
+/// What derived `Scan` and `Print` call, the crate's API only where
+/// re-exported below.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::{csv, ByteSet, Error, Print, Scan};
+    use crate::Found;
 
-const DIGITS: ByteSet = ByteSet::range(b'0', b'9');
+    /// A space in a record's pattern: one or more of these.
+    pub const SPACE: ByteSet = ByteSet::single(b' ').union(ByteSet::single(b'\t'));
 
-/// Whether what follows a field can't be taken for more of it: no byte
-/// the field could go on with is one the next thing begins with.
-pub const fn apart(continues: ByteSet, next: ByteSet) -> bool {
-    !continues.intersects(next)
-}
+    /// Whether what follows a field can't be taken for more of it: no byte
+    /// the field could go on with is one the next thing begins with.
+    pub const fn apart(continues: ByteSet, next: ByteSet) -> bool {
+        !continues.intersects(next)
+    }
 
-/// The byte a literal begins with, as a set, for [`apart`].
-pub const fn first_of(literal: &[u8]) -> ByteSet {
-    assert!(!literal.is_empty(), "a literal of no bytes separates nothing");
-    ByteSet::single(literal[0])
-}
+    /// The byte a literal begins with, as a set, for [`apart`].
+    pub const fn first_of(literal: &[u8]) -> ByteSet {
+        assert!(!literal.is_empty(), "a literal of no bytes separates nothing");
+        ByteSet::single(literal[0])
+    }
 
-/// The error for what stands at `at` and is not `what`.
-#[cold]
-pub fn refused(input: &[u8], at: usize, what: &str) -> Error {
-    let line = &input[at..];
-    let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
-    let found = match line {
-        [] => Found::Named("the end of the record".into()),
-        _ => {
-            let shown = String::from_utf8_lossy(&line[..line.len().min(16)]);
-            Found::Text(format!("{}{}", shown.escape_debug(), if line.len() > 16 { "…" } else { "" }))
+    /// The error for what stands at `at` and is not `what`.
+    #[cold]
+    pub fn refused(input: &[u8], at: usize, what: &str) -> Error {
+        let line = &input[at..];
+        let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
+        let found = match line {
+            [] => Found::Named("the end of the record".into()),
+            _ => {
+                let shown = String::from_utf8_lossy(&line[..line.len().min(16)]);
+                Found::Text(format!("{}{}", shown.escape_debug(), if line.len() > 16 { "…" } else { "" }))
+            }
+        };
+        Error::unexpected(at, [what.to_owned()], Some(found))
+    }
+
+    /// Reads the field `name` of a type that ends itself, and names the
+    /// field where it can't.
+    #[inline(always)]
+    pub fn field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, name: &str) -> Result<T, Error> {
+        match T::scan(input, at) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(named(e, name)),
         }
-    };
-    Error::unexpected(at, [what.to_owned()], Some(found))
-}
-
-/// Reads the field `name` of a type that ends itself, and names the
-/// field where it can't.
-#[inline(always)]
-pub fn field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, name: &str) -> Result<T, Error> {
-    match T::scan(input, at) {
-        Ok(value) => Ok(value),
-        Err(e) => Err(named(e, name)),
     }
-}
 
-/// An error with the field it is about.
-#[cold]
-pub fn named(e: Error, name: &str) -> Error {
-    e.in_field(name.to_owned())
-}
-
-/// Takes a literal, exactly.
-#[inline(always)]
-pub fn literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Result<(), Error> {
-    match try_literal(input, at, literal) {
-        Some(()) => Ok(()),
-        None => Err(refused(input, *at, &format!("`{}`", String::from_utf8_lossy(literal).escape_debug()))),
+    /// An error with the field it is about.
+    #[cold]
+    pub fn named(e: Error, name: &str) -> Error {
+        e.in_field(name.to_owned())
     }
-}
 
-/// [`literal`], where one that isn't there is nothing to say: a variant
-/// of an enum that is being tried. The `try_` of each reader here is
-/// that reader with no error built.
-#[inline(always)]
-pub fn try_literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Option<()> {
-    input[*at..].starts_with(literal).then(|| *at += literal.len())
-}
-
-/// Takes one or more spaces or tabs.
-#[inline(always)]
-pub fn space(input: &[u8], at: &mut usize) -> Result<(), Error> {
-    match try_space(input, at) {
-        Some(()) => Ok(()),
-        None => Err(refused(input, *at, "a space")),
+    /// Takes a literal, exactly.
+    #[inline(always)]
+    pub fn literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Result<(), Error> {
+        match try_literal(input, at, literal) {
+            Some(()) => Ok(()),
+            None => Err(refused(input, *at, &format!("`{}`", String::from_utf8_lossy(literal).escape_debug()))),
+        }
     }
-}
 
-/// [`space`] with no error built.
-#[inline(always)]
-pub fn try_space(input: &[u8], at: &mut usize) -> Option<()> {
-    let from = *at;
-    while input.get(*at).is_some_and(|&b| b == b' ' || b == b'\t') {
-        *at += 1;
+    /// [`literal`], where one that isn't there is nothing to say: a variant
+    /// of an enum that is being tried. The `try_` of each reader here is
+    /// that reader with no error built.
+    #[inline(always)]
+    pub fn try_literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Option<()> {
+        input[*at..].starts_with(literal).then(|| *at += literal.len())
     }
-    (*at > from).then_some(())
-}
 
-/// The bytes up to `stop` on this line, which is taken too: a field
-/// that the literal after it ends.
-#[inline(always)]
-pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result<&'i [u8], Error> {
-    match try_until(input, at, stop) {
-        Some(bytes) => Ok(bytes),
-        None => Err(refused(
-            input,
-            *at + line_len(&input[*at..]),
-            &format!("`{}`", String::from_utf8_lossy(stop).escape_debug()),
-        )),
+    /// Takes one or more spaces or tabs.
+    #[inline(always)]
+    pub fn space(input: &[u8], at: &mut usize) -> Result<(), Error> {
+        match try_space(input, at) {
+            Some(()) => Ok(()),
+            None => Err(refused(input, *at, "a space")),
+        }
     }
-}
 
-/// [`until`] with no error built.
-#[inline(always)]
-pub fn try_until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Option<&'i [u8]> {
-    let from = *at;
-    let first = stop[0];
-    let mut i = from;
-    loop {
-        let found = input[i..].iter().position(|&b| b == first || b == b'\n')?;
-        if input[i + found] != first {
+    /// [`space`] with no error built.
+    #[inline(always)]
+    pub fn try_space(input: &[u8], at: &mut usize) -> Option<()> {
+        let from = *at;
+        while input.get(*at).is_some_and(|&b| b == b' ' || b == b'\t') {
+            *at += 1;
+        }
+        (*at > from).then_some(())
+    }
+
+    /// The bytes up to `stop` on this line, which is taken too: a field
+    /// that the literal after it ends.
+    #[inline(always)]
+    pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result<&'i [u8], Error> {
+        match try_until(input, at, stop) {
+            Some(bytes) => Ok(bytes),
+            None => Err(refused(
+                input,
+                *at + line_len(&input[*at..]),
+                &format!("`{}`", String::from_utf8_lossy(stop).escape_debug()),
+            )),
+        }
+    }
+
+    /// [`until`] with no error built.
+    #[inline(always)]
+    pub fn try_until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Option<&'i [u8]> {
+        let from = *at;
+        let first = stop[0];
+        let mut i = from;
+        loop {
+            let found = input[i..].iter().position(|&b| b == first || b == b'\n')?;
+            if input[i + found] != first {
+                return None;
+            }
+            if input[i + found..].starts_with(stop) {
+                *at = i + found + stop.len();
+                return Some(&input[from..i + found]);
+            }
+            i += found + 1;
+        }
+    }
+
+    /// The bytes up to the next space or tab, at least one: a field that a
+    /// space ends. The space is not taken.
+    #[inline(always)]
+    pub fn word<'i>(input: &'i [u8], at: &mut usize, name: &str) -> Result<&'i [u8], Error> {
+        match try_word(input, at) {
+            Some(bytes) => Ok(bytes),
+            None => Err(named(refused(input, *at, "a word"), name)),
+        }
+    }
+
+    /// [`word`] with no error built.
+    #[inline(always)]
+    pub fn try_word<'i>(input: &'i [u8], at: &mut usize) -> Option<&'i [u8]> {
+        let from = *at;
+        let len = input[from..].iter().position(|&b| b == b' ' || b == b'\t' || b == b'\n').unwrap_or(input.len() - from);
+        if len == 0 {
             return None;
         }
-        if input[i + found..].starts_with(stop) {
-            *at = i + found + stop.len();
-            return Some(&input[from..i + found]);
+        *at = from + len;
+        Some(&input[from..from + len])
+    }
+
+    pub(crate) fn line_len(line: &[u8]) -> usize {
+        line.iter().position(|&b| b == b'\n').unwrap_or(line.len())
+    }
+
+    /// The bytes to the end of the record: a last field. A `\r` before the
+    /// newline is not the field's.
+    #[inline(always)]
+    pub fn rest<'i>(input: &'i [u8], at: &mut usize) -> &'i [u8] {
+        let from = *at;
+        let len = line_len(&input[from..]);
+        *at = from + len;
+        match &input[from..from + len] {
+            [line @ .., b'\r'] => line,
+            line => line,
         }
-        i += found + 1;
+    }
+
+    /// A field's bytes as text. `offset` is where they stand, for the error.
+    #[inline(always)]
+    pub fn text<'i>(bytes: &'i [u8], offset: usize, name: &str) -> Result<&'i str, Error> {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Ok(text),
+            Err(e) => Err(not_text(offset + e.valid_up_to(), name)),
+        }
+    }
+
+    #[cold]
+    fn not_text(offset: usize, name: &str) -> Error {
+        Error::syntax(offset, "text", "bytes that are not UTF-8").in_field(name.to_owned())
+    }
+
+    /// A field's bytes, handed to a parser of all of them: `with` is
+    /// `str::parse`, a `read` of another format, a grammar's `parse`. Its
+    /// error is placed at `offset`, where the field stands.
+    #[inline(always)]
+    pub fn with<'i, T, E: std::fmt::Display>(
+        bytes: &'i [u8],
+        offset: usize,
+        name: &str,
+        with: impl FnOnce(&'i str) -> Result<T, E>,
+    ) -> Result<T, Error> {
+        let text = text(bytes, offset, name)?;
+        match with(text) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(Error::custom(e).with_span(offset..offset).in_field(name.to_owned())),
+        }
+    }
+
+    /// [`with`] where what the function refuses is nothing to say.
+    #[inline(always)]
+    pub fn try_with<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i str) -> Result<T, E>) -> Option<T> {
+        with(std::str::from_utf8(bytes).ok()?).ok()
+    }
+
+    /// [`with`] for a function of the bytes themselves, which need not be
+    /// text.
+    #[inline(always)]
+    pub fn with_bytes<'i, T, E: std::fmt::Display>(
+        bytes: &'i [u8],
+        offset: usize,
+        name: &str,
+        with: impl FnOnce(&'i [u8]) -> Result<T, E>,
+    ) -> Result<T, Error> {
+        match with(bytes) {
+            Ok(value) => Ok(value),
+            Err(e) => Err(Error::custom(e).with_span(offset..offset).in_field(name.to_owned())),
+        }
+    }
+
+    /// [`with_bytes`] where what the function refuses is nothing to say.
+    #[inline(always)]
+    pub fn try_with_bytes<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i [u8]) -> Result<T, E>) -> Option<T> {
+        with(bytes).ok()
+    }
+
+    /// [`field`] with no error built where the field begins with a byte no
+    /// `T` does, which is how a variant that isn't there is mostly found out.
+    #[inline(always)]
+    pub fn try_field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize) -> Option<T> {
+        match input.get(*at) {
+            Some(&first) if T::FIRST.contains(first) => T::scan(input, at).ok(),
+            _ => None,
+        }
+    }
+
+    /// [`or_none`] with no error built.
+    #[inline(always)]
+    pub fn try_or_none<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, none: &'static [u8]) -> Option<Option<T>> {
+        match try_literal(input, at, none) {
+            Some(()) => Some(None),
+            None => try_field(input, at).map(Some),
+        }
+    }
+
+    /// Whether a record can end at `at`: the end of the input or of a line.
+    #[inline(always)]
+    pub fn at_end(input: &[u8], at: usize) -> bool {
+        matches!(&input[at..], [] | [b'\n', ..] | [b'\r', b'\n', ..])
+    }
+
+    /// A field that is `T` or the literal `none`: `-` for a size not known.
+    /// `none` must begin with no byte a `T` does, [`apart`] of the two.
+    #[inline(always)]
+    pub fn or_none<'i, T: Scan<'i>>(
+        input: &'i [u8],
+        at: &mut usize,
+        none: &'static [u8],
+        name: &str,
+    ) -> Result<Option<T>, Error> {
+        if input[*at..].starts_with(none) {
+            *at += none.len();
+            return Ok(None);
+        }
+        field(input, at, name).map(Some)
     }
 }
+use __private::*;
+/// What a hand-written `Scan` reads with, and the check a record's
+/// fields are held to: the derive's helpers that are the crate's API too.
+pub use __private::{apart, literal, refused, rest, space, text, until, word, SPACE};
 
-/// The bytes up to the next space or tab, at least one: a field that a
-/// space ends. The space is not taken.
-#[inline(always)]
-pub fn word<'i>(input: &'i [u8], at: &mut usize, name: &str) -> Result<&'i [u8], Error> {
-    match try_word(input, at) {
-        Some(bytes) => Ok(bytes),
-        None => Err(named(refused(input, *at, "a word"), name)),
-    }
-}
-
-/// [`word`] with no error built.
-#[inline(always)]
-pub fn try_word<'i>(input: &'i [u8], at: &mut usize) -> Option<&'i [u8]> {
-    let from = *at;
-    let len = input[from..].iter().position(|&b| b == b' ' || b == b'\t' || b == b'\n').unwrap_or(input.len() - from);
-    if len == 0 {
-        return None;
-    }
-    *at = from + len;
-    Some(&input[from..from + len])
-}
-
-fn line_len(line: &[u8]) -> usize {
-    line.iter().position(|&b| b == b'\n').unwrap_or(line.len())
-}
-
-/// The bytes to the end of the record: a last field. A `\r` before the
-/// newline is not the field's.
-#[inline(always)]
-pub fn rest<'i>(input: &'i [u8], at: &mut usize) -> &'i [u8] {
-    let from = *at;
-    let len = line_len(&input[from..]);
-    *at = from + len;
-    match &input[from..from + len] {
-        [line @ .., b'\r'] => line,
-        line => line,
-    }
-}
-
-/// A field's bytes as text. `offset` is where they stand, for the error.
-#[inline(always)]
-pub fn text<'i>(bytes: &'i [u8], offset: usize, name: &str) -> Result<&'i str, Error> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(text),
-        Err(e) => Err(not_text(offset + e.valid_up_to(), name)),
-    }
-}
-
-/// [`text`] with no error built.
-#[inline(always)]
-pub fn try_text(bytes: &[u8]) -> Option<&str> {
-    std::str::from_utf8(bytes).ok()
-}
-
-#[cold]
-fn not_text(offset: usize, name: &str) -> Error {
-    Error::syntax(offset, "text", "bytes that are not UTF-8").in_field(name.to_owned())
-}
-
-/// A field's bytes, handed to a parser of all of them: `with` is
-/// `str::parse`, a `read` of another format, a grammar's `parse`. Its
-/// error is placed at `offset`, where the field stands.
-#[inline(always)]
-pub fn with<'i, T, E: std::fmt::Display>(
-    bytes: &'i [u8],
-    offset: usize,
-    name: &str,
-    with: impl FnOnce(&'i str) -> Result<T, E>,
-) -> Result<T, Error> {
-    let text = text(bytes, offset, name)?;
-    match with(text) {
-        Ok(value) => Ok(value),
-        Err(e) => Err(Error::custom(e).with_span(offset..offset).in_field(name.to_owned())),
-    }
-}
-
-/// [`with`] where what the function refuses is nothing to say.
-#[inline(always)]
-pub fn try_with<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i str) -> Result<T, E>) -> Option<T> {
-    with(try_text(bytes)?).ok()
-}
-
-/// [`with`] for a function of the bytes themselves, which need not be
-/// text.
-#[inline(always)]
-pub fn with_bytes<'i, T, E: std::fmt::Display>(
-    bytes: &'i [u8],
-    offset: usize,
-    name: &str,
-    with: impl FnOnce(&'i [u8]) -> Result<T, E>,
-) -> Result<T, Error> {
-    match with(bytes) {
-        Ok(value) => Ok(value),
-        Err(e) => Err(Error::custom(e).with_span(offset..offset).in_field(name.to_owned())),
-    }
-}
-
-/// [`with_bytes`] where what the function refuses is nothing to say.
-#[inline(always)]
-pub fn try_with_bytes<'i, T, E>(bytes: &'i [u8], with: impl FnOnce(&'i [u8]) -> Result<T, E>) -> Option<T> {
-    with(bytes).ok()
-}
+const DIGITS: ByteSet = ByteSet::range(b'0', b'9');
 
 /// Writes a value as `Display` shows it: `#[scan(print = display)]` on
 /// a field made by `str::parse`, of a type that is no [`Print`].
 pub fn display<T: std::fmt::Display + ?Sized>(value: &T, out: &mut Vec<u8>) {
     use std::io::Write;
     write!(out, "{value}").expect("a vector takes what is written to it");
-}
-
-/// [`field`] with no error built where the field begins with a byte no
-/// `T` does, which is how a variant that isn't there is mostly found out.
-#[inline(always)]
-pub fn try_field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize) -> Option<T> {
-    match input.get(*at) {
-        Some(&first) if T::FIRST.contains(first) => T::scan(input, at).ok(),
-        _ => None,
-    }
-}
-
-/// [`or_none`] with no error built.
-#[inline(always)]
-pub fn try_or_none<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, none: &'static [u8]) -> Option<Option<T>> {
-    match try_literal(input, at, none) {
-        Some(()) => Some(None),
-        None => try_field(input, at).map(Some),
-    }
-}
-
-/// Whether a record can end at `at`: the end of the input or of a line.
-#[inline(always)]
-pub fn at_end(input: &[u8], at: usize) -> bool {
-    matches!(&input[at..], [] | [b'\n', ..] | [b'\r', b'\n', ..])
-}
-
-/// A field that is `T` or the literal `none`: `-` for a size not known.
-/// `none` must begin with no byte a `T` does, [`apart`] of the two.
-#[inline(always)]
-pub fn or_none<'i, T: Scan<'i>>(
-    input: &'i [u8],
-    at: &mut usize,
-    none: &'static [u8],
-    name: &str,
-) -> Result<Option<T>, Error> {
-    if input[*at..].starts_with(none) {
-        *at += none.len();
-        return Ok(None);
-    }
-    field(input, at, name).map(Some)
 }
 
 macro_rules! unsigned {
