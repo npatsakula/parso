@@ -48,7 +48,7 @@
 //! rest; `#[scan(ordered)]` on the enum gives the proof up and has the
 //! variants tried in the order written.
 //!
-//! What is emitted is calls to `parso_core::record` and assertions,
+//! What is emitted is calls to `parso_record` and assertions,
 //! checked where the type is compiled: that what follows a field that
 //! ends itself is no more of it, and whatever `told_apart` rests on.
 //! Nothing here decides what a type's bytes are: `FIRST` and `CONTINUE`
@@ -405,18 +405,18 @@ fn shown(lit: &[u8]) -> String {
 /// literal, and what an assertion calls the piece. `inside` is whether
 /// this is said in the `impl`, where the type's lifetime has its name.
 fn begins(record: &Record, seg: &Seg, from: usize, rt: &TokenStream2, inside: bool) -> (TokenStream2, String) {
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     match seg {
         Seg::Space => (quote! { #r::SPACE }, "a space".to_string()),
         Seg::Lit(lit) => {
             let first = lit[from];
-            (quote! { #rt::lex::ByteSet::single(#first) }, shown(lit))
+            (quote! { #rt::ByteSet::single(#first) }, shown(lit))
         }
         Seg::Field(name) => {
             let field = record.field(name);
             let said = format!("`{name}`");
             if field.kind.ended() {
-                return (quote! { #rt::lex::ByteSet::full() }, said);
+                return (quote! { #rt::ByteSet::full() }, said);
             }
             let ty = if inside {
                 let value = &field.value;
@@ -438,15 +438,15 @@ fn begins(record: &Record, seg: &Seg, from: usize, rt: &TokenStream2, inside: bo
 
 /// The bytes that could make a complete record longer: its last piece's.
 fn continues(record: &Record, rt: &TokenStream2) -> TokenStream2 {
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     match record.segs.last().expect("a pattern has a piece") {
-        Seg::Lit(_) => quote! { #rt::lex::ByteSet::empty() },
+        Seg::Lit(_) => quote! { #rt::ByteSet::empty() },
         Seg::Space => quote! { #r::SPACE },
         Seg::Field(name) => {
             let field = record.field(name);
             let value = &field.value;
             match field.kind.ended() {
-                true => quote! { #rt::lex::ByteSet::full() },
+                true => quote! { #rt::ByteSet::full() },
                 false => quote! { <#value as #r::Scan>::CONTINUE },
             }
         }
@@ -468,7 +468,7 @@ fn check(span: Span, holds: TokenStream2, message: &str, inside: bool) -> TokenS
 /// what follows it, a space against a field that could begin with one,
 /// and a `none` against the value it stands in for.
 fn assertions(record: &Record, rt: &TokenStream2, inside: bool) -> TokenStream2 {
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     let of = |ty: &Type| if inside { quote! { #ty } } else { anywhere(ty) };
     let mut out = TokenStream2::new();
     for (i, seg) in record.segs.iter().enumerate() {
@@ -525,7 +525,7 @@ enum Reading {
 /// `Saying` a piece that isn't there returns its error by `?`; under
 /// `Trying` it is `None` by `?`.
 fn reads(record: &Record, rt: &TokenStream2, reading: Reading) -> TokenStream2 {
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     let saying = reading == Reading::Saying;
     let mut out = TokenStream2::new();
     // The literal after a field it ended is taken with the field.
@@ -610,7 +610,7 @@ fn reads(record: &Record, rt: &TokenStream2, reading: Reading) -> TokenStream2 {
 
 /// A record written: its pieces in order, the fields bound by reference.
 fn writes(record: &Record, rt: &TokenStream2) -> TokenStream2 {
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     record
         .segs
         .iter()
@@ -852,7 +852,7 @@ struct Choice {
 }
 
 fn choice(model: &Model, variants: &[Ident], rt: &TokenStream2, inside: bool) -> syn::Result<Choice> {
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     let tried: Vec<usize> = (0..model.records.len()).filter(|&v| model.other != Some(v)).collect();
     let mut choice = Choice { asserts: TokenStream2::new(), order: tried.clone(), goes_on: Vec::new() };
     if model.ordered {
@@ -899,12 +899,12 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
         return Ok(csv::scan_impl(input, &row, rt));
     }
     let model = model(input)?;
-    let (r, set) = (quote! { #rt::record }, quote! { #rt::lex::ByteSet });
+    let (r, set) = (quote! { #rt }, quote! { #rt::ByteSet });
     let life = trait_lifetime(&input.generics);
     let (_, generics, ty) = header(input, &quote! { #r::Scan<#life> });
     let where_clause = &input.generics.where_clause;
     let name = &input.ident;
-    let error = quote! { #rt::syntax::SyntaxError };
+    let error = quote! { #rt::SyntaxError };
     let inside = of_a_type(input);
     let asserts: TokenStream2 = model.records.iter().map(|record| assertions(record, rt, inside)).collect();
     // Beside the `impl`, or in `scan`.
@@ -1047,7 +1047,7 @@ fn print_header<'a>(input: &'a DeriveInput, rt: &TokenStream2) -> (TokenStream2,
         syn::GenericParam::Lifetime(l) => quote! { #l },
         syn::GenericParam::Type(t) => {
             let (id, bounds) = (&t.ident, t.bounds.iter());
-            quote! { #id: #(#bounds +)* #rt::record::Print }
+            quote! { #id: #(#bounds +)* #rt::Print }
         }
         syn::GenericParam::Const(c) => {
             let (id, ty) = (&c.ident, &c.ty);
@@ -1063,7 +1063,7 @@ fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream
         return Ok(csv::print_impl(input, &row, rt));
     }
     let model = model(input)?;
-    let r = quote! { #rt::record };
+    let r = quote! { #rt };
     let (impl_generics, ty, where_clause) = print_header(input, rt);
     let arms = model.records.iter().map(|record| {
         let (made, writes) = (&record.made, writes(record, rt));
@@ -1083,12 +1083,12 @@ fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream
 /// `#[derive(Scan)]`. A refusal leaves the trait implemented by a body
 /// never reached, so the one mistake is the one error.
 pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
-    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::resolve_runtime()) {
+    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::resolve_record()) {
         (Ok(input), Ok(rt)) => (input, rt),
         (Err(e), _) | (_, Err(e)) => return e.to_compile_error(),
     };
     scan_impl(&input, &rt).unwrap_or_else(|e| {
-        let (error, r) = (e.to_compile_error(), quote! { #rt::record });
+        let (error, r) = (e.to_compile_error(), quote! { #rt });
         let life = trait_lifetime(&input.generics);
         let (_, generics, ty) = header(&input, &quote! { #r::Scan<#life> });
         let where_clause = &input.generics.where_clause;
@@ -1096,11 +1096,11 @@ pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
             #error
 
             impl #generics #r::Scan<#life> for #ty #where_clause {
-                const FIRST: #rt::lex::ByteSet = #rt::lex::ByteSet::empty();
-                const CONTINUE: #rt::lex::ByteSet = #rt::lex::ByteSet::empty();
+                const FIRST: #rt::ByteSet = #rt::ByteSet::empty();
+                const CONTINUE: #rt::ByteSet = #rt::ByteSet::empty();
                 const WHAT: &'static str = "";
 
-                fn scan(_: &#life [u8], _: &mut usize) -> ::core::result::Result<Self, #rt::syntax::SyntaxError> {
+                fn scan(_: &#life [u8], _: &mut usize) -> ::core::result::Result<Self, #rt::SyntaxError> {
                     ::core::unimplemented!()
                 }
             }
@@ -1110,12 +1110,12 @@ pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
 
 /// `#[derive(Print)]`, with the same stand-in where it is refused.
 pub(crate) fn expand_print(input: TokenStream2) -> TokenStream2 {
-    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::resolve_runtime()) {
+    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::resolve_record()) {
         (Ok(input), Ok(rt)) => (input, rt),
         (Err(e), _) | (_, Err(e)) => return e.to_compile_error(),
     };
     print_impl(&input, &rt).unwrap_or_else(|e| {
-        let (error, r) = (e.to_compile_error(), quote! { #rt::record });
+        let (error, r) = (e.to_compile_error(), quote! { #rt });
         let (impl_generics, ty, where_clause) = print_header(&input, &rt);
         quote! {
             #error
@@ -1178,7 +1178,7 @@ mod tests {
     /// Two variants with these patterns and fields, and how they are
     /// told apart, in a word.
     fn told(a: (&str, TokenStream2), b: (&str, TokenStream2)) -> String {
-        let rt = quote! { ::parso };
+        let rt = quote! { ::parso::record };
         let of = |(pattern, fields): (&str, TokenStream2)| {
             let fields: syn::FieldsNamed = syn::parse2(quote! { { #fields } }).unwrap();
             let owner = Ident::new("V", Span::call_site());
@@ -1202,7 +1202,7 @@ mod tests {
         assert_eq!(told(("--- restart {n} ---", quote!(n: u32)), ("--- stop ---", none())), "apart");
         assert_eq!(told(("IN {x}", quote!(x: u8)), ("INFO {x}", quote!(x: u8))), "apart");
         // All of one the beginning of the other.
-        assert_eq!(told(("INFO", none()), ("INFORM", none())), "prefixtrue::parso::lex::ByteSet::single(82u8)");
+        assert_eq!(told(("INFO", none()), ("INFORM", none())), "prefixtrue::parso::record::ByteSet::single(82u8)");
         assert_eq!(told(("up {n}", quote!(n: u32)), ("up", none())), "prefixfalse::parso::record::SPACE");
         assert_eq!(told(("a b", none()), ("a b", none())), "same");
         // One type read in the same place, or text ended alike, reads the same bytes: on to what follows.
@@ -1219,7 +1219,7 @@ mod tests {
         );
         assert_eq!(
             told(("#{n}", quote!(n: u32)), ("#x{l}", quote!(l: Level))),
-            "apartif<u32as::parso::record::Scan>::FIRST|::parso::lex::ByteSet::single(120u8)"
+            "apartif<u32as::parso::record::Scan>::FIRST|::parso::record::ByteSet::single(120u8)"
         );
         // A word of text is the literal the other has there, and what follows decides.
         assert_eq!(told(("{t} x", quote!(t: &'a str)), ("- x", none())), "same");

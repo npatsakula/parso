@@ -19,14 +19,14 @@
 //! numbers with nothing between them are refused:
 //!
 //! ```compile_fail
-//! use parso_core::record::{apart, Scan};
+//! use parso_record::{apart, Scan};
 //! const _: () = assert!(apart(<u16 as Scan>::CONTINUE, <u64 as Scan>::FIRST));
 //! ```
 //!
 //! and a number and then a space are not:
 //!
 //! ```
-//! use parso_core::record::{apart, Scan, SPACE};
+//! use parso_record::{apart, Scan, SPACE};
 //! const _: () = assert!(apart(<u16 as Scan>::CONTINUE, SPACE));
 //! ```
 //!
@@ -39,8 +39,10 @@
 //! from a pattern, with the assertions, and `#[derive(Print)]` the
 //! writer. The facade's `parso::record` has them and their examples.
 
-use crate::lex::ByteSet;
-use crate::syntax::SyntaxError;
+#![forbid(unsafe_code)]
+
+pub use parso_core::lex::ByteSet;
+pub use parso_core::syntax::SyntaxError;
 use std::marker::PhantomData;
 
 pub mod csv;
@@ -747,7 +749,7 @@ impl From<std::io::Error> for ReadError {
 /// from it until the next is read.
 ///
 /// ```
-/// use parso_core::record::lines;
+/// use parso_record::lines;
 ///
 /// let mut input = lines(&b"12\n7\nseven\n30\n"[..]);
 /// let (mut sum, mut bad) = (0, Vec::new());

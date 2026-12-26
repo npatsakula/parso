@@ -838,6 +838,8 @@ dependencies = [
  "parso-msgpack",
  "parso-nix",
  "parso-protobuf",
+ "parso-record",
+ "parso-stream",
  "parso-toml",
  "proptest",
  "rmpv",
@@ -949,6 +951,7 @@ dependencies = [
  "parso-core",
  "parso-json-derive",
  "parso-macros",
+ "parso-record",
  "proptest",
  "serde",
  "serde_json",
@@ -983,6 +986,7 @@ dependencies = [
  "parso-core",
  "parso-macros",
  "parso-msgpack-derive",
+ "parso-stream",
  "proptest",
  "rmp-serde",
  "rmpv",
@@ -1032,6 +1036,7 @@ dependencies = [
  "parso-msgpack",
  "parso-nix",
  "parso-protobuf",
+ "parso-record",
  "parso-toml",
  "parso-xml",
  "prost",
@@ -1066,6 +1071,17 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "parso-record"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+]
+
+[[package]]
+name = "parso-stream"
+version = "0.1.0"
 
 [[package]]
 name = "parso-toml"

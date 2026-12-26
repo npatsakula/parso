@@ -9,7 +9,7 @@
 //! `None`, and drops what a value took.
 //!
 //! ```
-//! use parso_core::stream::Buffered;
+//! use parso_stream::Buffered;
 //!
 //! // A value here is a line; any `read_prefix` has this shape.
 //! fn line(bytes: &[u8]) -> Result<Option<(String, usize)>, std::str::Utf8Error> {
@@ -34,6 +34,8 @@
 //! A value is read again from its first byte each time more of it has
 //! come, so one that arrives in many small pieces costs its length
 //! times their number.
+
+#![forbid(unsafe_code)]
 
 use std::io::{self, Read};
 

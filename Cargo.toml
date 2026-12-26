@@ -6,6 +6,8 @@ edition = "2024"
 [workspace]
 members = [
     "parso-core",
+    "parso-record",
+    "parso-stream",
     "parso-macros",
     "parso-derive",
     "parso-json",
@@ -32,6 +34,8 @@ members = [
 
 [dependencies]
 parso-core = { path = "parso-core", version = "0.1.0" }
+parso-record = { path = "parso-record", version = "0.1.0" }
+parso-stream = { path = "parso-stream", version = "0.1.0" }
 parso-macros = { path = "parso-macros", version = "0.1.0", optional = true }
 parso-json = { path = "parso-json", version = "0.1.0", optional = true }
 parso-msgpack = { path = "parso-msgpack", version = "0.1.0", optional = true }

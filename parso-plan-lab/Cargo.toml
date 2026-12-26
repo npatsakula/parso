@@ -39,6 +39,7 @@ parso-http = { path = "../parso-http" }
 httparse = "1.10"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
+parso-record = { path = "../parso-record" }
 parso-macros = { path = "../parso-macros" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -49,7 +50,7 @@ quick-xml = { version = "0.37", features = ["serialize", "overlapped-lists"] }
 # `str::parse` against. No library crate depends on either.
 # Only for `records`: what a record costs read by captures, by a combinator
 # library, two of them, and by `split_once` by hand, to hold
-# `parso_core::record` against.
+# `parso_record` against.
 regex = "1"
 nom = "7"
 combine = "4"

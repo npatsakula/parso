@@ -426,7 +426,7 @@ limit of memory and time.
 **Reading from a stream**: docs/streaming.md, the last section. A format
 whose values end in their own bytes gets `read_prefix` in five lines,
 `Reader::new`, the read, `cur.ran_out()` turning its error into `None`, and
-`parso_core::stream::Buffered` is the loop over a `Read`. Write no parser
+`parso_stream::Buffered` is the loop over a `Read`. Write no parser
 that keeps state. Test it by cutting a written value at every byte.
 
 **parso-http**: shipped, HTTP/1 heads and the model for a text protocol

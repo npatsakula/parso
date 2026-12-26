@@ -295,6 +295,6 @@
 //! `examples/logs.rs` is a program of both: a web server's log summed
 //! by status, from a file on every core or from standard input.
 
-pub use parso_core::record::*;
+pub use parso_record::*;
 #[cfg(feature = "macros")]
 pub use parso_macros::{Print, Scan};

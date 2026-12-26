@@ -15,7 +15,7 @@
 //! `split` and `lines` take a row to be a line.
 
 use super::{end, named, refused, Records, Scan};
-use crate::syntax::SyntaxError;
+use parso_core::syntax::SyntaxError;
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
@@ -119,19 +119,17 @@ impl<'i, T: Scan<'i>> FromCell<'i> for T {
         let mut at = 0;
         match T::scan(cell.bytes, &mut at) {
             Ok(value) if at == cell.bytes.len() => Ok(value),
-            Ok(_) => Err(named(refused(cell.bytes, at, "the end of the cell"), name).moved(cell.offset)),
-            Err(e) => Err(named(e, name).moved(cell.offset)),
+            Ok(_) => Err(moved(named(refused(cell.bytes, at, "the end of the cell"), name), cell.offset)),
+            Err(e) => Err(moved(named(e, name), cell.offset)),
         }
     }
 }
 
-impl SyntaxError {
-    /// The error of a part of the input, placed in the whole.
-    #[cold]
-    fn moved(mut self, by: usize) -> Self {
-        self.offset += by;
-        self
-    }
+/// The error of a part of the input, placed in the whole.
+#[cold]
+fn moved(mut error: SyntaxError, by: usize) -> SyntaxError {
+    error.offset += by;
+    error
 }
 
 #[cold]

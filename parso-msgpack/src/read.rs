@@ -29,7 +29,7 @@ pub fn read<'i, T: ReadMsgpack<'i>>(input: &'i [u8]) -> Result<T, Error> {
 /// inside a token, which more bytes may mend. An error is of the bytes
 /// that are there. What a stream of values is read by: keep the bytes,
 /// ask again when there are more, drop the ones a value took
-/// ([`parso_core::stream`]).
+/// (`parso_stream::Buffered`).
 pub fn read_prefix<'i, T: ReadMsgpack<'i>>(input: &'i [u8]) -> Result<Option<(T, usize)>, Error> {
     let mut cur = Reader::new(input);
     match cur.value::<T>() {

@@ -3,14 +3,14 @@
 
 use crate::{read, ReadJson, WriteJson};
 use parso_core::lex::ByteSet;
-use parso_core::record::{refused, Print, Scan};
+use parso_record::{refused, Print, Scan};
 use parso_core::syntax::SyntaxError;
 
 /// A `T` read from the JSON that stands in a record, wherever in the
 /// line it stands:
 ///
 /// ```
-/// use parso_core::record::{literal, space, Scan};
+/// use parso_record::{literal, space, Scan};
 /// use parso_json::Inline;
 ///
 /// // `{code} {payload} {took}ms`, as `#[derive(Scan)]` reads it.

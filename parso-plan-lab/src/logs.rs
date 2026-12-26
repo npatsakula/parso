@@ -1,4 +1,4 @@
-//! Four log formats on `parso_core::record`, each a type and its
+//! Four log formats on `parso_record`, each a type and its
 //! pattern under `#[derive(Scan)]`: whether that reads real lines, says
 //! what is wrong with a bad one, and is fast. The lines are generated, seeded, in formats that
 //! are real: a web server's combined access log, syslog, an
@@ -273,7 +273,7 @@ impl Lines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parso_core::record::{records, scan, Print as _};
+    use parso_record::{records, scan, Print as _};
 
     const ACCESS: &str = "203.0.113.9 - alice [14/Nov/2026:10:02:31 +0000] \"GET /api/items?id=7 HTTP/1.1\" 200 5123 \"-\" \"curl/8.7.1\"";
 

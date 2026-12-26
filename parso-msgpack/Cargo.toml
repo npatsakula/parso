@@ -9,6 +9,7 @@ parso-macros = { path = "../parso-macros", version = "0.1.0" }
 parso-msgpack-derive = { path = "../parso-msgpack-derive", version = "0.1.0" }
 
 [dev-dependencies]
+parso-stream = { path = "../parso-stream" }
 proptest = "1"
 # The oracles: what the readers and writers are held to.
 rmp-serde = "1"

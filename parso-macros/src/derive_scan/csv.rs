@@ -46,7 +46,7 @@ pub(super) fn row(input: &DeriveInput) -> syn::Result<Option<Row>> {
 }
 
 pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> TokenStream2 {
-    let (r, csv, set) = (quote! { #rt::record }, quote! { #rt::record::csv }, quote! { #rt::lex::ByteSet });
+    let (r, csv, set) = (quote! { #rt }, quote! { #rt::csv }, quote! { #rt::ByteSet });
     let life = trait_lifetime(&input.generics);
     let (_, generics, ty) = header(input, &quote! { #r::Scan<#life> });
     let where_clause = &input.generics.where_clause;
@@ -117,7 +117,7 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
             const WHAT: &'static str = #what;
 
             #[inline]
-            fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #rt::syntax::SyntaxError> {
+            fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #rt::SyntaxError> {
                 let mut p = *at;
                 #(#reads)*
                 *at = p;
@@ -135,7 +135,7 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
                 input: &#life [u8],
                 at: &mut usize,
                 columns: &[usize],
-            ) -> ::core::result::Result<Self, #rt::syntax::SyntaxError> {
+            ) -> ::core::result::Result<Self, #rt::SyntaxError> {
                 let mut p = *at;
                 #( let mut #binds: ::core::option::Option<#tys> = ::core::option::Option::None; )*
                 for (__place, &__column) in columns.iter().enumerate() {
@@ -157,7 +157,7 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
 }
 
 pub(super) fn print_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> TokenStream2 {
-    let (r, csv) = (quote! { #rt::record }, quote! { #rt::record::csv });
+    let (r, csv) = (quote! { #rt }, quote! { #rt::csv });
     let (impl_generics, ty, where_clause) = print_header(input, rt);
     let (delimiter, made) = (row.delimiter, &row.made);
     let writes = row.fields.iter().enumerate().map(|(place, field)| {

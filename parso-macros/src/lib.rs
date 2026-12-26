@@ -728,6 +728,29 @@ fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
     }
 }
 
+/// Where the record tier is for what `derive(Scan)` and `derive(Print)`
+/// emit: `record` of the facade where the user names that, the crate
+/// itself in our own workspace.
+pub(crate) fn resolve_record() -> Result<TokenStream2, syn::Error> {
+    use proc_macro_crate::FoundCrate;
+    if let Ok(FoundCrate::Name(name)) = proc_macro_crate::crate_name("parso") {
+        let ident = Ident::new(&name, proc_macro2::Span::call_site());
+        return Ok(quote! { ::#ident::record });
+    }
+    match proc_macro_crate::crate_name("parso-record") {
+        Ok(FoundCrate::Name(name)) => {
+            let ident = Ident::new(&name, proc_macro2::Span::call_site());
+            Ok(quote! { ::#ident })
+        }
+        // Its own tests and examples, which see it by its name.
+        Ok(FoundCrate::Itself) => Ok(quote! { ::parso_record }),
+        Err(e) => Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            format!("parso: cannot resolve the record tier's crate, `parso` or `parso-record` ({e})"),
+        )),
+    }
+}
+
 // ---------------------------------------------------------------------
 // The two thin emissions over the one plan: the batch loop (`lex`,
 // pushes into `out`) and the pull core (`__parso_scan_at`, returns

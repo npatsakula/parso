@@ -52,7 +52,7 @@ fn what_is_wrong_with_the_bytes_there_is_an_error_and_not_a_wait() {
 
 #[test]
 fn a_stream_of_values_a_byte_at_a_time() {
-    use parso_core::stream::{Buffered, Error};
+    use parso_stream::{Buffered, Error};
     struct Slow<'a>(&'a [u8]);
     impl std::io::Read for Slow<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {

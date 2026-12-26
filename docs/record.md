@@ -1,7 +1,7 @@
 # Records — design note
 
 Lines of fields read into types, built November 2026 for logs and other
-text that is a line a record. The code is `parso-core/src/record.rs`, the
+text that is a line a record. The code is `parso-record/src/lib.rs`, the
 derives `parso-macros/src/derive_scan.rs`, the page a user reads first the
 facade's `parso::record`, and four formats written out
 `parso-plan-lab/src/logs.rs`.
@@ -139,7 +139,7 @@ under a header: where the header is the fields in their order it is
 `records`, and where it is not, each of the file's columns is mapped to a
 field or to none once, and a row is read by `Row::mapped`, which the derive
 emits beside `scan`, a cell at a time into whichever field its column is.
-The code is `parso-core/src/record/csv.rs` and
+The code is `parso-record/src/csv.rs` and
 `parso-macros/src/derive_scan/csv.rs`.
 
 A borrowed field can't hold a quote written twice, there being no bytes in

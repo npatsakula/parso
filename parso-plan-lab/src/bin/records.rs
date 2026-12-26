@@ -1,4 +1,4 @@
-//! `parso_core::record` on generated logs against `regex` captures, and on
+//! `parso_record` on generated logs against `regex` captures, and on
 //! the access log against `split_once` by hand, `nom` and `combine` too:
 //! MB/s, instructions a byte and cycles a byte on performance cores, the
 //! best of the passes. Each reads the same fields, converts the same ones,
@@ -6,7 +6,7 @@
 //!
 //! `records [LINES] [PASSES]`
 
-use parso_core::record::records;
+use parso_record::records;
 use parso_plan_lab::counters::retired;
 use parso_plan_lab::logs::{Access, App, Event, Lines, Order, OrderByName, Syslog};
 use regex::bytes::Regex;
@@ -271,7 +271,7 @@ fn main() {
     };
     let ours = row("orders", "record", file.len(), passes, || {
         let mut sum = 0u64;
-        for order in parso_core::record::csv::rows::<Order>(black_box(file.as_bytes())).unwrap() {
+        for order in parso_record::csv::rows::<Order>(black_box(file.as_bytes())).unwrap() {
             let o = order.unwrap();
             sum += sum_of(o.id, &o.customer, o.country, o.items, o.total, o.coupon, &o.note);
         }
@@ -279,7 +279,7 @@ fn main() {
     });
     let named = row("orders", "by name", file.len(), passes, || {
         let mut sum = 0u64;
-        for order in parso_core::record::csv::rows::<OrderByName>(black_box(file.as_bytes())).unwrap() {
+        for order in parso_record::csv::rows::<OrderByName>(black_box(file.as_bytes())).unwrap() {
             let o = order.unwrap();
             sum += sum_of(o.id, &o.customer, o.country, o.items, o.total, o.coupon, &o.note);
         }

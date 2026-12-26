@@ -188,7 +188,7 @@ buffer, a protobuf message, which ends where its bytes do, has no
 `read_prefix`: lines of JSON are framed by their newlines, and a
 protobuf message by whatever length was put before it.
 
-**The loop.** `parso_core::stream::Buffered<R: Read>` keeps the bytes:
+**The loop.** `parso_stream::Buffered<R: Read>` keeps the bytes:
 `next(|bytes| read_prefix::<T>(bytes))` gives the next value, asking the
 source for more on `None`, dropping what a value took, `Truncated`
 where the source ends inside a value. `bytes`, `more` and `consume` are
