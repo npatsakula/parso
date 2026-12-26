@@ -217,7 +217,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 }
                 members.push(member);
             }
-            let distinct = oneof_numbers(input, &own, &held);
+            let (distinct, held) = oneof_numbers(input, &own, &held, &life);
             quote! {
                 #distinct
 
@@ -231,6 +231,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
 
                 #header #krate::Merge<#life> for #this {
                     fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
+                        #held
                         while let ::core::option::Option::Some(number) = cur.field() {
                             match number {
                                 #(#arms)*
@@ -342,15 +343,20 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
 /// A check, when the program is compiled, that no `oneof` of a struct
 /// has a number of a field of it or of another `oneof` of it: the field
 /// would be read where its number is the oneof's and written beside it.
-/// Not made for a struct of type parameters.
-fn oneof_numbers(input: &DeriveInput, own: &[u32], held: &[(&syn::Field, String)]) -> TokenStream2 {
-    if held.is_empty() || input.generics.type_params().next().is_some() || input.generics.const_params().next().is_some() {
-        return TokenStream2::new();
+/// Returned are a constant beside the impls, or for a struct of type
+/// parameters, which no constant outside can name, a statement for
+/// `Merge::merge` over `merged`, its lifetime, held where the type is
+/// built with its parameters said (`cargo build`, not `cargo check`).
+fn oneof_numbers(input: &DeriveInput, own: &[u32], held: &[(&syn::Field, String)], merged: &syn::Lifetime) -> (TokenStream2, TokenStream2) {
+    if held.is_empty() {
+        return (TokenStream2::new(), TokenStream2::new());
     }
+    let generic = input.generics.type_params().next().is_some() || input.generics.const_params().next().is_some();
     let krate = KRATE;
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     let life = match input.generics.lifetimes().next() {
+        _ if generic => quote! { #merged },
         Some(l) => {
             let l = &l.lifetime;
             quote! { #l }
@@ -387,13 +393,17 @@ fn oneof_numbers(input: &DeriveInput, own: &[u32], held: &[(&syn::Field, String)
             checks.push(quote::quote_spanned! { span => if #krate::__private::meet(#other, #of) { panic!(#said) } });
         }
     }
-    quote! {
+    if generic {
+        return (TokenStream2::new(), quote! { const { #(#checks)* }; });
+    }
+    let outside = quote! {
         impl #impl_generics #name #ty_generics #where_clause {
             #[doc(hidden)]
             const __PARSO_ONEOF_NUMBERS: () = { #(#checks)* };
         }
         const _: () = #name::<#(#statics),*>::__PARSO_ONEOF_NUMBERS;
-    }
+    };
+    (outside, TokenStream2::new())
 }
 
 fn expand_write(input: TokenStream2) -> TokenStream2 {

@@ -457,6 +457,28 @@ mod derive_tests {
 /// struct S { #[der(implicit = 0)] name: Name }
 /// ```
 ///
+/// A struct of type parameters is held to its flattened keys where it
+/// is built with them said, the checks being of its read, which
+/// `cargo check` does not build (the refusal pins hold the others):
+///
+/// ```compile_fail
+/// #[derive(parso::json::ReadJson)]
+/// struct Inner { x: i64 }
+/// #[derive(parso::json::ReadJson)]
+/// struct Outer<T> { x: T, #[parso(flatten)] inner: Inner }
+/// let _ = parso::json::read::<Outer<i64>>("{}");
+/// ```
+///
+/// And so to the numbers of its `oneof`s:
+///
+/// ```compile_fail
+/// #[derive(parso::protobuf::ReadProto)]
+/// enum Pick { #[proto(key = 1)] Text(String) }
+/// #[derive(parso::protobuf::ReadProto)]
+/// struct M<T> where T: Default + for<'a> parso::protobuf::ReadField<'a> { count: T, #[proto(oneof)] pick: Option<Pick> }
+/// let _ = parso::protobuf::read::<M<i32>>(&[]);
+/// ```
+///
 /// Protobuf: numbered all or none:
 ///
 /// ```compile_fail

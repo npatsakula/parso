@@ -1325,8 +1325,13 @@ mod tests {
 /// compile time that the field keeps no `rest` and reads no key another
 /// field before it reads (`Keys::refused`). `private` is the format
 /// crate's `__private`, `of` names a type's `Fields` impl over `life`;
-/// `ints` says the format's keys may be integers. A struct with type
-/// parameters is not checked: the check is a constant of its own.
+/// `ints` says the format's keys may be integers.
+///
+/// The checks of a struct are constants beside its impl, and those of a
+/// struct with type parameters, which no constant outside can name, a
+/// statement for the struct's `read`, held where the type is built with its
+/// parameters said (`cargo build`, not `cargo check`). Returned are the
+/// constant `KEYS`, the checks beside the impl, and the statement.
 pub fn keys(
     c: &Container,
     fields: &[Field],
@@ -1334,7 +1339,7 @@ pub fn keys(
     life: &TokenStream2,
     of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
     ints: bool,
-) -> (TokenStream2, TokenStream2) {
+) -> (TokenStream2, TokenStream2, TokenStream2) {
     let read = fields.iter().filter(|f| f.is_keyed());
     let own: Vec<String> = read
         .flat_map(|f| {
@@ -1354,19 +1359,28 @@ pub fn keys(
     let konst = quote! {
         const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest };
     };
+    if flat.is_empty() {
+        return (konst, quote! {}, quote! {});
+    }
     let generics = &c.input.generics;
-    if flat.is_empty() || generics.type_params().next().is_some() || generics.const_params().next().is_some() {
-        return (konst, quote! {});
+    let check = |outer: &TokenStream2, i: usize, f: &Field| {
+        quote::quote_spanned! { f.member.span()=>
+            if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i) {
+                ::core::panic!("{}", __m)
+            }
+        }
+    };
+    if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
+        let outer = of(&syn::parse_quote! { Self }, life);
+        let checks = flat.iter().enumerate().map(|(i, f)| check(&outer, i, f));
+        return (konst, quote! {}, quote! { const { #(#checks)* }; });
     }
     let name = &c.ident;
     let statics = generics.lifetimes().map(|_| quote! { 'static });
     let outer = of(&syn::parse_quote! { #name<#(#statics),*> }, &quote! { 'static });
     let checks = flat.iter().enumerate().map(|(i, f)| {
-        quote::quote_spanned! { f.member.span()=>
-            const _: () = if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i) {
-                ::core::panic!("{}", __m)
-            };
-        }
+        let check = check(&outer, i, f);
+        quote::quote_spanned! { f.member.span()=> const _: () = #check; }
     });
-    (konst, quote! { #(#checks)* })
+    (konst, quote! { #(#checks)* }, quote! {})
 }

@@ -613,8 +613,10 @@ impl Gen<'_> {
                             quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
                         }
                         (None, Shape::Named(fields)) => {
-                            fields_impl = self.fields_impl(fields, &header, &ty_generics, &where_clause);
-                            self.struct_read(fields)
+                            let held;
+                            (fields_impl, held) = self.fields_impl(fields, &header, &ty_generics, &where_clause);
+                            let read = self.struct_read(fields);
+                            quote! { #held #read }
                         }
                         (None, shape) => {
                             let v = self.read_shape(quote! { Self }, shape, &name.to_string(), &[]);
@@ -644,8 +646,9 @@ impl Gen<'_> {
         }
     }
 
-    /// `Fields` for a struct of named fields.
-    fn fields_impl(&self, fields: &[Field], header: &TokenStream2, ty_generics: &syn::TypeGenerics, where_clause: &TokenStream2) -> TokenStream2 {
+    /// `Fields` for a struct of named fields, and a statement its read
+    /// begins with (`model::keys`).
+    fn fields_impl(&self, fields: &[Field], header: &TokenStream2, ty_generics: &syn::TypeGenerics, where_clause: &TokenStream2) -> (TokenStream2, TokenStream2) {
         let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
         let name = &self.c.ident;
         let tys = self.slot_tys(fields);
@@ -655,8 +658,8 @@ impl Gen<'_> {
         let build = self.build(quote! { Self }, fields);
         let all = self.names(fields);
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
-        let (keys, checks) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints);
-        quote! {
+        let (keys, checks, held) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints);
+        let fields_impl = quote! {
             #checks
             #header #krate::__private::Fields<#life, #marker> for #name #ty_generics #where_clause {
                 #keys
@@ -694,7 +697,8 @@ impl Gen<'_> {
                     *__out = __names;
                 }
             }
-        }
+        };
+        (fields_impl, held)
     }
 
     /// A struct of named fields read, through its `Fields`.

@@ -615,8 +615,10 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                         quote! { ::core::result::Result::Ok(#read) }
                     }
                     (None, MShape::Named(fields)) => {
-                        fields_impl = fields_impl_of(c, &life, fields, &header, &ty_generics, &where_clause);
-                        object_walk(&life, quote! { Self }, fields, c.deny_unknown, &[], c.default.as_ref())
+                        let held;
+                        (fields_impl, held) = fields_impl_of(c, &life, fields, &header, &ty_generics, &where_clause);
+                        let read = object_walk(&life, quote! { Self }, fields, c.deny_unknown, &[], c.default.as_ref());
+                        quote! { #held #read }
                     }
                     (None, MShape::Tuple(fields)) => {
                         let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
@@ -729,7 +731,8 @@ fn tuple_read(life: &syn::Lifetime, path: TokenStream2, fields: &[Field], what: 
 }
 
 /// `Fields` for a struct of named fields: what a struct that has it
-/// `flatten`ed offers each key its own fields do not take.
+/// `flatten`ed offers each key its own fields do not take; and a
+/// statement the struct's read begins with (`model::keys`).
 fn fields_impl_of(
     c: &Container,
     life: &syn::Lifetime,
@@ -737,7 +740,7 @@ fn fields_impl_of(
     header: &TokenStream2,
     ty_generics: &syn::TypeGenerics,
     where_clause: &TokenStream2,
-) -> TokenStream2 {
+) -> (TokenStream2, TokenStream2) {
     let name = &c.ident;
     let slotted: Vec<&Field> = fields.iter().filter(|f| !f.skip && !f.rest).collect();
     let slots: Vec<Ident> = (0..slotted.len()).map(|k| format_ident!("__f{k}")).collect();
@@ -819,8 +822,8 @@ fn fields_impl_of(
         }
     });
     let d = c.default.as_ref().map(|e| quote! { let __d: Self = #e; });
-    let (keys, checks) = model::keys(c, fields, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false);
-    quote! {
+    let (keys, checks, held) = model::keys(c, fields, &quote! { #KRATE::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #KRATE::__private::Fields<#life, #KRATE::Json>> }, false);
+    let fields_impl = quote! {
         #checks
         #header #KRATE::__private::Fields<#life, #KRATE::Json> for #name #ty_generics #where_clause {
             #keys
@@ -865,7 +868,8 @@ fn fields_impl_of(
                 *__out = __names;
             }
         }
-    }
+    };
+    (fields_impl, held)
 }
 
 // ---- untagged ambiguity analysis -----------------------------------
