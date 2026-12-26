@@ -35,8 +35,26 @@ usage: parso check  <lang.parso>
 pub struct Outcome {
     pub stdout: String,
     pub stderr: String,
-    /// 0 done, 1 refused, 2 not understood or a file not read.
-    pub code: i32,
+    pub code: Exit,
+}
+
+/// How a run ended: its exit code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Exit {
+    #[default]
+    Done = 0,
+    /// The description or the input refused.
+    Refused = 1,
+    /// Not understood, or a file not read.
+    Usage = 2,
+}
+
+/// What a run is asked to do.
+enum Command<'a> {
+    Check,
+    Report,
+    Ebnf,
+    Parse { input: &'a str, spans: bool },
 }
 
 /// Where a run reads its files from and how it draws.
@@ -46,50 +64,65 @@ pub struct Env<'a> {
     pub config: Config,
 }
 
-/// The command over `args`, the words after the program's name.
-pub fn run(args: &[String], env: &Env<'_>) -> Outcome {
-    let mut out = Outcome::default();
+/// The command `args` ask for and the description's file; `None` for
+/// help, an error for a use that is wrong.
+fn command(args: &[String]) -> Result<Option<(Command<'_>, &str)>, String> {
     let (flags, words): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|arg| arg.starts_with("--"));
     let spans = flags.contains(&"--spans");
     if let Some(flag) = flags.iter().find(|flag| **flag != "--spans" && **flag != "--help") {
-        return usage(out, &format!("unknown flag `{flag}`"));
+        return Err(format!("unknown flag `{flag}`"));
     }
     if flags.contains(&"--help") || words.first() == Some(&"help") {
-        out.stdout.push_str(USAGE);
-        return out;
+        return Ok(None);
     }
-    let (command, file, input) = match words[..] {
-        [command @ ("check" | "report" | "ebnf"), file] => (command, file, None),
-        ["parse", file, input] => ("parse", file, Some(input)),
-        [] => return usage(out, "no command"),
-        [command, ..] if !matches!(command, "check" | "report" | "ebnf" | "parse") => return usage(out, &format!("unknown command `{command}`")),
-        _ => return usage(out, "wrong number of arguments"),
+    let command = match words[..] {
+        ["check", file] => (Command::Check, file),
+        ["report", file] => (Command::Report, file),
+        ["ebnf", file] => (Command::Ebnf, file),
+        ["parse", file, input] => (Command::Parse { input, spans }, file),
+        [] => return Err("no command".into()),
+        [command, ..] if !matches!(command, "check" | "report" | "ebnf" | "parse") => return Err(format!("unknown command `{command}`")),
+        _ => return Err("wrong number of arguments".into()),
     };
-    if spans && command != "parse" {
-        return usage(out, "`--spans` is of `parse`");
+    if spans && !matches!(command.0, Command::Parse { .. }) {
+        return Err("`--spans` is of `parse`".into());
     }
+    Ok(Some(command))
+}
+
+/// The command over `args`, the words after the program's name.
+pub fn run(args: &[String], env: &Env<'_>) -> Outcome {
+    let mut out = Outcome::default();
+    let (command, file) = match command(args) {
+        Ok(Some(command)) => command,
+        Ok(None) => {
+            out.stdout.push_str(USAGE);
+            return out;
+        }
+        Err(why) => return usage(out, &why),
+    };
     let src = match read_text(env, file) {
         Ok(src) => src,
-        Err(e) => return failed(out, 2, &e),
+        Err(e) => return failed(out, &e),
     };
     let parser = match text::parser(&src) {
         Ok(parser) => parser,
         Err(e) => return refused(out, e.render(&src, file, &env.config)),
     };
     match command {
-        "ebnf" => out.stdout.push_str(&ebnf::parser(&parser)),
-        "report" => match report::parser(&parser) {
+        Command::Ebnf => out.stdout.push_str(&ebnf::parser(&parser)),
+        Command::Report => match report::parser(&parser) {
             Ok(report) => out.stdout.push_str(&report.to_string()),
             Err(e) => return refused(out, e.render(&src, file, &env.config)),
         },
-        _ => {
+        Command::Check | Command::Parse { .. } => {
             let handle = match Handle::build(&parser) {
                 Ok(handle) => handle,
                 Err(e) => return refused(out, e.render(&src, file, &env.config)),
             };
-            match input {
-                None => out.stdout.push_str(&checked(file, &parser, &handle)),
-                Some(input) => return parse(out, env, &handle, input, spans),
+            match command {
+                Command::Parse { input, spans } => return parse(out, env, &handle, input, spans),
+                _ => out.stdout.push_str(&checked(file, &parser, &handle)),
             }
         }
     }
@@ -105,14 +138,14 @@ fn checked(file: &str, parser: &Parser, handle: &Handle) -> String {
 fn parse(mut out: Outcome, env: &Env<'_>, handle: &Handle, input: &str, spans: bool) -> Outcome {
     let bytes = match (env.read)(input) {
         Ok(bytes) => bytes,
-        Err(e) => return failed(out, 2, &format!("cannot read `{input}`: {e}")),
+        Err(e) => return failed(out, &format!("cannot read `{input}`: {e}")),
     };
     let name = if input == "-" { "<stdin>" } else { input };
     match handle.parse_bytes(&bytes) {
         Ok(tree) => out.stdout.push_str(&tree.sexpr(&bytes, spans)),
         Err(e) => {
             out.stderr.push_str(&diagnostic::render_bytes(&e, &bytes, name, &env.config));
-            out.code = 1;
+            out.code = Exit::Refused;
         }
     }
     out
@@ -128,18 +161,19 @@ fn refused(mut out: Outcome, drawn: String) -> Outcome {
     if !drawn.ends_with('\n') {
         out.stderr.push('\n');
     }
-    out.code = 1;
+    out.code = Exit::Refused;
     out
 }
 
-fn failed(mut out: Outcome, code: i32, message: &str) -> Outcome {
+/// A use that is wrong or a file not read, said.
+fn failed(mut out: Outcome, message: &str) -> Outcome {
     out.stderr.push_str(&format!("parso: {message}\n"));
-    out.code = code;
+    out.code = Exit::Usage;
     out
 }
 
 fn usage(out: Outcome, why: &str) -> Outcome {
-    let mut out = failed(out, 2, why);
+    let mut out = failed(out, why);
     out.stderr.push_str(USAGE);
     out
 }
