@@ -546,3 +546,20 @@ fn a_tagged_enum_from_an_array_names_its_tag() {
         assert!(e.contains(&format!("expected a map with the tag `{tag}`, found an array")), "{e}");
     }
 }
+
+/// A field read by its place is skipped both ways (`skip`), and the places
+/// after it move on both sides alike.
+#[test]
+fn a_field_by_place_is_skipped_both_ways() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(array)]
+    struct S {
+        a: u32,
+        #[parso(skip)]
+        b: u32,
+        c: u32,
+    }
+    let bytes = write(&S { a: 1, b: 2, c: 3 }).unwrap();
+    assert_eq!(bytes, [0x92, 0x01, 0x03]);
+    assert_eq!(read::<S>(&bytes).unwrap(), S { a: 1, b: 0, c: 3 });
+}

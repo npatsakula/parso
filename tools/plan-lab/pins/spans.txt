@@ -15,6 +15,8 @@ refuse_der_tags.rs:9:8-9:11 an OPTIONAL or DEFAULT field before this one is unde
 refuse_derive_keys.rs:103:19-103:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
 refuse_derive_keys.rs:114:5-114:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
 refuse_derive_keys.rs:122:5-122:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
+refuse_derive_keys.rs:133:13-133:22 a field read by its place is skipped both ways or not at all: `skip`
+refuse_derive_keys.rs:139:33-139:43 a field read by its place is skipped both ways or not at all: `skip`
 refuse_derive_keys.rs:13:19-13:20 `name` takes a string: `name = "…"`
 refuse_derive_keys.rs:20:13-20:19 `prefix` is said of a `flatten` field, the names of whose fields it begins
 refuse_derive_keys.rs:27:5-27:6 TOML keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON

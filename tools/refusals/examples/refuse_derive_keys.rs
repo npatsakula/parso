@@ -123,3 +123,17 @@ enum Shadowed {
 }
 
 fn main() {}
+
+// A field read by its place skipped one way alone would move the places
+// after it: `S { a: 1, b: 2, c: 3 }` would read back `S { a: 1, b: 0, c: 2 }`.
+#[derive(ReadMsgpack)]
+#[parso(array)]
+struct OneWay {
+    a: u32,
+    #[parso(skip_read)]
+    b: u32,
+    c: u32,
+}
+
+#[derive(ReadJson)]
+struct OneWayTuple(u32, #[parso(skip_write)] u32, u32);

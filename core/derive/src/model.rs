@@ -1428,6 +1428,17 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
 
 /// What cannot be read back as written is refused.
 fn check(c: &Container) -> syn::Result<()> {
+    // A read and a write count places each on its own side, so a field
+    // skipped one way alone would move the places after it the other.
+    let shapes: Vec<&Shape> = match &c.body {
+        Body::Struct(s) => vec![s],
+        Body::Enum(vars) => vars.iter().map(|v| &v.shape).collect(),
+    };
+    for f in shapes.into_iter().filter(|s| c.array.is_some() || matches!(s, Shape::Tuple(_))).flat_map(Shape::fields) {
+        if let Some(s) = f.said.get("skip_read").or(f.said.get("skip_write")).filter(|_| f.skip_read != f.skip_write && !f.skip()) {
+            return Err(syn::Error::new(s.span, "a field read by its place is skipped both ways or not at all: `skip`"));
+        }
+    }
     match &c.body {
         Body::Struct(shape) => {
             distinct_fields(&c.ident, shape.fields())?;
@@ -1825,6 +1836,9 @@ mod tests {
             ("struct S { #[parso(rest)] a: u8 }", "TOML keeps no fields as their bytes"),
             ("enum E { #[parso(other)] A(u8, u8) }", "`other` is said of a variant of no fields"),
             ("#[parso(array)] struct S { #[parso(flatten)] a: u8 }", "a struct written as an array"),
+            ("#[parso(array)] struct S { a: u8, #[parso(skip_read)] b: u8, c: u8 }", "a field read by its place is skipped both ways or not at all"),
+            ("struct S(u8, #[parso(skip_write)] u8);", "a field read by its place is skipped both ways or not at all"),
+            ("enum E { V(u8, #[parso(skip_read)] u8) }", "a field read by its place is skipped both ways or not at all"),
             ("#[parso] struct S { a: u8 }", "write it as `#[parso(...)]`"),
             ("#[parso(rename_all = \"Title\")] struct S { a: u8 }", "unknown rename_all convention"),
         ] {
