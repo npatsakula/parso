@@ -363,7 +363,10 @@ pub trait Walk {
     /// shorter (16384 ways at most, else none is said). Each reduction
     /// on that way of two symbols or more that takes in tokens both from
     /// before `pos` and from the way on is a rule those were in and had
-    /// not finished. Cold, as `expected` is.
+    /// not finished. Cold, as `expected` is: what a state reduces
+    /// whatever comes and what it does not refuse are found once a
+    /// state, a way is copied only for a column its state takes, and the
+    /// frames of the ways are one chain they share.
     fn frames(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<Frame> {
         let mut stack = vec![(self.initial(), 0usize)];
         for i in 0..pos {
@@ -388,60 +391,85 @@ pub trait Walk {
         // above it, and the frames so far. Each state above says whether
         // it holds a token of the way on, and where it starts if it holds
         // one from before `pos` (a rule made again of those holds no new
-        // token, and starts where they did).
+        // token, and starts where they did). The frames are a chain in
+        // `said`, each its frame and the one before, shared by the ways
+        // that go on from it.
         #[derive(Clone)]
         struct Way<S> {
             left: usize,
             above: Vec<(S, bool, Option<usize>)>,
-            frames: Vec<Frame>,
+            frames: Option<usize>,
         }
+        let said = std::cell::RefCell::new(Vec::<(Frame, Option<usize>)>::new());
         let reduce = |way: &mut Way<Self::State>, len: usize, nt: usize| {
             let off = len.min(way.above.len());
-            let popped: Vec<_> = way.above.drain(way.above.len() - off..).collect();
-            let fresh = popped.iter().any(|e| e.1);
+            let cut = way.above.len() - off;
+            let fresh = way.above[cut..].iter().any(|e| e.1);
             let start = if len > off {
                 way.left -= len - off;
                 Some(stack[way.left].1)
             } else {
-                popped.first().and_then(|e| e.2)
+                way.above.get(cut).and_then(|e| e.2)
             };
+            way.above.truncate(cut);
             // A rule of old symbols and new is one the input was in and
             // had not finished; a rule of one symbol is only its child.
             if let (true, Some(at), true) = (fresh, start, len > 1) {
-                if way.frames.last().is_none_or(|f| f.nt != nt || f.pos != at) {
-                    way.frames.push(Frame { nt, pos: at });
+                let mut said = said.borrow_mut();
+                if way.frames.is_none_or(|last| said[last].0 != Frame { nt, pos: at }) {
+                    said.push((Frame { nt, pos: at }, way.frames));
+                    way.frames = Some(said.len() - 1);
                 }
             }
             let under = way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
             way.above.push((self.goto(under, nt), fresh, start));
         };
         let top = |way: &Way<Self::State>| way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
-        // The one reduction a state makes whatever comes, if it is so.
-        let forced = |state: Self::State| {
-            let mut one = None;
-            for c in 0..cols {
-                match self.step(state, c) {
-                    Step::Error => {}
-                    Step::Reduce(len, nt) if one.is_none_or(|o| o == (len, nt)) => one = Some((len, nt)),
-                    _ => return None,
-                }
+        // Of a state, the one reduction it makes whatever comes, if it is
+        // so, and the columns it does not refuse; each found once.
+        let mut known: std::collections::HashMap<Self::State, (Option<(usize, usize)>, std::rc::Rc<[usize]>)> = Default::default();
+        let mut of = |state: Self::State| {
+            known
+                .entry(state)
+                .or_insert_with(|| {
+                    let (mut one, mut many, mut live) = (None, false, Vec::new());
+                    for c in 0..cols {
+                        match self.step(state, c) {
+                            Step::Error => continue,
+                            Step::Reduce(len, nt) if one.is_none_or(|o| o == (len, nt)) => one = Some((len, nt)),
+                            _ => many = true,
+                        }
+                        live.push(c);
+                    }
+                    (if many { None } else { one }, live.into())
+                })
+                .clone()
+        };
+        let unwind = |mut at: Option<usize>| {
+            let said = said.borrow();
+            let mut out = Vec::new();
+            while let Some(i) = at {
+                out.push(said[i].0);
+                at = said[i].1;
             }
-            one
+            out.reverse();
+            out
         };
         const MOST: usize = 1 << 14;
         let mut seen = std::collections::HashSet::from([(stack.len(), 0, stack[stack.len() - 1].0)]);
-        let mut queue = std::collections::VecDeque::from([Way { left: stack.len(), above: Vec::new(), frames: Vec::new() }]);
+        let mut queue = std::collections::VecDeque::from([Way { left: stack.len(), above: Vec::new(), frames: None }]);
         while let Some(from) = queue.pop_front() {
-            for c in 0..cols {
+            // A column the state refuses ends no way: tried no further.
+            for &c in of(top(&from)).1.iter() {
                 let mut way = from.clone();
                 loop {
                     match self.step(top(&way), c) {
-                        Step::Accept => return way.frames,
+                        Step::Accept => return unwind(way.frames),
                         Step::Error => break,
                         Step::Reduce(len, nt) => reduce(&mut way, len, nt),
                         Step::Shift(next) => {
                             way.above.push((next, true, None));
-                            while let Some((len, nt)) = forced(top(&way)) {
+                            while let (Some((len, nt)), _) = of(top(&way)) {
                                 reduce(&mut way, len, nt);
                             }
                             let key = (way.left, way.above.len(), top(&way));
