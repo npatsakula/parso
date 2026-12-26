@@ -957,18 +957,73 @@ impl<'a> EventCursor<'a> {
     /// whitespace runs (the raw-byte gaps between token spans)
     /// collapse to a single space, entities decode, a lone Word
     /// borrows.
+    ///
+    /// Tier-2 borrowing first: a run whose tokens are all **verbatim**
+    /// (Words and the bare `=`/`/` — their bytes are the input's
+    /// bytes) and whose every gap is exactly one space is
+    /// byte-identical to the input slice, because a single space is
+    /// precisely what the normalization would re-emit. Entities are
+    /// the only token that rewrites bytes; a wider gap the only other
+    /// difference — either forces the build path.
     fn text_run(&mut self, first: Spanned) -> Result<Option<Event<'a>>, Error> {
         if self.stack.is_empty() {
             return Err(self.out_of_place(first));
+        }
+        // The verbatim pre-scan — one pass, fused with the build: on
+        // the first non-verbatim token (an entity that decodes, a gap
+        // wider than one space) the verbatim PREFIX so far seeds the
+        // builder (the prefix slice equals what accumulating it would
+        // produce) and the loop below continues from the violating
+        // span. No span is walked twice. (The pin caught the first
+        // draft breaking here without building — a borrowed half-run
+        // and a split event.)
+        let mut j = self.i; // index of the span AFTER `first`
+        let mut verbatim_end = first.start + first.len;
+        // An entity as `first` leaves no verbatim prefix at all.
+        let mut verbatim = first.kind != K_ENTITY;
+        'probe: loop {
+            let Some(s) = self.spans_ref().get(j).copied() else {
+                break 'probe; // batch end: the run is over — borrow ok
+            };
+            if !matches!(s.kind, K_WORD | K_ENTITY | K_EQ | K_SLASH) {
+                break 'probe; // markup: the run is over — borrow ok
+            }
+            if s.kind == K_ENTITY {
+                verbatim = false; // decodes: the slice would be raw
+                break 'probe;
+            }
+            if verbatim_end < s.start
+                && &self.input.as_bytes()[verbatim_end..s.start] != b" "
+            {
+                verbatim = false; // a wider gap normalizes
+                break 'probe;
+            }
+            verbatim_end = s.start + s.len;
+            j += 1;
+        }
+        if verbatim {
+            self.i = j;
+            let text = Cow::Borrowed(&self.input[first.start..verbatim_end]);
+            return Ok(Some(Event::Text(text)));
         }
         enum Acc<'x> {
             None,
             Word(&'x str),
             Built(String),
         }
-        let mut acc = Acc::None;
-        let mut prev_end = first.start;
-        let mut span = first;
+        // Seed the builder with the verbatim prefix (empty when `first`
+        // itself was an entity) and continue at the violating span —
+        // or at `first` when there is no prefix at all. The loop's
+        // convention: `self.i` points PAST `span` at entry.
+        let (mut acc, mut prev_end, mut span) = if j == self.i {
+            // The pre-scan rejected `first` itself.
+            (Acc::None, first.start, first)
+        } else {
+            let prefix = &self.input[first.start..verbatim_end];
+            let next = self.spans_ref()[j];
+            self.i = j + 1; // the prefix spans plus the violating one
+            (Acc::Built(prefix.to_string()), verbatim_end, next)
+        };
         loop {
             if prev_end < span.start {
                 // A whitespace run between tokens: one space.

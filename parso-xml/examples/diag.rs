@@ -61,6 +61,35 @@ fn min_of<T>(n: usize, mut f: impl FnMut() -> T) -> std::time::Duration {
     best
 }
 
+/// The entity-free twin: same shape, every escape replaced by plain
+/// words — the tier-two borrowing tier's natural habitat.
+fn doc_plain(entries: usize) -> String {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<!-- a bench document -->\n");
+    out.push_str("<library updated=\"2026-10-30\" xmlns:x=\"urn:x\">\n");
+    for i in 0..entries {
+        out.push_str(&format!(
+            "  <book id=\"{i}\" available=\"{}\" x:shelf=\"s{}\">\n\
+             \x20   <title>Title {i}: just plain words here</title>\n\
+             \x20   <author>Author {} and Company</author>\n\
+             \x20   <pages>{}</pages>\n\
+             \x20   <note><![CDATA[raw <b> & {} ]]></note>\n\
+             \x20   <abstract>First word and a longer run of ordinary \
+             text for the {i}-th entry, mixed with plain numbers {} and {} .</abstract>\n\
+             \x20 </book>\n",
+            i % 2 == 0,
+            i % 9,
+            i % 97,
+            100 + i % 800,
+            i % 13,
+            i % 29,
+            (i * i) % 101,
+        ));
+    }
+    out.push_str("</library>\n");
+    out
+}
+
 fn main() {
     let iters: usize = std::env::args()
         .nth(1)
@@ -218,4 +247,52 @@ fn main() {
     );
     println!("  walk only            {:>8.3} ms  ({:.0}% of events)", total - us(lex), 100.0 * (total - us(lex)) / total);
     println!("  dom                  {:>8.3} ms", us(dom));
+
+    // ---- The entity-free twin: where tier-two borrowing pays ----
+    let plain = doc_plain(6_000);
+    println!("\nentity-free twin: {} bytes", plain.len());
+    let mut borrowed = 0u64;
+    let mut borrowed_b = 0u64;
+    let mut owned = 0u64;
+    let mut owned_b = 0u64;
+    {
+        let mut ev = xml.events(&plain);
+        while let Some(e) = ev.next_event().expect("walks") {
+            if let Event::Text(t) = e {
+                match t {
+                    Cow::Borrowed(s) => {
+                        borrowed += 1;
+                        borrowed_b += s.len() as u64;
+                    }
+                    Cow::Owned(s) => {
+                        owned += 1;
+                        owned_b += s.len() as u64;
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "  text: {borrowed} borrowed ({} B), {owned} owned ({} B)",
+        borrowed_b, owned_b
+    );
+    let plain_lex = min_of(n, || parso_xml::xmllex::lex(&plain).unwrap().len());
+    let plain_events = min_of(n, || {
+        let mut ev = xml.events(&plain);
+        let mut c = 0usize;
+        while let Some(e) = ev.next_event().expect("walks") {
+            let _ = e;
+            c += 1;
+        }
+        c
+    });
+    let pu = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    println!(
+        "  events: {:.3} ms (scan {:.3} ms, walk {:.3} ms) = {:.2}x quick-xml ({:.3} ms)",
+        pu(plain_events),
+        pu(plain_lex),
+        pu(plain_events) - pu(plain_lex),
+        pu(plain_events) / us(quick),
+        us(quick)
+    );
 }

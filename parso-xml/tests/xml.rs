@@ -757,6 +757,43 @@ fn grammar_errors_name_what_was_expected() {
 }
 
 #[test]
+/// Tier-2 borrowed text: an entity-free run with single-space gaps is
+/// byte-identical to the input slice and must borrow across words;
+/// entities and wider gaps still force the owned build (decoding
+/// rewrites bytes, normalization collapses the gap).
+#[test]
+fn text_borrowing_tiers() {
+    use std::borrow::Cow;
+    let xml = Xml::new().unwrap();
+    fn first_text<'a>(xml: &Xml, doc: &'a str) -> Cow<'a, str> {
+        let mut ev = xml.events(doc);
+        ev.next_event().unwrap(); // StartTag
+        match ev.next_event().unwrap().unwrap() {
+            Event::Text(t) => t,
+            other => panic!("expected text, got {other:?}"),
+        }
+    }
+    // Multi-word, entity-free, single spaces: borrows the slice.
+    let doc = "<a>hello brave new world</a>";
+    let t = first_text(&xml, doc);
+    assert!(
+        matches!(t, Cow::Borrowed(_)),
+        "entity-free single-spaced text borrows, got {t:?}"
+    );
+    // A double space normalizes to one: owned.
+    let t = first_text(&xml, "<a>hello  brave</a>");
+    assert!(matches!(t, Cow::Owned(_)), "wide gap builds");
+    assert_eq!(t, "hello brave");
+    // A tab gap normalizes to one space: owned.
+    let t = first_text(&xml, "<a>hello\tbrave</a>");
+    assert!(matches!(t, Cow::Owned(_)), "tab gap builds");
+    // Entities decode: owned.
+    let t = first_text(&xml, "<a>hello &amp; brave</a>");
+    assert!(matches!(t, Cow::Owned(_)), "entity builds");
+    assert_eq!(t, "hello & brave");
+}
+
+#[test]
 fn structural_matches_lex() {
     // The family-gate structural pass vs the emitted lex (group +
     // inline tables): spans, kinds via kind_at, verdicts and full
