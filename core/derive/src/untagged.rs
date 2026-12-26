@@ -6,7 +6,9 @@
 //! format says of the meeting places what its own analysis can: JSON
 //! the shapes of the values, a record format what the later one
 //! writes there against what the earlier one reads, its
-//! `Read::WRITTEN` against its `Read::KINDS`.
+//! `Read::WRITTEN` against its `Read::KINDS` — and, where the text
+//! kind is all they share, the language of text each reads, its
+//! `Read::TEXT`, against the other's.
 //!
 //! An untagged enum reads the first variant that takes the value, so
 //! for variants j < k, nothing variant k writes may be read by j. A
@@ -31,9 +33,12 @@ use syn::Ident;
 pub enum Leaf {
     /// A field's type, walked by the format's own analysis.
     Ty(syn::Type),
-    /// A field read and written another way — `as`, `from`,
-    /// `try_from` or `into` — whose payload is not the model's to
-    /// know.
+    /// A field read and written by its adapter, `as = A` of its own
+    /// type: what it reads and writes is the adapter's — `Got<A, T>`
+    /// of the two — kinds, written kinds and the language of text.
+    Adapted(syn::Type, syn::Type),
+    /// A field read and written another way — `from`, `try_from` or
+    /// `into` — whose payload is not the model's to know.
     Any,
     /// The payload of a unit variant.
     Unit,
@@ -192,10 +197,17 @@ fn tuple_fields(fields: &[Field], writing: bool) -> Vec<&Field> {
         .collect()
 }
 
-/// What a field is to the meeting: its type, or a type the derive
-/// cannot see into — `as`, `from`, `try_from` or `into`.
+/// What a field is to the meeting: its type, its adapter — `as = A`,
+/// over the field's own type — or a type the derive cannot see into —
+/// `from`, `try_from` or `into`.
 fn leaf_of(f: &Field) -> Leaf {
-    if f.adapted().is_some() || f.from.is_some() || f.into.is_some() {
+    if let Some(as_ty) = &f.as_ty {
+        // The adapter as it is spelled, over the field's own type: the
+        // `Option` of an `Option` field's stays, so what the leaf reads
+        // is what the whole field does, null and all.
+        return Leaf::Adapted(as_ty.clone(), f.ty.clone());
+    }
+    if f.from.is_some() || f.into.is_some() {
         return Leaf::Any;
     }
     Leaf::Ty(f.ty.clone())

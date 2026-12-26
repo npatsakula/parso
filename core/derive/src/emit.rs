@@ -297,26 +297,35 @@ pub fn bind(v: &Var) -> TokenStream2 {
     quote! { { #(#binds),* } }
 }
 
-/// The kinds of value the field's read takes, `Read::KINDS`'s bits: any
-/// value, where the field is read another way — its `as` adapter, `from`
-/// or `try_from`, or skipped in this direction alone by its place, its
-/// value read and dropped.
+/// The kinds of value the field's read takes, `Read::KINDS`'s bits: a
+/// field read by its adapter takes the adapter's, `Got<A, T>`'s of it
+/// — the `Option` it is spelled over carrying the null its read's own
+/// wrapper takes — and any value, where the field is read another way
+/// — `from` or `try_from` — or skipped in this direction alone by its
+/// place, its value read and dropped.
 pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
-    if f.placed() || f.adapted().is_some() || f.from.is_some() {
+    if f.placed() || f.from.is_some() {
         return quote! { #kind::ANY };
+    }
+    if let Some(as_ty) = &f.as_ty {
+        return quote! { <#krate::Got<#as_ty, #ty> as #read>::KINDS };
     }
     quote! { <#ty as #read>::KINDS }
 }
 
 /// The kinds of value the field's write makes, `Read::WRITTEN`'s bits:
-/// any value, where the field is written another way — its `as`
-/// adapter, `from`, `try_from` or `into`. A field skipped for reading
-/// alone is written as any other.
+/// a field written by its adapter makes the adapter's, `Got<A, T>`'s
+/// of it. Any value, where the field is written another way — `from`,
+/// `try_from` or `into`. A field skipped for reading alone is written
+/// as any other.
 pub fn field_written(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
-    if f.adapted().is_some() || f.from.is_some() || f.into.is_some() {
+    if f.from.is_some() || f.into.is_some() {
         return quote! { #kind::ANY };
+    }
+    if let Some(as_ty) = &f.as_ty {
+        return quote! { <#krate::Got<#as_ty, #ty> as #read>::WRITTEN };
     }
     quote! { <#ty as #read>::WRITTEN }
 }

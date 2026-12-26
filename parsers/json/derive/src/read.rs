@@ -1370,7 +1370,10 @@ fn leaf_gate(write: &Leaf, read: &Leaf) -> Gate {
     };
     let walk = |l: &Leaf, writing: bool| match l {
         Leaf::Ty(ty) => Shape::walk(ty, writing),
-        Leaf::Any => Shape::Unknown,
+        // A field's adapter reads a text no shape of the gate's sees:
+        // its language is a const of the adapter's, beyond this
+        // derive-time gate, so the pair is undecided here.
+        Leaf::Adapted(..) | Leaf::Any => Shape::Unknown,
         Leaf::Unit => Shape::Null,
         // The shape arms below meet a map or an array as the shape.
         Leaf::Map | Leaf::Array => Shape::Unknown,

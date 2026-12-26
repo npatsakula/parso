@@ -8,6 +8,11 @@
 //! read. The refusal that comes out of [`refusal`] is a [`Message`]:
 //! text built in a fixed buffer, without a heap, so a `panic!` in a
 //! `const` item can say it, with the witness in quotes.
+//!
+//! [`told_apart`] folds the languages into the second stage of the
+//! untagged order check — a pair of variants told apart by what they
+//! read — beside the kinds the first stage holds it by, as a [`Told`]
+//! a derive's named const holds and its `read` matches on.
 
 /// A language of byte strings as a DFA a const can hold: a superset of
 /// what the leaf reads (`exact` where it is that language and no more).
@@ -240,7 +245,73 @@ pub const fn refusal(a_name: &str, a: &Lang, b_name: &str, b: &Lang) -> Option<M
             let m = Message::new().text("`").text(a_name).text("` and `").text(b_name).text(may).witness(&w);
             Some(m.text(": an untagged enum's variants are told apart by what they read"))
         }
-        Verdict::TooLarge => Some(Message::new().text("the languages of `").text(a_name).text("` and `").text(b_name).text("` are too large to compare")),
+        Verdict::TooLarge => Some(Message::new().text("`").text(a_name).text("` and `").text(b_name).text("` are too large to compare: say `#[parso(allow_undecided)]` on the enum")),
+    }
+}
+
+/// What the second stage of the untagged order check makes of one pair
+/// of an untagged enum's variants: [`Told::Apart`] where some leaf
+/// tells them apart — the kinds of value the later writes there none
+/// the earlier reads, or, text being all they share there, the
+/// languages of what they read disjoint — [`Told::ByText`] where text
+/// is all they share and the languages are not, the refusal in tow,
+/// and [`Told::ByKinds`] where a leaf shares a kind besides text or
+/// there is no leaf at all, which the first stage's refusal by kinds
+/// owns. What a derive's named `TOLD_APART` const holds, the checks in
+/// its `read` matching on it.
+// A `Message` is large beside the two empty variants, and none of this
+// is built at run time: it is a const's own value.
+#[allow(clippy::large_enum_variant)]
+pub enum Told {
+    /// Some leaf tells the pair apart: the enum's order is sound.
+    Apart,
+    /// Text is all the pair shares and the languages are not disjoint:
+    /// the refusal, saying the text both read.
+    ByText(Message),
+    /// A leaf shares a kind besides text, or there is no leaf: the
+    /// kinds stage's own refusal owns the pair.
+    ByKinds,
+}
+
+/// One pair of an untagged enum's variants, told apart by what they
+/// read: [`Told`] of the pair's leaves, each the kinds of value the
+/// later variant writes there, the kinds the earlier one reads there,
+/// and the language of text each reads there. `j` and `k` name the
+/// variants, for the refusal. A leaf tells the pair apart where the
+/// kinds of what the later writes there are none the earlier reads, or
+/// where text is all they share there and the languages are disjoint;
+/// where text is all every leaf shares and no leaf's languages are
+/// disjoint, the first leaf's refusal is the pair's — the other leaves
+/// share a text too, none of them told apart either.
+pub const fn told_apart(j: &str, k: &str, leaves: &[(u16, u16, &Lang, &Lang)]) -> Told {
+    let mut i = 0;
+    while i < leaves.len() {
+        let (written, kinds, jt, kt) = leaves[i];
+        let both = written & kinds;
+        if both == 0 {
+            return Told::Apart;
+        }
+        if both == crate::kind::TEXT && let Verdict::Disjoint = shared(jt, kt) {
+            return Told::Apart;
+        }
+        i += 1;
+    }
+    // No leaf tells the pair apart. A leaf that shares a kind besides
+    // text, or no leaf at all — a `flatten` field, which nothing tells
+    // apart — is the kinds stage's to refuse.
+    let mut i = 0;
+    while i < leaves.len() {
+        if leaves[i].0 & leaves[i].1 != crate::kind::TEXT {
+            return Told::ByKinds;
+        }
+        i += 1;
+    }
+    match leaves.len() {
+        0 => Told::ByKinds,
+        _ => match refusal(j, leaves[0].2, k, leaves[0].3) {
+            Some(m) => Told::ByText(m),
+            None => Told::Apart,
+        },
     }
 }
 
@@ -318,7 +389,7 @@ mod tests {
     fn two_200_state_languages_are_too_large_to_compare() {
         assert!(matches!(shared(&CA200, &CB200), Verdict::TooLarge));
         let m = refusal("A", &CA200, "B", &CB200).unwrap();
-        assert_eq!(m.as_str(), "the languages of `A` and `B` are too large to compare");
+        assert_eq!(m.as_str(), "`A` and `B` are too large to compare: say `#[parso(allow_undecided)]` on the enum");
     }
 
     #[test]
@@ -359,4 +430,51 @@ mod tests {
         Some(m) => panic!("{}", m.as_str()),
         None => (),
     };
+
+    /// One leaf of a pair, text being all it shares: the later writes
+    /// the text kind, the earlier reads it, each its own language.
+    const fn text_leaf<'a>(jt: &'a Lang, kt: &'a Lang) -> (u16, u16, &'a Lang, &'a Lang) {
+        (crate::kind::TEXT, crate::kind::TEXT, jt, kt)
+    }
+
+    #[test]
+    fn a_pair_of_leaves_told_apart_by_kinds_or_by_language() {
+        // Kinds tell a pair apart: an integer written against a text
+        // read, whatever the languages.
+        let told = told_apart("A", "B", &[(crate::kind::INT, crate::kind::TEXT, &Lang::ANY, &Lang::ANY)]);
+        assert!(matches!(told, Told::Apart));
+        // Text is all they share and the languages are disjoint: told
+        // apart by what they read.
+        let told = told_apart("At", "V4", &[text_leaf(&STAMP, &IPV4)]);
+        assert!(matches!(told, Told::Apart));
+        // A leaf sharing a kind besides text is the kinds stage's.
+        let told = told_apart("A", "B", &[(crate::kind::MAP, crate::kind::MAP, &Lang::ANY, &Lang::ANY)]);
+        assert!(matches!(told, Told::ByKinds));
+        // No leaf at all — a `flatten` field — likewise.
+        assert!(matches!(told_apart("A", "B", &[]), Told::ByKinds));
+        // One leaf told apart by kinds saves a pair another leaf of
+        // which shares a kind besides text.
+        let told = told_apart("A", "B", &[(crate::kind::MAP, crate::kind::MAP, &Lang::ANY, &Lang::ANY), (crate::kind::INT, crate::kind::TEXT, &Lang::ANY, &Lang::ANY)]);
+        assert!(matches!(told, Told::Apart));
+        // One leaf told apart by its language saves it too.
+        let told = told_apart("A", "B", &[(crate::kind::TEXT, crate::kind::TEXT, &STAMP, &DATE_TIME), (crate::kind::TEXT, crate::kind::TEXT, &STAMP, &IPV4)]);
+        assert!(matches!(told, Told::Apart));
+    }
+
+    #[test]
+    fn a_pair_the_languages_do_not_tell_apart_is_refused_saying_the_text() {
+        // The `Both` case: two exact languages sharing the stamp.
+        let Told::ByText(m) = told_apart("At", "Loose", &[text_leaf(&STAMP, &DATE_TIME)]) else { panic!("not refused") };
+        assert_eq!(m.as_str(), "`At` and `Loose` both read \"0000-00-00T00:00:00Z\": an untagged enum's variants are told apart by what they read");
+        // The `MayBoth` case: a superset, `may both read`.
+        let Told::ByText(m) = told_apart("At", "Any", &[text_leaf(&STAMP, &Lang::ANY)]) else { panic!("not refused") };
+        assert_eq!(m.as_str(), "`At` and `Any` may both read \"0000-00-00T00:00:00Z\": an untagged enum's variants are told apart by what they read");
+        // The `TooLarge` case: the walk not decided.
+        let Told::ByText(m) = told_apart("A", "B", &[text_leaf(&CA200, &CB200)]) else { panic!("not refused") };
+        assert_eq!(m.as_str(), "`A` and `B` are too large to compare: say `#[parso(allow_undecided)]` on the enum");
+        // The first leaf's refusal where every leaf shares a text: the
+        // second would say its own.
+        let Told::ByText(m) = told_apart("At", "Loose", &[text_leaf(&Lang::ANY, &Lang::ANY), text_leaf(&STAMP, &DATE_TIME)]) else { panic!("not refused") };
+        assert!(m.as_str().starts_with("`At` and `Loose` may both read \"\""), "{}", m.as_str());
+    }
 }

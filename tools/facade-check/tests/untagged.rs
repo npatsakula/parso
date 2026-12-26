@@ -8,9 +8,15 @@
 //! are none the earlier reads — so a pair the kinds cannot decide says
 //! `allow_undecided`, as JSON's always have. An integer and a float
 //! are told apart so: integers write the integer kind, floats the
-//! float kind, and the kinds say of each only what it reads.
+//! float kind, and the kinds say of each only what it reads. Where
+//! the text kind is all a pair shares, the second stage holds it: the
+//! language of text each leaf reads — a `Text<P>` adapter's, its `P`
+//! a `TextAdapter` whose `LANG` is `lang;` in a `parser!` — walked
+//! against the other's, two disjoint ones telling the pair apart.
 
 use parso::error::ErrorKind;
+use parso::format::Text;
+use parso::format::lang::Lang;
 
 macro_rules! records {
     ($($item:item)*) => {$(
@@ -138,6 +144,91 @@ records! {
     struct Wrap<T> {
         vs: Vec<T>,
     }
+
+    /// Two text adapters of disjoint languages — a stamp and an IPv4
+    /// address, each parsed from its text by a `Text<P>` whose `P`
+    /// names the language `lang;` says of its parser — in an untagged
+    /// enum with no `allow_undecided`: the text kind is all the pair
+    /// shares, so the first stage of the order check alone would
+    /// refuse it, and the second tells it apart by what they read.
+    /// Round trips below: each variant's text written and read back by
+    /// its parse, the earlier variant's parse refusing the later's
+    /// text and the read moving on to it.
+    #[parso(untagged)]
+    enum When {
+        At(#[parso(as = Text<StampP>)] Stamp),
+        Addr(#[parso(as = Text<V4P>)] V4),
+    }
+}
+
+// The languages the adapters name, as `lang;` says of each parser: a
+// stamp, `0000-00-00T00:00:00Z`-shaped, and an IPv4 address, disjoint
+// of it — no text is both.
+parso::parser! {
+    stamp {
+        ws    = [' '];
+        Num   = ['0'..='9'];
+        Minus = "-";
+        T     = "T";
+        Colon = ":";
+        Z     = "Z";
+        lang;
+        start stamp;
+        rule stamp {
+            Num Num Num Num Minus Num Num Minus Num Num
+            T Num Num Colon Num Num Colon Num Num Z = "stamp",
+        }
+    }
+}
+
+parso::parser! {
+    v4 {
+        ws  = [' '];
+        Num = ['0'..='9']+;
+        Dot = ".";
+        lang;
+        start v4;
+        rule v4 {
+            a: Num Dot b: Num Dot c: Num Dot d: Num = "v4",
+        }
+    }
+}
+
+/// A stamp: its text, kept as it is read.
+#[derive(Clone, Debug, PartialEq)]
+struct Stamp(String);
+
+/// An IPv4 address: its text, kept as it is read.
+#[derive(Clone, Debug, PartialEq)]
+struct V4(String);
+
+/// The adapter a stamp's field is read through: the parser's language,
+/// its parse of the text, the text itself shown back.
+struct StampP;
+
+impl parso::format::TextAdapter<Stamp> for StampP {
+    const LANG: Lang = stamp::LANG;
+    fn parse(text: &str) -> Result<Stamp, parso::error::Error> {
+        stamp::parse(text)?;
+        Ok(Stamp(text.to_owned()))
+    }
+    fn show(v: &Stamp) -> impl std::fmt::Display {
+        v.0.as_str()
+    }
+}
+
+/// An IPv4 address's, likewise.
+struct V4P;
+
+impl parso::format::TextAdapter<V4> for V4P {
+    const LANG: Lang = v4::LANG;
+    fn parse(text: &str) -> Result<V4, parso::error::Error> {
+        v4::parse(text)?;
+        Ok(V4(text.to_owned()))
+    }
+    fn show(v: &V4) -> impl std::fmt::Display {
+        v.0.as_str()
+    }
 }
 
 fn plain(depth: usize) -> Node {
@@ -241,6 +332,25 @@ fn pairs_the_written_kinds_tell_apart_round_trip_in_every_record_format() {
     all!(Two, twos);
     all!(Und, unds);
     all!(N, ns);
+}
+
+/// The two disjoint text adapters are accepted — the second stage of
+/// the order check telling the pair apart by the languages of what
+/// they read, where the first stage alone would refuse it — and every
+/// record format round trips them: a value of either variant written
+/// as its text and read back, the earlier variant's parse refusing the
+/// later variant's text and the read moving on to it.
+#[test]
+fn two_disjoint_text_adapters_round_trip_in_every_record_format() {
+    let whens = vec![When::At(Stamp("2026-11-22T10:00:00Z".to_owned())), When::Addr(V4("127.0.0.1".to_owned()))];
+    let made = parso::msgpack::write(&whens).unwrap();
+    assert_eq!(parso::msgpack::read::<Vec<When>>(&made).unwrap(), whens, "msgpack");
+    let made = parso::cbor::write(&whens).unwrap();
+    assert_eq!(parso::cbor::read::<Vec<When>>(&made).unwrap(), whens, "cbor");
+    let made = parso::bson::write(&Wrap { vs: whens.clone() }).unwrap();
+    assert_eq!(parso::bson::read::<Wrap<When>>(&made).unwrap().vs, whens, "bson");
+    let made = parso::toml::write(&Wrap { vs: whens.clone() }).unwrap();
+    assert_eq!(parso::toml::read::<Wrap<When>>(&made).unwrap().vs, whens, "toml");
 }
 
 #[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]

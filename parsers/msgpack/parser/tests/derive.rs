@@ -725,3 +725,76 @@ fn a_sequence_of_bytes_is_a_byte_string_by_its_type() {
     let n = write(&Held::N(7)).unwrap();
     assert_eq!(read::<Held>(&n).unwrap(), Held::N(7));
 }
+
+/// An untagged pair of text adapters of disjoint languages — a word of
+/// `a`s and a word of `b`s, each read and written as its text — is
+/// told apart by the second stage of the order check, the language of
+/// text each reads against the other's: the first stage alone would
+/// refuse them, the text kind being all they share. So the enum
+/// compiles with no `allow_undecided` and round trips, the earlier
+/// variant's parse refusing the later variant's text and the read
+/// moving on to it.
+#[test]
+fn an_untagged_pair_of_disjoint_text_adapters_is_told_apart_by_what_they_read() {
+    use parso_format::lang::Lang;
+    use parso_msgpack::{Text, TextAdapter};
+
+    /// A word of one letter, one or more of it: the language an adapter
+    /// names, as the tables a `Lang` holds.
+    const fn word(b: u8) -> ([u8; 256], [u16; 6], [bool; 3]) {
+        let mut classes = [0u8; 256];
+        classes[b as usize] = 1;
+        // The start and the word's own state, each on the letter's class
+        // to the word's.
+        let mut trans = [0u16; 6];
+        trans[3] = 2;
+        trans[5] = 2;
+        let mut accept = [false; 3];
+        accept[2] = true;
+        (classes, trans, accept)
+    }
+    const A: Lang = { const T: ([u8; 256], [u16; 6], [bool; 3]) = word(b'a'); Lang { classes: &T.0, trans: &T.1, width: 2, accept: &T.2, exact: true } };
+    const B: Lang = { const T: ([u8; 256], [u16; 6], [bool; 3]) = word(b'b'); Lang { classes: &T.0, trans: &T.1, width: 2, accept: &T.2, exact: true } };
+
+    /// A word of `a`s, read and written as its text.
+    struct AWord;
+    impl TextAdapter<String> for AWord {
+        const LANG: Lang = A;
+        fn parse(text: &str) -> Result<String, parso_msgpack::Error> {
+            match !text.is_empty() && text.bytes().all(|b| b == b'a') {
+                true => Ok(text.to_owned()),
+                false => Err(parso_msgpack::Error::custom("a word of `a`s")),
+            }
+        }
+        fn show(v: &String) -> impl std::fmt::Display {
+            v
+        }
+    }
+
+    /// A word of `b`s, likewise.
+    struct BWord;
+    impl TextAdapter<String> for BWord {
+        const LANG: Lang = B;
+        fn parse(text: &str) -> Result<String, parso_msgpack::Error> {
+            match !text.is_empty() && text.bytes().all(|b| b == b'b') {
+                true => Ok(text.to_owned()),
+                false => Err(parso_msgpack::Error::custom("a word of `b`s")),
+            }
+        }
+        fn show(v: &String) -> impl std::fmt::Display {
+            v
+        }
+    }
+
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    #[parso(untagged)]
+    enum Word {
+        A(#[parso(as = Text<AWord>)] String),
+        B(#[parso(as = Text<BWord>)] String),
+    }
+    let words = vec![Word::A("aaa".to_owned()), Word::B("bbb".to_owned())];
+    let bytes = write(&words).unwrap();
+    assert_eq!(read::<Vec<Word>>(&bytes).unwrap(), words);
+    // A text no variant reads is refused as one that none of them does.
+    assert_eq!(refusal::<Word>(&[0xa1, b'c']), "expected a value of one of `Word`'s variants, found one that none of them reads at byte 0");
+}

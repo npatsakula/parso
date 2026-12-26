@@ -94,13 +94,13 @@ adjacent index bson true 147 bytes ee480cd4cc16c24a
 adjacent index bson false 147 bytes ee480cd4cc16c24a
 adjacent index toml true 147 bytes 0d73649dfa318e60
 adjacent index toml false 147 bytes 0d73649dfa318e60
-untagged msgpack true 8004 bytes bff42467ccf5653b
+untagged msgpack true 12511 bytes e7f3c6c9b75c9eb8
 untagged msgpack false 1356 bytes c5a6eb11cc980915
-untagged cbor true 7746 bytes c8acbd2ac1914975
+untagged cbor true 12019 bytes 04350998cd1f4b8e
 untagged cbor false 1275 bytes 7a392910bdfdbf31
-untagged bson true 7746 bytes f10bbcecd5bfd861
+untagged bson true 12019 bytes e1990bc3c3d84f2a
 untagged bson false 1275 bytes a993a4dc71539a0b
-untagged toml true 7746 bytes d6ece07e188fe95d
+untagged toml true 12019 bytes 03ac7d26011e3866
 untagged toml false 1275 bytes 6c634ebc10f637dd
 other msgpack true 1500 bytes c285407c02797b2c
 other msgpack false 1195 bytes e7b729a1aff40041

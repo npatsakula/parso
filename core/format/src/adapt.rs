@@ -4,13 +4,17 @@
 //! [`WriteAs`] of the field's, generic over the format, so one is
 //! written once; and `Option`, `Vec`, `Box` and the maps of an adapter
 //! are the adapters of those of its type, `as = Vec<Option<Text<Rfc3339>>>`.
+//! [`ReadAs`] says the kinds of value the adapter reads and writes and
+//! the language of text it reads, as a type's `Read` does, so an
+//! untagged enum's order check holds a field's adapter by them.
 //!
 //! What most adapters are is a text parsed: [`Text<P>`] of a
 //! [`TextAdapter`], whose error is said where in the input the text's
 //! byte it is about stands, escapes and all, by [`TextAt`].
 
 use crate::error::Error;
-use crate::{Format, Read, Write};
+use crate::{kind, Format, Read, Write};
+use crate::lang::Lang;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
@@ -21,6 +25,22 @@ use std::ops::Range;
 /// The adapter `Self` reading a `T` in the format `F`.
 #[diagnostic::on_unimplemented(message = "`{Self}` is no adapter that reads a `{T}` as {F}", note = "`as = A` takes a type `A: ReadAs<'_, F, T>` of the field's type `T`: `Text<P>`, `Parsed`, or `Option`, `Vec`, `Box` or a map of one")]
 pub trait ReadAs<'i, F: Format, T> {
+    /// The kinds of value it reads, [`kind`](crate::kind)'s bits: what
+    /// an untagged enum goes by to try only the variants that may read
+    /// the value ahead, as a type's own [`Read::KINDS`] does. Any kind
+    /// unless the adapter says.
+    const KINDS: u16 = kind::ANY;
+    /// The kinds of value its write makes, as [`Read::WRITTEN`] is a
+    /// type's: what an untagged enum's order check holds the later
+    /// variant of a pair by. The kinds it reads, where the adapter says
+    /// no less.
+    const WRITTEN: u16 = Self::KINDS;
+    /// The language of text it reads, [`Lang`]: what the second stage
+    /// of an untagged enum's order check tells a pair of variants apart
+    /// by, where the text kind is all they share. Every text, a
+    /// superset, unless the adapter says no less.
+    const TEXT: Lang = Lang::ANY;
+
     fn read_as(cur: &mut F::Reader<'i>) -> Result<T, Error>;
 }
 
@@ -39,6 +59,11 @@ pub struct Got<A, T>(pub T, pub PhantomData<A>);
 pub struct As<'a, A, T: ?Sized>(&'a T, PhantomData<A>);
 
 impl<'i, F: Format, A: ReadAs<'i, F, T>, T> Read<'i, F> for Got<A, T> {
+    // The adapter's kinds, written and language, forwarded: a `Got` is
+    // a `T` read by `A`, so what it reads is what `A` does.
+    const KINDS: u16 = A::KINDS;
+    const WRITTEN: u16 = A::WRITTEN;
+    const TEXT: Lang = A::TEXT;
     #[inline]
     fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
         A::read_as(cur).map(|v| Got(v, PhantomData))
@@ -61,12 +86,22 @@ impl<F: Format, A: WriteAs<F, T>, T: ?Sized> Write<F> for As<'_, A, T> {
 
 /// A container of an adapter is the adapter of the container: read as
 /// the format reads `$got` and unwrapped, written as it writes `$sent`.
+/// Its consts — `$kinds` and `$written`, what the container's adapter
+/// reads and writes, and `$text`, the language it reads — are the
+/// container's own beside the adapter's: `Option` reads a null too and
+/// passes the language through, `Box` passes all three through, `Vec`
+/// is an array and a map a map, their languages every text.
 macro_rules! composed {
-    ($([$($g:tt)*] $of:ty, $to:ty, $got:ty, |$r:ident| $unwrap:expr, $sent:ty, |$v:ident| $wrap:expr;)*) => {$(
+    ($([$($g:tt)*] $of:ty, $to:ty, $got:ty, |$r:ident| $unwrap:expr, $sent:ty, |$v:ident| $wrap:expr,
+        $kinds:expr, $written:expr, $text:expr;)*) => {$(
         impl<'i, F: Format, A: ReadAs<'i, F, T>, T, $($g)*> ReadAs<'i, F, $to> for $of
         where
             $got: Read<'i, F>,
         {
+            const KINDS: u16 = $kinds;
+            const WRITTEN: u16 = $written;
+            const TEXT: Lang = $text;
+
             fn read_as(cur: &mut F::Reader<'i>) -> Result<$to, Error> {
                 let $r = <$got>::read(cur)?;
                 Ok($unwrap)
@@ -85,13 +120,18 @@ macro_rules! composed {
     )*};
 }
 composed! {
-    [] Option<A>, Option<T>, Option<Got<A, T>>, |r| r.map(|g| g.0), Option<As<'a, A, T>>, |v| v.as_ref().map(|v| As(v, PhantomData));
-    [] Box<A>, Box<T>, Got<A, T>, |r| Box::new(r.0), As<'a, A, T>, |v| As(&**v, PhantomData);
-    [] Vec<A>, Vec<T>, Vec<Got<A, T>>, |r| r.into_iter().map(|g| g.0).collect(), Vec<As<'a, A, T>>, |v| v.iter().map(|v| As(v, PhantomData)).collect();
+    [] Option<A>, Option<T>, Option<Got<A, T>>, |r| r.map(|g| g.0), Option<As<'a, A, T>>, |v| v.as_ref().map(|v| As(v, PhantomData)),
+        kind::NULL | A::KINDS, kind::NULL | A::WRITTEN, A::TEXT;
+    [] Box<A>, Box<T>, Got<A, T>, |r| Box::new(r.0), As<'a, A, T>, |v| As(&**v, PhantomData),
+        A::KINDS, A::WRITTEN, A::TEXT;
+    [] Vec<A>, Vec<T>, Vec<Got<A, T>>, |r| r.into_iter().map(|g| g.0).collect(), Vec<As<'a, A, T>>, |v| v.iter().map(|v| As(v, PhantomData)).collect(),
+        kind::ARRAY, kind::ARRAY, Lang::ANY;
     [K: Ord] BTreeMap<K, A>, BTreeMap<K, T>, BTreeMap<K, Got<A, T>>, |r| r.into_iter().map(|(k, g)| (k, g.0)).collect(),
-        BTreeMap<&'a K, As<'a, A, T>>, |v| v.iter().map(|(k, v)| (k, As(v, PhantomData))).collect();
+        BTreeMap<&'a K, As<'a, A, T>>, |v| v.iter().map(|(k, v)| (k, As(v, PhantomData))).collect(),
+        kind::MAP, kind::MAP, Lang::ANY;
     [K: Eq + Hash, S: BuildHasher + Default] HashMap<K, A, S>, HashMap<K, T, S>, HashMap<K, Got<A, T>, S>, |r| r.into_iter().map(|(k, g)| (k, g.0)).collect(),
-        HashMap<&'a K, As<'a, A, T>>, |v| v.iter().map(|(k, v)| (k, As(v, PhantomData))).collect();
+        HashMap<&'a K, As<'a, A, T>>, |v| v.iter().map(|(k, v)| (k, As(v, PhantomData))).collect(),
+        kind::MAP, kind::MAP, Lang::ANY;
 }
 
 /// A text value and where it stood: what a type that parses a value's
@@ -165,7 +205,11 @@ pub fn utf8_len(code: u32) -> usize {
 /// A type as text: `parse` makes it of a text and `show` says its text.
 /// An error of `parse` with a span is of those bytes of the text, and is
 /// said where they stand in the input; one without is of the value whole.
+/// `LANG` says the language of texts `parse` takes — the byte tables a
+/// const holds — for the second stage of an untagged enum's order
+/// check; every text, a superset, unless the adapter says no less.
 pub trait TextAdapter<T> {
+    const LANG: Lang = Lang::ANY;
     fn parse(text: &str) -> Result<T, Error>;
     fn show(v: &T) -> impl Display;
 }
@@ -177,6 +221,7 @@ pub struct Text<P>(PhantomData<P>);
 /// It is the text adapter `P` is too, where a format takes one: an XML
 /// attribute's `as = Text<P>`.
 impl<T, P: TextAdapter<T>> TextAdapter<T> for Text<P> {
+    const LANG: Lang = P::LANG;
     fn parse(text: &str) -> Result<T, Error> {
         P::parse(text)
     }
@@ -189,6 +234,11 @@ impl<'i, F: Format, T, P: TextAdapter<T>> ReadAs<'i, F, T> for Text<P>
 where
     TextAt<'i>: Read<'i, F>,
 {
+    // A text, and `P`'s language of it: what the second stage of an
+    // untagged enum's order check tells a pair apart by.
+    const KINDS: u16 = kind::TEXT;
+    const WRITTEN: u16 = kind::TEXT;
+    const TEXT: Lang = P::LANG;
     #[inline]
     fn read_as(cur: &mut F::Reader<'i>) -> Result<T, Error> {
         let text = TextAt::read(cur)?;

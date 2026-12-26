@@ -35,7 +35,7 @@ mod via;
 
 pub use parso_core::{error, stream};
 
-use crate::lang::Message;
+use crate::lang::{Lang, Message};
 use std::borrow::Cow;
 
 /// How a struct's fields stand in the input, as a record format's
@@ -874,6 +874,14 @@ pub trait Read<'i, F: Format>: Sized {
     /// reads. The kinds it reads, where the type says no less: what a
     /// type writes it can itself read.
     const WRITTEN: u16 = Self::KINDS;
+    /// The language of text it reads, [`lang`]'s byte DFA: what the
+    /// second stage of an untagged enum's order check tells a pair of
+    /// variants apart by, where the text kind is all they share. Every
+    /// text, a superset, unless the type says no less; a
+    /// [`TextAdapter`](adapt::TextAdapter)'s `LANG` — `lang;` in a
+    /// `lexer!` or `parser!` — is how a real one is said, and
+    /// [`Got<adapt::A, T>`](adapt::Got) forwards its adapter's.
+    const TEXT: Lang = Lang::ANY;
     /// What a sequence of the type — a `Vec` of it, an array — is read
     /// as, where the format has byte strings (MessagePack, CBOR,
     /// BSON): `u8` sets it, a sequence of it the format's byte string

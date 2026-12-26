@@ -33,7 +33,9 @@
 //! `untagged`, the first variant whose payload reads, of those whose
 //! `Read::KINDS` take the kind of value ahead, the tries a level of
 //! nesting and what they read again bounded, their order held by
-//! `Read::WRITTEN` against `Read::KINDS`. A name no variant has is
+//! `Read::WRITTEN` against `Read::KINDS` — and, where the text kind is
+//! all a pair shares, by `Read::TEXT` against `Read::TEXT`, the
+//! languages of what they read. A name no variant has is
 //! the `other` variant where one is.
 //!
 //! What is emitted calls the crate that [`Format`] names, which is to
@@ -43,7 +45,7 @@
 //!
 //! ```text
 //! krate::{Format, Key, Read, ReadAs, Write, WriteAs, Marker, Error, Reader, Record}, Key and Record parso-core's
-//! krate::__private::{kind, Fields, WriteFields, Rest, FromBytes, ToBytes, write_raw}
+//! krate::Got, krate::__private::{kind, lang, Fields, WriteFields, Rest, FromBytes, ToBytes, write_raw}
 //! Reader: Clone
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,
 //!          begin_array_of, end_array_of, begin_variant -> (Key, bool), end_variant,
@@ -714,6 +716,12 @@ impl Gen<'_> {
             }
         };
         let body = emit::read_validated(c, body, &read_trait, &quote! { #krate::Error }, &quote! { cur.pos() }, &quote! { __at..cur.pos() });
+        // The untagged pairs' named verdict consts, beside the impl
+        // their `read` names them from.
+        let told = match (&c.body, c.tagging(), c.allow_undecided) {
+            (Body::Enum { .. }, Tagging::Untagged, false) if !c.untagged.is_empty() => self.told_consts(),
+            _ => quote! {},
+        };
         quote! {
             #header #read_trait for #name #ty_generics #where_clause {
                 const KINDS: u16 = #kinds;
@@ -724,6 +732,7 @@ impl Gen<'_> {
                     #body
                 }
             }
+            #told
             #vchecks
             #fields_impl
         }
@@ -1351,12 +1360,17 @@ impl Gen<'_> {
     /// bounded (`Reader::retry`): a variant that ran out of input, or
     /// came to a limit, ends the read with its error.
     ///
-    /// Before them, the order the model found is held by kind: for
-    /// every pair of variants, some leaf of it where the kinds of what
-    /// the later writes — its `Read::WRITTEN` — are none the earlier
-    /// reads, its `Read::KINDS` — an inline `const` of `assert!`,
-    /// evaluated where the read is, `E0080` at the later variant where
-    /// no leaf tells them apart; a generic enum's leaves are its
+    /// Before them, the order the model found is held by what the
+    /// variants read: for every pair of variants, the named
+    /// `TOLD_APART` const ([`Self::told_consts`]) of some leaf of it
+    /// — the kinds of what the later writes there, its `Read::WRITTEN`,
+    /// against the kinds the earlier reads, its `Read::KINDS`, and,
+    /// where the text kind is all they share, the language of text
+    /// each reads, its `Read::TEXT` — matched on by inline `const`s
+    /// of `panic!`, evaluated where the read is: `E0080` at the later
+    /// variant where a leaf shares a kind besides text, at each
+    /// variant where the text kind is all they share and the languages
+    /// do not tell them apart; a generic enum's leaves are its
     /// parameters', so the check is made where the parameters are
     /// known, under `cargo build` alone. `allow_undecided` takes the
     /// enum at its word instead.
@@ -1365,7 +1379,7 @@ impl Gen<'_> {
         let name = &self.c.ident;
         let checks = match self.c.allow_undecided {
             true => quote! {},
-            false => self.c.untagged.iter().map(|p| self.pair_check(p)).collect::<TokenStream2>(),
+            false => self.c.untagged.iter().enumerate().map(|(n, p)| self.pair_check(n, p)).collect::<TokenStream2>(),
         };
         let tries = vars.iter().map(|v| {
             let vident = &v.ident;
@@ -1397,41 +1411,113 @@ impl Gen<'_> {
         }}
     }
 
-    /// One pair of an untagged enum's variants, held by kind: the
-    /// assert is that some leaf of it tells them apart — the kinds of
-    /// what the later variant writes there, its `WRITTEN`, are none
-    /// the earlier reads, its `KINDS` — said at the later variant.
-    fn pair_check(&self, p: &Pair) -> TokenStream2 {
-        let told = p.leaves.iter().map(|(write, read, _)| {
-            let (wk, rj) = (self.leaf_written(write), self.leaf_kinds(read));
-            quote! { ((#wk) & (#rj) == 0u16) }
-        });
-        let told = match p.leaves.is_empty() {
-            // No leaf at all — a `flatten` field: nothing tells them apart.
-            true => quote! { false },
-            false => quote! { #(#told)||* },
-        };
+    /// The name of the `n`th pair's verdict const, said of the format
+    /// too: every format's derive of the type emits its own, the consts
+    /// of an impl being the type's and not the derive's —
+    /// `TOLD_APART_MSGPACK` for the first pair, `TOLD_APART_MSGPACK_1`
+    /// for the rest.
+    fn told_name(&self, n: usize) -> Ident {
+        let fmt = self.f.name.to_uppercase();
+        match n {
+            0 => format_ident!("TOLD_APART_{}", fmt),
+            _ => format_ident!("TOLD_APART_{}_{}", fmt, n),
+        }
+    }
+
+    /// One pair of an untagged enum's variants, held by what they read:
+    /// `told_apart` of the pair's leaves, the named const
+    /// [`Self::told_consts`] holds, matched on here. Its `ByKinds` arm
+    /// is the first stage, A2's assert — some leaf tells them apart,
+    /// the kinds of what the later variant writes there, its
+    /// `WRITTEN`, none the earlier reads, its `KINDS` — said at the
+    /// later variant; its `ByText` arm the second stage, where the
+    /// text kind is all the pair shares and the languages of what they
+    /// read do not tell them apart, the refusal said at each variant.
+    fn pair_check(&self, n: usize, p: &Pair) -> TokenStream2 {
+        let krate = self.krate();
+        let lang = quote! { #krate::__private::lang };
+        let told = self.told_name(n);
         let (name, earlier, later) = (&self.c.ident, &p.earlier, &p.later);
         let msg = format!(
             "untagged variant `{later}` of `{name}` is shadowed by `{earlier}`: `{earlier}` reads a kind of \
              value `{later}` writes and is tried first, so what `{later}` writes may read back as `{earlier}`; \
              put `{later}` first, make it hold another kind of value, or say `#[parso(allow_undecided)]` on the enum"
         );
-        quote::quote_spanned! { later.span()=>
-            const { ::core::assert!(#told, #msg); }
+        let kinds = quote::quote_spanned! { later.span()=>
+            const {
+                match Self::#told {
+                    #lang::Told::ByKinds => ::core::panic!("{}", #msg),
+                    _ => (),
+                }
+            }
+        };
+        let text = |at: proc_macro2::Span| {
+            quote::quote_spanned! { at=>
+                const {
+                    match Self::#told {
+                        #lang::Told::ByText(m) => ::core::panic!("{}", m.as_str()),
+                        _ => (),
+                    }
+                }
+            }
+        };
+        let (at_earlier, at_later) = (text(earlier.span()), text(later.span()));
+        quote! {
+            #kinds
+            #at_earlier
+            #at_later
+        }
+    }
+
+    /// The named consts the order check's stages are held by, one per
+    /// pair of the enum's untagged pairs: an associated const of the
+    /// type's own inherent impl — the trait impl carries none of its
+    /// own, and each format's derive names its own, the consts of an
+    /// impl being the type's — each `told_apart` of the pair's
+    /// variants' names and leaves, the kinds of what the later writes
+    /// against the kinds the earlier reads and the language of text
+    /// each reads there. [`Self::pair_check`]'s checks name them, and
+    /// a generic enum's are its parameters' own, evaluated where they
+    /// are known.
+    fn told_consts(&self) -> TokenStream2 {
+        let (krate, life) = (self.krate(), &self.life);
+        let lang = quote! { #krate::__private::lang };
+        let name = &self.c.ident;
+        let echoed = model::echoed_params(&self.c.input.generics);
+        let (_, ty_generics, _) = self.c.input.generics.split_for_impl();
+        let read_trait = self.read_trait();
+        let where_clause = emit::where_clause(self.c, |_| quote! { #read_trait });
+        let consts = self.c.untagged.iter().enumerate().map(|(n, p)| {
+            let told = self.told_name(n);
+            let (j, k) = (p.earlier.to_string(), p.later.to_string());
+            let leaves = p.leaves.iter().map(|(write, read, _)| {
+                let (wk, rk) = (self.leaf_written(write), self.leaf_kinds(read));
+                let (jt, kt) = (self.leaf_text(read), self.leaf_text(write));
+                quote! { ((#wk), (#rk), &#jt, &#kt) }
+            });
+            quote! {
+                #[doc(hidden)]
+                const #told: #lang::Told = #lang::told_apart(#j, #k, &[#(#leaves),*]);
+            }
+        });
+        quote! {
+            impl<#life #(, #echoed)*> #name #ty_generics #where_clause {
+                #(#consts)*
+            }
         }
     }
 
     /// The kinds of value a leaf of an untagged pair is: a type's
-    /// `Read::KINDS`, `ANY` for one the derive cannot see into, and a
-    /// shape's own — a map's, an array's, a unit's — as
-    /// [`emit::shape_kinds`] says them.
+    /// `Read::KINDS`, an adapter's through `Got<A, T>`, `ANY` for one
+    /// the derive cannot see into, and a shape's own — a map's, an
+    /// array's, a unit's — as [`emit::shape_kinds`] says them.
     fn leaf_kinds(&self, leaf: &Leaf) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
         let read = self.f.read(&quote! { #life });
         let kind = quote! { #krate::__private::kind };
         match leaf {
             Leaf::Ty(ty) => quote! { <#ty as #read>::KINDS },
+            Leaf::Adapted(a, t) => quote! { <#krate::Got<#a, #t> as #read>::KINDS },
             Leaf::Any => quote! { #kind::ANY },
             Leaf::Unit => quote! { <() as #read>::KINDS },
             // A named shape is a map's, an array's only under `array`.
@@ -1444,7 +1530,8 @@ impl Gen<'_> {
     }
 
     /// The kinds of value a leaf of an untagged pair writes: a type's
-    /// `Read::WRITTEN`, `ANY` for one the derive cannot see into, and
+    /// `Read::WRITTEN`, an adapter's through `Got<A, T>`, `ANY` for one
+    /// the derive cannot see into, and
     /// a shape's own — a map's, an array's, a unit's — as
     /// [`emit::shape_written`] says them.
     fn leaf_written(&self, leaf: &Leaf) -> TokenStream2 {
@@ -1453,6 +1540,7 @@ impl Gen<'_> {
         let kind = quote! { #krate::__private::kind };
         match leaf {
             Leaf::Ty(ty) => quote! { <#ty as #read>::WRITTEN },
+            Leaf::Adapted(a, t) => quote! { <#krate::Got<#a, #t> as #read>::WRITTEN },
             Leaf::Any => quote! { #kind::ANY },
             Leaf::Unit => quote! { <() as #read>::WRITTEN },
             // Written, a named shape is a map, an array only under
@@ -1462,6 +1550,23 @@ impl Gen<'_> {
                 false => quote! { #kind::MAP },
             },
             Leaf::Array => quote! { #kind::ARRAY },
+        }
+    }
+
+    /// The language of text a leaf of an untagged pair reads: a type's
+    /// `Read::TEXT`, an adapter's through `Got<A, T>`, and every text
+    /// — `Lang::ANY` — for one the derive cannot see into or a shape
+    /// that is not one value's. What the second stage of the order
+    /// check walks against another leaf's, where the text kind is all
+    /// the pair shares.
+    fn leaf_text(&self, leaf: &Leaf) -> TokenStream2 {
+        let (krate, life) = (self.krate(), &self.life);
+        let read = self.f.read(&quote! { #life });
+        let lang = quote! { #krate::__private::lang };
+        match leaf {
+            Leaf::Ty(ty) => quote! { <#ty as #read>::TEXT },
+            Leaf::Adapted(a, t) => quote! { <#krate::Got<#a, #t> as #read>::TEXT },
+            Leaf::Any | Leaf::Unit | Leaf::Map | Leaf::Array => quote! { #lang::Lang::ANY },
         }
     }
 
@@ -2151,11 +2256,13 @@ mod tests {
         assert!(out.contains("compile_error") && out.contains("`nonsense` is no attribute of a field"), "{out}");
     }
 
-    /// An untagged enum's order is held by kind, an inline `const` of
-    /// `assert!` in its read: what a later variant writes must be of a
-    /// kind some leaf tells apart from what the earlier one reads. The
-    /// parent compiled the first enum and what `B` wrote read back as
-    /// `A` — `B { b: Some(1) }` as `A { a: None }`.
+    /// An untagged enum's order is held by what its variants read: a
+    /// named `TOLD_APART` const per pair, `told_apart` of the pair's
+    /// leaves, matched on by inline `const`s of `panic!` in the read —
+    /// the kinds stage's message at the later variant, the text
+    /// stage's refusal at each. The parent compiled the first enum and
+    /// what `B` wrote read back as `A` — `B { b: Some(1) }` as
+    /// `A { a: None }`.
     #[test]
     fn an_untagged_enum_s_order_is_asserted_by_kind_at_read() {
         let out = expand_read(
@@ -2167,11 +2274,17 @@ mod tests {
             out.contains("untagged variant `B` of `E` is shadowed by `A`") && out.contains("what `B` writes may read back as `A`"),
             "{out}"
         );
-        // A pair the kinds tell apart is asserted the same way, and the
-        // assert holds: nothing of `S`'s kinds reads as `N`'s. The
+        // The kinds stage's message is said at the later variant alone,
+        // the pair's verdict named once beside the impl.
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("constTOLD_APART"), "the verdict, a named const beside the impl: {out}");
+        assert!(said.contains("lang::Told=::parso_msgpack::__private::lang::told_apart(\"A\",\"B\""), "the verdict of the pair's names and leaves: {out}");
+        assert_eq!(said.matches("Told::ByKinds=>::core::panic!(\"{}\",").count(), 1, "the kinds stage, once: {out}");
+        // A pair the kinds tell apart is checked the same way, and the
+        // check holds: nothing of `S`'s kinds reads as `N`'s. The
         // write's kinds stand beside the read's.
         let out = expand_read(quote! { #[parso(untagged)] enum E { N(u64), S(String) } }, &msgpack()).to_string();
-        assert!(out.contains("const {"), "the assert stands whether or not it fires: {out}");
+        assert!(out.contains("const {"), "the check stands whether or not it fires: {out}");
         assert!(out.contains("WRITTEN"), "the write's kinds beside the read's: {out}");
         // The opt-out stands where it is said.
         let out = expand_read(
@@ -2180,6 +2293,77 @@ mod tests {
         )
         .to_string();
         assert!(!out.contains("is shadowed by"), "{out}");
+        assert!(!out.contains("TOLD_APART"), "no pair, no verdict: {out}");
+    }
+
+    /// The second stage of the untagged order check: where the text
+    /// kind is all a pair shares, the languages of what the variants
+    /// read tell it apart, each leaf's `Read::TEXT` — an adapter's
+    /// through `Got<A, T>` — walked against the other's. The refusal
+    /// is said at each variant, the pair's two `Told::ByText` matches
+    /// in the read; a field read by its adapter has the adapter's
+    /// kinds and language, no longer any kind's `ANY`.
+    #[test]
+    fn an_untagged_pair_of_text_adapters_is_told_apart_by_its_languages() {
+        let src = quote! {
+            #[parso(untagged)]
+            enum E {
+                At(#[parso(as = Text<A>)] Stamp),
+                Loose(#[parso(as = Text<B>)] Date),
+            }
+        };
+        let out = expand_read(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        // The pair's verdict, one named const beside the impl, of the
+        // variants' names and the leaves: what the later writes, what
+        // the earlier reads, and the language each reads there.
+        assert!(
+            said.contains("told_apart(\"At\",\"Loose\",&[((<::parso_msgpack::Got<Text<B>,Date>as::parso_msgpack::Read<'i,::parso_msgpack::Msgpack>>::WRITTEN),(<::parso_msgpack::Got<Text<A>,Stamp>as::parso_msgpack::Read<'i,::parso_msgpack::Msgpack>>::KINDS),&<::parso_msgpack::Got<Text<A>,Stamp>as::parso_msgpack::Read<'i,::parso_msgpack::Msgpack>>::TEXT,&<::parso_msgpack::Got<Text<B>,Date>as::parso_msgpack::Read<'i,::parso_msgpack::Msgpack>>::TEXT)]"),
+            "the leaves, the adapter's kinds, written and language through `Got`: {out}"
+        );
+        // The refusal is said at each variant, the two `ByText` matches
+        // spanned there, and the kinds stage at the later one alone.
+        assert_eq!(said.matches("Told::ByText(m)=>::core::panic!(\"{}\",m.as_str())").count(), 2, "the refusal at both variants: {out}");
+        assert_eq!(said.matches("Told::ByKinds=>::core::panic!(\"{}\",").count(), 1, "the kinds stage once: {out}");
+        // A `String` beside an adapter: the adapter's kinds are the
+        // text kind, the `String`'s too, so the languages are the
+        // pair's — the `String`'s `TEXT`, every text by the trait's
+        // default, beside the adapter's own.
+        let src = quote! {
+            #[parso(untagged)]
+            enum E {
+                At(#[parso(as = Text<A>)] Stamp),
+                Any(String),
+            }
+        };
+        let out = expand_read(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("&<Stringas::parso_msgpack::Read<'i,::parso_msgpack::Msgpack>>::TEXT)"), "a type's own `TEXT` where it says no less: {out}");
+        // A leaf the derive cannot see into — `from` — is any kind and
+        // any language: the kinds stage owns the pair.
+        let src = quote! {
+            #[parso(untagged)]
+            enum E {
+                At(#[parso(from = Stamp)] Date),
+                Loose(#[parso(as = Text<B>)] Date2),
+            }
+        };
+        let out = expand_read(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("((<::parso_msgpack::Got<Text<B>,Date2>as::parso_msgpack::Read<'i,::parso_msgpack::Msgpack>>::WRITTEN),(::parso_msgpack::__private::kind::ANY),&::parso_msgpack::__private::lang::Lang::ANY,"), "an unseen leaf's kinds and language are `ANY`: {out}");
+        // A generic enum's verdict is an associated const of an inherent
+        // impl carrying its parameters, named in the read.
+        let src = quote! {
+            #[parso(untagged)]
+            enum G<T> {
+                One(T),
+                Many(Vec<T>),
+            }
+        };
+        let out = expand_read(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("impl<'i,T>G<T>where") && said.contains("#[doc(hidden)]constTOLD_APART"), "the inherent impl carries the parameters: {out}");
+        assert!(said.contains("matchSelf::TOLD_APART"), "named in the read: {out}");
     }
 
     /// A write's keys are checked as a read's: `WriteFields::KEYS`,
