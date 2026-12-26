@@ -198,6 +198,7 @@ pub(super) fn semantics_mod(
     lr: Option<&MacroLr<'_>>,
     output: &[(String, Span)],
     silents: &[(String, Span)],
+    is_bytes: bool,
 ) -> Result<(TokenStream2, bool), syn::Error> {
     let mut model = Model::of(plan, start, spans, silents)?;
     let (types, methods) = model.trait_items()?;
@@ -220,7 +221,7 @@ pub(super) fn semantics_mod(
                 .collect();
             match WalkIr::build(plan, lr, &nt_kinds, Some(&commits)) {
                 Some(ir) if ir.nts[ir.start as usize].scc_kind != SccKind::LrSubwalk => {
-                    Some(walk::emit(&model, &ir, runtime, tokens, ignored, nesting)?)
+                    Some(walk::emit(&model, &ir, runtime, tokens, ignored, nesting, is_bytes)?)
                 }
                 _ => None,
             }
@@ -228,7 +229,7 @@ pub(super) fn semantics_mod(
         None => None,
     };
     let used_walk = walk_out.is_some();
-    Ok((model.entry_points(runtime, tokens, ignored, nesting, &types, &methods, &fold, walk_out.as_ref()), used_walk))
+    Ok((model.entry_points(runtime, tokens, ignored, nesting, &types, &methods, &fold, walk_out.as_ref(), is_bytes), used_walk))
 }
 
 impl<'a, 'g> Model<'a, 'g> {
@@ -882,6 +883,7 @@ impl<'a, 'g> Model<'a, 'g> {
         methods: &[TokenStream2],
         fold: &FoldOut,
         walk_out: Option<&walk::WalkOut>,
+        is_bytes: bool,
     ) -> TokenStream2 {
         let FoldOut { stacks, stack_fields, arms, actions } = fold;
         assert!(self.class[self.start as usize] == Class::Rule, "a grammar starts at a rule it names");
@@ -1398,7 +1400,7 @@ impl<'a, 'g> Model<'a, 'g> {
 
                 },
             ),
-            ::core::option::Option::Some(walk::WalkOut { session_items, batch_fn }) => (
+            ::core::option::Option::Some(walk::WalkOut { session_items, batch_fn, .. }) => (
                 quote! { Walk },
                 quote! { #session_items },
                 quote! { #batch_fn },
@@ -1468,6 +1470,38 @@ impl<'a, 'g> Model<'a, 'g> {
                     }
                 },
             ),
+        };
+
+        let parse_body = if is_bytes && walk_out.is_some_and(|w| w.has_cursor_walk) {
+            quote! {
+                let mut __ahead = {
+                    #[allow(unused_imports)]
+                    use super::super::*;
+                    #tokens::ahead(input)
+                };
+                match __parso_walk_cursor(&mut __ahead, state) {
+                    ::core::result::Result::Ok(root) => ::core::result::Result::Ok(root),
+                    ::core::result::Result::Err(__CursorErr::Syntax(why)) => {
+                        #scan
+                        match super::__parso_reduce_kinds(&scan.kinds, &mut |_, _| {}) {
+                            ::core::result::Result::Err(se) => ::core::result::Result::Err(__parso_syntax(input, &scan.spans, &scan.kinds, se)),
+                            ::core::result::Result::Ok(()) => ::core::result::Result::Err(__parso_cursor_syntax(&__ahead, why)),
+                        }
+                    }
+                    ::core::result::Result::Err(__CursorErr::Finding(e)) => {
+                        #scan
+                        if let ::core::result::Result::Err(se) = super::__parso_reduce_kinds(&scan.kinds, &mut |_, _| {}) {
+                            return ::core::result::Result::Err(__parso_syntax(input, &scan.spans, &scan.kinds, se));
+                        }
+                        ::core::result::Result::Err(e)
+                    }
+                }
+            }
+        } else {
+            quote! {
+                #scan
+                __parso_semantics_tokens(input, &scan.spans, &scan.kinds, state)
+            }
         };
 
         quote! {
@@ -1545,8 +1579,7 @@ impl<'a, 'g> Model<'a, 'g> {
                 where
                     S: Semantics<'i>,
                 {
-                    #scan
-                    __parso_semantics_tokens(input, &scan.spans, &scan.kinds, state)
+                    #parse_body
                 }
 
                 #[doc = #by_tape_doc]
@@ -2118,7 +2151,7 @@ mod tests {
         assert!(!out.contains("lr : super :: Parser"), "{out}");
         let session = out.split_once("pub struct Parser < 'i , 's , S : Semantics < 'i >> { walk : Walk").expect("the session").1.split_once("fn __parso_semantics_tokens").expect("the batch").0;
         assert!(!session.contains("paused") && !session.contains("fn next <"), "{session}");
-        assert!(session.contains("next_chunk (& mut scan . chunk)"), "{session}");
+        assert!(session.contains("next_chunk (& mut __parso_scan . chunk)"), "{session}");
     }
 
     #[test]
@@ -2435,5 +2468,42 @@ mod tests {
         let printed = parso_dsl::print::parser(&read);
         assert!(printed.contains("semantics;\n"), "{printed}");
         assert!(parso_dsl::print::grammar(&read.grammar).contains("semantics;\n"));
+    }
+
+    #[test]
+    fn byte_parser_with_semantics_emits_cursor_and_one_entry_points() {
+        let out = parser(quote! {
+            pub bytes b {
+                Nil = 0xC0;
+                Num = 0xCC any;
+                Arr = [0x90..=0x9F] items(tag & 0x0F);
+                Map = [0x80..=0x8F] items(2 * (tag & 0x0F));
+                end End;
+                start value;
+                semantics;
+                rule value {
+                    Nil = "nil",
+                    Num = "num",
+                    Arr value* End = "array",
+                    Map pair* End = "map",
+                }
+                rule pair {
+                    value value = "pair",
+                }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        for said in [
+            "pub fn parse_cursor <",
+            "pub fn parse_one <",
+            "fn __parso_walk_cursor <",
+            "pub enum Chunk",
+            "pub struct TokenSource",
+            "ListCont_",
+            "list_capacity",
+            "__acc . push",
+        ] {
+            assert!(out.contains(said), "missing `{said}` in:\n{out}");
+        }
     }
 }

@@ -2,7 +2,6 @@
 
 use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, put};
-use crate::read::{float, integer};
 use crate::{Cbor, Error, Format, Read, Reader, Write};
 use parso_format::nest;
 #[cfg(feature = "serde")]
@@ -36,47 +35,189 @@ pub enum Value<'i> {
 /// container that said no count is one that says it when written back.
 impl<'i> Read<'i, Cbor> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.peek_value() {
-            Some(Prod::tag) => {
-                let number = cur.tag().expect("a tag is ahead");
-                return Ok(Value::Tag(number, Box::new(Value::read(cur)?)));
-            }
-            Some(Prod::text | Prod::text_chunks) => return cur.text().map(Value::Text),
-            Some(Prod::bytes | Prod::bytes_chunks) => return cur.bytes().map(Value::Bytes),
-            Some(Prod::array | Prod::array_open) => {
-                let mut left = cur.begin_array()?;
-                let mut items = Vec::with_capacity(cur.lexer().room_for::<Value>(left.count().unwrap_or(0)));
-                while cur.more(&mut left)? {
-                    items.push(Value::read(cur)?);
+        use crate::grammar::cbor::semantics;
+        use parso_core::read::Lookahead as _;
+        let mut builder = ValueBuilder::default();
+        match semantics::parse_one(cur.lexer_mut(), &mut builder) {
+            Ok(v) => Ok(v),
+            Err(semantics::Error::Semantic(e)) => Err(e),
+            Err(semantics::Error::Syntax(e)) => {
+                if cur.lexer().kind() == parso_core::source::TK_END && cur.lexer().starved() {
+                    return Err(cur.refused("a value"));
                 }
-                return Ok(Value::Array(items));
-            }
-            Some(Prod::map | Prod::map_open) => {
-                let mut left = cur.begin_map()?;
-                let mut pairs = Vec::with_capacity(cur.lexer().room_for::<(Value, Value)>(left.count().unwrap_or(0)));
-                while cur.more(&mut left)? {
-                    let key = Value::read(cur)?;
-                    pairs.push((key, Value::read(cur)?));
+                if cur.lexer().failure().is_none()
+                    && let Some(token) = cur.peek()
+                {
+                    if let Some(what) = builder.chunk_expected() {
+                        return Err(cur.mismatch(token, what));
+                    }
                 }
-                return Ok(Value::Map(pairs));
+                Err(e)
             }
-            _ => {}
         }
-        let (prod, token) = cur.next_value("a value")?;
-        if let Some(n) = integer(cur, &prod, token) {
-            return Ok(Value::Int(n));
+    }
+}
+
+#[inline(always)]
+fn split_body(b: &[u8]) -> (usize, &[u8]) {
+    let hdr = match b[0] & 0x1F {
+        0..=23 => 1,
+        24 => 2,
+        25 => 3,
+        26 => 5,
+        _ => 9,
+    };
+    (hdr, &b[hdr..])
+}
+
+#[derive(Default)]
+struct ValueBuilder {
+    chunk_err: Option<&'static str>,
+}
+
+impl ValueBuilder {
+    fn chunk_expected(&self) -> Option<&'static str> {
+        self.chunk_err
+    }
+}
+
+impl<'i> crate::grammar::cbor::semantics::Semantics<'i> for ValueBuilder {
+    type Error = Error;
+    type Value = Value<'i>;
+    type Pair = (Value<'i>, Value<'i>);
+    type EnterBytesChunks = ();
+    type EnterTextChunks = ();
+
+    #[inline(always)]
+    fn value_uint(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(i128::from(argument(b))))
+    }
+
+    #[inline(always)]
+    fn value_nint(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(-1 - i128::from(argument(b))))
+    }
+
+    #[inline(always)]
+    fn value_bytes(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Bytes(Cow::Borrowed(split_body(b).1)))
+    }
+
+    #[inline(always)]
+    fn value_text(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        let (hdr, body) = split_body(b);
+        let text = std::str::from_utf8(body).map_err(|e| {
+            Error::syntax(span.start as usize + hdr + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")
+        })?;
+        Ok(Value::Text(Cow::Borrowed(text)))
+    }
+
+    #[inline(always)]
+    fn value_array(&mut self, _: parso_core::span::Span, _hdr: &'i [u8], items: Vec<Value<'i>>) -> Result<Value<'i>, Error> {
+        Ok(Value::Array(items))
+    }
+
+    #[inline(always)]
+    fn value_map(&mut self, _: parso_core::span::Span, _hdr: &'i [u8], pairs: Vec<(Value<'i>, Value<'i>)>) -> Result<Value<'i>, Error> {
+        Ok(Value::Map(pairs))
+    }
+
+    #[inline(always)]
+    fn value_tag(&mut self, _: parso_core::span::Span, hdr: &'i [u8], inner: Value<'i>) -> Result<Value<'i>, Error> {
+        Ok(Value::Tag(argument(hdr), Box::new(inner)))
+    }
+
+    #[inline(always)]
+    fn value_simple(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Simple(argument(b) as u8))
+    }
+
+    #[inline(always)]
+    fn value_false(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Bool(false))
+    }
+
+    #[inline(always)]
+    fn value_true(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Bool(true))
+    }
+
+    #[inline(always)]
+    fn value_null(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Null)
+    }
+
+    #[inline(always)]
+    fn value_undefined(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Undefined)
+    }
+
+    #[inline(always)]
+    fn value_f16(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Float(crate::grammar::half(u16::from_be_bytes([b[1], b[2]]))))
+    }
+
+    #[inline(always)]
+    fn value_f32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Float(f64::from(f32::from_be_bytes([b[1], b[2], b[3], b[4]]))))
+    }
+
+    #[inline(always)]
+    fn value_f64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Float(f64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))
+    }
+
+    #[cold]
+    fn enter_bytes_chunks(&mut self, _: parso_core::span::Span, _open: &'i [u8]) -> Result<(), Error> {
+        self.chunk_err = Some("a chunk of bytes");
+        Ok(())
+    }
+
+    #[cold]
+    fn enter_text_chunks(&mut self, _: parso_core::span::Span, _open: &'i [u8]) -> Result<(), Error> {
+        self.chunk_err = Some("a string's chunk");
+        Ok(())
+    }
+
+    #[cold]
+    fn value_bytes_chunks(&mut self, _: parso_core::span::Span, _open: (), chunks: Vec<&'i [u8]>) -> Result<Value<'i>, Error> {
+        self.chunk_err = None;
+        let mut joined = Vec::new();
+        for c in chunks {
+            joined.extend_from_slice(split_body(c).1);
         }
-        if let Some(f) = float(cur, &prod, token) {
-            return Ok(Value::Float(f));
+        Ok(Value::Bytes(Cow::Owned(joined)))
+    }
+
+    #[cold]
+    fn value_text_chunks(&mut self, span: parso_core::span::Span, _open: (), chunks: Vec<&'i [u8]>) -> Result<Value<'i>, Error> {
+        self.chunk_err = None;
+        let mut joined = Vec::new();
+        let mut at = span.start as usize + 1;
+        for c in chunks {
+            let (hdr, body) = split_body(c);
+            std::str::from_utf8(body).map_err(|e| {
+                Error::syntax(at + hdr + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")
+            })?;
+            joined.extend_from_slice(body);
+            at += c.len();
         }
-        Ok(match prod {
-            Prod::null => Value::Null,
-            Prod::undefined => Value::Undefined,
-            Prod::r#false => Value::Bool(false),
-            Prod::r#true => Value::Bool(true),
-            Prod::simple => Value::Simple(argument(cur.lexer().bytes(token)) as u8),
-            _ => unreachable!("every other production of `value` is read above"),
-        })
+        Ok(Value::Text(Cow::Owned(String::from_utf8(joined).expect("each chunk was UTF-8"))))
+    }
+
+    #[inline(always)]
+    fn value_array_open(&mut self, _: parso_core::span::Span, _open: &'i [u8], items: Vec<Value<'i>>) -> Result<Value<'i>, Error> {
+        Ok(Value::Array(items))
+    }
+
+    #[inline(always)]
+    fn value_map_open(&mut self, _: parso_core::span::Span, _open: &'i [u8], pairs: Vec<(Value<'i>, Value<'i>)>) -> Result<Value<'i>, Error> {
+        Ok(Value::Map(pairs))
+    }
+
+    #[inline(always)]
+    fn pair_pair(&mut self, _: parso_core::span::Span, k: Value<'i>, v: Value<'i>) -> Result<(Value<'i>, Value<'i>), Error> {
+        Ok((k, v))
     }
 }
 

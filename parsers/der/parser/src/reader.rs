@@ -63,6 +63,11 @@ impl<'i> Reader<'i> {
         &self.cur.lexer().input()[at..self.pos()]
     }
 
+    #[inline]
+    pub(crate) fn lexer_mut(&mut self) -> &mut parso_core::counted::Ahead<'i, crate::grammar::der::token::Scanner> {
+        self.cur.lexer_mut()
+    }
+
     /// Whether a value was asked for where the input had run out: see
     /// [`parso_core::read::Reader::ran_out`].
     pub fn ran_out(&self) -> bool {

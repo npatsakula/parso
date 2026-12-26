@@ -268,6 +268,7 @@ pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Re
     let mut grammar = GrammarInput::of(split, spans.clone());
     grammar.ast = Some(here);
     grammar.by_parser = true;
+    grammar.is_bytes = bytes;
     grammar.reader = grammar.reader.map(|_| here);
     grammar.spelling = spelling;
     let known: Vec<String> = match &tokens {

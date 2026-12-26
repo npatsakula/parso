@@ -48,6 +48,22 @@ pub trait Lookahead<'i>: Kinds {
 
     fn start_of(token: Self::Token) -> usize;
 
+    /// Where `token` ends in the input, in bytes.
+    fn end_of(token: Self::Token) -> usize;
+
+    /// Count carried by a counted-items container-opening token (`0` for
+    /// `extent(...)`, `bytes(...)`, uncounted containers, or plain tokens).
+    #[inline(always)]
+    fn item_count_hint(&self) -> usize {
+        0
+    }
+
+    /// Bounded pre-allocation capacity for a list of `count` elements of type `T` (`0` when unknown).
+    #[inline(always)]
+    fn list_capacity<T>(&self, _count: usize) -> usize {
+        0
+    }
+
     /// A token's text, borrowed from the input.
     fn text(&self, token: Self::Token) -> &'i Self::Text;
 
@@ -369,6 +385,11 @@ impl<'i, Sc: Scanner> Lookahead<'i> for TextAhead<'i, Sc> {
         token.start as usize
     }
 
+    #[inline(always)]
+    fn end_of(token: Tok) -> usize {
+        (token.start + token.len) as usize
+    }
+
     #[inline]
     fn text(&self, token: Tok) -> &'i str {
         &self.source.input()[token.start as usize..(token.start + token.len) as usize]
@@ -557,6 +578,11 @@ impl<'i> Lookahead<'i> for Batch<'i> {
         token.start as usize
     }
 
+    #[inline(always)]
+    fn end_of(token: Tok) -> usize {
+        (token.start + token.len) as usize
+    }
+
     #[inline]
     fn text(&self, token: Tok) -> &'i str {
         &self.input[token.start as usize..(token.start + token.len) as usize]
@@ -608,6 +634,10 @@ impl<'i, T: ?Sized + 'i> Lookahead<'i> for Refused<'i, T> {
 
     fn start_of(token: Tok) -> usize {
         token.start as usize
+    }
+
+    fn end_of(token: Tok) -> usize {
+        (token.start + token.len) as usize
     }
 
     fn text(&self, _token: Tok) -> &'i T {

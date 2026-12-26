@@ -1121,3 +1121,104 @@ fn a_value_owned_outlives_its_input() {
     };
     assert_eq!(parso_json::write(&owned).unwrap(), r#"{"a\n":[1.5,"x",null,true],"b":{"c":"d"}}"#);
 }
+
+#[test]
+fn json_grammar_semantics_matches_value_and_lr() {
+    use parso_json::grammar::json_grammar::semantics;
+    use std::borrow::Cow;
+
+    struct JBuilder;
+    impl<'i> semantics::Semantics<'i> for JBuilder {
+        type Error = parso_json::Error;
+        type Value = parso_json::Value<'i>;
+        type Members = Vec<(Cow<'i, str>, parso_json::Value<'i>)>;
+        type MembersRest = Vec<(Cow<'i, str>, parso_json::Value<'i>)>;
+        type Members1 = Vec<(Cow<'i, str>, parso_json::Value<'i>)>;
+        type Pair = (Cow<'i, str>, parso_json::Value<'i>);
+        type Elements = Vec<parso_json::Value<'i>>;
+        type ElementsRest = Vec<parso_json::Value<'i>>;
+        type Elements1 = Vec<parso_json::Value<'i>>;
+
+        fn value_object(&mut self, _: semantics::Span, m: Self::Members) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::Object(m))
+        }
+        fn value_array(&mut self, _: semantics::Span, e: Self::Elements) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::Array(e))
+        }
+        fn value_string(&mut self, _: semantics::Span, s: &'i str) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::String(Cow::Borrowed(&s[1..s.len() - 1])))
+        }
+        fn value_number(&mut self, _: semantics::Span, n: &'i str) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::Number(parso_json::NumText::new(n).unwrap()))
+        }
+        fn value_true(&mut self, _: semantics::Span) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::Bool(true))
+        }
+        fn value_false(&mut self, _: semantics::Span) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::Bool(false))
+        }
+        fn value_null(&mut self, _: semantics::Span) -> Result<Self::Value, Self::Error> {
+            Ok(parso_json::Value::Null)
+        }
+        fn members_nil(&mut self, _: semantics::Span) -> Result<Self::Members, Self::Error> {
+            Ok(Vec::new())
+        }
+        fn members_cons(&mut self, _: semantics::Span, p: Self::Pair, mut rest: Self::MembersRest) -> Result<Self::Members, Self::Error> {
+            rest.insert(0, p);
+            Ok(rest)
+        }
+        fn members_rest_nil(&mut self, _: semantics::Span) -> Result<Self::MembersRest, Self::Error> {
+            Ok(Vec::new())
+        }
+        fn members_rest_more(&mut self, _: semantics::Span, rest: Self::Members1) -> Result<Self::MembersRest, Self::Error> {
+            Ok(rest)
+        }
+        fn members1_cons(&mut self, _: semantics::Span, p: Self::Pair, mut rest: Self::MembersRest) -> Result<Self::Members1, Self::Error> {
+            rest.insert(0, p);
+            Ok(rest)
+        }
+        fn pair_pair(&mut self, _: semantics::Span, k: &'i str, v: Self::Value) -> Result<Self::Pair, Self::Error> {
+            Ok((Cow::Borrowed(&k[1..k.len() - 1]), v))
+        }
+        fn elements_nil(&mut self, _: semantics::Span) -> Result<Self::Elements, Self::Error> {
+            Ok(Vec::new())
+        }
+        fn elements_cons(&mut self, _: semantics::Span, v: Self::Value, mut rest: Self::ElementsRest) -> Result<Self::Elements, Self::Error> {
+            rest.insert(0, v);
+            Ok(rest)
+        }
+        fn elements_rest_nil(&mut self, _: semantics::Span) -> Result<Self::ElementsRest, Self::Error> {
+            Ok(Vec::new())
+        }
+        fn elements_rest_more(&mut self, _: semantics::Span, rest: Self::Elements1) -> Result<Self::ElementsRest, Self::Error> {
+            Ok(rest)
+        }
+        fn elements1_cons(&mut self, _: semantics::Span, v: Self::Value, mut rest: Self::ElementsRest) -> Result<Self::Elements1, Self::Error> {
+            rest.insert(0, v);
+            Ok(rest)
+        }
+    }
+
+    for doc in [
+        "null",
+        "true",
+        "[1, 2, [3, {}], {\"a\": \"b\", \"c\": false}]",
+        "{}",
+        "[]",
+    ] {
+        let want: parso_json::Value<'_> = parso_json::read(doc).unwrap();
+        let scan = parso_json::grammar::jsontoken::structural(doc).unwrap();
+        let got_parse = semantics::parse(doc, &mut JBuilder).unwrap();
+        let got_tok = semantics::parse_tokens(doc, &scan.spans, &scan.kinds, &mut JBuilder).unwrap();
+        let got_lr = semantics::__parso_parse_tokens_lr(doc, &scan.spans, &scan.kinds, &mut JBuilder).unwrap();
+        let mut ahead = parso_json::grammar::jsontoken::ahead(doc);
+        let got_cur = semantics::parse_cursor(&mut ahead, &mut JBuilder).unwrap();
+        let mut batch = parso_core::read::Batch::new(doc, scan.spans.clone(), scan.kinds.clone());
+        let got_one = semantics::parse_one(&mut batch, &mut JBuilder).unwrap();
+        assert_eq!(got_parse, want, "{doc}");
+        assert_eq!(got_tok, want, "{doc}");
+        assert_eq!(got_lr, want, "{doc}");
+        assert_eq!(got_cur, want, "{doc}");
+        assert_eq!(got_one, want, "{doc}");
+    }
+}

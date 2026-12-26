@@ -11,8 +11,7 @@ pub struct Sint<T>(pub T);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Fixed<T>(pub T);
 
-use crate::grammar::proto::grammar::Prod;
-use crate::grammar::{put, wire};
+use crate::grammar::{number, put, varint_of, wire};
 use crate::{Error, Merge, Proto, Read, Reader, Write};
 use std::convert::Infallible;
 use std::borrow::Cow;
@@ -50,36 +49,84 @@ impl Value<'_> {
 /// How deep groups are read into groups.
 const GROUPS: usize = 100;
 
-fn field<'i>(cur: &mut Reader<'i>, depth: usize) -> Result<Field<'i>, Error> {
-    let Some(number) = cur.field() else {
-        return Err(cur.refused("a field"));
-    };
-    let value = match cur.peek_field() {
-        Some(Prod::varint) => Value::Varint(cur.varint()?),
-        Some(Prod::fixed32) => Value::Fixed32(cur.fixed32()?),
-        Some(Prod::fixed64) => Value::Fixed64(cur.fixed64()?),
-        Some(Prod::len) => Value::Bytes(Cow::Borrowed(cur.bytes()?)),
-        _ if depth == GROUPS => return Err(Error::limit(cur.pos(), "nesting of groups", GROUPS)),
-        _ => {
-            cur.begin_group()?;
-            let mut fields = Vec::new();
-            while cur.field().is_some() {
-                fields.push(field(cur, depth + 1)?);
-            }
-            cur.end_group(number)?;
-            Value::Group(fields)
-        }
-    };
-    Ok(Field { number, value })
-}
-
 impl<'i> Read<'i, Proto> for Vec<Field<'i>> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        let mut fields = Vec::new();
-        while cur.field().is_some() {
-            fields.push(field(cur, 0)?);
+        use crate::grammar::proto::semantics;
+        use parso_core::read::Lookahead as _;
+        let mut builder = MessageBuilder { group_depth: 0 };
+        match semantics::parse_cursor(cur.lexer_mut(), &mut builder) {
+            Ok(fields) => Ok(fields),
+            Err(semantics::Error::Semantic(e)) => Err(e),
+            Err(semantics::Error::Syntax(e)) => {
+                if cur.lexer().kind() == parso_core::source::TK_END && cur.lexer().starved() {
+                    let want = if builder.group_depth > 0 { "a group's end" } else { "a field" };
+                    return Err(cur.refused(want));
+                }
+                Err(e)
+            }
         }
+    }
+}
+
+struct MessageBuilder {
+    group_depth: usize,
+}
+
+impl<'i> crate::grammar::proto::semantics::Semantics<'i> for MessageBuilder {
+    type Error = Error;
+    type Message = Vec<Field<'i>>;
+    type Field = Field<'i>;
+    type EnterGroup = u32;
+
+    #[inline(always)]
+    fn message_message(&mut self, _: parso_core::span::Span, fields: Vec<Field<'i>>) -> Result<Vec<Field<'i>>, Error> {
         Ok(fields)
+    }
+
+    #[inline(always)]
+    fn field_varint(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Field<'i>, Error> {
+        let (num, hlen) = number(b);
+        Ok(Field { number: num, value: Value::Varint(varint_of(&b[hlen..]).0) })
+    }
+
+    #[inline(always)]
+    fn field_fixed64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Field<'i>, Error> {
+        let num = number(b).0;
+        let body: [u8; 8] = b[b.len() - 8..].try_into().expect("eight bytes by the lexer");
+        Ok(Field { number: num, value: Value::Fixed64(body) })
+    }
+
+    #[inline(always)]
+    fn field_len(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Field<'i>, Error> {
+        let (num, hlen) = number(b);
+        let (_, vlen) = varint_of(&b[hlen..]);
+        Ok(Field { number: num, value: Value::Bytes(Cow::Borrowed(&b[hlen + vlen..])) })
+    }
+
+    #[inline(always)]
+    fn field_fixed32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Field<'i>, Error> {
+        let num = number(b).0;
+        let body: [u8; 4] = b[b.len() - 4..].try_into().expect("four bytes by the lexer");
+        Ok(Field { number: num, value: Value::Fixed32(body) })
+    }
+
+    #[inline(always)]
+    fn enter_group(&mut self, span: parso_core::span::Span, start_b: &'i [u8]) -> Result<u32, Error> {
+        if self.group_depth == GROUPS {
+            return Err(Error::limit(span.start as usize, "nesting of groups", GROUPS));
+        }
+        self.group_depth += 1;
+        Ok(number(start_b).0)
+    }
+
+    #[inline(always)]
+    fn field_group(&mut self, span: parso_core::span::Span, start_num: u32, fields: Vec<Field<'i>>, stop_b: &'i [u8]) -> Result<Field<'i>, Error> {
+        self.group_depth -= 1;
+        if number(stop_b).0 != start_num {
+            let stop_start = span.end as usize - stop_b.len();
+            return Err(Error::syntax(stop_start, "a group's end under the number of its start", "one under another"));
+        }
+        Ok(Field { number: start_num, value: Value::Group(fields) })
     }
 }
 

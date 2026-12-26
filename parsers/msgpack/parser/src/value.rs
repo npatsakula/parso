@@ -1,8 +1,7 @@
 //! [`Value`]: a document of no particular type.
 
-use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
-use crate::read::{float, integer_inline, Int};
+use crate::read::Int;
 use crate::{Error, Format, Msgpack, Read, Reader, Write};
 use parso_format::nest;
 #[cfg(feature = "serde")]
@@ -90,45 +89,155 @@ impl TryFrom<i128> for Integer {
 /// Reads as deep as the lexer lets a document nest, which is 512.
 impl<'i> Read<'i, Msgpack> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        match cur.peek_value() {
-            Some(Prod::str) => return <&str>::read(cur).map(Value::Str),
-            Some(Prod::array) => {
-                let len = cur.begin_array()?;
-                let mut items = Vec::with_capacity(cur.lexer().room_for::<Value>(len));
-                for _ in 0..len {
-                    items.push(Value::read(cur)?);
+        use crate::grammar::msgpack::semantics;
+        use parso_core::read::Lookahead as _;
+        match semantics::parse_one(cur.lexer_mut(), &mut ValueBuilder) {
+            Ok(v) => Ok(v),
+            Err(semantics::Error::Semantic(e)) => Err(e),
+            Err(semantics::Error::Syntax(e)) => {
+                if cur.lexer().kind() == parso_core::source::TK_END && cur.lexer().starved() {
+                    return Err(cur.refused("a value"));
                 }
-                return Ok(Value::Array(items));
+                Err(e)
             }
-            Some(Prod::map) => {
-                let len = cur.begin_map()?;
-                let mut pairs = Vec::with_capacity(cur.lexer().room_for::<(Value, Value)>(len));
-                for _ in 0..len {
-                    let key = Value::read(cur)?;
-                    pairs.push((key, Value::read(cur)?));
-                }
-                return Ok(Value::Map(pairs));
-            }
-            _ => {}
         }
-        let (prod, token) = cur.next_value("a value")?;
-        if let Some(n) = integer_inline(cur, &prod, token) {
-            return Ok(Value::Int(Integer(n)));
-        }
-        let body = cur.lexer().body(token);
-        Ok(match prod {
-            Prod::nil => Value::Nil,
-            Prod::r#false => Value::Bool(false),
-            Prod::r#true => Value::Bool(true),
-            Prod::f32 => Value::F32(float(cur, &prod, token).expect("a float") as f32),
-            Prod::f64 => Value::F64(float(cur, &prod, token).expect("a float")),
-            Prod::bin => Value::Bin(body),
-            Prod::fix_ext | Prod::ext => {
-                let body = if matches!(prod, Prod::ext) { body } else { cur.lexer().after_tag(token) };
-                Value::Ext(body[0] as i8, &body[1..])
-            }
-            _ => unreachable!("every other production of `value` is read above"),
-        })
+    }
+}
+
+struct ValueBuilder;
+
+impl<'i> crate::grammar::msgpack::semantics::Semantics<'i> for ValueBuilder {
+    type Error = Error;
+    type Value = Value<'i>;
+    type Pair = (Value<'i>, Value<'i>);
+
+    #[inline(always)]
+    fn value_nil(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Nil)
+    }
+
+    #[inline(always)]
+    fn value_false(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Bool(false))
+    }
+
+    #[inline(always)]
+    fn value_true(&mut self, _: parso_core::span::Span) -> Result<Value<'i>, Error> {
+        Ok(Value::Bool(true))
+    }
+
+    #[inline(always)]
+    fn value_pos_fix(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(b[0])))))
+    }
+
+    #[inline(always)]
+    fn value_neg_fix(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::Negative(i64::from(b[0] as i8)))))
+    }
+
+    #[inline(always)]
+    fn value_u8(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(b[1])))))
+    }
+
+    #[inline(always)]
+    fn value_u16(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(u16::from_be_bytes([b[1], b[2]]))))))
+    }
+
+    #[inline(always)]
+    fn value_u32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from(u32::from_be_bytes([b[1], b[2], b[3], b[4]]))))))
+    }
+
+    #[inline(always)]
+    fn value_u64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::Unsigned(u64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))))
+    }
+
+    #[inline(always)]
+    fn value_i8(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::signed(i64::from(b[1] as i8)))))
+    }
+
+    #[inline(always)]
+    fn value_i16(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::signed(i64::from(i16::from_be_bytes([b[1], b[2]]))))))
+    }
+
+    #[inline(always)]
+    fn value_i32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::signed(i64::from(i32::from_be_bytes([b[1], b[2], b[3], b[4]]))))))
+    }
+
+    #[inline(always)]
+    fn value_i64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Int(Integer(Int::signed(i64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))))
+    }
+
+    #[inline(always)]
+    fn value_f32(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::F32(f32::from_be_bytes([b[1], b[2], b[3], b[4]])))
+    }
+
+    #[inline(always)]
+    fn value_f64(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::F64(f64::from_be_bytes(b[1..9].try_into().expect("eight bytes"))))
+    }
+
+    #[inline(always)]
+    fn value_str(&mut self, span: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        let hdr = match b[0] {
+            0xD9 => 2,
+            0xDA => 3,
+            0xDB => 5,
+            _ => 1,
+        };
+        let text = std::str::from_utf8(&b[hdr..]).map_err(|_| {
+            Error::syntax(span.start as usize + hdr, "UTF-8 text", "bytes that are not UTF-8")
+        })?;
+        Ok(Value::Str(text))
+    }
+
+    #[inline(always)]
+    fn value_bin(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        let hdr = match b[0] {
+            0xC4 => 2,
+            0xC5 => 3,
+            _ => 5,
+        };
+        Ok(Value::Bin(&b[hdr..]))
+    }
+
+    #[inline(always)]
+    fn value_fix_ext(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        Ok(Value::Ext(b[1] as i8, &b[2..]))
+    }
+
+    #[inline(always)]
+    fn value_ext(&mut self, _: parso_core::span::Span, b: &'i [u8]) -> Result<Value<'i>, Error> {
+        let hdr = match b[0] {
+            0xC7 => 2,
+            0xC8 => 3,
+            _ => 5,
+        };
+        Ok(Value::Ext(b[hdr] as i8, &b[hdr + 1..]))
+    }
+
+    #[inline(always)]
+    fn value_array(&mut self, _: parso_core::span::Span, _hdr: &'i [u8], items: Vec<Value<'i>>) -> Result<Value<'i>, Error> {
+        Ok(Value::Array(items))
+    }
+
+    #[inline(always)]
+    fn value_map(&mut self, _: parso_core::span::Span, _hdr: &'i [u8], pairs: Vec<(Value<'i>, Value<'i>)>) -> Result<Value<'i>, Error> {
+        Ok(Value::Map(pairs))
+    }
+
+    #[inline(always)]
+    fn pair_pair(&mut self, _: parso_core::span::Span, k: Value<'i>, v: Value<'i>) -> Result<(Value<'i>, Value<'i>), Error> {
+        Ok((k, v))
     }
 }
 

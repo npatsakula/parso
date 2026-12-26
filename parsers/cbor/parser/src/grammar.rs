@@ -46,6 +46,7 @@ parso_macros::parser! {
         start value;
         skip value;
         choose value;
+        semantics;
 
         // What an error calls each token by.
         label Uint = "an integer";
@@ -87,8 +88,8 @@ parso_macros::parser! {
             F32                  = "f32",
             F64                  = "f64",
             // A string in chunks, each a string that says its length.
-            BytesOpen Bytes* End = "bytes_chunks",
-            TextOpen Text* End   = "text_chunks",
+            BytesOpen @enter_bytes_chunks Bytes* End = "bytes_chunks",
+            TextOpen @enter_text_chunks Text* End   = "text_chunks",
             ArrayOpen value* End = "array_open",
             MapOpen pair* End    = "map_open",
         }

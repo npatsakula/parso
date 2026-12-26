@@ -502,6 +502,20 @@ impl<'i> Read<'i, Der> for Value<'i> {
     // codegen units and the lexer was not inlined (measured slower).
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        if cur.implicit_tag().is_none() {
+            use crate::grammar::der::semantics;
+            use parso_core::read::Lookahead as _;
+            return match semantics::parse_one(cur.lexer_mut(), &mut ValueBuilder) {
+                Ok(v) => Ok(v),
+                Err(semantics::Error::Semantic(e)) => Err(e),
+                Err(semantics::Error::Syntax(e)) => {
+                    if cur.lexer_mut().kind() == parso_core::source::TK_END && cur.lexer_mut().starved() {
+                        return Err(cur.refuse("a value"));
+                    }
+                    Err(e)
+                }
+            };
+        }
         match cur.peek_tag() {
             Some((tag, false)) => Ok(Value::Primitive(tag, Cow::Borrowed(cur.primitive(tag)?))),
             Some((tag, true)) => {
@@ -515,6 +529,24 @@ impl<'i> Read<'i, Der> for Value<'i> {
             }
             None => Err(cur.refuse("a value")),
         }
+    }
+}
+
+struct ValueBuilder;
+
+impl<'i> crate::grammar::der::semantics::Semantics<'i> for ValueBuilder {
+    type Error = Error;
+    type Value = Value<'i>;
+
+    #[inline(always)]
+    fn value_primitive(&mut self, _: parso_core::span::Span, token: &'i [u8]) -> Result<Value<'i>, Error> {
+        let (tag, body) = crate::grammar::split_prim(token);
+        Ok(Value::Primitive(tag, Cow::Borrowed(body)))
+    }
+
+    #[inline(always)]
+    fn value_constructed(&mut self, _: parso_core::span::Span, hdr: &'i [u8], values: Vec<Value<'i>>) -> Result<Value<'i>, Error> {
+        Ok(Value::Constructed(crate::grammar::tag(hdr), values))
     }
 }
 

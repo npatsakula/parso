@@ -92,6 +92,7 @@ grammar! {
         // once and in order, or doesn't compile. After a comma an item has
         // to come, and these are the words for what didn't.
         steps;
+        semantics;
         label members1 = "a string key";
         label elements1 = "a value";
 

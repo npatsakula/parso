@@ -40,6 +40,7 @@ parso_macros::parser! {
         start value;
         skip value;
         choose value;
+        semantics;
 
         // What an error calls each token by.
         label Nil = "nil";

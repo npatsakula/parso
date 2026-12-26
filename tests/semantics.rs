@@ -3676,3 +3676,333 @@ fn hybrid_nullable_subwalk_matches_lr_and_refuses_bad_follow() {
         }
     }
 }
+
+// Byte parser with `semantics;`: cursor-fused `parse`, `parse_cursor`, and
+// `parse_one` alongside token-batch `parse_tokens`, LR, tape, and `Parser::scan`.
+parso::parser! {
+    pub bytes byte_sem_demo {
+        Nil = 0xC0;
+        Byte = 0xCC any;
+        Arr = [0x90..=0x9F] items(tag & 0x0F) | 0xDC items(u16);
+        Map = [0x80..=0x8F] items(2 * (tag & 0x0F));
+        end End;
+        start value;
+        semantics;
+        label value = "a value";
+        rule value {
+            Nil = "nil",
+            Byte = "byte",
+            Arr value* End = "array",
+            Map pair* End = "map",
+        }
+        rule pair {
+            value value = "pair",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BVal {
+    Nil,
+    Byte(u8),
+    Arr(Vec<BVal>),
+    Map(Vec<(BVal, BVal)>),
+}
+
+#[derive(Default)]
+struct BState {
+    fail_on: Option<u8>,
+    calls: usize,
+}
+
+impl<'i> byte_sem_demo::semantics::Semantics<'i> for BState {
+    type Error = String;
+    type Value = BVal;
+    type Pair = (BVal, BVal);
+    fn value_nil(&mut self, _: Span) -> Result<BVal, String> {
+        self.calls += 1;
+        Ok(BVal::Nil)
+    }
+    fn value_byte(&mut self, _: Span, b: &'i [u8]) -> Result<BVal, String> {
+        self.calls += 1;
+        let v = b[1];
+        if self.fail_on == Some(v) {
+            return Err(format!("bad byte {v}"));
+        }
+        Ok(BVal::Byte(v))
+    }
+    fn value_array(&mut self, _: Span, _hdr: &'i [u8], items: Vec<BVal>) -> Result<BVal, String> {
+        self.calls += 1;
+        Ok(BVal::Arr(items))
+    }
+    fn value_map(&mut self, _: Span, _hdr: &'i [u8], pairs: Vec<(BVal, BVal)>) -> Result<BVal, String> {
+        self.calls += 1;
+        Ok(BVal::Map(pairs))
+    }
+    fn pair_pair(&mut self, _: Span, k: BVal, v: BVal) -> Result<(BVal, BVal), String> {
+        self.calls += 1;
+        Ok((k, v))
+    }
+}
+
+#[test]
+fn byte_semantics_cursor_matches_batch_lr_tape_and_session() {
+    let inputs: Vec<Vec<u8>> = vec![
+        vec![0xC0],
+        vec![0xCC, 42],
+        vec![0x90],
+        vec![0x93, 0xCC, 1, 0xC0, 0x91, 0xCC, 2],
+        vec![0x82, 0xCC, 1, 0xCC, 2, 0xCC, 3, 0x90],
+        // Truncated / malformed inputs:
+        vec![],
+        vec![0xCC],
+        vec![0x92, 0xCC, 1],
+        vec![0xC0, 0xC0],
+    ];
+    for bytes in &inputs {
+        let mut s_parse = BState::default();
+        let mut s_cur = BState::default();
+        let r_parse = byte_sem_demo::semantics::parse(bytes, &mut s_parse);
+        let mut ahead = byte_sem_demo::token::ahead(bytes);
+        let r_cur = byte_sem_demo::semantics::parse_cursor(&mut ahead, &mut s_cur);
+        match byte_sem_demo::token::lex(bytes) {
+            Ok(scan) => {
+                let mut s_tok = BState::default();
+                let mut s_lr = BState::default();
+                let mut s_tape = BState::default();
+                let r_tok = byte_sem_demo::semantics::parse_tokens(bytes, &scan.spans, &scan.kinds, &mut s_tok);
+                let r_lr = byte_sem_demo::semantics::__parso_parse_tokens_lr(bytes, &scan.spans, &scan.kinds, &mut s_lr);
+                let r_tape = byte_sem_demo::semantics::parse_tokens_by_tape(bytes, &scan.spans, &scan.kinds, &mut s_tape);
+                assert_eq!(r_parse, r_tok, "{bytes:?}");
+                assert_eq!(r_tok, r_lr, "{bytes:?}");
+                assert_eq!(r_lr, r_tape, "{bytes:?}");
+                assert_eq!(r_parse.is_ok(), r_cur.is_ok(), "{bytes:?}");
+                if let (Ok(a), Ok(b)) = (&r_parse, &r_cur) {
+                    assert_eq!(a, b, "{bytes:?}");
+                    assert_eq!(s_parse.calls, s_tok.calls, "{bytes:?}");
+                    assert_eq!(s_parse.calls, s_lr.calls, "{bytes:?}");
+                    assert_eq!(s_parse.calls, s_tape.calls, "{bytes:?}");
+                    assert_eq!(s_parse.calls, s_cur.calls, "{bytes:?}");
+                }
+                // Verify Parser::scan agrees on valid inputs.
+                if r_parse.is_ok() {
+                    let mut s_sess = BState::default();
+                    let mut sess = byte_sem_demo::semantics::Parser::scan(bytes);
+                    loop {
+                        match sess.advance_scan(&mut s_sess) {
+                            byte_sem_demo::semantics::Progress::NeedInput
+                            | byte_sem_demo::semantics::Progress::Output => {}
+                            byte_sem_demo::semantics::Progress::Finished => break,
+                            byte_sem_demo::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+                        }
+                    }
+                    assert_eq!(sess.take_root(), *r_parse.as_ref().unwrap(), "{bytes:?}");
+                    assert_eq!(s_sess.calls, s_parse.calls, "{bytes:?}");
+                }
+            }
+            Err(_) => {
+                assert!(r_parse.is_err(), "{bytes:?}");
+                assert!(r_cur.is_err(), "{bytes:?}");
+            }
+        }
+    }
+
+    // parse_one leaves trailing tokens untouched for the caller.
+    let two = [0x92, 0xCC, 7, 0xC0, 0xCC, 9];
+    let mut ahead = byte_sem_demo::token::ahead(&two);
+    let mut s = BState::default();
+    assert_eq!(
+        byte_sem_demo::semantics::parse_one(&mut ahead, &mut s),
+        Ok(BVal::Arr(vec![BVal::Byte(7), BVal::Nil]))
+    );
+    assert_eq!(
+        byte_sem_demo::semantics::parse_one(&mut ahead, &mut s),
+        Ok(BVal::Byte(9))
+    );
+    assert_eq!(parso::read::Lookahead::kind(&ahead), parso::source::TK_END);
+
+    // Semantic finding vs later syntax error priority on `parse`.
+    let bad_after_finding = [0x92, 0xCC, 5, 0xFF];
+    let mut sf_parse = BState { fail_on: Some(5), calls: 0 };
+    let mut sf_cur = BState { fail_on: Some(5), calls: 0 };
+    let err_parse = byte_sem_demo::semantics::parse(&bad_after_finding, &mut sf_parse).unwrap_err();
+    assert!(matches!(err_parse, byte_sem_demo::semantics::Error::Syntax(_)), "syntax must beat finding: {err_parse:?}");
+    let mut ahead = byte_sem_demo::token::ahead(&bad_after_finding);
+    let err_cur = byte_sem_demo::semantics::parse_cursor(&mut ahead, &mut sf_cur).unwrap_err();
+    assert_eq!(err_cur, byte_sem_demo::semantics::Error::Semantic("bad byte 5".into()));
+
+    // Default byte-lexer nesting limit (512) is enforced cleanly.
+    let mut too_deep = vec![0x91; 513];
+    too_deep.push(0xC0);
+    let mut s = BState::default();
+    let e = byte_sem_demo::semantics::parse(&too_deep, &mut s).unwrap_err();
+    assert!(matches!(e, byte_sem_demo::semantics::Error::Syntax(ref se) if matches!(se.kind(), parso::ErrorKind::Limit { what: "nesting", limit: 512 })), "{e:?}");
+
+    // Valid deep nesting (20,000 levels) must stay off the Rust call stack.
+    let depth = 20_000usize;
+    let mut deep = vec![0x91; depth];
+    deep.push(0xC0);
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let mut ahead = byte_sem_demo::token::ahead(&deep);
+            ahead.set_max_depth(depth + 1);
+            let mut s = BState::default();
+            let mut v = byte_sem_demo::semantics::parse_cursor(&mut ahead, &mut s).expect("deep byte parse");
+            let mut levels = 0usize;
+            while let BVal::Arr(mut items) = v {
+                assert_eq!(items.len(), 1);
+                v = items.pop().unwrap();
+                levels += 1;
+            }
+            assert_eq!(levels, depth);
+            assert_eq!(v, BVal::Nil);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// Text grammar exercising `is_cyclic_list` with 10,000-element flat lists and deep nesting.
+parso::parser! {
+    cyclic_list_demo {
+        ws = [' '];
+        N = ['0'..='9']+;
+        start val;
+        semantics;
+        rule val {
+            N = "num",
+            "[" val* "]" = "arr",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CVal {
+    Num(i64),
+    Arr(Vec<CVal>),
+}
+
+#[derive(Default)]
+struct CState;
+impl<'i> cyclic_list_demo::semantics::Semantics<'i> for CState {
+    type Error = std::convert::Infallible;
+    type Val = CVal;
+    fn val_num(&mut self, _: Span, s: &'i str) -> Result<CVal, std::convert::Infallible> {
+        Ok(CVal::Num(s.parse().unwrap()))
+    }
+    fn val_arr(&mut self, _: Span, items: Vec<CVal>) -> Result<CVal, std::convert::Infallible> {
+        Ok(CVal::Arr(items))
+    }
+}
+
+#[test]
+fn cyclic_list_accumulator_matches_lr_tape_and_cursor() {
+    let mut wide = String::from("[");
+    for i in 0..10_000 {
+        if i > 0 {
+            wide.push(' ');
+        }
+        wide.push_str(&i.to_string());
+    }
+    wide.push(']');
+    let nested = "[1 [2 3] [] [4 [5 6] 7] 8]";
+    for input in [nested, wide.as_str()] {
+        let scan = cyclic_list_demo::token::structural(input).unwrap();
+        let rw = cyclic_list_demo::semantics::parse_tokens(input, &scan.spans, &scan.kinds, &mut CState).unwrap();
+        let rl = cyclic_list_demo::semantics::__parso_parse_tokens_lr(input, &scan.spans, &scan.kinds, &mut CState).unwrap();
+        let rt = cyclic_list_demo::semantics::parse_tokens_by_tape(input, &scan.spans, &scan.kinds, &mut CState).unwrap();
+        let mut ta = cyclic_list_demo::token::ahead(input);
+        let rc = cyclic_list_demo::semantics::parse_cursor(&mut ta, &mut CState).unwrap();
+        let mut ba = parso::read::Batch::new(input, scan.spans.clone(), scan.kinds.clone());
+        let rb = cyclic_list_demo::semantics::parse_cursor(&mut ba, &mut CState).unwrap();
+        assert_eq!(rw, rl);
+        assert_eq!(rl, rt);
+        assert_eq!(rt, rc);
+        assert_eq!(rc, rb);
+    }
+}
+
+// Text grammar exercising cyclic `sep(expr, ",")` across batch, LR, tape, cursor, and session.
+parso::parser! {
+    cyclic_sep_demo {
+        ws = [' '];
+        N = ['0'..='9']+;
+        start expr;
+        semantics;
+        rule expr {
+            N = "num",
+            "[" sep(expr, ",") "]" = "arr",
+        }
+    }
+}
+
+#[derive(Default)]
+struct SepState;
+impl<'i> cyclic_sep_demo::semantics::Semantics<'i> for SepState {
+    type Error = std::convert::Infallible;
+    type Expr = CVal;
+    fn expr_num(&mut self, _: Span, s: &'i str) -> Result<CVal, std::convert::Infallible> {
+        Ok(CVal::Num(s.parse().unwrap()))
+    }
+    fn expr_arr(&mut self, _: Span, items: Vec<CVal>) -> Result<CVal, std::convert::Infallible> {
+        Ok(CVal::Arr(items))
+    }
+}
+
+#[test]
+fn cyclic_sep_matches_lr_tape_cursor_and_session() {
+    let mut wide = String::from("[");
+    for i in 0..2_000 {
+        if i > 0 {
+            wide.push(',');
+        }
+        wide.push_str(&i.to_string());
+    }
+    wide.push(']');
+    let cases = ["[]", "[1]", "[1,2,3,4]", "[[1,2],[3,[4,5]],6]", wide.as_str()];
+    for input in cases {
+        let scan = cyclic_sep_demo::token::structural(input).unwrap();
+        let rw = cyclic_sep_demo::semantics::parse_tokens(input, &scan.spans, &scan.kinds, &mut SepState).unwrap();
+        let rl = cyclic_sep_demo::semantics::__parso_parse_tokens_lr(input, &scan.spans, &scan.kinds, &mut SepState).unwrap();
+        let mut tape = Vec::new();
+        cyclic_sep_demo::grammar::parse_kinds(&scan.kinds, &mut tape).unwrap();
+        let rf = cyclic_sep_demo::semantics::fold(input, &scan.spans, &tape, &mut SepState).unwrap();
+        let mut ta = cyclic_sep_demo::token::ahead(input);
+        let rc = cyclic_sep_demo::semantics::parse_cursor(&mut ta, &mut SepState).unwrap();
+        let mut ba = parso::read::Batch::new(input, scan.spans.clone(), scan.kinds.clone());
+        let ro = cyclic_sep_demo::semantics::parse_one(&mut ba, &mut SepState).unwrap();
+        assert_eq!(rw, rl, "batch vs LR on len {}", input.len());
+        assert_eq!(rl, rf, "LR vs fold on len {}", input.len());
+        assert_eq!(rf, rc, "fold vs cursor on len {}", input.len());
+        assert_eq!(rc, ro, "cursor vs parse_one on len {}", input.len());
+
+        // Whole-slice session.
+        let mut sess = cyclic_sep_demo::semantics::Parser::new(input, &scan.spans);
+        let p = sess.advance_kinds(&scan.kinds, true, u32::MAX, &mut SepState);
+        assert!(matches!(p, cyclic_sep_demo::semantics::Progress::Finished), "session whole on len {}: {p:?}", input.len());
+        assert_eq!(sess.take_root(), rl, "session whole vs LR on len {}", input.len());
+
+        // One-token-at-a-time session (skip the 2,000-element input only if slow? No, 2k tokens is fast).
+        if input.len() < 128 {
+            let mut sess = cyclic_sep_demo::semantics::Parser::new(input, &scan.spans);
+            let mut i = 0usize;
+            loop {
+                let p = if i < scan.kinds.len() {
+                    let k = scan.kinds[i];
+                    i += 1;
+                    sess.advance(cyclic_sep_demo::semantics::Input::Token(k), &mut SepState)
+                } else {
+                    sess.advance(cyclic_sep_demo::semantics::Input::Eof, &mut SepState)
+                };
+                match p {
+                    cyclic_sep_demo::semantics::Progress::NeedInput
+                    | cyclic_sep_demo::semantics::Progress::Output => {}
+                    cyclic_sep_demo::semantics::Progress::Finished => break,
+                    cyclic_sep_demo::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+                }
+            }
+            assert_eq!(sess.take_root(), rl, "session 1-tok vs LR on {input}");
+        }
+    }
+}

@@ -49,6 +49,7 @@ parso_macros::parser! {
         start value;
         skip value;
         choose value;
+        semantics;
 
         label Prim = "a primitive value";
         label Cons = "a constructed value";
@@ -146,6 +147,37 @@ impl fmt::Display for Tag {
             Class::Private => write!(f, "[PRIVATE {number}]"),
         }
     }
+}
+
+/// The tag and content body of a primitive DER token in a single pass
+/// over its identifier and length header.
+#[inline]
+pub fn split_prim(token: &[u8]) -> (Tag, &[u8]) {
+    let first = token[0];
+    let class = match first >> 6 {
+        0 => Class::Universal,
+        1 => Class::Application,
+        2 => Class::Context,
+        _ => Class::Private,
+    };
+    let (number, mut at) = if first & 0x1F != 0x1F {
+        (u32::from(first & 0x1F), 1)
+    } else {
+        let mut n = 0u32;
+        let mut i = 1;
+        while i < token.len() {
+            let b = token[i];
+            n = (n << 7) | u32::from(b & 0x7F);
+            i += 1;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        (n, i)
+    };
+    let len_byte = token[at];
+    at += if len_byte < 0x80 { 1 } else { 1 + usize::from(len_byte & 0x7F) };
+    (Tag { class, number }, &token[at..])
 }
 
 /// The tag a token's identifier says.

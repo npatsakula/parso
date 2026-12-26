@@ -75,6 +75,7 @@ parso_macros::parser! {
         start message;
         skip field;
         choose field;
+        semantics;
 
         label Varint = "a varint field";
         label Fixed64 = "a field of eight bytes";
@@ -83,6 +84,7 @@ parso_macros::parser! {
         label Stop = "a group's end";
         label Fixed32 = "a field of four bytes";
         label field = "a field";
+        label message = "a field";
 
         rule message {
             field* = "message",
@@ -93,7 +95,7 @@ parso_macros::parser! {
             Fixed64 = "fixed64",
             Len = "len",
             Fixed32 = "fixed32",
-            Start field* Stop = "group",
+            Start @enter_group field* Stop = "group",
         }
     }
 }

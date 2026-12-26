@@ -106,6 +106,11 @@ impl<'i> Reader<'i> {
         self.peek_element() == Some(Prod::sub) || self.peek().is_some_and(|token| token.kind == K_Doc)
     }
 
+    #[inline]
+    pub(crate) fn at_top_document_unfiltered(&self) -> bool {
+        self.filter.is_none() && self.peek().is_some_and(|token| token.kind == K_Doc)
+    }
+
     /// Passes over one value, the outermost document or an element.
     pub fn skip_value(&mut self) -> Result<(), Error> {
         if self.peek_element().is_some() {

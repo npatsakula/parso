@@ -595,6 +595,103 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
                 #counted::Ahead::new(scanner(), input)
             }
 
+            /// How a call of [`TokenSource::next_chunk`] ended.
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            #[must_use]
+            pub enum Chunk {
+                /// The chunk's bound was reached, and the input goes on.
+                More,
+                /// The input ended, `depth` modes still open (always zero
+                /// for a byte lexer).
+                End(usize),
+            }
+
+            /// The input as a resident stream of tokens, a chunk at a
+            /// time: wraps [`#counted::Cursor`] and fills the caller's
+            /// [`Structural`] buffer with up to [`Self::CHUNK`] tokens
+            /// per call.
+            pub struct TokenSource<'i> {
+                cursor: #counted::Cursor<'i, Scanner>,
+                input_len: usize,
+                error: ::core::option::Option<#counted::CountedError>,
+            }
+
+            impl<'i> TokenSource<'i> {
+                /// How many tokens one [`next_chunk`](Self::next_chunk) scans at most.
+                pub const CHUNK: usize = 64;
+
+                /// At the start of `input`.
+                pub fn new(input: &'i [u8]) -> Self {
+                    let error = if input.len() > u32::MAX as usize {
+                        ::core::option::Option::Some(#counted::CountedError::TooLong)
+                    } else {
+                        ::core::option::Option::None
+                    };
+                    TokenSource {
+                        cursor: cursor(input),
+                        input_len: input.len(),
+                        error,
+                    }
+                }
+
+                /// At the start of `input` again, on the same source.
+                pub fn reset(&mut self, input: &'i [u8]) {
+                    self.cursor = cursor(input);
+                    self.input_len = input.len();
+                    self.error = if input.len() > u32::MAX as usize {
+                        ::core::option::Option::Some(#counted::CountedError::TooLong)
+                    } else {
+                        ::core::option::Option::None
+                    };
+                }
+
+                /// Up to [`Self::CHUNK`] tokens into `out`, emptied first.
+                pub fn next_chunk(
+                    &mut self,
+                    out: &mut Structural,
+                ) -> ::core::result::Result<Chunk, #counted::CountedError> {
+                    self.next_chunk_with_limit(out, Self::CHUNK)
+                }
+
+                /// [`next_chunk`](Self::next_chunk) with a bound of the
+                /// caller's, one token at least.
+                #[doc(hidden)]
+                pub fn next_chunk_with_limit(
+                    &mut self,
+                    out: &mut Structural,
+                    limit: usize,
+                ) -> ::core::result::Result<Chunk, #counted::CountedError> {
+                    ::core::assert!(limit > 0, "a chunk scans at least one token");
+                    out.spans.clear();
+                    out.kinds.clear();
+                    if let ::core::option::Option::Some(e) = &self.error {
+                        return ::core::result::Result::Err(::core::clone::Clone::clone(e));
+                    }
+                    let mut scanned = 0usize;
+                    while scanned < limit {
+                        match self.cursor.next() {
+                            ::core::option::Option::Some(::core::result::Result::Ok(token)) => {
+                                out.spans.push((token.start as u32, (token.start + token.len) as u32));
+                                out.kinds.push(token.kind as u8);
+                                scanned += 1;
+                            }
+                            ::core::option::Option::Some(::core::result::Result::Err(e)) => {
+                                self.error = ::core::option::Option::Some(::core::clone::Clone::clone(&e));
+                                if scanned > 0 {
+                                    return ::core::result::Result::Ok(Chunk::More);
+                                }
+                                return ::core::result::Result::Err(e);
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Ok(Chunk::End(0));
+                            }
+                        }
+                    }
+                    let _ = self.input_len;
+                    ::core::result::Result::Ok(Chunk::More)
+                }
+            }
+
             /// Lexes the whole input.
             #[allow(dead_code)]
             pub fn lex(input: &[u8]) -> ::core::result::Result<Structural, #counted::CountedError> {
@@ -694,6 +791,8 @@ mod tests {
     fn a_first_byte_that_settles_headers_is_a_table() {
         let out = expanded("pub bytes T { A = 0x01 any{2}; B = [0x02 0x03] bytes(tag & 0x03); }");
         assert!(out.contains("static FIRST"), "{out}");
+        assert!(out.contains("pub enum Chunk"), "{out}");
+        assert!(out.contains("pub struct TokenSource"), "{out}");
         assert!(!out.contains("LazyLock"), "{out}");
         assert!(out.contains("pub mod t"), "{out}");
         assert!(out.contains("K_A") && out.contains("__token_B"), "{out}");

@@ -67,6 +67,8 @@ pub(crate) struct GrammarInput {
     pub(crate) semantics: Option<proc_macro2::Span>,
     /// Written as a `parser!`, which has no tree but the tables'.
     pub(crate) by_parser: bool,
+    /// Written as a `parser!` over a byte lexer (`pub bytes Name { ... }`).
+    pub(crate) is_bytes: bool,
     /// `reader;`: a cursor of the grammar's own for a reader by hand.
     pub(crate) reader: Option<proc_macro2::Span>,
     /// The grammar as it is written, which `parso-dsl` lowers and
@@ -96,6 +98,7 @@ impl GrammarInput {
             semantics: model.semantics.map(|at| spans.span(at)),
             reader: model.reader.map(|at| spans.span(at)),
             by_parser: false,
+            is_bytes: false,
             spelling: Vec::new(),
             model,
             spans,
@@ -803,7 +806,7 @@ pub(crate) fn expand_grammar(
                 .position(|n| *n == start_nt)
                 .expect("the start is a rule") as u32;
             let tokens = tokens_path.as_ref().expect("the direct tier has `tokens`");
-            let (sem_tokens, used_walk) = semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice(), silents.as_slice())?;
+            let (sem_tokens, used_walk) = semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice(), silents.as_slice(), parsed.is_bytes)?;
             // Emit dense token kind constants for predictive and hybrid `WalkIr` semantics.
             if used_walk && !kinds_named {
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));

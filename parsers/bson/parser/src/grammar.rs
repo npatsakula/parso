@@ -58,6 +58,7 @@ parso_macros::parser! {
         start document;
         skip element;
         choose element;
+        semantics;
 
         // What an error calls each token by.
         label Doc = "a document";

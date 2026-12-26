@@ -1048,6 +1048,21 @@ impl<'a, H: Headers> Cursor<'a, H> {
         opened_last
     }
 
+    /// If the last lexed token opened a counted-items container (`items(n)`),
+    /// returns `n`; otherwise `0` (rejects `extent(n)`, `items(..)`, `bytes(n)`,
+    /// and plain tokens).
+    #[inline(always)]
+    pub(crate) fn opened_item_count(&self) -> usize {
+        if self.count != 0
+            && self.owed == self.count
+            && self.opened == self.pos - self.header
+        {
+            self.count as usize
+        } else {
+            0
+        }
+    }
+
     /// Enters the last token, one of bytes: the cursor goes back to
     /// where its bytes start and they are the input, with its end
     /// where they stop, until [`Cursor::leave`]. For a format in which
@@ -1786,6 +1801,21 @@ impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
     #[inline(always)]
     fn start_of(token: Token) -> usize {
         token.start()
+    }
+
+    #[inline(always)]
+    fn end_of(token: Token) -> usize {
+        token.start() + token.len()
+    }
+
+    #[inline(always)]
+    fn item_count_hint(&self) -> usize {
+        self.cursor.opened_item_count()
+    }
+
+    #[inline(always)]
+    fn list_capacity<T>(&self, count: usize) -> usize {
+        self.room_for::<T>(count)
     }
 
     #[inline]

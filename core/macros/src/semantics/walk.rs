@@ -30,9 +30,34 @@ use super::{ident, Class, Model, Via};
 pub(super) struct WalkOut {
     /// `Outcome`, `Src`, `Walk`, `Parser`, and their helper types/functions.
     pub(super) session_items: TokenStream2,
-    /// `__parso_walk_batch`, `__parso_semantics_tokens`, and
+    /// `__parso_walk_batch`, `__parso_semantics_tokens`, cursor-fused entry
+    /// points (`parse_cursor` / `parse_one` when no subwalks), and
     /// `#[doc(hidden)] pub fn __parso_parse_tokens_lr`.
     pub(super) batch_fn: TokenStream2,
+    /// True when the cursor-fused `__parso_walk_cursor` entry point was emitted.
+    pub(super) has_cursor_walk: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchInput {
+    Tokens,
+    Cursor,
+}
+
+/// Precomputed metadata for a right-recursive `Rep`/`Tail` NT inside a `Cyclic`
+/// SCC that the batch/cursor engines lower to a flat accumulator loop.
+#[derive(Clone, Debug)]
+struct CyclicListInfo {
+    r_empty: u32,
+    r_more: u32,
+    /// Leading non-carrying exact terminal columns shifted before `item_nt`.
+    prefix_shifts: Vec<u32>,
+    item_nt: u32,
+    /// Non-empty FIRST(a) mask bits (from `ir.dispatch` entries selecting `r_more`).
+    /// `FOLLOW(item in r_more) = item_first_bits ∪ FOLLOW(a)`.
+    item_first_bits: Vec<u64>,
+    /// Number of container items consumed per list element (e.g., 2 for `pair -> value value`, 1 otherwise).
+    items_per_elem: usize,
 }
 
 /// Precomputed analysis shared by both the batch and session emitters.
@@ -44,6 +69,11 @@ struct Ctx<'a, 'm, 'g> {
     /// True for `Rep`/`Tail`/`Trail` lowered to `TailLoop` (built left-to-right
     /// with no `.reverse()`), and for `Acyclic` `Sep` delegating to such a tail.
     is_forward_list: Vec<bool>,
+    /// Right-recursive `Rep`/`Tail` NTs inside `Cyclic` SCCs accumulated
+    /// left-to-right in batch & cursor engines (leaving `emit_session` intact).
+    cyclic_list: Vec<Option<CyclicListInfo>>,
+    /// Active input mode while running batch/cursor codegen helpers.
+    batch_input: std::cell::Cell<BatchInput>,
     /// Single exact static follow mask bits for NTs that have only one context.
     const_follow: Vec<Option<Vec<u64>>>,
     /// True when an NT accepts a runtime `follow` mask argument.
@@ -131,12 +161,20 @@ pub(super) fn emit(
     tokens: &syn::Path,
     ignored: &[Ident],
     nesting: Option<u32>,
+    is_bytes: bool,
 ) -> syn::Result<WalkOut> {
     let ctx = Ctx::new(model, ir, runtime, nesting);
     let helpers = ctx.emit_helpers();
-    let batch_fn = ctx.emit_batch(&helpers)?;
+    let has_cursor_walk = !ctx.has_subwalks();
+    ctx.batch_input.set(BatchInput::Tokens);
+    let mut batch_fn = ctx.emit_batch(&helpers, is_bytes)?;
+    if has_cursor_walk {
+        ctx.batch_input.set(BatchInput::Cursor);
+        batch_fn.extend(ctx.emit_cursor_batch(&helpers, tokens)?);
+        ctx.batch_input.set(BatchInput::Tokens);
+    }
     let session_items = ctx.emit_session(tokens, ignored)?;
-    Ok(WalkOut { session_items, batch_fn })
+    Ok(WalkOut { session_items, batch_fn, has_cursor_walk })
 }
 
 impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
@@ -578,12 +616,126 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         }
 
+        // Classify right-recursive Rep/Tail NTs inside Cyclic SCCs eligible for
+        // flat accumulator loops in batch/cursor engines.
+        // Derived directly from `model` + `ir` (WalkIr only emits `Op::TailJump`
+        // for silent rules, never for carrying list tails).
+        let mut cyclic_list: Vec<Option<CyclicListInfo>> = vec![None; n_nts];
+        let words_cl = ir.mask_words;
+        for a in 0..n_nts {
+            if !matches!(model.class[a], Class::Rep | Class::Tail)
+                || model.is_silent(&PlanSym::Nt(a as u32))
+                || ir.nts[a].scc_kind != SccKind::Cyclic
+                || ir.nts[a].nullable_rule.is_some()
+                || model.rules_of[a].len() != 2
+            {
+                continue;
+            }
+            let r0 = model.rules_of[a][0];
+            let r1 = model.rules_of[a][1];
+            let (r_empty, r_more) = if syms_of[r0 as usize].is_empty() && !syms_of[r1 as usize].is_empty() {
+                (r0, r1)
+            } else if syms_of[r1 as usize].is_empty() && !syms_of[r0 as usize].is_empty() {
+                (r1, r0)
+            } else {
+                continue;
+            };
+            if ir.rules[r_more as usize].bumps_depth || ir.rules[r_empty as usize].bumps_depth {
+                continue;
+            }
+            let syms = &syms_of[r_more as usize];
+            if syms.len() < 2 {
+                continue;
+            }
+            let Some(&PlanSym::Nt(tail_nt)) = syms.last() else { continue };
+            let Some(&PlanSym::Nt(item_nt)) = syms.get(syms.len() - 2) else { continue };
+            if tail_nt as usize != a
+                || item_nt as usize == a
+                || model.class[item_nt as usize] == Class::Silent
+            {
+                continue;
+            }
+            let mut prefix_shifts = Vec::with_capacity(syms.len() - 2);
+            let mut ok = true;
+            for s in &syms[..syms.len() - 2] {
+                match s {
+                    PlanSym::Term(col) if !model.carries(s) => prefix_shifts.push(*col),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            // Check schedule soundness: `r_more` reduces at list end (on FOLLOW(a)).
+            let sched_ok = match ir.rules[r_more as usize].schedule {
+                ReduceSchedule::Eager | ReduceSchedule::Empty => true,
+                ReduceSchedule::Lazy(m) => {
+                    if takes_follow[a] {
+                        false
+                    } else if let Some(ref cf) = const_follow[a] {
+                        let ms = m as usize * words_cl;
+                        cf.iter().zip(&ir.masks[ms..ms + words_cl]).all(|(c, mb)| (c & !mb) == 0)
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !sched_ok {
+                continue;
+            }
+            let nt_plan = &ir.nts[a];
+            let mut item_first_bits = vec![0u64; words_cl];
+            let dstart = nt_plan.dispatch_start as usize;
+            let dend = dstart + nt_plan.dispatch_len as usize;
+            for entry in &ir.dispatch[dstart..dend] {
+                if entry.rule == r_more {
+                    let c = entry.col as usize;
+                    item_first_bits[c / 64] |= 1u64 << (c % 64);
+                }
+            }
+            let items_per_elem = if model.rules_of[item_nt as usize].len() == 1 {
+                let ir_id = model.rules_of[item_nt as usize][0];
+                let rsyms = &syms_of[ir_id as usize];
+                if !rsyms.is_empty()
+                    && rsyms.iter().all(|s| matches!(s, PlanSym::Nt(_)) && !model.is_silent(s))
+                {
+                    rsyms.len()
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+            cyclic_list[a] = Some(CyclicListInfo {
+                r_empty,
+                r_more,
+                prefix_shifts,
+                item_nt,
+                item_first_bits,
+                items_per_elem,
+            });
+        }
+        // Clear any cyclic_list whose item_nt is itself a cyclic_list (keeps lowering simple).
+        let cl_flags: Vec<bool> = cyclic_list.iter().map(|c| c.is_some()).collect();
+        for slot in &mut cyclic_list {
+            if let Some(info) = slot
+                && cl_flags[info.item_nt as usize]
+            {
+                *slot = None;
+            }
+        }
+
         Ctx {
             model,
             ir,
             runtime,
             nesting,
             is_forward_list,
+            cyclic_list,
+            batch_input: std::cell::Cell::new(BatchInput::Tokens),
             const_follow,
             takes_follow,
             any_follow_arg,
@@ -667,34 +819,35 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     /// Evaluates a `FollowRef` into either a static bit slice check or a runtime
     /// `FollowMask` expression relative to `caller_follow`.
+    fn union_bits_with_follow(&self, mb: &[u64], caller_follow: Option<&FollowExpr>) -> FollowExpr {
+        match caller_follow {
+            None => FollowExpr::Static(mb.to_vec()),
+            Some(FollowExpr::Static(cb)) => {
+                let merged: Vec<u64> = mb.iter().zip(cb).map(|(x, y)| x | y).collect();
+                FollowExpr::Static(merged)
+            }
+            Some(FollowExpr::Dyn(cf)) => {
+                if self.bits_is_zero(mb) {
+                    FollowExpr::Dyn(cf.clone())
+                } else if self.ir.mask_words == 1 {
+                    let lit = Literal::u64_suffixed(mb[0]);
+                    FollowExpr::Dyn(quote! { (#cf | #lit) })
+                } else {
+                    let words = self.ir.mask_words;
+                    let parts = (0..words).map(|i| {
+                        let lit = Literal::u64_suffixed(mb[i]);
+                        quote! { (#cf[#i] | #lit) }
+                    });
+                    FollowExpr::Dyn(quote! { [#(#parts),*] })
+                }
+            }
+        }
+    }
+
     fn follow_expr(&self, f: FollowRef, caller_follow: Option<&FollowExpr>) -> FollowExpr {
         match f {
             FollowRef::Static(m) => FollowExpr::Static(self.mask_bits(m).to_vec()),
-            FollowRef::Union(m) => {
-                let mb = self.mask_bits(m);
-                match caller_follow {
-                    None => FollowExpr::Static(mb.to_vec()),
-                    Some(FollowExpr::Static(cb)) => {
-                        let merged: Vec<u64> = mb.iter().zip(cb).map(|(x, y)| x | y).collect();
-                        FollowExpr::Static(merged)
-                    }
-                    Some(FollowExpr::Dyn(cf)) => {
-                        if self.bits_is_zero(mb) {
-                            FollowExpr::Dyn(cf.clone())
-                        } else if self.ir.mask_words == 1 {
-                            let lit = Literal::u64_suffixed(mb[0]);
-                            FollowExpr::Dyn(quote! { (#cf | #lit) })
-                        } else {
-                            let words = self.ir.mask_words;
-                            let parts = (0..words).map(|i| {
-                                let lit = Literal::u64_suffixed(mb[i]);
-                                quote! { (#cf[#i] | #lit) }
-                            });
-                            FollowExpr::Dyn(quote! { [#(#parts),*] })
-                        }
-                    }
-                }
-            }
+            FollowRef::Union(m) => self.union_bits_with_follow(self.mask_bits(m), caller_follow),
         }
     }
 
@@ -853,7 +1006,312 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         false
     }
 
+    fn bi(&self) -> BatchInput {
+        self.batch_input.get()
+    }
+
+    fn is_cyclic_list(&self, nt: u32) -> bool {
+        self.cyclic_list[nt as usize].is_some()
+    }
+
+    fn is_cyclic_sep(&self, nt: u32) -> bool {
+        if self.model.class[nt as usize] != Class::Sep {
+            return false;
+        }
+        let some_r = self.model.rule_named(nt, "some");
+        matches!(self.syms_of[some_r as usize].last(), Some(&PlanSym::Nt(tail)) if self.is_cyclic_list(tail))
+    }
+
+    fn frame_owner_is_cyclic_list(&self, frame_id: u32) -> bool {
+        let fslots = self.ir.frame_slots(frame_id);
+        let owner_nt = self.model.lhs(fslots[0].rule);
+        self.is_cyclic_list(owner_nt)
+    }
+
+    fn began_ty(&self) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => quote! { u32 },
+            BatchInput::Cursor => quote! { (u32, u32) },
+        }
+    }
+
+    fn fn_prefix(&self) -> &'static str {
+        match self.bi() {
+            BatchInput::Tokens => "batch",
+            BatchInput::Cursor => "cur",
+        }
+    }
+
+    fn nt_fn_name(&self, a: u32) -> Ident {
+        format_ident!("{}_nt_{a}", self.fn_prefix())
+    }
+
+    fn nt_into_name(&self, a: u32) -> Ident {
+        format_ident!("{}_nt_{a}_into", self.fn_prefix())
+    }
+
+    fn scc_fn_name(&self, scc: u32) -> Ident {
+        format_ident!("{}_scc_{scc}", self.fn_prefix())
+    }
+
+    fn batch_syntax_err_col(&self, col: u32) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => quote! { BatchErr::Syntax(*pos) },
+            BatchInput::Cursor => {
+                let lit = Literal::u32_unsuffixed(col);
+                quote! { BatchErr::Syntax(__CursorSyntax::Col(#lit)) }
+            }
+        }
+    }
+
+    fn batch_syntax_err_nt(&self, nt: u32) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => quote! { BatchErr::Syntax(*pos) },
+            BatchInput::Cursor => {
+                let lit = Literal::u32_unsuffixed(nt);
+                quote! { BatchErr::Syntax(__CursorSyntax::Nt(#lit)) }
+            }
+        }
+    }
+
+    fn batch_syntax_err_mask(&self, bits: &[u64], owner_nt: Option<u32>) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => quote! { BatchErr::Syntax(*pos) },
+            BatchInput::Cursor => {
+                let cols = self.bits_cols(bits);
+                if let [only] = cols.as_slice() {
+                    if *only == self.ir.eof_col {
+                        quote! { BatchErr::Syntax(__CursorSyntax::Eof) }
+                    } else {
+                        let lit = Literal::u32_unsuffixed(*only);
+                        quote! { BatchErr::Syntax(__CursorSyntax::Col(#lit)) }
+                    }
+                } else if let Some(nt) = owner_nt {
+                    let lit = Literal::u32_unsuffixed(nt);
+                    quote! { BatchErr::Syntax(__CursorSyntax::Nt(#lit)) }
+                } else {
+                    quote! { BatchErr::Syntax(__CursorSyntax::Eof) }
+                }
+            }
+        }
+    }
+
+    fn batch_began_bind(&self, bv: &Ident) -> TokenStream2 {
+        let rt = self.runtime;
+        match self.bi() {
+            BatchInput::Tokens => quote! { let #bv = *pos as u32; },
+            BatchInput::Cursor => quote! { let #bv: (u32, u32) = (*tok_idx, #rt::read::Lookahead::pos(ahead) as u32); },
+        }
+    }
+
+    fn batch_span_bind(&self, bv: &TokenStream2) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => quote! { let span = __parso_walk_span_of(spans, #bv, *pos as u32); },
+            BatchInput::Cursor => quote! {
+                let span = if #bv.0 < *tok_idx {
+                    Span::new(#bv.1, *last_end)
+                } else {
+                    Span::new(*last_end, *last_end)
+                };
+            },
+        }
+    }
+
+    fn batch_empty_span_bind(&self) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => quote! { let span = __parso_walk_span_of(spans, *pos as u32, *pos as u32); },
+            BatchInput::Cursor => quote! { let span = Span::new(*last_end, *last_end); },
+        }
+    }
+
+    fn batch_sig_generics(&self) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => self.batch_generics(),
+            BatchInput::Cursor => {
+                let rt = self.runtime;
+                quote! { <'i, __A: #rt::read::Lookahead<'i, Text = Text>, S: Semantics<'i>> }
+            }
+        }
+    }
+
+    fn batch_sig_params(&self) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => {
+                let batch_spans_ty = self.batch_spans_ty();
+                let sw_params = self.batch_sw_params();
+                quote! {
+                    input: &'i Text,
+                    spans: #batch_spans_ty,
+                    kinds: &[u8],
+                    pos: &mut usize,
+                    la: &mut u8,
+                    state: &mut S
+                    #sw_params
+                }
+            }
+            BatchInput::Cursor => {
+                let ls_param = self.nesting.map(|_| quote! { last_start: &mut u32, });
+                quote! {
+                    ahead: &mut __A,
+                    tok_idx: &mut u32,
+                    last_end: &mut u32,
+                    #ls_param
+                    la: &mut u8,
+                    state: &mut S
+                }
+            }
+        }
+    }
+
+    fn batch_call_args(&self) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => {
+                let sw_args = self.batch_sw_args();
+                quote! { input, spans, kinds, pos, la, state #sw_args }
+            }
+            BatchInput::Cursor => {
+                let ls_arg = self.nesting.map(|_| quote! { last_start, });
+                quote! { ahead, tok_idx, last_end, #ls_arg la, state }
+            }
+        }
+    }
+
+    fn batch_start_args(&self) -> TokenStream2 {
+        match self.bi() {
+            BatchInput::Tokens => {
+                let sw_start_args = self.has_subwalks().then(|| quote! { , &mut __sub_build, &mut __sub_stack });
+                quote! { input, spans, kinds, &mut pos, &mut la, state #sw_start_args }
+            }
+            BatchInput::Cursor => {
+                let ls_arg = self.nesting.map(|_| quote! { &mut last_start, });
+                quote! { ahead, &mut tok_idx, &mut last_end, #ls_arg &mut la, state }
+            }
+        }
+    }
+
+    fn batch_val_enum_name(&self, scc: u32) -> Ident {
+        match self.bi() {
+            BatchInput::Tokens => format_ident!("Val_{scc}"),
+            BatchInput::Cursor => format_ident!("CurVal_{scc}"),
+        }
+    }
+
+    fn batch_scc_val_wrap(&self, scc: u32, nt: u32, expr: TokenStream2) -> TokenStream2 {
+        if self.scc_val_nts[&scc].is_empty() {
+            quote! { () }
+        } else if self.is_silent_nt(nt) {
+            let vty = self.batch_val_enum_name(scc);
+            quote! { #vty::Unit }
+        } else {
+            let vty = self.batch_val_enum_name(scc);
+            let var = format_ident!("V{nt}");
+            quote! { #vty::#var(#expr) }
+        }
+    }
+
+    fn batch_scc_val_unwrap(&self, scc: u32, nt: u32, expr: TokenStream2) -> TokenStream2 {
+        if self.is_silent_nt(nt) {
+            quote! { () }
+        } else {
+            let vty = self.batch_val_enum_name(scc);
+            let var = format_ident!("V{nt}");
+            quote! { match #expr { #vty::#var(v) => v, _ => ::core::unreachable!("cyclic val") } }
+        }
+    }
+
+    fn batch_finished_expr(&self, r: u32, d: usize, v: TokenStream2) -> TokenStream2 {
+        let a = self.model.lhs(r);
+        let syms = &self.syms_of[r as usize];
+        if self.model.continues(a, syms) && d + 1 == syms.len() {
+            return v;
+        }
+        match syms[d] {
+            PlanSym::Nt(b)
+                if matches!(self.model.class[b as usize], Class::Rep | Class::Sep | Class::Trail)
+                    && !self.is_forward_list[b as usize]
+                    && !self.is_cyclic_list(b)
+                    && !self.is_cyclic_sep(b) =>
+            {
+                quote! { { let mut l = #v; l.reverse(); l } }
+            }
+            _ => v,
+        }
+    }
+
+    fn emit_batch_value(&self, r: u32, taken: &[TokenStream2]) -> syn::Result<TokenStream2> {
+        let a = self.model.lhs(r);
+        let syms = &self.syms_of[r as usize];
+        let carriers = &self.carriers_of[r as usize];
+        let n = syms.len();
+        assert_eq!(carriers.len(), taken.len(), "a value per carrier");
+        let by_place: Vec<(usize, TokenStream2)> = carriers
+            .iter()
+            .zip(taken)
+            .map(|((d, _, _), v)| (*d, self.batch_finished_expr(r, *d, v.clone())))
+            .collect();
+        let range = |rng: std::ops::Range<usize>| -> Vec<TokenStream2> {
+            by_place
+                .iter()
+                .filter(|(d, _)| rng.contains(d) && !self.model.is_silent(&syms[*d]))
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        Ok(match self.model.class[a as usize] {
+            Class::Silent => quote! { ::core::result::Result::Ok(()) },
+            Class::Rule | Class::Group | Class::Action => {
+                let args = range(0..n);
+                let (name, _, at) = self.model.method(r);
+                let m = ident(&name, at)?;
+                quote! { <S as Semantics<'i>>::#m(&mut *state, span, #(#args),*) }
+            }
+            Class::Opt => {
+                let some = &self.syms_of[self.model.rule_named(a, "some") as usize];
+                match (self.model.any_carrier(some), n == 0) {
+                    (_, true) => quote! { ::core::result::Result::Ok(::core::option::Option::None) },
+                    (false, false) => quote! { ::core::result::Result::Ok(::core::option::Option::Some(())) },
+                    (true, false) => {
+                        let body = Model::tuple(range(0..n));
+                        quote! { ::core::result::Result::Ok(::core::option::Option::Some(#body)) }
+                    }
+                }
+            }
+            Class::Rep | Class::Sep | Class::Tail | Class::Trail => {
+                let on = self.model.continues(a, syms);
+                let end = if on { n - 1 } else { n };
+                let rest = on.then(|| range(n - 1..n).into_iter().next().expect("list tail"));
+                match (n == 0, rest) {
+                    (true, _) => quote! { ::core::result::Result::Ok(::std::vec::Vec::new()) },
+                    (false, None) => {
+                        let body = Model::tuple(range(0..end));
+                        quote! { ::core::result::Result::Ok(::std::vec![#body]) }
+                    }
+                    (false, Some(rest)) if self.model.class[a as usize] == Class::Sep && (self.is_forward_list[a as usize] || self.is_cyclic_sep(a)) => {
+                        let body = Model::tuple(range(0..end));
+                        quote! { ::core::result::Result::Ok({ let mut l = #rest; l.insert(0, #body); l }) }
+                    }
+                    (false, Some(rest)) => {
+                        let body = Model::tuple(range(0..end));
+                        quote! { ::core::result::Result::Ok({ let mut l = #rest; l.push(#body); l }) }
+                    }
+                }
+            }
+            Class::Tier => unreachable!("tier not emitted by walk"),
+        })
+    }
+
+    fn emit_batch_item_tuple(&self, r: u32, end: usize, taken_by_dot: &BTreeMap<usize, TokenStream2>) -> TokenStream2 {
+        let syms = &self.syms_of[r as usize];
+        let parts: Vec<TokenStream2> = (0..end)
+            .filter(|&d| !self.model.is_silent(&syms[d]))
+            .filter_map(|d| taken_by_dot.get(&d).map(|v| self.batch_finished_expr(r, d, v.clone())))
+            .collect();
+        Model::tuple(parts)
+    }
+
     fn single_chainable_rec_rule(&self, nt: u32) -> Option<u32> {
+        if self.is_cyclic_list(nt) {
+            return None;
+        }
         let mut rec = None;
         for &r in &self.model.rules_of[nt as usize] {
             if !self.is_direct_cyclic_rule(r) {
@@ -1047,29 +1505,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
     }
 
-    fn scc_val_wrap(&self, scc: u32, nt: u32, expr: TokenStream2) -> TokenStream2 {
-        if self.scc_val_nts[&scc].is_empty() {
-            quote! { () }
-        } else if self.is_silent_nt(nt) {
-            let vty = format_ident!("Val_{scc}");
-            quote! { #vty::Unit }
-        } else {
-            let vty = format_ident!("Val_{scc}");
-            let var = format_ident!("V{nt}");
-            quote! { #vty::#var(#expr) }
-        }
-    }
-
-    fn scc_val_unwrap(&self, scc: u32, nt: u32, expr: TokenStream2) -> TokenStream2 {
-        if self.is_silent_nt(nt) {
-            quote! { () }
-        } else {
-            let vty = format_ident!("Val_{scc}");
-            let var = format_ident!("V{nt}");
-            quote! { match #expr { #vty::#var(v) => v, _ => ::core::unreachable!("cyclic val") } }
-        }
-    }
-
     fn slot_var(slot: u16, d: usize) -> Ident {
         format_ident!("s{slot}_v{d}")
     }
@@ -1157,16 +1592,20 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
         let rt = self.runtime;
         let limit_us = limit as usize;
+        let off_expr = match self.bi() {
+            BatchInput::Tokens => quote! { spans.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize) },
+            BatchInput::Cursor => quote! { if *tok_idx == 0 { #rt::read::Lookahead::pos(ahead) } else { *last_start as usize } },
+        };
         let stmt = quote! {
             let __deep = match (#deep0).checked_add(1u32) {
                 ::core::option::Option::Some(d) => d,
                 ::core::option::Option::None => {
-                    let __off = spans.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
+                    let __off = #off_expr;
                     return ::core::result::Result::Err(BatchErr::Finding(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us))));
                 }
             };
             if __deep > #limit {
-                let __off = spans.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
+                let __off = #off_expr;
                 return ::core::result::Result::Err(BatchErr::Finding(Error::Syntax(#rt::error::Error::limit(__off, "nesting", #limit_us))));
             }
         };
@@ -1233,7 +1672,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     // Batch emitter
     // -----------------------------------------------------------------------
 
-    fn emit_batch(&self, helpers: &TokenStream2) -> syn::Result<TokenStream2> {
+    fn emit_batch(&self, helpers: &TokenStream2, is_bytes: bool) -> syn::Result<TokenStream2> {
         let start = self.start;
         let start_ty = self.nt_ret_ty(start);
         let rt = self.runtime;
@@ -1275,15 +1714,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let batch_generics = self.batch_generics();
         let batch_spans_ty = self.batch_spans_ty();
 
-        let start_call = self.batch_call_nt_expr(
-            start,
-            FollowRef::Static(self.intern_eof_fallback_mask()),
-            None,
-        );
         let start_call = match self.ir.nts[start as usize].scc_kind {
             SccKind::Cyclic => {
                 let scc = self.ir.nts[start as usize].scc;
-                let sfn = format_ident!("batch_scc_{scc}");
+                let sfn = self.scc_fn_name(scc);
                 let entry_lit = Literal::u32_unsuffixed(start);
                 let f_arg = if self.takes_follow[start as usize] {
                     let mut eof_bits = vec![0u64; self.ir.mask_words];
@@ -1295,15 +1729,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 };
                 let raw = quote! { #sfn(input, spans, kinds, &mut pos, &mut la, state, #entry_lit #sw_start_args #f_arg)? };
                 if self.nesting.is_some() {
-                    let uw = self.scc_val_unwrap(scc, start, quote! { __ret.0 });
+                    let uw = self.batch_scc_val_unwrap(scc, start, quote! { __ret.0 });
                     quote! { { let __ret = #raw; #uw } }
                 } else {
-                    self.scc_val_unwrap(scc, start, raw)
+                    self.batch_scc_val_unwrap(scc, start, raw)
                 }
             }
             _ => {
-                let _ = start_call;
-                let fn_name = format_ident!("batch_nt_{start}");
+                let fn_name = self.nt_fn_name(start);
                 let f_arg = if self.takes_follow[start as usize] {
                     let mut eof_bits = vec![0u64; self.ir.mask_words];
                     eof_bits[(self.ir.eof_col as usize) / 64] |= 1u64 << ((self.ir.eof_col as usize) % 64);
@@ -1321,6 +1754,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         };
         let eof_pat = self.kind_pat(self.ir.eof_col);
+        let _ = is_bytes;
 
         Ok(quote! {
             /// Parses tokens with the semantics via the verified `WalkIr`
@@ -1409,8 +1843,277 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         })
     }
 
-    fn intern_eof_fallback_mask(&self) -> u32 {
-        0
+    fn cursor_nt_expected_words(&self, nt: u32) -> TokenStream2 {
+        let name = self.model.plan.nonterminals()[nt as usize];
+        // For `Rep`/`Tail` NTs (whether `TailLoop` or `Cyclic`), describe the
+        // item NT when it is a single nonterminal rather than leaking `$repN`.
+        if matches!(self.model.class[nt as usize], Class::Rep | Class::Tail) {
+            let item_nt = if let Some(info) = &self.cyclic_list[nt as usize] {
+                Some(info.item_nt)
+            } else {
+                match self.model.list_item(nt).as_slice() {
+                    [PlanSym::Nt(b)] => Some(*b),
+                    [PlanSym::Term(t)] => {
+                        let lit = Literal::u32_unsuffixed(*t);
+                        return quote! {
+                            super::describe_expected(&super::__PARSO_TERMS[#lit as usize])
+                        };
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(item_nt) = item_nt {
+                let item_name = self.model.plan.nonterminals()[item_nt as usize];
+                return quote! {
+                    match super::describe_rule(#item_name) {
+                        ::core::option::Option::Some(w) => ::std::string::String::from(w),
+                        ::core::option::Option::None => ::std::string::String::from(#item_name),
+                    }
+                };
+            }
+        }
+        quote! {
+            match super::describe_rule(#name) {
+                ::core::option::Option::Some(w) => ::std::string::String::from(w),
+                ::core::option::Option::None => ::std::string::String::from(#name),
+            }
+        }
+    }
+
+    fn can_emit_parse_one(&self) -> bool {
+        let s = self.start as usize;
+        let eof_col = self.ir.eof_col as usize;
+        !self.takes_follow[s]
+            && self.ir.nts[s].empty_rule.is_none()
+            && self.ir.nts[s].nullable_rule.is_none()
+            && self.model.rules_of[s].iter().all(|&r| match self.ir.rules[r as usize].schedule {
+                ReduceSchedule::Eager | ReduceSchedule::Empty => true,
+                ReduceSchedule::Lazy(m) => {
+                    let bits = self.mask_bits(m);
+                    ((bits[eof_col / 64] >> (eof_col % 64)) & 1) != 0
+                }
+            })
+    }
+
+    fn emit_cursor_batch(&self, helpers: &TokenStream2, _tokens: &syn::Path) -> syn::Result<TokenStream2> {
+        let start = self.start;
+        let start_ty = self.nt_ret_ty(start);
+        let rt = self.runtime;
+        let mut fns = Vec::new();
+        for a in 0..self.model.n as u32 {
+            match self.ir.nts[a as usize].scc_kind {
+                SccKind::Acyclic => fns.push(self.emit_batch_acyclic(a)?),
+                SccKind::TailLoop => fns.push(self.emit_batch_tail_loop(a)?),
+                SccKind::CollectLoop => fns.push(self.emit_batch_collect_loop(a)?),
+                SccKind::Cyclic | SccKind::LrSubwalk => {}
+            }
+        }
+        for &scc in &self.cyclic_sccs {
+            fns.push(self.emit_batch_cyclic(scc)?);
+        }
+
+        let start_args = self.batch_start_args();
+        let start_call = match self.ir.nts[start as usize].scc_kind {
+            SccKind::Cyclic => {
+                let scc = self.ir.nts[start as usize].scc;
+                let sfn = self.scc_fn_name(scc);
+                let entry_lit = Literal::u32_unsuffixed(start);
+                let f_arg = if self.takes_follow[start as usize] {
+                    let mut eof_bits = vec![0u64; self.ir.mask_words];
+                    eof_bits[(self.ir.eof_col as usize) / 64] |= 1u64 << ((self.ir.eof_col as usize) % 64);
+                    let lit = self.bits_literal(&eof_bits);
+                    quote! { , #lit }
+                } else {
+                    TokenStream2::new()
+                };
+                let raw = quote! { #sfn(#start_args, #entry_lit #f_arg)? };
+                if self.nesting.is_some() {
+                    let uw = self.batch_scc_val_unwrap(scc, start, quote! { __ret.0 });
+                    quote! { { let __ret = #raw; #uw } }
+                } else {
+                    self.batch_scc_val_unwrap(scc, start, raw)
+                }
+            }
+            _ => {
+                let fn_name = self.nt_fn_name(start);
+                let f_arg = if self.takes_follow[start as usize] {
+                    let mut eof_bits = vec![0u64; self.ir.mask_words];
+                    eof_bits[(self.ir.eof_col as usize) / 64] |= 1u64 << ((self.ir.eof_col as usize) % 64);
+                    let lit = self.bits_literal(&eof_bits);
+                    quote! { , #lit }
+                } else {
+                    TokenStream2::new()
+                };
+                let raw = quote! { #fn_name(#start_args #f_arg)? };
+                if self.nesting.is_some() {
+                    quote! { #raw.0 }
+                } else {
+                    raw
+                }
+            }
+        };
+        let eof_pat = self.kind_pat(self.ir.eof_col);
+        let ls_init = self.nesting.map(|_| quote! { let mut last_start: u32 = #rt::read::Lookahead::pos(ahead) as u32; });
+
+        // Human-readable `kind_words` fallback for `__parso_cursor_syntax`.
+        let kind_word_arms = (0..self.ir.eof_col).map(|col| {
+            let pat = self.kind_pat(col);
+            let lit = Literal::u32_unsuffixed(col);
+            quote! { #pat => super::describe_expected(&super::__PARSO_TERMS[#lit as usize]), }
+        });
+        let nt_word_arms = (0..self.model.n as u32).map(|nt| {
+            let lit = Literal::u32_unsuffixed(nt);
+            let body = self.cursor_nt_expected_words(nt);
+            quote! { #lit => #body, }
+        });
+
+        let parse_one_fn = self.can_emit_parse_one().then(|| {
+            quote! {
+                /// Parses a single start value directly from a [`Lookahead`]
+                /// cursor without requiring end-of-input after it. Leaves
+                /// `ahead` positioned at the token immediately after the value.
+                #[allow(dead_code)]
+                #[inline]
+                pub fn parse_one<'i, __A, S>(
+                    ahead: &mut __A,
+                    state: &mut S,
+                ) -> ::core::result::Result<#start_ty, Error<S::Error>>
+                where
+                    __A: #rt::read::Lookahead<'i, Text = Text>,
+                    S: Semantics<'i>,
+                {
+                    match __parso_walk_cursor_inner::<true, __A, S>(ahead, state) {
+                        ::core::result::Result::Ok(root) => ::core::result::Result::Ok(root),
+                        ::core::result::Result::Err(__CursorErr::Syntax(why)) => {
+                            ::core::result::Result::Err(__parso_cursor_syntax(ahead, why))
+                        }
+                        ::core::result::Result::Err(__CursorErr::Finding(e)) => {
+                            ::core::result::Result::Err(e)
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(quote! {
+            #[allow(dead_code)]
+            enum __CursorSyntax {
+                Col(u32),
+                Nt(u32),
+                Eof,
+            }
+
+            enum __CursorErr<E> {
+                Syntax(__CursorSyntax),
+                Finding(Error<E>),
+            }
+
+            #[cold]
+            #[allow(unreachable_patterns)]
+            fn __parso_cursor_syntax<'i, __A, E>(
+                ahead: &__A,
+                why: __CursorSyntax,
+            ) -> Error<E>
+            where
+                __A: #rt::read::Lookahead<'i, Text = Text>,
+            {
+                let expected: ::std::string::String = match why {
+                    __CursorSyntax::Col(col) => {
+                        super::describe_expected(&super::__PARSO_TERMS[col as usize])
+                    }
+                    __CursorSyntax::Nt(nt) => match nt {
+                        #(#nt_word_arms)*
+                        _ => ::std::string::String::from("valid input"),
+                    },
+                    __CursorSyntax::Eof => ::std::string::String::from("end of input"),
+                };
+                if #rt::read::Lookahead::kind(ahead) == #rt::source::TK_END {
+                    if let ::core::option::Option::Some(lex) = #rt::read::Lookahead::failure(ahead) {
+                        return Error::Syntax(lex);
+                    }
+                    return Error::Syntax(#rt::error::Error::unexpected(
+                        #rt::read::Lookahead::pos(ahead),
+                        [expected],
+                        ::core::option::Option::None,
+                    ));
+                }
+                let words = match #rt::read::Lookahead::kind(ahead) {
+                    #(#kind_word_arms)*
+                    _ => ::std::string::String::from("end of input"),
+                };
+                let found = #rt::read::Lookahead::found(
+                    ahead,
+                    #rt::read::Lookahead::token(ahead),
+                    &words,
+                );
+                Error::Syntax(#rt::error::Error::unexpected(
+                    #rt::read::Lookahead::pos(ahead),
+                    [expected],
+                    ::core::option::Option::Some(found),
+                ))
+            }
+
+            #[allow(unused_variables, unused_mut, unused_assignments, dead_code, non_snake_case, non_camel_case_types, clippy::all)]
+            #[inline]
+            fn __parso_walk_cursor_inner<'i, const ONE: bool, __A, S>(
+                ahead: &mut __A,
+                state: &mut S,
+            ) -> ::core::result::Result<#start_ty, __CursorErr<S::Error>>
+            where
+                __A: #rt::read::Lookahead<'i, Text = Text>,
+                S: Semantics<'i>,
+            {
+                use __CursorErr as BatchErr;
+                #helpers
+                let mut tok_idx: u32 = 0;
+                let mut last_end: u32 = #rt::read::Lookahead::pos(ahead) as u32;
+                #ls_init
+                let mut la: u8 = #rt::read::Lookahead::kind(ahead);
+                #(#fns)*
+                let root = #start_call;
+                if !ONE && la != #eof_pat {
+                    return ::core::result::Result::Err(BatchErr::Syntax(__CursorSyntax::Eof));
+                }
+                ::core::result::Result::Ok(root)
+            }
+
+            #[allow(dead_code)]
+            fn __parso_walk_cursor<'i, __A, S>(
+                ahead: &mut __A,
+                state: &mut S,
+            ) -> ::core::result::Result<#start_ty, __CursorErr<S::Error>>
+            where
+                __A: #rt::read::Lookahead<'i, Text = Text>,
+                S: Semantics<'i>,
+            {
+                __parso_walk_cursor_inner::<false, __A, S>(ahead, state)
+            }
+
+            /// Parses an entire input directly from a [`Lookahead`] cursor
+            /// without materializing `(spans, kinds)` token buffers.
+            #[allow(dead_code)]
+            #[inline]
+            pub fn parse_cursor<'i, __A, S>(
+                ahead: &mut __A,
+                state: &mut S,
+            ) -> ::core::result::Result<#start_ty, Error<S::Error>>
+            where
+                __A: #rt::read::Lookahead<'i, Text = Text>,
+                S: Semantics<'i>,
+            {
+                match __parso_walk_cursor(ahead, state) {
+                    ::core::result::Result::Ok(root) => ::core::result::Result::Ok(root),
+                    ::core::result::Result::Err(__CursorErr::Syntax(why)) => {
+                        ::core::result::Result::Err(__parso_cursor_syntax(ahead, why))
+                    }
+                    ::core::result::Result::Err(__CursorErr::Finding(e)) => {
+                        ::core::result::Result::Err(e)
+                    }
+                }
+            }
+
+            #parse_one_fn
+        })
     }
 
     fn batch_ret_ty(&self, ty: TokenStream2) -> TokenStream2 {
@@ -1423,17 +2126,17 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     fn batch_call_nt_expr(&self, nt: u32, follow: FollowRef, caller_follow: Option<&FollowExpr>) -> TokenStream2 {
         let f_arg = self.follow_arg_for_callee(nt, follow, caller_follow).map(|e| quote! { , #e });
-        let sw_args = self.batch_sw_args();
+        let args = self.batch_call_args();
         match self.ir.nts[nt as usize].scc_kind {
             SccKind::Cyclic => {
                 let scc = self.ir.nts[nt as usize].scc;
-                let sfn = format_ident!("batch_scc_{scc}");
+                let sfn = self.scc_fn_name(scc);
                 let entry_lit = Literal::u32_unsuffixed(nt);
-                quote! { #sfn(input, spans, kinds, pos, la, state, #entry_lit #sw_args #f_arg)? }
+                quote! { #sfn(#args, #entry_lit #f_arg)? }
             }
             _ => {
-                let fn_name = format_ident!("batch_nt_{nt}");
-                quote! { #fn_name(input, spans, kinds, pos, la, state #sw_args #f_arg)? }
+                let fn_name = self.nt_fn_name(nt);
+                quote! { #fn_name(#args #f_arg)? }
             }
         }
     }
@@ -1537,9 +2240,97 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     fn batch_advance(&self) -> TokenStream2 {
         let rt = self.runtime;
-        quote! {
-            *pos += 1;
-            *la = kinds.get(*pos).copied().unwrap_or(#rt::source::TK_END);
+        match self.bi() {
+            BatchInput::Tokens => quote! {
+                *pos += 1;
+                *la = kinds.get(*pos).copied().unwrap_or(#rt::source::TK_END);
+            },
+            BatchInput::Cursor => {
+                let ls_upd = self.nesting.map(|_| quote! { *last_start = <__A as #rt::read::Lookahead<'i>>::start_of(__tok) as u32; });
+                quote! {
+                    *last_end = <__A as #rt::read::Lookahead<'i>>::end_of(__tok) as u32;
+                    #ls_upd
+                    *tok_idx += 1;
+                    #rt::read::Lookahead::bump(ahead);
+                    *la = #rt::read::Lookahead::kind(ahead);
+                }
+            }
+        }
+    }
+
+    fn batch_shift_stmt(&self, col: u32, payload: bool, payload_var: Option<&Ident>) -> TokenStream2 {
+        self.batch_shift_stmt_cap(col, payload, payload_var, false)
+    }
+
+    fn batch_shift_stmt_cap(
+        &self,
+        col: u32,
+        payload: bool,
+        payload_var: Option<&Ident>,
+        save_cap: bool,
+    ) -> TokenStream2 {
+        let rt = self.runtime;
+        let pat = self.kind_pat(col);
+        let serr = self.batch_syntax_err_col(col);
+        match self.bi() {
+            BatchInput::Tokens => {
+                let bind = if payload {
+                    let var = payload_var.expect("payload var");
+                    quote! { let #var: &'i Text = spans.get(*pos).and_then(|&(s, e)| input.get(s as usize..e as usize)).unwrap_or_default(); }
+                } else {
+                    TokenStream2::new()
+                };
+                quote! {
+                    if *la != #pat { return ::core::result::Result::Err(#serr); }
+                    #bind
+                    *pos += 1;
+                    *la = kinds.get(*pos).copied().unwrap_or(#rt::source::TK_END);
+                }
+            }
+            BatchInput::Cursor => {
+                let bind = if payload {
+                    let var = payload_var.expect("payload var");
+                    quote! { let #var: &'i Text = #rt::read::Lookahead::text(ahead, __tok); }
+                } else {
+                    TokenStream2::new()
+                };
+                let cap_bind = save_cap.then(|| {
+                    quote! { let __parso_cap: usize = #rt::read::Lookahead::item_count_hint(ahead); }
+                });
+                let ls_upd = self.nesting.map(|_| quote! { *last_start = <__A as #rt::read::Lookahead<'i>>::start_of(__tok) as u32; });
+                quote! {
+                    if *la != #pat { return ::core::result::Result::Err(#serr); }
+                    let __tok = #rt::read::Lookahead::token(ahead);
+                    #bind
+                    #cap_bind
+                    *last_end = <__A as #rt::read::Lookahead<'i>>::end_of(__tok) as u32;
+                    #ls_upd
+                    *tok_idx += 1;
+                    #rt::read::Lookahead::bump(ahead);
+                    *la = #rt::read::Lookahead::kind(ahead);
+                }
+            }
+        }
+    }
+
+    fn cyclic_list_cap_init(&self, list_nt: u32, has_cap: bool) -> TokenStream2 {
+        if self.bi() == BatchInput::Cursor && has_cap {
+            let rt = self.runtime;
+            let info = self.cyclic_list[list_nt as usize].as_ref().expect("cyclic list");
+            let item_ty = self.nt_ret_ty(info.item_nt);
+            let div = Literal::usize_unsuffixed(info.items_per_elem.max(1));
+            quote! {
+                {
+                    let __cap_hint = if __parso_cap == 0 {
+                        0usize
+                    } else {
+                        #rt::read::Lookahead::list_capacity::<#item_ty>(ahead, __parso_cap / #div)
+                    };
+                    ::std::vec::Vec::with_capacity(__cap_hint)
+                }
+            }
+        } else {
+            quote! { ::std::vec::Vec::new() }
         }
     }
 
@@ -1564,7 +2355,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut code = TokenStream2::new();
         if self.rule_needs_began[r as usize] {
             let bv = Self::began_var(slot_base);
-            code.extend(quote! { let #bv = *pos as u32; });
+            code.extend(self.batch_began_bind(&bv));
         }
         if self.nesting.is_some() {
             let dv = Self::deep_var(slot_base);
@@ -1590,15 +2381,16 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         caller_follow: Option<&FollowExpr>,
         all_pending: &[PendingResume],
         next_slot: u16,
+        list_sink: Option<&ListSink>,
         cyc: &mut CyclicState,
     ) -> TokenStream2 {
         let cty = format_ident!("Cont_{scc}");
-        // Fast path: single unchained frame at slot base 0 reuses `F{frame_id}` directly.
-        if all_pending.len() == 1 && all_pending[0].active[0].slot == 0 && !all_pending[0].takes_follow {
+        // Fast path: single unchained frame at slot base 0 (no list sink) reuses `F{frame_id}` directly.
+        if list_sink.is_none() && all_pending.len() == 1 && all_pending[0].active[0].slot == 0 && !all_pending[0].takes_follow {
             let fslots = self.ir.frame_slots(frame_id);
             return self.batch_build_cont(frame_id, fslots, caller_follow);
         }
-        if all_pending.len() == 1 && all_pending[0].active[0].slot == 0 {
+        if list_sink.is_none() && all_pending.len() == 1 && all_pending[0].active[0].slot == 0 {
             let fslots = self.ir.frame_slots(frame_id);
             let cf = all_pending[0].follow.as_ref().or(caller_follow);
             return self.batch_build_cont(frame_id, fslots, cf);
@@ -1607,12 +2399,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut seen = BTreeSet::new();
         let mut saved_slots: Vec<(Ident, TokenStream2)> = Vec::new();
         let mut saved_follows: Vec<Ident> = Vec::new();
+        let began_ty = self.began_ty();
         for pr in all_pending {
             for ar in &pr.active {
                 if self.rule_needs_began[ar.rule as usize] {
                     let bv = Self::began_var(ar.slot);
                     if seen.insert(bv.to_string()) {
-                        saved_slots.push((bv, quote! { u32 }));
+                        saved_slots.push((bv, began_ty.clone()));
                     }
                 }
                 if self.nesting.is_some() {
@@ -1638,6 +2431,23 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 saved_follows.push(fv.clone());
             }
         }
+        let saved_sink = list_sink.map(|sink| {
+            let item_ty = &sink.item_ty;
+            if seen.insert(sink.acc_var.to_string()) {
+                saved_slots.push((sink.acc_var.clone(), quote! { ::std::vec::Vec<#item_ty> }));
+            }
+            if let Some(ref dv) = sink.deep_var
+                && seen.insert(dv.to_string())
+            {
+                saved_slots.push((dv.clone(), quote! { u32 }));
+            }
+            if let Some(ref fv) = sink.follow_var
+                && seen.insert(fv.to_string())
+            {
+                saved_follows.push(fv.clone());
+            }
+            ListSink { in_list_loop: false, ..sink.clone() }
+        });
         let cid = cyc.next_cid;
         cyc.next_cid += 1;
         let cvar = format_ident!("C{cid}");
@@ -1654,10 +2464,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             saved_follows,
             pending_resumes: all_pending.to_vec(),
             next_slot,
+            list_sink: saved_sink,
         });
         quote! { #cty::#cvar { #(#inits)* } }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_inline_resume_chain(
         &self,
         mut pending: Vec<PendingResume>,
@@ -1665,6 +2477,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         cd_expr: Option<TokenStream2>,
         next_slot: u16,
         chain_depth: usize,
+        in_resume: bool,
+        list_sink: Option<&ListSink>,
         cyc: &mut CyclicState,
     ) -> syn::Result<TokenStream2> {
         let pr = pending.pop().expect("non-empty pending resume chain");
@@ -1692,8 +2506,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             pr.follow.as_ref(),
             pr.follow_var.as_ref(),
             pr.takes_follow,
-            BatchMode::Cyclic { scc },
-            Some((cyc, &pending, r_next, chain_depth)),
+            BatchMode::Cyclic { scc, in_resume },
+            Some((cyc, &pending, r_next, chain_depth, list_sink)),
         )?;
         code.extend(tail_code);
         Ok(code)
@@ -1708,11 +2522,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         caller_follow_var: Option<&Ident>,
         caller_takes_follow: bool,
         mode: BatchMode,
-        mut cyc_ctx: Option<(&mut CyclicState, &[PendingResume], u16, usize)>,
+        mut cyc_ctx: Option<(&mut CyclicState, &[PendingResume], u16, usize, Option<&ListSink>)>,
     ) -> syn::Result<TokenStream2> {
         let mut code = TokenStream2::new();
-        let adv = self.batch_advance();
-        for &op in ops {
+        let rt = self.runtime;
+        let mut last_shift_cap = false;
+        for (op_idx, &op) in ops.iter().enumerate() {
+            let cur_has_cap = last_shift_cap;
+            last_shift_cap = false;
             match op {
                 Op::Begin { slot } => {
                     let top = *active.last().expect("active rule on Begin");
@@ -1723,7 +2540,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let child_r = self.ir.nts[b as usize].single_prod.expect("single_prod");
                     if self.rule_needs_began[child_r as usize] {
                         let bv = Self::began_var(slot);
-                        code.extend(quote! { let #bv = *pos as u32; });
+                        code.extend(self.batch_began_bind(&bv));
                     }
                     if self.nesting.is_some() {
                         let dv = Self::deep_var(slot);
@@ -1734,54 +2551,88 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 Op::Shift { col, payload } => {
                     let top = active.last_mut().expect("active rule");
                     let d = top.next_sym;
-                    let pat = self.kind_pat(col);
-                    code.extend(quote! {
-                        if *la != #pat { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
-                    });
-                    if payload {
-                        let var = Self::slot_var(top.slot, d);
-                        code.extend(quote! {
-                            let #var: &'i Text = spans.get(*pos).and_then(|&(s, e)| input.get(s as usize..e as usize)).unwrap_or_default();
-                        });
-                    }
-                    code.extend(adv.clone());
+                    let var = Self::slot_var(top.slot, d);
+                    let save_cap = self.bi() == BatchInput::Cursor
+                        && matches!(ops.get(op_idx + 1), Some(Op::PushFrame { target_nt, .. }) if self.is_cyclic_list(*target_nt));
+                    code.extend(self.batch_shift_stmt_cap(col, payload, payload.then_some(&var), save_cap));
+                    last_shift_cap = save_cap;
                     top.next_sym += 1;
                 }
                 Op::LeafChild { col, payload, rule, parent_slot } => {
                     let top = active.last_mut().expect("active rule");
                     let d = top.next_sym;
                     let pat = self.kind_pat(col);
+                    let serr = self.batch_syntax_err_col(col);
                     code.extend(quote! {
-                        if *la != #pat { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
+                        if *la != #pat { return ::core::result::Result::Err(#serr); }
                     });
                     let need_span = self.rule_needs_began[rule as usize];
-                    let need_end = need_span || self.nesting.is_some();
-                    if need_end {
-                        code.extend(quote! { let __leaf_at = *pos as u32; });
-                    }
                     let mut taken = Vec::new();
-                    if payload {
-                        code.extend(quote! {
-                            let __leaf_txt: &'i Text = spans.get(*pos).and_then(|&(s, e)| input.get(s as usize..e as usize)).unwrap_or_default();
-                        });
-                        taken.push(quote! { __leaf_txt });
+                    match self.bi() {
+                        BatchInput::Tokens => {
+                            let need_end = need_span || self.nesting.is_some();
+                            if need_end {
+                                code.extend(quote! { let __leaf_at = *pos as u32; });
+                            }
+                            if payload {
+                                code.extend(quote! {
+                                    let __leaf_txt: &'i Text = spans.get(*pos).and_then(|&(s, e)| input.get(s as usize..e as usize)).unwrap_or_default();
+                                });
+                                taken.push(quote! { __leaf_txt });
+                            }
+                            code.extend(self.batch_advance());
+                            if let ReduceSchedule::Lazy(m) = self.ir.rules[rule as usize].schedule {
+                                let mb = self.mask_bits(m);
+                                let check = self.bits_pat_check(quote! { *la }, mb);
+                                let lerr = self.batch_syntax_err_mask(mb, Some(self.model.lhs(rule)));
+                                code.extend(quote! {
+                                    if !(#check) { return ::core::result::Result::Err(#lerr); }
+                                });
+                            }
+                            if need_span {
+                                code.extend(quote! {
+                                    let span = __parso_walk_span_of(spans, __leaf_at, __leaf_at + 1);
+                                });
+                            }
+                        }
+                        BatchInput::Cursor => {
+                            code.extend(quote! { let __tok = #rt::read::Lookahead::token(ahead); });
+                            if need_span {
+                                code.extend(quote! {
+                                    let __leaf_start = <__A as #rt::read::Lookahead<'i>>::start_of(__tok) as u32;
+                                    let __leaf_end = <__A as #rt::read::Lookahead<'i>>::end_of(__tok) as u32;
+                                });
+                            }
+                            if payload {
+                                code.extend(quote! {
+                                    let __leaf_txt: &'i Text = #rt::read::Lookahead::text(ahead, __tok);
+                                });
+                                taken.push(quote! { __leaf_txt });
+                            }
+                            code.extend(self.batch_advance());
+                            if let ReduceSchedule::Lazy(m) = self.ir.rules[rule as usize].schedule {
+                                let mb = self.mask_bits(m);
+                                let check = self.bits_pat_check(quote! { *la }, mb);
+                                let lerr = self.batch_syntax_err_mask(mb, Some(self.model.lhs(rule)));
+                                code.extend(quote! {
+                                    if !(#check) { return ::core::result::Result::Err(#lerr); }
+                                });
+                            }
+                            if need_span {
+                                code.extend(quote! {
+                                    let span = Span::new(__leaf_start, __leaf_end);
+                                });
+                            }
+                        }
                     }
-                    code.extend(adv.clone());
-                    if let ReduceSchedule::Lazy(m) = self.ir.rules[rule as usize].schedule {
-                        let check = self.bits_pat_check(quote! { *la }, self.mask_bits(m));
-                        code.extend(quote! {
-                            if !(#check) { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
-                        });
-                    }
-                    if need_span {
-                        code.extend(quote! {
-                            let span = __parso_walk_span_of(spans, __leaf_at, __leaf_at + 1);
-                        });
-                    }
-                    let call = self.emit_value(rule, &taken)?;
+                    let call = self.emit_batch_value(rule, &taken)?;
                     let var = Self::slot_var(top.slot, d);
                     let carries = self.model.carries(&self.syms_of[top.rule as usize][d]);
-                    let (nest_stmt, deep_expr) = self.batch_nesting_check(rule, quote! { 0u32 }, quote! { (__leaf_at + 1) as usize });
+                    let end_expr = match self.bi() {
+                        BatchInput::Tokens => quote! { (__leaf_at + 1) as usize },
+                        BatchInput::Cursor => quote! { *tok_idx as usize },
+                    };
+                    let (nest_stmt, deep_expr) = self.batch_nesting_check(rule, quote! { 0u32 }, end_expr);
                     if carries && !self.is_silent_nt(self.model.lhs(rule)) {
                         code.extend(quote! { let #var = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; });
                     } else {
@@ -1799,16 +2650,24 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let d = top.next_sym;
                     let fe = self.follow_expr(follow, caller_follow);
                     let check = self.follow_has_check(quote! { *la }, &fe);
+                    let eerr = match &fe {
+                        FollowExpr::Static(bits) => self.batch_syntax_err_mask(bits, Some(self.model.lhs(rule))),
+                        FollowExpr::Dyn(_) => self.batch_syntax_err_nt(self.model.lhs(rule)),
+                    };
                     code.extend(quote! {
-                        if !(#check) { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
+                        if !(#check) { return ::core::result::Result::Err(#eerr); }
                     });
                     if self.rule_needs_began[rule as usize] {
-                        code.extend(quote! { let span = __parso_walk_span_of(spans, *pos as u32, *pos as u32); });
+                        code.extend(self.batch_empty_span_bind());
                     }
-                    let call = self.emit_value(rule, &[])?;
+                    let call = self.emit_batch_value(rule, &[])?;
                     let var = Self::slot_var(top.slot, d);
                     let carries = self.model.carries(&self.syms_of[top.rule as usize][d]);
-                    let (nest_stmt, deep_expr) = self.batch_nesting_check(rule, quote! { 0u32 }, quote! { *pos });
+                    let end_expr = match self.bi() {
+                        BatchInput::Tokens => quote! { *pos },
+                        BatchInput::Cursor => quote! { *tok_idx as usize },
+                    };
+                    let (nest_stmt, deep_expr) = self.batch_nesting_check(rule, quote! { 0u32 }, end_expr);
                     if carries && !self.is_silent_nt(self.model.lhs(rule)) {
                         code.extend(quote! { let #var = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; });
                     } else {
@@ -1857,7 +2716,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     if self.nesting.is_some() {
                         let pdv = Self::deep_var(parent_slot);
                         let unwrap = if carries {
-                            let uw = self.scc_val_unwrap(scc, nt, quote! { __cv });
+                            let uw = self.batch_scc_val_unwrap(scc, nt, quote! { __cv });
                             quote! { let #var = #uw; }
                         } else {
                             TokenStream2::new()
@@ -1868,7 +2727,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             #pdv = #pdv.max(__cd);
                         });
                     } else if carries {
-                        let uw = self.scc_val_unwrap(scc, nt, quote! { __cv });
+                        let uw = self.batch_scc_val_unwrap(scc, nt, quote! { __cv });
                         code.extend(quote! {
                             let __cv = #call;
                             let #var = #uw;
@@ -1908,9 +2767,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     top.next_sym += 1;
                 }
                 Op::Need { mask_id } => {
-                    let check = self.bits_pat_check(quote! { *la }, self.mask_bits(mask_id));
+                    let mb = self.mask_bits(mask_id);
+                    let check = self.bits_pat_check(quote! { *la }, mb);
+                    let owner = active.last().map(|ar| self.model.lhs(ar.rule));
+                    let nerr = self.batch_syntax_err_mask(mb, owner);
                     code.extend(quote! {
-                        if !(#check) { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
+                        if !(#check) { return ::core::result::Result::Err(#nerr); }
                     });
                 }
                 Op::Close { rule, slot, parent_slot, .. } => {
@@ -1932,16 +2794,20 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         .collect();
                     if self.rule_needs_began[rule as usize] {
                         let bv = Self::began_var(slot);
-                        code.extend(quote! { let span = __parso_walk_span_of(spans, #bv, *pos as u32); });
+                        code.extend(self.batch_span_bind(&quote! { #bv }));
                     }
-                    let call = self.emit_value(rule, &taken)?;
+                    let call = self.emit_batch_value(rule, &taken)?;
                     let deep0 = if self.nesting.is_some() {
                         let dv = Self::deep_var(slot);
                         quote! { #dv }
                     } else {
                         quote! { 0u32 }
                     };
-                    let (nest_stmt, deep_expr) = self.batch_nesting_check(rule, deep0, quote! { *pos });
+                    let end_expr = match self.bi() {
+                        BatchInput::Tokens => quote! { *pos },
+                        BatchInput::Cursor => quote! { *tok_idx as usize },
+                    };
+                    let (nest_stmt, deep_expr) = self.batch_nesting_check(rule, deep0, end_expr);
                     let lhs = self.model.lhs(rule);
                     match parent_slot {
                         Some(ps) => {
@@ -1999,14 +2865,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     code.extend(quote! { () });
                                 }
                             }
-                            BatchMode::Cyclic { scc } => {
+                            BatchMode::Cyclic { scc, in_resume } => {
                                 if !self.is_silent_nt(lhs) {
                                     code.extend(quote! { let __out = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; });
                                 } else {
                                     code.extend(quote! { let _ = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?; });
                                 }
                                 code.extend(nest_stmt);
-                                if let Some((ref mut cyc, pending, next_slot, chain_depth)) = cyc_ctx
+                                if let Some((ref mut cyc, pending, next_slot, chain_depth, list_sink)) = cyc_ctx
                                     && !pending.is_empty()
                                 {
                                     let cv = (!self.is_silent_nt(lhs)).then(|| quote! { __out });
@@ -2017,22 +2883,60 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         cd,
                                         next_slot,
                                         chain_depth,
+                                        in_resume,
+                                        list_sink,
                                         cyc,
                                     )?;
                                     code.extend(resumed);
+                                } else if let Some((_, _, _, _, Some(sink))) = cyc_ctx {
+                                    let acc = &sink.acc_var;
+                                    let deep_upd = self.nesting.map(|_| {
+                                        let dv = sink.deep_var.as_ref().expect("sink deep_var");
+                                        quote! { #dv = #dv.max(cur_tail_deep.max(#deep_expr)); cur_tail_deep = 0; }
+                                    });
+                                    let tail_upd = sink.tail_f_upd.as_ref();
+                                    if sink.in_list_loop {
+                                        code.extend(quote! {
+                                            #acc.push(__out);
+                                            #deep_upd
+                                            #tail_upd
+                                            continue 'list;
+                                        });
+                                    } else {
+                                        let ltvar = format_ident!("ListCont_{}", sink.list_nt);
+                                        let lf_arg = sink.follow_var.as_ref().map(|fv| quote! { , #fv });
+                                        let ld_arg = sink.deep_var.as_ref().map(|dv| quote! { , #dv });
+                                        code.extend(quote! {
+                                            #acc.push(__out);
+                                            #deep_upd
+                                            #tail_upd
+                                            todo = Todo::#ltvar(#acc #lf_arg #ld_arg);
+                                            continue 'scc;
+                                        });
+                                    }
                                 } else {
-                                    let wrapped = self.scc_val_wrap(scc, lhs, quote! { __out });
+                                    let wrapped = self.batch_scc_val_wrap(scc, lhs, quote! { __out });
+                                    let res_expr = if self.nesting.is_some() {
+                                        quote! { (__wrapped_res, __merged) }
+                                    } else {
+                                        quote! { __wrapped_res }
+                                    };
+                                    let ret_stmt = if in_resume {
+                                        quote! { __res = #res_expr; continue 'resume; }
+                                    } else {
+                                        quote! { break 'enter #res_expr; }
+                                    };
                                     if self.nesting.is_some() {
                                         code.extend(quote! {
                                             let __merged = cur_tail_deep.max(#deep_expr);
                                             cur_tail_deep = 0;
-                                            todo = Todo::Resume(#wrapped, __merged);
-                                            continue 'scc;
+                                            let __wrapped_res = #wrapped;
+                                            #ret_stmt
                                         });
                                     } else {
                                         code.extend(quote! {
-                                            todo = Todo::Resume(#wrapped);
-                                            continue 'scc;
+                                            let __wrapped_res = #wrapped;
+                                            #ret_stmt
                                         });
                                     }
                                 }
@@ -2041,48 +2945,62 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                 }
                 Op::TailJump { nt, follow } => match mode {
-                    BatchMode::Cyclic { .. } => {
-                        if let Some((_, pending, _, _)) = cyc_ctx.as_ref() {
+                    BatchMode::Cyclic { in_resume, .. } => {
+                        if let Some((_, pending, _, _, _)) = cyc_ctx.as_ref() {
                             debug_assert!(pending.is_empty(), "TailJump cannot run with pending inline resumes");
                         }
+                        let cont_kw = if in_resume { quote! { continue 'scc; } } else { quote! { continue 'enter; } };
                         let f_expr = self.follow_arg_for_callee(nt, follow, caller_follow);
                         let set_follow = f_expr.map(|e| quote! { follow = #e; });
                         if self.nesting.is_some() {
                             let dv = Self::deep_var(active[0].slot);
                             code.extend(quote! { cur_tail_deep = cur_tail_deep.max(#dv); });
                         }
-                        let active_follow = if self.takes_follow[nt as usize] {
-                            FollowExpr::Dyn(quote! { follow })
-                        } else if let Some(bits) = &self.const_follow[nt as usize] {
-                            FollowExpr::Static(bits.clone())
+                        if self.is_cyclic_list(nt) {
+                            let lvar = format_ident!("ListCont_{nt}");
+                            let lf = self.takes_follow[nt as usize].then(|| quote! { , follow });
+                            let ld = self.nesting.map(|_| quote! { , 0u32 });
+                            code.extend(quote! {
+                                #set_follow
+                                todo = Todo::#lvar(::std::vec::Vec::new() #lf #ld);
+                                #cont_kw
+                            });
                         } else {
-                            FollowExpr::Static(vec![0u64; self.ir.mask_words])
-                        };
-                        let disp = self.emit_nt_dispatch(
-                            nt,
-                            quote! { *la },
-                            &active_follow,
-                            quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
-                            |r, _is_empty| {
-                                let rlit = Literal::u32_unsuffixed(r);
-                                Ok(quote! {
-                                    todo = Todo::EnterRule(#rlit);
-                                    continue 'scc;
-                                })
-                            },
-                        )?;
-                        code.extend(quote! {
-                            #set_follow
-                            #disp
-                        });
+                            let active_follow = if self.takes_follow[nt as usize] {
+                                FollowExpr::Dyn(quote! { follow })
+                            } else if let Some(bits) = &self.const_follow[nt as usize] {
+                                FollowExpr::Static(bits.clone())
+                            } else {
+                                FollowExpr::Static(vec![0u64; self.ir.mask_words])
+                            };
+                            let terr = self.batch_syntax_err_nt(nt);
+                            let disp = self.emit_nt_dispatch(
+                                nt,
+                                quote! { *la },
+                                &active_follow,
+                                quote! { return ::core::result::Result::Err(#terr); },
+                                |r, _is_empty| {
+                                    let rlit = Literal::u32_unsuffixed(r);
+                                    Ok(quote! {
+                                        todo = Todo::EnterRule(#rlit);
+                                        #cont_kw
+                                    })
+                                },
+                            )?;
+                            code.extend(quote! {
+                                #set_follow
+                                #disp
+                            });
+                        }
                     }
                     _ => unreachable!("TailJump outside Cyclic"),
                 },
                 Op::PushFrame { frame_id, target_nt, follow } => {
-                    let BatchMode::Cyclic { scc } = mode else {
+                    let BatchMode::Cyclic { scc, in_resume } = mode else {
                         unreachable!("PushFrame outside Cyclic");
                     };
-                    let (cyc, outer_pending, next_slot, chain_depth) = cyc_ctx.as_mut().expect("cyc_ctx in Cyclic mode");
+                    let cont_kw = if in_resume { quote! { continue 'scc; } } else { quote! { continue 'enter; } };
+                    let (cyc, outer_pending, next_slot, chain_depth, list_sink) = cyc_ctx.as_mut().expect("cyc_ctx in Cyclic mode");
                     let fp = &self.ir.frames[frame_id as usize];
                     let fslots = self.ir.frame_slots(frame_id);
                     debug_assert_eq!(fslots.len(), active.len());
@@ -2117,13 +3035,38 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         && rec_opt.is_some()
                         && !already_held;
 
-                    if can_chain {
+                    if self.is_cyclic_list(target_nt) {
+                        let cont_expr = self.make_batch_cont_push(
+                            scc,
+                            frame_id,
+                            caller_follow,
+                            &all_pending,
+                            child_slot_base,
+                            *list_sink,
+                            *cyc,
+                        );
+                        let cap_init = self.cyclic_list_cap_init(target_nt, cur_has_cap);
+                        let save_td = self.nesting.map(|_| quote! { cur_tail_deep = 0; });
+                        let set_tf = f_set_target.as_ref().map(|e| quote! { follow = #e; });
+                        let lvar = format_ident!("ListCont_{target_nt}");
+                        let lf = self.takes_follow[target_nt as usize].then(|| quote! { , follow });
+                        let ld = self.nesting.map(|_| quote! { , 0u32 });
+                        code.extend(quote! {
+                            let __cf = #cont_expr;
+                            conts.push(__cf);
+                            #save_td
+                            #set_tf
+                            todo = Todo::#lvar(#cap_init #lf #ld);
+                            #cont_kw
+                        });
+                    } else if can_chain {
                         let rec_r = rec_opt.expect("checked");
+                        let perr = self.batch_syntax_err_nt(target_nt);
                         let disp = self.emit_nt_dispatch(
                             target_nt,
                             quote! { *la },
                             &fe,
-                            quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
+                            quote! { return ::core::result::Result::Err(#perr); },
                             |target_r, _is_empty| {
                                 if target_r == rec_r {
                                     let raw_ops = self.rule_ops(target_r);
@@ -2135,7 +3078,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                     let mut prefix = TokenStream2::new();
                                     if self.rule_needs_began[target_r as usize] {
                                         let bv = Self::began_var(child_slot_base);
-                                        prefix.extend(quote! { let #bv = *pos as u32; });
+                                        prefix.extend(self.batch_began_bind(&bv));
                                     }
                                     if self.nesting.is_some() {
                                         let dv = Self::deep_var(child_slot_base);
@@ -2155,8 +3098,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         cf_opt.as_ref(),
                                         cf_var.as_ref(),
                                         cf_takes,
-                                        BatchMode::Cyclic { scc },
-                                        Some((*cyc, &all_pending, rec_next, *chain_depth + 1)),
+                                        BatchMode::Cyclic { scc, in_resume },
+                                        Some((*cyc, &all_pending, rec_next, *chain_depth + 1, *list_sink)),
                                     )?;
                                     prefix.extend(inner);
                                     Ok(prefix)
@@ -2176,6 +3119,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         cd,
                                         child_slot_base,
                                         *chain_depth,
+                                        in_resume,
+                                        *list_sink,
                                         *cyc,
                                     )?;
                                     Ok(quote! {
@@ -2190,6 +3135,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         let has_direct = self.model.rules_of[target_nt as usize]
                             .iter()
                             .any(|&r| self.is_direct_cyclic_rule(r));
+                        let perr = self.batch_syntax_err_nt(target_nt);
                         if has_direct {
                             let cont_expr = self.make_batch_cont_push(
                                 scc,
@@ -2197,13 +3143,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 caller_follow,
                                 &all_pending,
                                 child_slot_base,
+                                *list_sink,
                                 *cyc,
                             );
                             let disp = self.emit_nt_dispatch(
                                 target_nt,
                                 quote! { *la },
                                 &fe,
-                                quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
+                                quote! { return ::core::result::Result::Err(#perr); },
                                 |target_r, _is_empty| {
                                     if self.is_direct_cyclic_rule(target_r) {
                                         self.emit_batch_direct_rule(target_r, child_slot_base, Some(&fe))
@@ -2217,7 +3164,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                             #save_td
                                             #set_tf
                                             todo = Todo::EnterRule(#tr_lit);
-                                            continue 'scc;
+                                            #cont_kw
                                         })
                                     }
                                 },
@@ -2235,6 +3182,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 cd,
                                 child_slot_base,
                                 *chain_depth,
+                                in_resume,
+                                *list_sink,
                                 *cyc,
                             )?;
                             code.extend(quote! {
@@ -2248,13 +3197,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 caller_follow,
                                 &all_pending,
                                 child_slot_base,
+                                *list_sink,
                                 *cyc,
                             );
                             let disp = self.emit_nt_dispatch(
                                 target_nt,
                                 quote! { *la },
                                 &fe,
-                                quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
+                                quote! { return ::core::result::Result::Err(#perr); },
                                 |target_r, _is_empty| {
                                     let save_td = self.nesting.map(|_| quote! { cur_tail_deep = 0; });
                                     let set_tf = f_set_target.as_ref().map(|e| quote! { follow = #e; });
@@ -2265,14 +3215,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                         #save_td
                                         #set_tf
                                         todo = Todo::EnterRule(#tr_lit);
-                                        continue 'scc;
+                                        #cont_kw
                                     })
                                 },
                             )?;
                             code.extend(disp);
                         }
                     }
-                    // After `PushFrame`, execution either diverged (`continue 'scc`) or
+                    // After `PushFrame`, execution either diverged (`continue 'enter/'scc`) or
                     // already executed the remaining resume chain inline; nothing follows.
                     return Ok(code);
                 }
@@ -2285,10 +3235,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         // Returns (field_name, field_type, init_expr_none_for_default)
         let fslots = self.ir.frame_slots(frame_id);
         let mut fields = Vec::new();
+        let began_ty = self.began_ty();
         for (i, fs) in fslots.iter().enumerate() {
             let is_innermost = i + 1 == fslots.len();
             if self.rule_needs_began[fs.rule as usize] {
-                fields.push((Self::began_var(fs.slot), quote! { u32 }, None));
+                fields.push((Self::began_var(fs.slot), began_ty.clone(), None));
             }
             if self.nesting.is_some() {
                 fields.push((Self::deep_var(fs.slot), quote! { u32 }, None));
@@ -2333,15 +3284,15 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     }
 
     fn emit_batch_acyclic(&self, a: u32) -> syn::Result<TokenStream2> {
-        let fn_name = format_ident!("batch_nt_{a}");
+        let fn_name = self.nt_fn_name(a);
         let ret_ty = self.batch_ret_ty(self.nt_ret_ty(a));
         let (f_param, f_expr) = self.batch_follow_param(a);
         let active_follow = self.effective_follow_for_nt(a, "follow");
 
-        let batch_generics = self.batch_generics();
-        let batch_spans_ty = self.batch_spans_ty();
-        let sw_params = self.batch_sw_params();
-        let sw_args = self.batch_sw_args();
+        let batch_generics = self.batch_sig_generics();
+        let batch_params = self.batch_sig_params();
+        let call_args = self.batch_call_args();
+        let nt_err = self.batch_syntax_err_nt(a);
 
         // Fast path for forward `Sep` delegating to `TailLoop` `Tail`.
         if self.model.class[a as usize] == Class::Sep && self.is_forward_list[a as usize] {
@@ -2355,7 +3306,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 a,
                 quote! { *la },
                 &active_follow,
-                quote! { ::core::result::Result::Err(BatchErr::Syntax(*pos)) },
+                quote! { ::core::result::Result::Err(#nt_err) },
                 |r, _is_empty| {
                     if r != some_r {
                         if self.nesting.is_some() {
@@ -2391,14 +3342,16 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             taken.insert(*d, { let v = Self::slot_var(0, *d); quote! { #v } });
                         }
                     }
-                    let first_item = self.emit_item_tuple(r, syms.len() - 1, &taken);
-                    let tail_into = format_ident!("batch_nt_{tail_nt}_into");
+                    let first_item = self.emit_batch_item_tuple(r, syms.len() - 1, &taken);
+                    let tail_into = self.nt_into_name(tail_nt);
                     let tf = self.follow_arg_for_callee(tail_nt, tail_follow, f_expr.as_ref()).map(|e| quote! { , #e });
                     let mut out_check = TokenStream2::new();
                     if let ReduceSchedule::Lazy(m) = self.ir.rules[r as usize].schedule {
-                        let check = self.bits_pat_check(quote! { *la }, self.mask_bits(m));
+                        let mb = self.mask_bits(m);
+                        let check = self.bits_pat_check(quote! { *la }, mb);
+                        let lerr = self.batch_syntax_err_mask(mb, Some(a));
                         out_check.extend(quote! {
-                            if !(#check) { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
+                            if !(#check) { return ::core::result::Result::Err(#lerr); }
                         });
                     }
                     if self.nesting.is_some() {
@@ -2406,7 +3359,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             #init_deep
                             #prefix_code
                             let mut __out = ::std::vec![#first_item];
-                            let __td = #tail_into(input, spans, kinds, pos, la, state, &mut __out #sw_args #tf)?;
+                            let __td = #tail_into(#call_args, &mut __out #tf)?;
                             #out_check
                             ::core::result::Result::Ok((__out, deep_0.max(__td)))
                         })
@@ -2414,7 +3367,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         Ok(quote! {
                             #prefix_code
                             let mut __out = ::std::vec![#first_item];
-                            #tail_into(input, spans, kinds, pos, la, state, &mut __out #sw_args #tf)?;
+                            #tail_into(#call_args, &mut __out #tf)?;
                             #out_check
                             ::core::result::Result::Ok(__out)
                         })
@@ -2424,13 +3377,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             return Ok(quote! {
                 #[inline(always)]
                 fn #fn_name #batch_generics(
-                    input: &'i Text,
-                    spans: #batch_spans_ty,
-                    kinds: &[u8],
-                    pos: &mut usize,
-                    la: &mut u8,
-                    state: &mut S
-                    #sw_params
+                    #batch_params
                     #f_param
                 ) -> #ret_ty {
                     #body
@@ -2442,13 +3389,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             a,
             quote! { *la },
             &active_follow,
-            quote! { ::core::result::Result::Err(BatchErr::Syntax(*pos)) },
+            quote! { ::core::result::Result::Err(#nt_err) },
             |r, _is_empty| {
                 let rp = &self.ir.rules[r as usize];
                 let ops = &self.ir.ops[rp.ops_start as usize..(rp.ops_start + rp.ops_len) as usize];
                 let mut code = TokenStream2::new();
                 if self.rule_needs_began[r as usize] {
-                    code.extend(quote! { let began_0 = *pos as u32; });
+                    let bv = format_ident!("began_0");
+                    code.extend(self.batch_began_bind(&bv));
                 }
                 if self.nesting.is_some() {
                     code.extend(quote! { let mut deep_0 = 0u32; });
@@ -2466,13 +3414,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         Ok(quote! {
             #[inline(always)]
             fn #fn_name #batch_generics(
-                input: &'i Text,
-                spans: #batch_spans_ty,
-                kinds: &[u8],
-                pos: &mut usize,
-                la: &mut u8,
-                state: &mut S
-                #sw_params
+                #batch_params
                 #f_param
             ) -> #ret_ty {
                 #body
@@ -2481,7 +3423,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     }
 
     fn emit_batch_tail_loop(&self, a: u32) -> syn::Result<TokenStream2> {
-        let fn_name = format_ident!("batch_nt_{a}");
+        let fn_name = self.nt_fn_name(a);
         let is_silent = self.is_silent_nt(a);
         let (f_param, f_expr) = self.batch_follow_param(a);
         let f_param_mut = if self.takes_follow[a as usize] {
@@ -2490,10 +3432,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         } else {
             TokenStream2::new()
         };
-        let batch_generics = self.batch_generics();
-        let batch_spans_ty = self.batch_spans_ty();
-        let sw_params = self.batch_sw_params();
-        let sw_args = self.batch_sw_args();
+        let batch_generics = self.batch_sig_generics();
+        let batch_params = self.batch_sig_params();
+        let call_args = self.batch_call_args();
 
         if is_silent {
             let ret_ty = self.batch_ret_ty(quote! { () });
@@ -2501,20 +3442,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             Ok(quote! {
                 #[inline(always)]
                 fn #fn_name #batch_generics(
-                    input: &'i Text,
-                    spans: #batch_spans_ty,
-                    kinds: &[u8],
-                    pos: &mut usize,
-                    la: &mut u8,
-                    state: &mut S
-                    #sw_params
+                    #batch_params
                     #f_param_mut
                 ) -> #ret_ty {
                     #ret_body
                 }
             })
         } else {
-            let into_name = format_ident!("batch_nt_{a}_into");
+            let into_name = self.nt_into_name(a);
             let item_ty = self.list_item_ty(a);
             let into_ret = if self.nesting.is_some() {
                 quote! { ::core::result::Result<u32, BatchErr<S::Error>> }
@@ -2530,27 +3465,21 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let wrap_body = if self.nesting.is_some() {
                 quote! {
                     let mut out = ::std::vec::Vec::new();
-                    let __d = #into_name(input, spans, kinds, pos, la, state, &mut out #sw_args #f_pass)?;
+                    let __d = #into_name(#call_args, &mut out #f_pass)?;
                     ::core::result::Result::Ok((out, __d))
                 }
             } else {
                 quote! {
                     let mut out = ::std::vec::Vec::new();
-                    #into_name(input, spans, kinds, pos, la, state, &mut out #sw_args #f_pass)?;
+                    #into_name(#call_args, &mut out #f_pass)?;
                     ::core::result::Result::Ok(out)
                 }
             };
             Ok(quote! {
                 #[inline(always)]
                 fn #into_name #batch_generics(
-                    input: &'i Text,
-                    spans: #batch_spans_ty,
-                    kinds: &[u8],
-                    pos: &mut usize,
-                    la: &mut u8,
-                    state: &mut S,
+                    #batch_params,
                     out: &mut ::std::vec::Vec<#item_ty>
-                    #sw_params
                     #f_param_mut
                 ) -> #into_ret {
                     #into_body
@@ -2558,13 +3487,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
                 #[inline(always)]
                 fn #fn_name #batch_generics(
-                    input: &'i Text,
-                    spans: #batch_spans_ty,
-                    kinds: &[u8],
-                    pos: &mut usize,
-                    la: &mut u8,
-                    state: &mut S
-                    #sw_params
+                    #batch_params
                     #f_param
                 ) -> #wrap_ret {
                     #wrap_body
@@ -2582,11 +3505,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         };
         let active_follow = self.effective_follow_for_nt(a, "follow");
         let init_total = self.nesting.map(|_| quote! { let mut __total_deep = 0u32; });
+        let nt_err = self.batch_syntax_err_nt(a);
         let dispatch = self.emit_nt_dispatch(
             a,
             quote! { *la },
             &active_follow,
-            quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
+            quote! { return ::core::result::Result::Err(#nt_err); },
             |r, _is_empty| {
                 let rp = &self.ir.rules[r as usize];
                 let ops = &self.ir.ops[rp.ops_start as usize..(rp.ops_start + rp.ops_len) as usize];
@@ -2624,7 +3548,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 taken.insert(*d, { let v = Self::slot_var(0, *d); quote! { #v } });
                             }
                         }
-                        let item = self.emit_item_tuple(r, syms.len() - 1, &taken);
+                        let item = self.emit_batch_item_tuple(r, syms.len() - 1, &taken);
                         code.extend(quote! { out.push(#item); });
                     }
                     if self.nesting.is_some() {
@@ -2638,9 +3562,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     code.extend(quote! { continue; });
                 } else {
                     if let Some(m) = need_mask {
-                        let check = self.bits_pat_check(quote! { *la }, self.mask_bits(m));
+                        let mb = self.mask_bits(m);
+                        let check = self.bits_pat_check(quote! { *la }, mb);
+                        let nerr = self.batch_syntax_err_mask(mb, Some(a));
                         code.extend(quote! {
-                            if !(#check) { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
+                            if !(#check) { return ::core::result::Result::Err(#nerr); }
                         });
                     }
                     if is_list && !syms.is_empty() {
@@ -2648,7 +3574,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         for (d, _, _) in &self.carriers_of[r as usize] {
                             taken.insert(*d, { let v = Self::slot_var(0, *d); quote! { #v } });
                         }
-                        let item = self.emit_item_tuple(r, syms.len(), &taken);
+                        let item = self.emit_batch_item_tuple(r, syms.len(), &taken);
                         code.extend(quote! { out.push(#item); });
                     }
                     if self.nesting.is_some() {
@@ -2679,17 +3605,16 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     }
 
     fn emit_batch_collect_loop(&self, a: u32) -> syn::Result<TokenStream2> {
-        let fn_name = format_ident!("batch_nt_{a}");
+        let fn_name = self.nt_fn_name(a);
         let ret_val_ty = self.nt_ret_ty(a);
         let ret_ty = self.batch_ret_ty(ret_val_ty);
-        let (f_param, f_expr) = self.batch_follow_param(a);
+        let (_f_param, f_expr) = self.batch_follow_param(a);
         let f_param_mut = if self.takes_follow[a as usize] {
             let fty = &self.follow_ty;
             quote! { , mut follow: #fty }
         } else {
             TokenStream2::new()
         };
-        let _ = f_param;
         let active_follow = self.effective_follow_for_nt(a, "follow");
         let rules = &self.model.rules_of[a as usize];
         let mut tail_rules = Vec::new();
@@ -2699,6 +3624,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         }
         let col_ty = format_ident!("Collect_{a}");
+        let began_ty = self.began_ty();
         let mut col_variants = Vec::new();
         let mut unwind_arms = Vec::new();
         for &r in &tail_rules {
@@ -2707,7 +3633,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let mut fdefs = Vec::new();
             let mut fnames = Vec::new();
             if self.rule_needs_began[r as usize] {
-                fdefs.push(quote! { began: u32, });
+                fdefs.push(quote! { began: #began_ty, });
                 fnames.push(quote! { began, });
             }
             if self.nesting.is_some() {
@@ -2730,25 +3656,31 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             taken.push(quote! { __acc });
             col_variants.push(quote! { #rvar { #(#fdefs)* }, });
             let need_stmt = if let ReduceSchedule::Lazy(m) = self.ir.rules[r as usize].schedule {
-                let check = self.bits_pat_check(quote! { *la }, self.mask_bits(m));
+                let mb = self.mask_bits(m);
+                let check = self.bits_pat_check(quote! { *la }, mb);
+                let nerr = self.batch_syntax_err_mask(mb, Some(a));
                 quote! {
-                    if !(#check) { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); }
+                    if !(#check) { return ::core::result::Result::Err(#nerr); }
                 }
             } else {
                 TokenStream2::new()
             };
             let span_stmt = if self.rule_needs_began[r as usize] {
-                quote! { let span = __parso_walk_span_of(spans, began, *pos as u32); }
+                self.batch_span_bind(&quote! { began })
             } else {
                 TokenStream2::new()
             };
-            let call = self.emit_value(r, &taken)?;
+            let call = self.emit_batch_value(r, &taken)?;
             let deep0 = if self.nesting.is_some() {
                 quote! { __acc_deep.max(child_deep) }
             } else {
                 quote! { 0u32 }
             };
-            let (nest_stmt, deep_expr) = self.batch_nesting_check(r, deep0, quote! { *pos });
+            let end_expr = match self.bi() {
+                BatchInput::Tokens => quote! { *pos },
+                BatchInput::Cursor => quote! { *tok_idx as usize },
+            };
+            let (nest_stmt, deep_expr) = self.batch_nesting_check(r, deep0, end_expr);
             let set_deep = self.nesting.map(|_| quote! { __acc_deep = #deep_expr; });
             unwind_arms.push(quote! {
                 #col_ty::#rvar { #(#fnames)* } => {
@@ -2761,11 +3693,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             });
         }
 
+        let nt_err = self.batch_syntax_err_nt(a);
         let dispatch = self.emit_nt_dispatch(
             a,
             quote! { *la },
             &active_follow,
-            quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
+            quote! { return ::core::result::Result::Err(#nt_err); },
             |r, _is_empty| {
                 let rp = &self.ir.rules[r as usize];
                 let ops = &self.ir.ops[rp.ops_start as usize..(rp.ops_start + rp.ops_len) as usize];
@@ -2785,7 +3718,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     }
                     let mut code = TokenStream2::new();
                     if self.rule_needs_began[r as usize] {
-                        code.extend(quote! { let began_0 = *pos as u32; });
+                        let bv = format_ident!("began_0");
+                        code.extend(self.batch_began_bind(&bv));
                     }
                     if self.nesting.is_some() {
                         code.extend(quote! { let mut deep_0 = 0u32; });
@@ -2824,7 +3758,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     let mut code = TokenStream2::new();
                     if self.rule_needs_began[r as usize] {
-                        code.extend(quote! { let began_0 = *pos as u32; });
+                        let bv = format_ident!("began_0");
+                        code.extend(self.batch_began_bind(&bv));
                     }
                     if self.nesting.is_some() {
                         code.extend(quote! { let mut deep_0 = 0u32; });
@@ -2853,11 +3788,15 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                         })
                         .collect();
                     if self.rule_needs_began[cr as usize] {
-                        code.extend(quote! { let span = __parso_walk_span_of(spans, began_0, *pos as u32); });
+                        code.extend(self.batch_span_bind(&quote! { began_0 }));
                     }
-                    let call = self.emit_value(cr, &taken)?;
+                    let call = self.emit_batch_value(cr, &taken)?;
                     let deep0 = if self.nesting.is_some() { quote! { deep_0 } } else { quote! { 0u32 } };
-                    let (nest_stmt, deep_expr) = self.batch_nesting_check(cr, deep0, quote! { *pos });
+                    let end_expr = match self.bi() {
+                        BatchInput::Tokens => quote! { *pos },
+                        BatchInput::Cursor => quote! { *tok_idx as usize },
+                    };
+                    let (nest_stmt, deep_expr) = self.batch_nesting_check(cr, deep0, end_expr);
                     code.extend(quote! {
                         let __bv = (#call).map_err(|e| BatchErr::Finding(Error::Semantic(e)))?;
                         #nest_stmt
@@ -2884,19 +3823,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             )
         };
 
-        let batch_generics = self.batch_generics();
-        let batch_spans_ty = self.batch_spans_ty();
-        let sw_params = self.batch_sw_params();
+        let batch_generics = self.batch_sig_generics();
+        let batch_params = self.batch_sig_params();
         Ok(quote! {
             #[inline(always)]
             fn #fn_name #batch_generics(
-                input: &'i Text,
-                spans: #batch_spans_ty,
-                kinds: &[u8],
-                pos: &mut usize,
-                la: &mut u8,
-                state: &mut S
-                #sw_params
+                #batch_params
                 #f_param_mut
             ) -> #ret_ty {
                 enum #col_ty<'i, S: Semantics<'i>> {
@@ -2919,10 +3851,51 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     }
 
     fn emit_batch_cyclic(&self, scc: u32) -> syn::Result<TokenStream2> {
-        let sfn = format_ident!("batch_scc_{scc}");
+        let sfn = self.scc_fn_name(scc);
         let cty = format_ident!("Cont_{scc}");
-        let vty_name = format_ident!("Val_{scc}");
-        let val_nts = &self.scc_val_nts[&scc];
+        let vty_name = self.batch_val_enum_name(scc);
+
+        // Identify cyclic lists whose single-rule `item_nt` is inlined directly
+        // inside `'list: loop`, and prune list-only inlined item NTs from `SccVal`.
+        let mut inlined_item_rule_of: BTreeMap<u32, u32> = BTreeMap::new();
+        for &a in &self.scc_nts[&scc] {
+            if let Some(info) = &self.cyclic_list[a as usize]
+                && self.model.rules_of[info.item_nt as usize].len() == 1
+                && let Some(item_r) = self.single_chainable_rec_rule(info.item_nt)
+            {
+                inlined_item_rule_of.insert(a, item_r);
+            }
+        }
+        let mut nt_uses_outside_cl_item: BTreeSet<u32> = BTreeSet::new();
+        for r in 1..self.model.plan.rules() as u32 {
+            let lhs = self.model.lhs(r);
+            let cl_item_of_rule = self.cyclic_list[lhs as usize]
+                .as_ref()
+                .filter(|info| info.r_more == r && inlined_item_rule_of.contains_key(&lhs))
+                .map(|info| info.item_nt);
+            let rlen = self.syms_of[r as usize].len();
+            for (idx, sym) in self.syms_of[r as usize].iter().enumerate() {
+                if let PlanSym::Nt(b) = *sym {
+                    let is_cl_item_slot = cl_item_of_rule == Some(b) && idx + 2 == rlen;
+                    if !is_cl_item_slot {
+                        nt_uses_outside_cl_item.insert(b);
+                    }
+                }
+            }
+        }
+        let mut list_only_inlined_nts: BTreeSet<u32> = BTreeSet::new();
+        for (&a, _) in &inlined_item_rule_of {
+            let item_nt = self.cyclic_list[a as usize].as_ref().expect("cyclic list").item_nt;
+            if item_nt != self.start && !nt_uses_outside_cl_item.contains(&item_nt) {
+                list_only_inlined_nts.insert(item_nt);
+            }
+        }
+
+        let val_nts: Vec<u32> = self.scc_val_nts[&scc]
+            .iter()
+            .copied()
+            .filter(|a| !list_only_inlined_nts.contains(a))
+            .collect();
         let has_val_enum = !val_nts.is_empty();
         let vty = if has_val_enum {
             quote! { #vty_name<'i, S> }
@@ -2935,7 +3908,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 let ty = self.nt_ret_ty(a);
                 quote! { #vn(#ty), }
             });
-            let needs_unit = self.scc_nts[&scc].iter().any(|&a| self.is_silent_nt(a));
+            let needs_unit = self.scc_nts[&scc]
+                .iter()
+                .any(|&a| !list_only_inlined_nts.contains(&a) && self.is_silent_nt(a));
             let unit_var = needs_unit.then(|| quote! { Unit, });
             quote! {
                 enum #vty_name<'i, S: Semantics<'i>> {
@@ -2966,6 +3941,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut cont_variants = Vec::new();
         let mut resume_arms = Vec::new();
         for &fid in &frames {
+            let owner_nt = self.model.lhs(self.ir.frame_slots(fid)[0].rule);
+            if self.frame_owner_is_cyclic_list(fid) || list_only_inlined_nts.contains(&owner_nt) {
+                continue;
+            }
             let fvar = format_ident!("F{fid}");
             let fields = self.batch_cont_fields(fid);
             let fdefs = fields.iter().map(|(n, t, _)| quote! { #n: #t, });
@@ -3012,12 +3991,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 resume_follow.as_ref(),
                 cf_var.as_ref(),
                 f_takes,
-                BatchMode::Cyclic { scc },
-                Some((&mut cyc_state, &[], r_next, 0)),
+                BatchMode::Cyclic { scc, in_resume: true },
+                Some((&mut cyc_state, &[], r_next, 0, None)),
             )?;
             let restore_td = self.nesting.map(|_| quote! { cur_tail_deep = saved_tail_deep; });
             let bind_child = if !self.is_silent_nt(child_nt) {
-                let uw = self.scc_val_unwrap(scc, child_nt, quote! { __child_val });
+                let uw = self.batch_scc_val_unwrap(scc, child_nt, quote! { __child_val });
                 quote! { let #child_var = #uw; }
             } else {
                 TokenStream2::new()
@@ -3036,10 +4015,284 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             });
         }
 
-        // Emit direct entry NT dispatch (no `Todo::Enter` bounce!).
+        // Emit flat accumulator continuation variants and loop arms for cyclic lists.
+        let mut list_todo_variants = Vec::new();
+        let mut list_todo_arms = Vec::new();
+        for &a in &self.scc_nts[&scc] {
+            let Some(info) = self.cyclic_list[a as usize].clone() else {
+                continue;
+            };
+            let item_nt = info.item_nt;
+            let item_ty = self.nt_ret_ty(item_nt);
+            let a_takes = self.takes_follow[a as usize];
+            let lvar = format_ident!("List_{a}");
+            let ltvar = format_ident!("ListCont_{a}");
+            let fty = &self.follow_ty;
+            let inlined_item_r = inlined_item_rule_of.get(&a).copied();
+
+            let lf_def = a_takes.then(|| quote! { list_follow: #fty, });
+            let lf_pat = a_takes.then(|| quote! { list_follow, });
+            let ld_def = self.nesting.map(|_| quote! { deep: u32, saved_tail_deep: u32, });
+            let ld_pat = self.nesting.map(|_| quote! { mut deep, saved_tail_deep, });
+
+            let lt_f_ty = a_takes.then(|| quote! { , #fty });
+            let lt_d_ty = self.nesting.map(|_| quote! { , u32 });
+            list_todo_variants.push(quote! { #ltvar(::std::vec::Vec<#item_ty> #lt_f_ty #lt_d_ty), });
+
+            let lt_f_pat = a_takes.then(|| quote! { , mut __list_follow });
+            let lt_d_pat = self.nesting.map(|_| quote! { , mut __list_deep });
+            let active_list_follow = if a_takes {
+                FollowExpr::Dyn(quote! { __list_follow })
+            } else if let Some(bits) = &self.const_follow[a as usize] {
+                FollowExpr::Static(bits.clone())
+            } else {
+                FollowExpr::Static(vec![0u64; self.ir.mask_words])
+            };
+            let list_follow_opt = a_takes
+                .then(|| FollowExpr::Dyn(quote! { __list_follow }))
+                .or_else(|| self.const_follow[a as usize].clone().map(FollowExpr::Static));
+
+            // Skip `Cont::List_{a}` and its resume arm when `item_nt` is inlined via `ListSink`.
+            if inlined_item_r.is_none() {
+                cont_variants.push(quote! { #lvar { acc: ::std::vec::Vec<#item_ty>, #lf_def #ld_def }, });
+                let uw_item = self.batch_scc_val_unwrap(scc, item_nt, quote! { __child_val });
+                let restore_td = self.nesting.map(|_| quote! {
+                    cur_tail_deep = saved_tail_deep;
+                    deep = deep.max(__child_deep);
+                });
+                let lf_to_todo = a_takes.then(|| quote! { , list_follow });
+                let ld_to_todo = self.nesting.map(|_| quote! { , deep });
+                resume_arms.push(quote! {
+                    #cty::#lvar { mut acc, #lf_pat #ld_pat } => {
+                        #restore_td
+                        let __item = #uw_item;
+                        acc.push(__item);
+                        todo = Todo::#ltvar(acc #lf_to_todo #ld_to_todo);
+                        continue 'scc;
+                    }
+                });
+            }
+
+            // Loop body for `Todo::ListCont_{a}`: handle leading exact shifts,
+            // inline every direct rule (or single-rule inlined `item_nt`), and
+            // fast-path container-opening rules directly into `'list` / `'enter`.
+            let prefix_code: Vec<TokenStream2> = info
+                .prefix_shifts
+                .iter()
+                .map(|&col| self.batch_shift_stmt(col, false, None))
+                .collect();
+            let item_fe = self.union_bits_with_follow(&info.item_first_bits, list_follow_opt.as_ref());
+            let item_f_arg = self.takes_follow[item_nt as usize].then(|| match &item_fe {
+                FollowExpr::Static(bits) => self.bits_literal(bits),
+                FollowExpr::Dyn(e) => e.clone(),
+            });
+            let tail_f_upd: Option<TokenStream2> = None;
+            let list_item_body = if let Some(item_r) = inlined_item_r {
+                let raw_ops = self.rule_ops(item_r);
+                let mut code = TokenStream2::new();
+                if self.rule_needs_began[item_r as usize] {
+                    let bv = format_ident!("began_0");
+                    code.extend(self.batch_began_bind(&bv));
+                }
+                if self.nesting.is_some() {
+                    code.extend(quote! { let mut deep_0 = 0u32; });
+                }
+                let item_takes = self.takes_follow[item_nt as usize];
+                let cf_var = item_takes.then(|| format_ident!("__cf_0"));
+                if item_takes {
+                    let fe_init = item_f_arg.as_ref().expect("item follow");
+                    code.extend(quote! { let __cf_0 = #fe_init; });
+                }
+                let r_follow = if item_takes {
+                    Some(FollowExpr::Dyn(quote! { __cf_0 }))
+                } else {
+                    self.const_follow[item_nt as usize].clone().map(FollowExpr::Static)
+                };
+                let r_next = Self::max_slot_in_ops(&raw_ops[1..], 0) + 1;
+                let sink = ListSink {
+                    list_nt: a,
+                    item_ty: item_ty.clone(),
+                    acc_var: format_ident!("__acc"),
+                    follow_var: a_takes.then(|| format_ident!("__list_follow")),
+                    deep_var: self.nesting.map(|_| format_ident!("__list_deep")),
+                    tail_f_upd: tail_f_upd.clone(),
+                    in_list_loop: true,
+                };
+                code.extend(self.emit_batch_ops_inner(
+                    &raw_ops[1..],
+                    vec![ActiveRule { rule: item_r, next_sym: 0, slot: 0 }],
+                    r_follow.as_ref(),
+                    cf_var.as_ref(),
+                    item_takes,
+                    BatchMode::Cyclic { scc, in_resume: false },
+                    Some((&mut cyc_state, &[], r_next, 0, Some(&sink))),
+                )?);
+                code
+            } else {
+                let item_err = self.batch_syntax_err_nt(item_nt);
+                self.emit_nt_dispatch(
+                    item_nt,
+                    quote! { *la },
+                    &item_fe,
+                    quote! { return ::core::result::Result::Err(#item_err); },
+                    |item_r, _is_empty| {
+                        if self.is_direct_cyclic_rule(item_r) {
+                            let direct_code = self.emit_batch_direct_rule(item_r, 0, Some(&item_fe))?;
+                            let push = if self.nesting.is_some() {
+                                quote! {
+                                    let (__iv, __id) = #direct_code;
+                                    __acc.push(__iv);
+                                    __list_deep = __list_deep.max(__id);
+                                }
+                            } else {
+                                quote! {
+                                    let __iv = #direct_code;
+                                    __acc.push(__iv);
+                                }
+                            };
+                            return Ok(quote! {
+                                #push
+                                #tail_f_upd
+                                continue 'list;
+                            });
+                        }
+                        let raw_ops = self.rule_ops(item_r);
+                        let lf_save = a_takes.then(|| quote! { list_follow: __list_follow, });
+                        let ld_save = self.nesting.map(|_| quote! { deep: __list_deep, saved_tail_deep: cur_tail_deep, });
+                        let save_td = self.nesting.map(|_| quote! { cur_tail_deep = 0; });
+                        // Fast path: container-opening rule `[Begin, Shift, PushFrame -> CyclicList]`.
+                        if raw_ops.len() >= 3
+                            && matches!(raw_ops[0], Op::Begin { .. })
+                            && let Op::Shift { col, payload } = raw_ops[1]
+                            && let Op::PushFrame { frame_id, target_nt, follow: inner_follow } = raw_ops[2]
+                            && self.is_cyclic_list(target_nt)
+                            && {
+                                let fslots = self.ir.frame_slots(frame_id);
+                                fslots.len() == 1
+                                    && fslots[0].rule == item_r
+                                    && fslots[0].slot == 0
+                                    && fslots[0].dot == 1
+                            }
+                        {
+                            let began_init = self.rule_needs_began[item_r as usize]
+                                .then(|| self.batch_began_bind(&format_ident!("began_0")));
+                            let deep_init = self.nesting.map(|_| quote! { let mut deep_0 = 0u32; });
+                            let item_takes = self.takes_follow[item_nt as usize];
+                            let cf_init = item_takes.then(|| {
+                                let fe_init = item_f_arg.as_ref().expect("item follow");
+                                quote! { let __cf_0 = #fe_init; }
+                            });
+                            let cf_expr = if item_takes {
+                                Some(FollowExpr::Dyn(quote! { __cf_0 }))
+                            } else {
+                                self.const_follow[item_nt as usize].clone().map(FollowExpr::Static)
+                            };
+                            let s00 = Self::slot_var(0, 0);
+                            let shift = self.batch_shift_stmt_cap(col, payload, payload.then_some(&s00), true);
+                            let fslots = self.ir.frame_slots(frame_id);
+                            let cont_f = self.batch_build_cont(frame_id, fslots, cf_expr.as_ref());
+                            let cap_init = self.cyclic_list_cap_init(target_nt, true);
+                            let inner_f_expr = self.follow_arg_for_callee(target_nt, inner_follow, cf_expr.as_ref());
+                            if target_nt == a {
+                                let reset_deep = self.nesting.map(|_| quote! { __list_deep = 0u32; });
+                                let upd_lf = inner_f_expr.as_ref().map(|e| quote! { __list_follow = #e; });
+                                return Ok(quote! {
+                                    #began_init
+                                    #deep_init
+                                    #cf_init
+                                    #shift
+                                    conts.push(#cty::#lvar { acc: __acc, #lf_save #ld_save });
+                                    #save_td
+                                    conts.push(#cont_f);
+                                    #reset_deep
+                                    #upd_lf
+                                    __acc = #cap_init;
+                                    continue 'list;
+                                });
+                            } else {
+                                let set_tf = inner_f_expr.as_ref().map(|e| quote! { follow = #e; });
+                                let tlvar = format_ident!("ListCont_{target_nt}");
+                                let tlf = self.takes_follow[target_nt as usize].then(|| quote! { , follow });
+                                let tld = self.nesting.map(|_| quote! { , 0u32 });
+                                return Ok(quote! {
+                                    #began_init
+                                    #deep_init
+                                    #cf_init
+                                    #shift
+                                    conts.push(#cty::#lvar { acc: __acc, #lf_save #ld_save });
+                                    #save_td
+                                    conts.push(#cont_f);
+                                    #set_tf
+                                    todo = Todo::#tlvar(#cap_init #tlf #tld);
+                                    continue 'enter;
+                                });
+                            }
+                        }
+                        let set_tf = item_f_arg.as_ref().map(|e| quote! { follow = #e; });
+                        let ir_lit = Literal::u32_unsuffixed(item_r);
+                        Ok(quote! {
+                            conts.push(#cty::#lvar { acc: __acc, #lf_save #ld_save });
+                            #save_td
+                            #set_tf
+                            todo = Todo::EnterRule(#ir_lit);
+                            continue 'enter;
+                        })
+                    },
+                )?
+            };
+            let wrapped_acc = self.batch_scc_val_wrap(scc, a, quote! { __acc });
+            let empty_ret = if self.nesting.is_some() {
+                quote! {
+                    let __merged = cur_tail_deep.max(__list_deep);
+                    cur_tail_deep = 0;
+                    break 'enter (#wrapped_acc, __merged);
+                }
+            } else {
+                quote! {
+                    break 'enter #wrapped_acc;
+                }
+            };
+            let list_err = self.batch_syntax_err_nt(a);
+            let list_disp = self.emit_nt_dispatch(
+                a,
+                quote! { *la },
+                &active_list_follow,
+                quote! { return ::core::result::Result::Err(#list_err); },
+                |r, _is_empty| {
+                    if r == info.r_empty {
+                        Ok(empty_ret.clone())
+                    } else {
+                        debug_assert_eq!(r, info.r_more);
+                        Ok(quote! {
+                            #(#prefix_code)*
+                            #list_item_body
+                        })
+                    }
+                },
+            )?;
+            list_todo_arms.push(quote! {
+                Todo::#ltvar(mut __acc #lt_f_pat #lt_d_pat) => {
+                    'list: loop {
+                        #list_disp
+                    }
+                }
+            });
+        }
+
+        // Emit direct entry NT dispatch.
         let mut enter_nt_arms = Vec::new();
         for &a in &self.scc_nts[&scc] {
+            if list_only_inlined_nts.contains(&a) {
+                continue;
+            }
             let alit = Literal::u32_unsuffixed(a);
+            if self.is_cyclic_list(a) {
+                let lvar = format_ident!("ListCont_{a}");
+                let lf = self.takes_follow[a as usize].then(|| quote! { , follow });
+                let ld = self.nesting.map(|_| quote! { , 0u32 });
+                enter_nt_arms.push(quote! { #alit => Todo::#lvar(::std::vec::Vec::new() #lf #ld), });
+                continue;
+            }
             let active_follow = if self.takes_follow[a as usize] {
                 FollowExpr::Dyn(quote! { follow })
             } else if let Some(bits) = &self.const_follow[a as usize] {
@@ -3047,11 +4300,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             } else {
                 FollowExpr::Static(vec![0u64; self.ir.mask_words])
             };
+            let eerr = self.batch_syntax_err_nt(a);
             let disp = self.emit_nt_dispatch(
                 a,
                 quote! { *la },
                 &active_follow,
-                quote! { return ::core::result::Result::Err(BatchErr::Syntax(*pos)); },
+                quote! { return ::core::result::Result::Err(#eerr); },
                 |r, _is_empty| {
                     let rlit = Literal::u32_unsuffixed(r);
                     Ok(quote! { Todo::EnterRule(#rlit) })
@@ -3062,12 +4316,16 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
         let mut enter_rule_arms = Vec::new();
         for &a in &self.scc_nts[&scc] {
+            if self.is_cyclic_list(a) || list_only_inlined_nts.contains(&a) {
+                continue;
+            }
             for &r in &self.model.rules_of[a as usize] {
                 let rlit = Literal::u32_unsuffixed(r);
                 let ops = self.rule_ops(r);
                 let mut code = TokenStream2::new();
                 if self.rule_needs_began[r as usize] {
-                    code.extend(quote! { let began_0 = *pos as u32; });
+                    let bv = format_ident!("began_0");
+                    code.extend(self.batch_began_bind(&bv));
                 }
                 if self.nesting.is_some() {
                     code.extend(quote! { let mut deep_0 = 0u32; });
@@ -3089,8 +4347,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     r_follow.as_ref(),
                     cf_var.as_ref(),
                     a_takes,
-                    BatchMode::Cyclic { scc },
-                    Some((&mut cyc_state, &[], r_next, 0)),
+                    BatchMode::Cyclic { scc, in_resume: false },
+                    Some((&mut cyc_state, &[], r_next, 0, None)),
                 )?);
                 enter_rule_arms.push(quote! { #rlit => { #code } });
             }
@@ -3104,6 +4362,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let saved_follows = cyc_state.extra_conts[ci].saved_follows.clone();
             let pending = cyc_state.extra_conts[ci].pending_resumes.clone();
             let next_slot = cyc_state.extra_conts[ci].next_slot;
+            let list_sink = cyc_state.extra_conts[ci].list_sink.clone();
             ci += 1;
 
             let cvar = format_ident!("C{cid}");
@@ -3111,7 +4370,10 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             let mut fnames: Vec<TokenStream2> = saved_slots
                 .iter()
                 .map(|(n, _)| {
-                    if n.to_string().starts_with("deep_") {
+                    let is_sink_mut = list_sink
+                        .as_ref()
+                        .is_some_and(|s| s.acc_var == *n || s.deep_var.as_ref() == Some(n));
+                    if is_sink_mut || n.to_string().starts_with("deep_") {
                         quote! { mut #n, }
                     } else {
                         quote! { #n, }
@@ -3120,8 +4382,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 .collect();
             for fv in &saved_follows {
                 let fty = &self.follow_ty;
+                let is_sink_fmut = list_sink.as_ref().is_some_and(|s| s.follow_var.as_ref() == Some(fv));
                 fdefs.push(quote! { #fv: #fty, });
-                fnames.push(quote! { #fv, });
+                if is_sink_fmut {
+                    fnames.push(quote! { mut #fv, });
+                } else {
+                    fnames.push(quote! { #fv, });
+                }
             }
             if self.nesting.is_some() {
                 fdefs.push(quote! { saved_tail_deep: u32, });
@@ -3130,10 +4397,19 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             cont_variants.push(quote! { #cvar { #(#fdefs)* }, });
 
             let child_nt = pending.last().expect("pending").child_nt;
-            let cv = (!self.is_silent_nt(child_nt)).then(|| self.scc_val_unwrap(scc, child_nt, quote! { __child_val }));
+            let cv = (!self.is_silent_nt(child_nt)).then(|| self.batch_scc_val_unwrap(scc, child_nt, quote! { __child_val }));
             let cd = self.nesting.map(|_| quote! { __child_deep });
             let restore_td = self.nesting.map(|_| quote! { cur_tail_deep = saved_tail_deep; });
-            let body = self.emit_inline_resume_chain(pending, cv, cd, next_slot, 0, &mut cyc_state)?;
+            let body = self.emit_inline_resume_chain(
+                pending,
+                cv,
+                cd,
+                next_slot,
+                0,
+                true,
+                list_sink.as_ref(),
+                &mut cyc_state,
+            )?;
             resume_arms.push(quote! {
                 #cty::#cvar { #(#fnames)* } => {
                     #restore_td
@@ -3142,68 +4418,36 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             });
         }
 
-        let (todo_def, resume_match, init_td) = if self.nesting.is_some() {
+        let (res_ty, destruct_res, init_td) = if self.nesting.is_some() {
             (
-                quote! {
-                    enum Todo<'i, S: Semantics<'i>> {
-                        EnterRule(u32),
-                        Resume(#vty, u32),
-                        #[allow(dead_code)]
-                        __Never(::core::convert::Infallible, ::core::marker::PhantomData<(&'i (), S)>),
-                    }
-                },
-                quote! {
-                    Todo::Resume(__child_val, __child_deep) => {
-                        let ::core::option::Option::Some(__frame) = conts.pop() else {
-                            return ::core::result::Result::Ok((__child_val, __child_deep));
-                        };
-                        (__frame, __child_val, __child_deep)
-                    }
-                },
+                quote! { (#vty, u32) },
+                quote! { let (__child_val, __child_deep) = __res; },
                 quote! { let mut cur_tail_deep = 0u32; },
             )
         } else {
             (
-                quote! {
-                    enum Todo<'i, S: Semantics<'i>> {
-                        EnterRule(u32),
-                        Resume(#vty),
-                        #[allow(dead_code)]
-                        __Never(::core::convert::Infallible, ::core::marker::PhantomData<(&'i (), S)>),
-                    }
-                },
-                quote! {
-                    Todo::Resume(__child_val) => {
-                        let ::core::option::Option::Some(__frame) = conts.pop() else {
-                            return ::core::result::Result::Ok(__child_val);
-                        };
-                        (__frame, __child_val)
-                    }
-                },
+                quote! { #vty },
+                quote! { let __child_val = __res; },
                 TokenStream2::new(),
             )
         };
-        let destruct_res = if self.nesting.is_some() {
-            quote! { let (__frame, __child_val, __child_deep) = match todo { #resume_match _ => ::core::unreachable!() }; }
-        } else {
-            quote! { let (__frame, __child_val) = match todo { #resume_match _ => ::core::unreachable!() }; }
+        let todo_def = quote! {
+            enum Todo<'i, S: Semantics<'i>> {
+                EnterRule(u32),
+                #(#list_todo_variants)*
+                #[allow(dead_code)]
+                __Never(::core::convert::Infallible, ::core::marker::PhantomData<(&'i (), S)>),
+            }
         };
 
-        let batch_generics = self.batch_generics();
-        let batch_spans_ty = self.batch_spans_ty();
-        let sw_params = self.batch_sw_params();
+        let batch_generics = self.batch_sig_generics();
+        let batch_params = self.batch_sig_params();
         let _ = (scc, f_expr);
         Ok(quote! {
             #val_enum_def
             fn #sfn #batch_generics(
-                input: &'i Text,
-                spans: #batch_spans_ty,
-                kinds: &[u8],
-                pos: &mut usize,
-                la: &mut u8,
-                state: &mut S,
+                #batch_params,
                 entry_nt: u32
-                #sw_params
                 #f_param
             ) -> #ret_ty {
                 enum #cty<'i, S: Semantics<'i>> {
@@ -3218,17 +4462,24 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     _ => ::core::unreachable!("cyclic entry nt"),
                 };
                 'scc: loop {
-                    match todo {
-                        Todo::EnterRule(__er) => match __er {
-                            #(#enter_rule_arms)*
-                            _ => ::core::unreachable!("cyclic entry rule"),
-                        },
-                        _ => {
-                            #destruct_res
-                            match __frame {
-                                #(#resume_arms)*
-                                #cty::__Never(n, _) => match n {},
-                            }
+                    let mut __res: #res_ty = 'enter: loop {
+                        match todo {
+                            Todo::EnterRule(__er) => match __er {
+                                #(#enter_rule_arms)*
+                                _ => ::core::unreachable!("cyclic entry rule"),
+                            },
+                            #(#list_todo_arms)*
+                            Todo::__Never(n, _) => match n {},
+                        }
+                    };
+                    'resume: loop {
+                        let ::core::option::Option::Some(__frame) = conts.pop() else {
+                            return ::core::result::Result::Ok(__res);
+                        };
+                        #destruct_res
+                        match __frame {
+                            #(#resume_arms)*
+                            #cty::__Never(n, _) => match n {},
                         }
                     }
                 }
@@ -5083,10 +6334,11 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                                 ::core::option::Option::None => break walk.run_slice(&[], walk.pos, true, 1u32, state),
                             }
                         }
+                        let __parso_scan = &mut *scan;
                         let said = {
                             #[allow(unused_imports)]
                             use super::super::*;
-                            match scan.source.next_chunk(&mut scan.chunk) {
+                            match __parso_scan.source.next_chunk(&mut __parso_scan.chunk) {
                                 ::core::result::Result::Ok(#tokens::Chunk::More) => ::core::result::Result::Ok(::core::option::Option::None),
                                 ::core::result::Result::Ok(#tokens::Chunk::End(depth)) => ::core::result::Result::Ok(::core::option::Option::Some(depth)),
                                 ::core::result::Result::Err(e) => ::core::result::Result::Err(e),
@@ -8472,6 +9724,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             saved_follows,
             pending_resumes: all_pending.to_vec(),
             next_slot,
+            list_sink: None,
         });
         quote! { #cty::#cvar { #(#inits)* } }
     }
@@ -10087,12 +11340,24 @@ struct PendingResume {
     takes_follow: bool,
 }
 
+#[derive(Clone)]
+struct ListSink {
+    list_nt: u32,
+    item_ty: TokenStream2,
+    acc_var: Ident,
+    follow_var: Option<Ident>,
+    deep_var: Option<Ident>,
+    tail_f_upd: Option<TokenStream2>,
+    in_list_loop: bool,
+}
+
 struct ExtraCont {
     id: u32,
     saved_slots: Vec<(Ident, TokenStream2)>,
     saved_follows: Vec<Ident>,
     pending_resumes: Vec<PendingResume>,
     next_slot: u16,
+    list_sink: Option<ListSink>,
 }
 
 struct CyclicState {
@@ -10105,5 +11370,5 @@ struct CyclicState {
 enum BatchMode {
     Acyclic,
     DirectVal,
-    Cyclic { scc: u32 },
+    Cyclic { scc: u32, in_resume: bool },
 }
