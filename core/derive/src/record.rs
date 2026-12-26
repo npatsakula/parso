@@ -49,13 +49,19 @@
 //!
 //! ```text
 //! krate::{Format, Key, Read, ReadAs, Write, WriteAs, Marker, Error, Reader, Record}, Key and Record parso-core's
-//! krate::Got, krate::__private::{kind, lang, Fields, WriteFields, CountFields, Rest, FromBytes, ToBytes, write_raw}
-//! Reader: Clone
+//! krate::Got, krate::__private::{kind, lang, find_tag, Fields, WriteFields, CountFields, Rest, FromBytes, ToBytes, write_raw}
+//! Reader: Clone, parso_format::RecordReader (its pos, begin_record, more, key and skip_value said once for find_tag)
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,
 //!          begin_array_of, end_array_of, begin_variant -> (Key, bool), end_variant,
 //!          value_kind -> u16, enter_untagged, exit_untagged, retry(&mark, error)}
 //! krate::grammar::put::{map, array}(out, len), krate::grammar::put::str(out, text)
 //! ```
+//!
+//! An enum with a `tag` finds it by `find_tag`, the one walk over the
+//! record ahead — the internally and the adjacently tagged and the
+//! by-`index` forms alike, each saying how the tag's value is read and
+//! what becomes of every other key — and the record is walked again
+//! from its start for the variant's fields.
 
 use crate::emit;
 use crate::fields::{self, Dialect, Pending};
@@ -114,15 +120,22 @@ impl Format {
     }
 }
 
+/// What a format's derive does of a container before the record's own
+/// emission: `Some` is the whole expansion — MessagePack's `ext` — and
+/// `None` the record's. Asked once the model has read the type, so a
+/// refusal of an attribute is the model's; one that refuses the shape
+/// is its own, a `syn::Error`.
+pub type Before = fn(&Container, &Format) -> syn::Result<Option<TokenStream2>>;
+
 /// `#[derive(Read…)]` of `format` whole, the error beside a stand-in
-/// where it refuses the type.
-pub fn derive_read(input: TokenStream2, format: &Format) -> TokenStream2 {
-    crate::with_stand_in(input, |input| expand_read(input, format), |input| read_stand_in(input, format))
+/// where it refuses the type; [`Before`] asked first.
+pub fn derive_read(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
+    crate::with_stand_in(input, |input| expand_read(input, format, before), |input| read_stand_in(input, format))
 }
 
 /// `#[derive(Write…)]` of `format` whole, as [`derive_read`].
-pub fn derive_write(input: TokenStream2, format: &Format) -> TokenStream2 {
-    crate::with_stand_in(input, |input| expand_write(input, format), |input| write_stand_in(input, format))
+pub fn derive_write(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
+    crate::with_stand_in(input, |input| expand_write(input, format, before), |input| write_stand_in(input, format))
 }
 
 fn parse(input: TokenStream2, format: &Format, dir: Direction) -> syn::Result<Container> {
@@ -712,7 +725,6 @@ impl Gen<'_> {
     /// map, then the map read again from its start for the content, read
     /// as the variant holds it; a unit variant has none.
     fn read_adjacent(&self, vars: &[Var], tag: &str, content: &str) -> TokenStream2 {
-        let wanted = format!("a map with the tag `{tag}`");
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
         let (tag_pat, content_pat) = (self.text_keys(tag, self.c.tag_aliases()), self.text_keys(content, self.c.content_aliases()));
@@ -724,6 +736,13 @@ impl Gen<'_> {
             __names.push(::std::string::String::from(#content));
         };
         let unknown_key = self.unknown(None, key_names, &[]);
+        // What becomes of such a key in the walk for the tag
+        // ([`Self::find_tag`]): its value passed over, the content's
+        // with it, or the refusal.
+        let other = match self.c.deny_unknown {
+            true => quote! { match __key { #content_pat => cur.skip_value(), __key => { #unknown_key } } },
+            false => quote! { match __key { #content_pat => cur.skip_value(), __key => cur.skip_value() } },
+        };
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
                 let vname = &v.name;
@@ -767,31 +786,11 @@ impl Gen<'_> {
                 }
             }
         };
+        let find = self.find_tag(tag, &tag_value, &other);
         quote! {{
             let __mark = ::core::clone::Clone::clone(&*cur);
             let __at = cur.pos();
-            let mut __tag: ::core::option::Option<(::std::borrow::Cow<#life, str>, usize)> = ::core::option::Option::None;
-            match cur.begin_record()? {
-                (#krate::Record::Map, mut __items) => {
-                    while cur.more(&mut __items)? {
-                        let __key_at = cur.pos();
-                        match cur.key()? {
-                            #tag_pat => {
-                                if __tag.is_some() {
-                                    return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
-                                }
-                                let __value_at = cur.pos();
-                                __tag = ::core::option::Option::Some((#tag_value, __value_at));
-                            }
-                            #content_pat => cur.skip_value()?,
-                            __key => { #unknown_key }
-                        }
-                    }
-                }
-                (#krate::Record::Array, _) => {
-                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array"));
-                }
-            }
+            let __tag: ::core::option::Option<(::std::borrow::Cow<#life, str>, usize)> = #find;
             let (__name, __tag_at) = match __tag {
                 ::core::option::Option::Some(__found) => __found,
                 ::core::option::Option::None => #missing,
@@ -856,6 +855,20 @@ impl Gen<'_> {
         }
     }
 
+    /// The record ahead walked for its tag by `find_tag`, the tag's key
+    /// and its `aliases` the keys it is read by: what it gives — the
+    /// value and where it stood, or nothing — or the error of a second
+    /// tag or of an array. `value` reads the tag's value where it stands,
+    /// an expression of the value, `cur` and `__value_at` in scope, its
+    /// errors returned through the closure; `other` is what becomes of
+    /// every other key, an expression of `Result<(), Error>`, `cur`,
+    /// `__key` and `__key_at` in scope.
+    fn find_tag(&self, tag: &str, value: &TokenStream2, other: &TokenStream2) -> TokenStream2 {
+        let krate = self.krate();
+        let keys = std::iter::once(tag).chain(self.c.tag_aliases().iter().map(String::as_str)).map(|k| Literal::byte_string(k.as_bytes()));
+        quote! { #krate::__private::find_tag(cur, &[#(#keys),*], #tag, |cur, __value_at| ::core::result::Result::Ok(#value), |cur, __key, __key_at| #other)? }
+    }
+
     fn read_external(&self, vars: &[Var]) -> TokenStream2 {
         let krate = self.krate();
         let name = &self.c.ident;
@@ -896,10 +909,8 @@ impl Gen<'_> {
     }
 
     fn read_internal(&self, vars: &[Var], tag: &str) -> TokenStream2 {
-        let wanted = format!("a map with the tag `{tag}`");
         let (krate, life) = (self.krate(), &self.life);
         let name = &self.c.ident;
-        let tag_pat = self.text_keys(tag, self.c.tag_aliases());
         // A map without the tag is the `default` variant, where one is.
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
@@ -941,31 +952,12 @@ impl Gen<'_> {
         if self.f.spec.int_keys && vars.iter().any(|v| v.index.is_some()) {
             return self.read_internal_by_index(vars, tag);
         }
+        // A `Cow`: text in chunks, as CBOR may write a tag, is read too.
+        let find = self.find_tag(tag, &quote! { cur.value::<::std::borrow::Cow<#life, str>>()? }, &quote! { cur.skip_value() });
         quote! {{
             let __mark = ::core::clone::Clone::clone(&*cur);
             let __at = cur.pos();
-            // A `Cow`: text in chunks, as CBOR may write a tag, is read too.
-            let mut __tag: ::core::option::Option<(::std::borrow::Cow<#life, str>, usize)> = ::core::option::Option::None;
-            match cur.begin_record()? {
-                (#krate::Record::Map, mut __items) => {
-                    while cur.more(&mut __items)? {
-                        let __key_at = cur.pos();
-                        match cur.key()? {
-                            #tag_pat => {
-                                if __tag.is_some() {
-                                    return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
-                                }
-                                let __value_at = cur.pos();
-                                __tag = ::core::option::Option::Some((cur.value::<::std::borrow::Cow<#life, str>>()?, __value_at));
-                            }
-                            _ => cur.skip_value()?,
-                        }
-                    }
-                }
-                (#krate::Record::Array, _) => {
-                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array"));
-                }
-            }
+            let __tag: ::core::option::Option<(::std::borrow::Cow<#life, str>, usize)> = #find;
             let (__name, __tag_at) = match __tag {
                 ::core::option::Option::Some(__found) => __found,
                 ::core::option::Option::None => #missing,
@@ -982,14 +974,12 @@ impl Gen<'_> {
     /// the tag's value read as a key is, text or an integer, and the
     /// variant chosen as it is read.
     fn read_internal_by_index(&self, vars: &[Var], tag: &str) -> TokenStream2 {
-        let wanted = format!("a map with the tag `{tag}`");
         let krate = self.krate();
         let missing = match vars.iter().position(|v| v.default) {
             Some(k) => quote! { #k },
             None => quote! { return ::core::result::Result::Err(#krate::Error::missing(__at, #tag)) },
         };
         let name = &self.c.ident;
-        let tag_pat = self.text_keys(tag, self.c.tag_aliases());
         let which = vars.iter().enumerate().filter(|(_, v)| !v.other).map(|(k, v)| {
             let pats = self.var_pats(v);
             quote! { #(#pats)|* => #k, }
@@ -1013,35 +1003,13 @@ impl Gen<'_> {
             };
             quote! { #k => #value, }
         });
+        let find = self.find_tag(tag, &quote! { match cur.key()? { #(#which)* #unknown } }, &quote! { cur.skip_value() });
         quote! {{
             let __mark = ::core::clone::Clone::clone(&*cur);
             let __at = cur.pos();
-            let mut __which: ::core::option::Option<usize> = ::core::option::Option::None;
-            match cur.begin_record()? {
-                (#krate::Record::Map, mut __items) => {
-                    while cur.more(&mut __items)? {
-                        let __key_at = cur.pos();
-                        match cur.key()? {
-                            #tag_pat => {
-                                if __which.is_some() {
-                                    return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
-                                }
-                                let __value_at = cur.pos();
-                                __which = ::core::option::Option::Some(match cur.key()? {
-                                    #(#which)*
-                                    #unknown
-                                });
-                            }
-                            _ => cur.skip_value()?,
-                        }
-                    }
-                }
-                (#krate::Record::Array, _) => {
-                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, "an array"));
-                }
-            }
+            let __which: ::core::option::Option<(usize, usize)> = #find;
             let __which = match __which {
-                ::core::option::Option::Some(__found) => __found,
+                ::core::option::Option::Some((__found, _)) => __found,
                 ::core::option::Option::None => #missing,
             };
             *cur = __mark;
@@ -1721,17 +1689,20 @@ fn head(major: u8, n: u64) -> Vec<u8> {
 }
 
 /// The `Read` derive of `format` for `input`, or the error it is refused with.
-pub fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
-    parse(input, format, Direction::Read).map_or_else(|e| e.to_compile_error(), |c| read_of(&c, format))
+pub fn expand_read(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
+    parse(input, format, Direction::Read)
+        .map_or_else(|e| e.to_compile_error(), |c| before(&c, format).map_or_else(|e| e.to_compile_error(), |made| made.unwrap_or_else(|| read_of(&c, format))))
 }
 
 /// The `Write` derive of `format` for `input`.
-pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
-    parse(input, format, Direction::Write).map_or_else(|e| e.to_compile_error(), |c| write_of(&c, format))
+pub fn expand_write(input: TokenStream2, format: &Format, before: Before) -> TokenStream2 {
+    parse(input, format, Direction::Write)
+        .map_or_else(|e| e.to_compile_error(), |c| before(&c, format).map_or_else(|e| e.to_compile_error(), |made| made.unwrap_or_else(|| write_of(&c, format))))
 }
 
-/// The `Read` derive of a container already read off its type, for a
-/// derive that looks at it first, as MessagePack's for `ext`.
+/// The `Read` derive of a container already read off its type: what
+/// [`expand_read`] emits where [`Before`] gives `None`, for a derive
+/// that has read the type its own way to call with it.
 pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
     // The type's own `crate = path` where it says one, the format's
     // crate otherwise: `Container::krate`, the one resolver.
@@ -1780,6 +1751,20 @@ mod tests {
 
     fn msgpack() -> Format {
         Format { package: "parso-msgpack", module: "msgpack", krate: quote! { ::parso_msgpack }, name: "Msgpack", spec: &model::fixtures::MSGPACK }
+    }
+
+    /// No [`Before`]: the record's emission alone, what every format's
+    /// derive but MessagePack's `ext` is.
+    fn nothing(_: &Container, _: &Format) -> syn::Result<Option<TokenStream2>> {
+        Ok(None)
+    }
+
+    fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
+        super::expand_read(input, format, nothing)
+    }
+
+    fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
+        super::expand_write(input, format, nothing)
     }
 
     /// FNV-1a, 64 bits: a digest with no dependency, as the macros'
@@ -2212,6 +2197,33 @@ mod tests {
         let out = expand_write(src, &msgpack()).to_string();
         let said: String = out.split_whitespace().collect();
         assert!(said.contains("own:&[\"t\",\"a\"]"), "the write's own: {out}");
+    }
+
+    /// A tagged enum's tag is found by the one walk, `find_tag`: the
+    /// internally and the adjacently tagged and the by-`index` forms
+    /// each call it once with the tag's key and its `alias`es, and
+    /// differ only in what they hand it — how the value is read (a
+    /// `Cow` of text; a key, made the `index`'s variant) and what
+    /// becomes of every other key: skipped, the adjacently tagged one's
+    /// content key too, and refused under `deny_unknown` as its second
+    /// walk refuses it. An externally tagged enum has no walk.
+    #[test]
+    fn a_tag_is_found_by_the_one_walk() {
+        let said = |src: TokenStream2| expand_read(src, &msgpack()).to_string().split_whitespace().collect::<String>();
+        let walks = |said: &str| said.matches("__private::find_tag(cur,&[").count();
+        let internal = said(quote! { #[parso(tag = "type", tag_alias = "kind")] enum E { A { a: u8 }, D } });
+        assert_eq!(walks(&internal), 1, "{internal}");
+        assert!(internal.contains(r#"__private::find_tag(cur,&[b"type",b"kind"],"type",|cur,__value_at|::core::result::Result::Ok(cur.value::<::std::borrow::Cow<'i,str>>()?),|cur,__key,__key_at|cur.skip_value())?"#), "{internal}");
+        let adjacent = said(quote! { #[parso(tag = "t", content = "c")] enum E { A, N(u64) } });
+        assert_eq!(walks(&adjacent), 1, "{adjacent}");
+        assert!(adjacent.contains(r#"|cur,__key,__key_at|match__key{::parso_msgpack::Key::Text(b"c")=>cur.skip_value(),__key=>cur.skip_value()})"#), "{adjacent}");
+        let refused = said(quote! { #[parso(tag = "t", content = "c", deny_unknown)] enum E { A, N(u64) } });
+        assert!(refused.contains(r#"__key=>{iflet::parso_msgpack::Key::Other=__key{return"#), "the refusal is the second walk's, in the closure: {refused}");
+        let by_index = said(quote! { #[parso(tag = "t")] enum E { #[parso(index = 1)] A, #[parso(index = 2)] N(u8) } });
+        assert_eq!(walks(&by_index), 1, "{by_index}");
+        assert!(by_index.contains(r#"|cur,__value_at|::core::result::Result::Ok(matchcur.key()?{::parso_msgpack::Key::Text(b"A")|::parso_msgpack::Key::Int(1)=>0usize,"#), "{by_index}");
+        assert!(by_index.contains("Some((__found,_))=>__found,"), "the index taken of what the walk gives: {by_index}");
+        assert_eq!(walks(&said(quote! { enum E { A, N(u64) } })), 0);
     }
 
     /// An `other` that holds the name, where a variant's `index` is the

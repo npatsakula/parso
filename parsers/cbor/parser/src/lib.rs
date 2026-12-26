@@ -171,7 +171,7 @@ impl Format for Cbor {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_format::{lang, kind, nest, CountFields, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
+    pub use parso_format::{find_tag, lang, kind, nest, CountFields, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
 
     /// A kept pair's bytes, written back as they were.
     #[inline]

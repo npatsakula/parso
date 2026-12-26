@@ -297,6 +297,33 @@ impl<'i> Reader<'i> {
     }
 }
 
+/// The reader's words for `parso_format::find_tag`, which a tagged
+/// enum's read finds its tag by: each the inherent one above, `pos` the
+/// grammar's cursor's.
+impl<'i> parso_format::RecordReader<'i> for Reader<'i> {
+    type Items = Items;
+    #[inline]
+    fn pos(&self) -> usize {
+        self.cur.pos()
+    }
+    #[inline]
+    fn begin_record(&mut self) -> Result<(Record, Items), Error> {
+        self.begin_record()
+    }
+    #[inline]
+    fn more(&mut self, items: &mut Items) -> Result<bool, Error> {
+        self.more(items)
+    }
+    #[inline]
+    fn key(&mut self) -> Result<Key<'i>, Error> {
+        self.key()
+    }
+    #[inline]
+    fn skip_value(&mut self) -> Result<(), Error> {
+        self.skip_value()
+    }
+}
+
 /// What a projection lets a read see: for each container open, which of
 /// its elements, and for the next one entered, what it is to see of its.
 ///

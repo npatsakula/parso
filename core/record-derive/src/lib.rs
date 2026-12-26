@@ -7,7 +7,7 @@
 //! and its namespace; MessagePack's adds `ext = N` on a newtype of bytes,
 //! an extension of type `N` whose data they are.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Direction, Shape, Spec, Value};
+use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Shape, Spec, Value};
 use parso_derive::record::{self, Format};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -97,19 +97,25 @@ fn msgpack() -> Format {
     format("parso-msgpack", "msgpack", "Msgpack", &MSGPACK)
 }
 
+/// No [`Before`]: the record's own emission, every format's but
+/// MessagePack's `ext`.
+fn none(_: &Container, _: &Format) -> syn::Result<Option<TokenStream2>> {
+    Ok(None)
+}
+
 /// `#[derive(ReadCbor)]`: a struct from a map by its fields' names
 /// or an array by their places, an enum as `ciborium` writes one
 /// (the attributes: `docs/derive.md`, `parso::guide::derive`).
 #[proc_macro_derive(ReadCbor, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_cbor(input: TokenStream) -> TokenStream {
-    record::derive_read(input.into(), &format("parso-cbor", "cbor", "Cbor", &CBOR)).into()
+    record::derive_read(input.into(), &format("parso-cbor", "cbor", "Cbor", &CBOR), none).into()
 }
 
 /// `#[derive(WriteCbor)]`: a struct as a map of its fields by name,
 /// or under `#[parso(array)]` an array of them.
 #[proc_macro_derive(WriteCbor, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_cbor(input: TokenStream) -> TokenStream {
-    record::derive_write(input.into(), &format("parso-cbor", "cbor", "Cbor", &CBOR)).into()
+    record::derive_write(input.into(), &format("parso-cbor", "cbor", "Cbor", &CBOR), none).into()
 }
 
 /// `#[derive(ReadBson)]`: a struct from a document by its fields' names
@@ -117,14 +123,14 @@ pub fn derive_write_cbor(input: TokenStream) -> TokenStream {
 /// (the attributes: `docs/derive.md`, `parso::guide::derive`).
 #[proc_macro_derive(ReadBson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_bson(input: TokenStream) -> TokenStream {
-    record::derive_read(input.into(), &format("parso-bson", "bson", "Bson", &BSON)).into()
+    record::derive_read(input.into(), &format("parso-bson", "bson", "Bson", &BSON), none).into()
 }
 
 /// `#[derive(WriteBson)]`: a struct as a document of its fields by
 /// name, or under `#[parso(array)]` an array of them.
 #[proc_macro_derive(WriteBson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_bson(input: TokenStream) -> TokenStream {
-    record::derive_write(input.into(), &format("parso-bson", "bson", "Bson", &BSON)).into()
+    record::derive_write(input.into(), &format("parso-bson", "bson", "Bson", &BSON), none).into()
 }
 
 /// `#[derive(ReadToml)]`: a struct from a table by its fields' names, an
@@ -132,13 +138,13 @@ pub fn derive_write_bson(input: TokenStream) -> TokenStream {
 /// other a table of one key (the attributes: `docs/derive.md`, `parso::guide::derive`).
 #[proc_macro_derive(ReadToml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_toml(input: TokenStream) -> TokenStream {
-    record::derive_read(input.into(), &format("parso-toml", "toml", "Toml", &TOML)).into()
+    record::derive_read(input.into(), &format("parso-toml", "toml", "Toml", &TOML), none).into()
 }
 
 /// `#[derive(WriteToml)]`: a struct as a table of its fields by name.
 #[proc_macro_derive(WriteToml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_toml(input: TokenStream) -> TokenStream {
-    record::derive_write(input.into(), &format("parso-toml", "toml", "Toml", &TOML)).into()
+    record::derive_write(input.into(), &format("parso-toml", "toml", "Toml", &TOML), none).into()
 }
 
 /// `#[derive(ReadMsgpack)]`: a struct from a map by its fields' names
@@ -147,8 +153,7 @@ pub fn derive_write_toml(input: TokenStream) -> TokenStream {
 /// `#[msgpack(ext = N)]` from an extension of type `N`.
 #[proc_macro_derive(ReadMsgpack, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_msgpack(input: TokenStream) -> TokenStream {
-    let f = msgpack();
-    parso_derive::with_stand_in(input.into(), |input| expand_msgpack(input, true), |input| record::read_stand_in(input, &f)).into()
+    record::derive_read(input.into(), &msgpack(), |c, f| ext(c).map(|kind| kind.map(|kind| ext_read(c, &f.krate, kind)))).into()
 }
 
 /// `#[derive(WriteMsgpack)]`: a struct as a map of its fields by name,
@@ -156,28 +161,7 @@ pub fn derive_read_msgpack(input: TokenStream) -> TokenStream {
 /// `#[msgpack(ext = N)]` as an extension of type `N`.
 #[proc_macro_derive(WriteMsgpack, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_msgpack(input: TokenStream) -> TokenStream {
-    let f = msgpack();
-    parso_derive::with_stand_in(input.into(), |input| expand_msgpack(input, false), |input| record::write_stand_in(input, &f)).into()
-}
-
-/// MessagePack's derive: an extension's newtype where `ext` is said,
-/// the record derive's otherwise.
-fn expand_msgpack(input: TokenStream2, read: bool) -> TokenStream2 {
-    let f = msgpack();
-    let dir = match read {
-        true => Direction::Read,
-        false => Direction::Write,
-    };
-    let c = syn::parse2(input).and_then(|input| model::parse(&input, &MSGPACK, dir));
-    let made = c.and_then(|c| {
-        Ok(match ext(&c)? {
-            Some(kind) if read => ext_read(&c, &f.krate, kind),
-            Some(kind) => ext_write(&c, &f.krate, kind),
-            None if read => record::read_of(&c, &f),
-            None => record::write_of(&c, &f),
-        })
-    });
-    made.unwrap_or_else(|e| e.to_compile_error())
+    record::derive_write(input.into(), &msgpack(), |c, f| ext(c).map(|kind| kind.map(|kind| ext_write(c, &f.krate, kind)))).into()
 }
 
 /// The type of `ext = N`, where it is said: alone, of a struct of one

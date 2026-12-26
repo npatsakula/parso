@@ -322,6 +322,33 @@ impl<'i> Reader<'i> {
     }
 }
 
+/// The reader's words for `parso_format::find_tag`, which a tagged
+/// enum's read finds its tag by: each the inherent one above.
+impl<'i> parso_format::RecordReader<'i> for Reader<'i> {
+    type Items = Items;
+    #[inline]
+    fn pos(&self) -> usize {
+        // Through the `Deref`: `self.pos()` would be this one, again.
+        (**self).pos()
+    }
+    #[inline]
+    fn begin_record(&mut self) -> Result<(Record, Items), Error> {
+        self.begin_record()
+    }
+    #[inline]
+    fn more(&mut self, items: &mut Items) -> Result<bool, Error> {
+        self.more(items)
+    }
+    #[inline]
+    fn key(&mut self) -> Result<Key<'i>, Error> {
+        self.key()
+    }
+    #[inline]
+    fn skip_value(&mut self) -> Result<(), Error> {
+        self.skip_value()
+    }
+}
+
 /// A string token's body as text, an error at the byte that is not.
 #[inline]
 pub(crate) fn utf8(body: &[u8], token: Token) -> Result<&str, Error> {

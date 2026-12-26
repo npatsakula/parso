@@ -290,3 +290,29 @@ impl<'t> Reader<'t> {
         Ok(())
     }
 }
+
+/// The reader's words for `parso_format::find_tag`, which a tagged
+/// enum's read finds its tag by: each the inherent one above.
+impl<'t> parso_format::RecordReader<'t> for Reader<'t> {
+    type Items = Items;
+    #[inline]
+    fn pos(&self) -> usize {
+        self.pos()
+    }
+    #[inline]
+    fn begin_record(&mut self) -> Result<(Record, Items), Error> {
+        self.begin_record()
+    }
+    #[inline]
+    fn more(&mut self, items: &mut Items) -> Result<bool, Error> {
+        self.more(items)
+    }
+    #[inline]
+    fn key(&mut self) -> Result<Key<'t>, Error> {
+        self.key()
+    }
+    #[inline]
+    fn skip_value(&mut self) -> Result<(), Error> {
+        self.skip_value()
+    }
+}

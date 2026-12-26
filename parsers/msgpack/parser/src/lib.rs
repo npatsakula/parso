@@ -135,7 +135,7 @@ impl Format for Msgpack {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_format::{lang, kind, nest, CountFields, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
+    pub use parso_format::{find_tag, lang, kind, nest, CountFields, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
     use crate::{Error, Reader};
 
     /// The data of an extension of type `kind`, as a newtype under

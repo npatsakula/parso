@@ -78,25 +78,25 @@ names bson true 17699 bytes a8265c8dfb17e129
 names bson false 597 bytes c92df37254df2976
 names toml true 17699 bytes 84849dc5cb449557
 names toml false 597 bytes b3b7772a658e1b0e
-tag msgpack true 15883 bytes 79c4b0c4e7d9f5cb
+tag msgpack true 15308 bytes 1387621fd53e187e
 tag msgpack false 7485 bytes 4e8ec9e0e0cc03d2
-tag cbor true 15457 bytes 07cd697358e59271
+tag cbor true 14897 bytes d04b6659ea9677fe
 tag cbor false 7140 bytes 1dafec7c0f0d1056
-tag bson true 15457 bytes 2c3a1ae9ed5ce5dd
+tag bson true 14897 bytes 7ef0446a2239cb6c
 tag bson false 7140 bytes c179b7250e663bcc
-tag toml true 15457 bytes 3b8a6172418a4775
+tag toml true 14897 bytes fedd21d3fb40eeee
 tag toml false 7140 bytes 923452a9c7357dba
-adjacent msgpack true 4355 bytes 8576eb76d57dd3a8
+adjacent msgpack true 3832 bytes 6de1b0fad7fb1a22
 adjacent msgpack false 1504 bytes 6186fe66b0a78e65
-adjacent cbor true 4271 bytes 7d42f47e62e1179e
+adjacent cbor true 3760 bytes 96ef3332cf6984dc
 adjacent cbor false 1423 bytes d18cd5bbdf76a4ef
-adjacent bson true 4271 bytes 4c9147f1353c9d66
+adjacent bson true 3760 bytes 0fcd05e61dbc4580
 adjacent bson false 1423 bytes b8d09ef605605dc9
-adjacent toml true 4271 bytes b67eeaf82e52965a
+adjacent toml true 3760 bytes f38607b4b1796d20
 adjacent toml false 1423 bytes bdc8f7b62572940f
-adjacent index msgpack true 3401 bytes 09189512166e692b
+adjacent index msgpack true 2878 bytes a864f2dae0450f15
 adjacent index msgpack false 960 bytes d8b567c9fc81ed50
-adjacent index cbor true 3326 bytes 3c59710e64fcc15d
+adjacent index cbor true 2815 bytes a5b3a8dcaeba61f5
 adjacent index cbor false 897 bytes f77e4ae1fd26e9a8
 adjacent index bson true 147 bytes ee480cd4cc16c24a
 adjacent index bson false 147 bytes ee480cd4cc16c24a
@@ -126,9 +126,9 @@ index bson true 147 bytes ee480cd4cc16c24a
 index bson false 147 bytes ee480cd4cc16c24a
 index toml true 147 bytes 0d73649dfa318e60
 index toml false 147 bytes 0d73649dfa318e60
-tagged index msgpack true 9378 bytes b9099cf0ec02f3fc
+tagged index msgpack true 8867 bytes 34d4a9b52d8a3d5f
 tagged index msgpack false 3798 bytes c45962cf7f960d2a
-tagged index cbor true 9105 bytes 742ff0b427ef42c0
+tagged index cbor true 8606 bytes ff64316de5fdebc3
 tagged index cbor false 3603 bytes 66659c7e8dc17cb8
 tagged index bson true 147 bytes ee480cd4cc16c24a
 tagged index bson false 147 bytes ee480cd4cc16c24a

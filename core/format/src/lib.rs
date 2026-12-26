@@ -16,6 +16,11 @@
 //! same in every format is here: a `Box` reads and writes as what it
 //! holds, and a reference and a `Cow` write as what they point to.
 //!
+//! A format whose structs are records — MessagePack's, CBOR's, BSON's
+//! and TOML's — has its reader say [`RecordReader`] too: the primitives
+//! a tagged enum's read finds its tag by, which [`find_tag`] is the one
+//! walk over, for the four.
+//!
 //! A format's derive, `#[derive(ReadMsgpack, WriteMsgpack)]`, writes
 //! these impls; its crate's `read` and `write` are the way in. What a
 //! format asks beyond this, DER's look at a value before it is read or
@@ -85,6 +90,75 @@ impl<'i> Key<'i> {
             Key::Other => "a key that is neither text nor an integer".to_owned(),
         }
     }
+}
+
+/// What a record format's reader is to a tagged enum's read: the
+/// primitives its tag is found by, which the record formats' readers —
+/// MessagePack's, CBOR's, BSON's and TOML's — each have inherently and
+/// say here once, for [`find_tag`] to be one function over any of them
+/// instead of a scan the derive emits three times over. A reader of a
+/// format of one's own has them too, to be one.
+pub trait RecordReader<'i> {
+    /// What is left of a container being read: a count, or what stands
+    /// for one that says none. Read through by [`more`](Self::more).
+    type Items;
+    /// Where the next value stands in the input.
+    fn pos(&self) -> usize;
+    /// Takes the opening of a record — a map of its fields by name or
+    /// an array of them by place — and says which, and gives its items.
+    fn begin_record(&mut self) -> Result<(Record, Self::Items), parso_core::error::Error>;
+    /// Whether the container `items` are of has one more item, whose
+    /// place is then taken; `false` at its end, and from then on.
+    fn more(&mut self, items: &mut Self::Items) -> Result<bool, parso_core::error::Error>;
+    /// The map's next key, to be matched against names.
+    fn key(&mut self) -> Result<Key<'i>, parso_core::error::Error>;
+    /// Passes over one value.
+    fn skip_value(&mut self) -> Result<(), parso_core::error::Error>;
+}
+
+/// The tag of a tagged enum, found in the record ahead of `cur`: the
+/// record is walked to its end — every key that is not the tag's, a
+/// text in `keys`, handed to `other` with where it stands, which skips
+/// its value or refuses it — and where the tag stands its value is read
+/// by `value`, once, told where it stands; a second tag is an error at
+/// its key, `tag` naming it, and an array is refused, as no tag stands
+/// in one. What is found is that value and where it stood, or nothing
+/// where the record has no tag, for the caller to say what that is. The
+/// cursor is at the record's end either way.
+#[inline]
+pub fn find_tag<'i, R, T>(
+    cur: &mut R,
+    keys: &[&'i [u8]],
+    tag: &'static str,
+    value: impl FnOnce(&mut R, usize) -> Result<T, parso_core::error::Error>,
+    mut other: impl FnMut(&mut R, Key<'i>, usize) -> Result<(), parso_core::error::Error>,
+) -> Result<Option<(T, usize)>, parso_core::error::Error>
+where
+    R: RecordReader<'i>,
+{
+    let at = cur.pos();
+    let mut found = None;
+    let mut value = Some(value);
+    if let (Record::Map, mut items) = cur.begin_record()? {
+        while cur.more(&mut items)? {
+            let key_at = cur.pos();
+            let key = cur.key()?;
+            match key {
+                Key::Text(text) if keys.contains(&text) => {
+                    if found.is_some() {
+                        return Err(parso_core::error::Error::duplicate(key_at, "field", tag));
+                    }
+                    let value_at = cur.pos();
+                    let read = value.take().expect("the tag is read once");
+                    found = Some((read(cur, value_at)?, value_at));
+                }
+                key => other(cur, key, key_at)?,
+            }
+        }
+    } else {
+        return Err(parso_core::error::Error::mismatch(at, format!("a map with the tag `{tag}`"), "an array"));
+    }
+    Ok(found)
 }
 
 /// The fields of a derived struct read one key at a time, by a struct
@@ -1756,6 +1830,78 @@ mod tests {
         assert!(of::<()>("5").is_err());
         assert!(of::<(u8, u8)>("[3123").is_err());
         assert!(of::<Vec<u8>>("[3").is_err());
+    }
+
+    /// A map's keys in order, each with its value one place after it:
+    /// what [`find_tag`] walks as a format's reader does, `at` the places
+    /// taken, a key's and its value's.
+    #[derive(Clone)]
+    struct Walk {
+        keys: Vec<&'static [u8]>,
+        record: Record,
+        at: usize,
+    }
+
+    impl<'i> RecordReader<'i> for Walk {
+        type Items = usize;
+        fn pos(&self) -> usize {
+            self.at
+        }
+        fn begin_record(&mut self) -> Result<(Record, Self::Items), parso_core::error::Error> {
+            Ok((self.record, self.keys.len()))
+        }
+        fn more(&mut self, items: &mut Self::Items) -> Result<bool, parso_core::error::Error> {
+            let more = *items > 0;
+            *items -= usize::from(more);
+            Ok(more)
+        }
+        fn key(&mut self) -> Result<Key<'i>, parso_core::error::Error> {
+            let key = self.keys[self.at / 2];
+            self.at += 1;
+            Ok(Key::Text(key))
+        }
+        fn skip_value(&mut self) -> Result<(), parso_core::error::Error> {
+            self.at += 1;
+            Ok(())
+        }
+    }
+
+    /// The tag is found by its key or an alias, its value read once where
+    /// it stands and the map walked to its end after it — a second tag
+    /// refused at its key — and every other key's value skipped; a map
+    /// without it gives nothing, and an array is refused.
+    #[test]
+    fn a_tag_is_found_where_it_stands_and_read_once() {
+        let walk = |keys: &[&'static [u8]], record| Walk { keys: keys.to_vec(), record, at: 0 };
+        let tag = |cur: &mut Walk, keys: &[&[u8]]| {
+            find_tag(
+                cur,
+                keys,
+                "t",
+                |cur, at| {
+                    let pos = cur.pos();
+                    cur.at += 1;
+                    Ok((pos, at))
+                },
+                |cur, key, at| {
+                    assert_eq!((key, at), (Key::Text(cur.keys[at / 2]), at));
+                    cur.skip_value()
+                },
+            )
+        };
+        let mut w = walk(&[b"a", b"t", b"c"], Record::Map);
+        assert_eq!(tag(&mut w, &[b"t"]), Ok(Some(((3, 3), 3))));
+        assert_eq!(w.at, 6, "walked to the end past the tag");
+        let mut w = walk(&[b"kind"], Record::Map);
+        assert!(tag(&mut w, &[b"t", b"kind"]).unwrap().is_some(), "an alias is the tag");
+        let mut w = walk(&[b"a", b"b"], Record::Map);
+        assert_eq!(tag(&mut w, &[b"t"]), Ok(None));
+        assert_eq!(w.at, 4);
+        let mut w = walk(&[b"t", b"x", b"t"], Record::Map);
+        let err = tag(&mut w, &[b"t"]).unwrap_err();
+        assert!(matches!(err.kind(), parso_core::error::ErrorKind::Duplicate { what: "field", name, .. } if name == "t"));
+        assert_eq!(err.offset(), Some(4), "at the second tag's key");
+        assert!(tag(&mut walk(&[], Record::Array), &[b"t"]).is_err());
     }
 }
 
