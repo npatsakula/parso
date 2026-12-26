@@ -88,11 +88,20 @@
 //! types: a struct a message, deriving the two above, in a module a
 //! package.
 //!
-//! ```ignore
+//! ```
 //! mod api {
-//!     parso_protobuf::include_proto!("proto/api.proto", include = "third_party");
+//!     // The path is from the crate's root; `include = ["vendor"]` adds
+//!     // directories to look for imports in.
+//!     parso_protobuf::include_proto!("tests/proto/api.proto");
 //! }
-//! let order: api::shop::v1::Order = parso_protobuf::read(&bytes)?;
+//! use api::shop::v1::{order, Order};
+//!
+//! // `id = 1` ("o1") and `status = 7` (STATUS_OPEN).
+//! let bytes = [0x0A, 2, b'o', b'1', 0x38, 1];
+//! let order: Order = parso_protobuf::read(&bytes)?;
+//! assert_eq!((order.id, order.status), ("o1", order::Status::Open));
+//! assert_eq!(parso_protobuf::write(&order), bytes);
+//! # Ok::<(), parso_protobuf::Error>(())
 //! ```
 //!
 //! | `.proto` | Rust |
