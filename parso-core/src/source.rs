@@ -321,3 +321,35 @@ mod tests {
         );
     }
 }
+
+/// Token kinds one at a time with one of lookahead: what a recognizer
+/// emitted from a parse plan reads. Nothing but kinds, so skipping over a
+/// batch touches no spans.
+pub trait Kinds {
+    /// The next kind without consuming it; [`TK_END`] at the end of
+    /// input or at a byte the scanner stuck on.
+    fn peek_kind(&mut self) -> u8;
+    /// Consumes the kind just peeked.
+    fn advance(&mut self);
+}
+
+/// A batch's kinds from a position: the cheapest [`Kinds`].
+pub struct KindSlice<'a> {
+    pub kinds: &'a [u8],
+    pub at: usize,
+}
+
+impl Kinds for KindSlice<'_> {
+    #[inline(always)]
+    fn peek_kind(&mut self) -> u8 {
+        match self.kinds.get(self.at) {
+            Some(&k) => k,
+            None => TK_END,
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.at += 1;
+    }
+}

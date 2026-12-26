@@ -68,6 +68,41 @@ with `Name attrs`. Everything that reaches `tag` inherits that
 attributes are predictive already. Left-factoring the two rules is the
 whole distance.
 
+## What is emitted from it
+
+`skip <rule>;` in `grammar!` emits `skip_<rule>` and
+`skip_<rule>_expected` into the grammar's module
+(`parso-macros/src/descent.rs`): a recognizer for one derivation of the
+rule over anything that gives kinds (`parso::source::Kinds`), with a heap
+stack the caller keeps, so depth is bounded by memory and not by the
+thread's stack. It needs `tokens` with a strict bridge, and a rule the
+plan calls predictive; anything else is a compile error that prints the
+conflicts.
+
+A state reads one kind and runs as far as that kind decides. Which
+production each nonterminal on the way takes is settled at expansion, a
+production that completes without another read returns at expansion too,
+and a nonterminal in last position is a jump. So `item rest` lists loop
+with nothing pushed and only nesting still open at the next read grows
+the stack. A state may read two more kinds in place before it goes back
+to the dispatch loop; more than that multiplies code by the kinds that
+can start each choice.
+
+On a failure the stream is at the kind that didn't fit, the same position
+the tables give. The expected set is the failing state's own: where an
+empty production was taken on the way there, what that production could
+have started with is not listed, so the set can be smaller than
+`parse_reference`'s. `tests/descent.rs` holds verdict and position to
+`parse_kinds`, and the set only to being non-empty.
+
+JSON's `skip_value` is this recognizer for `value`. Measured cost in
+`BENCHMARKS.md`, "The skip from the grammar".
+
+Not emitted yet: the steps a typed reader would call (which production,
+take this terminal, is there another item), a whole-input `validate`, and
+a recognizer for a rule that isn't predictive, which would be the LR
+automaton entered at that rule.
+
 ## What it refuses
 
 - A conflicted nonterminal is never walked top-down, by anything. Where a

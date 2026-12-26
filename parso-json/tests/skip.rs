@@ -1,7 +1,8 @@
-//! `skip_value` walks a batch's kinds in chunks and then one at a time, and hands over
-//! to the token loop for anything that needs an answer. Its result, position and error
-//! must be the token loop's on every sequence, well formed or not, so each case here
-//! runs on the same tokens with the batch hidden.
+//! `skip_value` is the grammar's recognizer for `value`, emitted by `grammar!`. Over a
+//! batch it reads the kinds alone, otherwise it pulls. Its result, position and error must
+//! be the same both ways on every sequence, well formed or not, so each case here runs on
+//! the same tokens with the batch hidden. And it must be the grammar: what it passes over
+//! is a value by the LR tables, and a document that is a value is passed over whole.
 
 use parso_core::source::Tok;
 use parso_core::lex::Spanned;
@@ -56,8 +57,30 @@ fn trace<'i, S: JsonSource<'i>>(src: S) -> Vec<(Result<(), String>, usize, usize
     out
 }
 
+/// The skip against the LR tables on the same kinds.
+fn is_the_grammar(doc: &str) {
+    let kinds = parso_json::scan_structural(doc).unwrap().kinds;
+    let is_value = |k: &[u8]| parso_json::json_grammar::parse_kinds(k, &mut Vec::new()).is_ok();
+    let mut cur = JsonTyped::new(StructuralSource::new(doc).unwrap());
+    match cur.skip_value() {
+        Ok(()) => assert!(is_value(&kinds[..cur.pos()]), "skipped {} tokens of {doc:?}", cur.pos()),
+        // A value is never the proper prefix of another, so a refusal means the
+        // document isn't one either, nor is any prefix of it.
+        Err(e) => {
+            for n in 0..=kinds.len() {
+                assert!(!is_value(&kinds[..n]), "refused {doc:?} ({e}), and {n} tokens are a value");
+            }
+        }
+    }
+    if is_value(&kinds) {
+        let mut cur = JsonTyped::new(StructuralSource::new(doc).unwrap());
+        assert!(cur.skip_value().is_ok() && cur.pos() == kinds.len(), "{doc:?} is a value");
+    }
+}
+
 fn agree(doc: &str) {
     let Ok(batch) = StructuralSource::new(doc) else { return };
+    is_the_grammar(doc);
     let pull = trace(PullOnly(StructuralSource::new(doc).unwrap()));
     assert_eq!(trace(batch), pull, "structural on {doc:?}");
     if let Ok(lazy) = BatchSource::new(doc) {
@@ -76,8 +99,7 @@ fn malformed_sequences() {
     }
 }
 
-/// Every chunk boundary: a close first reaching the starting depth at each token of a
-/// chunk, from each depth a chunk can start at.
+/// Long lists at every depth, closed right, closed wrong, cut short and followed by more.
 #[test]
 fn closes_around_every_chunk_boundary() {
     for depth in 1..=20 {

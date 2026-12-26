@@ -1486,36 +1486,6 @@ pub(crate) const K_TRUE: usize = crate::jsontoken::K_True as usize;
 pub(crate) const K_FALSE: usize = crate::jsontoken::K_False as usize;
 pub(crate) const K_NULL: usize = crate::jsontoken::K_Null as usize;
 
-const SKIP_OTHER: u8 = 0;
-const SKIP_OPEN: u8 = 1;
-const SKIP_CLOSE: u8 = 2;
-const SKIP_VALUE: u8 = 3;
-const SKIP_SEPARATOR: u8 = 4;
-const SKIP_CHUNK: usize = 16;
-const SKIP_MAX_KIND: usize = {
-    let mut k = 255;
-    while SKIP_CLASS[k] == SKIP_OTHER {
-        k -= 1;
-    }
-    k
-};
-/// What `skip_value` does with each kind.
-const SKIP_CLASS: [u8; 256] = {
-    let mut t = [SKIP_OTHER; 256];
-    t[K_LBRACE] = SKIP_OPEN;
-    t[K_LBRACKET] = SKIP_OPEN;
-    t[K_RBRACE] = SKIP_CLOSE;
-    t[K_RBRACKET] = SKIP_CLOSE;
-    t[K_STRING] = SKIP_VALUE;
-    t[K_NUMBER] = SKIP_VALUE;
-    t[K_TRUE] = SKIP_VALUE;
-    t[K_FALSE] = SKIP_VALUE;
-    t[K_NULL] = SKIP_VALUE;
-    t[K_COMMA] = SKIP_SEPARATOR;
-    t[K_COLON] = SKIP_SEPARATOR;
-    t
-};
-
 /// The depth-error sentinel: err_at's path reconstruction runs at the
 /// ERROR index — the driver never mutates the source for errors (all
 /// error construction is `&self`; the index used for the path is the
@@ -1525,6 +1495,9 @@ pub struct JsonTyped<'i, S: JsonSource<'i>> {
     pending: Option<Tok>,
     depth: u32,
     max_depth: u32,
+    /// The skip recognizer's stack, kept so a skipped container costs no
+    /// allocation after the first.
+    skip_stack: Vec<u16>,
     /// The input-lifetime marker (borrowing reads flow through
     /// `borrow_range`/`text_at`, both returning `&'i str`).
     _marker: std::marker::PhantomData<&'i ()>,
@@ -1537,6 +1510,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
             pending: None,
             depth: 0,
             max_depth: 128,
+            skip_stack: Vec::new(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -2059,108 +2033,46 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.src.text(span)
     }
 
-    /// Skips one value (the driver-based readers' unknown-field walk).
+    /// Skips one value: the grammar's own recognizer for `value`, emitted
+    /// by `grammar!` from the parse plan, so a value nobody reads is held
+    /// to the same syntax as one somebody does. Over a batch it reads the
+    /// kinds alone.
     pub fn skip_value(&mut self) -> Result<(), Error> {
-        let mut depth = 0i64;
-        // Over a batch, walk the kinds alone. It stops short of anything that needs
-        // an answer, which the loop below then gives, so the two can't disagree.
-        if self.pending.is_none()
+        use crate::json_grammar::{skip_value, skip_value_expected};
+        let failed = if self.pending.is_none()
             && let Some((_, kinds)) = self.src.raw()
         {
-            let mut i = self.src.index();
-            let mut done = false;
-            'walk: while !done {
-                // Whole chunks, for as long as no close in one can reach the depth
-                // the value started at and every kind in it is a known one.
-                while depth > 0
-                    && let Some(c) = kinds.get(i..).and_then(|r| r.first_chunk::<SKIP_CHUNK>())
-                {
-                    let (mut opens, mut closes, mut known) = (0i64, 0i64, true);
-                    for &k in c {
-                        opens += (k as usize == K_LBRACE || k as usize == K_LBRACKET) as i64;
-                        closes += (k as usize == K_RBRACE || k as usize == K_RBRACKET) as i64;
-                        known &= (k as usize) <= SKIP_MAX_KIND;
-                    }
-                    if !known || closes >= depth {
-                        break;
-                    }
-                    depth += opens - closes;
-                    i += SKIP_CHUNK;
-                }
-                let rest = kinds.get(i..).unwrap_or(&[]);
-                if rest.is_empty() {
-                    break;
-                }
-                for &k in rest.iter().take(SKIP_CHUNK) {
-                    match SKIP_CLASS[k as usize] {
-                        SKIP_OPEN => depth += 1,
-                        SKIP_CLOSE => {
-                            if depth <= 1 {
-                                done = depth == 1;
-                                i += done as usize;
-                                break 'walk;
-                            }
-                            depth -= 1;
-                        }
-                        SKIP_VALUE => {
-                            if depth == 0 {
-                                done = true;
-                                i += 1;
-                                break 'walk;
-                            }
-                        }
-                        SKIP_SEPARATOR => {}
-                        _ => break 'walk,
-                    }
-                    i += 1;
-                    // Opening a value is where a chunk can start.
-                    if depth > 0 && SKIP_CLASS[k as usize] == SKIP_OPEN {
-                        break;
-                    }
-                }
-            }
-            self.src.set_index(i);
-            if done {
-                return Ok(());
+            let mut s = parso_core::source::KindSlice { kinds, at: self.src.index() };
+            let r = skip_value(&mut s, &mut self.skip_stack);
+            let at = s.at;
+            self.src.set_index(at);
+            r
+        } else {
+            let mut stack = std::mem::take(&mut self.skip_stack);
+            let r = skip_value(self, &mut stack);
+            self.skip_stack = stack;
+            r
+        };
+        match failed {
+            Ok(()) => Ok(()),
+            Err(state) => {
+                let t = self.pull_raw();
+                let what = format!("expected {}", crate::expected_list(skip_value_expected(state)));
+                Err(self.tok_err(t, &what))
             }
         }
-        loop {
-            let t = match self.pull_opt()? {
-                Some(t) => t,
-                None => {
-                    return Err(self.error_here(
-                        "expected a value, found end of input",
-                    ))
-                }
-            };
-            match t.kind {
-                K_LBRACE | K_LBRACKET => depth += 1,
-                K_RBRACE | K_RBRACKET => {
-                    depth -= 1;
-                    if depth <= 0 {
-                        if depth < 0 {
-                            return Err(self.error_here(
-                                "unexpected closing brace",
-                            ));
-                        }
-                        return Ok(());
-                    }
-                }
-                K_STRING | K_NUMBER | K_TRUE | K_FALSE | K_NULL => {
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                K_COLON | K_COMMA => {}
-                _ => {
-                    let found = self.src.text(t);
-                    return Err(self.error_here(format!(
-                        "expected a value, found `{}`",
-                        found.escape_debug()
-                    )));
-                }
-            }
-        }
+    }
+}
+
+impl<'i, S: JsonSource<'i>> parso_core::source::Kinds for JsonTyped<'i, S> {
+    #[inline(always)]
+    fn peek_kind(&mut self) -> u8 {
+        self.peek_raw().kind
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.pending = None;
     }
 }
 

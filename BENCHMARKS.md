@@ -1707,3 +1707,59 @@ damages of each, 1,600 in all, with no disagreement. 15 seeded mutants in the st
 restart, the DOCTYPE skip, text runs, the blank skip and the batch fallback are all caught.
 One survived at first, a second DOCTYPE when streaming, and the trap corpus grew until it
 didn't. All one M4 Max.
+
+## The skip from the grammar (2026-11-12, M4 Max, parso-plan-lab)
+
+`skip_value` is now `json_grammar::skip_value`, the recognizer `grammar!` emits for
+`skip value;`. The one it replaces counted brackets 16 kinds at a time and looked at
+nothing between them, which is why it was fast and why 159 of 1,800 damaged documents
+skipped clean. This is what the grammar's verdict costs.
+
+MB/s against the last commit, two binaries alternating, 5 rounds of 15 passes, medians.
+`walk` reads the document into a struct with no fields, so it is the scan plus a skip of
+everything; `typed` reads the lab's struct for the document:
+
+| | scan | | walk | | typed | |
+|---|---:|---:|---:|---:|---:|---:|
+| `twitter` | 3,393 → 3,312 | −2.4% | 3,289 → 2,570 | −21.9% | 2,102 → 1,904 | −9.4% |
+| `twitterescaped` | 2,026 → 2,034 | +0.4% | 1,998 → 1,701 | −14.9% | 1,200 → 1,128 | −6.0% |
+| `citm_catalog` | 2,900 → 2,907 | +0.2% | 2,851 → 2,360 | −17.2% | 2,000 → 1,989 | −0.5% |
+| `canada` | 2,878 → 2,866 | −0.4% | 2,747 → 2,032 | −26.0% | 701 → 703 | +0.3% |
+| `numbers` | 2,364 → 2,369 | +0.2% | 2,296 → 1,936 | −15.7% | 813 → 809 | −0.5% |
+| `mesh` | 1,994 → 2,029 | +1.8% | 1,838 → 1,537 | −16.4% | 813 → 816 | +0.4% |
+| `mesh.pretty` | 2,561 → 2,649 | +3.4% | 2,446 → 2,219 | −9.3% | 1,312 → 1,350 | +2.9% |
+| `github_events` | 3,618 → 3,687 | +1.9% | 3,537 → 2,863 | −19.1% | 2,383 → 2,220 | −6.8% |
+| `random` | 2,417 → 2,360 | −2.4% | 2,308 → 1,674 | −27.5% | 814 → 803 | −1.4% |
+
+The scan didn't change and reads within ±3.4%, which is the noise to hold the other
+columns against; no floor was measured for `walk` or `typed` in this run. The old skip
+was nearly free, `walk` within 1–5% of `scan`, and the new one puts `walk` 9–28% under
+it on every file. A typed read pays in proportion to what its struct leaves out:
+`twitter`, `github_events` and `twitterescaped` lose 6–9%, and the six documents whose
+structs take most of the document don't move.
+
+How the recognizer got here, same method, each against the old skip:
+
+| emission | `walk`, worst file | `typed`, `twitter` |
+|---|---:|---:|
+| one state per read, returns on the stack | −37.5% | −8.4% |
+| returns resolved at expansion, tail positions jump | −29% | – |
+| up to two more kinds read in the state that read the first | −27.5% | −9.4% |
+
+The second and third steps moved `walk` and not `typed`, whose `twitter` rows are the
+same number inside the scan's noise: a typed read skips short values, where what costs
+is entering the recognizer and not the loop inside it.
+
+**Not tried:** a bulk walk for a value with no nesting change in a chunk, which is what
+the old skip was, would have to be shown equal to the recognizer in verdict and
+position before it could come back, and kinds alone can't tell `[1 2]` from `[1,2]`
+without reading every one of them. Instructions per token were not counted.
+
+**Receipts:** `jsonagree` reads 0 lenient and 0 disagreeing on all 9 documents and
+1,800 damages, where it counted 159 lenient before. `parso-json/tests/skip.rs` holds the
+batch and pull forms to each other and to `parse_kinds`. Nine seeded mutants in
+`parso-macros/src/descent.rs`: seven caught, and two that only move work between a
+state and the dispatch loop rightly pass. One survived at first, a terminal taken
+without checking it against a kind already read, which only matters after an empty
+production chosen by a kind that follows it somewhere else; `tests/descent.rs` has a
+grammar for that now. All one M4 Max.

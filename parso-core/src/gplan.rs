@@ -55,6 +55,14 @@ impl Conflict {
     }
 }
 
+/// One right-hand-side symbol, by index: a terminal's column or a
+/// nonterminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanSym {
+    Term(u32),
+    Nt(u32),
+}
+
 /// A grammar's lookahead facts and the decisions they allow.
 pub struct ParsePlan<Ex, Pn, Nt, Pr> {
     lowered: Lowered<Ex, Pn, Pr>,
@@ -238,6 +246,40 @@ where
         self.lowered.eof_col
     }
 
+    /// The terminal a column stands for.
+    pub fn term(&self, col: u32) -> ExpectedTerm<Ex, Pn> {
+        self.expected(col)
+    }
+
+    /// How many rules there are. Rule 0 is the augmented start and
+    /// belongs to no nonterminal.
+    pub fn rules(&self) -> usize {
+        self.lowered.rules.len()
+    }
+
+    /// The nonterminal a rule belongs to.
+    pub fn rule_lhs(&self, rule: u32) -> u32 {
+        self.lowered.rules[rule as usize].lhs
+    }
+
+    /// A rule's right-hand side.
+    pub fn rule_syms(&self, rule: u32) -> Vec<PlanSym> {
+        self.lowered.rules[rule as usize]
+            .syms
+            .iter()
+            .map(|s| match s {
+                LrSym::Term(t) => PlanSym::Term(*t),
+                LrSym::Nt(a) => PlanSym::Nt(*a),
+            })
+            .collect()
+    }
+
+    /// The lookaheads that select some production of `nt`, in column
+    /// order: what a reader may say it expected there.
+    pub fn starts(&self, nt: u32) -> Vec<u32> {
+        (0..self.cols as u32).filter(|&c| self.predicted(nt, c).is_some()).collect()
+    }
+
     fn col_of<Pl>(&self, tok: &Tok<Ex, Pl>, convert: &impl Fn(&Pl) -> Pn) -> Option<u32> {
         let term = match tok {
             Tok::Exact(e) => LrTerm::Exact(e.clone()),
@@ -374,7 +416,7 @@ where
     Nt: fmt::Debug,
     Pr: fmt::Debug,
 {
-    fn term(&self, col: u32) -> String {
+    fn show_term(&self, col: u32) -> String {
         match self.expected(col) {
             ExpectedTerm::Exact(e) => format!("{e:?}"),
             ExpectedTerm::Payload(p) => format!("{p:?}"),
@@ -406,8 +448,8 @@ where
             for col in 0..self.cols as u32 {
                 let Some(r) = self.predicted(a as u32, col) else { continue };
                 match by_rule.iter_mut().find(|(rule, _)| *rule == r) {
-                    Some((_, cols)) => cols.push(self.term(col)),
-                    None => by_rule.push((r, vec![self.term(col)])),
+                    Some((_, cols)) => cols.push(self.show_term(col)),
+                    None => by_rule.push((r, vec![self.show_term(col)])),
                 }
             }
             by_rule.sort_by_key(|(r, _)| *r);
@@ -423,14 +465,14 @@ where
                 Conflict::FirstFirst { nt, col, rules } => format!(
                     "{:?}: {} starts both {} and {}",
                     self.nts[*nt as usize],
-                    self.term(*col),
+                    self.show_term(*col),
                     self.rule(rules.0),
                     self.rule(rules.1)
                 ),
                 Conflict::FirstFollow { nt, col, rules } => format!(
                     "{:?}: {} starts or follows both {} and {}",
                     self.nts[*nt as usize],
-                    self.term(*col),
+                    self.show_term(*col),
                     self.rule(rules.0),
                     self.rule(rules.1)
                 ),

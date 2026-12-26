@@ -63,9 +63,10 @@ emits today, but the value expressions pull from the cursor
 arithmetic over arrays. Nested derived reads hand the cursor down
 sequentially — no `set_pos`/`pos` sync, simpler than today.
 
-`skip_value` (unknown fields) walks the cursor with depth counting —
-each skipped byte touched exactly once (same total bytes as the
-scanner's pass over them; no re-walk).
+`skip_value` (unknown fields) runs the grammar's recognizer for `value`
+over the cursor's kinds (it counted depth before, and let malformed
+values through) — each skipped byte touched exactly once (same total
+bytes as the scanner's pass over them; no re-walk).
 
 ## Rungs
 

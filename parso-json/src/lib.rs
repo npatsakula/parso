@@ -144,6 +144,9 @@ grammar! {
         terminal 't' = True;
         terminal 'f' = False;
         terminal 'n' = Null;
+        // A value nobody reads is still read by the grammar: the
+        // recognizer the typed readers skip with.
+        skip value;
 
         rule value {
             '{' members '}' = "object",
@@ -227,17 +230,21 @@ fn lr_error(
             format!("found `{}`", text.escape_debug())
         })
         .unwrap_or_else(|| "found end of input".to_string());
-    // The DSL's `label` declarations name the vocabulary.
-    let mut parts: Vec<String> = pe
-        .expected
-        .iter()
-        .map(json_grammar::describe_expected)
-        .collect();
+    let list = expected_list(&pe.expected);
+    Error::syntax(offset, format!("expected {list}, {found}"))
+}
+
+/// An expected set in words, through the grammar's `label`s: `a`, `a or
+/// b`, `a, b or c`, cut at six.
+pub(crate) fn expected_list(
+    expected: &[parso_core::lr::ExpectedTerm<char, &'static str>],
+) -> String {
+    let mut parts: Vec<String> = expected.iter().map(json_grammar::describe_expected).collect();
     if parts.len() > 6 {
         parts.truncate(6);
         parts.push("...".to_string());
     }
-    let list = parts.iter().enumerate().fold(String::new(), |acc, (i, p)| {
+    parts.iter().enumerate().fold(String::new(), |acc, (i, p)| {
         if i == 0 {
             p.clone()
         } else if i + 1 == parts.len() {
@@ -245,8 +252,7 @@ fn lr_error(
         } else {
             format!("{acc}, {p}")
         }
-    });
-    Error::syntax(offset, format!("expected {list}, {found}"))
+    })
 }
 
 /// A reusable JSON parser: all construction — the six lexer checks,

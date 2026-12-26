@@ -235,44 +235,66 @@ impl<'i> FusedCursor<'i> {
         self.core.text(span)
     }
 
-    /// Skips one value — depth counting over pulls; every skipped
-    /// byte touched exactly once (the scanner would have walked them
-    /// in its pass; no re-walk).
+    /// Skips one value with the grammar's recognizer for `value`, one
+    /// pull per token: every skipped byte is touched once, and what is
+    /// skipped is held to the grammar.
     pub fn skip_value(&mut self) -> Result<(), Error> {
-        let mut depth = 0i64;
-        loop {
-            let t = self.next_tok();
-            if t.is_end() {
-                if let Some(e) = self.core.drain_sticky() {
-                    return Err(Error::from_lex(e));
+        /// The cursor with the one token of lookahead the recognizer
+        /// asks for. A value ends on its own last token, so nothing is
+        /// left peeked when the skip succeeds.
+        struct Pulls<'c, 'i> {
+            cur: &'c mut FusedCursor<'i>,
+            next: Option<Tok>,
+        }
+        impl parso_core::source::Kinds for Pulls<'_, '_> {
+            #[inline(always)]
+            fn peek_kind(&mut self) -> u8 {
+                match self.next {
+                    Some(t) => t.kind,
+                    None => {
+                        let t = self.cur.next_tok();
+                        self.next = Some(t);
+                        t.kind
+                    }
                 }
-                return Err(Error::syntax(
-                    self.core.offset(),
-                    "expected a value, found end of input",
-                ));
             }
-            match t.kind {
-                2 | 4 => depth += 1, // '{' '['
-                3 | 5 => {
-                    // '}' ']'
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                    if depth < 0 {
-                        return Err(Error::syntax(
-                            t.start as usize,
-                            "unexpected closing brace",
-                        ));
-                    }
-                }
-                _ => {
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
+            #[inline(always)]
+            fn advance(&mut self) {
+                self.next = None;
             }
         }
+        let mut pulls = Pulls { cur: self, next: None };
+        let mut stack = Vec::new();
+        let Err(state) = crate::json_grammar::skip_value(&mut pulls, &mut stack) else {
+            debug_assert!(pulls.next.is_none(), "a value ends on its own token");
+            return Ok(());
+        };
+        let t = match pulls.next {
+            Some(t) => t,
+            None => self.next_tok(),
+        };
+        if t.is_end() {
+            if let Some(e) = self.core.drain_sticky() {
+                return Err(Error::from_lex(e));
+            }
+            return Err(Error::syntax(
+                self.core.offset(),
+                "expected a value, found end of input",
+            ));
+        }
+        let found = self.core.text(Spanned {
+            kind: t.kind as usize,
+            start: t.start as usize,
+            len: t.len as usize,
+        });
+        Err(Error::syntax(
+            t.start as usize,
+            format!(
+                "expected {}, found `{}`",
+                crate::expected_list(crate::json_grammar::skip_value_expected(state)),
+                found.escape_debug()
+            ),
+        ))
     }
 }
 

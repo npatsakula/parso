@@ -38,6 +38,7 @@ use parso_core::lex::Lexer;
 use parso_core::re::Re;
 
 mod arms;
+mod descent;
 mod lr_arms;
 
 use arms::{
@@ -2386,6 +2387,8 @@ struct GrammarInput {
     /// declarations keep today's linkage (payload markers only);
     /// any declaration opts the whole grammar into closure checks.
     terminals: Vec<(char, Ident)>,
+    /// `skip rule;` — rules that get a recognizer of their own.
+    skips: Vec<Ident>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
 }
 
@@ -2519,6 +2522,7 @@ impl Parse for GrammarInput {
             labels: Vec::new(),
             token_labels: Vec::new(),
             terminals: Vec::new(),
+            skips: Vec::new(),
             rules: Vec::new(),
         };
         while !content.is_empty() {
@@ -2572,12 +2576,16 @@ impl Parse for GrammarInput {
                     content.parse::<Token![;]>()?;
                     out.terminals.push((c.value(), id));
                 }
+                "skip" => {
+                    out.skips.push(content.parse()?);
+                    content.parse::<Token![;]>()?;
+                }
                 other => {
                     return Err(syn::Error::new(
                         kw.span(),
                         format!(
                             "expected `tokens`, `start`, `label`, \
-                             `terminal` or `rule`, got `{other}`"
+                             `terminal`, `skip` or `rule`, got `{other}`"
                         ),
                     ));
                 }
@@ -3270,6 +3278,54 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     } else {
         None
     };
+    // ---- the predictive tier: a recognizer for each rule the grammar
+    // asks one for, emitted from the parse plan. A rule one token doesn't
+    // decide is refused here with the plan's own conflicts.
+    let mut descent_tier = TokenStream2::new();
+    if !parsed.skips.is_empty() {
+        let Some(path) = parsed.tokens_path.as_ref().filter(|_| strict_bridge) else {
+            return syn::Error::new(
+                parsed.skips[0].span(),
+                "`skip` reads the lexer's kinds, so it needs `tokens` and a \
+                 `terminal` declaration for every exact terminal",
+            )
+            .to_compile_error();
+        };
+        let plan = grammar.parse_plan(&start_nt);
+        let exact_ids = &parsed.terminals;
+        let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
+            let id = match t {
+                parso_core::lr::ExpectedTerm::Exact(c) => exact_ids
+                    .iter()
+                    .find(|(x, _)| x == c)
+                    .expect("strict: every exact terminal is declared")
+                    .1
+                    .to_string(),
+                parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
+                parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
+            };
+            let k = format_ident!("K_{}", id);
+            quote! { #path::#k }
+        };
+        descent_tier.extend(descent::kind_consts(&plan, &kind_of));
+        let mut seen = std::collections::BTreeSet::new();
+        for rule in &parsed.skips {
+            let name = rule.to_string();
+            let Some(nt) = plan.nonterminals().iter().position(|n| *n == name.as_str()) else {
+                return syn::Error::new(rule.span(), format!("`skip {name}`: no such rule"))
+                    .to_compile_error();
+            };
+            if !seen.insert(name.clone()) {
+                return syn::Error::new(rule.span(), format!("`skip {name}` is declared twice"))
+                    .to_compile_error();
+            }
+            if !plan.predictive(nt as u32) {
+                return syn::Error::new(rule.span(), descent::why_not(&plan, nt as u32))
+                    .to_compile_error();
+            }
+            descent_tier.extend(descent::skip_fn(&plan, nt as u32, rule, &runtime));
+        }
+    }
     quote! {
         pub mod #module {
             /// The grammar's node vocabulary — also its nonterminal
@@ -3352,6 +3408,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             #(#bridge_markers)*
 
             #direct_tier
+            #descent_tier
         }
     }
 }
@@ -3689,6 +3746,59 @@ mod rejection_tests {
             }
         });
         assert!(out.contains("compile_error"), "{out}");
+    }
+
+    /// `skip` is refused where one token doesn't decide the rule, and the
+    /// refusal carries the plan's own reason.
+    #[test]
+    fn skip_is_refused_with_the_conflict() {
+        let out = expand(quote! {
+            g {
+                tokens toks;
+                start e;
+                terminal '+' = Plus;
+                skip e;
+                rule e { e '+' Id = "add", Id = "id", }
+            }
+        });
+        assert!(out.contains("compile_error"), "{out}");
+        assert!(out.contains("not decided by one token"), "{out}");
+        assert!(out.contains("begins with itself"), "{out}");
+    }
+
+    /// It reads lexer kinds, so it needs the bridge; and it names a rule,
+    /// once.
+    #[test]
+    fn skip_needs_the_bridge_and_a_rule() {
+        let out = expand(quote! { g { start e; skip e; rule e { Id = "id", } } });
+        assert!(out.contains("needs `tokens`"), "{out}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; skip f; rule e { Id '+' = "id", } }
+        });
+        assert!(out.contains("no such rule"), "{out}");
+        let out = expand(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; skip e; skip e; rule e { Id '+' = "id", } }
+        });
+        assert!(out.contains("declared twice"), "{out}");
+    }
+
+    /// A rule below a conflict is still skippable: predictive is per rule.
+    #[test]
+    fn skip_is_emitted_below_a_conflict() {
+        let out = expand(quote! {
+            g {
+                tokens toks;
+                start e;
+                terminal '+' = Plus;
+                terminal '(' = Open;
+                terminal ')' = Close;
+                skip atom;
+                rule e { e '+' atom = "add", atom = "one", }
+                rule atom { Id = "id", '(' Id ')' = "paren", }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains("fn skip_atom"), "{out}");
     }
 
     /// Past LR(1): the proof accepts what the tables cannot.

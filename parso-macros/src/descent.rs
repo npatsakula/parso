@@ -1,0 +1,346 @@
+//! The predictive tier: what `parso_core::gplan` decides, emitted as
+//! code over dense token kinds. A nonterminal the plan calls predictive
+//! becomes a recognizer that knows which production it is in from one
+//! kind, with a heap stack for what it has to come back to. Nothing is
+//! chosen here; the plan chose.
+
+use std::collections::BTreeMap;
+
+use parso_core::gplan::{ParsePlan, PlanSym};
+use parso_core::lr::ExpectedTerm;
+use proc_macro2::TokenStream as TokenStream2;
+use quote::{format_ident, quote};
+
+pub(super) type MacroPlan<'g> = ParsePlan<char, &'g str, &'g str, &'g str>;
+
+fn kind_const(col: u32) -> proc_macro2::Ident {
+    format_ident!("__PARSO_DESCENT_KIND_{}", col)
+}
+
+/// The lexer kind of every terminal, named once for every recognizer.
+/// Through the parent's scope and only here, as the direct LR tier does:
+/// a glob import inside a recognizer could shadow its own names.
+pub(super) fn kind_consts(
+    plan: &MacroPlan<'_>,
+    kind_of: &dyn Fn(&ExpectedTerm<char, &str>) -> TokenStream2,
+) -> TokenStream2 {
+    let consts = (0..plan.eof_col()).map(|c| {
+        let (name, k) = (kind_const(c), kind_of(&plan.term(c)));
+        quote! {
+            #[allow(dead_code)]
+            const #name: u8 = {
+                #[allow(unused_imports)]
+                use super::*;
+                #k
+            };
+        }
+    });
+    quote! { #(#consts)* }
+}
+
+/// Why `nt` can't be walked top-down, for the compile error.
+pub(super) fn why_not(plan: &MacroPlan<'_>, nt: u32) -> String {
+    let dump = plan.dump();
+    let conflicts: Vec<&str> = dump
+        .lines()
+        .skip_while(|l| l.trim() != "conflicts")
+        .skip(1)
+        .map(str::trim)
+        .collect();
+    format!(
+        "`{}` is not decided by one token of lookahead, so it has no top-down \
+         recognizer: {}",
+        plan.nonterminals()[nt as usize],
+        conflicts.join("; ")
+    )
+}
+
+/// `skip_<name>` for a predictive nonterminal: one derivation of it
+/// recognized and passed over, and the table of what it expected where.
+///
+/// States are the nonterminals' entries and the positions inside
+/// productions something has to return to or check a terminal at. Each
+/// state reads one kind and then runs as far as that kind decides: a
+/// nonterminal in last position is a jump, a production that completes
+/// without another read returns at expansion time, and so a list written
+/// as `item rest` loops in place with nothing pushed, and only nesting
+/// that is still open at the next read grows the stack.
+pub(super) fn skip_fn(
+    plan: &MacroPlan<'_>,
+    entry: u32,
+    name: &proc_macro2::Ident,
+    runtime: &TokenStream2,
+) -> TokenStream2 {
+    assert!(plan.predictive(entry), "the caller checks");
+
+    // The nonterminals this one reaches, itself first.
+    let mut nts = vec![entry];
+    let mut rules_of: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for r in 1..plan.rules() as u32 {
+        rules_of.entry(plan.rule_lhs(r)).or_default().push(r);
+    }
+    let mut i = 0;
+    while i < nts.len() {
+        for &r in rules_of.get(&nts[i]).map_or(&[][..], |v| v) {
+            for sym in plan.rule_syms(r) {
+                if let PlanSym::Nt(b) = sym {
+                    if !nts.contains(&b) {
+                        nts.push(b);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // State numbers: entries, then every position past a production's
+    // first symbol.
+    let mut entry_state: BTreeMap<u32, u16> = BTreeMap::new();
+    let mut pos_state: BTreeMap<(u32, usize), u16> = BTreeMap::new();
+    let mut next = 0u16;
+    for &a in &nts {
+        entry_state.insert(a, next);
+        next += 1;
+    }
+    for &a in &nts {
+        for &r in rules_of.get(&a).map_or(&[][..], |v| v) {
+            for d in 1..plan.rule_syms(r).len() {
+                pos_state.insert((r, d), next);
+                next = next.checked_add(1).expect("fewer than 65,536 positions");
+            }
+        }
+    }
+
+    let expected_row = |cols: &[u32]| -> TokenStream2 {
+        let terms = cols.iter().map(|&c| match plan.term(c) {
+            ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
+            ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
+            ExpectedTerm::Eof => quote! { #runtime::lr::ExpectedTerm::Eof },
+        });
+        quote! { &[#(#terms),*], }
+    };
+    let cx = Cx { plan, runtime, entry_state: &entry_state, pos_state: &pos_state };
+    let run = |r: u32, d: usize, known: Option<u32>| cx.run(r, d, known, Vec::new(), INLINE_READS);
+
+    let mut arms = Vec::new();
+    let mut expected: BTreeMap<u16, TokenStream2> = BTreeMap::new();
+    for &a in &nts {
+        let s = entry_state[&a];
+        let choices = plan.starts(a).into_iter().map(|col| {
+            let rule = plan.predicted(a, col).expect("a start selects a production");
+            let (pat, body) = (cx.pattern(col), run(rule, 0, Some(col)));
+            quote! { #pat => { #body } }
+        });
+        let otherwise = cx.fail(s);
+        arms.push(quote! {
+            #s => match s.peek_kind() {
+                #(#choices)*
+                _ => { #otherwise }
+            },
+        });
+        expected.insert(s, expected_row(&plan.starts(a)));
+    }
+    for (&(r, d), &s) in &pos_state {
+        match plan.rule_syms(r)[d] {
+            PlanSym::Term(col) => {
+                let (pat, then, otherwise) = (cx.pattern(col), run(r, d + 1, None), cx.fail(s));
+                arms.push(quote! {
+                    #s => if s.peek_kind() == #pat {
+                        s.advance();
+                        #then
+                    } else {
+                        #otherwise
+                    },
+                });
+                expected.insert(s, expected_row(&[col]));
+            }
+            PlanSym::Nt(b) => {
+                let then = run(r, d, None);
+                arms.push(quote! { #s => { #then } });
+                expected.insert(s, expected_row(&plan.starts(b)));
+            }
+        }
+    }
+
+    let skip = format_ident!("skip_{}", name);
+    let skip_expected = format_ident!("skip_{}_expected", name);
+    let rows = expected.values();
+    let first = entry_state[&entry];
+    let doc = format!(
+        "Recognizes one `{name}` and passes over it, reading kinds alone: \
+         the grammar's own verdict on what it skips. `stack` is scratch \
+         space the caller keeps between calls; it is left as it was found. \
+         On a failure the stream is at the kind that didn't fit and the \
+         error is the state, which [`{skip_expected}`] turns into what was \
+         expected there."
+    );
+    quote! {
+        #[doc = #doc]
+        pub fn #skip<S: #runtime::source::Kinds>(
+            s: &mut S,
+            stack: &mut ::std::vec::Vec<u16>,
+        ) -> ::core::result::Result<(), u16> {
+            let base = stack.len();
+            let mut state: u16 = #first;
+            loop {
+                match state {
+                    #(#arms)*
+                    _ => ::core::unreachable!("states are closed under the plan"),
+                }
+            }
+        }
+
+        /// What the recognizer expected in the state it failed in. Where an
+        /// empty production was taken on the way to that state, what the
+        /// production could have started with is not in the list: the
+        /// position is exact, the list is the state's own.
+        #[cold]
+        pub fn #skip_expected(
+            state: u16,
+        ) -> &'static [#runtime::lr::ExpectedTerm<char, &'static str>] {
+            const ROWS: &[&[#runtime::lr::ExpectedTerm<char, &'static str>]] = &[#(#rows)*];
+            ROWS[state as usize]
+        }
+    }
+}
+
+/// How many kinds a state may read past its own before it hands back to
+/// the dispatch loop. Each read that picks a production multiplies the
+/// code by the number of kinds that can start there, so this stays small;
+/// two takes a `key : value` pair or a `, item` step in one state.
+const INLINE_READS: u8 = 2;
+
+struct Cx<'a, 'g> {
+    plan: &'a MacroPlan<'g>,
+    runtime: &'a TokenStream2,
+    entry_state: &'a BTreeMap<u32, u16>,
+    pos_state: &'a BTreeMap<(u32, usize), u16>,
+}
+
+impl Cx<'_, '_> {
+    fn pattern(&self, col: u32) -> TokenStream2 {
+        if col == self.plan.eof_col() {
+            let runtime = self.runtime;
+            quote! { #runtime::source::TK_END }
+        } else {
+            let k = kind_const(col);
+            quote! { #k }
+        }
+    }
+
+    fn fail(&self, state: u16) -> TokenStream2 {
+        quote! {
+            stack.truncate(base);
+            return ::core::result::Result::Err(#state);
+        }
+    }
+
+    /// Hands back to the dispatch loop at `state`, with what the walk
+    /// still has to come back to pushed, outermost first.
+    fn yield_at(&self, pending: &[(u32, usize)], state: u16) -> TokenStream2 {
+        let states = pending.iter().map(|p| self.pos_state[p]);
+        quote! { #(stack.push(#states);)* state = #state; }
+    }
+
+    /// The walk from position `d` of rule `r`, run at expansion for as
+    /// long as it can be. `known` is the lookahead when there is one:
+    /// every nonterminal met while it lasts is decided now, and the
+    /// terminal that consumes it is the only read. `pending` is what the
+    /// walk has to come back to, kept here and not on the stack, so a
+    /// production that completes inside this run returns nowhere at run
+    /// time. When the lookahead is spent the run reads another kind in
+    /// place while `reads` lasts, and after that yields.
+    fn run(
+        &self,
+        mut r: u32,
+        mut d: usize,
+        mut known: Option<u32>,
+        mut pending: Vec<(u32, usize)>,
+        reads: u8,
+    ) -> TokenStream2 {
+        let plan = self.plan;
+        let mut code = TokenStream2::new();
+        loop {
+            let syms = plan.rule_syms(r);
+            match syms.get(d).copied() {
+                None => match pending.pop() {
+                    Some(back) => (r, d) = back,
+                    None => {
+                        code.extend(quote! {
+                            if stack.len() == base {
+                                return ::core::result::Result::Ok(());
+                            }
+                            state = stack.pop().expect("above the base");
+                        });
+                        return code;
+                    }
+                },
+                Some(PlanSym::Term(col)) => match known {
+                    Some(k) if k == col => {
+                        code.extend(quote! { s.advance(); });
+                        known = None;
+                        d += 1;
+                    }
+                    // An empty production was taken because this kind may
+                    // follow it somewhere, and here it doesn't.
+                    Some(_) => {
+                        code.extend(self.fail(self.pos_state[&(r, d)]));
+                        return code;
+                    }
+                    None if reads > 0 => {
+                        let pat = self.pattern(col);
+                        let then = self.run(r, d + 1, None, pending, reads - 1);
+                        let otherwise = self.fail(self.pos_state[&(r, d)]);
+                        code.extend(quote! {
+                            if s.peek_kind() == #pat {
+                                s.advance();
+                                #then
+                            } else {
+                                #otherwise
+                            }
+                        });
+                        return code;
+                    }
+                    None => {
+                        code.extend(self.yield_at(&pending, self.pos_state[&(r, d)]));
+                        return code;
+                    }
+                },
+                Some(PlanSym::Nt(b)) => {
+                    if d + 1 < syms.len() {
+                        pending.push((r, d + 1));
+                    }
+                    match known {
+                        Some(k) => match plan.predicted(b, k) {
+                            Some(next) => (r, d) = (next, 0),
+                            None => {
+                                code.extend(self.fail(self.entry_state[&b]));
+                                return code;
+                            }
+                        },
+                        None if reads > 0 => {
+                            let choices = plan.starts(b).into_iter().map(|col| {
+                                let rule = plan.predicted(b, col).expect("a start selects a production");
+                                let pat = self.pattern(col);
+                                let body = self.run(rule, 0, Some(col), pending.clone(), reads - 1);
+                                quote! { #pat => { #body } }
+                            });
+                            let otherwise = self.fail(self.entry_state[&b]);
+                            code.extend(quote! {
+                                match s.peek_kind() {
+                                    #(#choices)*
+                                    _ => { #otherwise }
+                                }
+                            });
+                            return code;
+                        }
+                        None => {
+                            code.extend(self.yield_at(&pending, self.entry_state[&b]));
+                            return code;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

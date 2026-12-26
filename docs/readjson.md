@@ -59,10 +59,12 @@ escapes (the token stream already decoded them — `Cow` borrows when
 clean, same as xml's tier-2).
 
 `skip_value` is the json-specific novelty worth calling out: unknown
-object fields are skipped *at the token level* (a small iterative
-walker over the span stream — depth-counted, not recursive), where
+object fields are skipped *at the token level*, by kinds alone, where
 serde's `IgnoredAny` pays the full visitor dance to accomplish the
-same thing.
+same thing. It was a depth counter once and accepted anything with
+balanced brackets; it is now `json_grammar::skip_value`, the recognizer
+`grammar!` emits for `skip value;` (docs/parser-plan.md), iterative and
+with the grammar's verdict.
 
 ## The derive
 

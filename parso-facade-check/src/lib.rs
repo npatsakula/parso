@@ -21,6 +21,24 @@ parso::grammar! {
     }
 }
 
+// A `skip` rule emits a recognizer over `parso::source::Kinds`.
+parso::grammar! {
+    list {
+        tokens vocab;
+        start items;
+        terminal '+' = Plus;
+        skip items;
+
+        rule items {
+            Id more = "first",
+        }
+        rule more {
+            = "end",
+            '+' Id more = "next",
+        }
+    }
+}
+
 parso::lexer! {
     pub Nested {
         ws = [' '];
@@ -46,4 +64,16 @@ fn the_facade_alone_lexes_and_parses() {
     let tokens = vocab::lexer().lex("a + b".chars()).expect("lexes");
     assert_eq!(tokens.len(), 3);
     assert!(sum::grammar().compile(&sum::START).unwrap().uses_lr());
+}
+
+#[test]
+fn a_skip_recognizer_resolves_through_the_facade() {
+    use parso::source::KindSlice;
+    let (good, bad) = ([vocab::K_Id, vocab::K_Plus, vocab::K_Id], [vocab::K_Id, vocab::K_Plus, vocab::K_Plus]);
+    let mut s = KindSlice { kinds: &good, at: 0 };
+    assert_eq!(list::skip_items(&mut s, &mut Vec::new()), Ok(()));
+    assert_eq!(s.at, 3);
+    let mut s = KindSlice { kinds: &bad, at: 0 };
+    let state = list::skip_items(&mut s, &mut Vec::new()).expect_err("`+ +` is no list");
+    assert_eq!((s.at, list::skip_items_expected(state).len()), (2, 1));
 }

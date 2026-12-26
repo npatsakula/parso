@@ -16,10 +16,10 @@ use parso_plan_lab::same_debug;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
-/// `skip_value` counts brackets and looks at nothing between them, so a reader accepts
-/// malformed input wherever it skips. Those cases are counted and not failed until the
-/// skip comes from the grammar; then this goes to `false` and they fail like the rest.
-const LENIENT_SKIP_IS_KNOWN: bool = true;
+/// Whether a reader that accepts malformed input where it skips is tolerated. It was while
+/// `skip_value` counted brackets and looked at nothing between them; the skip is the
+/// grammar's recognizer now, so such a case fails like any other disagreement.
+const LENIENT_SKIP_IS_KNOWN: bool = false;
 
 #[derive(Default)]
 struct Tally {
