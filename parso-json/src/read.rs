@@ -34,6 +34,16 @@ pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_core::form
     Ok(v)
 }
 
+/// The value of `T` a reader stands before, and the end of the input
+/// after it: the read of a dialect whose reader is made otherwise.
+pub(crate) fn read_whole<'i, T: Read<'i, Json>>(mut cur: Reader<'i>) -> Result<T, Error> {
+    let v = cur.value::<T>()?;
+    if let Some(t) = cur.next_token()? {
+        return Err(Error::syntax(t.start, "the end of the input", "more after the value"));
+    }
+    Ok(v)
+}
+
 /// The number at `t` does not fit `target`.
 #[cold]
 #[inline(never)]

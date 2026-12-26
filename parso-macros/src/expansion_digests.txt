@@ -14,6 +14,7 @@ parso-facade-check/tests/errors.rs 0 parser! 99781 bytes 66733f48e30d929f
 parso-http/src/grammar.rs 0 parser! 140272 bytes 4e32ba11d487a31a
 parso-json/src/grammar.rs 0 lexer! 83795 bytes aaebe04cb954b769
 parso-json/src/grammar.rs 1 grammar! 162841 bytes d3f3a6d5833dff03
+parso-json/src/jsonc.rs 0 lexer! 108365 bytes 7508cee65cc2eed0
 parso-msgpack/src/grammar.rs 0 parser! 693081 bytes 3986ef5a7cfefeed
 parso-plan-lab/src/bin/skiptier.rs 0 lexer! 83581 bytes 1dad8b8f18a24ad0
 parso-plan-lab/src/bin/skiptier.rs 1 grammar! 92916 bytes b3cec3b92fa1afc4

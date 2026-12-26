@@ -168,6 +168,20 @@ impl<'i> Reader<'i> {
         })
     }
 
+    /// A reader over `input` read as JSONC ([`crate::jsonc`]): its
+    /// comments and trailing commas are gone from the tokens it gives,
+    /// which are then JSON's, and any reader of JSON reads them.
+    pub fn jsonc(input: &'i str) -> Result<Self, Error> {
+        let (spans, kinds) = crate::jsonc::scan(input)?;
+        Ok(Reader {
+            src: Batch::new(input, spans, kinds),
+            depth: 0,
+            max_depth: 128,
+            skip_stack: Vec::new(),
+            first_key: false,
+        })
+    }
+
     pub fn with_max_depth(mut self, max: u32) -> Self {
         self.max_depth = max;
         self

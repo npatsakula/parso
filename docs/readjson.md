@@ -349,3 +349,36 @@ place, or both (JSON, MessagePack and CBOR; `Spanned` in BSON too).
   whole buffer (`Error::shifted`), and the lines after a bad one read
   on. The reader's token buffers are the thread's, so a line costs no
   allocation after the first.
+
+## JSONC, and a value by its pointer (2026-11-18)
+
+`parso_json::jsonc::read` reads JSON with comments, `//` to the line's
+end and `/* … */`, and a comma after an object's last member or an
+array's last value, into the same types: a derived one, `Value`, a hand
+reader. It is a lexer of its own, `JsoncToken`, JSON's tokens at JSON's
+kinds and then `comment "//"; comment "/*" "*/";`, and JSON's grammar: the
+scan's comment tokens are taken out, and a comma between the end of a
+value and the `]` or `}` closing it, before a `Reader` is made of what is
+left, which is a JSON scan. Nothing on JSON's own path asks whether it is
+reading JSONC, and its expansions are as they were. `[,]`, `[1,,]`, `{,}`
+are refused as VS Code's `jsonc-parser` refuses them; an error is at its
+byte in the text with its comments. `Reader::jsonc` is the cursor, for
+`at_in` and hand readers.
+
+`parso_json::at::<T>(text, "/users/0/name")` is RFC 6901: the value the
+pointer names read as a `T`, or `None` where the document has nothing
+there (an index past the end, `-`, `01`, a key it lacks, a step into a
+scalar). Nothing is built on the way: a member before the one named is
+passed over by the grammar's recognizer (`skip_value`) and a key compared
+where it stands, its escapes read only when it has any. After the value
+the rest of each container and of the input is passed over the same way,
+so a document the grammar refuses anywhere is refused. A key twice in an
+object: the first is the one, `at` not reading on to see. `Pointer::parse`
+reads `~0`/`~1` and refuses a pointer that does not start with `/`.
+
+`Value` has `get`/`get_mut` (a key, the first of two), `get_index`,
+`pointer`/`pointer_mut`, `is_null`, `as_bool`, `as_str`, `as_i64` and
+`as_u64` (a number written as an integer: `3.0` is no `i64`), `as_f64`,
+`as_number` (the text as written), `as_array`, `as_object` and their
+`_mut`, and indexing by key and by position, `null` where there is
+nothing, so `v["a"]["b"][0]` asks no question until the end.

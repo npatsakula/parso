@@ -112,6 +112,8 @@ let v: Deep = parso::msgpack::read_with(&bytes, Limits { depth: 16, ..parso::msg
 // JSON from bytes (held to UTF-8), an io::Read, or many values in one buffer.
 let c: Config = parso::json::read_slice(&bytes)?;
 for line in parso::json::lines::<Event>(&ndjson) { /* one Result a line, bad lines skipped past */ }
+let port: Option<u16> = parso::json::at(&text, "/servers/0/port")?; // JSON Pointer, nothing else built
+let settings: Settings = parso::json::jsonc::read(&vscode_settings)?; // comments, trailing commas
 
 // Values off a socket: `read_prefix` says how many bytes a value still
 // needs (exact where a header says its length), `Buffered` waits for them

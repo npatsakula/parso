@@ -1,4 +1,4 @@
-parso-json 1020 lines 81547 bytes 7d92b706ca1dc0f5
+parso-json 2040 lines 178065 bytes b1081e19284893e9
 parso-xml 3396 lines 365127 bytes 64529e4f0834509a
 parso-toml 6128 lines 749992 bytes deca95fe29e8ca20
 parso-msgpack 69 lines 13806 bytes 42f610c72390071d

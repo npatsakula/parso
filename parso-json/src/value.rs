@@ -116,6 +116,143 @@ impl Value<'_> {
     }
 }
 
+/// What [`Value`]'s indexing gives where there is nothing.
+static NULL: Value<'static> = Value::Null;
+
+impl<'i> Value<'i> {
+    /// The value under `key` in an object, the first where the key is
+    /// there twice; `None` in an object without it and in what is no
+    /// object.
+    pub fn get(&self, key: &str) -> Option<&Value<'i>> {
+        self.as_object()?.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// [`Value::get`] to change the value.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value<'i>> {
+        match self {
+            Value::Obj(entries) => entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// The element at `index` of an array.
+    pub fn get_index(&self, index: usize) -> Option<&Value<'i>> {
+        self.as_array()?.get(index)
+    }
+
+    /// The value a JSON Pointer (RFC 6901) names: `"/a/0/b"`, `""` the
+    /// value itself. `None` where there is none, and for text that is
+    /// no pointer. [`crate::at`] reads one out of a document's text.
+    pub fn pointer(&self, pointer: &str) -> Option<&Value<'i>> {
+        let pointer = crate::Pointer::parse(pointer).ok()?;
+        pointer.tokens().try_fold(self, |v, token| match v {
+            Value::Obj(_) => v.get(token),
+            Value::Arr(items) => items.get(crate::pointer::index(token)?),
+            _ => None,
+        })
+    }
+
+    /// [`Value::pointer`] to change the value.
+    pub fn pointer_mut(&mut self, pointer: &str) -> Option<&mut Value<'i>> {
+        let pointer = crate::Pointer::parse(pointer).ok()?;
+        pointer.tokens().try_fold(self, |v, token| match v {
+            Value::Obj(_) => v.get_mut(token),
+            Value::Arr(items) => items.get_mut(crate::pointer::index(token)?),
+            _ => None,
+        })
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// The text of a string, its escapes read.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A number written as an integer that fits `i64`: `3` is, `3.0`
+    /// and `3e0` are not.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Num(t) => t.as_str().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// A number written as an integer that fits `u64`.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Num(t) => t.as_str().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// The number as it was written.
+    pub fn as_number(&self) -> Option<&NumText<'i>> {
+        match self {
+            Value::Num(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&Vec<Value<'i>>> {
+        match self {
+            Value::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value<'i>>> {
+        match self {
+            Value::Arr(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// An object's entries in their order, a key there twice twice.
+    pub fn as_object(&self) -> Option<&Vec<(Cow<'i, str>, Value<'i>)>> {
+        match self {
+            Value::Obj(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    pub fn as_object_mut(&mut self) -> Option<&mut Vec<(Cow<'i, str>, Value<'i>)>> {
+        match self {
+            Value::Obj(entries) => Some(entries),
+            _ => None,
+        }
+    }
+}
+
+/// `value["key"]`: [`Value::get`], and `null` where it has none, so that
+/// `doc["a"]["b"][0]` asks no question until the end.
+impl<'i> std::ops::Index<&str> for Value<'i> {
+    type Output = Value<'i>;
+    fn index(&self, key: &str) -> &Value<'i> {
+        self.get(key).unwrap_or(&NULL)
+    }
+}
+
+/// `value[0]`: [`Value::get_index`], and `null` where it has none.
+impl<'i> std::ops::Index<usize> for Value<'i> {
+    type Output = Value<'i>;
+    fn index(&self, index: usize) -> &Value<'i> {
+        self.get_index(index).unwrap_or(&NULL)
+    }
+}
+
 /// A step taken, or the error for the token it refused: `choose` on a
 /// token pulled and held, or `accept` of one.
 macro_rules! step {

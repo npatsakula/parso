@@ -33,6 +33,11 @@
 //! * [`write_into`] appends to a string kept for the next value,
 //!   [`write_to`] writes into an [`std::io::Write`], and
 //!   [`write_pretty`] lays the text out for a reader.
+//! * [`at`] reads the value a JSON Pointer names (`"/users/0/name"`)
+//!   and builds nothing else, and [`Value::pointer`] finds one in a
+//!   value; [`Value`] has `get`, `as_*` and indexing besides.
+//! * [`jsonc`] reads JSON with comments and trailing commas into the
+//!   same types.
 //! * [`Json`] reads and writes serde types.
 //! * [`Reader`] is the cursor a [`Read<'_, Json>`](crate::Read) written by hand reads from.
 //! * [`grammar`] is JSON's definition: the tokens and the rules, each a
@@ -45,6 +50,7 @@ pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
 pub use parso_core::format::{Format, Limits, Read, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
+pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};
 pub use reader::Reader;
 pub use value::{NumText, Value};
@@ -64,6 +70,8 @@ mod error;
 pub mod grammar;
 mod inline;
 mod input;
+pub mod jsonc;
+pub mod pointer;
 mod number;
 mod read;
 mod reader;

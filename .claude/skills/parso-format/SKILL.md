@@ -276,6 +276,13 @@ parso::lexer! {                       // parso_macros::lexer! in members
   `/>`→`?`), **paired with a `label`** so expected-sets render `</`
   not `\` — and give same-shape tokens distinct labels (both quote
   kinds labeled "a quoted value" renders "… or a quoted value").
+- A dialect that adds trivia or optional punctuation (JSONC's comments
+  and trailing commas) is a second `lexer!` with the base format's tokens
+  first, at the same kinds (asserted in a `const`), and a pass over its
+  scan that drops what the base grammar does not have, before a `Reader`
+  is made: the derive and every reader are shared and the base format's
+  hot path never asks (parso-json `jsonc.rs`). A line comment is
+  `comment "//";`, not one token — it would run into the next line.
 - DSL spelling: a quote inside a class is `[^'\'']` — `[^'"']`
   silently contains a `"` char literal. Char literals are single
   chars; ranges `'a'..='z'`. Prods are unique per (node, prod).
