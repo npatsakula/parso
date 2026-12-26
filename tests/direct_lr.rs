@@ -188,7 +188,7 @@ parso::grammar! {
 
 const KIND_COUNT: u8 = words::K_Bang + 2;
 
-/// A pseudo-random source from proptest's seed, so the walk stays cheap.
+/// A pseudo-random source, for the loops over many random grammars.
 struct Rng(u64);
 
 impl Rng {
@@ -200,12 +200,22 @@ impl Rng {
     }
 }
 
+/// Choices proptest drew, taken in turn, the first once they run out:
+/// a failing walk shrinks to the fewest and smallest.
+struct Draws<'a>(std::slice::Iter<'a, usize>);
+
+impl Draws<'_> {
+    fn below(&mut self, n: usize) -> usize {
+        self.0.next().map_or(0, |d| d % n)
+    }
+}
+
 macro_rules! differential {
     ($test:ident, $m:ident) => {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(512))]
             #[test]
-            fn $test(seed in 1u64.., len in 0usize..48, breaks in any::<bool>()) {
+            fn $test(draws in proptest::collection::vec(any::<usize>(), 0..64), len in 0usize..48, breaks in any::<bool>()) {
                 let kinds_of = |t: &ExpectedTerm<char, &'static str>| -> Option<u8> {
                     let term = match t {
                         ExpectedTerm::Eof => return None,
@@ -229,7 +239,7 @@ macro_rules! differential {
                 let lr = Lr::try_compile(&grammar, &$m::START)
                     .unwrap()
                     .without_units(|prod| prod.is_some_and(|p| p.to_string() == "$next"));
-                let mut rng = Rng(seed);
+                let mut rng = Draws(draws.iter());
                 let mut kinds: Vec<u8> = Vec::new();
                 loop {
                     let toks: Vec<_> =
