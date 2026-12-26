@@ -1,170 +1,27 @@
-//! parso — runtime-constructible, provably reversible lexers and CFG
-//! parsers, a Rust port of Askar Safin's Haskell `Lex.hs`.
+//! parso builds lexers and LR(1) parsers from a grammar, at compile time
+//! with a macro or while a program runs from text. Each grammar is checked
+//! as it is built: tokens that could be read two ways, or a grammar that is
+//! ambiguous, are refused with an input that shows the problem. On that
+//! engine sit readers and writers of data formats, derived for your types.
 //!
-//! # A parser from a grammar
+//! Where to start:
 //!
-//! With the `macros` feature, [`parser!`] takes tokens and rules and
-//! gives a module with the tree's types and `parse`:
+//! * `guide::language` (feature `macros`): the language of `lexer!`,
+//!   `grammar!` and `parser!`, every example compiled and run;
+//! * `guide::derive` (the formats' features): every `#[parso(…)]`
+//!   attribute of the derives;
+//! * `guide::readers` (feature `macros`): a typed reader written by hand
+//!   on what a grammar emits;
+//! * [`dsl`]: lexers and parsers built while a program runs, from text;
+//! * [`format`](mod@format): `Read` and `Write`, the traits every format's reader and
+//!   writer implements, and [`Error`], the one error every reader returns;
+//! * [`record`]: lines of text read into types by a pattern
+//!   (`derive(Scan)`).
 //!
-//! ```
-//! # #[cfg(feature = "macros")] {
-//! parso::parser! {
-//!     list {
-//!         ws  = [' '];
-//!         Num = ['0'..='9']+;
-//!         label Num = "a number";
-//!         start list;
-//!         rule list {
-//!             "[" items:sep(item, ",") "]"
-//!         }
-//!         rule item {
-//!             Num  = "num",
-//!             list = "nested",
-//!         }
-//!     }
-//! }
-//!
-//! use list::ItemKind;
-//! let text = "[1, [2, 3]]";
-//! // `list`, of one production with no label, is a struct of what its
-//! // production names; `item` is a struct of where it stood and its
-//! // `kind`, an enum of its productions.
-//! let tree = list::parse(text).unwrap();
-//! assert_eq!(tree.items[0].kind, ItemKind::Num("1"));
-//! assert!(matches!(tree.items[1].kind, ItemKind::Nested(_)));
-//! assert_eq!(&text[tree.items[1].span().range()], "[2, 3]");
-//!
-//! let error = list::parse("[1, ]").unwrap_err();
-//! // What could stand there is a rule, `item`; the `list` that is the
-//! // whole input goes unsaid.
-//! assert_eq!(error.to_string(), "syntax error at byte 4: expected `item`, found `]`");
-//! # }
-//! ```
-//!
-//! `examples/calc.rs` is the same for a calculator, with the tree
-//! evaluated. `parser!` is [`lexer!`] and [`grammar!`] written as one;
-//! the two apart are for a lexer with modes, a grammar read by a typed
-//! walk and not into a tree, or tokens that several grammars share.
-//!
-//! # A reader written by hand
-//!
-//! A tree is not always what is wanted. For a rule the grammar has
-//! `choose` and `skip` for, the module's `Reader` is a cursor that asks
-//! the grammar what the next token begins, and passes over what nobody
-//! reads by the grammar's own recognizer:
-//!
-//! ```
-//! # #[cfg(feature = "macros")] {
-//! parso::parser! {
-//!     nums {
-//!         ws  = [' '];
-//!         Num = ['0'..='9']+;
-//!         start item;
-//!         choose item;
-//!         skip item;
-//!         rule item {
-//!             Num           = "num",
-//!             "[" item* "]" = "list",
-//!         }
-//!     }
-//! }
-//! use nums::grammar::Prod;
-//! use parso::Error;
-//!
-//! /// The numbers of an item, added up.
-//! fn sum(cur: &mut nums::Reader) -> Result<u64, Error> {
-//!     let at = cur.pos();
-//!     match cur.next_item("a number or a list")? {
-//!         (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number of 64 bits", "one too long")),
-//!         (Prod::list, _) => {
-//!             let mut total = 0;
-//!             while cur.peek_item().is_some() {
-//!                 total += sum(cur)?;
-//!             }
-//!             cur.expect(nums::token::K_RBracket, "a number, a list or ']'")?;
-//!             Ok(total)
-//!         }
-//!         _ => unreachable!("`item` has two productions"),
-//!     }
-//! }
-//!
-//! let mut cur = nums::Reader::new("[1 [2 3] 4]");
-//! assert_eq!(sum(&mut cur), Ok(10));
-//! let mut cur = nums::Reader::new("[1 [2");
-//! assert_eq!(
-//!     sum(&mut cur).unwrap_err().to_string(),
-//!     "expected a number, a list or ']', found end of input at byte 5"
-//! );
-//! # }
-//! ```
-//!
-//! The typed readers of [`msgpack`], [`cbor`] and [`bson`] are written on the same cursor;
-//! [`read`] is what it stands on.
-//!
-//! # The parts
-//!
-//! The engine lives in [`parso_core`]; this crate is the facade. The
-//! grammar's compiler (regular expressions, grammars and their checks)
-//! and the scanners' kernels are what the macros' expansions name, by
-//! the hidden `__private`, and are no API here:
-//!
-//! * [`dsl`] — lexers and grammars built at run time, from text;
-//! * [`format`] — `Read<'i, F>` and `Write<F>`, the traits every
-//!   format's typed reader and writer is, and [`record`], the record
-//!   tier the derives stand on;
-//! * [`lex`], [`modes`], [`counted`], [`lr`], [`syntax`], [`read`],
-//!   [`source`], [`tape`] — the types a generated lexer, parser or
-//!   reader has in its signatures and errors: tokens, spans, a parse
-//!   error and what it expected, the cursor a reader takes;
-//! * [`ir`], [`ir_walk`] — the IR of a lexer and of a grammar, what
-//!   every back end runs (and `jit`, feature `jit`, the Cranelift one);
-//! * [`stream`] — values read one after another from a source that
-//!   gives its bytes in pieces;
-//! * [`json`] (feature `json`) — serde JSON on the whole stack, the
-//!   `parso-json` member re-exported;
-//! * [`msgpack`] (feature `msgpack`) — MessagePack, the `parso-msgpack`
-//!   member re-exported;
-//! * [`cbor`] (feature `cbor`) — CBOR, the `parso-cbor` member
-//!   re-exported;
-//! * [`toml`] (feature `toml`) — TOML, the `parso-toml` member
-//!   re-exported;
-//! * [`nix`] (feature `nix`) — the Nix expression language, the
-//!   `parso-nix` member re-exported;
-//! * [`bson`] (feature `bson`) — BSON, the `parso-bson` member
-//!   re-exported;
-//! * [`der`] (feature `der`) — ASN.1 DER, the `parso-der` member
-//!   re-exported;
-//! * [`protobuf`] (feature `protobuf`) — the protobuf wire format, the
-//!   `parso-protobuf` member re-exported;
-//! * [`xml`] (feature `xml`) — XML, the `parso-xml` member re-exported;
-//! * [`http`] (feature `http`) — HTTP/1 heads, strict or by profile, the
-//!   length of the body after one and a chunked body read, the
-//!   `parso-http` member re-exported;
-//! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
-//!   at compile time;
-//! * [`grammar!`] (feature `macros`) — cfg rules over `lexer!` token
-//!   names, validated at compile time, with labels for parse errors.
-//! * [`parser!`] (feature `macros`) — the two as one, rules naming
-//!   punctuation and keywords by their text.
-
-//!
-//! `grammar!` accepts only what it can prove unambiguous. This one has
-//! two trees for `a + a + a`, so it does not compile:
-//!
-//! ```compile_fail
-//! parso::lexer! { Words { ws = [' ']; Id = ['a'..='z']+; } }
-//! parso::grammar! {
-//!     sum {
-//!         tokens words;
-//!         start e;
-//!         rule e {
-//!             e '+' e = "add",
-//!             Id      = "id",
-//!         }
-//!     }
-//! }
-//! # fn main() {}
-//! ```
+//! Each data format is its own crate, re-exported here under its feature:
+//! `json`, `xml`, `toml`, `msgpack`, `cbor`, `bson`, `der`, `protobuf`,
+//! `http`, `nix`; `jit` adds a Cranelift back end for [`dsl`]. The other
+//! modules are the types generated code uses in its signatures and errors.
 
 #![forbid(unsafe_code)]
 
@@ -231,15 +88,110 @@ pub use parso_xml as xml;
 #[cfg(feature = "jit")]
 pub use parso_jit_cranelift as jit;
 
+/// A lexer from token definitions, checked at compile time.
+///
+/// `lexer! { Name { … } }` emits the module `name` with the enum `Name`, a
+/// variant a token, and `lex`, every token of an input as kinds and byte
+/// spans. The tokens, modes and checks are in [`guide::language`].
+///
+/// ```
+/// parso::lexer! {
+///     Words {
+///         ws    = [' '];
+///         Ident = ['a'..='z']+;
+///         Int   = ['0'..='9']+;
+///     }
+/// }
+///
+/// let tokens = words::lex("abc 42").unwrap();
+/// assert_eq!(tokens.spans, [(0, 3), (4, 6)]);
+/// assert_eq!(words::kind_of(tokens.kinds[1] as usize), words::Words::Int);
+/// ```
 #[cfg(feature = "macros")]
-pub use parso_macros::{grammar, lexer, parser};
+#[doc(inline)]
+pub use parso_macros::lexer;
 
-/// Guides to the macros' language and to the derives, each example in
-/// them compiled and run as a test of this crate.
+/// An LR(1) parser over the tokens of a [`lexer!`], checked at compile
+/// time: a grammar that is ambiguous or not LR(1) is a compile error.
+///
+/// `tokens words;` names the lexer's module, and `terminal ',' = Comma;`
+/// gives a punctuation token the character a rule writes it as. With
+/// `ast;` the grammar has a typed tree; without, `parse_kinds` writes the
+/// reductions to a tape. See [`guide::language`].
+///
+/// ```
+/// parso::lexer! {
+///     Words {
+///         ws    = [' '];
+///         Id    = ['a'..='z']+;
+///         Comma = ",";
+///     }
+/// }
+///
+/// parso::grammar! {
+///     names {
+///         tokens words;
+///         start list;
+///         terminal ',' = Comma;
+///         ast;
+///         rule list { items:sep1(Id, ',') }
+///     }
+/// }
+///
+/// fn main() {
+///     let text = "a, bc";
+///     let tokens = words::lex(text).unwrap();
+///     let tree = names::ast::parse_tokens(text, &tokens.spans, &tokens.kinds).unwrap();
+///     assert_eq!(tree.items, ["a", "bc"]);
+/// }
+/// ```
+#[cfg(feature = "macros")]
+#[doc(inline)]
+pub use parso_macros::grammar;
+
+/// A lexer and a parser written as one, with a typed tree: rules write
+/// punctuation and keywords as their text.
+///
+/// `parser! { name { … } }` emits the module `name` with a type for each
+/// rule, `parse`, `parse_recovering`, `lossless`, a `Reader` for readers
+/// written by hand, the description's text as `DSL` and `handle()`, the
+/// same parser as a run-time [`dsl::handle::Handle`]. See
+/// [`guide::language`].
+///
+/// ```
+/// parso::parser! {
+///     calc {
+///         ws  = [' '];
+///         Num = ['0'..='9']+;
+///         start expr;
+///         rule expr {
+///             left { expr "+" expr = "add" }
+///             Num          = "num",
+///             "(" expr ")" = "paren",
+///         }
+///     }
+/// }
+///
+/// use calc::ExprKind;
+/// let tree = calc::parse("1 + (2 + 3)").unwrap();
+/// assert!(matches!(tree.kind, ExprKind::Add(..)));
+/// assert_eq!(
+///     calc::parse("1 +").unwrap_err().to_string(),
+///     "expected `expr`, found end of input inside `expr` at byte 3",
+/// );
+/// ```
+#[cfg(feature = "macros")]
+#[doc(inline)]
+pub use parso_macros::parser;
+
+/// Guides, each example in them compiled and run as a test of this crate.
 #[cfg(feature = "macros")]
 pub mod guide {
     #[doc = include_str!("../docs/dsl.md")]
     pub mod language {}
+
+    #[doc = include_str!("../docs/readers.md")]
+    pub mod readers {}
 }
 
 // What `steps;` refuses at compile time, kept as doctests that must fail.

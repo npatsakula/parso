@@ -1,48 +1,7 @@
-//! The `lexer!` proc macro: a token-definition DSL whose grammars are
-//! validated **at compile time** by the same construction checks the
-//! runtime engine uses (`parso_core::lex::Lexer::new` — the six
-//! reversibility checks). A grammar that would fail construction
-//! becomes a compile error pointing at the DSL.
-//!
-//! ```ignore
-//! parso::lexer! {
-//!     Kind {
-//!         ws    = [' ' '\n' '\t'];
-//!         Ident = ['a'..='z'] ['a'..='z' '0'..='9']*;
-//!         Int   = ['0'..='9']+;
-//!         Let   = "let";
-//!     }
-//! }
-//! ```
-//!
-//! Emits: an enum with one variant per token (declaration order) and
-//! `fn lex(&str) -> Result<Structural, LexError>` — the
-//! struct-of-arrays scan result (`spans: Vec<(u32, u32)>` beside one
-//! kind byte per token, index form; `kind_of` maps back) — over
-//! **byte** spans, using the byte-level UTF-8 automata. The whitespace
-//! must be a plain character set; its smallest character becomes the
-//! separator the checks require.
-//!
-//! Expression syntax, by precedence: alternation `a | b`, sequence by
-//! juxtaposition, postfix `*` `+` `?`, and atoms: string literals
-//! `"let"`, character literals `'x'`, classes `['a'..='z' '_']` with
-//! optional negation `[^'"' '\\']`, and groups `( ... )`.
-//!
-//! With `bytes` before the name the lexer is over bytes and not text,
-//! for a binary format: no whitespace, tokens abutting, and a token's
-//! length or a container's item count read from the input. See
-//! `bytes.rs`.
-//!
-//! ```ignore
-//! parso::lexer! {
-//!     pub bytes Frames {
-//!         Nil  = 0xC0;
-//!         Text = [0xA0..=0xBF] bytes(tag & 0x1F) | 0xD9 bytes(u8);
-//!         List = [0x90..=0x9F] items(tag & 0x0F) | 0xDC items(u16);
-//!         end End;
-//!     }
-//! }
-//! ```
+//! The procedural macros of parso: `lexer!`, `grammar!`, `parser!`, and
+//! `derive(Scan)` and `derive(Print)` for records. Use them through the
+//! `parso` facade, whose `parso::guide::language` is their language with
+//! examples that run.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -458,8 +417,8 @@ fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     }
 }
 
-/// The loop past whitespace, by the table `WS`. Guarded kernels lost to
-/// it on real gaps, which are a few bytes (the receipts in BENCHMARKS.md).
+/// The loop past whitespace, by the table `WS`: gaps are a few bytes, and
+/// faster kernels measured slower on them.
 fn ws_skip_code(pos: TokenStream2) -> TokenStream2 {
     quote! {
         while #pos < bytes.len() && WS[bytes[#pos] as usize] {
@@ -941,9 +900,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 #pull_token
             }
 
-            /// The pull form for direct cursors: inline ws skip
-            /// (duplicated per site — extraction cost +23.4% on xml
-            /// lex, the standing anti-result), then one token via
+            /// The pull form for direct cursors: the whitespace skip
+            /// inline (written out at each site, since a shared function
+            /// measured slower), then one token via
             /// [`__parso_scan_at`]. Advances `*pos` past the token;
             /// `Ok(None)` at end of input; the tuple is
             /// `(kind index, start, len)`.
@@ -1752,46 +1711,6 @@ fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
     out
 }
 
-/// A lexer and a grammar written as one: tokens as in [`lexer!`], rules
-/// as in [`grammar!`] with punctuation and keywords written as the text
-/// they are, and a module out with the tree's types and
-/// `parse(&str) -> Result<Root, Error>`.
-///
-/// ```text
-/// parso::parser! {
-///     pub calc {
-///         ws  = [' ' '\n'];
-///         Num = ['0'..='9']+;
-///         start expr;
-///         rule expr {
-///             expr "+" term = "add",
-///             term          = "term",
-///         }
-///         rule term {
-///             Num          = "num",
-///             "(" expr ")" = "paren",
-///         }
-///     }
-/// }
-/// let tree = calc::parse("1 + (2 + 3)")?;
-/// ```
-///
-/// The tokens are in `calc::token` and the grammar in `calc::grammar`,
-/// each what its own macro emits.
-///
-/// `calc::Reader` is a cursor for a reader written by hand, where a
-/// tree is not what is wanted: the tokens one at a time, and for each
-/// rule named in `choose rule;` a `next_<rule>` and a `peek_<rule>`
-/// that say which production the next token begins, and for each in
-/// `skip rule;` a `skip_<rule>` that passes over one by the grammar's
-/// recognizer. An error it makes is `expected <what>, found <the
-/// token>` at the token's byte, the token called by its `label`.
-///
-/// `parser!(pub file = "src/calc.parso")` reads the description from a
-/// file, from the crate's `CARGO_MANIFEST_DIR`; `lexer!` and `grammar!`
-/// take `file = …` alike. Where the crate sees `parso::dsl`, `calc::handle()`
-/// is the parser as a run-time `Handle`, made of the tables baked here
-/// (docs/runtime.md).
 #[proc_macro]
 pub fn parser(input: TokenStream) -> TokenStream {
     parser_tokens(input.into()).into()
