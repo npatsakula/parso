@@ -173,6 +173,15 @@ fn streaming_agrees_with_the_ast_path() {
     inputs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}", "[",
         "{\"a\" 1}", "{\"a\":1,}", "tru", "01", "   ", "[[[]]]",
+        // Number maximal-munch traps: partial exponents and fractions
+        // backtrack to the longest valid number and then fail on the
+        // remainder, exactly like the per-byte engine.
+        "[1e]", "[1e+]", "[1.]", "[0.5e]", "[01]", "[1e5x]", "[- 1]",
+        "[1.x]", "[0x1]", "[1__2]",
+        // String traps: unterminated, trailing escape, lone quotes.
+        "[\"abc", "[\"abc\\", "\"", "[\"a\\qb\"]", "[\"\"]",
+        // Keyword near-misses.
+        "[truu]", "[falsee]", "[nul]",
     ]);
     for input in inputs {
         let ast_ok = json.parse_ast(input).is_ok();

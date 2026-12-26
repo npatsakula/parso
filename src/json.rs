@@ -65,6 +65,153 @@ pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
     })
 }
 
+/// The structural index — simdjson's stage-1 architecture for the
+/// streaming path: one validating pass producing `(start, end)` pairs,
+/// eight bytes per token instead of twenty-four, no automaton, no
+/// token kinds stored (the byte at `start` determines the kind).
+/// `scan` above stays as the compat/reference path; parity is pinned
+/// by the differential suites.
+fn structural_index(input: &str) -> Result<Vec<(u32, u32)>, LexError> {
+    let b = input.as_bytes();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(b.len() / 4 + 1);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'"' => {
+                // Escape-aware skip to the close; the walk unescapes.
+                let mut j = i + 1;
+                loop {
+                    if j >= b.len() {
+                        return Err(LexError { offset: i });
+                    }
+                    match b[j] {
+                        b'\\' => j += 2,
+                        b'"' => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                out.push((i as u32, j as u32));
+                i = j;
+            }
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                out.push((i as u32, i as u32 + 1));
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let len = number_len(b, i).ok_or(LexError { offset: i })?;
+                out.push((i as u32, (i + len) as u32));
+                i += len;
+            }
+            b't' => {
+                if b[i..].starts_with(b"true") {
+                    out.push((i as u32, i as u32 + 4));
+                    i += 4;
+                } else {
+                    return Err(LexError { offset: i });
+                }
+            }
+            b'f' => {
+                if b[i..].starts_with(b"false") {
+                    out.push((i as u32, i as u32 + 5));
+                    i += 5;
+                } else {
+                    return Err(LexError { offset: i });
+                }
+            }
+            b'n' => {
+                if b[i..].starts_with(b"null") {
+                    out.push((i as u32, i as u32 + 4));
+                    i += 4;
+                } else {
+                    return Err(LexError { offset: i });
+                }
+            }
+            _ => return Err(LexError { offset: i }),
+        }
+    }
+    Ok(out)
+}
+
+/// Longest valid number per the grammar (the `Num` token):
+/// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ((e|E) (+|-)? [0-9]+)?` —
+/// maximal munch with backtracking, so `1e` is the number `1` (the
+/// `e` then fails as a token, exactly like the engine's per-byte
+/// maximal munch).
+fn number_len(b: &[u8], start: usize) -> Option<usize> {
+    let digit =
+        |i: usize| b.get(i).is_some_and(|c| c.is_ascii_digit());
+    let mut i = start;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match b.get(i) {
+        Some(&c) if c == b'0' => i += 1,
+        Some(&c) if c.is_ascii_digit() => {
+            i += 1;
+            while digit(i) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    let mut len = i - start;
+    if b.get(i) == Some(&b'.') && digit(i + 1) {
+        i += 2;
+        while digit(i) {
+            i += 1;
+        }
+        len = i - start;
+    }
+    if matches!(b.get(i), Some(&b'e') | Some(&b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(&b'+') | Some(&b'-')) {
+            j += 1;
+        }
+        if digit(j) {
+            j += 1;
+            while digit(j) {
+                j += 1;
+            }
+            len = j - start;
+        }
+    }
+    Some(len)
+}
+
+/// Kind of the token at `start` — from its first byte alone, which is
+/// exactly what the grammar's first-byte disjointness guarantees. A
+/// 256-entry table: a match with byte ranges compiled to a comparison
+/// chain and measured 11% of the whole parse.
+const KIND_TABLE: [u8; 256] = {
+    let mut t = [K_NULL as u8; 256];
+    t[b'"' as usize] = K_STRING as u8;
+    t[b'{' as usize] = K_LBRACE as u8;
+    t[b'}' as usize] = K_RBRACE as u8;
+    t[b'[' as usize] = K_LBRACKET as u8;
+    t[b']' as usize] = K_RBRACKET as u8;
+    t[b',' as usize] = K_COMMA as u8;
+    t[b':' as usize] = K_COLON as u8;
+    t[b't' as usize] = K_TRUE as u8;
+    t[b'f' as usize] = K_FALSE as u8;
+    t[b'-' as usize] = K_NUMBER as u8;
+    let mut i = b'0' as usize;
+    while i <= b'9' as usize {
+        t[i] = K_NUMBER as u8;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn kind_at(b: &[u8], start: usize) -> usize {
+    KIND_TABLE[b[start] as usize] as usize
+}
+
 use crate::cfg::Ast;
 use crate::cfg::Grammar;
 use crate::cfg::Sym;
@@ -278,19 +425,19 @@ impl Json {
     /// streaming: no AST is materialized (see the deserialization
     /// section), and structural errors carry byte offsets.
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
-        let spans = scan(input).map_err(|e| {
+        let index = structural_index(input).map_err(|e| {
             Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
         })?;
         let mut stream = Stream {
             input,
-            spans,
+            index,
             pos: 0,
             depth: 0,
             max_depth: self.max_depth,
             pending_variant_name: None,
         };
         let value = T::deserialize(&mut stream)?;
-        if stream.pos != stream.spans.len() {
+        if stream.pos != stream.index.len() {
             return Err(Error::custom(format!(
                 "syntax error at byte {}: trailing characters",
                 stream.offset()
@@ -487,7 +634,9 @@ fn escape_into(s: &str, out: &mut String) {
 
 struct Stream<'de> {
     input: &'de str,
-    spans: Vec<Spanned>,
+    /// The structural index: one `(start, end)` pair per token; the
+    /// kind comes from the byte at `start` (first-byte disjointness).
+    index: Vec<(u32, u32)>,
     pos: usize,
     /// Current container nesting; `deserialize_any` on `[`/`{` is the
     /// recursion point (visitors recurse through the accessors).
@@ -499,20 +648,43 @@ struct Stream<'de> {
 }
 
 impl<'de> Stream<'de> {
-    fn peek(&self) -> Option<Spanned> {
-        self.spans.get(self.pos).copied()
+    fn at(&self, i: usize) -> Spanned {
+        let (start, end) = self.index[i];
+        Spanned {
+            kind: kind_at(self.input.as_bytes(), start as usize),
+            start: start as usize,
+            len: (end - start) as usize,
+        }
     }
 
-    fn bump(&mut self) -> Spanned {
-        let s = self.spans[self.pos];
+    fn peek(&self) -> Option<Spanned> {
+        (self.pos < self.index.len()).then(|| self.at(self.pos))
+    }
+
+    /// Control-flow lookahead: the kind alone — one index read and one
+    /// table load, no span constructed. Most walk decisions need
+    /// nothing else; spans are built only where text is consumed.
+    fn peek_kind(&self) -> Option<usize> {
+        let &(s, _) = self.index.get(self.pos)?;
+        Some(KIND_TABLE[self.input.as_bytes()[s as usize] as usize] as usize)
+    }
+
+    /// The token at the cursor as a full span, advancing past it.
+    fn take(&mut self) -> Spanned {
+        let s = self.at(self.pos);
         self.pos += 1;
         s
     }
 
+    /// Advance past the current token without building its span.
+    fn skip(&mut self) {
+        self.pos += 1;
+    }
+
     fn offset(&self) -> usize {
-        self.spans
+        self.index
             .get(self.pos)
-            .map(|s| s.start)
+            .map(|&(s, _)| s as usize)
             .unwrap_or(self.input.len())
     }
 
@@ -529,12 +701,11 @@ impl<'de> Stream<'de> {
     }
 
     fn expect_kind(&mut self, kind: usize, what: &str) -> Result<()> {
-        match self.peek() {
-            Some(s) if s.kind == kind => {
-                self.bump();
-                Ok(())
-            }
-            _ => self.err(what),
+        if self.peek_kind() == Some(kind) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            self.err(what)
         }
     }
 }
@@ -543,32 +714,32 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
     type Error = Error;
 
     fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        let Some(span) = self.peek() else {
+        let Some(kind) = self.peek_kind() else {
             return self.err("unexpected end of input");
         };
-        match span.kind {
+        match kind {
             K_STRING => {
-                self.bump();
-                visit_string_text(self.text(span), visitor)
+                let span = self.take();
+                visit_string_text(self.text(span), span.start, visitor)
             }
             K_NUMBER => {
-                self.bump();
+                let span = self.take();
                 visit_number(self.text(span), visitor)
             }
             K_TRUE => {
-                self.bump();
+                self.skip();
                 visitor.visit_bool(true)
             }
             K_FALSE => {
-                self.bump();
+                self.skip();
                 visitor.visit_bool(false)
             }
             K_NULL => {
-                self.bump();
+                self.skip();
                 visitor.visit_unit()
             }
             K_LBRACKET => {
-                self.bump();
+                self.skip();
                 self.depth += 1;
                 if self.depth > self.max_depth {
                     return self.err("nesting limit exceeded");
@@ -581,7 +752,7 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
                 value
             }
             K_LBRACE => {
-                self.bump();
+                self.skip();
                 self.depth += 1;
                 if self.depth > self.max_depth {
                     return self.err("nesting limit exceeded");
@@ -598,12 +769,11 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
     }
 
     fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        match self.peek() {
-            Some(s) if s.kind == K_NULL => {
-                self.bump();
-                visitor.visit_none()
-            }
-            _ => visitor.visit_some(self),
+        if self.peek_kind() == Some(K_NULL) {
+            self.skip();
+            visitor.visit_none()
+        } else {
+            visitor.visit_some(self)
         }
     }
 
@@ -613,19 +783,19 @@ impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        match self.peek() {
+        match self.peek_kind() {
             // Externally tagged unit variant: "VariantName".
-            Some(s) if s.kind == K_STRING => {
-                self.bump();
+            Some(K_STRING) => {
+                let s = self.take();
                 let name = unescape(trim_quotes(self.text(s)))?.into_owned();
                 visitor.visit_enum(UnitVariantAccess { name: &name })
             }
             // Externally tagged newtype/struct/tuple variant: {"name": …}.
-            Some(s) if s.kind == K_LBRACE => {
-                self.bump();
-                let name = match self.peek() {
-                    Some(k) if k.kind == K_STRING => {
-                        self.bump();
+            Some(K_LBRACE) => {
+                self.skip();
+                let name = match self.peek_kind() {
+                    Some(K_STRING) => {
+                        let k = self.take();
                         unescape(trim_quotes(self.text(k)))?.into_owned()
                     }
                     _ => return self.err("expected a variant name"),
@@ -676,14 +846,20 @@ fn visit_number<'de, V: serde::de::Visitor<'de>>(raw: &str, visitor: V) -> Resul
     }
 }
 
-/// `visit_string` over raw quoted text.
+/// `visit_string` over raw quoted text. Escape errors carry the
+/// string's start offset: under the structural index the scanner
+/// accepts any escaped body, so invalid escapes surface here.
 fn visit_string_text<'de, V: serde::de::Visitor<'de>>(
     quoted: &'de str,
+    start: usize,
     visitor: V,
 ) -> Result<V::Value> {
-    match unescape(trim_quotes(quoted))? {
-        std::borrow::Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
-        std::borrow::Cow::Owned(s) => visitor.visit_string(s),
+    match unescape(trim_quotes(quoted)) {
+        Ok(std::borrow::Cow::Borrowed(s)) => visitor.visit_borrowed_str(s),
+        Ok(std::borrow::Cow::Owned(s)) => visitor.visit_string(s),
+        Err(e) => Err(Error::custom(format!(
+            "syntax error at byte {start}: {e}"
+        ))),
     }
 }
 
@@ -703,9 +879,9 @@ impl<'de, 'a> serde::de::SeqAccess<'de> for SeqStream<'de, 'a> {
         &mut self,
         seed: T,
     ) -> Result<Option<T::Value>> {
-        match self.stream.peek() {
-            Some(s) if s.kind == K_RBRACKET => {
-                self.stream.bump();
+        match self.stream.peek_kind() {
+            Some(K_RBRACKET) => {
+                self.stream.skip();
                 return Ok(None);
             }
             _ => {}
@@ -714,7 +890,7 @@ impl<'de, 'a> serde::de::SeqAccess<'de> for SeqStream<'de, 'a> {
             self.at_start = false;
         } else {
             self.stream.expect_kind(K_COMMA, "expected ',' or ']'")?;
-            if matches!(self.stream.peek(), Some(s) if s.kind == K_RBRACKET) {
+            if self.stream.peek_kind() == Some(K_RBRACKET) {
                 return self.stream.err("trailing comma");
             }
         }
@@ -731,9 +907,9 @@ impl<'de, 'a> serde::de::MapAccess<'de> for MapStream<'de, 'a> {
     type Error = Error;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
-        match self.stream.peek() {
-            Some(s) if s.kind == K_RBRACE => {
-                self.stream.bump();
+        match self.stream.peek_kind() {
+            Some(K_RBRACE) => {
+                self.stream.skip();
                 return Ok(None);
             }
             _ => {}
@@ -742,17 +918,17 @@ impl<'de, 'a> serde::de::MapAccess<'de> for MapStream<'de, 'a> {
             self.at_start = false;
         } else {
             self.stream.expect_kind(K_COMMA, "expected ',' or '}'")?;
-            if matches!(self.stream.peek(), Some(s) if s.kind == K_RBRACE) {
+            if self.stream.peek_kind() == Some(K_RBRACE) {
                 return self.stream.err("trailing comma");
             }
         }
-        let Some(s) = self.stream.peek() else {
+        let Some(kind) = self.stream.peek_kind() else {
             return self.stream.err("unexpected end of input");
         };
-        if s.kind != K_STRING {
+        if kind != K_STRING {
             return self.stream.err("expected a string key");
         }
-        self.stream.bump();
+        let s = self.stream.take();
         // The ':' is a syntactic invariant of a pair — consume it
         // fused with the key rather than as a separate peek-and-bump
         // round trip in next_value_seed.
