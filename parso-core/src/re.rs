@@ -462,7 +462,7 @@ impl Probe for u8 {
 ///
 /// State `0` is always the dead state (the `∅` derivative); it is a
 /// sink, so hot loops can break on it.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dfa<T> {
     /// Sorted by symbol; contiguous for cache-friendly binary search.
     class_of_leaf: Vec<(T, u32)>,

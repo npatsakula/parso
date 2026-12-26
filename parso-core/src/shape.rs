@@ -19,12 +19,15 @@ pub struct Run {
     pub class: Vec<char>,
     /// Subtracted literals; the scan walks back through them.
     pub excluded: Vec<Vec<char>>,
+    /// Bytes ≥ 0x80 continue the run (a negated class admits them).
+    /// The emitted class test is `b >= 0x80 || matches!(b, …)`.
+    pub high_continues: bool,
 }
 
 impl Run {
     /// The class as a byte table: one lookup per byte, no linear scan.
     pub fn table(&self) -> [bool; 256] {
-        let mut t = [false; 256];
+        let mut t = [self.high_continues; 256];
         for &c in &self.class {
             t[c as u8 as usize] = true;
         }
@@ -60,6 +63,23 @@ pub struct Delimited {
     pub escapes: Option<(char, Vec<Escape>)>,
     /// The ASCII needle bytes, sorted: body = everything else.
     pub needles: Vec<u8>,
+    /// How the body scans. `Plain` (body = the needle complement,
+    /// close = needle + more) rides the SWAR needle skip; `Dfa`
+    /// carries `body · close` compiled to its own automaton
+    /// (derived-run bodies — XML's `( [^-] | - [^-] )* '-'?` forbids
+    /// `--` where the plain complement would allow it), walked to the
+    /// last accepting position: maximal munch by construction,
+    /// escapes folded in.
+    pub body: BodyScan,
+}
+
+/// The body scan strategy of a [`Delimited`] token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyScan {
+    /// Body = ASCII-complement of the needles; the fast path.
+    Plain,
+    /// `body · close` compiled; the exact path.
+    Dfa(crate::re::Dfa<char>),
 }
 
 /// The staged-runs shape — numbers and number-like tokens: a sequence
@@ -189,6 +209,16 @@ fn char_class(re: &Re<char>) -> Option<Vec<char>> {
         Re::Set(chars) if chars.iter().all(|c| (*c as u32) < 128) => {
             Some(chars.iter().copied().collect())
         }
+        // A negated class: membership is the ASCII complement (high
+        // bytes ride the run's `high_continues`, not the class).
+        Re::SetNot(excluded) if excluded.iter().all(|c| (*c as u32) < 128) => {
+            Some(
+                (0u32..128)
+                    .filter_map(char::from_u32)
+                    .filter(|c| !excluded.contains(c))
+                    .collect(),
+            )
+        }
         Re::Union(parts) => {
             let mut out = Vec::new();
             for p in parts {
@@ -200,8 +230,26 @@ fn char_class(re: &Re<char>) -> Option<Vec<char>> {
     }
 }
 
+/// A concatenation flattened to its part list (nested `Concat`s
+/// spliced); a lone non-concat node is a one-element list.
+fn flat_parts(re: &Re<char>) -> Option<Vec<&Re<char>>> {
+    match re {
+        Re::Concat(parts) => {
+            let mut out = Vec::with_capacity(parts.len());
+            for p in parts {
+                match p {
+                    Re::Concat(_) => out.extend(flat_parts(p)?),
+                    other => out.push(other),
+                }
+            }
+            Some(out)
+        }
+        other => Some(vec![other]),
+    }
+}
+
 /// A fixed literal, if the expression is one.
-fn literal(re: &Re<char>) -> Option<Vec<char>> {
+pub fn literal(re: &Re<char>) -> Option<Vec<char>> {
     match re {
         Re::Sym(c) => Some(vec![*c]),
         Re::Concat(parts) => {
@@ -219,16 +267,19 @@ fn literal(re: &Re<char>) -> Option<Vec<char>> {
 }
 
 /// A run shape without exclusions, if the expression is one.
-fn run_raw(re: &Re<char>) -> Option<Vec<char>> {
-    let Re::Concat(parts) = re else {
-        return None;
-    };
+fn run_raw(re: &Re<char>) -> Option<Run> {
+    let parts = flat_parts(re)?;
     if parts.len() == 2
-        && let Re::Star(tail) = &parts[1]
-        && let (Some(head), Some(rest)) = (char_class(&parts[0]), char_class(tail))
+        && let Re::Star(tail) = parts[1]
+        && let (Some(head), Some(rest)) = (char_class(parts[0]), char_class(tail))
         && head.iter().all(|c| rest.contains(c))
     {
-        Some(rest)
+        let high = matches!(parts[0], Re::SetNot(_));
+        Some(Run {
+            class: rest,
+            excluded: Vec::new(),
+            high_continues: high,
+        })
     } else {
         None
     }
@@ -237,20 +288,18 @@ fn run_raw(re: &Re<char>) -> Option<Vec<char>> {
 /// The run shape with exclusions, if the expression is one: an
 /// intersection whose members are one run and any number of
 /// complemented literals (the canonical form of `a − "let" − "in"`).
-fn run(re: &Re<char>) -> Option<Run> {
+pub fn run(re: &Re<char>) -> Option<Run> {
     let Re::Inter(parts) = re else {
-        return run_raw(re).map(|class| Run {
-            class,
-            excluded: Vec::new(),
-        });
+        return run_raw(re);
     };
     let mut base = None;
     let mut excluded = Vec::new();
     for p in parts {
-        if let Some(class) = run_raw(p)
+        if let Some(mut r) = run_raw(p)
             && base.is_none()
         {
-            base = Some(class);
+            r.excluded = Vec::new();
+            base = Some(r);
             continue;
         }
         if let Re::Complement(inner) = p
@@ -262,42 +311,113 @@ fn run(re: &Re<char>) -> Option<Run> {
         return None;
     }
     excluded.sort_unstable();
-    base.map(|class| Run { class, excluded })
+    let mut r = base?;
+    r.excluded = excluded;
+    Some(r)
 }
 
-/// Recognizes `open · (body | escapes)* · close`.
-fn delimited(re: &Re<char>) -> Option<Delimited> {
-    let Re::Concat(parts) = re else {
-        return None;
-    };
-    if parts.len() != 3 {
+/// Recognizes `open · (body | escapes)* · close` — the open and close
+/// are literal runs of any length (a leading run of `Sym`s, one
+/// `Star`, a trailing run of `Sym`s), so `<!-- … -->` qualifies the
+/// same way `"…"` does.
+pub fn delimited(re: &Re<char>) -> Option<Delimited> {
+    let parts = flat_parts(re)?;
+    // Split into leading literal run, one Star, trailing literal run.
+    let lead = parts
+        .iter()
+        .take_while(|p| matches!(p, Re::Sym(_)))
+        .count();
+    let trail = parts
+        .iter()
+        .rev()
+        .take_while(|p| matches!(p, Re::Sym(_)))
+        .count();
+    if lead == 0 || trail == 0 || lead + trail >= parts.len() {
+        return None; // open, close, and at least one middle part
+    }
+    let open: Vec<char> = parts[..lead]
+        .iter()
+        .filter_map(|p| match p {
+            Re::Sym(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    let close: Vec<char> = parts[parts.len() - trail..]
+        .iter()
+        .filter_map(|p| match p {
+            Re::Sym(c) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    // The middle: any expression (a lone Star for plain bodies, a
+    // Star plus trailing-run literals for derived bodies — `(…)*
+    // '-'?` — or anything else the DFA path can carry).
+    let middle_parts = &parts[lead..parts.len() - trail];
+    if middle_parts.is_empty() {
         return None;
     }
-    let open = literal(&parts[0])?;
-    let close = literal(&parts[2])?;
-    let Re::Star(inner) = &parts[1] else {
-        return None;
-    };
+    let middle = Re::concat_all(middle_parts.iter().map(|p| (*p).clone()).collect::<Vec<_>>());
     // Inner: a union of [body, escapes…] or a lone body.
-    let members: Vec<&Re<char>> = match inner.as_ref() {
-        Re::Union(set) => set.iter().collect(),
+    let members: Vec<&Re<char>> = match &middle {
+        Re::Star(inner) => match inner.as_ref() {
+            Re::Union(set) => set.iter().collect(),
+            other => vec![other],
+        },
         other => vec![other],
     };
     let mut body: Option<Vec<char>> = None; // the excluded set
     let mut escapes: Vec<(char, &Re<char>)> = Vec::new();
-    for m in members {
+    let mut derived = false; // body continuations beyond plain+escapes
+    for m in &members {
         match m {
             Re::SetNot(excluded) if body.is_none() => {
                 body = Some(excluded.iter().copied().collect())
             }
-            Re::Concat(esc) => {
-                let Re::Sym(first) = esc.first()? else {
-                    return None;
-                };
-                escapes.push((*first, m));
-            }
-            _ => return None,
+            Re::Concat(esc) => match esc.first() {
+                Some(Re::Sym(first)) => escapes.push((*first, m)),
+                _ => {}
+            },
+            _ => {}
         }
+    }
+    // An escape's tail is Syms/Sets; a derived-run continuation
+    // (`- [^-]`) has a class-negated tail — it is body, not escape,
+    // and routes the whole token to the exact DFA path.
+    for (_, m) in &escapes {
+        let Re::Concat(esc) = *m else { continue };
+        if !esc[1..]
+            .iter()
+            .all(|p| matches!(p, Re::Sym(_) | Re::Set(_) | Re::Complement(_)))
+        {
+            derived = true;
+        }
+    }
+    if !members
+        .iter()
+        .all(|m| {
+            matches!(m, Re::SetNot(_))
+                || matches!(m, Re::Concat(c) if matches!(c.first(), Some(Re::Sym(_))))
+        })
+    {
+        derived = true;
+    }
+    if derived {
+        // Exact path: the whole `body* · close` tail as one automaton;
+        // maximal munch is the last accepting position, escapes
+        // included, no shape guessing.
+        let close_re = Re::concat_all(close.iter().map(|&c| Re::sym(c)));
+        // The middle appears once, exactly as the token spells it —
+        // starring it would repeat a derived body's trailing-run
+        // suffix (`(…)* '-'?` starred allows `a--b`).
+        let tail = middle.clone().concat(close_re);
+        let dfa = tail.compile_dfa().ok()?;
+        return Some(Delimited {
+            open,
+            close,
+            escapes: None,
+            needles: Vec::new(),
+            body: BodyScan::Dfa(dfa),
+        });
     }
     let excluded = body?;
     // All excluded chars must be ASCII (byte-level needles) and few
@@ -321,14 +441,29 @@ fn delimited(re: &Re<char>) -> Option<Delimited> {
     let mut simple: Vec<char> = Vec::new();
     let mut hex: Option<(char, Vec<char>, usize)> = None;
     let mut esc0: Option<char> = None;
+    let mut real_escapes: Vec<(char, &Re<char>)> = Vec::new();
     for (e, re) in &escapes {
+        let Re::Concat(esc) = re else {
+            continue; // not escape-shaped: a body alternative
+        };
+        // An escape's tail is Syms/Sets; a derived-run continuation
+        // (`- [^-]`) has a SetNot tail and is body, not escape.
+        let escape_shaped = esc[1..]
+            .iter()
+            .all(|p| matches!(p, Re::Sym(_) | Re::Set(_) | Re::Complement(_)));
+        if !escape_shaped {
+            continue;
+        }
+        real_escapes.push((*e, re));
+    }
+    for (e, re) in &real_escapes {
         match esc0 {
             None => esc0 = Some(*e),
             Some(prev) if prev != *e => return None,
             Some(_) => {}
         }
         let Re::Concat(esc) = re else {
-            unreachable!("classified above");
+            unreachable!("filtered above");
         };
         let rest = &esc[1..];
         // Simple: [Sym(c)] or [Set(chars)].
@@ -397,6 +532,7 @@ fn delimited(re: &Re<char>) -> Option<Delimited> {
         close,
         escapes,
         needles,
+        body: BodyScan::Plain,
     })
 }
 
@@ -632,7 +768,13 @@ pub fn member(kind: usize, re: &Re<char>) -> Option<Member> {
         return Some(Member::Lit { kind, lit });
     }
     if let Some(d) = delimited(re) {
-        return Some(Member::Delimited { kind, d });
+        // Groups are the fast path: only plain-complement bodies ride
+        // them (the emitted arm is the SWAR needle skip). Derived
+        // bodies with their DFA tails belong to the structural path.
+        if d.body == BodyScan::Plain {
+            return Some(Member::Delimited { kind, d });
+        }
+        return None;
     }
     run(re).map(|run| Member::Run { kind, run })
 }
@@ -698,16 +840,45 @@ pub enum StructuralArm {
     Family(Family),
 }
 
-/// The shared-prefix family arm: `prefix` (1–3 ASCII bytes), the
-/// longer candidates keyed by their next byte after the prefix, and
-/// the prefix-alone token (XML's bare `<`) as the fallback.
+/// The shared-prefix family arm: the shared literal `prefix`, the
+/// candidates extending it keyed by their next byte, and the prefix
+/// alone as the shortest token (the fallback — maximal munch as a
+/// ladder, longest candidates first). Kinds ride every completion
+/// point so `kind_at` can walk the trie on the input.
 #[derive(Debug, Clone)]
 pub struct Family {
+    /// The shared literal prefix from the token start (ASCII).
     pub prefix: Vec<char>,
-    /// (next byte after the prefix, the arm for that candidate).
-    pub branches: Vec<(char, StructuralArm)>,
-    /// The prefix alone as a token, when it is one.
-    pub bare: bool,
+    /// The prefix alone completes this token kind, if it is one.
+    pub bare: Option<usize>,
+    /// Candidates by the byte after the prefix. Construction check 2
+    /// (pairwise-disjoint token languages) makes the residues under a
+    /// shared prefix disjoint, so the byte selects at most one.
+    pub branches: Vec<FamilyBranch>,
+}
+
+/// One continuation of a family prefix.
+#[derive(Debug, Clone)]
+pub enum FamilyBranch {
+    /// The token completes after these bytes, beginning with the
+    /// branch's lead (`</` under `<`: residue `/`).
+    Lit { kind: usize, lit: Vec<char> },
+    /// A delimited continuation (`<? … ?>` under `<`).
+    Delimited { kind: usize, d: Delimited },
+    /// Deeper sharing: the residues share another byte (`<!` →
+    /// `-`/`[`); the nested family's prefix includes the whole lead.
+    Nested(Box<Family>),
+}
+
+impl Family {
+    /// The branch's lead byte — the dispatch key.
+    pub fn branch_lead(b: &FamilyBranch) -> char {
+        match b {
+            FamilyBranch::Lit { lit, .. } => lit[0],
+            FamilyBranch::Delimited { d, .. } => d.open[0],
+            FamilyBranch::Nested(f) => f.prefix[f.prefix.len() - 1],
+        }
+    }
 }
 
 fn arm_ascii(arm: &StructuralArm) -> bool {
@@ -739,7 +910,13 @@ fn arm_ascii(arm: &StructuralArm) -> bool {
         }
         StructuralArm::Family(f) => {
             ascii(&f.prefix)
-                && f.branches.iter().all(|(_, a)| arm_ascii(a))
+                && f.branches.iter().all(|b| match b {
+                    FamilyBranch::Lit { lit, .. } => ascii(lit),
+                    FamilyBranch::Delimited { d, .. } => arm_ascii(&StructuralArm::Delimited(d.clone())),
+                    FamilyBranch::Nested(inner) => {
+                        arm_ascii(&StructuralArm::Family((**inner).clone()))
+                    }
+                })
         }
     }
 }
@@ -752,6 +929,108 @@ fn arm_ascii(arm: &StructuralArm) -> bool {
 /// path), and all shape contents are ASCII. Returns the arms indexed
 /// by token kind and the dispatch table (byte → token + 1, 0 =
 /// nothing starts there). `None` keeps the grammar on the other paths.
+/// Peels `n` leading literal chars off `re` (a family prefix); `None`
+/// when the head is not a literal run at least that long. Returns
+/// `Eps` for a member that ends exactly at the prefix.
+fn strip_lit(re: &Re<char>, n: usize) -> Option<Re<char>> {
+    if n == 0 {
+        return Some(re.clone());
+    }
+    if let Re::Sym(_) = re {
+        return if n == 1 { Some(Re::Eps) } else { None };
+    }
+    let parts = flat_parts(re)?;
+    let mut rest: Vec<Re<char>> = Vec::new();
+    let mut to_strip = n;
+    for p in parts {
+        if to_strip > 0 {
+            match p {
+                Re::Sym(_) => to_strip -= 1,
+                _ => return None,
+            }
+        } else {
+            rest.push(p.clone());
+        }
+    }
+    if to_strip > 0 {
+        return None;
+    }
+    Some(Re::concat_all(rest))
+}
+
+/// Builds the family trie for the members sharing `prefix`. The
+/// residues (after stripping) split by their lead byte: singletons
+/// become Lit/Delimited branches, shared leads nest one level deeper.
+fn family(prefix: &[char], members: &[(usize, Re<char>)]) -> Option<Family> {
+    let mut bare = None;
+    // (kind, residue after `prefix`, the full regex) — the residue
+    // classifies and leads, the full regex recurses (nested families
+    // strip their own deeper prefix from the original, never twice).
+    let mut residues: Vec<(usize, Re<char>, Re<char>)> = Vec::new();
+    for (kind, re) in members {
+        match strip_lit(re, prefix.len())? {
+            Re::Eps => {
+                if bare.replace(*kind).is_some() {
+                    return None; // two members are the prefix: not disjoint
+                }
+            }
+            rest => residues.push((*kind, rest, re.clone())),
+        }
+    }
+    // The lead byte of a residue: its first leading `Sym`.
+    let lead = |re: &Re<char>| -> Option<char> {
+        let parts = flat_parts(re)?;
+        match parts.first() {
+            Some(Re::Sym(c)) => Some(*c),
+            _ => None,
+        }
+    };
+    let mut leads: Vec<char> = residues
+        .iter()
+        .map(|(_, r, _)| lead(r))
+        .collect::<Option<Vec<_>>>()?;
+    leads.sort_unstable();
+    leads.dedup();
+    let mut branches: Vec<FamilyBranch> = Vec::new();
+    for c in leads {
+        let group: Vec<(usize, Re<char>)> = residues
+            .iter()
+            .filter(|(_, r, _)| lead(r) == Some(c))
+            .map(|(k, _, full)| (*k, full.clone()))
+            .collect();
+        let branch = if group.len() == 1 {
+            let residue = residues
+                .iter()
+                .find(|(_, r, _)| lead(r) == Some(c))
+                .map(|(_, r, _)| r.clone())?;
+            let (kind, _) = group.into_iter().next()?;
+            if let Some(lit) = literal(&residue) {
+                FamilyBranch::Lit { kind, lit }
+            } else if let Some(d) = delimited(&residue) {
+                FamilyBranch::Delimited { kind, d }
+            } else {
+                // Run/Staged continuations: v1 of the family gate
+                // declines (wildcard-ladder semantics — see
+                // docs/family-gate.md).
+                return None;
+            }
+        } else {
+            let mut deeper = prefix.to_vec();
+            deeper.push(c);
+            FamilyBranch::Nested(Box::new(family(&deeper, &group)?))
+        };
+        branches.push(branch);
+    }
+    if branches.is_empty() {
+        return None; // a bare-only family is a plain literal
+    }
+    Some(Family {
+        prefix: prefix.to_vec(),
+        bare,
+        branches,
+    })
+}
+
 pub fn structural_arms(
     regexes: &[Re<char>],
     ws: &[u8],
@@ -786,7 +1065,24 @@ pub fn structural_arms(
         match owners[..] {
             [] => {}
             [k] => dispatch[b] = (k + 1) as u8,
-            _ => return None, // first bytes collide: keep the group path
+            _ => {
+                // First bytes collide: try the prefix-family trie
+                // (docs/family-gate.md); None keeps the group path.
+                let members: Vec<(usize, Re<char>)> = owners
+                    .iter()
+                    .map(|&k| (k, regexes[k].clone()))
+                    .collect();
+                let Some(c) = char::from_u32(b as u32) else {
+                    return None;
+                };
+                let fam = family(&[c], &members)?;
+                let arm = StructuralArm::Family(fam);
+                if !arm_ascii(&arm) {
+                    return None;
+                }
+                arms.push(arm);
+                dispatch[b] = arms.len() as u8; // arm index + 1
+            }
         }
     }
     Some((arms, dispatch))
@@ -851,10 +1147,33 @@ pub fn scan(group: &Group, bytes: &[u8], start: usize) -> Option<(usize, usize)>
 /// May fail where a shorter match exists (no backtracking); never
 /// returns a span the regex would not match. Callers fall back to the
 /// tables on `None`.
+fn open_char_len(open: &[char]) -> usize {
+    open.len()
+}
+
 pub fn scan_delimited(d: &Delimited, bytes: &[u8], start: usize) -> Option<usize> {
     let open = ascii_bytes(&d.open)?;
     if bytes.len() - start < open.len() || &bytes[start..start + open.len()] != &open {
         return None;
+    }
+    if let BodyScan::Dfa(tail) = &d.body {
+        // The whole `body* · close` tail as one automaton: maximal
+        // munch is the last accepting position. Input is UTF-8 (these
+        // scanners run on `&str`-backed bytes), so chars step cleanly.
+        let text = std::str::from_utf8(&bytes[start..]).ok()?;
+        let mut state = tail.start();
+        let mut last: Option<usize> =
+            tail.is_accepting(state).then_some(open.len());
+        for (i, ch) in text.char_indices().skip(open_char_len(&d.open)) {
+            state = tail.step_sym(state, &ch);
+            if state == tail.dead() {
+                break;
+            }
+            if tail.is_accepting(state) {
+                last = Some(i + ch.len_utf8());
+            }
+        }
+        return last;
     }
     let close = ascii_bytes(&d.close)?;
     let mut i = start + open.len();
@@ -1023,6 +1342,62 @@ fn chars_eq_bytes(chars: &[char], bytes: &[u8]) -> bool {
             .iter()
             .zip(bytes)
             .all(|(c, b)| c.encode_utf8(&mut buf).as_bytes() == [*b])
+}
+
+/// The reference family scan — the trie walk the emitted code will
+/// perform: the byte after the prefix selects a branch (nested
+/// recursion when residues share it), a failed long candidate falls
+/// back to the prefix-alone token, exactly maximal munch over
+/// disjoint residues. `(kind, len)` from `start`, or `None` when no
+/// family member matches.
+pub fn scan_family(f: &Family, bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    let plen = f.prefix.len();
+    let rest = bytes.len() - start;
+    if rest < plen {
+        return None; // the prefix itself does not fit
+    }
+    if rest == plen {
+        return f.bare.map(|kind| (kind, plen));
+    }
+    let b = bytes[start + plen];
+    let bare = || f.bare.map(|kind| (kind, plen));
+    for branch in &f.branches {
+        match branch {
+            FamilyBranch::Lit { kind, lit } => {
+                if lit[0] as u32 as u8 != b {
+                    continue;
+                }
+                let total = plen + lit.len();
+                if rest >= total
+                    && chars_eq_bytes(lit, &bytes[start + plen..start + total])
+                {
+                    return Some((*kind, total));
+                }
+                return bare(); // the longer candidate failed: munch falls back
+            }
+            FamilyBranch::Delimited { kind, d } => {
+                if d.open[0] as u32 as u8 != b {
+                    continue;
+                }
+                if let Some(res_len) = scan_delimited(d, bytes, start + plen) {
+                    return Some((*kind, plen + res_len));
+                }
+                return bare();
+            }
+            FamilyBranch::Nested(inner) => {
+                if Family::branch_lead(branch) as u32 as u8 != b {
+                    continue;
+                }
+                // The nested family's prefix includes ours and the
+                // lead, and its scan is already from `start`.
+                if let Some(hit) = scan_family(inner, bytes, start) {
+                    return Some(hit);
+                }
+                return bare();
+            }
+        }
+    }
+    bare()
 }
 
 #[cfg(test)]
@@ -1215,5 +1590,117 @@ mod tests {
         assert_eq!(scan(g, b"==", 0), Some((1, 2)));
         assert_eq!(scan(g, b"=", 0), Some((2, 1)));
         assert_eq!(scan(g, b"=>", 0), Some((2, 1)));
+    }
+
+    #[test]
+    fn family_gate_builds_the_xml_trie() {
+        use super::*;
+        let sym = Re::sym;
+        let str_ = |t: &str| Re::string(t.chars());
+        let body = |cs: &[char]| Re::not_set(cs.to_vec());
+        // The < family: Lt, LtSlash, Comment, Cdata, PI — plus a Word
+        // and Gt so the grammar is whole.
+        let not_dash = body(&['-']);
+        let dash_then_not = sym('-').concat(not_dash.clone());
+        let comment = str_("<!--")
+            .concat(not_dash.clone().union(dash_then_not.clone()).star())
+            .concat(str_("-->"));
+        let cdata = str_("<![CDATA[")
+            .concat(
+                body(&[']'])
+                    .union(sym(']').concat(body(&[']'])))
+                    .star(),
+            )
+            .concat(str_("]]>"));
+        let pi = str_("<?")
+            .concat(body(&['?']).union(sym('?').concat(body(&['?', '>']))).star())
+            .concat(str_("?>"));
+        let lt = sym('<');
+        let lt_slash = str_("</");
+        let word = body(&['<', '>', '/', '&', '=', '"', '\'', ' ', '\t', '\n', '\r']).plus();
+        let gt = sym('>');
+        let regexes = vec![lt, lt_slash, comment, cdata, pi, word, gt];
+        let ws: Vec<u8> = vec![b' ', b'\t', b'\n', b'\r'];
+        let (arms, dispatch) = structural_arms(&regexes, &ws).expect("the xml-ish set qualifies");
+        assert!(dispatch[b'<' as usize] != 0);
+        let fam = match &arms[dispatch[b'<' as usize] as usize - 1] {
+            StructuralArm::Family(f) => f,
+            other => panic!("expected a family at '<', got {other:?}"),
+        };
+        assert_eq!(fam.prefix, vec!['<']);
+        assert_eq!(fam.bare, Some(0)); // Lt
+        assert_eq!(fam.branches.len(), 3, "{:?}", fam.branches);
+        let lead = |b: &FamilyBranch| Family::branch_lead(b);
+        assert!(fam.branches.iter().any(|b| lead(b) == '/' && matches!(b, FamilyBranch::Lit { kind: 1, .. })));
+        assert!(fam.branches.iter().any(|b| lead(b) == '?' && matches!(b, FamilyBranch::Delimited { kind: 4, .. })));
+        let nested = fam
+            .branches
+            .iter()
+            .find(|b| lead(b) == '!')
+            .expect("the ! branch nests");
+        match nested {
+            FamilyBranch::Nested(inner) => {
+                assert_eq!(inner.prefix, vec!['<', '!']);
+                assert_eq!(inner.bare, None);
+                assert_eq!(inner.branches.len(), 2);
+                assert!(inner.branches.iter().any(|b| lead(b) == '-' && matches!(b, FamilyBranch::Delimited { kind: 2, .. })));
+                assert!(inner.branches.iter().any(|b| lead(b) == '[' && matches!(b, FamilyBranch::Delimited { kind: 3, .. })));
+            }
+            other => panic!("expected nesting, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_family_is_maximal_munch() {
+        use super::*;
+        let sym = Re::sym;
+        let str_ = |t: &str| Re::string(t.chars());
+        let body = |cs: &[char]| Re::not_set(cs.to_vec());
+        // The shipped bodies: derived alternations plus the trailing
+        // needle run before the close (`'-'?` and friends).
+        let comment = str_("<!--")
+            .concat(body(&['-']).union(sym('-').concat(body(&['-']))).star())
+            .concat(sym('-').opt())
+            .concat(str_("-->"));
+        let cdata = str_("<![CDATA[")
+            .concat(
+                body(&[']'])
+                    .union(sym(']').concat(body(&[']'])))
+                    .union(sym(']').concat(sym(']')).concat(sym(']').star()).concat(body(&['>', ']']))).star(),
+            )
+            .concat(sym(']').opt())
+            .concat(sym(']').star())
+            .concat(str_("]]>"));
+        let pi = str_("<?")
+            .concat(body(&['?']).union(sym('?').concat(sym('?').star()).concat(body(&['?', '>']))).star())
+            .concat(sym('?').star())
+            .concat(str_("?>"));
+        let regexes = vec![sym('<'), str_("</"), comment, cdata, pi];
+        let ws: Vec<u8> = vec![b' '];
+        let (arms, dispatch) = structural_arms(&regexes, &ws).unwrap();
+        let fam = match &arms[dispatch[b'<' as usize] as usize - 1] {
+            StructuralArm::Family(f) => f,
+            other => panic!("{other:?}"),
+        };
+        // (input-from-<, expected (kind, len)) — kind 0=lt 1=ltslash
+        // 2=comment 3=cdata 4=pi.
+        for (text, want) in [
+            ("<", Some((0usize, 1usize))),
+            ("<x", Some((0, 1))),                  // no branch for x: bare
+            ("</", Some((1, 2))),
+            ("</x", Some((1, 2))),
+            ("<!", Some((0, 1))),                  // nested fails: bare
+            ("<!-->", Some((0, 1))),               // incomplete comment: bare
+            ("<!---->", Some((2, 7))),             // empty comment
+            ("<!--a--->", Some((2, 9))),
+            ("<![CDATA[x]]>", Some((3, 13))),
+            ("<![CDATA[arr[1]]]>", Some((3, 18))),
+            ("<?xml ?>", Some((4, 8))),
+            ("<?a???>", Some((4, 7))),
+            ("", None),
+        ] {
+            let got = scan_family(fam, text.as_bytes(), 0);
+            assert_eq!(got, want, "on {text:?}");
+        }
     }
 }

@@ -14,3 +14,7 @@ pub mod shape;
 mod bytes;
 pub mod lr;
 pub mod lex;
+#[doc(hidden)]
+pub mod shape_dbg {
+    pub use crate::shape::{delimited, literal, run};
+}

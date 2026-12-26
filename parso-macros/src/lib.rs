@@ -465,7 +465,7 @@ fn structural_arm_code(
                 }
             }
         }
-        StructuralArm::Run(RunShape { class, excluded }) => {
+        StructuralArm::Run(RunShape { class, excluded, .. }) => {
             let m = class_matches(class, quote! { bytes[i] });
             let mut shrink = quote! {};
             for e in excluded {
@@ -1076,7 +1076,22 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     let structural_code = {
         let ws_bytes: Vec<u8> =
             ws_chars.iter().map(|c| *c as u32 as u8).collect();
-        parso_core::shape::structural_arms(&lowered, &ws_bytes).map(
+        parso_core::shape::structural_arms(&lowered, &ws_bytes).and_then(
+            |(arms, dispatch)| {
+                // Family arms await the nested emission (rung 3 of
+                // docs/family-gate.md): the trie gate now builds them,
+                // but the flat structural emission cannot run them —
+                // suppress rather than mis-emit.
+                if arms
+                    .iter()
+                    .any(|a| matches!(a, parso_core::shape::StructuralArm::Family(_)))
+                {
+                    return None;
+                }
+                Some((arms, dispatch))
+            },
+        )
+        .map(
             |(arms, dispatch)| {
                 let kind_table: Vec<u8> = (0..256usize)
                     .map(|b| {
@@ -1654,10 +1669,11 @@ pub fn lexer(input: TokenStream) -> TokenStream {
                         format_ident!("__PARSO_CLASS_{}", variants[*kind]);
                     let table: Vec<bool> = (0..256u32)
                         .map(|b| {
-                            b < 128
-                                && run.class.contains(
-                                    &char::from_u32(b).expect("ascii"),
-                                )
+                            run.high_continues && b >= 0x80
+                                || b < 128
+                                    && run.class.contains(
+                                        &char::from_u32(b).expect("ascii"),
+                                    )
                         })
                         .collect();
                     if !emitted_tables.iter().any(|(n, _)| *n == table_name) {
