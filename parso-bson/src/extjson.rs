@@ -45,15 +45,15 @@ pub enum Mode {
     Relaxed,
 }
 
-fn s(text: impl Into<String>) -> Json<'static> {
-    Json::Str(Cow::Owned(text.into()))
+fn s<'a>(text: impl Into<Cow<'a, str>>) -> Json<'a> {
+    Json::Str(text.into())
 }
 
 fn num(text: String) -> Json<'static> {
     Json::Num(NumText::new(&text).expect("a number's text"))
 }
 
-fn obj<const N: usize>(entries: [(&'static str, Json<'static>); N]) -> Json<'static> {
+fn obj<'a, const N: usize>(entries: [(&'static str, Json<'a>); N]) -> Json<'a> {
     Json::Obj(entries.into_iter().map(|(k, v)| (Cow::Borrowed(k), v)).collect())
 }
 
@@ -78,15 +78,16 @@ fn double_text(v: f64) -> String {
 }
 
 impl Value<'_> {
-    /// The value as Extended JSON, a `parso_json::Value`.
-    pub fn to_extjson(&self, mode: Mode) -> Result<Json<'static>, Error> {
+    /// The value as Extended JSON, a `parso_json::Value` borrowing its
+    /// names and strings.
+    pub fn to_extjson(&self, mode: Mode) -> Result<Json<'_>, Error> {
         let relaxed = mode == Mode::Relaxed;
         Ok(match self {
             Value::Double(v) if relaxed && v.is_finite() && !(*v == 0.0 && v.is_sign_negative()) => num(format!("{v:?}")),
             Value::Double(v) => obj([("$numberDouble", s(double_text(*v)))]),
             Value::String(text) => s(text.as_ref()),
             Value::Document(elements) => Json::Obj(
-                elements.iter().map(|(k, v)| Ok((Cow::Owned(k.to_string()), v.to_extjson(mode)?))).collect::<Result<_, Error>>()?,
+                elements.iter().map(|(k, v)| Ok((Cow::Borrowed(k.as_ref()), v.to_extjson(mode)?))).collect::<Result<_, Error>>()?,
             ),
             Value::Array(values) => Json::Arr(values.iter().map(|v| v.to_extjson(mode)).collect::<Result<_, Error>>()?),
             Value::Binary(b) => obj([("$binary", obj([("base64", s(parso_core::base64::encode(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
@@ -109,7 +110,7 @@ impl Value<'_> {
             Value::Symbol(text) => obj([("$symbol", s(text.as_ref()))]),
             Value::JavaScriptWithScope(code, scope) => {
                 let scope: Value<'_> = crate::read(scope)?;
-                obj([("$code", s(code.as_ref())), ("$scope", scope.to_extjson(mode)?)])
+                obj([("$code", s(code.as_ref())), ("$scope", scope.to_extjson(mode)?.into_owned())])
             }
             Value::Int32(n) if relaxed => num(n.to_string()),
             Value::Int32(n) => obj([("$numberInt", s(n.to_string()))]),
@@ -177,7 +178,6 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         Json::Str(t) => Ok(t.to_string()),
         _ => Err(bad(what)),
     };
-    let field = |v: &Json<'_>, key: &str| v.get(key).map(own).ok_or_else(|| bad(&format!("an object with `{key}`")));
     let exactly = |v: &Json<'_>, keys: &[&str]| match v {
         Json::Obj(e) if e.len() == keys.len() && e.iter().all(|(k, _)| keys.contains(&k.as_ref())) => Ok(()),
         _ => Err(bad(&format!("an object of {}", keys.join(", ")))),
@@ -204,8 +204,8 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         ["$numberDecimal"] => Value::Decimal128(text(value, "a string of a decimal")?.parse::<Decimal128>()?),
         ["$binary"] => {
             exactly(value, &["base64", "subType"])?;
-            let bytes = parso_core::base64::decode(&text(&field(value, "base64")?, "base64")?).ok_or_else(|| bad("base64"))?;
-            let sub = text(&field(value, "subType")?, "a subtype")?;
+            let bytes = parso_core::base64::decode(&text(field(value, "base64", first)?, "base64")?).ok_or_else(|| bad("base64"))?;
+            let sub = text(field(value, "subType", first)?, "a subtype")?;
             let subtype = match sub.len() {
                 1 | 2 => u8::from_str_radix(&sub, 16).map_err(|_| bad("a subtype of hex digits"))?,
                 _ => return Err(bad("a subtype of one or two hex digits")),
@@ -215,8 +215,8 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         ["$uuid"] => Value::Binary(Uuid::parse_str(&text(value, "a UUID")?)?.into()),
         ["$code"] => Value::JavaScript(Cow::Owned(text(value, "a string")?)),
         ["$code", "$scope"] | ["$scope", "$code"] => {
-            let code = text(&field_of(entries, "$code"), "a string")?;
-            let scope = match Value::from_extjson(&field_of(entries, "$scope"))? {
+            let code = text(field_of(entries, "$code"), "a string")?;
+            let scope = match Value::from_extjson(field_of(entries, "$scope"))? {
                 d @ Value::Document(_) => crate::write(&d)?,
                 _ => return Err(bad("a document as its scope")),
             };
@@ -224,25 +224,25 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         }
         ["$timestamp"] => {
             exactly(value, &["t", "i"])?;
-            Value::Timestamp(Timestamp { time: u32_of(&field(value, "t")?)?, increment: u32_of(&field(value, "i")?)? })
+            Value::Timestamp(Timestamp { time: u32_of(field(value, "t", first)?)?, increment: u32_of(field(value, "i", first)?)? })
         }
         ["$regularExpression"] => {
             exactly(value, &["pattern", "options"])?;
-            let options = text(&field(value, "options")?, "a string")?;
-            Value::Regex(Regex { pattern: Cow::Owned(text(&field(value, "pattern")?, "a string")?), options: Cow::Owned(options) })
+            let options = text(field(value, "options", first)?, "a string")?;
+            Value::Regex(Regex { pattern: Cow::Owned(text(field(value, "pattern", first)?, "a string")?), options: Cow::Owned(options) })
         }
         ["$dbPointer"] => {
             exactly(value, &["$ref", "$id"])?;
-            let Value::ObjectId(id) = Value::from_extjson(&field(value, "$id")?)? else {
+            let Value::ObjectId(id) = Value::from_extjson(field(value, "$id", first)?)? else {
                 return Err(bad("an object id as its `$id`"));
             };
-            Value::DbPointer(Cow::Owned(text(&field(value, "$ref")?, "a string")?), id)
+            Value::DbPointer(Cow::Owned(text(field(value, "$ref", first)?, "a string")?), id)
         }
         ["$date"] => Value::DateTime(match value {
             Json::Str(t) => DateTime::parse_rfc3339(t)?,
             Json::Obj(_) => {
                 exactly(value, &["$numberLong"])?;
-                DateTime(strict_int(&text(&field(value, "$numberLong")?, "a string")?).ok_or_else(|| bad("an integer of 64 bits"))?)
+                DateTime(strict_int(&text(field(value, "$numberLong", first)?, "a string")?).ok_or_else(|| bad("an integer of 64 bits"))?)
             }
             _ => return Err(bad("a string or `$numberLong`")),
         }),
@@ -254,20 +254,13 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
     }))
 }
 
-fn field_of(entries: &[(Cow<'_, str>, Json<'_>)], key: &str) -> Json<'static> {
-    let v = entries.iter().find(|(k, _)| k == key).map(|(_, v)| v).expect("the key matched");
-    own(v)
+/// The value under `key` in the object `v` of the wrapper `first`.
+fn field<'v, 'j>(v: &'v Json<'j>, key: &str, first: &str) -> Result<&'v Json<'j>, Error> {
+    v.get(key).ok_or_else(|| Error::custom(format!("`{first}` holds an object with `{key}`")))
 }
 
-fn own(v: &Json<'_>) -> Json<'static> {
-    match v {
-        Json::Null => Json::Null,
-        Json::Bool(b) => Json::Bool(*b),
-        Json::Num(n) => Json::Num(NumText::new(n.as_str()).expect("a number")),
-        Json::Str(t) => Json::Str(Cow::Owned(t.to_string())),
-        Json::Arr(a) => Json::Arr(a.iter().map(own).collect()),
-        Json::Obj(e) => Json::Obj(e.iter().map(|(k, v)| (Cow::Owned(k.to_string()), own(v))).collect()),
-    }
+fn field_of<'v, 'j>(entries: &'v [(Cow<'j, str>, Json<'j>)], key: &str) -> &'v Json<'j> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v).expect("the key matched")
 }
 
 /// An integer's text as the spec has one in a string: a sign and digits.

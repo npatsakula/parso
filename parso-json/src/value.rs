@@ -65,6 +65,11 @@ impl<'i> NumText<'i> {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The same text, owned.
+    pub fn into_owned(self) -> NumText<'static> {
+        NumText(Cow::Owned(self.0.into_owned()))
+    }
 }
 
 impl std::ops::Deref for NumText<'_> {
@@ -112,6 +117,18 @@ impl Value<'_> {
         match self {
             Value::Num(t) => parse_f64(t.as_str()),
             _ => None,
+        }
+    }
+
+    /// The same value owning its strings, keys and numbers' text.
+    pub fn into_owned(self) -> Value<'static> {
+        match self {
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(b),
+            Value::Num(n) => Value::Num(n.into_owned()),
+            Value::Str(s) => Value::Str(Cow::Owned(s.into_owned())),
+            Value::Arr(items) => Value::Arr(items.into_iter().map(Value::into_owned).collect()),
+            Value::Obj(entries) => Value::Obj(entries.into_iter().map(|(k, v)| (Cow::Owned(k.into_owned()), v.into_owned())).collect()),
         }
     }
 }

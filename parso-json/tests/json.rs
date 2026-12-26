@@ -1032,3 +1032,17 @@ proptest! {
         prop_assert_eq!(skips(text), syntax, "{}", shown);
     }
 }
+
+/// A value read borrowing its input is the same value owned, and
+/// outlives the input.
+#[test]
+fn a_value_owned_outlives_its_input() {
+    let owned = {
+        let text = String::from(r#"{"a\n":[1.5,"x",null,true],"b":{"c":"d"}}"#);
+        let read: parso_json::Value<'_> = parso_json::read(&text).unwrap();
+        let owned = read.clone().into_owned();
+        assert_eq!(owned, read);
+        owned
+    };
+    assert_eq!(parso_json::write(&owned).unwrap(), r#"{"a\n":[1.5,"x",null,true],"b":{"c":"d"}}"#);
+}

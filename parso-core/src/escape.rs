@@ -106,6 +106,7 @@ impl<const N: usize> EscapeSpec<N> {
     /// almost never need escapes), dirty chunks flush per byte. Byte
     /// boundaries stay char boundaries: flushes happen only at
     /// escape-needing bytes (ASCII by construction) and at the end.
+    #[inline]
     pub fn escape_into(
         &self,
         s: &str,
