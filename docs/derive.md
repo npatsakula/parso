@@ -384,6 +384,45 @@ then to the sink in one call; a sink error is `ErrorKind::Io`.
 `encoded_len` costs a write. JSON also has `write_pretty(&v, "  ")`,
 the same text as `serde_json::to_string_pretty`.
 
+## Compared with deser
+
+Armin Ronacher's deser follows serde's attributes and was the floor
+these derives were measured against: 61 small programs, one per deser
+attribute or type and per format, run on 2026-11-22. What deser has
+and these derives do too: renaming, aliases, `default` (on a field, a
+struct and a variant), `skip` in either direction, `skip_if`,
+`required`, `flatten` (of a struct, an `Option`, a map, a tagged enum,
+and inside a struct variant), `deny_unknown`, `transparent`,
+`from`/`try_from`/`into`, `bound`, all four enum representations,
+`other` (holding the name or not), variant `skip`, integer variant
+tags, missing against null, and errors at a path (``at
+`listeners[1].port` ``). Where they differ:
+
+- **Not buffered.** deser buffers an internally tagged or untagged
+  value to read it; these derives read it again from where it stands.
+- **An untagged enum is checked at expansion.** A variant that an
+  earlier one would always swallow is refused (`allow_undecided` to
+  accept one the check cannot decide); deser takes the first that reads.
+- **Adapters are functions.** `with = module` and the conversions
+  stand where deser has `as = Adapter`, `serialize_as` and
+  `deserialize_as`; there is no adapter of one direction only, and a
+  field's `try_from` needs `TryFrom` (an `IpAddr` from a `String` takes
+  `with`).
+- **Not taken:** `alias_all`, `tag_alias`, `content_alias`, `repr`
+  (an enum by its discriminant), `expecting`, `crate`, a name given as a
+  constant or macro (`name = ID`), a variant's `untagged`,
+  `rename_all(serialize = …, deserialize = …)` and separate read and
+  write bounds, and `validate`'s checks (a `try_from` type does that
+  work). serde's `skip_serializing` and `skip_deserializing` are
+  `skip_write` and `skip_read` here.
+- **Types not taken:** `Box<[T]>`, `Rc<str>` and `Arc<[T]>`, and
+  `SystemTime`; `u128` past 64 bits in JSON and MessagePack (CBOR
+  refuses it with the range).
+- **Refused, by design.** XML, DER and protobuf refuse the keys they
+  cannot read (`tag`, `default`, `alias`); deser has no such formats.
+  A `Limits::depth` raised far past its default can overflow the stack
+  (`Limits::depth` says what holds).
+
 ## What a derive emits
 
 `ReadX` implements `parso::format::Read<'i, X>` and `WriteX`
