@@ -102,8 +102,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::borrow::Cow;
-
 use parso_core::cfg::Ast;
 use parso_core::cfg::Grammar;
 use parso_core::cfg::Tok;
@@ -114,6 +112,8 @@ use parso_core::lex::Spanned;
 use parso_macros::grammar;
 use parso_macros::lexer;
 
+mod checks;
+mod dom;
 mod events;
 mod source;
 #[cfg(feature = "simd")]
@@ -122,16 +122,14 @@ mod stream;
 mod typed;
 #[cfg(feature = "simd")]
 pub use simd_source::MaskSource;
+pub use dom::{Document, Element, Node, dom};
 pub use events::{Attr, Event, EventCursor, Events, OwnedEvents, events};
 pub use source::{BatchSource, ScanTokSource};
 pub use stream::{EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed};
-// The derive shares the trait's name (serde's pattern — trait and
-// derive macro live in different namespaces and resolve by use).
-pub use parso_macros::ReadXml;
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
-
+pub use parso_macros::ReadXml;
 
 lexer! {
     pub XmlLex {
@@ -497,37 +495,6 @@ impl Xml {
         Events::new(input, self.max_depth)
     }
 
-    /// Parses a whole document to the DOM (an owned-or-borrowed
-    /// Element/Text tree with mixed content; comments and PIs are not
-    /// DOM nodes — they are events only).
-    pub fn dom<'a>(&self, input: &'a str) -> Result<Document<'a>, Error> {
-        let mut events = self.events(input);
-        let mut stack: Vec<Element> = Vec::new();
-        let mut root: Option<Element> = None;
-        while let Some(ev) = events.next_event()? {
-            match ev {
-                Event::StartTag { name, attrs, self_closing } => {
-                    if self_closing {
-                        let el = Element { name, attrs, children: Vec::new() };
-                        attach(&mut stack, &mut root, Node::Element(el));
-                    } else {
-                        stack.push(Element { name, attrs, children: Vec::new() });
-                    }
-                }
-                Event::EndTag { .. } => {
-                    let el = stack.pop().expect("the walker matches every end tag");
-                    attach(&mut stack, &mut root, Node::Element(el));
-                }
-                Event::Text(t) => attach(&mut stack, &mut root, Node::Text(t)),
-                // CDATA is character data: a text node, raw body.
-                Event::Cdata(t) => attach(&mut stack, &mut root, Node::Text(Cow::Borrowed(t))),
-                Event::Comment { .. } | Event::PI { .. } => {}
-            }
-        }
-        let root = root.ok_or_else(|| Error::custom("no document element"))?;
-        Ok(Document { root })
-    }
-
     /// Lexes and parses to the named-AST form, the deserialization
     /// half of [`Xml::validate`]. The AST carries no byte offsets, so
     /// its structural errors render from the LR row when the LR tables
@@ -556,7 +523,7 @@ impl Xml {
     /// equality, attribute uniqueness).
     pub fn validate(&self, input: &str) -> Result<(), Error> {
         let ast = self.parse_ast(input)?;
-        check_names(&ast)
+        checks::check_names(&ast)
     }
 
     /// The lexer this handle was built from (already checked).
@@ -575,53 +542,6 @@ impl Default for Xml {
     fn default() -> Self {
         Xml::new().expect("the XML token set satisfies all six checks")
     }
-}
-
-/// Parses a whole document to the DOM, constructing the handle per
-/// call.
-pub fn dom(input: &str) -> Result<Document<'_>, Error> {
-    Xml::new()?.dom(input)
-}
-
-fn attach<'a>(
-    stack: &mut Vec<Element<'a>>,
-    root: &mut Option<Element<'a>>,
-    node: Node<'a>,
-) {
-    if let Some(top) = stack.last_mut() {
-        top.children.push(node);
-    } else if let Node::Element(el) = node {
-        // Only the document element can arrive with an empty stack:
-        // the walker rejects text and CDATA outside element content.
-        *root = Some(el);
-    }
-}
-
-// ---------------------------------------------------------------------
-// DOM
-
-/// A DOM node: an element or a text run. Mixed content is the natural
-/// shape — both kinds sit in the same children list.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Node<'a> {
-    Element(Element<'a>),
-    Text(Cow<'a, str>),
-}
-
-/// An element: borrowed name, attributes and children (comments and
-/// PIs are events, not nodes).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Element<'a> {
-    pub name: &'a str,
-    pub attrs: Vec<Attr<'a>>,
-    pub children: Vec<Node<'a>>,
-}
-
-/// A parsed document: exactly one root element (the walker enforces
-/// that before the DOM is built).
-#[derive(Debug, Clone, PartialEq)]
-pub struct Document<'a> {
-    pub root: Element<'a>,
 }
 
 // ---------------------------------------------------------------------
@@ -647,76 +567,6 @@ pub fn print_tokens(input: &str, spans: &[Spanned]) -> String {
         out.push_str(&input[s.start..s.start + s.len]);
     }
     out
-}
-
-// ---------------------------------------------------------------------
-// The AST-side context-sensitive checks
-
-/// Checks the two rules a CFG cannot express, over the parsed AST:
-/// end-tag name equality and attribute uniqueness. The AST carries no
-/// byte offsets, so these render as contract texts; the walk reports
-/// the same findings with offsets.
-fn check_names(ast: &Ast<XmlTok<'_>, &'static str, &'static str>) -> Result<(), Error> {
-    match ast {
-        Ast::NonTerminal { node: "element", prod: "pair", children } => {
-            let name = children.first();
-            let end = children.last();
-            match (name, end) {
-                (
-                    Some(Ast::Terminal(XmlTok::Word(a))),
-                    Some(Ast::Terminal(XmlTok::Word(b))),
-                ) => {
-                    if a != b {
-                        return Err(Error::custom(format!(
-                            "mismatched end tag: expected `</{a}>`, found `</{b}>`"
-                        )));
-                    }
-                }
-                _ => return Err(Error::custom("malformed element")),
-            }
-            for child in &children[1..children.len() - 1] {
-                check_names(child)?;
-            }
-        }
-        Ast::NonTerminal { node: "attrs", prod: "cons", children } => {
-            let mut names = Vec::new();
-            collect_attr_names(ast, &mut names);
-            let mut sorted = names.clone();
-            sorted.sort_unstable();
-            sorted.dedup();
-            if sorted.len() != names.len() {
-                return Err(Error::custom("duplicate attribute"));
-            }
-            for child in children {
-                check_names(child)?;
-            }
-        }
-        Ast::NonTerminal { children, .. } => {
-            for child in children {
-                check_names(child)?;
-            }
-        }
-        Ast::Terminal(_) => {}
-    }
-    Ok(())
-}
-
-/// Walks an `attrs` nil/cons chain collecting attribute-name texts.
-fn collect_attr_names<'x, 'i>(
-    ast: &'x Ast<XmlTok<'i>, &'static str, &'static str>,
-    out: &mut Vec<&'x str>,
-) {
-    let Ast::NonTerminal { node: "attrs", prod: "cons", children } = ast else {
-        return;
-    };
-    if let Some(Ast::NonTerminal { node: "attr", children: attr_children, .. }) = children.first() {
-        if let Some(Ast::Terminal(XmlTok::Word(n))) = attr_children.first() {
-            out.push(n);
-        }
-    }
-    if let Some(rest) = children.get(1) {
-        collect_attr_names(rest, out);
-    }
 }
 
 // ---------------------------------------------------------------------
