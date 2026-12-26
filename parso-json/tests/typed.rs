@@ -357,7 +357,7 @@ enum Shape {
 
 #[test]
 fn enum_reads_match_the_serde_path() {
-    let json = parso_json::Json::new();
+    let json = parso_json::Json;
     let docs = [
         "\"Unit\"".to_string(),
         r#"{"Circle":2.5}"#.to_string(),
@@ -402,7 +402,7 @@ fn enum_reads_match_the_serde_path() {
 
 #[test]
 fn enum_traps_are_rejected_with_reasons() {
-    let json = parso_json::Json::new();
+    let json = parso_json::Json;
     // (doc, expected substring of OUR message)
     let traps: &[(&str, &str)] = &[
         ("42", "expected an enum"),
@@ -1388,7 +1388,7 @@ fn a_number_past_a_floats_largest_is_out_of_range() {
     assert!(read::<f32>("1e39").is_err());
     assert!(read::<F>(r#"{"x":1e39,"z":1}"#).is_err());
     assert!(read::<F>(r#"{"x":1,"z":-1e400}"#).is_err());
-    assert!(Json::new().parse::<F>(r#"{"x":1,"z":1e400}"#).is_err());
+    assert!(Json.parse::<F>(r#"{"x":1,"z":1e400}"#).is_err());
     assert!(serde_json::from_str::<F>(r#"{"x":1,"z":1e400}"#).is_err());
     assert_eq!(read::<f32>("3.4028235e38").unwrap(), f32::MAX);
     assert!(read::<parso_json::Value<'_>>("1e400").unwrap().as_f64().is_none());
@@ -1404,7 +1404,7 @@ fn an_f32_is_written_by_its_own_shortest_text() {
     assert_eq!(parso_json::write(&F { x: 0.1 }).unwrap(), r#"{"x":0.1}"#);
     assert_eq!(parso_json::write(&0.1f32).unwrap(), "0.1");
     assert_eq!(parso_json::write(&vec![0.1f32, 2.0]).unwrap(), "[0.1,2.0]");
-    assert_eq!(Json::new().to_string(&F { x: 0.1 }).unwrap(), serde_json::to_string(&F { x: 0.1 }).unwrap());
+    assert_eq!(Json.to_string(&F { x: 0.1 }).unwrap(), serde_json::to_string(&F { x: 0.1 }).unwrap());
 }
 
 /// A sequence of small elements is given room for their text, not 96
@@ -1414,7 +1414,7 @@ fn a_sequence_of_bytes_is_not_given_a_records_room() {
     let text = parso_json::write(&vec![0u8; 1_000_000]).unwrap();
     assert_eq!(text.len(), 2_000_001);
     assert!(text.capacity() <= 8_000_000, "{}", text.capacity());
-    let text = Json::new().to_string(&vec![0u8; 1_000_000]).unwrap();
+    let text = Json.to_string(&vec![0u8; 1_000_000]).unwrap();
     assert!(text.capacity() <= 8_000_000, "{}", text.capacity());
 }
 

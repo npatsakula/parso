@@ -11,7 +11,7 @@ use parso_core::source::Tok;
 
 use crate::grammar::xmllex;
 use crate::syntax::{self, st, Next, Place};
-use crate::{DEFAULT_MAX_DEPTH, Error, Found, Result, checks};
+use crate::{Error, Found, Limits, Result, checks};
 
 /// The kind of a fetched token, for a choice; the end of input is the
 /// kind no production has.
@@ -37,7 +37,7 @@ macro_rules! accept {
 /// The event walk over one document with the default nesting limit:
 /// [`Xml::events`](crate::Xml::events) without a handle.
 pub fn events(input: &str) -> Events<'_> {
-    Events::new(input, DEFAULT_MAX_DEPTH)
+    Events::new(input, Limits::DEFAULT.depth_u32())
 }
 
 /// One streaming event. Text is the run's exact bytes, and borrows when it has no

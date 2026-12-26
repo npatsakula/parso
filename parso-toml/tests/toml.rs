@@ -366,10 +366,10 @@ fn what_cannot_be_written_is_refused() {
 #[test]
 fn nesting_has_a_limit_and_no_stack() {
     let deep = |n: usize| format!("a = {}{}", "[".repeat(n), "]".repeat(n));
-    assert!(Document::parse(&deep(parso_toml::MAX_DEPTH)).is_ok());
+    assert!(Document::parse(&deep(<parso_toml::Toml as parso_toml::Format>::LIMITS.depth)).is_ok());
     assert_eq!(
-        Document::parse(&deep(parso_toml::MAX_DEPTH + 1)).unwrap_err().to_string(),
-        format!("nesting past the limit of 128 at byte {}", 4 + parso_toml::MAX_DEPTH)
+        Document::parse(&deep(<parso_toml::Toml as parso_toml::Format>::LIMITS.depth + 1)).unwrap_err().to_string(),
+        format!("nesting past the limit of 128 at byte {}", 4 + <parso_toml::Toml as parso_toml::Format>::LIMITS.depth)
     );
     assert!(Document::parse(&format!("a = {}", "[".repeat(100_000))).is_err());
     // A list as long as a file is no nesting: an array of 200,000 and as many lines.

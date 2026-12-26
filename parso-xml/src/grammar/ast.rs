@@ -54,14 +54,14 @@ pub struct XmlGrammar {
 
 impl XmlGrammar {
     /// Validates the grammar and proves the bridge, with
-    /// [`DEFAULT_MAX_DEPTH`](crate::DEFAULT_MAX_DEPTH) nesting.
+    /// [`Limits::DEFAULT`](crate::Limits::DEFAULT) nesting.
     pub fn new() -> Result<XmlGrammar, Error> {
-        XmlGrammar::with_max_depth(crate::DEFAULT_MAX_DEPTH)
+        XmlGrammar::with_limits(crate::Limits::DEFAULT)
     }
 
     /// Like [`XmlGrammar::new`], with an explicit nesting limit for
     /// [`XmlGrammar::validate`].
-    pub fn with_max_depth(max_depth: u32) -> Result<XmlGrammar, Error> {
+    pub fn with_limits(limits: crate::Limits) -> Result<XmlGrammar, Error> {
         let grammar = xml_grammar::grammar();
         grammar
             .validate(&xml_grammar::START)
@@ -77,7 +77,7 @@ impl XmlGrammar {
             &xml_grammar::TERMINAL_KINDS,
         )
         .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
-        Ok(XmlGrammar { grammar, bridge, max_depth })
+        Ok(XmlGrammar { grammar, bridge, max_depth: limits.depth_u32() })
     }
 
     /// The PROVED scanner↔parser bridge — kind→terminal lookup and

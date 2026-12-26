@@ -27,7 +27,7 @@ fn main() {
     doc.push(']');
     println!("doc: {} bytes", doc.len());
 
-    let json = parso_json::Json::new();
+    let json = parso_json::Json;
     let iters = 200;
 
     // Warm everything.

@@ -525,6 +525,10 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Containers nest 128 deep, as serde_json's do: the limits of a
+    /// format that says none of its own.
+    pub const DEFAULT: Limits = Limits { depth: 128 };
+
     /// Containers nest 512 deep, the counted lexer's default: the
     /// limits of the binary formats.
     pub const COUNTED: Limits = Limits { depth: crate::counted::CountedLexer::DEFAULT_MAX_DEPTH };
@@ -532,6 +536,12 @@ impl Limits {
     /// The limits of a format whose containers nest as deep as `depth`.
     pub const fn depth(depth: usize) -> Limits {
         Limits { depth }
+    }
+
+    /// The depth as a `u32`, what a reader that counts in one holds;
+    /// past it, as deep as a `u32` goes.
+    pub const fn depth_u32(self) -> u32 {
+        if self.depth > u32::MAX as usize { u32::MAX } else { self.depth as u32 }
     }
 
     /// The same, nesting as deep as `depth`.
@@ -545,7 +555,7 @@ pub trait Format {
     /// What a read refuses past unless told otherwise: what `read` reads
     /// under and `read_with` is given to change. Nesting as deep as 128
     /// unless the format says.
-    const LIMITS: Limits = Limits { depth: 128 };
+    const LIMITS: Limits = Limits::DEFAULT;
     /// The cursor a value is read from, over input that lives for `'i`.
     type Reader<'i>;
     /// What a value is written into.

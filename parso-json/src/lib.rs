@@ -54,7 +54,7 @@ pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};
 pub use reader::Reader;
 pub use value::{NumText, Value};
-pub use with_serde::{Json, DEFAULT_MAX_DEPTH};
+pub use with_serde::Json;
 pub use write::{pretty, write, write_into, write_pretty, write_to};
 
 /// JSON as a [`parso_core::format::Format`]: a value is read from a

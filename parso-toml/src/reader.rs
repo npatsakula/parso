@@ -34,6 +34,8 @@ pub struct Reader<'t> {
     rereads: parso_core::format::Rereads,
     /// The untagged enums being read, each a level of nesting.
     nest: usize,
+    /// How deep containers and untagged enums may nest together.
+    depth: usize,
 }
 
 #[derive(Clone)]
@@ -44,12 +46,12 @@ enum Open<'t> {
 
 impl<'t> Reader<'t> {
     pub(crate) fn new(root: &'t Node<'t>) -> Reader<'t> {
-        Reader { next: Some(root), open: Vec::new(), at: 0, input: None, rereads: Default::default(), nest: 0 }
+        Reader { next: Some(root), open: Vec::new(), at: 0, input: None, rereads: Default::default(), nest: 0, depth: <crate::Toml as crate::Format>::LIMITS.depth }
     }
 
     /// A reader of `root`, a document of `input`.
-    pub(crate) fn of(root: &'t Node<'t>, input: &'t str) -> Reader<'t> {
-        Reader { input: Some(input), ..Reader::new(root) }
+    pub(crate) fn of(root: &'t Node<'t>, input: &'t str, depth: usize) -> Reader<'t> {
+        Reader { input: Some(input), depth, ..Reader::new(root) }
     }
 
     /// Where `key`, read when its value stood at `at`, is drawn in an
@@ -236,8 +238,8 @@ impl<'t> Reader<'t> {
     /// or a table is: a variant that holds the enum ends at the limit.
     pub fn enter_untagged(&mut self) -> Result<(), Error> {
         self.nest += 1;
-        match self.open.len() + self.nest > crate::MAX_DEPTH {
-            true => Err(Error::limit(self.pos(), "nesting", crate::MAX_DEPTH)),
+        match self.open.len() + self.nest > self.depth {
+            true => Err(Error::limit(self.pos(), "nesting", self.depth)),
             false => Ok(()),
         }
     }

@@ -12,47 +12,29 @@ mod reference;
 mod tests;
 
 /// JSON through serde: [`Json::parse`] reads any `Deserialize` type and
-/// [`Json::to_string`] writes any `Serialize` one. The handle is the
-/// nesting limit and nothing else, so making one costs nothing and there
-/// is nothing to share or build once. For types of your own without
+/// [`Json::to_string`] writes any `Serialize` one; it is also the format
+/// that [`Read`](crate::Read) and [`Write`](crate::Write) are of. For types of your own without
 /// serde, derive [`ReadJson`] and [`WriteJson`] and call [`read`] and
 /// [`write`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Json {
-    /// Nesting limit: the reader recurses, so unbounded depth would
-    /// overflow the stack — the same reason serde_json caps at 128.
-    max_depth: u32,
-}
-
-/// The default nesting limit, matching serde_json.
-pub const DEFAULT_MAX_DEPTH: u32 = 128;
-
-impl Default for Json {
-    fn default() -> Json {
-        Json::new()
-    }
-}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Json;
 
 impl Json {
-    /// A handle with [`DEFAULT_MAX_DEPTH`] nesting.
-    pub const fn new() -> Json {
-        Json::with_max_depth(DEFAULT_MAX_DEPTH)
-    }
-
-    /// A handle with an explicit nesting limit.
-    pub const fn with_max_depth(max_depth: u32) -> Json {
-        Json { max_depth }
-    }
-
     /// Deserializes any serde type from JSON, parso underneath: the
     /// document is read whole into a [`Value`] tree first, every byte
     /// decision the native reader's and its errors at their byte, and
     /// the type is then deserialized from the tree. A type that derives
     /// `ReadJson` is read with no tree at all, by [`crate::read`].
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
+        self.parse_with(input, <Json as crate::Format>::LIMITS)
+    }
+
+    /// [`Json::parse`] under `limits`: containers nest as deep as
+    /// `limits.depth`.
+    pub fn parse_with<'de, T: Deserialize<'de>>(&self, input: &'de str, limits: crate::Limits) -> Result<T, Error> {
         // The native DOM first (the pinned read tier — every byte
         // decision there), then the pure adapter (no JSON knowledge).
-        let mut cur = Reader::new(input)?.with_max_depth(self.max_depth);
+        let mut cur = Reader::new(input)?.with_limits(limits);
         let dom = cur.value::<Value>()?;
         if !cur.peek_raw().is_end() {
             return Err(Error::syntax(cur.peek_raw().start as usize, "the end of the input", "more after the value"));

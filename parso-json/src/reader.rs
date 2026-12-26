@@ -164,7 +164,7 @@ impl<'i> Reader<'i> {
         Ok(Reader {
             src: Batch::new(input, spans, kinds),
             depth: 0,
-            max_depth: 128,
+            max_depth: <crate::Json as crate::Format>::LIMITS.depth_u32(),
             skip_stack: Vec::new(),
             first_key: false,
             rereads: Default::default(),
@@ -179,22 +179,18 @@ impl<'i> Reader<'i> {
         Ok(Reader {
             src: Batch::new(input, spans, kinds),
             depth: 0,
-            max_depth: 128,
+            max_depth: <crate::Json as crate::Format>::LIMITS.depth_u32(),
             skip_stack: Vec::new(),
             first_key: false,
             rereads: Default::default(),
         })
     }
 
-    pub fn with_max_depth(mut self, max: u32) -> Self {
-        self.max_depth = max;
-        self
-    }
-
     /// The same cursor under `limits`: containers nest as deep as
     /// `limits.depth`.
-    pub fn with_limits(self, limits: parso_core::format::Limits) -> Self {
-        self.with_max_depth(u32::try_from(limits.depth).unwrap_or(u32::MAX))
+    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+        self.max_depth = limits.depth_u32();
+        self
     }
 
     // --- errors (all &self: coexist with text borrows) -----------

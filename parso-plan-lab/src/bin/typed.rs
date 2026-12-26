@@ -314,7 +314,7 @@ where
     assert!(parso_json::read::<parso_json::Value>(&written).unwrap() == dom, "{name}: the DOM doesn't write back");
     b.row(name, "write-dom", written.len(), tokens, || { black_box(parso_json::write(black_box(&dom)).unwrap()); });
     let tree: serde_json::Value = serde_json::from_str(text).unwrap();
-    let json = parso_json::Json::new();
+    let json = parso_json::Json;
     let ser = json.to_string(&tree).unwrap();
     // Only that it is JSON: serde_json reads a float back a unit off without
     // `float_roundtrip` and spells some floats otherwise, so neither its tree nor its
@@ -544,8 +544,8 @@ fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
             }
         }
     };
-    let xml_deep = parso_xml::Xml::with_max_depth(4096);
-    let by_grammar_deep = parso_xml::grammar::XmlGrammar::with_max_depth(4096).unwrap();
+    let xml_deep = parso_xml::Xml::with_limits(parso_xml::Limits::depth(4096));
+    let by_grammar_deep = parso_xml::grammar::XmlGrammar::with_limits(parso_xml::Limits::depth(4096)).unwrap();
     if !typed_above {
         b.row(name, "grammar", n, tokens, || { black_box(by_grammar_deep.validate(black_box(text)).unwrap()); });
     }

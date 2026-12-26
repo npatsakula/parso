@@ -15,9 +15,6 @@ use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 
-/// How deep arrays and inline tables may nest.
-pub const MAX_DEPTH: usize = 128;
-
 /// A value and the byte it stands at.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Node<'i> {
@@ -103,7 +100,7 @@ pub(crate) fn parse(input: &str, depth: usize) -> Result<Node<'_>, Error> {
     Ok(Node { at: 0, how: How::Header, what: What::Table(root) })
 }
 
-/// Refuses a document nested past `max`, [`MAX_DEPTH`] unless said,
+/// Refuses a document nested past `max`, 128 unless said,
 /// before a tree that deep is made.
 fn nesting(scan: &tomllex::Structural, max: usize) -> Result<(), Error> {
     let mut depth = 0usize;

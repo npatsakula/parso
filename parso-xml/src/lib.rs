@@ -136,10 +136,6 @@ pub struct Xml {
     max_depth: u32,
 }
 
-/// The default nesting limit, matching json's: the DOM builder walks
-/// the event stream iteratively, but consumers of the events recurse.
-pub const DEFAULT_MAX_DEPTH: u32 = 128;
-
 impl Default for Xml {
     fn default() -> Xml {
         Xml::new()
@@ -147,14 +143,16 @@ impl Default for Xml {
 }
 
 impl Xml {
-    /// A handle with [`DEFAULT_MAX_DEPTH`] nesting.
+    /// A handle under [`Limits::DEFAULT`]: elements nest 128 deep. The
+    /// DOM builder walks the events iteratively, but readers of the
+    /// events recurse.
     pub const fn new() -> Xml {
-        Xml::with_max_depth(DEFAULT_MAX_DEPTH)
+        Xml::with_limits(Limits::DEFAULT)
     }
 
-    /// A handle with an explicit nesting limit.
-    pub const fn with_max_depth(max_depth: u32) -> Xml {
-        Xml { max_depth }
+    /// A handle under `limits`: elements nest as deep as `limits.depth`.
+    pub const fn with_limits(limits: Limits) -> Xml {
+        Xml { max_depth: limits.depth_u32() }
     }
 
     /// The token stream: spans and offsets are bytes, from the

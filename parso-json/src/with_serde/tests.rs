@@ -36,7 +36,7 @@ fn streaming_matches_print_reference() {
         serde_json::json!({"a": 1}),
         serde_json::json!({"a": {"b": [true, false, null]}}),
     ];
-    let json = Json::new();
+    let json = Json;
     for v in values {
         assert_eq!(
             json.to_string(&v).unwrap(),
@@ -61,7 +61,7 @@ fn streaming_matches_print_reference() {
 fn lex_failures_carry_the_engine_expected_set() {
     // The facade no longer flattens a lex error into "invalid
     // token": the engine's set and found byte flow through.
-    let json = crate::Json::new();
+    let json = crate::Json;
     let err = json.parse::<serde_json::Value>("\"a\\q\"").unwrap_err();
     let text = err.to_string();
     assert!(

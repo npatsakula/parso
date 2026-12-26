@@ -18,7 +18,7 @@ pub enum Value<'t> {
     Table(BTreeMap<Cow<'t, str>, Value<'t>>),
 }
 
-/// Reads as deep as a document nests, which is [`MAX_DEPTH`](crate::MAX_DEPTH)
+/// Reads as deep as a document nests, which is [`Format::LIMITS`](crate::Format::LIMITS)
 /// arrays and inline tables and a table for each part of a key.
 impl<'t> Read<'t, Toml> for Value<'t> {
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {

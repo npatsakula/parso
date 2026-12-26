@@ -788,7 +788,7 @@ fn nesting_limit_guards_untrusted_input() {
     let deep = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
     let err = walk_all(&xml, &deep).unwrap_err();
     assert!(err.to_string().contains("nesting past the limit of 128"), "got: {err}");
-    let generous = Xml::with_max_depth(300);
+    let generous = Xml::with_limits(parso_xml::Limits::depth(300));
     assert!(walk_all(&generous, &deep).is_ok());
     // The DOM builder is iterative but its consumers are not: the same
     // limit governs dom().
@@ -826,8 +826,8 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
     // The nesting limit is the handle's, so both paths hold to it: at the
     // limit both read, one past it neither does.
     for (limit, depth) in [(128, 128), (128, 129), (3, 3), (3, 4), (1, 1), (1, 2)] {
-        let xml = Xml::with_max_depth(limit);
-        let by_grammar = parso_xml::grammar::XmlGrammar::with_max_depth(limit).unwrap();
+        let xml = Xml::with_limits(parso_xml::Limits::depth(limit as usize));
+        let by_grammar = parso_xml::grammar::XmlGrammar::with_limits(parso_xml::Limits::depth(limit as usize)).unwrap();
         let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
         let walked = walk_all(&xml, &doc).is_ok();
         assert_eq!(walked, depth <= limit as usize, "limit {limit}, depth {depth}");
@@ -1294,14 +1294,14 @@ fn a_greater_than_sign_reads_in_an_attribute_value() {
 #[test]
 fn the_streaming_walk_holds_to_the_nesting_limit() {
     for (limit, depth) in [(3u32, 3usize), (3, 4), (1, 2)] {
-        let xml = Xml::with_max_depth(limit);
+        let xml = Xml::with_limits(parso_xml::Limits::depth(limit as usize));
         let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
         let resident = resident_all(&xml, &doc);
         let streamed = read_all(xml.events_reader(doc.as_bytes()));
         assert_eq!(streamed, resident, "limit {limit}, depth {depth}");
         assert_eq!(streamed.is_ok(), depth <= limit as usize);
     }
-    let err = read_all(Xml::with_max_depth(2).events_reader(b"<a><b><c>".as_slice())).unwrap_err();
+    let err = read_all(Xml::with_limits(parso_xml::Limits::depth(2)).events_reader(b"<a><b><c>".as_slice())).unwrap_err();
     assert_eq!(err.to_string(), "nesting past the limit of 2 at byte 6");
 }
 

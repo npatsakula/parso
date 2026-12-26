@@ -479,7 +479,7 @@ fn bench_json_random(c: &mut Criterion) {
     });
     g.finish();
 
-    let json = Json::new();
+    let json = Json;
     let doc = random_json(1_000_000, SEED);
     let mut g = c.benchmark_group("json/random");
     g.throughput(Throughput::Bytes(doc.len() as u64))
@@ -503,7 +503,7 @@ fn bench_json_random(c: &mut Criterion) {
 
 fn bench_json(c: &mut Criterion) {
     let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
-    let json = Json::new();
+    let json = Json;
     let big = big_doc(10_000); // ~1 MB
     let value: Value = json.parse(&big).unwrap();
 

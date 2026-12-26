@@ -15,7 +15,7 @@ fn by_ir(ir: &parso_core::ir::LexIr, input: &str) -> Result<Vec<parso_core::lex:
 }
 
 fn json() -> parso_json::Json {
-    parso_json::Json::new()
+    parso_json::Json
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -187,7 +187,7 @@ fn streaming_agrees_with_the_ast_path() {
     // The streaming deserializer and the LR/AST parser are the same
     // language: every document (and every malformed one) must get the
     // same accept/reject verdict from both.
-    let json = parso_json::Json::new();
+    let json = parso_json::Json;
     let mut inputs: Vec<&str> = DOCS.to_vec();
     inputs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}", "[",
@@ -214,7 +214,7 @@ fn streaming_agrees_with_the_ast_path() {
 
 #[test]
 fn nesting_limit_guards_untrusted_input() {
-    let json = parso_json::Json::new();
+    let json = parso_json::Json;
     // 100 deep parses; 200 exceeds the default limit of 128 — an
     // error, not a stack overflow.
     let ok = format!("{}{}", "[".repeat(100), "]".repeat(100));
@@ -235,8 +235,8 @@ fn nesting_limit_guards_untrusted_input() {
     assert!(json.parse::<serde_json::Value>(&enum_deep).is_err());
 
     // Configurable.
-    let generous = parso_json::Json::with_max_depth(300);
-    assert!(generous.parse::<serde_json::Value>(&deep).is_ok());
+    let generous = parso_json::Limits::depth(300);
+    assert!(parso_json::Json.parse_with::<serde_json::Value>(&deep, generous).is_ok());
 }
 
 #[test]
