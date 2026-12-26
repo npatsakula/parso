@@ -26,7 +26,7 @@ refuse_derive_keys.rs:77:5-77:11 this field has no number where another field sa
 refuse_derive_keys.rs:83:13-83:18 `bytes` is not read from JSON, which has no byte string: `bytes` is for MessagePack, CBOR and BSON
 refuse_derive_keys.rs:90:13-90:18 `index` is not read from JSON: a variant is named by an integer in MessagePack and CBOR alone, said in `#[msgpack(...)]` or `#[cbor(...)]`
 refuse_derive_keys.rs:96:19-96:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
-refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, name, alias, skip, skip_if, keep_none, required, with, flatten, prefix, key, rest, bytes
+refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_if, keep_none, required, with, flatten, prefix, key, rest, bytes
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:25:8-25:27 TOML has no null to tell `Some(None)` from a field left out
 refuse_derive_shared.rs:31:13-31:21 a `None` written as null (`keep_none`, `required`) is read back as `Some(None)` of an `Option<Option<_>>`

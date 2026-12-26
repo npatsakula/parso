@@ -233,8 +233,10 @@ impl<'i> Reader<'i> {
     /// passes its own index through [`Self::err_at`].
     #[cold]
     fn render_err(&self, kind: ErrorKind, index_for_path: usize, offset: usize) -> Error {
-        let segs = self.path_to(index_for_path);
-        let mut e = Error::at(offset, kind);
+        Self::in_path(Error::at(offset, kind), self.path_to(index_for_path))
+    }
+
+    fn in_path(mut e: Error, segs: Vec<(String, Option<usize>)>) -> Error {
         for (key, idx) in segs.into_iter().rev() {
             e = match (key.is_empty(), idx) {
                 (true, Some(i)) => e.in_index(i),
@@ -243,6 +245,17 @@ impl<'i> Reader<'i> {
             };
         }
         e
+    }
+
+    /// An error made outside the reader, a conversion's (`try_from`, a
+    /// `with` module's), given the path to where it stands, as the
+    /// reader's own are: ``at `listeners[1].port` ``.
+    #[cold]
+    pub(crate) fn placed(&self, e: Error) -> Error {
+        match e.offset() {
+            Some(at) if e.path().is_empty() && matches!(e.kind(), ErrorKind::Custom { .. }) => Self::in_path(e, self.path_to(self.tok_index(at))),
+            _ => e,
+        }
     }
 
     /// A syntax error at the next token, with the path to it:

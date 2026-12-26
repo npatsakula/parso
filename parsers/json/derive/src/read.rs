@@ -79,16 +79,19 @@ fn acc_ident(field: &syn::Ident) -> syn::Ident {
 /// its `with` module, or a present null as `None` for an `Option`, or
 /// the type's own read.
 fn field_read(life: &syn::Lifetime, f: &Field) -> TokenStream2 {
-    if let Some(with) = &f.with {
-        return quote! { #with::read(cur)? };
+    let custom = custom_read(life, f);
+    if let Some(read) = custom.as_ref().filter(|_| !f.optional()) {
+        return read.clone();
     }
-    if f.nested() {
+    if f.nested() && custom.is_none() {
         // A key there is `Some`, its null the inner `None`.
         let expr = val_expr(life, f.inner_ty.as_ref().expect("an Option's type"));
         return quote! { ::core::option::Option::Some(#expr) };
     }
     if f.optional() {
-        let expr = val_expr(life, f.inner_ty.as_ref().expect("an Option's type"));
+        // What the `Option` holds is read by its `with` module or as the
+        // type it is `from`, where it says one.
+        let expr = custom.unwrap_or_else(|| val_expr(life, f.inner_ty.as_ref().expect("an Option's type")));
         return quote! {
             if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null)) {
                 let _ = cur.pull_raw();
@@ -99,6 +102,27 @@ fn field_read(life: &syn::Lifetime, f: &Field) -> TokenStream2 {
         };
     }
     val_expr(life, &f.ty)
+}
+
+/// A value read by the field's `with` module, or as the type it is
+/// `from` or `try_from`, where it says one: an expression of the type
+/// (of what an `Option` holds).
+fn custom_read(life: &syn::Lifetime, f: &Field) -> Option<TokenStream2> {
+    Some(match (&f.with, &f.from) {
+        (Some(with), _) => quote! { #with::read(cur)? },
+        (None, Some((from, false))) => {
+            let read = val_expr(life, from);
+            quote! { ::core::convert::From::from(#read) }
+        }
+        (None, Some((from, true))) => {
+            let read = val_expr(life, &syn::parse_quote! { #KRATE::Spanned<#from> });
+            quote! {{
+                let __s = #read;
+                ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #KRATE::Error::custom(e).with_span(__s.span))?
+            }}
+        }
+        (None, None) => return None,
+    })
 }
 
 /// `<ty as Fields<'i, Json>>`.
@@ -630,7 +654,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
 /// The kinds of value a field's read takes, `Read::KINDS`'s bits.
 fn field_kinds(f: &Field, read_trait: &TokenStream2) -> TokenStream2 {
     let ty = &f.ty;
-    match f.with.is_some() || f.bytes {
+    match f.with.is_some() || f.from.is_some() || f.bytes {
         true => quote! { #KRATE::__private::kind::ANY },
         false => quote! { <#ty as #read_trait>::KINDS },
     }

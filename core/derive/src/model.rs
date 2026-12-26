@@ -196,6 +196,11 @@ pub struct Field {
     pub required: bool,
     /// Read by `module::read` and written by `module::write`.
     pub with: Option<syn::Path>,
+    /// Read as another type and made this one, `From` or `TryFrom`, the
+    /// second `true` for `try_from`.
+    pub from: Option<(syn::Type, bool)>,
+    /// Written as another type, `Into` of a clone.
+    pub into: Option<syn::Type>,
     /// A byte string, where the format has them.
     pub bytes: bool,
     pub ty: syn::Type,
@@ -437,9 +442,9 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("deny_unknown", &[Place::Container], Kind::Flag),
     ("default", &[Place::Container, Place::Field], Kind::FlagOrExpr),
     ("transparent", &[Place::Container], Kind::Flag),
-    ("from", &[Place::Container], Kind::Type),
-    ("try_from", &[Place::Container], Kind::Type),
-    ("into", &[Place::Container], Kind::Type),
+    ("from", &[Place::Container, Place::Field], Kind::Type),
+    ("try_from", &[Place::Container, Place::Field], Kind::Type),
+    ("into", &[Place::Container, Place::Field], Kind::Type),
     ("bound", &[Place::Container], Kind::Str),
     ("tag", &[Place::Container], Kind::Str),
     ("untagged", &[Place::Container], Kind::Flag),
@@ -813,6 +818,8 @@ fn parse_field(
         keep_none: false,
         required: false,
         with: None,
+        from: None,
+        into: None,
         bytes: false,
         ty: f.ty.clone(),
         inner_ty: inside(&f.ty, "Option").cloned(),
@@ -879,6 +886,19 @@ fn parse_field(
                     field.with = Some(p)
                 }
             }
+            "from" | "try_from" => {
+                if field.from.is_some() {
+                    return Err(syn::Error::new(s.span, "a field is read `from` one type or `try_from` one, not both"));
+                }
+                if let Value::Type(t) = s.value {
+                    field.from = Some((t, s.key == "try_from"));
+                }
+            }
+            "into" => {
+                if let Value::Type(t) = s.value {
+                    field.into = Some(t);
+                }
+            }
             "flatten" => flatten = true,
             "prefix" => prefix = Some((str_of(&s.value), s.span)),
             "key" => {
@@ -908,6 +928,9 @@ fn parse_field(
         && !flatten
     {
         return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
+    }
+    if field.with.is_some() && (field.from.is_some() || field.into.is_some()) {
+        return Err(syn::Error::new_spanned(&field.ty, "a field is read and written by its `with` module, or `from` and `into` another type, not both"));
     }
     if field.nested() && field.with.is_none() {
         if !fmt.has_null() {

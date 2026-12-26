@@ -111,7 +111,7 @@ struct Readme;
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use edit::{Editor, Overlay, Source};
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Key, Record, Limits, Read, Write};
+pub use parso_core::format::{Format, Key, Record, Limits, Read, Spanned, Write};
 pub use parso_record_derive::{ReadToml, WriteToml};
 pub use read::{read, read_with, Document};
 pub use reader::{Items, Reader};

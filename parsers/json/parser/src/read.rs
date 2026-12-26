@@ -17,7 +17,7 @@ use std::hash::BuildHasher;
 /// Reads one json value of `T` and requires the input to end there.
 pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
     let mut cur = Reader::new(input)?;
-    let v = cur.value::<T>()?;
+    let v = cur.value::<T>().map_err(|e| cur.placed(e))?;
     if let Some(t) = cur.next_token()? {
         return Err(Error::syntax(t.start, "the end of the input", "more after the value"));
     }
@@ -28,7 +28,7 @@ pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
 /// `read_with::<T>(text, Limits { depth: 16, ..Json::LIMITS })`.
 pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_core::format::Limits) -> Result<T, Error> {
     let mut cur = Reader::new(input)?.with_limits(limits);
-    let v = cur.value::<T>()?;
+    let v = cur.value::<T>().map_err(|e| cur.placed(e))?;
     if let Some(t) = cur.next_token()? {
         return Err(Error::syntax(t.start, "the end of the input", "more after the value"));
     }
@@ -38,7 +38,7 @@ pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_core::form
 /// The value of `T` a reader stands before, and the end of the input
 /// after it: the read of a dialect whose reader is made otherwise.
 pub(crate) fn read_whole<'i, T: Read<'i, Json>>(mut cur: Reader<'i>) -> Result<T, Error> {
-    let v = cur.value::<T>()?;
+    let v = cur.value::<T>().map_err(|e| cur.placed(e))?;
     if let Some(t) = cur.next_token()? {
         return Err(Error::syntax(t.start, "the end of the input", "more after the value"));
     }

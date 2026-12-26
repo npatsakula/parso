@@ -49,12 +49,12 @@ the key, with the nearest valid key suggested.
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
 | `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's |
 | `rest` | field | keeps the pairs no field took, and writes them back |
-| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)` |
+| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)`; of an `Option`, what it holds, a null `None` |
 | `key = n` | field | an integer key; in protobuf, the field number |
 | `bytes` | field | written as a byte string, not an array of numbers (MessagePack, CBOR, BSON) |
 | `deny_unknown` | struct | an unknown key is an error naming the nearest field |
 | `transparent` | struct | a struct of one field is read and written as that field |
-| `from = T`, `try_from = T`, `into = T` | struct, enum | read as `T` and converted; converted and written as `T` |
+| `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
 | `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds |
 | `array` | struct | written as an array of its fields in order |
 | `tag = "…"`, `untagged` | enum | how variants are told apart, below |

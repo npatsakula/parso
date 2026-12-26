@@ -137,8 +137,19 @@ impl Gen<'_> {
     /// An expression, a `Result`, reading the field's value at the cursor.
     fn read_value(&self, f: &Field) -> TokenStream2 {
         let (krate, ty) = (self.krate(), &f.ty);
-        if let Some(with) = &f.with {
-            quote! { #with::read(cur) }
+        if let Some(read) = self.read_custom(f) {
+            match (f.optional(), self.f.fmt.has_null()) {
+                // What the `Option` holds is read so; a null is `None`.
+                (true, true) => quote! {
+                    if cur.value_kind() == #krate::__private::kind::NULL {
+                        cur.value::<()>().map(|()| ::core::option::Option::None)
+                    } else {
+                        #read.map(::core::option::Option::Some)
+                    }
+                },
+                (true, false) => quote! { #read.map(::core::option::Option::Some) },
+                (false, _) => read,
+            }
         } else if f.bytes {
             quote! { #krate::__private::read_bytes::<#ty>(cur) }
         } else if let Some(inner) = f.inner_ty.as_ref().filter(|_| f.nested()) {
@@ -147,6 +158,35 @@ impl Gen<'_> {
         } else {
             quote! { cur.value::<#ty>() }
         }
+    }
+
+    /// The read of a field's value, of what an `Option` holds, by its
+    /// `with` module or as the type it is `from` or `try_from`, where it
+    /// says one: a `Result`.
+    fn read_custom(&self, f: &Field) -> Option<TokenStream2> {
+        let krate = self.krate();
+        Some(match (&f.with, &f.from) {
+            (Some(with), _) => quote! { #with::read(cur) },
+            (None, Some((from, false))) => quote! { cur.value::<#from>().map(::core::convert::From::from) },
+            (None, Some((from, true))) => quote! {
+                cur.value::<#krate::Spanned<#from>>().and_then(|__s| {
+                    ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__s.span))
+                })
+            },
+            (None, None) => return None,
+        })
+    }
+
+    /// The write of `v`, a reference to a field's value or to what an
+    /// `Option` holds, by its `with` module or as the type it is `into`,
+    /// where it says one: a statement.
+    fn write_custom(&self, f: &Field, v: &TokenStream2) -> Option<TokenStream2> {
+        let write = self.f.write_fn();
+        Some(match (&f.with, &f.into) {
+            (Some(with), _) => quote! { #with::write(#v, out)?; },
+            (None, Some(into)) => quote! { #write(&::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)), out)?; },
+            (None, None) => return None,
+        })
     }
 
     /// The field's value read, an error said in it.
@@ -161,7 +201,7 @@ impl Gen<'_> {
             let life = &self.life;
             quote! { #life }
         }));
-        match f.with.is_some() || f.bytes {
+        match f.with.is_some() || f.from.is_some() || f.bytes {
             true => quote! { #krate::__private::kind::ANY },
             false => quote! { <#ty as #read>::KINDS },
         }
@@ -189,8 +229,21 @@ impl Gen<'_> {
     /// A statement writing the value `access`, a reference, is.
     fn write_value(&self, f: &Field, access: &TokenStream2) -> TokenStream2 {
         let (krate, write) = (self.krate(), self.f.write_fn());
-        if let Some(with) = &f.with {
-            quote! { #with::write(#access, out)?; }
+        if let Some(one) = self.write_custom(f, &quote! { __v }) {
+            match (f.optional(), self.f.fmt.has_null()) {
+                (true, true) => quote! {
+                    match #access {
+                        ::core::option::Option::Some(__v) => { #one }
+                        ::core::option::Option::None => #write(&(), out)?,
+                    }
+                },
+                (true, false) => quote! {
+                    if let ::core::option::Option::Some(__v) = #access {
+                        #one
+                    }
+                },
+                (false, _) => self.write_custom(f, access).expect("one"),
+            }
         } else if f.bytes {
             quote! { #krate::__private::write_bytes(out, #krate::__private::ToBytes::to_bytes(#access))?; }
         } else {

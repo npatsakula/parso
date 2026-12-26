@@ -17,10 +17,27 @@ use syn::{DeriveInput, Ident};
 /// A field's value written, `access` a reference to it: by its `with`
 /// module, or as its type is.
 fn value_of(f: &Field, access: TokenStream2, ty: &syn::Type) -> TokenStream2 {
-    match &f.with {
-        Some(with) => quote! { #with::write(#access, out)?; },
+    match custom_write(f, &quote! { __v }) {
+        // What the `Option` holds is written so.
+        Some(one) if f.optional() => quote! {
+            match #access {
+                ::core::option::Option::Some(__v) => { #one }
+                ::core::option::Option::None => #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Null),
+            }
+        },
+        Some(_) => custom_write(f, &access).expect("one"),
         None => write_expr(access, ty),
     }
+}
+
+/// `v`, a reference, written by the field's `with` module or as the type
+/// it is `into`, where it says one.
+fn custom_write(f: &Field, v: &TokenStream2) -> Option<TokenStream2> {
+    Some(match (&f.with, &f.into) {
+        (Some(with), _) => quote! { #with::write(#v, out)?; },
+        (None, Some(into)) => write_expr(quote! { &::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)) }, into),
+        (None, None) => return None,
+    })
 }
 
 /// One pair of an object, whole: the comma it is owed, the key after
@@ -66,10 +83,7 @@ fn field_block(f: &Field, access: TokenStream2) -> TokenStream2 {
         None => inner,
     };
     if f.optional() && !f.keep_none {
-        let value = match &f.with {
-            Some(_) => value_of(f, access.clone(), &f.ty),
-            None => write_expr(quote! { v }, f.inner_ty.as_ref().expect("an Option's type")),
-        };
+        let value = custom_write(f, &quote! { v }).unwrap_or_else(|| write_expr(quote! { v }, f.inner_ty.as_ref().expect("an Option's type")));
         let p = pair(value);
         return guarded(quote! {{
             if let ::core::option::Option::Some(v) = #access {

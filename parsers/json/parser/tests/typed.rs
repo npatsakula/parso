@@ -1612,3 +1612,53 @@ fn a_null_is_some_none_and_a_field_left_out_none() {
     let text = parso_json::write(&Without { name: None }).unwrap();
     assert!(read::<Patch>(&text).unwrap_err().to_string().contains("age"));
 }
+
+/// A field's `with` module reads and writes what its `Option` holds, a
+/// null `None`; `try_from` and `into` read and write a field as another
+/// type, a refusal said at the value in the field — before, `with` was
+/// handed the whole `Option` and `try_from` was refused on a field.
+#[test]
+fn a_field_is_read_with_a_module_or_as_another_type() {
+    mod secs {
+        use parso_json::{Error, Json, Read, Reader, Write};
+        use std::time::Duration;
+        pub fn read(cur: &mut Reader<'_>) -> Result<Duration, Error> {
+            <u64 as Read<'_, Json>>::read(cur).map(Duration::from_secs)
+        }
+        pub fn write(d: &Duration, out: &mut String) -> Result<(), Error> {
+            Write::<Json>::write(&d.as_secs(), out)
+        }
+    }
+    #[derive(Debug, PartialEq, Clone)]
+    struct Port(u16);
+    impl TryFrom<u16> for Port {
+        type Error = String;
+        fn try_from(p: u16) -> Result<Self, String> {
+            if p > 0 { Ok(Port(p)) } else { Err("a port is 1 to 65535".to_string()) }
+        }
+    }
+    impl From<Port> for u16 {
+        fn from(p: Port) -> u16 {
+            p.0
+        }
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Job {
+        #[parso(with = secs)]
+        every: Option<std::time::Duration>,
+        #[parso(try_from = u16, into = u16)]
+        port: Port,
+    }
+    for every in [None, Some(std::time::Duration::from_secs(5))] {
+        let job = Job { every, port: Port(80) };
+        assert_eq!(read::<Job>(&parso_json::write(&job).unwrap()).unwrap(), job);
+    }
+    let bad = parso_json::write(&Zero { every: 1, port: 0 }).unwrap();
+    let e = read::<Job>(&bad).unwrap_err();
+    assert_eq!((e.to_string().contains("a port is 1 to 65535"), e.path_text().as_str()), (true, "port"), "{e}");
+    #[derive(ReadJson, parso_json::WriteJson)]
+    struct Zero {
+        every: u64,
+        port: u16,
+    }
+}
