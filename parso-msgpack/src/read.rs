@@ -76,6 +76,23 @@ impl Int {
             Int::Negative(n) => n as f64,
         }
     }
+
+    fn as_i128(self) -> i128 {
+        match self {
+            Int::Unsigned(n) => i128::from(n),
+            Int::Negative(n) => i128::from(n),
+        }
+    }
+
+    /// Whether `f`, its `as_f64`, is it exactly: all to 2^53 are, the
+    /// test of the rest out of the way of the many that are small.
+    #[inline]
+    fn exactly(self, f: f64) -> bool {
+        match self {
+            Int::Unsigned(n) => n <= 1 << 53 || (f < 18_446_744_073_709_551_616.0 && f as u64 == n),
+            Int::Negative(n) => n >= -(1 << 53) || f as i64 == n,
+        }
+    }
 }
 
 /// An integer token's number, or `None` for a token that is not one.
@@ -164,17 +181,36 @@ impl<'i> Read<'i, Msgpack> for f64 {
 #[inline(never)]
 fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Error> {
     match integer(cur, &prod, token) {
-        Some(n) => Ok(n.as_f64()),
+        // An integer past 2^53 has no f64 of its own; it is refused, not
+        // read as a neighbour, as CBOR refuses it.
+        Some(n) => match n.as_f64() {
+            f if n.exactly(f) => Ok(f),
+            _ => Err(Error::range(token.start(), n.as_i128(), "an f64 exactly")),
+        },
         None => Err(cur.mismatch(token, "a number")),
     }
 }
 
+/// A float or an integer that an `f32` holds exactly; one it would
+/// round, or take to infinity, is refused, as CBOR refuses it.
 impl<'i> Read<'i, Msgpack> for f32 {
     const KINDS: u16 = kind::NUMBER;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        f64::read(cur).map(|f| f as f32)
+        let at = cur.pos();
+        let wide = f64::read(cur)?;
+        let narrow = wide as f32;
+        if f64::from(narrow) == wide || wide.is_nan() {
+            Ok(narrow)
+        } else {
+            Err(not_f32(at, wide))
+        }
     }
+}
+
+#[cold]
+fn not_f32(at: usize, wide: f64) -> Error {
+    Error::range(at, wide, "an f32 exactly")
 }
 
 impl<'i> Read<'i, Msgpack> for bool {

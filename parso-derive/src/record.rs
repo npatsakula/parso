@@ -849,7 +849,8 @@ impl Gen<'_> {
         quote! {{
             let __mark = ::core::clone::Clone::clone(&*cur);
             let __at = cur.pos();
-            let mut __tag: ::core::option::Option<(&#life str, usize)> = ::core::option::Option::None;
+            // A `Cow`: text in chunks, as CBOR may write a tag, is read too.
+            let mut __tag: ::core::option::Option<(::std::borrow::Cow<#life, str>, usize)> = ::core::option::Option::None;
             match cur.begin_record()? {
                 (#krate::Record::Map, mut __items) => {
                     while cur.more(&mut __items)? {
@@ -860,7 +861,7 @@ impl Gen<'_> {
                                     return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #tag));
                                 }
                                 let __value_at = cur.pos();
-                                __tag = ::core::option::Option::Some((cur.value::<&#life str>()?, __value_at));
+                                __tag = ::core::option::Option::Some((cur.value::<::std::borrow::Cow<#life, str>>()?, __value_at));
                             }
                             _ => cur.skip_value()?,
                         }

@@ -435,3 +435,11 @@ fn a_struct_s_keys_are_in_the_order_of_their_bytes() {
     assert!(read_canonical::<Outer>(&write(&o).unwrap()).is_err());
     assert_eq!(read_canonical::<Outer>(&write_canonical(&o).unwrap()).unwrap(), o);
 }
+
+/// The internal tag in chunks, `(_ "A")`, as CBOR may write text: read
+/// as the variant it names, as any `String` is.
+#[test]
+fn an_internal_tag_in_chunks_is_read() {
+    let bytes = b"\xa2\x61t\x7f\x62Pi\x62ng\xff\x62id\x01";
+    assert_eq!(read::<Msg>(bytes).unwrap(), Msg::Ping { id: 1 });
+}

@@ -419,3 +419,21 @@ fn serde_point() -> impl Serialize {
     }
     Point { x: 3, extra: vec![None, Some((1, "skipped".into()))], y: -4, tags: vec!["a", "b"] }
 }
+
+/// A float is read where it holds the number exactly, as CBOR reads it:
+/// an `f32` of an `f64` it would round, and an `f64` of an integer past
+/// 2^53, are refused, not read as a neighbour.
+#[test]
+fn a_float_is_read_where_it_is_the_number_exactly() {
+    let wide = write(&0.1f64).unwrap();
+    assert!(read::<f32>(&wide).is_err());
+    assert_eq!(read::<f32>(&write(&0.5f64).unwrap()).unwrap(), 0.5);
+    assert_eq!(read::<f32>(&write(&0.1f32).unwrap()).unwrap(), 0.1);
+    assert!(read::<f32>(&write(&1e300f64).unwrap()).is_err());
+    assert!(read::<f64>(&write(&(u64::MAX)).unwrap()).is_err());
+    assert!(read::<f64>(&write(&((1i64 << 53) + 1)).unwrap()).is_err());
+    assert_eq!(read::<f64>(&write(&(1u64 << 53)).unwrap()).unwrap(), 9007199254740992.0);
+    assert_eq!(read::<f64>(&write(&i64::MIN).unwrap()).unwrap(), -9223372036854775808.0);
+    assert_eq!(read::<f32>(&write(&16777216u32).unwrap()).unwrap(), 16777216.0);
+    assert!(read::<f32>(&write(&16777217u32).unwrap()).is_err());
+}
