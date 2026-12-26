@@ -376,6 +376,103 @@ proptest! {
     }
 }
 
+/// The tokens up to the end or the error, with each container's end
+/// waived where `waive` says so, by the opening's number. `plain` takes
+/// what [`parso::counted::Cursor::next_plain`] takes that way.
+fn pulled(bytes: &[u8], waive: &dyn Fn(usize) -> bool, plain: bool) -> (Vec<Spanned>, Option<CountedError>) {
+    let mut cursor = engine().cursor(bytes);
+    let (mut tokens, mut openings) = (Vec::new(), 0);
+    loop {
+        let token = match plain.then(|| cursor.next_plain()).flatten() {
+            Some(token) => token,
+            None => match cursor.next_token() {
+                Ok(Some(token)) => token,
+                Ok(None) => return (tokens, None),
+                Err(e) => return (tokens, Some(e)),
+            },
+        };
+        tokens.push(token);
+        if !matches!(token.kind, ARRAY | MAP) {
+            assert!(!cursor.waive_end(), "what opens nothing has no end to waive");
+            continue;
+        }
+        openings += 1;
+        if !waive(openings - 1) {
+            continue;
+        }
+        if cursor.counted() == 0 {
+            // Its end is the next token, and taking it is the waiving.
+            assert!(!cursor.waive_end(), "an empty container's end is a token already");
+            assert_eq!(cursor.next_token().map(|end| end.map(|end| (end.kind, end.len))), Ok(Some((END, 0))));
+        } else {
+            assert!(cursor.waive_end(), "an opening's end is there to waive");
+            assert!(!cursor.waive_end(), "and is waived once");
+        }
+    }
+}
+
+/// A waived end is the one token that is not handed out: the rest,
+/// and the error, are what they were.
+fn waiving_takes_only_the_ends(bytes: &[u8], mask: &[bool]) -> Result<(), TestCaseError> {
+    let waive = |opening: usize| mask[opening % mask.len()];
+    let (all, error) = pulled(bytes, &|_| false, false);
+    let (mut kept, mut open, mut openings) = (Vec::new(), Vec::new(), 0);
+    for token in all {
+        match token.kind {
+            ARRAY | MAP => {
+                open.push(waive(openings));
+                openings += 1;
+            }
+            END if open.pop().expect("an end closes an opening") => continue,
+            _ => {}
+        }
+        kept.push(token);
+    }
+    for plain in [false, true] {
+        let (tokens, failed) = pulled(bytes, &waive, plain);
+        prop_assert_eq!(&tokens, &kept, "plain: {}", plain);
+        prop_assert_eq!(&failed, &error, "plain: {}", plain);
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+    #[test]
+    fn a_waived_end_is_the_only_token_not_handed_out(
+        v in value(),
+        wider in 0u8..3,
+        mask in proptest::collection::vec(any::<bool>(), 1..6),
+        hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+    ) {
+        let mut bytes = Vec::new();
+        encode(&v, wider, &mut bytes);
+        waiving_takes_only_the_ends(&bytes, &mask)?;
+        waiving_takes_only_the_ends(&bytes, &[true])?;
+        for (at, byte, how) in hits {
+            if bytes.is_empty() {
+                break;
+            }
+            let at = at.index(bytes.len());
+            match how {
+                0 => bytes[at] = byte,
+                1 => bytes.insert(at, byte),
+                _ => bytes.truncate(at),
+            }
+            waiving_takes_only_the_ends(&bytes, &mask)?;
+        }
+    }
+
+    #[test]
+    fn waiving_in_any_bytes_takes_only_the_ends(
+        bytes in proptest::collection::vec(any::<u8>(), 0..64),
+        mask in proptest::collection::vec(any::<bool>(), 1..6),
+    ) {
+        waiving_takes_only_the_ends(&bytes, &mask)?;
+    }
+}
+
 #[test]
 fn the_tables_say_what_a_cut_header_was_owed() {
     // uint16 with one of its two bytes.

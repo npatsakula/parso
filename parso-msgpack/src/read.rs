@@ -224,10 +224,9 @@ impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Vec<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_array()?;
         let mut out = Vec::with_capacity(cur.room_for(len));
-        while !cur.at_end()? {
+        for _ in 0..len {
             out.push(T::read(cur)?);
         }
-        cur.end("the array")?;
         Ok(out)
     }
 }
@@ -236,13 +235,11 @@ impl<'i, T: ReadMsgpack<'i>> ReadMsgpack<'i> for Vec<T> {
 impl<'i, K: ReadMsgpack<'i> + Ord, V: ReadMsgpack<'i>> ReadMsgpack<'i> for BTreeMap<K, V> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        cur.begin_map()?;
         let mut out = BTreeMap::new();
-        while !cur.at_end()? {
+        for _ in 0..cur.begin_map()? {
             let key = K::read(cur)?;
             out.insert(key, V::read(cur)?);
         }
-        cur.end("the map")?;
         Ok(out)
     }
 }
@@ -257,32 +254,23 @@ where
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_map()?;
         let mut out = HashMap::with_capacity_and_hasher(cur.room_for(len), S::default());
-        while !cur.at_end()? {
+        for _ in 0..len {
             let key = K::read(cur)?;
             out.insert(key, V::read(cur)?);
         }
-        cur.end("the map")?;
         Ok(out)
     }
 }
 
 /// A tuple is an array of exactly its length.
 macro_rules! tuples {
+    (@len $($t:ident)+) => { [$(stringify!($t)),+].len() };
     ($(($($t:ident),+))*) => {$(
         impl<'i, $($t: ReadMsgpack<'i>),+> ReadMsgpack<'i> for ($($t,)+) {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-                cur.begin_array()?;
-                let out = ($(
-                    {
-                        if cur.at_end()? {
-                            return Err(cur.error_here("the array is shorter than the tuple"));
-                        }
-                        $t::read(cur)?
-                    },
-                )+);
-                cur.end("the array")?;
-                Ok(out)
+                cur.begin_array_of(tuples!(@len $($t)+))?;
+                Ok(($($t::read(cur)?,)+))
             }
         }
     )*};

@@ -56,6 +56,17 @@ impl Kpc {
     }
     pub fn close(&self) { (self.thread)(0); (self.counting)(0); (self.force)(0); }
 }
+/// Instructions this process has retired and the cycles it took them, by the
+/// kernel's own account of it: no root. What else the machine is doing doesn't
+/// move the first, and moves the second far less than it moves a clock.
+pub fn retired() -> (u64, u64) {
+    unsafe {
+        let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+        let got = libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut info).cast());
+        assert_eq!(got, 0, "proc_pid_rusage");
+        (info.ri_instructions, info.ri_cycles)
+    }
+}
 pub fn delta(a: [u64; 8], b: [u64; 8]) -> [u64; 8] { let mut o = [0; 8]; for i in 0..8 { o[i] = b[i].wrapping_sub(a[i]); } o }
 // slots: 0 cycles, 1 instructions, then EVENTS in order
 pub const CY: usize = 0; pub const IN: usize = 1; pub const BR: usize = 2; pub const MISS: usize = 3; pub const CM: usize = 4; pub const IM: usize = 5; pub const COND: usize = 6; pub const IND: usize = 7;

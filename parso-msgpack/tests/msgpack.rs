@@ -331,10 +331,10 @@ fn the_traps() {
     assert!(refusal::<Value<'_>>(&[0xc1]).starts_with("syntax error at byte 0: expected "));
     // A tuple is an array of its length, no shorter and no longer.
     assert_eq!(read::<(u8, bool)>(&[0x92, 1, 0xc3]).unwrap(), (1, true));
-    assert_eq!(refusal::<(u8, bool)>(&[0x91, 1]), "syntax error at byte 2: the array is shorter than the tuple");
+    assert_eq!(refusal::<(u8, bool)>(&[0x91, 1]), "syntax error at byte 0: expected an array of 2, found one of 1");
     assert_eq!(
         refusal::<(u8, bool)>(&[0x93, 1, 0xc3, 0xc0]),
-        "syntax error at byte 3: the array has more in it than was expected"
+        "syntax error at byte 0: expected an array of 2, found one of 3"
     );
     // A later pair of a key replaces an earlier; `Value` keeps both.
     let twice = [0x82, 1, 2, 1, 3];
@@ -399,7 +399,6 @@ fn a_reader_is_driven_by_hand() {
                     _ => cur.skip_value()?,
                 }
             }
-            cur.end("the point")?;
             match (x, y) {
                 (Some(x), Some(y)) => Ok(Point { x, y, tags }),
                 _ => Err(cur.error_here("a point needs `x` and `y`")),

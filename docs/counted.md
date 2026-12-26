@@ -116,13 +116,29 @@ Two facts of a lexer, neither of a format:
 
 A reader keeps one token lexed ahead, so what a value is is a field's read.
 
+## A reader may waive an end
+
+An end token says a count is spent, which a reader that took the count
+from the opening knows already. `Cursor::waive_end`, after an opening,
+marks its frame: the lexer counts the container's items as before and
+closes it where its last item stops, and hands out no end for it. Depth,
+what the container is to the one around it, and every error with its
+offset are what they were; the one difference is the token not handed
+out. A container of no items has its end owed already, so that end is
+taken as a token by whoever would have waived it.
+
+So a typed read is `begin_array`, a count, and that many values, with
+nothing to close; what skips a value nobody reads is still the grammar's
+recognizer, over frames that are not waived, ends and all.
+
 ## What it costs
 
-Counting in the lexer makes an end a token. A document of many small
-containers has many: in an array of pairs of floats one token in four is an
-end, and a reader that counts for itself reads three things where this
-reads four. That is the gap that remains against `rmp-serde` on such
-documents; see BENCHMARKS.md.
+A token's place depends on the one before it, through a load of its
+first byte and a load of that byte's row, so tokens come no faster than
+that chain. A reader written as a `match` on the tag is predicted past
+it. On a document of one kind of token over and over, an array of
+floats, that is the difference between this and `rmp-serde`; see
+BENCHMARKS.md.
 
 ## Not done
 

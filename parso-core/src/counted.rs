@@ -509,6 +509,10 @@ impl Headers for CountedEngine {
     }
 }
 
+/// In a frame's place of opening: its end is waived, [`Cursor::waive_end`].
+/// A place fits `u32`, so the bit is free.
+const WAIVED: usize = 1 << (usize::BITS - 1);
+
 /// The tokens of an input, pulled. Holds the frames: for each open
 /// container the items it is still owed and where it opened.
 pub struct Cursor<'a, H> {
@@ -573,6 +577,29 @@ impl<'a, H: Headers> Cursor<'a, H> {
         self.frames.len()
     }
 
+    /// Waives the end of the container the last token opened: no end
+    /// token is handed out for it. For a reader that takes the count
+    /// from the opening, [`Cursor::counted`], and reads that many
+    /// items. The container is counted as before, so its depth, what
+    /// it is to the one around it and every error are what they were.
+    ///
+    /// `false`, with nothing changed, where the last token opened
+    /// nothing, where its end is waived already, and where it opened a
+    /// container of no items: that one's end is the next token, for
+    /// whoever would waive it to take.
+    #[inline(always)]
+    pub fn waive_end(&mut self) -> bool {
+        // An opening and nothing after it: what it counted is all owed,
+        // from where it stands. A token of bytes ends past its header.
+        let opened_last = self.count != 0
+            && self.owed == self.count
+            && self.opened == self.pos - self.header;
+        if opened_last {
+            self.opened |= WAIVED;
+        }
+        opened_last
+    }
+
     /// The next token, an end among them, or `None` after the last.
     /// Input that stops inside a container is an error at the
     /// innermost one open.
@@ -629,7 +656,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
         if self.frames.is_empty() {
             return Ok(None);
         }
-        Err(CountedError::TruncatedItems { offset: self.opened, missing: self.owed })
+        Err(CountedError::TruncatedItems { offset: self.opened & !WAIVED, missing: self.owed })
     }
 
     /// [`Cursor::next_token`] for the tokens there are most of, short
@@ -684,9 +711,9 @@ impl<'a, H: Headers> Cursor<'a, H> {
             // The container fills: it is an item of the one around it.
             match self.frames.last() {
                 Some(&(around, opened)) if around > 1 => {
+                    ends += usize::from(self.opened & WAIVED == 0);
                     self.frames.pop();
                     (self.owed, self.opened) = (around, opened);
-                    ends += 1;
                 }
                 _ => return None,
             }
@@ -703,7 +730,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
     fn item_done(&mut self) {
         self.owed -= 1;
         while self.owed == 0 {
-            self.ends += 1;
+            self.ends += usize::from(self.opened & WAIVED == 0);
             (self.owed, self.opened) = self.frames.pop().expect("a container that filled was open");
             self.owed -= 1;
         }

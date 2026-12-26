@@ -29,8 +29,26 @@ pub enum Value<'i> {
 /// Reads as deep as the lexer lets a document nest, which is 512.
 impl<'i> ReadMsgpack<'i> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        if matches!(cur.peek_value()?, Some(Prod::str)) {
-            return <&str>::read(cur).map(Value::Str);
+        match cur.peek_value()? {
+            Some(Prod::str) => return <&str>::read(cur).map(Value::Str),
+            Some(Prod::array) => {
+                let len = cur.begin_array()?;
+                let mut items = Vec::with_capacity(cur.room_for(len));
+                for _ in 0..len {
+                    items.push(Value::read(cur)?);
+                }
+                return Ok(Value::Array(items));
+            }
+            Some(Prod::map) => {
+                let len = cur.begin_map()?;
+                let mut pairs = Vec::with_capacity(cur.room_for(len));
+                for _ in 0..len {
+                    let key = Value::read(cur)?;
+                    pairs.push((key, Value::read(cur)?));
+                }
+                return Ok(Value::Map(pairs));
+            }
+            _ => {}
         }
         let (prod, token) = cur.next_value("a value")?;
         if let Some(n) = integer(cur, &prod, token) {
@@ -51,24 +69,7 @@ impl<'i> ReadMsgpack<'i> for Value<'i> {
                 let body = if matches!(prod, Prod::ext) { body } else { cur.after_tag(token) };
                 Value::Ext(body[0] as i8, &body[1..])
             }
-            Prod::array => {
-                let mut items = Vec::with_capacity(cur.room_for(token.count()));
-                while !cur.at_end()? {
-                    items.push(Value::read(cur)?);
-                }
-                cur.end("the array")?;
-                Value::Array(items)
-            }
-            Prod::map => {
-                let mut pairs = Vec::with_capacity(cur.room_for(token.count() / 2));
-                while !cur.at_end()? {
-                    let key = Value::read(cur)?;
-                    pairs.push((key, Value::read(cur)?));
-                }
-                cur.end("the map")?;
-                Value::Map(pairs)
-            }
-            _ => unreachable!("every production of `value` is read above"),
+            _ => unreachable!("every other production of `value` is read above"),
         })
     }
 }

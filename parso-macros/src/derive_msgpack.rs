@@ -151,18 +151,24 @@ fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: 
     } else {
         quote! { _ => cur.skip_value()?, }
     };
-    let by_place = slots.iter().map(|slot| {
+    let by_place = slots.iter().enumerate().map(|(place, slot)| {
         quote! {
-            if !cur.at_end()? {
+            if __count > #place {
                 #slot = ::core::option::Option::Some(cur.value()?);
             }
         }
     });
+    let places = slots.len();
     let longer = if deny_unknown {
-        quote! {}
+        let message = format!("{shown} has more in it than was expected");
+        quote! {
+            if __count > #places {
+                return ::core::result::Result::Err(::parso_msgpack::Error::at(cur.pos(), #message));
+            }
+        }
     } else {
         quote! {
-            while !cur.at_end()? {
+            for _ in #places..__count {
                 cur.skip_value()?;
             }
         }
@@ -190,8 +196,8 @@ fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: 
         let __at = cur.pos();
         #( let mut #slots: ::core::option::Option<#tys> = ::core::option::Option::None; )*
         match cur.begin_record()? {
-            ::parso_msgpack::Record::Map => {
-                while !cur.at_end()? {
+            (::parso_msgpack::Record::Map, __count) => {
+                for _ in 0..__count {
                     let __key_at = cur.pos();
                     match cur.key()? {
                         #(#by_name)*
@@ -199,12 +205,11 @@ fn read_record(path: TokenStream2, shown: &str, fields: &[Field], deny_unknown: 
                     }
                 }
             }
-            ::parso_msgpack::Record::Array => {
+            (::parso_msgpack::Record::Array, __count) => {
                 #(#by_place)*
                 #longer
             }
         }
-        cur.end(#shown)?;
         #path { #(#built),* }
     }}
 }
@@ -224,11 +229,10 @@ fn read_enum(name: &Ident, vars: &[Var], deny_unknown: bool) -> TokenStream2 {
             VarKind::Newtype(_) => quote! { #name::#vident(cur.value()?) },
             VarKind::Tuple(tys) => {
                 let each = tys.iter().map(|_| quote! { cur.value()? });
+                let len = tys.len();
                 quote! {{
-                    cur.begin_array()?;
-                    let __v = #name::#vident(#(#each),*);
-                    cur.end(#shown)?;
-                    __v
+                    cur.begin_array_of(#len)?;
+                    #name::#vident(#(#each),*)
                 }}
             }
             VarKind::Struct(fields) => {
@@ -248,16 +252,12 @@ fn read_enum(name: &Ident, vars: &[Var], deny_unknown: bool) -> TokenStream2 {
     quote! {{
         let __at = cur.pos();
         let (__name, __held) = cur.begin_variant()?;
-        let __value = match __name {
+        match __name {
             #(#arms)*
             __other => return ::core::result::Result::Err(
                 ::parso_msgpack::Error::at(__at, ::std::format!(#unknown, __other)),
             ),
-        };
-        if __held {
-            cur.end("a variant")?;
         }
-        __value
     }}
 }
 

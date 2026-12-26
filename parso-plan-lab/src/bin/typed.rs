@@ -8,6 +8,9 @@
 //! They leave out fields that can be null, which `Option` fields reject by design.
 //!
 //! usage: typed CORPORA_DIR [PASSES]
+//!
+//! `LAB_INS=1` prints instructions a byte and cycles a byte in place of MB/s, for a
+//! machine that has other work on it: see `Bench::row`.
 #![allow(dead_code, non_snake_case)]
 use parso_json::ReadJson;
 use parso_plan_lab::docs::*;
@@ -242,11 +245,25 @@ struct SvgCircle {
 }
 
 /// Times `f`, and counts it when `k` is there.
-struct Bench<'a> { k: &'a Option<parso_plan_lab::counters::Kpc>, passes: usize }
+struct Bench<'a> { k: &'a Option<parso_plan_lab::counters::Kpc>, passes: usize, ins: bool }
 impl Bench<'_> {
     fn row(&self, doc: &str, stage: &str, size: usize, tokens: usize, mut f: impl FnMut()) {
         // LAB_ONLY=doc/stage narrows the run, to hold one stage under a profiler.
         if let Ok(only) = std::env::var("LAB_ONLY") && only != format!("{doc}/{stage}") {
+            return;
+        }
+        // LAB_INS: instructions a byte in place of MB/s, and cycles a byte after
+        // them, each the least of `passes` runs. Lower is better, and a machine
+        // with other work on it gives the same first figure.
+        if self.ins {
+            let runs: Vec<(u64, u64)> = (0..self.passes).map(|_| {
+                let before = parso_plan_lab::counters::retired();
+                f();
+                let after = parso_plan_lab::counters::retired();
+                (after.0 - before.0, after.1 - before.1)
+            }).collect();
+            let least = |of: fn(&(u64, u64)) -> u64| runs.iter().map(of).min().expect("a run") as f64 / size as f64;
+            println!("{doc:<24} {stage:<14} {:8.2} {:8.2}", least(|r| r.0), least(|r| r.1));
             return;
         }
         let t: Vec<f64> = (0..self.passes).map(|_| {
@@ -522,8 +539,9 @@ fn main() {
     let read = |g: &str, n: &str| std::fs::read_to_string(dir.join(g).join(n)).unwrap();
     parso_plan_lab::counters::prefer_p_core();
     let k = parso_plan_lab::counters::Kpc::open().ok();
-    let b = Bench { k: &k, passes };
-    print!("{:<24} {:<14} {:>8}", "document", "stage", "MB/s");
+    let ins = std::env::var_os("LAB_INS").is_some();
+    let b = Bench { k: &k, passes, ins };
+    print!("{:<24} {:<14} {:>8}", "document", "stage", if ins { "in/B   cy/B" } else { "MB/s" });
     if k.is_some() { print!(" {:>8} {:>8} {:>5} {:>7}", "cy/tok", "in/tok", "IPC", "miss"); }
     println!();
     macro_rules! json { ($t:ty, $n:literal) => {{

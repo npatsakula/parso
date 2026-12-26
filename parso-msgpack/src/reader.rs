@@ -63,8 +63,8 @@ pub enum Record {
 ///
 /// A read by hand goes value by value: [`Reader::value`] for a type
 /// that reads itself, or [`Reader::begin_array`] and
-/// [`Reader::begin_map`], then values until [`Reader::at_end`], then
-/// [`Reader::end`].
+/// [`Reader::begin_map`], which give a count, and then that many
+/// values or pairs. Nothing closes a container: its count does.
 pub struct Reader<'i> {
     input: &'i [u8],
     cursor: Cursor<'i, Scanner>,
@@ -226,19 +226,55 @@ impl<'i> Reader<'i> {
         T::read(self)
     }
 
-    /// Takes an array's opening and gives the number of its values.
-    pub fn begin_array(&mut self) -> Result<usize, Error> {
-        match self.next_value("an array")? {
-            (Prod::array, token) => Ok(token.count()),
-            (_, token) => Err(self.unexpected(token, "an array")),
+    /// Takes the opening ahead, an array's or a map's, and gives its
+    /// count. The lexer's end for it is waived: whoever asked reads
+    /// that many items, and the lexer counts them all the same.
+    #[inline(always)]
+    fn open(&mut self) -> usize {
+        let count = self.ahead.count();
+        if !self.cursor.waive_end() {
+            // No items: the end is the next token.
+            self.bump();
+        }
+        self.bump();
+        count
+    }
+
+    /// What stands where `what` was expected, as an error.
+    #[cold]
+    fn not(&mut self, what: &str) -> Error {
+        match self.next() {
+            Ok(token) => self.unexpected(token, what),
+            Err(none) => none,
         }
     }
 
-    /// Takes a map's opening and gives the number of its pairs.
+    /// Takes an array's opening and gives the number of its values,
+    /// which the caller then reads, every one.
+    #[inline]
+    pub fn begin_array(&mut self) -> Result<usize, Error> {
+        match g::choose_value(self.ahead.kind) {
+            Some(Prod::array) => Ok(self.open()),
+            _ => Err(self.not("an array")),
+        }
+    }
+
+    /// Takes the opening of an array of exactly `len` values, a tuple.
+    pub fn begin_array_of(&mut self, len: usize) -> Result<(), Error> {
+        let at = self.pos();
+        match self.begin_array()? {
+            found if found == len => Ok(()),
+            found => Err(Error::at(at, format!("expected an array of {len}, found one of {found}"))),
+        }
+    }
+
+    /// Takes a map's opening and gives the number of its pairs, which
+    /// the caller then reads, a key and a value each.
+    #[inline]
     pub fn begin_map(&mut self) -> Result<usize, Error> {
-        match self.next_value("a map")? {
-            (Prod::map, token) => Ok(token.count() / 2),
-            (_, token) => Err(self.unexpected(token, "a map")),
+        match g::choose_value(self.ahead.kind) {
+            Some(Prod::map) => Ok(self.open() / 2),
+            _ => Err(self.not("a map")),
         }
     }
 
@@ -253,19 +289,21 @@ impl<'i> Reader<'i> {
     }
 
     /// Takes the opening of a struct's fields, a map of them by name or
-    /// an array of them in order, and says which.
-    pub fn begin_record(&mut self) -> Result<Record, Error> {
-        match self.next_value("a map or an array")? {
-            (Prod::map, _) => Ok(Record::Map),
-            (Prod::array, _) => Ok(Record::Array),
-            (_, token) => Err(self.unexpected(token, "a map or an array")),
+    /// an array of them in order, and says which and how many: pairs
+    /// or values, for the caller to read.
+    #[inline]
+    pub fn begin_record(&mut self) -> Result<(Record, usize), Error> {
+        match g::choose_value(self.ahead.kind) {
+            Some(Prod::map) => Ok((Record::Map, self.open() / 2)),
+            Some(Prod::array) => Ok((Record::Array, self.open())),
+            _ => Err(self.not("a map or an array")),
         }
     }
 
     /// Takes the name of an enum's variant and says whether a value
-    /// follows it: a string alone is a variant that holds nothing, and a
-    /// map of one pair is a name and what the variant holds, after which
-    /// the caller takes the map's [`Reader::end`].
+    /// follows it, for the caller to read: a string alone is a variant
+    /// that holds nothing, and a map of one pair is a name and what
+    /// the variant holds.
     pub fn begin_variant(&mut self) -> Result<(&'i str, bool), Error> {
         let at = self.pos();
         match self.peek_value()? {
@@ -275,23 +313,6 @@ impl<'i> Reader<'i> {
             },
             _ => Ok((self.value()?, false)),
         }
-    }
-
-    /// Whether the container being read has no more values.
-    #[inline]
-    pub fn at_end(&mut self) -> Result<bool, Error> {
-        Ok(self.ahead.kind == token::K_End)
-    }
-
-    /// Takes the end of the container being read. A value still there
-    /// is an error: the container is longer than what read it expects.
-    #[inline]
-    pub fn end(&mut self, what: &str) -> Result<(), Error> {
-        let token = self.next()?;
-        if token.kind == token::K_End {
-            return Ok(());
-        }
-        Err(Error::at(token.start(), format!("{what} has more in it than was expected")))
     }
 
     /// How many values to make room for when a container says `count`:

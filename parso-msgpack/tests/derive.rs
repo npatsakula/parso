@@ -239,11 +239,11 @@ fn variants_by_their_names() {
     assert_eq!(line, b"\x81\xa4Line\x92\x82\xa1x\x01\xa1y\x02\x82\xa1x\x03\xa1y\x04");
     assert_eq!(
         refusal::<Shape>(b"\x81\xa4Line\x91\x92\x01\x02"),
-        "syntax error at byte 10: expected a map or an array, found the end of a container"
+        "syntax error at byte 6: expected an array of 2, found one of 1"
     );
     assert_eq!(
         refusal::<Shape>(b"\x81\xa4Line\x93\x92\x01\x02\x92\x03\x04\xc0"),
-        "syntax error at byte 13: Shape::Line has more in it than was expected"
+        "syntax error at byte 6: expected an array of 2, found one of 3"
     );
 
     #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]

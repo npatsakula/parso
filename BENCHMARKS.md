@@ -2622,3 +2622,60 @@ succeeds exactly when the grammar takes the input, and a struct both derives rea
 same struct: 0 disagree of 1,400. `rmp-serde` reads 36 that parso refuses, each for bytes
 after the value, which `from_slice` does not look at and `read` refuses. Before keys were
 matched as bytes it was 49, the other 13 being keys that are not UTF-8.
+
+## Ends waived, and a measure a loaded machine doesn't move (2026-11-14, M4 Max, parso-plan-lab)
+
+**The measure.** The machine had other work on it all day, and MB/s by the clock moved by
+a factor of three between two runs of one binary. `LAB_INS=1 typed CORPORA PASSES` prints,
+in place of MB/s, instructions a byte and cycles a byte, each the least of `PASSES` runs,
+read from `proc_pid_rusage` with no root. Instructions repeat to four digits. Cycles repeat
+to about one part in a hundred under the same load that moved the clock threefold; they
+are higher than a quiet machine's would be, so they are for comparing two rows of one
+sitting and not for an absolute speed. Lower is better in both.
+
+**A correction.** The section above has `numbers` at 1.50 of `rmp-serde`. By cycles it is
+0.61. The rows of that table were timed one after another under load, and a ratio of two
+of them was not what it was said to be; the other rows agree with the cycles to within a
+few hundredths, that one doesn't. Read this section's ratios in place of that table's.
+
+**What changed.** A reader takes a container's count from its opening and reads that many
+items; the lexer hands out no end token for it (`Cursor::waive_end`, docs/counted.md), and
+goes on counting, so depth and errors are as they were. Base is 94154ab, 15 passes, the
+less of two runs. `typed` and `rmp-typed` on the tuned seven, `dom` and `rmpv-dom` on the
+five held out; the ratio is the control's cycles over ours, so above one is ahead of it.
+
+| document | in/B base | in/B now | in/B control | cy/B base | cy/B now | cy/B control | ratio base | ratio now |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `numbers` | 9.32 | 9.43 | 6.98 | 2.60 | 2.52 | 1.58 | 0.61 | 0.63 |
+| `twitter` | 10.13 | 10.07 | 11.16 | 2.86 | 2.86 | 3.14 | 1.10 | 1.10 |
+| `github_events` | 7.39 | 7.32 | 7.74 | 2.17 | 2.16 | 2.06 | 0.95 | 0.95 |
+| `random` | 32.69 | 32.22 | 28.59 | 9.03 | 8.85 | 7.77 | 0.86 | 0.88 |
+| `mesh` | 23.66 | 23.25 | 14.95 | 5.89 | 5.97 | 3.30 | 0.56 | 0.55 |
+| `citm_catalog` | 29.25 | 26.89 | 21.29 | 7.70 | 7.31 | 5.37 | 0.70 | 0.73 |
+| `canada` | 38.21 | 35.98 | 29.23 | 9.31 | 8.79 | 6.51 | 0.70 | 0.74 |
+| `update-center` | 19.12 | 18.40 | 20.71 | 5.98 | 5.80 | 6.34 | 1.06 | 1.09 |
+| `instruments` | 40.70 | 39.17 | 40.89 | 11.12 | 10.87 | 11.46 | 1.03 | 1.05 |
+| `gsoc-2018` | 4.16 | 4.04 | 4.45 | 1.23 | 1.19 | 1.28 | 1.04 | 1.08 |
+| `apache_builds` | 22.37 | 20.46 | 19.63 | 6.20 | 5.70 | 5.42 | 0.87 | 0.95 |
+| `marine_ik` | 49.36 | 46.46 | 36.52 | 13.61 | 12.85 | 9.63 | 0.71 | 0.75 |
+
+`scan`, which waives nothing, is where it was in instructions: 7.08 and 7.08 on `numbers`,
+13.89 and 13.99 on `canada`, 17.43 and 17.49 on `citm_catalog`, the cost of the one test a
+frame's closing gained. A first version kept a flag a token for whether it opened, and cost
+`scan` 2.5%; what is kept reads that off the cursor's state where it is asked.
+
+**What it was worth, and what the last section got wrong.** Waiving ends took 5% to 8% of
+the instructions and 4% to 8% of the cycles off the documents of small containers, `canada`,
+`citm_catalog`, `marine_ik`, `apache_builds`, and nothing off the rest. The last section
+said the end as a token was the one cause of every row below its control. It is a part: of
+`canada`'s 2.8 cycles a byte behind, this took back 0.5. `numbers` and `mesh` are arrays of
+numbers with few ends or none and are the furthest behind.
+
+**The cause that is left**, by the figures and not yet by an experiment: `scan` on `numbers`
+is 2.16 cycles a byte at 7.08 instructions, nine bytes a token, so nineteen cycles a token
+at 3.3 instructions a cycle, where `rmp-serde`'s whole typed read of the same float is
+fourteen. The scan is waiting, not working. Where a token starts depends on the token
+before: the place, read back from the cursor, a load of the byte there, a load of that
+byte's row, an add, a store. A reader that is a `match` on the tag is predicted through all
+of it on a document of one tag over and over. That is the next thing to try, in the cursor,
+for every counted lexer.
