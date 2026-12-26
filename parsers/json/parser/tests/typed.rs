@@ -607,11 +607,12 @@ enum IntOrStr {
     Debug,
     PartialEq,
 )]
-// `Nested` is opaque to the derive-time analysis (one macro cannot
-// see another's payloads) — the user knows `{"k":9}` never reads as
-// f64 or a Vec, so the opt-out carries that knowledge explicitly.
+// `Nested` and `IntOrStr` are other derives' types: the order check
+// asks their `Read`s, a struct a map and the enum the union of its
+// variants' kinds, beside a float's writes and an array's — told
+// apart with no `allow_undecided`, which the parent's derive needed
+// here, seeing no further than a type's spelling.
 #[parso(untagged)]
-#[parso(allow_undecided)]
 enum Many {
     Num(f64),
     List(Vec<IntOrStr>),
@@ -698,6 +699,65 @@ fn untagged_enums_read_write_and_rewind() {
         parso_json::write(&IntOrStr::Text("x".into())).unwrap(),
         r#""x""#
     );
+}
+
+/// An untagged pair's verdict is what the variants' `Read`s say: the
+/// consts the derive emits beside the impl, `told_apart` of what the
+/// later variant writes against what the earlier reads at each meeting
+/// place, are `Apart` for every pair of the enums above — `IntOrStr`'s
+/// one, `Many`'s three — and the leaves of a shadowed pair, spelled as
+/// the derive spells them, are the kinds stage's `ByKinds` (the enum
+/// itself cannot stand here to show it: the read's `const` refuses it,
+/// E0080, under `cargo build`).
+#[test]
+fn an_untagged_pair_s_verdict_is_what_the_variants_read() {
+    use parso_json::__private::{kind, lang};
+    use parso_json::Read;
+    /// What a type writes and what it reads, as its `Read` says.
+    macro_rules! written {
+        ($t:ty) => {
+            <$t as Read<'static, Json>>::WRITTEN
+        };
+    }
+    macro_rules! reads {
+        ($t:ty) => {
+            <$t as Read<'static, Json>>::KINDS
+        };
+    }
+    let apart = |t: &lang::Told| matches!(t, lang::Told::Apart);
+    assert!(apart(&IntOrStr::TOLD_APART_JSON), "an integer before a text");
+    assert!(apart(&IntOrFloat::TOLD_APART_JSON), "an integer before a float");
+    assert!(
+        apart(&Many::TOLD_APART_JSON) && apart(&Many::TOLD_APART_JSON_1) && apart(&Many::TOLD_APART_JSON_2),
+        "a float, an array and a map, each beside the other two"
+    );
+    // The leaves as the derive spells them: the later's written kinds
+    // against the earlier's read kinds, and the language each reads.
+    let leaf = |written: u16, reads: u16| lang::told_apart("earlier", "later", &[(written, reads, &lang::Lang::ANY, &lang::Lang::ANY)]);
+    // A float before an integer: `f64` reads the integer kind, so what
+    // the integer writes reads back as the float.
+    assert!(matches!(leaf(written!(u64), reads!(f64)), lang::Told::ByKinds));
+    // An integer before a float is sound: the float writes no kind the
+    // integer reads.
+    assert!(matches!(leaf(written!(f64), reads!(u64)), lang::Told::Apart));
+    // A unit beside an `Option`: both read `null`, whichever is first;
+    // after a number, sound.
+    assert!(matches!(leaf(kind::NULL, reads!(Option<u8>)), lang::Told::ByKinds));
+    assert!(matches!(leaf(written!(Option<u8>), kind::NULL), lang::Told::ByKinds));
+    assert!(matches!(leaf(written!(u8), kind::NULL), lang::Told::Apart));
+    // A tuple of two after a `Vec`, and a `Vec` after a `Vec`: arrays
+    // by kind both, the kinds stage's own — the parent's "undecided".
+    assert!(matches!(leaf(kind::ARRAY, reads!(Vec<u32>)), lang::Told::ByKinds));
+    assert!(matches!(leaf(written!(Vec<String>), reads!(Vec<u64>)), lang::Told::ByKinds));
+    // A struct beside a text, a number or an array: a map's kinds, told
+    // apart — what the parent could not see into `Nested` to say.
+    assert!(matches!(leaf(written!(String), reads!(Nested)), lang::Told::Apart));
+    assert!(matches!(leaf(written!(Nested), reads!(String)), lang::Told::Apart));
+    assert!(matches!(leaf(written!(f64), reads!(Nested)), lang::Told::Apart));
+    assert!(matches!(leaf(written!(Nested), reads!(Vec<u8>)), lang::Told::Apart));
+    // A type the derive cannot see into — one read `from` another — is
+    // any kind: never told apart.
+    assert!(matches!(leaf(kind::ANY, reads!(u64)), lang::Told::ByKinds));
 }
 
 // ---------------------------------------------------------------------

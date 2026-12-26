@@ -100,14 +100,6 @@ enum Twice {
     C(i64),
 }
 
-// JSON: a later variant whose values an earlier one reads.
-#[derive(ReadJson)]
-#[parso(untagged)]
-enum Shadowed {
-    F(f64),
-    U(u64),
-}
-
 fn main() {}
 
 // A field read by its place skipped one way alone would move the places

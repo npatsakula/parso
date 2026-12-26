@@ -17,7 +17,7 @@ Containers nest 128 deep by default. Text after the value, `01`, `"a\q"`, a lone
 
 ## Derive
 
-`ReadJson` and `WriteJson` read the shared keys in `#[parso(...)]`, or in `#[json(...)]` to say them for JSON alone; they are described in [docs/derive.md](../../docs/derive.md). JSON has no keys of its own. It refuses `bytes` (JSON has no byte string) and `index` on a variant. An untagged enum is checked at compile time: where a later variant writes what an earlier one would read, the enum is refused, and where the derive cannot tell, it is refused unless it says `#[parso(allow_undecided)]`, which only JSON reads.
+`ReadJson` and `WriteJson` read the shared keys in `#[parso(...)]`, or in `#[json(...)]` to say them for JSON alone; they are described in [docs/derive.md](../../docs/derive.md). JSON has no keys of its own. It refuses `bytes` (JSON has no byte string) and `index` on a variant. An untagged enum's order is checked as every format's is, by what the variants' `Read`s say: where a later variant writes a kind of value an earlier one reads, the enum is refused (E0080, under `cargo build`), and where that cannot tell, it is refused unless it says `#[parso(allow_undecided)]`.
 
 ## Example
 

@@ -6,7 +6,7 @@
 //! the later variant where no leaf of a pair tells it apart, a leaf
 //! telling it apart where the kinds of value the later variant writes
 //! are none the earlier reads — so a pair the kinds cannot decide says
-//! `allow_undecided`, as JSON's always have. An integer and a float
+//! `allow_undecided`, in JSON as here. An integer and a float
 //! are told apart so: integers write the integer kind, floats the
 //! float kind, and the kinds say of each only what it reads. Where
 //! the text kind is all a pair shares, the second stage holds it: the
@@ -452,8 +452,9 @@ struct Plain {
     children: Vec<JsonNode>,
 }
 
-/// JSON's construction gate cannot see into the structs, which
-/// `allow_undecided` lets through.
+/// Both structs read a map, and `Plain` reads every key `Named`
+/// writes: `Named` after `Plain` is shadowed, as the kinds say, and
+/// `allow_undecided` lets it through.
 #[derive(Debug, PartialEq, parso::json::ReadJson, parso::json::WriteJson)]
 #[parso(untagged)]
 #[parso(allow_undecided)]

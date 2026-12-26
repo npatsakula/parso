@@ -6,11 +6,15 @@
 //! JSON's each had a copy of, merged into one that emits byte for
 //! byte what each did, a parameter saying where they differ — how a
 //! type is read, what a unit's kinds are, the message of a field that
-//! is missing.
+//! is missing — and the untagged order check, [`Order`], which the
+//! record derive said and JSON's own walk of the spellings stood in
+//! for until it said the same.
 
-use crate::model::{Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var, Via};
+use crate::model::{echoed_params, trait_lifetime, Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var, Via};
+use crate::untagged::{Leaf, Pair};
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{format_ident, quote};
+use std::borrow::Cow;
 use syn::spanned::Spanned as _;
 use syn::Ident;
 
@@ -630,6 +634,203 @@ pub fn index_tag(
         None => unknown,
     };
     Some(quote! { match #read { #(#each)* #tail } })
+}
+
+// ---- the untagged order check, every by-name format's ------------------
+//
+// The record derive's and JSON's each held an untagged enum's order its
+// own way — the record's by what the variants' `Read`s say, JSON's by a
+// walk of the std spellings at expansion — and now both say it as the
+// record's did: the kinds of what the later variant of a pair writes at
+// each meeting place against the kinds the earlier one reads there, and
+// the language of text each reads there, `lang::told_apart` in a named
+// const the type's own impl holds and its `read` matches on.
+
+/// The format's side of the untagged order check — [`crate::untagged`]'s
+/// pairs said in what the variants read, as the format's crate says it:
+/// the crate the emitted code names and its `Read<'i, Marker>`, what a
+/// unit's kinds and written kinds are ([`shape_kinds`]'s and
+/// [`shape_written`]'s `unit`: `<() as Read>::KINDS` where the format
+/// reads a unit through the trait, the format's `kind::NULL` where the
+/// unit is the literal), and the format's name in the verdict consts'
+/// names, `TOLD_APART_MSGPACK`.
+pub struct Order<'a> {
+    pub krate: &'a TokenStream2,
+    pub read: TokenStream2,
+    pub unit: TokenStream2,
+    pub unit_written: TokenStream2,
+    pub fmt: Cow<'static, str>,
+}
+
+impl Order<'_> {
+    /// The name of the `n`th pair's verdict const, said of the format
+    /// too: every format's derive of the type emits its own, the consts
+    /// of an impl being the type's and not the derive's —
+    /// `TOLD_APART_MSGPACK` for the first pair, `TOLD_APART_MSGPACK_1`
+    /// for the rest.
+    fn told_name(&self, n: usize) -> Ident {
+        match n {
+            0 => format_ident!("TOLD_APART_{}", self.fmt),
+            _ => format_ident!("TOLD_APART_{}_{}", self.fmt, n),
+        }
+    }
+
+    /// The named consts the order check's stages are held by, one per
+    /// pair of the enum's untagged pairs: an associated const of the
+    /// type's own inherent impl — the trait impl carries none of its
+    /// own, and each format's derive names its own, the consts of an
+    /// impl being the type's — each `told_apart` of the pair's
+    /// variants' names and leaves, the kinds of what the later writes
+    /// against the kinds the earlier reads and the language of text
+    /// each reads there. [`Self::checks`]'s checks name them, and a
+    /// generic enum's are its parameters' own, evaluated where they
+    /// are known.
+    pub fn consts(&self, c: &Container) -> TokenStream2 {
+        let (krate, read) = (self.krate, &self.read);
+        let lang = quote! { #krate::__private::lang };
+        let name = &c.ident;
+        let life = trait_lifetime(&c.input.generics);
+        let echoed = echoed_params(&c.input.generics);
+        let (_, ty_generics, _) = c.input.generics.split_for_impl();
+        let where_clause = where_clause(c, |_| read.clone());
+        let consts = c.untagged.iter().enumerate().map(|(n, p): (usize, &Pair)| {
+            let told = self.told_name(n);
+            let (j, k) = (p.earlier.to_string(), p.later.to_string());
+            let leaves = p.leaves.iter().map(|(write, read, _): &(Leaf, Leaf, String)| {
+                let (wk, rk) = (self.leaf_written(c, write), self.leaf_kinds(c, read));
+                let (jt, kt) = (self.leaf_text(read), self.leaf_text(write));
+                quote! { ((#wk), (#rk), &#jt, &#kt) }
+            });
+            quote! {
+                #[doc(hidden)]
+                const #told: #lang::Told = #lang::told_apart(#j, #k, &[#(#leaves),*]);
+            }
+        });
+        quote! {
+            impl<#life #(, #echoed)*> #name #ty_generics #where_clause {
+                #(#consts)*
+            }
+        }
+    }
+
+    /// The checks an untagged enum's `read` begins with, one per pair
+    /// ([`Self::pair_check`]): nothing where the enum says
+    /// `allow_undecided`, which takes it at its word instead.
+    pub fn checks(&self, c: &Container) -> TokenStream2 {
+        match c.allow_undecided {
+            true => quote! {},
+            false => c.untagged.iter().enumerate().map(|(n, p)| self.pair_check(c, n, p)).collect(),
+        }
+    }
+
+    /// One pair of an untagged enum's variants, held by what they read:
+    /// `told_apart` of the pair's leaves, the named const
+    /// [`Self::consts`] holds, matched on here. Its `ByKinds` arm is the
+    /// first stage — some leaf tells them apart, the kinds of what the
+    /// later variant writes there, its `WRITTEN`, none the earlier reads,
+    /// its `KINDS` — said at the later variant; its `ByText` arm the
+    /// second stage, where the text kind is all the pair shares and the
+    /// languages of what they read do not tell them apart, the refusal
+    /// said at each variant. Inline `const`s of `panic!`, evaluated where
+    /// the read is: `E0080` where a leaf shares a kind besides text, at
+    /// the later variant; at each variant where the text kind is all
+    /// they share and the languages do not tell them apart; a generic
+    /// enum's leaves are its parameters', so the check is made where the
+    /// parameters are known, under `cargo build` alone.
+    fn pair_check(&self, c: &Container, n: usize, p: &Pair) -> TokenStream2 {
+        let krate = self.krate;
+        let lang = quote! { #krate::__private::lang };
+        let told = self.told_name(n);
+        let (name, earlier, later) = (&c.ident, &p.earlier, &p.later);
+        let msg = format!(
+            "untagged variant `{later}` of `{name}` is shadowed by `{earlier}`: `{earlier}` reads a kind of \
+             value `{later}` writes and is tried first, so what `{later}` writes may read back as `{earlier}`; \
+             put `{later}` first, make it hold another kind of value, or say `#[parso(allow_undecided)]` on the enum"
+        );
+        let kinds = quote::quote_spanned! { later.span()=>
+            const {
+                match Self::#told {
+                    #lang::Told::ByKinds => ::core::panic!("{}", #msg),
+                    _ => (),
+                }
+            }
+        };
+        let text = |at: proc_macro2::Span| {
+            quote::quote_spanned! { at=>
+                const {
+                    match Self::#told {
+                        #lang::Told::ByText(m) => ::core::panic!("{}", m.as_str()),
+                        _ => (),
+                    }
+                }
+            }
+        };
+        let (at_earlier, at_later) = (text(earlier.span()), text(later.span()));
+        quote! {
+            #kinds
+            #at_earlier
+            #at_later
+        }
+    }
+
+    /// The kinds of value a leaf of an untagged pair is: a type's
+    /// `Read::KINDS`, an adapter's through `Got<A, T>`, `ANY` for one
+    /// the derive cannot see into, and a shape's own — a map's, an
+    /// array's, a unit's — as [`shape_kinds`] says them.
+    fn leaf_kinds(&self, c: &Container, leaf: &Leaf) -> TokenStream2 {
+        let (krate, read) = (self.krate, &self.read);
+        let kind = quote! { #krate::__private::kind };
+        match leaf {
+            Leaf::Ty(ty) => quote! { <#ty as #read>::KINDS },
+            Leaf::Adapted(a, t) => quote! { <#krate::Got<#a, #t> as #read>::KINDS },
+            Leaf::Any => quote! { #kind::ANY },
+            Leaf::Unit => self.unit.clone(),
+            // A named shape is a map's, an array's only under `array`.
+            Leaf::Map => match c.array() {
+                true => quote! { #kind::MAP | #kind::ARRAY },
+                false => quote! { #kind::MAP },
+            },
+            Leaf::Array => quote! { #kind::ARRAY },
+        }
+    }
+
+    /// The kinds of value a leaf of an untagged pair writes: a type's
+    /// `Read::WRITTEN`, an adapter's through `Got<A, T>`, `ANY` for one
+    /// the derive cannot see into, and a shape's own — a map's, an
+    /// array's, a unit's — as [`shape_written`] says them.
+    fn leaf_written(&self, c: &Container, leaf: &Leaf) -> TokenStream2 {
+        let (krate, read) = (self.krate, &self.read);
+        let kind = quote! { #krate::__private::kind };
+        match leaf {
+            Leaf::Ty(ty) => quote! { <#ty as #read>::WRITTEN },
+            Leaf::Adapted(a, t) => quote! { <#krate::Got<#a, #t> as #read>::WRITTEN },
+            Leaf::Any => quote! { #kind::ANY },
+            Leaf::Unit => self.unit_written.clone(),
+            // Written, a named shape is a map, an array only under
+            // `array`, which is the only form it is written in.
+            Leaf::Map => match c.array() {
+                true => quote! { #kind::ARRAY },
+                false => quote! { #kind::MAP },
+            },
+            Leaf::Array => quote! { #kind::ARRAY },
+        }
+    }
+
+    /// The language of text a leaf of an untagged pair reads: a type's
+    /// `Read::TEXT`, an adapter's through `Got<A, T>`, and every text
+    /// — `Lang::ANY` — for one the derive cannot see into or a shape
+    /// that is not one value's. What the second stage of the order
+    /// check walks against another leaf's, where the text kind is all
+    /// the pair shares.
+    fn leaf_text(&self, leaf: &Leaf) -> TokenStream2 {
+        let (krate, read) = (self.krate, &self.read);
+        let lang = quote! { #krate::__private::lang };
+        match leaf {
+            Leaf::Ty(ty) => quote! { <#ty as #read>::TEXT },
+            Leaf::Adapted(a, t) => quote! { <#krate::Got<#a, #t> as #read>::TEXT },
+            Leaf::Any | Leaf::Unit | Leaf::Map | Leaf::Array => quote! { #lang::Lang::ANY },
+        }
+    }
 }
 
 #[cfg(test)]

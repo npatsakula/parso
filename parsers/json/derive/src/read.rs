@@ -32,7 +32,6 @@ use parso_derive::model::{
     self, echoed_params, trait_lifetime, Body, Container, Direction, Field, Layout,
     Shape as MShape, Tagging, Var,
 };
-use parso_derive::untagged::{Leaf, Pair};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, ToTokens as _};
@@ -617,6 +616,11 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         // where the field is skipped: the write writes it so.
         true,
     );
+    // The untagged order check's side of JSON, as the shared emitter
+    // takes it from a format: this crate and its `Read`, a unit the
+    // null literal read and written (`()` is read through no trait
+    // here), and the format's name in the verdict consts'.
+    let order = emit::Order { krate, read: read_trait.clone(), unit: quote! { #kind::NULL }, unit_written: quote! { #kind::NULL }, fmt: "JSON".into() };
     // The keys' checks of the struct variants that have a flattened
     // field, each variant's alone, and under a `tag` the tag's assert.
     let (vchecks, vheld) = match &c.body {
@@ -708,9 +712,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                 },
             },
             Body::Enum { vars, .. } => match c.tagging() {
-                Tagging::Untagged => {
-                    untagged_body(c, krate, &life, name, vars, &c.untagged, c.allow_undecided, c.deny_unknown)?
-                }
+                Tagging::Untagged => untagged_body(c, krate, &life, name, vars, c.deny_unknown, &order),
                 Tagging::Internal(tag) => {
                     fields_impl = fields::tagged_fields_impl(&d, vars, tag);
                     tagged_body( krate,
@@ -742,6 +744,12 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         &quote! { cur.byte_pos() },
         &quote! { __at as usize..cur.byte_pos() as usize },
     );
+    // The untagged pairs' named verdict consts, beside the impl their
+    // `read` names them from.
+    let told = match (&c.body, c.tagging(), c.allow_undecided) {
+        (Body::Enum { .. }, Tagging::Untagged, false) if !c.untagged.is_empty() => order.consts(c),
+        _ => quote! {},
+    };
     Ok(quote! {
         const _: () = {
             #header #read_trait for #name #ty_generics #where_clause {
@@ -755,6 +763,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     #body
                 }
             }
+            #told
             #vchecks
             #fields_impl
         };
@@ -818,287 +827,49 @@ fn tuple_read(
     quote! {{ #read }}
 }
 
-// ---- untagged ambiguity analysis -----------------------------------
+// ---- untagged -----------------------------------------------------------
 //
 // An untagged enum reads the first variant that takes the value, so a
 // value written by a later variant must not be one an earlier variant
 // reads: for variants j < k, nothing variant k writes is read by j.
-// Which pairs there are, and where their payloads meet, the model has
-// already said (`Container::untagged`); what the values at those
-// meeting places are is this derive's, over the types it can see into
-// (a float is always written with '.' or 'e', so an integer and a
-// float written never look alike: u64 before f64 is sound, f64 before
-// u64 is not). A payload of any other type is undecided, and the pair
-// is refused unless the enum says `#[parso(allow_undecided)]`. Two
-// variants that hold the same type are refused by the shared model
-// for every format.
-
-#[derive(Clone, Debug, PartialEq)]
-enum Shape {
-    Null,
-    Bool,
-    Str,
-    /// Number texts: `int` = integer spellings, `float` =
-    /// float-carrying spellings ('.'/'e'). Disjoint classes — a
-    /// float READ accepts both, a float WRITE emits only floats.
-    Num { int: bool, float: bool },
-    /// `[elem; min..=max]` (Vec: 0..∞).
-    Arr { elem: Box<Shape>, min: u32, max: u32 },
-    /// `null` ∪ the inner shape (Option).
-    Opt(Box<Shape>),
-    /// An opaque payload riding the trait fallback — undecided.
-    Unknown,
-}
-
-const SHAPE_INF: u32 = u32::MAX;
-
-impl Shape {
-    fn walk(ty: &syn::Type, writing: bool) -> Shape {
-        let ty = match ty {
-            syn::Type::Reference(r) => &r.elem,
-            t => t,
-        };
-        // A shape only of what is spelt as std's: a namesake is an
-        // opaque payload (`Unknown`), whatever its last segment says.
-        let (id, arg) = std_spelling(ty);
-        match (id.as_str(), arg) {
-            ("u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16"
-            | "i32" | "i64" | "isize", None) => Shape::Num {
-                int: true,
-                float: false,
-            },
-            // reads accept any number text; writes emit floats only
-            // (the `.0` rule guarantees the carry)
-            ("f32" | "f64", None) => Shape::Num {
-                int: !writing,
-                float: true,
-            },
-            ("bool", None) => Shape::Bool,
-            ("String" | "Cow", None) => Shape::Str,
-            ("Box", Some(inner)) => Self::walk(inner, writing),
-            ("Option", Some(inner)) => Shape::Opt(Box::new(Self::walk(
-                inner,
-                writing,
-            ))),
-            ("Vec", Some(inner)) => Shape::Arr {
-                elem: Box::new(Self::walk(inner, writing)),
-                min: 0,
-                max: SHAPE_INF,
-            },
-            _ => Shape::Unknown,
-        }
-    }
-}
-
-/// Non-empty intersection with a human witness, or `None` (empty or
-/// undecided — only a proven witness errors).
-fn shape_overlap(a: &Shape, b: &Shape) -> Option<String> {
-    match (a, b) {
-        (Shape::Unknown, _) | (_, Shape::Unknown) => None,
-        (Shape::Null, Shape::Null) => Some("null".into()),
-        (Shape::Opt(inner), other) => {
-            shape_overlap(&Shape::Null.clone(), other).or_else(|| {
-                shape_overlap(inner, other)
-            })
-        }
-        (other, Shape::Opt(inner)) => {
-            shape_overlap(other, &Shape::Null.clone()).or_else(|| {
-                shape_overlap(other, inner)
-            })
-        }
-        (Shape::Bool, Shape::Bool) => Some("true".into()),
-        (Shape::Str, Shape::Str) => Some("a string".into()),
-        (
-            Shape::Num { int: i1, float: f1 },
-            Shape::Num { int: i2, float: f2 },
-        ) => {
-            if *i1 && *i2 {
-                Some("an integer".into())
-            } else if *f1 && *f2 {
-                Some("a float".into())
-            } else {
-                None
-            }
-        }
-        (
-            Shape::Arr { elem: e1, min: m1, max: x1 },
-            Shape::Arr { elem: e2, min: m2, max: x2 },
-        ) => {
-            let lo = (*m1).max(*m2);
-            let hi = (*x1).min(*x2);
-            if lo > hi {
-                return None;
-            }
-            if lo == 0 {
-                // the empty array witnesses every pair of array
-                // shapes with min 0
-                return Some("`[]`".into());
-            }
-            let w = shape_overlap(e1, e2)?;
-            Some(format!("an array of {w}"))
-        }
-        _ => None,
-    }
-}
-
-impl Shape {
-    /// Whether it holds a type the derive cannot see into.
-    fn unknown(&self) -> bool {
-        match self {
-            Shape::Unknown => true,
-            Shape::Opt(s) => s.unknown(),
-            Shape::Arr { elem, .. } => elem.unknown(),
-            _ => false,
-        }
-    }
-}
-
-/// What the gate makes of a pair: what one variant writes is read by
-/// the other (with a value both take), is not, or cannot be told.
-enum Gate {
-    Overlap(String),
-    Disjoint,
-    Undecided,
-}
-
-/// What a leaf of an untagged pair makes of it: what the later variant
-/// writes there (`write`) is read by the earlier one there (`read`),
-/// is not, or cannot be told.
-///
-/// Every leaf but a map's and an array's is a value one type is read
-/// from — its shape [`Shape::walk`]'s, the write side's walked as a
-/// write (a float is always written with '.' or 'e') — and two of
-/// those are compared by [`shape_overlap`]. A map or an array is the
-/// payload's shape outright, so it meets the other leaf only as the
-/// shape it is: the same shape, never the other one of those two, and
-/// a value only where the type walked is one the derive cannot see
-/// into, or — against an array — is one itself, what it holds beyond
-/// the leaf.
-fn leaf_gate(write: &Leaf, read: &Leaf) -> Gate {
-    let values = |a: &Shape, b: &Shape| match shape_overlap(a, b) {
-        Some(w) => Gate::Overlap(w),
-        None if a.unknown() || b.unknown() => Gate::Undecided,
-        None => Gate::Disjoint,
-    };
-    let walk = |l: &Leaf, writing: bool| match l {
-        Leaf::Ty(ty) => Shape::walk(ty, writing),
-        // A field's adapter reads a text no shape of the gate's sees:
-        // its language is a const of the adapter's, beyond this
-        // derive-time gate, so the pair is undecided here.
-        Leaf::Adapted(..) | Leaf::Any => Shape::Unknown,
-        Leaf::Unit => Shape::Null,
-        // The shape arms below meet a map or an array as the shape.
-        Leaf::Map | Leaf::Array => Shape::Unknown,
-    };
-    match (write, read) {
-        // The model's leaf for two objects whose keys are all they
-        // share: they may be the empty one.
-        (Leaf::Map, Leaf::Map) => Gate::Overlap("`{}`".into()),
-        // An object and an array are never one another.
-        (Leaf::Map, Leaf::Array) | (Leaf::Array, Leaf::Map) => Gate::Disjoint,
-        // A value against a map: only a type the derive cannot see
-        // into may be one.
-        (Leaf::Map, other) => match walk(other, false).unknown() {
-            true => Gate::Undecided,
-            false => Gate::Disjoint,
-        },
-        (other, Leaf::Map) => match walk(other, true).unknown() {
-            true => Gate::Undecided,
-            false => Gate::Disjoint,
-        },
-        // A value against an array: one the derive cannot see into may
-        // be one, and one it can that is an array may be — what such a
-        // value holds is beyond the leaf; any other is not an array.
-        (Leaf::Array, other) => array_gate(&walk(other, false)),
-        (other, Leaf::Array) => array_gate(&walk(other, true)),
-        // Two values: their shapes, one written and one read.
-        _ => values(&walk(write, true), &walk(read, false)),
-    }
-}
-
-/// Whether a shape is, or holds, an array.
-fn holds_an_array(s: &Shape) -> bool {
-    match s {
-        Shape::Arr { .. } => true,
-        Shape::Opt(inner) => holds_an_array(inner),
-        _ => false,
-    }
-}
-
-/// A value against an array leaf, its shape `s`: [`leaf_gate`]'s
-/// array arms.
-fn array_gate(s: &Shape) -> Gate {
-    match s.unknown() || holds_an_array(s) {
-        true => Gate::Undecided,
-        false => Gate::Disjoint,
-    }
-}
+// Which pairs there are, and where their payloads meet, the model says
+// once for every by-name format (`Container::untagged`), and what the
+// values at those meeting places are is what the variants' own `Read`s
+// say — the kinds the later one writes there against the kinds the
+// earlier one reads, and, where text is all they share, the language of
+// text each reads — `emit::Order`'s named const per pair, matched on by
+// the read, as every record format's is. The derive looks at no type's
+// spelling: a float before an integer is shadowed because `f64` reads
+// the integer kind, and a struct beside a text is told apart because
+// its `Read` says a map. A payload whose `Read` says any kind — one read
+// `from` or `try_from` another, written `into` one — is never told apart,
+// and the pair is refused unless the enum says
+// `#[parso(allow_undecided)]`; a `flatten` field's pair likewise. Two
+// variants that hold the same type are refused by the shared model for
+// every format.
 
 /// An untagged enum's read: each variant whose payload may start with
 /// the kind of value ahead, in declaration order, the first that reads
 /// wins, and each try rewinds the cursor (position, depth, frames)
 /// before the next. The write side is the payload without a tag.
+///
+/// Before the tries, the order the model found is held by what the
+/// variants read ([`emit::Order::checks`]): for every pair, the named
+/// `TOLD_APART_JSON` const of some leaf of it — matched on by inline
+/// `const`s of `panic!`, `E0080` at the later variant where a leaf
+/// shares a kind besides text and at each variant where text is all
+/// they share and its languages do not tell them apart — unless the
+/// enum says `allow_undecided`.
 fn untagged_body(
     c: &Container,
     krate: &TokenStream2,
     life: &syn::Lifetime,
     name: &Ident,
     vars: &[Var],
-    pairs: &[Pair],
-    allow_undecided: bool,
     deny: bool,
-) -> Result<TokenStream2, syn::Error> {
-    // The gate: for j < k, nothing variant k writes is read by j, over
-    // the pairs the model found. A proven overlap is refused with a
-    // value both take; an undecided pair is refused unless the enum
-    // says `allow_undecided`.
-    for Pair { earlier, later, leaves } in pairs {
-        let (mut told, mut undecided, mut keys, mut values) = (false, false, Vec::new(), Vec::new());
-        for (write, read, key) in leaves {
-            match leaf_gate(write, read) {
-                Gate::Disjoint => {
-                    told = true;
-                    break;
-                }
-                Gate::Undecided => undecided = true,
-                Gate::Overlap(witness) => {
-                    if key.is_empty() {
-                        values.push(witness);
-                    } else {
-                        keys.push(format!("`{key}`"));
-                    }
-                }
-            }
-        }
-        // No leaf at all — a `flatten` field — is undecided too.
-        let undecided = undecided || leaves.is_empty();
-        if told || undecided && allow_undecided {
-            continue;
-        }
-        let (j, k) = (earlier, later);
-        if undecided {
-            return Err(syn::Error::new(
-                k.span(),
-                format!(
-                    "untagged variants `{j}` and `{k}` cannot be told apart: one holds a type the derive \
-                     cannot see into, so it cannot tell whether what `{k}` writes reads back as `{j}`; if \
-                     it never does, say `#[parso(allow_undecided)]` on the enum"
-                ),
-            ));
-        }
-        let witness = match (keys.is_empty(), values.len()) {
-            (false, _) => format!("an object of {}", keys.join(", ")),
-            (true, 1) => values.into_iter().next().unwrap(),
-            (true, _) => format!("[{}]", values.join(", ")),
-        };
-        return Err(syn::Error::new(
-            k.span(),
-            format!(
-                "untagged variant `{k}` is shadowed by `{j}`: both read {witness}, so what `{k}` writes \
-                 reads back as `{j}`; put `{k}` first or make the two hold different types"
-            ),
-        ));
-    }
+    order: &emit::Order,
+) -> TokenStream2 {
+    let checks = order.checks(c);
     // The variants that may read the kind of value ahead, in order, each
     // from where the value starts; the tries a level of nesting, and
     // what they read again bounded (`Reader::retry`).
@@ -1143,7 +914,8 @@ fn untagged_body(
             }
         }
     });
-    let out = quote! {
+    quote! {
+        #checks
         cur.enter()?;
         let __kind = cur.value_kind();
         let __mark = cur.checkpoint();
@@ -1152,8 +924,7 @@ fn untagged_body(
             expected: ::std::format!("a value of a variant of `{}`", #name_str).into(),
             found: ::std::borrow::Cow::Borrowed("one of none"),
         }));
-    };
-    Ok(quote! { #out })
+    }
 }
 
 /// `#[parso(deny_unknown)]` — strict-schema mode.
@@ -2023,230 +1794,153 @@ fn val_expr(krate: &TokenStream2, life: &syn::Lifetime, ty: &syn::Type) -> Token
 
 
 #[cfg(test)]
-mod untagged_gate_tests {
-    use super::untagged_body;
-    use parso_derive::model::{self, Body};
+mod untagged_order_tests {
+    use super::expand_container;
+    use parso_derive::model::{self};
     use quote::quote;
 
-    /// Runs the lowering directly (the proc-macro entry is
+    /// The `ReadJson` expansion of a type, the container parsed and
+    /// walked as the derive walks it (the proc-macro entry is
     /// bridge-locked outside an invocation — the grammar_tests
-    /// pattern).
-    fn lower(src: proc_macro2::TokenStream) -> String {
+    /// pattern); what the model refuses is said as the expansion's
+    /// error.
+    fn expanded(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
         let c = match model::parse(&input, &crate::SPEC, model::Direction::Read) {
             Ok(c) => c,
             Err(e) => return format!("error: {e}"),
         };
         let krate = c.krate("parso-json", "json");
-        let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
-        let Body::Enum { vars, .. } = &c.body else {
-            panic!("test inputs are enums")
+        expand_container(&krate, &c).map(|t| t.to_string()).unwrap_or_else(|err| format!("error: {}", err))
+    }
+
+    /// The expansion's words, its whitespace dropped.
+    fn words(src: proc_macro2::TokenStream) -> String {
+        expanded(src).split_whitespace().collect()
+    }
+
+    /// `<T as Read<'i, Json>>`, as the expansion spells it.
+    macro_rules! read {
+        ($($t:tt)*) => {
+            concat!("<", stringify!($($t)*), "as::parso_json::Read<'i,::parso_json::Json>>")
         };
-        untagged_body(
-            &c,
-            &krate,
-            &life,
-            &c.ident,
-            vars,
-            &c.untagged,
-            c.allow_undecided,
-            c.deny_unknown,
-        )
-        .map(|t| t.to_string())
-        .unwrap_or_else(|err| format!("error: {}", err))
     }
 
-    /// Variant sets whose writes read back as an earlier variant are
-    /// refused at expansion, with a value both take.
-    /// A struct variant is shadowed by an earlier one that reads every
-    /// key it writes (unknown keys skipped); the one with more required
-    /// keys first is told apart, as are a unit (`null`) and a tuple.
+    /// An untagged enum's order is held by what its variants read, as
+    /// every record format's is: a named `TOLD_APART_JSON` const per
+    /// pair beside the impl, `told_apart` of the pair's leaves — what
+    /// the later writes at each meeting place against what the earlier
+    /// reads there, and the language each reads — matched on by inline
+    /// `const`s of `panic!` in the read, the kinds stage's message at
+    /// the later variant and the text stage's refusal at each. The
+    /// parent said its verdict at expansion from the std spellings
+    /// alone, "`More` is shadowed by `Few`: both read an object of `x`";
+    /// a user's type was opaque to it, and the pair undecided.
     #[test]
-    fn objects_are_told_apart_by_their_keys() {
-        let shadowed = lower(quote! {
-            #[parso(untagged)]
-            enum E { Few { x: u32 }, More { x: u32, y: u32 } }
-        });
-        assert!(shadowed.contains("`More` is shadowed by `Few`: both read an object of `x`"), "got: {shadowed}");
-        let told = lower(quote! {
-            #[parso(untagged)]
-            enum E { More { x: u32, y: u32 }, Few { x: u32 }, Other { x: String }, Pair(u8, bool), Single(u8), Nothing }
-        });
-        assert!(!told.starts_with("error"), "got: {told}");
-        let strict = lower(quote! {
-            #[parso(untagged, deny_unknown)]
-            enum E { Few { x: u32 }, More { x: u32, y: u32 } }
-        });
-        assert!(!strict.starts_with("error"), "got: {strict}");
-        let null = lower(quote! {
-            #[parso(untagged)]
-            enum E { Maybe(Option<u8>), Nothing }
-        });
-        assert!(null.contains("`Nothing` is shadowed by `Maybe`: both read null"), "got: {null}");
-    }
-
-    #[test]
-    fn identical_payloads_error() {
-        let out = lower(quote! {
-            #[parso(untagged)]
-            enum Dup {
-                A(u64),
-                B(u64),
-            }
-        });
-        assert!(out.contains("unreachable"), "got: {out}");
-    }
-
-    #[test]
-    fn float_before_int_errors() {
-        // f64 writes of whole numbers carry ".0"… but f64 READS
-        // accept integers, so the u64 variant's writes ("5") re-read
-        // as the f64 variant — shadowed.
-        let out = lower(quote! {
-            #[parso(untagged)]
-            enum Bad {
-                F(f64),
-                U(u64),
-            }
-        });
+    fn an_untagged_enum_s_order_is_asserted_by_what_the_variants_read() {
+        let src = quote! { #[parso(untagged)] enum E { Few { x: u32 }, More { x: u32, y: u32 } } };
+        let out = expanded(src.clone());
         assert!(
-            out.contains("shadowed") && out.contains("an integer"),
-            "got: {out}"
+            out.contains("untagged variant `More` of `E` is shadowed by `Few`") && out.contains("what `More` writes may read back as `Few`"),
+            "the kinds stage's words, the record formats': {out}"
         );
+        assert!(!out.contains("both read an object of"), "the derive's own words are gone: {out}");
+        let said = words(src);
+        // The verdict, a named const of the type's own impl beside the
+        // trait's, of the pair's names and its one leaf: what `More`
+        // writes at `x` — `u32`'s written kinds — against what `Few`
+        // reads there, and the language each reads, every text.
+        assert!(said.contains("impl<'i>E{#[doc(hidden)]constTOLD_APART_JSON:"), "the verdict, a named const beside the impl: {said}");
+        assert!(said.contains(&format!("::parso_json::__private::lang::Told=::parso_json::__private::lang::told_apart(\"Few\",\"More\",&[(({}::WRITTEN),({}::KINDS),&{}::TEXT,&{}::TEXT)]", read!(u32), read!(u32), read!(u32), read!(u32))), "the leaves, through the types' `Read`: {said}");
+        // The kinds stage's message is said at the later variant alone,
+        // the text stage's refusal at each variant, the pair's verdict
+        // named once beside the impl.
+        assert_eq!(said.matches("Told::ByKinds=>::core::panic!(\"{}\",").count(), 1, "the kinds stage, once: {said}");
+        assert_eq!(said.matches("Told::ByText(m)=>::core::panic!(\"{}\",m.as_str())").count(), 2, "the text stage at each variant: {said}");
+        assert_eq!(said.matches("matchSelf::TOLD_APART_JSON").count(), 3, "the three checks name the one const: {said}");
     }
 
+    /// A float before an integer is shadowed — `f64` reads any number,
+    /// so what `U` writes, the integer kind, reads back as `F` — and an
+    /// integer before a float is sound, the float writing no kind the
+    /// integer reads: the check stands for both, and the leaves, what
+    /// the later writes against what the earlier reads, are what tells
+    /// them apart. The parent walked the spellings for this; the kinds
+    /// are the `Read`s' own here.
     #[test]
-    fn int_before_float_is_sound() {
-        // the .0 rule: float writes never look like integers
-        let out = lower(quote! {
-            #[parso(untagged)]
-            enum Good {
-                U(u64),
-                F(f64),
-            }
-        });
+    fn a_float_before_an_integer_is_shadowed_and_after_it_is_sound() {
+        let bad = quote! { #[parso(untagged)] enum Bad { F(f64), U(u64) } };
+        let said = words(bad);
+        assert!(said.contains(&format!("told_apart(\"F\",\"U\",&[(({}::WRITTEN),({}::KINDS)", read!(u64), read!(f64))), "{said}");
+        assert_eq!(said.matches("Told::ByKinds=>::core::panic!(\"{}\",").count(), 1, "{said}");
+        let good = quote! { #[parso(untagged)] enum Good { U(u64), F(f64) } };
+        let said = words(good);
+        assert!(said.contains(&format!("told_apart(\"U\",\"F\",&[(({}::WRITTEN),({}::KINDS)", read!(f64), read!(u64))), "{said}");
+        assert!(said.contains("const{"), "the check stands whether or not it fires: {said}");
+        // Kinds of different families share nothing: three variants,
+        // three pairs, three consts, the second and the third numbered.
+        let said = words(quote! { #[parso(untagged)] enum Shape { N(f64), S(String), B(bool) } });
+        assert!(said.contains("told_apart(\"N\",\"S\"") && said.contains("told_apart(\"N\",\"B\"") && said.contains("told_apart(\"S\",\"B\""), "{said}");
+        assert!(said.contains("constTOLD_APART_JSON:") && said.contains("constTOLD_APART_JSON_1:") && said.contains("constTOLD_APART_JSON_2:"), "{said}");
+    }
+
+    /// What a leaf is to the check, as [`parso_derive::emit::shape_kinds`]
+    /// says a shape's kinds: a unit's the null literal, JSON reading no
+    /// `()` through the trait, against an `Option` that reads the null
+    /// kind too — shadowed; an array's a `Vec`'s and a tuple of two's
+    /// alike, the kinds stage's own pair, where the parent's walk of the
+    /// spellings could not look into the tuple and said it undecided; a
+    /// map's a struct variant's; `ANY` a type the derive cannot see
+    /// into, `from` here, its language every text; an adapter's through
+    /// `Got<A, T>`.
+    #[test]
+    fn a_leaf_is_what_the_variant_reads_and_writes_there() {
+        let said = words(quote! { #[parso(untagged)] enum E { Maybe(Option<u8>), Nothing } });
+        assert!(said.contains(&format!("told_apart(\"Maybe\",\"Nothing\",&[((::parso_json::__private::kind::NULL),({}::KINDS)", read!(Option<u8>))), "a unit's kinds are the literal's: {said}");
+        let said = words(quote! { #[parso(untagged)] enum E { V(Vec<u32>), P(String, String) } });
         assert!(
-            !out.starts_with("error:"),
-            "u64-then-f64 is sound: {out}"
+            said.contains(&format!("told_apart(\"V\",\"P\",&[((::parso_json::__private::kind::ARRAY),({}::KINDS),&{}::TEXT,&::parso_json::__private::lang::Lang::ANY)]", read!(Vec<u32>), read!(Vec<u32>))),
+            "a tuple of two and a `Vec`, both arrays by kind: {said}"
         );
-    }
-
-    #[test]
-    fn disjoint_kinds_pass() {
-        let out = lower(quote! {
-            #[parso(untagged)]
-            enum Shape {
-                N(f64),
-                S(String),
-                B(bool),
-            }
-        });
-        assert!(!out.starts_with("error:"), "got: {out}");
-    }
-
-    #[test]
-    fn vec_overlap_errors_through_the_empty_array() {
-        let out = lower(quote! {
-            #[parso(untagged)]
-            enum Vs {
-                A(Vec<u64>),
-                B(Vec<String>),
-            }
-        });
+        assert_eq!(said.matches("Told::ByKinds=>::core::panic!(\"{}\",").count(), 1, "the kinds stage owns the pair: {said}");
+        let said = words(quote! { #[parso(untagged)] enum E { V { x: u8 }, S(String), T(u8, bool) } });
+        assert!(said.contains(&format!("told_apart(\"V\",\"S\",&[(({}::WRITTEN),(::parso_json::__private::kind::MAP)", read!(String))), "a struct variant reads a map: {said}");
+        assert!(said.contains("told_apart(\"V\",\"T\",&[((::parso_json::__private::kind::ARRAY),(::parso_json::__private::kind::MAP)"), "and is written one, beside a tuple's array: {said}");
+        let said = words(quote! { #[parso(untagged)] enum E { A(u64), B(#[parso(from = Wide)] u32) } });
         assert!(
-            out.contains("shadowed") && out.contains("`[]`"),
-            "the empty array witnesses both: {out}"
+            said.contains(&format!("told_apart(\"A\",\"B\",&[((::parso_json::__private::kind::ANY),({}::KINDS),&{}::TEXT,&::parso_json::__private::lang::Lang::ANY)]", read!(u64), read!(u64))),
+            "an unseen leaf is any kind and every text, the earlier's language its own: {said}"
         );
+        let said = words(quote! { #[parso(untagged)] enum E { A(u64), B(#[parso(as = w)] u32) } });
+        assert!(said.contains("told_apart(\"A\",\"B\",&[((<::parso_json::Got<w,u32>as::parso_json::Read<'i,::parso_json::Json>>::WRITTEN)"), "an adapter's through `Got`: {said}");
     }
 
+    /// A pair the structure tells apart has no leaf and no verdict: the
+    /// earlier variant requires a key the later does not write — `More`
+    /// before `Few` — and, where the container refuses unknown keys, the
+    /// later always writes a key the earlier does not read — `Few` before
+    /// `More` under `deny_unknown`. A key the later writes under its
+    /// `write_name` is spelt as written: `A` reads no key `B` writes, and
+    /// the other way round pairs the objects again.
     #[test]
-    fn option_shadows_plain() {
-        let out = lower(quote! {
-            #[parso(untagged)]
-            enum Opt {
-                A(Option<u64>),
-                B(u64),
-            }
-        });
-        assert!(
-            out.contains("shadowed"),
-            "Option accepts everything the plain does: {out}"
-        );
-    }
-
-    #[test]
-    fn opaque_pairs_need_the_opt_out() {
-        let err = lower(quote! {
-            #[parso(untagged)]
-            enum Opaque {
-                A(std::collections::BTreeMap<u8, u8>),
-                B(SomeOpaque),
-            }
-        });
-        assert!(
-            err.contains("cannot be told apart")
-                && err.contains("allow_undecided"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn the_opt_out_silences_only_undecided() {
-        let ok = lower(quote! {
-            #[parso(untagged)]
-            #[parso(allow_undecided)]
-            enum Opaque {
-                A(std::collections::BTreeMap<u8, u8>),
-                B(SomeOpaque),
-            }
-        });
-        assert!(!ok.starts_with("error:"), "got: {ok}");
-        // …but a PROVEN overlap still errors with the opt-out
-        let still = lower(quote! {
-            #[parso(untagged)]
-            #[parso(allow_undecided)]
-            enum Dup {
-                A(u64),
-                B(u64),
-            }
-        });
-        assert!(still.contains("unreachable"), "got: {still}");
-    }
-
-    /// A field the later variant does not write is not one of its
-    /// written keys: under `deny_unknown` the parent counted a
-    /// `skip_write` field as written, so a pair nothing told apart
-    /// passed as told — and at runtime what `B` wrote read back as
-    /// `A` (the review's ju_24).
-    #[test]
-    fn a_field_the_later_variant_does_not_write_is_not_written() {
-        let out = lower(quote! {
-            #[parso(untagged, deny_unknown)]
-            enum Skip {
-                A { a: u8 },
-                B { a: u8, #[parso(skip_write)] b: u8 },
-            }
-        });
-        assert!(
-            out.contains("`B` is shadowed by `A`") && out.contains("an object of `a`"),
-            "got: {out}"
-        );
-    }
-
-    /// A key the later variant writes under its `write_name`, spelt as
-    /// written: the parent paired the written keys by the read names,
-    /// refusing a pair whose objects never meet (the review's ju_25).
-    #[test]
-    fn a_written_key_is_the_write_name_s() {
-        let told = lower(quote! {
-            #[parso(untagged, rename_all_fields(read = "lowercase", write = "UPPERCASE"))]
-            enum Split {
-                A { x: u8 },
-                B { x: u8, y: u8 },
-            }
-        });
-        assert!(!told.starts_with("error"), "A reads no key B writes: {told}");
-        let shadowed = lower(quote! {
+    fn pairs_the_structure_tells_apart_have_no_verdict() {
+        for src in [
+            quote! { #[parso(untagged)] enum E { More { x: u32, y: u32 }, Few { x: u32 } } },
+            quote! { #[parso(untagged, deny_unknown)] enum E { Few { x: u32 }, More { x: u32, y: u32 } } },
+            quote! { #[parso(untagged, rename_all_fields(read = "lowercase", write = "UPPERCASE"))] enum Split { A { x: u8 }, B { x: u8, y: u8 } } },
+        ] {
+            let out = expanded(src.clone());
+            assert!(!out.starts_with("error"), "{out}");
+            assert!(!out.contains("TOLD_APART"), "no pair, no verdict: {out}");
+        }
+        // A pair the structure leaves standing is the kinds' to tell
+        // apart: `Few { x: u32 }` before `Other { x: String }` meet at
+        // `x`, and what one writes there the other does not read.
+        let said = words(quote! { #[parso(untagged)] enum E { Few { x: u32 }, Other { x: String } } });
+        assert!(said.contains(&format!("told_apart(\"Few\",\"Other\",&[(({}::WRITTEN),({}::KINDS)", read!(String), read!(u32))), "{said}");
+        // A written key is the `write_name`'s: the parent paired the
+        // written keys by the read names (the review's ju_25).
+        let said = words(quote! {
             #[parso(untagged, rename_all_fields(read = "lowercase", write = "UPPERCASE"))]
             enum ReadAs {
                 A { x: u8 },
@@ -2254,10 +1948,56 @@ mod untagged_gate_tests {
                 B { x: u8 },
             }
         });
-        assert!(
-            shadowed.contains("`B` is shadowed by `A`"),
-            "B writes the key A reads: {shadowed}"
-        );
+        assert!(said.contains("told_apart(\"A\",\"B\""), "B writes the key A reads: {said}");
+        // A field the later variant does not write is not one of its
+        // written keys (the review's ju_24).
+        let said = words(quote! { #[parso(untagged, deny_unknown)] enum Skip { A { a: u8 }, B { a: u8, #[parso(skip_write)] b: u8 } } });
+        assert!(said.contains("told_apart(\"A\",\"B\""), "{said}");
+    }
+
+    /// The opt-out stands where it is said: no verdict, no check.
+    #[test]
+    fn the_opt_out_leaves_no_check() {
+        let out = expanded(quote! {
+            #[parso(untagged)]
+            #[parso(allow_undecided)]
+            enum Opaque { A(std::collections::BTreeMap<u8, u8>), B(SomeOpaque) }
+        });
+        assert!(!out.starts_with("error"), "{out}");
+        assert!(!out.contains("TOLD_APART") && !out.contains("is shadowed by"), "{out}");
+    }
+
+    /// A `flatten` field's keys are not the model's to know: the pair
+    /// has no leaf, and the kinds stage owns it — where the parent said
+    /// it undecided, in its own words.
+    #[test]
+    fn a_flattened_field_s_pair_is_the_kinds_stage_s() {
+        let said = words(quote! { #[parso(untagged)] enum E { A { a: u8, #[parso(flatten)] inner: Inner }, B { b: u8 } } });
+        assert!(said.contains("told_apart(\"A\",\"B\",&[])"), "{said}");
+        assert_eq!(said.matches("Told::ByKinds=>::core::panic!(\"{}\",").count(), 1, "{said}");
+        assert!(!said.contains("cannotbetoldapart"), "the derive's own words are gone: {said}");
+    }
+
+    /// A generic enum's verdict is an associated const of an inherent
+    /// impl carrying its parameters, named in the read.
+    #[test]
+    fn a_generic_enum_s_verdict_carries_its_parameters() {
+        let said = words(quote! { #[parso(untagged)] enum G<T> { One(T), Many(Vec<T>) } });
+        assert!(said.contains("impl<'i,T>G<T>whereT:") && said.contains("#[doc(hidden)]constTOLD_APART_JSON"), "{said}");
+        assert!(said.contains("matchSelf::TOLD_APART_JSON"), "{said}");
+    }
+
+    /// Two variants that hold the same type are the model's to refuse.
+    #[test]
+    fn identical_payloads_error() {
+        let out = expanded(quote! {
+            #[parso(untagged)]
+            enum Dup {
+                A(u64),
+                B(u64),
+            }
+        });
+        assert!(out.contains("unreachable"), "got: {out}");
     }
 }
 
@@ -2548,3 +2288,5 @@ mod keys_tests {
         assert!(said.contains("own:&[\"t\",\"k\",\"a\"]"), "{keys}");
     }
 }
+
+

@@ -12,7 +12,9 @@
 //!   error under it, in the same words for every format.
 //! - [`emit`] is what every derive emits from a model, the pieces the
 //!   record derive and a format's own derive both say: said once,
-//!   with a parameter where the formats' emissions differ.
+//!   with a parameter where the formats' emissions differ — the
+//!   untagged order check's consts and checks among them,
+//!   [`emit::Order`].
 //! - [`fields`] is a derived struct's hidden `Fields` and `WriteFields` —
 //!   what a struct that has it `flatten`ed reads and writes through — and
 //!   an enum's with a `tag`, emitted once for the record derive and

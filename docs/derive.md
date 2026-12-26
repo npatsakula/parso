@@ -223,23 +223,24 @@ the name, to its content. These attributes change that:
   not already tell apart — an earlier variant's required key the later
   does not write, its written keys said by `skip_write` and
   `write_name` against the earlier one's read names — are found by the
-  shared model, and each format says what it can of where their
-  payloads meet. JSON refuses an order in which a later variant's
-  output would be read as an earlier one (`f64` before `u64`,
+  shared model, and every format holds the order the same way, by
+  what the later variant of a pair writes against what the earlier
+  one reads — `Read::WRITTEN` against `Read::KINDS`, an inline `const`
+  in the read that fails (E0080) at the later variant where no
+  meeting place tells the pair apart: `f64` before `u64`,
   `Option<T>` before a unit variant, `{x}` before `{x, y}`, since
-  unknown keys are skipped); the record formats hold the order by what
-  the later variant of a pair writes against what the earlier one
-  reads — `Read::WRITTEN` against `Read::KINDS`, an inline `const` in
-  the read that fails (E0080) at the later variant where no meeting
-  place tells the pair apart. The kinds are split where the numbers
+  unknown keys are skipped, are refused in JSON as in MessagePack.
+  The kinds are split where the numbers
   are: integers read and write the integer kind, floats read any
   number and write only the float kind, an `Option` writes its `T`'s
   kinds and a null, so `I(u64)` before `F(f64)` is told apart (the
   float writes no kind the integer reads) and `F(f64)` before `I(u64)`
   is not (the integer's own kind is one the float reads). The kinds a
-  type says are shallow — a `Vec` writes an array, a struct a map —
-  and where the format cannot tell — a payload another derive reads,
-  or of one kind the format does not split — it refuses unless the
+  type says are shallow — a `Vec` writes an array, a struct a map,
+  whatever they hold — and where the format cannot tell — two arrays
+  whatever their items, a payload read `from` or written `into`
+  another type, whose kinds are any's, or a `flatten` field's keys,
+  which are not the model's to know — it refuses unless the
   enum says `allow_undecided`. A generic enum's pair holds its
   parameters' kinds, so the check is made where the parameters are
   known: a generic enum is checked under `cargo build` alone, `cargo
@@ -498,10 +499,10 @@ and unknown variants listed. Where they differ:
 
 - **Not buffered.** deser buffers an internally tagged or untagged
   value to read it; these derives read it again from where it stands.
-- **An untagged enum is checked at expansion.** A variant that an
-  earlier one would always swallow is refused — JSON at the derive,
-  the record formats by a `const`'s `assert!` over `Read::WRITTEN` and
-  `Read::KINDS` in the read — (`allow_undecided` to
+- **An untagged enum's order is checked.** A variant that an
+  earlier one would always swallow is refused in every format by an
+  inline `const` over `Read::WRITTEN` and `Read::KINDS` in the read
+  (E0080, under `cargo build`) — (`allow_undecided` to
   accept one the check cannot decide); deser takes the first that reads.
 - **Adapters are types, one of both directions.** `as = A` stands
   where deser has `as = Adapter`, `serialize_as` and

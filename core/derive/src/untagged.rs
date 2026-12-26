@@ -2,11 +2,10 @@
 //! untagged enum's variants a format must tell apart, and where their
 //! payloads meet. The model decides this once for every by-name
 //! format — what the later variant writes against what the earlier one
-//! reads, [`model::check`] calling [`pairs`] at its end — and each
-//! format says of the meeting places what its own analysis can: JSON
-//! the shapes of the values, a record format what the later one
-//! writes there against what the earlier one reads, its
-//! `Read::WRITTEN` against its `Read::KINDS` — and, where the text
+//! reads, [`model::check`] calling [`pairs`] at its end — and every
+//! format says of the meeting places the same ([`crate::emit::Order`]):
+//! what the later one writes there against what the earlier one reads,
+//! its `Read::WRITTEN` against its `Read::KINDS`, and, where the text
 //! kind is all they share, the language of text each reads, its
 //! `Read::TEXT`, against the other's.
 //!
@@ -21,17 +20,17 @@
 use crate::model::{Body, Container, Field, Repr, Shape, Tagging, Var, Via};
 use syn::Ident;
 
-/// What one side of a meeting place is: a type the format's own
-/// analysis walks into — JSON's shapes, a record format's
-/// `Read::KINDS` — or one the derive cannot see into at all; or, where
-/// the payload is not one value, its shape outright, a map of fields
-/// or an array of them, and a unit variant's null.
+/// What one side of a meeting place is: a type whose `Read` says the
+/// kinds and the language of text of it, or one the derive cannot see
+/// into at all; or, where the payload is not one value, its shape
+/// outright, a map of fields or an array of them, and a unit variant's
+/// null.
 // A type is large beside the empty variants, and none of this is
 // built at runtime: it is the derive's own bookkeeping.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum Leaf {
-    /// A field's type, walked by the format's own analysis.
+    /// A field's type, its kinds and language its `Read`'s.
     Ty(syn::Type),
     /// A field read and written by its adapter, `as = A` of its own
     /// type: what it reads and writes is the adapter's — `Got<A, T>`
