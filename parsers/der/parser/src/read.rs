@@ -3,23 +3,167 @@
 //! A type reads itself from one value by [`Read<'_, Der>`](crate::Read);
 //! `'i` is the input's lifetime, and a `&'i str` field borrows from it.
 
-use crate::grammar::{signed, unsigned, Tag};
+use crate::grammar::{signed, unsigned, Class, Tag};
 use crate::{Der, Error, Reader};
 use parso_core::format::Read;
 use std::borrow::Cow;
+
+/// The tags a value of a type may stand under: one, several (a choice,
+/// a string of three kinds), any (`ANY`, [`Raw`](crate::Raw) and
+/// [`Value`](crate::Value)), and whether the value may be absent, read
+/// from no bytes (an `Option`). What [`At::FIRST`] says, and what the
+/// derive holds apart when the program is compiled: the tags of a run
+/// of `OPTIONAL` or `DEFAULT` fields and of the field after it, and a
+/// choice's, meet nowhere (X.680 §25.6, §29.2). An item of a `SEQUENCE
+/// OF` or `SET OF` is never absent, or it would be read without end:
+///
+/// ```compile_fail
+/// let _ = parso_der::read::<Vec<Option<u8>>>(&[0x30, 0x00]);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Tags {
+    /// `UNIVERSAL n` for each bit n set, and `[n]` for each in `context`.
+    universal: u32,
+    context: u32,
+    /// The tags past those bits: `[32]` on, and the other classes'.
+    other: &'static [Tag],
+    any: bool,
+    absent: bool,
+}
+
+impl Tags {
+    /// No tag: what a type that is never read here says.
+    pub const NONE: Tags = Tags { universal: 0, context: 0, other: &[], any: false, absent: false };
+    /// Whatever value stands here.
+    pub const ANY: Tags = Tags { any: true, ..Tags::NONE };
+
+    /// These tags.
+    pub const fn of(tags: &'static [Tag]) -> Tags {
+        let mut out = Tags::NONE;
+        let mut i = 0;
+        while i < tags.len() {
+            match (tags[i].class, tags[i].number) {
+                (Class::Universal, n @ 0..32) => out.universal |= 1 << n,
+                (Class::Context, n @ 0..32) => out.context |= 1 << n,
+                _ => out.other = tags,
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// These, or no value: `OPTIONAL` or `DEFAULT`.
+    pub const fn or_absent(self) -> Tags {
+        Tags { absent: true, ..self }
+    }
+
+    /// Whether it is any value.
+    pub const fn is_any(&self) -> bool {
+        self.any
+    }
+
+    /// Whether the value may be absent, read from no bytes.
+    pub const fn may_be_absent(&self) -> bool {
+        self.absent
+    }
+
+    /// Whether `tag` is one of these.
+    pub const fn has(&self, tag: Tag) -> bool {
+        match (tag.class, tag.number) {
+            _ if self.any => true,
+            (Class::Universal, n @ 0..32) => self.universal >> n & 1 == 1,
+            (Class::Context, n @ 0..32) => self.context >> n & 1 == 1,
+            _ => {
+                let mut i = 0;
+                while i < self.other.len() {
+                    if self.other[i].class as u8 == tag.class as u8 && self.other[i].number == tag.number {
+                        return true;
+                    }
+                    i += 1;
+                }
+                false
+            }
+        }
+    }
+
+    /// Whether a value could stand under one of these and one of `o`'s.
+    pub const fn meet(&self, o: &Tags) -> bool {
+        if self.any || o.any || self.universal & o.universal != 0 || self.context & o.context != 0 {
+            return true;
+        }
+        let mut i = 0;
+        while i < o.other.len() {
+            if self.has(o.other[i]) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// A value under one of these or one of `o`'s: a choice's. Two sets
+    /// of tags past `[31]` cannot be made one slice when the program is
+    /// compiled, so such a choice is refused.
+    pub const fn union(self, o: Tags) -> Tags {
+        Tags {
+            universal: self.universal | o.universal,
+            context: self.context | o.context,
+            other: match (self.other.is_empty(), o.other.is_empty()) {
+                (true, _) => o.other,
+                (_, true) => self.other,
+                _ => panic!("a choice of variants under two tags past `[31]`, or of another class than UNIVERSAL and context, is not supported"),
+            },
+            any: self.any || o.any,
+            absent: self.absent || o.absent,
+        }
+    }
+
+    /// Whether a value under one of these stands at the cursor, or under
+    /// the tag that stands in place of its own, [`Reader::implicit`].
+    #[inline]
+    pub fn at(&self, cur: &Reader<'_>) -> bool {
+        if self.any {
+            return cur.more();
+        }
+        match (cur.peek_tag(), cur.implicit_tag()) {
+            (Some((found, _)), Some(want)) => found == want,
+            (Some((found, _)), None) => self.has(found),
+            (None, _) => false,
+        }
+    }
+}
+
+/// `[N]`, as [`Tags`]: what `[N] EXPLICIT` and `[N] IMPLICIT` stand under.
+#[doc(hidden)]
+pub struct Context<const N: u32>;
+
+impl<const N: u32> Context<N> {
+    pub const TAGS: Tags = Tags {
+        context: if N < 32 { 1 << N } else { 0 },
+        other: if N < 32 { &[] } else { &[Tag { class: Class::Context, number: N }] },
+        ..Tags::NONE
+    };
+}
 
 /// Whether a value of this type stands at the cursor: what an `Option`
 /// of it goes by, and a choice between it and another. DER's own, beside
 /// [`Read<'_, Der>`](crate::Read), which every type read has; a type has
 /// this as well to be `OPTIONAL` or a `CHOICE`'s variant, and both
-/// derives give it.
+/// derives give it. It says the tags it stands under, [`At::FIRST`],
+/// and is at the cursor where one of them is.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot say whether it stands at the cursor",
     label = "this type has no `At<'_>`",
     note = "an `Option` of a type and a choice's variant ask `At`: derive `ReadDer`, or implement `At<'_>` beside `Read<'_, Der>`"
 )]
 pub trait At<'i>: Read<'i, Der> {
-    fn at(cur: &Reader<'i>) -> bool;
+    /// The tags a value of this type stands under.
+    const FIRST: Tags;
+
+    #[inline]
+    fn at(cur: &Reader<'i>) -> bool {
+        Self::FIRST.at(cur)
+    }
 }
 
 /// A type whose values have a tag of their own, which `[n] IMPLICIT`
@@ -50,10 +194,7 @@ macro_rules! integers {
         }
 
         impl<'i> At<'i> for $t {
-            #[inline]
-            fn at(cur: &Reader<'i>) -> bool {
-                cur.at(Tag::INTEGER)
-            }
+            const FIRST: Tags = Tags::of(&[Tag::INTEGER]);
         }
 
         impl OwnTag for $t {}
@@ -75,9 +216,7 @@ impl<'i> Read<'i, Der> for bool {
 }
 
 impl<'i> At<'i> for bool {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::BOOLEAN)
-    }
+    const FIRST: Tags = Tags::of(&[Tag::BOOLEAN]);
 }
 
 /// `NULL`.
@@ -92,9 +231,7 @@ impl<'i> Read<'i, Der> for () {
 }
 
 impl<'i> At<'i> for () {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::NULL)
-    }
+    const FIRST: Tags = Tags::of(&[Tag::NULL]);
 }
 
 /// The strings whose bytes are their text as UTF-8 reads it.
@@ -118,9 +255,7 @@ impl<'i> Read<'i, Der> for &'i str {
 }
 
 impl<'i> At<'i> for &'i str {
-    fn at(cur: &Reader<'i>) -> bool {
-        TEXT.iter().any(|tag| cur.at(*tag))
-    }
+    const FIRST: Tags = Tags::of(&TEXT);
 }
 
 impl<'i> Read<'i, Der> for String {
@@ -130,9 +265,7 @@ impl<'i> Read<'i, Der> for String {
 }
 
 impl<'i> At<'i> for String {
-    fn at(cur: &Reader<'i>) -> bool {
-        <&str>::at(cur)
-    }
+    const FIRST: Tags = Tags::of(&TEXT);
 }
 
 impl<'i> Read<'i, Der> for Cow<'i, str> {
@@ -142,9 +275,7 @@ impl<'i> Read<'i, Der> for Cow<'i, str> {
 }
 
 impl<'i> At<'i> for Cow<'i, str> {
-    fn at(cur: &Reader<'i>) -> bool {
-        <&str>::at(cur)
-    }
+    const FIRST: Tags = Tags::of(&TEXT);
 }
 
 impl OwnTag for bool {}
@@ -157,9 +288,7 @@ impl<T> OwnTag for Vec<T> {}
 
 /// A `Box` is read as what it holds, by `parso_core::format`.
 impl<'i, T: At<'i>> At<'i> for Box<T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        T::at(cur)
-    }
+    const FIRST: Tags = T::FIRST;
 }
 
 /// `OPTIONAL`: there if a value of the type stands here.
@@ -171,14 +300,14 @@ impl<'i, T: At<'i>> Read<'i, Der> for Option<T> {
 }
 
 impl<'i, T: At<'i>> At<'i> for Option<T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        T::at(cur)
-    }
+    const FIRST: Tags = T::FIRST.or_absent();
 }
 
-/// `SEQUENCE OF`.
-impl<'i, T: Read<'i, Der>> Read<'i, Der> for Vec<T> {
+/// `SEQUENCE OF`, of a type never absent: an item that may be read from
+/// no bytes, as an `Option`, is refused when the program is built.
+impl<'i, T: At<'i>> Read<'i, Der> for Vec<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        const { never_absent(T::FIRST) };
         cur.begin(Tag::SEQUENCE)?;
         let mut out = Vec::new();
         while cur.more() {
@@ -194,17 +323,21 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for Vec<T> {
     }
 }
 
-/// An item of a `SEQUENCE OF` or `SET OF` that read no bytes, as an
-/// `Option` whose value is not ahead: read again, it would never end.
+/// Refuses an item of a `SEQUENCE OF` or `SET OF` that may be absent:
+/// read again where none is ahead, it would never end.
+pub(crate) const fn never_absent(item: Tags) {
+    assert!(!item.may_be_absent(), "an item of a SEQUENCE OF or SET OF may be absent, and would be read from no bytes without end");
+}
+
+/// An item of a `SEQUENCE OF` or `SET OF` that read no bytes, as one
+/// written by hand may: read again, it would never end.
 #[cold]
 pub(crate) fn read_nothing(at: usize, index: usize) -> Error {
     Error::syntax(at, "an item of the sequence", "a value that is none of them").in_index(index)
 }
 
-impl<'i, T: Read<'i, Der>> At<'i> for Vec<T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::SEQUENCE)
-    }
+impl<'i, T: At<'i>> At<'i> for Vec<T> {
+    const FIRST: Tags = Tags::of(&[Tag::SEQUENCE]);
 }
 
 macro_rules! tuples {
@@ -220,9 +353,7 @@ macro_rules! tuples {
         }
 
         impl<'i, $($name: Read<'i, Der>),+> At<'i> for ($($name,)+) {
-            fn at(cur: &Reader<'i>) -> bool {
-                cur.at(Tag::SEQUENCE)
-            }
+            const FIRST: Tags = Tags::of(&[Tag::SEQUENCE]);
         }
 
         impl<$($name),+> OwnTag for ($($name,)+) {}

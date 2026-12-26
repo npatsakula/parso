@@ -174,3 +174,40 @@ fn fields_in_their_order_and_no_other() {
     said(placed::<Name>(&[0xA4, 3, 2, 1, 7]), "2: expected SEQUENCE, found INTEGER");
     assert_eq!(read::<Option<Time<'_>>>(&[]).unwrap(), None);
 }
+
+/// Tags apart however the types are spelled: a choice in a choice, a
+/// `Box`, an alias, each read back as the field or variant written.
+#[test]
+fn tags_apart_by_type_read_back() {
+    type Count = u32;
+    #[derive(Debug, PartialEq, ReadDer, WriteDer)]
+    enum Inner {
+        A(Vec<u32>),
+        B(bool),
+    }
+    #[derive(Debug, PartialEq, ReadDer, WriteDer)]
+    enum Outer {
+        X(Inner),
+        Y(String),
+        #[der(implicit = 1)]
+        Z(Count),
+    }
+    #[derive(Debug, PartialEq, ReadDer, WriteDer)]
+    struct Loose {
+        a: Option<Box<Count>>,
+        b: Option<Outer>,
+        #[der(explicit = 0)]
+        c: Option<Count>,
+    }
+    assert_eq!(<Outer as parso_der::At<'_>>::FIRST.has(parso_der::Tag::context(1)), true);
+    for v in [Outer::X(Inner::B(true)), Outer::Y("y".into()), Outer::Z(5)] {
+        assert_eq!(read::<Outer>(&write(&v).unwrap()).unwrap(), v);
+    }
+    for v in [
+        Loose { a: None, b: Some(Outer::X(Inner::B(false))), c: Some(1) },
+        Loose { a: Some(Box::new(2)), b: Some(Outer::Z(3)), c: None },
+        Loose { a: None, b: Some(Outer::X(Inner::A(vec![6]))), c: Some(4) },
+    ] {
+        assert_eq!(read::<Loose>(&write(&v).unwrap()).unwrap(), v);
+    }
+}

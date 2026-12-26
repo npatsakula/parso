@@ -163,35 +163,35 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let input = &c.input;
     let name = &input.ident;
     let said = name.to_string();
-    let (at, body) = match (&input.data, &c.body) {
+    // The lifetime the tags are asked under: the read's, or where the
+    // checks are a constant outside it, the type's own.
+    let generic = input.generics.type_params().next().is_some() || input.generics.const_params().next().is_some();
+    let life = trait_lifetime(&input.generics);
+    let outer = match input.generics.lifetimes().next() {
+        _ if generic => life.clone(),
+        Some(l) => l.lifetime.clone(),
+        None => syn::Lifetime::new("'static", proc_macro2::Span::call_site()),
+    };
+    let life = if generic { life } else { outer };
+    let mut checks = TokenStream2::new();
+    let (first, body) = match (&input.data, &c.body) {
         (Data::Struct(data), Body::Struct(shape)) => {
             let mut reads = Vec::new();
             let mut names = Vec::new();
-            let mut tags: Vec<(bool, String, &syn::Type)> = Vec::new();
+            let mut tags = Vec::new();
             for ((place, field), f) in data.fields.iter().enumerate().zip(shape.fields()) {
                 let tagged = match marks(&f.said) {
                     Ok(m) => m.tagged,
                     Err(e) => return e.to_compile_error(),
                 };
                 let default = f.default.as_ref();
-                let (optional, inner) = (f.optional(), f.inner_ty.as_ref());
-                tags.push((optional || default.is_some(), tag_of(inner.unwrap_or(&field.ty), &tagged), &field.ty));
+                let optional = f.optional();
+                let absent = default.is_some() || optional && !matches!(tagged, Tagged::Own);
+                tags.push((tags_of(&field.ty, &tagged, absent, &life), field.ty.span()));
                 if optional && default.is_some() {
                     return syn::Error::new_spanned(
                         &field.ty,
                         "an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type",
-                    )
-                    .to_compile_error();
-                }
-                if optional
-                    && matches!(tagged, Tagged::Own)
-                    && place + 1 < data.fields.len()
-                    && inner.is_some_and(is_any)
-                {
-                    return syn::Error::new_spanned(
-                        &field.ty,
-                        "an optional ANY takes whatever value comes next: it is the last field, \
-                         or under a tag, `#[der(explicit = N)]`",
                     )
                     .to_compile_error();
                 }
@@ -231,26 +231,14 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     None => quote! { #held },
                 });
             }
-            // X.680: the tags of each run of OPTIONAL or DEFAULT fields
-            // and of the field after it are distinct, or a value is read
-            // as the wrong field's.
-            for (i, (absent, tag, _)) in tags.iter().enumerate() {
-                let after = tags[i + 1..].iter().position(|t| !t.0).map_or(tags.len(), |k| i + 2 + k);
-                if let Some((_, _, ty)) = tags[i + 1..after].iter().find(|t| *absent && t.1 == *tag) {
-                    return syn::Error::new_spanned(
-                        ty,
-                        format!("an OPTIONAL or DEFAULT field before this one is under the same tag, {tag}, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`"),
-                    )
-                    .to_compile_error();
-                }
-            }
+            checks = tag_checks(&tags, true);
             let made = match &data.fields {
                 Fields::Named(_) => quote! { #name { #(#names),* } },
                 Fields::Unnamed(_) => quote! { #name(#(#names),*) },
                 Fields::Unit => quote! { #name },
             };
             (
-                quote! { cur.at(#KRATE::Tag::SEQUENCE) },
+                quote! { #KRATE::Tags::of(&[#KRATE::Tag::SEQUENCE]) },
                 quote! {
                     cur.begin(#KRATE::Tag::SEQUENCE)?;
                     #(#reads)*
@@ -260,45 +248,29 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
             )
         }
         (Data::Enum(data), Body::Enum(vars)) if by_oid(vars) => match oid_read(name, data, vars) {
-            Ok(read) => (quote! { cur.at(#KRATE::Tag::SEQUENCE) }, read),
+            Ok(read) => (quote! { #KRATE::Tags::of(&[#KRATE::Tag::SEQUENCE]) }, read),
             Err(e) => return e.to_compile_error(),
         },
         (Data::Enum(data), Body::Enum(vars)) => {
-            let mut ats = Vec::new();
             let mut arms = Vec::new();
             let mut tags = Vec::new();
-            for ((place, variant), var) in data.variants.iter().enumerate().zip(vars) {
+            for (variant, var) in data.variants.iter().zip(vars) {
                 let (ty, tagged) = match held_by(variant, var) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
-                let tag = tag_of(ty, &tagged);
-                if tags.contains(&tag) {
-                    return syn::Error::new_spanned(
-                        ty,
-                        format!("a variant before this one is under the same tag, {tag}, and would read this one's value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`"),
-                    )
-                    .to_compile_error();
-                }
-                tags.push(tag);
-                if matches!(tagged, Tagged::Own) && place + 1 < data.variants.len() && is_any(ty) {
-                    return syn::Error::new_spanned(
-                        ty,
-                        "an ANY is whatever value stands here, and no variant after it would \
-                         be read: it is the last variant, or under a tag, `#[der(explicit = N)]`",
-                    )
-                    .to_compile_error();
-                }
+                tags.push((tags_of(ty, &tagged, false, &life), ty.span()));
                 let (ident, at, read) = (&variant.ident, at_of(ty, &tagged), read_of(ty, &tagged, quote! { e }));
                 arms.push(quote! {
                     if #at {
                         return ::core::result::Result::Ok(#name::#ident(#read));
                     }
                 });
-                ats.push(at);
             }
+            checks = tag_checks(&tags, false);
+            let each = tags.iter().map(|(t, _)| t);
             (
-                quote! { false #(|| #ats)* },
+                quote! { #KRATE::Tags::NONE #(.union(#each))* },
                 quote! {
                     #(#arms)*
                     ::core::result::Result::Err(cur.refuse(::core::concat!("`", #said, "`")))
@@ -310,6 +282,26 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let life = trait_lifetime(&input.generics);
     let echoed = echoed_params(&input.generics);
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    // The checks of the tags, a constant beside the impls, or for a type
+    // of parameters, which no constant outside can name, one in `read`,
+    // held where the type is built with its parameters said.
+    let (outside, inside) = match (checks.is_empty(), generic) {
+        (true, _) => (TokenStream2::new(), TokenStream2::new()),
+        (_, true) => (TokenStream2::new(), quote! { const { #checks }; }),
+        _ => {
+            let statics = input.generics.lifetimes().map(|_| quote! { 'static });
+            (
+                quote! {
+                    impl #impl_generics #name #ty_generics #where_clause {
+                        #[doc(hidden)]
+                        const __PARSO_DER_TAGS: () = { #checks };
+                    }
+                    const _: () = #name::<#(#statics),*>::__PARSO_DER_TAGS;
+                },
+                TokenStream2::new(),
+            )
+        }
+    };
     // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace, and
     // so is a choice by an identifier; a choice of values has none.
     let own_tag = match &c.body {
@@ -321,43 +313,60 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         const _: () = {
             impl<#life #(, #echoed)*> #KRATE::Read<#life, #KRATE::Der> for #name #ty_generics #where_clause {
                 fn read(cur: &mut #KRATE::Reader<#life>) -> ::core::result::Result<Self, #KRATE::Error> {
+                    #inside
                     #body
                 }
             }
 
             impl<#life #(, #echoed)*> #KRATE::At<#life> for #name #ty_generics #where_clause {
-                fn at(cur: &#KRATE::Reader<#life>) -> bool {
-                    #at
-                }
+                const FIRST: #KRATE::Tags = #first;
             }
 
             #own_tag
+            #outside
         };
     }
 }
 
-/// The tag a value of `ty` is under, as far as its spelling says: a
-/// context tag's number, the universal tag of a Rust type the crate
-/// reads as one, else the type's spelling, which two fields share only
-/// where they are one type.
-fn tag_of(ty: &syn::Type, tagged: &Tagged) -> String {
-    let own = match tagged {
-        Tagged::Explicit(n) | Tagged::Implicit(n) => return format!("[{n}]"),
-        Tagged::Own => quote! { #ty }.to_string().replace(' ', ""),
+/// The tags a value of `ty` stands under, as its type says them, the
+/// tag on it if one; `absent` where it may be absent and its type does
+/// not say so, under a tag or `DEFAULT`.
+fn tags_of(ty: &syn::Type, tagged: &Tagged, absent: bool, life: &syn::Lifetime) -> TokenStream2 {
+    let tags = match tagged {
+        Tagged::Own => quote_spanned! {ty.span()=> <#ty as #KRATE::At<#life>>::FIRST },
+        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { #KRATE::__private::Context::<#n>::TAGS },
     };
-    match own.as_str() {
-        "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16" | "u32" | "u64" | "u128" | "isize" | "usize" => "INTEGER".into(),
-        "bool" => "BOOLEAN".into(),
-        s if s == "String" || s.starts_with('&') && s.ends_with("str") || s.starts_with("Cow<") && s.ends_with(",str>") => "a string's".into(),
-        _ => format!("`{own}`'s"),
-    }
+    if absent { quote! { #tags.or_absent() } } else { tags }
 }
 
-/// Whether `ty` is one of the crate's types of any value, `Raw` or
-/// `Value`, by its name: what an `Option` of, or a choice's variant
-/// before others, would read whatever comes next.
-fn is_any(ty: &syn::Type) -> bool {
-    matches!(ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Raw" || s.ident == "Value"))
+/// The checks, when the program is compiled, that a value is read as
+/// the field or variant it was written as (X.680): the tags of a run of
+/// OPTIONAL or DEFAULT fields and of the field after it meet nowhere,
+/// nor a choice's variants'; an ANY, which meets every tag, ends the
+/// struct or the choice. Each is said at the later one.
+fn tag_checks(tags: &[(TokenStream2, proc_macro2::Span)], sequence: bool) -> TokenStream2 {
+    let n = tags.len();
+    let each = tags.iter().map(|(t, _)| t);
+    let (any, meet) = match sequence {
+        true => (
+            "an optional ANY takes whatever value comes next: it is the last field, or under a tag, `#[der(explicit = N)]`",
+            "an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`",
+        ),
+        false => (
+            "an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[der(explicit = N)]`",
+            "a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`",
+        ),
+    };
+    let checks = tags.iter().enumerate().map(|(k, (_, span))| {
+        quote_spanned! {*span=>
+            if #KRATE::__private::any_before_end(&__tags, #k, #sequence) { panic!(#any) }
+            if #KRATE::__private::meets_before(&__tags, #k, #sequence) { panic!(#meet) }
+        }
+    });
+    quote! {
+        let __tags: [#KRATE::Tags; #n] = [#(#each),*];
+        #(#checks)*
+    }
 }
 
 /// The one type a variant holds, and its tag.
@@ -546,19 +555,11 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         },
         (Data::Enum(data), Body::Enum(vars)) => {
             let mut arms = Vec::new();
-            for ((place, variant), var) in data.variants.iter().enumerate().zip(vars) {
+            for (variant, var) in data.variants.iter().zip(vars) {
                 let (ty, tagged) = match held_by(variant, var) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
-                if matches!(tagged, Tagged::Own) && place + 1 < data.variants.len() && is_any(ty) {
-                    return syn::Error::new_spanned(
-                        ty,
-                        "an ANY is whatever value stands here, and no variant after it would \
-                         be read: it is the last variant, or under a tag, `#[der(explicit = N)]`",
-                    )
-                    .to_compile_error();
-                }
                 let (ident, write) = (&variant.ident, write_of(quote! { held }, ty, &tagged));
                 arms.push(quote! { #name::#ident(held) => { #write } });
             }
@@ -589,9 +590,7 @@ fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
     let mut out = parso_derive::read_stand_in(input, &KRATE, "Der");
     out.extend(quote! {
         impl<'__parso_i, #params> #KRATE::At<'__parso_i> for #name #ty_generics #where_clause {
-            fn at(_: &#KRATE::Reader<'__parso_i>) -> bool {
-                ::core::unimplemented!()
-            }
+            const FIRST: #KRATE::Tags = #KRATE::Tags::NONE;
         }
     });
     out

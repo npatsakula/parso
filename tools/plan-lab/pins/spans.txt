@@ -6,12 +6,17 @@ refuse_der_default_oid.rs:21:5-22:6 a choice by an object identifier is a SEQUEN
 refuse_der_default_oid.rs:27:11-27:14 `1.x.3` is no object identifier: numbers with dots between
 refuse_der_default_oid.rs:8:8-8:19 an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type
 refuse_der_implicit_choice.rs:11:10-11:17 `Name` has no tag of its own for `IMPLICIT` to replace
-refuse_der_optional_any.rs:13:9-13:16 an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[der(explicit = N)]`
-refuse_der_optional_any.rs:7:12-7:27 an optional ANY takes whatever value comes next: it is the last field, or under a tag, `#[der(explicit = N)]`
-refuse_der_tags.rs:17:8-17:20 an OPTIONAL or DEFAULT field before this one is under the same tag, [0], and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
-refuse_der_tags.rs:24:13-24:16 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
-refuse_der_tags.rs:30:7-30:10 a variant before this one is under the same tag, INTEGER, and would read this one's value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
-refuse_der_tags.rs:9:8-9:11 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_optional_any.rs:13:9-13:12 evaluation panicked: an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[der(explicit = N)]`
+refuse_der_optional_any.rs:7:12-7:18 evaluation panicked: an optional ANY takes whatever value comes next: it is the last field, or under a tag, `#[der(explicit = N)]`
+refuse_der_tags.rs:17:8-17:14 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:24:13-24:16 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:30:7-30:10 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:48:8-48:14 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:54:8-54:14 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:66:7-66:10 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:78:7-78:11 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:84:7-84:12 evaluation panicked: a variant before this one is under a tag of this one's, and would read its value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
+refuse_der_tags.rs:9:8-9:11 evaluation panicked: an OPTIONAL or DEFAULT field before this one is under a tag of this one's, and would read its value: put one of them under a tag of its own, `#[der(explicit = N)]`
 refuse_derive_keys.rs:103:19-103:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
 refuse_derive_keys.rs:114:5-114:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
 refuse_derive_keys.rs:122:5-122:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
@@ -96,4 +101,4 @@ refuse_xml.rs:33:5-33:6 evaluation panicked: an element this field reads is read
 refuse_xml.rs:40:5-40:6 evaluation panicked: an element this field reads is read by a field before it too, which would take its value
 refuse_xml.rs:47:5-47:9 evaluation panicked: an element this field reads is read by a field before it too, which would take its value
 refuse_xml.rs:53:5-53:9 evaluation panicked: an element this field reads is read by a field before it too, which would take its value
-types.rs:659:67-659:100 evaluation panicked: an object identifier's first number is 0, 1 or 2
+types.rs:643:67-643:100 evaluation panicked: an object identifier's first number is 0, 1 or 2

@@ -71,8 +71,8 @@
 //!   over. [`Value`] is any value as a tree.
 //! * [`Reader`] is the cursor a [`Read<'_, Der>`](Read) written by hand
 //!   reads from, and [`Writer`] what a [`Write<Der>`](Write) writes into.
-//!   [`At`] is DER's own beside them: whether a value of a type stands
-//!   at the cursor, which an `Option` and a choice go by.
+//!   [`At`] is DER's own beside them: the tags a value of a type stands
+//!   under, [`Tags`], which an `Option` and a choice go by.
 //! * [`grammar`] is DER's definition, the tokens and the rule in one
 //!   macro call. The lexer made from it follows a value's length, and
 //!   takes a length and a tag's number written the one way DER has
@@ -96,7 +96,7 @@ pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol,
 pub use grammar::{Class, Tag};
 pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
-pub use read::{read, read_prefix, read_prefix_with, read_with, At, OwnTag};
+pub use read::{read, read_prefix, read_prefix_with, read_with, At, OwnTag, Tags};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::Reader;
 pub use strings::{BmpString, Ia5String, NumericString, PrintableString, TeletexString, UniversalString, Utf8String, VisibleString};
@@ -121,13 +121,36 @@ impl Format for Der {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    use crate::{Error, ErrorKind, Oid};
+    use crate::{Error, ErrorKind, Oid, Tags};
+    pub use crate::read::Context;
     pub use crate::types::{oid_encode, oid_len};
 
     /// A field written with its `DEFAULT` value, which DER leaves out.
     #[cold]
     pub fn written_default(at: usize) -> Error {
         Error::syntax(at, "no value equal to the field's DEFAULT, which DER leaves out (X.690 §11.5)", "that value written")
+    }
+
+    /// Whether the `k`th of a struct's fields (`sequence`) or a choice's
+    /// variants is any value and not the last: an optional field's, or a
+    /// variant's, would take what comes after it.
+    pub const fn any_before_end(tags: &[Tags], k: usize, sequence: bool) -> bool {
+        tags[k].is_any() && k + 1 < tags.len() && (!sequence || tags[k].may_be_absent())
+    }
+
+    /// Whether a value of the `k`th could be read as one before it: in a
+    /// struct, an OPTIONAL or DEFAULT field of the run right before it;
+    /// in a choice, any variant before it but one of any value, said at
+    /// itself, and a last one of any value, which takes the others' rest.
+    pub const fn meets_before(tags: &[Tags], k: usize, sequence: bool) -> bool {
+        let mut i = k;
+        while i > 0 && (!sequence || tags[i - 1].may_be_absent()) {
+            i -= 1;
+            if !tags[i].is_any() && (sequence || !tags[k].is_any()) && tags[i].meet(&tags[k]) {
+                return true;
+            }
+        }
+        false
     }
 
     /// An identifier no variant of a choice by one has.

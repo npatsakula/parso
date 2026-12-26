@@ -4,7 +4,8 @@
 //! kind, whole or as a tree.
 
 use crate::grammar::{integer, Tag};
-use crate::{At, Der, Error, OwnTag, Raw, Read, Reader, Spanned, WithRaw, Write, Writer};
+use crate::read::Context;
+use crate::{At, Der, Error, OwnTag, Raw, Read, Reader, Spanned, Tags, WithRaw, Write, Writer};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -112,9 +113,7 @@ macro_rules! of_bytes {
         }
 
         impl<'i> At<'i> for $t {
-            fn at(cur: &Reader<'i>) -> bool {
-                cur.at(Tag::$tag)
-            }
+            const FIRST: Tags = Tags::of(&[Tag::$tag]);
         }
 
         impl<'i> OwnTag for $t {}
@@ -309,9 +308,7 @@ impl<'i> Read<'i, Der> for Oid<'i> {
 }
 
 impl<'i> At<'i> for Oid<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::OBJECT_IDENTIFIER)
-    }
+    const FIRST: Tags = Tags::of(&[Tag::OBJECT_IDENTIFIER]);
 }
 
 impl Write<Der> for Oid<'_> {
@@ -338,9 +335,7 @@ impl<'i, const N: u32, T: Read<'i, Der>> Read<'i, Der> for Explicit<N, T> {
 }
 
 impl<'i, const N: u32, T: Read<'i, Der>> At<'i> for Explicit<N, T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::context(N))
-    }
+    const FIRST: Tags = Context::<N>::TAGS;
 }
 
 impl<const N: u32, T: Write<Der>> Write<Der> for Explicit<N, T> {
@@ -364,12 +359,10 @@ impl<'i, const N: u32, T: Read<'i, Der> + OwnTag> Read<'i, Der> for Implicit<N, 
 }
 
 impl<'i, const N: u32, T: Read<'i, Der> + OwnTag> At<'i> for Implicit<N, T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::context(N))
-    }
+    const FIRST: Tags = Context::<N>::TAGS;
 }
 
-impl<const N: u32, T: Write<Der>> Write<Der> for Implicit<N, T> {
+impl<const N: u32, T: Write<Der> + OwnTag> Write<Der> for Implicit<N, T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.implicit(Tag::context(N));
         self.0.write(out)
@@ -386,8 +379,9 @@ impl<const N: u32, T: Write<Der>> Write<Der> for Implicit<N, T> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SetOf<T>(pub Vec<T>);
 
-impl<'i, T: Read<'i, Der>> Read<'i, Der> for SetOf<T> {
+impl<'i, T: At<'i>> Read<'i, Der> for SetOf<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        const { crate::read::never_absent(T::FIRST) };
         cur.begin(Tag::SET)?;
         let mut out = Vec::new();
         // The bytes of the value before, as where they start and end: a
@@ -424,10 +418,8 @@ fn out_of_order(at: usize) -> Error {
     Error::syntax(at, "a SET OF's values in the order of their bytes (X.690 §11.6)", "one before the value ahead of it")
 }
 
-impl<'i, T: Read<'i, Der>> At<'i> for SetOf<T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::SET)
-    }
+impl<'i, T: At<'i>> At<'i> for SetOf<T> {
+    const FIRST: Tags = Tags::of(&[Tag::SET]);
 }
 
 impl<T: Write<Der>> Write<Der> for SetOf<T> {
@@ -461,9 +453,7 @@ impl<'i> Read<'i, Der> for Raw<'i> {
 /// whatever comes next, so it is the last field of a struct, and a
 /// `Raw` the last variant of a choice; the derive refuses one elsewhere.
 impl<'i> At<'i> for Raw<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.more()
-    }
+    const FIRST: Tags = Tags::ANY;
 }
 
 impl Write<Der> for Raw<'_> {
@@ -483,9 +473,7 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for Spanned<T> {
 }
 
 impl<'i, T: At<'i>> At<'i> for Spanned<T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        T::at(cur)
-    }
+    const FIRST: Tags = T::FIRST;
 }
 
 impl<'i, T: Read<'i, Der>> Read<'i, Der> for WithRaw<'i, T> {
@@ -497,9 +485,7 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for WithRaw<'i, T> {
 }
 
 impl<'i, T: At<'i>> At<'i> for WithRaw<'i, T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        T::at(cur)
-    }
+    const FIRST: Tags = T::FIRST;
 }
 
 /// Any value as a tree: a primitive one its tag and bytes, a
@@ -535,9 +521,7 @@ impl<'i> Read<'i, Der> for Value<'i> {
 /// Any value at all, as [`Raw`]'s: last, where it is optional or a
 /// choice's variant.
 impl<'i> At<'i> for Value<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.more()
-    }
+    const FIRST: Tags = Tags::ANY;
 }
 
 impl Write<Der> for Value<'_> {

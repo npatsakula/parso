@@ -15,7 +15,7 @@
 //! reads its own and no other, as a `CHOICE` between them must.
 
 use crate::grammar::Tag;
-use crate::{At, Der, Error, OwnTag, Read, Reader, Write, Writer};
+use crate::{At, Der, Error, OwnTag, Read, Reader, Tags, Write, Writer};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -65,9 +65,7 @@ macro_rules! texts {
         }
 
         impl<'i> At<'i> for $t<'i> {
-            fn at(cur: &Reader<'i>) -> bool {
-                cur.at(Tag::$tag)
-            }
+            const FIRST: Tags = Tags::of(&[Tag::$tag]);
         }
 
         impl OwnTag for $t<'_> {}
@@ -199,9 +197,7 @@ macro_rules! wide {
         }
 
         impl<'i> At<'i> for $t<'i> {
-            fn at(cur: &Reader<'i>) -> bool {
-                cur.at(Tag::$tag)
-            }
+            const FIRST: Tags = Tags::of(&[Tag::$tag]);
         }
 
         impl OwnTag for $t<'_> {}

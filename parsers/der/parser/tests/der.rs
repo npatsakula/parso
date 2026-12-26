@@ -328,8 +328,7 @@ fn the_traps() {
     typed::<Explicit<0, u8>>(&[0xA0, 0x06, 2, 1, 1, 2, 1, 2], "5: expected the end of a value's bytes, found more in it");
     typed::<Explicit<0, u8>>(&[0xA1, 0x03, 2, 1, 1], "0: expected [0], found [1]");
     typed::<Implicit<0, u8>>(&[0x02, 0x01, 0x01], "0: expected [0], found INTEGER");
-    let any = "a value of any kind has no tag of its own for another to stand in place of";
-    // `Implicit<0, Raw>` is not read at all: a `Raw` has no `OwnTag`.
+    // `Implicit<0, Raw>` is neither read nor written: a `Raw` has no `OwnTag`.
     typed::<UtcTime<'_>>(&[0x18, 0x01, b'Z'], "0: expected UTCTime, found GeneralizedTime");
     let generalized = "0: expected a GeneralizedTime of a date, YYYYMMDDHHMMSS[.f]Z with no trailing zero (X.690 §11.7), found another";
     typed::<GeneralizedTime<'_>>(&[0x18, 0x01, 0xFF], generalized);
@@ -372,7 +371,6 @@ fn the_traps() {
     }
     assert!(BitString::new(8, &[0][..]).is_none() && BitString::new(1, &[1][..]).is_none() && BitString::new(1, &[][..]).is_none());
     assert!(UtcTime::new("x").is_none() && UtcTime::new("700132000000Z").is_none() && GeneralizedTime::new("20500101000000.50Z").is_none());
-    assert_eq!(unwritten(write(&Implicit::<0, Raw<'_>>(Raw(&[5, 0])))), any);
     // A year a GeneralizedTime has no four digits for.
     let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_800);
     assert_eq!(unwritten(write(&Time::Generalized(past))), "a GeneralizedTime holds the years 1 to 9999");
@@ -446,12 +444,24 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
 }
 
 /// A `SEQUENCE OF`/`SET OF` item that reads no bytes is refused at it,
-/// not read again forever (an `Option` whose value is not ahead).
+/// not read again forever. A type that says it may be absent, as an
+/// `Option`, is refused as an item when the program is built; one
+/// written by hand may still read nothing and say it is never absent.
 #[test]
 fn an_item_that_reads_nothing_is_refused() {
+    #[derive(Debug)]
+    struct Nothing;
+    impl<'i> Read<'i, Der> for Nothing {
+        fn read(_: &mut Reader<'i>) -> Result<Self, parso_der::Error> {
+            Ok(Nothing)
+        }
+    }
+    impl<'i> parso_der::At<'i> for Nothing {
+        const FIRST: parso_der::Tags = parso_der::Tags::of(&[Tag::NULL]);
+    }
     let said = "at `[0]`: 2: expected an item of the sequence, found a value that is none of them";
-    assert_eq!(placed::<Vec<Option<u8>>>(&[0x30, 0x02, 0x05, 0x00]), said);
-    assert_eq!(placed::<SetOf<Option<u8>>>(&[0x31, 0x02, 0x05, 0x00]), said);
+    assert_eq!(placed::<Vec<Nothing>>(&[0x30, 0x02, 0x05, 0x00]), said);
+    assert_eq!(placed::<SetOf<Nothing>>(&[0x31, 0x02, 0x05, 0x00]), said);
 }
 
 /// The reference lexer, built once: `token::lexer()` builds and checks it

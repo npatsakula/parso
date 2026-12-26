@@ -88,6 +88,12 @@ impl<'i> Reader<'i> {
         self.peek_tag().is_some_and(|(found, _)| found == want)
     }
 
+    /// The tag the next value stands under in place of its own, if one.
+    #[inline]
+    pub(crate) fn implicit_tag(&self) -> Option<Tag> {
+        self.implicit
+    }
+
     /// The next value read is under `tag` in place of its own: an
     /// `IMPLICIT` one. The outermost such tag is the one in the input.
     #[inline]

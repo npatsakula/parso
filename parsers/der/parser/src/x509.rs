@@ -28,7 +28,7 @@
 
 use crate::grammar::Tag;
 use crate::{
-    At, BitString, Der, Error, GeneralizedTime, Ia5String, Integer, OctetString, Oid, OwnTag, Raw, Read, ReadDer,
+    At, BitString, Der, Error, GeneralizedTime, Ia5String, Integer, OctetString, Oid, OwnTag, Raw, Read, ReadDer, Tags,
     Reader, SetOf, UtcTime, Write, WriteDer, Writer,
 };
 use std::borrow::Cow;
@@ -178,9 +178,7 @@ impl<'i> Read<'i, Der> for Name<'i> {
 }
 
 impl<'i> At<'i> for Name<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::SEQUENCE)
-    }
+    const FIRST: Tags = Tags::of(&[Tag::SEQUENCE]);
 }
 
 impl Write<Der> for Name<'_> {
@@ -471,9 +469,7 @@ impl<'i> Read<'i, Der> for Time {
 }
 
 impl<'i> At<'i> for Time {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::UTC_TIME) || cur.at(Tag::GENERALIZED_TIME)
-    }
+    const FIRST: Tags = Tags::of(&[Tag::UTC_TIME, Tag::GENERALIZED_TIME]);
 }
 
 impl Write<Der> for Time {
@@ -572,9 +568,7 @@ impl<'i> Read<'i, Der> for KeyUsage {
 }
 
 impl<'i> At<'i> for KeyUsage {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::BIT_STRING)
-    }
+    const FIRST: Tags = Tags::of(&[Tag::BIT_STRING]);
 }
 
 impl Write<Der> for KeyUsage {

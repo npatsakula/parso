@@ -20,7 +20,7 @@ A struct is a `SEQUENCE` of its fields in order, an enum a `CHOICE`, an `Option`
 - `implicit = n` on a field or variant: `[n] IMPLICIT`, a tag in place of the value's own.
 - `oid = "1.2.840.10045.2.1"` on a variant: a choice by object identifier, as an `AlgorithmIdentifier` is.
 
-Of the shared keys DER reads only `default` on a field (`DEFAULT`); see [docs/derive.md](../../docs/derive.md#der-and-protobuf). An `OPTIONAL` or `DEFAULT` field, or a variant, under the same tag as one after it is refused at compile time, since it would read that one's value. `oid!("1.2.840.113549.1.1.11")` is an identifier made at compile time.
+Of the shared keys DER reads only `default` on a field (`DEFAULT`); see [docs/derive.md](../../docs/derive.md#der-and-protobuf). An `OPTIONAL` or `DEFAULT` field, or a variant, under a tag of one after it is refused at compile time, since it would read that one's value; the tags are each type's own, `At::FIRST`, however it is spelled. `oid!("1.2.840.113549.1.1.11")` is an identifier made at compile time.
 
 ## Example
 
