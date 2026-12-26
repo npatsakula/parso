@@ -112,7 +112,7 @@ where
             for rule in &lowered.rules[1..] {
                 for (i, sym) in rule.syms.iter().enumerate() {
                     let LrSym::Nt(a) = sym else { continue };
-                    let (rest, rest_nullable) = first_of(&lowered, &rule.syms[i + 1..]);
+                    let (rest, rest_nullable) = lowered.first_of(&rule.syms[i + 1..]);
                     let mut add = rest;
                     if rest_nullable {
                         add.extend(follow[rule.lhs as usize].iter().copied());
@@ -133,14 +133,14 @@ where
         let mut conflicts = Vec::new();
         for (r, rule) in lowered.rules.iter().enumerate().skip(1) {
             let nt = rule.lhs;
-            let (first, nullable) = first_of(&lowered, &rule.syms);
+            let (first, nullable) = lowered.first_of(&rule.syms);
             let mut claim = |col: u32, by_follow: bool, conflicts: &mut Vec<Conflict>| {
                 let cell = &mut predict[nt as usize * cols + col as usize];
                 if *cell == NONE {
                     *cell = r as u32;
                 } else if *cell != r as u32 {
                     let rules = (*cell, r as u32);
-                    let (other, _) = first_of(&lowered, &lowered.rules[*cell as usize].syms);
+                    let (other, _) = lowered.first_of(&lowered.rules[*cell as usize].syms);
                     conflicts.push(if by_follow || !other.contains(&col) {
                         Conflict::FirstFollow { nt, col, rules }
                     } else {
@@ -368,26 +368,6 @@ enum Frame {
     Sym(LrSym),
     /// The production whose symbols were pushed above this is complete.
     Done(u32),
-}
-
-/// FIRST of a symbol sequence, and whether it can be empty.
-fn first_of<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, syms: &[LrSym]) -> (BTreeSet<u32>, bool) {
-    let mut out = BTreeSet::new();
-    for sym in syms {
-        match sym {
-            LrSym::Term(t) => {
-                out.insert(*t);
-                return (out, false);
-            }
-            LrSym::Nt(a) => {
-                out.extend(lowered.first[*a as usize].iter().copied());
-                if !lowered.nullable[*a as usize] {
-                    return (out, false);
-                }
-            }
-        }
-    }
-    (out, true)
 }
 
 /// Transitive closure of a relation over dense indices.

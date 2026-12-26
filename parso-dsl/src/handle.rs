@@ -55,6 +55,9 @@ pub struct Handle {
     scanner: Arc<Scanner>,
     ignored: Vec<bool>,
     lr: Arc<Lr<char, String, String, String>>,
+    /// Of each nonterminal what it begins with and its rank, as an
+    /// error says rules ([`Lr::rule_facts`]).
+    facts: Arc<(Vec<Vec<u16>>, Vec<u16>)>,
     /// The walk of the tables, by the back end the handle was built
     /// with or the interpreter where that declined.
     walk: Arc<dyn CompiledWalk>,
@@ -344,7 +347,8 @@ impl Handle {
         let (walk, declined) = walk_of(&ir, &cols, &*backend);
         let (scan, no_scan) = scan_of(&scanner, &ignored, &*backend);
         let declined = declined.or(no_scan);
-        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), walk, scan, backend, declined, cols, said, words: Arc::new(grammar.token_labels.clone()), rules: Arc::new(rules), nesting: grammar.nesting })
+        let facts = Arc::new(lr.rule_facts(|name| parso_core::lr::said_rule(name)));
+        Ok(Handle { parser: None, tokens: tokens.clone(), names, scanner, ignored, lr: Arc::new(lr), facts, walk, scan, backend, declined, cols, said, words: Arc::new(grammar.token_labels.clone()), rules: Arc::new(rules), nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -449,8 +453,8 @@ impl Handle {
             // rules in progress: the tokens before it walked again once,
             // on this cold path only.
             let before: Vec<u32> = scan.kinds[..pos].iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-            let (first, rank) = self.lr.rule_facts(|name| parso_core::lr::said_rule(name));
-            let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&*self.lr, plan.cols(), pos, |i: usize| before[i] as usize, &first, &rank) {
+            let (first, rank) = &*self.facts;
+            let (pos, Explained { expected, rules, frames }) = match parso_core::lr::Walk::explain(&*self.lr, plan.cols(), pos, |i: usize| before[i] as usize, first, rank) {
                 Some(explained) => (pos, explained),
                 // Tables that are no grammar's: they say it in their way.
                 None => {

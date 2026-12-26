@@ -243,7 +243,7 @@ impl Automaton {
     /// For each state, whether text can leave the lexer in it inside a
     /// character: the states reached from the start by whole characters
     /// are walked with where in a character each byte is.
-    fn inside_a_character(&self) -> Vec<bool> {
+    pub fn inside_a_character(&self) -> Vec<bool> {
         // 0 is between characters; then one, two, three of `80..=BF` to
         // come; then the second byte after E0, ED, F0, F4.
         let next = |phase: usize, b: u8| -> Option<usize> {
@@ -409,10 +409,11 @@ impl Automaton {
     /// Whether text read from `state` may be passed a character at a
     /// time where it is past ASCII: every such character leads back to
     /// the state through states no token ends in, and the state is not
-    /// inside one. What [`Way::Needles`] says by `high` of a state with
-    /// three needles or fewer, asked of any state.
-    pub fn passes_text(&self, state: usize) -> bool {
-        self.utf8_closed(state) && !self.inside_a_character()[state]
+    /// inside one, `inside` being [`Automaton::inside_a_character`]. What
+    /// [`Way::Needles`] says by `high` of a state with three needles or
+    /// fewer, asked of any state.
+    pub fn passes_text(&self, state: usize, inside: &[bool]) -> bool {
+        self.utf8_closed(state) && !inside[state]
     }
 
     /// The way past `state`, where its row has one.

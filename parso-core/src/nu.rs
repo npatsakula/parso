@@ -264,28 +264,12 @@ impl Pair {
     }
 }
 
-fn first_of(
-    beta: &[LrSym],
-    follow: u32,
-    nullable: &[bool],
-    first: &[BTreeSet<u32>],
-) -> BTreeSet<u32> {
-    let mut out = BTreeSet::new();
-    for sym in beta {
-        match sym {
-            LrSym::Term(t) => {
-                out.insert(*t);
-                return out;
-            }
-            LrSym::Nt(n) => {
-                out.extend(first[*n as usize].iter().copied());
-                if !nullable[*n as usize] {
-                    return out;
-                }
-            }
-        }
+/// FIRST of `beta` followed by the column `follow`.
+fn first_of<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, beta: &[LrSym], follow: u32) -> BTreeSet<u32> {
+    let (mut out, empty) = lowered.first_of(beta);
+    if empty {
+        out.insert(follow);
     }
-    out.insert(follow);
     out
 }
 
@@ -313,7 +297,7 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
             return Vec::new();
         };
         let looks: Vec<u32> = if look {
-            first_of(&syms[dot as usize + 1..], la, &lowered.nullable, &lowered.first)
+            first_of(lowered, &syms[dot as usize + 1..], la)
                 .into_iter()
                 .collect()
         } else {
@@ -383,13 +367,7 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
                         .iter()
                         .filter(|&&(p, d, pl)| {
                             !look
-                                || first_of(
-                                    &rule_syms[p as usize][d as usize + 1..],
-                                    pl,
-                                    &lowered.nullable,
-                                    &lowered.first,
-                                )
-                                .contains(&la)
+                                || first_of(lowered, &rule_syms[p as usize][d as usize + 1..], pl).contains(&la)
                         })
                         .map(|&(p, d, pl)| index[&(p, d + 1, pl)])
                         .collect()

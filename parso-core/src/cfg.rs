@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::rc::Rc;
 
 /// A symbol on the right-hand side of a production.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -634,7 +635,7 @@ where
     ) -> Vec<Ast<Pl, Nd, Pr>> {
         let mut memo = BTreeMap::new();
         let mut in_progress = BTreeSet::new();
-        self.forest(&convert, tokens, 0, tokens.len(), start, &mut memo, &mut in_progress)
+        self.forest(&convert, tokens, 0, tokens.len(), start, &mut memo, &mut in_progress).to_vec()
     }
 
     /// Whether `start` derives any terminal string at all — the
@@ -787,7 +788,8 @@ where
         }
     }
 
-    /// All distinct ASTs of `nt` spanning `tokens[start..end]`.
+    /// All distinct ASTs of `nt` spanning `tokens[start..end]`, shared
+    /// with `memo`.
     fn forest<Pl: Clone + PartialEq>(
         &self,
         convert: &impl Fn(&Pl) -> Pn,
@@ -795,9 +797,9 @@ where
         start: usize,
         end: usize,
         nt: &Nt,
-        memo: &mut BTreeMap<(usize, usize, Nt), Vec<Ast<Pl, Nd, Pr>>>,
+        memo: &mut Memo<Pl, Nd, Pr, Nt>,
         in_progress: &mut BTreeSet<(usize, usize, Nt)>,
-    ) -> Vec<Ast<Pl, Nd, Pr>> {
+    ) -> Rc<[Ast<Pl, Nd, Pr>]> {
         let key = (start, end, nt.clone());
         if let Some(done) = memo.get(&key) {
             return done.clone();
@@ -806,7 +808,7 @@ where
         // nothing: a derivation needing itself over the identical span
         // consumes no tokens and yields no tree.
         if in_progress.contains(&key) {
-            return Vec::new();
+            return Rc::from([]);
         }
         in_progress.insert(key.clone());
 
@@ -850,7 +852,7 @@ where
         }
 
         in_progress.remove(&key);
-        let results = dedup_in_order(results);
+        let results: Rc<[Ast<Pl, Nd, Pr>]> = dedup_in_order(results).into();
         memo.insert(key, results.clone());
         results
     }
@@ -868,7 +870,7 @@ where
         limit: usize,
         children: &mut Vec<Ast<Pl, Nd, Pr>>,
         out: &mut Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)>,
-        memo: &mut BTreeMap<(usize, usize, Nt), Vec<Ast<Pl, Nd, Pr>>>,
+        memo: &mut Memo<Pl, Nd, Pr, Nt>,
         in_progress: &mut BTreeSet<(usize, usize, Nt)>,
     ) {
         match syms.split_first() {
@@ -892,8 +894,8 @@ where
             Some((Sym::NonTerm(nt), rest)) => {
                 for sub_end in pos..=limit {
                     let sub = self.forest(convert, tokens, pos, sub_end, nt, memo, in_progress);
-                    for ast in sub {
-                        children.push(ast);
+                    for ast in sub.iter() {
+                        children.push(ast.clone());
                         self.match_seq(convert, tokens, rest, sub_end, limit, children, out, memo, in_progress);
                         children.pop();
                     }
@@ -919,6 +921,9 @@ where
             .expect("nonterminal not in grammar (validate first)")
     }
 }
+
+/// The forests of a parse by the span and nonterminal they are of.
+type Memo<Pl, Nd, Pr, Nt> = BTreeMap<(usize, usize, Nt), Rc<[Ast<Pl, Nd, Pr>]>>;
 
 /// The default work cap of [`Grammar::check_ambiguity`]: one unit per
 /// string generated (duplicates included), `(len + 1)²` per parse.

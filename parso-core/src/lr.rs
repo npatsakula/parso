@@ -751,6 +751,67 @@ pub(crate) struct Lowered<Ex, Pn, Pr> {
     pub first: Vec<BTreeSet<u32>>,
 }
 
+/// Of each of `nts` nonterminals, whether it can be empty and the
+/// columns it can begin with, by `rules`.
+fn nullable_first<Pr>(rules: &[LrRule<Pr>], nts: usize) -> (Vec<bool>, Vec<BTreeSet<u32>>) {
+    let mut nullable = vec![false; nts];
+    let mut first: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); nts];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for rule in rules {
+            let lhs = rule.lhs as usize;
+            let mut all = true;
+            for sym in &rule.syms {
+                match *sym {
+                    LrSym::Term(t) => {
+                        changed |= first[lhs].insert(t);
+                        all = false;
+                    }
+                    LrSym::Nt(n) if n as usize == lhs => all = nullable[lhs],
+                    LrSym::Nt(n) => {
+                        let [to, from] = first.get_disjoint_mut([lhs, n as usize]).expect("two nonterminals");
+                        let before = to.len();
+                        to.extend(from.iter().copied());
+                        changed |= to.len() != before;
+                        all = nullable[n as usize];
+                    }
+                }
+                if !all {
+                    break;
+                }
+            }
+            if all && !nullable[lhs] {
+                nullable[lhs] = true;
+                changed = true;
+            }
+        }
+    }
+    (nullable, first)
+}
+
+impl<Ex, Pn, Pr> Lowered<Ex, Pn, Pr> {
+    /// The columns `syms` can begin with, and whether they can be empty.
+    pub(crate) fn first_of(&self, syms: &[LrSym]) -> (BTreeSet<u32>, bool) {
+        let mut out = BTreeSet::new();
+        for sym in syms {
+            match *sym {
+                LrSym::Term(t) => {
+                    out.insert(t);
+                    return (out, false);
+                }
+                LrSym::Nt(n) => {
+                    out.extend(self.first[n as usize].iter().copied());
+                    if !self.nullable[n as usize] {
+                        return (out, false);
+                    }
+                }
+            }
+        }
+        (out, true)
+    }
+}
+
 pub(crate) fn lower<Ex, Pn, Nt, Pr, Nd>(
     grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
     start: &Nt,
@@ -828,46 +889,7 @@ where
         }
     }
 
-    // Nullable and FIRST over the real nonterminals.
-    let mut nullable = vec![false; n_nts];
-    let mut first: Vec<BTreeSet<u32>> = (0..n_nts).map(|_| BTreeSet::new()).collect();
-    loop {
-        let mut changed = false;
-        for rule in &rules[1..] {
-            let lhs = rule.lhs as usize;
-            let mut all_nullable = true;
-            for sym in &rule.syms {
-                match sym {
-                    LrSym::Term(t) => {
-                        if first[lhs].insert(*t) {
-                            changed = true;
-                        }
-                        all_nullable = false;
-                        break;
-                    }
-                    LrSym::Nt(n) => {
-                        let n = *n as usize;
-                        for t in first[n].iter().copied().collect::<Vec<_>>() {
-                            if first[lhs].insert(t) {
-                                changed = true;
-                            }
-                        }
-                        if !nullable[n] {
-                            all_nullable = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if all_nullable && !nullable[lhs] {
-                nullable[lhs] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let (nullable, first) = nullable_first(&rules[1..], n_nts);
 
     Lowered {
         terms,
@@ -1355,38 +1377,7 @@ where
     /// where `said` is false, a rule never named.
     pub fn rule_facts(&self, said: impl Fn(&Nd) -> bool) -> (Vec<Vec<u16>>, Vec<u16>) {
         let nts = self.node_of.len();
-        let mut nullable = vec![false; nts];
-        let mut first: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); nts];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for rule in &self.rules[1..] {
-                let lhs = rule.lhs as usize;
-                let mut all = true;
-                for sym in &rule.syms {
-                    match *sym {
-                        LrSym::Term(t) => {
-                            changed |= first[lhs].insert(t as u16);
-                            all = false;
-                        }
-                        LrSym::Nt(n) => {
-                            let more: Vec<u16> = first[n as usize].iter().copied().collect();
-                            for t in more {
-                                changed |= first[lhs].insert(t);
-                            }
-                            all = nullable[n as usize];
-                        }
-                    }
-                    if !all {
-                        break;
-                    }
-                }
-                if all && !nullable[lhs] {
-                    nullable[lhs] = true;
-                    changed = true;
-                }
-            }
-        }
+        let (nullable, first) = nullable_first(&self.rules[1..], nts);
         // Left corners: `m` has `n` first in a rule, after what may be empty.
         let mut under: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nts];
         let mut over = vec![false; nts];
@@ -1420,7 +1411,7 @@ where
                 *r = u16::MAX;
             }
         }
-        (first.into_iter().map(|set| set.into_iter().collect()).collect(), rank)
+        (first.into_iter().map(|set| set.into_iter().map(|t| t as u16).collect()).collect(), rank)
     }
 
     /// The tables as data, for emission and for `PARSO_DUMP`.

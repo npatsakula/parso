@@ -145,7 +145,8 @@ const SPAN: usize = 64;
 /// Bytes a span near a token's start asks singly before it reads words.
 const SPAN_HEAD: usize = 16;
 
-fn pass_of(a: &Automaton, s: usize, text: bool) -> Pass {
+/// `text`, of a lexer of text, is which states are inside a character.
+fn pass_of(a: &Automaton, s: usize, text: Option<&[bool]>) -> Pass {
     match a.way(s) {
         None => Pass::None,
         Some(Way::Needles { n: 0, below: 0, high: true, .. }) => Pass::All,
@@ -158,7 +159,7 @@ fn pass_of(a: &Automaton, s: usize, text: bool) -> Pass {
             let off: Vec<u8> = (0..0x80).filter(|b| !set.contains(*b)).collect();
             // Text: a character past ASCII leads back to the state, by
             // its row or through states of its own, which the IR says.
-            if off.len() <= NEEDLES && ((0x80..=0xFF).all(|b| set.contains(b)) || (text && a.passes_text(s))) {
+            if off.len() <= NEEDLES && ((0x80..=0xFF).all(|b| set.contains(b)) || text.is_some_and(|inside| a.passes_text(s, inside))) {
                 return if off.is_empty() { Pass::All } else { Pass::Search(off, 0) };
             }
             let stays: [bool; 256] = std::array::from_fn(|b| set.contains(b as u8));
@@ -241,7 +242,8 @@ fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut Stri
         return None;
     }
     let n = a.states();
-    let passes: Vec<Pass> = (0..n).map(|s| pass_of(a, s, site.text())).collect();
+    let inside = site.text().then(|| a.inside_a_character());
+    let passes: Vec<Pass> = (0..n).map(|s| pass_of(a, s, inside.as_deref())).collect();
     let exits: Vec<_> = (0..n).map(|s| if s == 0 { Vec::new() } else { exits_of(a, s, &passes[s]) }).collect();
     let mut p = Printer {
         a,
