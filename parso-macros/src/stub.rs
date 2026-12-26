@@ -30,7 +30,10 @@ fn head(input: TokenStream2) -> Option<(TokenStream2, Ident, TokenStream2)> {
             && matches!(&w[1], TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
     })?;
     let vis_from = tokens[..at].iter().position(|t| matches!(t, TokenTree::Ident(i) if i == "pub")).unwrap_or(at);
-    let vis = tokens[vis_from..at].iter().cloned().collect();
+    // `bytes` before the name marks a byte lexer and is no part of the visibility.
+    let marked = at > 0 && matches!(&tokens[at - 1], TokenTree::Ident(i) if i == "bytes");
+    let vis_from = vis_from.min(at - usize::from(marked));
+    let vis = tokens[vis_from..at - usize::from(marked)].iter().cloned().collect();
     let (TokenTree::Ident(name), TokenTree::Group(body)) = (&tokens[at], &tokens[at + 1]) else { return None };
     Some((vis, name.clone(), body.stream()))
 }
@@ -49,6 +52,14 @@ fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
                 token_names(g.stream(), out);
                 i += 3;
                 continue;
+            }
+            // A byte lexer's `end Name;`.
+            (TokenTree::Ident(kw), Some(TokenTree::Ident(name)), Some(TokenTree::Punct(semi)))
+                if at_start && kw == "end" && semi.as_char() == ';' =>
+            {
+                if !out.iter().any(|n| n == name) {
+                    out.push(name.clone());
+                }
             }
             (TokenTree::Ident(name), Some(TokenTree::Punct(eq)), _) if at_start && eq.as_char() == '=' => {
                 if name != "ws" && !out.iter().any(|n| n == name) {
@@ -218,6 +229,22 @@ mod tests {
         }
         assert!(s.contains("pub struct __token_Num ;") && s.contains("pub const S_Open : & str"), "{s}");
         assert!(!s.contains("ws ,") && !s.contains("K_ws") && !s.contains("inner ,"), "{s}");
+    }
+
+    /// A byte lexer's names, its end token among them, and not `bytes`.
+    #[test]
+    fn a_broken_byte_lexer_keeps_its_tokens_and_its_end() {
+        let s = flat(lexer(quote! {
+            pub bytes Frames {
+                Nil = 0xC0;
+                List = [0x90..=0x9F] items(tag & ) | ;
+                end End;
+            }
+        }));
+        assert!(s.contains("pub mod frames"), "{s}");
+        assert!(s.contains("pub enum Frames { Nil , List , End }"), "{s}");
+        assert!(s.contains("K_End") && s.contains("__token_List"), "{s}");
+        assert!(!s.contains("K_bytes") && !s.contains("K_end"), "{s}");
     }
 
     #[test]

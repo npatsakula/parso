@@ -27,6 +27,22 @@
 //! juxtaposition, postfix `*` `+` `?`, and atoms: string literals
 //! `"let"`, character literals `'x'`, classes `['a'..='z' '_']` with
 //! optional negation `[^'"' '\\']`, and groups `( ... )`.
+//!
+//! With `bytes` before the name the lexer is over bytes and not text,
+//! for a binary format: no whitespace, tokens abutting, and a token's
+//! length or a container's item count read from the input. See
+//! `bytes.rs`.
+//!
+//! ```ignore
+//! parso::lexer! {
+//!     pub bytes Frames {
+//!         Nil  = 0xC0;
+//!         Text = [0xA0..=0xBF] bytes(tag & 0x1F) | 0xD9 bytes(u8);
+//!         List = [0x90..=0x9F] items(tag & 0x0F) | 0xDC items(u16);
+//!         end End;
+//!     }
+//! }
+//! ```
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -39,6 +55,7 @@ use parso_core::re::Re;
 
 mod arms;
 mod ast;
+mod bytes;
 mod descent;
 mod parser;
 mod steps;
@@ -1098,9 +1115,16 @@ mod names {
 #[proc_macro]
 pub fn lexer(input: TokenStream) -> TokenStream {
     let raw = TokenStream2::from(input.clone());
-    let mut out = match syn::parse::<LexerInput>(input) {
-        Ok(parsed) => expand_lexer(parsed),
-        Err(e) => e.to_compile_error(),
+    let mut out = if bytes::is_byte_lexer(&raw) {
+        match (syn::parse::<bytes::ByteLexerInput>(input), resolve_runtime()) {
+            (Ok(parsed), Ok(runtime)) => bytes::expand(parsed, &runtime),
+            (Err(e), _) | (_, Err(e)) => e.to_compile_error(),
+        }
+    } else {
+        match syn::parse::<LexerInput>(input) {
+            Ok(parsed) => expand_lexer(parsed),
+            Err(e) => e.to_compile_error(),
+        }
     };
     // A refusal keeps the names: see `stub`.
     if stub::is_only_error(&out) {

@@ -27,7 +27,8 @@
 
 use std::fmt;
 
-use crate::lex::{ByteLexer, LexError, Lexed, Lexer, Spanned, lang_empty};
+use crate::lex::{ByteLexer, ByteSet, Expected, LexError, Lexed, Lexer, Spanned, lang_empty};
+use crate::re::Probe;
 use crate::re::Re;
 
 /// Where in a header a count is written.
@@ -152,6 +153,8 @@ pub enum CountedError {
     TruncatedItems { offset: usize, missing: u64 },
     /// The container at `offset` is nested deeper than the limit.
     TooDeep { offset: usize },
+    /// The input is over four gigabytes, more than a span can say.
+    TooLong,
 }
 
 impl CountedError {
@@ -161,6 +164,7 @@ impl CountedError {
             | Self::TruncatedBytes { offset, .. }
             | Self::TruncatedItems { offset, .. }
             | Self::TooDeep { offset } => offset,
+            Self::TooLong => 0,
         }
     }
 }
@@ -177,6 +181,7 @@ impl fmt::Display for CountedError {
                 write!(f, "the input ends {missing} items short of this container's count")
             }
             Self::TooDeep { .. } => write!(f, "nested too deep"),
+            Self::TooLong => write!(f, "the input is longer than four gigabytes"),
         }
     }
 }
@@ -268,9 +273,53 @@ impl CountedLexer {
         let headers = Lexer::new_unchecked(0, Re::Empty, headers).compile_bytes()?;
         Some(CountedEngine {
             headers,
-            forms: self.forms.iter().map(|form| (form.kind, form.then)).collect(),
+            first: self.first_bytes().map(Box::new),
+            forms: self.thens(),
             end: self.kinds,
         })
+    }
+
+    /// Kind and what follows, by form: the forms without their headers.
+    pub fn thens(&self) -> Vec<(usize, Then)> {
+        self.forms.iter().map(|form| (form.kind, form.then)).collect()
+    }
+
+    /// The headers as a table by first byte, if a first byte settles
+    /// the form and the header's length, whatever the bytes after it:
+    /// a tag, then a fixed number of bytes of any value. `None` if
+    /// some first byte doesn't, `1 2` beside `1 3`.
+    pub fn first_bytes(&self) -> Option<FirstBytes> {
+        let mut table = [FirstByte::NONE; 256];
+        for b in 0..=255u8 {
+            let mut started = self.forms.iter().enumerate().filter_map(|(i, form)| {
+                let rest = form.header.derive(&b);
+                (!lang_empty(&rest)).then_some((i, rest))
+            });
+            let Some((form, rest)) = started.next() else { continue };
+            if started.next().is_some() {
+                return None;
+            }
+            // The shortest string of `rest`, by any one path; `rest`
+            // must then be every string of that length.
+            let mut more = 0usize;
+            let mut at = rest.clone();
+            while !at.nullable() {
+                at = at.derive(&0);
+                more += 1;
+                if more > 254 || at == Re::Empty {
+                    return None;
+                }
+            }
+            let every = Re::any().repeat(more, more);
+            let mut used = rest.leaves();
+            used.extend(every.leaves());
+            if !rest.equivalent_over(&every, u8::fresh_not_in(&used).as_ref()) {
+                return None;
+            }
+            table[usize::from(b)] =
+                FirstByte { form: u16::try_from(form + 1).ok()?, header: 1 + more as u8 };
+        }
+        Some(table)
     }
 
     /// Prints tokens one after another, end tokens being no bytes.
@@ -292,12 +341,103 @@ impl CountedLexer {
 /// tier, giving the reference's tokens and errors.
 pub struct CountedEngine {
     headers: ByteLexer,
+    /// The headers by first byte, where that settles them.
+    first: Option<Box<FirstBytes>>,
     /// Kind and what follows, by form.
     forms: Vec<(usize, Then)>,
     end: usize,
 }
 
+/// What a first byte settles: the form it starts, counted from one,
+/// zero being none, and the length of that form's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirstByte {
+    pub form: u16,
+    pub header: u8,
+}
+
+impl FirstByte {
+    /// A byte no token starts with.
+    pub const NONE: FirstByte = FirstByte { form: 0, header: 0 };
+}
+
+/// [`CountedLexer::first_bytes`]: a row a byte.
+pub type FirstBytes = [FirstByte; 256];
+
+/// The header at `input[at..]` by its first byte.
+#[inline(always)]
+fn header_by_first(
+    first: &FirstBytes,
+    forms: &[(usize, Then)],
+    input: &[u8],
+    at: usize,
+) -> Result<(usize, Then, usize), LexError> {
+    let row = first[usize::from(input[at])];
+    let len = usize::from(row.header);
+    if row.form == 0 || input.len() - at < len {
+        return Err(cut_or_unknown(first, input, at));
+    }
+    let (kind, then) = forms[usize::from(row.form) - 1];
+    Ok((kind, then, len))
+}
+
+/// A byte that starts nothing, or a header the input ends inside.
+#[cold]
+fn cut_or_unknown(first: &FirstBytes, input: &[u8], at: usize) -> LexError {
+    if first[usize::from(input[at])].form != 0 {
+        return LexError { offset: at, expected: Expected::Bytes(ByteSet::full()), found: None };
+    }
+    let mut starts = ByteSet::empty();
+    for b in 0..=255u8 {
+        if first[usize::from(b)].form != 0 {
+            starts = starts.union(ByteSet::single(b));
+        }
+    }
+    LexError { offset: at, expected: Expected::Bytes(starts), found: Some(input[at]) }
+}
+
+/// A counted lexer whose headers a first byte settles, as two tables:
+/// what `lexer!` emits for one, with nothing built at run time.
+#[derive(Clone, Copy, Debug)]
+pub struct Tabled {
+    pub first: &'static FirstBytes,
+    /// Kind and what follows, by form.
+    pub forms: &'static [(usize, Then)],
+    /// The kind of the end token.
+    pub end: usize,
+}
+
+impl Tabled {
+    /// Lexes the whole input, as [`CountedLexer::lex`] does.
+    pub fn lex(&self, input: &[u8]) -> Result<Vec<Spanned>, CountedError> {
+        self.cursor(input).collect()
+    }
+
+    /// The tokens one at a time.
+    pub fn cursor<'a>(&'a self, input: &'a [u8]) -> Cursor<'a, Tabled> {
+        Cursor::new(self, input, CountedLexer::DEFAULT_MAX_DEPTH)
+    }
+}
+
+impl Headers for Tabled {
+    fn end(&self) -> usize {
+        self.end
+    }
+
+    #[inline(always)]
+    fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+        header_by_first(self.first, self.forms, input, at)
+    }
+}
+
 impl CountedEngine {
+    /// The same lexer with every header found by the automaton, the
+    /// tier a first byte doesn't settle: what the table is held to.
+    pub fn by_automaton(mut self) -> Self {
+        self.first = None;
+        self
+    }
+
     /// The kind of the end token.
     pub fn end_kind(&self) -> usize {
         self.end
@@ -347,6 +487,9 @@ impl Headers for CountedEngine {
 
     #[inline]
     fn header(&self, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
+        if let Some(first) = &self.first {
+            return header_by_first(first, &self.forms, input, at);
+        }
         let (form, len) = self.headers.next_span_at(input, at)?.expect("not at the end");
         let (kind, then) = self.forms[form];
         Ok((kind, then, len))

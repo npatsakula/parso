@@ -128,3 +128,20 @@ fn steps_resolve_through_the_facade() {
     let refused = items(&mut cur).expect_err("`+ +` is no list");
     assert_eq!((cur.1, refused.words), (2, "Id"));
 }
+
+// A byte lexer: counted tokens and an end token, scanned by two tables
+// that name `parso::counted`.
+parso::lexer! {
+    pub bytes Frames {
+        Nil  = 0xC0;
+        Text = 0xD9 bytes(u8);
+        List = [0x90..=0x9F] items(tag & 0x0F);
+        end End;
+    }
+}
+
+/// The kinds of `input`, or none if it doesn't lex.
+pub fn frames_kinds(input: &[u8]) -> Vec<u8> {
+    let _ = (frames::K_Nil, frames::Frames::Text, frames::Frames::End);
+    frames::lex(input).map(|s| s.kinds).unwrap_or_default()
+}

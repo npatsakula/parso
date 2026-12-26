@@ -312,11 +312,22 @@ proptest! {
     }
 }
 
+/// The same headers with each found by the automaton, a first byte
+/// settling every one of MessagePack's.
+fn automaton() -> &'static CountedEngine {
+    static ENGINE: LazyLock<CountedEngine> =
+        LazyLock::new(|| msgpack().compile().expect("fits").by_automaton());
+    &ENGINE
+}
+
 /// The tables against the derivatives: the same tokens, or the same
 /// error at the same place, the tables saying more only about which
-/// bytes a header could have gone on with.
+/// bytes a header could have gone on with; and the two tables, by first
+/// byte and by automaton, against each other in full.
 fn engines_agree(bytes: &[u8]) -> Result<(), TestCaseError> {
-    match (engine().lex(bytes), msgpack().lex(bytes)) {
+    let by_first = engine().lex(bytes);
+    prop_assert_eq!(&by_first, &automaton().lex(bytes));
+    match (by_first, msgpack().lex(bytes)) {
         (Err(CountedError::Stuck(by_table)), Err(CountedError::Stuck(by_derivative))) => {
             prop_assert_eq!(by_table.offset, by_derivative.offset)
         }
@@ -370,6 +381,26 @@ fn the_tables_say_what_a_cut_header_was_owed() {
         error.to_string(),
         "syntax error at byte 0: expected '\\x00'..='\\xc0' or '\\xc2'..='\\xff', found `\\xc1`"
     );
+}
+
+#[test]
+fn a_first_byte_settles_a_header_or_the_table_is_not_offered() {
+    let first = msgpack().first_bytes().expect("a tag and bytes of any value, every form");
+    assert_eq!(first[0xc1].form, 0);
+    assert_eq!(first[0xd8].header, 18, "fixext16: tag, type, sixteen");
+    assert_eq!(first[0xdb].header, 5, "str32: tag and four of length");
+    assert_eq!(first.iter().filter(|row| row.form != 0).count(), 255);
+    let plain = |kind, header| Form { kind, header, then: Then::Plain };
+    // The second byte tells the two apart.
+    let two = vec![plain(0, Re::string([1, 2])), plain(1, Re::string([1, 3]))];
+    assert!(CountedLexer::new(2, two).unwrap().first_bytes().is_none());
+    // The second byte is not any byte.
+    let narrow = vec![plain(0, Re::string([1, 2]))];
+    assert!(CountedLexer::new(1, narrow).unwrap().first_bytes().is_none());
+    // One length after `1`, another after `2`: settled.
+    let lengths = vec![plain(0, fixed(1, 2)), plain(0, fixed(2, 5))];
+    let first = CountedLexer::new(1, lengths).unwrap().first_bytes().unwrap();
+    assert_eq!((first[1].header, first[2].header, first[3].form), (3, 6, 0));
 }
 
 #[test]
@@ -475,4 +506,117 @@ fn what_is_not_a_prefix_code_is_refused() {
     assert_eq!(new(counted(Count::field(2))), CountedCtorError::FieldOutsideHeader(0));
     assert_eq!(new(counted(Count::field(3))), CountedCtorError::FieldOutsideHeader(0));
     assert_eq!(new(counted(Count::tag(0x0f).times(0))), CountedCtorError::ZeroTimes(0));
+}
+
+/// The same format by `lexer!`: the emitted tables against the
+/// reference built from the same rules, and against the forms above.
+#[cfg(feature = "macros")]
+mod emitted {
+    use super::*;
+
+    parso::lexer! {
+        pub bytes Msgpack {
+            Nil   = 0xC0;
+            Bool  = [0xC2 0xC3];
+            Int   = [0x00..=0x7F] | [0xE0..=0xFF]
+                  | 0xCC any | 0xCD any{2} | 0xCE any{4} | 0xCF any{8}
+                  | 0xD0 any | 0xD1 any{2} | 0xD2 any{4} | 0xD3 any{8};
+            Float = 0xCA any{4} | 0xCB any{8};
+            Str   = [0xA0..=0xBF] bytes(tag & 0x1F) | 0xD9 bytes(u8) | 0xDA bytes(u16) | 0xDB bytes(u32);
+            Bin   = 0xC4 bytes(u8) | 0xC5 bytes(u16) | 0xC6 bytes(u32);
+            Ext   = 0xD4 any{2} | 0xD5 any{3} | 0xD6 any{5} | 0xD7 any{9} | 0xD8 any{17}
+                  | 0xC7 bytes(u8 + 1) | 0xC8 bytes(u16 + 1) | 0xC9 bytes(u32 + 1);
+            Array = [0x90..=0x9F] items(tag & 0x0F) | 0xDC items(u16) | 0xDD items(u32);
+            Map   = [0x80..=0x8F] items(2 * (tag & 0x0F)) | 0xDE items(2 * u16) | 0xDF items(2 * u32);
+            end End;
+        }
+    }
+
+    #[test]
+    fn the_names_are_the_kinds_in_order() {
+        use msgpack::Msgpack;
+        assert_eq!(
+            [msgpack::K_Nil, msgpack::K_Bool, msgpack::K_Int, msgpack::K_Float, msgpack::K_Str]
+                .map(usize::from),
+            [NIL, BOOL, INT, FLOAT, STR]
+        );
+        assert_eq!([msgpack::K_Bin, msgpack::K_Ext, msgpack::K_Array].map(usize::from), [BIN, EXT, ARRAY]);
+        assert_eq!([msgpack::K_Map, msgpack::K_End].map(usize::from), [MAP, END]);
+        assert_eq!(msgpack::KIND_COUNT, KINDS + 1);
+        assert_eq!(msgpack::kind_of(END), Msgpack::End);
+        assert_eq!(Msgpack::Map.kind_index(), msgpack::K_Map);
+        assert_eq!(msgpack::S_Nil, [0xc0]);
+        // Two tables and no engine: the scanner is a `Tabled`.
+        let _: &parso::counted::Tabled = msgpack::scanner();
+        assert_eq!(msgpack::lexer().end_kind(), END);
+    }
+
+    fn same(bytes: &[u8]) -> Result<(), TestCaseError> {
+        let emitted = msgpack::scanner().lex(bytes);
+        // The emitted tables are the engine's own, errors and all.
+        prop_assert_eq!(&emitted, &engine().lex(bytes));
+        // And the rules the macro read are the forms written by hand.
+        match (msgpack::lexer().lex(bytes), msgpack().lex(bytes)) {
+            (Err(a), Err(b)) => prop_assert_eq!(a.offset(), b.offset()),
+            (a, b) => prop_assert_eq!(a, b),
+        }
+        let whole = msgpack::lex(bytes).map(|s| {
+            s.spans.iter().zip(&s.kinds).map(|(&(a, b), &k)| (usize::from(k), a as usize, (b - a) as usize)).collect::<Vec<_>>()
+        });
+        let spans = emitted.map(|v| v.iter().map(|s| (s.kind, s.start, s.len)).collect::<Vec<_>>());
+        prop_assert_eq!(whole, spans);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+        #[test]
+        fn the_emitted_tables_lex_as_the_engine_does(
+            v in value(),
+            wider in 0u8..3,
+            hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 0..4),
+        ) {
+            let mut bytes = Vec::new();
+            encode(&v, wider, &mut bytes);
+            same(&bytes)?;
+            for (at, byte, how) in hits {
+                if bytes.is_empty() {
+                    break;
+                }
+                let at = at.index(bytes.len());
+                match how {
+                    0 => bytes[at] = byte,
+                    1 => bytes.insert(at, byte),
+                    _ => bytes.truncate(at),
+                }
+                same(&bytes)?;
+            }
+        }
+
+        #[test]
+        fn the_emitted_tables_lex_any_bytes_as_the_engine_does(
+            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+        ) {
+            same(&bytes)?;
+        }
+    }
+
+    // A lexer a first byte doesn't settle is the automaton, built once.
+    parso::lexer! {
+        bytes Pairs {
+            Ab = b"ab";
+            Ac = b"ac";
+            Run = 0x00 bytes(u8);
+        }
+    }
+
+    #[test]
+    fn a_lexer_a_first_byte_does_not_settle_scans_by_automaton() {
+        let _: &parso::counted::CountedEngine = pairs::scanner();
+        let lexed = pairs::lex(b"abac\x00\x02abab").unwrap();
+        assert_eq!(lexed.kinds, [pairs::K_Ab, pairs::K_Ac, pairs::K_Run, pairs::K_Ab]);
+        assert_eq!(lexed.spans, [(0, 2), (2, 4), (4, 8), (8, 10)]);
+        assert_eq!(pairs::lex(b"ad").unwrap_err().offset(), 0);
+    }
 }
