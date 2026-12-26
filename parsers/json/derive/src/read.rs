@@ -26,6 +26,7 @@
 //! rewind, then the variant's own object walk with the tag key in its
 //! skip set, so the tag is never a field nor an unknown key.
 
+use parso_derive::fields;
 use parso_derive::emit;
 use parso_derive::model::{
     self, echoed_params, trait_lifetime, Body, Container, Direction, Field, Layout,
@@ -80,7 +81,7 @@ fn acc_ident(field: &syn::Ident) -> syn::Ident {
 /// A field's value read where it stands, an expression of its type: by
 /// its `as` adapter, or a present null as `None` for an `Option`, or
 /// the type's own read.
-fn field_read(krate: &TokenStream2, life: &syn::Lifetime, f: &Field) -> TokenStream2 {
+pub(crate) fn field_read(krate: &TokenStream2, life: &syn::Lifetime, f: &Field) -> TokenStream2 {
     // The walk's reads are values, their errors returned early.
     let (marker, of_life) = (quote! { #krate::Json }, &quote! { #life });
     let custom = emit::custom_read(
@@ -579,6 +580,8 @@ pub fn expand(input: TokenStream) -> TokenStream {
 
 fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStream2> {
     let name = &c.ident;
+    // The dialect the shared `Fields` emitter asks of JSON.
+    let d = crate::dialect::Json { krate, c };
     // The trait lifetime: the type's own when it has exactly one, a
     // fresh 'i otherwise; other params echo alongside.
     let life = trait_lifetime(&c.input.generics);
@@ -657,14 +660,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     // formats with a derive of their own read every struct.
                     MShape::Named(fields) if c.array() => {
                         let held;
-                        (fields_impl, held) = fields_impl_of( krate,
-                            c,
-                            &life,
-                            fields,
-                            &header,
-                            &ty_generics,
-                            &where_clause,
-                        );
+                        (fields_impl, held) = fields::fields_impl(&d, fields);
                         let read =
                             tuple_read(krate, &life, quote! { Self }, fields, &format!("`{name}`"));
                         let object = object_walk( krate,
@@ -685,14 +681,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     }
                     MShape::Named(fields) => {
                         let held;
-                        (fields_impl, held) = fields_impl_of( krate,
-                            c,
-                            &life,
-                            fields,
-                            &header,
-                            &ty_generics,
-                            &where_clause,
-                        );
+                        (fields_impl, held) = fields::fields_impl(&d, fields);
                         let read = object_walk( krate,
                             &life,
                             quote! { Self },
@@ -723,15 +712,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     untagged_body(c, krate, &life, name, vars, &c.untagged, c.allow_undecided, c.deny_unknown)?
                 }
                 Tagging::Internal(tag) => {
-                    fields_impl = tagged_fields_impl( krate,
-                        c,
-                        &life,
-                        vars,
-                        tag,
-                        &header,
-                        &ty_generics,
-                        &where_clause,
-                    );
+                    fields_impl = fields::tagged_fields_impl(&d, vars, tag);
                     tagged_body( krate,
                         &life,
                         name,
@@ -835,375 +816,6 @@ fn tuple_read(
         quote! { #path { #(#members),* } },
     );
     quote! {{ #read }}
-}
-
-/// `Fields` for a struct of named fields: what a struct that has it
-/// `flatten`ed offers each key its own fields do not take; and a
-/// statement the struct's read begins with (`model::keys`).
-/// A struct's or a variant's fields read one key at a time: each slot's
-/// type, start and local, the arms that read a key into its slot (each
-/// slot a `&mut` local), the offers to flattened fields, the names for
-/// "did you mean", and the value built at the end, `path { … }`.
-struct Slots {
-    tys: Vec<TokenStream2>,
-    inits: Vec<TokenStream2>,
-    slots: Vec<Ident>,
-    arms: Vec<TokenStream2>,
-    offers: Vec<TokenStream2>,
-    names: Vec<TokenStream2>,
-    built: TokenStream2,
-}
-
-fn slots_of(
-    krate: &TokenStream2,
-    default: Option<&syn::Expr>,
-    life: &syn::Lifetime,
-    fields: &[Field],
-    path: TokenStream2,
-) -> Slots {
-    let slotted: Vec<&Field> = fields.iter().filter(|f| f.slotted()).collect();
-    let slots: Vec<Ident> = (0..slotted.len()).map(|k| format_ident!("__f{k}")).collect();
-    let tys = slotted
-        .iter()
-        .map(|f| {
-            let ty = &f.ty;
-            if f.flatten().is_some() {
-                let of = fields_of(krate, life, ty);
-                quote! { #of::Slots }
-            } else {
-                quote! { ::core::option::Option<#ty> }
-            }
-        })
-        .collect();
-    let inits = slotted
-        .iter()
-        .map(|f| {
-            if f.flatten().is_some() {
-                let of = fields_of(krate, life, &f.ty);
-                quote! { #of::slots() }
-            } else {
-                quote! { ::core::option::Option::None }
-            }
-        })
-        .collect();
-    // The error of a field missing, its name under `__prefix`: the
-    // `Fields` read names it so, where the field is read through a
-    // flatten.
-    let missing = |n: &str| {
-        quote! {
-            return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::Missing {
-                field: if __prefix.is_empty() {
-                    ::std::borrow::Cow::Borrowed(#n)
-                } else {
-                    ::std::borrow::Cow::Owned(::std::format!("{}{}", __prefix, #n))
-                },
-            }))
-        }
-    };
-    let mut arms = Vec::new();
-    let mut offers = Vec::new();
-    let mut names = Vec::new();
-    for (f, s) in slotted.iter().zip(&slots) {
-        if let Some(prefix) = f.flatten() {
-            let of = fields_of(krate, life, &f.ty);
-            offers.push(quote! {
-                if let ::core::option::Option::Some(__k) = __key.strip(#prefix)
-                    && #of::offer(#s, __k, __key_at, cur)?
-                {
-                    break '__offer true;
-                }
-            });
-            names.push(quote! { #of::names(&[__prefix, #prefix].concat(), &mut __names); });
-            continue;
-        }
-        let pats = f.read_names().map(|n| {
-            let n = proc_macro2::Literal::byte_string(n.as_bytes());
-            quote! { #krate::__private::Key::Text(#n) }
-        });
-        let (n, read) = (&f.name, field_read(krate, life, f));
-        arms.push(quote! {
-            #(#pats)|* => {
-                if #s.is_some() {
-                    return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::Duplicate {
-                        what: "field",
-                        name: ::std::string::String::from(#n),
-                        first: ::core::option::Option::None,
-                    }));
-                }
-                *#s = ::core::option::Option::Some(#read);
-                break '__offer true;
-            }
-        });
-        names.push(quote! { __names.push(::std::format!("{}{}", __prefix, #n)); });
-    }
-    let members = |default: bool| {
-        let mut k = 0usize;
-        let members = fields.iter().map(|f| {
-            let member = &f.member;
-            if f.rest() {
-                return quote! { #member: #krate::__private::Rest::new() };
-            }
-            if f.skip() {
-                let a = emit::absent(f, default, missing);
-                return quote! { #member: #a };
-            }
-            let s = &slots[k];
-            k += 1;
-            if let Some(prefix) = f.flatten() {
-                let of = fields_of(krate, life, &f.ty);
-                return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
-            }
-            let a = emit::absent(f, default, missing);
-            quote! {
-                #member: match #s {
-                    ::core::option::Option::Some(__v) => __v,
-                    ::core::option::Option::None => #a,
-                }
-            }
-        });
-        quote! { #path { #(#members),* } }
-    };
-    let alone: Vec<TokenStream2> =
-        fields.iter().filter(|f| f.slotted()).zip(&slots).filter(|(f, _)| f.read_alone()).map(|(_, s)| s.into_token_stream()).collect();
-    let built = emit::with_default(default, fields, &alone, members);
-    Slots { tys, inits, slots, arms, offers, names, built }
-}
-
-/// `Fields` for an enum with `tag`, flattened into a struct: the tag
-/// taken where it stands, and each key a variant reads noted with the
-/// cursor's mark at its value and skipped; at the end of the object the
-/// variant the tag names reads the noted values, rewound to each, as a
-/// struct's `Fields` reads them, and the cursor is put back.
-#[allow(clippy::too_many_arguments)]
-fn tagged_fields_impl(
-    krate: &TokenStream2,
-    c: &Container,
-    life: &syn::Lifetime,
-    vars: &[Var],
-    tag: &str,
-    header: &TokenStream2,
-    ty_generics: &syn::TypeGenerics,
-    where_clause: &TokenStream2,
-) -> TokenStream2 {
-    let name = &c.ident;
-    let tag_keys = std::iter::once(tag)
-        .chain(c.tag_aliases().iter().map(String::as_str))
-        .map(|k| {
-            let k = proc_macro2::Literal::byte_string(k.as_bytes());
-            quote! { #krate::__private::Key::Text(#k) }
-        });
-    let all: Vec<Field> = vars
-        .iter()
-        .flat_map(|v| v.shape.fields().iter().cloned())
-        .collect();
-    // Two variants may read one key: only one is read, so the keys'
-    // checks are each variant's, made where it is read.
-    let (keys, _, _) = emit::keys(
-        c,
-        &all,
-        &quote! { #krate::__private },
-        &quote! { #life },
-        |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #krate::Json>> },
-        false,
-        Some(tag),
-        model::Names::Read,
-    );
-    let tag_name =
-        index_tag(krate, vars).unwrap_or_else(|| quote! { cur.value::<::std::string::String>()? });
-    let missing = match vars.iter().find(|v| v.default) {
-        Some(v) => {
-            let vname = &v.name;
-            quote! { ::std::string::String::from(#vname) }
-        }
-        None => quote! {
-            return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#tag) }))
-        },
-    };
-    let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
-    let arms = vars.iter().filter(|v| !v.other).map(|v| {
-        let vident = &v.ident;
-        let Slots {
-            tys,
-            inits,
-            slots,
-            arms,
-            offers,
-            built,
-            ..
-        } = slots_of( krate,
-            None,
-            life,
-            v.shape.fields(),
-            quote! { #name::#vident },
-        );
-        let names = v.read_names();
-        quote! {
-            #(#names)|* => {
-                let ( #(mut #slots,)* ): ( #(#tys,)* ) = ( #(#inits,)* );
-                for (__k, __mark) in &__pending {
-                    cur.rewind(*__mark);
-                    let __key = #krate::__private::Key::Text(__k);
-                    let __key_at = 0usize;
-                    let ( #(#slots,)* ) = ( #(&mut #slots,)* );
-                    let _ = '__offer: {
-                        match __key {
-                            #(#arms)*
-                            _ => {}
-                        }
-                        #(#offers)*
-                        false
-                    };
-                }
-                cur.rewind(__end);
-                #built
-            }
-        }
-    });
-    let unknown = match vars.iter().find(|v| v.other) {
-        Some(o) => {
-            let id = &o.ident;
-            match Container::holds_name(o) {
-                true => quote! { _ => #name::#id(::core::convert::From::from(__name)), },
-                false => quote! { _ => #name::#id, },
-            }
-        }
-        None => quote! {
-            _ => return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::unknown_variant(&__name, ::core::stringify!(#name), &[#( #variant_names ),*]))),
-        },
-    };
-    quote! {
-        #header #krate::__private::Fields<#life, #krate::Json> for #name #ty_generics #where_clause {
-            #keys
-            type Slots = (::core::option::Option<::std::string::String>, ::std::vec::Vec<(::std::vec::Vec<u8>, (usize, u32))>);
-            fn slots() -> Self::Slots {
-                (::core::option::Option::None, ::std::vec::Vec::new())
-            }
-            #[allow(unused_variables, unreachable_code, clippy::all)]
-            fn offer(
-                __slots: &mut Self::Slots,
-                __key: #krate::__private::Key<'_>,
-                __key_at: usize,
-                cur: &mut #krate::Reader<#life>,
-            ) -> ::core::result::Result<bool, #krate::Error> {
-                if ::core::matches!(__key, #(#tag_keys)|*) {
-                    if __slots.0.is_some() {
-                        return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::Duplicate {
-                            what: "field",
-                            name: ::std::string::String::from(#tag),
-                            first: ::core::option::Option::None,
-                        }));
-                    }
-                    __slots.0 = ::core::option::Option::Some(#tag_name);
-                    return ::core::result::Result::Ok(true);
-                }
-                match __key {
-                    #krate::__private::Key::Text(__t) if <Self as #krate::__private::Fields<#life, #krate::Json>>::KEYS.has(__key) => {
-                        __slots.1.push((__t.to_vec(), cur.checkpoint()));
-                        cur.skip_value()?;
-                        ::core::result::Result::Ok(true)
-                    }
-                    _ => ::core::result::Result::Ok(false),
-                }
-            }
-            #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
-            fn finish(
-                __slots: Self::Slots,
-                cur: &mut #krate::Reader<#life>,
-                __at: usize,
-                __prefix: &str,
-            ) -> ::core::result::Result<Self, #krate::Error> {
-                let (__tag, __pending) = __slots;
-                let __name = match __tag {
-                    ::core::option::Option::Some(__n) => __n,
-                    ::core::option::Option::None => #missing,
-                };
-                let __end = cur.checkpoint();
-                ::core::result::Result::Ok(match __name.as_str() {
-                    #(#arms)*
-                    #unknown
-                })
-            }
-            #[cold]
-            fn names(__prefix: &str, __out: &mut ::std::vec::Vec<::std::string::String>) {}
-        }
-    }
-}
-
-fn fields_impl_of(
-    krate: &TokenStream2,
-    c: &Container,
-    life: &syn::Lifetime,
-    fields: &[Field],
-    header: &TokenStream2,
-    ty_generics: &syn::TypeGenerics,
-    where_clause: &TokenStream2,
-) -> (TokenStream2, TokenStream2) {
-    let name = &c.ident;
-    let Slots {
-        tys,
-        inits,
-        slots,
-        arms,
-        offers,
-        names,
-        built,
-    } = slots_of(krate, c.default(), life, fields, quote! { Self });
-    let (keys, checks, held) = emit::keys(
-        c,
-        fields,
-        &quote! { #krate::__private },
-        &quote! { #life },
-        |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #krate::Json>> },
-        false,
-        None,
-        model::Names::Read,
-    );
-    let fields_impl = quote! {
-        #checks
-        #header #krate::__private::Fields<#life, #krate::Json> for #name #ty_generics #where_clause {
-            #keys
-            type Slots = ( #(#tys,)* );
-            #[inline]
-            fn slots() -> Self::Slots {
-                ( #(#inits,)* )
-            }
-            #[allow(unused_variables, unreachable_code, unused_labels, clippy::all)]
-            fn offer(
-                __slots: &mut Self::Slots,
-                __key: #krate::__private::Key<'_>,
-                __key_at: usize,
-                cur: &mut #krate::Reader<#life>,
-            ) -> ::core::result::Result<bool, #krate::Error> {
-                let ( #(#slots,)* ) = __slots;
-                ::core::result::Result::Ok('__offer: {
-                    match __key {
-                        #(#arms)*
-                        _ => {}
-                    }
-                    #(#offers)*
-                    false
-                })
-            }
-            #[inline(always)]
-            #[allow(unused_variables, unreachable_code, clippy::all)]
-            fn finish(
-                __slots: Self::Slots,
-                cur: &mut #krate::Reader<#life>,
-                __at: usize,
-                __prefix: &str,
-            ) -> ::core::result::Result<Self, #krate::Error> {
-                let ( #(#slots,)* ) = __slots;
-                ::core::result::Result::Ok(#built)
-            }
-            #[cold]
-            fn names(__prefix: &str, __out: &mut ::std::vec::Vec<::std::string::String>) {
-                let mut __names = ::core::mem::take(__out);
-                #(#names)*
-                *__out = __names;
-            }
-        }
-    };
-    (fields_impl, held)
 }
 
 // ---- untagged ambiguity analysis -----------------------------------
@@ -1748,7 +1360,7 @@ fn enum_body(
 /// one's), the tag's value read as an integer and made the variant's
 /// name: an unknown number the `other` variant's, or an error naming
 /// every variant — [`emit::index_tag`]'s, said the walk's way.
-fn index_tag(krate: &TokenStream2, vars: &[Var]) -> Option<TokenStream2> {
+pub(crate) fn index_tag(krate: &TokenStream2, vars: &[Var]) -> Option<TokenStream2> {
     let names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
     emit::index_tag(
         vars,

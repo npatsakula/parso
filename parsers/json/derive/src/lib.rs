@@ -2,11 +2,14 @@
 //! re-exports beside its traits: depend on that crate and not on this.
 //!
 //! What is read off the type is `parso_derive`'s; what is here is what
-//! JSON emits from it.
+//! JSON emits from it — a struct's and an enum's `Fields` and `WriteFields`
+//! among it from `parso_derive::fields`, the one emitter, as the record
+//! derive's are, `dialect` saying where JSON differs.
 
 use proc_macro::TokenStream;
 use quote::quote;
 
+mod dialect;
 mod read;
 mod write;
 

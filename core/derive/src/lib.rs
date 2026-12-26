@@ -13,6 +13,10 @@
 //! - [`emit`] is what every derive emits from a model, the pieces the
 //!   record derive and a format's own derive both say: said once,
 //!   with a parameter where the formats' emissions differ.
+//! - [`fields`] is a derived struct's hidden `Fields` and `WriteFields` —
+//!   what a struct that has it `flatten`ed reads and writes through — and
+//!   an enum's with a `tag`, emitted once for the record derive and
+//!   JSON's, a [`fields::Dialect`] saying where they differ.
 //! - [`names`] is `rename_all = "camelCase"` and its conventions.
 //! - [`untagged`] is the untagged order check's structure: the pairs of
 //!   an untagged enum's variants a format must tell apart, and where
@@ -87,6 +91,7 @@
 #![forbid(unsafe_code)]
 
 pub mod emit;
+pub mod fields;
 pub mod model;
 pub mod names;
 pub mod record;

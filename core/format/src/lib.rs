@@ -142,14 +142,17 @@ impl<'i, F: Format, T: Fields<'i, F>> Fields<'i, F> for Option<T> {
 
 impl<F: Format, T: WriteFields<F>> WriteFields<F> for Option<T> {
     const KEYS: Keys = T::KEYS;
-    fn count(&self) -> usize {
-        self.as_ref().map_or(0, T::count)
-    }
     fn write_fields(&self, out: &mut F::Writer, prefix: &str) -> Result<(), F::WriteError> {
         match self {
             Some(fields) => fields.write_fields(out, prefix),
             None => Ok(()),
         }
+    }
+}
+
+impl<F: Format, T: CountFields<F>> CountFields<F> for Option<T> {
+    fn count(&self) -> usize {
+        self.as_ref().map_or(0, T::count)
     }
 }
 
@@ -214,16 +217,13 @@ where
 
 /// A format's [`WriteFields`] for a flattened `BTreeMap` and `HashMap`:
 /// each pair a key, after the prefix, as `$put(out, key)` writes it,
-/// and the value.
+/// and the value; and their [`CountFields`], the count the length.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! write_fields_of_maps {
     ($fmt:ty, $put:path) => {
         impl<K: $crate::TextKey, V: $crate::Write<$fmt>> $crate::WriteFields<$fmt> for ::std::collections::BTreeMap<K, V> {
             const KEYS: $crate::Keys = $crate::Keys { own: &[], flat: &[], rest: false, all: true };
-            fn count(&self) -> usize {
-                self.len()
-            }
             fn write_fields(&self, out: &mut <$fmt as $crate::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::Format>::WriteError> {
                 for (k, v) in self {
                     $put(out, &[prefix, &k.to_text()].concat())?;
@@ -232,17 +232,24 @@ macro_rules! write_fields_of_maps {
                 ::core::result::Result::Ok(())
             }
         }
-        impl<K: $crate::TextKey, V: $crate::Write<$fmt>, S> $crate::WriteFields<$fmt> for ::std::collections::HashMap<K, V, S> {
-            const KEYS: $crate::Keys = $crate::Keys { own: &[], flat: &[], rest: false, all: true };
+        impl<K: $crate::TextKey, V: $crate::Write<$fmt>> $crate::CountFields<$fmt> for ::std::collections::BTreeMap<K, V> {
             fn count(&self) -> usize {
                 self.len()
             }
+        }
+        impl<K: $crate::TextKey, V: $crate::Write<$fmt>, S> $crate::WriteFields<$fmt> for ::std::collections::HashMap<K, V, S> {
+            const KEYS: $crate::Keys = $crate::Keys { own: &[], flat: &[], rest: false, all: true };
             fn write_fields(&self, out: &mut <$fmt as $crate::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::Format>::WriteError> {
                 for (k, v) in self {
                     $put(out, &[prefix, &k.to_text()].concat())?;
                     v.write(out)?;
                 }
                 ::core::result::Result::Ok(())
+            }
+        }
+        impl<K: $crate::TextKey, V: $crate::Write<$fmt>, S> $crate::CountFields<$fmt> for ::std::collections::HashMap<K, V, S> {
+            fn count(&self) -> usize {
+                self.len()
             }
         }
     };
@@ -467,10 +474,25 @@ pub trait WriteFields<F: Format> {
     /// what a struct that has it `flatten`ed checks, at compile time,
     /// that no field of its own writes too.
     const KEYS: Keys;
-    /// How many keys [`WriteFields::write_fields`] writes.
-    fn count(&self) -> usize;
     /// Its keys and values, each key after `prefix`.
     fn write_fields(&self, out: &mut F::Writer, prefix: &str) -> Result<(), F::WriteError>;
+}
+
+/// A [`WriteFields`] that says how many pairs it writes: a format whose
+/// maps carry their count, as MessagePack's and CBOR's do, is written a
+/// map's header first, and a struct that flattens one of these counts
+/// its own pairs through it. What the record derive emits for every
+/// derived struct, and a flattened `Option` or map; JSON's text carries
+/// no count, and its derive emits [`WriteFields`] alone.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no pairs to count beside others",
+    label = "flattened into a map, whose count is written first",
+    note = "a struct derived with `#[derive(WriteMsgpack)]`, `WriteCbor`, `WriteBson` or `WriteToml` counts its pairs; one derived for JSON does not"
+)]
+pub trait CountFields<F: Format>: WriteFields<F> {
+    /// How many keys [`WriteFields::write_fields`] writes.
+    fn count(&self) -> usize;
 }
 
 /// What a struct's `#[parso(rest)]` field keeps: the keys none of its

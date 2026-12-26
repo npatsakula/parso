@@ -8,6 +8,7 @@
 //! body, so the braces and commas are written in one place.
 
 use parso_derive::emit;
+use parso_derive::fields;
 use parso_derive::model::{self, Body, Container, Direction, Field, Layout, Shape as MShape, Tagging, Var, Via};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -39,7 +40,7 @@ fn value_of(krate: &TokenStream2, f: &Field, access: TokenStream2, ty: &syn::Typ
 /// `__prefix`, and the value; a `None` left out unless `keep_none`, a
 /// field `skip_if` says so of left out. A flattened field writes its
 /// own pairs, a `rest` field the ones it kept.
-fn field_block(krate: &TokenStream2, f: &Field, access: TokenStream2) -> TokenStream2 {
+pub(crate) fn field_block(krate: &TokenStream2, f: &Field, access: TokenStream2) -> TokenStream2 {
     if f.skip() {
         return quote! {};
     }
@@ -246,6 +247,8 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
         quote! { #id }
     };
     let mut fields_impl = quote! {};
+    // The dialect the shared `WriteFields` emitter asks of JSON.
+    let d = crate::dialect::Json { krate, c };
     // A write names no lifetime: the lifetime argument of the keys'
     // helpers, which the write's `of` ignores, is `'static`.
     let life = quote! { 'static };
@@ -273,44 +276,14 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
                         array_body(krate, fields, &by_self)
                     }
                     MShape::Named(fields) => {
-                        let blocks: Vec<TokenStream2> = fields
-                            .iter()
-                            .map(|f| field_block(krate, f, by_self(f)))
-                            .collect();
-                        let count = fields
-                            .iter()
-                            .filter(|f| !f.skip())
-                            .map(|f| field_count(krate, f, by_self(f)));
                         // The keys it writes, and each flattened field's
                         // check that no field before it writes one of
                         // its too: what a write refuses before writing
-                        // a key twice.
-                        let (keys, checks, held) = emit::keys(
-                            c,
-                            fields,
-                            &quote! { #krate::__private },
-                            &quote! { #life },
-                            |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#krate::Json>> },
-                            false,
-                            None,
-                            model::Names::Write,
-                        );
+                        // a key twice. JSON's text carries no count, and
+                        // the impl says none.
+                        let (written, held) = fields::write_fields_impl(&d, fields, &by_self);
                         vheld = held;
-                        fields_impl = quote! {
-                            #checks
-                            impl #impl_generics #krate::__private::WriteFields<#krate::Json> for #name #ty_generics #where_clause {
-                                #keys
-                                fn count(&self) -> usize {
-                                    0usize #(+ #count)*
-                                }
-                                #[allow(unused_variables, unused_assignments, clippy::all)]
-                                fn write_fields(&self, out: &mut ::std::string::String, __prefix: &str) -> ::core::result::Result<(), #krate::Error> {
-                                    let mut first = out.ends_with('{');
-                                    #(#blocks)*
-                                    ::core::result::Result::Ok(())
-                                }
-                            }
-                        };
+                        fields_impl = written;
                         object_body( krate,
                             fields
                                 .iter()
@@ -347,7 +320,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
                 match c.tagging() {
                     Tagging::Untagged => untagged_body(krate, name, vars, &by_bind, &skipped)?,
                     Tagging::Internal(tag) => {
-                        fields_impl = tagged_write_fields(krate, c, vars, tag, &by_bind, &skipped);
+                        fields_impl = fields::tagged_write_fields(&d, vars, tag, &by_bind);
                         tagged_write_body(krate, c, name, vars, tag, &by_bind, &skipped)
                     }
                     Tagging::Adjacent(tag, content) => {
@@ -480,118 +453,9 @@ fn tagged_write_body(
     }
 }
 
-/// The externally tagged four-form `match`; struct variants use the
-/// shared `object_body`.
-/// How many pairs a field writes into its struct's object.
-fn field_count(krate: &TokenStream2, f: &Field, a: TokenStream2) -> TokenStream2 {
-    let n = if f.flatten().is_some() {
-        quote! { #krate::__private::WriteFields::<#krate::Json>::count(#a) }
-    } else if f.rest() {
-        quote! { (#a).len() }
-    } else if f.optional() && !f.keep_none {
-        quote! { usize::from(::core::option::Option::is_some(#a)) }
-    } else {
-        quote! { 1usize }
-    };
-    match &f.skip_if {
-        Some(p) => quote! { if #p(#a) { 0usize } else { #n } },
-        None => n,
-    }
-}
-
-/// `WriteFields` for an enum with `tag`, flattened into a struct: the
-/// tag pair, its key after the prefix, then the variant's fields.
-fn tagged_write_fields(
-    krate: &TokenStream2,
-    c: &Container,
-    vars: &[Var],
-    tag: &str,
-    by_bind: &dyn Fn(&Field) -> TokenStream2,
-    skipped: &TokenStream2,
-) -> TokenStream2 {
-    let name = &c.ident;
-    let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
-    let where_clause = emit::where_clause(c, |_| quote! { #krate::Write<#krate::Json> });
-    // The keys every variant writes beside the tag — the union, as the
-    // read's `Fields` holds it: only one variant is written, so no
-    // field of another's is a key this writes twice. The checks are
-    // each variant's, in `variant_keys`.
-    let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
-    let (keys, _, _) = emit::keys(
-        c,
-        &all,
-        &quote! { #krate::__private },
-        &quote! { 'static },
-        |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#krate::Json>> },
-        false,
-        Some(tag),
-        model::Names::Write,
-    );
-    let (mut counts, mut writes) = (Vec::new(), Vec::new());
-    for v in vars {
-        let vident = &v.ident;
-        let (guard, pat, text, fields) = match Container::holds_name(v) {
-            // The name it holds is the tag's value: refused where a
-            // variant is read by it.
-            true => (
-                c.other_guard(&quote! { #krate::Error }),
-                quote! { (__n) },
-                quote! { ::core::convert::AsRef::<str>::as_ref(__n) },
-                &[][..],
-            ),
-            false => {
-                let vname = &v.name;
-                (quote! {}, emit::bind(v), quote! { #vname }, v.shape.fields())
-            }
-        };
-        let named = tag_value(krate, v, &text);
-        let count = fields
-            .iter()
-            .filter(|f| !f.skip())
-            .map(|f| field_count(krate, f, by_bind(f)));
-        counts.push(quote! { #name::#vident #pat => 1usize #(+ #count)*, });
-        let blocks = fields.iter().map(|f| field_block(krate, f, by_bind(f)));
-        writes.push(quote! {
-            #name::#vident #pat => {
-                #guard
-                if !first {
-                    #krate::spell!(out, #krate::__private::json_grammar::spelling::Comma);
-                }
-                first = false;
-                #krate::__private::write_json_string(&[__prefix, #tag].concat(), out);
-                #krate::spell!(out, #krate::__private::json_grammar::spelling::Colon);
-                #named
-                #(#blocks)*
-            }
-        });
-    }
-    let skipped_count = match c.skipped().is_empty() {
-        true => quote! {},
-        false => quote! { _ => 0usize, },
-    };
-    quote! {
-        impl #impl_generics #krate::__private::WriteFields<#krate::Json> for #name #ty_generics #where_clause {
-            #keys
-            #[allow(unused_variables)]
-            fn count(&self) -> usize {
-                match self { #(#counts)* #skipped_count }
-            }
-            #[allow(unused_variables, unused_assignments, clippy::all)]
-            fn write_fields(&self, out: &mut ::std::string::String, __prefix: &str) -> ::core::result::Result<(), #krate::Error> {
-                let mut first = out.ends_with('{');
-                match self {
-                    #(#writes)*
-                    #skipped
-                }
-                ::core::result::Result::Ok(())
-            }
-        }
-    }
-}
-
 /// A variant's tag: its `index` as a number where it has one, else its
 /// name (`text`) as a string.
-fn tag_value(krate: &TokenStream2, v: &Var, text: &TokenStream2) -> TokenStream2 {
+pub(crate) fn tag_value(krate: &TokenStream2, v: &Var, text: &TokenStream2) -> TokenStream2 {
     match v.index {
         Some(i) => {
             let digits = i.to_string();
@@ -675,6 +539,8 @@ fn adjacent_write_body(
     }
 }
 
+/// The externally tagged four-form `match`; struct variants use the
+/// shared `object_body`.
 fn enum_body(
     krate: &TokenStream2,
     c: &Container,
