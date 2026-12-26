@@ -1,5 +1,6 @@
-//! Byte-level fast lexer — the construction-time specialization of
-//! [`crate::lex::Lexer`]`<char>`.
+//! The byte automata of a [`crate::lex::Lexer`]`<char>`, built while a
+//! lexer is constructed: what the IR ([`crate::ir::LexIr`]) and the
+//! macros' emission are made of. Nothing here scans; the IR does.
 //!
 //! Works for **any** token set, ASCII or not: each char-level automaton
 //! is re-compiled over UTF-8 bytes. States carry a tiny UTF-8 decoder
@@ -9,34 +10,22 @@
 //! every leaf encoding. UTF-8 is prefix-free, so the trie is unambiguous,
 //! and every byte is a single table lookup.
 //!
-//! Class lookup is a direct table index — no search — and single-symbol
-//! ASCII whitespace becomes an 8-bytes-at-a-time SWAR skip.
-//!
 //! The per-token automata are additionally merged into **one** product
 //! automaton: a state is a tuple of per-token states, so scanning is a
 //! single table lookup per byte instead of one per token regex. Check 2
 //! (pairwise disjoint token languages) guarantees at most one component
 //! accepts at any length, so every state carries a single kind tag and
 //! longest-match needs no arbitration. Adversarial token sets can blow
-//! the product up exponentially; past a state cap the lexer falls back
-//! to the per-token scan.
-//!
-//! Spans and error offsets are in **bytes** (that is what tokenizer
-//! consumers usually want); equivalence with the char-level engine is
-//! enforced by differential tests.
+//! the product up exponentially; past a state cap there is none, and the
+//! IR walks the tokens' automata apart.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
-use crate::lex::ByteSet;
-use crate::lex::Expected;
 use crate::lex::LexError;
 use crate::lex::Lexer;
-use crate::lex::Spanned;
 use crate::re::Dfa;
 use crate::re::Re;
-
-const LO: u64 = 0x0101_0101_0101_0101;
 
 /// A DFA over bytes: row-major `[state][byte]` transition table,
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
@@ -54,24 +43,6 @@ impl ByteDfa {
 
     fn is_accepting(&self, state: u32) -> bool {
         self.accepting[state as usize]
-    }
-
-    /// Longest byte-prefix match starting at `from`.
-    fn longest_prefix_at(&self, bytes: &[u8], from: usize) -> Option<usize> {
-        let mut state = self.start;
-        let mut best = if self.is_accepting(state) { Some(0) } else { None };
-        let mut i = from;
-        while i < bytes.len() {
-            state = self.trans(state, bytes[i]);
-            if state == 0 {
-                break;
-            }
-            i += 1;
-            if self.is_accepting(state) {
-                best = Some(i - from);
-            }
-        }
-        best
     }
 }
 
@@ -397,94 +368,6 @@ pub(crate) fn detect_run(
     })
 }
 
-/// The [`LexError`] for a maximal-munch attempt over the merged tables
-/// that matched nothing: rescans from `from` (cold — this runs only
-/// when lexing already failed), finds the last live state, and reports
-/// the bytes that could have continued it toward a match plus the
-/// killing byte. The single source of this computation: the runtime
-/// engine calls here.
-///
-/// The expected set is the live row filtered by acceptance-
-/// reachability: a byte counts only when some continuation from it
-/// completes a token. Without the filter the UTF-8 decoder dimension
-/// keeps dead detours "alive" — after `tru` the raw row would claim
-/// every lead byte `0xc2..=0xf4` continues, though no token starting
-/// with those bytes exists.
-pub(crate) fn stuck_error(
-    transitions: &[u32],
-    accepting: &[u32],
-    start: u32,
-    bytes: &[u8],
-    from: usize,
-) -> LexError {
-    let mut state = start;
-    let mut i = from;
-    let productive = productive(transitions, &|s: u32| accepting[s as usize] != 0);
-    while i < bytes.len() {
-        let next = transitions[state as usize * 256 + bytes[i] as usize];
-        // Stop at dead *or unproductive* transitions: a UTF-8 decoder
-        // detour keeps dead walks "alive" for bytes (a lead byte whose
-        // character kills every component), and reporting from inside
-        // such a detour would blame the second byte of a character no
-        // token could ever start.
-        if !productive[next as usize] {
-            break;
-        }
-        state = next;
-        i += 1;
-    }
-    LexError {
-        offset: from,
-        expected: Expected::Bytes(productive_row(transitions, &productive, state)),
-        found: bytes.get(i).copied(),
-    }
-}
-
-/// For each state, whether an accepting one is reachable from it; the
-/// sink is not. One pass over the table and a few more, where
-/// [`reaches`] asked of every byte of a row is a search each: an error
-/// is made once, and a read that is tried and refused makes many.
-fn productive<F: Fn(u32) -> bool>(transitions: &[u32], is_accepting: &F) -> Vec<bool> {
-    let states = transitions.len() / 256;
-    let mut productive: Vec<bool> = (0..states).map(|s| s != 0 && is_accepting(s as u32)).collect();
-    // A state's successors are mostly numbered after it: from the last back.
-    loop {
-        let mut grew = false;
-        for state in (1..states).rev() {
-            if !productive[state] && transitions[state * 256..(state + 1) * 256].iter().any(|&to| productive[to as usize]) {
-                productive[state] = true;
-                grew = true;
-            }
-        }
-        if !grew {
-            return productive;
-        }
-    }
-}
-
-/// The bytes of `state`'s row that lead to a productive state.
-fn productive_row(transitions: &[u32], productive: &[bool], state: u32) -> ByteSet {
-    let mut set = ByteSet::empty();
-    let row = state as usize * 256;
-    for b in 0..=255u8 {
-        if productive[transitions[row + b as usize] as usize] {
-            set = set.union(ByteSet::single(b));
-        }
-    }
-    set
-}
-
-/// The live, productive transitions of one state's row as a byte set —
-/// the expected-set contribution of standing at `state`. Shared by the
-/// merged-tables walk and the per-token lockstep mirror.
-fn live_row<F: Fn(u32) -> bool>(
-    transitions: &[u32],
-    is_accepting: &F,
-    state: u32,
-) -> ByteSet {
-    productive_row(transitions, &productive(transitions, is_accepting), state)
-}
-
 /// Whether any accepting state is reachable from `from` by non-dead
 /// transitions (live-row filtering; cold path). The tag accessor is
 /// generic — the merged tables use `u32` kind+1 tags, single component
@@ -516,83 +399,6 @@ pub(crate) fn reaches<F: Fn(u32) -> bool>(
         }
     }
     false
-}
-
-/// The same reachability over one component DFA's bool tags.
-fn dfa_reaches(dfa: &ByteDfa, from: u32) -> bool {
-    reaches(&dfa.transitions, |s| dfa.accepting[s as usize], from)
-}
-
-/// The per-token-scan mirror of [`stuck_error`] for lexers whose merged
-/// automaton blew the state cap: advance all components in lockstep
-/// (the same semantics as `scan_tokens_at`) and stop where the last
-/// one dies. The union of productive live component rows at the
-/// stopping point is the merged automaton's row for the same walk.
-fn stuck_error_tokens(tokens: &[ByteDfa], bytes: &[u8], from: usize) -> LexError {
-    let mut states: Vec<u32> = tokens.iter().map(|d| d.start).collect();
-    let mut i = from;
-    loop {
-        // Expected from the components still alive before this byte.
-        let mut set = ByteSet::empty();
-        for (dfa, &s) in tokens.iter().zip(&states) {
-            if s == 0 {
-                continue;
-            }
-            set = set.union(live_row(
-                &dfa.transitions,
-                &|st: u32| dfa.accepting[st as usize],
-                s,
-            ));
-        }
-        match bytes.get(i) {
-            None => {
-                return LexError {
-                    offset: from,
-                    expected: Expected::Bytes(set),
-                    found: None,
-                }
-            }
-            Some(&b) => {
-                let mut any_alive = false;
-                for (dfa, s) in tokens.iter().zip(&mut states) {
-                    if *s != 0 {
-                        *s = dfa.trans(*s, b);
-                        any_alive |= *s != 0 && dfa_reaches(dfa, *s);
-                    }
-                }
-                if !any_alive {
-                    return LexError {
-                        offset: from,
-                        expected: Expected::Bytes(set),
-                        found: Some(b),
-                    };
-                }
-                i += 1;
-            }
-        }
-    }
-}
-
-/// The byte lexer's failure constructor: merged tables when present,
-/// per-token walk otherwise. Cold path — the accepting tags convert to
-/// the shared `u32` format here.
-fn stuck_error_lex(
-    merged: &Option<MergedByteDfa>,
-    tokens: &[ByteDfa],
-    bytes: &[u8],
-    from: usize,
-) -> LexError {
-    match merged {
-        Some(m) => {
-            let acc: Vec<u32> = m
-                .accepting
-                .iter()
-                .map(|a| a.map_or(0, |k| k as u32 + 1))
-                .collect();
-            stuck_error(&m.transitions, &acc, m.start, bytes, from)
-        }
-        None => stuck_error_tokens(tokens, bytes, from),
-    }
 }
 
 /// Product-BFS over the per-token byte automata. Returns `None` past
@@ -747,28 +553,6 @@ fn single_char_ws(ws: &Re<char>) -> Option<Vec<u8>> {
     }
 }
 
-/// Whitespace-run skipper. For a single whitespace byte, whole 8-byte
-/// chunks are compared against its broadcast (exact, safe SWAR);
-/// otherwise a byte-wise loop over the (small) set.
-fn skip_ws_run(bytes: &[u8], mut pos: usize, ws: &[u8], skips: &[bool; 256]) -> usize {
-    let len = bytes.len();
-    if let [only] = ws {
-        let needle = *only as u64 * LO;
-        let mut chunk = [0u8; 8];
-        while pos + 8 <= len {
-            chunk.copy_from_slice(&bytes[pos..pos + 8]);
-            if u64::from_le_bytes(chunk) != needle {
-                break;
-            }
-            pos += 8;
-        }
-    }
-    while pos < len && skips[bytes[pos] as usize] {
-        pos += 1;
-    }
-    pos
-}
-
 /// A read-only view of the merged automaton's tables, for
 /// compile-time emission (`lexer!` inlines these as consts).
 #[derive(Debug, Clone)]
@@ -820,40 +604,15 @@ pub struct ByteLexer {
     /// The merged product automaton over `tokens`, when it fits the
     /// state cap (one lookup per byte); otherwise the per-token scan.
     pub(crate) merged: Option<MergedByteDfa>,
-    /// What scans: `merged` as the IR has it, trimmed, each state with
-    /// its way (`crate::ir`).
-    pub(crate) fast: Option<crate::ir::Automaton>,
     /// Whether the ways are true of any bytes, the lexer being over
     /// bytes, or of whole characters alone.
     pub(crate) raw: bool,
-    /// `ws_bytes` as a table, which is what the loop over whitespace reads.
-    skips: Box<[bool; 256]>,
 }
 
 impl ByteLexer {
     fn with(ws_bytes: Option<Vec<u8>>, ws: ByteDfa, tokens: Vec<ByteDfa>, raw: bool) -> ByteLexer {
         let merged = compile_merged(&tokens);
-        let alphabet = if raw { crate::ir::Alphabet::Raw } else { crate::ir::Alphabet::Utf8 };
-        let fast = merged.as_ref().map(|merged| crate::ir::Automaton::of(merged, alphabet));
-        let mut skips = Box::new([false; 256]);
-        for b in ws_bytes.iter().flatten() {
-            skips[*b as usize] = true;
-        }
-        ByteLexer { ws_bytes, ws, tokens, merged, fast, raw, skips }
-    }
-
-    /// The longest token at `from`, its kind and its length, and whether
-    /// one could go on past the end of `bytes`. `whole` is that the
-    /// bytes are text.
-    #[inline(always)]
-    fn token(&self, bytes: &[u8], from: usize, whole: bool, states: &mut Vec<u32>) -> (bool, Option<(usize, usize)>) {
-        match &self.fast {
-            Some(fast) => {
-                let (live, best) = fast.token(bytes, from, whole || self.raw);
-                (live, best.map(|(kind, end)| (kind, end - from)))
-            }
-            None => self.scan_tokens_dead_live(bytes, from, states),
-        }
+        ByteLexer { ws_bytes, ws, tokens, merged, raw }
     }
 }
 
@@ -877,8 +636,7 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
 }
 
 /// A byte lexer that skips nothing: `ws` is the empty language, so the
-/// whitespace step of [`ByteLexer::next_span`] and
-/// [`ByteLexer::scan_step`] matches nothing and tokens abut. A raw
+/// IR's whitespace step matches nothing and tokens abut. A raw
 /// lexer mode (`crate::modes`).
 pub(crate) fn compile_without_ws(tokens: &[Re<char>]) -> Option<ByteLexer> {
     let ws_char = Re::<char>::Empty.compile_dfa().ok()?;
@@ -951,162 +709,6 @@ impl ByteLexer {
     /// The merged automaton's tables, when it fit the state cap.
     pub fn merged_automaton_data(&self) -> Option<MergedAutomatonData> {
         Some(self.merged.as_ref()?.automaton_data())
-    }
-
-    /// Lexes a UTF-8 string into byte-offset spans. Errors carry byte
-    /// offsets. Semantics are identical to the char-level
-    /// [`Lexer::lex_spans`] with byte-length spans; enforced by
-    /// differential tests.
-    pub fn lex_str(&self, input: &str) -> Result<Vec<Spanned>, LexError> {
-        self.lex(input.as_bytes(), true)
-    }
-
-    /// Lexes raw bytes — the `Re<u8>` alphabet's entry (same tables,
-    /// same errors; the input need not be UTF-8).
-    pub fn lex_bytes(&self, bytes: &[u8]) -> Result<Vec<Spanned>, LexError> {
-        self.lex(bytes, false)
-    }
-
-    #[inline(always)]
-    fn lex(&self, bytes: &[u8], whole: bool) -> Result<Vec<Spanned>, LexError> {
-        // The hot loop stays inline (a per-token call through
-        // `next_span` measured ~25 percent slower); `next_span` remains
-        // the pull primitive for on-demand callers.
-        let mut pos = 0usize;
-        // ~1 token per 8 bytes of source is a sound first guess; growth
-        // resumes from there if the guess is short.
-        let mut out = Vec::with_capacity(bytes.len() / 8 + 1);
-        let mut states: Vec<u32> = Vec::with_capacity(self.tokens.len());
-        loop {
-            // The ws block below duplicates `next_span`'s verbatim:
-            // a shared `#[inline] fn skip_ws` measured **+23.4%** on
-            // xml lex (5.39 vs 4.39 ms, idle machine, p = 0.00) —
-            // this loop's codegen is layout-sensitive enough that
-            // even a one-match extraction costs; recorded as an
-            // anti-result next to the `next_span` −25% note.
-            pos = match &self.ws_bytes {
-                Some(ws) => skip_ws_run(bytes, pos, ws, &self.skips),
-                None => {
-                    let mut p = pos;
-                    while let Some(n) = self.ws.longest_prefix_at(bytes, p)
-                        && n > 0
-                    {
-                        p += n;
-                    }
-                    p
-                }
-            };
-            if pos == bytes.len() {
-                return Ok(out);
-            }
-            // The merged automaton first: its run states skip class
-            // runs 8 bytes at a time, which beat per-byte group scans
-            // by 2.2x measured on a quiet machine — the runtime group
-            // consultation that used to sit here is reverted.
-            let (_, matched) = self.token(bytes, pos, whole, &mut states);
-            match matched {
-                Some((kind, len)) => {
-                    out.push(Spanned { kind, start: pos, len });
-                    pos += len;
-                }
-                None => {
-                    return Err(stuck_error_lex(&self.merged, &self.tokens, bytes, pos))
-                }
-            }
-        }
-    }
-
-    /// Lexes the next token on demand: skips whitespace at `pos`,
-    /// advances `pos` past the token, and returns `None` at end of
-    /// input. Nothing is materialized — the lazy cursor underneath
-    /// streaming deserializers.
-    pub(crate) fn next_span(
-        &self,
-        input: &str,
-        pos: &mut usize,
-    ) -> Result<Option<Spanned>, LexError> {
-        let bytes = input.as_bytes();
-        // 1. Skip whitespace: run skip when structurally possible.
-        // (Duplicated from `lex_str` deliberately — see the +23.4%
-        // anti-result note there.)
-        *pos = match &self.ws_bytes {
-            Some(ws) => skip_ws_run(bytes, *pos, ws, &self.skips),
-            None => {
-                let mut p = *pos;
-                while let Some(n) = self.ws.longest_prefix_at(bytes, p)
-                    && n > 0
-                {
-                    p += n;
-                }
-                p
-            }
-        };
-        if *pos == bytes.len() {
-            return Ok(None);
-        }
-        // 2. Maximal munch: the merged automaton when available, the
-        //    per-token scan otherwise (a fresh scratch, cold path).
-        let (_, matched) = self.token(bytes, *pos, true, &mut Vec::new());
-        match matched {
-            Some((kind, len)) => {
-                let span = Spanned { kind, start: *pos, len };
-                *pos += len;
-                Ok(Some(span))
-            }
-            None => Err(stuck_error_lex(&self.merged, &self.tokens, bytes, *pos)),
-        }
-    }
-
-    #[cfg(test)]
-    fn scan_tokens_at(
-        &self,
-        bytes: &[u8],
-        from: usize,
-        states: &mut Vec<u32>,
-    ) -> Option<(usize, usize)> {
-        self.scan_tokens_dead_live(bytes, from, states).1
-    }
-
-    /// The per-token lockstep walk with edge liveness (see
-    /// [`MergedByteDfa::scan_dead_live`]) — dead only when every
-    /// component is dead.
-    fn scan_tokens_dead_live(
-        &self,
-        bytes: &[u8],
-        from: usize,
-        states: &mut Vec<u32>,
-    ) -> (bool, Option<(usize, usize)>) {
-        let dfas = &self.tokens;
-        if dfas.is_empty() {
-            return (false, None);
-        }
-        states.clear();
-        states.extend(dfas.iter().map(|d| d.start));
-        let mut best: Option<(usize, usize)> = None; // (kind, byte len)
-        let mut i = from;
-        while i < bytes.len() {
-            let b = bytes[i];
-            let mut any_alive = false;
-            for (kind, dfa) in dfas.iter().enumerate() {
-                let s = states[kind];
-                if s == 0 {
-                    continue;
-                }
-                let next = dfa.trans(s, b);
-                states[kind] = next;
-                if next != 0 {
-                    any_alive = true;
-                    if dfa.is_accepting(next) {
-                        best = Some((kind, i + 1 - from));
-                    }
-                }
-            }
-            if !any_alive {
-                return (false, best);
-            }
-            i += 1;
-        }
-        (true, best)
     }
 }
 
@@ -1192,7 +794,8 @@ mod tests {
             "run states form a non-empty suffix of the state ids"
         );
 
-        // Behavior through both engines' run paths.
+        // Maximal munch through the digits, by the IR.
+        let ir = crate::ir::LexIr::of_text(&lexer).unwrap();
         let inputs = [
             "12345678901234567890 xyz",
             "3.141592653589793 2e10",
@@ -1203,7 +806,7 @@ mod tests {
             "abc 42 def",
         ];
         for input in inputs {
-            let merged = byte.lex_str(input).unwrap();
+            let merged = ir.spans(input).unwrap();
             // Reference char engine as oracle.
             let reference = lexer.lex_spans(input.chars()).unwrap();
             assert_eq!(
@@ -1223,86 +826,34 @@ mod tests {
     }
 
     #[test]
-    fn merged_scan_matches_per_token_scan() {
+    fn merged_scan_matches_the_reference() {
         let lexer = prefix_sharing_lexer();
         let byte = lexer.compile_bytes().unwrap();
-        assert!(
-            byte.merged.is_some(),
-            "the prefix-sharing set should fit the state cap"
-        );
-        let merged = byte.merged.as_ref().unwrap();
+        let merged = byte.merged.as_ref().expect("the prefix-sharing set should fit the state cap");
         assert!(
             merged.runs.iter().any(|r| r.is_some()),
             "the string token's content state should be a run state"
         );
-
-        // Exhaustive over the interesting alphabet, every position:
-        // merged and per-token scans must agree, and both must agree
-        // with the char-level engine.
+        // Exhaustive over the interesting alphabet: the IR of the merged
+        // automaton agrees with the char-level engine.
+        let ir = crate::ir::LexIr::of_text(&lexer).unwrap();
         let alphabet = [b'a', b'b', b'<', b'=', b' ', b'"', b'\\'];
         let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
         for _ in 0..4 {
-            let mut next = Vec::new();
-            for seq in &inputs {
-                for &c in &alphabet {
-                    let mut x = seq.clone();
-                    x.push(c);
-                    next.push(x);
-                }
-            }
-            inputs.extend(next);
-        }
-        let mut states = Vec::new();
-        for bytes in &inputs {
-            for from in 0..=bytes.len() {
-                assert_eq!(
-                    byte.token(bytes, from, true, &mut states).1,
-                    byte.scan_tokens_at(bytes, from, &mut states),
-                    "merged/per-token divergence on {:?} at {from}",
-                    String::from_utf8_lossy(bytes)
-                );
-            }
-            let text = std::str::from_utf8(bytes).unwrap();
-            // Errors pin by offset: the byte engine computes an
-            // expected set, the char engine reports position only.
-            let project = |r: Result<Vec<crate::lex::Spanned>, crate::lex::LexError>| {
-                r.map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>())
-                    .map_err(|e| e.offset)
-            };
-            assert_eq!(
-                project(lexer.lex_spans(text.chars())),
-                project(byte.lex_str(text)),
-                "byte/char divergence on {text:?}"
-            );
-        }
-    }
-
-    /// Bytes that are no text, and text cut inside a character, which
-    /// the edge of a buffer gives: the automaton that scans is asked
-    /// with its bytes not said to be whole, and has the token the walk
-    /// of every token's own automaton has; it is alive at the end only
-    /// where that walk is, being trimmed.
-    #[test]
-    fn bytes_that_are_no_text_are_scanned_as_the_tokens_scan_them() {
-        let byte = prefix_sharing_lexer().compile_bytes().unwrap();
-        let alphabet = [b'a', b'<', b'"', b'\\', 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xFF];
-        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
-        for _ in 0..5 {
             let longer: Vec<Vec<u8>> = inputs.iter().flat_map(|seq| alphabet.iter().map(|b| [&seq[..], &[*b]].concat())).collect();
-            inputs = longer;
+            inputs.extend(longer);
         }
-        let (mut states, mut tokens, mut cut) = (Vec::new(), 0, 0);
         for bytes in &inputs {
-            // A string's body twelve bytes on, so the words are read.
-            let bytes = [&b"\"aaaaaaaaaaa"[..], bytes].concat();
-            let (live, best) = byte.token(&bytes, 0, false, &mut states);
-            let (all_live, all_best) = byte.scan_tokens_dead_live(&bytes, 0, &mut states);
-            assert_eq!(best, all_best, "{bytes:?}");
-            assert!(all_live || !live, "{bytes:?}");
-            tokens += usize::from(best.is_some());
-            cut += usize::from(live && std::str::from_utf8(&bytes).is_err());
+            let text = std::str::from_utf8(bytes).unwrap();
+            // Errors pin by offset: the char engine reports position only.
+            let ours = ir.spans(text).map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>());
+            let ours = ours.map_err(|e| match e {
+                crate::modes::ModedLexError::Stuck(e) => e.offset,
+                e => panic!("{e:?}"),
+            });
+            let reference = lexer.lex_spans(text.chars()).map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>()).map_err(|e| e.offset);
+            assert_eq!(ours, reference, "byte/char divergence on {text:?}");
         }
-        assert!(tokens > 1_000 && cut > 100, "{tokens} tokens, {cut} cut");
     }
 
     #[test]

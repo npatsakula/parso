@@ -72,9 +72,9 @@ fn bench_lex(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(2))
         .sample_size(30);
 
-    let byte_lexer = dfa.compile_bytes().expect("all leaves ASCII");
+    let byte_lexer = parso::ir::LexIr::of_text(&dfa).expect("all leaves ASCII");
     group.bench_function("bytes/spans", |b| {
-        b.iter(|| byte_lexer.lex_str(black_box(&text)).unwrap())
+        b.iter(|| byte_lexer.spans(black_box(&text)).unwrap())
     });
     group.bench_function("dfa/spans", |b| {
         b.iter(|| dfa.lex_spans(black_box(text.chars())).unwrap())

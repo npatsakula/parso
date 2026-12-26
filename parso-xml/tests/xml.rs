@@ -315,8 +315,8 @@ fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLex
 
 fn runtime(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLexError> {
     let lexer = parso_xml::grammar::xmllex::lexer();
-    let bytes = lexer.compile_bytes().unwrap();
-    bytes.lex_str(input).map(|spans| {
+    let ir = parso_core::ir::LexIr::of_modes(&lexer).unwrap();
+    ir.spans(input).map(|spans| {
         spans
             .into_iter()
             .map(|s| (s.kind, s.start..s.start + s.len))
@@ -347,10 +347,10 @@ fn emitted_scanner_agrees_with_runtime_tables() {
 #[test]
 fn char_and_byte_engines_agree_on_offsets() {
     let lexer = parso_xml::grammar::xmllex::lexer();
-    let bytes = lexer.compile_bytes().unwrap();
+    let ir = parso_core::ir::LexIr::of_modes(&lexer).unwrap();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let char_spans = lexer.lex_spans(input.chars());
-        let byte_spans = bytes.lex_str(input);
+        let byte_spans = ir.spans(input);
         let ascii = input.is_ascii();
         match (&char_spans, &byte_spans) {
             (Ok(a), Ok(b)) => {

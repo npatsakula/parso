@@ -12,6 +12,14 @@ use parso_core::re::Re;
 use proptest::collection;
 use proptest::prelude::*;
 
+/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
+fn by_ir(ir: &parso::ir::LexIr, input: &str) -> Result<Vec<parso::lex::Spanned>, parso::lex::LexError> {
+    ir.spans(input).map_err(|e| match e {
+        parso::modes::ModedLexError::Stuck(e) => e,
+        e => panic!("{e}"),
+    })
+}
+
 fn leaf() -> impl Strategy<Value = Re<char>> {
     prop_oneof![
         3 => Just(Re::sym('a')),
@@ -120,13 +128,13 @@ proptest! {
     ) {
         let sep = 'a';
         let Ok(lexer) = Lexer::new(sep, ws, regexes) else { return Ok(()) };
-        let Some(byte) = lexer.compile_bytes() else {
-            panic!("compile_bytes declined an all-ASCII configuration")
+        let Some(byte) = parso::ir::LexIr::of_text(&lexer).ok() else {
+            panic!("no IR of an all-ASCII configuration")
         };
         // Errors are pinned by offset: the byte engine computes an
         // expected set, the char engines report position only.
         let char_r = lexer.lex_spans(input.iter().cloned());
-        let byte_r = byte.lex_str(&input.into_iter().collect::<String>());
+        let byte_r = by_ir(&byte, &input.into_iter().collect::<String>());
         match (char_r, byte_r) {
             (Ok(a), Ok(b)) => prop_assert_eq!(a, b),
             (Err(a), Err(b)) => prop_assert_eq!(a.offset, b.offset),

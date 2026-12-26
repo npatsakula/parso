@@ -22,6 +22,7 @@ use std::hint::black_box;
 use std::path::Path;
 use std::time::Instant;
 
+use parso_core::ir::LexIr;
 use parso_core::lex::Spanned;
 use parso_core::modes::mode_automaton;
 use parso_dsl::handle::Handle;
@@ -91,19 +92,14 @@ impl Probe {
     }
 }
 
-/// The engine a handle has today, to its vector of spans.
+/// The engine a handle has today, the IR, to its vector of spans.
 fn engine(lexer: &Lexer) -> Box<dyn Fn(&str) -> Option<(Vec<Spanned>, usize)>> {
     let lowered = lexer.lower().unwrap();
-    match lowered.is_moded() {
-        false => {
-            let bytes = lowered.plain().unwrap().checked.compile_bytes().unwrap();
-            Box::new(move |doc| Some((bytes.lex_str(doc).ok()?, 0)))
-        }
-        true => {
-            let bytes = lowered.moded().unwrap().checked.compile_bytes().unwrap();
-            Box::new(move |doc| bytes.lex_str_open(doc).ok())
-        }
-    }
+    let ir = match lowered.is_moded() {
+        false => LexIr::of_text(&lowered.plain().unwrap().checked).unwrap(),
+        true => LexIr::of_modes(&lowered.moded().unwrap().checked).unwrap(),
+    };
+    Box::new(move |doc| ir.spans_open(doc).ok())
 }
 
 fn files(dir: &str, ext: &[&str]) -> Vec<(String, String)> {

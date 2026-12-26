@@ -5,6 +5,14 @@
 
 use parso::lexer;
 
+/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
+fn by_ir(ir: &parso::ir::LexIr, input: &str) -> Result<Vec<parso::lex::Spanned>, parso::lex::LexError> {
+    ir.spans(input).map_err(|e| match e {
+        parso::modes::ModedLexError::Stuck(e) => e,
+        e => panic!("{e}"),
+    })
+}
+
 lexer! {
     Kind {
         ws     = [' ' '\n' '\t'];
@@ -82,10 +90,10 @@ fn second_lexer_coexists() {
 // table engine over the same grammar.
 
 mod core_mirror {
-    use parso::lex::{ByteLexer, LexError, Lexer};
+    use parso::lex::{LexError, Lexer};
     use parso_core::re::Re;
 
-    pub fn build() -> (Lexer<char>, ByteLexer) {
+    pub fn build() -> (Lexer<char>, parso::ir::LexIr) {
         let ident_first: Vec<char> = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
             .chars()
             .collect();
@@ -112,13 +120,13 @@ mod core_mirror {
                 .concat(Re::sym('"')),
         ];
         let lexer = Lexer::new(' ', Re::set([' ', '\n', '\t']), regexes).unwrap();
-        let bytes = lexer.compile_bytes().unwrap();
+        let bytes = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
         (lexer, bytes)
     }
 
     pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
         let (_, bytes) = build();
-        bytes.lex_str(input).map(|spans| {
+        crate::by_ir(&bytes, input).map(|spans| {
             spans
                 .into_iter()
                 .map(|s| (s.kind, s.start..s.start + s.len))
@@ -185,11 +193,11 @@ fn emitted_lexer_equals_the_mirror() {
     assert_eq!(emitted.regexes(), mirror.regexes());
     assert_eq!(emitted.whitespace(), mirror.whitespace());
     // and its compiled byte engine over the differential corpus
-    let ebytes = emitted.compile_bytes().expect("compiles");
+    let ebytes = parso::ir::LexIr::of_text(&emitted).ok().expect("compiles");
     for doc in [
         "let x1 == 42 in", "a=b==c", "\"a b\" 007 ==", "@", "é", "",
     ] {
-        let a = ebytes.lex_str(doc).map(|s| {
+        let a = crate::by_ir(&ebytes, doc).map(|s| {
             s.iter()
                 .map(|t| (t.kind, t.start, t.len))
                 .collect::<Vec<_>>()
@@ -299,7 +307,7 @@ parso::lexer! {
 }
 
 mod strs_mirror {
-    use parso::lex::{ByteLexer, LexError, Lexer};
+    use parso::lex::{LexError, Lexer};
     use parso_core::re::Re;
 
     pub fn lex(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
@@ -317,8 +325,8 @@ mod strs_mirror {
             .concat(Re::sym('"'));
         let lexer =
             Lexer::new(' ', Re::set([' ']), vec![Re::set('a'..='z').plus(), string]).unwrap();
-        let bytes: ByteLexer = lexer.compile_bytes().unwrap();
-        bytes.lex_str(input).map(|spans| {
+        let bytes = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
+        crate::by_ir(&bytes, input).map(|spans| {
             spans
                 .into_iter()
                 .map(|s| (s.kind, s.start..s.start + s.len))
@@ -450,7 +458,7 @@ parso::lexer! {
 }
 
 mod nums_mirror {
-    use parso::lex::{ByteLexer, LexError, Lexer};
+    use parso::lex::{LexError, Lexer};
     use parso_core::re::Re;
 
     fn num() -> Re<char> {
@@ -471,8 +479,8 @@ mod nums_mirror {
             vec![num(), Re::set('a'..='z').plus(), Re::sym(',')],
         )
         .unwrap();
-        let bytes: ByteLexer = lexer.compile_bytes().unwrap();
-        bytes.lex_str(input).map(|spans| {
+        let bytes = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
+        crate::by_ir(&bytes, input).map(|spans| {
             spans
                 .into_iter()
                 .map(|s| (s.kind, s.start..s.start + s.len))
@@ -918,16 +926,13 @@ fn sql_quote_escapes_agree_across_paths() {
     let string = Re::sym('\'')
         .concat(s("''").union(body).star())
         .concat(Re::sym('\''));
-    let engine = Lexer::new(' ', Re::set([' ']), vec![string, Re::set('a'..='z').plus()])
-        .unwrap()
-        .compile_bytes()
-        .unwrap();
+    let engine = parso::ir::LexIr::of_text(&Lexer::new(' ', Re::set([' ']), vec![string, Re::set('a'..='z').plus()]).unwrap()).unwrap();
     let docs = [
         "''", "'a'", "'a''b'", "'''", "''''", "'abc", "'ab'", "a", "'a' 'b'",
         "'", "'x''", "a b", "''a", "g",
     ];
     for doc in docs {
-        let a = engine.lex_str(doc);
+        let a = by_ir(&engine, doc);
         let b = sql::lex(doc);
         let c = sql::structural(doc);
         match (&a, &b) {

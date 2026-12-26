@@ -13,7 +13,7 @@
 //! * `print(ts) = Some(s)` ⟹ `lex(s) = Ok(ts)`
 //! * `lex(s) = Ok(ts)` ⟹ `print(ts) = Some(s′)`, and `s′` lexes to `ts`
 //!
-//! Streaming keeps the engine's purity: [`ModedByteLexer::scan_step`]
+//! Streaming keeps the engine's purity: [`LexIr::scan_step`](crate::ir::LexIr::scan_step)
 //! reads a mode and returns a step, and the caller owns the
 //! [`ModeStack`] and applies each token's transition to it.
 
@@ -521,48 +521,18 @@ pub fn mode_automaton(
     bytes.merged_automaton_data()
 }
 
-/// The byte engine of a [`ModedLexer<char>`]: one [`ByteLexer`] per mode.
+/// The byte automata of a [`ModedLexer<char>`], one [`ByteLexer`] per mode,
+/// which [`LexIr::of_modes`](crate::ir::LexIr::of_modes) is made of.
 pub struct ModedByteLexer {
     modes: Vec<(ByteLexer, usize)>,
     then: Vec<Transition>,
 }
 
 impl ModedByteLexer {
-
     /// Each mode's engine with the flat kind of its first token, and
     /// the transitions by flat kind: what the IR is made of.
     pub(crate) fn parts(&self) -> (&[(ByteLexer, usize)], &[Transition]) {
         (&self.modes, &self.then)
-    }
-
-    /// Lexes a whole `str` into spans with flat kinds.
-    pub fn lex_str(&self, input: &str) -> Result<Vec<Spanned>, ModedLexError> {
-        match self.lex_str_open(input)? {
-            (out, 0) => Ok(out),
-            (_, depth) => Err(ModedLexError::Unclosed { depth }),
-        }
-    }
-
-    /// [`ModedByteLexer::lex_str`], with an input that ends inside modes
-    /// reported beside its tokens, by how many, instead of as an error:
-    /// for a caller that can say better what was left open.
-    pub fn lex_str_open(&self, input: &str) -> Result<(Vec<Spanned>, usize), ModedLexError> {
-        let mut stack = ModeStack::new();
-        let mut pos = 0;
-        let mut out = Vec::new();
-        loop {
-            let (bytes, first_kind) = &self.modes[stack.current()];
-            let next = bytes.next_span(input, &mut pos).map_err(ModedLexError::Stuck)?;
-            let Some(span) = next else {
-                break;
-            };
-            let kind = first_kind + span.kind;
-            stack
-                .apply(self.then[kind])
-                .map_err(|_| ModedLexError::PopAtBase { offset: span.start })?;
-            out.push(Spanned { kind, ..span });
-        }
-        Ok((out, stack.depth()))
     }
 
 }

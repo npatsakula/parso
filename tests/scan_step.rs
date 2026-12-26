@@ -13,6 +13,14 @@ use parso::ir::LexIr;
 use parso::lex::Step;
 use plan_common::{checked, json, sql, xml};
 
+/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
+fn by_ir(ir: &parso::ir::LexIr, input: &str) -> Result<Vec<parso::lex::Spanned>, parso::lex::LexError> {
+    ir.spans(input).map_err(|e| match e {
+        parso::modes::ModedLexError::Stuck(e) => e,
+        e => panic!("{e}"),
+    })
+}
+
 /// Drives `scan_step` over `input` in a window of `chunk_size`,
 /// returning the token stream or the stuck error.
 fn drive_chunked(
@@ -101,10 +109,10 @@ fn chunked_scan_matches_resident_lex_str() {
     let sizes = [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 4096];
     for (name, regexes, ws_chars) in grammars() {
         let lexer = checked(&regexes, &ws_chars);
-        let engine = lexer.compile_bytes().expect("the transcriptions compile");
+        let engine = parso::ir::LexIr::of_text(&lexer).ok().expect("the transcriptions compile");
         let ir = LexIr::of_text(&lexer).expect("the transcriptions have an IR");
         for doc in documents() {
-            let resident = engine.lex_str(&doc);
+            let resident = by_ir(&engine, &doc);
             for &cs in &sizes {
                 let streamed = drive_chunked(&ir, &doc, cs);
                 match (&resident, &streamed) {
@@ -153,16 +161,16 @@ fn stuck_errors_match_including_expected_sets() {
             .find(|(n, _, _)| *n == want)
             .unwrap_or_else(|| panic!("{want} grammar"));
         let lexer = checked(regexes, ws_chars);
-        let engine = lexer.compile_bytes().expect("compiles");
+        let engine = parso::ir::LexIr::of_text(&lexer).ok().expect("compiles");
         let ir = LexIr::of_text(&lexer).expect("has an IR");
         assert!(
-            engine.lex_str(trap).is_err(),
+            by_ir(&engine, trap).is_err(),
             "{want} {trap:?} must stick for the branch to fire"
         );
         for cs in [1usize, 2, 3, 4096] {
             assert_eq!(
                 drive_chunked(&ir, trap, cs),
-                engine.lex_str(trap).map(|v| v
+                by_ir(&engine, trap).map(|v| v
                     .iter()
                     .map(|s| (s.kind, s.start as u64, (s.start + s.len) as u64))
                     .collect::<Vec<_>>()),
@@ -177,10 +185,10 @@ fn stuck_errors_match_including_expected_sets() {
 fn whole_input_single_chunk_is_resident() {
     for (name, regexes, ws_chars) in grammars() {
         let lexer = checked(&regexes, &ws_chars);
-        let engine = lexer.compile_bytes().expect("compiles");
+        let engine = parso::ir::LexIr::of_text(&lexer).ok().expect("compiles");
         let ir = LexIr::of_text(&lexer).expect("has an IR");
         for doc in documents() {
-            let want = engine.lex_str(&doc);
+            let want = by_ir(&engine, &doc);
             let got = drive_chunked(&ir, &doc, doc.len().max(1));
             let norm = |r: &Result<Vec<parso::lex::Spanned>, _>| r.clone();
             assert_eq!(

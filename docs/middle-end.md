@@ -119,7 +119,7 @@ reference-vs-byte exactly as planned.
 
 The **raw alphabet** (`Re<u8>`): symbols are bytes, no UTF-8 decoder,
 high bytes ordinary citizens — `compile_raw_dfa` is the DFA verbatim,
-`Lexer<u8>::compile_bytes` compiles, `ByteLexer::lex_bytes` scans, and
+`Lexer<u8>::compile_bytes` compiles, `LexIr::of_raw` scans, and
 the six construction checks apply unchanged (Probe for u8 already
 existed; MessagePack's reserved `0xC1` is exactly the free separator
 byte they demand — now proven by the check-5 pin). The structural

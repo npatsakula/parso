@@ -634,7 +634,7 @@ fn bench_json(c: &mut Criterion) {
     g.finish();
 
     // Stage breakdown, prebuilt handles.
-    let byte_lexer = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
+    let byte_lexer = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
     let json_grammar = parso_json::grammar::json_grammar::grammar();
     let parser = json_grammar.compile(&parso_json::grammar::json_grammar::START).unwrap();
     let mut g = c.benchmark_group("json/stages");
@@ -646,7 +646,7 @@ fn bench_json(c: &mut Criterion) {
         b.iter(|| parso_json::grammar::JsonGrammar::new().unwrap())
     });
     g.bench_function("lex-only", |b| {
-        b.iter(|| byte_lexer.lex_str(black_box(&big)).unwrap())
+        b.iter(|| byte_lexer.spans(black_box(&big)).unwrap())
     });
     // The emitted scanner (lexer! codegen) on the same document — the
     // top bucket in the gperftools profile of typed parse.
@@ -683,14 +683,14 @@ fn bench_json(c: &mut Criterion) {
         // hand kind→Tok map this replaced carried the same catch-all
         // disease as the library's, and the local convert's wrong
         // payload names made every parse empty
-        let tokens = by_grammar.map_tokens(&big, &byte_lexer.lex_str(&big).unwrap()).unwrap();
+        let tokens = by_grammar.map_tokens(&big, &byte_lexer.spans(&big).unwrap()).unwrap();
         let sane = parser.parse(convert, &tokens);
         assert!(
             !sane.is_empty(),
             "the lex+map+lr-parse group must actually parse"
         );
         b.iter(|| {
-            let spans = byte_lexer.lex_str(black_box(&big)).unwrap();
+            let spans = byte_lexer.spans(black_box(&big)).unwrap();
             let tokens = by_grammar.map_tokens(&big, &spans).unwrap();
             parser.parse(convert, &tokens).len()
         })

@@ -57,7 +57,7 @@ lexer! {
     }
 }
 
-fn table_engine() -> parso::lex::ByteLexer {
+fn table_engine() -> parso::ir::LexIr {
     let letters = Re::set('a'..='z');
     let ident_rest = Re::set(('a'..='z').chain('0'..='9'));
     let mut ident = letters.clone().concat(ident_rest.star());
@@ -78,7 +78,7 @@ fn table_engine() -> parso::lex::ByteLexer {
         s(";"),
     ];
     let lexer = Lexer::new(' ', Re::set([' ', '\n']), regexes).unwrap();
-    lexer.compile_bytes().unwrap()
+    parso::ir::LexIr::of_text(&lexer).unwrap()
 }
 
 lexer! {
@@ -90,7 +90,7 @@ lexer! {
     }
 }
 
-fn str_tables() -> parso::lex::ByteLexer {
+fn str_tables() -> parso::ir::LexIr {
     use parso_core::re::Re;
     let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
     let body = Re::not_set(['"', '\\']);
@@ -112,7 +112,7 @@ fn str_tables() -> parso::lex::ByteLexer {
         vec![ident, Re::sym(','), string],
     )
     .unwrap();
-    lexer.compile_bytes().unwrap()
+    parso::ir::LexIr::of_text(&lexer).unwrap()
 }
 
 fn str_doc(entries: usize) -> String {
@@ -137,7 +137,7 @@ lexer! {
     }
 }
 
-fn num_tables() -> parso::lex::ByteLexer {
+fn num_tables() -> parso::ir::LexIr {
     use parso_core::re::Re;
     let d = Re::set('0'..='9');
     let int = Re::sym('0').union(Re::set('1'..='9').concat(d.clone().star()));
@@ -153,7 +153,7 @@ fn num_tables() -> parso::lex::ByteLexer {
         vec![num, Re::set('a'..='z').plus()],
     )
     .unwrap();
-    lexer.compile_bytes().unwrap()
+    parso::ir::LexIr::of_text(&lexer).unwrap()
 }
 
 fn num_doc(entries: usize) -> String {
@@ -312,7 +312,7 @@ fn bench_dsl(c: &mut Criterion) {
         b.iter(|| bench::lex(black_box(&text)).unwrap())
     });
     group.bench_function("tables", |b| {
-        b.iter(|| tables.lex_str(black_box(&text)).unwrap())
+        b.iter(|| tables.spans(black_box(&text)).unwrap())
     });
 
     // The Delimited template: string-heavy documents.
@@ -323,7 +323,7 @@ fn bench_dsl(c: &mut Criterion) {
         b.iter(|| strs::lex(black_box(&str_text)).unwrap())
     });
     group.bench_function("strs/tables", |b| {
-        b.iter(|| str_tables.lex_str(black_box(&str_text)).unwrap())
+        b.iter(|| str_tables.spans(black_box(&str_text)).unwrap())
     });
     group.bench_function("strs/structural", |b| {
         b.iter(|| strs::structural(black_box(&str_text)).unwrap())
@@ -340,7 +340,7 @@ fn bench_dsl(c: &mut Criterion) {
         b.iter(|| nums::structural(black_box(&num_text)).unwrap())
     });
     group.bench_function("nums/tables", |b| {
-        b.iter(|| num_tables.lex_str(black_box(&num_text)).unwrap())
+        b.iter(|| num_tables.spans(black_box(&num_text)).unwrap())
     });
 
     // The same tiers on unpredictable documents of about the same size.
@@ -351,7 +351,7 @@ fn bench_dsl(c: &mut Criterion) {
         b.iter(|| bench::lex(black_box(&random)).unwrap())
     });
     group.bench_function("random/tables", |b| {
-        b.iter(|| tables.lex_str(black_box(&random)).unwrap())
+        b.iter(|| tables.spans(black_box(&random)).unwrap())
     });
     let random_strs = random_str_doc(50_000, SEED);
     group.throughput(Throughput::Bytes(random_strs.len() as u64));
@@ -359,7 +359,7 @@ fn bench_dsl(c: &mut Criterion) {
         b.iter(|| strs::lex(black_box(&random_strs)).unwrap())
     });
     group.bench_function("random-strs/tables", |b| {
-        b.iter(|| str_tables.lex_str(black_box(&random_strs)).unwrap())
+        b.iter(|| str_tables.spans(black_box(&random_strs)).unwrap())
     });
     group.bench_function("random-strs/structural", |b| {
         b.iter(|| strs::structural(black_box(&random_strs)).unwrap())
@@ -373,7 +373,7 @@ fn bench_dsl(c: &mut Criterion) {
         b.iter(|| nums::structural(black_box(&random_nums)).unwrap())
     });
     group.bench_function("random-nums/tables", |b| {
-        b.iter(|| num_tables.lex_str(black_box(&random_nums)).unwrap())
+        b.iter(|| num_tables.spans(black_box(&random_nums)).unwrap())
     });
     group.finish();
 }

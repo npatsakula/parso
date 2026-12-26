@@ -597,7 +597,7 @@ impl LexIr {
     }
 
     /// The IR of a lexer of bytes.
-    pub(crate) fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
+    pub fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let sep = vec![*lexer.separator()];
         Ok(LexIr { alphabet: Alphabet::Raw, modes: vec![ModeIr::of(&bytes, Some(sep), 0)?].into(), then: vec![Transition::Stay; lexer.regexes().len()].into() })
@@ -687,11 +687,12 @@ impl LexIr {
     /// it ends; then how many modes the input ends inside.
     #[inline]
     pub fn lex_str(&self, input: &str, sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
-        self.lex(input.as_bytes(), sink)
+        self.lex(input.as_bytes(), true, sink)
     }
 
+    /// `whole` is [`Automaton::token`]'s: the bytes are whole characters.
     #[inline(always)]
-    fn lex(&self, bytes: &[u8], mut sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
+    fn lex(&self, bytes: &[u8], whole: bool, mut sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
         // A lexer of one mode has no stack to keep.
         if let [mode] = &*self.modes {
             let mut pos = 0;
@@ -700,7 +701,7 @@ impl LexIr {
                 if pos == bytes.len() {
                     return Ok(0);
                 }
-                let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, true) else {
+                let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, whole) else {
                     return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
                 };
                 sink(kind, pos, end);
@@ -715,7 +716,7 @@ impl LexIr {
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
-            let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, true) else {
+            let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, whole) else {
                 return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
             };
             let kind = mode.first_kind as usize + kind;
@@ -728,8 +729,18 @@ impl LexIr {
     /// The tokens of text as spans, and how many modes it ends inside.
     pub fn spans_open(&self, input: &str) -> Result<(Vec<Spanned>, usize), ModedLexError> {
         let mut out = Vec::with_capacity(input.len() / 8 + 1);
-        let open = self.lex(input.as_bytes(), |kind, start, end| out.push(Spanned { kind, start, len: end - start }))?;
+        let open = self.lex(input.as_bytes(), true, |kind, start, end| out.push(Spanned { kind, start, len: end - start }))?;
         Ok((out, open))
+    }
+
+    /// The tokens of bytes as spans, which need not be UTF-8; an input
+    /// that ends inside a mode is an error.
+    pub fn spans_bytes(&self, bytes: &[u8]) -> Result<Vec<Spanned>, ModedLexError> {
+        let mut out = Vec::with_capacity(bytes.len() / 8 + 1);
+        match self.lex(bytes, false, |kind, start, end| out.push(Spanned { kind, start, len: end - start }))? {
+            0 => Ok(out),
+            depth => Err(ModedLexError::Unclosed { depth }),
+        }
     }
 
     /// The tokens of text as spans; an input that ends inside a mode is
@@ -856,7 +867,7 @@ impl LexIr {
             return None;
         }
         let mut at = 0;
-        let back = self.lex(&out, |kind, from, to| {
+        let back = self.lex(&out, true, |kind, from, to| {
             if tokens.get(at).is_some_and(|(k, text)| *k == kind && **text == out[from..to]) {
                 at += 1;
             } else {
@@ -1127,8 +1138,8 @@ impl ModeIr {
                 (ByteSet::empty(), Some(Automaton::of_one(&bytes.ws, alphabet).ok_or(NoIr::States)?))
             }
         };
-        let automaton = match &bytes.fast {
-            Some(one) => Tables::Merged(one.clone()),
+        let automaton = match &bytes.merged {
+            Some(merged) => Tables::Merged(Automaton::of(merged, alphabet)),
             None => Tables::Apart(bytes.tokens.iter().map(|token| Automaton::of_one(token, alphabet)).collect::<Option<Vec<_>>>().ok_or(NoIr::States)?.into()),
         };
         Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), gap, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton })
@@ -1161,8 +1172,26 @@ mod tests {
         Ok((out, open))
     }
 
+    /// The reference's spans, in characters, as bytes of `input`; an
+    /// error by where it is, the reference saying nothing more.
+    pub(crate) fn in_bytes(input: &str, spans: Result<Vec<crate::lex::Spanned>, usize>) -> Result<Vec<(usize, usize, usize)>, usize> {
+        let at = |nth: usize| input.char_indices().nth(nth).map_or(input.len(), |(at, _)| at);
+        spans.map(|spans| spans.iter().map(|t| (t.kind, at(t.start), at(t.start + t.len))).collect()).map_err(at)
+    }
+
+    /// What the IR lexes against the reference: the same tokens, or a
+    /// refusal at the same place.
+    fn held(lexer: &Lexer<char>, ir: &LexIr, input: &str) {
+        let want = in_bytes(input, lexer.lex_spans(input.chars()).map_err(|e| e.offset));
+        match (tokens(ir, input), want) {
+            (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+            (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours.offset, theirs, "{input:?}"),
+            (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
+        }
+    }
+
     #[test]
-    fn an_ir_lexes_what_the_engine_lexes() {
+    fn an_ir_lexes_what_the_reference_lexes() {
         let lexer = lexer();
         let ir = LexIr::of_text(&lexer).unwrap();
         ir.verify().unwrap();
@@ -1174,38 +1203,26 @@ mod tests {
         let inside = a.inside_a_character();
         assert!(inside.iter().any(|at| *at));
         assert!((1..a.states()).all(|s| !inside[s] || (s <= a.plain as usize && a.accept[s] == 0)));
-        let engine = lexer.compile_bytes().unwrap();
         for input in ["if x << 12 = \"a\\\"b\" in\ny", "iff inn i", "\"żółw \\\\ ü\" < <<<", "", "  ", "x \"open", "x ?", "12ab", "\"\\", "ż"] {
-            let want = engine.lex_str(input).map(|spans| spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>());
-            match (tokens(&ir, input), want) {
-                (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
-                (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
-                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
-            }
+            held(&lexer, &ir, input);
         }
     }
 
     /// Whitespace that is no set of bytes, a comment to the end of its
     /// line and a space past ASCII: an automaton of its own in the IR,
-    /// lexed as the engine lexes it, baked or not.
+    /// lexed as the reference lexes it, baked or not.
     #[test]
     fn whitespace_that_is_an_automaton_is_skipped() {
         let comment = Re::sym('#').concat(Re::not_set(['\n']).star()).concat(Re::sym('\n'));
         let ws = Re::set([' ', '\n', '\u{a0}']).union(comment);
         let lexer = Lexer::new(' ', ws, vec![Re::set('a'..='z').plus(), Re::set('0'..='9').plus(), s("=")]).unwrap();
-        let engine = lexer.compile_bytes().unwrap();
-        assert!(engine.ws_bytes.is_none());
+        assert!(lexer.compile_bytes().unwrap().ws_bytes.is_none());
         let ir = LexIr::of_text(&lexer).unwrap();
         ir.verify().unwrap();
         assert!(ir.modes[0].gap.is_some() && ir.dump().contains("ws an automaton of"), "{}", ir.dump());
         assert!(ir.bake("parso_core").contains("Some(parso_core::ir::baked::automaton("));
         for input in ["a = 1", "a\u{a0}=\u{a0}1 # one\nb=2", "# only\n", "#", "a # open", "a\u{a1}", "\u{a0}\u{a0}", "a #x\n#y\n\n b", "a ?"] {
-            let want = engine.lex_str(input).map(|spans| spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>());
-            match (tokens(&ir, input), want) {
-                (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
-                (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
-                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
-            }
+            held(&lexer, &ir, input);
         }
         // The automaton of the whitespace damaged is refused.
         let mut bad = ir.clone();
@@ -1215,8 +1232,7 @@ mod tests {
     }
 
     /// A lexer whose tokens merged are past the cap of states: its IR is
-    /// an automaton a token, and lexes as the engine's walk of every
-    /// token's automaton does, the errors equal.
+    /// an automaton a token, and lexes as the reference does.
     #[test]
     fn a_mode_past_the_cap_is_an_automaton_a_token() {
         let ab = || Re::set(['a', 'b']);
@@ -1224,20 +1240,14 @@ mod tests {
         let late = (0..12).fold(ab().star().concat(Re::sym('a')), |re, _| re.concat(ab()));
         let string = Re::sym('"').concat(Re::not_set(['"']).star()).concat(Re::sym('"'));
         let lexer = Lexer::new(' ', Re::sym(' '), vec![late, Re::set('0'..='9').plus(), string, s("<<"), s("<")]).unwrap();
-        let engine = lexer.compile_bytes().unwrap();
-        assert!(engine.merged.is_none() && engine.fast.is_none());
+        assert!(lexer.compile_bytes().unwrap().merged.is_none());
         let ir = LexIr::of_text(&lexer).unwrap();
         ir.verify().unwrap();
         assert!(matches!(&ir.modes[0].automaton, Tables::Apart(all) if all.len() == 5));
         assert!(ir.dump().contains("past the cap of states") && ir.bake("parso_core").contains("parso_core::ir::baked::apart(&APART_0)"));
         let long = format!("{} 12 <<< \"é\" {}", "ab".repeat(20), "b".repeat(13));
         for input in [long.as_str(), "abbbbbbbbbbbb 7", "abbbbbbbbbbbbb", "bbbbbbbbbbbbb", "ab", "12 \"open", "<<<<", "12x", "", "  ", "?"] {
-            let want = engine.lex_str(input).map(|spans| spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>());
-            match (tokens(&ir, input), want) {
-                (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
-                (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
-                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
-            }
+            held(&lexer, &ir, input);
         }
         // Tokens print to the text that lexes back, and one automaton fewer is refused.
         assert_eq!(ir.print(&[(1, b"12"), (4, b"<"), (3, b"<<")]).as_deref(), Some(&b"12 < <<"[..]));
@@ -1325,10 +1335,15 @@ mod tests {
         let lexer = ModedLexer::new(vec![main, text]).unwrap();
         let ir = LexIr::of_modes(&lexer).unwrap();
         ir.verify().unwrap();
-        let engine = lexer.compile_bytes().unwrap();
         for input in ["ab \"c d\\\"é\" e", "\"\"", "a \"open", "\"a\\", "a ? b"] {
-            let want = engine.lex_str_open(input).map(|(spans, open)| (spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>(), open));
-            assert_eq!(tokens(&ir, input), want, "{input:?}");
+            let at = |nth: usize| input.char_indices().nth(nth).map_or(input.len(), |(at, _)| at);
+            let want = lexer.lex_spans(input.chars()).map(|spans| spans.iter().map(|t| (t.kind, at(t.start), at(t.start + t.len))).collect::<Vec<_>>());
+            match (ir.spans(input), want) {
+                (Ok(ours), Ok(theirs)) => assert_eq!(ours.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>(), theirs, "{input:?}"),
+                (Err(ModedLexError::Stuck(ours)), Err(ModedLexError::Stuck(theirs))) => assert_eq!(ours.offset, at(theirs.offset), "{input:?}"),
+                (Err(ours), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
+            }
         }
         let spelled: [(usize, &[u8]); 5] = [(0, b"ab"), (1, b"\""), (2, b"c d"), (4, b"\""), (0, b"e")];
         assert_eq!(ir.print(&spelled).unwrap(), b"ab \"c d\" e");
@@ -1348,8 +1363,9 @@ mod tests {
         ir.verify().unwrap();
         let input = b"\"a\xff\xfe\"\xc112\xc1\"\"";
         let mut out = Vec::new();
-        assert_eq!(ir.lex(input, |kind, from, to| out.push((kind, from, to))), Ok(0));
-        let engine: Vec<_> = lexer.compile_bytes().unwrap().lex_bytes(input).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect();
-        assert_eq!(out, engine);
+        assert_eq!(ir.lex(input, false, |kind, from, to| out.push((kind, from, to))), Ok(0));
+        let reference: Vec<_> = lexer.lex_spans(input.iter().copied()).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect();
+        assert_eq!(out, reference);
+        assert_eq!(ir.spans_bytes(input).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>(), reference);
     }
 }

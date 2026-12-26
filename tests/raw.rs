@@ -31,9 +31,9 @@ fn raw_lexer() -> Lexer<u8> {
 
 #[test]
 fn raw_grammar_compiles_to_the_byte_tier() {
-    let engine = raw_lexer().compile_bytes().expect("compiles");
-    assert!(engine.lex_bytes(&[0x01, 0xC1, 0xC1, 0xa1, 0x05]).is_ok());
-    let spans = engine.lex_bytes(&[0x01, 0xC1, 0xC1, 0xa1, 0x05]).unwrap();
+    let engine = parso::ir::LexIr::of_raw(&raw_lexer()).expect("has an IR");
+    assert!(engine.spans_bytes(&[0x01, 0xC1, 0xC1, 0xa1, 0x05]).is_ok());
+    let spans = engine.spans_bytes(&[0x01, 0xC1, 0xC1, 0xa1, 0x05]).unwrap();
     assert_eq!(
         spans,
         vec![
@@ -69,7 +69,7 @@ mod differential {
         use parso::lex::LexCtorError;
         let _ = LexCtorError::Nullable; // import check
         let lexer = raw_lexer();
-        let engine = lexer.compile_bytes().expect("compiles");
+        let engine = parso::ir::LexIr::of_raw(&lexer).expect("has an IR");
         // Deterministic corpus: separator runs, tag soup, traps.
         let corpus: Vec<Vec<u8>> = vec![
             vec![],
@@ -97,7 +97,7 @@ mod differential {
             inputs.push((0..len).map(|_| (next() & 0xff) as u8).collect());
         }
         for input in inputs {
-            let by_engine = engine.lex_bytes(&input);
+            let by_engine = engine.spans_bytes(&input);
             let by_oracle = lexer.lex(input.iter().copied());
             match (&by_engine, &by_oracle) {
                 (Ok(a), Ok(b)) => {
@@ -123,7 +123,7 @@ mod differential {
                         assert_eq!((sa.kind, sa.start, sa.len), *sb, "{input:?}");
                     }
                 }
-                (Err(e1), Err(e2)) => {
+                (Err(parso::modes::ModedLexError::Stuck(e1)), Err(e2)) => {
                     assert_eq!(e1.offset, e2.offset, "{input:?}");
                 }
                 (a, b) => panic!("verdict divergence on {input:?}: {a:?} vs {b:?}"),

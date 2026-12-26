@@ -4,6 +4,14 @@
 use parso::lex::{LexCtorError, Lexed, Lexer};
 use parso_core::re::Re;
 
+/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
+fn by_ir(ir: &parso::ir::LexIr, input: &str) -> Result<Vec<parso::lex::Spanned>, parso::lex::LexError> {
+    ir.spans(input).map_err(|e| match e {
+        parso::modes::ModedLexError::Stuck(e) => e,
+        e => panic!("{e}"),
+    })
+}
+
 fn sym(c: char) -> Re<char> {
     Re::sym(c)
 }
@@ -421,7 +429,7 @@ fn byte_lexer_matches_char_lexer() {
     ];
     let ws = sym(' ').union(sym('\n'));
     let lexer = Lexer::new(' ', ws.clone(), regexes).unwrap();
-    let byte = lexer.compile_bytes().expect("all leaves are ASCII");
+    let byte = parso::ir::LexIr::of_text(&lexer).ok().expect("all leaves are ASCII");
 
     let inputs = [
         "let xx == y ;",
@@ -437,7 +445,7 @@ fn byte_lexer_matches_char_lexer() {
     ];
     for input in inputs {
         let char_spans = lexer.lex_spans(input.chars());
-        let byte_spans = byte.lex_str(input);
+        let byte_spans = by_ir(&byte, input);
         match (&char_spans, &byte_spans) {
             (Err(e1), Err(e2)) => {
                 // Offsets agree when the prefix is ASCII; inputs with
@@ -478,11 +486,11 @@ fn byte_lexer_handles_non_ascii_leaves() {
         vec![sym('a').plus(), sym('é').plus(), string("汉"), string("按")],
     )
     .unwrap();
-    let byte = lexer.compile_bytes().expect("non-ASCII leaves are supported");
+    let byte = parso::ir::LexIr::of_text(&lexer).ok().expect("non-ASCII leaves are supported");
 
     for input in ["aé éé 汉 按", "汉按 a", "aé汉", "é汉按", "x"] {
         let char_spans = lexer.lex_spans(input.chars());
-        let byte_spans = byte.lex_str(input);
+        let byte_spans = by_ir(&byte, input);
         match (&char_spans, &byte_spans) {
             (Ok(cs), Ok(bs)) => {
                 assert_eq!(cs.len(), bs.len(), "token count on {input:?}");
@@ -505,11 +513,11 @@ fn byte_lexer_unicode_identifiers_via_not_set() {
     // letters without enumerating them — and the byte engine walks it.
     let ident = Re::not_set([' ', ';']).plus();
     let lexer = Lexer::new(' ', sym(' '), vec![ident, sym(';')]).unwrap();
-    let byte = lexer.compile_bytes().unwrap();
+    let byte = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
 
     let input = "aé;汉x;λ;";
     let char_tokens = lexer.lex(input.chars()).unwrap();
-    let byte_spans = byte.lex_str(input).unwrap();
+    let byte_spans = by_ir(&byte, input).unwrap();
     let texts: Vec<&str> = byte_spans
         .iter()
         .map(|s| &input[s.start..s.start + s.len])
@@ -530,10 +538,10 @@ fn byte_lexer_whitespace_dfa_path() {
     let comment = string("/*").concat(Re::any().star()).concat(string("*/"));
     let ws = comment.union(sym(' '));
     let lexer = Lexer::new(' ', ws, vec![string("a").plus()]).unwrap();
-    let byte = lexer.compile_bytes().unwrap();
+    let byte = parso::ir::LexIr::of_text(&lexer).ok().unwrap();
     for input in ["/* ab */ a", "a /* x */ a", "/* unterminated", "a  a"] {
         let char_spans = lexer.lex_spans(input.chars());
-        let byte_spans = byte.lex_str(input);
+        let byte_spans = by_ir(&byte, input);
         let project = |r: Result<Vec<parso::lex::Spanned>, parso::lex::LexError>| {
             r.map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>())
                 .map_err(|e| e.offset)

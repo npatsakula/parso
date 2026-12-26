@@ -6,6 +6,14 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+/// A lexer of one mode by its IR, its refusal the one such a lexer gives.
+fn by_ir(ir: &parso_core::ir::LexIr, input: &str) -> Result<Vec<parso_core::lex::Spanned>, parso_core::lex::LexError> {
+    ir.spans(input).map_err(|e| match e {
+        parso_core::modes::ModedLexError::Stuck(e) => e,
+        e => panic!("{e}"),
+    })
+}
+
 fn json() -> parso_json::Json {
     parso_json::Json::new()
 }
@@ -259,7 +267,7 @@ fn borrowed_fields_parse_zero_copy() {
 fn generated_scanner_agrees_with_checked_engine() {
     // The lexer!-generated scanner must agree byte-for-byte with the
     // runtime table engine (spans, kinds, error offsets).
-    let engine = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
+    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
     let mut docs: Vec<&str> = DOCS.to_vec();
     docs.extend_from_slice(&[
         "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}",
@@ -267,7 +275,7 @@ fn generated_scanner_agrees_with_checked_engine() {
     ]);
     for doc in &docs {
         let generated = parso_json::grammar::scan(doc);
-        let runtime = engine.lex_str(doc);
+        let runtime = by_ir(&engine, doc);
         match (generated, runtime) {
             (Ok(a), Ok(b)) => {
                 assert_eq!(a.len(), b.len(), "count on {doc:?}");
@@ -291,11 +299,10 @@ fn generated_scanner_agrees_with_checked_engine() {
 // drives the whole enumeration.
 #[test]
 fn unescape_agrees_with_the_str_automaton() {
-    let engine = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
+    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
 
     let lexes_one = |doc: &str| -> bool {
-        engine
-            .lex_str(doc)
+        by_ir(&engine, doc)
             .map(|t| t.len() == 1)
             .unwrap_or(false)
     };
@@ -838,7 +845,7 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
 /// spaces and one by a tab, and the two must give the same tokens.
 #[test]
 fn the_scan_is_the_table_engines() {
-    let engine = parso_json::grammar::jsontoken::lexer().compile_bytes().unwrap();
+    let engine = parso_core::ir::LexIr::of_text(&parso_json::grammar::jsontoken::lexer()).unwrap();
     let mut rng = Lcg(0x5eed_1de7);
     let (mut indented, mut refused) = (0, 0);
     for case in 0..6_000 {
@@ -889,7 +896,7 @@ fn the_scan_is_the_table_engines() {
         let mut verdicts = Vec::new();
         for head in ["[\n  ", "[\n\t "] {
             let doc = format!("{head}{body}");
-            let (ours, theirs) = (parso_json::grammar::jsontoken::structural(&doc), engine.lex_str(&doc));
+            let (ours, theirs) = (parso_json::grammar::jsontoken::structural(&doc), by_ir(&engine, &doc));
             match (&ours, &theirs) {
                 (Ok(a), Ok(b)) => {
                     assert_eq!(a.kinds.len(), b.len(), "count on {doc:?}");

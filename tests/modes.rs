@@ -700,13 +700,13 @@ proptest! {
         }
     }
 
-    /// The byte engine agrees with the reference, verdict and spans.
+    /// The IR agrees with the reference, verdict and spans.
     #[test]
-    fn the_byte_engine_agrees(lexer in lexer_strategy(), s in input()) {
-        let Some(bytes) = lexer.compile_bytes() else {
+    fn the_ir_agrees(lexer in lexer_strategy(), s in input()) {
+        let Ok(ir) = LexIr::of_modes(&lexer) else {
             return Ok(());
         };
-        match (lexer.lex_spans(s.chars()), bytes.lex_str(&s)) {
+        match (lexer.lex_spans(s.chars()), ir.spans(&s)) {
             (Ok(reference), Ok(fast)) => prop_assert_eq!(reference, fast),
             (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
                 prop_assert_eq!(a.offset, b.offset);
@@ -719,13 +719,11 @@ proptest! {
     /// every chunk size.
     #[test]
     fn streaming_agrees_at_every_chunk_size(lexer in lexer_strategy(), s in input()) {
-        let Some(bytes) = lexer.compile_bytes() else {
+        let Ok(ir) = LexIr::of_modes(&lexer) else {
             return Ok(());
         };
-        // The IR's whole read is the byte engine's, and its stream its whole read.
-        let ir = LexIr::of_modes(&lexer).unwrap();
-        let whole = bytes.lex_str(&s);
-        prop_assert_eq!(&ir.spans(&s), &whole);
+        // The IR's stream is its whole read.
+        let whole = ir.spans(&s);
         for size in 1..=s.len().max(1) {
             match (stream(&ir, &s, size), &whole) {
                 (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
@@ -769,10 +767,10 @@ proptest! {
 
     #[test]
     fn with_goto_engines_and_streaming_agree(lexer in goto_lexer_strategy(), s in input()) {
-        let Some(bytes) = lexer.compile_bytes() else {
+        let Ok(ir) = LexIr::of_modes(&lexer) else {
             return Ok(());
         };
-        let whole = bytes.lex_str(&s);
+        let whole = ir.spans(&s);
         match (lexer.lex_spans(s.chars()), &whole) {
             (Ok(reference), Ok(fast)) => prop_assert_eq!(&reference, fast),
             (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
@@ -780,8 +778,6 @@ proptest! {
             }
             (a, b) => prop_assert_eq!(&a, b),
         }
-        let ir = LexIr::of_modes(&lexer).unwrap();
-        prop_assert_eq!(&ir.spans(&s), &whole);
         for size in 1..=s.len().max(1) {
             match (stream(&ir, &s, size), &whole) {
                 (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {

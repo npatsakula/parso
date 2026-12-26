@@ -309,13 +309,8 @@ impl<T: Probe> Lexer<T> {
     /// (in the same order as `Lex.hs`, so error priorities match).
     ///
     /// Matching runs on Brzozowski derivatives — the reference oracle
-    /// engine, and the only char-level engine: the byte side
-    /// (`compile_bytes`) is the execution tier, and the char engines
-    /// that used to live here (per-token DFAs and a merged product,
-    /// the twins of the byte scanners) were deleted once a grep
-    /// showed no consumer — the facades lex through `ByteLexer` or
-    /// the emitted modules, and construction stopped paying for
-    /// char-DFA compilation nobody scanned with.
+    /// engine, and the only char-level engine: what runs is the IR
+    /// ([`LexIr`](crate::ir::LexIr)) or the emitted modules.
     pub fn new(ws_out: T, ws: Re<T>, regexes: Vec<Re<T>>) -> Result<Self, LexCtorError> {
         Self::check(&ws_out, &ws, &regexes)?;
         Ok(Lexer { ws, ws_out, regexes })
@@ -531,8 +526,8 @@ pub(crate) fn advance<T: Probe, I: Iterator<Item = T>>(
 }
 
 impl Lexer<char> {
-    /// Compiles a byte-level fast lexer over UTF-8 input
-    /// ([`ByteLexer::lex_str`]), for *any* token set — non-ASCII
+    /// Compiles the byte automata of the lexer over UTF-8 input, which
+    /// [`LexIr::of_text`](crate::ir::LexIr::of_text) is made of, for *any* token set — non-ASCII
     /// symbols included (their UTF-8 encodings are baked into the
     /// automata). Returns `None` only if an automaton exceeds the
     /// state limit.
@@ -547,7 +542,7 @@ impl Lexer<u8> {
     /// high bytes are ordinary citizens (`0xC1` as the separator,
     /// MessagePack-style). The six construction checks applied at
     /// [`Lexer::new`] unchanged; `None` on state-cap overflow, same as
-    /// the char side. Scan with [`ByteLexer::lex_bytes`].
+    /// the char side. Scan with [`LexIr::of_raw`](crate::ir::LexIr::of_raw).
     pub fn compile_bytes(&self) -> Option<ByteLexer> {
         crate::bytes::compile_raw(self)
     }

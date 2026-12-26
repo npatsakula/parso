@@ -142,7 +142,7 @@ are code. An error is the IR's, said where no token of the mode starts. There
 is no `Scanner` impl and no mask or SIMD path over a whole moded input: mask
 classification reads bytes without knowing the mode.
 
-`ModedByteLexer::scan_step` keeps the purity `docs/streaming.md` promises. It
+`LexIr::scan_step` keeps the purity `docs/streaming.md` promises. It
 takes the mode as an argument and remembers nothing. The caller owns the
 `ModeStack`, applies `transition(kind)` on each `Step::Token`, and checks the
 stack is back at the base on `Step::Done`. Retrying a straddling token stays
