@@ -246,7 +246,7 @@ fn expand_struct(
             _ => quote! { ::core::option::Option::None },
         };
         quote! {
-            if let ::core::option::Option::Some(tag) = ::parso_xml::tag_of::<#ty>(head.name, #tag) {
+            if let ::core::option::Option::Some(tag) = ::parso_xml::__private::tag_of::<#ty>(head.name, #tag) {
                 return match <#ty as ::parso_xml::ReadXml>::head(head) {
                     Ok(st) => Ok(__Pending::#v(st, tag)),
                     Err(e) => Err((e, tag, #index)),
@@ -504,8 +504,8 @@ mod tests {
         for part in [
             "a : head . optional (\"a\") ?",
             "b : head . require (\"b\") ?",
-            ":: parso_xml :: tag_of :: < B > (head . name , \"x:c\")",
-            ":: parso_xml :: tag_of :: < B > (head . name , \"d\")",
+            ":: parso_xml :: __private :: tag_of :: < B > (head . name , \"x:c\")",
+            ":: parso_xml :: __private :: tag_of :: < B > (head . name , \"d\")",
             "from_text (__text)",
             "__Pending :: Unknown => cur . skip_child (closed) ?",
         ] {

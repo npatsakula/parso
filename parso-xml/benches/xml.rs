@@ -161,7 +161,7 @@ fn count_events_quick(input: &str) -> usize {
 }
 
 fn bench_xml(c: &mut Criterion) {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let text = doc(6_000); // ~1.1 MB
     let xml = Xml::new();
     // Sanity: both readers see the document.
@@ -176,7 +176,7 @@ fn bench_xml(c: &mut Criterion) {
         .sample_size(30);
 
     group.bench_function("typed", |b| {
-        use parso_xml::{Cdata, EventSource, ReadXml, Typed};
+        use parso_xml::{Cdata, ReadXml, Typed};
         #[derive(ReadXml)]
         #[allow(dead_code)]
         struct BenchBook {
@@ -220,7 +220,7 @@ fn bench_xml(c: &mut Criterion) {
     // `structural` itself.
     group.bench_function("scan-tokens", |b| {
         b.iter(|| {
-            let mut s = parso_xml::ScanTokSource::new(black_box(&text));
+            let mut s = parso_xml::__private::ScanTokSource::new(black_box(&text));
             let mut n = 0usize;
             while !s.next_tok().is_end() {
                 n += 1;
@@ -230,17 +230,17 @@ fn bench_xml(c: &mut Criterion) {
     });
     group.bench_function("structural", |b| {
         b.iter(|| {
-            parso_xml::xmllex::structural(black_box(&text))
+            parso_xml::grammar::xmllex::structural(black_box(&text))
                 .unwrap()
                 .spans
                 .len()
         })
     });
-    let grammar_ref = parso_xml::grammar();
+    let grammar_ref = parso_xml::grammar::xml_grammar::grammar();
     let lr_ref =
-        parso_core::lr::Lr::try_compile(&grammar_ref, &parso_xml::xml_grammar::START).unwrap();
-    let convert_ref = |t: &parso_xml::XmlTok<'_>| -> &'static str {
-        use parso_xml::XmlTok as T;
+        parso_core::lr::Lr::try_compile(&grammar_ref, &parso_xml::grammar::xml_grammar::START).unwrap();
+    let convert_ref = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
+        use parso_xml::grammar::XmlTok as T;
         match t {
             T::Name(_) => "Name",
             T::EndName(_) => "EndName",
@@ -278,7 +278,7 @@ fn bench_xml(c: &mut Criterion) {
         b.iter(|| by_grammar.parse_ast(black_box(&text)).is_ok())
     });
     group.throughput(Throughput::Elements(1));
-    group.bench_function("construct", |b| b.iter(|| parso_xml::XmlGrammar::new().unwrap()));
+    group.bench_function("construct", |b| b.iter(|| parso_xml::grammar::XmlGrammar::new().unwrap()));
     group.finish();
 }
 

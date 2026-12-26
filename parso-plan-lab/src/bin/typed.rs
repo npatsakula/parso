@@ -316,11 +316,11 @@ fn xml_rows<T>(b: &Bench, name: &str, root: &str, text: &str)
 where
     T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
 {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let xml = parso_xml::Xml::new();
-    let tokens = parso_xml::xmllex::structural(text).unwrap().spans.len();
+    let tokens = parso_xml::grammar::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
+    b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xmllex::structural(black_box(text)).unwrap()); });
     b.row(name, "events", n, tokens, || {
         let mut ev = xml.events(black_box(text));
         let mut c = 0usize;
@@ -363,10 +363,10 @@ fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
             }
         }
     }
-    let tokens = parso_xml::xmllex::structural(text).unwrap().spans.len();
+    let tokens = parso_xml::grammar::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
     if !typed_above {
-        b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
+        b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::grammar::xmllex::structural(black_box(text)).unwrap()); });
         b.row(name, "events", n, tokens, || {
             let mut ev = xml.events(black_box(text));
             let mut c = 0usize;
@@ -384,7 +384,7 @@ fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
         }
     };
     let xml_deep = parso_xml::Xml::with_max_depth(4096);
-    let by_grammar_deep = parso_xml::XmlGrammar::with_max_depth(4096).unwrap();
+    let by_grammar_deep = parso_xml::grammar::XmlGrammar::with_max_depth(4096).unwrap();
     if !typed_above {
         b.row(name, "grammar", n, tokens, || { black_box(by_grammar_deep.validate(black_box(text)).unwrap()); });
     }

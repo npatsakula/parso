@@ -1,17 +1,37 @@
-//! parso-xml — XML on parso: a token set in modes that the lexer checks
-//! validated at construction (the `lexer!` DSL runs them at compile time), a
-//! streaming event walk over a materialized token batch (lex once,
-//! then walk memory — json's fused-walk lesson), a small DOM on
-//! top of the events, and element structure through the cfg layer (a
-//! `grammar!` whose mixed-content shape the grammar validator and the
-//! LR promoter both signed off on).
+//! XML on parso.
 //!
-//! The [`Xml`] handle is the API, and it is the nesting limit and no
-//! more: the lexer checks, the tables and the grammar's answers are all
-//! made when this crate compiles, so a handle costs nothing to make and
-//! the free functions ([`events`], [`dom`]) are the same thing with the
-//! default limit. The grammar itself as a parser, the reference the
-//! walks are held to, is [`XmlGrammar`].
+//! Derive [`ReadXml`] on your types and call [`read`]; a field is a child
+//! element of its name, and `#[attr]` marks one that is an attribute:
+//!
+//! ```
+//! use parso_xml::ReadXml;
+//!
+//! #[derive(ReadXml, Debug, PartialEq)]
+//! struct Book {
+//!     #[attr]
+//!     id: u64,
+//!     title: String,
+//!     pages: u64,
+//! }
+//!
+//! let doc = r#"<book id="7"><title>Dune</title><pages>412</pages></book>"#;
+//! let book: Book = parso_xml::read(doc, "book")?;
+//! assert_eq!(book, Book { id: 7, title: "Dune".into(), pages: 412 });
+//! # Ok::<(), parso_xml::Error>(())
+//! ```
+//!
+//! What else is here:
+//!
+//! * [`events`] walks a document as [`Event`]s, borrowing from the input.
+//! * [`dom`] builds a small tree ([`Document`], [`Element`], [`Node`]).
+//! * [`Xml`] is the same with a nesting limit of your choosing, and reads
+//!   from a byte source in windows ([`Xml::events_reader`]).
+//! * [`Typed`] is the cursor a [`ReadXml`] written by hand reads from.
+//! * [`grammar`] is XML's definition: the tokens, in modes, and the rules,
+//!   each a macro call. The walks are derived from it when this crate
+//!   compiles, so nothing is built at run time. The grammar itself as a
+//!   parser, the reference the walks are held to, is
+//!   [`grammar::XmlGrammar`].
 //!
 //! # The token set, in modes
 //!
@@ -34,7 +54,7 @@
 //!
 //! # Printing
 //!
-//! [`print_tokens`] replays the modes: one [`SEPARATOR`] between tokens in a mode with
+//! [`grammar::print_tokens`] replays the modes: one tab between tokens in a mode with
 //! whitespace and nothing in a raw one. So `< a  b = "c" >` prints normalized and text
 //! comes back exactly. Byte-exact reproduction of a whole document is out of scope.
 //!
@@ -62,261 +82,41 @@
 //! where, and the event walks ask it at every token (`syntax.rs`, through
 //! the `choose_*` functions `grammar!` emits), so they refuse what it
 //! refuses. What a CFG cannot say is in `checks.rs`, once, for the walks
-//! as they go and for [`XmlGrammar::validate`] over the parsed AST: matching
+//! as they go and for [`grammar::XmlGrammar::validate`] over the parsed AST: matching
 //! end-tag names, unique attributes, a processing instruction's target,
 //! references that name a character, a nesting limit.
 
 #![forbid(unsafe_code)]
 
-use parso_core::cfg::Grammar;
-use parso_core::lex::LexError;
 use parso_core::lex::Spanned;
-use parso_core::modes::{ModedLexError, ModedLexer};
-use parso_macros::grammar;
-use parso_macros::lexer;
 
-mod ast;
 mod checks;
 mod dom;
+mod error;
 mod events;
+pub mod grammar;
 mod source;
 mod stream;
 mod syntax;
 mod typed;
-pub use ast::{XmlGrammar, XmlTok};
+
 pub use dom::{Document, Element, Node, dom};
-pub use events::{Attr, Event, EventCursor, Events, OwnedEvents, events};
-pub use source::{BatchSource, ScanTokSource};
+pub use error::{Error, Result};
+pub use events::{Attr, Event, Events, events};
 pub use stream::{EventStep, ReaderEvents, StreamEvents};
-pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, tag_of};
+pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, read};
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
 pub use parso_macros::ReadXml;
 
-lexer! {
-    pub XmlLex {
-        ws         = [' ' '\t' '\n' '\r'];
-        Open       = '<' => push tag;
-        TopComment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-        TopPI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
-        DocOpen    = "<!DOCTYPE" => push doc;
+use grammar::{print_tokens, xmllex};
 
-        mode tag {
-            ws     = [' ' '\t' '\n' '\r'];
-            Name   = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
-            Eq     = '=';
-            AttrDq = '"' ( [^'"' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '"';
-            AttrSq = '\'' ( [^'\'' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '\'';
-            Enter  = '>' => goto content;
-            Empty  = "/>" => pop;
-        }
-
-        mode content {
-            Text    = [^'<' '&']+;
-            Entity  = '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';';
-            Comment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-            Cdata   = '<' '!' '[' "CDATA" '[' ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* ']' ']' '>';
-            PI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
-            Child   = '<' => push tag;
-            Closing = "</" => goto close;
-        }
-
-        mode close {
-            ws      = [' ' '\t' '\n' '\r'];
-            EndName = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
-            End     = '>' => pop;
-        }
-
-        mode doc {
-            DocText = [^'[' '>' '"' '\'']+;
-            DocDq   = '"' [^'"']* '"';
-            DocSq   = '\'' [^'\'']* '\'';
-            Subset  = '[' => push subset;
-            DocEnd  = '>' => pop;
-        }
-
-        mode subset {
-            SubText     = [^']' '"' '\'' '<' '>']+;
-            SubGt       = '>';
-            SubDq       = '"' [^'"']* '"';
-            SubSq       = '\'' [^'\'']* '\'';
-            SubComment  = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
-            SubPI       = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
-            SubEntity   = "<!ENTITY";
-            SubElement  = "<!ELEMENT";
-            SubAttlist  = "<!ATTLIST";
-            SubNotation = "<!NOTATION";
-            SubEnd      = ']' => pop;
-        }
-    }
-}
-
-/// Constructs the XML lexer — the DSL's own emission, built from
-/// the same parsed rules the six reversible-lexer construction
-/// checks validated at expansion (the checks re-run,
-/// deterministically Ok). The rule list has ONE source: the
-/// `lexer!` invocation — the hand `Re<char>` mirror this delegate
-/// replaced was this format's copy of the bridge's facts.
-pub fn lexer() -> &'static ModedLexer<char> {
-    // the macro's own OnceLock cache
-    xmllex::lexer()
-}
-
-// The element-structure grammar over the modes' tokens. The modes already know a name
-// from text and a top-level `<` from a child's, so the grammar gets them apart. The end
-// tag's name is a token like any other: a CFG can't compare it to the start tag's, so
-// the AST check does that afterwards.
-grammar! {
-    xml_grammar {
-        tokens xmllex;
-        start document;
-        label '<' = "<";
-        label '(' = "<";
-        label '\\' = "</";
-        label '?' = "/>";
-        label ')' = ">";
-        label 'D' = "<!DOCTYPE";
-        label Name = "a name";
-        label EndName = "a name";
-        label Text = "text";
-        label Entity = "an entity";
-        label AttrDq = "a double-quoted value";
-        label AttrSq = "a single-quoted value";
-        label Comment = "a comment";
-        label TopComment = "a comment";
-        label Cdata = "a CDATA section";
-        label PI = "a processing instruction";
-        label TopPI = "a processing instruction";
-        // The scanner↔parser bridge (C1): every exact terminal linked to the token that
-        // produces it, in a free vocabulary.
-        terminal '<' = Open;
-        terminal '(' = Child;
-        terminal '\\' = Closing;
-        terminal '?' = Empty;
-        terminal '>' = Enter;
-        terminal ')' = End;
-        terminal '=' = Eq;
-        terminal 'D' = DocOpen;
-        terminal '!' = DocEnd;
-        terminal '[' = Subset;
-        terminal ']' = SubEnd;
-        terminal 'g' = SubGt;
-        terminal 'e' = SubEntity;
-        terminal 'l' = SubElement;
-        terminal 't' = SubAttlist;
-        terminal 'n' = SubNotation;
-        choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup;
-        // The same rules as positions, for what a walk reads inside one event: a
-        // tag's name, its attributes and how it closes, and an end tag.
-        steps;
-        label '=' = "'=' after an attribute name";
-        label attrs = "'>' or an attribute";
-        label value = "a quoted value";
-
-        // One token decides every production: a DOCTYPE is an optional part of the
-        // prolog and not a second shape of the document, and a tag is its name and
-        // attributes before it is known to be empty or not.
-        rule document {
-            misc prolog element misc = "document",
-        }
-        rule prolog {
-                         = "none",
-            doctype misc = "doctyped",
-        }
-        rule misc {
-                     = "nil",
-            mitem misc = "cons",
-        }
-        rule mitem {
-            TopComment = "comment",
-            TopPI      = "pi",
-        }
-        rule doctype {
-            'D' docitems '!' = "doctype",
-        }
-        rule docitems {
-                     = "nil",
-            docitem docitems = "cons",
-        }
-        rule docitem {
-            DocText = "text",
-            DocDq   = "dq",
-            DocSq   = "sq",
-            '[' subitems ']' = "subset",
-        }
-        rule subitems {
-                     = "nil",
-            subitem subitems = "cons",
-        }
-        rule subitem {
-            SubText    = "text",
-            'g'        = "gt",
-            SubDq      = "dq",
-            SubSq      = "sq",
-            SubComment = "comment",
-            SubPI      = "pi",
-            'e'        = "entity",
-            'l'        = "element",
-            't'        = "attlist",
-            'n'        = "notation",
-        }
-        rule element {
-            '<' tag = "root",
-        }
-        rule child {
-            '(' tag = "child",
-        }
-        rule tag {
-            Name attrs close = "tag",
-        }
-        rule close {
-            '>' content '\\' EndName ')' = "pair",
-            '?'                           = "empty",
-        }
-        rule attrs {
-                     = "nil",
-            attr attrs = "cons",
-        }
-        rule attr {
-            Name '=' value = "attr",
-        }
-        rule value {
-            AttrDq = "dq",
-            AttrSq = "sq",
-        }
-        // Text and entities that touch are one run, which is one text event: a run
-        // is its first piece and `more`, and what comes `after` it is markup or the
-        // end tag, never another run. The pieces are written into the productions
-        // and not given a rule of their own, which would be a reduction for each.
-        rule content {
-                              = "nil",
-            Text more after   = "text",
-            Entity more after = "entity",
-            markup content    = "markup",
-        }
-        rule after {
-                           = "nil",
-            markup content = "markup",
-        }
-        rule more {
-                        = "nil",
-            Text more   = "text",
-            Entity more = "entity",
-        }
-        rule markup {
-            child   = "elem",
-            Comment = "comment",
-            Cdata   = "cdata",
-            PI      = "pi",
-        }
-    }
-}
-
-/// The element-structure grammar: a thin delegate over the
-/// compile-time-checked DSL module.
-pub fn grammar(
-) -> Grammar<char, &'static str, xml_grammar::Node, xml_grammar::Prod, xml_grammar::Node> {
-    xml_grammar::grammar()
+/// What `#[derive(ReadXml)]` expands to calls of, and what the tests hold
+/// to the scanner. Not an API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::source::{BatchSource, ScanTokSource};
+    pub use crate::typed::tag_of;
 }
 
 /// The XML reader: [`Xml::events`] walks a document as events,
@@ -390,125 +190,4 @@ impl Xml {
         print_tokens(input, &spans)
             .ok_or_else(|| Error::custom("a lexed document always prints"))
     }
-}
-
-// ---------------------------------------------------------------------
-// Printing
-
-/// The separator `print_tokens` inserts between tokens: the lexer's
-/// own separator, the smallest whitespace character.
-pub const SEPARATOR: char = '\t';
-
-/// Prints tokens through the modes: one separator between tokens in a mode with
-/// whitespace, nothing in the raw modes, so tag whitespace normalizes while text,
-/// attribute values, comments, CDATA and PIs come back exactly. `None` for a sequence
-/// that doesn't replay through the modes or wouldn't lex back.
-pub fn print_tokens(input: &str, spans: &[Spanned]) -> Option<String> {
-    let tokens: Vec<_> = spans
-        .iter()
-        .map(|s| (s.kind, input[s.start..s.start + s.len].chars().collect::<Vec<char>>()))
-        .collect();
-    lexer().print(&tokens).map(|chars| chars.into_iter().collect())
-}
-
-// ---------------------------------------------------------------------
-// Errors
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error {
-    kind: ErrorKind,
-}
-
-/// One of two shapes: free-form contract texts or an engine-backed
-/// syntax error carrying its byte offset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ErrorKind {
-    Message(String),
-    Syntax { offset: usize, what: String },
-}
-
-impl Error {
-    pub(crate) fn custom(msg: impl Into<String>) -> Error {
-        Error {
-            kind: ErrorKind::Message(msg.into()),
-        }
-    }
-
-    /// Whether this error already carries a byte offset (the typed
-    /// layer anchors its head-phase errors only when not).
-    pub(crate) fn is_syntax(&self) -> bool {
-        matches!(self.kind, ErrorKind::Syntax { .. })
-    }
-
-    /// A syntax error at `offset`, rendered in the house format.
-    fn syntax(offset: usize, what: impl std::fmt::Display) -> Error {
-        Error {
-            kind: ErrorKind::Syntax {
-                offset,
-                what: what.to_string(),
-            },
-        }
-    }
-
-    /// A lexing failure, carrying the engine's expected set and found
-    /// byte.
-    pub(crate) fn from_lex(e: LexError) -> Error {
-        Error {
-            kind: ErrorKind::Syntax {
-                offset: e.offset,
-                what: e.detail(),
-            },
-        }
-    }
-
-    /// A failure of the modal scan.
-    pub(crate) fn from_moded(e: ModedLexError) -> Error {
-        match e {
-            ModedLexError::Stuck(e) => Error::from_lex(e),
-            ModedLexError::PopAtBase { offset } => {
-                Error::syntax(offset, "closes nothing that is open")
-            }
-            ModedLexError::Unclosed { .. } => Error::custom(e.to_string()),
-        }
-    }
-
-    /// The byte offset this error points at, when it has one.
-    pub fn offset(&self) -> Option<usize> {
-        match &self.kind {
-            ErrorKind::Message(_) => None,
-            ErrorKind::Syntax { offset, .. } => Some(*offset),
-        }
-    }
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.kind {
-            ErrorKind::Message(msg) => f.write_str(msg),
-            ErrorKind::Syntax { offset, what } => {
-                write!(f, "syntax error at byte {offset}: {what}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn errors_render_in_the_house_format() {
-        assert_eq!(
-            Error::syntax(7, "expected '>'").to_string(),
-            "syntax error at byte 7: expected '>'"
-        );
-        assert_eq!(Error::custom("duplicate attribute `id`").to_string(), "duplicate attribute `id`");
-        assert_eq!(Error::syntax(7, "expected '>'").offset(), Some(7));
-        assert_eq!(Error::custom("boom").offset(), None);
-    }
-
 }

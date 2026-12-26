@@ -9,7 +9,8 @@
 //! bridge proved in [`XmlGrammar::new`], which is why that costs
 //! milliseconds and [`Xml::new`](crate::Xml::new) costs nothing.
 
-use crate::{Error, checks, xml_grammar, xmllex};
+use super::{xml_grammar, xmllex};
+use crate::{Error, checks};
 use parso_core::cfg::{Ast, Grammar, Tok};
 use parso_core::lex::Spanned;
 
@@ -61,7 +62,7 @@ impl XmlGrammar {
     /// Like [`XmlGrammar::new`], with an explicit nesting limit for
     /// [`XmlGrammar::validate`].
     pub fn with_max_depth(max_depth: u32) -> Result<XmlGrammar, Error> {
-        let grammar = crate::grammar();
+        let grammar = xml_grammar::grammar();
         grammar
             .validate(&xml_grammar::START)
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;

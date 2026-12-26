@@ -529,10 +529,10 @@ fn children_are_read_by_name() {
     assert_eq!(mark("<star>5</star>").unwrap(), Mark::Star(5));
     assert_eq!(mark("<empty/>").unwrap(), Mark::Empty);
     assert!(mark("<mark/>").unwrap_err().to_string().contains("expected <mark>, found <mark>"));
-    assert_eq!(parso_xml::tag_of::<Mark>("dogEar", "anything"), Some("dogEar"));
-    assert_eq!(parso_xml::tag_of::<Mark>("DogEar", "anything"), None);
-    assert_eq!(parso_xml::tag_of::<Entry>("book", "book"), Some("book"));
-    assert_eq!(parso_xml::tag_of::<Entry>("entry", "book"), None);
+    assert_eq!(parso_xml::__private::tag_of::<Mark>("dogEar", "anything"), Some("dogEar"));
+    assert_eq!(parso_xml::__private::tag_of::<Mark>("DogEar", "anything"), None);
+    assert_eq!(parso_xml::__private::tag_of::<Entry>("book", "book"), Some("book"));
+    assert_eq!(parso_xml::__private::tag_of::<Entry>("entry", "book"), None);
 }
 
 /// What a derived reader refuses, with where and under which path.
@@ -766,8 +766,8 @@ fn a_strict_reader_names_what_it_wasnt_asked_for() {
     let deep = strict.inner.as_ref().unwrap().inner.as_ref().unwrap();
     assert_eq!((deep.id, deep.title.as_str(), &deep.marks[..], deep.inner.is_none()), (3, "deep", &[Mark::Star(4)][..], true));
     // A boxed type reads under the names its own does.
-    assert_eq!(parso_xml::tag_of::<Box<Mark>>("dogEar", "anything"), Some("dogEar"));
-    assert_eq!(parso_xml::tag_of::<Box<Entry>>("book", "book"), Some("book"));
+    assert_eq!(parso_xml::__private::tag_of::<Box<Mark>>("dogEar", "anything"), Some("dogEar"));
+    assert_eq!(parso_xml::__private::tag_of::<Box<Entry>>("book", "book"), Some("book"));
 
     // What it refuses, each read by the lax twin.
     let cases: &[(&str, &str, &str)] = &[

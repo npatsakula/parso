@@ -811,3 +811,12 @@ impl<'p, S: EventSource> Typed<'p, S> {
         }
     }
 }
+
+/// Reads a document whose root element is `root` as a `T`: the typed
+/// reader over [`events`](crate::events), with the default nesting limit.
+/// For a byte source or another limit, put [`Typed`] over
+/// [`Xml::events_reader`](crate::Xml::events_reader) or
+/// [`Xml::events`](crate::Xml::events).
+pub fn read<T: ReadXml>(input: &str, root: &str) -> Result<T, Error> {
+    Typed::new(crate::events(input)).element(root)
+}

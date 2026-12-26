@@ -110,7 +110,7 @@ fn first_difference(a: &[String], b: &[String]) -> String {
 }
 
 fn main() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let dir = std::env::args().nth(1).expect("corpora directory");
     let xml = Xml::new();
     let mut failed = false;

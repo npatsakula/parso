@@ -16,7 +16,8 @@
 //! error, spans and verdicts identical to the emitted scanner —
 //! pinned by the token-tier differential in `tests/xml.rs`.
 
-use crate::{Error, Spanned};
+use crate::Error;
+use parso_core::lex::Spanned;
 use parso_core::lex::Step;
 use parso_core::modes::{ModeStack, ModedByteLexer, ModedLexError};
 use parso_core::source::{Tok, TokSource, TK_END};
@@ -35,7 +36,7 @@ impl<'a> ScanTokSource<'a> {
     pub fn new(input: &'a str) -> Self {
         ScanTokSource {
             input,
-            engine: crate::xmllex::stepper(),
+            engine: crate::grammar::xmllex::stepper(),
             modes: ModeStack::new(),
             pos: 0,
             sticky: None,
@@ -150,20 +151,6 @@ impl<'a> BatchSource<'a> {
         BatchSource { input, batch: Batch::Pending, i: 0 }
     }
 
-    /// A source over an already-lexed batch — for callers that lexed
-    /// the document once and want the walk (or several walks) over
-    /// the same spans.
-    pub fn from_spans(input: &'a str, spans: Vec<Spanned>) -> Self {
-        let batch = Batch::Ready {
-            kinds: spans.iter().map(|s| s.kind as u8).collect(),
-            spans: spans
-                .iter()
-                .map(|s| (s.start as u32, (s.start + s.len) as u32))
-                .collect(),
-        };
-        BatchSource { input, batch, i: 0 }
-    }
-
     /// Lexes the batch on first use; afterwards a no-op.
     fn materialize(&mut self) {
         if matches!(self.batch, Batch::Pending) {
@@ -248,5 +235,5 @@ impl<'a> TokSource<'a, Error> for BatchSource<'a> {
 /// input that ends inside modes keeps its tokens: the walk says which element was left
 /// open, where the scan could only count them.
 fn emitted_batch(input: &str) -> Result<(Vec<(u32, u32)>, Vec<u8>), ModedLexError> {
-    crate::xmllex::structural_open(input).map(|(s, _)| (s.spans, s.kinds))
+    crate::grammar::xmllex::structural_open(input).map(|(s, _)| (s.spans, s.kinds))
 }

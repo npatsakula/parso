@@ -8,9 +8,11 @@
 
 use parso_core::cfg::Ast;
 
-use crate::xml_grammar::{Node, Prod};
+use crate::grammar::xml_grammar::{Node, Prod};
 use crate::events::{attr_value, expand_entity};
-use crate::{Error, ErrorKind, XmlTok};
+use crate::error::ErrorKind;
+use crate::grammar::XmlTok;
+use crate::Error;
 
 /// A processing instruction's target and data, from what stands between
 /// `<?` and `?>`: `None` where there is no target.

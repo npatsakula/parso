@@ -33,8 +33,8 @@ pub fn surfaces(grammar: &str) -> Vec<Surface> {
         "xml" => vec![
             Surface {
                 name: "structural",
-                count: |t| parso_xml::xmllex::structural(t).ok().map(|s| s.spans.len()),
-                tokens: |t| parso_xml::xmllex::structural(t).ok().map(|s| (s.spans, s.kinds)),
+                count: |t| parso_xml::grammar::xmllex::structural(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_xml::grammar::xmllex::structural(t).ok().map(|s| (s.spans, s.kinds)),
             },
         ],
         other => panic!("no surfaces for grammar {other}"),

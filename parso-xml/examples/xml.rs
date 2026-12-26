@@ -21,7 +21,7 @@ const DOC: &str = "\
 ";
 
 fn main() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let xml = Xml::new();
     println!("== events ==");
     let mut events = xml.events(DOC);

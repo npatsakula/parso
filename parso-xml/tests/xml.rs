@@ -13,8 +13,8 @@ use parso_core::lex::LexError;
 use parso_core::lex::Lexer;
 use parso_core::modes::ModedLexError;
 use parso_core::re::Re;
-use parso_xml::print_tokens;
-use parso_xml::xmllex;
+use parso_xml::grammar::print_tokens;
+use parso_xml::grammar::xmllex;
 use parso_xml::Event;
 use parso_xml::Xml;
 
@@ -182,19 +182,19 @@ fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
 
 #[test]
 fn construction_checks_pass() {
-    let lexer = parso_xml::lexer();
-    let grammar = parso_xml::grammar();
-    assert_eq!(grammar.validate(&parso_xml::xml_grammar::START), Ok(()));
+    let lexer = parso_xml::grammar::xmllex::lexer();
+    let grammar = parso_xml::grammar::xml_grammar::grammar();
+    assert_eq!(grammar.validate(&parso_xml::grammar::xml_grammar::START), Ok(()));
     assert_eq!(
-        grammar.check_ambiguity(&parso_xml::xml_grammar::START, 5),
+        grammar.check_ambiguity(&parso_xml::grammar::xml_grammar::START, 5),
         Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
     // Mixed content as an eight-way item list is LR(1)-clean: the
     // grammar rides the promoted engine, not the span forest.
-    assert!(grammar.compile(&parso_xml::xml_grammar::START).unwrap().uses_lr());
+    assert!(grammar.compile(&parso_xml::grammar::xml_grammar::START).unwrap().uses_lr());
     // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
     assert_eq!(
-        grammar.noncanonically_unambiguous(&parso_xml::xml_grammar::START, 1),
+        grammar.noncanonically_unambiguous(&parso_xml::grammar::xml_grammar::START, 1),
         parso_core::nu::NuVerdict::Proven
     );
     let _ = lexer.compile_bytes().unwrap();
@@ -293,7 +293,7 @@ fn first_drafts_are_rejected_by_the_checks() {
     // What the drafts have in common is one token set for the whole document, where a
     // `>` or a quote has to mean one thing. The shipped lexer has modes, so text and tags
     // have different tokens, and each mode passes the checks.
-    assert!(parso_xml::lexer().compile_bytes().is_some());
+    assert!(parso_xml::grammar::xmllex::lexer().compile_bytes().is_some());
 }
 
 // ---------------------------------------------------------------------
@@ -313,7 +313,7 @@ fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLex
 }
 
 fn runtime(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, ModedLexError> {
-    let lexer = parso_xml::lexer();
+    let lexer = parso_xml::grammar::xmllex::lexer();
     let bytes = lexer.compile_bytes().unwrap();
     bytes.lex_str(input).map(|spans| {
         spans
@@ -345,7 +345,7 @@ fn emitted_scanner_agrees_with_runtime_tables() {
 /// compared on the ASCII corpus and kinds everywhere.
 #[test]
 fn char_and_byte_engines_agree_on_offsets() {
-    let lexer = parso_xml::lexer();
+    let lexer = parso_xml::grammar::xmllex::lexer();
     let bytes = lexer.compile_bytes().unwrap();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let char_spans = lexer.lex_spans(input.chars());
@@ -440,7 +440,7 @@ fn lex_traps_pin_exact_expectations() {
 /// these documents, through DOCS; this pins what the events say.
 #[test]
 fn text_is_exact_and_a_doctype_is_skipped() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let texts = |doc: &str| -> Vec<String> {
         let xml = xml();
         let mut ev = xml.events(doc);
@@ -802,7 +802,7 @@ fn nesting_limit_guards_untrusted_input() {
 /// keeps the two paths one language.
 #[test]
 fn event_walk_and_grammar_path_agree_on_every_verdict() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let xml = xml();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let walked = walk_all(&xml, input).is_ok();
@@ -824,7 +824,7 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
     // limit both read, one past it neither does.
     for (limit, depth) in [(128, 128), (128, 129), (3, 3), (3, 4), (1, 1), (1, 2)] {
         let xml = Xml::with_max_depth(limit);
-        let by_grammar = parso_xml::XmlGrammar::with_max_depth(limit).unwrap();
+        let by_grammar = parso_xml::grammar::XmlGrammar::with_max_depth(limit).unwrap();
         let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
         let walked = walk_all(&xml, &doc).is_ok();
         assert_eq!(walked, depth <= limit as usize, "limit {limit}, depth {depth}");
@@ -839,7 +839,7 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
 /// path's LR errors render the vocabulary through the labels.
 #[test]
 fn grammar_errors_name_what_was_expected() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let xml = xml();
     let err = by_grammar.validate("<a b>").unwrap_err().to_string();
     // The `=` has a label now, the words the walks' steps say, so the
@@ -1137,7 +1137,7 @@ fn external_fixtures_walk_every_tier() {
 /// vocabulary included (`\\`'s token is `Closing`, spelled `</`).
 #[test]
 fn the_bridge_proves_at_construction() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     assert_eq!(by_grammar.bridge().exact_spelling('\\'), Some("</"));
     assert_eq!(by_grammar.bridge().exact_spelling('?'), Some("/>"));
     assert_eq!(by_grammar.bridge().exact_spelling('W'), None);
@@ -1152,7 +1152,7 @@ fn the_bridge_proves_at_construction() {
 #[test]
 fn token_sources_agree_with_the_scanner() {
     use parso_core::source::TokSource;
-    use parso_xml::{BatchSource, ScanTokSource};
+    use parso_xml::__private::{BatchSource, ScanTokSource};
 
     fn stream<'i, S: TokSource<'i, parso_xml::Error>>(
         mut s: S,
@@ -1198,12 +1198,12 @@ fn token_sources_agree_with_the_scanner() {
 /// on trees and on the errors it renders.
 #[test]
 fn parse_ast_matches_the_reference_tier() {
-    let by_grammar = parso_xml::XmlGrammar::new().unwrap();
+    let by_grammar = parso_xml::grammar::XmlGrammar::new().unwrap();
     let xml = parso_xml::Xml::new();
-    let grammar = parso_xml::grammar();
-    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_xml::xml_grammar::START).unwrap();
-    let convert = |t: &parso_xml::XmlTok<'_>| -> &'static str {
-        use parso_xml::XmlTok as T;
+    let grammar = parso_xml::grammar::xml_grammar::grammar();
+    let lr = parso_core::lr::Lr::try_compile(&grammar, &parso_xml::grammar::xml_grammar::START).unwrap();
+    let convert = |t: &parso_xml::grammar::XmlTok<'_>| -> &'static str {
+        use parso_xml::grammar::XmlTok as T;
         match t {
             T::Name(_) => "Name",
             T::EndName(_) => "EndName",
@@ -1260,8 +1260,8 @@ fn parse_ast_matches_the_reference_tier() {
 /// --test xml`; it moves only with a recorded reason.
 #[test]
 fn golden_parse_plan() {
-    let grammar = parso_xml::grammar();
-    let dump = grammar.parse_plan(&parso_xml::xml_grammar::START).dump();
+    let grammar = parso_xml::grammar::xml_grammar::grammar();
+    let dump = grammar.parse_plan(&parso_xml::grammar::xml_grammar::START).dump();
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::write("tests/plan_golden_parse.txt", &dump).unwrap();
         return;

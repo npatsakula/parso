@@ -3,7 +3,7 @@
 //! Both event walks, the one over a batch and the one over windows, read
 //! a token and have to know what it begins. Neither decides: every answer
 //! here is a `choose_*` that `grammar!` emitted from the parse plan of
-//! [`xml_grammar`](crate::xml_grammar), so a token the grammar doesn't
+//! [`xml_grammar`](crate::grammar::xml_grammar), so a token the grammar doesn't
 //! allow somewhere is refused there by both walks, and a production added
 //! to the grammar is a compile error here until it has an arm.
 //!
@@ -20,11 +20,11 @@
 //! attributes that don't repeat, references in range, the nesting limit
 //! ([`crate::checks`]).
 
-use crate::xml_grammar::{self as g, Prod};
-use crate::xmllex;
+use crate::grammar::xml_grammar::{self as g, Prod};
+use crate::grammar::xmllex;
 use parso_core::source::{Kinds, Tok, Toks, TK_END};
 
-pub(crate) use crate::xml_grammar::steps as st;
+pub(crate) use crate::grammar::xml_grammar::steps as st;
 
 /// Inside an open element, before its content: what a start tag that
 /// isn't empty leaves and what the element's end tag has to be given to
@@ -229,7 +229,7 @@ pub(crate) fn refused(place: Place, kind: u8, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::xmllex::*;
+    use crate::grammar::xmllex::*;
 
     /// Every kind at every place, written out: the table both walks run on.
     #[test]

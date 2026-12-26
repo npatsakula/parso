@@ -1,8 +1,6 @@
-//! The event walk: a pull API of XML events over any
-//! [`TokSource`](parso_core::source::TokSource) — the generic
-//! [`EventCursor`] with its lookahead buffer and raw fast path, the
-//! resident [`Events`]/[`OwnedEvents`] entry points, and the
-//! entity/attribute decoders only the walk calls.
+//! The event walk: a pull API of XML events over the document's tokens,
+//! [`Events`] with its lookahead buffer and raw fast path, and the
+//! entity and attribute decoders only the walk calls.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -10,7 +8,7 @@ use std::collections::VecDeque;
 use parso_core::lex::Spanned;
 use parso_core::source::TokSource;
 
-use crate::source::{BatchSource, ScanTokSource};
+use crate::source::BatchSource;
 use crate::syntax::{self, st, Next, Place};
 use crate::{DEFAULT_MAX_DEPTH, Error, Result, checks};
 
@@ -35,26 +33,10 @@ macro_rules! accept {
     }};
 }
 
-/// The streaming event walk over one document, no handle needed — the
-/// batch producer is the compile-time emitted scanner, so the free
-/// entry point costs one scan and nothing else. Lexing failures
-/// surface on the first pull, byte-exact.
-pub fn events(input: &str) -> OwnedEvents<'_> {
-    OwnedEvents { cursor: EventCursor::new(input, DEFAULT_MAX_DEPTH) }
-}
-
-/// An events cursor owning its batch — the free [`events`] entry
-/// point. Same pull API as [`Events`].
-pub struct OwnedEvents<'a> {
-    cursor: EventCursor<'a, BatchSource<'a>>,
-}
-
-impl<'a> OwnedEvents<'a> {
-    /// Pulls the next event; `None` at the end of a well-formed
-    /// document.
-    pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
-        self.cursor.next_event()
-    }
+/// The event walk over one document with the default nesting limit:
+/// [`Xml::events`](crate::Xml::events) without a handle.
+pub fn events(input: &str) -> Events<'_> {
+    Events::new(input, DEFAULT_MAX_DEPTH)
 }
 
 /// One streaming event. Text is the run's exact bytes, and borrows when it has no
@@ -99,43 +81,8 @@ pub struct Attr<'a> {
 /// walk thrashes locality, batch beats interleaved. Construct via
 /// [`Xml::events`].
 pub struct Events<'a> {
-    cursor: EventCursor<'a, BatchSource<'a>>,
-}
-
-impl<'a> Events<'a> {
-    /// The handle's constructor (the resident batch source, the
-    /// handle's depth limit).
-    pub(crate) fn new(input: &'a str, max_depth: u32) -> Self {
-        Events {
-            cursor: EventCursor::new(input, max_depth),
-        }
-    }
-
-    /// Pulls the next event, or `None` at the end of a well-formed
-    /// document.
-    pub fn next_event(&mut self) -> Result<Option<Event<'a>>, Error> {
-        self.cursor.next_event()
-    }
-
-    /// Moves past a text run that's only literal whitespace.
-    pub fn skip_blank(&mut self) -> Result<(), Error> {
-        self.cursor.skip_blank()
-    }
-
-    /// The next token's byte offset (input end at the tail) — the
-    /// `EventSource` error position.
-    pub fn byte_offset(&self) -> usize {
-        self.cursor.byte_offset()
-    }
-}
-
-/// The walker's cursor state: the token SOURCE (the tier — batch or
-/// pull), a lookahead buffer over it, the open-element stack, the
-/// document phase. Everything an [`Events`] or an [`OwnedEvents`]
-/// needs to drive one document; any [`TokSource`] can feed it.
-pub struct EventCursor<'a, S: TokSource<'a, Error>> {
     input: &'a str,
-    src: S,
+    src: BatchSource<'a>,
     /// Tokens pulled but not yet consumed — `text_run`'s probes read
     /// ahead without committing; a peeked span waits here for the
     /// consuming pull. (Empty in the raw regime — see `raw_i`.)
@@ -156,39 +103,11 @@ pub struct EventCursor<'a, S: TokSource<'a, Error>> {
     max_depth: u32,
 }
 
-impl<'a> EventCursor<'a, BatchSource<'a>> {
-    /// A cursor that lexes its own batch on the first pull.
-    pub fn new(input: &'a str, max_depth: u32) -> EventCursor<'a, BatchSource<'a>> {
-        EventCursor::over(input, BatchSource::new(input), max_depth)
-    }
-
-    /// A cursor over an already-lexed batch — for callers that lexed
-    /// the document once and want the walk (or several walks) over the
-    /// same spans.
-    pub fn from_spans(
-        input: &'a str,
-        spans: Vec<Spanned>,
-        max_depth: u32,
-    ) -> EventCursor<'a, BatchSource<'a>> {
-        EventCursor::over(input, BatchSource::from_spans(input, spans), max_depth)
-    }
-}
-
-impl<'a> EventCursor<'a, ScanTokSource<'a>> {
-    /// A cursor over the byte engine — one step per token, no batch:
-    /// the early-exit tier (a batch
-    /// lexes the whole document even when the consumer stops at the
-    /// first match; pulls stop when the walk stops).
-    pub fn new_scan(input: &'a str, max_depth: u32) -> EventCursor<'a, ScanTokSource<'a>> {
-        EventCursor::over(input, ScanTokSource::new(input), max_depth)
-    }
-}
-
-impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
-    fn over(input: &'a str, src: S, max_depth: u32) -> Self {
-        EventCursor {
+impl<'a> Events<'a> {
+    pub(crate) fn new(input: &'a str, max_depth: u32) -> Self {
+        Events {
             input,
-            src,
+            src: BatchSource::new(input),
             pending: VecDeque::new(),
             in_raw: false,
             raw_i: 0,

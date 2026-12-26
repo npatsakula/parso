@@ -1,0 +1,234 @@
+//! XML as parso sees it: the tokens in `lexer!`, in modes, the rules in
+//! `grammar!`, and the grammar run as a parser ([`XmlGrammar`]).
+//!
+//! Nothing here is needed to read XML. The event walks, the DOM and the
+//! typed reader are built on what the two macros emit when this crate
+//! compiles. The module is public as the worked example of a format with
+//! modes, and for the tests and benches that hold the walks to the grammar.
+
+use parso_core::lex::Spanned;
+use parso_macros::{grammar, lexer};
+
+mod ast;
+pub use ast::{XmlGrammar, XmlTok};
+
+lexer! {
+    pub XmlLex {
+        ws         = [' ' '\t' '\n' '\r'];
+        Open       = '<' => push tag;
+        TopComment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
+        TopPI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+        DocOpen    = "<!DOCTYPE" => push doc;
+
+        mode tag {
+            ws     = [' ' '\t' '\n' '\r'];
+            Name   = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
+            Eq     = '=';
+            AttrDq = '"' ( [^'"' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '"';
+            AttrSq = '\'' ( [^'\'' '<' '>' '&'] | '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';' )* '\'';
+            Enter  = '>' => goto content;
+            Empty  = "/>" => pop;
+        }
+
+        mode content {
+            Text    = [^'<' '&']+;
+            Entity  = '&' ( '#' ['0'..='9']+ | '#' 'x' ['0'..='9' 'a'..='f' 'A'..='F']+ | "lt" | "gt" | "amp" | "quot" | "apos" ) ';';
+            Comment = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
+            Cdata   = '<' '!' '[' "CDATA" '[' ( [^']'] | ']' [^']'] | ']' ']' ']'* [^'>' ']'] )* ']'? ']'* ']' ']' '>';
+            PI      = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+            Child   = '<' => push tag;
+            Closing = "</" => goto close;
+        }
+
+        mode close {
+            ws      = [' ' '\t' '\n' '\r'];
+            EndName = [^'<' '>' '/' '&' '=' '"' '\'' ' ' '\t' '\n' '\r' '!' '?']+;
+            End     = '>' => pop;
+        }
+
+        mode doc {
+            DocText = [^'[' '>' '"' '\'']+;
+            DocDq   = '"' [^'"']* '"';
+            DocSq   = '\'' [^'\'']* '\'';
+            Subset  = '[' => push subset;
+            DocEnd  = '>' => pop;
+        }
+
+        mode subset {
+            SubText     = [^']' '"' '\'' '<' '>']+;
+            SubGt       = '>';
+            SubDq       = '"' [^'"']* '"';
+            SubSq       = '\'' [^'\'']* '\'';
+            SubComment  = '<' '!' '-' '-' ( [^'-'] | '-' [^'-'] )* '-'? '-' '-' '>';
+            SubPI       = '<' '?' ( [^'?'] | '?' '?'* [^'?' '>'] )* '?'* '?' '>';
+            SubEntity   = "<!ENTITY";
+            SubElement  = "<!ELEMENT";
+            SubAttlist  = "<!ATTLIST";
+            SubNotation = "<!NOTATION";
+            SubEnd      = ']' => pop;
+        }
+    }
+}
+
+// The element-structure grammar over the modes' tokens. The modes already know a name
+// from text and a top-level `<` from a child's, so the grammar gets them apart. The end
+// tag's name is a token like any other: a CFG can't compare it to the start tag's, so
+// the AST check does that afterwards.
+grammar! {
+    xml_grammar {
+        tokens xmllex;
+        start document;
+        label '<' = "<";
+        label '(' = "<";
+        label '\\' = "</";
+        label '?' = "/>";
+        label ')' = ">";
+        label 'D' = "<!DOCTYPE";
+        label Name = "a name";
+        label EndName = "a name";
+        label Text = "text";
+        label Entity = "an entity";
+        label AttrDq = "a double-quoted value";
+        label AttrSq = "a single-quoted value";
+        label Comment = "a comment";
+        label TopComment = "a comment";
+        label Cdata = "a CDATA section";
+        label PI = "a processing instruction";
+        label TopPI = "a processing instruction";
+        // The scanner↔parser bridge (C1): every exact terminal linked to the token that
+        // produces it, in a free vocabulary.
+        terminal '<' = Open;
+        terminal '(' = Child;
+        terminal '\\' = Closing;
+        terminal '?' = Empty;
+        terminal '>' = Enter;
+        terminal ')' = End;
+        terminal '=' = Eq;
+        terminal 'D' = DocOpen;
+        terminal '!' = DocEnd;
+        terminal '[' = Subset;
+        terminal ']' = SubEnd;
+        terminal 'g' = SubGt;
+        terminal 'e' = SubEntity;
+        terminal 'l' = SubElement;
+        terminal 't' = SubAttlist;
+        terminal 'n' = SubNotation;
+        choose misc, mitem, prolog, element, attrs, close, value, content, after, more, markup;
+        // The same rules as positions, for what a walk reads inside one event: a
+        // tag's name, its attributes and how it closes, and an end tag.
+        steps;
+        label '=' = "'=' after an attribute name";
+        label attrs = "'>' or an attribute";
+        label value = "a quoted value";
+
+        // One token decides every production: a DOCTYPE is an optional part of the
+        // prolog and not a second shape of the document, and a tag is its name and
+        // attributes before it is known to be empty or not.
+        rule document {
+            misc prolog element misc = "document",
+        }
+        rule prolog {
+                         = "none",
+            doctype misc = "doctyped",
+        }
+        rule misc {
+                     = "nil",
+            mitem misc = "cons",
+        }
+        rule mitem {
+            TopComment = "comment",
+            TopPI      = "pi",
+        }
+        rule doctype {
+            'D' docitems '!' = "doctype",
+        }
+        rule docitems {
+                     = "nil",
+            docitem docitems = "cons",
+        }
+        rule docitem {
+            DocText = "text",
+            DocDq   = "dq",
+            DocSq   = "sq",
+            '[' subitems ']' = "subset",
+        }
+        rule subitems {
+                     = "nil",
+            subitem subitems = "cons",
+        }
+        rule subitem {
+            SubText    = "text",
+            'g'        = "gt",
+            SubDq      = "dq",
+            SubSq      = "sq",
+            SubComment = "comment",
+            SubPI      = "pi",
+            'e'        = "entity",
+            'l'        = "element",
+            't'        = "attlist",
+            'n'        = "notation",
+        }
+        rule element {
+            '<' tag = "root",
+        }
+        rule child {
+            '(' tag = "child",
+        }
+        rule tag {
+            Name attrs close = "tag",
+        }
+        rule close {
+            '>' content '\\' EndName ')' = "pair",
+            '?'                           = "empty",
+        }
+        rule attrs {
+                     = "nil",
+            attr attrs = "cons",
+        }
+        rule attr {
+            Name '=' value = "attr",
+        }
+        rule value {
+            AttrDq = "dq",
+            AttrSq = "sq",
+        }
+        // Text and entities that touch are one run, which is one text event: a run
+        // is its first piece and `more`, and what comes `after` it is markup or the
+        // end tag, never another run. The pieces are written into the productions
+        // and not given a rule of their own, which would be a reduction for each.
+        rule content {
+                              = "nil",
+            Text more after   = "text",
+            Entity more after = "entity",
+            markup content    = "markup",
+        }
+        rule after {
+                           = "nil",
+            markup content = "markup",
+        }
+        rule more {
+                        = "nil",
+            Text more   = "text",
+            Entity more = "entity",
+        }
+        rule markup {
+            child   = "elem",
+            Comment = "comment",
+            Cdata   = "cdata",
+            PI      = "pi",
+        }
+    }
+}
+
+/// Prints tokens through the modes: one tab between tokens in a mode with
+/// whitespace, nothing in the raw modes, so tag whitespace normalizes while text,
+/// attribute values, comments, CDATA and PIs come back exactly. `None` for a sequence
+/// that doesn't replay through the modes or wouldn't lex back.
+pub fn print_tokens(input: &str, spans: &[Spanned]) -> Option<String> {
+    let tokens: Vec<_> = spans
+        .iter()
+        .map(|s| (s.kind, input[s.start..s.start + s.len].chars().collect::<Vec<char>>()))
+        .collect();
+    xmllex::lexer().print(&tokens).map(|chars| chars.into_iter().collect())
+}
+

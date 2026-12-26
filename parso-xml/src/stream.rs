@@ -103,7 +103,7 @@ impl Xml {
     /// the degenerate one-window case.
     pub fn events_stream(&self) -> StreamEvents {
         StreamEvents {
-            engine: crate::xmllex::stepper(),
+            engine: crate::grammar::xmllex::stepper(),
             pos: 0,
             modes: ModeStack::new(),
             event_modes: ModeStack::new(),
