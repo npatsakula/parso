@@ -490,41 +490,9 @@ impl<T: Probe> Lexer<T> {
         &self.regexes
     }
 
-    /// One lexing step: skips whitespace (committing it), then finds the
-    /// longest token match without committing it.
+    /// One lexing step over this lexer's whitespace and tokens.
     fn advance<I: Iterator<Item = T>>(&self, scanner: &mut Scanner<T, I>) -> Advance {
-        // Skip whitespace: repeatedly take the longest ws match.
-        loop {
-            if scanner.at_end() {
-                break;
-            }
-            let matched = scan_longest_re(&self.ws, scanner);
-            match matched {
-                Some(n) if n > 0 => {
-                    scanner.commit(n);
-                }
-                _ => break,
-            }
-        }
-        if scanner.at_end() {
-            return Advance::End;
-        }
-        // Maximal munch over tokens; the unique longest is guaranteed
-        // by construction (check 2).
-        let mut best: Option<(usize, usize)> = None;
-        for (i, re) in self.regexes.iter().enumerate() {
-            if let Some(n) = scan_longest_re(re, scanner)
-                && best.is_none_or(|(_, bn)| n > bn)
-            {
-                best = Some((i, n));
-            }
-        }
-        match best {
-            Some((kind, len)) => Advance::Token { kind, len },
-            None => Advance::Stuck {
-                offset: scanner.offset,
-            },
-        }
+        advance(&self.ws, &self.regexes, scanner)
     }
 
     /// Lexes a stream of symbols, yielding tokens as they are recognized.
@@ -599,6 +567,48 @@ impl<T: Probe> Lexer<T> {
     }
 }
 
+/// One lexing step: skips whitespace (committing it), then finds the
+/// longest token match without committing it. A free function so a
+/// moded lexer can drive it over a different token set per step.
+pub(crate) fn advance<T: Probe, I: Iterator<Item = T>>(
+    ws: &Re<T>,
+    regexes: &[Re<T>],
+    scanner: &mut Scanner<T, I>,
+) -> Advance {
+    // Skip whitespace: repeatedly take the longest ws match.
+    loop {
+        if scanner.at_end() {
+            break;
+        }
+        let matched = scan_longest_re(ws, scanner);
+        match matched {
+            Some(n) if n > 0 => {
+                scanner.commit(n);
+            }
+            _ => break,
+        }
+    }
+    if scanner.at_end() {
+        return Advance::End;
+    }
+    // Maximal munch over tokens; the unique longest is guaranteed
+    // by construction (check 2).
+    let mut best: Option<(usize, usize)> = None;
+    for (i, re) in regexes.iter().enumerate() {
+        if let Some(n) = scan_longest_re(re, scanner)
+            && best.is_none_or(|(_, bn)| n > bn)
+        {
+            best = Some((i, n));
+        }
+    }
+    match best {
+        Some((kind, len)) => Advance::Token { kind, len },
+        None => Advance::Stuck {
+            offset: scanner.offset,
+        },
+    }
+}
+
 impl Lexer<char> {
     /// Compiles a byte-level fast lexer over UTF-8 input
     /// ([`ByteLexer::lex_str`]), for *any* token set — non-ASCII
@@ -623,13 +633,13 @@ impl Lexer<u8> {
 }
 
 /// Is the language of `r` empty?
-fn lang_empty<T: Probe>(r: &Re<T>) -> bool {
+pub(crate) fn lang_empty<T: Probe>(r: &Re<T>) -> bool {
     let fresh = T::fresh_not_in(&r.leaves());
     r.denotes_empty_language_over(fresh.as_ref())
 }
 
 /// Are `a` and `b` disjoint languages?
-fn disjoint<T: Probe>(a: &Re<T>, b: &Re<T>) -> bool {
+pub(crate) fn disjoint<T: Probe>(a: &Re<T>, b: &Re<T>) -> bool {
     let mut used = a.leaves();
     used.extend(b.leaves());
     let fresh = T::fresh_not_in(&used);
@@ -637,7 +647,7 @@ fn disjoint<T: Probe>(a: &Re<T>, b: &Re<T>) -> bool {
 }
 
 /// Outcome of one [`Lexer::advance`] step.
-enum Advance {
+pub(crate) enum Advance {
     End,
     Token { kind: usize, len: usize },
     Stuck { offset: usize },
@@ -645,14 +655,14 @@ enum Advance {
 
 /// Pull-based symbol source with an unbounded pushback buffer.
 /// `offset` counts *committed* symbols only.
-struct Scanner<T, I: Iterator<Item = T>> {
+pub(crate) struct Scanner<T, I: Iterator<Item = T>> {
     src: I,
     buf: VecDeque<T>,
-    offset: usize,
+    pub(crate) offset: usize,
 }
 
 impl<T, I: Iterator<Item = T>> Scanner<T, I> {
-    fn new(src: I) -> Self {
+    pub(crate) fn new(src: I) -> Self {
         Scanner {
             src,
             buf: VecDeque::new(),
@@ -692,7 +702,7 @@ impl<T, I: Iterator<Item = T>> Scanner<T, I> {
     }
 
     /// Permanently consumes `n` buffered symbols.
-    fn commit(&mut self, n: usize) -> Vec<T> {
+    pub(crate) fn commit(&mut self, n: usize) -> Vec<T> {
         self.offset += n;
         (0..n)
             .map(|_| self.buf.pop_front().expect("commit within lookahead"))
@@ -701,7 +711,7 @@ impl<T, I: Iterator<Item = T>> Scanner<T, I> {
 
     /// Permanently consumes `n` buffered symbols without collecting
     /// them (the zero-copy path).
-    fn skip(&mut self, n: usize) {
+    pub(crate) fn skip(&mut self, n: usize) {
         self.offset += n;
         for _ in 0..n {
             self.buf.pop_front().expect("skip within lookahead");

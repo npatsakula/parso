@@ -21,6 +21,26 @@ parso::grammar! {
     }
 }
 
+parso::lexer! {
+    pub Nested {
+        ws = [' '];
+        Word = ['a'..='z']+;
+        Open = "(" => push inner;
+
+        mode inner {
+            Text = ['a'..='z' ' ']+;
+            Close = ")" => pop;
+        }
+    }
+}
+
+#[test]
+fn moded_output_resolves_through_the_facade_too() {
+    let spans = nested::stepper().lex_str("a (b c) d").expect("lexes");
+    assert_eq!(spans.len(), 5);
+    assert_eq!(nested::lexer().lex("a (b c) d".chars()).expect("lexes").len(), 5);
+}
+
 #[test]
 fn the_facade_alone_lexes_and_parses() {
     let tokens = vocab::lexer().lex("a + b".chars()).expect("lexes");

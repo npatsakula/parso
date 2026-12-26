@@ -948,6 +948,28 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
     })
 }
 
+/// A byte lexer that skips nothing: `ws` is the empty language, so the
+/// whitespace step of [`ByteLexer::next_span`] and
+/// [`ByteLexer::scan_step`] matches nothing and tokens abut. A raw
+/// lexer mode (`crate::modes`).
+pub(crate) fn compile_without_ws(tokens: &[Re<char>]) -> Option<ByteLexer> {
+    let ws_char = Re::<char>::Empty.compile_dfa().ok()?;
+    let ws = compile_byte_dfa(&ws_char, &std::collections::BTreeSet::new());
+    let mut compiled = Vec::with_capacity(tokens.len());
+    for r in tokens {
+        let leaves = r.leaves();
+        let d = r.compile_dfa().ok()?;
+        compiled.push(compile_byte_dfa(&d, &leaves));
+    }
+    let merged = compile_merged(&compiled);
+    Some(ByteLexer {
+        ws_bytes: None,
+        ws,
+        tokens: compiled,
+        merged,
+    })
+}
+
 /// A `Lexer`-shaped bundle without re-running the checks (the
 /// `lexer!` macro already ran them at expansion time) — the facts'
 /// construction path.

@@ -27,6 +27,7 @@ pub mod source;
 pub mod lr;
 pub mod nu;
 pub mod lex;
+pub mod modes;
 #[doc(hidden)]
 pub mod shape_dbg {
     pub use crate::shape::{delimited, literal, run};

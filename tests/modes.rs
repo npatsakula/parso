@@ -1,0 +1,601 @@
+//! The moded lexer: the DSL, the reversibility laws, the byte engine
+//! against the reference, and the three shapes a stack of states exists
+//! for.
+
+#![cfg(feature = "macros")]
+
+use parso::cfg::Tok;
+use parso::compat::{Bridge, Term};
+use parso::lex::{LexCtorError, Lexed, Lexer, Spanned, Step};
+use parso::modes::{
+    Mode, ModeStack, ModeToken, ModedByteLexer, ModedCtorError, ModedLexError, ModedLexer,
+    Transition,
+};
+use parso::re::Re;
+use proptest::prelude::*;
+
+parso::lexer! {
+    Comments {
+        ws = [' ' '\n'];
+        Word = ['a'..='z']+;
+        Open = "/*" => push comment;
+
+        mode comment {
+            Inner = "/*" => push comment;
+            Close = "*/" => pop;
+            Star = "*";
+            Slash = "/";
+            Body = [^'*' '/']+;
+        }
+    }
+}
+
+parso::lexer! {
+    Tpl {
+        ws = [' ' '\n'];
+        Ident = ['a'..='z']+;
+        LBrace = "{" => push main;
+        RBrace = "}" => pop;
+        Tick = "`" => push text;
+
+        mode text {
+            End = "`" => pop;
+            Interp = "${" => push main;
+            Dollar = "$";
+            Chars = [^'`' '$']+;
+        }
+    }
+}
+
+parso::lexer! {
+    Sh {
+        ws = [' '];
+        Word = ['a'..='z']+;
+        Quote = "\"" => push dq;
+        LParen = "(" => push main;
+        RParen = ")" => pop;
+
+        mode dq {
+            DqEnd = "\"" => pop;
+            Sub = "$(" => push main;
+            Dollar = "$";
+            Chars = [^'"' '$']+;
+        }
+    }
+}
+
+parso::grammar! {
+    tpl_grammar {
+        tokens tpl;
+        start value;
+        terminal '{' = LBrace;
+        terminal '}' = RBrace;
+        terminal '`' = Tick;
+        terminal 'E' = End;
+        terminal 'I' = Interp;
+
+        rule value {
+            Ident           = "id",
+            '{' value '}'   = "block",
+            '`' chunks 'E'  = "template",
+        }
+        rule chunks {
+            chunk chunks = "more",
+                         = "done",
+        }
+        rule chunk {
+            Chars           = "chars",
+            Dollar          = "dollar",
+            'I' value '}'   = "interp",
+        }
+    }
+}
+
+fn kinds(spans: &[Spanned]) -> Vec<usize> {
+    spans.iter().map(|s| s.kind).collect()
+}
+
+fn texts(tokens: &[Lexed<char>]) -> Vec<String> {
+    tokens.iter().map(|(_, t)| t.iter().collect()).collect()
+}
+
+// ---- the shapes ----
+
+#[test]
+fn comments_nest() {
+    let tokens = comments::lexer().lex("a /* b /* c */ d */ e".chars()).unwrap();
+    assert_eq!(
+        texts(&tokens),
+        ["a", "/*", " b ", "/*", " c ", "*/", " d ", "*/", "e"]
+    );
+    assert_eq!(comments::kind_of(tokens[3].0), comments::Comments::Inner);
+    assert_eq!(comments::kind_of(tokens[8].0), comments::Comments::Word);
+}
+
+#[test]
+fn a_lone_star_and_slash_stay_inside_the_comment() {
+    let tokens = comments::lexer().lex("/* a*b/c */".chars()).unwrap();
+    assert_eq!(texts(&tokens), ["/*", " a", "*", "b", "/", "c ", "*/"]);
+}
+
+#[test]
+fn templates_interpolate_with_nested_braces_and_templates() {
+    let src = "`a ${ { x } } b${`in ${y}`}$c`";
+    let tokens = tpl::lexer().lex(src.chars()).unwrap();
+    assert_eq!(
+        texts(&tokens),
+        [
+            "`", "a ", "${", "{", "x", "}", "}", " b", "${", "`", "in ", "${", "y", "}", "`",
+            "}", "$", "c", "`"
+        ]
+    );
+}
+
+#[test]
+fn shell_substitutions_nest_quotes() {
+    let src = r#""a $(echo "b c" (d)) e""#;
+    let tokens = sh::lexer().lex(src.chars()).unwrap();
+    assert_eq!(
+        texts(&tokens),
+        ["\"", "a ", "$(", "echo", "\"", "b c", "\"", "(", "d", ")", ")", " e", "\""]
+    );
+}
+
+#[test]
+fn raw_modes_keep_their_whitespace_and_print_it_back() {
+    let src = "`  a  b  `";
+    let tokens = tpl::lexer().lex(src.chars()).unwrap();
+    assert_eq!(texts(&tokens), ["`", "  a  b  ", "`"]);
+    let printed: String = tpl::lexer().print(&tokens).unwrap().into_iter().collect();
+    assert_eq!(printed, src);
+}
+
+#[test]
+fn printing_normalizes_only_outside_raw_modes() {
+    let src = "x   /*  y  */   z";
+    let tokens = comments::lexer().lex(src.chars()).unwrap();
+    let printed: String = comments::lexer().print(&tokens).unwrap().into_iter().collect();
+    // The separator is the smallest whitespace character, here the newline.
+    assert_eq!(printed, "x\n/*  y  */\nz");
+}
+
+// ---- errors ----
+
+#[test]
+fn an_unclosed_comment_is_an_error_at_the_end() {
+    assert_eq!(
+        comments::lexer().lex("a /* b /* c */".chars()),
+        Err(ModedLexError::Unclosed { depth: 1 })
+    );
+    assert_eq!(
+        comments::stepper().lex_str("a /* b /* c */"),
+        Err(ModedLexError::Unclosed { depth: 1 })
+    );
+}
+
+#[test]
+fn a_pop_at_the_base_is_an_error_at_the_token() {
+    assert_eq!(
+        tpl::lexer().lex("x }".chars()),
+        Err(ModedLexError::PopAtBase { offset: 2 })
+    );
+    assert_eq!(
+        tpl::stepper().lex_str("x }"),
+        Err(ModedLexError::PopAtBase { offset: 2 })
+    );
+}
+
+/// A token of the wrong mode does not match there at all.
+#[test]
+fn modes_scope_their_tokens() {
+    let Err(ModedLexError::Stuck(err)) = comments::lexer().lex("*/".chars()) else {
+        panic!("`*/` is not a token of the top level");
+    };
+    assert_eq!(err.offset, 0);
+}
+
+#[test]
+fn deep_nesting_costs_no_call_stack() {
+    let depth = 200_000;
+    let src = "/*".repeat(depth) + &"*/".repeat(depth);
+    let spans = comments::stepper().lex_str(&src).unwrap();
+    assert_eq!(spans.len(), 2 * depth);
+}
+
+// ---- printing refuses what would not lex back ----
+
+#[test]
+fn print_refuses_what_would_not_lex_back() {
+    let lexer = tpl::lexer();
+    let tick = tpl::K_Tick as usize;
+    let end = tpl::K_End as usize;
+    let chars = tpl::K_Chars as usize;
+    let tok = |kind: usize, text: &str| (kind, text.chars().collect::<Vec<_>>());
+
+    let fine = [tok(tick, "`"), tok(chars, "ab"), tok(end, "`")];
+    assert!(lexer.print(&fine).is_some());
+
+    // Abutting `Chars` spell one `Chars`.
+    let merges = [tok(tick, "`"), tok(chars, "a"), tok(chars, "b"), tok(end, "`")];
+    assert_eq!(lexer.print(&merges), None);
+    // `$` then `{` would spell `${`.
+    let dollar = tpl::K_Dollar as usize;
+    let merges = [tok(tick, "`"), tok(dollar, "$"), tok(chars, "{"), tok(end, "`")];
+    assert_eq!(lexer.print(&merges), None);
+    // Unbalanced, both ways.
+    assert_eq!(lexer.print(&[tok(tick, "`")]), None);
+    assert_eq!(lexer.print(&[tok(tpl::K_RBrace as usize, "}")]), None);
+    // A token of another mode.
+    assert_eq!(lexer.print(&[tok(chars, "a")]), None);
+    // A text outside its token's language.
+    assert_eq!(lexer.print(&[tok(tick, "x"), tok(end, "`")]), None);
+    // No such kind.
+    assert_eq!(lexer.print(&[(tpl::KIND_COUNT, vec!['a'])]), None);
+}
+
+// ---- construction checks ----
+
+fn sym(c: char) -> Re<char> {
+    Re::sym(c)
+}
+
+fn t(re: Re<char>) -> ModeToken<char> {
+    ModeToken { re, then: Transition::Stay }
+}
+
+fn ws_mode(tokens: Vec<ModeToken<char>>) -> Mode<char> {
+    Mode { ws: Some((' ', sym(' '))), tokens }
+}
+
+fn word(s: &str) -> Re<char> {
+    Re::string(s.chars())
+}
+
+/// `(a)b` lexes to `(`, `a`, `)`, `b`, which prints as `(a) b`. A token
+/// spelling that string would swallow the whole run on the way back, and
+/// the crossing is only visible through the raw mode.
+#[test]
+fn adjacency_is_checked_through_raw_modes() {
+    let build = |main_extra: Option<&str>| {
+        let mut main = vec![
+            ModeToken { re: sym('('), then: Transition::Push(1) },
+            t(sym('b')),
+        ];
+        main.extend(main_extra.map(|s| t(word(s))));
+        ModedLexer::new(vec![
+            ws_mode(main),
+            Mode {
+                ws: None,
+                tokens: vec![t(sym('a')), ModeToken { re: sym(')'), then: Transition::Pop }],
+            },
+        ])
+    };
+    assert!(build(None).is_ok());
+    assert_eq!(
+        build(Some("(a) b")).unwrap_err(),
+        ModedCtorError::Check {
+            mode: 0,
+            error: LexCtorError::AdjacentTokensConflict(0, 2),
+        }
+    );
+    // Without the separator nothing crosses it.
+    assert_eq!(
+        build(Some("(a)b")).map(|_| ()),
+        Ok(()),
+        "this one lexes as itself, longest match, both ways"
+    );
+}
+
+/// The direct half is today's check 5, using the separator of the mode
+/// the token lands in.
+#[test]
+fn adjacency_uses_the_destination_modes_separator() {
+    let build = |long: &str| {
+        ModedLexer::new(vec![
+            ws_mode(vec![
+                ModeToken { re: sym('<'), then: Transition::Push(1) },
+                t(word(long)),
+            ]),
+            Mode {
+                ws: Some(('_', sym('_'))),
+                tokens: vec![
+                    t(sym('a')),
+                    ModeToken { re: sym('>'), then: Transition::Pop },
+                ],
+            },
+        ])
+    };
+    assert!(build("< x").is_ok());
+    assert_eq!(
+        build("<_x").unwrap_err(),
+        ModedCtorError::Check {
+            mode: 0,
+            error: LexCtorError::AdjacentTokensConflict(0, 1),
+        }
+    );
+}
+
+#[test]
+fn raw_modes_still_get_the_other_checks() {
+    let raw = |tokens| {
+        ModedLexer::new(vec![
+            ws_mode(vec![ModeToken { re: sym('"'), then: Transition::Push(1) }]),
+            Mode { ws: None, tokens },
+        ])
+    };
+    let close = || ModeToken { re: sym('"'), then: Transition::Pop };
+    assert_eq!(
+        raw(vec![close(), t(Re::Eps)]).unwrap_err(),
+        ModedCtorError::Check { mode: 1, error: LexCtorError::Nullable }
+    );
+    assert_eq!(
+        raw(vec![close(), t(sym('"'))]).unwrap_err(),
+        ModedCtorError::Check {
+            mode: 1,
+            error: LexCtorError::OverlappingTokens(1, 2),
+        }
+    );
+    // Whitespace characters are ordinary here, not a conflict.
+    assert!(raw(vec![close(), t(sym(' '))]).is_ok());
+}
+
+#[test]
+fn malformed_tables_are_named() {
+    assert_eq!(ModedLexer::<char>::new(vec![]).unwrap_err(), ModedCtorError::NoModes);
+    assert_eq!(
+        ModedLexer::new(vec![ws_mode(vec![])]).unwrap_err(),
+        ModedCtorError::EmptyMode { mode: 0 }
+    );
+    assert_eq!(
+        ModedLexer::new(vec![ws_mode(vec![ModeToken {
+            re: sym('a'),
+            then: Transition::Push(7),
+        }])])
+        .unwrap_err(),
+        ModedCtorError::UnknownMode { kind: 0, mode: 7 }
+    );
+}
+
+// ---- the bridge to a grammar ----
+
+fn parse_template(src: &str) -> Vec<String> {
+    let grammar = tpl_grammar::grammar();
+    let parser = grammar.compile(&tpl_grammar::START).unwrap();
+    assert!(parser.uses_lr());
+    let bridge = Bridge::new(
+        &grammar,
+        tpl::lexer().regexes(),
+        &tpl_grammar::TERMINALS,
+        &tpl_grammar::TERMINAL_KINDS,
+    )
+    .expect("the bridge closes over a flat kind space");
+    let tokens: Vec<Tok<char, (&'static str, String)>> = tpl::lexer()
+        .lex(src.chars())
+        .unwrap()
+        .into_iter()
+        .map(|(kind, text)| match bridge.term_of(kind).unwrap() {
+            Term::Exact(c) => Tok::Exact(*c),
+            Term::Payload(p) => Tok::Payload((*p, text.into_iter().collect())),
+        })
+        .collect();
+    parser
+        .parse(|x: &(&'static str, String)| x.0, &tokens)
+        .iter()
+        .map(|ast| format!("{ast:?}"))
+        .collect()
+}
+
+#[test]
+fn moded_tokens_parse_through_a_strict_bridge() {
+    let trees = parse_template("`a ${ { x } } b${`in ${y}`}$c`");
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    assert!(trees[0].contains("prod: template"), "{}", trees[0]);
+    assert!(trees[0].contains("prod: interp"), "{}", trees[0]);
+    assert!(trees[0].contains(r#"("Chars", "in ")"#), "{}", trees[0]);
+}
+
+// ---- the laws, on random lexers ----
+
+/// A random token language over a small alphabet, kept short so random
+/// inputs hit it.
+fn lang(alphabet: &'static [char]) -> impl Strategy<Value = Re<char>> {
+    let leaf = prop::sample::select(alphabet).prop_map(Re::sym);
+    leaf.prop_recursive(2, 6, 3, |inner| {
+        prop_oneof![
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| a.concat(b)),
+            (inner.clone(), inner.clone()).prop_map(|(a, b)| a.union(b)),
+            inner.prop_map(|a| a.clone().concat(a.star())),
+        ]
+    })
+}
+
+const MAIN: &[char] = &['a', 'b', ' '];
+const RAW: &[char] = &['a', 'c', ' '];
+
+/// `main` (ws ` `) opens a raw mode with `(` and pops out of a `[`
+/// interpolation with `]`; the raw mode closes with `)` and interpolates
+/// with `[`. Random bodies, fixed skeleton: most draws survive the checks.
+fn lexer_strategy() -> impl Strategy<Value = ModedLexer<char>> {
+    (
+        proptest::collection::vec(lang(MAIN), 1..3),
+        proptest::collection::vec(lang(RAW), 1..3),
+    )
+        .prop_filter_map("the checks decline this draw", |(main, raw)| {
+            let mut main_tokens = vec![
+                ModeToken { re: sym('('), then: Transition::Push(1) },
+                ModeToken { re: sym(']'), then: Transition::Pop },
+            ];
+            main_tokens.extend(main.into_iter().map(t));
+            let mut raw_tokens = vec![
+                ModeToken { re: sym(')'), then: Transition::Pop },
+                ModeToken { re: sym('['), then: Transition::Push(0) },
+            ];
+            raw_tokens.extend(raw.into_iter().map(t));
+            ModedLexer::new(vec![
+                ws_mode(main_tokens),
+                Mode { ws: None, tokens: raw_tokens },
+            ])
+            .ok()
+        })
+}
+
+fn input() -> impl Strategy<Value = String> {
+    proptest::collection::vec(
+        prop::sample::select(&['a', 'b', 'c', ' ', '(', ')', '[', ']'][..]),
+        0..24,
+    )
+    .prop_map(|v| v.into_iter().collect())
+}
+
+/// Replays the input through `scan_step`, cut into chunks of `size`.
+fn stream(bytes: &ModedByteLexer, src: &str, size: usize) -> Result<Vec<Spanned>, ModedLexError> {
+    let data = src.as_bytes();
+    let mut stack = ModeStack::new();
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    let mut base = 0usize;
+    let mut upto = size.min(data.len());
+    loop {
+        let last = upto == data.len();
+        match bytes.scan_step(stack.current(), &data[base..upto], base as u64, &mut pos, last) {
+            Step::Token { kind, start, end } => {
+                stack
+                    .apply(bytes.transition(kind))
+                    .map_err(|_| ModedLexError::PopAtBase { offset: start as usize })?;
+                out.push(Spanned {
+                    kind,
+                    start: start as usize,
+                    len: (end - start) as usize,
+                });
+            }
+            Step::NeedInput { carry_from } => {
+                base = carry_from as usize;
+                upto = (upto + size).min(data.len());
+            }
+            Step::Done => {
+                return match stack.depth() {
+                    0 => Ok(out),
+                    depth => Err(ModedLexError::Unclosed { depth }),
+                };
+            }
+            Step::Stuck(e) => return Err(ModedLexError::Stuck(e)),
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// `lex(s) = Ok(ts)` ⟹ `print(ts) = Some(s′)` and `lex(s′) = Ok(ts)`.
+    #[test]
+    fn whatever_lexes_prints_and_lexes_back(lexer in lexer_strategy(), s in input()) {
+        if let Ok(tokens) = lexer.lex(s.chars()) {
+            let printed = lexer.print(&tokens);
+            prop_assert!(printed.is_some(), "{s:?} lexed to {tokens:?}");
+            prop_assert_eq!(lexer.lex(printed.unwrap()), Ok(tokens));
+        }
+    }
+
+    /// `print(ts) = Some(s)` ⟹ `lex(s) = Ok(ts)`, on token sequences no
+    /// lexer produced: every lexed run, with a token dropped or doubled.
+    #[test]
+    fn whatever_prints_lexes_back(
+        lexer in lexer_strategy(),
+        s in input(),
+        edit in 0usize..24,
+        double in any::<bool>(),
+    ) {
+        if let Ok(mut tokens) = lexer.lex(s.chars())
+            && !tokens.is_empty()
+        {
+            let at = edit % tokens.len();
+            if double {
+                tokens.insert(at, tokens[at].clone());
+            } else {
+                tokens.remove(at);
+            }
+            if let Some(printed) = lexer.print(&tokens) {
+                prop_assert_eq!(lexer.lex(printed), Ok(tokens));
+            }
+        }
+    }
+
+    /// The byte engine agrees with the reference, verdict and spans.
+    #[test]
+    fn the_byte_engine_agrees(lexer in lexer_strategy(), s in input()) {
+        let Some(bytes) = lexer.compile_bytes() else {
+            return Ok(());
+        };
+        match (lexer.lex_spans(s.chars()), bytes.lex_str(&s)) {
+            (Ok(reference), Ok(fast)) => prop_assert_eq!(reference, fast),
+            (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
+                prop_assert_eq!(a.offset, b.offset);
+            }
+            (a, b) => prop_assert_eq!(a, b),
+        }
+    }
+
+    /// Streaming with the caller's stack matches the resident walk at
+    /// every chunk size.
+    #[test]
+    fn streaming_agrees_at_every_chunk_size(lexer in lexer_strategy(), s in input()) {
+        let Some(bytes) = lexer.compile_bytes() else {
+            return Ok(());
+        };
+        let whole = bytes.lex_str(&s);
+        for size in 1..=s.len().max(1) {
+            match (stream(&bytes, &s, size), &whole) {
+                (Err(ModedLexError::Stuck(a)), Err(ModedLexError::Stuck(b))) => {
+                    prop_assert_eq!(a.offset, b.offset);
+                }
+                (streamed, whole) => prop_assert_eq!(&streamed, whole, "size {}", size),
+            }
+        }
+    }
+
+    /// One mode with whitespace is a plain lexer: the same accept set.
+    #[test]
+    fn one_mode_is_a_plain_lexer(tokens in proptest::collection::vec(lang(MAIN), 1..4)) {
+        let plain = Lexer::new(' ', sym(' '), tokens.clone()).is_ok();
+        let moded = ModedLexer::new(vec![ws_mode(tokens.into_iter().map(t).collect())]).is_ok();
+        prop_assert_eq!(plain, moded);
+    }
+}
+
+// ---- the shapes, split everywhere ----
+
+#[test]
+fn the_shapes_stream_identically_at_every_chunk_size() {
+    let cases: [(&ModedByteLexer, &str); 3] = [
+        (comments::stepper(), "a /* b /* c */ d */ e"),
+        (tpl::stepper(), "`a ${ { x } } b${`in ${y}`}$c`"),
+        (sh::stepper(), r#""a $(echo "b c" (d)) e""#),
+    ];
+    for (bytes, src) in cases {
+        let whole = bytes.lex_str(src).unwrap();
+        assert!(!kinds(&whole).is_empty());
+        for size in 1..=src.len() {
+            assert_eq!(stream(bytes, src, size).unwrap(), whole, "{src:?} at {size}");
+        }
+    }
+}
+
+/// Same bytes, two modes, two answers, and nothing remembered between
+/// calls: the mode is an argument, and the stack is the caller's.
+#[test]
+fn the_step_is_pure_and_the_stack_is_the_callers() {
+    let bytes = tpl::stepper();
+    for _ in 0..2 {
+        assert!(matches!(
+            bytes.scan_step(0, b"$", 0, &mut 0, true),
+            Step::Stuck(_)
+        ));
+        let mut pos = 0;
+        let Step::Token { kind, start: 0, end: 1 } = bytes.scan_step(1, b"$", 0, &mut pos, true)
+        else {
+            panic!("`$` is a token of the text mode");
+        };
+        assert_eq!(kind, tpl::K_Dollar as usize);
+        assert_eq!(pos, 1);
+    }
+}

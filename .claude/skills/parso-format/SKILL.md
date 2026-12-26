@@ -82,7 +82,8 @@ ws=separator, 5 adjacent, 6 ws-too-long.
    text variants are what check 5 rejects. Show both in rejection
    pins.
 4. **Whitespace matches the separator** — ws must match the single
-   separator char; there is no "no whitespace" option.
+   separator char; a plain lexer has no "no whitespace" option (a raw
+   lexer mode does, see below).
 5. **No `short`+separator extends into `long`** — precisely:
    `short·sep·Σ* ∩ long = ∅` for every pair. The *text trap*: a token
    whose language continues after the separator cannot exist
@@ -96,6 +97,13 @@ ws=separator, 5 adjacent, 6 ws-too-long.
    sufficient special case, not the rule.
 6. **Whitespace never matches separator+more** — ws is exactly
    single-symbol runs.
+
+**Nesting and string bodies** — when a token set cannot follow the
+format (nested comments, interpolation, or text the checks reject, like
+a body that keeps its whitespace), use `lexer!` modes: `mode x { … }`,
+`=> push x`, `=> pop`, and a mode with no `ws` line abuts its tokens.
+This gives up the baked scan tier; see `docs/lexer-modes.md` for the
+checks and the laws.
 
 **Context-dependent lexemes** (same chars, different role — names vs
 text): **one token** (`Word`), the grammar/walker positions it.

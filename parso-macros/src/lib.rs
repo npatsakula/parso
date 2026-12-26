@@ -81,6 +81,63 @@ struct LexerInput {
     ws: Expr,
     /// (variant name, expression) in declaration order.
     tokens: Vec<(Ident, Expr)>,
+    /// Parallel to `tokens`: what each does to the mode stack.
+    thens: Vec<Then>,
+    /// `mode x { … }` blocks, in declaration order. A lexer with none,
+    /// and no `=>` either, takes the plain path untouched.
+    modes: Vec<ModeInput>,
+}
+
+/// A `mode x { … }` block.
+struct ModeInput {
+    name: Ident,
+    /// `None` is a raw mode: nothing is skipped, its tokens abut.
+    ws: Option<Expr>,
+    tokens: Vec<(Ident, Expr, Then)>,
+}
+
+/// A token's `=> push x` or `=> pop`.
+#[derive(Clone)]
+enum Then {
+    Stay,
+    Push(Ident),
+    Pop,
+}
+
+/// The optional `=> push x` / `=> pop` after a token's expression.
+fn parse_then(input: ParseStream) -> syn::Result<Then> {
+    if !input.peek(Token![=>]) {
+        return Ok(Then::Stay);
+    }
+    input.parse::<Token![=>]>()?;
+    let word: Ident = input.parse()?;
+    if word == "pop" {
+        Ok(Then::Pop)
+    } else if word == "push" {
+        Ok(Then::Push(input.parse()?))
+    } else {
+        Err(syn::Error::new(word.span(), "expected `push <mode>` or `pop`"))
+    }
+}
+
+/// A `mode` block's body, with its braces already open.
+fn parse_mode_body(name: Ident, body: ParseStream) -> syn::Result<ModeInput> {
+    let mut ws = None;
+    let mut tokens = Vec::new();
+    while !body.is_empty() {
+        let ident: Ident = body.parse()?;
+        body.parse::<Token![=]>()?;
+        let expr = Expr::parse_top(body)?;
+        if ident == "ws" {
+            body.parse::<Token![;]>()?;
+            ws = Some(expr);
+        } else {
+            let then = parse_then(body)?;
+            body.parse::<Token![;]>()?;
+            tokens.push((ident, expr, then));
+        }
+    }
+    Ok(ModeInput { name, ws, tokens })
 }
 
 impl Parse for LexerInput {
@@ -94,17 +151,28 @@ impl Parse for LexerInput {
         syn::braced!(content in input);
         let mut ws: Option<Expr> = None;
         let mut tokens = Vec::new();
+        let mut thens = Vec::new();
+        let mut modes = Vec::new();
         while !content.is_empty() {
             let ident: Ident = content.parse()?;
+            if ident == "mode" && content.peek(Ident) {
+                let mode_name: Ident = content.parse()?;
+                let body;
+                syn::braced!(body in content);
+                modes.push(parse_mode_body(mode_name, &body)?);
+                continue;
+            }
             if ident != "ws" && tokens.iter().any(|(n, _)| *n == ident) {
                 return Err(syn::Error::new(ident.span(), "duplicate token name"));
             }
             content.parse::<Token![=]>()?;
             let expr = Expr::parse_top(&content)?;
-            content.parse::<Token![;]>()?;
             if ident == "ws" {
+                content.parse::<Token![;]>()?;
                 ws = Some(expr);
             } else {
+                thens.push(parse_then(&content)?);
+                content.parse::<Token![;]>()?;
                 tokens.push((ident, expr));
             }
         }
@@ -117,7 +185,7 @@ impl Parse for LexerInput {
         if tokens.is_empty() {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
-        Ok(LexerInput { vis, name, ws, tokens })
+        Ok(LexerInput { vis, name, ws, tokens, thens, modes })
     }
 }
 
@@ -178,7 +246,8 @@ impl Expr {
         while !(input.is_empty()
             || input.peek(Token![;])
             || input.peek(Token![|])
-            || input.peek(Token![-]))
+            || input.peek(Token![-])
+            || input.peek(Token![=>]))
         {
             parts.push(Self::parse_postfix(input)?);
         }
@@ -915,6 +984,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         Ok(r) => r,
         Err(e) => return e.to_compile_error(),
     };
+    if !parsed.modes.is_empty()
+        || parsed.thens.iter().any(|t| !matches!(t, Then::Stay))
+    {
+        return expand_moded_lexer(parsed, &runtime);
+    }
     // The kind ABI's cap: a kind is a byte and 255 is the none
     // sentinel (FIRST_KIND/TK_END) — the structural gate enforces
     // this for the emission; the named consts make it lexical.
@@ -1674,6 +1748,237 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             }
 
             #structural_code
+        }
+    };
+    if std::env::var_os("PARSO_DUMP").is_some() {
+        eprintln!("{expanded}");
+    }
+    expanded
+}
+
+/// The `lexer!` lowering for an input with modes: the same kind ABI as
+/// the plain path (the enum, `K_*`, `KIND_COUNT`, `kind_index`,
+/// `kind_of`, the `grammar!` markers), over the runtime engine. The
+/// baked scan tier is off: its mask classification does not know the
+/// mode.
+fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream2 {
+    struct Lowered<'a> {
+        ws: Option<&'a Expr>,
+        tokens: Vec<(&'a Ident, &'a Expr, &'a Then)>,
+    }
+    let mut modes = vec![Lowered {
+        ws: Some(&parsed.ws),
+        tokens: parsed
+            .tokens
+            .iter()
+            .zip(&parsed.thens)
+            .map(|((n, e), t)| (n, e, t))
+            .collect(),
+    }];
+    let mut names: Vec<String> = vec!["main".to_string()];
+    for mode in &parsed.modes {
+        let name = mode.name.to_string();
+        if names.contains(&name) {
+            return syn::Error::new(
+                mode.name.span(),
+                format!("mode `{name}` is declared twice (`main` is the top level)"),
+            )
+            .to_compile_error();
+        }
+        names.push(name);
+        modes.push(Lowered {
+            ws: mode.ws.as_ref(),
+            tokens: mode.tokens.iter().map(|(n, e, t)| (n, e, t)).collect(),
+        });
+    }
+
+    let variants: Vec<&Ident> =
+        modes.iter().flat_map(|m| m.tokens.iter().map(|t| t.0)).collect();
+    for (i, v) in variants.iter().enumerate() {
+        if variants[..i].contains(v) {
+            return syn::Error::new(
+                v.span(),
+                "duplicate token name: a token belongs to exactly one mode",
+            )
+            .to_compile_error();
+        }
+    }
+    if variants.len() > 254 {
+        return syn::Error::new(
+            parsed.name.span(),
+            "a lexer declares at most 254 tokens across its modes — kind \
+             255 is the none sentinel (FIRST_KIND/TK_END)",
+        )
+        .to_compile_error();
+    }
+
+    use parso_core::modes::{Mode, ModeToken, ModedLexer, Transition};
+    let mut checked_modes = Vec::with_capacity(modes.len());
+    let mut mode_code = Vec::with_capacity(modes.len());
+    for mode in &modes {
+        let ws = match mode.ws {
+            None => None,
+            Some(expr) => {
+                let chars = match ws_chars(expr) {
+                    Ok(c) => c,
+                    Err(e) => return e.to_compile_error(),
+                };
+                let sep = chars.into_iter().min().expect("ws_chars is nonempty");
+                Some((sep, expr))
+            }
+        };
+        let mut tokens = Vec::with_capacity(mode.tokens.len());
+        let mut token_code = Vec::with_capacity(mode.tokens.len());
+        for (_, expr, then) in &mode.tokens {
+            let (transition, transition_code) = match then {
+                Then::Stay => (
+                    Transition::Stay,
+                    quote! { #runtime::modes::Transition::Stay },
+                ),
+                Then::Pop => (
+                    Transition::Pop,
+                    quote! { #runtime::modes::Transition::Pop },
+                ),
+                Then::Push(target) => {
+                    let Some(index) =
+                        names.iter().position(|n| target == n)
+                    else {
+                        return syn::Error::new(
+                            target.span(),
+                            format!("no mode is named `{target}`"),
+                        )
+                        .to_compile_error();
+                    };
+                    (
+                        Transition::Push(index),
+                        quote! { #runtime::modes::Transition::Push(#index) },
+                    )
+                }
+            };
+            tokens.push(ModeToken { re: to_re(expr), then: transition });
+            let re = to_tokens(expr, runtime);
+            token_code.push(quote! {
+                #runtime::modes::ModeToken { re: #re, then: #transition_code }
+            });
+        }
+        let ws_code = match &ws {
+            None => quote! { ::core::option::Option::None },
+            Some((sep, expr)) => {
+                let re = to_tokens(expr, runtime);
+                quote! { ::core::option::Option::Some((#sep, #re)) }
+            }
+        };
+        checked_modes.push(Mode {
+            ws: ws.map(|(sep, expr)| (sep, to_re(expr))),
+            tokens,
+        });
+        mode_code.push(quote! {
+            #runtime::modes::Mode {
+                ws: #ws_code,
+                tokens: ::std::vec![#(#token_code),*],
+            }
+        });
+    }
+    if let Err(e) = ModedLexer::new(checked_modes) {
+        return syn::Error::new(
+            parsed.name.span(),
+            format!(
+                "the lexer fails construction: {e} (modes count from 0, the \
+                 top level; tokens count across modes in declaration order)"
+            ),
+        )
+        .to_compile_error();
+    }
+
+    let vis = &parsed.vis;
+    let name = &parsed.name;
+    let module = format_ident!("{}", name.to_string().to_lowercase());
+    let kind_arms = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| quote! { #i => #name::#v, });
+    let k_consts = variants.iter().map(|v| {
+        let k = format_ident!("K_{}", v);
+        quote! {
+            #[doc(hidden)]
+            #[allow(dead_code, non_upper_case_globals)]
+            pub const #k: u8 = #name::#v as u8;
+        }
+    });
+    let kind_index_arms = variants.iter().map(|v| {
+        let k = format_ident!("K_{}", v);
+        quote! { #name::#v => #k, }
+    });
+    let markers = variants.iter().map(|v| {
+        let marker = format_ident!("__token_{}", v);
+        quote! {
+            #[doc(hidden)]
+            #[allow(non_camel_case_types)]
+            pub struct #marker;
+        }
+    });
+    let kind_count = variants.len();
+    let expanded = quote! {
+        #vis mod #module {
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            #[repr(u8)]
+            pub enum #name {
+                #(#variants),*
+            }
+
+            #(#markers)*
+
+            /// Flat kind → variant.
+            #[inline]
+            pub fn kind_of(kind: usize) -> #name {
+                match kind {
+                    #(#kind_arms)*
+                    _ => ::core::unreachable!("kind indices come from the macro"),
+                }
+            }
+
+            #(#k_consts)*
+
+            /// The kind count, across all modes (declaration order).
+            #[doc(hidden)]
+            #[allow(dead_code)]
+            pub const KIND_COUNT: usize = #kind_count;
+
+            impl #name {
+                /// The variant's flat kind (declaration order).
+                #[allow(dead_code)]
+                pub const fn kind_index(self) -> u8 {
+                    match self {
+                        #(#kind_index_arms)*
+                    }
+                }
+            }
+
+            /// The runtime moded lexer from the rules the checks
+            /// validated at expansion, built once.
+            #[allow(dead_code)]
+            pub fn lexer() -> &'static #runtime::modes::ModedLexer<char> {
+                static LOCK: ::std::sync::OnceLock<
+                    #runtime::modes::ModedLexer<char>,
+                > = ::std::sync::OnceLock::new();
+                LOCK.get_or_init(|| {
+                    #runtime::modes::ModedLexer::new(::std::vec![#(#mode_code),*])
+                        .expect("the checks validated this at expansion")
+                })
+            }
+
+            /// The byte engine, built once on first use.
+            #[allow(dead_code)]
+            pub fn stepper() -> &'static #runtime::modes::ModedByteLexer {
+                static LOCK: ::std::sync::OnceLock<
+                    #runtime::modes::ModedByteLexer,
+                > = ::std::sync::OnceLock::new();
+                LOCK.get_or_init(|| {
+                    lexer()
+                        .compile_bytes()
+                        .expect("a mode's automaton exceeded the state limit")
+                })
+            }
         }
     };
     if std::env::var_os("PARSO_DUMP").is_some() {
@@ -2950,6 +3255,92 @@ mod lexer_tests {
         assert!(out.contains("KIND_COUNT"), "{out}");
         assert!(out.contains("kind_index"), "{out}");
         assert!(out.contains("pub fn lexer"), "{out}");
+    }
+
+    #[test]
+    fn modes_emit_the_same_kind_abi_over_the_runtime_engine() {
+        let out = expand(quote! {
+            Nested {
+                ws = [' '];
+                Word = ['a'..='z']+;
+                Open = "(" => push inner;
+                mode inner {
+                    Text = ['a'..='z']+;
+                    Close = ")" => pop;
+                }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        for item in ["K_Word", "K_Close", "KIND_COUNT", "kind_index", "__token_Close"] {
+            assert!(out.contains(item), "{item}: {out}");
+        }
+        assert!(out.contains("ModedLexer"), "{out}");
+        assert!(!out.contains("Scanner"), "{out}");
+    }
+
+    #[test]
+    fn a_plain_lexer_stays_on_the_plain_path() {
+        let out = expand(quote! { Small { ws = [' ']; A = "a"; } });
+        assert!(!out.contains("ModedLexer"), "{out}");
+        assert!(out.contains("Scanner"), "{out}");
+    }
+
+    #[test]
+    fn a_token_may_still_be_called_mode() {
+        let out = expand(quote! { Small { ws = [' ']; mode = "a"; } });
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(out.contains("K_mode"), "{out}");
+    }
+
+    #[test]
+    fn mode_mistakes_are_named() {
+        let unknown = expand(quote! {
+            Bad { ws = [' ']; A = "a" => push nowhere; }
+        });
+        assert!(unknown.contains("no mode is named"), "{unknown}");
+
+        let twice = expand(quote! {
+            Bad {
+                ws = [' '];
+                A = "a" => push x;
+                mode x { B = "b" => pop; }
+                mode x { C = "c" => pop; }
+            }
+        });
+        assert!(twice.contains("declared twice"), "{twice}");
+
+        let shadow = expand(quote! {
+            Bad {
+                ws = [' '];
+                A = "a" => push main;
+                mode main { B = "b" => pop; }
+            }
+        });
+        assert!(shadow.contains("declared twice"), "{shadow}");
+
+        let shared = expand(quote! {
+            Bad {
+                ws = [' '];
+                A = "a" => push x;
+                mode x { A = "b" => pop; }
+            }
+        });
+        assert!(shared.contains("exactly one mode"), "{shared}");
+
+        let overlap = expand(quote! {
+            Bad {
+                ws = [' '];
+                A = "a" => push x;
+                mode x { B = "b" => pop; C = "b"; }
+            }
+        });
+        assert!(overlap.contains("fails construction"), "{overlap}");
+        assert!(overlap.contains("in mode 1"), "{overlap}");
+
+        let bad_word = syn::parse2::<LexerInput>(quote! {
+            Bad { ws = [' ']; A = "a" => jump x; }
+        });
+        assert!(bad_word.is_err());
     }
 
     /// A kind is a byte and 255 is the none sentinel (FIRST_KIND/
