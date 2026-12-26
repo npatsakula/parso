@@ -476,9 +476,7 @@ fn structural_arm_code(
             }
         }
         StructuralArm::Delimited(d) => {
-            let open = lit_bytes(&d.open);
             let open_n = d.open.len();
-            let close = lit_bytes(&d.close);
             let close_n = d.close.len();
             let needle = byte_matches(&d.needles, quote! { bytes[j] });
             let close_cond = inline_starts(
@@ -556,9 +554,28 @@ fn structural_arm_code(
                     }
                     let mut j = i + #open_n;
                     'scan: loop {
-                        // SWAR body skip: whole 8-byte chunks containing
-                        // no needle byte (the runs here are long — string
-                        // bodies), then the per-byte tail.
+                        // Body skip. Under avx2 (a consumer opting
+                        // into target-cpu=native or the feature
+                        // directly): a fixed-trip mask accumulation —
+                        // the shape LLVM vectorizes to vpcmpeqb +
+                        // vpmovmskb, 32 bytes per compare group, with
+                        // trailing_zeros landing on the first needle.
+                        // Otherwise the portable u64 SWAR.
+                        #[cfg(target_feature = "avx2")]
+                        'chunks: while j + 32 <= bytes.len() {
+                            let c = &bytes[j..j + 32];
+                            let mut mask = 0u32;
+                            for k in 0..32 {
+                                let b = c[k];
+                                mask |= ((#(b == #nd)||*) as u32) << k;
+                            }
+                            if mask != 0 {
+                                j += mask.trailing_zeros() as usize;
+                                break 'chunks;
+                            }
+                            j += 32;
+                        }
+                        #[cfg(not(target_feature = "avx2"))]
                         'chunks: while j + 8 <= bytes.len() {
                             let mut buf = [0u8; 8];
                             buf.copy_from_slice(&bytes[j..j + 8]);

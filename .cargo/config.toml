@@ -1,0 +1,6 @@
+# Experiment: native codegen for the workspace. Libraries can't force
+# target flags on consumers — this file exists so the emitted scanners'
+# auto-vectorization can be measured (and so `cargo bench` reflects
+# what a consumer opting into `target-cpu=native` gets from them).
+[build]
+rustflags = ["-C", "target-cpu=native"]
