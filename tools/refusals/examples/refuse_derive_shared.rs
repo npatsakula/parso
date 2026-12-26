@@ -92,11 +92,32 @@ enum AliasNoTag {
     A { x: i64 },
 }
 
-// A field's adapter reads and writes it alone: not beside `from`,
-// `into`, `validate`, `flatten` or `rest`.
+// One conversion a direction: a field is read by one of `as`, `from`
+// and `try_from`, and written by one of `as` and `into` — the other
+// key refused where it stands.
 #[derive(ReadJson)]
 struct AsBesideFrom {
     #[parso(as = secs, from = u16)]
+    a: i64,
+}
+
+#[derive(ReadJson)]
+struct AsBesideInto {
+    #[parso(as = secs, into = u16)]
+    a: i64,
+}
+
+#[derive(ReadJson)]
+struct FromBesideTryFrom {
+    #[parso(from = u16, try_from = i64)]
+    a: i64,
+}
+
+// An adapter reads and writes a field alone: not beside `validate`,
+// `flatten` or `rest`.
+#[derive(ReadJson)]
+struct AsBesideValidate {
+    #[parso(as = secs, validate = v)]
     a: i64,
 }
 

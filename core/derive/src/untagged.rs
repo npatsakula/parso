@@ -18,7 +18,7 @@
 //! does not read; two tuple variants of different counts — is left out
 //! of [`pairs`] altogether, and no format is asked about it.
 
-use crate::model::{Body, Container, Field, Repr, Shape, Tagging, Var};
+use crate::model::{Body, Container, Field, Repr, Shape, Tagging, Var, Via};
 use syn::Ident;
 
 /// What one side of a meeting place is: a type the format's own
@@ -199,16 +199,14 @@ fn tuple_fields(fields: &[Field], writing: bool) -> Vec<&Field> {
 
 /// What a field is to the meeting: its type, its adapter — `as = A`,
 /// over the field's own type — or a type the derive cannot see into —
-/// `from`, `try_from` or `into`.
+/// `from`, `try_from` or `into`, either direction's.
 fn leaf_of(f: &Field) -> Leaf {
-    if let Some(as_ty) = &f.as_ty {
+    match (&f.read, &f.write) {
         // The adapter as it is spelled, over the field's own type: the
         // `Option` of an `Option` field's stays, so what the leaf reads
         // is what the whole field does, null and all.
-        return Leaf::Adapted(as_ty.clone(), f.ty.clone());
+        (Via::As(as_ty), _) => Leaf::Adapted(as_ty.clone(), f.ty.clone()),
+        (Via::From(_) | Via::TryFrom(_), _) | (_, Via::Into(_)) => Leaf::Any,
+        _ => Leaf::Ty(f.ty.clone()),
     }
-    if f.from.is_some() || f.into.is_some() {
-        return Leaf::Any;
-    }
-    Leaf::Ty(f.ty.clone())
 }

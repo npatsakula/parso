@@ -125,6 +125,50 @@ impl Keys {
     }
 }
 
+/// How a field, or a type, is read or written: as itself, or through
+/// one conversion. A read is `From` or `TryFrom` of another type, made
+/// this one; a write is `Into` another; a field's `as = A` is both
+/// directions', through its adapter. One conversion a direction: the
+/// keys are parsed into the one `Via` each direction holds, and
+/// another conversion's key beside it is refused where it stands
+/// ([`Via::beside`]), so a field read two ways is not a state the
+/// model has.
+#[derive(Clone)]
+pub enum Via {
+    /// As its own type.
+    Own,
+    /// Through the adapter `A`, `as = A`: `ReadAs` and `WriteAs` of
+    /// the field's type, one `Option` stripped from both
+    /// ([`Field::adapted`]).
+    As(syn::Type),
+    /// Read as the type and made this one, `From`.
+    From(syn::Type),
+    /// Read as the type and made this one, `TryFrom`, its error the
+    /// read's, at the value's span.
+    TryFrom(syn::Type),
+    /// Written as the type, `Into` of a clone.
+    Into(syn::Type),
+}
+
+impl Via {
+    /// Whether it is no conversion.
+    pub fn is_own(&self) -> bool {
+        matches!(self, Via::Own)
+    }
+
+    /// Whether a conversion other than the one `key` says stands here:
+    /// `key` beside it is refused, where it stands. The key that says
+    /// it again is not beside another's — it takes the later, as a
+    /// key's does.
+    pub fn beside(&self, key: &str) -> bool {
+        !self.is_own()
+            && !matches!(
+                (self, key),
+                (Via::As(_), "as") | (Via::From(_), "from") | (Via::TryFrom(_), "try_from") | (Via::Into(_), "into")
+            )
+    }
+}
+
 /// One field of a struct, a tuple struct or a struct variant.
 #[derive(Clone)]
 pub struct Field {
@@ -159,15 +203,11 @@ pub struct Field {
     /// is read by its place.
     pub(crate) skip_read: bool,
     pub(crate) skip_write: bool,
-    /// Read and written by its adapter, `as = A`: `ReadAs` and
-    /// `WriteAs` of the field's type, one `Option` stripped from both
-    /// ([`Field::adapted`]).
-    pub as_ty: Option<syn::Type>,
-    /// Read as another type and made this one, `From` or `TryFrom`, the
-    /// second `true` for `try_from`.
-    pub from: Option<(syn::Type, bool)>,
-    /// Written as another type, `Into` of a clone.
-    pub into: Option<syn::Type>,
+    /// How a read takes it: its own type, its adapter's, or another
+    /// type's made this one ([`Via`]).
+    pub read: Via,
+    /// How a write puts it: its own type, its adapter's, or another's.
+    pub write: Via,
     /// Checked once read, `path(&value)`, an `Err` refusing it at its span.
     pub validate: Option<syn::Path>,
     pub ty: syn::Type,
@@ -244,7 +284,7 @@ impl Field {
     /// is one of an `Option` and the null is the read's own wrapper.
     /// `None` where the field has no adapter.
     pub fn adapted(&self) -> Option<(&syn::Type, &syn::Type)> {
-        let a = self.as_ty.as_ref()?;
+        let Via::As(a) = &self.read else { return None };
         let (a, t) = match self.inner_ty.as_ref() {
             // An `Option` field's adapter is one of an `Option`, checked
             // at parse; a field that is not one keeps its adapter whole.
@@ -439,9 +479,10 @@ pub struct Container {
     pub ident: Ident,
     pub rename_all: Option<Case>,
     pub deny_unknown: bool,
-    pub from: Option<syn::Type>,
-    pub try_from: Option<syn::Type>,
-    pub into: Option<syn::Type>,
+    /// How the type is read and written: as itself, or as another
+    /// ([`Via`]); a type has no adapter, `as` being a field's.
+    pub read: Via,
+    pub write: Via,
     /// Checked once read, `path(&value)`, an `Err` refusing it at its span.
     pub validate: Option<syn::Path>,
     /// `bound = "…"`: the bounds the impl has, in place of the derive's.
@@ -1124,6 +1165,11 @@ impl Naming {
     }
 }
 
+/// What another conversion's key beside a field's is refused with, at
+/// the key that says it: the keys a read is by, and those a write is.
+const ONE_READ: &str = "a field is read by one conversion: `as`, `from` or `try_from`, not two of them";
+const ONE_WRITE: &str = "a field is written by one conversion: `as` or `into`, not both";
+
 fn parse_field(
     f: &syn::Field,
     place: usize,
@@ -1151,9 +1197,8 @@ fn parse_field(
         required: false,
         skip_read: false,
         skip_write: false,
-        as_ty: None,
-        from: None,
-        into: None,
+        read: Via::Own,
+        write: Via::Own,
         validate: None,
         write_name: None,
         ty: f.ty.clone(),
@@ -1219,22 +1264,38 @@ fn parse_field(
                 field.keep_none = true;
                 keep_none_at = Some(s.span);
             }
+            // One conversion a direction, each key parsed into the
+            // direction's one `Via`: another conversion's key beside
+            // it is refused where it stands (`Via::beside`), the same
+            // key again taking the later, as a key's does — the
+            // format's own namespace over the shared. `as` is both
+            // directions', so it stands beside neither's other key.
             "as" => {
                 if let Value::Type(t) = s.value {
-                    field.as_ty = Some(t)
+                    if field.read.beside("as") {
+                        return Err(syn::Error::new(s.span, ONE_READ));
+                    }
+                    if field.write.beside("as") {
+                        return Err(syn::Error::new(s.span, ONE_WRITE));
+                    }
+                    field.write = Via::As(t.clone());
+                    field.read = Via::As(t);
                 }
             }
             "from" | "try_from" => {
-                if field.from.is_some() {
-                    return Err(syn::Error::new(s.span, "a field is read `from` one type or `try_from` one, not both"));
+                if field.read.beside(&s.key) {
+                    return Err(syn::Error::new(s.span, ONE_READ));
                 }
                 if let Value::Type(t) = s.value {
-                    field.from = Some((t, s.key == "try_from"));
+                    field.read = if s.key == "try_from" { Via::TryFrom(t) } else { Via::From(t) };
                 }
             }
             "into" => {
+                if field.write.beside("into") {
+                    return Err(syn::Error::new(s.span, ONE_WRITE));
+                }
                 if let Value::Type(t) = s.value {
-                    field.into = Some(t);
+                    field.write = Via::Into(t);
                 }
             }
             "validate" => {
@@ -1284,9 +1345,12 @@ fn parse_field(
             "`skip_if` is not said of a `flatten` or `rest` field: those write many pairs of their own, and no one pair is the field's to leave out",
         ));
     }
-    if field.as_ty.is_some() {
+    if let Via::As(as_ty) = &field.read {
         let span = field.said.get("as").map(|s| s.span).unwrap_or(field.span);
-        if field.from.is_some() || field.into.is_some() || field.validate.is_some() || flatten || rest {
+        // `from` and `into` were refused where they stood (ONE_READ,
+        // ONE_WRITE); the text still names them, an adapter being beside
+        // neither.
+        if field.validate.is_some() || flatten || rest {
             return Err(syn::Error::new(
                 span,
                 "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
@@ -1296,7 +1360,7 @@ fn parse_field(
         // both sides: an `Option` field's adapter is one of an `Option`
         // (the null is the read's own wrapper), and after that strip a
         // `Vec` field's one of a `Vec`.
-        if field.optional() && inside(field.as_ty.as_ref().expect("said"), "Option").is_none() {
+        if field.optional() && inside(as_ty, "Option").is_none() {
             return Err(syn::Error::new(span, "an `Option` field's adapter is one of an `Option`: `as = Option<…>`"));
         }
         if field.adapted().is_some_and(|(a, t)| inside(t, "Vec").is_some() && inside(a, "Vec").is_none()) {
@@ -1456,9 +1520,8 @@ pub fn parse(input: &DeriveInput, spec: &'static Spec, dir: Direction) -> syn::R
         ident: input.ident.clone(),
         rename_all: None,
         deny_unknown: false,
-        from: None,
-        try_from: None,
-        into: None,
+        read: Via::Own,
+        write: Via::Own,
         validate: None,
         bound: None,
         read_bound: None,
@@ -1495,9 +1558,22 @@ pub fn parse(input: &DeriveInput, spec: &'static Spec, dir: Direction) -> syn::R
                     _ => default_expr(),
                 })
             }
-            "from" => c.from = if let Value::Type(t) = s.value { Some(t) } else { None },
-            "try_from" => c.try_from = if let Value::Type(t) = s.value { Some(t) } else { None },
-            "into" => c.into = if let Value::Type(t) = s.value { Some(t) } else { None },
+            // One conversion a direction, as a field's: `from` beside
+            // `try_from` refused at the second, into the type's one
+            // `Via` each.
+            "from" | "try_from" => {
+                if c.read.beside(&s.key) {
+                    return Err(syn::Error::new(s.span, "a type is read `from` one type or `try_from` one, not both"));
+                }
+                if let Value::Type(t) = s.value {
+                    c.read = if s.key == "try_from" { Via::TryFrom(t) } else { Via::From(t) };
+                }
+            }
+            "into" => {
+                if let Value::Type(t) = s.value {
+                    c.write = Via::Into(t);
+                }
+            }
             "validate" => c.validate = if let Value::Path(p) = s.value { Some(p) } else { None },
             "bound" => {
                 let lit = str_lit(&s.value);
@@ -1570,9 +1646,6 @@ pub fn parse(input: &DeriveInput, spec: &'static Spec, dir: Direction) -> syn::R
         (None, Some(_)) => Tagging::Untagged,
         (None, None) => Tagging::External,
     };
-    if c.from.is_some() && c.try_from.is_some() {
-        return Err(syn::Error::new(input.ident.span(), "a type is read `from` one type or `try_from` one, not both"));
-    }
     c.body = match &input.data {
         Data::Struct(s) => {
             if let Some(span) = tagged_at.or(rename_all_fields.map(|(_, span)| span)) {
@@ -1640,7 +1713,7 @@ pub fn parse(input: &DeriveInput, spec: &'static Spec, dir: Direction) -> syn::R
     }
     if let Some(s) = c.said.get("repr") {
         let units = matches!(&c.body, Body::Enum { vars, .. } if vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other));
-        if !units || named || c.from.is_some() || c.try_from.is_some() || c.into.is_some() {
+        if !units || named || !c.read.is_own() || !c.write.is_own() {
             return Err(syn::Error::new(s.span, "`repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion"));
         }
     }
@@ -1856,7 +1929,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
 /// are written alike, and the later never reads back.
 fn written_as(shape: &Shape) -> String {
     let fields = shape.fields().iter().filter(|f| !f.skip()).map(|f| {
-        let (as_ty, ty) = (f.as_ty.as_ref().map(|t| quote! { #t }.to_string()), &f.ty);
+        let (as_ty, ty) = (match &f.read { Via::As(a) => Some(quote! { #a }.to_string()), _ => None }, &f.ty);
         format!("{:?} {:?} {as_ty:?} {}", f.name, f.key, quote! { #ty })
     });
     let fields = fields.collect::<Vec<_>>().join(", ");
@@ -2289,14 +2362,6 @@ mod tests {
     fn an_as_field_s_adapter_is_the_field_s_alone() {
         for (src, want) in [
             (
-                "struct S { #[parso(as = A, from = u8)] a: u32 }",
-                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
-            ),
-            (
-                "struct S { #[parso(as = A, into = u32)] a: u32 }",
-                "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
-            ),
-            (
                 "struct S { #[parso(as = A, validate = v)] a: u32 }",
                 "a field is read and written by its adapter, `as`, alone: not beside `from`, `into`, `validate`, `flatten` or `rest`",
             ),
@@ -2327,6 +2392,68 @@ mod tests {
         assert_eq!((quote! { #a }.to_string(), quote! { #t }.to_string()), ("A".to_string(), "u32".to_string()));
         let (a, _) = c.fields()[1].adapted().expect("the pair");
         assert_eq!(quote! { #a }.to_string(), "Vec < Text < ByFromStr > >");
+    }
+
+    /// One conversion a direction: a field is read by one of `as`,
+    /// `from` and `try_from` and written by one of `as` and `into`, a
+    /// type by one of `from` and `try_from` — another conversion's key
+    /// beside it is refused where it stands, so each direction holds
+    /// the one `Via` and a field read two ways is no state the model
+    /// has. The key that says it again takes the later, as every
+    /// key's does. The parent held the four as separate `Option`s and
+    /// cross-checked them after the loop, `as` beside `from`/`into`
+    /// said at the `as`.
+    #[test]
+    fn a_field_is_converted_once_a_direction() {
+        let read = "a field is read by one conversion: `as`, `from` or `try_from`, not two of them";
+        let written = "a field is written by one conversion: `as` or `into`, not both";
+        for (src, want) in [
+            ("struct S { #[parso(as = A, from = u8)] a: u32 }", read),
+            ("struct S { #[parso(from = u8, as = A)] a: u32 }", read),
+            ("struct S { #[parso(as = A, try_from = i64)] a: u32 }", read),
+            ("struct S { #[parso(try_from = i64, as = A)] a: u32 }", read),
+            ("struct S { #[parso(from = u8, try_from = i64)] a: u32 }", read),
+            ("struct S { #[parso(as = A, into = u32)] a: u32 }", written),
+            ("struct S { #[parso(into = u32, as = A)] a: u32 }", written),
+            // The format's own namespace is read after the shared one.
+            ("struct S { #[parso(from = u8)] #[json(as = A)] a: u32 }", read),
+            ("struct S { #[parso(as = A)] #[json(into = u32)] a: u32 }", written),
+        ] {
+            let got = refusal(src, &JSON);
+            assert!(got.contains(want), "{src}: {got}");
+        }
+        // The refusal is the key's alone, said at the second key: the
+        // parse goes no further than it, a third conversion unmet.
+        let e = parse(&syn::parse_str("struct S { #[parso(as = A, from = u8, into = u32)] a: u32 }").unwrap(), &JSON, Direction::Read)
+            .err()
+            .expect("refused");
+        assert_eq!(e.to_string(), read);
+        // One each way stands, and each direction's `Via` holds its own:
+        // `as` both, a `From` with an `Into`, a `TryFrom` alone.
+        let c = parsed("struct S { #[parso(as = A)] a: u32, #[parso(from = u8, into = u32)] b: u16, #[parso(try_from = i64)] c: i8 }", &JSON);
+        let fields = c.fields();
+        assert!(matches!((&fields[0].read, &fields[0].write), (Via::As(_), Via::As(_))), "`as` is both directions'");
+        assert!(matches!((&fields[1].read, &fields[1].write), (Via::From(_), Via::Into(_))), "a `from` beside an `into`: one each way");
+        assert!(matches!(&fields[2].read, Via::TryFrom(_)) && fields[2].write.is_own());
+        // The same key again takes the later: the format's own over the
+        // shared, and the shared's own last word.
+        let spelled = |v: &Via| match v {
+            Via::As(t) | Via::From(t) | Via::TryFrom(t) | Via::Into(t) => quote! { #t }.to_string(),
+            Via::Own => "own".to_owned(),
+        };
+        let c = parsed("struct S { #[parso(from = u8)] #[json(from = u16)] a: u32, #[parso(as = A, as = B)] b: u32, #[parso(into = A, into = B)] c: u32 }", &JSON);
+        let fields = c.fields();
+        assert_eq!((spelled(&fields[0].read), spelled(&fields[0].write)), ("u16".into(), "own".into()));
+        assert_eq!((spelled(&fields[1].read), spelled(&fields[1].write)), ("B".into(), "B".into()));
+        assert_eq!((spelled(&fields[2].read), spelled(&fields[2].write)), ("own".into(), "B".into()));
+        // A type's: one read, refused at the second key as a field's,
+        // the same key again the later's.
+        assert_eq!(
+            refusal("#[parso(from = i64, try_from = u64)] struct S(i64);", &JSON),
+            "a type is read `from` one type or `try_from` one, not both"
+        );
+        let c = parsed("#[parso(from = i64, from = u64, into = Wide)] struct S(i64);", &JSON);
+        assert!(matches!((&c.read, &c.write), (Via::From(t), Via::Into(_)) if quote! { #t }.to_string() == "u64"));
     }
 
     /// A variant whose one value is an `Option` is written as null where

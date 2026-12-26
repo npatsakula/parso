@@ -306,7 +306,9 @@ its plain bytes.
 `from`, `try_from` and `into` read or write the whole type as another
 type that implements the trait; `into` needs the
 type to be `Clone`. A `try_from` error becomes a read error at the
-value. `transparent` reads and writes a struct of one field (others
+value. A field is read by one conversion — `as`, `from` or `try_from`
+— and written by one, `as` or `into`: another's key beside it is
+refused where it stands. `transparent` reads and writes a struct of one field (others
 `skip`ped) as that field; a tuple struct of one field is already
 transparent. One whose field is itself (through `Option`, `Box`, `Rc`, `Arc`) is refused.
 

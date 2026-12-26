@@ -8,7 +8,7 @@
 //! body, so the braces and commas are written in one place.
 
 use parso_derive::emit;
-use parso_derive::model::{self, Body, Container, Direction, Field, Layout, Shape as MShape, Tagging, Var};
+use parso_derive::model::{self, Body, Container, Direction, Field, Layout, Shape as MShape, Tagging, Var, Via};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -256,7 +256,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
         &quote! { #krate::Error },
     ) {
         repr
-    } else if let Some(into) = &c.into {
+    } else if let Via::Into(into) = &c.write {
         quote! {
             let __v: #into = ::core::convert::Into::into(::core::clone::Clone::clone(self));
             #krate::Write::<#krate::Json>::write(&__v, out)?;

@@ -56,7 +56,7 @@
 //! ```
 
 use crate::emit;
-use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Repr, Shape, Spec, Tagging, Var};
+use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Repr, Shape, Spec, Tagging, Var, Via};
 use crate::untagged::{Leaf, Pair};
 use parso_core::re::Re;
 use parso_core::LangTables;
@@ -174,7 +174,7 @@ fn names_text(c: &Container, krate: &TokenStream2) -> Option<TokenStream2> {
 /// than a `u16` transition names — is left unsaid too.
 fn names_tables(c: &Container) -> Option<LangTables> {
     let Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::External, .. }, .. } = &c.body else { return None };
-    if c.from.is_some() || c.try_from.is_some() || vars.is_empty() || !vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other) {
+    if !c.read.is_own() || vars.is_empty() || !vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other) {
         return None;
     }
     let names = vars.iter().flat_map(|v| v.read_names()).map(|n| Re::string(n.chars()));
@@ -1768,7 +1768,7 @@ impl Gen<'_> {
         let (mut vchecks, mut vheld) = (quote! {}, quote! {});
         let body = if let Some(repr) = emit::repr_write(c, &write, &quote! { #krate::Error }) {
             repr
-        } else if let Some(into) = &c.into {
+        } else if let Via::Into(into) = &c.write {
             quote! {
                 let __v: #into = ::core::convert::Into::into(::core::clone::Clone::clone(self));
                 #write(&__v, out)?;

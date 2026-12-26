@@ -8,7 +8,7 @@
 //! type is read, what a unit's kinds are, the message of a field that
 //! is missing.
 
-use crate::model::{Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var};
+use crate::model::{Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var, Via};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::spanned::Spanned as _;
@@ -28,14 +28,15 @@ pub fn read_via(c: &Container, read_trait: &TokenStream2, error: &TokenStream2, 
             ::core::result::Result::Err(#error::custom(::std::format!("{__n} is the discriminant of no variant of `{}`", ::core::stringify!(#name))).with_span(#span))
         });
     }
-    if let Some(from) = &c.from {
-        return Some(quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) });
-    }
-    let from = c.try_from.as_ref()?;
-    Some(quote! {
-        let __at = #at;
-        let __v = <#from as #read_trait>::read(cur)?;
-        ::core::convert::TryFrom::try_from(__v).map_err(|e| #error::custom(e).with_span(#span))
+    Some(match &c.read {
+        Via::From(from) => quote! { <#from as #read_trait>::read(cur).map(::core::convert::From::from) },
+        Via::TryFrom(from) => quote! {
+            let __at = #at;
+            let __v = <#from as #read_trait>::read(cur)?;
+            ::core::convert::TryFrom::try_from(__v).map_err(|e| #error::custom(e).with_span(#span))
+        },
+        // A type has no adapter; one written `into` another is written as itself.
+        Via::Own | Via::As(_) | Via::Into(_) => return None,
     })
 }
 
@@ -84,13 +85,17 @@ pub fn read_validated(c: &Container, body: TokenStream2, read_trait: &TokenStrea
 pub fn validated_read(f: &Field, krate: &TokenStream2, read: impl Fn(&syn::Type) -> TokenStream2) -> Option<TokenStream2> {
     let check = f.validate.as_ref()?;
     let held = f.inner_ty.as_ref().unwrap_or(&f.ty);
-    let (read_ty, make) = match &f.from {
-        None => (held.clone(), quote! { __s.value }),
-        Some((from, false)) => (from.clone(), quote! { ::core::convert::From::from(__s.value) }),
-        Some((from, true)) => (
+    let (read_ty, make) = match &f.read {
+        // The span read is of the type converted from, so a `try_from`'s
+        // error and the check's are said where it stood.
+        Via::From(from) => (from.clone(), quote! { ::core::convert::From::from(__s.value) }),
+        Via::TryFrom(from) => (
             from.clone(),
             quote! { ::core::convert::TryFrom::try_from(__s.value).map_err(|e| #krate::Error::custom(e).with_span(__span.clone()))? },
         ),
+        Via::Own => (held.clone(), quote! { __s.value }),
+        // The model refuses an adapter beside `validate`; `into` is a write's.
+        Via::As(_) | Via::Into(_) => unreachable!("`as` beside `validate`, or `into` of a read"),
     };
     let read = read(&syn::parse_quote! { #krate::Spanned<#read_ty> });
     Some(quote! {
@@ -305,13 +310,15 @@ pub fn bind(v: &Var) -> TokenStream2 {
 /// place, its value read and dropped.
 pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
-    if f.placed() || f.from.is_some() {
+    if f.placed() {
         return quote! { #kind::ANY };
     }
-    if let Some(as_ty) = &f.as_ty {
-        return quote! { <#krate::Got<#as_ty, #ty> as #read>::KINDS };
+    match &f.read {
+        Via::From(_) | Via::TryFrom(_) => quote! { #kind::ANY },
+        Via::As(as_ty) => quote! { <#krate::Got<#as_ty, #ty> as #read>::KINDS },
+        Via::Own => quote! { <#ty as #read>::KINDS },
+        Via::Into(_) => unreachable!("`into` is a write's; the parse sets `write` alone"),
     }
-    quote! { <#ty as #read>::KINDS }
 }
 
 /// The kinds of value the field's write makes, `Read::WRITTEN`'s bits:
@@ -321,13 +328,14 @@ pub fn field_kinds(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> Toke
 /// as any other.
 pub fn field_written(krate: &TokenStream2, f: &Field, read: &TokenStream2) -> TokenStream2 {
     let (kind, ty) = (quote! { #krate::__private::kind }, &f.ty);
-    if f.from.is_some() || f.into.is_some() {
+    if matches!(f.read, Via::From(_) | Via::TryFrom(_)) || matches!(f.write, Via::Into(_)) {
         return quote! { #kind::ANY };
     }
-    if let Some(as_ty) = &f.as_ty {
-        return quote! { <#krate::Got<#as_ty, #ty> as #read>::WRITTEN };
+    match &f.write {
+        Via::As(as_ty) => quote! { <#krate::Got<#as_ty, #ty> as #read>::WRITTEN },
+        Via::Own => quote! { <#ty as #read>::WRITTEN },
+        Via::Into(_) | Via::From(_) | Via::TryFrom(_) => unreachable!("`from` and `try_from` are a read's; the parse sets `read` alone"),
     }
-    quote! { <#ty as #read>::WRITTEN }
 }
 
 /// The kinds of value a shape is read from, one variant of an untagged
@@ -403,7 +411,7 @@ pub fn shape_written(krate: &TokenStream2, c: &Container, read: &TokenStream2, u
 /// variants may be named by integers takes a number too.
 pub fn container_kinds(c: &Container, krate: &TokenStream2, read: &TokenStream2, unit: &TokenStream2, external: &TokenStream2, raw: bool) -> TokenStream2 {
     let kind = quote! { #krate::__private::kind };
-    if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
+    if let Via::From(from) | Via::TryFrom(from) = &c.read {
         return quote! { <#from as #read>::KINDS };
     }
     if c.repr() {
@@ -437,10 +445,10 @@ pub fn container_kinds(c: &Container, krate: &TokenStream2, read: &TokenStream2,
 /// pair.
 pub fn container_written(c: &Container, krate: &TokenStream2, read: &TokenStream2, unit: &TokenStream2, external: &TokenStream2, raw: bool) -> TokenStream2 {
     let kind = quote! { #krate::__private::kind };
-    if c.into.is_some() {
+    if let Via::Into(_) = &c.write {
         return quote! { #kind::ANY };
     }
-    if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
+    if let Via::From(from) | Via::TryFrom(from) = &c.read {
         return quote! { <#from as #read>::WRITTEN };
     }
     if c.repr() {
@@ -463,20 +471,21 @@ pub fn container_written(c: &Container, krate: &TokenStream2, read: &TokenStream
     }
 }
 
-/// A field's value read by its `as` adapter, or as the type it is
-/// `from` or `try_from`, where it says one. `read` makes the read of a
-/// type as the format's derive emits it — a `Result` of it, or an
-/// expression of it where the walk returns its errors early (`?`),
-/// which `early` says — and `spanned` the read of the `Spanned` a
-/// `try_from` conversion reads, spelled as the format spells it; what
-/// the arms make of a read follows `early`: the `Result` mapped, or
-/// the value taken with the error already returned. A `validate` the
-/// field says is [`validated_read`]'s, which wants the read as a
-/// `Result` whatever the walk does, so an early one is wrapped to a
-/// `Result` and unwrapped after. The adapter's read is
-/// `<A as ReadAs<'life, Marker, T>>::read_as(cur)`, `Marker` the type
-/// that is the format and `life` the read's lifetime, both as the
-/// derive names them.
+/// A field's value read through its conversion, where it says one: by
+/// its `as` adapter, or as the type it is `from` or `try_from`. `read`
+/// makes the read of a type as the format's derive emits it — a
+/// `Result` of it, or an expression of it where the walk returns its
+/// errors early (`?`), which `early` says — and `spanned` the read of
+/// the `Spanned` a `try_from` conversion reads, spelled as the format
+/// spells it; what the arms make of a read follows `early`: the
+/// `Result` mapped, or the value taken with the error already
+/// returned. A `validate` the field says is [`validated_read`]'s,
+/// which wants the read as a `Result` whatever the walk does, so an
+/// early one is wrapped to a `Result` and unwrapped after. The
+/// adapter's read is `<A as ReadAs<'life, Marker, T>>::read_as(cur)`,
+/// `Marker` the type that is the format and `life` the read's
+/// lifetime, both as the derive names them. `None` where the field is
+/// read as itself.
 #[allow(clippy::too_many_arguments)]
 pub fn custom_read(
     f: &Field,
@@ -500,22 +509,23 @@ pub fn custom_read(
             false => read,
         });
     }
-    Some(match (f.adapted(), &f.from) {
-        (Some((a, t)), _) => {
+    Some(match &f.read {
+        Via::As(_) => {
+            let (a, t) = f.adapted().expect("an `as` field's adapter is one of its containers, checked at parse");
             let call = quote! { <#a as #krate::ReadAs<#life, #marker, #t>>::read_as(cur) };
             match early {
                 true => quote! { #call? },
                 false => call,
             }
         }
-        (None, Some((from, false))) => {
+        Via::From(from) => {
             let held = read(from);
             match early {
                 true => quote! { ::core::convert::From::from(#held) },
                 false => quote! { #held.map(::core::convert::From::from) },
             }
         }
-        (None, Some((from, true))) => {
+        Via::TryFrom(from) => {
             let held = spanned(from);
             match early {
                 true => quote! {{
@@ -529,18 +539,20 @@ pub fn custom_read(
                 },
             }
         }
-        (None, None) => return None,
+        Via::Own => return None,
+        Via::Into(_) => unreachable!("`into` is a write's; the parse sets `write` alone"),
     })
 }
 
 /// The write of `v`, a reference to a field's value or to what an
-/// `Option` holds, by its `as` adapter or as the type it is `into`,
-/// where it says one: a statement. The adapter's is
-/// `<A as WriteAs<Marker, T>>::write_as(v, out)?`, `Marker` the type
-/// that is the format as the derive names it; `as_into` writes a value
-/// of the `into` type — the format's `Write` of it, or the write the
-/// format's own derive says of the type — given the value made of `v`
-/// and the type it is made into.
+/// `Option` holds, through its conversion, where it says one: by its
+/// `as` adapter or as the type it is `into`: a statement. The
+/// adapter's is `<A as WriteAs<Marker, T>>::write_as(v, out)?`,
+/// `Marker` the type that is the format as the derive names it;
+/// `as_into` writes a value of the `into` type — the format's `Write`
+/// of it, or the write the format's own derive says of the type —
+/// given the value made of `v` and the type it is made into. `None`
+/// where the field is written as itself.
 pub fn custom_write(
     f: &Field,
     krate: &TokenStream2,
@@ -548,13 +560,17 @@ pub fn custom_write(
     v: &TokenStream2,
     as_into: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
 ) -> Option<TokenStream2> {
-    Some(match (f.adapted(), &f.into) {
-        (Some((a, t)), _) => quote! { <#a as #krate::WriteAs<#marker, #t>>::write_as(#v, out)?; },
-        (None, Some(into)) => {
+    Some(match &f.write {
+        Via::As(_) => {
+            let (a, t) = f.adapted().expect("an `as` field's adapter is one of its containers, checked at parse");
+            quote! { <#a as #krate::WriteAs<#marker, #t>>::write_as(#v, out)?; }
+        }
+        Via::Into(into) => {
             let held = quote! { ::core::convert::Into::<#into>::into(::core::clone::Clone::clone(#v)) };
             as_into(into, &held)
         }
-        (None, None) => return None,
+        Via::Own => return None,
+        Via::From(_) | Via::TryFrom(_) => unreachable!("`from` and `try_from` are a read's; the parse sets `read` alone"),
     })
 }
 
