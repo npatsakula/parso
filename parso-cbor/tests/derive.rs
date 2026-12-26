@@ -169,7 +169,15 @@ proptest! {
         let mut bytes = write(&rec).expect("writes");
         let at = at.index(bytes.len());
         prop_assert!(read::<Record>(&bytes[..at]).is_err());
+        // A text key's head made a byte string's of the same length is a
+        // key of another type, which RFC 8949 tells apart and a struct
+        // skips; serde's field names take it as the text, so `ciborium`
+        // reads the field. Only there may the two differ.
+        let text_to_bytes = bytes[at] & 0xe0 == 0x60 && byte == bytes[at] - 0x20;
         bytes[at] = byte;
+        if text_to_bytes {
+            return Ok(());
+        }
         if let (Ok(ours), Some(theirs)) = (read::<Record>(&bytes), theirs_read::<Record>(&bytes)) {
             prop_assert_eq!(format!("{ours:?}"), format!("{theirs:?}"));
         }
