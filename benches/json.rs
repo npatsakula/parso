@@ -61,6 +61,83 @@ fn convert(t: &JsonTok<'_>) -> &'static str {
     }
 }
 
+/// simdjson-style stage 1, handwritten for JSON: one pass over the
+/// document producing a compact list of structural positions — every
+/// token contributes exactly one u32 (punctuation: itself; string: the
+/// opening quote; number and keyword: the start). No token structs, no
+/// automaton, extents resolved on demand by whoever consumes the list.
+/// Prototype for the structural-index template; parity against the
+/// engine's token count is asserted before benching.
+fn structural_positions(input: &str) -> Vec<u32> {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 8 + 1);
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'"' => {
+                out.push(i as u32);
+                // Escape-aware bulk skip of the body.
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                out.push(i as u32);
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                out.push(i as u32);
+                i += 1;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < b.len() && b[i] == b'.' {
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+                    let mut j = i + 1;
+                    if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j].is_ascii_digit() {
+                        i = j;
+                        while i < b.len() && b[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b't' => {
+                out.push(i as u32);
+                i += 4; // true
+            }
+            b'f' => {
+                out.push(i as u32);
+                i += 5; // false
+            }
+            b'n' => {
+                out.push(i as u32);
+                i += 4; // null
+            }
+            _ => break, // not JSON for this prototype
+        }
+    }
+    out
+}
+
 /// gperftools hook, active only under `--profile-time` — criterion calls
 /// start/stop per benchmark in profile mode and never in measurement
 /// mode, so regular numbers are untouched. Writes `<benchmark>.pb` next
@@ -171,6 +248,22 @@ fn bench_json(c: &mut Criterion) {
     // top bucket in the gperftools profile of typed parse.
     g.bench_function("scan", |b| {
         b.iter(|| parso::json::scan(black_box(&big)).unwrap())
+    });
+    // The structural-index prototype: positions instead of tokens.
+    // Sanity: one position per token, escapes included.
+    let probe = r#"[{"a":"x\"y","b":-1.5e3,"c":true,"d":null,"e":false}]"#;
+    assert_eq!(
+        structural_positions(probe).len(),
+        parso::json::scan(probe).unwrap().len(),
+        "structural prototype must produce one position per token"
+    );
+    assert_eq!(
+        structural_positions(&big).len(),
+        parso::json::scan(&big).unwrap().len(),
+        "structural prototype must produce one position per token"
+    );
+    g.bench_function("structural", |b| {
+        b.iter(|| structural_positions(black_box(&big)))
     });
     g.bench_function("lex+map+lr-parse", |b| {
         b.iter(|| {

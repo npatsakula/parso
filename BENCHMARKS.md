@@ -61,8 +61,13 @@ shares of total:
 | numbers (`.any()` scan + `str::parse` re-scan) | 0.18 | the fused-values rung is worth less than the 0.3 estimate |
 | allocs + misc | ~0.5 | tags `Vec<String>`, names, memchr |
 
-The emitted scanner standalone: ≈0.98 ms / ~928 MiB/s (new
-`json/stages/scan`, this session). serde_json pays neither the scan
+The emitted scanner standalone: ≈0.86 ms / ~1.0 GiB/s (`json/stages/scan`,
+same-session A/B). A handwritten structural-index prototype — one pass,
+positions instead of token structs, simdjson's architecture in scalar
+safe Rust (`json/stages/structural`) — runs the same document at
+**0.47 ms / 1.87 GiB/s, 1.84× the emitted scanner**, before any SIMD:
+the template build is greenlit, with `fearless_simd` (opt-in feature)
+as the chunk-classification escalation. serde_json pays neither the scan
 serialization nor the materialization — no token structs exist — and
 that is the gap. Strings already run simdjson's string trick in scalar
 SWAR at 4 GiB/s; what remains is their stage-1 architecture: classify
