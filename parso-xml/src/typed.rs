@@ -1,8 +1,8 @@
-//! The typed layer (docs/typed.md, rungs 1–2 as an experiment): typed
-//! reads over the event streams, resident or streaming — the same
-//! `ReadXml` works over either, which is the architecture's proof.
+//! Typed reads over the event streams, resident or streaming: one
+//! `ReadXml` reads from either. What the derives read and write is in
+//! `docs/derive.md`, "XML".
 //!
-//! Two decisions carry the file:
+//! Two decisions shape the file:
 //!
 //! * **Two phases, enforced by borrows.** XML's head/body shape maps
 //!   to `head()` (attributes, borrowed from the pulled event — no
@@ -11,9 +11,8 @@
 //!   naive designs — attributes borrowing the window while children
 //!   need the next pull — cannot even be written here.
 //! * **Lending pulls, owned handoffs.** `text()` borrows the driver;
-//!   everything crossing a pull boundary is owned. One deliberate
-//!   divergence from the note's deser aspirations, recorded here:
-//!   value adapters compose as types (`HeadValue`), but *structure*
+//!   everything crossing a pull boundary is owned. Value adapters
+//!   compose as types (`HeadValue`), but *structure*
 //!   composes as cursor methods — a child carries a tag name, which a
 //!   `Vec<T>` cannot know. A hand reader that knows its order calls
 //!   `element`, `elements` and `text`; the derive, which takes
@@ -628,7 +627,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
 
     /// The raw next event with its stream-absolute offset (lending)
     /// — the escape hatch for content the typed methods do not shape:
-    /// CDATA adapters, and rung 3's span-preserving `Any` capture.
+    /// CDATA adapters, and the span-preserving `Any` capture.
     pub fn next_raw_at(
         &mut self,
     ) -> Result<Option<(Event<'_>, usize)>, Error> {
@@ -1055,7 +1054,7 @@ impl<T: ReadXml> ReadXml for Box<T> {
 
 /// An element whose body is verbatim — CDATA (or plain text), its
 /// sections joined, as a `]]>` in it is written across two. The escape
-/// hatch as a type: the lending ceremony (owned outcome per pull) lives
+/// hatch as a type: the lending pulls (an owned outcome per pull) are
 /// here, once, instead of in every reader that meets a CDATA section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cdata(pub String);
@@ -1155,8 +1154,8 @@ impl<'p, S: EventSource> Typed<'p, S> {
     /// Captures the current element's content — mixed or not — until
     /// its end tag, consumed here (the enclosing `element` tolerates
     /// it, the `end_consumed` protocol). Iterative: document nesting
-    /// cannot deepen our call stack (docs/typed.md), the capture
-    /// keeps its own stack of open children.
+    /// cannot deepen the call stack: the capture keeps its own stack
+    /// of open children.
     pub fn mixed(&mut self) -> Result<Vec<Any>, Error> {
         let mut roots: Vec<Any> = Vec::new();
         let mut open: Vec<(String, usize, Vec<Any>)> = Vec::new();

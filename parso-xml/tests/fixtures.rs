@@ -1,7 +1,7 @@
 // External fixtures: XML document literals extracted from
 // deser-xml's test suite (mitsuhiko/deser, Apache-2.0). Inputs
-// only — the verdicts are ours (docs/typed.md rung 5: external
-// fixtures, not external oracles).
+// only: the verdicts are ours, since two partial XML readers with
+// different subsets would differ by design.
 
 pub const FIXTURES: &[&str] = &[
     "<a> <b>1</b>\n  <c>2</c> </a>",

@@ -10,7 +10,7 @@
 //! Neither tier decides syntax, and neither keeps the order of a
 //! production by hand. An object, an array and a pair are read through
 //! `json_grammar::steps`, which `grammar!` emits from the parse plan
-//! (docs/parser-plan.md): each place inside a production is a type whose
+//! (docs/readers.md): each place inside a production is a type whose
 //! one method reads what stands there, so a reader takes every bracket,
 //! comma and colon once and in order or doesn't compile, and what it says
 //! was expected is the grammar's text. The driver's calls return between
@@ -426,8 +426,7 @@ impl<'i> Reader<'i> {
 
     // --- pulls ------------------------------------------------------
     // Two tiers over one protocol: the RAW tier (register tokens, no
-    // Result — the derive's hot path; the ABI receipts in
-    // BENCHMARKS.md) and the driver tier (Result<Option<Spanned>>,
+    // Result — the derive's hot path) and the driver tier (Result<Option<Spanned>>,
     // hand readers and the derive's slow twin).
 
     #[doc(hidden)]
@@ -493,8 +492,8 @@ impl<'i> Reader<'i> {
     #[doc(hidden)]
     /// [`Self::tok_err`] for what the grammar says could have been there.
     /// Not `#[cold]`, which `tok_err` isn't either: marked cold, the
-    /// derived walks that call it read number arrays about a tenth slower
-    /// (BENCHMARKS.md, "Readers on the grammar's choices").
+    /// derived walks that call it read number arrays slower (measured;
+    /// BENCHMARKS.md history, "Readers on the grammar's choices").
     #[cold]
     #[inline(never)]
     pub fn expected_err(&mut self, t: Tok, what: &str) -> Error {

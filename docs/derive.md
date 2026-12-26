@@ -1,0 +1,353 @@
+# Deriving readers and writers
+
+Each format has a pair of derives, `ReadX` and `WriteX`, that read a
+type from the format and write it back: `ReadJson`, `ReadToml`,
+`ReadMsgpack`, `ReadCbor`, `ReadBson`, `ReadXml`, `ReadDer`,
+`ReadProto` and their `Write` twins. Each is re-exported by its
+format's crate (`parso::json::ReadJson`).
+
+```rust
+use parso::json::{ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+struct Point { x: i32, y: i32, label: Option<String> }
+
+let p: Point = parso::json::read(r#"{"y": 2, "x": 1}"#).unwrap();
+assert_eq!(p, Point { x: 1, y: 2, label: None });
+assert_eq!(parso::json::write(&p).unwrap(), r#"{"x":1,"y":2}"#);
+```
+
+Fields are read by name in any order. A missing field is an error
+unless it is an `Option` (then `None`) or has a `default`; a repeated
+field is an error; an unknown key is skipped unless the type is
+`deny_unknown`. A `None` field is left out when written.
+
+## Attributes
+
+Attributes go in the shared namespace `#[parso(...)]` or in a format's
+own: `#[json(...)]`, `#[toml(...)]`, `#[msgpack(...)]`, `#[cbor(...)]`,
+`#[bson(...)]`, `#[xml(...)]`, `#[der(...)]`, `#[proto(...)]`. A derive
+reads the shared namespace and then its own, which wins, and ignores the
+other formats'. A misspelled or misplaced key is a compile error under
+the key, with the nearest valid key suggested.
+
+| key | on | meaning |
+|---|---|---|
+| `name = "…"` | field, variant | the name read and written |
+| `alias = "…"` | field, variant | one more name accepted on read; repeatable |
+| `rename_all = "…"` | struct, enum, variant | a naming convention, below |
+| `rename_all_fields = "…"` | enum | the convention for the fields of every struct variant |
+| `default`, `default = expr` | field | an absent field is `Default::default()` or `expr` |
+| `default` | struct | absent fields are taken from the type's `Default` value |
+| `skip` | field | neither read nor written; it gets its default |
+| `skip_if = path` | field | not written when `path(&field)` returns `true` |
+| `keep_none` | field | a `None` is written as null instead of left out |
+| `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's |
+| `rest` | field | keeps the pairs no field took, and writes them back |
+| `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)` |
+| `key = n` | field | an integer key; in protobuf, the field number |
+| `bytes` | field | written as a byte string, not an array of numbers |
+| `deny_unknown` | struct | an unknown key is an error naming the nearest field |
+| `transparent` | struct | a struct of one field is read and written as that field |
+| `from = T`, `try_from = T`, `into = T` | struct, enum | read as `T` and converted; converted and written as `T` |
+| `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds |
+| `array` | struct | written as an array of its fields in order |
+| `tag = "…"`, `untagged` | enum | how variants are told apart, below |
+| `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |
+| `index = n` | variant | an integer that names the variant (MessagePack, CBOR) |
+| `other` | unit variant | read for any name no other variant has |
+| `ext = n` | newtype of bytes | a MessagePack extension of type `n` |
+
+In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,
+`Cow<[u8]>` and `Box<[u8]>` are byte strings without `bytes`.
+
+**A key that does not apply to a format.** `ext` only affects
+MessagePack's encoding, so the other derives ignore it in
+`#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`
+is an error). Keys that change what data is read or written are refused
+where a format cannot honour them: `keep_none` in TOML (no null), `rest`
+in TOML, XML, DER and protobuf. XML reads only `name`, `rename_all`,
+`deny_unknown` and its own keys; DER only `default` on a field;
+protobuf only `key` on a field. Any other shared key is refused by those
+three. In JSON, TOML and BSON, `key = n` is the key spelled as the
+digits of `n`.
+
+## Names
+
+Fields and variants are written under their Rust names unless
+`rename_all` gives a convention: `lowercase`, `UPPERCASE`, `PascalCase`,
+`camelCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `kebab-case`,
+`SCREAMING-KEBAB-CASE`, converted exactly as serde converts them. On an
+enum, `rename_all` names the variants, not their fields; the fields are
+named by `rename_all_fields` on the enum or `rename_all` on the variant.
+`name` always wins over a convention.
+
+```rust
+use parso::json::{ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+#[parso(rename_all = "camelCase")]
+struct User { user_id: u32, #[parso(name = "mail", alias = "email")] e_mail: String }
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+#[parso(rename_all = "kebab-case", rename_all_fields = "camelCase")]
+enum Event { KeyDown { key_code: u8 }, LinearGradient }
+
+let u: User = parso::json::read(r#"{"userId": 7, "email": "a@b.c"}"#).unwrap();
+assert_eq!(parso::json::write(&u).unwrap(), r#"{"userId":7,"mail":"a@b.c"}"#);
+let e = Event::KeyDown { key_code: 4 };
+assert_eq!(parso::json::write(&e).unwrap(), r#"{"key-down":{"keyCode":4}}"#);
+assert_eq!(parso::json::write(&Event::LinearGradient).unwrap(), r#""linear-gradient""#);
+```
+
+## Flattened fields and the rest
+
+A `flatten` field's own fields are read and written as keys of the
+parent, with `prefix` prepended to each. Nothing is buffered: the parent
+offers each key it does not know to its flattened fields. Two fields that
+read the same key are a compile error. A `rest` field, of type
+`parso::format::Rest<'i>`, keeps every pair no field took as its bytes
+in the input, and the writer writes them back unchanged.
+
+```rust
+use parso::json::{ReadJson, WriteJson};
+use parso::format::Rest;
+
+#[derive(ReadJson, WriteJson, Debug)]
+struct Server<'a> {
+    name: &'a str,
+    #[parso(flatten, prefix = "db_")]
+    db: Db<'a>,
+    #[parso(rest)]
+    rest: Rest<'a>,
+}
+
+#[derive(ReadJson, WriteJson, Debug)]
+struct Db<'a> { host: &'a str, port: u16 }
+
+let s: Server = parso::json::read(r#"{"db_port": 5432, "name": "api", "tls": true, "db_host": "pg"}"#).unwrap();
+assert_eq!((s.db.host, s.db.port), ("pg", 5432));
+assert_eq!(s.rest.get("tls"), Some(&br#""tls": true"#[..]));
+assert_eq!(parso::json::write(&s).unwrap(), r#"{"name":"api","db_host":"pg","db_port":5432,"tls": true}"#);
+```
+
+## Enums
+
+By default an enum is externally tagged, as serde writes it: a unit
+variant is its name as a string, any other variant a map of one key,
+the name, to its content. Three attributes change that:
+
+- `tag = "type"` (internally tagged): the variant's name is written
+  under the key `type`, beside the variant's fields. It applies to unit
+  and struct variants only. The reader finds the tag anywhere in the
+  map, then reads the map again from its start; a missing or repeated
+  tag is an error, and a field named like the tag is a compile error.
+- `untagged`: only the content is written. The reader tries each
+  variant, in order, whose content could start with the kind of value
+  ahead, and returns the first that reads. Each untagged enum counts as
+  one level of the format's nesting limit. The input read again by
+  failed attempts is limited to 32 times the furthest position reached
+  (at least 32 × 64 KiB); past that, the read fails with
+  `ErrorKind::Limit`. In JSON every variant must be a newtype, `V(T)`,
+  and the derive refuses an order in which a later variant's output
+  would be read as an earlier one (`f64` before `u64`, `Option<T>`
+  before `T`). Where it cannot tell, because a payload is another
+  derived type, it refuses unless the enum says `allow_undecided`.
+- `other` on a unit variant: any name no variant has reads as it.
+
+```rust
+use parso::json::{ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+#[parso(tag = "type", rename_all = "lowercase")]
+enum Shape { Circle { r: f64 }, Rect { w: u32, h: u32 }, #[parso(other)] Unknown }
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+#[parso(untagged)]
+enum Id { Num(u64), Text(String) }
+
+let s: Shape = parso::json::read(r#"{"w": 3, "type": "rect", "h": 4}"#).unwrap();
+assert_eq!(parso::json::write(&s).unwrap(), r#"{"type":"rect","w":3,"h":4}"#);
+assert_eq!(parso::json::read::<Shape>(r#"{"type": "hexagon"}"#).unwrap(), Shape::Unknown);
+assert_eq!(parso::json::read::<Vec<Id>>(r#"[7, "x"]"#).unwrap(), [Id::Num(7), Id::Text("x".into())]);
+```
+
+## Integer keys and arrays
+
+In MessagePack, CBOR and protobuf `key = n` makes a field's key the
+integer `n`, as in COSE and CWT; `index = n` does the same for a
+variant's name. Say it in the format's own namespace when other formats
+should keep the name. `array` writes a struct as an array of its field
+values in order; a struct is read from either form.
+
+```rust
+use parso::cbor::{ReadCbor, WriteCbor};
+use parso::json::{ReadJson, WriteJson};
+
+#[derive(ReadCbor, WriteCbor, ReadJson, WriteJson, Debug, PartialEq)]
+struct Claims { #[cbor(key = 1)] iss: String, #[cbor(key = 4)] exp: u64 }
+
+let c = Claims { iss: "a".into(), exp: 10 };
+assert_eq!(parso::cbor::write(&c).unwrap(), [0xa2, 0x01, 0x61, b'a', 0x04, 0x0a]);
+assert_eq!(parso::json::write(&c).unwrap(), r#"{"iss":"a","exp":10}"#);
+```
+
+CBOR writes a struct's keys sorted by their encoded bytes (RFC 8949
+§4.2.1); the other formats write fields in declaration order.
+
+`#[msgpack(ext = n)]` on a tuple struct of one byte-string field, with no
+other attribute, makes it a MessagePack extension of type `n`, −128 to
+127. Said as `#[parso(ext = n)]`, the other formats treat the type as
+its plain bytes.
+
+## Conversions
+
+`with = module` reads and writes one field through two functions of
+your own, `read(cur)` over the format's reader and `write(&value, out)`
+into its output buffer. `from`, `try_from` and `into` read or write the
+whole type as another type that implements the trait; `into` needs the
+type to be `Clone`. A `try_from` error becomes a read error at the
+value. `transparent` reads and writes a struct of one field (others
+`skip`ped) as that field; a tuple struct of one field is already
+transparent.
+
+```rust
+use parso::json::{ReadJson, WriteJson};
+use std::time::Duration;
+
+mod secs {
+    use parso::json::{Error, Json, Read, Reader, Write};
+    use std::time::Duration;
+    pub fn read(cur: &mut Reader<'_>) -> Result<Duration, Error> {
+        <u64 as Read<'_, Json>>::read(cur).map(Duration::from_secs)
+    }
+    pub fn write(d: &Duration, out: &mut String) -> Result<(), Error> {
+        Write::<Json>::write(&d.as_secs(), out)
+    }
+}
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq)]
+struct Job { #[parso(with = secs)] timeout: Duration }
+
+#[derive(ReadJson, WriteJson, Clone, Debug, PartialEq)]
+#[parso(try_from = String, into = String)]
+struct Upper(String);
+impl TryFrom<String> for Upper {
+    type Error = &'static str;
+    fn try_from(s: String) -> Result<Self, &'static str> {
+        if s == s.to_uppercase() { Ok(Upper(s)) } else { Err("not upper case") }
+    }
+}
+impl From<Upper> for String { fn from(u: Upper) -> String { u.0 } }
+
+let j: Job = parso::json::read(r#"{"timeout": 30}"#).unwrap();
+assert_eq!(j.timeout, Duration::from_secs(30));
+assert_eq!(parso::json::write(&j).unwrap(), r#"{"timeout":30}"#);
+assert_eq!(parso::json::read::<Upper>(r#""OK""#).unwrap(), Upper("OK".into()));
+assert!(parso::json::read::<Upper>(r#""no""#).unwrap_err().to_string().contains("not upper case"));
+```
+
+A type with type parameters gets a bound per parameter (`T: Read<'i,
+Json>`); `bound = "…"` replaces those bounds with your own.
+
+## XML
+
+`ReadXml` reads a struct of named fields or an enum from one element,
+and `WriteXml` writes what `ReadXml` reads back. The caller names the
+document element: `parso::xml::read(text, "feed")`,
+`parso::xml::write(&value, "feed")`. On a struct's fields:
+
+- `#[xml(attr)]` is an attribute; an `Option` attribute may be missing.
+- `#[xml(text)]` is the element's own text, CDATA included, parsed as
+  the field's type. A struct has at most one; without one, text in the
+  element is an error.
+- Every other field is a child element of the field's name. A `Vec<T>`
+  takes every child of that name, wherever it appears among the others,
+  in document order; an `Option<T>` is a child that may be missing; any
+  other type is a required child that may appear once. `Box<T>` reads
+  as `T`, which lets a type contain itself (`Option<Box<Node>>`).
+- Children are read by name in any order. A child or attribute no field
+  names is skipped, unless the struct is `deny_unknown`; `xmlns` and
+  `xmlns:…` declarations are always accepted.
+
+An enum is one of several elements, one per variant: `Variant(T)` reads
+that element as `T`, a unit variant reads it empty. A variant's element
+is its `name`, its name under `rename_all`, or else its Rust name with
+the first letter lower-cased. A `Vec` of an enum reads a run of mixed
+elements in document order.
+
+`#[xml(ns = "uri")]` on a struct or an enum matches its element by
+namespace URI, whatever prefix the document uses; fields whose types say
+no namespace are in the parent's. The writer declares the default
+namespace (`xmlns="…"`) where it changes and never writes a prefix.
+Attributes are matched by the name as written. The writer escapes `&`,
+`<` and `>` in text and also `"`, tab, line feed and carriage return in
+attributes; a character XML 1.0 does not allow is an error.
+
+```rust
+use parso::xml::{ReadXml, WriteXml};
+
+#[derive(ReadXml, WriteXml, Debug, PartialEq)]
+#[xml(ns = "http://www.w3.org/2005/Atom")]
+struct Feed { title: String, #[parso(name = "entry")] entries: Vec<Entry> }
+
+#[derive(ReadXml, WriteXml, Debug, PartialEq)]
+struct Entry { #[xml(attr)] id: u32, #[xml(text)] body: String }
+
+let doc = r#"<a:feed xmlns:a="http://www.w3.org/2005/Atom"><a:entry id="1">x &amp; y</a:entry><a:title>t</a:title></a:feed>"#;
+let feed: Feed = parso::xml::read(doc, "feed").unwrap();
+assert_eq!(feed.entries, [Entry { id: 1, body: "x & y".into() }]);
+assert_eq!(
+    parso::xml::write(&feed, "feed").unwrap(),
+    r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>t</title><entry id="1">x &amp; y</entry></feed>"#
+);
+```
+
+`parso::xml::each` reads a large document's records one at a time,
+keeping none.
+
+## DER and protobuf
+
+DER reads a struct as a `SEQUENCE` of its fields in order and an enum as
+a `CHOICE`. `#[der(explicit = n)]` and `#[der(implicit = n)]` on a field
+or variant are `[n] EXPLICIT` and `[n] IMPLICIT`. An `Option` field is
+`OPTIONAL`; a `default` field is `DEFAULT`, left out when equal to the
+default (and refused on read if present with that value).
+`#[der(oid = "1.2.840.113549.1.1.11")]` on variants makes a choice by
+object identifier; `parso::der::x509` is built this way.
+
+Protobuf reads a struct as a message, its fields numbered by
+`#[parso(key = n)]` on every field or else by position from 1.
+`#[proto(oneof)]` on an `Option` of an enum makes a `oneof`, each variant
+numbered by `#[proto(key = n)]`; `#[proto(unpacked)]` writes a repeated
+number as one field per element. `parso::protobuf`'s crate page lists
+how each Rust type is encoded.
+
+## Writing
+
+Every format but XML has these writing functions; protobuf's writes
+cannot fail:
+
+| | JSON, TOML | MessagePack, CBOR, BSON, DER | protobuf |
+|---|---|---|---|
+| into a new buffer | `write(&v) -> Result<String>` | `write(&v) -> Result<Vec<u8>>` | `write(&v) -> Vec<u8>` |
+| appended to yours | `write_into(&v, &mut String)` | `write_into(&v, &mut Vec<u8>)` | `write_into(&v, &mut Vec<u8>)`, no `Result` |
+| into an `io::Write` | `write_to(&v, sink)` | `write_to(&v, sink)` | `write_to(&v, sink)` |
+| the encoded length | | `encoded_len(&v) -> Result<usize>` | `encoded_len(&v) -> usize` |
+
+`write_into` leaves the buffer unchanged if the write fails, so one
+buffer can be reused. `write_to` writes into a buffer the thread keeps,
+then to the sink in one call; a sink error is `ErrorKind::Io`.
+`encoded_len` costs a write. JSON also has `write_pretty(&v, "  ")`,
+the same text as `serde_json::to_string_pretty`.
+
+## What a derive emits
+
+`ReadX` implements `parso::format::Read<'i, X>` and `WriteX`
+`parso::format::Write<X>` (XML: the traits `ReadXml` and `WriteXml`), so
+a derived type is also a field, a `Vec` element or an `Option` in
+another. A type with one lifetime may borrow from the input. When an
+attribute is refused, the derive emits the error and an impl whose body
+is `unimplemented!()`, so no further errors follow from it. A derive for
+a format of your own can start from the `parso_derive` crate, which
+parses these attributes into one model.

@@ -1,28 +1,11 @@
-//! `#[derive(WriteJson)]` (docs/writejson.md) — the write twin of
-//! the `ReadJson` lowering: the generated code emits text directly
-//! into the output string (no serde dispatch, no AST), over the
-//! shared helpers (`write_u64`, `write_f64`, `write_json_string` —
-//! the same single sources the serde path rides). Everything is
-//! derived from the field list and types; the grammar never appears
-//! here.
+//! `#[derive(WriteJson)]`, how it is emitted: text pushed straight into
+//! the output string over the shared helpers (`write_u64`, `write_f64`,
+//! `write_json_string`), with no serde dispatch and no tree. What it
+//! writes is in `docs/derive.md`.
 //!
-//! Attributes are `parso_derive::model`'s, shared with `ReadJson`: a
-//! type deriving both reads one rename in both directions.
-//!
-//! **`None`**: a `None` field is written **absent**, which read takes
-//! as `None` as it takes `null`, unless it is `keep_none`; `Option<T>` at value positions, in an
-//! array or a map, writes `null` (the impl in parso-json), there being
-//! no absence there.
-//!
-//! Enums: externally tagged, the four forms byte-identical to the
-//! serde `Ser` — unit `"Unit"`, newtype `{"Circle":2.5}`, tuple
-//! `{"Pair":[-1,"x"]}`, struct `{"Rect":{"w":3,"h":4}}` — every
-//! name through the shared escaper. The field/object emitters are
-//! factored (D1): structs and struct variants share them verbatim.
-//! `#[parso(tag = "key")]` switches to the internally tagged form: the tag
-//! pair first, then the fields (`{"type":"Rect","w":3,"h":4}`) —
-//! the tag rides the same object body as one more leading field
-//! block, so the braces and comma discipline stay in one place.
+//! Structs and struct variants share one object body. Under
+//! `tag = "key"` the tag pair is one more leading field block of that
+//! body, so the braces and commas are written in one place.
 
 use crate::KRATE;
 use parso_derive::model::{self, Body, Container, Field, Fmt, Shape as MShape, Tagging, Var};
@@ -98,7 +81,7 @@ fn field_block(f: &Field, access: TokenStream2) -> TokenStream2 {
     guarded(quote! {{ #p }})
 }
 
-/// The `{…}` body shared by structs and struct variants (D1): the
+/// The `{…}` body shared by structs and struct variants: the
 /// `{}` fast path, the `first` flag, and the self-contained field
 /// blocks.
 fn object_body(blocks: Vec<TokenStream2>) -> TokenStream2 {
@@ -376,8 +359,8 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
     }
 }
 
-/// The externally tagged four-form `match` (D1: struct variants ride
-/// the shared object_body).
+/// The externally tagged four-form `match`; struct variants use the
+/// shared `object_body`.
 fn enum_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
         let (vname, vident, pat) = (&v.name, &v.ident, bind(v));

@@ -1,5 +1,5 @@
-//! `#[derive(ReadXml)]`, which `parso_xml` re-exports beside its trait:
-//! depend on that crate and not on this.
+//! `#[derive(ReadXml)]` and `#[derive(WriteXml)]`, which `parso_xml`
+//! re-exports beside its traits: depend on that crate and not on this.
 
 use proc_macro::TokenStream;
 use quote::quote;
@@ -11,16 +11,19 @@ mod write;
 /// depends on it, as `parso::xml` through the facade otherwise.
 const KRATE: parso_derive::Runtime = parso_derive::Runtime { package: "parso-xml", module: "xml" };
 
-/// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
-/// generating straight-line monomorphized reads on the `Typed`
-/// cursor (attribute syntax in `read.rs`).
+/// Implements `ReadXml`: a struct from one element, `#[xml(attr)]`
+/// fields from its attributes, an `#[xml(text)]` field from its text and
+/// every other field from the child elements of its name, in any order
+/// (a `Vec` takes every such child, an `Option` may be missing); an enum
+/// from the element of one of its variants. The rules and attributes are
+/// in `docs/derive.md`, rendered as `parso::guide::derive`.
 #[proc_macro_derive(ReadXml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_xml(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| read::expand(input.into()).into(), stand_in).into()
 }
 
-/// `#[derive(WriteXml)]`, the twin of `ReadXml`'s: the same attributes,
-/// and what it writes the read derive reads back (`write.rs`).
+/// Implements `WriteXml`: the element `ReadXml` reads back to the same
+/// value, under the same attributes.
 #[proc_macro_derive(WriteXml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_xml(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), |input| write::expand(input), write_stand_in).into()

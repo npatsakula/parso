@@ -1,58 +1,31 @@
 //! `#[derive(Scan)]` and `#[derive(Print)]`: a record from its pattern.
+//! What a user writes, with runnable examples, is the facade's
+//! `parso::record` page (`src/record.rs`).
 //!
-//! ```ignore
-//! #[derive(Scan, Print)]
-//! #[scan("{ip} - {user} [{time}] {status} {bytes}")]
-//! struct Access<'a> {
-//!     ip: Ipv4Addr,
-//!     user: &'a str,
-//!     time: &'a str,
-//!     status: u16,
-//!     #[scan(none = "-")]
-//!     bytes: Option<u64>,
-//! }
-//! ```
+//! Why records are not a grammar: a log line can't be lexed into tokens
+//! first, since `12` is a number, part of a time or part of an address
+//! by where it stands, and "to the end of the line" is no token. A line
+//! has instead a fixed order of fields, so a type is a rule, a struct a
+//! sequence and an enum a choice, with no recursion, and what a type has
+//! to say of itself is two byte sets, `Scan::FIRST` (what it can begin
+//! with) and `Scan::CONTINUE` (what could make a complete one longer).
 //!
-//! The pattern is literals, spaces and `{field}`s; `{{` and `}}` are the
-//! braces themselves. A space is one or more spaces or tabs. A field is
-//! read by what its type is:
+//! The one rule: a record reads one way if what follows a field that
+//! ends itself begins with no byte the field could go on with. The derive
+//! emits it as an assertion a field, `apart(<T as Scan>::CONTINUE, …)`,
+//! a constant outside the `impl` spanned at the field's type, so it holds
+//! for a type the derive never sees inside of and for a record inside a
+//! record (whose `FIRST` and `CONTINUE` are its first and last pieces').
+//! A space against a field that could begin with one, and a `none`
+//! literal against the value it stands for, are the same rule. A record
+//! with a type parameter has its assertions as `const { … }` blocks
+//! inside `scan`, checked for each type it is made with.
 //!
-//! - `&str`, `&[u8]` and `String` are ended by what follows them in the
-//!   pattern: a space, the next literal, or the end of the record;
-//! - under `#[scan(with = path)]` a field of any type is ended the same
-//!   way, and `path` makes it of its text: `str::parse`, another
-//!   format's `read`; `with_bytes = path` is the same of its bytes, and
-//!   `print = path` is what writes a field whose type is no `Print`;
-//! - any other type ends itself, and is a `Scan`;
-//! - `Option<T>` under `#[scan(none = "-")]` is `None` where that
-//!   literal stands.
-//!
-//! An enum has a pattern a variant, a tuple variant's fields being
-//! `{0}`, `{1}`:
-//!
-//! ```ignore
-//! #[derive(Scan, Print)]
-//! enum Line<'a> {
-//!     #[scan("{time} {level} {message}")]
-//!     Entry { time: &'a str, level: Level, message: &'a str },
-//!     #[scan("--- restart {0} ---")]
-//!     Restart(u32),
-//!     #[scan(other)]
-//!     Other(&'a str),
-//! }
-//! ```
-//!
-//! No two variants may read the same line, and `told_apart` is the
-//! proof of it, from the patterns, asking the types only for their
-//! `FIRST`. `#[scan(other)]` is the variant for what is none of the
-//! rest; `#[scan(ordered)]` on the enum gives the proof up and has the
-//! variants tried in the order written.
-//!
-//! What is emitted is calls to `parso_record` and assertions,
-//! checked where the type is compiled: that what follows a field that
-//! ends itself is no more of it, and whatever `told_apart` rests on.
-//! Nothing here decides what a type's bytes are: `FIRST` and `CONTINUE`
-//! are asked of the type.
+//! An enum's variants must not read the same line, and `told_apart`
+//! shows it from the patterns (below). Each variant is read by the
+//! readers' twins that build no error (`try_literal`, `try_word`, …);
+//! where none reads, a cold function reads each again for its error and
+//! returns the one that read furthest.
 
 mod csv;
 
@@ -663,7 +636,25 @@ enum Told {
 }
 
 /// Whether a line can be both `a` and `b`, walking the two patterns
-/// from their starts for as long as they must read the same bytes.
+/// from their starts for as long as they must read the same bytes:
+///
+/// - two literals that differ are apart, and so are a literal and a space;
+/// - a type that ends itself, in the same place in both, reads the same
+///   bytes in both; so does text ended by the same thing, and a word of
+///   text where the other has a literal then a space is that literal.
+///   The walk goes on;
+/// - two things only their types can speak for become an assertion that
+///   their `FIRST` sets share no byte;
+/// - all of one pattern the beginning of the other is no ambiguity: the
+///   longer is tried first, and the bytes it goes on with are added to
+///   the enum's `CONTINUE`, so the one rule covers `INFO` beside `INFORM`;
+/// - text against anything else is not shown apart, and the enum is
+///   refused with both variants named.
+///
+/// It is conservative: it stops at two different types that end
+/// themselves (`u32` against `u64`), at text ended by a literal, and at
+/// a record inside a variant, which is its `FIRST` alone. Each asks for
+/// `#[scan(ordered)]`, which tries the variants in the order written.
 fn told_apart(a: &Record, b: &Record, rt: &TokenStream2, inside: bool) -> Told {
     // Where each is: a piece, and how far into it if it is a literal.
     let (mut i, mut j, mut ai, mut bj) = (0, 0, 0, 0);

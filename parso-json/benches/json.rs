@@ -539,8 +539,7 @@ fn bench_json(c: &mut Criterion) {
     g.bench_function("serde_json", |b| {
         b.iter(|| serde_json::to_string(black_box(&value)).unwrap())
     });
-    // The write tier (docs/writejson.md): the derived direct-emission
-    // writer over the bench document's own shape — no serde
+    // The derived writer over the bench document's own shape — no serde
     // dispatch, no Value tree on either side.
     {
         use parso_json::ReadJson;
@@ -565,7 +564,7 @@ fn bench_json(c: &mut Criterion) {
         .warm_up_time(Duration::from_millis(300))
         .measurement_time(Duration::from_secs(2))
         .sample_size(20);
-    // The native typed tier (docs/readjson.md): the same shape, no
+    // The derived reader: the same shape, no
     // serde visitors anywhere in the read path. The cow variant is
     // the borrowing tier — clean strings are slices of the input.
     {

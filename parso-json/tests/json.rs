@@ -566,7 +566,7 @@ fn writejson_derive_matches_the_serde_path() {
 
 
 // ---------------------------------------------------------------------
-// The parso-native Value (docs/readjson.md): the DOM whose read and
+// `Value`: the DOM whose read and
 // write ride the raw primitives. Its laws on generated documents are
 // `a_document_reads_and_writes_as_serde_json_does` below; here, verdict
 // parity on the trap corpus and the number-spelling pin.

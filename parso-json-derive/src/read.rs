@@ -1,4 +1,5 @@
-//! `#[derive(ReadJson)]`: the generated walk pulls tokens from the
+//! `#[derive(ReadJson)]`, how it is emitted. What it reads is in
+//! `docs/derive.md`. The generated walk pulls tokens from the
 //! cursor one at a time, hands the cursor down
 //! sequentially for nested reads, and maintains the path through the
 //! source's frame hooks. The walk is derived from the field list and
@@ -12,31 +13,18 @@
 //! first element. A reader of one token, a number or a string, asks
 //! `choose_value` and says what its own type wanted.
 //!
-//! Attribute syntax: `#[parso(name = "jsonName")]` renames. An `Option<T>`
-//! field is `None` where it is absent and where it is `null`; `Vec<T>`
-//! fields read repeated elements. Escaped key spellings dispatch through a
-//! cold decoded match (pull mode cannot restart an object — the
-//! decoded arms are generated alongside the signature arms).
+//! A key with an escape in it is matched by a cold match on its decoded
+//! text, generated beside the arms that match the raw bytes: a pull
+//! cannot go back to the start of an object.
 //!
-//! Enums (externally tagged): a bare string names a UNIT variant; a
-//! one-entry object `{"Tag": …}` names the others with the payload
-//! by kind (newtype value, tuple positional array, struct-variant
-//! body through the shared object walk). The tag object pushes a
-//! depth+path frame — recursive newtype enums (`E::N(Box<E>)`)
-//! would otherwise recurse with no depth increment (a stack overflow
-//! before any guard), and the frame keeps the maintained path
-//! agreeing with the batch's reconstructed one (`.shape.Rect.w`).
+//! An externally tagged variant's object pushes a depth and path frame,
+//! so a recursive newtype enum (`E::N(Box<E>)`) is held to the nesting
+//! limit and an error's path names the variant (`.shape.Rect.w`).
 //!
-//! Enums (`#[parso(tag = "key")]`, internally tagged): the object carries
-//! the variant name AT a key. One checkpoint, a scan pass that
-//! finds the tag (values skipped at the token level, duplicate and
-//! missing tags rejected with serde's phrases), a rewind, then the
-//! variant's own object walk with the tag key in the skip set —
-//! the walk has ONE spelling; the tag is never a field and never
-//! an unknown-field error. Unit and struct variants only: a
-//! newtype/tuple payload cannot merge into the tag object (the
-//! cross-derive opacity the untagged gate records), so those are
-//! derive-time errors, never silent.
+//! An internally tagged enum (`tag = "key"`) is read in two passes: a
+//! checkpoint, a pass that finds the tag and skips every other value, a
+//! rewind, then the variant's own object walk with the tag key in its
+//! skip set, so the tag is never a field nor an unknown key.
 
 use crate::KRATE;
 use parso_derive::model::{
@@ -47,7 +35,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{DeriveInput, Ident};
 
-/// Key-signature arms (D2): dispatch by (first content byte, quoted
+/// Key-signature arms: dispatch by (first content byte, quoted
 /// length), and every arm guarded by the rest of the key's bytes, so a
 /// key of a field's first byte and length that is not its name (`hots`
 /// for `host`) is no field of it. Returns the `(byte, len)` match arms and
@@ -837,10 +825,8 @@ fn fields_impl_of(
 
 // ---- untagged ambiguity analysis -----------------------------------
 //
-// The section law is a CONSTRUCTION guarantee, not a corpus: an
-// untagged enum whose variant set breaks `read(write(v)) == v` is
-// rejected at derive time, exactly as `grammar!` rejects ambiguous
-// CFGs. The soundness condition for first-match-wins: for variants
+// An untagged enum whose variant set breaks `read(write(v)) == v` is
+// rejected at derive time, as `grammar!` rejects ambiguous CFGs. The soundness condition for first-match-wins: for variants
 // j < k,
 //     write-language(W_k) ∩ read-language(R_j) = ∅
 // — otherwise a write of variant k re-reads as variant j. Decidable
@@ -1300,8 +1286,7 @@ fn enum_body(
 /// level — the same lenience unknown fields get everywhere; a
 /// second tag key is `duplicate field`, none is `missing field`,
 /// serde's phrases; an unknown name errors at the tag value's
-/// span); a rewind (exact by the streaming contract's own
-/// invariant — the untagged rung's recording); then the variant's
+/// span); a rewind to the checkpoint; then the variant's
 /// own `object_walk` with the tag key in the skip set: never a
 /// field, never an unknown-field error. serde buffers the whole
 /// object into a `Content` tree to do this; the walk scans twice

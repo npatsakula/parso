@@ -1,5 +1,5 @@
-//! The native typed reader's acceptance bar (docs/readjson.md): the
-//! derive vs the serde path over the corpus — verdicts AND values,
+//! The derived reader against the serde path over the corpus, verdicts
+//! and values,
 //! the traps (duplicates, missing, absent-vs-null, unknown fields,
 //! nesting), and the path-error pins.
 
@@ -172,8 +172,7 @@ fn str_fields_reject_escapes_honestly() {
 }
 
 // ---------------------------------------------------------------------
-// The reversibility law (docs/writejson.md — the original's print
-// contract): totality plus section — for every value the tier reads,
+// The round trip: for every value the derive reads,
 // read(write(v)) == v. The one forced consequence is pinned above
 // (None fields write absent); everything else round-trips exactly.
 #[test]

@@ -46,10 +46,9 @@ const PLAIN: [Option<u8>; 128] = {
 /// slice when there are no escapes, otherwise builds an owned string.
 ///
 /// What stands between two backslashes is copied as one run, and an
-/// escape is read from the bytes: by `char`, with every plain one pushed
-/// on its own, the body of an escaped string decoded at 0.74 to 0.86 ns a
-/// byte, which was the whole of what `twitterescaped` read slower than
-/// `twitter` (BENCHMARKS.md, "Numbers and escapes").
+/// escape is read from the bytes; pushing each plain `char` on its own was
+/// what made escaped strings read slower (measured; BENCHMARKS.md history,
+/// "Numbers and escapes").
 pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
     let bytes = raw.as_bytes();
     let Some(mut i) = backslash(bytes, 0) else {

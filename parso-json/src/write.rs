@@ -1,8 +1,8 @@
 //! [`write`], and [`Write`] in JSON for the std types: direct text
-//! emission, no serde dispatch and no tree (docs/writejson.md).
+//! emission, no serde dispatch and no tree.
 //!
-//! **The reversibility contract** (the original's `print`):
-//! `read::<T>(write(v)) == v` for every `v: T` this tier reads. `Option`
+//! **The round trip**: `read::<T>(write(v)) == v` for every `v: T` the
+//! derive reads. `Option`
 //! *fields* in the derive write `None` as **absent**, which reads back
 //! as `None` as `null` does; `Option<T>` at *value* positions, where
 //! nothing can be absent, writes `null`.
@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, HashMap};
 /// Writes a token as the lexer spells it, one of `json_grammar::spelling`. A
 /// one-byte token is pushed as a `char` made in a constant, which is the push the
 /// writers did when they spelled punctuation themselves, instruction for
-/// instruction in the DOM's writer; `push_str` of one byte wrote arrays of numbers
-/// 13% to 22% slower.
+/// instruction in the DOM's writer; `push_str` of one byte measured slower on
+/// arrays of numbers.
 #[macro_export]
 macro_rules! spell {
     ($out:expr, $token:expr) => {{

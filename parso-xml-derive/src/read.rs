@@ -1,39 +1,12 @@
-//! `#[derive(ReadXml)]`: a struct or an enum read from one element.
+//! `#[derive(ReadXml)]`, how it is emitted. What it reads is in
+//! `docs/derive.md`, "XML".
 //!
 //! The generated code is direct calls on the `Typed` cursor, with no
 //! visitor between. Attributes are read in `head`, while the start tag's
-//! event lives; children are read in `body`, taken **by name in whatever
-//! order they come**, which is how real documents write them.
-//!
-//! On a struct's fields:
-//!
-//! * `#[xml(attr)]` — an attribute. `Option<T>` is one that may be missing.
-//! * `#[xml(text)]` — the element's own text, CDATA included, parsed as the
-//!   field's type. At most one.
-//! * `Vec<T>` — every child of that name, wherever among the others it
-//!   stands, in document order.
-//! * `Option<T>` — a child that may be missing.
-//! * anything else — one child, required. `Box<T>` is read as `T`, which
-//!   is how a type holds itself: `Option<Box<Node>>`.
-//! * `#[parso(name = "...")]` (or `#[xml(name = …)]`) gives the attribute's or the element's name where
-//!   the field's own isn't it.
-//!
-//! A child no field names is passed over, and so is an attribute none
-//! does, unless the struct is `#[parso(deny_unknown)]`, as `ReadJson`'s
-//! is: then either is an error that names it. `xmlns` and `xmlns:…` are
-//! let be under it, being declarations and not attributes of the element.
-//! A child that comes twice for a field that isn't a `Vec` is an error,
-//! and so is text in a struct with no `#[xml(text)]`.
-//!
-//! On an enum, each variant is one element name, the variant's with its
-//! first letter lowered or its `name`: `Variant(T)` reads that element
-//! as `T`, and a unit variant reads it empty. A field of an enum's type
-//! takes every child any variant names, so `Vec<Shape>` is a run of
-//! circles and paths in the order they stand.
-//!
-//! What crosses from `head` to `body` is a generated type in a `const _`
-//! block (serde's hygiene pattern); paths are absolute, `::parso_xml::`
-//! or `::parso::xml::` through the facade (`KRATE`).
+//! event lives; children are read in `body`, by name in whatever order
+//! they come. What crosses from `head` to `body` is a generated type in a
+//! `const _` block (serde's hygiene pattern); paths are absolute,
+//! `::parso_xml::` or `::parso::xml::` through the facade (`KRATE`).
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;

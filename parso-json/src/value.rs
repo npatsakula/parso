@@ -1,9 +1,6 @@
-//! The parso-native DOM (docs/readjson.md): a `Value` whose read and
-//! write ride the same raw-tier primitives the derives emit — hand
-//! MECHANISM over the shared protocol (like the `u64`/`String`
-//! impls), never a second grammar. This is the type the serde-compat
-//! path materializes under `Json::parse`, and the last piece before
-//! the hand `Stream` deserializer can retire.
+//! The DOM: a `Value` read and written by the same primitives the
+//! derives emit, as the `u64` and `String` impls are, never a second
+//! grammar.
 //!
 //! Two shape decisions, both reversibility-driven:
 //!
