@@ -61,7 +61,8 @@ the key, with the nearest valid key suggested.
 | `tag = "…"`, `untagged` | enum | how variants are told apart, below |
 | `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |
 | `index = n` | variant | an integer that names the variant (MessagePack, CBOR) |
-| `other` | unit variant | read for any name no other variant has |
+| `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
+| `skip` | variant | never read, and an error when written |
 | `ext = n` | newtype of bytes | a MessagePack extension of type `n` |
 
 In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,

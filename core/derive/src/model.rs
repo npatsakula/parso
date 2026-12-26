@@ -332,8 +332,11 @@ pub struct Var {
     pub aliases: Vec<String>,
     /// `index = n`: the integer that names it where a format has them.
     pub index: Option<i64>,
-    /// `other`: what an unknown variant is read as.
+    /// `other`: what an unknown variant is read as, holding its name
+    /// where it holds a value (`Other(String)`).
     pub other: bool,
+    /// `skip`: never read, and refused when written.
+    pub skip: bool,
     pub shape: Shape,
     pub span: Span,
     pub said: Keys,
@@ -386,12 +389,20 @@ pub struct Container {
     pub allow_undecided: bool,
     pub said: Keys,
     pub body: Body,
+    /// The variants `skip`ped, taken out of `body` by [`Container::directed`].
+    pub skipped: Vec<Ident>,
 }
 
 impl Container {
     /// The container as a read (`read`) or a write sees it: a field
     /// `skip_read` or `skip_write` in that direction is a `skip`.
     pub fn directed(mut self, read: bool) -> Container {
+        // A skipped variant is none of the enum's here; a write of one is
+        // refused by [`Container::skipped_arms`].
+        if let Body::Enum(vars) = &mut self.body {
+            self.skipped = vars.iter().filter(|v| v.skip).map(|v| v.ident.clone()).collect();
+            vars.retain(|v| !v.skip);
+        }
         let shapes: Vec<&mut Shape> = match &mut self.body {
             Body::Struct(s) => vec![s],
             Body::Enum(vars) => vars.iter_mut().map(|v| &mut v.shape).collect(),
@@ -402,6 +413,22 @@ impl Container {
             }
         }
         self
+    }
+
+    /// Whether `v` is an `other` that holds the name it was read by.
+    pub fn holds_name(v: &Var) -> bool {
+        v.other && !matches!(v.shape, Shape::Unit)
+    }
+
+    /// The arms of a write's `match self` that refuse a skipped variant,
+    /// `error` the format's `Error` type.
+    pub fn skipped_arms(&self, error: &TokenStream2) -> TokenStream2 {
+        let name = &self.ident;
+        let arms = self.skipped.iter().map(|v| {
+            let said = format!("the variant `{name}::{v}` is skipped, not written");
+            quote! { #name::#v { .. } => return ::core::result::Result::Err(#error::custom(#said)), }
+        });
+        quote! { #(#arms)* }
     }
 
     /// Every field of the struct or of each variant.
@@ -486,7 +513,7 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("allow_undecided", &[Place::Container], Kind::Flag),
     ("name", &[Place::Field, Place::Variant], Kind::Str),
     ("alias", &[Place::Field, Place::Variant], Kind::Str),
-    ("skip", &[Place::Field], Kind::Flag),
+    ("skip", &[Place::Field, Place::Variant], Kind::Flag),
     ("skip_read", &[Place::Field], Kind::Flag),
     ("skip_write", &[Place::Field], Kind::Flag),
     ("skip_if", &[Place::Field], Kind::Path),
@@ -1028,6 +1055,7 @@ fn parse_variant(
     let mut own_aliases: Option<Vec<String>> = None;
     let mut index = None;
     let mut other = false;
+    let mut skip = false;
     let said = Keys(said(&v.attrs, fmt, Place::Variant, own)?);
     for s in said.0.iter().cloned() {
         match s.key.as_str() {
@@ -1051,9 +1079,13 @@ fn parse_variant(
                 }
             }
             "rename_all" => fields_case = Some(case_of(&s.value)?),
+            "skip" => skip = true,
             "other" => {
-                if !matches!(v.fields, Fields::Unit) {
-                    return Err(syn::Error::new(s.span, "`other` is said of a variant of no fields, what a name none of the others has reads as"));
+                if !matches!(&v.fields, Fields::Unit) && !matches!(&v.fields, Fields::Unnamed(u) if u.unnamed.len() == 1) {
+                    return Err(syn::Error::new(
+                        s.span,
+                        "`other` is said of a variant of no fields, what a name none of the others has reads as, or of one that holds the name, `Other(String)`",
+                    ));
                 }
                 other = true
             }
@@ -1066,7 +1098,7 @@ fn parse_variant(
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
         }
     }
-    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, shape, span: v.span(), said })
+    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, skip, shape, span: v.span(), said })
 }
 
 /// The container read off `input` for `fmt`: every attribute parsed,
@@ -1091,6 +1123,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         allow_undecided: false,
         said: Keys::default(),
         body: Body::Struct(Shape::Unit),
+        skipped: Vec::new(),
     };
     let (mut tag, mut untagged) = (None, None);
     c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
@@ -1224,7 +1257,9 @@ fn check(c: &Container) -> syn::Result<()> {
             }
             if let Tagging::Internal(tag) = &c.tagging {
                 for v in vars {
-                    if let Shape::Tuple(_) = &v.shape {
+                    if let Shape::Tuple(_) = &v.shape
+                        && !Container::holds_name(v)
+                    {
                         return Err(syn::Error::new(
                             v.ident.span(),
                             "an enum with `tag` writes its variants' fields beside the tag: a variant of fields by \
@@ -1469,7 +1504,7 @@ mod tests {
             ("struct S { #[parso(keep_none)] a: u8 }", "`keep_none` is said of an `Option` field"),
             ("#[parso(transparent)] struct S { a: u8, b: u8 }", "`transparent` is said of a struct of one field"),
             ("struct S { #[parso(rest)] a: u8 }", "TOML keeps no fields as their bytes"),
-            ("enum E { #[parso(other)] A(u8) }", "`other` is said of a variant of no fields"),
+            ("enum E { #[parso(other)] A(u8, u8) }", "`other` is said of a variant of no fields"),
             ("#[parso(array)] struct S { #[parso(flatten)] a: u8 }", "a struct written as an array"),
             ("#[parso] struct S { a: u8 }", "write it as `#[parso(...)]`"),
             ("#[parso(rename_all = \"Title\")] struct S { a: u8 }", "unknown rename_all convention"),

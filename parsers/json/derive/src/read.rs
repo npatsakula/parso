@@ -1150,9 +1150,13 @@ fn enum_body(
         .concat();
     let (string_arms, string_decoded) = sig_arms(string_entries);
     // A name no variant has: the `other` variant, where there is one.
+    // Where it holds a value, that is the name, made `From` the `String`.
     let other = vars.iter().find(|v| v.other).map(|v| {
         let id = &v.ident;
-        quote! { #name::#id }
+        match Container::holds_name(v) {
+            true => quote! { #name::#id(::core::convert::From::from(name)) },
+            false => quote! { #name::#id },
+        }
     });
     let string_other = other.as_ref().map(|o| quote! { return ::core::result::Result::Ok(#o); });
     let object_unknown = other.as_ref().map(|o| quote! { if true { cur.skip_value()?; break '__variant #o; } });
@@ -1342,7 +1346,10 @@ fn tagged_body(
     let unknown_tag = match vars.iter().find(|v| v.other) {
         Some(v) => {
             let vname = &v.name;
-            quote! { __tag = ::core::option::Option::Some(::std::string::String::from(#vname)); }
+            quote! {
+                __tag = ::core::option::Option::Some(::std::string::String::from(#vname));
+                __other_name = ::core::option::Option::Some(::core::clone::Clone::clone(&__vname));
+            }
         }
         None => quote! {
             return ::core::result::Result::Err(
@@ -1363,6 +1370,13 @@ fn tagged_body(
             let vident = &v.ident;
             let path = quote! { #name::#vident };
             let vname = &v.name;
+            if Container::holds_name(v) {
+                // The name it holds is the one read; the rest is skipped.
+                return quote! { #vname => {
+                    cur.skip_value()?;
+                    ::core::result::Result::Ok(#path(::core::convert::From::from(__other_name.unwrap_or_default())))
+                } };
+            }
             let walk = object_walk(life, path, v.shape.fields(), deny, &[tag.to_owned()], None);
             quote! { #vname => { #walk } }
         })
@@ -1394,6 +1408,8 @@ fn tagged_body(
         cur.enter()?;
         let mut __tag: ::core::option::Option<::std::string::String> =
             ::core::option::Option::None;
+        #[allow(unused_mut, unused_variables, unused_assignments)]
+        let mut __other_name: ::core::option::Option<::std::string::String> = ::core::option::Option::None;
         let t = #st::pull(cur);
         let _scanned = match members.choose(t.kind()) {
             ::core::result::Result::Ok(#st::Choice_members::nil(close)) => #close_empty,

@@ -811,7 +811,11 @@ impl Gen<'_> {
         if let Some(o) = vars.iter().find(|v| v.other) {
             let id = &o.ident;
             let skip = held.then(|| quote! { if __held { cur.skip_value()?; } });
-            return quote! { _ => { #skip #name::#id } };
+            let value = match Container::holds_name(o) {
+                true => quote! { #name::#id(::core::convert::From::from(__other.shown())) },
+                false => quote! { #name::#id },
+            };
+            return quote! { __other => { #skip #value } };
         }
         let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
         quote! {
@@ -874,7 +878,11 @@ impl Gen<'_> {
         let unknown = match vars.iter().find(|v| v.other) {
             Some(o) => {
                 let id = &o.ident;
-                quote! { _ => { cur.skip_value()?; #name::#id } }
+                let value = match Container::holds_name(o) {
+                    true => quote! { #name::#id(::core::convert::From::from(::std::string::String::from_utf8_lossy(__other).into_owned())) },
+                    false => quote! { #name::#id },
+                };
+                quote! { __other => { cur.skip_value()?; #value } }
             }
             None => {
                 let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
@@ -928,6 +936,9 @@ impl Gen<'_> {
     /// the tag's value read as a key is, text or an integer, and the
     /// variant chosen as it is read.
     fn read_internal_by_index(&self, vars: &[Var], tag: &str) -> TokenStream2 {
+        if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
+            return syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error();
+        }
         let krate = self.krate();
         let name = &self.c.ident;
         let tag_bytes = Literal::byte_string(tag.as_bytes());
@@ -1238,6 +1249,15 @@ impl Gen<'_> {
         let name = &self.c.ident;
         let arms = vars.iter().map(|v| {
             let (vident, vname) = (&v.ident, &v.name);
+            if Container::holds_name(v) {
+                // The name it holds, where a variant's name is written.
+                let named = quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; };
+                let body = match &self.c.tagging {
+                    Tagging::Internal(tag) => self.write_record(&[], by_bind, Some((tag, &named))),
+                    _ => named,
+                };
+                return quote! { #name::#vident(__n) => { #body } };
+            }
             let pat = Self::bind(v);
             let named = match v.index {
                 Some(i) if self.f.fmt.int_keys() => {
@@ -1263,9 +1283,11 @@ impl Gen<'_> {
             };
             quote! { #name::#vident #pat => { #body } }
         });
+        let skipped = self.c.skipped_arms(&quote! { #krate::Error });
         quote! {
             match self {
                 #(#arms)*
+                #skipped
             }
         }
     }

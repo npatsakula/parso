@@ -1695,3 +1695,34 @@ fn a_field_is_skipped_one_way_and_asks_nothing_of_its_type() {
     assert_eq!((back.n, back.sent, back.got, back.held.is_none()), (1, 0, 3, true));
     assert!(read::<Both>(&out).is_err(), "`got` is not written");
 }
+
+/// An `other` variant may hold the name it was read by, and write it
+/// back; a `skip`ped variant is never read and is refused when written —
+/// before, `other` was of a unit variant alone and `skip` of a field.
+#[test]
+fn an_other_variant_holds_its_name_and_a_skipped_one_is_not_written() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    enum Shell {
+        Bash,
+        #[parso(other)]
+        Other(String),
+        #[parso(skip)]
+        Internal(u32),
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(tag = "kind")]
+    enum Event {
+        Click { x: u32 },
+        #[parso(other)]
+        Unknown(String),
+    }
+    for shell in [Shell::Bash, Shell::Other("fish".to_string())] {
+        assert_eq!(read::<Shell>(&parso_json::write(&shell).unwrap()).unwrap(), shell);
+    }
+    let e = parso_json::write(&Shell::Internal(1)).unwrap_err();
+    assert!(e.to_string().contains("the variant `Shell::Internal` is skipped, not written"), "{e}");
+    assert_eq!(read::<Shell>(&parso_json::write(&"Internal").unwrap()).unwrap(), Shell::Other("Internal".to_string()));
+    for event in [Event::Click { x: 1 }, Event::Unknown("scroll".to_string())] {
+        assert_eq!(read::<Event>(&parso_json::write(&event).unwrap()).unwrap(), event);
+    }
+}

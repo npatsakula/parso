@@ -283,11 +283,14 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                     (None, MShape::Unit) => quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Null); },
                 }
             }
-            Body::Enum(vars) => match &c.tagging {
-                Tagging::Untagged => untagged_body(name, vars, &by_bind)?,
-                Tagging::Internal(tag) => tagged_write_body(name, vars, tag, &by_bind),
-                Tagging::External => enum_body(name, vars, &by_bind),
-            },
+            Body::Enum(vars) => {
+                let skipped = c.skipped_arms(&quote! { #KRATE::Error });
+                match &c.tagging {
+                    Tagging::Untagged => untagged_body(name, vars, &by_bind, &skipped)?,
+                    Tagging::Internal(tag) => tagged_write_body(name, vars, tag, &by_bind, &skipped),
+                    Tagging::External => enum_body(name, vars, &by_bind, &skipped),
+                }
+            }
         }
     };
     Ok(quote! {
@@ -321,7 +324,7 @@ fn bind(v: &Var) -> TokenStream2 {
 
 /// The untagged write: the payload alone, no tag (the read side's
 /// mirror — a format property, json's self-delimiting values).
-fn untagged_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2) -> Result<TokenStream2, syn::Error> {
+fn untagged_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> Result<TokenStream2, syn::Error> {
     let mut arms = Vec::new();
     for v in vars {
         match &v.shape {
@@ -341,6 +344,7 @@ fn untagged_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenSt
     Ok(quote! {
         match self {
             #( #arms )*
+            #skipped
         }
     })
 }
@@ -349,9 +353,16 @@ fn untagged_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenSt
 /// then the variant's fields — the tag is one more LEADING field
 /// block, so the braces, the `first` flag, and the comma discipline
 /// all stay in `object_body`.
-fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
+fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
-        let (vident, vname, pat) = (&v.ident, &v.name, bind(v));
+        let (vident, pat) = (&v.ident, bind(v));
+        let (vname, pat) = match Container::holds_name(v) {
+            true => (quote! { ::core::convert::AsRef::<str>::as_ref(__n) }, quote! { (__n) }),
+            false => {
+                let vname = &v.name;
+                (quote! { #vname }, pat)
+            }
+        };
         let tag_block = quote! {{
             if !first {
                 #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma);
@@ -362,23 +373,31 @@ fn tagged_write_body(name: &Ident, vars: &[Var], tag: &str, by_bind: &dyn Fn(&Fi
             #KRATE::__private::write_json_string(#vname, out);
         }};
         let mut blocks = vec![tag_block];
-        blocks.extend(v.shape.fields().iter().map(|f| field_block(f, by_bind(f))));
+        if !Container::holds_name(v) {
+            blocks.extend(v.shape.fields().iter().map(|f| field_block(f, by_bind(f))));
+        }
         let inner = object_body(blocks);
         quote! { #name::#vident #pat => { #inner } }
     });
     quote! {
         match self {
             #( #arms )*
+            #skipped
         }
     }
 }
 
 /// The externally tagged four-form `match`; struct variants use the
 /// shared `object_body`.
-fn enum_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
+fn enum_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream2, skipped: &TokenStream2) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
         let (vname, vident, pat) = (&v.name, &v.ident, bind(v));
         let path = quote! { #name::#vident };
+        if Container::holds_name(v) {
+            return quote! {
+                #path(__n) => #KRATE::__private::write_json_string(::core::convert::AsRef::<str>::as_ref(__n), out),
+            };
+        }
         let inner = match &v.shape {
             MShape::Unit => {
                 return quote! {
@@ -403,6 +422,7 @@ fn enum_body(name: &Ident, vars: &[Var], by_bind: &dyn Fn(&Field) -> TokenStream
     quote! {
         match self {
             #(#arms)*
+            #skipped
         }
     }
 }
