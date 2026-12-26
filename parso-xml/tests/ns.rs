@@ -173,3 +173,24 @@ fn the_head_says_its_namespace() {
     }
     read::<Probe>("<xml:lang/>", "lang").unwrap();
 }
+
+/// Namespaced types two levels down: the scope is kept where asked, and
+/// without it the read is refused, saying why.
+#[derive(ReadXml, Debug, PartialEq)]
+struct Page {
+    drawing: Drawing,
+}
+
+#[test]
+fn a_namespace_deeper_than_the_root_asks_for_the_scope() {
+    let doc = "<page xmlns:s='urn:shapes'><drawing><s:dot/></drawing></page>";
+    let xml = Xml::new();
+    let e = Typed::new(xml.events(doc)).element::<Page>("page").unwrap_err();
+    assert!(e.to_string().contains("Typed::namespaces"), "{e}");
+    let page = Typed::new(xml.events(doc)).namespaces().element::<Page>("page").unwrap();
+    assert_eq!(page.drawing.shape, vec![Shape::Dot]);
+    let page = Typed::new(xml.events_reader(doc.as_bytes()).with_window(5)).namespaces().element::<Page>("page").unwrap();
+    assert_eq!(page.drawing.shape, vec![Shape::Dot]);
+    // The root's type or a field of it saying one keeps it unasked.
+    const { assert!(!<Page as ReadXml>::NAMESPACED && <Drawing as ReadXml>::NAMESPACED && <Feed as ReadXml>::NAMESPACED) };
+}

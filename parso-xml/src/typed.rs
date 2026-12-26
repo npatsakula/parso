@@ -78,8 +78,9 @@ pub struct ElementHead<'e> {
     /// it owned across the phases.
     pub at: usize,
     attrs: &'e [Attr<'e>],
-    /// The namespace declarations in scope, this tag's own last.
-    scope: &'e [Decl],
+    /// The namespace declarations in scope, this tag's own last; none
+    /// where the reader does not keep them.
+    scope: Option<&'e [Decl]>,
 }
 
 /// A namespace declaration in scope: `xmlns:prefix="uri"`, or `xmlns="uri"`
@@ -105,10 +106,19 @@ fn resolve<'s>(scope: &'s [Decl], prefix: &str) -> Option<&'s str> {
 }
 
 /// The scope as it is inside the element whose tag holds `attrs`, opened
-/// at `depth`: the declarations of elements no longer open dropped, its
-/// own pushed.
-#[inline]
-fn enter(scope: &mut Vec<Decl>, depth: usize, attrs: &[Attr<'_>]) {
+/// at `depth`, where a scope is kept: the declarations of elements no
+/// longer open dropped, its own pushed.
+#[inline(always)]
+fn enter(scope: &mut Option<Vec<Decl>>, depth: usize, attrs: &[Attr<'_>]) {
+    if let Some(scope) = scope
+        && !(attrs.is_empty() && scope.is_empty())
+    {
+        enter_some(scope, depth, attrs);
+    }
+}
+
+#[inline(never)]
+fn enter_some(scope: &mut Vec<Decl>, depth: usize, attrs: &[Attr<'_>]) {
     while scope.last().is_some_and(|d| d.depth >= depth) {
         scope.pop();
     }
@@ -131,10 +141,11 @@ impl<'e> ElementHead<'e> {
     }
 
     /// The namespace the element is in, by its prefix or the default in
-    /// scope; none where its prefix, or the default, is undeclared.
+    /// scope; none where its prefix, or the default, is undeclared, and
+    /// where the reader keeps no scope (see [`Typed::namespaces`]).
     pub fn namespace(&self) -> Option<&'e str> {
         let prefix = self.name.split_once(':').map_or("", |(p, _)| p);
-        resolve(self.scope, prefix)
+        resolve(self.scope?, prefix)
     }
 
     pub fn attr(&self, name: &str) -> Option<&'e Attr<'e>> {
@@ -282,6 +293,11 @@ pub trait ReadXml: Sized {
     /// whatever prefix names it (`#[xml(ns = "…")]`). `None`: by the name
     /// as written, or, as a field of a type that has one, in that one.
     const NS: Option<&'static str> = None;
+    /// Whether reading this type as the document element needs the
+    /// declarations of namespaces kept: it, or a field of it, says one. A
+    /// type with none whose fields' types say none, over a namespaced
+    /// type deeper in, is read with [`Typed::namespaces`].
+    const NAMESPACED: bool = Self::NS.is_some();
     fn head(_head: &ElementHead<'_>) -> Result<Self::State, Error>;
     fn body<S: EventSource>(
         cur: &mut Typed<S>,
@@ -303,17 +319,28 @@ pub fn tag_of<'p, T: ReadXml>(name: &str, place: &'p str) -> Option<&'p str> {
 
 /// [`tag_of`] where namespaces are said: `T`'s, or else `parent`'s, the
 /// struct `T` is a field of, the element's namespace by URI and its name
-/// after its prefix; where neither says one, the name as written.
+/// after its prefix; where neither says one, the name as written. An
+/// error where a namespace is said and the reader keeps no scope.
 #[inline]
-pub fn tag_in<'p, T: ReadXml>(head: &ElementHead<'_>, place: &'p str, parent: Option<&str>) -> Option<&'p str> {
+pub fn tag_in<'p, T: ReadXml>(head: &ElementHead<'_>, place: &'p str, parent: Option<&str>) -> Result<Option<&'p str>, Error> {
     let ns = match (T::NS, parent) {
         (Some(ns), _) | (None, Some(ns)) => ns,
-        (None, None) => return tag_of::<T>(head.name, place),
+        (None, None) => return Ok(tag_of::<T>(head.name, place)),
     };
-    match head.namespace() == Some(ns) {
+    let Some(scope) = head.scope else { return Err(untracked(ns)) };
+    let prefix = head.name.split_once(':').map_or("", |(p, _)| p);
+    Ok(match resolve(scope, prefix) == Some(ns) {
         true => tag_of::<T>(head.local_name(), place),
         false => None,
-    }
+    })
+}
+
+#[cold]
+fn untracked(ns: &str) -> Error {
+    Error::custom(format!(
+        "a type in the namespace `{ns}` is read where no namespace declarations are kept: \
+         they are where the document element's type or a field of it says one, or by `Typed::namespaces`"
+    ))
 }
 
 // ---------------------------------------------------------------------
@@ -343,8 +370,8 @@ pub struct Typed<'p, S> {
     child_at: usize,
     /// The namespace declarations of the open elements, outermost first,
     /// each at its depth; those of an element closed are dropped at the
-    /// next start tag.
-    scope: Vec<Decl>,
+    /// next start tag. None where they are not kept.
+    scope: Option<Vec<Decl>>,
 }
 
 /// `at byte N (path: a.b[2])` — rendered only on errors.
@@ -380,7 +407,17 @@ fn anchor(path: &[PathSeg<'_>], at: usize, e: Error) -> Error {
 
 impl<'p, S: EventSource> Typed<'p, S> {
     pub fn new(src: S) -> Self {
-        Typed { src, path: Vec::new(), end_consumed: false, child_at: 0, scope: Vec::new() }
+        Typed { src, path: Vec::new(), end_consumed: false, child_at: 0, scope: None }
+    }
+
+    /// Keeps the declarations of namespaces as it reads, which a type of
+    /// `#[xml(ns = "…")]` is matched by. They are kept without asking where
+    /// the document element's type, or a field of it, says a namespace
+    /// ([`ReadXml::NAMESPACED`]); a document whose namespaced types are
+    /// deeper than that asks here, and is refused, saying so, without it.
+    pub fn namespaces(mut self) -> Self {
+        self.scope.get_or_insert_with(Vec::new);
+        self
     }
 
     /// The source, returned — readers that finish early hand it back.
@@ -446,9 +483,16 @@ impl<'p, S: EventSource> Typed<'p, S> {
             return Err(err_at(path, at,
                 wanted(format!("<{want}>"), Found::Named(format!("{ev:?}").into()))));
         };
+        if T::NAMESPACED && scope.is_none() {
+            *scope = Some(Vec::new());
+        }
         enter(scope, path.len() + 1, attrs);
-        let head = ElementHead { name, at, attrs, scope };
-        let Some(want) = tag_in::<T>(&head, want, None) else {
+        let head = ElementHead { name, at, attrs, scope: scope.as_deref() };
+        let routed = match tag_in::<T>(&head, want, None) {
+            Ok(r) => r,
+            Err(e) => return Err(anchor(path, at, e)),
+        };
+        let Some(want) = routed else {
             return Err(err_at(path, at,
                 wanted(format!("<{want}>"), Found::Named(format!("<{name}>").into()))));
         };
@@ -556,8 +600,12 @@ impl<'p, S: EventSource> Typed<'p, S> {
             match ev {
                 Event::StartTag { name, attrs, self_closing } => {
                     enter(scope, path.len() + 1, &attrs);
-                    let head = ElementHead { name, at, attrs: &attrs[..], scope };
-                    let Some(tag) = tag_in::<T>(&head, tag, None) else {
+                    let head = ElementHead { name, at, attrs: &attrs[..], scope: scope.as_deref() };
+                    let routed = match tag_in::<T>(&head, tag, None) {
+                        Ok(r) => r,
+                        Err(e) => return Err(anchor(path, at, e)),
+                    };
+                    let Some(tag) = routed else {
                         return Err(err_at(path, at, wanted(format!("<{tag}> or the end tag"), Found::Named(format!("<{name}>").into()))));
                     };
                     path.push(PathSeg {
@@ -630,7 +678,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 Some(Event::StartTag { name, attrs, self_closing }) => {
                     *child_at = at;
                     enter(scope, path.len() + 1, &attrs);
-                    return match head(&ElementHead { name, at, attrs: &attrs[..], scope }) {
+                    return match head(&ElementHead { name, at, attrs: &attrs[..], scope: scope.as_deref() }) {
                         Ok(p) => Ok(Some((p, self_closing))),
                         Err((e, tag, index)) => {
                             path.push(PathSeg { tag, index, at });
@@ -755,6 +803,9 @@ impl<'p, S: EventSource> Typed<'p, S> {
         // over, its runs one at a time.
         let mut text = String::new();
         let depth = self.path.len();
+        if T::NAMESPACED && self.scope.is_none() {
+            self.scope = Some(Vec::new());
+        }
         let mut open = self.open_root(root)?;
         let mut count = 0;
         // Down to the records' container.
@@ -783,7 +834,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
             loop {
                 text.clear();
                 let index = count;
-                let next = self.child(Some(&mut text), |head| match tag_in::<T>(head, tag, None) {
+                let next = self.child(Some(&mut text), |head| match tag_in::<T>(head, tag, None).map_err(|e| (e, tag, Some(index)))? {
                     Some(t) => T::head(head).map(|st| Some((st, t))).map_err(|e| (e, t, Some(index))),
                     None => Ok(None),
                 })?;
@@ -903,6 +954,7 @@ impl<T: ReadXml> ReadXml for Box<T> {
     type State = T::State;
     const TAGS: Option<&'static [&'static str]> = T::TAGS;
     const NS: Option<&'static str> = T::NS;
+    const NAMESPACED: bool = T::NAMESPACED;
     fn head(head: &ElementHead<'_>) -> Result<T::State, Error> {
         T::head(head)
     }

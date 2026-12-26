@@ -156,9 +156,16 @@ not have it.)
    struct it is a field of; under a type with none, names are matched
    as written, as before. The driver keeps the declarations of the open
    elements, each at its depth, dropping a closed element's at the
-   next start tag; an element with no `xmlns` attribute pushes nothing
-   and a type without a namespace routes by `tag_of` as it did (the
-   branch is a constant). The writer declares the default namespace
+   next start tag — where it is to: the document element's type or a
+   field of it says a namespace (`ReadXml::NAMESPACED`, of the types'
+   `NS` constants and not of each other's, so a type that holds itself
+   is no cycle), or the reader asks, `Typed::new(src).namespaces()`. A
+   namespaced type read where no scope is kept is an error that says
+   so, not a silent mismatch. Kept always, at every start tag, it cost
+   1–2.5% more instructions on rpm_primary.xml and sample_rss.xml typed
+   rows over five layouts of the code tried, which no reader of a
+   document without namespaces should pay. A type without a namespace
+   routes by `tag_of` as it did (the branch is a constant). The writer declares the default namespace
    where it changes (`xmlns="…"`, `Writer::next_in`); attributes are
    matched by the name as written, an unprefixed one being in no
    namespace. Not built: prefixed attributes by URI, and writing under

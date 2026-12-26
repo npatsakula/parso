@@ -285,7 +285,7 @@ fn expand_struct(
             _ => quote! { ::core::option::Option::None },
         };
         quote! {
-            if let ::core::option::Option::Some(tag) = #route {
+            if let ::core::option::Option::Some(tag) = #route.map_err(|e| (e, #tag, #index))? {
                 return match <#ty as ::parso_xml::ReadXml>::head(head) {
                     Ok(st) => Ok(__Pending::#v(st, tag)),
                     Err(e) => Err((e, tag, #index)),
@@ -349,6 +349,11 @@ fn expand_struct(
     };
 
     let ns_const = ns_const(ns);
+    let field_types = children.iter().map(|c| &c.ty);
+    let namespaced = quote! {
+        const NAMESPACED: bool = <#name as ::parso_xml::ReadXml>::NS.is_some()
+            #( || <#field_types as ::parso_xml::ReadXml>::NS.is_some() )*;
+    };
     Ok(quote! {
         const _: () = {
             #[doc(hidden)]
@@ -366,6 +371,7 @@ fn expand_struct(
             impl ::parso_xml::ReadXml for #name {
                 type State = #state_name;
                 #ns_const
+                #namespaced
                 fn head(
                     head: &::parso_xml::ElementHead<'_>,
                 ) -> Result<#state_name, ::parso_xml::Error> {
@@ -450,6 +456,11 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
         None => quote! { #s, },
     });
     let ns_const = ns_const(ns);
+    let variant_types = variants.iter().filter_map(|v| v.ty.as_ref());
+    let namespaced = quote! {
+        const NAMESPACED: bool = <#name as ::parso_xml::ReadXml>::NS.is_some()
+            #( || <#variant_types as ::parso_xml::ReadXml>::NS.is_some() )*;
+    };
     let heads: Vec<TokenStream2> = variants.iter().zip(&slot).map(|(v, s)| {
         let tag = &v.tag;
         match &v.ty {
@@ -490,6 +501,7 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
                 const TAGS: ::core::option::Option<&'static [&'static str]> =
                     ::core::option::Option::Some(&[ #( #tags ),* ]);
                 #ns_const
+                #namespaced
                 fn head(
                     head: &::parso_xml::ElementHead<'_>,
                 ) -> Result<#state_name, ::parso_xml::Error> {
@@ -564,7 +576,8 @@ mod tests {
         let s = expand("#[xml(ns = \"urn:a\")] struct A { b: B }").unwrap();
         for part in [
             "const NS : :: core :: option :: Option < & 'static str > = :: core :: option :: Option :: Some (\"urn:a\") ;",
-            ":: parso_xml :: __private :: tag_in :: < B > (head , \"b\" , < A as :: parso_xml :: ReadXml > :: NS)",
+            ":: parso_xml :: __private :: tag_in :: < B > (head , \"b\" , < A as :: parso_xml :: ReadXml > :: NS) . map_err",
+            "const NAMESPACED : bool = < A as :: parso_xml :: ReadXml > :: NS . is_some () || < B as :: parso_xml :: ReadXml > :: NS . is_some () ;",
         ] {
             assert!(s.contains(part), "{part}\n{s}");
         }
