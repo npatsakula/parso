@@ -115,7 +115,7 @@ proptest! {
         let wide = write(&i).unwrap();
         let kept: Integer<'_> = read(&wide).unwrap();
         prop_assert_eq!(write(&kept).unwrap(), wide.clone());
-        prop_assert_eq!(&kept.0[..], &wide[2..]);
+        prop_assert_eq!(kept.as_bytes(), &wide[2..]);
     }
 
     #[test]
@@ -148,7 +148,7 @@ proptest! {
         if let Some(last) = whole.last_mut() {
             *last &= 0xFF << unused;
         }
-        let bits = BitString { unused, bytes: Cow::Borrowed(&whole) };
+        let bits = BitString::new(unused, &whole[..]).unwrap();
         let theirs = der::asn1::BitStringRef::new(unused, &whole).unwrap().to_der().unwrap();
         prop_assert_eq!(&write(&bits).unwrap(), &theirs);
         prop_assert_eq!(read::<BitString<'_>>(&theirs).unwrap(), bits);
@@ -338,7 +338,7 @@ fn the_traps() {
     typed::<UtcTime<'_>>(&[0x17, 0x01, b'x'], utc);
     typed::<UtcTime<'_>>(&[&[0x17u8, 0x0B][..], b"7001010000Z"].concat(), utc);
     typed::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700132000000Z"].concat(), utc);
-    assert_eq!(read::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700101000000Z"].concat()).unwrap(), UtcTime("700101000000Z"));
+    assert_eq!(read::<UtcTime<'_>>(&[&[0x17u8, 0x0D][..], b"700101000000Z"].concat()).unwrap(), UtcTime::new("700101000000Z").unwrap());
     // A time is read where the moment it says is made, damaged anywhere.
     for text in ["700101000000Z", "000229000000Z", "20500101000000.25Z", "99991231235959Z"] {
         let utc = text.len() == 13;
@@ -350,8 +350,8 @@ fn the_traps() {
                 let tag = if utc { 0x17 } else { 0x18 };
                 let bytes = [&[tag, damaged.len() as u8][..], damaged.as_bytes()].concat();
                 let (read, moment) = match utc {
-                    true => (read::<UtcTime<'_>>(&bytes).is_ok(), UtcTime(&damaged).to_system_time().is_some()),
-                    false => (read::<GeneralizedTime<'_>>(&bytes).is_ok(), GeneralizedTime(&damaged).to_system_time().is_some()),
+                    true => (read::<UtcTime<'_>>(&bytes).is_ok(), UtcTime::new(&damaged).and_then(|t| t.to_system_time()).is_some()),
+                    false => (read::<GeneralizedTime<'_>>(&bytes).is_ok(), GeneralizedTime::new(&damaged).and_then(|t| t.to_system_time()).is_some()),
                 };
                 assert_eq!(read, moment, "{damaged}");
             }
@@ -364,8 +364,14 @@ fn the_traps() {
 
     // What is not written.
     let unwritten = |made: parso_der::Result<Vec<u8>>| made.unwrap_err().to_string();
-    assert_eq!(unwritten(write(&Integer(Cow::Borrowed(&[0, 1])))), "expected an INTEGER in the fewest bytes that say it, found one in more");
-    assert_eq!(unwritten(write(&BitString { unused: 9, bytes: Cow::Borrowed(&[1]) })), "a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero");
+    // What is not made: an INTEGER in more bytes than say it, or none;
+    // bits past a byte's, or unused ones set; a time not of a date.
+    assert!(Integer::new(&[0, 1][..]).is_none() && Integer::new(&[0xFF, 0x80][..]).is_none() && Integer::new(&[][..]).is_none());
+    for n in [0, 1, -1, 127, 128, -128, -129, i64::MAX, i64::MIN] {
+        assert_eq!(read::<i64>(&write(&Integer::from_i64(n)).unwrap()).unwrap(), n);
+    }
+    assert!(BitString::new(8, &[0][..]).is_none() && BitString::new(1, &[1][..]).is_none() && BitString::new(1, &[][..]).is_none());
+    assert!(UtcTime::new("x").is_none() && UtcTime::new("700132000000Z").is_none() && GeneralizedTime::new("20500101000000.50Z").is_none());
     assert_eq!(unwritten(write(&Implicit::<0, Raw<'_>>(Raw(&[5, 0])))), any);
     // A year a GeneralizedTime has no four digits for.
     let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_800);
@@ -392,7 +398,7 @@ fn a_reader_is_driven_by_hand() {
     assert!(cur.at(Tag::OBJECT_IDENTIFIER));
     let oid: Oid<'_> = cur.value().unwrap();
     assert_eq!((oid.to_string().as_str(), oid.as_bytes()), ("2.5.4.3", &[0x55, 0x04, 0x03][..]));
-    assert_eq!(cur.value::<UtcTime<'_>>().unwrap().0, "261114230538Z");
+    assert_eq!(cur.value::<UtcTime<'_>>().unwrap().as_str(), "261114230538Z");
     assert_eq!(cur.peek_tag(), Some((Tag::SET, true)));
     cur.begin(Tag::SET).unwrap();
     let mut set = Vec::new();

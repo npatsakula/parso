@@ -9,9 +9,31 @@ use std::borrow::Cow;
 use std::fmt;
 
 /// An `INTEGER` of any size: its bytes, two's complement, the high
-/// byte first, the fewest that say it. A serial number, a modulus.
+/// byte first, the fewest that say it, which [`Integer::new`] holds them
+/// to. A serial number, a modulus.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Integer<'i>(pub Cow<'i, [u8]>);
+pub struct Integer<'i>(Cow<'i, [u8]>);
+
+impl<'i> Integer<'i> {
+    /// `bytes` as an `INTEGER`, or `None` where they are none or more
+    /// than the fewest that say their number.
+    pub fn new(bytes: impl Into<Cow<'i, [u8]>>) -> Option<Integer<'i>> {
+        let bytes = bytes.into();
+        integer(&bytes).is_ok().then_some(Integer(bytes))
+    }
+
+    /// `n` in the fewest bytes that say it.
+    pub fn from_i64(n: i64) -> Integer<'static> {
+        let bytes = n.to_be_bytes();
+        let skip = bytes.windows(2).take_while(|w| integer(w).is_err()).count();
+        Integer(Cow::Owned(bytes[skip..].to_vec()))
+    }
+
+    /// Its bytes, two's complement, the high byte first.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 /// An `OCTET STRING`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -21,19 +43,63 @@ pub struct OctetString<'i>(pub Cow<'i, [u8]>);
 /// no bits of it, which are zero.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BitString<'i> {
-    pub unused: u8,
-    pub bytes: Cow<'i, [u8]>,
+    pub(crate) unused: u8,
+    pub(crate) bytes: Cow<'i, [u8]>,
 }
 
-/// A `UTCTime` as it is written, `YYMMDDHHMMSSZ`: read where it is of
-/// a date in that form, written as it is held.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct UtcTime<'i>(pub &'i str);
+impl<'i> BitString<'i> {
+    /// `bytes` of which the last one's low `unused` bits are no bits, or
+    /// `None` where `unused` is past 7, not 0 of no bytes, or those bits
+    /// are not zero.
+    pub fn new(unused: u8, bytes: impl Into<Cow<'i, [u8]>>) -> Option<BitString<'i>> {
+        let bytes = bytes.into();
+        let fits = unused < 8 && bytes.last().map_or(unused == 0, |last| last & ((1u8 << unused) - 1) == 0);
+        fits.then_some(BitString { unused, bytes })
+    }
 
-/// A `GeneralizedTime` as it is written, `YYYYMMDDHHMMSSZ`: read where
-/// it is of a date in that form, written as it is held.
+    /// How many of the last byte's low bits are no bits of it.
+    pub fn unused(&self) -> u8 {
+        self.unused
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A `UTCTime` as it is written, `YYMMDDHHMMSSZ` of a date (X.690
+/// §11.8), which [`UtcTime::new`] holds it to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct GeneralizedTime<'i>(pub &'i str);
+pub struct UtcTime<'i>(pub(crate) &'i str);
+
+/// A `GeneralizedTime` as it is written, `YYYYMMDDHHMMSS[.f]Z` of a
+/// date with no trailing zero (X.690 §11.7), which
+/// [`GeneralizedTime::new`] holds it to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GeneralizedTime<'i>(pub(crate) &'i str);
+
+impl<'i> UtcTime<'i> {
+    /// `text` as a `UTCTime`, or `None` where it is not one of a date.
+    pub fn new(text: &'i str) -> Option<UtcTime<'i>> {
+        time_form(text.as_bytes(), true).then_some(UtcTime(text))
+    }
+
+    pub fn as_str(&self) -> &'i str {
+        self.0
+    }
+}
+
+impl<'i> GeneralizedTime<'i> {
+    /// `text` as a `GeneralizedTime`, or `None` where it is not one of a
+    /// date.
+    pub fn new(text: &'i str) -> Option<GeneralizedTime<'i>> {
+        time_form(text.as_bytes(), false).then_some(GeneralizedTime(text))
+    }
+
+    pub fn as_str(&self) -> &'i str {
+        self.0
+    }
+}
 
 macro_rules! of_bytes {
     ($(($t:ty, $tag:ident, |$body:ident, $at:ident| $made:expr))*) => {$(
@@ -59,14 +125,9 @@ of_bytes! {
         |body, at| integer(body).map(|body| Integer(Cow::Borrowed(body))).map_err(|e| e.at(at)))
     (OctetString<'i>, OCTET_STRING, |body, _at| Ok(OctetString(Cow::Borrowed(body))))
     (BitString<'i>, BIT_STRING,
-        |body, at| match body {
-            [unused @ 0..=7, bytes @ ..]
-                if bytes.last().map_or(*unused == 0, |last| last & ((1u8 << unused) - 1) == 0) =>
-            {
-                Ok(BitString { unused: *unused, bytes: Cow::Borrowed(bytes) })
-            }
-            _ => Err(Error::syntax(at, "a BIT STRING: a count of unused bits, 0 to 7, and bytes whose unused bits are zero", "another")),
-        })
+        |body, at| body.split_first().and_then(|(unused, bytes)| BitString::new(*unused, bytes)).ok_or_else(|| {
+            Error::syntax(at, "a BIT STRING: a count of unused bits, 0 to 7, and bytes whose unused bits are zero", "another")
+        }))
     (UtcTime<'i>, UTC_TIME, |body, at| time(body, true).map(UtcTime).ok_or_else(|| Error::syntax(at, UTC, "another")))
     (GeneralizedTime<'i>, GENERALIZED_TIME,
         |body, at| time(body, false).map(GeneralizedTime).ok_or_else(|| Error::syntax(at, GENERALIZED, "another")))
@@ -103,7 +164,7 @@ fn time_form(b: &[u8], utc: bool) -> bool {
 
 impl Write<Der> for Integer<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        out.primitive(Tag::INTEGER, integer(&self.0).map_err(|e| Error::custom(e))?)
+        out.primitive(Tag::INTEGER, &self.0)
     }
 }
 
@@ -115,11 +176,6 @@ impl Write<Der> for OctetString<'_> {
 
 impl Write<Der> for BitString<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        let fits = self.unused < 8
-            && self.bytes.last().map_or(self.unused == 0, |last| last & ((1u8 << self.unused) - 1) == 0);
-        if !fits {
-            return Err(Error::custom("a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero"));
-        }
         let mut body = Vec::with_capacity(1 + self.bytes.len());
         body.push(self.unused);
         body.extend_from_slice(&self.bytes);

@@ -191,7 +191,7 @@ fn main() {
         let theirs = x509_cert::Certificate::from_der(bytes).unwrap_or_else(|e| panic!("certificate {place}, x509-cert: {e}"));
         assert!(theirs.to_der().unwrap() == *bytes, "certificate {place}: x509-cert writes other bytes");
         let serial = theirs.tbs_certificate().serial_number().as_bytes();
-        assert!(serial == &ours.tbs.serial.0[..], "certificate {place}: the serial numbers differ");
+        assert!(serial == ours.tbs.serial.as_bytes(), "certificate {place}: the serial numbers differ");
     }
 
     let times = 10;

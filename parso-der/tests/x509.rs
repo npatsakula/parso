@@ -61,13 +61,13 @@ fn every_certificate_reads_as_x509_cert_reads_it() {
         );
 
         assert_eq!(tbs.version, their_tbs.version() as u8, "certificate {n}");
-        assert_eq!(&tbs.serial.0[..], their_tbs.serial_number().as_bytes());
+        assert_eq!(tbs.serial.as_bytes(), their_tbs.serial_number().as_bytes());
         for (a, b) in [(&tbs.signature, their_tbs.signature()), (&ours.signature_algorithm, theirs.signature_algorithm())] {
             assert!(oid_is(&a.algorithm, &b.oid));
             assert_eq!(a.parameters.map(|p| p.0.to_vec()), b.parameters.as_ref().map(|p| p.to_der().unwrap()));
         }
-        assert_eq!(&ours.signature.bytes[..], theirs.signature().raw_bytes());
-        assert_eq!(ours.signature.unused, theirs.signature().unused_bits());
+        assert_eq!(ours.signature.bytes(), theirs.signature().raw_bytes());
+        assert_eq!(ours.signature.unused(), theirs.signature().unused_bits());
 
         // Names: each attribute, its identifier, its value's tag and bytes,
         // its text where it is a string; and the name as RFC 4514 writes it.
@@ -103,7 +103,7 @@ fn every_certificate_reads_as_x509_cert_reads_it() {
 
         let (spki, their_spki) = (&tbs.subject_public_key_info, their_tbs.subject_public_key_info());
         assert!(oid_is(&spki.algorithm.algorithm, &their_spki.algorithm.oid));
-        assert_eq!(&spki.subject_public_key.bytes[..], their_spki.subject_public_key.raw_bytes());
+        assert_eq!(spki.subject_public_key.bytes(), their_spki.subject_public_key.raw_bytes());
         assert_eq!(tbs.issuer_unique_id.is_some(), their_tbs.issuer_unique_id().is_some());
         assert_eq!(tbs.subject_unique_id.is_some(), their_tbs.subject_unique_id().is_some());
 

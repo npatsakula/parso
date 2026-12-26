@@ -210,12 +210,12 @@ fn a_certificate_is_read_and_written_back() {
     let cert: Certificate<'_> = read(bytes).unwrap();
     assert_eq!(write(&cert).unwrap(), bytes);
     assert_eq!(cert.algorithm.id.to_string(), "1.2.840.113549.1.1.11");
-    assert_eq!((cert.signature.unused, cert.signature.bytes.len()), (0, 256));
+    assert_eq!((cert.signature.unused(), cert.signature.bytes().len()), (0, 256));
 
     let tbs: Tbs<'_> = read(cert.tbs.0).unwrap();
     assert_eq!(write(&tbs).unwrap(), cert.tbs.0);
     assert_eq!(tbs.version, Some(2));
-    assert_eq!(&tbs.serial.0[..], [0x00, 0x95, 0x30, 0xB3, 0x5E, 0x7C, 0x25, 0x22, 0xDA]);
+    assert_eq!(tbs.serial.as_bytes(), [0x00, 0x95, 0x30, 0xB3, 0x5E, 0x7C, 0x25, 0x22, 0xDA]);
     assert_eq!(tbs.signature, cert.algorithm);
     assert_eq!(tbs.issuer, tbs.subject);
     // Each name is a set of one attribute, its value text of some kind.
@@ -228,12 +228,12 @@ fn a_certificate_is_read_and_written_back() {
         subject,
         [("2.5.4.6".to_string(), "NL"), ("2.5.4.10".to_string(), "parso tests"), ("2.5.4.3".to_string(), "parso.example")]
     );
-    assert_eq!(tbs.validity.not_before, Time::Utc(UtcTime("261114230538Z")));
-    assert_eq!(tbs.validity.not_after, Time::Utc(UtcTime("361111230538Z")));
+    assert_eq!(tbs.validity.not_before, Time::Utc(UtcTime::new("261114230538Z").unwrap()));
+    assert_eq!(tbs.validity.not_after, Time::Utc(UtcTime::new("361111230538Z").unwrap()));
     assert_eq!(tbs.key.algorithm.id.to_string(), "1.2.840.113549.1.1.1");
     // An RSA key is a sequence of two integers in the bits.
-    let (modulus, exponent): (Integer<'_>, u32) = read(&tbs.key.key.bytes).unwrap();
-    assert_eq!((modulus.0.len(), exponent), (257, 65537));
+    let (modulus, exponent): (Integer<'_>, u32) = read(tbs.key.key.bytes()).unwrap();
+    assert_eq!((modulus.as_bytes().len(), exponent), (257, 65537));
     assert_eq!((tbs.issuer_id, tbs.subject_id), (None, None));
 
     let extensions = tbs.extensions.unwrap();
@@ -249,7 +249,7 @@ fn a_certificate_is_read_and_written_back() {
     );
     // What an extension holds is a value of its own in the bytes.
     assert_eq!(read::<(bool,)>(&extensions[0].value.0).unwrap(), (true,));
-    assert_eq!(read::<BitString<'_>>(&extensions[1].value.0).unwrap(), BitString { unused: 1, bytes: (&[0x06][..]).into() });
+    assert_eq!(read::<BitString<'_>>(&extensions[1].value.0).unwrap(), BitString::new(1, &[0x06][..]).unwrap());
     assert_eq!(read::<OctetString<'_>>(&extensions[2].value.0).unwrap().0.len(), 20);
     let names: Vec<Implicit<2, &str>> = read(&extensions[3].value.0).unwrap();
     assert_eq!(names.iter().map(|name| name.0).collect::<Vec<_>>(), ["parso.example", "www.parso.example"]);

@@ -60,4 +60,4 @@ refuse_parser_tier_overlap.rs:10:30-10:36 the grammar is ambiguous: `Num '+' Num
 refuse_parser_tier_overlap.rs:9:30-9:35 a production of another tree of it: `e → e '+' e` ("add")
 refuse_parser_token_overlap.rs:7:9-7:13 the lexer fails construction: tokens `Id` and `Word` both match some text, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after)
 refuse_parser_unknown_rule.rs:9:16-9:20 `tail` is no rule and no token of the lexer
-types.rs:590:67-590:100 evaluation panicked: an object identifier's first number is 0, 1 or 2
+types.rs:646:67-646:100 evaluation panicked: an object identifier's first number is 0, 1 or 2
