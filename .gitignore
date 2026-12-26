@@ -2,3 +2,4 @@
 *.pb
 /tools/plan-lab/corpora
 /tools/refusals/Cargo.lock
+/tools/fuzz/target
