@@ -15,7 +15,7 @@
 //! reads and writes it through the adapter `A`, a text one
 //! `as = Text<P>` a `UTF8String`.
 
-use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place, Spec, Value};
+use parso_derive::model::{self, inside, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place, Spec, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
@@ -395,7 +395,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         _ => unreachable!("the model refuses a union"),
     };
     let life = trait_lifetime(&input.generics);
-    let echoed = echoed_params(&input.generics);
+    let header = model::impl_header(&c, &life);
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     // The checks of the tags, a constant beside the impls, or for a type
     // of parameters, which no constant outside can name, one in `read`,
@@ -426,14 +426,14 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     .then(|| quote! { impl #impl_generics #krate::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
         const _: () = {
-            impl<#life #(, #echoed)*> #krate::Read<#life, #krate::Der> for #name #ty_generics #where_clause {
+            #header #krate::Read<#life, #krate::Der> for #name #ty_generics #where_clause {
                 fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                     #inside
                     #body
                 }
             }
 
-            impl<#life #(, #echoed)*> #krate::At<#life> for #name #ty_generics #where_clause {
+            #header #krate::At<#life> for #name #ty_generics #where_clause {
                 const FIRST: #krate::Tags = #first;
             }
 

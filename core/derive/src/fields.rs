@@ -21,7 +21,7 @@
 //!   derive's own key loop reads its struct through too.
 
 use crate::emit;
-use crate::model::{self, echoed_params, Container, Field, Names, Spec, Var};
+use crate::model::{self, Container, Field, Names, Spec, Var};
 use proc_macro2::{Literal, TokenStream as TokenStream2};
 use quote::{format_ident, quote, ToTokens as _};
 use syn::Ident;
@@ -102,9 +102,7 @@ pub trait Dialect {
     /// The `impl<…>` of a `Fields` impl: the read's lifetime beside the
     /// type's own parameters.
     fn header(&self) -> TokenStream2 {
-        let life = self.life();
-        let echoed = echoed_params(&self.container().input.generics);
-        quote! { impl<#life #(, #echoed)*> }
+        model::impl_header(self.container(), &self.life())
     }
 }
 

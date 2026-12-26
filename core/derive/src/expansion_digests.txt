@@ -190,3 +190,11 @@ generic bson true 5835 bytes 34cffa837c7ca8ba
 generic bson false 2294 bytes 72ad3ea542f9485c
 generic toml true 5835 bytes bac897268f188eb4
 generic toml false 2294 bytes 20d74b58c4f786d6
+lifetimes msgpack true 6243 bytes 07a7f4bce5a3da4e
+lifetimes msgpack false 2513 bytes f9393710f68b3dea
+lifetimes cbor true 6111 bytes 367ce1c4064b25bc
+lifetimes cbor false 2363 bytes eea667ac60e713fc
+lifetimes bson true 6111 bytes e9f60d315ad92168
+lifetimes bson false 2363 bytes d54521948b63dc84
+lifetimes toml true 6111 bytes 197eb860bdf1ebd0
+lifetimes toml false 2363 bytes 6e53bf27ec8b8be8

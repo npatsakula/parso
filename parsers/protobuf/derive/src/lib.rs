@@ -16,7 +16,7 @@
 //! whose variants hold a value each is a `oneof`, every variant under
 //! its `#[proto(key = n)]`.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place as MPlace, Spec, Value};
+use parso_derive::model::{self, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place as MPlace, Spec, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
@@ -209,9 +209,8 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let input = &c.input;
     let name = &input.ident;
     let life = trait_lifetime(&input.generics);
-    let echoed = echoed_params(&input.generics);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
-    let header = quote! { impl<#life #(, #echoed)*> };
+    let header = model::impl_header(&c, &life);
     let this = quote! { #name #ty_generics #where_clause };
     let impl_generics = input.generics.split_for_impl().0;
     // The crate the emitted code names: the type's own

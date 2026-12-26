@@ -7,7 +7,7 @@
 //! and its namespace; MessagePack's adds `ext = N` on a newtype of bytes,
 //! an extension of type `N` whose data they are.
 
-use parso_derive::model::{self, echoed_params, trait_lifetime, Body, Container, Shape, Spec, Value};
+use parso_derive::model::{self, trait_lifetime, Body, Container, Shape, Spec, Value};
 use parso_derive::record::{self, Format};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -190,12 +190,13 @@ fn ext(c: &Container) -> syn::Result<Option<i8>> {
 
 fn ext_read(c: &Container, krate: &TokenStream2, kind: i8) -> TokenStream2 {
     let (name, ty) = (&c.ident, &c.fields()[0].ty);
-    let (life, echoed) = (trait_lifetime(&c.input.generics), echoed_params(&c.input.generics));
+    let life = trait_lifetime(&c.input.generics);
+    let header = model::impl_header(c, &life);
     let (_, ty_generics, where_clause) = c.input.generics.split_for_impl();
     let mut preds: Vec<TokenStream2> = where_clause.map(|w| w.predicates.iter().map(|p| quote! { #p }).collect()).unwrap_or_default();
     preds.push(quote! { #ty: #krate::__private::FromBytes<#life> });
     quote! {
-        impl<#life #(, #echoed)*> #krate::Read<#life, #krate::Msgpack> for #name #ty_generics where #(#preds),* {
+        #header #krate::Read<#life, #krate::Msgpack> for #name #ty_generics where #(#preds),* {
             fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
                 #krate::__private::read_ext::<#ty>(cur, #kind).map(#name)
             }

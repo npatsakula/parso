@@ -384,6 +384,24 @@ assert!(parso::json::read::<Upper>(r#""no""#).unwrap_err().to_string().contains(
 A type with type parameters gets a bound per parameter (`T: Read<'i,
 Json>`); `bound = "…"` replaces those bounds with your own.
 
+A type with lifetimes reads the borrows its fields hold from the
+input: the lifetime a field names is the input's own. One alone stands
+in for it (`struct Borrowed<'a>(&'a str)` is `impl<'a> Read<'a, Json>
+for Borrowed<'a>`); two are each said equal to it,
+`impl<'i: 'a + 'b, 'a: 'i, 'b: 'i> Read<'i, Json> for Two<'a, 'b>`, so
+`Two<'a, 'b> { a: &'a str, b: &'b str }` reads from one input. A
+lifetime no field names is `PhantomData`'s, bound by the input's alone
+(`'b: 'i`): a `Marks<'static, 'static>` of such lifetimes reads from
+any input. A `&'static` reference a read would hold outlives every
+input, and is refused at expansion:
+
+```compile_fail
+use parso::json::ReadJson;
+
+#[derive(ReadJson)]
+struct Static { name: &'static str }
+```
+
 ## Adapters
 
 `as = A` reads and writes one field through an adapter, a type of your

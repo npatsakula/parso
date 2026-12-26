@@ -1720,7 +1720,26 @@ pub fn parse(input: &DeriveInput, spec: &'static Spec, dir: Direction) -> syn::R
     if spec.by_name {
         check(&mut c)?;
     }
-    Ok(c.direct(dir))
+    let c = c.direct(dir);
+    // A `&'static` reference a read makes of the input would outlive
+    // it: refused here, in plain words, where the compiler would say
+    // of `'i` and `'static` inside the expansion.
+    if dir == Direction::Read {
+        for f in c.every_field().iter().filter(|f| !f.skip() && f.read.is_own()) {
+            let (ty, member) = (&f.ty, &f.member);
+            if static_reference(ty) {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    format!(
+                        "`{}` is a `&'static` reference, and a read borrows from its input, which lives `'i`: nothing outliving the input \
+                         reads into it; a `String`, or a reference of the type's own lifetime (`&'a str`, `Cow<'a, str>`), reads",
+                        quote! { #member }
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(c)
 }
 
 /// What cannot be read back as written is refused, and the untagged
@@ -1992,9 +2011,22 @@ fn distinct_fields(of: &Ident, fields: &[Field]) -> syn::Result<()> {
 }
 
 // ---- what an impl is said with ---------------------------------------
+//
+// The input's lifetime is `'i`, and a type's own lifetimes are said
+// against it one of two ways. A lifetime a field not skipped names —
+// `'a` of `a: &'a str` — is the input's own: the field borrows from
+// the input, and `&'a str` reads as `&'i str` does only where the two
+// are one, so `'i: 'a` and `'a: 'i` are both said. A lifetime no field
+// names is `PhantomData`'s and takes nothing of the input: it is bound
+// by the input's alone, `'b: 'i`, so a `Marks<'static, 'static>` of
+// such lifetimes reads from any input. A type of one lifetime alone
+// has it stand in for `'i`, as before. A `&'static` reference a field
+// holds is refused at parse ([`static_reference`]): it would outlive
+// every input.
 
 /// The lifetime a reading trait takes, the input's: the type's own
-/// when it has exactly one, so its fields may borrow, and `'i` otherwise.
+/// when it has exactly one, so its fields may borrow, and `'i`
+/// otherwise.
 pub fn trait_lifetime(generics: &syn::Generics) -> syn::Lifetime {
     match generics.lifetimes().collect::<Vec<_>>().as_slice() {
         [only] => only.lifetime.clone(),
@@ -2002,14 +2034,38 @@ pub fn trait_lifetime(generics: &syn::Generics) -> syn::Lifetime {
     }
 }
 
-/// The type's own parameters but its lifetimes, each as an `impl`
-/// header declares it.
-pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
+/// The type's lifetimes a read takes from the input: each that a
+/// field not skipped names, as [`crate::emit::where_clause`] bounds a
+/// type parameter a field names.
+pub fn named_lifetimes(c: &Container) -> Vec<syn::Lifetime> {
+    c.input
+        .generics
+        .lifetimes()
+        .filter(|l| {
+            let id = &l.lifetime.ident;
+            let named = |f: &&Field| {
+                let ty = &f.ty;
+                quote! { #ty }.into_iter().any(|tt| crate::emit::named_in(&tt, id))
+            };
+            c.every_field().iter().filter(|f| !f.skip()).any(named)
+        })
+        .map(|l| l.lifetime.clone())
+        .collect()
+}
+
+/// The type's own parameters but the lifetime `life`, each as an
+/// `impl` header declares it: a lifetime bound by the input's beside
+/// its own bounds (`'a: 'b + 'i`), a type or a const as it says itself.
+pub fn echoed_params(generics: &syn::Generics, life: &syn::Lifetime) -> Vec<TokenStream2> {
     generics
         .params
         .iter()
         .filter_map(|param| match param {
-            syn::GenericParam::Lifetime(_) => None,
+            syn::GenericParam::Lifetime(l) => (l.lifetime != *life).then(|| {
+                let (id, bounds) = (&l.lifetime, &mut l.bounds.clone());
+                bounds.push(life.clone());
+                quote! { #id: #bounds }
+            }),
             syn::GenericParam::Type(t) => {
                 let (id, bounds) = (&t.ident, &t.bounds);
                 Some(if bounds.is_empty() { quote! { #id } } else { quote! { #id: #bounds } })
@@ -2020,6 +2076,47 @@ pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
             }
         })
         .collect()
+}
+
+/// The `impl<…>` of a read's impls — `Read<'i, F>`, `Fields<'i, F>`,
+/// `FromTextKey<'i>` and the untagged order's consts: the input's
+/// lifetime, [`trait_lifetime`]'s, bound by each lifetime a field names
+/// (`'i: 'a + 'b`), then the type's parameters as [`echoed_params`]
+/// says them, each named lifetime bound by the input's in turn.
+pub fn impl_header(c: &Container, life: &syn::Lifetime) -> TokenStream2 {
+    let mut named = named_lifetimes(c);
+    named.retain(|l| l != life);
+    let head = match named.as_slice() {
+        [] => quote! { #life },
+        [only] => quote! { #life: #only },
+        _ => quote! { #life: #(#named)+* },
+    };
+    let echoed = echoed_params(&c.input.generics, life);
+    quote! { impl<#head #(, #echoed)*> }
+}
+
+/// Whether `ty` holds a `&'static` reference, at any depth of the
+/// std spellings the derive reads through: a reference, a path's type
+/// arguments (`Option<&'static str>`, `Vec<&'static [u8]>`), an
+/// array's, a slice's, a tuple's item. A lifetime argument of a path
+/// (`Cow<'static, str>`) is not looked at: whether such a type borrows
+/// is its own `Read`'s to say.
+fn static_reference(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) => r.lifetime.as_ref().is_some_and(|l| l.ident == "static") || static_reference(&r.elem),
+        syn::Type::Path(p) => {
+            p.path.segments.iter().any(|s| match &s.arguments {
+                syn::PathArguments::AngleBracketed(a) => a.args.iter().any(|arg| matches!(arg, syn::GenericArgument::Type(t) if static_reference(t))),
+                _ => false,
+            })
+        }
+        syn::Type::Array(a) => static_reference(&a.elem),
+        syn::Type::Slice(s) => static_reference(&s.elem),
+        syn::Type::Paren(p) => static_reference(&p.elem),
+        syn::Type::Group(g) => static_reference(&g.elem),
+        syn::Type::Tuple(t) => t.elems.iter().any(static_reference),
+        _ => false,
+    }
 }
 
 /// The eight formats' specs, as their crates own them: copies, held
@@ -2354,6 +2451,68 @@ mod tests {
             let got = refusal(src, fmt);
             assert!(got.contains(want), "{src}: {got}");
         }
+    }
+
+    /// A `&'static` reference a field holds — through `Option`, `Vec`,
+    /// an array — is refused of a read, in plain words where the
+    /// compiler said of `'i` and `'static` inside the expansion; written
+    /// it is, as any reference is. A skipped `PhantomData` holding one,
+    /// a lifetime argument of a path (`Cow<'static, str>`: its own
+    /// `Read` says whether it borrows), and a field read through an
+    /// adapter, which may make a `'static` of its own, are not refused.
+    #[test]
+    fn a_static_reference_is_refused_of_a_read_alone() {
+        let said = |of: &str| {
+            format!("`{of}` is a `&'static` reference, and a read borrows from its input, which lives `'i`: nothing outliving the input reads into it; a `String`, or a reference of the type's own lifetime (`&'a str`, `Cow<'a, str>`), reads")
+        };
+        for (src, of) in [
+            ("struct S { s: &'static str }", "s"),
+            ("struct S(Option<&'static [u8]>);", "0"),
+            ("enum E { V { v: Vec<&'static str> } }", "v"),
+            ("struct S { s: [&'static u8; 2] }", "s"),
+        ] {
+            let want = said(of);
+            let got = refusal(src, &JSON);
+            assert!(got.contains(&want), "{src}: {got}");
+            for fmt in [&MSGPACK, &CBOR, &BSON, &TOML] {
+                assert!(refusal(src, fmt).contains("`&'static` reference"), "{src}: {}", fmt.shown);
+            }
+        }
+        for (src, dir) in [
+            ("struct S { s: &'static str }", Direction::Write),
+            ("struct S { #[parso(skip)] m: std::marker::PhantomData<&'static ()>, a: u8 }", Direction::Read),
+            ("struct S { c: std::borrow::Cow<'static, str> }", Direction::Read),
+            ("struct S { #[parso(as = A)] s: &'static str }", Direction::Read),
+        ] {
+            parse(&syn::parse_str(src).unwrap(), &JSON, dir).unwrap_or_else(|e| panic!("{src}: {e}"));
+        }
+    }
+
+    /// The `impl<…>` of a read: the input's lifetime, bound by each
+    /// lifetime a field names (`'i: 'a + 'b`), then each lifetime bound
+    /// by the input's beside its own bounds, each type and const as the
+    /// type says them; a type of one lifetime has it stand in for `'i`,
+    /// and one no field names takes nothing of the input but `'b: 'i`.
+    #[test]
+    fn an_impl_header_says_each_lifetime_against_the_input() {
+        let flat = |ts: TokenStream2| ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+        let header = |src: &str| {
+            let c = parsed(src, &JSON);
+            flat(impl_header(&c, &trait_lifetime(&c.input.generics)))
+        };
+        assert_eq!(header("struct Two<'a, 'b> { a: &'a str, b: &'b str }"), "impl < 'i : 'a + 'b , 'a : 'i , 'b : 'i >");
+        assert_eq!(header("enum E<'a, 'b> { A(&'a str), B { b: &'b str } }"), "impl < 'i : 'a + 'b , 'a : 'i , 'b : 'i >");
+        assert_eq!(
+            header("struct P<'a, 'b, T: Clone, const N: usize> where T: Copy { a: &'a str, #[parso(skip)] m: std::marker::PhantomData<&'b ()>, t: [T; N] }"),
+            "impl < 'i : 'a , 'a : 'i , 'b : 'i , T : Clone , const N : usize >"
+        );
+        assert_eq!(header("struct M<'a, 'b> { n: u8, #[parso(skip)] m: std::marker::PhantomData<(&'a (), &'b ())> }"), "impl < 'i , 'a : 'i , 'b : 'i >");
+        assert_eq!(header("struct S<'a: 'b, 'b> { a: &'a str }"), "impl < 'i : 'a , 'a : 'b + 'i , 'b : 'i >");
+        assert_eq!(header("struct One<'a> { a: &'a str }"), "impl < 'a >");
+        assert_eq!(header("struct Phantom<'a> { a: u8 }"), "impl < 'a >");
+        assert_eq!(header("struct Plain { a: u8 }"), "impl < 'i >");
+        // Each named, read through a path the derive sees into.
+        assert_eq!(header("struct S<'a, 'b> { a: Option<Vec<&'a str>>, b: &'b str, #[parso(skip)] m: std::marker::PhantomData<&'b ()> }"), "impl < 'i : 'a + 'b , 'a : 'i , 'b : 'i >");
     }
 
     /// An `as` field's adapter is the field's alone, one `Option`

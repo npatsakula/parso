@@ -1,11 +1,13 @@
 //! The attributes deser has that the derives took last: `alias_all`,
 //! `rename_all(read = …, write = …)`, `tag_alias`, `content_alias`,
 //! `repr`, `expecting`; and `read_bound`, `write_bound` and `crate`,
-//! which say how the impls are written.
+//! which say how the impls are written — as a type's lifetimes do,
+//! two of them and a `'static`.
 
 #![cfg(all(feature = "json", feature = "msgpack"))]
 
 use parso::{json, msgpack};
+use std::marker::PhantomData;
 
 /// `alias_all` reads every field also by its name in a second
 /// convention; the write keeps the first.
@@ -172,4 +174,80 @@ fn an_error_says_what_was_expecting() {
     assert!(e.to_string().contains("at `y`: expected a number"), "{e}");
     let e = msgpack::read::<Point>(&msgpack::write(&"text").unwrap()).unwrap_err();
     assert!(e.to_string().starts_with("expected a point, {x, y}, found"), "{e}");
+}
+
+/// A type's lifetimes, as its impls say them. A lifetime a field names
+/// is the input's own: `Two<'a, 'b> { a: &'a str, b: &'b str }` reads
+/// with both from the one input, `impl<'i: 'a + 'b, 'a: 'i, 'b: 'i>
+/// Read<'i, Json> for Two<'a, 'b>` — before, the header declared
+/// neither and the derive was `E0261`. A lifetime no field names is
+/// `PhantomData`'s, bound by the input's alone (`'b: 'i`), so a
+/// `Marks<'static, 'static>` reads from an input that is not `'static`.
+#[test]
+fn two_lifetimes_borrow_the_input_and_one_no_field_names_is_free() {
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, msgpack::ReadMsgpack, msgpack::WriteMsgpack)]
+    struct Two<'a, 'b> {
+        a: &'a str,
+        b: &'b str,
+    }
+    let want = Two { a: "x", b: "y" };
+    assert_eq!(json::read::<Two>(r#"{"b":"y","a":"x"}"#).unwrap(), want);
+    assert_eq!(json::write(&want).unwrap(), r#"{"a":"x","b":"y"}"#);
+    assert_eq!(msgpack::read::<Two>(&msgpack::write(&want).unwrap()).unwrap(), want);
+
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
+    enum Either<'a, 'b> {
+        A(&'a str),
+        B { b: &'b str },
+    }
+    assert_eq!(json::read::<Either>(r#"{"B":{"b":"y"}}"#).unwrap(), Either::B { b: "y" });
+    assert_eq!(json::write(&Either::A("x")).unwrap(), r#"{"A":"x"}"#);
+
+    // A flattened field of a lifetime of its own reads as the input's too.
+    #[derive(json::ReadJson)]
+    struct Inner<'a> {
+        b: &'a str,
+    }
+    #[derive(json::ReadJson)]
+    struct Outer<'a, 'b> {
+        a: &'a str,
+        #[parso(flatten)]
+        f: Inner<'b>,
+    }
+    let v: Outer = json::read(r#"{"a":"x","b":"y"}"#).unwrap();
+    assert_eq!((v.a, v.f.b), ("x", "y"));
+
+    // A lifetime no field names, beside one a field does.
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
+    struct Mixed<'a, 'b, T>
+    where
+        T: Clone,
+    {
+        a: &'a str,
+        #[parso(skip)]
+        b: PhantomData<&'b ()>,
+        t: Vec<T>,
+    }
+    let v: Mixed<u8> = json::read(r#"{"a":"x","t":[1,2]}"#).unwrap();
+    assert_eq!(v, Mixed { a: "x", b: PhantomData, t: vec![1, 2] });
+    assert_eq!(json::write(&v).unwrap(), r#"{"a":"x","t":[1,2]}"#);
+
+    // Two no field names: `'static` arguments, read from an input that
+    // is not — `'static: 'i` holds where `'i: 'static` would not.
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
+    struct Marks<'a, 'b> {
+        n: u8,
+        #[parso(skip)]
+        a: PhantomData<(&'a (), &'b ())>,
+    }
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson)]
+    struct Holder {
+        m: Marks<'static, 'static>,
+    }
+    let input = String::from(r#"{"m":{"n":1}}"#);
+    let v: Holder = json::read(&input).unwrap();
+    assert_eq!(v, Holder { m: Marks { n: 1, a: PhantomData } });
+    assert_eq!(json::write(&v).unwrap(), r#"{"m":{"n":1}}"#);
+    let m: Marks<'static, 'static> = json::read(r#"{"n":2}"#).unwrap();
+    assert_eq!(m, Marks { n: 2, a: PhantomData });
 }

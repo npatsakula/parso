@@ -510,10 +510,9 @@ impl Gen<'_> {
         let (krate, life) = (self.krate(), &self.life);
         let name = &c.ident;
         let read_trait = self.read_trait();
-        let echoed = model::echoed_params(&c.input.generics);
         let (_, ty_generics, _) = c.input.generics.split_for_impl();
         let where_clause = emit::where_clause(c, |_| quote! { #read_trait });
-        let header = quote! { impl<#life #(, #echoed)*> };
+        let header = model::impl_header(c, life);
         let mut fields_impl = quote! {};
         let (mut vchecks, mut vheld) = (quote! {}, quote! {});
         let (ints, marker) = (self.f.spec.int_keys, self.f.marker());
@@ -1747,7 +1746,11 @@ mod tests {
             ),
             (
                 "generic",
-                quote! { #[parso(bound = "T: Clone")] struct G<T> where T: Copy { a: T, b: Vec<T>, c: Option<T> } },
+                quote! { #[parso(bound = "T: Clone")] struct G<T> where T: Copy, { a: T, b: Vec<T>, c: Option<T> } },
+            ),
+            (
+                "lifetimes",
+                quote! { struct L<'a, 'b, T> where T: Copy, { a: &'a str, b: &'b str, #[parso(skip)] m: std::marker::PhantomData<&'b ()>, t: T } },
             ),
         ]
     }

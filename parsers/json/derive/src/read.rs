@@ -29,7 +29,7 @@
 use parso_derive::fields;
 use parso_derive::emit;
 use parso_derive::model::{
-    self, echoed_params, trait_lifetime, Body, Container, Direction, Field, Layout,
+    self, impl_header, trait_lifetime, Body, Container, Direction, Field, Layout,
     Shape as MShape, Tagging, Var,
 };
 use proc_macro::TokenStream;
@@ -582,10 +582,9 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
     // The dialect the shared `Fields` emitter asks of JSON.
     let d = crate::dialect::Json { krate, c };
     // The trait lifetime: the type's own when it has exactly one, a
-    // fresh 'i otherwise; other params echo alongside.
+    // fresh 'i otherwise; the type's other parameters echo alongside.
     let life = trait_lifetime(&c.input.generics);
-    let echoed = echoed_params(&c.input.generics);
-    let header = quote! { impl<#life #(, #echoed)*> };
+    let header = impl_header(c, &life);
     let (_, ty_generics, _) = c.input.generics.split_for_impl();
     let read_trait = quote! { #krate::Read<#life, #krate::Json> };
     let where_clause = emit::where_clause(c, |_| read_trait.clone());

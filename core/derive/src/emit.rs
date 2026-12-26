@@ -12,7 +12,7 @@
 //! format whose maps' keys are text, where the type says `text_key`
 //! ([`text_key`]), said once for every format.
 
-use crate::model::{echoed_params, trait_lifetime, Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var, Via};
+use crate::model::{impl_header, trait_lifetime, Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var, Via};
 use crate::untagged::{Leaf, Pair};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -125,11 +125,9 @@ pub fn newtype_read(c: &Container, only: &Field, read: impl Fn(&Field) -> TokenS
     quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
 }
 
-/// The `where` clause of an impl: the type's own, and for each of its
-/// type parameters `bound` of it (`T: Read<'i, Json>`), or in place of
-/// those the container's `bound = "…"`.
-/// Whether `id` stands in `tt`, at any depth of its groups.
-fn named_in(tt: &proc_macro2::TokenTree, id: &Ident) -> bool {
+/// Whether `id` stands in `tt`, at any depth of its groups; a lifetime
+/// `'a` stands as its `a`.
+pub(crate) fn named_in(tt: &proc_macro2::TokenTree, id: &Ident) -> bool {
     match tt {
         proc_macro2::TokenTree::Ident(i) => i == id,
         proc_macro2::TokenTree::Group(g) => g.stream().into_iter().any(|tt| named_in(&tt, id)),
@@ -137,10 +135,15 @@ fn named_in(tt: &proc_macro2::TokenTree, id: &Ident) -> bool {
     }
 }
 
+/// The `where` clause of an impl: the type's own, and for each of its
+/// type parameters `bound` of it (`T: Read<'i, Json>`), or in place of
+/// those the container's `bound = "…"`.
 pub fn where_clause(c: &Container, bound: impl Fn(&Ident) -> TokenStream2) -> TokenStream2 {
+    // A trailing comma of the type's own clause is not carried: the
+    // bounds added after it follow it as the next predicate.
     let own = c.input.generics.where_clause.as_ref().map(|w| {
-        let p = &w.predicates;
-        quote! { #p }
+        let p = w.predicates.iter();
+        quote! { #(#p),* }
     });
     let added: Vec<TokenStream2> = match &c.bound {
         Some(preds) => preds.iter().map(|p| quote! { #p }).collect(),
@@ -715,10 +718,11 @@ pub fn text_key(c: &Container, krate: &TokenStream2) -> TokenStream2 {
     let (text_key, from_text_key) = (quote! { #krate::__private::TextKey }, quote! { #krate::__private::FromTextKey });
     let (cow, result, string) = (quote! { ::std::borrow::Cow }, quote! { ::core::result::Result }, quote! { ::std::string::String });
     let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
-    let (life, echoed) = (trait_lifetime(&c.input.generics), echoed_params(&c.input.generics));
+    let life = trait_lifetime(&c.input.generics);
+    let header = impl_header(c, &life);
     let from_text = |where_clause: &TokenStream2, body: TokenStream2| {
         quote! {
-            impl<#life #(, #echoed)*> #from_text_key<#life> for #name #ty_generics #where_clause {
+            #header #from_text_key<#life> for #name #ty_generics #where_clause {
                 fn from_text(text: #cow<#life, str>) -> #result<Self, #string> {
                     #body
                 }
@@ -837,7 +841,7 @@ impl Order<'_> {
         let lang = quote! { #krate::__private::lang };
         let name = &c.ident;
         let life = trait_lifetime(&c.input.generics);
-        let echoed = echoed_params(&c.input.generics);
+        let header = impl_header(c, &life);
         let (_, ty_generics, _) = c.input.generics.split_for_impl();
         let where_clause = where_clause(c, |_| read.clone());
         let consts = c.untagged.iter().enumerate().map(|(n, p): (usize, &Pair)| {
@@ -854,7 +858,7 @@ impl Order<'_> {
             }
         });
         quote! {
-            impl<#life #(, #echoed)*> #name #ty_generics #where_clause {
+            #header #name #ty_generics #where_clause {
                 #(#consts)*
             }
         }
@@ -1102,5 +1106,10 @@ mod tests {
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : X ,");
         let c = crate::model::parse(&syn::parse_str("#[parso(bound = \"T: Y\")] struct S<T> where T: Z { a: T }").unwrap(), &crate::model::fixtures::JSON, crate::model::Direction::Read).unwrap();
         assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : Y ,");
+        // A trailing comma of the type's own clause is not carried:
+        // the bound added after it is the next predicate, as before
+        // the comma it was `where T : Z , , T : X ,`, unparsable.
+        let c = crate::model::parse(&syn::parse_str("struct S<T> where T: Z, { a: T }").unwrap(), &crate::model::fixtures::JSON, crate::model::Direction::Read).unwrap();
+        assert_eq!(where_clause(&c, |_| quote! { X }).to_string(), "where T : Z , T : X ,");
     }
 }
