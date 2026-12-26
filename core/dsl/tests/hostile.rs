@@ -75,6 +75,9 @@ fn grammar_text_is_bounded() {
         (Of::Lexer, format!("T {{ ws = [' ']; X = \"{}\"; }}", "a".repeat(200_000))),
         (Of::Grammar, format!("g {{ ws = [' ']; X = \"{}\"; start r; rule r {{ X = \"x\", }} }}", "a".repeat(200_000))),
         (Of::Lexer, format!("T {{ ws = [' ']; {} }}", (0..n).map(|i| format!("X{i} = \"x{i}\";")).collect::<String>())),
+        // A rule of many pieces of text, each a token made for it: each
+        // looked for once, not along those made before it (15 s at 100,000).
+        (Of::Grammar, format!("g {{ ws = [' ']; N = ['0'..='9']+; start e; rule e {{ {} N = \"n\", }} }}", (0..2 * n).map(|i| format!("e \"o{i}\" e = \"b{i}\", ")).collect::<String>())),
         (Of::Bytes, "bytes T { X = 0x01 any{5000}; }".to_string()),
         (Of::Bytes, "bytes T { X = 0x01 any{1000}{1000}{1000}; }".to_string()),
     ];

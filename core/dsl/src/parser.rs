@@ -10,6 +10,7 @@ use crate::bytes::{Action, Bytes};
 use crate::grammar::{Alt, Choice, Grammar, Item, Named, Terminal};
 use crate::lexer::{Comment, Expr, ExprKind, Let, Mode, Then, Token};
 use crate::{Error, At};
+use std::collections::{HashMap, HashSet};
 
 /// The tokens of a parser: a lexer over text or over bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,13 +151,40 @@ struct Lit {
 
 struct Rewrite<'a> {
     lits: Vec<Lit>,
-    /// Tokens the lexer part declares as one piece of text, each with
-    /// the text: the top level's first, then each mode's.
-    declared: &'a [(String, String, At)],
-    taken: &'a [String],
+    /// Tokens the lexer part declares as one piece of text, by name: the
+    /// text and where, the first declared of a name (the top level's
+    /// before each mode's).
+    declared: HashMap<&'a str, (&'a str, At)>,
+    /// The first token declared as each text.
+    declared_as: HashMap<&'a str, &'a str>,
+    taken: HashSet<&'a str>,
+    /// `lits` by token name, the made ones by text too, and the
+    /// characters given: a grammar of many pieces of text looked in once
+    /// each, and not along all made before it.
+    named: HashMap<String, usize>,
+    made: HashMap<String, usize>,
+    chars: HashSet<char>,
 }
 
-impl Rewrite<'_> {
+impl<'a> Rewrite<'a> {
+    fn new(declared: &'a [(String, String, At)], taken: &'a [String]) -> Self {
+        let mut by_name = HashMap::new();
+        let mut by_text = HashMap::new();
+        for (name, text, at) in declared {
+            by_name.entry(name.as_str()).or_insert((text.as_str(), *at));
+            by_text.entry(text.as_str()).or_insert(name.as_str());
+        }
+        Rewrite {
+            lits: Vec::new(),
+            declared: by_name,
+            declared_as: by_text,
+            taken: taken.iter().map(String::as_str).collect(),
+            named: HashMap::new(),
+            made: HashMap::new(),
+            chars: HashSet::new(),
+        }
+    }
+
     fn alts(&mut self, alts: &[Alt]) -> Vec<Alt> {
         alts.iter().map(|alt| Alt { items: self.items(&alt.items), ..alt.clone() }).collect()
     }
@@ -168,8 +196,8 @@ impl Rewrite<'_> {
         for item in items {
             out.push(match item {
                 Item::Text(text, pos) if !text.is_empty() => self.terminal(text, *pos, None),
-                Item::Ref(name, pos) => match self.declared.iter().find(|(declared, _, _)| declared == name) {
-                    Some((_, text, _)) => self.terminal(text, *pos, Some(name)),
+                Item::Ref(name, pos) => match self.declared.get(name.as_str()) {
+                    Some(&(text, _)) => self.terminal(text, *pos, Some(name)),
                     None => item.clone(),
                 },
                 Item::Opt(inner) => Item::Opt(self.items(inner)),
@@ -193,24 +221,25 @@ impl Rewrite<'_> {
     /// token's; said as text it is the first token declared as that
     /// text, or one made for it.
     fn terminal(&mut self, text: &str, pos: At, named: Option<&String>) -> Item {
-        let declared = named.cloned().or_else(|| self.declared.iter().find(|(_, t, _)| t == text).map(|(token, _, _)| token.clone()));
+        let declared = named.cloned().or_else(|| self.declared_as.get(text).map(|token| token.to_string()));
         // A declared token is where it was declared, a made one where
         // its text is first said.
         let declared = declared.map(|token| {
-            let at = self.declared.iter().find(|(name, _, _)| *name == token).map_or(pos, |(_, _, at)| *at);
+            let at = self.declared.get(token.as_str()).map_or(pos, |&(_, at)| at);
             Named { name: token, pos: at }
         });
         let found = match &declared {
-            Some(token) => self.lits.iter().position(|l| l.token.name == token.name),
-            None => self.lits.iter().position(|l| l.made && l.text == text),
+            Some(token) => self.named.get(&token.name),
+            None => self.made.get(text),
         };
+        let found = found.copied();
         let at = match found {
             Some(at) => at,
             None => {
                 let mut chars = text.chars();
                 let ch = match (chars.next(), chars.next()) {
                     // Two tokens of two modes may be the one character.
-                    (Some(only), None) if !self.lits.iter().any(|l| l.ch == only) => only,
+                    (Some(only), None) if !self.chars.contains(&only) => only,
                     // The private use area, a character no text is written with.
                     _ => char::from_u32(0xE000 + self.lits.len() as u32).expect("in the private use area"),
                 };
@@ -218,8 +247,14 @@ impl Rewrite<'_> {
                     Some(token) => (token, false),
                     None => (Named { name: self.name_for(text), pos }, true),
                 };
+                let at = self.lits.len();
+                self.named.insert(token.name.clone(), at);
+                if made {
+                    self.made.insert(text.to_string(), at);
+                }
+                self.chars.insert(ch);
                 self.lits.push(Lit { text: text.to_string(), token, made, ch });
-                self.lits.len() - 1
+                at
             }
         };
         Item::Char(self.lits[at].ch)
@@ -240,7 +275,7 @@ impl Rewrite<'_> {
             Some(digit) if digit.is_ascii_digit() => format!("N{base}"),
             Some(_) => base,
         };
-        let free = |n: &str| !self.taken.iter().any(|t| t == n) && !self.lits.iter().any(|l| l.token.name == n);
+        let free = |n: &str| !self.taken.contains(n) && !self.named.contains_key(n);
         (0..).map(|i| if i == 0 { base.clone() } else { format!("{base}{i}") }).find(|n| free(n)).expect("some number is free")
     }
 }
@@ -312,7 +347,7 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
 
     // The rules, with each piece of text and each name of a declared one
     // turned into the exact terminal it stands for.
-    let mut cx = Rewrite { lits: Vec::new(), declared: &declared, taken: &taken };
+    let mut cx = Rewrite::new(&declared, &taken);
     let mut rules = Vec::with_capacity(source.rules.len());
     for rule in &source.rules {
         let tiers = rule.tiers.iter().map(|tier| crate::grammar::Tier { alts: cx.alts(&tier.alts), ..tier.clone() }).collect();
@@ -324,15 +359,19 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     let shown = |text: &str| if bytes { text.to_string() } else { format!("'{text}'") };
     // `label Name = "words";` for a token that is one literal: the
     // words are its terminal's, which the grammar knows by a character.
-    let is_lit = |token: &String| lits.iter().any(|l| l.token.name == *token);
-    let said: Vec<&(String, String)> = source.token_labels.iter().filter(|(token, _)| is_lit(token)).collect();
+    let lit_names: HashSet<&str> = lits.iter().map(|l| l.token.name.as_str()).collect();
+    let is_lit = |token: &String| lit_names.contains(token.as_str());
+    let mut said: HashMap<&str, &String> = HashMap::new();
+    for (token, words) in source.token_labels.iter().filter(|(token, _)| is_lit(token)) {
+        said.entry(token.as_str()).or_insert(words);
+    }
     let mut labels = Vec::with_capacity(lits.len() + source.labels.len());
     for lit in &lits {
         // An error names a terminal by the words a `label` gives its
         // token, or else by its text, in quotes as it is written, or a
         // byte lexer's by its token's name.
-        let words = match said.iter().find(|(token, _)| *token == lit.token.name) {
-            Some((_, words)) => words.clone(),
+        let words = match said.get(lit.token.name.as_str()) {
+            Some(words) => (*words).clone(),
             None => shown(&lit.text),
         };
         labels.push((lit.ch, words));
