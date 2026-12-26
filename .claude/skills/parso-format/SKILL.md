@@ -473,7 +473,8 @@ on damage the same value or the same refusal, with no exceptions.
 **parso-nix**: shipped; docs/languages.md is the design. A language is
 one `parser!` with modes: write the operators as tiers in one rule
 (`left { … }`, `right { … }`, `none { … }`, loosest first, atoms last) and
-never as a rule a level; write keywords as the words they are; make
+never as a rule a level; write keywords as the words they are (a word in any case is a
+token `Select = "select"i;`, said `"select"` in rules); make
 comments `comment "#";` / `comment "/*" "*/";` (the long form,
 tokens in a mode and `ignore`, for one that nests); say `nesting N;`. Port a flex lexer rule
 by rule, an order among rules being a subtraction. Keep escapes and

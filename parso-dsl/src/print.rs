@@ -21,7 +21,7 @@ const INDENT: &str = "    ";
 /// sequence, a difference, a choice.
 fn level(expr: &Expr) -> u8 {
     match expr.kind {
-        ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
+        ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
         ExprKind::Star(_) | ExprKind::Plus(_) | ExprKind::Opt(_) => 1,
         ExprKind::Concat(_) => 2,
         ExprKind::Diff(_) => 3,
@@ -52,6 +52,7 @@ fn expr_top(expr: &Expr, out: &mut String) {
     match &expr.kind {
         ExprKind::Sym(c) => write!(out, "{c:?}").unwrap(),
         ExprKind::Str(s) => write!(out, "{s:?}").unwrap(),
+        ExprKind::Fold(s) => write!(out, "{s:?}i").unwrap(),
         ExprKind::Named(name) => out.push_str(name),
         ExprKind::Class(ranges, negated) => {
             out.push('[');

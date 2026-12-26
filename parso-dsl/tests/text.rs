@@ -124,6 +124,16 @@ fn what_is_refused_is_said_at_its_byte() {
     assert_eq!(refused("L { ws = ' '; A = 'ab'; }", &lexer).0, "a quote opens nothing");
     assert_eq!(refused("L { ws = ' '; A = \"a; }", &lexer).0, "a string is not closed");
     assert_eq!(refused("L { ws = ' '; A = 'a'; ", &lexer).0, "a bracket is not closed");
+    // A word in any case is a token's; a rule says it as it is.
+    assert_eq!(
+        refused("p { ws = ' '; S = \"select\"i; start q; rule q { \"from\"i S = \"q\" } }", &parser),
+        said(parso_dsl::lexer::FOLDED_IN_RULE, "\"from\"")
+    );
+    assert_eq!(text::lexer("L { ws = ' '; A = \"ab\"i 'c'i 'd'; }").unwrap().tokens[0].expr.kind, ExprKind::Concat(vec![
+        parso_dsl::lexer::Expr { pos: parso_dsl::Pos(18), kind: ExprKind::Fold("ab".to_string()) },
+        parso_dsl::lexer::Expr { pos: parso_dsl::Pos(24), kind: ExprKind::Fold("c".to_string()) },
+        parso_dsl::lexer::Expr { pos: parso_dsl::Pos(29), kind: ExprKind::Sym('d') },
+    ]));
 
     assert_eq!(refused("g { start e; rule e { } }", &grammar), said("a rule needs at least one alternative", "e { } "));
     assert_eq!(refused("g { start e; rule e { (A , B) = \"x\" } }", &grammar), said("expected a symbol, `|` or `)`", ", B) ="));

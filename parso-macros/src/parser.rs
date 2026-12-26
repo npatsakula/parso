@@ -186,6 +186,10 @@ pub(crate) fn halves(input: TokenStream2) -> syn::Result<Halves> {
 
 pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     let Halves { vis, name, bytes, lexer, mut grammar, rules, declared } = halves(input)?;
+    // A word in any case is a token's, and no rule's text.
+    if let Some(span) = rules.iter().find_map(|rule| folded(rule.iter().cloned().collect())) {
+        return Err(syn::Error::new(span, parso_dsl::lexer::FOLDED_IN_RULE));
+    }
     // `comment …;`: the tokens it makes no rule sees.
     let (comments, comment_at) = comments_of(&lexer);
     let made_by_comments: Vec<String> = parso_dsl::lexer::Comment::tokens(&comments).into_iter().map(|(name, _)| name).collect();
@@ -281,6 +285,20 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
                 #(#rules)*
             }
         },
+    })
+}
+
+/// Where a string or a character with the suffix `i` is, groups looked
+/// into.
+fn folded(stream: TokenStream2) -> Option<Span> {
+    stream.into_iter().find_map(|t| match t {
+        TokenTree::Group(g) => folded(g.stream()),
+        TokenTree::Literal(_) => match syn::parse2::<syn::Lit>(t.clone().into()).ok()? {
+            syn::Lit::Str(s) if s.suffix() == "i" => Some(s.span()),
+            syn::Lit::Char(c) if c.suffix() == "i" => Some(c.span()),
+            _ => None,
+        },
+        _ => None,
     })
 }
 

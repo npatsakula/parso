@@ -56,7 +56,7 @@ fn member(c: char, out: &mut String) {
 
 fn level(expr: &Expr) -> u8 {
     match expr.kind {
-        ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
+        ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..) | ExprKind::Named(_) => 0,
         ExprKind::Star(_) | ExprKind::Plus(_) | ExprKind::Opt(_) => 1,
         ExprKind::Concat(_) => 2,
         ExprKind::Diff(_) => 3,
@@ -80,6 +80,11 @@ fn expr(expr: &Expr, under: u8, out: &mut String) {
     match &expr.kind {
         ExprKind::Sym(c) => quoted(&c.to_string(), out),
         ExprKind::Str(s) => quoted(s, out),
+        // In any case, as a regular expression's flag says it.
+        ExprKind::Fold(s) => {
+            quoted(s, out);
+            out.push('i');
+        }
         ExprKind::Named(name) => out.push_str(name),
         ExprKind::Class(ranges, negated) => {
             out.push('[');

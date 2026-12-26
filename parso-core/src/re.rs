@@ -381,6 +381,17 @@ impl Re<char> {
         self.equivalent(&Re::Empty)
     }
 
+    /// Text matched without regard to ASCII case: each ASCII letter a
+    /// class of its two cases, every other character itself (no folding
+    /// past ASCII, `é` stays `é`, and none of one character to two).
+    /// Pure structure on the existing nodes, so the construction checks
+    /// apply to it unchanged.
+    pub fn string_ci(items: impl IntoIterator<Item = char>) -> Self {
+        Re::concat_all(items.into_iter().map(|c| match c.is_ascii_alphabetic() {
+            true => Re::set([c.to_ascii_lowercase(), c.to_ascii_uppercase()]),
+            false => Re::sym(c),
+        }))
+    }
 }
 
 /// Knows how to find a symbol outside a given finite set — needed to
@@ -755,6 +766,21 @@ impl fmt::Display for Re<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each ASCII letter in either case, and nothing else folded.
+    #[test]
+    fn string_ci_folds_ascii_only() {
+        let re = Re::string_ci("let".chars());
+        for text in ["let", "Let", "lEt", "LEt", "leT", "LeT", "lET", "LET"] {
+            assert!(re.matches(text.chars()), "{text}");
+        }
+        for text in ["le", "lett", "lat", "l3t"] {
+            assert!(!re.matches(text.chars()), "{text}");
+        }
+        let re = Re::string_ci("é-1".chars());
+        assert!(re.matches("é-1".chars()) && !re.matches("É-1".chars()));
+        assert_eq!(Re::string_ci("".chars()), Re::Eps);
+    }
 
     fn a() -> Re<char> {
         Re::sym('a')

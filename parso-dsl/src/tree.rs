@@ -19,6 +19,9 @@ pub(crate) enum Delim {
 pub(crate) enum Lit {
     Str(String),
     Char(char),
+    /// `"select"i` or `'s'i`: text in any case, what a lexer's token
+    /// says of a string or a character with the suffix `i`.
+    Folded(String),
     Byte(u8),
     ByteStr(Vec<u8>),
     /// The digits in base ten, a `-` before them where one was written.
@@ -218,8 +221,11 @@ impl Lexer<'_> {
         }
         if c == '"' {
             let bytes = self.string(false)?;
-            self.suffix();
-            return Ok(Kind::Lit(Lit::Str(String::from_utf8(bytes).expect("text of text"))));
+            let text = String::from_utf8(bytes).expect("text of text");
+            return Ok(Kind::Lit(match self.suffix() {
+                "i" => Lit::Folded(text),
+                _ => Lit::Str(text),
+            }));
         }
         if c == '\'' {
             let mut ahead = rest[1..].chars();
@@ -231,8 +237,11 @@ impl Lexer<'_> {
                 if self.bump() != Some('\'') {
                     return self.refuse(start, "a character literal is not closed");
                 }
-                self.suffix();
-                return Ok(Kind::Lit(Lit::Char(char::from_u32(c).expect("a character"))));
+                let c = char::from_u32(c).expect("a character");
+                return Ok(Kind::Lit(match self.suffix() {
+                    "i" => Lit::Folded(c.to_string()),
+                    _ => Lit::Char(c),
+                }));
             }
             if !first.is_some_and(is_start) {
                 return self.refuse(start, "a quote opens nothing");
@@ -598,6 +607,10 @@ impl<'a> Cursor<'a> {
 
     pub fn peek_str(&self) -> bool {
         matches!(self.literal(), Some((Lit::Str(_), _)))
+    }
+
+    pub fn peek_folded(&self) -> bool {
+        matches!(self.literal(), Some((Lit::Folded(_), _)))
     }
 
     pub fn peek_char(&self) -> bool {

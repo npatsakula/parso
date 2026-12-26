@@ -376,6 +376,7 @@ impl LexerReader {
         match input.lit()? {
             (Lit::Str(text), at) => Ok(Expr { pos: at, kind: ExprKind::Str(text) }),
             (Lit::Char(c), at) => Ok(Expr { pos: at, kind: ExprKind::Sym(c) }),
+            (Lit::Folded(text), at) => Ok(Expr { pos: at, kind: ExprKind::Fold(text) }),
             (_, at) => Err(Error::new(at, "expected a literal, class or group")),
         }
     }
@@ -862,6 +863,8 @@ fn seq_one(input: &mut Cursor<'_>, text: bool, items: &mut Vec<Item>) -> Result<
             } else {
                 items.extend(alts.remove(0).items);
             }
+        } else if text && input.peek_folded() {
+            return Err(Error::new(input.pos(), crate::lexer::FOLDED_IN_RULE));
         } else if text && (input.peek_char() || input.peek_str()) {
             // A parser's rule says text as itself, in either quotes.
             let (said, at) = match input.lit()? {

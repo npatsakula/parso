@@ -20,6 +20,8 @@ pub struct Expr {
 pub enum ExprKind {
     Sym(char),
     Str(String),
+    /// `"select"i`: the text with each ASCII letter in either case.
+    Fold(String),
     /// Character class: ranges, negated or not.
     Class(Vec<(char, char)>, bool),
     Concat(Vec<Expr>),
@@ -166,6 +168,10 @@ impl Comment {
     }
 }
 
+/// What is said of `"select"i` in a rule.
+pub const FOLDED_IN_RULE: &str = "a rule says text as it is: a word in any case is a token, `Select = \"select\"i;`, \
+                                  which a rule says by its name or as `\"select\"`";
+
 /// What is said of a name no `let` gave.
 pub fn unnamed(name: &str) -> String {
     format!("nothing is named `{name}`: say `let {name} = …;` on a line before this one")
@@ -193,7 +199,7 @@ impl Expr {
             ExprKind::Star(inner) => ExprKind::Star(one(inner)?),
             ExprKind::Plus(inner) => ExprKind::Plus(one(inner)?),
             ExprKind::Opt(inner) => ExprKind::Opt(one(inner)?),
-            leaf @ (ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Class(..)) => leaf.clone(),
+            leaf @ (ExprKind::Sym(_) | ExprKind::Str(_) | ExprKind::Fold(_) | ExprKind::Class(..)) => leaf.clone(),
         };
         Ok(Expr { pos: self.pos, kind })
     }
@@ -212,6 +218,7 @@ impl Expr {
         match &self.kind {
             ExprKind::Sym(c) => Re::sym(*c),
             ExprKind::Str(s) => Re::string(s.chars()),
+            ExprKind::Fold(s) => Re::string_ci(s.chars()),
             ExprKind::Class(ranges, false) => Re::set(expand_ranges(ranges)),
             ExprKind::Class(ranges, true) => Re::not_set(expand_ranges(ranges)),
             ExprKind::Concat(parts) => Re::concat_all(parts.iter().map(Expr::re)),
@@ -271,15 +278,25 @@ pub fn expand_ranges(ranges: &[(char, char)]) -> Vec<char> {
     out
 }
 
-/// `keywords;`: a token that is one piece of text is taken out of every
+/// `keywords;`: a token that is one piece of text, or one in any case
+/// (`"select"i`), is taken out of every
 /// other token of its mode that matches it, `Name = ['a'..='z']+` beside
 /// `Let = "let"` being `['a'..='z']+ - "let"`. The tokens are then
 /// disjoint as the checks want them, and no order decides anything.
 fn without_keywords(tokens: &mut [Token]) {
-    let words: Vec<(String, Expr)> = tokens.iter().filter_map(|t| Some((t.expr.text()?, t.expr.clone()))).collect();
-    for token in tokens.iter_mut().filter(|t| t.expr.text().is_none()) {
+    // A word in any case, `"select"i`, is taken out where the token
+    // matches it in one case or another.
+    let spellings = |expr: &Expr| -> Option<Vec<String>> {
+        match &expr.kind {
+            ExprKind::Fold(s) => Some(vec![s.clone(), s.to_ascii_lowercase(), s.to_ascii_uppercase()]),
+            _ => expr.text().map(|text| vec![text]),
+        }
+    };
+    let words: Vec<(Vec<String>, Expr)> = tokens.iter().filter_map(|t| Some((spellings(&t.expr)?, t.expr.clone()))).collect();
+    for token in tokens.iter_mut().filter(|t| spellings(&t.expr).is_none()) {
         let re = token.expr.re();
-        let taken: Vec<Expr> = words.iter().filter(|(word, _)| re.matches(word.chars())).map(|(_, e)| e.clone()).collect();
+        let taken: Vec<Expr> =
+            words.iter().filter(|(word, _)| word.iter().any(|word| re.matches(word.chars()))).map(|(_, e)| e.clone()).collect();
         if !taken.is_empty() {
             let mut terms = vec![token.expr.clone()];
             terms.extend(taken);

@@ -284,7 +284,8 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     let literal = |token: &Token| {
         let text = match &token.expr.kind {
             ExprKind::Sym(c) => c.to_string(),
-            ExprKind::Str(s) => s.clone(),
+            // A word in any case is said by its text as written.
+            ExprKind::Str(s) | ExprKind::Fold(s) => s.clone(),
             _ => return None,
         };
         Some((token.name.clone(), text, token.pos))

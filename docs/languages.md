@@ -64,6 +64,17 @@ of every other token of its mode that matches it, `Id` becoming
 `['a'..='z']+ - "let"`. The tokens are then disjoint as the checks want and
 no order decides anything; a rule just writes the word.
 
+A word in any case, as SQL's keywords are, is a string with the suffix
+`i`: `Select = "select"i;` is `select`, `SELECT`, `Select` and the rest,
+each ASCII letter a class of its two cases and every other character itself
+(`Re::string_ci`; `é` stays `é`). `keywords;` takes it out of a name in
+every case the name matches, and a rule of a `parser!` says it as it was
+declared, `"select"`, or by its token's name, and takes it in any case.
+`"from"i` in a rule is refused: the word is a token, declared once. Its
+`S_Select` is the text as written, and `parso::dsl::print` says `"select"i`
+back. Case-insensitive strings were `Re::string_ci` once before, with no way
+to say them in the DSL, and went with what nothing read (17de6d2).
+
 A lexer whose tokens the one-pass scan has no shape for, which a name with
 words taken out is, has `structural` all the same, by `lex` and its tables.
 

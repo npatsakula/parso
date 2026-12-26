@@ -468,10 +468,15 @@ fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a Expr)>) -> T
         let text = match &e.kind {
             ExprKind::Sym(c) => c.to_string(),
             ExprKind::Str(s) => s.clone(),
+            // Written as it was declared, read in any case.
+            ExprKind::Fold(s) => s.clone(),
             _ => return None,
         };
         let name = format_ident!("S_{}", v);
-        let doc = format!("How `{v}` is spelled: the token is this text and nothing else.");
+        let doc = match &e.kind {
+            ExprKind::Fold(_) => format!("How `{v}` is spelled: this text, which the token is in any case."),
+            _ => format!("How `{v}` is spelled: the token is this text and nothing else."),
+        };
         Some(quote! {
             #[doc = #doc]
             #[allow(dead_code, non_upper_case_globals)]
@@ -581,6 +586,9 @@ impl LexerParser {
         }
         let lit: Lit = input.parse()?;
         match lit {
+            // `"select"i`: in any case.
+            Lit::Str(s) if s.suffix() == "i" => Ok(Expr { pos: self.spans.at(s.span()), kind: ExprKind::Fold(s.value()) }),
+            Lit::Char(c) if c.suffix() == "i" => Ok(Expr { pos: self.spans.at(c.span()), kind: ExprKind::Fold(c.value().to_string()) }),
             Lit::Str(s) => Ok(Expr { pos: self.spans.at(s.span()), kind: ExprKind::Str(s.value()) }),
             Lit::Char(c) => Ok(Expr { pos: self.spans.at(c.span()), kind: ExprKind::Sym(c.value()) }),
             other => Err(syn::Error::new(other.span(), "expected a literal, class or group")),
@@ -645,6 +653,7 @@ fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     match &expr.kind {
         ExprKind::Sym(c) => quote! { #runtime::re::Re::sym(#c) },
         ExprKind::Str(s) => quote! { #runtime::re::Re::string(#s.chars()) },
+        ExprKind::Fold(s) => quote! { #runtime::re::Re::string_ci(#s.chars()) },
         ExprKind::Class(ranges, false) => {
             let chars = expand_ranges(ranges);
             quote! { #runtime::re::Re::set([#(#chars),*]) }
@@ -1994,6 +2003,8 @@ fn parse_one(input: ParseStream<'_>, spans: &mut Spans, items: &mut Vec<SeqItem>
         } else if spans.text && (input.peek(syn::LitChar) || input.peek(syn::LitStr)) {
             // A parser's rule says text as itself, in either quotes.
             let (text, span) = match input.parse::<Lit>()? {
+                Lit::Str(s) if s.suffix() == "i" => return Err(syn::Error::new(s.span(), parso_dsl::lexer::FOLDED_IN_RULE)),
+                Lit::Char(c) if c.suffix() == "i" => return Err(syn::Error::new(c.span(), parso_dsl::lexer::FOLDED_IN_RULE)),
                 Lit::Str(s) => (s.value(), s.span()),
                 Lit::Char(c) => (c.value().to_string(), c.span()),
                 _ => unreachable!("peeked"),
@@ -4468,7 +4479,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 85, "the 89 expansions less the four with `#[plan]`");
+        assert_eq!(seen, 87, "the 91 expansions less the four with `#[plan]`");
     }
 
     /// `text` read by `parso_dsl::text`, as the macro of `name` would be given it.
@@ -4539,7 +4550,7 @@ mod expansion_digests {
     #[test]
     fn text_is_read_as_the_macros_read_it() {
         let all = written();
-        assert_eq!(all.len(), 85);
+        assert_eq!(all.len(), 87);
         for (name, raw, file) in &all {
             assert!(agree(name, raw, file), "{file}: refused");
             let printed = printed(&loaded(name, raw).unwrap());
