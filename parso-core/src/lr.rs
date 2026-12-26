@@ -1090,15 +1090,21 @@ where
         }
     }
 
+    /// The error of [`Lr::parse_cols`] where a walk of the same tables
+    /// was refused at token `pos`, or at the end where it is
+    /// `cols.len()`: what could have stood there, the tokens before it
+    /// walked once, cold, and not to where it is refused first.
+    #[cold]
+    pub fn refused_at(&self, cols: &[u32], pos: usize) -> ParseError<Ex, Pn> {
+        ParseError { pos, expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect() }
+    }
+
     /// [`Lr::parse_tape`] of tokens that are already their columns, as
     /// [`LrPlan::term`] numbers them: for a caller that keeps a table
     /// from its lexer's kinds to them. A column that is none of a
     /// terminal's is a token no rule takes, an error where it stands.
     pub fn parse_cols(&self, cols: &[u32], tape: &mut Vec<Reduction>) -> Result<(), ParseError<Ex, Pn>> {
-        let refused = |pos: usize| ParseError {
-            pos,
-            expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect(),
-        };
+        let refused = |pos: usize| self.refused_at(cols, pos);
         let mut state_stack = Vec::with_capacity(64);
         state_stack.push(self.initial);
         let mut pos = 0usize;

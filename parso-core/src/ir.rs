@@ -993,10 +993,10 @@ impl LexIr {
 pub trait CompiledScan: Send + Sync {
     /// The kinds and the spans of `input`'s tokens after what the two
     /// have, the ignored ones left out; then how many modes the input
-    /// ends inside and whether its last token is one ignored. Or
-    /// nothing: the input is one the IR refuses, [`LexIr::lex_str`]
-    /// says how, and what was written is the caller's to drop.
-    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Option<(usize, bool)>;
+    /// ends inside and whether its last token is one ignored. Or the
+    /// error [`LexIr::lex_str`] gives, said from where the scan stopped,
+    /// and what was written is the caller's to drop.
+    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Result<(usize, bool), ModedLexError>;
 }
 
 /// [`LexIr::lex_str`] as a [`CompiledScan`]: the interpreter.
@@ -1006,19 +1006,16 @@ pub(crate) struct Interpreted {
 }
 
 impl CompiledScan for Interpreted {
-    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Option<(usize, bool)> {
+    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Result<(usize, bool), ModedLexError> {
         let mut last_ignored = false;
-        let open = self
-            .ir
-            .lex_str(input, |kind, from, to| {
-                last_ignored = self.ignored[kind];
-                if !last_ignored {
-                    kinds.push(kind as u32);
-                    spans.push((from as u32, to as u32));
-                }
-            })
-            .ok()?;
-        Some((open, last_ignored))
+        let open = self.ir.lex_str(input, |kind, from, to| {
+            last_ignored = self.ignored[kind];
+            if !last_ignored {
+                kinds.push(kind as u32);
+                spans.push((from as u32, to as u32));
+            }
+        })?;
+        Ok((open, last_ignored))
     }
 }
 

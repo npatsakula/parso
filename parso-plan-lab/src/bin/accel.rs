@@ -268,6 +268,47 @@ fn scans(name: &str, handle: &Handle, emitted: &dyn Fn(&str) -> usize, docs: &[(
     }
 }
 
+/// What a refused input costs a handle: each document whole, then with
+/// a byte no token is put in front of the token `mark` nearest 90% of
+/// it, then with that token doubled, which the grammar refuses there;
+/// by the interpreter and compiled, a byte of the document.
+fn refused(name: &str, handle: &Handle, mark: &str, docs: &[(String, Vec<&str>)], passes: usize, mode: u8) {
+    let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
+    println!("\n{name}: a refused input, a byte of the document{}", by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    println!("{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "taken", "by lex", "by walk", "jit", "jit lex", "jit walk");
+    for (doc, docs) in docs {
+        // The documents that have the mark, and each damaged the two ways.
+        let mut variants: [Vec<String>; 3] = Default::default();
+        for doc in docs {
+            let Ok(scan) = handle.lex(doc) else { continue };
+            let marks: Vec<usize> = scan.spans.iter().filter(|(from, to)| &doc[*from as usize..*to as usize] == mark).map(|(from, _)| *from as usize).collect();
+            let Some(at) = marks.iter().min_by_key(|at| at.abs_diff(doc.len() * 9 / 10)) else { continue };
+            let (lex, walk) = (format!("{}\u{1}{}", &doc[..*at], &doc[*at..]), format!("{}{mark}{}", &doc[..*at], &doc[*at..]));
+            // A mark inside a string's text, say, is passed by.
+            if handle.lex(&lex).is_ok() || handle.lex(&walk).is_err() || handle.parse(&walk).is_ok() || handle.parse(doc).is_err() {
+                continue;
+            }
+            variants[0].push(doc.to_string());
+            variants[1].push(lex);
+            variants[2].push(walk);
+        }
+        let figures: Vec<f64> = [handle, &by_code]
+            .iter()
+            .flat_map(|handle| {
+                variants.iter().enumerate().map(move |(at, docs)| {
+                    let docs: Vec<&str> = docs.iter().map(String::as_str).collect();
+                    for doc in &docs {
+                        let lexed = handle.lex(doc).is_ok();
+                        assert_eq!((lexed, handle.parse(doc).is_ok()), [(true, true), (false, false), (true, false)][at], "{name}");
+                    }
+                    cost(passes, mode, &docs, &|doc| handle.parse(doc).map_or_else(|e| e.offset, |tree| tree.tape().len()))
+                })
+            })
+            .collect();
+        println!("{doc:24} {} ({} documents)", figures.iter().map(|f| format!("{f:8.2}")).collect::<Vec<_>>().join(" "), variants[0].len());
+    }
+}
+
 /// Rung J2: JSON's scanner written as it would be printed from the rows
 /// (`derived.rs`), held to the emitted scanner on every document and on
 /// every document cut short, then beside it by instructions and by
@@ -317,6 +358,15 @@ fn main() {
     }
     fn each(docs: &[(String, String)]) -> Vec<(String, Vec<&str>)> {
         docs.iter().map(|(name, doc)| (name.clone(), vec![doc.as_str()])).collect()
+    }
+    if std::env::args().nth(2).as_deref() == Some("refused") {
+        use parso_json::grammar::{json_grammar, jsontoken};
+        let handle = Handle::from_parts(&Tokens::Text(text::lexer(jsontoken::DSL).unwrap()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
+        refused("json", &handle, ",", &each(&files("json", &[".json"])), passes, mode);
+        let handle = Handle::build(&text::parser(parso_nix::grammar::nix::DSL).unwrap()).unwrap();
+        let docs = files("nix", &[".nix"]);
+        let all = [(format!("nix, {} files", docs.len()), docs.iter().map(|(_, doc)| doc.as_str()).collect::<Vec<_>>())];
+        return refused("nix", &handle, ";", &all, passes, mode);
     }
     {
         use parso_json::grammar::{json_grammar, jsontoken};

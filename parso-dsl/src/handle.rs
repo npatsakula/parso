@@ -303,18 +303,12 @@ impl Handle {
     pub fn lex(&self, input: &str) -> Result<Scan, SyntaxError> {
         let end = input.len();
         let (tokens, open) = match &*self.scanner {
-            Scanner::Ir(ir) => {
+            Scanner::Ir(_) => {
                 // The kinds and the spans straight from the scan, what
                 // `ignore` names left out as it is read.
                 let mut scan = Scan { kinds: Vec::with_capacity(end / 8 + 1), spans: Vec::with_capacity(end / 8 + 1) };
                 let seen = self.scan.as_ref().expect("a lexer of text has a scan").scan(input, &mut scan.kinds, &mut scan.spans);
-                let Some((open, last_ignored)) = seen else {
-                    // Refused: how is the IR's to say, cold.
-                    return match ir.lex_str(input, |_, _, _| {}) {
-                        Err(e) => Err(e.into_syntax(end)),
-                        Ok(_) => unreachable!("a scan refuses what its IR lexes"),
-                    };
-                };
+                let (open, last_ignored) = seen.map_err(|e| e.into_syntax(end))?;
                 // A comment may be the last thing there is, with nothing to end it.
                 if open > 1 || (open == 1 && !last_ignored) {
                     return Err(ModedLexError::Unclosed { depth: open }.into_syntax(end));
@@ -363,13 +357,21 @@ impl Handle {
     /// taken out, as the emitted `parse_kinds` gives them.
     pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
         let from = tape.len();
-        if self.walk.as_ref().is_some_and(|walk| walk.walk(kinds, tape).is_ok()) {
-            return Ok(());
-        }
-        // Refused: what could have stood there is the tables' to say, cold.
+        let refused = match &self.walk {
+            Some(walk) => match walk.walk(kinds, tape) {
+                Ok(()) => return Ok(()),
+                Err(pos) => Some(pos).filter(|pos| *pos <= kinds.len()),
+            },
+            None => None,
+        };
+        // Refused: what could have stood there is the tables' to say,
+        // cold, the tokens before it walked once more.
         tape.truncate(from);
         let cols: Vec<u32> = kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-        self.lr.parse_cols(&cols, tape)
+        match refused {
+            Some(pos) => Err(self.lr.refused_at(&cols, pos)),
+            None => self.lr.parse_cols(&cols, tape),
+        }
     }
 
     /// `found` is a token's text as an error shows it, the token being

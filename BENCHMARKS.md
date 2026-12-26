@@ -4084,3 +4084,34 @@ After it, the planner: `lexer!` read `parso_core::planner` only for a delimited 
 first byte leads to where no other kind is come to from there; every expansion is the
 same to the byte, so nothing is measured. `planner.rs`, 781 lines, is deleted with
 `tests/plan.rs`, `tests/d5.rs` and the plan goldens.
+
+## A refused input, lexed once (2026-11-16, M4 Max, parso-plan-lab)
+
+A handle's scan said only that an input was refused, and the handle lexed it again by
+the IR for its error; its walk said which token, and the handle walked the tables to
+that token twice, `Lr::parse_cols` to find it and its error's replay to say what could
+have stood there. Now `CompiledScan::scan` gives the error, the compiled scan saying it
+from where it stopped, the token it found none for and the mode on top
+(`LexIr::refusal`), or a mode left at the base; and the handle asks the tables only
+for the error at the token the walk refused, `Lr::refused_at`, one replay, as the
+emitted parser does. Bin `accel PASSES refused`: each document whole, then with a byte
+no token is, `\u{1}`, put before the `,` (JSON) or `;` (Nix) nearest 90% of it, then
+with that token doubled, which the grammar refuses there; `Handle::parse`, a byte of
+the document, by the interpreter and by the Cranelift back end. Instructions the least
+of 3 passes, cycles on a performance core of 7, before and after:
+
+| document | ins jit taken | jit lex refused | jit walk refused | cycles jit taken | jit lex refused | jit walk refused |
+|---|---|---|---|---|---|---|
+| `canada.json` | 35.77 | 24.56 to 7.43 | 44.73 to 28.34 | 5.36 | 4.33 to 1.86 | 20.26 to 11.80 |
+| `citm_catalog.json` | 15.95 | 14.02 to 3.99 | 20.19 to 13.30 | 2.49 | 2.59 to 0.87 | 8.63 to 5.11 |
+| `github_events.json` | 15.04 | 13.31 to 4.63 | 18.55 to 12.60 | 2.59 | 2.61 to 1.08 | 7.78 to 4.76 |
+| `mesh.json` | 51.29 | 28.60 to 9.10 | 51.73 to 33.39 | 7.01 | 4.58 to 1.64 | 14.75 to 9.02 |
+| `twitter.json` | 17.28 | 14.67 to 4.58 | 21.68 to 14.43 | 2.75 | 2.67 to 1.01 | 9.15 to 5.46 |
+| `twitterescaped.json` | 21.48 | 25.06 to 7.14 | 26.38 to 18.30 | 4.07 | 5.43 to 2.03 | 11.19 to 7.07 |
+| nixpkgs, 34,168 files | 47.27 | 36.15 to 17.46 | 59.33 to 43.65 | 11.38 | 10.26 to 5.41 | 26.78 to 18.21 |
+
+The interpreter's handle gains the same way, its scan having dropped its error too:
+`twitter.json` lex refused 22.39 instructions to 12.38, walk refused 33.53 to 26.37.
+What is left of a refused walk is the replay: by cycles it is still twice a parse
+taken, the tables' walk a token at a time being several times the compiled walk's;
+see the next section.

@@ -20,7 +20,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module};
 use parso_core::ir::{Automaton, CompiledScan, LexIr, Tables, Way};
 use parso_core::ir_walk::{Backend as _, Declined, Interp};
-use parso_core::modes::Transition;
+use parso_core::modes::{ModedLexError, Transition};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,10 +56,12 @@ type Code = unsafe extern "C" fn(*mut Frame, *const u64) -> i64;
 const DONE: i64 = 0;
 const FULL: i64 = 1;
 const STACK_FULL: i64 = 2;
-/// No token at `pos`, or a mode left at the base: the IR says which.
+/// No token at `pos`, in the mode on top of the stack.
 const REFUSED: i64 = 3;
 /// The stack of modes held what is no mode: not met of an IR that holds.
 const BROKEN: i64 = 4;
+/// The token at `pos` leaves a mode at the base.
+const POPPED: i64 = 5;
 
 const LO: u64 = 0x0101_0101_0101_0101;
 const HI: u64 = 0x8080_8080_8080_8080;
@@ -106,7 +108,7 @@ pub(crate) fn scan(ir: &LexIr, ignored: &[bool], checked: bool) -> Result<Arc<dy
     }
     let (memory, code, tables) = compile(ir, ignored, checked).map_err(Declined)?;
     let interpreter = Interp.scan(ir, ignored)?;
-    Ok(Arc::new(Compiled { code, tables, _memory: memory, interpreter, checked }))
+    Ok(Arc::new(Compiled { code, tables, _memory: memory, ir: ir.clone(), interpreter, checked }))
 }
 
 struct Compiled {
@@ -114,13 +116,15 @@ struct Compiled {
     /// What the code reads beside the input: sets of bytes and words.
     tables: Box<[u64]>,
     _memory: Memory,
+    /// What says why an input is refused, from where the code stopped.
+    ir: LexIr,
     /// For an input the code does not take, and in the checked mode.
     interpreter: Arc<dyn CompiledScan>,
     checked: bool,
 }
 
 impl CompiledScan for Compiled {
-    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Option<(usize, bool)> {
+    fn scan(&self, input: &str, kinds: &mut Vec<u32>, spans: &mut Vec<(u32, u32)>) -> Result<(usize, bool), ModedLexError> {
         // A span is of 32 bits.
         if input.len() > u32::MAX as usize {
             return self.interpreter.scan(input, kinds, spans);
@@ -191,9 +195,13 @@ impl CompiledScan for Compiled {
         let answer = match stopped {
             DONE => {
                 let last = spans[spans_from..].last().map_or(0, |span| span.1 as usize);
-                Some((frame.sp - 1, frame.ign_end > last))
+                Ok((frame.sp - 1, frame.ign_end > last))
             }
-            REFUSED => None,
+            // Why is said from where it stopped, cold: no token of the
+            // mode on top starts there, or the one that does leaves the
+            // base.
+            REFUSED => Err(ModedLexError::Stuck(self.ir.refusal(stack[frame.sp - 1] as usize, input.as_bytes(), frame.pos))),
+            POPPED => Err(ModedLexError::PopAtBase { offset: frame.pos }),
             // The interpreter says it in its own way.
             _ => {
                 kinds.truncate(kinds_from);
@@ -205,7 +213,7 @@ impl CompiledScan for Compiled {
             let (mut their_kinds, mut their_spans) = (Vec::new(), Vec::new());
             let want = self.interpreter.scan(input, &mut their_kinds, &mut their_spans);
             assert_eq!(answer, want, "the compiled scan and the interpreter answer apart");
-            assert!(answer.is_none() || (kinds[kinds_from..] == their_kinds && spans[spans_from..] == their_spans), "the compiled scan and the interpreter write apart");
+            assert!(answer.is_err() || (kinds[kinds_from..] == their_kinds && spans[spans_from..] == their_spans), "the compiled scan and the interpreter write apart");
         }
         answer
     }
@@ -289,6 +297,7 @@ struct Gen<'a, 'f> {
     full: Block,
     stack_full: Block,
     refused: Block,
+    popped: Block,
     broken: Block,
     /// The mode on top of the stack gone to.
     resume: Block,
@@ -560,7 +569,7 @@ impl<'a> Gen<'a, '_> {
             Transition::Pop => {
                 let ok = self.b.create_block();
                 let above = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, sp, 1);
-                self.b.ins().brif(above, ok, &[], self.refused, &[]);
+                self.b.ins().brif(above, ok, &[], self.popped, &[]);
                 self.b.switch_to_block(ok);
             }
             Transition::Goto(_) => {
@@ -930,7 +939,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         for (var, value) in [(i, pos), (start, pos), (count_var, count), (sp_var, sp), (best_kind, zero), (best_end, zero), (ign_end_var, ign_end)] {
             b.def_var(var, value);
         }
-        let [done, full, stack_full, refused, broken, resume] = [(); 6].map(|()| b.create_block());
+        let [done, full, stack_full, refused, popped, broken, resume] = [(); 7].map(|()| b.create_block());
         let modes: Vec<ModeBlocks> = (0..ir.modes())
             .map(|m| {
                 let (a, ws) = (automaton(ir, m), ir.mode(m).whitespace());
@@ -981,6 +990,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
             full,
             stack_full,
             refused,
+            popped,
             broken,
             resume,
             modes,
@@ -1010,7 +1020,7 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         }
         // Where it stopped: at `i` when the input is done, else at the
         // token it did not finish.
-        for (block, code, at) in [(done, DONE, i), (full, FULL, start), (stack_full, STACK_FULL, start), (refused, REFUSED, start), (broken, BROKEN, start)] {
+        for (block, code, at) in [(done, DONE, i), (full, FULL, start), (stack_full, STACK_FULL, start), (refused, REFUSED, start), (popped, POPPED, start), (broken, BROKEN, start)] {
             g.b.switch_to_block(block);
             for (field, var) in [(7, at), (8, count_var), (9, sp_var), (10, ign_end_var)] {
                 let value = g.b.use_var(var);

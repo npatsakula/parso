@@ -196,8 +196,11 @@ by code. A lexer over bytes that counts is no IR's and is the engine's
 under either. A handle extended keeps its back end, and its scan and
 walk are compiled again.
 
-Refused input is read twice: the code says that it is refused and which
-token, and the IR and the tables say the error.
+A refused input is not lexed again: the scan stops at the token it
+found none for, with its stack of modes, and the IR says why from
+there, as the interpreter does. The walk says which token it refused,
+and what could have stood there is asked of the tables, the tokens
+before it walked once more, cold, as the emitted parser does.
 
 ## Not here
 
