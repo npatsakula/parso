@@ -1,0 +1,448 @@
+//! LR(1) promotion engine for the CFG layer.
+//!
+//! When a grammar is conflict-free under canonical LR(1), parsing is a
+//! table-driven O(n) loop instead of the cubic span-forest. Promotion is
+//! *sound-only*: failure just falls back — LR(1)-conflict-free implies
+//! unambiguous, so on any grammar where the tables build, every parse is
+//! unique and identical to what the forest returns.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use crate::cfg::{Ast, Grammar, Sym, Tok};
+
+/// Cap on automaton size; beyond this the grammar is simply not
+/// LR-friendly enough and the forest engine takes over.
+const STATE_LIMIT: usize = 8192;
+
+/// (rule index, dot position, lookahead terminal column).
+type Item = (u32, u32, u32);
+
+/// A terminal class: `Sym::Exact`/`Sym::Payload` from the grammar,
+/// identified without knowing `convert` (classification happens per
+/// token at parse time).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LrTerm<Ex, Pn> {
+    Exact(Ex),
+    Payload(Pn),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LrSym {
+    Term(u32),
+    Nt(u32),
+}
+
+#[derive(Clone)]
+pub(crate) struct LrRule<Pr> {
+    pub lhs: u32,
+    pub key: Option<Pr>,
+    pub syms: Vec<LrSym>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Shift(u32),
+    Reduce(u32),
+    Accept,
+    Error,
+}
+
+pub(crate) struct Lr<Ex, Pn, Pr, Nd> {
+    terms: Vec<LrTerm<Ex, Pn>>,
+    rules: Vec<LrRule<Pr>>,
+    node_of: Vec<Nd>,
+    cols: usize,
+    eof_col: u32,
+    actions: Vec<Action>,
+    gotos: Vec<Option<u32>>,
+    initial: u32,
+}
+
+impl<Ex, Pn, Pr, Nd> Lr<Ex, Pn, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// Builds canonical LR(1) tables, or `None` on any conflict or size
+    /// blow-up (the caller falls back to the span-forest engine).
+    pub(crate) fn try_compile<Nt: Ord + Clone>(
+        grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+        start: &Nt,
+    ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
+        // Nonterminal indices, sorted for determinism.
+        let nts: Vec<Nt> = grammar.all_nts().into_iter().cloned().collect();
+        let nt_idx: BTreeMap<&Nt, u32> = nts
+            .iter()
+            .enumerate()
+            .map(|(i, nt)| (nt, i as u32))
+            .collect();
+        let node_of: Vec<Nd> = nts
+            .iter()
+            .map(|nt| grammar.node_and_prods_of(nt).0.clone())
+            .collect();
+        let n_nts = nts.len();
+
+        // Terminal classes occurring in the grammar.
+        let mut term_set: BTreeSet<LrTerm<Ex, Pn>> = BTreeSet::new();
+        for syms in grammar
+            .nodes
+            .values()
+            .flat_map(|nts_of_node| nts_of_node.values())
+            .flat_map(|prods| prods.values())
+        {
+            for sym in syms {
+                match sym {
+                    Sym::Exact(e) => {
+                        term_set.insert(LrTerm::Exact(e.clone()));
+                    }
+                    Sym::Payload(p) => {
+                        term_set.insert(LrTerm::Payload(p.clone()));
+                    }
+                    Sym::NonTerm(_) => {}
+                }
+            }
+        }
+        let terms: Vec<LrTerm<Ex, Pn>> = term_set.into_iter().collect();
+        let term_idx: BTreeMap<&LrTerm<Ex, Pn>, u32> = terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t, i as u32))
+            .collect();
+        let eof_col = terms.len() as u32;
+        let cols = terms.len() + 1;
+
+        // Rules. Rule 0 is the augmented start rule; its reduction is
+        // reported as `Accept`, never taken as a normal reduce.
+        let mut rules: Vec<LrRule<Pr>> = vec![LrRule {
+            lhs: n_nts as u32,
+            key: None,
+            syms: vec![LrSym::Nt(nt_idx[start])],
+        }];
+        for (nt, prods) in grammar
+            .nodes
+            .values()
+            .flat_map(|nts_of_node| nts_of_node.iter())
+        {
+            for (key, syms) in prods {
+                let mapped = syms
+                    .iter()
+                    .map(|sym| match sym {
+                        Sym::Exact(e) => LrSym::Term(term_idx[&LrTerm::Exact(e.clone())]),
+                        Sym::Payload(p) => LrSym::Term(term_idx[&LrTerm::Payload(p.clone())]),
+                        Sym::NonTerm(n) => LrSym::Nt(nt_idx[n]),
+                    })
+                    .collect();
+                rules.push(LrRule {
+                    lhs: nt_idx[nt],
+                    key: key.clone(),
+                    syms: mapped,
+                });
+            }
+        }
+
+        // Nullable and FIRST over the real nonterminals.
+        let mut nullable = vec![false; n_nts];
+        let mut first: Vec<BTreeSet<u32>> = (0..n_nts).map(|_| BTreeSet::new()).collect();
+        loop {
+            let mut changed = false;
+            for rule in &rules[1..] {
+                let lhs = rule.lhs as usize;
+                let mut all_nullable = true;
+                for sym in &rule.syms {
+                    match sym {
+                        LrSym::Term(t) => {
+                            if first[lhs].insert(*t) {
+                                changed = true;
+                            }
+                            all_nullable = false;
+                            break;
+                        }
+                        LrSym::Nt(n) => {
+                            let n = *n as usize;
+                            for t in first[n].iter().copied().collect::<Vec<_>>() {
+                                if first[lhs].insert(t) {
+                                    changed = true;
+                                }
+                            }
+                            if !nullable[n] {
+                                all_nullable = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if all_nullable && !nullable[lhs] {
+                    nullable[lhs] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // States via BFS over item sets.
+        let initial = closure(
+            BTreeSet::from([(0u32, 0u32, eof_col)]),
+            &rules,
+            &nullable,
+            &first,
+        );
+        let mut states: Vec<BTreeSet<Item>> = vec![initial];
+        let mut state_idx: BTreeMap<BTreeSet<Item>, u32> =
+            BTreeMap::from_iter([(states[0].clone(), 0u32)]);
+        let mut action_rows: Vec<Vec<Action>> = Vec::new();
+        let mut goto_rows: Vec<Vec<Option<u32>>> = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < states.len() {
+            if states.len() > STATE_LIMIT {
+                return None;
+            }
+            let mut row = vec![Action::Error; cols];
+            let mut grows = vec![None; n_nts];
+            let mut by_sym: BTreeMap<LrSym, BTreeSet<Item>> = BTreeMap::new();
+            for &(r, dot, la) in &states[cursor] {
+                match rules[r as usize].syms.get(dot as usize) {
+                    Some(sym) => {
+                        by_sym
+                            .entry(sym.clone())
+                            .or_default()
+                            .insert((r, dot + 1, la));
+                    }
+                    None => {
+                        let action = if r == 0 {
+                            Action::Accept
+                        } else {
+                            Action::Reduce(r)
+                        };
+                        let cell = &mut row[la as usize];
+                        if *cell != Action::Error && *cell != action {
+                            return None; // conflict
+                        }
+                        *cell = action;
+                    }
+                }
+            }
+            for (sym, advanced) in by_sym {
+                let target_items =
+                    closure(advanced, &rules, &nullable, &first);
+                let target = match state_idx.get(&target_items) {
+                    Some(&t) => t,
+                    None => {
+                        let t = states.len() as u32;
+                        states.push(target_items.clone());
+                        state_idx.insert(target_items, t);
+                        t
+                    }
+                };
+                match sym {
+                    LrSym::Term(t) => {
+                        let cell = &mut row[t as usize];
+                        if matches!(cell, Action::Error) {
+                            *cell = Action::Shift(target);
+                        } else if *cell != Action::Shift(target) {
+                            return None; // conflict
+                        }
+                    }
+                    LrSym::Nt(n) => {
+                        grows[n as usize] = Some(target);
+                    }
+                }
+            }
+            action_rows.push(row);
+            goto_rows.push(grows);
+            cursor += 1;
+        }
+
+        Some(Lr {
+            terms,
+            rules,
+            node_of,
+            cols,
+            eof_col,
+            actions: action_rows.into_iter().flatten().collect(),
+            gotos: goto_rows.into_iter().flatten().collect(),
+            initial: 0,
+        })
+    }
+
+    /// The single AST if the input parses; empty otherwise (an LR(1)
+    /// table without conflicts admits exactly one parse).
+    pub(crate) fn parse<Pl: Clone>(
+        &self,
+        convert: &impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+    ) -> Vec<Ast<Pl, Nd, Pr>> {
+        let mut state_stack = Vec::with_capacity(tokens.len() + 8);
+        state_stack.push(self.initial);
+        let mut values: Vec<Option<Ast<Pl, Nd, Pr>>> = Vec::with_capacity(tokens.len() + 8);
+        let mut pos = 0usize;
+        loop {
+            let (col, payload) = if pos < tokens.len() {
+                match &tokens[pos] {
+                    Tok::Exact(e) => (self.classify_exact(e), None),
+                    Tok::Payload(pl) => (
+                        self.classify_payload(&convert(pl)),
+                        Some(Ast::Terminal(pl.clone())),
+                    ),
+                }
+            } else {
+                (Some(self.eof_col), None)
+            };
+            let Some(col) = col else {
+                return Vec::new(); // token outside the grammar's terminals
+            };
+            let state = *state_stack.last().expect("non-empty state stack");
+            match self.actions[state as usize * self.cols + col as usize] {
+                Action::Error => return Vec::new(),
+                Action::Shift(next) => {
+                    state_stack.push(next);
+                    values.push(payload);
+                    pos += 1;
+                }
+                Action::Accept => {
+                    let ast = values
+                        .pop()
+                        .flatten()
+                        .expect("start nonterminal value on accept");
+                    return vec![ast];
+                }
+                Action::Reduce(r) => {
+                    let rule = &self.rules[r as usize];
+                    let n = rule.syms.len();
+                    let base = values.len() - n;
+                    let mut children = Vec::with_capacity(n);
+                    for (i, sym) in rule.syms.iter().enumerate() {
+                        match sym {
+                            LrSym::Term(t) => {
+                                if matches!(self.terms[*t as usize], LrTerm::Payload(_)) {
+                                    children.push(
+                                        values[base + i]
+                                            .take()
+                                            .expect("payload terminal value"),
+                                    );
+                                }
+                            }
+                            LrSym::Nt(_) => {
+                                children.push(
+                                    values[base + i].take().expect("nonterminal value"),
+                                );
+                            }
+                        }
+                    }
+                    let value = match &rule.key {
+                        Some(prod) => Ast::NonTerminal {
+                            node: self.node_of[rule.lhs as usize].clone(),
+                            prod: prod.clone(),
+                            children,
+                        },
+                        None => {
+                            // Transparent link: exactly one child.
+                            let [only] = &children[..] else {
+                                unreachable!("validated links carry exactly one nonterminal")
+                            };
+                            only.clone()
+                        }
+                    };
+                    values.truncate(base);
+                    state_stack.truncate(state_stack.len() - n);
+                    let top = *state_stack.last().expect("non-empty state stack");
+                    let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
+                        .expect("goto exists for reachable reduction");
+                    state_stack.push(next);
+                    values.push(Some(value));
+                }
+            }
+        }
+    }
+
+    /// Terminal column of an exact token — compares by reference, no
+    /// clone. `LrTerm::Exact` sorts before `LrTerm::Payload` (variant
+    /// declaration order), which the comparators mirror.
+    fn classify_exact(&self, e: &Ex) -> Option<u32> {
+        self.terms
+            .binary_search_by(|t| match t {
+                LrTerm::Exact(x) => x.cmp(e),
+                LrTerm::Payload(_) => Ordering::Greater,
+            })
+            .ok()
+            .map(|i| i as u32)
+    }
+
+    fn classify_payload(&self, p: &Pn) -> Option<u32> {
+        self.terms
+            .binary_search_by(|t| match t {
+                LrTerm::Exact(_) => Ordering::Less,
+                LrTerm::Payload(x) => x.cmp(p),
+            })
+            .ok()
+            .map(|i| i as u32)
+    }
+}
+
+/// FIRST of a symbol sequence with a lookahead fallback; returns whether
+/// the whole sequence is nullable.
+fn first_seq(
+    syms: &[LrSym],
+    la: u32,
+    nullable: &[bool],
+    first: &[BTreeSet<u32>],
+    out: &mut BTreeSet<u32>,
+) -> bool {
+    for sym in syms {
+        match sym {
+            LrSym::Term(t) => {
+                out.insert(*t);
+                return false;
+            }
+            LrSym::Nt(n) => {
+                let n = *n as usize;
+                out.extend(first[n].iter().copied());
+                if !nullable[n] {
+                    return false;
+                }
+            }
+        }
+    }
+    out.insert(la);
+    true
+}
+
+/// LR(1) closure.
+fn closure<Pr>(
+    mut items: BTreeSet<Item>,
+    rules: &[LrRule<Pr>],
+    nullable: &[bool],
+    first: &[BTreeSet<u32>],
+) -> BTreeSet<Item> {
+    let mut work: Vec<Item> = items.iter().copied().collect();
+    while let Some((r, dot, la)) = work.pop() {
+        let Some(LrSym::Nt(n)) = rules[r as usize].syms.get(dot as usize) else {
+            continue;
+        };
+        let mut lookaheads = BTreeSet::new();
+        first_seq(
+            &rules[r as usize].syms[dot as usize + 1..],
+            la,
+            nullable,
+            first,
+            &mut lookaheads,
+        );
+        for (ri, rule) in rules.iter().enumerate() {
+            if rule.lhs != *n {
+                continue;
+            }
+            for t in &lookaheads {
+                let item = (ri as u32, 0, *t);
+                if items.insert(item) {
+                    work.push(item);
+                }
+            }
+        }
+    }
+    items
+}

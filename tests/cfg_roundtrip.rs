@@ -102,4 +102,17 @@ proptest! {
         }
     }
 
+    /// The compiled LR(1) engine returns exactly what the span-forest
+    /// returns, on random token streams (valid or not).
+    #[test]
+    fn lr_engine_matches_forest(tokens in tokens_strat()) {
+        let g = doc_grammar();
+        let conv = |_: &char| "id";
+        let compiled = g.compile(&"expr").unwrap();
+        prop_assert!(compiled.uses_lr(), "doc grammar should promote");
+        prop_assert_eq!(
+            compiled.parse(conv, &tokens),
+            g.parse(&"expr", conv, &tokens)
+        );
+    }
 }

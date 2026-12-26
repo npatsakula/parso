@@ -894,6 +894,90 @@ fn dedup_in_order<Pl: Clone + PartialEq, Nd: PartialEq, Pr: PartialEq>(
     out
 }
 
+enum ParserEngine<Ex, Pn, Pr, Nd> {
+    Lr(crate::lr::Lr<Ex, Pn, Pr, Nd>),
+    Forest,
+}
+
+/// A parser compiled once from a validated grammar — the parser half of
+/// `contextFree`'s return value (parse many inputs, print many ASTs,
+/// without re-running grammar analysis).
+///
+/// Attempts **LR(1) promotion**: if the grammar is conflict-free under
+/// canonical LR(1), parsing is a table-driven O(n) loop; otherwise the
+/// span-forest engine is used. Both engines return identical results —
+/// promotion only succeeds on grammars where every parse is unique, so
+/// the compiled parser never changes observable behavior, only speed.
+pub struct Parser<'a, Ex, Pn, Nt, Pr, Nd> {
+    grammar: &'a Grammar<Ex, Pn, Nt, Pr, Nd>,
+    start: Nt,
+    engine: ParserEngine<Ex, Pn, Pr, Nd>,
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// Validates and compiles: run this once, then parse many inputs
+    /// with the returned [`Parser`].
+    pub fn compile(
+        &self,
+        start: &Nt,
+    ) -> Result<Parser<'_, Ex, Pn, Nt, Pr, Nd>, CfgError<Nt, Pr, Nd>> {
+        self.validate(start)?;
+        let engine = match crate::lr::Lr::try_compile(self, start) {
+            Some(lr) => ParserEngine::Lr(lr),
+            None => ParserEngine::Forest,
+        };
+        Ok(Parser {
+            grammar: self,
+            start: start.clone(),
+            engine,
+        })
+    }
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Parser<'_, Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone + fmt::Debug,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// Whether LR(1) promotion succeeded (diagnostics; results are
+    /// engine-independent either way).
+    pub fn uses_lr(&self) -> bool {
+        matches!(self.engine, ParserEngine::Lr(_))
+    }
+
+    /// Parses `tokens` from the compiled start symbol — same results as
+    /// [`Grammar::parse`].
+    pub fn parse<Pl: Clone + PartialEq>(
+        &self,
+        convert: impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+    ) -> Vec<Ast<Pl, Nd, Pr>> {
+        match &self.engine {
+            ParserEngine::Lr(lr) => lr.parse(&convert, tokens),
+            ParserEngine::Forest => self.grammar.parse(&self.start, convert, tokens),
+        }
+    }
+
+    /// Prints an AST — same results as [`Grammar::print`].
+    pub fn print<Pl: Clone>(
+        &self,
+        convert: impl Fn(&Pl) -> Pn,
+        ast: &Ast<Pl, Nd, Pr>,
+    ) -> Result<Vec<Tok<Ex, Pl>>, PrintError<Nd, Nt, Pr>> {
+        self.grammar.print(&self.start, convert, ast)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1439,4 +1523,174 @@ mod tests {
         assert_eq!(g.check_ambiguity(&"a", 3), Ok(Ambiguity::SeemsUnambiguous));
     }
 
+    // -----------------------------------------------------------------
+    // Compiled parser / LR promotion
+
+    fn o_test_grammar() -> G {
+        G::from_prods([
+            ("X", "X", Some("0"), vec![p("X")]),
+            ("X", "X", Some("1"), vec![n("X"), e("'")]),
+            ("A", "A1", Some("0"), vec![n("X")]),
+            ("A", "A1", None, vec![e("("), n("A0"), e(")")]),
+            ("A", "A0", None, vec![n("A1")]),
+            ("A", "A0", Some("1"), vec![n("A1"), e("->"), n("A0")]),
+        ])
+        .unwrap()
+    }
+
+    /// All token sequences over an alphabet up to length `max_len`
+    /// (5-symbol alphabet, length 4 → 781 sequences).
+    fn all_sequences<T: Clone>(alphabet: &[T], max_len: usize) -> Vec<Vec<T>> {
+        let mut out = vec![Vec::new()];
+        for _ in 0..max_len {
+            let mut next = Vec::new();
+            for seq in &out {
+                for t in alphabet {
+                    let mut s = seq.clone();
+                    s.push(t.clone());
+                    next.push(s);
+                }
+            }
+            out.extend(next);
+        }
+        out
+    }
+
+    #[test]
+    fn lr_promotion_eligibility() {
+        assert!(expr_grammar().compile(&"expr").unwrap().uses_lr());
+        assert!(o_test_grammar().compile(&"A0").unwrap().uses_lr());
+
+        // Nullable grammar still promotes.
+        let g = G::from_prods([
+            ("e", "e", Some("empty"), vec![]),
+            ("e", "e", Some("one"), vec![e("x")]),
+            ("e", "e", Some("pair"), vec![e("("), n("e"), e(")")]),
+        ])
+        .unwrap();
+        assert!(g.compile(&"e").unwrap().uses_lr());
+
+        // The ambiguous e → e + e | id has shift/reduce conflicts.
+        let g = G::from_prods([
+            ("e", "e", Some("plus"), vec![n("e"), e("+"), n("e")]),
+            ("e", "e", Some("id"), vec![p("id")]),
+        ])
+        .unwrap();
+        assert!(!g.compile(&"e").unwrap().uses_lr());
+    }
+
+    #[test]
+    fn compiled_parser_matches_forest_exhaustively() {
+        let cases: Vec<(G, &'static str, Vec<T>)> = vec![
+            (
+                expr_grammar(),
+                "expr",
+                vec![pe("a"), ex("+"), ex("*"), ex("("), ex(")")],
+            ),
+            (
+                o_test_grammar(),
+                "A0",
+                vec![pe("X"), ex("->"), ex("("), ex(")"), ex("'")],
+            ),
+            (
+                {
+                    G::from_prods([
+                        ("e", "e", Some("empty"), vec![]),
+                        ("e", "e", Some("one"), vec![e("x")]),
+                        ("e", "e", Some("pair"), vec![e("("), n("e"), e(")")]),
+                    ])
+                    .unwrap()
+                },
+                "e",
+                vec![ex("x"), ex("("), ex(")")],
+            ),
+        ];
+        for (grammar, start, alphabet) in cases {
+            let conv = |_: &&'static str| "id";
+            let compiled = grammar.compile(&start).unwrap();
+            assert!(
+                compiled.uses_lr(),
+                "expected LR promotion for this grammar"
+            );
+            for tokens in all_sequences(&alphabet, 4) {
+                assert_eq!(
+                    compiled.parse(conv, &tokens),
+                    grammar.parse(&start, conv, &tokens),
+                    "engine divergence on {tokens:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_parser_forest_fallback_matches() {
+        // Ambiguous grammar: LR fails, the compiled parser uses the
+        // forest, and both-return-two-ASTs behavior is preserved.
+        let g = G::from_prods([
+            ("e", "e", Some("plus"), vec![n("e"), e("+"), n("e")]),
+            ("e", "e", Some("id"), vec![p("id")]),
+        ])
+        .unwrap();
+        let compiled = g.compile(&"e").unwrap();
+        assert!(!compiled.uses_lr());
+        let conv = |_: &&'static str| "id";
+        let tokens = parse_toks(&[pe("id"), ex("+"), pe("id"), ex("+"), pe("id")]);
+        assert_eq!(compiled.parse(conv, &tokens).len(), 2);
+        assert_eq!(
+            compiled.parse(conv, &tokens),
+            g.parse(&"e", conv, &tokens)
+        );
+    }
+
+    #[test]
+    fn compiled_parser_round_trips_through_print() {
+        let g = expr_grammar();
+        let compiled = g.compile(&"expr").unwrap();
+        let conv = |_: &&'static str| "id";
+        let tokens = parse_toks(&[pe("a"), ex("+"), ex("("), pe("a"), ex("*"), pe("a"), ex(")")]);
+        let asts = compiled.parse(conv, &tokens);
+        assert_eq!(asts.len(), 1);
+        let printed = compiled.print(conv, &asts[0]).unwrap();
+        assert_eq!(compiled.parse(conv, &printed), asts);
+    }
+
+    #[test]
+    fn deep_trees_print_and_parse_without_overflow() {
+        // A 100k-deep left-nested chain: recursive printing would blow
+        // the native stack (and recursive equality too). The worklist
+        // printer and the iterative LR parser handle it.
+        let g = expr_grammar();
+        let compiled = g.compile(&"expr").unwrap();
+        let conv = |_: &&'static str| "id";
+        let mut ast = id("a");
+        for _ in 0..100_000 {
+            ast = nd("expr", "plus", vec![ast, id("a")]);
+        }
+        let printed = g.print(&"expr", conv, &ast).unwrap();
+        assert_eq!(printed.len(), 200_001);
+
+        let reparsed = compiled.parse(conv, &printed);
+        assert_eq!(reparsed.len(), 1);
+
+        // Iterative node count instead of recursive equality.
+        fn count_nodes(t: &A) -> usize {
+            let mut stack = vec![t];
+            let mut n = 0;
+            while let Some(t) = stack.pop() {
+                match t {
+                    A::Terminal(_) => n += 1,
+                    A::NonTerminal { children, .. } => {
+                        n += 1;
+                        stack.extend(children.iter());
+                    }
+                }
+            }
+            n
+        }
+        assert_eq!(count_nodes(&reparsed[0]), count_nodes(&ast));
+        // Dropping a tree this deep recurses in drop glue (the known
+        // remaining recursion — arena ASTs would fix it); keep the test
+        // about print/parse by skipping it.
+        std::mem::forget((ast, reparsed));
+    }
 }
