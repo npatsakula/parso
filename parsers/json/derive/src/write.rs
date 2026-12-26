@@ -214,7 +214,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
     let c = match model::parse(&input, Fmt::Json, &[]) {
-        Ok(c) => c,
+        Ok(c) => c.directed(false),
         Err(e) => return e.to_compile_error().into(),
     };
     expand_container(&c).unwrap_or_else(|e| e.to_compile_error()).into()

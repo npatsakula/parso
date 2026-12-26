@@ -44,6 +44,7 @@ the key, with the nearest valid key suggested.
 | `default`, `default = expr` | field | an absent field is `Default::default()` or `expr` |
 | `default` | struct | absent fields are taken from the type's `Default` value |
 | `skip` | field | neither read nor written; it gets its default |
+| `skip_read`, `skip_write` | field | not read (it gets its default), or not written |
 | `skip_if = path` | field | not written when `path(&field)` returns `true` |
 | `keep_none` | field | a `None` is written as null instead of left out |
 | `required` | `Option` field | a missing key is an error; a `None` is written as null |
@@ -55,7 +56,7 @@ the key, with the nearest valid key suggested.
 | `deny_unknown` | struct | an unknown key is an error naming the nearest field |
 | `transparent` | struct | a struct of one field is read and written as that field |
 | `from = T`, `try_from = T`, `into = T` | struct, enum, field | read as `T` and converted; converted and written as `T` (a field's `into` converts a clone); of an `Option` field, what it holds |
-| `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds |
+| `bound = "T: Trait"` | struct, enum | the impl's where clause, replacing the inferred bounds (each type parameter a field read or written names) |
 | `array` | struct | written as an array of its fields in order |
 | `tag = "…"`, `untagged` | enum | how variants are told apart, below |
 | `allow_undecided` | enum | JSON only: accept an untagged enum its check cannot decide |

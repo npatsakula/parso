@@ -1314,12 +1314,14 @@ pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
 /// The `Read` derive of a container already read off its type, for a
 /// derive that looks at it first, as MessagePack's for `ext`.
 pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
+    let c = &c.clone().directed(true);
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.read_impl();
     quote! { const _: () = { #out }; }
 }
 
 /// [`read_of`] for the `Write` derive.
 pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
+    let c = &c.clone().directed(false);
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.write_impl();
     quote! { const _: () = { #out }; }
 }

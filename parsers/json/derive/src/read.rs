@@ -566,7 +566,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
     let c = match model::parse(&input, Fmt::Json, &[]) {
-        Ok(c) => c,
+        Ok(c) => c.directed(true),
         Err(e) => return e.to_compile_error().into(),
     };
     expand_container(&c).unwrap_or_else(|e| e.to_compile_error()).into()
@@ -1711,7 +1711,7 @@ mod untagged_gate_tests {
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
         let c = match model::parse(&input, Fmt::Json, &[]) {
-            Ok(c) => c,
+            Ok(c) => c.directed(true),
             Err(e) => return format!("error: {e}"),
         };
         let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());
@@ -1863,7 +1863,7 @@ mod tag_gate_tests {
     fn lower(src: proc_macro2::TokenStream) -> String {
         let input: syn::DeriveInput = syn::parse2(src).unwrap();
         let c = match model::parse(&input, Fmt::Json, &[]) {
-            Ok(c) => c,
+            Ok(c) => c.directed(true),
             Err(e) => return format!("error: {e}"),
         };
         let life = syn::Lifetime::new("'i", proc_macro2::Span::call_site());

@@ -284,3 +284,36 @@ fn a_field_is_read_with_a_module_or_as_another_type() {
         port: u16,
     }
 }
+
+/// `skip_read` and `skip_write` skip a field one way; a type parameter
+/// only skipped fields name is bound by nothing — before, both keys were
+/// refused and `T: Read` was asked of a `T` no read touches.
+#[test]
+fn a_field_is_skipped_one_way_and_asks_nothing_of_its_type() {
+    struct Opaque;
+    #[derive(ReadMsgpack, WriteMsgpack)]
+    struct Held<T> {
+        n: u32,
+        #[parso(skip)]
+        held: Option<T>,
+        #[parso(skip_read)]
+        sent: u32,
+        #[parso(skip_write)]
+        got: u32,
+    }
+    let held = Held::<Opaque> { n: 1, held: None, sent: 2, got: 3 };
+    let out = write(&held).unwrap();
+    // `sent` is written and not read, `got` is read and not written.
+    let e = read::<Held<Opaque>>(&out).err().expect("`got` is missing");
+    assert!(e.to_string().contains("got"), "{e}");
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Both {
+        n: u32,
+        sent: u32,
+        got: u32,
+    }
+    let both = read::<Both>(&write(&Both { n: 1, sent: 2, got: 3 }).unwrap()).unwrap();
+    let back = read::<Held<Opaque>>(&write(&both).unwrap()).unwrap();
+    assert_eq!((back.n, back.sent, back.got, back.held.is_none()), (1, 0, 3, true));
+    assert!(read::<Both>(&out).is_err(), "`got` is not written");
+}

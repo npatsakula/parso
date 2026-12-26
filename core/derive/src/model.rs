@@ -194,6 +194,10 @@ pub struct Field {
     pub keep_none: bool,
     /// An `Option` whose key must be there: absent is an error, not `None`.
     pub required: bool,
+    /// Skipped in one direction alone, `skip_read` or `skip_write`: what
+    /// [`Container::directed`] makes a `skip` of.
+    pub skip_read: bool,
+    pub skip_write: bool,
     /// Read by `module::read` and written by `module::write`.
     pub with: Option<syn::Path>,
     /// Read as another type and made this one, `From` or `TryFrom`, the
@@ -312,6 +316,13 @@ impl Shape {
             Shape::Unit => &[],
         }
     }
+
+    fn fields_mut(&mut self) -> &mut [Field] {
+        match self {
+            Shape::Named(f) | Shape::Tuple(f) => f,
+            Shape::Unit => &mut [],
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -378,6 +389,29 @@ pub struct Container {
 }
 
 impl Container {
+    /// The container as a read (`read`) or a write sees it: a field
+    /// `skip_read` or `skip_write` in that direction is a `skip`.
+    pub fn directed(mut self, read: bool) -> Container {
+        let shapes: Vec<&mut Shape> = match &mut self.body {
+            Body::Struct(s) => vec![s],
+            Body::Enum(vars) => vars.iter_mut().map(|v| &mut v.shape).collect(),
+        };
+        for f in shapes.into_iter().flat_map(Shape::fields_mut) {
+            if (read && f.skip_read) || (!read && f.skip_write) {
+                f.role = Role::Skip;
+            }
+        }
+        self
+    }
+
+    /// Every field of the struct or of each variant.
+    fn every_field(&self) -> Vec<&Field> {
+        match &self.body {
+            Body::Struct(s) => s.fields().iter().collect(),
+            Body::Enum(vars) => vars.iter().flat_map(|v| v.shape.fields()).collect(),
+        }
+    }
+
     pub fn fields(&self) -> &[Field] {
         match &self.body {
             Body::Struct(s) => s.fields(),
@@ -453,6 +487,8 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("name", &[Place::Field, Place::Variant], Kind::Str),
     ("alias", &[Place::Field, Place::Variant], Kind::Str),
     ("skip", &[Place::Field], Kind::Flag),
+    ("skip_read", &[Place::Field], Kind::Flag),
+    ("skip_write", &[Place::Field], Kind::Flag),
     ("skip_if", &[Place::Field], Kind::Path),
     ("keep_none", &[Place::Field], Kind::Flag),
     ("required", &[Place::Field], Kind::Flag),
@@ -817,6 +853,8 @@ fn parse_field(
         skip_if: None,
         keep_none: false,
         required: false,
+        skip_read: false,
+        skip_write: false,
         with: None,
         from: None,
         into: None,
@@ -860,6 +898,8 @@ fn parse_field(
                 })
             }
             "skip" => skip = true,
+            "skip_read" => field.skip_read = true,
+            "skip_write" => field.skip_write = true,
             "skip_if" => {
                 if let Value::Path(p) = s.value {
                     field.skip_if = Some(p)
@@ -1327,6 +1367,15 @@ pub fn newtype_read(c: &Container, only: &Field, read: impl Fn(&Field) -> TokenS
 /// The `where` clause of an impl: the type's own, and for each of its
 /// type parameters `bound` of it (`T: Read<'i, Json>`), or in place of
 /// those the container's `bound = "…"`.
+/// Whether `id` stands in `tt`, at any depth of its groups.
+fn named_in(tt: &proc_macro2::TokenTree, id: &Ident) -> bool {
+    match tt {
+        proc_macro2::TokenTree::Ident(i) => i == id,
+        proc_macro2::TokenTree::Group(g) => g.stream().into_iter().any(|tt| named_in(&tt, id)),
+        _ => false,
+    }
+}
+
 pub fn where_clause(c: &Container, bound: impl Fn(&Ident) -> TokenStream2) -> TokenStream2 {
     let own = c.input.generics.where_clause.as_ref().map(|w| {
         let p = &w.predicates;
@@ -1334,10 +1383,19 @@ pub fn where_clause(c: &Container, bound: impl Fn(&Ident) -> TokenStream2) -> To
     });
     let added: Vec<TokenStream2> = match &c.bound {
         Some(preds) => preds.iter().map(|p| quote! { #p }).collect(),
+        // A parameter only skipped fields name is bound by nothing here:
+        // `PhantomData<T>` skipped asks nothing of `T`.
         None => c
             .input
             .generics
             .type_params()
+            .filter(|t| {
+                let named = |f: &&Field| {
+                    let ty = &f.ty;
+                    quote! { #ty }.into_iter().any(|tt| named_in(&tt, &t.ident))
+                };
+                c.every_field().iter().filter(|f| !f.skip()).any(|f| named(f)) || c.every_field().is_empty()
+            })
             .map(|t| {
                 let id = &t.ident;
                 let b = bound(id);
