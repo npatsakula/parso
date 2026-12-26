@@ -89,7 +89,16 @@ impl Writer {
             // The numbers there are most of, without the formatter.
             match place {
                 0..=9 => self.out.push(b'0' + place as u8),
-                _ => self.out.extend_from_slice(place.to_string().as_bytes()),
+                _ => {
+                    // Its digits, last first, on the stack.
+                    let (mut digits, mut at, mut n) = ([0u8; 20], 20, place);
+                    while n > 0 {
+                        at -= 1;
+                        digits[at] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                    }
+                    self.out.extend_from_slice(&digits[at..]);
+                }
             }
             self.out.push(0);
         } else if self.owed == NOWHERE {
