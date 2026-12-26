@@ -1287,10 +1287,10 @@ fn readers_say_what_the_grammar_expected() {
         (r#"{1}"#, "expected a string key or '}', found `1`"),
         (r#"{"id":1,}"#, "expected a string key, found `}`"),
         (r#"{"id":1,2}"#, "expected a string key, found `2`"),
-        (r#"{"id":1 "tags":[]}"#, "expected ',' or '}', found `\\\"tags\\\"`"),
+        (r#"{"id":1 "tags":[]}"#, "expected ',' or '}', found `\"tags\"`"),
         (r#"{"id" 1}"#, "expected ':', found `1`"),
         (r#"{"tags":[1 2]}"#, "expected ',' or ']', found `2`"),
-        (r#"{"tags":[1,]}"#, "expected a number, found `]`"),
+        (r#"{"tags":[1,]}"#, "at `tags[1]`: syntax error at byte 11: expected a value, found `]`"),
         (r#"{"pair":[1 2]}"#, "expected ',' or ']', found `2`"),
         (r#"{"x":[1 2]}"#, "expected ',' or ']'"),
     ] {
@@ -1300,7 +1300,7 @@ fn readers_say_what_the_grammar_expected() {
     for (doc, want) in [
         (r#"{1}"#, "expected a string key or '}', found `1`"),
         (r#"{"a":1,}"#, "expected a string key, found `}`"),
-        (r#"{"a":1 "b":2}"#, "expected ',' or '}', found `\\\"b\\\"`"),
+        (r#"{"a":1 "b":2}"#, "expected ',' or '}', found `\"b\"`"),
         (r#"[1 2]"#, "expected ',' or ']', found `2`"),
         (r#"[1,]"#, "expected a value, found `]`"),
         (r#":"#, "expected a value, found `:`"),
@@ -1311,7 +1311,7 @@ fn readers_say_what_the_grammar_expected() {
     for (doc, want) in [
         (r#"{1:2}"#, "expected a string key, found `1`"),
         (r#"{"a":1,}"#, "expected a string key, found `}`"),
-        (r#"{"a":1 "b":2}"#, "expected ',' or '}', found `\\\"b\\\"`"),
+        (r#"{"a":1 "b":2}"#, "expected ',' or '}', found `\"b\"`"),
         (r#"{"a":1"#, "expected ',' or '}', found end of input"),
     ] {
         let got = msg::<BTreeMap<String, u8>>(doc);
@@ -1441,4 +1441,35 @@ fn a_key_of_a_fields_first_byte_and_length_is_not_that_field() {
     assert!(read::<Short>(r#"{"ax":1}"#).is_err());
     assert_eq!(read::<Short>(r#"{"ab":1,"long_name":2}"#).unwrap().long_name, 2);
     assert_eq!(read::<Short>(r#"{"ab":1,"long_nama":2}"#).unwrap().long_name, 0);
+}
+
+/// An error about an item is at that item, in its path and its byte: a
+/// stray `,` where the third number should be is in `[2]` at the comma,
+/// and is a syntax error, for a comma is no value of any kind. The path
+/// counted the token the error was about, so a comma or a `]` moved it
+/// on by one, and the byte was the next token's.
+#[test]
+fn an_item_refused_is_said_at_its_own_index_and_byte() {
+    #[derive(ReadJson, Debug)]
+    #[allow(dead_code)]
+    struct S {
+        v: Vec<u32>,
+    }
+    let said = |e: parso_json::Error| (e.path_text(), e.offset(), e.kind().clone());
+    let syntax = |found: &str| parso_json::ErrorKind::Syntax {
+        expected: parso_json::Expected::Names(vec!["a value".into()]),
+        found: parso_json::Found::Text(found.into()),
+        contexts: Vec::new(),
+    };
+    assert_eq!(said(read::<Vec<u32>>("[1, 2,, 3]").unwrap_err()), ("[2]".into(), Some(6), syntax(",")));
+    assert_eq!(said(read::<Vec<u32>>("[1, 2, ]").unwrap_err()), ("[2]".into(), Some(7), syntax("]")));
+    assert_eq!(said(read::<S>(r#"{"v": [1, 2,, 3]}"#).unwrap_err()), ("v[2]".into(), Some(12), syntax(",")));
+    assert_eq!(said(read::<u32>(",").unwrap_err()), ("".into(), Some(0), syntax(",")));
+    let e = read::<Vec<u32>>(r#"[1, 2, "x"]"#).unwrap_err();
+    assert_eq!((e.path_text(), e.offset()), ("[2]".into(), Some(7)));
+    assert_eq!(e.to_string(), r#"at `[2]`: expected a number, found `"x"` (byte 7)"#);
+    let e = read::<Vec<u8>>("[1, 2, 300]").unwrap_err();
+    assert_eq!((e.path_text(), e.offset()), ("[2]".into(), Some(7)));
+    let e = read::<Vec<u32>>("[1, 2: 3]").unwrap_err();
+    assert_eq!((e.path_text(), e.offset()), ("[1]".into(), Some(5)));
 }

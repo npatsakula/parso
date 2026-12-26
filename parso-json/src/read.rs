@@ -27,14 +27,24 @@ pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
 #[cold]
 #[inline(never)]
 fn out_of_range(cur: &Reader<'_>, t: parso_core::lex::Spanned, target: &'static str) -> Error {
-    cur.error_of(ErrorKind::Range { value: cur.text_at(t).to_string(), target: target.into() })
+    cur.err_tok(t.start, ErrorKind::Range { value: cur.text_at(t).to_string(), target: target.into() })
 }
 
-/// The value at `t` is of another kind than `expected`.
+/// The value at `t` is of another kind than `expected`, or `t` is no
+/// value at all, which is a syntax error of what the grammar could have
+/// read there.
 #[cold]
 fn mistyped(cur: &Reader<'_>, t: parso_core::lex::Spanned, expected: &'static str) -> Error {
-    let found = format!("`{}`", cur.text_at(t).escape_debug());
-    cur.error_of(ErrorKind::Type { expected: expected.into(), found: found.into() })
+    let text = crate::reader::shown(cur.text_at(t));
+    let kind = match g::choose_value(t.kind as u8) {
+        Some(_) => ErrorKind::Type { expected: expected.into(), found: format!("`{text}`").into() },
+        None => ErrorKind::Syntax {
+            expected: crate::Expected::Names(vec![g::choose_value_expected_text().into()]),
+            found: crate::Found::Text(text),
+            contexts: Vec::new(),
+        },
+    };
+    cur.err_tok(t.start, kind)
 }
 
 macro_rules! number_via_parse {

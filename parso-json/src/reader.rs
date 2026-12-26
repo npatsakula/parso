@@ -207,6 +207,22 @@ impl<'i> Reader<'i> {
         self.render_err(kind, self.src.index(), offset)
     }
 
+    /// The index of the token that starts at the byte `start`: the one a
+    /// reader just pulled, whose error is about it and not the next. A
+    /// path is the one to that token, so a `,` refused where an item
+    /// should be is in the item it stands for and not the one after it.
+    #[cold]
+    fn tok_index(&self, start: usize) -> usize {
+        self.src.spans().partition_point(|&(s, _)| (s as usize) < start)
+    }
+
+    /// An error of `kind` at the token that starts at `start`, with the
+    /// path to it.
+    #[cold]
+    pub(crate) fn err_tok(&self, start: usize, kind: ErrorKind) -> Error {
+        self.render_err(kind, self.tok_index(start), start)
+    }
+
     /// An error at token index `p` (the lowering's channel): the
     /// offset is the token's start, the path reconstructed at `p`.
     pub(crate) fn err_at(&self, p: usize, kind: ErrorKind) -> Error {
@@ -358,23 +374,27 @@ impl<'i> Reader<'i> {
         if t.is_end() {
             return self.value_eof_err();
         }
-        let found = crate::Found::Text(self.text_i(t).escape_debug().to_string());
+        let found = crate::Found::Text(shown(self.text_i(t)));
         let kind = ErrorKind::Syntax { expected, found, contexts: Vec::new() };
-        self.render_err(kind, self.src.index(), t.start as usize)
+        self.err_tok(t.start as usize, kind)
     }
 
     #[doc(hidden)]
-    /// [`Self::tok_err`] where a value stood that is of another kind
-    /// than the one wanted: an [`ErrorKind::Type`] if `t` begins a value.
+    /// The error where a value of `what` should be and `t` stands: an
+    /// [`ErrorKind::Type`] if `t` begins a value of another kind, and a
+    /// syntax error of what the grammar could have read there, a value,
+    /// if it begins none: `[1, 2,, 3]`'s second comma is no number
+    /// because it is no value.
     #[cold]
     pub fn type_err(&mut self, t: Tok, what: &str) -> Error {
-        match crate::grammar::json_grammar::choose_value(t.kind as u8) {
+        use crate::grammar::json_grammar as g;
+        match g::choose_value(t.kind as u8) {
             Some(_) if !t.is_end() => {
-                let found = format!("`{}`", self.text_i(t).escape_debug());
+                let found = format!("`{}`", shown(self.text_i(t)));
                 let kind = ErrorKind::Type { expected: what.to_string().into(), found: found.into() };
-                self.render_err(kind, self.src.index(), t.start as usize)
+                self.err_tok(t.start as usize, kind)
             }
-            _ => self.tok_err(t, what),
+            _ => self.tok_err(t, g::choose_value_expected_text()),
         }
     }
 
@@ -475,8 +495,8 @@ impl<'i> Reader<'i> {
 
     #[cold]
     fn found(&self, t: Spanned, what: &str) -> Error {
-        let found = crate::Found::Text(self.text_at(t).escape_debug().to_string());
-        self.error_of(ErrorKind::Syntax { expected: names(what), found, contexts: Vec::new() })
+        let found = crate::Found::Text(shown(self.text_at(t)));
+        self.err_tok(t.start, ErrorKind::Syntax { expected: names(what), found, contexts: Vec::new() })
     }
 
     /// Consumes `{`; `false` when the object is empty (`}` consumed,
@@ -649,7 +669,7 @@ impl<'i> Reader<'i> {
     #[inline]
     #[cold]
     pub fn err_span(&self, t: Tok, kind: ErrorKind) -> Error {
-        self.render_err(kind, self.src.index(), t.start as usize)
+        self.err_tok(t.start as usize, kind)
     }
 
     #[doc(hidden)]
@@ -701,6 +721,18 @@ impl<'i> parso_core::source::Toks for Reader<'i> {
 }
 
 /// What the grammar or a reader names as expected, as the error keeps it.
+/// A token's text as an error shows it: as it is, a control character
+/// escaped.
+pub(crate) fn shown(text: &str) -> String {
+    text.chars().fold(String::new(), |mut out, c| {
+        match c.is_control() {
+            true => out.extend(c.escape_debug()),
+            false => out.push(c),
+        }
+        out
+    })
+}
+
 fn names(what: &str) -> crate::Expected {
     crate::Expected::Names(vec![what.to_string().into()])
 }
