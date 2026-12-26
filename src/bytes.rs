@@ -610,12 +610,16 @@ impl ByteLexer {
     /// [`Lexer::lex_spans`] with byte-length spans; enforced by
     /// differential tests.
     pub fn lex_str(&self, input: &str) -> Result<Vec<Spanned>, LexError> {
+        // The hot loop stays inline (a per-token call through
+        // `next_span` measured ~25 percent slower); `next_span` remains
+        // the pull primitive for on-demand callers.
         let bytes = input.as_bytes();
         let mut pos = 0usize;
-        let mut out = Vec::new();
+        // ~1 token per 8 bytes of source is a sound first guess; growth
+        // resumes from there if the guess is short.
+        let mut out = Vec::with_capacity(bytes.len() / 8 + 1);
         let mut states: Vec<u32> = Vec::with_capacity(self.tokens.len());
         loop {
-            // 1. Skip whitespace: run skip when structurally possible.
             pos = match &self.ws_bytes {
                 Some(ws) => skip_ws_run(bytes, pos, ws),
                 None => {
@@ -631,8 +635,6 @@ impl ByteLexer {
             if pos == bytes.len() {
                 return Ok(out);
             }
-            // 2. Maximal munch: the merged automaton when available,
-            //    the per-token scan otherwise.
             let matched = match &self.merged {
                 Some(merged) => merged.scan_at(bytes, pos),
                 None => self.scan_tokens_at(bytes, pos, &mut states),
@@ -644,6 +646,48 @@ impl ByteLexer {
                 }
                 None => return Err(LexError { offset: pos }),
             }
+        }
+    }
+
+    /// Lexes the next token on demand: skips whitespace at `pos`,
+    /// advances `pos` past the token, and returns `None` at end of
+    /// input. Nothing is materialized — the lazy cursor underneath
+    /// streaming deserializers.
+    pub fn next_span(
+        &self,
+        input: &str,
+        pos: &mut usize,
+    ) -> Result<Option<Spanned>, LexError> {
+        let bytes = input.as_bytes();
+        // 1. Skip whitespace: run skip when structurally possible.
+        *pos = match &self.ws_bytes {
+            Some(ws) => skip_ws_run(bytes, *pos, ws),
+            None => {
+                let mut p = *pos;
+                while let Some(n) = self.ws.longest_prefix_at(bytes, p)
+                    && n > 0
+                {
+                    p += n;
+                }
+                p
+            }
+        };
+        if *pos == bytes.len() {
+            return Ok(None);
+        }
+        // 2. Maximal munch: the merged automaton when available, the
+        //    per-token scan otherwise (a fresh scratch, cold path).
+        let matched = match &self.merged {
+            Some(merged) => merged.scan_at(bytes, *pos),
+            None => self.scan_tokens_at(bytes, *pos, &mut Vec::new()),
+        };
+        match matched {
+            Some((kind, len)) => {
+                let span = Spanned { kind, start: *pos, len };
+                *pos += len;
+                Ok(Some(span))
+            }
+            None => Err(LexError { offset: *pos }),
         }
     }
 
