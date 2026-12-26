@@ -2,13 +2,15 @@
 name = "parso-protobuf-derive"
 version = "0.1.0"
 edition = "2024"
-description = "The derives of parso-protobuf, which re-exports them: ReadProto and WriteProto"
+description = "The derives of parso-protobuf, which re-exports them: ReadProto, WriteProto and include_proto!"
 
 [lib]
 proc-macro = true
 
 [dependencies]
 parso-derive = { path = "../parso-derive", version = "0.1.0" }
+# The `.proto` reader `include_proto!` expands from.
+parso-protobuf-schema = { path = "../parso-protobuf-schema", version = "0.1.0" }
 syn = "2"
 quote = "1"
 proc-macro2 = "1"

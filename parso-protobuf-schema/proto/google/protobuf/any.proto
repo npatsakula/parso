@@ -1,0 +1,9 @@
+// Any message, with the URL of its type: the type's full name after
+// the last `/`, `type.googleapis.com/google.protobuf.Duration`.
+syntax = "proto3";
+package google.protobuf;
+
+message Any {
+  string type_url = 1;
+  bytes value = 2;
+}

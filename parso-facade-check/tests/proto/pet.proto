@@ -1,0 +1,12 @@
+syntax = "proto3";
+package pets;
+import "google/protobuf/timestamp.proto";
+message Pet {
+  string name = 1;
+  map<string, uint32> toys = 2;
+  oneof kind {
+    string breed = 3;
+    Pet parent = 4;
+  }
+  google.protobuf.Timestamp born = 5;
+}

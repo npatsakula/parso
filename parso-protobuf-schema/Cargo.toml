@@ -1,0 +1,12 @@
+[package]
+name = "parso-protobuf-schema"
+version = "0.1.0"
+edition = "2024"
+description = "A .proto file read by a parso parser, its names resolved, and the Rust it stands for: what `include_proto!` expands to"
+
+[dependencies]
+parso-core = { path = "../parso-core", version = "0.1.0" }
+parso-macros = { path = "../parso-macros", version = "0.1.0" }
+proc-macro2 = "1"
+quote = "1"
+syn = "2"

@@ -220,6 +220,13 @@ fn repeated<T: WriteValue>(values: &[T], number: u32, out: &mut Vec<u8>) {
     }
 }
 
+/// A repeated field under `#[proto(unpacked)]`: a field each, numbers
+/// too, as proto2 writes them unless `[packed = true]`.
+#[inline]
+pub fn unpacked<T: WriteValue>(values: &[T], number: u32, out: &mut Vec<u8>) {
+    values.iter().for_each(|value| field(value, number, out));
+}
+
 impl<T: WriteValue> WriteField for Vec<T> {
     #[inline]
     fn write(&self, number: u32, out: &mut Vec<u8>) {

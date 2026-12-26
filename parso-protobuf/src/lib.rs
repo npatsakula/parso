@@ -59,6 +59,7 @@
 //! | an enum of names that derives | an `enum`, each variant its discriminant; open with a variant `Unknown(i32)` |
 //! | `Option<T>` | `optional`: written where it is `Some`, a zero too |
 //! | `Vec<T>` | `repeated`, numbers packed |
+//! | `Vec<T>` under `#[proto(unpacked)]` | `repeated`, numbers a field each, as proto2 has them |
 //! | `HashMap<K, V>`, `BTreeMap<K, V>` | `map<K, V>` |
 //! | `Option` of an enum whose variants hold a value each, under `#[proto(oneof)]` | `oneof` |
 //!
@@ -80,8 +81,47 @@
 //!   the struct says is a message is entered, and its bytes are then
 //!   lexed as fields.
 //!
-//! Not here: a `.proto` file read, the types being the schema; a
-//! group as a type, which is passed over, each end held to its start;
+//! # A `.proto` file
+//!
+//! [`include_proto!`] reads one at compile time, with what it imports,
+//! by a parso `parser!` (no `protoc`, no build script), and makes its
+//! types: a struct a message, deriving the two above, in a module a
+//! package.
+//!
+//! ```ignore
+//! mod api {
+//!     parso_protobuf::include_proto!("proto/api.proto", include = "third_party");
+//! }
+//! let order: api::shop::v1::Order = parso_protobuf::read(&bytes)?;
+//! ```
+//!
+//! | `.proto` | Rust |
+//! |---|---|
+//! | `message Order { … }` | `pub struct Order<'a>`, `'a` where it holds text at any depth |
+//! | `string`, `bytes` | `&'a str`, `&'a [u8]`; `String`, `Vec<u8>` with `owned` |
+//! | proto3 `int32 n = 1;` | `pub n: i32`, written where it is not zero |
+//! | `optional`, proto2 `required` | `Option<T>` |
+//! | a message field | `Option<T>`, a `Box` where `T` would hold itself |
+//! | `repeated` | `Vec<T>`, numbers packed in proto3, a field each in proto2 unless `[packed = true]` |
+//! | `map<K, V>` | `BTreeMap<K, V>` |
+//! | `oneof kind { … }` | `pub kind: Option<order::Kind>`, an enum in the message's module |
+//! | `enum Status { STATUS_OPEN = 1; }` | `Status::Open`, the enum's prefix taken off; proto3's open, `Unrecognized(i32)` |
+//! | a nested message or enum | in the module of its message, `order::Item` |
+//! | `service S { rpc Get … }` | `s::GET`, the call's gRPC path |
+//! | `google/protobuf/*.proto` | [`wkt`] |
+//!
+//! Fields are written in the order of their numbers, as protobuf's own
+//! runtimes write them, a `oneof` at its least. A refused file is said at
+//! the macro as `file:line:col` and the line drawn. Not read: groups,
+//! editions; options are read and passed over but for `packed`;
+//! `extend` and extensions are read and make nothing; a default other
+//! than zero is the `Option`'s to say; an import is not held to what a
+//! file may see.
+//!
+//! [`tonic::ProtoCodec`](crate::tonic) is a gRPC codec of these, behind the
+//! feature `tonic`.
+//!
+//! Not here: a group as a type, which is passed over, each end held to its start;
 //! the fields a struct has no place for, which are not kept; an
 //! enum's number that is no variant, which is refused; a default
 //! other than zero; a message of a `oneof` that stands twice is the
@@ -89,9 +129,14 @@
 //! both.
 #![forbid(unsafe_code)]
 
+// What `include_proto!` and the derives name this crate by, here too.
+extern crate self as parso_protobuf;
+
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Limits, Read, Write};
-pub use parso_protobuf_derive::{ReadProto, WriteProto};
+pub use parso_protobuf_derive::{include_proto, ReadProto, WriteProto};
+#[doc(hidden)]
+pub use parso_protobuf_derive::__well_known;
 pub use parso_core::stream::{Buffered, Prefix};
 pub use read::{read, read_delimited, read_delimited_with, read_with, Merge, ReadField, ReadOneof, ReadValue};
 pub use reader::Reader;
@@ -122,11 +167,14 @@ pub mod grammar;
 mod read;
 mod reader;
 mod types;
+pub mod wkt;
+#[cfg(feature = "tonic")]
+pub mod tonic;
 mod write;
 
 /// What the derives' code calls.
 #[doc(hidden)]
 pub mod __private {
     pub use crate::read::{merge_message, message as read_message, oneof as read_oneof};
-    pub use crate::write::{always, message as write_message, oneof as write_oneof};
+    pub use crate::write::{always, message as write_message, oneof as write_oneof, unpacked};
 }

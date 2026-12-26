@@ -26,6 +26,7 @@ members = [
     "parso-der-derive",
     "parso-protobuf",
     "parso-protobuf-derive",
+    "parso-protobuf-schema",
     "parso-nix",
     "parso-http",
     "parso-toml",

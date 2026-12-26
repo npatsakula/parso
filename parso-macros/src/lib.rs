@@ -4484,7 +4484,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 87, "the 91 expansions less the four with `#[plan]`");
+        assert_eq!(seen, 88, "the 92 expansions less the four with `#[plan]`");
     }
 
     /// `text` read by `parso_dsl::text`, as the macro of `name` would be given it.
@@ -4555,7 +4555,7 @@ mod expansion_digests {
     #[test]
     fn text_is_read_as_the_macros_read_it() {
         let all = written();
-        assert_eq!(all.len(), 87);
+        assert_eq!(all.len(), 88);
         for (name, raw, file) in &all {
             assert!(agree(name, raw, file), "{file}: refused");
             let printed = printed(&loaded(name, raw).unwrap());

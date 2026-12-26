@@ -1,0 +1,5 @@
+// `units.proto` is not beside this file: it is found on the include path.
+syntax = "proto3";
+package route;
+import "units.proto";
+message Leg { string to = 1; units.Meters length = 2; }

@@ -20,6 +20,7 @@ parso-plan-lab/src/bin/skiptier.rs 1 grammar! 92916 bytes b3cec3b92fa1afc4
 parso-plan-lab/src/bin/tree.rs 0 lexer! 83581 bytes 1dad8b8f18a24ad0
 parso-plan-lab/src/bin/tree.rs 1 grammar! 121057 bytes 1c934f275c94e984
 parso-protobuf/src/grammar.rs 0 parser! 629682 bytes 69563ac1e480a8f3
+parso-protobuf-schema/src/syntax.rs 0 parser! 1413707 bytes 1b90aafe5c5828cb
 parso-toml/src/grammar.rs 0 lexer! 620216 bytes 69eaf0ad45a30a38
 parso-toml/src/grammar.rs 1 grammar! 1119716 bytes c930712abb615da0
 parso-xml/src/grammar.rs 0 lexer! 396761 bytes cc9d5a789d77c1d2

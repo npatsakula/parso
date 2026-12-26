@@ -1,0 +1,62 @@
+// An order of a shop: every kind of field proto3 has.
+syntax = "proto3";
+
+package shop.v1;
+
+import "shop/common.proto";
+import "google/protobuf/timestamp.proto";
+
+option java_package = "com.example.shop.v1";
+
+message Order {
+  string id = 1;
+  repeated Item items = 2;
+  map<string, int64> counts = 3;
+  oneof payment {
+    Card card = 4;
+    string voucher = 5;
+    uint64 points = 6;
+  }
+  Status status = 7;
+  google.protobuf.Timestamp at = 8;
+  repeated sint32 deltas = 9;
+  repeated fixed64 marks = 10 [packed = false];
+  optional int32 maybe = 11;
+  bytes blob = 12;
+  double ratio = 13;
+  float weight = 14;
+  bool rush = 15;
+  sfixed32 offset = 16;
+  map<int32, Item> by_id = 17;
+  // An order it was split from: a message that holds its own type.
+  Order parent = 18;
+  repeated Status history = 19;
+  shop.common.Currency currency = 20;
+  sint64 balance = 21;
+  reserved 30 to 39, 100;
+  reserved "legacy_id";
+
+  message Item {
+    string sku = 1;
+    uint32 qty = 2;
+    .shop.common.Money price = 3;
+  }
+
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_OPEN = 1;
+    STATUS_CLOSED = 2;
+  }
+}
+
+message Card {
+  string number = 1;
+  int32 exp_month = 2;
+}
+
+service OrderService {
+  rpc Get(Order) returns (Order);
+  rpc Watch(Card) returns (stream Order) {
+    option deprecated = true;
+  }
+}

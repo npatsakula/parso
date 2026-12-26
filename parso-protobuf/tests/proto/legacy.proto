@@ -1,0 +1,27 @@
+// proto2: labels said, lists of numbers unpacked unless `packed`, enums
+// closed.
+syntax = "proto2";
+
+package legacy;
+
+message Legacy {
+  required int32 id = 1;
+  optional string name = 2 [default = "none"];
+  repeated int32 nums = 3;
+  repeated int32 packed_nums = 4 [packed = true];
+  optional Kind kind = 5;
+  repeated Kind kinds = 6;
+  optional Legacy next = 7;
+  optional bytes raw = 8;
+  extensions 100 to max;
+
+  enum Kind {
+    A = 1;
+    B = 2;
+    C = -1;
+  }
+}
+
+extend Legacy {
+  optional int32 more = 100;
+}

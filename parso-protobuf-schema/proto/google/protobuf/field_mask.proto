@@ -1,0 +1,8 @@
+// The paths of the fields an update touches: `a.b`, field names joined
+// by dots.
+syntax = "proto3";
+package google.protobuf;
+
+message FieldMask {
+  repeated string paths = 1;
+}

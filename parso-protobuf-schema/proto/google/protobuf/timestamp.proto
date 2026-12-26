@@ -1,0 +1,10 @@
+// A point in time, independent of any time zone or calendar: seconds
+// and nanoseconds since 1970-01-01T00:00:00Z, the nanoseconds from 0 to
+// 999,999,999 and never negative.
+syntax = "proto3";
+package google.protobuf;
+
+message Timestamp {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}

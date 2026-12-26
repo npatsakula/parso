@@ -26,24 +26,30 @@ use syn::{Data, DeriveInput, Fields};
 /// and a `oneof` variant's number, `key`, as a field's.
 const OWN: &[OwnKey] = &[
     OwnKey { key: "oneof", places: &[MPlace::Field], valued: false },
+    OwnKey { key: "unpacked", places: &[MPlace::Field], valued: false },
     OwnKey { key: "key", places: &[MPlace::Variant], valued: true },
 ];
 
 /// What `#[parso(key = n)]` or `#[proto(...)]` says of a field or a
-/// variant: its number, and where `oneof` was said.
-fn said(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<(Option<u32>, Option<proc_macro2::Span>)> {
-    let (mut number, mut oneof) = (None, None);
+/// variant: its number, where `oneof` was said, and whether
+/// `unpacked` was.
+fn said(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<(Option<u32>, Option<proc_macro2::Span>, bool)> {
+    let (mut number, mut oneof, mut unpacked) = (None, None, false);
     for s in model::said(attrs, Fmt::Proto, place, OWN)? {
         let n = match (s.key.as_str(), &s.value) {
             ("oneof", _) => {
                 oneof = Some(s.span);
                 continue;
             }
+            ("unpacked", _) => {
+                unpacked = true;
+                continue;
+            }
             ("key", Value::Int(n)) => *n,
             ("key", Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }))) => n.base10_parse::<i64>()?,
             ("key", _) => return Err(syn::Error::new(s.span, "a field's number, `key = 1`")),
             (key, _) => {
-                return Err(syn::Error::new(s.span, format!("`{key}` is not read from protobuf: a field is numbered, `key = n`, or a `oneof`")));
+                return Err(syn::Error::new(s.span, format!("`{key}` is not read from protobuf: a field is numbered, `key = n`, a `oneof`, or `unpacked`")));
             }
         };
         if !(1..1 << 29).contains(&n) {
@@ -53,16 +59,17 @@ fn said(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<(Option<u32>, Op
             return Err(syn::Error::new(s.span, "one number a field"));
         }
     }
-    Ok((number, oneof))
+    Ok((number, oneof, unpacked))
 }
 
 fn tag(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<Option<u32>> {
     Ok(said(attrs, place)?.0)
 }
 
-/// A field of a struct: its number, or that it is a `oneof`.
+/// A field of a struct: its number and whether a list of numbers in it
+/// is written a field each, or that it is a `oneof`.
 enum Place {
-    Number(u32),
+    Number(u32, bool),
     Oneof,
 }
 
@@ -84,7 +91,7 @@ fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
             "this field has no number where another field says its own: say every field's, `key = n`, or none",
         ));
     }
-    for (field, &(said, oneof)) in fields.iter().zip(&read) {
+    for (field, &(said, oneof, unpacked)) in fields.iter().zip(&read) {
         if let Some(oneof) = oneof {
             if said.is_some() {
                 return Err(syn::Error::new(oneof, "a `oneof` has no number of its own: its variants have theirs"));
@@ -98,7 +105,7 @@ fn places(fields: &Fields) -> syn::Result<Vec<Place>> {
         }
         taken.push(number);
         next = number + 1;
-        out.push(Place::Number(number));
+        out.push(Place::Number(number, unpacked));
     }
     Ok(out)
 }
@@ -203,7 +210,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     None => quote! { e.in_index(#at) },
                 };
                 match place {
-                    Place::Number(number) => {
+                    Place::Number(number, _) => {
                         arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur).map_err(|e| #step)?, });
                     }
                     Place::Oneof => {
@@ -353,7 +360,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                     }
                 };
                 match place {
-                    Place::Number(number) => quote! { #krate::WriteField::write(#value, #number, out); },
+                    Place::Number(number, false) => quote! { #krate::WriteField::write(#value, #number, out); },
+                    Place::Number(number, true) => quote! { #krate::__private::unpacked(#value, #number, out); },
                     Place::Oneof => quote! { #krate::__private::write_oneof(#value, out); },
                 }
             });
@@ -490,6 +498,34 @@ pub fn derive_read_proto(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(WriteProto, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_proto(input: TokenStream) -> TokenStream {
     parso_derive::with_stand_in(input.into(), expand_write, write_stand_in).into()
+}
+
+/// `include_proto!("api.proto")`: the messages, enums and oneofs of a
+/// `.proto` file and of what it imports, as types that derive
+/// `ReadProto` and `WriteProto`, in a module a package. The path is the
+/// crate's, from `CARGO_MANIFEST_DIR`; an import is looked for beside
+/// the file that says it, beside the first, then in each `include =
+/// "dir"`; `owned` makes a string a `String` and bytes a `Vec<u8>`,
+/// where they borrow the input otherwise. A well-known type,
+/// `google/protobuf/timestamp.proto` and the rest, is
+/// `parso_protobuf::wkt`'s. Read by parso: no `protoc`, no build script.
+#[proc_macro]
+pub fn include_proto(input: TokenStream) -> TokenStream {
+    parso_protobuf_schema::include_proto(input.into(), KRATE.into_tokens()).into()
+}
+
+/// The well-known types' Rust, as `parso_protobuf::wkt` has it; with
+/// `owned`, its module `owned`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __well_known(input: TokenStream) -> TokenStream {
+    parso_protobuf_schema::well_known(input.into(), KRATE.into_tokens()).into()
+}
+
+impl Krate {
+    fn into_tokens(self) -> TokenStream2 {
+        quote! { #self }
+    }
 }
 
 #[cfg(test)]

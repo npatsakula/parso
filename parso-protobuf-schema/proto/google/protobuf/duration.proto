@@ -1,0 +1,8 @@
+// A span of time, signed: seconds and nanoseconds of the same sign.
+syntax = "proto3";
+package google.protobuf;
+
+message Duration {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}

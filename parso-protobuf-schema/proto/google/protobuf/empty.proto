@@ -1,0 +1,5 @@
+// A message of no fields: what a call that takes or gives nothing says.
+syntax = "proto3";
+package google.protobuf;
+
+message Empty {}

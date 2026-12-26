@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package shop.common;
+
+// An amount of a currency: whole units and billionths.
+message Money {
+  string currency_code = 1;
+  int64 units = 2;
+  int32 nanos = 3;
+}
+
+enum Currency {
+  CURRENCY_UNSPECIFIED = 0;
+  CURRENCY_EUR = 1;
+  CURRENCY_USD = 2;
+}

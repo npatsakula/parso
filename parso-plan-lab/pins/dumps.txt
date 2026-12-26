@@ -5,6 +5,6 @@ parso-msgpack 69 lines 13806 bytes 42f610c72390071d
 parso-cbor 95 lines 15769 bytes 0fd0df5c93c18dea
 parso-bson 80 lines 14502 bytes 2e9e88c2c3f24645
 parso-der 21 lines 965 bytes d15e1955e25a8e63
-parso-protobuf 35 lines 2113 bytes f7f387ee286f9291
+parso-protobuf 3855 lines 468563 bytes 7b324e4126c453af
 parso-http 30 lines 1265 bytes 410fd14dc516a6f3
 parso-nix 5168 lines 695385 bytes 900e7a289a24b905
