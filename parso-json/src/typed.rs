@@ -93,6 +93,9 @@ pub trait JsonSource<'i> {
     fn push_frame(&mut self, _key: &'static str) {}
     fn pop_frame(&mut self) {}
     fn set_frame_key(&mut self, _key: &'static str) {}
+    /// The runtime-key twin (a DOM's keys are not literals; the
+    /// batch sources ignore it — they reconstruct paths from spans).
+    fn set_frame_key_dyn(&mut self, _key: &str) {}
     fn bump_frame(&mut self) {}
 }
 
@@ -424,6 +427,7 @@ impl<T: WriteJson> WriteJson for Vec<T> {
 // these impls serve every other position. Arity 0..=8; the read
 // side carries the same arity messages as the derive's inline arm
 // (kinds as literals — the raw tier's Tok is u8).
+#[allow(unused_assignments)]
 
 impl<'i> ReadJson<'i> for () {
     fn read<S: JsonSource<'i>>(
@@ -2001,6 +2005,11 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     #[inline]
     pub fn f_key(&mut self, key: &'static str) {
         self.src.set_frame_key(key);
+    }
+    /// [`Self::f_key`] for runtime keys (the DOM's object keys).
+    #[inline]
+    pub fn f_key_dyn(&mut self, key: &str) {
+        self.src.set_frame_key_dyn(key);
     }
     #[inline]
     pub fn f_bump(&mut self) {

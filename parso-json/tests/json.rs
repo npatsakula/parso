@@ -641,3 +641,63 @@ fn writejson_derive_matches_the_serde_path() {
         "renamed variant"
     );
 }
+
+
+// ---------------------------------------------------------------------
+// The parso-native Value (docs/readjson.md): the DOM whose read and
+// write ride the raw primitives. Laws: the section law byte-exact
+// (numbers keep their token text, objects keep order and
+// duplicates), idempotence of the canonical form, serde as the
+// value oracle, and verdict parity on the trap corpus.
+#[test]
+fn parso_value_round_trips_and_matches_serde() {
+    let docs = [
+        r#"null"#, r#"true"#, r#"false"#, r#"42"#, r#"0"#, r#"-0"#,
+        r#"1e3"#, r#"1E+3"#, r#"1e-3"#, r#"-2.5e10"#, r#"3.25"#,
+        r#""""#, r#""x\"y\\\\z""#, r#""\u00e9\u4e2d""#,
+        r#"[]"#, r#"[1,[2,[]],"a"]"#, r#"[[[[["deep"]]]]]"#,
+        r#"{}"#,
+        r#"{"id":7,"name":"a","tags":["x","y"],"active":true,"score":1.5}"#,
+        r#"{"b":1,"a":{"c":[null,false]}}"#,
+        r#"{"dup":1,"dup":2}"#,
+        r#""\ud83d\ude00""#,
+    ];
+    for doc in docs {
+        let v = parso_json::read::<parso_json::Value>(doc)
+            .unwrap_or_else(|e| panic!("read {doc}: {e}"));
+        let out = parso_json::write(&v).unwrap();
+        // the section law, byte-exact (the DOM's canonical form is
+        // stable and spelling-preserving)
+        let back = parso_json::read::<parso_json::Value>(&out).unwrap();
+        assert_eq!(parso_json::write(&back).unwrap(), out, "{doc}");
+        // idempotence: canonicalizing twice changes nothing
+        assert_eq!(out, parso_json::write(&back).unwrap());
+        // serde as the VALUE oracle (through serde's own parse of
+        // our output — number spellings and key order become
+        // serde-canonical on both sides)
+        let ours: serde_json::Value =
+            serde_json::from_str(&out).unwrap();
+        let theirs: serde_json::Value =
+            serde_json::from_str(doc).unwrap();
+        assert_eq!(ours, theirs, "value parity on {doc}");
+    }
+
+    // verdict parity on traps
+    for bad in [
+        r#"{"a":}"#, r#"{"a" 1}"#, "[1,]", r#"{"a":1,}"#, "@",
+        r#""unterminated"#, r#"{"a":"\q"}"#, "tru", "{", "[1 2]",
+    ] {
+        let ours = parso_json::read::<parso_json::Value>(bad);
+        let theirs = serde_json::from_str::<serde_json::Value>(bad);
+        assert_eq!(
+            ours.is_err(),
+            theirs.is_err(),
+            "verdict on {bad}: ours {ours:?}"
+        );
+    }
+
+    // the number-spelling pin: what a f64-backed DOM would lose
+    let v = parso_json::read::<parso_json::Value>("1e3").unwrap();
+    assert_eq!(parso_json::write(&v).unwrap(), "1e3");
+    assert_eq!(v.as_f64(), Some(1000.0));
+}

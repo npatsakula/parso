@@ -91,6 +91,8 @@ use parso_macros::grammar;
 mod simd_source;
 mod fused;
 mod typed;
+mod value;
+pub use value::Value;
 #[cfg(feature = "simd")]
 pub use simd_source::MaskSource;
 pub use fused::{FusedCursor, FusedSource};

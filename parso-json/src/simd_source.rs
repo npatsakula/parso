@@ -262,7 +262,7 @@ impl<'a> JsonSource<'a> for MaskSource<'a> {
         self.path
             .frames()
             .iter()
-            .map(|f| (f.key.to_string(), f.index))
+            .map(|f| (f.key.as_str().to_owned(), f.index))
             .collect()
     }
 }

@@ -27,8 +27,25 @@ use crate::jsontok::JsonTok as Sc;
 /// the path allocates nothing per field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
-    pub key: &'static str,
+    pub key: FrameKey,
     pub index: Option<usize>,
+}
+
+/// A frame's key: the derive's literals (no allocation) or a DOM's
+/// runtime key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrameKey {
+    Static(&'static str),
+    Runtime(String),
+}
+
+impl FrameKey {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            FrameKey::Static(s) => s,
+            FrameKey::Runtime(s) => s,
+        }
+    }
 }
 
 /// The maintained path shared by the pull sources (the fused cursor,
@@ -58,7 +75,10 @@ impl PathFrames {
         if self.depth > self.max_depth {
             return Err(Error::syntax(offset, "nesting limit exceeded"));
         }
-        self.frames.push(Frame { key, index: None });
+        self.frames.push(Frame {
+            key: FrameKey::Static(key),
+            index: None,
+        });
         Ok(())
     }
 
@@ -69,7 +89,15 @@ impl PathFrames {
 
     pub(crate) fn set_key(&mut self, key: &'static str) {
         if let Some(last) = self.frames.last_mut() {
-            last.key = key;
+            last.key = FrameKey::Static(key);
+        }
+    }
+
+    /// The runtime-key twin (a DOM's keys) — one allocation, fused
+    /// sources only (the batch source reconstructs paths).
+    pub(crate) fn set_key_dyn(&mut self, key: &str) {
+        if let Some(last) = self.frames.last_mut() {
+            last.key = FrameKey::Runtime(key.to_owned());
         }
     }
 
@@ -83,13 +111,13 @@ impl PathFrames {
     pub(crate) fn path(&self) -> String {
         let mut p = String::new();
         for frame in &self.frames {
-            if frame.key.is_empty() {
+            if frame.key.as_str().is_empty() {
                 continue;
             }
             if !p.is_empty() {
                 p.push('.');
             }
-            p.push_str(frame.key);
+            p.push_str(frame.key.as_str());
             if let Some(i) = frame.index {
                 p.push_str(&format!("[{i}]"));
             }
@@ -315,6 +343,9 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
     fn set_frame_key(&mut self, key: &'static str) {
         self.cursor.path.set_key(key);
     }
+    fn set_frame_key_dyn(&mut self, key: &str) {
+        self.cursor.path.set_key_dyn(key);
+    }
     fn bump_frame(&mut self) {
         self.cursor.path.bump();
     }
@@ -327,7 +358,7 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
             .path
             .frames()
             .iter()
-            .map(|f| (f.key.to_string(), f.index))
+            .map(|f| (f.key.as_str().to_owned(), f.index))
             .collect()
     }
 }
