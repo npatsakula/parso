@@ -47,6 +47,10 @@ can still be short and its automaton exponential, `['a' 'b']* 'a' ['a'
 the largest lexer of this workspace's formats does, and past that it is
 refused.
 The core constructors, `Lexer::new` and the others, hold to 2²².
+The grammar side of `Handle::build`, the LR(1) tables and the proof of a
+grammar that is not LR(1), does at most 6.4M units of work, ten times what
+the Nix grammar's tables take; past it the grammar is refused, "building
+the grammar is past the limit of work". `parser!` is not held to it.
 
 ## A description in a file
 

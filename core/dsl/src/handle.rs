@@ -68,6 +68,13 @@ use crate::parser::{Parser, Split, Tokens, split};
 use crate::{Error, Pos, text};
 use std::sync::Arc;
 
+/// The work the grammar side of a build may do ([`parso_core::re::bounded_by`]),
+/// about a word held or a step taken a unit: the LR(1) states' kernels
+/// and rows and their closures' steps, the proof's items and the pairs
+/// it walks. Ten times what the Nix grammar spends (641,106), the most
+/// of the workspace's; past it the grammar is refused.
+const GRAMMAR_WORK: u64 = 6_400_000;
+
 /// A lexer as built of its description, before a back end scans by it.
 enum Lexer {
     /// A lexer of text, by its IR.
@@ -373,12 +380,17 @@ impl Handle {
         // built once: the proof is that they are.
         let rows: Vec<Row> = lowered.rows.clone();
         let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
-        let lr = owned.checked(&lowered.start).ok().and_then(|checked| Lr::try_compile(&checked));
-        let certificate = built.certify_given(&lowered.start.as_str(), lr.is_some());
-        if let Some(refusal) = lowered.refusal_by_tables(&built, &certificate, spelling, "a handle parses by LR(1) tables only") {
-            return Err(refusal);
-        }
-        let lr = lr.expect("a grammar that is not LR(1) is refused");
+        // The tables, the proof and what is said of a refusal, under one
+        // budget: a grammar from anyone is built or refused in bounded time.
+        let proved = parso_core::re::bounded_by(GRAMMAR_WORK, || {
+            let lr = owned.checked(&lowered.start).ok().and_then(|checked| Lr::try_compile(&checked));
+            let certificate = built.certify_given(&lowered.start.as_str(), lr.is_some());
+            match lowered.refusal_by_tables(&built, &certificate, spelling, "a handle parses by LR(1) tables only") {
+                Some(refusal) => Err(refusal),
+                None => Ok(lr.expect("a grammar that is not LR(1) is refused")),
+            }
+        });
+        let lr = proved.ok_or_else(|| Error::new(lowered.pos, "building the grammar is past the limit of work"))??;
         let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
         Handle::assemble(Parts { parser, tokens, grammar, lowered: &lowered, names, lexer, lr }, backend)
     }

@@ -657,8 +657,10 @@ pub fn bounded_by<R>(limit: u64, f: impl FnOnce() -> R) -> Option<R> {
     (left > 0).then_some(out)
 }
 
-/// Takes `n` from the work left; false once it is all done.
-fn spend(n: u64) -> bool {
+/// Takes `n` from the work left; false once it is all done. The LR(1)
+/// construction and the proof spend from the same, under
+/// [`bounded_by`] where a grammar comes from anyone.
+pub(crate) fn spend(n: u64) -> bool {
     WORK.with(|left| {
         left.set(left.get().saturating_sub(n));
         left.get() > 0

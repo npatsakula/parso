@@ -815,7 +815,8 @@ where
                 // A parse is cubic in the string; charge for it, or a
                 // cheap-to-enumerate language could run unbounded here.
                 walk.work += (len + 1) * (len + 1);
-                if walk.work > walk.cap {
+                // Past an enclosing budget the answer is not taken.
+                if walk.work > walk.cap || !crate::re::spend(0) {
                     return Ok(Ambiguity::Inconclusive {
                         reached: len.saturating_sub(1),
                     });

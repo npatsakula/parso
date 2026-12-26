@@ -48,6 +48,7 @@ use std::fmt;
 
 use crate::cfg::{Ambiguity, Grammar, Sym, Tok};
 use crate::lr::{Lowered, LrSym, LrTerm, Lr, lower};
+use crate::re::spend;
 
 /// Cap on visited position pairs. Past it the answer is "not proven",
 /// never "proven".
@@ -273,7 +274,9 @@ fn first_of<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, beta: &[LrSym], follow: u
     out
 }
 
-fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<State>, u32, u32) {
+/// `None` once the work given is spent (see [`crate::re::bounded_by`]):
+/// an item, a state and a step of the closure each cost one.
+fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> Option<(Vec<State>, u32, u32)> {
     let rules = &lowered.rules;
     // The extended grammar: S' → S $. The `$` is the end-of-input column.
     let syms_of = |r: u32| -> Vec<LrSym> {
@@ -322,6 +325,10 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
     while cursor < items.len() {
         let item = items[cursor];
         cursor += 1;
+        // An item is a state and its entries: some sixteen words held.
+        if !spend(16) {
+            return None;
+        }
         let (r, dot, la) = item;
         let mut succ = derive_targets(item);
         if (dot as usize) < rule_syms[r as usize].len() {
@@ -359,10 +366,14 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
                 None if r == 0 => (Next::Done, None),
                 None => (Next::Reduce(r), None),
             };
-            let derive = derive_targets(item).iter().map(|t| index[t]).collect();
+            let derive: Vec<u32> = derive_targets(item).iter().map(|t| index[t]).collect();
             let reduce = match next {
                 Next::Reduce(_) => {
                     let lhs = rules[r as usize].lhs as usize;
+                    // Each parent's lookahead is worked out again here.
+                    if !spend(1 + derive.len() as u64 + parents[lhs].len() as u64) {
+                        return None;
+                    }
                     parents[lhs]
                         .iter()
                         .filter(|&&(p, d, pl)| {
@@ -382,15 +393,18 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
                 Next::Reduce(r) => BTreeSet::from([(r, la)]),
                 _ => BTreeSet::new(),
             };
-            State { item, next, shift, derive, reduce, sees_terminals, sees_reductions }
+            Some(State { item, next, shift, derive, reduce, sees_terminals, sees_reductions })
         })
-        .collect();
+        .collect::<Option<_>>()?;
 
     // The `d*` closure of what comes next.
     loop {
         let mut grew = false;
         for i in 0..states.len() {
             let derive = states[i].derive.clone();
+            if !spend(1 + derive.len() as u64) {
+                return None;
+            }
             for t in derive {
                 let t = t as usize;
                 if t == i {
@@ -398,6 +412,7 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
                 }
                 let terminals = states[t].sees_terminals.clone();
                 let reductions = states[t].sees_reductions.clone();
+                spend((terminals.len() + reductions.len()) as u64);
                 let s = &mut states[i];
                 for x in terminals {
                     grew |= s.sees_terminals.insert(x);
@@ -416,7 +431,7 @@ fn build_states<Ex, Pn, Pr>(lowered: &Lowered<Ex, Pn, Pr>, look: bool) -> (Vec<S
         .get(&end_item)
         .copied()
         .expect("the augmented rule's end is reachable by shifting");
-    (states, 0, end)
+    Some((states, 0, end))
 }
 
 fn run<Ex, Pn, Nt, Pr>(
@@ -429,7 +444,9 @@ where
     Pn: Clone,
     Nt: Clone,
 {
-    let (states, start, end) = build_states(lowered, look);
+    let Some((states, start, end)) = build_states(lowered, look) else {
+        return NuVerdict::OverBudget;
+    };
 
     let start_pair = Pair::new((start, true), (start, true), false);
     let mut parent: HashMap<Pair, Pair> = HashMap::new();
@@ -437,7 +454,7 @@ where
     let mut queue = VecDeque::from([start_pair]);
 
     while let Some(pair) = queue.pop_front() {
-        if parent.len() > PAIR_CAP {
+        if parent.len() > PAIR_CAP || !spend(1) {
             return NuVerdict::OverBudget;
         }
         let (a, ab) = pair.a;
@@ -448,8 +465,10 @@ where
             };
         }
         let mut push = |x: Side, y: Side, conflicted: bool| {
+            spend(1);
             let p = Pair::new(x, y, conflicted);
             if let std::collections::hash_map::Entry::Vacant(v) = parent.entry(p) {
+                spend(8);
                 v.insert(pair);
                 queue.push_back(p);
             }

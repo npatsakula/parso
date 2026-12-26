@@ -89,6 +89,16 @@ fn grammar_text_is_bounded() {
         (Of::Lexer, "T { ws = [' ']; X = ['a'..='\\u{FFFD}']+; }".to_string()),
         (Of::Lexer, format!("T {{ ws = [' ']; X = ['a'..='\\u{{4000}}'] {}; }}", "'b' ".repeat(1000))),
         (Of::Lexer, format!("T {{ ws = [' ']; X = {}['a'..='\\u{{4000}}']+; }}", "['a'..='\\u{4000}'] ".repeat(100))),
+        // Grammars whose tokens are few and plain and whose tables and
+        // proofs are not: a hundred operators of one level, four hundred
+        // tiers, eight hundred rules that two tokens of lookahead decide.
+        (Of::Grammar, format!("g {{ ws = [' ']; Id = ['a'..='z']+; start e; rule e {{ {} Id = \"id\", }} }}", (0..100).map(|i| format!("e \"<{i}>\" e = \"b{i}\", ")).collect::<String>())),
+        (Of::Grammar, format!("g {{ ws = [' ']; N = ['0'..='9']+; start e; rule e {{ {} N = \"n\", \"(\" e \")\" = \"p\", }} }}", (0..400).map(|i| format!("left t{i} {{ e \"<{i}>\" e = \"b{i}\" }}\n")).collect::<String>())),
+        (Of::Grammar, format!(
+            "g {{ ws = [' ']; Id = ['a'..='z']+; start s; rule s {{ {} }}\n{} }}",
+            (0..800).map(|i| format!("a{i} \"x\" \"k{i}\" = \"u{i}\", ")).collect::<String>(),
+            (0..800).map(|i| format!("rule a{i} {{ Id = \"a{i}\", }}\n")).collect::<String>()
+        )),
     ];
     for (of, src) in cases {
         let what = &src[..src.len().min(60)];

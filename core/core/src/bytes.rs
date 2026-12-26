@@ -276,6 +276,12 @@ fn compile_byte_dfa(char_dfa: &Dfa<char>, leaves: &BTreeSet<char>) -> ByteDfa {
 /// to the per-token scan (adversarial token sets are exponential).
 const MERGED_STATE_LIMIT: usize = 4096;
 
+/// Cap on the merged automaton's states times its tokens, each state's
+/// row stepping every token on every byte: past it the per-token scan
+/// too. The workspace's lexers come to 27,765 at most (TOML's); a
+/// description of 400 literal operators, to 1.3M and a second's work.
+const MERGED_WORK: usize = 1 << 18;
+
 /// The merged token automaton: states are reachable tuples of per-token
 /// byte-DFA states, so scanning is one table lookup per byte. Each
 /// state's accepting tag is the (unique) accepting component — unique
@@ -413,7 +419,7 @@ fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
         if let Some(&i) = index.get(tuple) {
             return Some(i);
         }
-        if states.len() >= MERGED_STATE_LIMIT {
+        if states.len() >= MERGED_STATE_LIMIT || states.len() * tuple.len() > MERGED_WORK {
             return None;
         }
         let i = states.len() as u32;

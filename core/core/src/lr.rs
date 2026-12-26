@@ -1061,7 +1061,9 @@ where
         let mut begun: Vec<Set> = vec![vec![0u64; words]; rules.len()];
         let mut is_begun = vec![false; rules.len()];
         while cursor < states.len() {
-            if states.len() > STATE_LIMIT {
+            // A state costs the words its kernel and its rows hold, and
+            // each step of its closure one, from an enclosing budget.
+            if states.len() > STATE_LIMIT || !crate::re::spend((states[cursor].len() * (words + 2) + cols + n_nts) as u64) {
                 return Err(Refusal::States(states.len()));
             }
             let mut touched: Vec<u32> = Vec::new();
@@ -1070,6 +1072,7 @@ where
             let mut work: Vec<(u32, u32, Set)> =
                 states[cursor].iter().map(|((r, dot), set)| (*r, *dot, set.clone())).collect();
             while let Some((r, dot, set)) = work.pop() {
+                crate::re::spend(1);
                 let Some(LrSym::Nt(n)) = rules[r as usize].syms.get(dot as usize) else {
                     continue;
                 };
