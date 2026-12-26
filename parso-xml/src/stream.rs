@@ -46,8 +46,8 @@ macro_rules! accept {
     }};
 }
 
-/// One streaming event pull: an event borrowing the window, the
-/// protocol's carry request, or the end of the stream.
+/// What [`StreamEvents::next_event_step`] returns: an event borrowing
+/// the window, a request for more bytes, or the end of the document.
 #[derive(Debug, Clone)]
 pub enum EventStep<'b> {
     Event(Event<'b>),
@@ -74,9 +74,8 @@ enum Halt {
 
 type PResult<T> = Result<T, Halt>;
 
-/// The streaming events pull cursor. Build via [`Xml::events_stream`].
-/// The engine is the emitted module's `IR`, a constant — the cursor
-/// borrows nothing from the handle.
+/// A cursor that returns XML events from windows the caller passes in.
+/// Made by [`Xml::events_stream`]; it borrows nothing from the handle.
 #[derive(Clone)]
 pub struct StreamEvents {
     engine: &'static LexIr,
