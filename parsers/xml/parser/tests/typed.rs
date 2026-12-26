@@ -815,3 +815,20 @@ fn a_type_named_s_derives() {
     }
     assert_eq!(parso_xml::read::<S>("<S a='1'/>", "S").unwrap(), S { a: 1 });
 }
+
+/// What follows the document element is read too: anything but blank text,
+/// comments and processing instructions is refused, as `dom` refuses it.
+#[test]
+fn what_follows_the_root_is_read() {
+    let each = |doc: &str| parso_xml::each::<u8>(&doc.replacen('1', "<b>1</b>", 1), &["a"], "b", |_| Ok(())).map_err(|e| e.to_string());
+    for doc in ["<a>1</a><b/>", "<a>1</a>junk", "<a>1</a><", "<a>1</a>\u{0}"] {
+        assert!(parso_xml::dom(doc).is_err(), "{doc:?}");
+        assert!(parso_xml::read::<u8>(doc, "a").is_err(), "{doc:?}");
+        assert!(parso_xml::read_with::<u8>(doc, "a", parso_xml::Limits::DEFAULT).is_err(), "{doc:?}");
+        assert!(each(doc).is_err(), "{doc:?}");
+    }
+    for doc in ["<a>1</a>", "<a>1</a><!--c-->\n", "<a>1</a> <?pi x?>\n"] {
+        assert_eq!(parso_xml::read::<u8>(doc, "a").unwrap(), 1, "{doc:?}");
+        assert_eq!(each(doc), Ok(1), "{doc:?}");
+    }
+}

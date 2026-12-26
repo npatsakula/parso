@@ -515,6 +515,21 @@ impl<'p, S: EventSource> Typed<'p, S> {
         self
     }
 
+    /// Reads what follows the document element to the end: blank text,
+    /// comments and processing instructions pass, anything else is the
+    /// source's own refusal.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        loop {
+            self.src.skip_blank()?;
+            let at = self.src.offset();
+            match self.src.next_event()? {
+                None => return Ok(()),
+                Some(Event::Comment(_) | Event::PI { .. }) => {}
+                Some(other) => return Err(Error::at(at, wanted("the end of input".into(), Found::Named(format!("{other:?}").into())))),
+            }
+        }
+    }
+
     /// The source, returned — readers that finish early hand it back.
     pub fn into_source(self) -> S {
         self.src
@@ -988,7 +1003,9 @@ impl<'p, S: EventSource> Typed<'p, S> {
 /// [`Typed::each`] over `input`: each `<tag>` child of the element at
 /// `within`, read as `T` and handed to `f`.
 pub fn each<T: ReadXml>(input: &str, within: &[&str], tag: &str, f: impl FnMut(T) -> Result<(), Error>) -> Result<usize, Error> {
-    Typed::new(crate::events(input)).each(within, tag, f)
+    let mut typed = Typed::new(crate::events(input));
+    let n = typed.each(within, tag, f)?;
+    typed.finish().map(|()| n)
 }
 
 // ---------------------------------------------------------------------
@@ -1234,17 +1251,22 @@ impl<'p, S: EventSource> Typed<'p, S> {
 
 /// Reads a document whose root element is `root` as a `T`: the typed
 /// reader over [`events`](crate::events), with the default nesting limit.
-/// For a byte source or another limit, put [`Typed`] over
+/// What follows the root is read to the end ([`Typed::finish`]). For a
+/// byte source or another limit, put [`Typed`] over
 /// [`Xml::events_reader`](crate::Xml::events_reader) or
 /// [`Xml::events`](crate::Xml::events).
 pub fn read<T: ReadXml>(input: &str, root: &str) -> Result<T, Error> {
-    Typed::new(crate::events(input)).element(root)
+    let mut typed = Typed::new(crate::events(input));
+    let t = typed.element(root)?;
+    typed.finish().map(|()| t)
 }
 
 /// [`read`] under `limits`: elements nest as deep as `limits.depth`, 128
 /// unless said ([`Limits::DEFAULT`](crate::Limits::DEFAULT)).
 pub fn read_with<T: ReadXml>(input: &str, root: &str, limits: parso_core::format::Limits) -> Result<T, Error> {
-    Typed::new(crate::Xml::with_limits(limits).events(input)).element(root)
+    let mut typed = Typed::new(crate::Xml::with_limits(limits).events(input));
+    let t = typed.element(root)?;
+    typed.finish().map(|()| t)
 }
 
 /// `expected` where `found` stands, or the end of input.
