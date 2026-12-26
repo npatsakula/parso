@@ -144,8 +144,7 @@ pub use write::{encoded_len, write, write_into, write_to};
 pub struct Cbor;
 
 impl Format for Cbor {
-    /// Containers nest 512 deep, the counted lexer's default.
-    const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
+    const LIMITS: parso_core::format::Limits = parso_core::format::Limits::COUNTED;
     type Reader<'i> = Reader<'i>;
     type Writer = Vec<u8>;
     type WriteError = Error;

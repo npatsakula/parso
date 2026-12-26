@@ -5,53 +5,11 @@ use crate::grammar::{fixed, string};
 use crate::reader::{Reader, Token};
 use crate::{Bson, Error};
 use parso_core::format::{kind, Read};
-use parso_core::stream::Prefix;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-/// Reads one document as `T` and requires the input to end there.
-pub fn read<'i, T: Read<'i, Bson>>(input: &'i [u8]) -> Result<T, Error> {
-    let mut cur = Reader::new(input);
-    let value = cur.value::<T>()?;
-    // Whatever is after it, a document or less than one.
-    let at = cur.pos();
-    if cur.is_done().ok() != Some(true) {
-        return Err(Error::syntax(at, "the end of the input", "more bytes"));
-    }
-    Ok(value)
-}
-
-/// [`read`] under `limits` in place of [`Bson`]'s, [`Format::LIMITS`](crate::Format::LIMITS):
-/// `read_with::<T>(bytes, Limits { depth: 16, ..Bson::LIMITS })`.
-pub fn read_with<'i, T: Read<'i, Bson>>(input: &'i [u8], limits: crate::Limits) -> Result<T, Error> {
-    let mut cur = Reader::new(input).with_limits(limits);
-    let value = cur.value::<T>()?;
-    // Whatever is after it, a document or less than one.
-    let at = cur.pos();
-    if cur.is_done().ok() != Some(true) {
-        return Err(Error::syntax(at, "the end of the input", "more bytes"));
-    }
-    Ok(value)
-}
-
-/// Reads one value off the front of `input`, which may hold more after
-/// it or not yet all of it: the value and how many bytes it took, or
-/// [`Prefix::Needed`] where the input ends before the value does, at its
-/// end or inside a token, which more bytes may mend, with how many bytes
-/// the value needs at least: exactly as many where the header cut says
-/// a length. An error is of the bytes that are there. What a stream of
-/// values is read by, [`Buffered`](crate::Buffered).
-pub fn read_prefix<'i, T: Read<'i, Bson>>(input: &'i [u8]) -> Result<Prefix<T>, Error> {
-    read_prefix_with(input, <Bson as crate::Format>::LIMITS)
-}
-
-/// [`read_prefix`] under `limits`.
-pub fn read_prefix_with<'i, T: Read<'i, Bson>>(input: &'i [u8], limits: crate::Limits) -> Result<Prefix<T>, Error> {
-    let mut cur = Reader::new(input).with_limits(limits);
-    let read = cur.value::<T>().map(|value| (value, cur.pos()));
-    Prefix::of_read(read, cur.ran_out(), input.len())
-}
+parso_core::read_entry_points!(Bson, Reader);
 
 /// An integer element's number, or `None` for one that is not one.
 #[inline]

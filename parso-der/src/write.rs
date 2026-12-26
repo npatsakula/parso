@@ -4,13 +4,6 @@ use crate::grammar::{put, Tag};
 use crate::{Der, Error};
 use parso_core::format::Write;
 
-/// `value` as DER.
-pub fn write<T: Write<Der> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_into(value, &mut out)?;
-    Ok(out)
-}
-
 /// [`write`] appended to `out`, a buffer kept for the next value: a
 /// loop of writes into one buffer allocates no more after the first.
 /// Where the write fails, `out` is as it was.
@@ -25,18 +18,9 @@ pub fn write_into<T: Write<Der> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Resul
     written
 }
 
-/// [`write`] into `sink`, an [`std::io::Write`]: the value is written
-/// into a buffer the thread keeps, its lengths filled in, and the
-/// buffer into the sink, whole. A failure of the sink is an
-/// [`ErrorKind::Io`](crate::ErrorKind::Io).
-pub fn write_to<T: Write<Der> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
-    parso_core::format::sink::to_io(&mut sink, |out| write_into(value, out))
-}
-
-/// How many bytes [`write`] makes of `value`: it writes them, into a
-/// buffer the thread keeps, and costs what a write costs.
-pub fn encoded_len<T: Write<Der> + ?Sized>(value: &T) -> Result<usize, Error> {
-    parso_core::format::sink::measure(|out| write_into(value, out))
+parso_core::write_entry_points! {
+    /// `value` as DER.
+    own Der
 }
 
 /// What a [`Write<Der>`](crate::Write) writes into: the bytes so far, and the tag the

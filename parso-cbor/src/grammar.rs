@@ -204,7 +204,7 @@ pub mod put {
 
     /// A float in the shortest of the three widths that holds it
     /// exactly, a NaN's payload included.
-    pub fn float(out: &mut Vec<u8>, value: f64) {
+    pub fn f64(out: &mut Vec<u8>, value: f64) {
         if let Some(bits) = super::as_half(value) {
             tagged(out, 0xF9, &bits.to_be_bytes());
         } else if f64::from(value as f32).to_bits() == value.to_bits() {
@@ -212,6 +212,11 @@ pub mod put {
         } else {
             tagged(out, 0xFB, &value.to_be_bytes());
         }
+    }
+
+    /// An `f32`, as the `f64` it is.
+    pub fn f32(out: &mut Vec<u8>, value: f32) {
+        f64(out, f64::from(value))
     }
 
     /// A simple value, one of `0..=19` or `32..=255`; the rest are

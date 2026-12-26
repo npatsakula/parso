@@ -525,6 +525,10 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Containers nest 512 deep, the counted lexer's default: the
+    /// limits of the binary formats.
+    pub const COUNTED: Limits = Limits { depth: crate::counted::CountedLexer::DEFAULT_MAX_DEPTH };
+
     /// The limits of a format whose containers nest as deep as `depth`.
     pub const fn depth(depth: usize) -> Limits {
         Limits { depth }
@@ -654,6 +658,215 @@ impl<F: Format, T: Write<F> + ToOwned + ?Sized> Write<F> for Cow<'_, T> {
     fn write(&self, out: &mut F::Writer) -> Result<(), F::WriteError> {
         (**self).write(out)
     }
+}
+
+/// A binary format's `read`, `read_with`, `read_prefix` and
+/// `read_prefix_with`, over `$reader`, its [`Format::Reader`], which has
+/// `new`, `with_limits`, `value`, `is_done`, `error_here`, `pos` and
+/// `ran_out`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! read_entry_points {
+    ($fmt:ident, $reader:ident) => {
+        /// Reads one value of `T` and requires the input to end there.
+        pub fn read<'i, T: $crate::format::Read<'i, $fmt>>(input: &'i [u8]) -> Result<T, $crate::error::Error> {
+            read_with(input, <$fmt as $crate::format::Format>::LIMITS)
+        }
+
+        #[doc = concat!("[`read`] under `limits` in place of [`", stringify!($fmt), "`]'s, [`Format::LIMITS`](crate::Format::LIMITS):")]
+        #[doc = concat!("`read_with::<T>(bytes, Limits { depth: 16, ..", stringify!($fmt), "::LIMITS })`.")]
+        pub fn read_with<'i, T: $crate::format::Read<'i, $fmt>>(
+            input: &'i [u8],
+            limits: $crate::format::Limits,
+        ) -> Result<T, $crate::error::Error> {
+            let mut cur = $reader::new(input).with_limits(limits);
+            let value = cur.value::<T>()?;
+            // Whatever is after it, a value or less than one: what is
+            // refused is that the input goes on.
+            if cur.is_done().ok() != Some(true) {
+                return Err(cur.error_here("the end of the input", "more bytes"));
+            }
+            Ok(value)
+        }
+
+        /// Reads one value off the front of `input`, which may hold more after
+        /// it or not yet all of it: the value and how many bytes it took, or
+        /// [`Prefix::Needed`](crate::Prefix::Needed) where the input ends before the value does, at its
+        /// end or inside a token, which more bytes may mend, with how many bytes
+        /// the value needs at least: exactly as many where the header cut says
+        /// a length. An error is of the bytes that are there. What a stream of
+        /// values is read by, [`Buffered`](crate::Buffered).
+        pub fn read_prefix<'i, T: $crate::format::Read<'i, $fmt>>(
+            input: &'i [u8],
+        ) -> Result<$crate::stream::Prefix<T>, $crate::error::Error> {
+            read_prefix_with(input, <$fmt as $crate::format::Format>::LIMITS)
+        }
+
+        /// [`read_prefix`] under `limits`.
+        pub fn read_prefix_with<'i, T: $crate::format::Read<'i, $fmt>>(
+            input: &'i [u8],
+            limits: $crate::format::Limits,
+        ) -> Result<$crate::stream::Prefix<T>, $crate::error::Error> {
+            let mut cur = $reader::new(input).with_limits(limits);
+            let read = cur.value::<T>().map(|value| (value, cur.pos()));
+            $crate::stream::Prefix::of_read(read, cur.ran_out(), input.len())
+        }
+    };
+}
+
+/// A binary format's `write`, `write_into`, `write_to` and
+/// `encoded_len`, the attributes given the doc of `write`. Its
+/// `write_into` writes into the `Vec<u8>` that is its
+/// [`Format::Writer`], unless said `own`: then the crate's.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! write_entry_points {
+    ($(#[$doc:meta])* own $fmt:ident) => {
+        $(#[$doc])*
+        pub fn write<T: $crate::format::Write<$fmt> + ?Sized>(value: &T) -> Result<Vec<u8>, $crate::error::Error> {
+            let mut out = Vec::new();
+            write_into(value, &mut out)?;
+            Ok(out)
+        }
+        $crate::write_entry_points!(@sinks $fmt);
+    };
+    ($(#[$doc:meta])* $fmt:ident) => {
+        $(#[$doc])*
+        pub fn write<T: $crate::format::Write<$fmt> + ?Sized>(value: &T) -> Result<Vec<u8>, $crate::error::Error> {
+            let mut out = Vec::new();
+            value.write(&mut out)?;
+            Ok(out)
+        }
+
+        /// [`write`] appended to `out`, a buffer kept for the next value: a
+        /// loop of writes into one buffer allocates no more after the first.
+        /// Where the write fails, `out` is as it was.
+        pub fn write_into<T: $crate::format::Write<$fmt> + ?Sized>(
+            value: &T,
+            out: &mut Vec<u8>,
+        ) -> Result<(), $crate::error::Error> {
+            $crate::format::sink::append(out, |out| value.write(out))
+        }
+        $crate::write_entry_points!(@sinks $fmt);
+    };
+    (@sinks $fmt:ident) => {
+        /// [`write`] into `sink`, an [`std::io::Write`]: the value is written
+        /// into a buffer the thread keeps and the buffer into the sink, whole.
+        /// A failure of the sink is an [`ErrorKind::Io`](crate::ErrorKind::Io).
+        pub fn write_to<T: $crate::format::Write<$fmt> + ?Sized>(
+            value: &T,
+            mut sink: impl std::io::Write,
+        ) -> Result<(), $crate::error::Error> {
+            $crate::format::sink::to_io(&mut sink, |out| write_into(value, out))
+        }
+
+        /// How many bytes [`write`] makes of `value`: it writes them, into a
+        /// buffer the thread keeps, and costs what a write costs.
+        pub fn encoded_len<T: $crate::format::Write<$fmt> + ?Sized>(value: &T) -> Result<usize, $crate::error::Error> {
+            $crate::format::sink::measure(|out| write_into(value, out))
+        }
+    };
+}
+
+/// `Write<$fmt>` for the std types, of a format whose
+/// [`Format::Writer`] is a `Vec<u8>` and whose module `put` writes its
+/// heads: `uint`, `int`, `f32`, `f64`, `bool`, `null`, `str`, `bytes`,
+/// `array` and `map`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! std_writes {
+    ($fmt:ident) => {
+        $crate::std_writes!(@each $fmt, u8 u16 u32 u64 usize => |out, n| put::uint(out, n as u64));
+        $crate::std_writes!(@each $fmt, i8 i16 i32 i64 isize => |out, n| put::int(out, n as i64));
+        $crate::std_writes!(@each $fmt, f32 => put::f32);
+        $crate::std_writes!(@each $fmt, f64 => put::f64);
+        $crate::std_writes!(@each $fmt, bool => put::bool);
+        $crate::std_writes!(@each $fmt, () => |out, ()| put::null(out));
+
+        impl $crate::format::Write<$fmt> for str {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::str(out, self)
+            }
+        }
+
+        impl $crate::format::Write<$fmt> for String {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::str(out, self)
+            }
+        }
+
+        /// A slice of bytes is a byte string, as `&[u8]` is read from one;
+        /// so are a `&[u8]` and a `Cow<[u8]>`, by what it is behind them.
+        /// A `Vec<u8>` is an array of integers.
+        impl $crate::format::Write<$fmt> for [u8] {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::bytes(out, self)
+            }
+        }
+
+        impl<T: $crate::format::Write<$fmt>> $crate::format::Write<$fmt> for Option<T> {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                match self {
+                    Some(value) => value.write(out),
+                    None => {
+                        put::null(out);
+                        Ok(())
+                    }
+                }
+            }
+        }
+
+        impl<T: $crate::format::Write<$fmt>> $crate::format::Write<$fmt> for Vec<T> {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::array(out, self.len())?;
+                self.iter().try_for_each(|item| item.write(out))
+            }
+        }
+
+        $crate::std_writes!(@map $fmt, std::collections::BTreeMap<K, V>);
+        $crate::std_writes!(@map $fmt, std::collections::HashMap<K, V, S>, S);
+        $crate::std_writes!(@tuple $fmt, 1: A 0);
+        $crate::std_writes!(@tuple $fmt, 2: A 0, B 1);
+        $crate::std_writes!(@tuple $fmt, 3: A 0, B 1, C 2);
+        $crate::std_writes!(@tuple $fmt, 4: A 0, B 1, C 2, D 3);
+
+        /// A value's bytes as they were read, written as they stood.
+        impl $crate::format::Write<$fmt> for $crate::format::Raw<'_> {
+            #[inline]
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                out.extend_from_slice(self.0);
+                Ok(())
+            }
+        }
+    };
+    (@each $fmt:ident, $($t:ty)+ => $put:expr) => {$(
+        impl $crate::format::Write<$fmt> for $t {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                ($put)(out, *self);
+                Ok(())
+            }
+        }
+    )+};
+    (@map $fmt:ident, $map:ty $(, $s:ident)?) => {
+        impl<K: $crate::format::Write<$fmt>, V: $crate::format::Write<$fmt> $(, $s)?> $crate::format::Write<$fmt> for $map {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::map(out, self.len())?;
+                self.iter().try_for_each(|(key, value)| {
+                    key.write(out)?;
+                    value.write(out)
+                })
+            }
+        }
+    };
+    (@tuple $fmt:ident, $n:literal: $($t:ident $i:tt),+) => {
+        impl<$($t: $crate::format::Write<$fmt>),+> $crate::format::Write<$fmt> for ($($t,)+) {
+            fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
+                put::array(out, $n)?;
+                $(self.$i.write(out)?;)+
+                Ok(())
+            }
+        }
+    };
 }
 
 #[cfg(test)]

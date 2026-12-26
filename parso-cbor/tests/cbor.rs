@@ -227,7 +227,7 @@ fn encode(value: &Theirs, hows: &mut impl Iterator<Item = u8>, out: &mut Vec<u8>
         }
         Theirs::Float(f) => match how % 2 {
             // The width it has, or all eight bytes.
-            0 => put::float(out, *f),
+            0 => put::f64(out, *f),
             _ => {
                 out.push(0xFB);
                 out.extend_from_slice(&f.to_be_bytes());
@@ -337,7 +337,7 @@ fn a_half_is_read_and_written_bit_for_bit() {
     for bits in 0..=u16::MAX {
         let value = half(bits);
         let mut out = Vec::new();
-        put::float(&mut out, value);
+        put::f64(&mut out, value);
         assert_eq!(out, [&[0xF9][..], &bits.to_be_bytes()].concat(), "{bits:#06x} is {value}");
         assert_eq!(read::<f64>(&out).unwrap().to_bits(), value.to_bits());
     }
@@ -395,9 +395,9 @@ fn what_is_put_lexes_as_its_token() {
         assert_eq!(read::<i64>(&one(&|o| put::int(o, n))).unwrap(), n);
         assert_eq!(one(&|o| put::int(o, n)), one(&|o| put::integer(o, n.into()).unwrap()));
     }
-    assert_eq!(kinds(&one(&|o| put::float(o, 1.5))), [token::K_F16]);
-    assert_eq!(kinds(&one(&|o| put::float(o, 1.0e10))), [token::K_F32]);
-    assert_eq!(kinds(&one(&|o| put::float(o, 0.1))), [token::K_F64]);
+    assert_eq!(kinds(&one(&|o| put::f64(o, 1.5))), [token::K_F16]);
+    assert_eq!(kinds(&one(&|o| put::f64(o, 1.0e10))), [token::K_F32]);
+    assert_eq!(kinds(&one(&|o| put::f64(o, 0.1))), [token::K_F64]);
     for n in (0..=19).chain(32..=255) {
         let out = one(&|o| put::simple(o, n).unwrap());
         assert_eq!(kinds(&out), [token::K_Simple]);

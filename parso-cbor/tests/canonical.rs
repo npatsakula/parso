@@ -134,7 +134,7 @@ fn encode(value: &Theirs, hows: &mut impl Iterator<Item = u8>, out: &mut Vec<u8>
         }
         Theirs::Float(f) => match how % 2 {
             // The width it has, or all eight bytes.
-            0 => put::float(out, *f),
+            0 => put::f64(out, *f),
             _ => {
                 out.push(0xFB);
                 out.extend_from_slice(&f.to_be_bytes());

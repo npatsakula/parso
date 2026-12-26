@@ -108,8 +108,7 @@ pub use write::{encoded_len, write, write_into, write_to};
 pub struct Msgpack;
 
 impl Format for Msgpack {
-    /// Containers nest 512 deep, the counted lexer's default.
-    const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
+    const LIMITS: parso_core::format::Limits = parso_core::format::Limits::COUNTED;
     type Reader<'i> = Reader<'i>;
     type Writer = Vec<u8>;
     type WriteError = Error;
@@ -136,7 +135,7 @@ pub mod __private {
 
     pub fn write_bytes(out: &mut Vec<u8>, bytes: Option<&[u8]>) -> Result<(), Error> {
         match bytes {
-            Some(b) => crate::grammar::put::bin(out, b),
+            Some(b) => crate::grammar::put::bytes(out, b),
             None => crate::Write::<crate::Msgpack>::write(&(), out),
         }
     }

@@ -32,12 +32,7 @@ pub trait Merge<'i>: Read<'i, Proto> {
 
 /// Reads the input as one message of `T`.
 pub fn read<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<T, Error> {
-    let mut cur = Reader::new(input);
-    let message = T::read(&mut cur)?;
-    match cur.is_done()? {
-        true => Ok(message),
-        false => Err(cur.refused("a field")),
-    }
+    read_with(input, <Proto as crate::Format>::LIMITS)
 }
 
 /// [`read`] under `limits` in place of [`Proto`]'s: messages in

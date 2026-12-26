@@ -6,7 +6,6 @@
 use crate::grammar::{signed, unsigned, Tag};
 use crate::{Der, Error, Reader};
 use parso_core::format::Read;
-use parso_core::stream::Prefix;
 use std::borrow::Cow;
 
 /// Whether a value of this type stands at the cursor: what an `Option`
@@ -37,46 +36,7 @@ pub trait At<'i>: Read<'i, Der> {
 )]
 pub trait OwnTag {}
 
-/// Reads one value as `T` and requires the input to end there.
-pub fn read<'i, T: Read<'i, Der>>(input: &'i [u8]) -> Result<T, Error> {
-    let mut cur = Reader::new(input);
-    let value = cur.value::<T>()?;
-    let at = cur.pos();
-    if cur.is_done().ok() != Some(true) {
-        return Err(Error::syntax(at, "the end of the input", "more bytes"));
-    }
-    Ok(value)
-}
-
-/// [`read`] under `limits` in place of [`Der`]'s, [`Format::LIMITS`](crate::Format::LIMITS):
-/// `read_with::<T>(bytes, Limits { depth: 16, ..Der::LIMITS })`.
-pub fn read_with<'i, T: Read<'i, Der>>(input: &'i [u8], limits: crate::Limits) -> Result<T, Error> {
-    let mut cur = Reader::new(input).with_limits(limits);
-    let value = cur.value::<T>()?;
-    let at = cur.pos();
-    if cur.is_done().ok() != Some(true) {
-        return Err(Error::syntax(at, "the end of the input", "more bytes"));
-    }
-    Ok(value)
-}
-
-/// Reads one value off the front of `input`, which may hold more after
-/// it or not yet all of it: the value and how many bytes it took, or
-/// [`Prefix::Needed`] where the input ends before the value does, at its
-/// end or inside a token, which more bytes may mend, with how many bytes
-/// the value needs at least: exactly as many where the header cut says
-/// a length. An error is of the bytes that are there. What a stream of
-/// values is read by, [`Buffered`](crate::Buffered).
-pub fn read_prefix<'i, T: Read<'i, Der>>(input: &'i [u8]) -> Result<Prefix<T>, Error> {
-    read_prefix_with(input, <Der as crate::Format>::LIMITS)
-}
-
-/// [`read_prefix`] under `limits`.
-pub fn read_prefix_with<'i, T: Read<'i, Der>>(input: &'i [u8], limits: crate::Limits) -> Result<Prefix<T>, Error> {
-    let mut cur = Reader::new(input).with_limits(limits);
-    let read = cur.value::<T>().map(|value| (value, cur.pos()));
-    Prefix::of_read(read, cur.ran_out(), input.len())
-}
+parso_core::read_entry_points!(Der, Reader);
 
 macro_rules! integers {
     ($($t:ty: $wide:ident),*) => {$(

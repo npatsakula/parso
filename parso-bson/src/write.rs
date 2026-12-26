@@ -5,15 +5,6 @@ use crate::{Bson, Error};
 use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
 
-/// Writes one document. The failures are a value that is no document
-/// at the top, a name that is no string or holds a zero byte, an
-/// integer past 64 bits with a sign, and a length past 31 bits.
-pub fn write<T: Write<Bson> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    write_into(value, &mut out)?;
-    Ok(out)
-}
-
 /// [`write`] appended to `out`, a buffer kept for the next document: a
 /// loop of writes into one buffer allocates no more after the first.
 /// Where the write fails, `out` is as it was.
@@ -32,18 +23,11 @@ pub fn write_into<T: Write<Bson> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Resu
     }
 }
 
-/// [`write`] into `sink`, an [`std::io::Write`]: the document is
-/// written into a buffer the thread keeps, its lengths filled in, and
-/// the buffer into the sink, whole. A failure of the sink is an
-/// [`ErrorKind::Io`](crate::ErrorKind::Io).
-pub fn write_to<T: Write<Bson> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
-    parso_core::format::sink::to_io(&mut sink, |out| write_into(value, out))
-}
-
-/// How many bytes [`write`] makes of `value`: it writes them, into a
-/// buffer the thread keeps, and costs what a write costs.
-pub fn encoded_len<T: Write<Bson> + ?Sized>(value: &T) -> Result<usize, Error> {
-    parso_core::format::sink::measure(|out| write_into(value, out))
+parso_core::write_entry_points! {
+    /// Writes one document. The failures are a value that is no document
+    /// at the top, a name that is no string or holds a zero byte, an
+    /// integer past 64 bits with a sign, and a length past 31 bits.
+    own Bson
 }
 
 /// What a [`Write<Bson>`](crate::Write) writes into: the bytes so far, and for each

@@ -198,7 +198,7 @@ fn what_is_put_lexes_as_its_token() {
         f(&mut out);
         out
     };
-    assert_eq!(kinds(&one(&|o| put::nil(o))), [token::K_Nil]);
+    assert_eq!(kinds(&one(&|o| put::null(o))), [token::K_Nil]);
     assert_eq!(kinds(&one(&|o| put::bool(o, true))), [token::K_True]);
     assert_eq!(kinds(&one(&|o| put::bool(o, false))), [token::K_False]);
     for (n, kind, len) in [
@@ -244,7 +244,7 @@ fn what_is_put_lexes_as_its_token() {
     }
     for (n, head) in [(0usize, 2usize), (255, 2), (256, 3), (65_535, 3), (65_536, 5)] {
         let data = vec![9u8; n];
-        let out = one(&|o| put::bin(o, &data).unwrap());
+        let out = one(&|o| put::bytes(o, &data).unwrap());
         assert_eq!((kinds(&out), out.len()), (vec![token::K_Bin], head + n), "bin {n}");
         assert_eq!(read::<&[u8]>(&out).unwrap(), data);
     }

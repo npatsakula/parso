@@ -104,7 +104,7 @@ fn encode(cur: &mut Reader<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
         return put::integer(out, n);
     }
     if let Some(f) = float(cur, &prod, token) {
-        put::float(out, f);
+        put::f64(out, f);
         return Ok(());
     }
     match prod {
@@ -264,7 +264,7 @@ fn check(cur: &mut Reader<'_>, input: &[u8]) -> Result<(), Error> {
     match prod {
         Prod::f16 | Prod::f32 | Prod::f64 => {
             let mut least = Vec::new();
-            put::float(&mut least, float(cur, &prod, token).expect("a float"));
+            put::f64(&mut least, float(cur, &prod, token).expect("a float"));
             if least.len() != bytes.len() {
                 return Err(Error::syntax(at, "a float in the narrowest width that holds it (RFC 8949 §4.2.1)", "a wider one"));
             }

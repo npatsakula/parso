@@ -101,7 +101,7 @@ pub mod put {
     use super::msgpack::grammar::spelling;
     use crate::Error;
 
-    pub fn nil(out: &mut Vec<u8>) {
+    pub fn null(out: &mut Vec<u8>) {
         out.extend_from_slice(spelling::Nil);
     }
 
@@ -149,7 +149,7 @@ pub mod put {
         Ok(())
     }
 
-    pub fn bin(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
+    pub fn bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), Error> {
         counted(out, bytes.len(), "bytes", [Some(0xC4), Some(0xC5), Some(0xC6)])?;
         out.extend_from_slice(bytes);
         Ok(())

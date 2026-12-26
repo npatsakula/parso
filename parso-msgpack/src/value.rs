@@ -77,14 +77,14 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
 impl Write<Msgpack> for Value<'_> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         match self {
-            Value::Nil => put::nil(out),
+            Value::Nil => put::null(out),
             Value::Bool(b) => put::bool(out, *b),
             Value::Int(n) => put::int(out, *n),
             Value::UInt(n) => put::uint(out, *n),
             Value::F32(f) => put::f32(out, *f),
             Value::F64(f) => put::f64(out, *f),
             Value::Str(s) => put::str(out, s)?,
-            Value::Bin(b) => put::bin(out, b)?,
+            Value::Bin(b) => put::bytes(out, b)?,
             Value::Ext(ty, data) => put::ext(out, *ty, data)?,
             Value::Array(items) => {
                 put::array(out, items.len())?;

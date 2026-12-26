@@ -84,7 +84,7 @@ impl Write<Cbor> for Value<'_> {
             Value::Undefined => put::undefined(out),
             Value::Bool(b) => put::bool(out, *b),
             Value::Int(n) => put::integer(out, *n)?,
-            Value::Float(f) => put::float(out, *f),
+            Value::Float(f) => put::f64(out, *f),
             Value::Text(s) => put::str(out, s)?,
             Value::Bytes(b) => put::bytes(out, b)?,
             Value::Simple(n) => put::simple(out, *n)?,

@@ -81,8 +81,7 @@ pub use write::{encoded_len, write, write_into, write_to, Writer};
 pub struct Bson;
 
 impl Format for Bson {
-    /// Containers nest 512 deep, the counted lexer's default.
-    const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
+    const LIMITS: parso_core::format::Limits = parso_core::format::Limits::COUNTED;
     type Reader<'i> = Reader<'i>;
     type Writer = Writer;
     type WriteError = Error;
