@@ -163,6 +163,24 @@ fn ast_path_names_what_was_expected() {
     );
 }
 
+/// The grammar's tree nests no deeper than the readers read, and a
+/// document past that is refused on a small stack; 100,000 levels made
+/// a tree whose drop took the main thread's stack down.
+#[test]
+fn ast_path_holds_to_the_nesting_limit() {
+    let by_grammar = parso_json::grammar::JsonGrammar::new().unwrap();
+    let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let max = <parso_json::Json as parso_json::Format>::LIMITS.depth;
+    assert!(by_grammar.parse_ast(&deep(max)).is_ok());
+    assert_eq!(by_grammar.parse_ast(&deep(max + 1)).unwrap_err().to_string(), format!("nesting past the limit of {max} at byte {max}"));
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || assert!(by_grammar.parse_ast(&deep(100_000)).is_err()))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn serialization_rejects_non_json() {
     assert!(json().to_string(&f64::NAN).is_err());

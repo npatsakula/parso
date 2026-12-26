@@ -58,6 +58,33 @@ pub enum Ast<Pl, Nd, Pr> {
     },
 }
 
+/// A tree is dropped from a list of the subtrees still to drop, not by
+/// recursion: one as deep as its input is long would take the stack.
+impl<Pl, Nd, Pr> Drop for Ast<Pl, Nd, Pr> {
+    fn drop(&mut self) {
+        let Ast::NonTerminal { children, .. } = self else { return };
+        if children.iter().all(Ast::is_flat) {
+            return;
+        }
+        let mut rest = std::mem::take(children);
+        while let Some(mut tree) = rest.pop() {
+            if let Ast::NonTerminal { children, .. } = &mut tree {
+                rest.append(children);
+            }
+        }
+    }
+}
+
+impl<Pl, Nd, Pr> Ast<Pl, Nd, Pr> {
+    /// A terminal, or a node of terminals only.
+    fn is_flat(&self) -> bool {
+        match self {
+            Ast::Terminal(_) => true,
+            Ast::NonTerminal { children, .. } => children.iter().all(|c| matches!(c, Ast::Terminal(_))),
+        }
+    }
+}
+
 /// Grammar validation and construction errors
 /// (`ContextFreeCtorError` in `Lex.hs`; ambiguity is reported apart,
 /// by [`Grammar::check_ambiguity`] and [`Grammar::certify`]).
@@ -1604,6 +1631,23 @@ mod tests {
             g.parse(&"e", |_: &&'static str| "x", &[]),
             vec![nd("e", "empty", vec![])],
         );
+    }
+
+    /// A tree as deep as a long input is dropped on a small stack.
+    #[test]
+    fn a_deep_tree_drops_without_recursion() {
+        std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                let mut tree: Ast<u8, u8, u8> = Ast::Terminal(0);
+                for _ in 0..1_000_000 {
+                    tree = Ast::NonTerminal { node: 0, prod: 0, children: vec![tree, Ast::Terminal(1)] };
+                }
+                drop(tree);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// `L` over `N*N` is first met while `e` over the same span is in

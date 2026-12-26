@@ -144,8 +144,18 @@ impl JsonGrammar {
         use jsontoken::JsonToken as K;
         use parso_core::compat::Term;
         let mut out = Vec::with_capacity(spans.len());
+        // Nested as deep as the readers allow, so that the tree, which
+        // is as deep as the input nests, can be cloned, compared and
+        // printed on any stack.
+        let (mut depth, max) = (0, <crate::Json as crate::Format>::LIMITS.depth);
         for s in spans {
             let text = &input[s.start..s.start + s.len];
+            match jsontoken::kind_of(s.kind) {
+                K::LBrace | K::LBracket if depth == max => return Err(Error::limit(s.start, "nesting", max)),
+                K::LBrace | K::LBracket => depth += 1,
+                K::RBrace | K::RBracket => depth -= usize::from(depth > 0),
+                _ => {}
+            }
             // the kind is inside the proved mapping (the bridge's
             // own totality)
             let term = self.bridge.term_of(s.kind).ok_or_else(|| {
