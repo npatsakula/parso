@@ -336,7 +336,9 @@ pub trait Kinds {
 /// [`Kinds`] with the tokens behind them: what a reader that keeps what it
 /// reads walks, where a recognizer needs kinds alone.
 pub trait Toks: Kinds {
-    /// Consumes the token whose kind was just peeked and hands it over.
+    /// Consumes the next token and hands it over: the one whose kind
+    /// [`Kinds::peek_kind`] gave if it was asked, and a token of kind
+    /// [`TK_END`] where there is none.
     fn take(&mut self) -> Tok;
 }
 

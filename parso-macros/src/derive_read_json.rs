@@ -4,12 +4,15 @@
 //! materialized batch — the fused tier), hands the cursor down
 //! sequentially for nested reads, and maintains the path through the
 //! source's frame hooks. The walk is derived from the field list and
-//! types, and its syntax from the grammar: every decision a token makes
-//! (which production of `value`, whether a member or an element follows,
-//! where a key may stand) is a call to `json_grammar::choose_*`, emitted
-//! by `grammar!` from the parse plan, and what a refused token should
-//! have been is that rule's own text. What stays here is the order a
-//! production is read in and the `:` inside a pair.
+//! types, and its syntax from the grammar: an object, an array and a pair
+//! are read through `json_grammar::steps`, where each place inside a
+//! production is a type whose one method reads what stands there, so the
+//! emitted walk reads every bracket, comma and colon once and in order or
+//! doesn't compile, and what a refused token should have been is the
+//! grammar's own text. It pulls a token and then asks what it is, and
+//! looks ahead only where another reader takes the token: an array's
+//! first element. A reader of one token, a number or a string, asks
+//! `choose_value` and says what its own type wanted.
 //!
 //! Attribute syntax: `#[field = "jsonName"]` renames. `Option<T>`
 //! fields are absent-tolerant and null-rejecting; `Vec<T>` fields
@@ -237,85 +240,210 @@ fn object_walk(
         })
         .collect();
     let assemble_ctor = quote! { #ctor { #( #assemble )* } };
+    let st = steps();
+    let open = accept(quote! { open }, quote! { t });
+    let key = accept_key(quote! { before.enter().only() }, quote! { held });
+    let colon = accept(quote! { colon }, quote! { #st::pull(cur) });
+    let comma = accept(quote! { comma }, quote! { s });
+    // The `}` is read where it was recognised, on the token that selected
+    // the empty production, so that read can't fail and costs nothing.
+    let close_empty = accept(quote! { close }, quote! { t });
+    let close_after = accept(quote! { close }, quote! { s });
     quote! {
-        let t = cur.pull_raw();
-        if !::core::matches!(::parso_json::json_grammar::choose_value(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::object))  {
+        let at_value = #st::begin_value();
+        let t = #st::pull(cur);
+        let ::core::result::Result::Ok(#st::Choice_value::object(open)) = at_value.choose(t.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(t, "expected '{'"),
+                cur.tok_err(t.tok(), "expected '{'"),
             );
-        }
+        };
+        let members = #open.enter();
         cur.f_enter("")?;
         #( #acc_decls )*
-        let mut t = cur.pull_raw();
-        if !::core::matches!(::parso_json::json_grammar::choose_members(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-            if ::parso_json::json_grammar::choose_members(t.kind).is_none() {
-                return ::core::result::Result::Err(
-                    cur.expected_err(t, ::parso_json::json_grammar::choose_members_expected_text()),
-                );
-            }
-            'fields: loop {
-                let ks = t.start + 1;
-                let ke = t.start + t.len - 1;
-                let c = cur.pull_raw();
-                if c.kind != ::parso_json::kinds::K_Colon  {
-                    return ::core::result::Result::Err(
-                        cur.tok_err(c, "expected ':'"),
-                    );
-                }
-                match (cur.byte_at(ks), ke - ks) {
-                    #( #arms )*
-                    _ => {
-                        // escaped known spellings dispatch cold
-                        // (pull mode cannot restart an object);
-                        // anything else skips at the token level —
-                        // or errors, in strict-schema mode
-                        let raw = cur.borrow_range(ks, ke);
-                        if raw.as_bytes().contains(&b'\\') {
-                            let key =
-                                ::parso_json::unescape_value(raw)?
-                                    .into_owned();
-                            match key.as_str() {
-                                #( #decoded_arms )*
-                                #( #skip_decoded )*
-                                _ => {
-                                    if #deny_unknown {
-                                        return ::core::result::Result::Err(
-                                            cur.error_here(
-                                                ::std::format!(
-                                                    "unknown field `{}`",
-                                                    key,
+        let t = #st::pull(cur);
+        let done = match members.choose(t.kind()) {
+            ::core::result::Result::Ok(#st::Choice_members::nil(close)) => #close_empty,
+            ::core::result::Result::Ok(#st::Choice_members::cons(first)) => {
+                // Before a pair with the rest of the members to come: where
+                // they start and where a comma leaves the walk.
+                let (mut before, mut held) = (first, t);
+                'fields: loop {
+                    let (t, colon) = #key;
+                    let ks = t.start + 1;
+                    let ke = t.start + t.len - 1;
+                    let value = #colon;
+                    match (cur.byte_at(ks), ke - ks) {
+                        #( #arms )*
+                        _ => {
+                            // escaped known spellings dispatch cold
+                            // (pull mode cannot restart an object);
+                            // anything else skips at the token level —
+                            // or errors, in strict-schema mode
+                            let raw = cur.borrow_range(ks, ke);
+                            if raw.as_bytes().contains(&b'\\') {
+                                let key =
+                                    ::parso_json::unescape_value(raw)?
+                                        .into_owned();
+                                match key.as_str() {
+                                    #( #decoded_arms )*
+                                    #( #skip_decoded )*
+                                    _ => {
+                                        if #deny_unknown {
+                                            return ::core::result::Result::Err(
+                                                cur.error_here(
+                                                    ::std::format!(
+                                                        "unknown field `{}`",
+                                                        key,
+                                                    ),
                                                 ),
-                                            ),
-                                        );
+                                            );
+                                        }
+                                        cur.skip_value()?
                                     }
-                                    cur.skip_value()?
                                 }
-                            }
-                        } #unknown_tail
-                    }
-                }
-                let s = cur.pull_raw();
-                match ::parso_json::json_grammar::choose_members_rest(s.kind) {
-                    ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {
-                        t = cur.pull_raw();
-                        if ::parso_json::json_grammar::choose_pair(t.kind).is_none() {
-                            return ::core::result::Result::Err(
-                                cur.expected_err(t, ::parso_json::json_grammar::choose_pair_expected_text()),
-                            );
+                            } #unknown_tail
                         }
-                        continue 'fields;
                     }
-                    ::core::option::Option::Some(_) => break 'fields,
-                    ::core::option::Option::None => {
-                        return ::core::result::Result::Err(
-                            cur.expected_err(s, ::parso_json::json_grammar::choose_members_rest_expected_text()),
-                        )
+                    let s = #st::pull(cur);
+                    match value.delegated().enter().choose(s.kind()) {
+                        ::core::result::Result::Ok(#st::Choice_members_rest::more(comma)) => {
+                            before = #comma.enter().only();
+                            held = #st::pull(cur);
+                            continue 'fields;
+                        }
+                        ::core::result::Result::Ok(#st::Choice_members_rest::nil(close)) => break 'fields #close_after,
+                        ::core::result::Result::Err(refused) => {
+                            return ::core::result::Result::Err(cur.refused_held((refused, s.tok())))
+                        }
                     }
                 }
+            }
+            ::core::result::Result::Err(refused) => {
+                return ::core::result::Result::Err(cur.refused_held((refused, t.tok())))
+            }
+        };
+        // What the walk returns is handed back for the `Root` that only
+        // the whole object yields, so it can't stop before the `}`.
+        cur.f_exit();
+        ::core::result::Result::Ok(done.give(#assemble_ctor))
+    }
+}
+
+/// `[a, b, …]` read positionally through the grammar's steps, each
+/// element bound to its name, as an expression: `ctor` over those names,
+/// handed back for the `Root` only the whole array yields. `short(k)` is
+/// the message for a list that ends after `k` elements.
+fn fixed_array(
+    binds: &[Ident],
+    elems: &[TokenStream2],
+    short: &dyn Fn(u32) -> TokenStream2,
+    ctor: TokenStream2,
+) -> TokenStream2 {
+    let st = steps();
+    let short = |k: usize| {
+        let message = short(k as u32);
+        quote! { return ::core::result::Result::Err(cur.error_here(#message)) }
+    };
+    let mut parts = Vec::new();
+    for (k, (bind, expr)) in binds.iter().zip(elems).enumerate() {
+        let short = short(k);
+        // Where the walk stands before an element: after the `[` for the
+        // first, looked at and not pulled since another reader takes it,
+        // and after a comma for the rest.
+        parts.push(if k == 0 {
+            quote! {
+                let before = match elements.unless_empty(cur.peek_raw().kind) {
+                    #st::Choice_elements::cons(before) => before,
+                    #st::Choice_elements::nil(_) => { #short }
+                };
+            }
+        } else {
+            let comma = accept(quote! { comma }, quote! { s });
+            quote! {
+                let s = #st::pull(cur);
+                let before = match rest.choose(s.kind()) {
+                    ::core::result::Result::Ok(#st::Choice_elements_rest::more(comma)) => #comma.enter().only(),
+                    ::core::result::Result::Ok(#st::Choice_elements_rest::nil(_)) => { #short }
+                    ::core::result::Result::Err(refused) => {
+                        return ::core::result::Result::Err(cur.refused_held((refused, s.tok())))
+                    }
+                };
+                // `[1,]`: what a comma promised isn't there.
+                if ::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
+                    #short
+                }
+            }
+        });
+        parts.push(quote! {
+            cur.f_bump();
+            let #bind = #expr;
+            let rest = before.delegated().enter();
+        });
+    }
+    // With no elements the `]` stands where the list would start, and
+    // otherwise where it could go on.
+    let (closing, at_end) = if binds.is_empty() {
+        (quote! { #st::Choice_elements::nil(close) }, quote! { elements.choose(e.kind()) })
+    } else {
+        (quote! { #st::Choice_elements_rest::nil(close) }, quote! { rest.choose(e.kind()) })
+    };
+    let open = accept(quote! { open }, quote! { b });
+    let closed = accept(quote! { close }, quote! { e });
+    quote! {
+        {
+            let at_value = #st::begin_value();
+            let b = #st::pull(cur);
+            let ::core::result::Result::Ok(#st::Choice_value::array(open)) = at_value.choose(b.kind()) else {
+                return ::core::result::Result::Err(
+                    cur.tok_err(b.tok(), "expected '['"),
+                );
+            };
+            let elements = #open.enter();
+            cur.f_enter("")?;
+            #( #parts )*
+            let e = #st::pull(cur);
+            let ::core::result::Result::Ok(#closing) = #at_end else {
+                return ::core::result::Result::Err(
+                    cur.tok_err(e.tok(), "expected ']'"),
+                );
+            };
+            let done = #closed;
+            cur.f_exit();
+            done.give(#ctor)
+        }
+    }
+}
+
+/// The grammar's steps, as the emitted code names them.
+fn steps() -> TokenStream2 {
+    quote! { ::parso_json::json_grammar::steps }
+}
+
+/// `at.accept(held)`, or the error for the token it refused.
+fn accept(at: TokenStream2, held: TokenStream2) -> TokenStream2 {
+    quote! {
+        match #at.accept(#held) {
+            ::core::result::Result::Ok(next) => next,
+            ::core::result::Result::Err(refused) => {
+                return ::core::result::Result::Err(cur.refused_held(refused))
             }
         }
-        cur.f_exit();
-        ::core::result::Result::Ok(#assemble_ctor)
+    }
+}
+
+/// A member's key read from a held token. A pair has one production, so
+/// there is nothing to choose, and what a token that is no string should
+/// have been is the pair's own text, not the string token's.
+fn accept_key(at: TokenStream2, held: TokenStream2) -> TokenStream2 {
+    quote! {
+        match #at.accept(#held) {
+            ::core::result::Result::Ok(next) => next,
+            ::core::result::Result::Err((_, found)) => {
+                return ::core::result::Result::Err(
+                    cur.expected_err(found, ::parso_json::json_grammar::choose_pair_expected_text()),
+                )
+            }
+        }
     }
 }
 
@@ -1193,79 +1321,20 @@ fn enum_body(
                 }
                 VarKind::Tuple(tys) => {
                     let n = tys.len();
-                    let mut parts = Vec::new();
-                    let mut binds = Vec::new();
-                    for (k, ty) in tys.iter().enumerate() {
-                        let ku = k as u32;
-                        let bind = format_ident!("e{k}");
-                        let expr = val_expr(life, ty);
-                        if k > 0 {
-                            parts.push(quote! {
-                                let s = cur.pull_raw();
-                                match ::parso_json::json_grammar::choose_elements_rest(s.kind) {
-                        ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {}
-                        ::core::option::Option::Some(_) => {
-                                        return ::core::result::Result::Err(
-                                            cur.error_here(
-                                                ::std::format!(
-                                                    "invalid length {}, \
-                                                     expected {} elements \
-                                                     for variant `{}`",
-                                                    #ku, #n, #vname,
-                                                ),
-                                            ),
-                                        );
-                                    }
-                                    ::core::option::Option::None => {
-                                        return ::core::result::Result::Err(
-                                            cur.expected_err(s, ::parso_json::json_grammar::choose_elements_rest_expected_text()),
-                                        );
-                                    }
-                                }
-                            });
+                    let binds: Vec<_> = (0..n).map(|k| format_ident!("e{k}")).collect();
+                    let elems: Vec<_> = tys.iter().map(|ty| val_expr(life, ty)).collect();
+                    let short = |k: u32| {
+                        quote! {
+                            ::std::format!(
+                                "invalid length {}, expected {} elements for variant `{}`",
+                                #k, #n, #vname,
+                            )
                         }
-                        parts.push(quote! {
-                            if ::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-                                return ::core::result::Result::Err(
-                                    cur.error_here(
-                                        ::std::format!(
-                                            "invalid length {}, \
-                                             expected {} elements \
-                                             for variant `{}`",
-                                            #ku, #n, #vname,
-                                        ),
-                                    ),
-                                );
-                            }
-                            cur.f_bump();
-                            let #bind = #expr;
-                        });
-                        binds.push(quote! { #bind });
-                    }
-                    let elems = quote! { #(#parts)* };
-                    let ctor = if binds.is_empty() {
-                        quote! { #path() }
-                    } else {
-                        quote! { #path(#( #binds ),*) }
                     };
+                    let read = fixed_array(&binds, &elems, &short, quote! { #path(#( #binds ),*) });
                     quote! {{
                         cur.f_key(#vname);
-                        let b = cur.pull_raw();
-                        if !::core::matches!(::parso_json::json_grammar::choose_value(b.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::array))  {
-                            return ::core::result::Result::Err(
-                                cur.tok_err(b, "expected '['"),
-                            );
-                        }
-                        cur.f_enter("")?;
-                        #elems
-                        let e = cur.pull_raw();
-                        if !::core::matches!(::parso_json::json_grammar::choose_elements_rest(e.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-                            return ::core::result::Result::Err(
-                                cur.tok_err(e, "expected ']'"),
-                            );
-                        }
-                        cur.f_exit();
-                        #ctor
+                        #read
                     }}
                 }
                 VarKind::Struct(fields) => {
@@ -1288,21 +1357,29 @@ fn enum_body(
         })
         .collect();
     let (object_arms, object_decoded) = sig_arms(object_entries);
+    let st = steps();
+    let open = accept(quote! { open }, quote! { t });
+    let key = accept(quote! { first.enter().only() }, quote! { k });
+    let closed = accept(quote! { close }, quote! { cl });
     let object_dispatch = quote! {
-        let k = cur.pull_raw();
-        if ::parso_json::json_grammar::choose_pair(k.kind).is_none() {
+        let members = #open.enter();
+        let k = #st::pull(cur);
+        let ::core::result::Result::Ok(#st::Choice_members::cons(first)) = members.choose(k.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(k, "expected a variant name"),
+                cur.tok_err(k.tok(), "expected a variant name"),
             );
-        }
+        };
+        let (k, colon) = #key;
         let ks = k.start + 1;
         let ke = k.start + k.len - 1;
-        let c = cur.pull_raw();
-        if c.kind != ::parso_json::kinds::K_Colon  {
-            return ::core::result::Result::Err(
-                cur.tok_err(c, "expected ':' after variant name"),
-            );
-        }
+        let value = match colon.accept(#st::pull(cur)) {
+            ::core::result::Result::Ok(value) => value,
+            ::core::result::Result::Err((_, c)) => {
+                return ::core::result::Result::Err(
+                    cur.tok_err(c, "expected ':' after variant name"),
+                );
+            }
+        };
         cur.f_enter("")?;
         let v = match (cur.byte_at(ks), ke - ks) {
             #( #object_arms )*
@@ -1330,24 +1407,29 @@ fn enum_body(
                 }
             }
         };
-        let cl = cur.pull_raw();
-        if !::core::matches!(::parso_json::json_grammar::choose_members_rest(cl.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
+        let cl = #st::pull(cur);
+        let ::core::result::Result::Ok(#st::Choice_members_rest::nil(close)) = value.delegated().enter().choose(cl.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(cl, "expected '}'"),
+                cur.tok_err(cl.tok(), "expected '}'"),
             );
-        }
+        };
+        #closed;
         cur.f_exit();
         ::core::result::Result::Ok(v)
     };
 
+    let string = accept(quote! { string }, quote! { t });
     Ok(quote! {
-        let t = cur.pull_raw();
-        match ::parso_json::json_grammar::choose_value(t.kind) {
-            ::core::option::Option::Some(::parso_json::json_grammar::Prod::string) => { #string_dispatch },
-            ::core::option::Option::Some(::parso_json::json_grammar::Prod::object) => { #object_dispatch },
+        let t = #st::pull(cur);
+        match #st::begin_value().choose(t.kind()) {
+            ::core::result::Result::Ok(#st::Choice_value::string(string)) => {
+                let (t, _) = #string;
+                #string_dispatch
+            }
+            ::core::result::Result::Ok(#st::Choice_value::object(open)) => { #object_dispatch }
             _ => {
                 return ::core::result::Result::Err(
-                    cur.tok_err(t, "expected an enum"),
+                    cur.tok_err(t.tok(), "expected an enum"),
                 );
             }
         }
@@ -1472,16 +1554,25 @@ fn tagged_body(
         })
         .collect();
 
+    let st = steps();
+    let open = accept(quote! { open }, quote! { t });
+    let key = accept_key(quote! { before.enter().only() }, quote! { held });
+    let colon = accept(quote! { colon }, quote! { #st::pull(cur) });
+    let comma = accept(quote! { comma }, quote! { s });
+    let name = accept(quote! { name }, quote! { v });
+    let close_empty = accept(quote! { close }, quote! { t });
+    let close_after = accept(quote! { close }, quote! { s });
     Ok(quote! {
         let __mark = cur.checkpoint();
         // ---- pass 1: find the tag (values skipped at the token
         // level; nothing is materialized) ----
-        let t = cur.pull_raw();
-        if !::core::matches!(::parso_json::json_grammar::choose_value(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::object))  {
+        let t = #st::pull(cur);
+        let ::core::result::Result::Ok(#st::Choice_value::object(open)) = #st::begin_value().choose(t.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(t, "expected '{'"),
+                cur.tok_err(t.tok(), "expected '{'"),
             );
-        }
+        };
+        let members = #open.enter();
         // frame-honest like the walk (D4): the maintained path must
         // agree with the batch's reconstructed one — the object
         // pushes a frame, every key names it, by its RAW content
@@ -1489,26 +1580,23 @@ fn tagged_body(
         cur.f_enter("")?;
         let mut __tag: ::core::option::Option<::std::string::String> =
             ::core::option::Option::None;
-        let mut t = cur.pull_raw();
-        if !::core::matches!(::parso_json::json_grammar::choose_members(t.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-            if ::parso_json::json_grammar::choose_members(t.kind).is_none() {
-                return ::core::result::Result::Err(
-                    cur.expected_err(t, ::parso_json::json_grammar::choose_members_expected_text()),
-                );
+        let t = #st::pull(cur);
+        let _scanned = match members.choose(t.kind()) {
+            ::core::result::Result::Ok(#st::Choice_members::nil(close)) => #close_empty,
+            ::core::result::Result::Err(refused) => {
+                return ::core::result::Result::Err(cur.refused_held((refused, t.tok())))
             }
+            ::core::result::Result::Ok(#st::Choice_members::cons(first)) => {
+            let (mut before, mut held) = (first, t);
             'scan: loop {
+                let (t, colon) = #key;
                 let ks = t.start + 1;
                 let ke = t.start + t.len - 1;
                 {
                     let __rk = cur.borrow_range(ks, ke);
                     cur.f_key_dyn(__rk);
                 }
-                let c = cur.pull_raw();
-                if c.kind != ::parso_json::kinds::K_Colon  {
-                    return ::core::result::Result::Err(
-                        cur.tok_err(c, "expected ':'"),
-                    );
-                }
+                let value = #colon;
                 let __hit = (cur.byte_at(ks), ke - ks)
                     == (#tag_first, #tag_len)
                     && cur.key_content_is(ks, ke, #tag)
@@ -1526,12 +1614,13 @@ fn tagged_body(
                             )),
                         );
                     }
-                    let v = cur.pull_raw();
-                    if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::string))  {
+                    let v = #st::pull(cur);
+                    let ::core::result::Result::Ok(#st::Choice_value::string(name)) = #st::begin_value().choose(v.kind()) else {
                         return ::core::result::Result::Err(
-                            cur.tok_err(v, "expected a variant name"),
+                            cur.tok_err(v.tok(), "expected a variant name"),
                         );
-                    }
+                    };
+                    let (v, _) = #name;
                     let ks = v.start + 1;
                     let ke = v.start + v.len - 1;
                     let raw = cur.borrow_range(ks, ke);
@@ -1563,26 +1652,21 @@ fn tagged_body(
                 } else {
                     cur.skip_value()?;
                 }
-                let s = cur.pull_raw();
-                match ::parso_json::json_grammar::choose_members_rest(s.kind) {
-                    ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {
-                        t = cur.pull_raw();
-                        if ::parso_json::json_grammar::choose_pair(t.kind).is_none() {
-                            return ::core::result::Result::Err(
-                                cur.expected_err(t, ::parso_json::json_grammar::choose_pair_expected_text()),
-                            );
-                        }
+                let s = #st::pull(cur);
+                match value.delegated().enter().choose(s.kind()) {
+                    ::core::result::Result::Ok(#st::Choice_members_rest::more(comma)) => {
+                        before = #comma.enter().only();
+                        held = #st::pull(cur);
                         continue 'scan;
                     }
-                    ::core::option::Option::Some(_) => break 'scan,
-                    ::core::option::Option::None => {
-                        return ::core::result::Result::Err(
-                            cur.expected_err(s, ::parso_json::json_grammar::choose_members_rest_expected_text()),
-                        )
+                    ::core::result::Result::Ok(#st::Choice_members_rest::nil(close)) => break 'scan #close_after,
+                    ::core::result::Result::Err(refused) => {
+                        return ::core::result::Result::Err(cur.refused_held((refused, s.tok())))
                     }
                 }
             }
-        }
+            }
+        };
         let __name = match __tag {
             ::core::option::Option::Some(n) => n,
             ::core::option::Option::None => {
@@ -1655,78 +1739,15 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
     // peek-short/separator scaffold tuple variants use).
     if let syn::Type::Tuple(tt) = ty {
         let n = tt.elems.len();
-        let mut parts = Vec::new();
-        let mut binds = Vec::new();
-        for (k, elem_ty) in tt.elems.iter().enumerate() {
-            let ku = k as u32;
-            let bind = format_ident!("e{k}");
-            let expr = val_expr(life, elem_ty);
-            if k > 0 {
-                parts.push(quote! {
-                    let s = cur.pull_raw();
-                    match ::parso_json::json_grammar::choose_elements_rest(s.kind) {
-                        ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => {}
-                        ::core::option::Option::Some(_) => {
-                            return ::core::result::Result::Err(
-                                cur.error_here(
-                                    ::std::format!(
-                                        "invalid length {}, \
-                                         expected {} elements for \
-                                         a tuple",
-                                        #ku, #n,
-                                    ),
-                                ),
-                            );
-                        }
-                        ::core::option::Option::None => {
-                            return ::core::result::Result::Err(
-                                cur.expected_err(s, ::parso_json::json_grammar::choose_elements_rest_expected_text()),
-                            );
-                        }
-                    }
-                });
+        let binds: Vec<_> = (0..n).map(|k| format_ident!("e{k}")).collect();
+        let elems: Vec<_> = tt.elems.iter().map(|ty| val_expr(life, ty)).collect();
+        let short = |k: u32| {
+            quote! {
+                ::std::format!("invalid length {}, expected {} elements for a tuple", #k, #n)
             }
-            parts.push(quote! {
-                if ::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-                    return ::core::result::Result::Err(
-                        cur.error_here(
-                            ::std::format!(
-                                "invalid length {}, expected {} \
-                                 elements for a tuple",
-                                #ku, #n,
-                            ),
-                        ),
-                    );
-                }
-                cur.f_bump();
-                let #bind = #expr;
-            });
-            binds.push(quote! { #bind });
-        }
-        let elems = quote! { #(#parts)* };
-        let ctor = if binds.is_empty() {
-            quote! { () }
-        } else {
-            quote! { ( #( #binds, )* ) }
         };
-        return quote! {{
-            let v = cur.pull_raw();
-            if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::array))  {
-                return ::core::result::Result::Err(
-                    cur.tok_err(v, "expected '['"),
-                );
-            }
-            cur.f_enter("")?;
-            #elems
-            let e = cur.pull_raw();
-            if !::core::matches!(::parso_json::json_grammar::choose_elements_rest(e.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-                return ::core::result::Result::Err(
-                    cur.tok_err(e, "expected ']'"),
-                );
-            }
-            cur.f_exit();
-            #ctor
-        }};
+        let read = fixed_array(&binds, &elems, &short, quote! { ( #( #binds, )* ) });
+        return quote! {{ #read }};
     }
     let path = match ty {
         syn::Type::Path(p) => p.clone(),
@@ -1830,35 +1851,47 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         "Vec" => {
             let inner = generic_arg(&seg);
             let elem = val_expr(life, inner);
+            let st = steps();
+            let open = accept(quote! { open }, quote! { v });
+            let comma = accept(quote! { comma }, quote! { s });
+            let close_empty = accept(quote! { close }, quote! { #st::pull(cur) });
+            let close_after = accept(quote! { close }, quote! { s });
             quote! {{
-                let v = cur.pull_raw();
-                if !::core::matches!(::parso_json::json_grammar::choose_value(v.kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::array))  {
+                let at_value = #st::begin_value();
+                let v = #st::pull(cur);
+                let ::core::result::Result::Ok(#st::Choice_value::array(open)) = at_value.choose(v.kind()) else {
                     return ::core::result::Result::Err(
-                        cur.tok_err(v, "expected '['"),
+                        cur.tok_err(v.tok(), "expected '['"),
                     );
-                }
+                };
+                let elements = #open.enter();
                 cur.f_enter("")?;
                 let mut out = ::std::vec::Vec::new();
-                if !::core::matches!(::parso_json::json_grammar::choose_elements(cur.peek_raw().kind), ::core::option::Option::Some(::parso_json::json_grammar::Prod::nil)) {
-                    loop {
-                        cur.f_bump();
-                        out.push(#elem);
-                        let s = cur.pull_raw();
-                        match ::parso_json::json_grammar::choose_elements_rest(s.kind) {
-                            ::core::option::Option::Some(::parso_json::json_grammar::Prod::more) => continue,
-                            ::core::option::Option::Some(_) => break,
-                            ::core::option::Option::None => {
-                                return ::core::result::Result::Err(
-                                    cur.expected_err(s, ::parso_json::json_grammar::choose_elements_rest_expected_text()),
-                                )
+                // The first element is looked at and not pulled, its own
+                // reader being the one to take it, and to refuse a token no
+                // value starts with: empty or not is one compare.
+                let done = match elements.unless_empty(cur.peek_raw().kind) {
+                    #st::Choice_elements::nil(close) => #close_empty,
+                    #st::Choice_elements::cons(first) => {
+                        let mut before = first;
+                        loop {
+                            cur.f_bump();
+                            out.push(#elem);
+                            let s = #st::pull(cur);
+                            match before.delegated().enter().choose(s.kind()) {
+                                ::core::result::Result::Ok(#st::Choice_elements_rest::more(comma)) => {
+                                    before = #comma.enter().only();
+                                }
+                                ::core::result::Result::Ok(#st::Choice_elements_rest::nil(close)) => break #close_after,
+                                ::core::result::Result::Err(refused) => {
+                                    return ::core::result::Result::Err(cur.refused_held((refused, s.tok())))
+                                }
                             }
                         }
                     }
-                } else {
-                    cur.consume_peeked();
-                }
+                };
                 cur.f_exit();
-                out
+                done.give(out)
             }}
         }
         _ => quote! {{

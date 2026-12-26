@@ -2018,3 +2018,66 @@ with their byte and path. 23 seeded mutants in `typed.rs` and the derive, all ca
 that suite. Thirteen compile-time refusals and the emitted shapes pinned in the macro
 crate. All one M4 Max.
 
+
+## JSON readers on steps (2026-11-12, M4 Max, parso-plan-lab)
+
+The JSON readers no longer write the order they read a production in. The derive, the
+DOM and the driver calls stand at positions of `json_grammar::steps` and move on by
+reading what the grammar has there (docs/parser-plan.md), so a reader that forgets a
+`:` or reads a `]` twice doesn't compile. Positions are zero-sized and every step is
+one compare the reader made anyway, so this should cost nothing. The table is there to
+show whether it does.
+
+`python3 parso-plan-lab/ab.py 9c5b121 . --docs 'json$' --stages typed,walk`: four link
+layouts a side, 3 rounds of 15 passes, MB/s at the median layout, `spread` the base's
+own four layouts.
+
+| typed | 9c5b121 | this commit | median | best | spread |
+|---|---:|---:|---:|---:|---:|
+| `twitter` | 1882 | 1878 | −0.3% | −1.6% | 4.1% |
+| `twitterescaped` | 1136 | 1130 | −0.5% | −0.7% | 2.5% |
+| `citm_catalog` | 1994 | 1924 | −3.5% | −1.0% | 4.1% |
+| `canada` | 708 | 696 | −1.6% | −2.2% | 3.3% |
+| `numbers` | 828 | 836 | +1.0% | +1.1% | 0.4% |
+| `mesh` | 830 | 834 | +0.5% | +0.0% | 1.5% |
+| `mesh.pretty` | 1300 | 1290 | −0.8% | +1.8% | 4.8% |
+| `github_events` | 2250 | 2238 | −0.5% | +0.0% | 4.1% |
+| `random` | 792 | 820 | +3.5% | +3.3% | 1.4% |
+
+No document is slower past its spread in this run, and `random` and `numbers` are
+faster past theirs. `canada` is the row to read with care: three runs of this tool on
+builds that differ in nothing canada reads gave −1.4%, −1.6% and −1.4% at spreads of
+1.4%, 1.0% and 1.0% before this one, so it is about a percent and a half slower, at or
+just past what the layouts explain. Its inner loop, a number, a comma, a number, is the
+same instructions as the base's; what differs outside it wasn't found. `walk`, which
+these readers don't touch, read −4.2% to −0.1% in this run, within its spread on every
+document but `random`, −0.7% at 0.6%.
+
+**What did cost, and was taken out.** The first three builds lost 3.8% to 4.1% on
+`canada`, 4.5% to 7.7% on `mesh` and 3.1% to 5.6% on `random`, at spreads under 2% on
+most, whatever shape the steps took: the `]` accepted after the loop or inside each
+arm, the first element chosen or told apart in one compare. The functions had got
+smaller, `Mesh::read` 18,768 bytes to 16,576, and the assembly said why: the cursor's
+`next_tok`, an index check and two loads, was a call in every loop where the base had
+it inline, 54 calls from `Mesh::read` to the base's 42 and none of the base's in a
+loop. It was `#[inline]` and the inliner, weighing reshaped callers, left it out. With
+`#[inline(always)]` on that one function the table above is what the same readers
+give. The same attribute on `text_i` moved nothing and isn't there.
+
+**Pulling first.** A step's `take` looks at the next token and then advances. JSON's
+cursor looks by pulling into a pending slot, so that was a store and a load back per
+token, and the DOM read 2% to 10% slower on it in one layout. Steps gained
+`pull(cur)`, a token held until the position that reads it `accept`s it; on that the
+DOM was at parity and the derive was written on it from the start.
+
+**Receipts:** fourteen mutants seeded in the driver, the DOM and the derive. Nine don't
+compile: a key taken without its step (E0425), an object opened as an array (E0308),
+the colon's step left out of the DOM and of the derive (E0599, no `delegated` at the
+colon's position), the key's token read again as the colon (E0382), a list going on
+from a place made up (E0308), an array and an object ending before their close (E0308),
+a member's comma not read (E0599). Five compile and are caught by `parso-json`'s suite,
+and are what types don't hold: the driver's colon not read, which is a call that owes
+nobody a position, an element said read that wasn't, a `]` read from the token past it
+in the DOM and in a derived `Vec`, a token pulled after a comma and dropped. `jsonagree`
+is clean on 9 documents and 1,800 damages, and every message pinned in
+`parso-json/tests/typed.rs` is as it was. All one M4 Max.

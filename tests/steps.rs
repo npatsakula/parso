@@ -127,9 +127,11 @@ impl Kinds for Cur<'_> {
 
 impl Toks for Cur<'_> {
     fn take(&mut self) -> Tok {
-        let tok = Tok { kind: self.kinds[self.at], start: self.at as u32, len: 1 };
-        self.at += 1;
-        self.taken.push(tok);
+        let tok = Tok { kind: self.peek_kind(), start: self.at as u32, len: 1 };
+        if self.at < self.kinds.len() {
+            self.at += 1;
+            self.taken.push(tok);
+        }
         tok
     }
 }
@@ -214,6 +216,72 @@ mod read_lines {
                 at.delegated().take(cur)
             }
             Choice_line::star(at) => at.take(cur),
+        }
+    }
+}
+
+/// `lines` again, by a reader that pulls a token and then asks what it
+/// is, as a cursor made for pulling wants: the token is held until the
+/// position that reads it accepts it, so each function is handed the
+/// token its rule starts with. A refusal is the token's index.
+mod pull_lines {
+    use super::lines::steps::*;
+    use super::*;
+
+    type Refusal = (&'static Refused, usize);
+
+    fn at(held: &Held) -> usize {
+        held.tok().start as usize
+    }
+
+    fn found((refused, tok): (&'static Refused, Tok)) -> Refusal {
+        (refused, tok.start as usize)
+    }
+
+    pub fn doc(mut t: Held, cur: &mut Cur<'_>) -> Result<Root, Refusal> {
+        let Choice_doc::doc(start) = begin().choose(t.kind()).map_err(|r| (r, at(&t)))?;
+        let mut rep = start.enter();
+        loop {
+            match rep.choose(t.kind()).map_err(|r| (r, at(&t)))? {
+                Choice_doc_rep1::empty(bang) => return bang.accept(t).map_err(found),
+                Choice_doc_rep1::more(before) => {
+                    line(t, cur)?;
+                    rep = before.delegated().enter();
+                    t = pull(cur);
+                }
+            }
+        }
+    }
+
+    fn line(t: Held, cur: &mut Cur<'_>) -> Result<Root, Refusal> {
+        match begin_line().choose(t.kind()).map_err(|r| (r, at(&t)))? {
+            Choice_line::set(before) => {
+                let (_, before) = before.accept(t).map_err(found)?;
+                let t = pull(cur);
+                let (before, mut t) = match before.enter().choose(t.kind()).map_err(|r| (r, at(&t)))? {
+                    Choice_line_opt2::empty(before) => (before, t),
+                    Choice_line_opt2::some(plus) => {
+                        let num = plus.accept(t).map_err(found)?;
+                        (num.accept(pull(cur)).map_err(found)?.1, pull(cur))
+                    }
+                };
+                let mut words = before.enter();
+                loop {
+                    match words.choose(t.kind()).map_err(|r| (r, at(&t)))? {
+                        Choice_words::none(comma) => return comma.accept(t).map_err(found),
+                        Choice_words::more(num) => {
+                            words = num.accept(t).map_err(found)?.1.enter();
+                            t = pull(cur);
+                        }
+                    }
+                }
+            }
+            Choice_line::block(open) => {
+                let before = open.accept(t).map_err(found)?;
+                doc(pull(cur), cur)?;
+                before.delegated().accept(pull(cur)).map_err(found)
+            }
+            Choice_line::star(star) => star.accept(t).map_err(found),
         }
     }
 }
@@ -313,6 +381,35 @@ proptest! {
     #[test]
     fn lines_read_what_the_tables_parse(kinds in proptest::collection::vec(kind(), 0..14)) {
         let _ = against_the_tables!(lines, read_lines::doc, skip_doc, &kinds);
+    }
+
+    /// Pulling first reads the same language as looking first: the same
+    /// verdict, a refusal at the same token wanting the same, and the
+    /// same tokens handed over.
+    #[test]
+    fn pulling_reads_what_looking_reads(kinds in proptest::collection::vec(kind(), 0..14)) {
+        let mut looking = Cur::new(&kinds);
+        let looked = read_lines::doc(&mut looking);
+        let mut pulling = Cur::new(&kinds);
+        let first = lines::steps::pull(&mut pulling);
+        match (looked, pull_lines::doc(first, &mut pulling)) {
+            (Ok(_), Ok(_)) => {
+                prop_assert_eq!(looking.at, pulling.at);
+                // Looking takes only what a payload step hands over off the
+                // cursor; pulling takes every token off it.
+                let payload: Vec<Tok> =
+                    pulling.taken.iter().copied().filter(|t| t.kind == words::K_Id || t.kind == words::K_Num).collect();
+                prop_assert_eq!(&looking.taken, &payload);
+                prop_assert_eq!(pulling.taken.len(), pulling.at);
+            }
+            (Err(wanted), Err((refused, at))) => {
+                prop_assert_eq!(wanted, refused);
+                prop_assert_eq!(looking.at, at);
+                // The refused token was pulled, and every one before it read.
+                prop_assert_eq!(pulling.at, (at + 1).min(kinds.len()));
+            }
+            (looked, pulled) => prop_assert!(false, "{:?} vs {:?}", looked.is_ok(), pulled.is_ok()),
+        }
     }
 }
 
@@ -433,6 +530,82 @@ fn a_list_reads_in_a_loop() {
     assert_eq!((cur.at, cur.peek_kind()), (kinds.len(), TK_END));
     use parso::lr::ExpectedTerm::Exact;
     assert_eq!(refused.expected, [Exact(')'), Exact(',')]);
+}
+
+/// A rule with one production is entered without a look, and a token
+/// that isn't its first is refused by the step that reads it.
+#[test]
+fn one_production_is_no_choice() {
+    use lines::steps::*;
+    let kinds = [words::K_Num, words::K_Bang];
+    let mut cur = Cur::new(&kinds);
+    // `doc` has one production and it starts with what may be empty.
+    let rep = begin().only().enter();
+    let Ok(Choice_doc_rep1::more(_)) = begin().only().enter().choose(words::K_Star) else { panic!("`*` starts a line") };
+    let refused = rep.choose(cur.peek_kind()).err().expect("a number starts no line");
+    assert_eq!(refused.words, "'!', '(', '*' or Id");
+    // A held token is refused with itself, to be reported.
+    let Ok(Choice_line::star(star)) = begin_line().choose(words::K_Star) else { panic!("`*` is a line") };
+    let (refused, tok) = star.accept(pull(&mut cur)).expect_err("a number is no `*`");
+    assert_eq!((refused.words, tok.kind, tok.start, cur.at), ("'*'", words::K_Num, 0, 1));
+    // At the end a pull is the end, as often as it is asked.
+    let mut cur = Cur::new(&[]);
+    assert_eq!((pull(&mut cur).kind(), pull(&mut cur).kind(), cur.at), (TK_END, TK_END, 0));
+}
+
+/// A rule that is nothing or one thing is told apart by the kinds that
+/// select nothing: where `choose` has an answer `unless_empty` has the
+/// same one, and where `choose` refuses it gives the production there is,
+/// whose first step refuses the token with its own row.
+#[test]
+fn nothing_or_one_thing_is_one_compare() {
+    use follows::steps::*;
+    for kind in (0..=12).chain([TK_END]) {
+        let fast = begin_n().unless_empty(kind);
+        match (begin_n().choose(kind), fast) {
+            (Ok(Choice_n::none(_)), Choice_n::none(_)) | (Ok(Choice_n::id(_)), Choice_n::id(_)) => {}
+            (Err(_), Choice_n::id(id)) => {
+                let kinds = [kind];
+                let refused = id.take(&mut Cur::new(&kinds)).err().expect("no name");
+                assert_eq!(refused.words, "Id", "kind {kind}");
+            }
+            _ => panic!("kind {kind}: `unless_empty` and `choose` part ways"),
+        }
+    }
+    // The kinds that select nothing are what may follow an `n`, and no
+    // other: `+` and `,`.
+    let empty: Vec<u8> =
+        (0..=12).filter(|&k| matches!(begin_n().unless_empty(k), Choice_n::none(_))).collect();
+    assert_eq!(empty, [words::K_Plus, words::K_Comma]);
+}
+
+/// What a reader made is handed back for the `Root` that reading the
+/// whole rule yields, and for nothing else.
+#[test]
+fn a_whole_rule_buys_the_value() {
+    use lines::steps::*;
+    fn stars(cur: &mut Cur<'_>) -> Result<usize, &'static Refused> {
+        let mut rep = begin().only().enter();
+        let mut n = 0;
+        loop {
+            match rep.choose(cur.peek_kind())? {
+                Choice_doc_rep1::empty(bang) => return Ok(bang.take(cur)?.give(n)),
+                Choice_doc_rep1::more(before) => {
+                    let Choice_line::star(star) = begin_line().choose(cur.peek_kind())? else {
+                        return Err(begin_line().choose(TK_END).err().expect("the end is no line"));
+                    };
+                    let _: Root = star.take(cur)?;
+                    n += 1;
+                    rep = before.delegated().enter();
+                }
+            }
+        }
+    }
+    let kinds = kinds_of("* * * !");
+    let mut cur = Cur::new(&kinds);
+    assert_eq!((stars(&mut cur), cur.at), (Ok(3), 4));
+    let kinds = kinds_of("* *");
+    assert_eq!(stars(&mut Cur::new(&kinds)).map_err(|r| r.words), Err("'!', '(', '*' or Id"));
 }
 
 /// Positions are nothing at run time: a reader carries no state for

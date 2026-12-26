@@ -3980,6 +3980,20 @@ mod rejection_tests {
         assert!(out.contains("pub fn enter (self) -> Enter_e_sep1 < At_e_list_2 < K > >"), "{out}");
         assert!(out.contains("pub fn delegated (self) -> At_e_list_2 < K >"), "{out}");
         assert!(out.contains("words : \"a tail\""), "{out}");
+        // A pulled token and the step that accepts it; a rule with one
+        // production entered without a look; nothing-or-one-thing told
+        // apart in one compare, only where a rule is that; the value
+        // handed back for `Root`.
+        assert!(out.contains("pub struct Held (:: parso_core :: source :: Tok) ;"), "{out}");
+        assert!(out.contains("pub fn pull < S : :: parso_core :: source :: Toks > (cur : & mut S) -> Held"), "{out}");
+        assert!(out.contains("pub fn accept (self , held : Held ,)"), "{out}");
+        assert!(out.contains("pub fn unless_empty (self , kind : u8) -> Choice_t < K >"), "{out}");
+        // `t` and the two rules the list lowers to are nothing or one
+        // thing; `e` is two things and no rule here has one production.
+        assert_eq!(out.matches("pub fn unless_empty").count(), 3, "{out}");
+        assert_eq!(out.matches("pub fn only (self)").count(), 0, "{out}");
+        assert!(out.contains("pub fn give < T > (self , value : T) -> T"), "{out}");
+        assert!(!out.contains("whole_"), "{out}");
     }
 
     /// `ast` goes where the direct LR tier goes and says so elsewhere, and

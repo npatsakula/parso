@@ -3,7 +3,8 @@
 //! A test can show that a reader written in the grammar's order works;
 //! that one written out of order is refused is the compiler's to show.
 //! Each case below is the reader of a `key : value` pair with one thing
-//! wrong, after the same reader with nothing wrong, which compiles. The
+//! wrong; the two readers with nothing wrong, one looking before it reads
+//! and one pulling, compile and run. The
 //! error each stops on was read once when it was written and is named
 //! with it; `compile_fail` itself only says that there was one.
 
@@ -112,4 +113,62 @@ case! {
     OwedMadeUp, "compile_fail",
     "    let _ = at;
     Ok(Root(()))"
+}
+
+case! {
+    /// The same reader pulling each token before it asks what it is.
+    Pulling, "",
+    "    let (_key, at) = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
+    let at = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
+    let (_value, done) = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
+    Ok(done)"
+}
+
+case! {
+    /// One pulled token read as the key and as the value. A held token is
+    /// not `Copy`: E0382, use of moved value `held`.
+    HeldTwice, "compile_fail",
+    "    let held = pull(cur);
+    let (_key, at) = at.accept(held).map_err(|(refused, _)| refused)?;
+    let at = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
+    let (_value, done) = at.accept(held).map_err(|(refused, _)| refused)?;
+    Ok(done)"
+}
+
+case! {
+    /// A token the cursor never gave. Only `pull` makes a held token:
+    /// E0423, cannot initialize a tuple struct which contains private
+    /// fields.
+    HeldMadeUp, "compile_fail",
+    "    let made = Held(Tok { kind: words::K_Id, start: 0, len: 1 });
+    let (_key, at) = at.accept(made).map_err(|(refused, _)| refused)?;
+    let at = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
+    let (_value, done) = at.accept(pull(cur)).map_err(|(refused, _)| refused)?;
+    Ok(done)"
+}
+
+case! {
+    /// The reader giving back what the caller is owed for a `Root`, as a
+    /// reader that returns a value of its own does at the end of a rule
+    /// begun with `begin_pair()`: here `K` is `Root` and the `give` is
+    /// spent on it.
+    Given, "",
+    "    let (_key, at) = at.take(cur)?;
+    let at = at.take(cur)?;
+    let (_value, done) = at.take(cur)?;
+    let three: u8 = begin_pair().only().take(&mut Cur { kinds: &[words::K_Id, words::K_Colon, words::K_Id], at: 0 })?.1.take(&mut Cur { kinds: &[words::K_Colon], at: 0 })?.take(&mut Cur { kinds: &[words::K_Id], at: 0 })?.1.give(3);
+    assert_eq!(three, 3);
+    Ok(done)"
+}
+
+case! {
+    /// A value given back from the middle of the pair. Only `Root` has
+    /// `give`, and a position inside a production isn't one: E0599, no
+    /// method named `give` found for struct `At_pair_pair_2`.
+    GivenShort, "compile_fail",
+    "    let (_key, at) = at.take(cur)?;
+    let at = at.take(cur)?;
+    let _three: u8 = begin_pair().only().take(cur)?.1.take(cur)?.give(3);
+    let (_value, done) = at.take(cur)?;
+    Ok(done)"
 }

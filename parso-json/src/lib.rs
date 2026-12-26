@@ -53,17 +53,6 @@ mod typed;
 pub mod oracle;
 mod value;
 
-/// The scanner's named kinds (u8), for the one place a reader meets a
-/// terminal with nothing to choose, the `:` of a pair; every choice goes
-/// through `json_grammar::choose_*`.
-#[doc(hidden)]
-pub mod kinds {
-    pub use crate::jsontoken::{
-        K_Colon, K_Comma, K_False, K_LBrace, K_LBracket, K_Null, K_Num, K_RBrace, K_RBracket,
-        K_Str, K_True,
-    };
-}
-
 lexer! {
     JsonToken {
         ws     = [' ' '\t' '\n' '\r'];
@@ -157,6 +146,13 @@ grammar! {
         label pair = "a string key";
         label members = "a string key or '}'";
         label elements = "']' or a value";
+        // The same rules as positions: a reader moves through a production
+        // by the one method each place has, so it reads every token of it,
+        // once and in order, or doesn't compile. After a comma an item has
+        // to come, and these are the words for what didn't.
+        steps;
+        label members1 = "a string key";
+        label elements1 = "a value";
 
         rule value {
             '{' members '}' = "object",

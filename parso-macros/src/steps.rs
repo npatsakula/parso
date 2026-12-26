@@ -11,6 +11,11 @@
 //! Two places with the same symbols left to read are one type, named for
 //! the first: after its comma `',' item rest` is where `item rest` starts.
 //!
+//! A terminal is read off the cursor, `take`, or from a token the reader
+//! pulled before it knew what the token was, `accept`: a cursor made for
+//! pulling parks a token it is asked to look at, and the readers this is
+//! for pull first and decide after.
+//!
 //! Every position carries `K`, what the reader is owed when the
 //! production it stands in is done: the position after the nonterminal
 //! in the production that entered this one, or [`Root`] at the top. A
@@ -165,6 +170,54 @@ pub(super) fn steps_mod(
                 });
             }
         }
+        // One production is no choice: its first position without a look.
+        let only = match rules[..] {
+            [r] => {
+                let (first_ty, first) = cx.place(r, 0, &k_ty, &k);
+                quote! {
+                    /// The rule's one production, at its first position.
+                    /// Nothing is looked at: the step that reads its first
+                    /// token is what refuses another.
+                    #[inline(always)]
+                    pub fn only(self) -> #first_ty {
+                        #first
+                    }
+                }
+            }
+            _ => TokenStream2::new(),
+        };
+        // Nothing or one thing: the kinds that select the empty production
+        // tell them apart, and any other token is the other's to refuse.
+        let empty: Vec<u32> = rules.iter().copied().filter(|&r| plan.rule_syms(r).is_empty()).collect();
+        let unless_empty = match (rules.len(), &empty[..]) {
+            (2, &[nil]) => {
+                let other = *rules.iter().find(|&&r| r != nil).expect("two rules");
+                let (nil_prod, other_prod) = (cx.prod(nil), cx.prod(other));
+                let (first_ty, first) = cx.place(other, 0, &k_ty, &k);
+                let _ = first_ty;
+                let pats: Vec<TokenStream2> = starts
+                    .iter()
+                    .filter(|&&c| plan.predicted(a, c) == Some(nil))
+                    .map(|&c| cx.pattern(c))
+                    .collect();
+                quote! {
+                    /// [`choose`](Self::choose) without the refusal, for a
+                    /// rule that is nothing or one thing: the empty
+                    /// production on a kind that selects it, and on any
+                    /// other the one production there is, whose own first
+                    /// step refuses a token that doesn't start it. One
+                    /// compare where `choose` asks about every kind.
+                    #[inline(always)]
+                    pub fn unless_empty(self, kind: u8) -> #choice<K> {
+                        match kind {
+                            #(#pats)|* => #choice::#nil_prod(self.0),
+                            _ => #choice::#other_prod(#first),
+                        }
+                    }
+                }
+            }
+            _ => TokenStream2::new(),
+        };
         let begin = format_ident!("begin_{}", cx.nt_name(a));
         let enter_doc = format!(
             "Before a `{name}`: [`choose`](Self::choose) says which production the next \
@@ -193,6 +246,10 @@ pub(super) fn steps_mod(
                         _ => ::core::result::Result::Err(&#refused),
                     }
                 }
+
+                #only
+
+                #unless_empty
             }
 
             #[doc = #begin_doc]
@@ -232,6 +289,21 @@ pub(super) fn steps_mod(
                                         ::core::result::Result::Err(&#refused)
                                     }
                                 }
+
+                                /// Reads a token already pulled, if it is the one
+                                /// that stands here, and hands it over with the
+                                /// position after it.
+                                #[inline(always)]
+                                pub fn accept(
+                                    self,
+                                    held: Held,
+                                ) -> ::core::result::Result<(#runtime::source::Tok, #next_ty), (&'static Refused, #runtime::source::Tok)> {
+                                    if held.0.kind == #pat {
+                                        ::core::result::Result::Ok((held.0, #next))
+                                    } else {
+                                        ::core::result::Result::Err((&#refused, held.0))
+                                    }
+                                }
                             },
                             _ => quote! {
                                 /// Reads the token that stands here.
@@ -245,6 +317,20 @@ pub(super) fn steps_mod(
                                         ::core::result::Result::Ok(#next)
                                     } else {
                                         ::core::result::Result::Err(&#refused)
+                                    }
+                                }
+
+                                /// Reads a token already pulled, if it is the one
+                                /// that stands here.
+                                #[inline(always)]
+                                pub fn accept(
+                                    self,
+                                    held: Held,
+                                ) -> ::core::result::Result<#next_ty, (&'static Refused, #runtime::source::Tok)> {
+                                    if held.0.kind == #pat {
+                                        ::core::result::Result::Ok(#next)
+                                    } else {
+                                        ::core::result::Result::Err((&#refused, held.0))
                                     }
                                 }
                             },
@@ -315,6 +401,46 @@ pub(super) fn steps_mod(
             /// What a reader that began at the top is owed: nothing more.
             #[derive(Debug)]
             pub struct Root(());
+
+            /// A token pulled from the cursor that no step has read yet.
+            /// A cursor made for pulling pays for a look ahead, so a reader
+            /// may pull first: `choose` on the
+            /// token's kind, then `accept` at the position that reads it.
+            /// It is not `Copy` and only [`pull`] makes one, so the token a
+            /// step accepts is one the cursor gave, once.
+            #[must_use = "a token pulled and dropped is a token nothing read"]
+            pub struct Held(#runtime::source::Tok);
+
+            impl Held {
+                /// The token's kind, for `choose`.
+                #[inline(always)]
+                pub fn kind(&self) -> u8 {
+                    self.0.kind
+                }
+
+                /// The token, for an error about it.
+                #[inline(always)]
+                pub fn tok(&self) -> #runtime::source::Tok {
+                    self.0
+                }
+            }
+
+            /// Takes the next token off the cursor, to be read by a step.
+            #[inline(always)]
+            pub fn pull<S: #runtime::source::Toks>(cur: &mut S) -> Held {
+                Held(#runtime::source::Toks::take(cur))
+            }
+
+            impl Root {
+                /// Spends what reading a whole rule yields to hand back what
+                /// was made of it. A reader that ends in this can't stop
+                /// short of its rule's end: it would have no `Root` to
+                /// spend.
+                #[inline(always)]
+                pub fn give<T>(self, value: T) -> T {
+                    value
+                }
+            }
 
             /// Before the start rule.
             #[inline(always)]

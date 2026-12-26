@@ -108,94 +108,119 @@ impl Value<'_> {
     }
 }
 
-/// The DOM reads every production of `value`, so it asks the grammar which
-/// one each token begins and maps it; a production the grammar gains is a
-/// compile error here until the DOM has somewhere to put it.
+/// A step taken, or the error for the token it refused: `choose` on a
+/// token pulled and held, or `accept` of one.
+macro_rules! step {
+    ($cur:ident, choose $at:expr, $held:ident) => {
+        match $at.choose($held.kind()) {
+            Ok(choice) => choice,
+            Err(refused) => return Err($cur.refused_held((refused, $held.tok()))),
+        }
+    };
+    ($cur:ident, $at:expr, $held:expr) => {
+        match $at.accept($held) {
+            Ok(next) => next,
+            Err(refused) => return Err($cur.refused_held(refused)),
+        }
+    };
+}
+
+/// The DOM reads every production of `value`, and reads them through the
+/// grammar's steps: which production a token begins, the brackets, the
+/// commas and the colon are each a position's one method, so a production
+/// the grammar gains or reshapes is a compile error here until the DOM
+/// follows it. It pulls a token and then asks what it is, as the cursor
+/// is made for; the one look ahead is for an array's first value, which
+/// another call reads.
 impl<'i> ReadJson<'i> for Value<'i> {
     fn read<S: JsonSource<'i>>(
         cur: &mut JsonTyped<'i, S>,
     ) -> Result<Value<'i>, Error> {
-        use crate::json_grammar::{self as g, Prod};
-        let t = cur.pull_raw();
-        // `None` is the end of input or a stuck byte as well as a token no
-        // value starts with; the error tells them apart.
-        let Some(prod) = g::choose_value(t.kind) else {
-            return Err(cur.expected_err(t, g::choose_value_expected_text()));
-        };
-        match prod {
-            Prod::null => Ok(Value::Null),
-            Prod::r#true => Ok(Value::Bool(true)),
-            Prod::r#false => Ok(Value::Bool(false)),
-            Prod::number => Ok(Value::Num(NumText::from_scanner(Cow::Borrowed(cur.text_i(t))))),
-            Prod::string => {
+        use crate::json_grammar::steps::*;
+        let t = pull(cur);
+        // What is returned is handed back for the `Root` that only the
+        // whole value yields, so no arm can stop before its production does.
+        Ok(match step!(cur, choose begin_value(), t) {
+            Choice_value::null(at) => step!(cur, at, t).give(Value::Null),
+            Choice_value::r#true(at) => step!(cur, at, t).give(Value::Bool(true)),
+            Choice_value::r#false(at) => step!(cur, at, t).give(Value::Bool(false)),
+            Choice_value::number(at) => {
+                let (t, done) = step!(cur, at, t);
+                done.give(Value::Num(NumText::from_scanner(Cow::Borrowed(cur.text_i(t)))))
+            }
+            Choice_value::string(at) => {
+                let (t, done) = step!(cur, at, t);
                 let body = cur.borrow_range(t.start + 1, t.start + t.len - 1);
                 if !body.as_bytes().contains(&b'\\') {
-                    Ok(Value::Str(Cow::Borrowed(body)))
+                    done.give(Value::Str(Cow::Borrowed(body)))
                 } else {
-                    Ok(Value::Str(crate::unescape_value(body)?))
+                    done.give(Value::Str(crate::unescape_value(body)?))
                 }
             }
-            Prod::array => {
+            Choice_value::array(at) => {
+                let at = step!(cur, at, t);
                 cur.f_enter("")?;
                 let mut out = Vec::new();
-                match g::choose_elements(cur.peek_raw().kind) {
-                    Some(Prod::nil) => cur.consume_peeked(),
-                    _ => loop {
-                        cur.f_bump();
-                        out.push(Value::read(cur)?);
-                        let s = cur.pull_raw();
-                        match g::choose_elements_rest(s.kind) {
-                            Some(Prod::more) => continue,
-                            Some(_) => break,
-                            None => return Err(cur.expected_err(s, g::choose_elements_rest_expected_text())),
+                // Empty or not is one compare; a token no value starts
+                // with is the first element's read to refuse.
+                // The `]` is read where it is recognised, in each arm.
+                let done = match at.enter().unless_empty(cur.peek_raw().kind) {
+                    Choice_elements::nil(close) => step!(cur, close, pull(cur)),
+                    Choice_elements::cons(first) => {
+                        // Before a value with the rest of the list to come:
+                        // where the list starts and where a comma leaves it.
+                        let mut before = first;
+                        loop {
+                            cur.f_bump();
+                            out.push(Value::read(cur)?);
+                            let s = pull(cur);
+                            match step!(cur, choose before.delegated().enter(), s) {
+                                Choice_elements_rest::nil(close) => break step!(cur, close, s),
+                                Choice_elements_rest::more(at) => before = step!(cur, at, s).enter().only(),
+                            }
                         }
-                    },
-                }
+                    }
+                };
                 cur.f_exit();
-                Ok(Value::Arr(out))
+                done.give(Value::Arr(out))
             }
-            Prod::object => {
+            Choice_value::object(at) => {
+                let at = step!(cur, at, t);
                 cur.f_enter("")?;
                 let mut out = Vec::new();
-                let mut t = cur.pull_raw();
-                match g::choose_members(t.kind) {
-                    Some(Prod::nil) => {}
-                    Some(_) => loop {
-                        let ks = t.start + 1;
-                        let ke = t.start + t.len - 1;
-                        let raw = cur.borrow_range(ks, ke);
-                        let key = if raw.as_bytes().contains(&b'\\') {
-                            crate::unescape_value(raw)?
-                        } else {
-                            Cow::Borrowed(raw)
-                        };
-                        let c = cur.pull_raw();
-                        if c.kind != crate::kinds::K_Colon {
-                            return Err(cur.tok_err(c, "expected ':'"));
-                        }
-                        cur.f_key_dyn(&key);
-                        let v = Value::read(cur)?;
-                        out.push((key, v));
-                        let s = cur.pull_raw();
-                        match g::choose_members_rest(s.kind) {
-                            Some(Prod::more) => {
-                                t = cur.pull_raw();
-                                if g::choose_pair(t.kind).is_none() {
-                                    return Err(cur.expected_err(t, g::choose_pair_expected_text()));
+                let t = pull(cur);
+                let done = match step!(cur, choose at.enter(), t) {
+                    Choice_members::nil(close) => step!(cur, close, t),
+                    Choice_members::cons(first) => {
+                        let (mut before, mut t) = (first, t);
+                        loop {
+                            let Choice_pair::pair(at) = step!(cur, choose before.enter(), t);
+                            let (t_key, at) = step!(cur, at, t);
+                            let raw = cur.borrow_range(t_key.start + 1, t_key.start + t_key.len - 1);
+                            let key = if raw.as_bytes().contains(&b'\\') {
+                                crate::unescape_value(raw)?
+                            } else {
+                                Cow::Borrowed(raw)
+                            };
+                            let at = step!(cur, at, pull(cur));
+                            cur.f_key_dyn(&key);
+                            let v = Value::read(cur)?;
+                            out.push((key, v));
+                            let s = pull(cur);
+                            match step!(cur, choose at.delegated().enter(), s) {
+                                Choice_members_rest::nil(close) => break step!(cur, close, s),
+                                Choice_members_rest::more(at) => {
+                                    before = step!(cur, at, s).enter().only();
+                                    t = pull(cur);
                                 }
                             }
-                            Some(_) => break,
-                            None => return Err(cur.expected_err(s, g::choose_members_rest_expected_text())),
                         }
-                    },
-                    None => return Err(cur.expected_err(t, g::choose_members_expected_text())),
-                }
+                    }
+                };
                 cur.f_exit();
-                Ok(Value::Obj(out))
+                done.give(Value::Obj(out))
             }
-            // The vocabulary is shared by every rule; `value` has no other.
-            Prod::nil | Prod::cons | Prod::more | Prod::pair => unreachable!("not a production of `value`"),
-        }
+        })
     }
 }
 

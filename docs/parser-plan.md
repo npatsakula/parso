@@ -110,12 +110,11 @@ JSON's `skip_value` is this recognizer for `value`. Measured cost in
 They are pure functions of one kind and read nothing, so a reader pulls
 and peeks exactly as it would by hand and the decision folds into a
 compare. This is what a reader that maps productions onto something of
-its own is given: the JSON derive, the hand-reader calls, the tuple and
-map impls and the DOM ask `choose_value`, `choose_members`,
-`choose_members_rest`, `choose_pair`, `choose_elements` and
-`choose_elements_rest`, and say `choose_*_expected_text` when a token is
-refused. What such a reader still writes is the order it reads a
-production in. `Prod` is one vocabulary for the whole grammar, so a match
+its own is given, and what the JSON readers were on first. They are on
+`steps` now for everything that has an order; what stays on
+`choose_value` is a read of one token, a number or a string or `null`
+before an `Option`, where there is no order to get wrong. What a reader
+on `choose` still writes is the order it reads a production in. `Prod` is one vocabulary for the whole grammar, so a match
 on a rule's choice names the other rules' productions in an arm that is
 never reached; a production the rule gains is still a compile error
 there.
@@ -159,6 +158,26 @@ every rule predictive, not only the ones a reader names.
   rule; `Refused` is the terminals that would have been taken and the
   words `choose_*_expected_text` has for them.
 - The cursor is `parso::source::Toks`, `Kinds` with `take() -> Tok`.
+- A cursor made for pulling reads the other way round: `pull(cur)` takes
+  the next token as a `Held`, `choose(held.kind())` asks what it is, and
+  the position that reads it takes it with `accept(held)`, which gives
+  what `take` gives or the refusal with the token, for the error. A
+  `Held` is not `Copy` and only `pull` makes one, so a token is accepted
+  once and by one position. `take` peeks and then advances; on JSON's
+  cursor that is the pending slot written and read back for every token,
+  and the DOM read 2% to 10% slower on it, where pulling first is at
+  parity.
+- `only()` on a rule with one production is its first position with
+  nothing looked at: the step that reads its first token is what refuses
+  another. `unless_empty(kind)` on a rule that is nothing or one thing is
+  the empty production on the kinds that select it and the other on any
+  kind else, one compare and no refusal, for a reader whose next read
+  refuses anyway, as an element's own reader does at the start of an
+  array.
+- `Root::give(value)` spends the `Root` a whole rule yields to hand
+  `value` back. A reader that returns something of its own, a struct and
+  not a `K`, ends in it, so it can't return before its rule's end: it
+  would have no `Root` to give.
 
 A function that reads a rule for whoever entered it is
 `fn pair<K>(at: Enter_pair<K>, cur) -> Result<K, …>`: the only way to
@@ -177,9 +196,20 @@ What types don't hold, and tests still do:
   own, `K` growing with each level, so recursion goes through a function
   that begins at `Root` and a `delegated()` in the caller. Typed order is
   inside each reader, not across them.
-- `choose` peeks and the `take` after it tests the same kind again. On
-  the test cursors that folds; whether it does on the JSON cursor is what
-  the JSON rung measures.
+- `choose` and the `take` or `accept` after it test the same kind twice.
+  That folds: the JSON readers' loops are the same instructions on steps
+  as they were on bare compares, compared in the binaries.
+- A `Root` can be dropped like any position, and a reader that builds
+  its value without `give` compiles. `give` makes stopping short a type
+  error for the reader that uses it, and nothing makes a reader use it.
+- A reader whose caller comes back between tokens can't hold a position
+  across the calls. JSON's driver tier (`begin_object`, `next_key`,
+  `begin_array`, `next_element`) reads each call's tokens on steps,
+  starting at `begin_<rule>()` for what the call is in the middle of: the
+  key and its colon are one call and typed, the `}` after the last member
+  is seen by one call and belongs to a production no call holds, so it is
+  taken on `choose`'s word. The derive and the DOM read a whole object in
+  one function and have no such seam.
 - A position can be dropped: the reader then has no `K` and can't
   return, but a function that returns nothing owed, an error path, drops
   them freely. `#[must_use]` warns on the plain case.
@@ -192,11 +222,32 @@ reachable here where it isn't for `choose`: what `sep`, `?` and `*`
 lower to have entries and choices like any rule, named `rule_sep1`,
 `rule_opt1`.
 
+JSON's readers are on it (`parso-json/src/typed.rs`, `value.rs`, the
+derive in `parso-macros/src/derive_read_json.rs`): an object is
+`'{' members '}'` read from `begin_value()`, each member a key accepted,
+the colon accepted, the value `delegated()` to the field's reader, and
+the struct given back for the `Root`. No reader compares a kind to a
+constant; `reconstruct_path`, which replays tokens already read to name
+where an error is, matches the scanner's `K_*` by name. Fourteen mutants
+seeded in the three files say what that buys: the ones that forget,
+repeat or misplace a punctuation token don't compile, and the ones that
+compile are the limits above, a value said read that wasn't, a token
+pulled and dropped.
+
+What it cost was not in the steps. The derived readers came out 4% to 6%
+slower on arrays of numbers, and the binaries showed why: the cursor's
+`next_tok`, an index check and two loads, was `#[inline]`, and in the
+reshaped functions the inliner left it a call per token where it had
+inlined it before. It is `#[inline(always)]` now. A reader on steps is
+more small functions for the inliner to weigh, and what it does with the
+cursor under them is worth looking at in the binary before blaming the
+types.
+
 Not emitted yet: a whole-input `validate`, and a recognizer for a rule
 that isn't predictive, which would be the LR automaton entered at that
 rule. Lists written with `sep` lower to fresh nonterminals that `choose`
-can't name, so it reaches only rules written out, and JSON's lists stay
-written out while its readers are on `choose`.
+can't name; `steps` reaches them, and JSON's lists stay written out
+because its labels and the driver's `begin_members1` name the rules.
 
 ## The typed tree
 

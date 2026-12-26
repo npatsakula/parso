@@ -9,12 +9,17 @@
 //!   crate, with the field list, the types and the dispatch all visible
 //!   to rustc.
 //!
-//! Neither tier decides syntax. Which production a token begins, what
-//! may follow a member or an element, and what to say was expected come
-//! from `json_grammar`'s `choose_*` functions, which `grammar!` emits
-//! from the parse plan (docs/parser-plan.md); a reader keeps the order it
-//! reads a production in and what it maps the production onto. A value
-//! nobody reads goes through the grammar's `skip_value`.
+//! Neither tier decides syntax, and neither keeps the order of a
+//! production by hand. An object, an array and a pair are read through
+//! `json_grammar::steps`, which `grammar!` emits from the parse plan
+//! (docs/parser-plan.md): each place inside a production is a type whose
+//! one method reads what stands there, so a reader takes every bracket,
+//! comma and colon once and in order or doesn't compile, and what it says
+//! was expected is the grammar's text. The driver's calls return between
+//! tokens, so each reads its own tokens through steps and the place
+//! across calls is the caller's: `first_key` is all of it that is kept.
+//! A reader of one token asks `choose_value`. A value nobody reads goes
+//! through the grammar's `skip_value`.
 //!
 //! House rules carried from the xml round: key-dispatch (objects are
 //! unordered), absent ≠ null at field positions, duplicates rejected,
@@ -22,6 +27,27 @@
 //! on the error path only (the hot path carries no path state).
 
 use crate::json_grammar::{self as g, Prod};
+use crate::json_grammar::steps as st;
+
+/// A held token read by the position it stands at, or the error for it.
+macro_rules! accept {
+    ($cur:expr, $at:expr, $held:expr) => {
+        match $at.accept($held) {
+            Ok(next) => next,
+            Err(refused) => return Err($cur.refused_held(refused)),
+        }
+    };
+}
+
+/// [`accept!`] in the driver tier's words.
+macro_rules! driver_accept {
+    ($cur:expr, $at:expr, $held:expr) => {
+        match $at.accept($held) {
+            Ok(next) => next,
+            Err((refused, found)) => return Err($cur.not(found, refused.words)),
+        }
+    };
+}
 use crate::{Error, Spanned};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -69,7 +95,12 @@ impl<'a> StructuralSource<'a> {
 }
 
 impl<'i, 'a: 'i> TokSource<'i, Error> for StructuralSource<'a> {
-    #[inline]
+    // Always, not when the inliner agrees: this is an index check and two
+    // loads, and a reader that calls it per token instead reads numbers
+    // 4% to 6% slower. Left to the heuristic, the derived readers on steps
+    // had it out of line in their loops where the same loops before had it
+    // in.
+    #[inline(always)]
     fn next_tok(&mut self) -> Tok {
         match self.spans.get(self.i) {
             Some(&(start, end)) => {
@@ -125,6 +156,9 @@ pub(crate) fn reconstruct_path(
     at: usize,
     input: &str,
 ) -> Vec<(String, Option<usize>)> {
+    // Which tokens open, close and separate, by the scanner's names: this
+    // is no reader, it replays a prefix the reader already took.
+    use crate::jsontoken as tk;
     #[derive(PartialEq, Eq)]
     enum Frame {
         Object,
@@ -136,22 +170,20 @@ pub(crate) fn reconstruct_path(
     for i in 0..at.min(spans.len()) {
         let (s, e) = spans[i];
         match kinds[i] {
-            2 => {
-                // '{'
+            tk::K_LBrace => {
                 frames.push(Frame::Object);
                 segs.push((String::new(), None));
                 expect_key = true;
             }
-            4 => {
-                // '['
+            tk::K_LBracket => {
                 frames.push(Frame::Array);
                 segs.push((String::new(), Some(0)));
             }
-            3 | 5 => {
+            tk::K_RBrace | tk::K_RBracket => {
                 frames.pop();
                 segs.pop();
             }
-            0 => {
+            tk::K_Str => {
                 if frames.last() == Some(&Frame::Object) && expect_key {
                     let key = &input[s as usize + 1..e as usize - 1];
                     if let Some(last) = segs.last_mut() {
@@ -160,8 +192,7 @@ pub(crate) fn reconstruct_path(
                     expect_key = false;
                 }
             }
-            6 => {
-                // ','
+            tk::K_Comma => {
                 if frames.last() == Some(&Frame::Array) {
                     if let Some(last) = segs.last_mut() {
                         last.1 = Some(last.1.map_or(0, |i| i + 1));
@@ -409,15 +440,16 @@ impl<'i> ReadJson<'i> for () {
     fn read<S: JsonSource<'i>>(
         cur: &mut JsonTyped<'i, S>,
     ) -> Result<Self, Error> {
-        let v = cur.pull_raw();
-        if !matches!(g::choose_value(v.kind), Some(Prod::array)) {
-            return Err(cur.tok_err(v, "expected '['"));
-        }
-        let e = cur.pull_raw();
-        if !matches!(g::choose_elements(e.kind), Some(Prod::nil)) {
-            return Err(cur.tok_err(e, "expected ']'"));
-        }
-        Ok(())
+        let v = st::pull(cur);
+        let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
+            return Err(cur.tok_err(v.tok(), "expected '['"));
+        };
+        let elements = accept!(cur, open, v).enter();
+        let e = st::pull(cur);
+        let Ok(st::Choice_elements::nil(close)) = elements.choose(e.kind()) else {
+            return Err(cur.tok_err(e.tok(), "expected ']'"));
+        };
+        Ok(accept!(cur, close, e).give(()))
     }
 }
 
@@ -434,49 +466,61 @@ fn tuple_short<'i, S: JsonSource<'i>>(cur: &JsonTyped<'i, S>, have: usize, want:
 }
 
 macro_rules! tuple_json {
-    ($n:literal; $($T:ident $e:ident $i:tt),+) => {
-        impl<'i, $($T: ReadJson<'i>),+> ReadJson<'i> for ($($T,)+) {
+    ($n:literal; $T0:ident $e0:ident 0 $(, $T:ident $e:ident $i:tt)*) => {
+        impl<'i, $T0: ReadJson<'i> $(, $T: ReadJson<'i>)*> ReadJson<'i> for ($T0, $($T,)*) {
             fn read<S: JsonSource<'i>>(
                 cur: &mut JsonTyped<'i, S>,
             ) -> Result<Self, Error> {
-                let v = cur.pull_raw();
-                if !matches!(g::choose_value(v.kind), Some(Prod::array)) {
-                    return Err(cur.tok_err(v, "expected '['"));
-                }
-                cur.f_enter("")?;
-                $(
-                    if $i > 0 {
-                        let s = cur.pull_raw();
-                        match g::choose_elements_rest(s.kind) {
-                            Some(Prod::more) => {}
-                            Some(_) => return Err(tuple_short(cur, $i, $n)),
-                            None => return Err(cur.expected_err(s, g::choose_elements_rest_expected_text())),
-                        }
-                    }
-                    if matches!(g::choose_elements(cur.peek_raw().kind), Some(Prod::nil)) {
-                        return Err(tuple_short(cur, $i, $n));
-                    }
+                let v = st::pull(cur);
+                {
+                    let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
+                        return Err(cur.tok_err(v.tok(), "expected '['"));
+                    };
+                    let elements = accept!(cur, open, v).enter();
+                    cur.f_enter("")?;
+                    // The first element is looked at and not pulled, another
+                    // reader being the one to take it, and to refuse a token
+                    // no value starts with.
+                    let before = match elements.unless_empty(cur.peek_raw().kind) {
+                        st::Choice_elements::cons(before) => before,
+                        st::Choice_elements::nil(_) => return Err(tuple_short(cur, 0, $n)),
+                    };
                     cur.f_bump();
-                    let $e = <$T as ReadJson>::read(cur)?;
-                )+
-                let e = cur.pull_raw();
-                if !matches!(g::choose_elements_rest(e.kind), Some(Prod::nil)) {
-                    return Err(cur.tok_err(e, "expected ']'"));
+                    let $e0 = <$T0 as ReadJson>::read(cur)?;
+                    let rest = before.delegated().enter();
+                    $(
+                        let s = st::pull(cur);
+                        let before = match rest.choose(s.kind()) {
+                            Ok(st::Choice_elements_rest::more(comma)) => accept!(cur, comma, s).enter().only(),
+                            Ok(st::Choice_elements_rest::nil(_)) => return Err(tuple_short(cur, $i, $n)),
+                            Err(refused) => return Err(cur.refused_held((refused, s.tok()))),
+                        };
+                        if matches!(g::choose_elements(cur.peek_raw().kind), Some(Prod::nil)) {
+                            return Err(tuple_short(cur, $i, $n));
+                        }
+                        cur.f_bump();
+                        let $e = <$T as ReadJson>::read(cur)?;
+                        let rest = before.delegated().enter();
+                    )*
+                    let e = st::pull(cur);
+                    let Ok(st::Choice_elements_rest::nil(close)) = rest.choose(e.kind()) else {
+                        return Err(cur.tok_err(e.tok(), "expected ']'"));
+                    };
+                    let done = accept!(cur, close, e);
+                    cur.f_exit();
+                    Ok(done.give(($e0, $($e,)*)))
                 }
-                cur.f_exit();
-                Ok(($($e,)+))
             }
         }
 
-        impl<$($T: WriteJson),+> WriteJson for ($($T,)+) {
+        impl<$T0: WriteJson $(, $T: WriteJson)*> WriteJson for ($T0, $($T,)*) {
             fn write(&self, out: &mut String) -> Result<(), Error> {
                 out.push('[');
+                WriteJson::write(&self.0, out)?;
                 $(
-                    if $i > 0 {
-                        out.push(',');
-                    }
+                    out.push(',');
                     WriteJson::write(&self.$i, out)?;
-                )+
+                )*
                 out.push(']');
                 Ok(())
             }
@@ -713,16 +757,6 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.src.take_sticky()
     }
 
-    /// Spanned → Tok (the driver tier's push-backs).
-    #[inline]
-    fn spanned_tok(t: Spanned) -> Tok {
-        Tok {
-            kind: t.kind as u8,
-            start: t.start as u32,
-            len: t.len as u32,
-        }
-    }
-
     /// The mismatch/end error for a raw-pulled token: the lexer's own
     /// error when the pull stuck, the EOF message at end of input,
     /// otherwise `what, found `<tok>`` — message-identical to the
@@ -747,6 +781,20 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// (BENCHMARKS.md, "Readers on the grammar's choices").
     pub fn expected_err(&mut self, t: Tok, what: &str) -> Error {
         self.tok_err(t, &format!("expected {what}"))
+    }
+
+    /// The error for a step of `json_grammar::steps` that refused the
+    /// token standing next: the lexer's own if the scan stuck there, and
+    /// otherwise what the grammar wanted, in its words, and what it found.
+    pub fn refused(&mut self, r: &crate::json_grammar::steps::Refused) -> Error {
+        let t = self.peek_raw();
+        self.expected_err(t, r.words)
+    }
+
+    /// [`Self::refused`] for a step that was handed a token already
+    /// pulled and refused it.
+    pub fn refused_held(&mut self, (r, t): (&crate::json_grammar::steps::Refused, Tok)) -> Error {
+        self.expected_err(t, r.words)
     }
 
     /// An error at a raw token's position (custom message — the
@@ -794,21 +842,24 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.pull_opt()
     }
 
-    /// The next token where the grammar leaves no choice: `ok` is asked
-    /// about its kind and `what` is said when it isn't that.
-    fn expect(&mut self, ok: impl Fn(u8) -> bool, what: &str) -> Result<Spanned, Error> {
-        let t = match self.pull_opt()? {
-            Some(t) => t,
-            None => {
-                return Err(self.error_here(format!(
-                    "expected {what}, found end of input"
-                )))
+    /// The driver tier's error for a token that isn't `what`: the lexer's
+    /// own where the scan stuck, the end of input said as such.
+    fn not(&mut self, t: Tok, what: &str) -> Error {
+        if t.is_end() {
+            if let Some(e) = self.src.take_sticky() {
+                return e;
             }
-        };
-        if !ok(t.kind as u8) {
-            return Err(self.found(t, what));
+            return self.error_here(format!("expected {what}, found end of input"));
         }
-        Ok(t)
+        self.found(Spanned { kind: t.kind as usize, start: t.start as usize, len: t.len as usize }, what)
+    }
+
+    /// [`Self::not`] where the end of input has words of its own.
+    fn not_or_end(&mut self, t: Tok, what: &str, at_end: &str) -> Error {
+        if t.is_end() && self.src.take_sticky().is_none() {
+            return self.error_here(at_end);
+        }
+        self.not(t, what)
     }
 
     #[cold]
@@ -821,47 +872,58 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// depth released). A non-`}` lookahead token is pushed back.
     pub fn begin_object(&mut self) -> Result<bool, Error> {
         self.enter()?;
-        self.expect(|k| g::choose_value(k) == Some(Prod::object), "'{'")?;
-        match self.pull_opt()? {
-            Some(t) if g::choose_members(t.kind as u8) == Some(Prod::nil) => {
+        let t = st::pull(self);
+        let Ok(st::Choice_value::object(open)) = st::begin_value().choose(t.kind()) else {
+            return Err(self.not(t.tok(), "'{'"));
+        };
+        let members = driver_accept!(self, open, t).enter();
+        let t = st::pull(self);
+        match members.choose(t.kind()) {
+            Ok(st::Choice_members::nil(close)) => {
+                driver_accept!(self, close, t);
                 self.depth -= 1;
                 Ok(false)
             }
-            Some(t) => {
-                self.pending = Some(Self::spanned_tok(t));
+            _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "expected '}' or a key")),
+            // A key, or what `next_key` will refuse as none.
+            _ => {
+                self.pending = Some(t.tok());
                 self.first_key = true;
                 Ok(true)
             }
-            None => Err(self.error_here("expected '}' or a key")),
         }
     }
 
     /// The next key's raw token (the `:` consumed), or `None` at `}`.
     /// After [`Self::begin_object`] it is the first member; after a value
     /// it is what the grammar allows after a member, a `,` and then a key
-    /// or the `}`.
+    /// or the `}`. Either way it then stands before a pair with the rest
+    /// of the members to come, and reads the key and the colon from there.
     pub fn next_key(&mut self) -> Result<Option<Spanned>, Error> {
-        let key = |k| g::choose_pair(k).is_some();
-        let t = if std::mem::take(&mut self.first_key) {
-            self.expect(key, g::choose_pair_expected_text())?
+        let before = if std::mem::take(&mut self.first_key) {
+            st::begin_members1().only()
         } else {
-            let Some(t) = self.pull_opt()? else {
-                return Err(self.error_here(format!(
-                    "expected {}, found end of input",
-                    g::choose_members_rest_expected_text()
-                )));
-            };
-            match g::choose_members_rest(t.kind as u8) {
-                Some(Prod::more) => self.expect(key, g::choose_pair_expected_text())?,
-                Some(_) => {
+            let s = st::pull(self);
+            match st::begin_members_rest().choose(s.kind()) {
+                Ok(st::Choice_members_rest::more(comma)) => driver_accept!(self, comma, s).enter().only(),
+                // The `}` is the object's, which is read across calls and
+                // has no position here to take it.
+                Ok(st::Choice_members_rest::nil(_)) => {
                     self.depth -= 1;
                     return Ok(None);
                 }
-                None => return Err(self.found(t, g::choose_members_rest_expected_text())),
+                Err(refused) => return Err(self.not(s.tok(), refused.words)),
             }
         };
-        self.expect(|k| k == crate::kinds::K_Colon, "':'")?;
-        Ok(Some(t))
+        let t = st::pull(self);
+        let st::Choice_pair::pair(key) = match before.enter().choose(t.kind()) {
+            Ok(pair) => pair,
+            Err(refused) => return Err(self.not(t.tok(), refused.words)),
+        };
+        let (t, colon) = driver_accept!(self, key, t);
+        // What follows is the value, and the caller's to read.
+        let _value = driver_accept!(self, colon, st::pull(self));
+        Ok(Some(Spanned { kind: t.kind as usize, start: t.start as usize, len: t.len as usize }))
     }
 
     pub fn key_is(&self, span: Spanned, lit: &str) -> bool {
@@ -885,32 +947,43 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// Consumes `[`; `false` when the array is empty.
     pub fn begin_array(&mut self) -> Result<bool, Error> {
         self.enter()?;
-        self.expect(|k| g::choose_value(k) == Some(Prod::array), "'['")?;
-        match self.pull_opt()? {
-            Some(t) if g::choose_elements(t.kind as u8) == Some(Prod::nil) => {
+        let t = st::pull(self);
+        let Ok(st::Choice_value::array(open)) = st::begin_value().choose(t.kind()) else {
+            return Err(self.not(t.tok(), "'['"));
+        };
+        let elements = driver_accept!(self, open, t).enter();
+        let t = st::pull(self);
+        match elements.choose(t.kind()) {
+            Ok(st::Choice_elements::nil(close)) => {
+                driver_accept!(self, close, t);
                 self.depth -= 1;
                 Ok(false)
             }
-            Some(t) => {
-                self.pending = Some(Self::spanned_tok(t));
+            _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "expected ']' or a value")),
+            // A value's first token, or what its reader will refuse.
+            _ => {
+                self.pending = Some(t.tok());
                 Ok(true)
             }
-            None => Err(self.error_here("expected ']' or a value")),
         }
     }
 
     /// `true` when another element follows (the `,` consumed).
     pub fn next_element(&mut self) -> Result<bool, Error> {
-        let Some(t) = self.pull_opt()? else {
-            return Err(self.error_here("expected ']' or a value, found end of input"));
-        };
-        match g::choose_elements_rest(t.kind as u8) {
-            Some(Prod::more) => Ok(true),
-            Some(_) => {
+        let s = st::pull(self);
+        match st::begin_elements_rest().choose(s.kind()) {
+            Ok(st::Choice_elements_rest::more(comma)) => {
+                // Before a value, the caller's to read.
+                let _value = driver_accept!(self, comma, s);
+                Ok(true)
+            }
+            Ok(st::Choice_elements_rest::nil(_)) => {
                 self.depth -= 1;
                 Ok(false)
             }
-            None => Err(self.found(t, g::choose_elements_rest_expected_text())),
+            Err(refused) => {
+                Err(self.not_or_end(s.tok(), refused.words, "expected ']' or a value, found end of input"))
+            }
         }
     }
 
@@ -1048,6 +1121,13 @@ impl<'i, S: JsonSource<'i>> parso_core::source::Kinds for JsonTyped<'i, S> {
     #[inline(always)]
     fn advance(&mut self) {
         self.pending = None;
+    }
+}
+
+impl<'i, S: JsonSource<'i>> parso_core::source::Toks for JsonTyped<'i, S> {
+    #[inline(always)]
+    fn take(&mut self) -> Tok {
+        self.pull_raw()
     }
 }
 
