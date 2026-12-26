@@ -1,7 +1,9 @@
 //! What the shared attributes refuse of an enum's variants, each where it
-//! stands: `other` of a variant with fields, `default` beside another key,
-//! `rename_all` of a variant with fields by place, `flatten` and `rest` in
-//! a variant, a `tag` of a variant and an enum's key of one.
+//! stands: `other` of a variant with fields, `rename_all` of a variant with
+//! fields by place, `flatten` and `rest` in a variant, a `tag` of a variant
+//! and an enum's key of one. (A bare `default` on a variant is one of the
+//! keys it takes — the variant read where the tag is unknown — beside any
+//! other, and is refused nowhere.)
 
 use parso::cbor::ReadCbor;
 use parso::json::{ReadJson, WriteJson};
@@ -15,15 +17,6 @@ enum OtherOfFields {
     A,
     #[parso(other)]
     B(u8, u8),
-}
-
-// `default` beside another key.
-#[derive(ReadJson)]
-#[parso(tag = "t")]
-enum DefaultBeside {
-    A,
-    #[parso(default, alias = "a")]
-    B,
 }
 
 // `rename_all` of a variant with fields by place.

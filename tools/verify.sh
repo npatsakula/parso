@@ -1,9 +1,14 @@
 #!/bin/sh
 # The receipt every commit quotes: the whole workspace's tests under three
-# feature combos, the benches built, the agree bins over the corpora, the
-# Nix digest and the pins. What it prints is the receipt's shape — per
-# combo, cargo-nextest's Summary and the doctest count; then the agree
-# counts, the digest and the pins.
+# feature combos, the benches built, rustdoc over the full surface with a
+# warning refused, the agree bins over the corpora, the Nix digest and the
+# pins. What it prints is the receipt's shape — per combo, cargo-nextest's
+# Summary and the doctest count; then the doc, the agree counts, the digest
+# and the pins — and its exit status is the verdict: 0 when every step
+# passed, 1 when any failed, the step's own words printed where it failed.
+# A status printed and dropped is no receipt: before, no step's failure
+# reached the exit, and a pins mismatch — which `pins.py` answers with 1 —
+# read "as pinned" beside an exit 0.
 #
 #   tools/verify.sh [SCRATCH_DIR]
 #
@@ -26,8 +31,9 @@
 #
 # Requirements: cargo-nextest, sccache and rsync on PATH; the corpora under
 # tools/plan-lab/corpora (the agree bins need them, and the copy does not
-# carry them: they are read from the working tree). Where nextest or
-# sccache is missing the script says so and stops.
+# carry them: they are read from the working tree; each bin's count is
+# held to what the corpora hold). Where nextest or sccache is missing the
+# script says so and stops.
 for tool in cargo-nextest sccache rsync; do
   command -v "$tool" >/dev/null 2>&1 || { echo "verify: $tool is not on PATH" >&2; exit 2; }
 done
@@ -40,7 +46,10 @@ export RUSTC_WRAPPER=$(command -v sccache)
 export SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-32G}
 export SCCACHE_DIR=${SCCACHE_DIR:-$S/sccache}
 mkdir -p "$V"
-rsync -a --delete --itemize-changes --exclude /target --exclude /.git --exclude /.claude/worktrees --exclude /tools/plan-lab/corpora "$R/" "$V/" | awk '$1 ~ /^>f/ {print substr($0, index($0, $2))}' > "$S/changed"
+# Every step sets `failed` where it fails; the last line exits with it.
+failed=0
+rsync -a --delete --itemize-changes --exclude /target --exclude /.git --exclude /.claude/worktrees --exclude /tools/plan-lab/corpora "$R/" "$V/" > "$S/rsync.out" 2>&1 || { failed=1; echo "rsync exit=$?:"; cat "$S/rsync.out"; }
+awk '$1 ~ /^>f/ {print substr($0, index($0, $2))}' "$S/rsync.out" > "$S/changed"
 cd "$V" || exit 1
 t0=$(date +%s); lap() { t1=$(date +%s); echo "time $1 $((t1-t0))s"; t0=$t1; }
 tr '\n' '\0' < "$S/changed" | xargs -0 touch 2>/dev/null
@@ -61,29 +70,53 @@ combo() {
     echo "time combo[$f] $((e-s))s wall"
     [ $code -ne 0 ] && echo "$nx" | grep -aE '^FAIL|panicked|^error' -A4 | head -40
     [ $dcode -ne 0 ] && echo "$doc" | grep -aE 'FAILED|panicked|^error' -A6 | head -40
+    true
   } > "$log" 2>&1
+  # The combo's verdict for the parent, where `wait`'s cannot reach it.
+  c=0; [ $code -ne 0 ] && c=1; [ $dcode -ne 0 ] && c=1; echo $c > "$log.code"
 }
 combo "" "$TD" "$S/combo-default.log" & p1=$!
 combo "--all-features" "$TA" "$S/combo-all.log" & p2=$!
 combo "--no-default-features" "$TN" "$S/combo-nodefault.log" & p3=$!
 wait $p1 $p2 $p3
 cat "$S/combo-default.log" "$S/combo-all.log" "$S/combo-nodefault.log"
+for c in default all nodefault; do [ "$(cat "$S/combo-$c.log.code" 2>/dev/null)" = 0 ] || failed=1; done
 lap "combos (parallel)"
 
 export CARGO_TARGET_DIR="$TA"
-LIBRARY_PATH=${LIBRARY_PATH:-/opt/zerobrew/lib} cargo bench --no-run --workspace --all-features >/dev/null 2>&1; echo "bench exit=$?"; lap bench
+LIBRARY_PATH=${LIBRARY_PATH:-} cargo bench --no-run --workspace --all-features >/dev/null 2>&1; r=$?
+echo "bench exit=$r"; [ $r -ne 0 ] && failed=1; lap bench
+# rustdoc over every feature: an intra-doc link to a module a rename moved
+# is a `cargo check` cannot see and nothing else here reads (H6c left five).
+doc=$(RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features 2>&1); d=$?
+echo "doc exit=$d"; [ $d -ne 0 ] && { echo "$doc" | grep -aE '^(error|warning)' -A3 | head -30; failed=1; }; lap doc
 C=$R/tools/plan-lab/corpora
-agree() { cargo run --release -p parso-plan-lab --bin "$1" -- "$C" $2 2>"$S/agree-$1.err" | grep -c "$3"; }
-agree jsonagree "" "reads the same" > "$S/ag-json.txt" & a1=$!
-agree xmlagree "" "same as quick-xml, streaming same, grammar same" > "$S/ag-xml.txt" & a2=$!
-agree der 1 "certificates.der" > "$S/ag-der.txt" & a3=$!
-agree protobuf 1 "\.pb " > "$S/ag-proto.txt" & a4=$!
-agree http 1 "head\|httparse\|scan" > "$S/ag-http.txt" & a5=$!
+# Each bin run on its own, its cargo status and its count kept for the
+# parent: a pipeline's status is its last command's, and a count of 0
+# was a pass.
+agree() {
+  cargo run --release -p parso-plan-lab --bin "$1" -- "$C" $2 > "$S/agree-$1.out" 2> "$S/agree-$1.err"; r=$?
+  n=$(grep -c "$3" "$S/agree-$1.out")
+  { echo "$r" > "$S/agree-$1.code"; echo "$n" > "$S/agree-$1.txt"; echo "$4" > "$S/agree-$1.want"; }
+}
+agree jsonagree "" "reads the same" 9 & a1=$!
+agree xmlagree "" "same as quick-xml, streaming same, grammar same" 8 & a2=$!
+agree der 1 "certificates.der" 8 & a3=$!
+agree protobuf 1 "\.pb " 12 & a4=$!
+agree http 1 "head\|httparse\|scan" 9 & a5=$!
 wait $a1 $a2 $a3 $a4 $a5
-cat "$S/ag-json.txt" "$S/ag-xml.txt" "$S/ag-der.txt" "$S/ag-proto.txt" "$S/ag-http.txt"
+for b in jsonagree xmlagree der protobuf http; do
+  printf '%s %s/%s\n' "$b" "$(cat "$S/agree-$b.txt")" "$(cat "$S/agree-$b.want")"
+  [ "$(cat "$S/agree-$b.code" 2>/dev/null)" = 0 ] || { failed=1; echo "agree $b: the bin failed:"; tail -5 "$S/agree-$b.err"; }
+  [ "$(cat "$S/agree-$b.txt" 2>/dev/null)" = "$(cat "$S/agree-$b.want")" ] || { failed=1; echo "agree $b: $(cat "$S/agree-$b.txt") rows, $(cat "$S/agree-$b.want") held"; }
+done
 export CARGO_TARGET_DIR="$TD"
-cargo test --release -p parso-macros --lib nix_expands -- --ignored 2>&1 | grep "^test result" | awk '{print "nix digest: "$4" passed "$6" failed"}'
+cargo test --release -p parso-macros --lib nix_expands -- --ignored > "$S/nix.out" 2>&1; r=$?
+line=$(grep "^test result" "$S/nix.out" | awk '{print "nix digest: "$4" passed "$6" failed"}'); echo "${line:-nix digest: no result line}"
+{ [ $r -eq 0 ] && [ "$line" = "nix digest: 1 passed 0 failed" ]; } || failed=1
 lap agree+digest
-python3 tools/plan-lab/pins.py spans
-python3 tools/plan-lab/pins.py builds
+python3 tools/plan-lab/pins.py spans || failed=1
+python3 tools/plan-lab/pins.py builds || failed=1
 lap pins
+[ $failed -eq 0 ] && echo "verify: green" || echo "verify: FAILED"
+exit $failed

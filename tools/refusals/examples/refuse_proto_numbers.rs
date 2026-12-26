@@ -52,14 +52,10 @@ struct OneofNumbered {
     choice: Choice,
 }
 
-// A `oneof`'s variant without its number: the variant's own error stands
-// before the field's type is asked for.
-#[derive(ReadProto, WriteProto)]
-struct OneofUnnumbered {
-    #[proto(oneof)]
-    choice: Choice,
-}
-
+// A `oneof`'s variant without its number — the enum's own refusal, by its
+// shape: every variant holding one value is a `oneof`. (A message holding
+// it as a `oneof` field fails beside this, a refused derive standing in
+// without its `ReadOneof`; so the enum stands alone here.)
 #[derive(ReadProto, WriteProto)]
 enum Choice {
     X(i64),
@@ -67,12 +63,6 @@ enum Choice {
 }
 
 // A `oneof` whose variant holds two values: a variant holds one.
-#[derive(ReadProto, WriteProto)]
-struct OneofTwo {
-    #[proto(oneof)]
-    choice: Pair,
-}
-
 #[derive(ReadProto, WriteProto)]
 enum Pair {
     X(i64, i64),
