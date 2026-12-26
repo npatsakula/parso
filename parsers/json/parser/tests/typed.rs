@@ -1151,7 +1151,11 @@ fn null_reads_the_way_serde_reads_it() {
         r#"{"c":[],"a":null,"unknown":null}"#,
         r#"{"e":{"id":1,"name":"n"},"b":null}"#,
     ] {
-        let ours: Nullable = read(doc).unwrap();
+        let mut ours: Nullable = read(doc).unwrap();
+        // Where serde reads a null `d` as `None`, it is `Some(None)` here,
+        // told from `d` left out.
+        assert_eq!(ours.d == Some(None), doc.contains(r#""d":null"#), "{doc}");
+        ours.d = ours.d.filter(|d| d.is_some());
         assert_eq!(ours, serde_json::from_str::<Nullable>(doc).unwrap(), "{doc}");
     }
     for doc in [r#"{"a":"x"}"#, r#"{"a":nul}"#, r#"{"a":}"#, r#"{"c":[null"#, r#"{"a":null"#] {
@@ -1583,4 +1587,28 @@ fn an_untagged_enum_in_a_long_array_is_read_in_linear_time() {
     let bad = format!("[{{\"a\":[{},\"x\"]}}]", vec!["1.5"; 1000].join(","));
     let e = parso_json::read::<Vec<std::collections::HashMap<String, Vec<IntOrFloat>>>>(&bad).unwrap_err();
     assert!(e.to_string().contains("[0].a[1000]"), "{e}");
+}
+
+/// `Option<Option<T>>` tells a field left out, `None`, from a null,
+/// `Some(None)`, both ways; `required` makes a left-out `Option` an
+/// error — before, a null was read as `None`.
+#[test]
+fn a_null_is_some_none_and_a_field_left_out_none() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Patch {
+        name: Option<Option<String>>,
+        #[parso(required)]
+        age: Option<u8>,
+    }
+    for name in [None, Some(None), Some(Some("a".to_string()))] {
+        let patch = Patch { name, age: None };
+        let text = parso_json::write(&patch).unwrap();
+        assert_eq!(read::<Patch>(&text).unwrap(), patch);
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Without {
+        name: Option<String>,
+    }
+    let text = parso_json::write(&Without { name: None }).unwrap();
+    assert!(read::<Patch>(&text).unwrap_err().to_string().contains("age"));
 }

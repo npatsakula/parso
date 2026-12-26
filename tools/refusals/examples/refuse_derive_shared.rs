@@ -19,6 +19,26 @@ struct KeptNone {
     a: Option<i64>,
 }
 
+// TOML has no null to tell `Some(None)` from a key left out.
+#[derive(WriteToml)]
+struct Twice {
+    a: Option<Option<i64>>,
+}
+
+// A required `None` is written as null, read back as `Some(None)`.
+#[derive(ReadJson)]
+struct RequiredTwice {
+    #[parso(required)]
+    a: Option<Option<i64>>,
+}
+
+// `required` is of an `Option`.
+#[derive(ReadJson)]
+struct RequiredPlain {
+    #[parso(required)]
+    a: i64,
+}
+
 // One format's key in another's own namespace.
 #[derive(ReadJson)]
 #[json(ext = 7)]

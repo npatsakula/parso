@@ -262,3 +262,27 @@ fn a_u128_too_large_is_said_as_itself() {
     assert_eq!(write(&u128::MAX).unwrap_err().to_string(), format!("{} is outside what a CBOR integer holds, -2^64 to 2^64 - 1", u128::MAX));
     assert_eq!(read::<u128>(&write(&(u64::MAX as u128)).unwrap()).unwrap(), u64::MAX as u128);
 }
+
+/// `Option<Option<T>>` tells a field left out, `None`, from a null,
+/// `Some(None)`, both ways; `required` makes a left-out `Option` an
+/// error — before, a null was read as `None`.
+#[test]
+fn a_null_is_some_none_and_a_field_left_out_none() {
+    #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+    struct Patch {
+        name: Option<Option<String>>,
+        #[parso(required)]
+        age: Option<u8>,
+    }
+    for name in [None, Some(None), Some(Some("a".to_string()))] {
+        let patch = Patch { name, age: None };
+        let bytes = write(&patch).unwrap();
+        assert_eq!(read::<Patch>(&bytes).unwrap(), patch);
+    }
+    #[derive(Debug, PartialEq, ReadCbor, WriteCbor)]
+    struct Without {
+        name: Option<String>,
+    }
+    let bytes = write(&Without { name: None }).unwrap();
+    assert!(read::<Patch>(&bytes).unwrap_err().to_string().contains("age"));
+}

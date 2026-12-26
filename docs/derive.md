@@ -22,6 +22,10 @@ unless it is an `Option` (then `None`) or has a `default`; a repeated
 field is an error; an unknown key is skipped unless the type is
 `deny_unknown`. A `None` field is left out when written.
 
+An `Option<Option<T>>` tells the two apart: a field left out is `None`,
+a null `Some(None)`, and each is written so. Only a format with a null
+can: TOML, XML, DER and protobuf refuse one at expansion.
+
 ## Attributes
 
 Attributes go in the shared namespace `#[parso(...)]` or in a format's
@@ -42,6 +46,7 @@ the key, with the nearest valid key suggested.
 | `skip` | field | neither read nor written; it gets its default |
 | `skip_if = path` | field | not written when `path(&field)` returns `true` |
 | `keep_none` | field | a `None` is written as null instead of left out |
+| `required` | `Option` field | a missing key is an error; a `None` is written as null |
 | `flatten`, `prefix = "…"` | field | the field's own fields are read and written as the parent's |
 | `rest` | field | keeps the pairs no field took, and writes them back |
 | `with = module` | field | read by `module::read(cur)`, written by `module::write(&v, out)` |
@@ -65,7 +70,7 @@ In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,
 MessagePack's encoding, so the other derives ignore it in
 `#[parso(...)]` and refuse it in their own namespace (`#[json(ext = 7)]`
 is an error). Keys that change what data is read or written are refused
-where a format cannot honour them: `keep_none` in TOML (no null), `rest`
+where a format cannot honour them: `keep_none` and `required` in TOML (no null), `rest`
 in TOML, XML, DER and protobuf, `bytes` in JSON and TOML (no byte
 string), `index` outside MessagePack and CBOR, and `allow_undecided`
 outside JSON; say such a key in the namespace of the format that reads

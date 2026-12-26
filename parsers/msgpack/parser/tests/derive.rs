@@ -210,3 +210,27 @@ fn an_index_is_the_tag_under_tag() {
     let unknown = [0x81, 0xa1, b'v', 0x07];
     assert!(read::<Versioned>(&unknown).unwrap_err().to_string().contains("7"));
 }
+
+/// `Option<Option<T>>` tells a field left out, `None`, from a null,
+/// `Some(None)`, both ways; `required` makes a left-out `Option` an
+/// error — before, a null was read as `None`.
+#[test]
+fn a_null_is_some_none_and_a_field_left_out_none() {
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Patch {
+        name: Option<Option<String>>,
+        #[parso(required)]
+        age: Option<u8>,
+    }
+    for name in [None, Some(None), Some(Some("a".to_string()))] {
+        let patch = Patch { name, age: None };
+        let bytes = write(&patch).unwrap();
+        assert_eq!(read::<Patch>(&bytes).unwrap(), patch);
+    }
+    #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack)]
+    struct Without {
+        name: Option<String>,
+    }
+    let bytes = write(&Without { name: None }).unwrap();
+    assert!(read::<Patch>(&bytes).unwrap_err().to_string().contains("age"));
+}

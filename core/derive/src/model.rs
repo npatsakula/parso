@@ -192,6 +192,8 @@ pub struct Field {
     pub skip_if: Option<syn::Path>,
     /// A `None` written as null and not left out.
     pub keep_none: bool,
+    /// An `Option` whose key must be there: absent is an error, not `None`.
+    pub required: bool,
     /// Read by `module::read` and written by `module::write`.
     pub with: Option<syn::Path>,
     /// A byte string, where the format has them.
@@ -250,6 +252,12 @@ impl Field {
         self.inner_ty.is_some()
     }
 
+    /// Whether it is an `Option<Option<T>>`: absent `None`, null
+    /// `Some(None)`, as only a format with a null can tell apart.
+    pub fn nested(&self) -> bool {
+        self.inner_ty.as_ref().is_some_and(|t| inside(t, "Option").is_some())
+    }
+
     /// Every name it is read by.
     pub fn read_names(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.name.as_str()).chain(self.aliases.iter().map(String::as_str))
@@ -276,7 +284,7 @@ impl Field {
         Some(match &self.default {
             Some(e) => quote! { #e },
             None if container_default => quote! { __d.#member },
-            None if self.optional() => quote! { ::core::option::Option::None },
+            None if self.optional() && !self.required => quote! { ::core::option::Option::None },
             None if self.skip() => quote! { ::core::default::Default::default() },
             None => return None,
         })
@@ -442,6 +450,7 @@ const KEYS: &[(&str, &[Place], Kind)] = &[
     ("skip", &[Place::Field], Kind::Flag),
     ("skip_if", &[Place::Field], Kind::Path),
     ("keep_none", &[Place::Field], Kind::Flag),
+    ("required", &[Place::Field], Kind::Flag),
     ("with", &[Place::Field], Kind::Path),
     ("flatten", &[Place::Field], Kind::Flag),
     ("prefix", &[Place::Field], Kind::Str),
@@ -802,6 +811,7 @@ fn parse_field(
         role: Role::Keyed,
         skip_if: None,
         keep_none: false,
+        required: false,
         with: None,
         bytes: false,
         ty: f.ty.clone(),
@@ -852,6 +862,18 @@ fn parse_field(
                 field.keep_none = true;
                 keep_none_at = Some(s.span);
             }
+            "required" => {
+                if !field.optional() {
+                    return Err(syn::Error::new(s.span, "`required` is said of an `Option` field, which is otherwise `None` when absent"));
+                }
+                if !fmt.has_null() {
+                    return Err(syn::Error::new(s.span, format!("{} has no null to write a required `None` as", fmt.shown())));
+                }
+                // Written as null when `None`, so that it is there to read.
+                field.required = true;
+                field.keep_none = true;
+                keep_none_at = Some(s.span);
+            }
             "with" => {
                 if let Value::Path(p) = s.value {
                     field.with = Some(p)
@@ -886,6 +908,15 @@ fn parse_field(
         && !flatten
     {
         return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
+    }
+    if field.nested() && field.with.is_none() {
+        if !fmt.has_null() {
+            let shown = fmt.shown();
+            return Err(syn::Error::new_spanned(&field.ty, format!("{shown} has no null to tell `Some(None)` from a field left out")));
+        }
+        if let Some(span) = keep_none_at {
+            return Err(syn::Error::new(span, "a `None` written as null (`keep_none`, `required`) is read back as `Some(None)` of an `Option<Option<_>>`"));
+        }
     }
     if let Some(span) = keep_none_at {
         if !field.optional() {

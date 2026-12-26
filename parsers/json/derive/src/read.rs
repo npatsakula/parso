@@ -82,6 +82,11 @@ fn field_read(life: &syn::Lifetime, f: &Field) -> TokenStream2 {
     if let Some(with) = &f.with {
         return quote! { #with::read(cur)? };
     }
+    if f.nested() {
+        // A key there is `Some`, its null the inner `None`.
+        let expr = val_expr(life, f.inner_ty.as_ref().expect("an Option's type"));
+        return quote! { ::core::option::Option::Some(#expr) };
+    }
     if f.optional() {
         let expr = val_expr(life, f.inner_ty.as_ref().expect("an Option's type"));
         return quote! {

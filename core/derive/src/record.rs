@@ -141,6 +141,9 @@ impl Gen<'_> {
             quote! { #with::read(cur) }
         } else if f.bytes {
             quote! { #krate::__private::read_bytes::<#ty>(cur) }
+        } else if let Some(inner) = f.inner_ty.as_ref().filter(|_| f.nested()) {
+            // A key there is `Some`, its null the inner `None`.
+            quote! { cur.value::<#inner>().map(::core::option::Option::Some) }
         } else {
             quote! { cur.value::<#ty>() }
         }

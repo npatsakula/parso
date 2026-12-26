@@ -205,3 +205,27 @@ fn variants_by_their_names() {
     assert_eq!(read::<Event>(&click).unwrap(), Event::ButtonPress { id: 9 });
 }
 
+
+/// `Option<Option<T>>` tells a field left out, `None`, from a null,
+/// `Some(None)`, both ways; `required` makes a left-out `Option` an
+/// error — before, a null was read as `None`.
+#[test]
+fn a_null_is_some_none_and_a_field_left_out_none() {
+    #[derive(Debug, PartialEq, ReadBson, WriteBson)]
+    struct Patch {
+        name: Option<Option<String>>,
+        #[parso(required)]
+        age: Option<u8>,
+    }
+    for name in [None, Some(None), Some(Some("a".to_string()))] {
+        let patch = Patch { name, age: None };
+        let bytes = write(&patch).unwrap();
+        assert_eq!(read::<Patch>(&bytes).unwrap(), patch);
+    }
+    #[derive(Debug, PartialEq, ReadBson, WriteBson)]
+    struct Without {
+        name: Option<String>,
+    }
+    let bytes = write(&Without { name: None }).unwrap();
+    assert!(read::<Patch>(&bytes).unwrap_err().to_string().contains("age"));
+}
