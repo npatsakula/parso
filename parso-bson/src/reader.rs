@@ -13,7 +13,7 @@ use crate::grammar::bson::grammar::Prod;
 use crate::grammar::bson::token::{K_Doc, K_End, K_Stop};
 use crate::grammar::{name, CLOSING};
 use crate::Error;
-use parso_core::format::{kind, Key};
+use parso_core::format::{kind, Key, Record};
 
 pub use parso_core::counted::Token;
 
@@ -52,13 +52,6 @@ impl std::ops::DerefMut for Reader<'_> {
     }
 }
 
-/// How a struct's fields stand in the input: by name in a document, or
-/// by place in an array.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Record {
-    Map,
-    Array,
-}
 
 /// A document or an array being read: whether its end has been taken,
 /// and whether a projection is choosing its elements. Read through by

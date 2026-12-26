@@ -128,10 +128,10 @@
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadCbor, WriteCbor};
-pub use parso_core::format::{Format, Limits, Key, Read, Write};
+pub use parso_core::format::{Format, Limits, Key, Record, Read, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
-pub use reader::{Items, Reader, Record, Token};
+pub use reader::{Items, Reader, Token};
 pub use canonical::{canonical, read_canonical, write_canonical};
 pub use value::{Embedded, Required, Tagged, Value};
 pub use write::{encoded_len, write, write_into, write_to};

@@ -8,7 +8,7 @@
 
 use crate::grammar::msgpack::grammar::Prod;
 use crate::Error;
-use parso_core::format::{kind, Key};
+use parso_core::format::{kind, Key, Record};
 
 pub use parso_core::counted::Token;
 
@@ -20,12 +20,6 @@ pub use parso_core::counted::Token;
 /// values or pairs. Nothing closes a container: its count does.
 pub type Reader<'i> = crate::grammar::msgpack::Reader<'i>;
 
-/// How a struct's fields stand in the input: by name or by place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Record {
-    Map,
-    Array,
-}
 
 impl<'i> Reader<'i> {
     /// The same cursor under `limits`: containers nest as deep as

@@ -24,6 +24,15 @@
 
 use std::borrow::Cow;
 
+/// How a struct's fields stand in the input, as a record format's
+/// reader finds them: by name, in a map, a table or a document, or by
+/// place, in an array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Record {
+    Map,
+    Array,
+}
+
 /// A key of a map that a struct is read from, as a derived read
 /// matches it against its fields' names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

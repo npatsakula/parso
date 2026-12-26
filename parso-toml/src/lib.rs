@@ -111,10 +111,10 @@ pub use datetime::{Date, Datetime, Offset, Time};
 pub use document::MAX_DEPTH;
 pub use edit::{Editor, Overlay, Source};
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Key, Limits, Read, Write};
+pub use parso_core::format::{Format, Key, Record, Limits, Read, Write};
 pub use parso_record_derive::{ReadToml, WriteToml};
 pub use read::{read, read_with, Document};
-pub use reader::{Items, Reader, Record};
+pub use reader::{Items, Reader};
 pub use value::Value;
 pub use write::{write, write_into, write_to, Writer};
 

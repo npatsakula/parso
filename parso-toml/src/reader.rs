@@ -8,17 +8,9 @@
 
 use crate::document::{Node, Table, What};
 use crate::{Error, Key, Read, Toml};
-use parso_core::format::kind;
+use parso_core::format::{kind, Record};
 use std::borrow::Cow;
 
-/// Which of the two a struct is read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Record {
-    /// A table, its values by their keys.
-    Map,
-    /// An array, its values by their places.
-    Array,
-}
 
 /// How many of a container's items are still to be read.
 pub type Items = usize;

@@ -10,7 +10,7 @@
 use crate::grammar::argument;
 use crate::grammar::cbor::grammar::Prod;
 use crate::Error;
-use parso_core::format::{kind, Key};
+use parso_core::format::{kind, Key, Record};
 use std::borrow::Cow;
 
 pub use parso_core::counted::Token;
@@ -26,12 +26,6 @@ pub use parso_core::counted::Token;
 /// [`Reader::tag`], which gives its number.
 pub type Reader<'i> = crate::grammar::cbor::Reader<'i>;
 
-/// How a struct's fields stand in the input: by name or by place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Record {
-    Map,
-    Array,
-}
 
 /// What is left of a container being read: a count, or for one that
 /// says none, that it runs to its break. Read through by

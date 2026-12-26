@@ -91,11 +91,11 @@
 #![forbid(unsafe_code)]
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Limits, Key, Read, Write};
+pub use parso_core::format::{Format, Limits, Key, Record, Read, Write};
 pub use parso_record_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
-pub use reader::{Reader, Record, Token};
+pub use reader::{Reader, Token};
 pub use ext::{Ext, Timestamp};
 pub use value::Value;
 pub use write::{encoded_len, write, write_into, write_to};

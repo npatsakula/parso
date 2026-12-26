@@ -41,7 +41,7 @@
 //! `Error = Error` and `WriteError = Error`:
 //!
 //! ```text
-//! krate::{Format, Key, Read, Write, Marker, Error, Reader, Record}
+//! krate::{Format, Key, Read, Write, Marker, Error, Reader, Record}, Key and Record parso-core's
 //! krate::__private::{kind, Fields, WriteFields, Rest, FromBytes, ToBytes, read_bytes, write_bytes, write_raw}
 //! Reader: Clone
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,

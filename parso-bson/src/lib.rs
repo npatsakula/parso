@@ -64,10 +64,10 @@
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadBson, WriteBson};
-pub use parso_core::format::{Format, Limits, Key, Read, Write};
+pub use parso_core::format::{Format, Limits, Key, Record, Read, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
-pub use reader::{Items, Reader, Record, Token};
+pub use reader::{Items, Reader, Token};
 pub use own::Uuid;
 pub use project::project;
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
