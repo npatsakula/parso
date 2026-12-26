@@ -6,6 +6,10 @@
 //! kept and nothing worked out, and is what is printed. What it lowers
 //! to is what the engine in `parso-core` is built from, and the macros
 //! emit code from the same.
+//!
+//! [`text`] reads a description from text, [`handle::Handle`] builds a
+//! parser of it and runs it (its module has an example), [`print`](mod@print),
+//! [`ebnf`] and [`report`] say it back. `docs/runtime.md` is the guide.
 
 #![forbid(unsafe_code)]
 // A refusal is said once, on the way out, and carries its notes: its size

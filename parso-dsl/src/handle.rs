@@ -14,6 +14,39 @@
 //! is a [`Tree`] whose nodes are known by the names the description
 //! says, a rule's and a production's label, since there are no types
 //! to give.
+//!
+//! ```
+//! use parso_dsl::{handle::Handle, text};
+//!
+//! let calc = text::parser(r#"calc {
+//!     ws  = [' '];
+//!     Num = ['0'..='9']+;
+//!     Id  = ['a'..='z']+;
+//!     start expr;
+//!     rule expr {
+//!         left sum  { expr "+" expr = "add" }
+//!         left prod { expr "*" expr = "mul" }
+//!         Num = "num", Id = "id", "(" expr ")" = "paren",
+//!     }
+//! }"#).unwrap();
+//! let handle = Handle::build(&calc).unwrap();
+//!
+//! let tree = handle.parse("a + 12 * b").unwrap();
+//! let root = tree.root();
+//! assert_eq!((tree.rule(root), tree.label(root)), ("expr", "add"));
+//! assert_eq!(tree.sexpr(b"a + 12 * b", false),
+//!     "(expr:add\n  (expr:id (Id \"a\"))\n  (expr:mul\n    (expr:num (Num \"12\"))\n    (expr:id (Id \"b\"))))\n");
+//!
+//! // A rule's new productions, as a new handle; `handle` is unchanged.
+//! let more = handle.extend(r#"more { rule expr { left prod { expr "%" expr = "rem" } } }"#).unwrap();
+//! let rem = more.parse("a % b").unwrap();
+//! assert_eq!(rem.label(rem.root()), "rem");
+//! assert!(handle.parse("a % b").is_err());
+//!
+//! // An error is `parso::Error`, at the byte the emitted parser gives.
+//! let e = handle.parse("a + ").err().unwrap();
+//! assert_eq!(e.span().map(|s| s.start), Some(4));
+//! ```
 
 use parso_core::counted::CountedEngine;
 use parso_core::ir::{CompiledScan, LexIr, NoIr};

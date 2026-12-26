@@ -811,21 +811,16 @@ impl Lowered {
     }
 
     /// What a certificate refuses the grammar for, if it does, said in
-    /// the grammar's own words: see [`crate::refusal`].
+    /// the grammar's own words.
     ///
-    /// The ambiguity stance (the original's `contextFree`: reject at
-    /// construction, never resolve silently). First the empty-language
-    /// gate — the exact productivity fixed point, because an
-    /// LR-promotable grammar can still derive nothing. Then: LR(1)-
-    /// conflict-free promotion is itself an unambiguity proof — those
-    /// grammars pay nothing more. Anything the promotion declines (a
-    /// conflict, or the state cap) must pass the noncanonical test, a
-    /// proof that reaches past LR(1). What no proof clears is refused,
-    /// with a witness when the search finds one: a clean bounded
-    /// search is not acceptance, or a grammar ambiguous one token past
-    /// the bound would slip through. The core `Grammar` + forest engine
-    /// remain the permissive tier for callers that want ambiguity
-    /// surfaced instead of rejected.
+    /// An ambiguous grammar is refused when it is built, never resolved
+    /// silently. A grammar that derives nothing is refused first. One
+    /// whose LR(1) tables have no conflict is unambiguous and needs no
+    /// more. One with a conflict, or past the state limit, must pass a
+    /// stronger test that looks further ahead than one token; what no
+    /// test clears is refused, with an input that has two trees where
+    /// the search finds one. A search that finds none within its bound
+    /// is not taken as proof.
     ///
     /// `built` is [`Lowered::built`]'s, whose tables and parses say
     /// why; `spelling` is what a parser's exact terminals stand for,
