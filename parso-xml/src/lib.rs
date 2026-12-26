@@ -569,12 +569,13 @@ impl Xml {
         }))
     }
 
-    /// The grammar path's full verdict: parse, then check the two
-    /// context-sensitive rules a CFG cannot express (end-tag name
-    /// equality, attribute uniqueness).
+    /// The grammar path's full verdict: parse, then check what a CFG
+    /// cannot express and the event walk refuses (end-tag name equality,
+    /// attribute uniqueness, character references in range, a processing
+    /// instruction's target, the nesting limit).
     pub fn validate(&self, input: &str) -> Result<(), Error> {
         let ast = self.parse_ast(input)?;
-        checks::check_names(&ast)
+        checks::check(&ast, 0, self.max_depth)
     }
 
     /// The lexer this handle was built from (already checked).

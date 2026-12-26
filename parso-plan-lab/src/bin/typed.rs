@@ -9,104 +9,14 @@
 //!
 //! usage: typed CORPORA_DIR [PASSES]
 #![allow(dead_code, non_snake_case)]
-use parso_json::{Error, JsonSource, JsonTyped, ReadJson};
-use parso_plan_lab::median;
+use parso_json::ReadJson;
+use parso_plan_lab::docs::*;
+use parso_plan_lab::{median, same_debug};
 use parso_xml::{ReadXml, Typed};
 use serde::Deserialize;
 use std::hint::black_box;
 use std::time::Instant;
 
-/// Every value skipped: the reader's cost with nothing built.
-struct Skipped;
-impl<'i> ReadJson<'i> for Skipped {
-    fn read<S: JsonSource<'i>>(cur: &mut JsonTyped<'i, S>) -> Result<Self, Error> {
-        cur.skip_value()?;
-        Ok(Skipped)
-    }
-}
-
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Twitter { statuses: Vec<Status>, search_metadata: SearchMeta }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct SearchMeta { count: u64, max_id: u64, query: String, completed_in: f64 }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Status {
-    id: u64, id_str: String, created_at: String, text: String, source: String,
-    retweet_count: u64, favorite_count: u64, favorited: bool, lang: String,
-    user: User,
-}
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct User {
-    id: u64, name: String, screen_name: String, location: String, description: String,
-    followers_count: u64, friends_count: u64, statuses_count: u64, verified: bool,
-}
-
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Citm { performances: Vec<Performance> }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Performance {
-    #[field = "eventId"] #[serde(rename = "eventId")] event_id: u64,
-    id: u64, start: u64,
-    prices: Vec<Price>,
-    #[field = "seatCategories"] #[serde(rename = "seatCategories")] seat_categories: Vec<SeatCategory>,
-    #[field = "venueCode"] #[serde(rename = "venueCode")] venue_code: String,
-}
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Price {
-    amount: u64,
-    #[field = "audienceSubCategoryId"] #[serde(rename = "audienceSubCategoryId")] audience: u64,
-    #[field = "seatCategoryId"] #[serde(rename = "seatCategoryId")] seat_category: u64,
-}
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct SeatCategory {
-    areas: Vec<Area>,
-    #[field = "seatCategoryId"] #[serde(rename = "seatCategoryId")] id: u64,
-}
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Area {
-    #[field = "areaId"] #[serde(rename = "areaId")] id: u64,
-    #[field = "blockIds"] #[serde(rename = "blockIds")] blocks: Vec<u64>,
-}
-
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Canada { features: Vec<Feature> }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Feature { properties: Properties, geometry: Geometry }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Properties { name: String }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Geometry {
-    #[field = "type"] #[serde(rename = "type")] kind: String,
-    coordinates: Vec<Vec<Vec<f64>>>,
-}
-
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Mesh {
-    positions: Vec<f64>, normals: Vec<f64>, tex0: Vec<f64>, colors: Vec<u64>,
-    indices: Vec<u64>, influences: Vec<Vec<f64>>,
-}
-
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct GithubEvent {
-    id: String, #[field = "type"] #[serde(rename = "type")] kind: String,
-    created_at: String, public: bool, actor: Actor, repo: Repo,
-}
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Actor { id: u64, login: String, url: String }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Repo { id: u64, name: String, url: String }
-
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct RandomDoc { id: u64, total: u64, result: Vec<Person> }
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Person {
-    id: u64, avatar: String, age: u64, admin: bool, name: String, company: String,
-    phone: String, email: String,
-    #[field = "birthDate"] #[serde(rename = "birthDate")] birth_date: String,
-    friends: Vec<Friend>,
-}
-#[derive(ReadJson, Deserialize, Debug, PartialEq)]
-struct Friend { id: u64, name: String, phone: String }
 
 /// A child read and thrown away. `ReadXml` takes children in document order, so a child
 /// nobody wants still needs a field.
@@ -298,21 +208,6 @@ fn event_rows(b: &Bench, name: &str, text: &str) {
             black_box(&e);
         }
     });
-}
-
-/// Floats a relative 1e-9 apart count as equal: `serde_json` by default doesn't
-/// round them exactly. Everything else has to match to the byte.
-fn same_debug<T: std::fmt::Debug>(a: &T, b: &T) -> bool {
-    fn tokens(s: String) -> Vec<String> {
-        s.split_inclusive(|c: char| !(c.is_ascii_digit() || c == '.' || c == 'e' || c == '-')).map(str::to_string).collect()
-    }
-    let (x, y) = (tokens(format!("{a:?}")), tokens(format!("{b:?}")));
-    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| {
-        p == q || {
-            let (u, v) = (p.trim_end_matches(|c: char| !c.is_ascii_digit()), q.trim_end_matches(|c: char| !c.is_ascii_digit()));
-            matches!((u.parse::<f64>(), v.parse::<f64>()), (Ok(m), Ok(n)) if (m - n).abs() <= 1e-9 * m.abs().max(n.abs()))
-        }
-    })
 }
 
 fn agree_json<T>(name: &str, text: &str)

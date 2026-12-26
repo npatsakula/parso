@@ -1,6 +1,7 @@
 //! The measuring ground for scan decisions. See `Cargo.toml`.
 
 pub mod counters;
+pub mod docs;
 pub mod profile;
 
 use std::path::Path;
@@ -91,6 +92,21 @@ impl Placed {
     pub fn text(&self) -> &str {
         std::str::from_utf8(&self.buf[self.start..self.start + self.len]).unwrap()
     }
+}
+
+/// Floats a relative 1e-9 apart count as equal: `serde_json` by default doesn't
+/// round them exactly. Everything else has to match to the byte.
+pub fn same_debug<T: std::fmt::Debug>(a: &T, b: &T) -> bool {
+    fn tokens(s: String) -> Vec<String> {
+        s.split_inclusive(|c: char| !(c.is_ascii_digit() || c == '.' || c == 'e' || c == '-')).map(str::to_string).collect()
+    }
+    let (x, y) = (tokens(format!("{a:?}")), tokens(format!("{b:?}")));
+    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| {
+        p == q || {
+            let (u, v) = (p.trim_end_matches(|c: char| !c.is_ascii_digit()), q.trim_end_matches(|c: char| !c.is_ascii_digit()));
+            matches!((u.parse::<f64>(), v.parse::<f64>()), (Ok(m), Ok(n)) if (m - n).abs() <= 1e-9 * m.abs().max(n.abs()))
+        }
+    })
 }
 
 #[cfg(test)]

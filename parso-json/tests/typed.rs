@@ -1457,3 +1457,65 @@ fn a_field_can_share_a_name_with_the_walks_locals() {
     }
     assert_eq!(parso_json::write(&Raw { r#type: 1 }).unwrap(), r#"{"type":1}"#);
 }
+
+/// Malformed values under a key the struct doesn't have. None of these is
+/// JSON, so none should read.
+const MALFORMED_UNDER_AN_UNKNOWN_KEY: &[&str] = &[
+    r#"{"id":1,"name":"a","x":[1 2]}"#,
+    r#"{"id":1,"name":"a","x":[1,,2]}"#,
+    r#"{"id":1,"name":"a","x":[1,]}"#,
+    r#"{"id":1,"name":"a","x":[,1]}"#,
+    r#"{"id":1,"name":"a","x":[:]}"#,
+    r#"{"id":1,"name":"a","x":[1:2]}"#,
+    r#"{"id":1,"name":"a","x":[1}"#,
+    r#"{"id":1,"name":"a","x":[[1,2}]}"#,
+    r#"{"id":1,"name":"a","x":{"k" 1}}"#,
+    r#"{"id":1,"name":"a","x":{"k":}}"#,
+    r#"{"id":1,"name":"a","x":{"k"}}"#,
+    r#"{"id":1,"name":"a","x":{1:2}}"#,
+    r#"{"id":1,"name":"a","x":{"a":1 "b":2}}"#,
+    r#"{"id":1,"name":"a","x":{"a":1,}}"#,
+    r#"{"id":1,"name":"a","x":{,}}"#,
+    r#"{"id":1,"name":"a","x":{"k":1]}"#,
+    r#"{"id":1,"name":"a","x":{"k":[}]}"#,
+    r#"{"id":1,"name":"a","x":,5}"#,
+    r#"{"id":1,"name":"a","x"::5}"#,
+    r#"{"id":1,"name":"a","x":}"#,
+    r#"{"id":1,"x":,"name":"a"}"#,
+    r#"{"id":1,"name":"a","x":[1 2}"#,
+];
+
+/// The ones the derive refuses today. It reads the other eighteen:
+/// `skip_value` counts brackets and looks at nothing between them, so it
+/// takes a separator anywhere and either close for either open. That is
+/// the debt, and this list grows to the whole table when the skip comes
+/// from the grammar. Nothing may leave it.
+const REFUSED_TODAY: &[&str] = &[
+    r#"{"id":1,"name":"a","x":[1}"#,
+    r#"{"id":1,"name":"a","x":}"#,
+    r#"{"id":1,"x":,"name":"a"}"#,
+    r#"{"id":1,"name":"a","x":[1 2}"#,
+];
+
+/// A struct is only read out of JSON: whatever the derive accepts, the
+/// grammar accepts, skipped values included.
+#[test]
+fn a_struct_is_only_read_out_of_json() {
+    let json = Json::new().unwrap();
+    let mut refused = Vec::new();
+    for doc in MALFORMED_UNDER_AN_UNKNOWN_KEY {
+        assert!(json.parse_ast(doc).is_err(), "the grammar reads {doc}");
+        assert!(serde_json::from_str::<Entry>(doc).is_err(), "serde_json reads {doc}");
+        if read::<Entry>(doc).is_err() {
+            refused.push(*doc);
+        }
+    }
+    let mut expected = REFUSED_TODAY.to_vec();
+    expected.sort_unstable();
+    refused.sort_unstable();
+    assert_eq!(refused, expected, "which malformed documents the derive refuses");
+    // The same documents with the value in order all read.
+    for doc in DOCS {
+        assert_eq!(read::<Entry>(doc).is_ok(), json.parse_ast(doc).is_ok() && !doc.starts_with('['), "{doc}");
+    }
+}

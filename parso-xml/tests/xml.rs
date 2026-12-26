@@ -149,6 +149,16 @@ const TRAPS: &[&str] = &[
     "<a>></a>",
     "<a>/></a>",
     "<a>--></a>",
+    // Shaped like a reference, but naming no character: a surrogate, past
+    // the last scalar, in content and in a value.
+    "<a>&#xD800;</a>",
+    "<a>&#1114112;</a>",
+    "<a b=\"&#x110000;\"/>",
+    "<a b='&#xDFFF;'/>",
+    // A processing instruction with no target, inside the root and before it.
+    "<a><? x?></a>",
+    "<a><??></a>",
+    "<? x?><a/>",
 ];
 
 fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
@@ -789,6 +799,18 @@ fn event_walk_and_grammar_path_agree_on_every_verdict() {
             walked, grammared,
             "accept/reject divergence on {input:?}: walk={walked}"
         );
+    }
+    // The nesting limit is the handle's, so both paths hold to it: at the
+    // limit both read, one past it neither does.
+    for (limit, depth) in [(128, 128), (128, 129), (3, 3), (3, 4), (1, 1), (1, 2)] {
+        let xml = Xml::with_max_depth(limit).unwrap();
+        let doc = format!("{}{}", "<a>".repeat(depth), "</a>".repeat(depth));
+        let walked = walk_all(&xml, &doc).is_ok();
+        assert_eq!(walked, depth <= limit as usize, "limit {limit}, depth {depth}");
+        assert_eq!(xml.validate(&doc).is_ok(), walked, "limit {limit}, depth {depth}");
+        // An empty element opens nothing.
+        let flat = format!("{}<b/>{}", "<a>".repeat(limit as usize), "</a>".repeat(limit as usize));
+        assert!(walk_all(&xml, &flat).is_ok() && xml.validate(&flat).is_ok(), "limit {limit}");
     }
 }
 

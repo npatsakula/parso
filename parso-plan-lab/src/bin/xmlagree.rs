@@ -111,7 +111,7 @@ fn first_difference(a: &[String], b: &[String]) -> String {
 
 fn main() {
     let dir = std::env::args().nth(1).expect("corpora directory");
-    let xml = Xml::with_max_depth(4096).unwrap();
+    let xml = Xml::new().unwrap();
     let mut failed = false;
     for d in corpora(dir.as_ref(), MANIFEST) {
         if d.grammar != "xml" {
