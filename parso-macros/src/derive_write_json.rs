@@ -15,12 +15,201 @@
 //! **absent** (emitting `null` would make `read(write(v))` error);
 //! `Option<T>` at value positions writes `null` (the impl in
 //! parso-json mirrors read).
+//!
+//! Enums: externally tagged, the four forms byte-identical to the
+//! serde `Ser` — unit `"Unit"`, newtype `{"Circle":2.5}`, tuple
+//! `{"Pair":[-1,"x"]}`, struct `{"Rect":{"w":3,"h":4}}` — every
+//! name through the shared escaper. The field/object emitters are
+//! factored (D1): structs and struct variants share them verbatim.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
-use std::collections::HashSet;
-use syn::{Data, DeriveInput, Fields, Ident};
+use quote::{format_ident, quote};
+use syn::{Data, DeriveInput, Fields, Ident, Variant};
+
+/// Lowers one field of a struct or struct variant to its COMPLETE
+/// emission block (self-contained: comma, key through the shared
+/// escaper, `:`, value — plain fields in place; `Option` fields only
+/// under `Some`, absent for `None`, per the section law). Uses the
+/// caller's `first` flag.
+fn field_block(
+    json_name: &str,
+    val_ref: TokenStream2,
+    opt_subject: TokenStream2,
+    ty: &syn::Type,
+    optional: bool,
+    inner_ty: Option<&syn::Type>,
+) -> TokenStream2 {
+    let code = if optional {
+        let inner = inner_ty.expect("Option has an inner type");
+        write_expr(quote! { v }, inner)
+    } else {
+        write_expr(val_ref, ty)
+    };
+    let comma = quote! {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        ::parso_json::write_json_string(#json_name, out);
+        out.push(':');
+    };
+    if optional {
+        quote! {{
+            if let ::core::option::Option::Some(v) = #opt_subject {
+                #comma
+                #code
+            }
+        }}
+    } else {
+        quote! {{
+            #comma
+            #code
+        }}
+    }
+}
+
+/// The `{…}` body shared by structs and struct variants (D1): the
+/// `{}` fast path, the `first` flag, and the self-contained field
+/// blocks.
+fn object_body(blocks: Vec<TokenStream2>) -> TokenStream2 {
+    if blocks.is_empty() {
+        return quote! { out.push_str("{}"); };
+    }
+    quote! {
+        let mut first = true;
+        out.push('{');
+        #(#blocks)*
+        out.push('}');
+    }
+}
+
+/// The value expression: writes one value of type `ty` (a REFERENCE
+/// expression — field places borrowed, or pattern bindings from
+/// `match`/`&Option`/`&Vec` destructuring).
+fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
+    let path = match ty {
+        syn::Type::Path(p) => p.clone(),
+        _ => {
+            return quote! {
+                ::parso_json::WriteJson::write(&(#val), out)?;
+            };
+        }
+    };
+    let seg = path.path.segments.last().expect("non-empty path").clone();
+    let id = seg.ident.to_string();
+    // `val` is always a REFERENCE expression (a field place
+    // borrowed, or a pattern binding from `&Option`/`&Vec`
+    // iteration) — the arms deref what they need.
+    match id.as_str() {
+        "u8" | "u16" | "u32" | "u64" | "usize" => quote! {{
+            ::parso_json::write_u64(out, *#val as u64);
+        }},
+        "i8" | "i16" | "i32" | "i64" | "isize" => quote! {{
+            ::parso_json::write_i64(out, *#val as i64);
+        }},
+        "f32" | "f64" => quote! {{
+            ::parso_json::write_f64(out, *#val as f64)?;
+        }},
+        "bool" => quote! {{
+            out.push_str(if *#val { "true" } else { "false" });
+        }},
+        "String" | "Cow" => quote! {{
+            ::parso_json::write_json_string(#val, out);
+        }},
+        "Option" => {
+            let inner = match &seg.arguments {
+                syn::PathArguments::AngleBracketed(args)
+                    if args.args.len() == 1 =>
+                {
+                    match args.args.first() {
+                        Some(syn::GenericArgument::Type(t)) => t,
+                        _ => unreachable!("Option's argument"),
+                    }
+                }
+                _ => unreachable!("Option with one argument"),
+            };
+            let some = write_expr(quote! { v }, inner);
+            quote! {{
+                match #val {
+                    ::core::option::Option::Some(v) => { #some }
+                    ::core::option::Option::None => {
+                        out.push_str("null");
+                    }
+                }
+            }}
+        }
+        "Vec" => {
+            let inner = match &seg.arguments {
+                syn::PathArguments::AngleBracketed(args)
+                    if args.args.len() == 1 =>
+                {
+                    match args.args.first() {
+                        Some(syn::GenericArgument::Type(t)) => t,
+                        _ => unreachable!("Vec's argument"),
+                    }
+                }
+                _ => unreachable!("Vec with one argument"),
+            };
+            let elem = write_expr(quote! { v }, inner);
+            quote! {{
+                out.reserve(
+                    (#val).len()
+                        .saturating_mul(::parso_json::RECORD_HINT),
+                );
+                out.push('[');
+                let mut first = true;
+                for v in #val {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    #elem
+                }
+                out.push(']');
+            }}
+        }
+        _ => quote! {{
+            ::parso_json::WriteJson::write(&(#val), out)?;
+        }},
+    }
+}
+
+/// One variant's classification (externally tagged).
+enum VarKind {
+    Unit,
+    Newtype(syn::Type),
+    Tuple(Vec<syn::Type>),
+    /// (rust ident, json name, type, optional, inner type) per
+    /// field.
+    Struct(Vec<(Ident, String, syn::Type, bool, Option<syn::Type>)>),
+}
+
+struct Var {
+    json_name: String,
+    ident: Ident,
+    kind: VarKind,
+}
+
+/// The `#[field = "…"]` rename (shared with ReadJson).
+fn field_rename(attrs: &[syn::Attribute]) -> Option<String> {
+    for a in attrs {
+        if a.path().is_ident("field") {
+            match &a.meta {
+                syn::Meta::NameValue(syn::MetaNameValue {
+                    value:
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(s),
+                            ..
+                        }),
+                    ..
+                }) => return Some(s.value()),
+                _ => return Some(String::new()),
+            }
+        }
+    }
+    None
+}
 
 pub fn expand(input: TokenStream) -> TokenStream {
     let input: DeriveInput = match syn::parse(input) {
@@ -28,82 +217,6 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
     let name = &input.ident;
-    let fields = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => &f.named,
-            _ => {
-                return syn::Error::new(
-                    name.span(),
-                    "WriteJson derives on structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new(name.span(), "WriteJson derives on structs")
-                .to_compile_error()
-                .into();
-        }
-    };
-
-    struct Field {
-        ident: Ident,
-        json_name: String,
-        ty: syn::Type,
-        optional: bool,
-        inner_ty: Option<syn::Type>,
-    }
-    let mut fs: Vec<Field> = Vec::new();
-    for f in fields {
-        let mut rename: Option<String> = None;
-        for a in &f.attrs {
-            if a.path().is_ident("field") {
-                match &a.meta {
-                    syn::Meta::NameValue(syn::MetaNameValue {
-                        value:
-                            syn::Expr::Lit(syn::ExprLit {
-                                lit: syn::Lit::Str(s),
-                                ..
-                            }),
-                        ..
-                    }) => rename = Some(s.value()),
-                    _ => {
-                        return syn::Error::new(
-                            proc_macro2::Span::call_site(),
-                            "expected #[field = \"...\"]",
-                        )
-                        .to_compile_error()
-                        .into();
-                    }
-                }
-            }
-        }
-        let ident = f.ident.clone().expect("named fields have idents");
-        let json_name =
-            rename.unwrap_or_else(|| ident.to_string());
-        let mut optional = false;
-        let mut inner_ty = None;
-        if let syn::Type::Path(p) = &f.ty
-            && let Some(seg) = p.path.segments.last()
-            && seg.ident == "Option"
-            && let syn::PathArguments::AngleBracketed(args) =
-                &seg.arguments
-            && args.args.len() == 1
-            && let Some(syn::GenericArgument::Type(inner)) =
-                args.args.first()
-        {
-            optional = true;
-            inner_ty = Some(inner.clone());
-        }
-        fs.push(Field {
-            ident,
-            json_name,
-            ty: f.ty.clone(),
-            optional,
-            inner_ty,
-        });
-    }
 
     // Generics echo (no trait lifetime — nothing is borrowed).
     let mut generic_params = quote! {};
@@ -129,152 +242,52 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
-    // ---- the value expression: writes one field's value ------------
-
-    fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
-        let path = match ty {
-            syn::Type::Path(p) => p.clone(),
+    let body: TokenStream2 = match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(f) => {
+                let mut entries = Vec::new();
+                for fld in &f.named {
+                    let json_name = field_rename(&fld.attrs)
+                        .unwrap_or_else(|| {
+                            fld.ident
+                                .as_ref()
+                                .expect("named fields have idents")
+                                .to_string()
+                        });
+                    let ident = fld.ident.as_ref().expect("named");
+                    let (optional, inner) = option_inner(&fld.ty);
+                    entries.push(field_block(
+                        &json_name,
+                        quote! { &self.#ident },
+                        quote! { &self.#ident },
+                        &fld.ty,
+                        optional,
+                        inner.as_ref(),
+                    ));
+                }
+                object_body(entries)
+            }
             _ => {
-                return quote! {
-                    ::parso_json::WriteJson::write(&(#val), out)?;
-                };
+                return syn::Error::new(
+                    name.span(),
+                    "WriteJson derives on structs with named fields \
+                     or enums",
+                )
+                .to_compile_error()
+                .into();
             }
-        };
-        let seg =
-            path.path.segments.last().expect("non-empty path").clone();
-        let id = seg.ident.to_string();
-        // `val` is always a REFERENCE expression (a field place
-        // borrowed, or a pattern binding from `&Option`/`&Vec`
-        // iteration) — the arms deref what they need.
-        match id.as_str() {
-            "u8" | "u16" | "u32" | "u64" | "usize" => quote! {{
-                ::parso_json::write_u64(out, *#val as u64);
-            }},
-            "i8" | "i16" | "i32" | "i64" | "isize" => quote! {{
-                ::parso_json::write_i64(out, *#val as i64);
-            }},
-            "f32" | "f64" => quote! {{
-                ::parso_json::write_f64(out, *#val as f64)?;
-            }},
-            "bool" => quote! {{
-                out.push_str(if *#val { "true" } else { "false" });
-            }},
-            "String" | "Cow" => quote! {{
-                ::parso_json::write_json_string(#val, out);
-            }},
-            "Option" => {
-                let inner = match &seg.arguments {
-                    syn::PathArguments::AngleBracketed(args)
-                        if args.args.len() == 1 =>
-                    {
-                        match args.args.first() {
-                            Some(syn::GenericArgument::Type(t)) => t,
-                            _ => unreachable!("Option's argument"),
-                        }
-                    }
-                    _ => unreachable!("Option with one argument"),
-                };
-                let some = write_expr(quote! { v }, inner);
-                quote! {{
-                    match #val {
-                        ::core::option::Option::Some(v) => { #some }
-                        ::core::option::Option::None => {
-                            out.push_str("null");
-                        }
-                    }
-                }}
-            }
-            "Vec" => {
-                let inner = match &seg.arguments {
-                    syn::PathArguments::AngleBracketed(args)
-                        if args.args.len() == 1 =>
-                    {
-                        match args.args.first() {
-                            Some(syn::GenericArgument::Type(t)) => t,
-                            _ => unreachable!("Vec's argument"),
-                        }
-                    }
-                    _ => unreachable!("Vec with one argument"),
-                };
-                let elem = write_expr(quote! { v }, inner);
-                quote! {{
-                    out.reserve(
-                        (#val).len()
-                            .saturating_mul(::parso_json::RECORD_HINT),
-                    );
-                    out.push('[');
-                    let mut first = true;
-                    for v in #val {
-                        if !first {
-                            out.push(',');
-                        }
-                        first = false;
-                        #elem
-                    }
-                    out.push(']');
-                }}
-            }
-            _ => quote! {{
-                ::parso_json::WriteJson::write(&(#val), out)?;
-            }},
-        }
-    }
-
-    // ---- the field emitters -----------------------------------------
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut field_code: Vec<TokenStream2> = Vec::new();
-    for f in &fs {
-        if !seen.insert(f.json_name.clone()) {
+        },
+        Data::Enum(e) => match enum_body(name, e) {
+            Ok(b) => b,
+            Err(err) => return err.to_compile_error().into(),
+        },
+        _ => {
             return syn::Error::new(
-                f.ident.span(),
-                format!("duplicate field name `{}`", f.json_name),
+                name.span(),
+                "WriteJson derives on structs or enums",
             )
             .to_compile_error()
             .into();
-        }
-        let n = &f.json_name;
-        let acc = &f.ident;
-        let first = quote! { first };
-        if f.optional {
-            let inner = f.inner_ty.as_ref().expect("Option has inner");
-            let val = quote! { self.#acc };
-            let body = write_expr(quote! { v }, inner);
-            field_code.push(quote! {
-                if let ::core::option::Option::Some(v) = &#val {
-                    if !#first {
-                        out.push(',');
-                    }
-                    #first = false;
-                    ::parso_json::write_json_string(#n, out);
-                    out.push(':');
-                    #body
-                }
-                // None writes ABSENT (the section law: read's Option
-                // fields are null-rejecting).
-            });
-        } else {
-            let val = quote! { &self.#acc };
-            let body = write_expr(val.clone(), &f.ty);
-            field_code.push(quote! {
-                if !#first {
-                    out.push(',');
-                }
-                #first = false;
-                ::parso_json::write_json_string(#n, out);
-                out.push(':');
-                #body
-            });
-        }
-    }
-
-    let body = if fs.is_empty() {
-        quote! { out.push_str("{}"); }
-    } else {
-        quote! {
-            out.push('{');
-            #( #field_code )*
-            out.push('}');
         }
     };
 
@@ -289,7 +302,6 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     (),
                     ::parso_json::Error,
                 > {
-                    let mut first = true;
                     #body
                     ::core::result::Result::Ok(())
                 }
@@ -297,4 +309,178 @@ pub fn expand(input: TokenStream) -> TokenStream {
         };
     };
     expanded.into()
+}
+
+/// `Option<T>` → `(true, Some(T))`; everything else `(false, None)`.
+fn option_inner(ty: &syn::Type) -> (bool, Option<syn::Type>) {
+    if let syn::Type::Path(p) = ty
+        && let Some(seg) = p.path.segments.last()
+        && seg.ident == "Option"
+        && let syn::PathArguments::AngleBracketed(args) =
+            &seg.arguments
+        && args.args.len() == 1
+        && let Some(syn::GenericArgument::Type(inner)) =
+            args.args.first()
+    {
+        (true, Some(inner.clone()))
+    } else {
+        (false, None)
+    }
+}
+
+/// The externally tagged four-form `match` (D1: struct variants ride
+/// the shared object_body).
+fn enum_body(
+    name: &Ident,
+    e: &syn::DataEnum,
+) -> Result<TokenStream2, syn::Error> {
+    if e.variants.is_empty() {
+        return Err(syn::Error::new(
+            name.span(),
+            "WriteJson derives on enums with at least one variant",
+        ));
+    }
+    let vars: Vec<Var> = e
+        .variants
+        .iter()
+        .map(parse_variant)
+        .collect::<Result<_, _>>()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for v in &vars {
+        if !seen.insert(v.json_name.clone()) {
+            return Err(syn::Error::new(
+                v.ident.span(),
+                format!("duplicate variant name `{}`", v.json_name),
+            ));
+        }
+    }
+    let arms = vars.iter().map(|v| {
+        let vname = &v.json_name;
+        let vident = &v.ident;
+        let path = quote! { #name::#vident };
+        // Bindings under `match self` (`self: &Self`) are
+        // references — exactly what write_expr expects.
+        match &v.kind {
+            VarKind::Unit => quote! {
+                #path => {
+                    ::parso_json::write_json_string(#vname, out);
+                }
+            },
+            VarKind::Newtype(ty) => {
+                let code = write_expr(quote! { f0 }, ty);
+                quote! {
+                    #path(f0) => {
+                        out.push('{');
+                        ::parso_json::write_json_string(#vname, out);
+                        out.push(':');
+                        #code
+                        out.push('}');
+                    }
+                }
+            }
+            VarKind::Tuple(tys) => {
+                let idents: Vec<Ident> = (0..tys.len())
+                    .map(|k| format_ident!("f{k}"))
+                    .collect();
+                let pat = quote! { #(#idents),* };
+                // `{"V":[ e0 , e1 … ]}` — commas between elements;
+                // the bindings ARE the idents (references).
+                let mut parts: Vec<TokenStream2> = Vec::new();
+                for (k, ty) in tys.iter().enumerate() {
+                    if k > 0 {
+                        parts.push(quote! { out.push(','); });
+                    }
+                    let id = &idents[k];
+                    parts.push(write_expr(quote! { #id }, ty));
+                }
+                let elems = quote! { #(#parts)* };
+                quote! {
+                    #path(#pat) => {
+                        out.push('{');
+                        ::parso_json::write_json_string(#vname, out);
+                        out.push_str(":[");
+                        #elems
+                        out.push_str("]}");
+                    }
+                }
+            }
+            VarKind::Struct(fields) => {
+                // The pattern binds the REAL field names (match
+                // ergonomics make them references).
+                let pats = fields.iter().map(|f| {
+                    let id = &f.0;
+                    quote! { #id }
+                });
+                let pat = quote! { { #( #pats ),* } };
+                let entries = fields.iter().map(|f| {
+                    let id = &f.0;
+                    field_block(
+                        &f.1,
+                        quote! { #id },
+                        quote! { #id },
+                        &f.2,
+                        f.3,
+                        f.4.as_ref(),
+                    )
+                });
+                let inner = object_body(entries.collect());
+                quote! {
+                    #path #pat => {
+                        out.push('{');
+                        ::parso_json::write_json_string(#vname, out);
+                        out.push(':');
+                        #inner
+                        out.push('}');
+                    }
+                }
+            }
+        }
+    });
+    Ok(quote! {
+        match self {
+            #( #arms )*
+        }
+    })
+}
+
+fn parse_variant(v: &Variant) -> Result<Var, syn::Error> {
+    let json_name = field_rename(&v.attrs)
+        .unwrap_or_else(|| v.ident.to_string());
+    let kind = match &v.fields {
+        Fields::Unit => VarKind::Unit,
+        Fields::Unnamed(u) => {
+            let mut tys = Vec::new();
+            for f in &u.unnamed {
+                tys.push(f.ty.clone());
+            }
+            if tys.len() == 1 {
+                VarKind::Newtype(tys.remove(0))
+            } else {
+                VarKind::Tuple(tys)
+            }
+        }
+        Fields::Named(n) => {
+            let mut fields = Vec::new();
+            for f in &n.named {
+                let fname = field_rename(&f.attrs).unwrap_or_else(
+                    || {
+                        f.ident
+                            .as_ref()
+                            .expect("named fields have idents")
+                            .to_string()
+                    },
+                );
+                let (optional, inner) = option_inner(&f.ty);
+                let ident =
+                    f.ident.clone().expect("named fields have idents");
+                fields.push((ident, fname, f.ty.clone(), optional, inner));
+            }
+            VarKind::Struct(fields)
+        }
+    };
+    Ok(Var {
+        json_name,
+        ident: v.ident.clone(),
+        kind,
+    })
 }

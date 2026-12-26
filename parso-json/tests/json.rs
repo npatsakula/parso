@@ -17,11 +17,12 @@ struct Point {
     tag: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, parso_json::WriteJson)]
 enum Shape {
     Circle(f64),
     Rect { w: u64, h: u64 },
     Unit,
+    Pair(i32, String),
 }
 
 #[test]
@@ -552,4 +553,63 @@ fn writejson_derive_matches_the_serde_path() {
     let none = parso_json::write(&recs(None)).unwrap();
     assert!(!none.contains("null"), "None fields write absent: {none}");
     assert!(!none.contains("note"), "None fields write absent: {none}");
+
+    // Enums: all four externally tagged forms, byte-equal to the
+    // serde Ser (and transitively to the grammar-reference print).
+    let shapes = vec![
+        Shape::Unit,
+        Shape::Circle(2.5),
+        Shape::Circle(-0.0),
+        Shape::Pair(-1, "x\"y\\".to_string()),
+        Shape::Pair(0, String::new()),
+        Shape::Rect { w: 3, h: 4 },
+    ];
+    for s in &shapes {
+        assert_eq!(
+            parso_json::write(s).unwrap(),
+            json.to_string(s).unwrap(),
+            "enum byte form for {s:?}"
+        );
+    }
+    assert_eq!(
+        parso_json::write(&shapes).unwrap(),
+        json.to_string(&shapes).unwrap(),
+        "enum Vec composition"
+    );
+    assert_eq!(
+        parso_json::write(&Some(Shape::Unit)).unwrap(),
+        json.to_string(&Some(Shape::Unit)).unwrap(),
+        "Option<enum> value position"
+    );
+
+    // degenerate variants: arity-0 tuple and zero-field struct
+    #[derive(
+        serde::Serialize, parso_json::WriteJson, Debug, PartialEq,
+    )]
+    enum Degenerate {
+        Nil(),
+        Empty {},
+    }
+    for d in [Degenerate::Nil(), Degenerate::Empty {}] {
+        assert_eq!(
+            parso_json::write(&d).unwrap(),
+            json.to_string(&d).unwrap(),
+            "degenerate form for {d:?}"
+        );
+    }
+
+    // variant renames ride #[field] like field renames (serde
+    // ignores the attribute, so the expected bytes are pinned
+    // literally — the escaped name goes through the shared escaper).
+    #[derive(parso_json::WriteJson, Debug, PartialEq)]
+    enum Renamed {
+        #[field = "a\"b"]
+        V(u8),
+    }
+    let r = Renamed::V(1);
+    assert_eq!(
+        parso_json::write(&r).unwrap(),
+        r#"{"a\"b":1}"#,
+        "renamed variant"
+    );
 }
