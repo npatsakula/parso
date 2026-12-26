@@ -195,31 +195,59 @@ impl<R> Buffered<R> {
         // How many bytes to have before a read; a header may say more.
         let mut want = 1;
         loop {
-            let have = self.end - self.start;
-            if have >= want {
-                match read_prefix(self.bytes()) {
-                    Ok(Prefix::Value(value, took)) => {
-                        self.consume(took);
-                        return Ok(Some(value));
-                    }
-                    Ok(Prefix::Needed(n)) => want = n.max(have + 1),
-                    Err(e) => return Err(e.shifted(self.taken)),
-                }
-                if want > self.max_message {
-                    return Err(Error::limit(self.taken, "bytes in a message", self.max_message));
-                }
+            if let Some(done) = self.turn(&mut want, &mut read_prefix) {
+                return done;
             }
             while self.end - self.start < want {
                 if self.more_for(want)? == 0 {
-                    let have = self.end - self.start;
-                    return match have {
-                        0 => Ok(None),
-                        // As many as a header said, one where none did.
-                        _ => Err(Error::eof(self.taken + have, Expected::More { count: want - have, unit: "byte", of: "the value" })),
-                    };
+                    return self.ended(want);
                 }
             }
         }
+    }
+
+    /// A read of what is kept, if it has as many bytes as `want`: the
+    /// value, or the error, or `None` and `want` what is needed now.
+    fn turn<T>(&mut self, want: &mut usize, read_prefix: &mut impl FnMut(&[u8]) -> Result<Prefix<T>, Error>) -> Option<Result<Option<T>, Error>> {
+        let have = self.end - self.start;
+        if have < *want {
+            return None;
+        }
+        match read_prefix(self.bytes()) {
+            Ok(Prefix::Value(value, took)) => {
+                self.consume(took);
+                return Some(Ok(Some(value)));
+            }
+            Ok(Prefix::Needed(n)) => *want = n.max(have + 1),
+            Err(e) => return Some(Err(e.shifted(self.taken))),
+        }
+        if *want > self.max_message {
+            return Some(Err(Error::limit(self.taken, "bytes in a message", self.max_message)));
+        }
+        None
+    }
+
+    /// The source ended where `want` bytes were needed: no value where
+    /// none was begun, and the end inside one where one was.
+    fn ended<T>(&self, want: usize) -> Result<Option<T>, Error> {
+        match self.end - self.start {
+            0 => Ok(None),
+            // As many as a header said, one where none did.
+            have => Err(Error::eof(self.taken + have, Expected::More { count: want - have, unit: "byte", of: "the value" })),
+        }
+    }
+
+    /// Where an error of the source is said: past what is kept.
+    fn io_error(&self, e: io::Error) -> Error {
+        let at = self.taken + self.end - self.start;
+        Error::io(e).with_span(at..at)
+    }
+
+    /// The slice of the buffer a read of the source fills, room made
+    /// for `want` kept and no more than a value may take.
+    fn space(&mut self, want: usize) -> std::ops::Range<usize> {
+        self.room(want);
+        self.end..self.buf.len().min(self.start.saturating_add(self.max_message.max(want)))
     }
 
     /// Asks the source once for more: how many bytes came, none at its
@@ -239,7 +267,7 @@ impl<R> Buffered<R> {
     where
         R: Read,
     {
-        self.fill(want).map_err(|e| Error::io(e).with_span(self.taken + self.end - self.start..self.taken + self.end - self.start))
+        self.fill(want).map_err(|e| self.io_error(e))
     }
 
     fn fill(&mut self, want: usize) -> io::Result<usize>
@@ -249,22 +277,157 @@ impl<R> Buffered<R> {
         if self.ended {
             return Ok(0);
         }
-        self.room(want);
-        // No more than a value may take is kept.
-        let most = self.buf.len().min(self.start.saturating_add(self.max_message.max(want)));
+        let space = self.space(want);
         loop {
-            match self.source.read(&mut self.buf[self.end..most]) {
-                Ok(0) => {
-                    self.ended = true;
-                    return Ok(0);
-                }
-                Ok(n) => {
-                    self.end += n;
-                    return Ok(n);
-                }
+            match self.source.read(&mut self.buf[space.clone()]) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                read => return self.came(read),
             }
         }
+    }
+
+    /// What a read of the source gave, kept.
+    fn came(&mut self, read: io::Result<usize>) -> io::Result<usize> {
+        let n = read?;
+        match n {
+            0 => self.ended = true,
+            n => self.end += n,
+        }
+        Ok(n)
+    }
+}
+
+/// The same loop over a tokio [`AsyncRead`](tokio::io::AsyncRead): a
+/// socket read in a task. Feature `tokio`, off by default.
+#[cfg(feature = "tokio")]
+impl<R: tokio::io::AsyncRead + Unpin> Buffered<R> {
+    /// [`Buffered::next`], the source awaited for its bytes: the next
+    /// value, or `None` at the source's end. Nothing is lost where the
+    /// future is dropped between two reads of the source: the bytes
+    /// that came are kept, and the next call reads from them.
+    pub async fn next_async<T>(&mut self, mut read_prefix: impl FnMut(&[u8]) -> Result<Prefix<T>, Error>) -> Result<Option<T>, Error> {
+        let mut want = 1;
+        loop {
+            if let Some(done) = self.turn(&mut want, &mut read_prefix) {
+                return done;
+            }
+            while self.end - self.start < want {
+                if self.more_async_for(want).await.map_err(|e| self.io_error(e))? == 0 {
+                    return self.ended(want);
+                }
+            }
+        }
+    }
+
+    /// [`Buffered::more`], awaited.
+    pub async fn more_async(&mut self) -> io::Result<usize> {
+        let want = self.end - self.start + 1;
+        self.more_async_for(want).await
+    }
+
+    async fn more_async_for(&mut self, want: usize) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        if self.ended {
+            return Ok(0);
+        }
+        let space = self.space(want);
+        loop {
+            match self.source.read(&mut self.buf[space.clone()]).await {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                read => return self.came(read),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// A socket that gives a byte a read, and is not ready before each.
+    struct Trickle {
+        bytes: Vec<u8>,
+        at: usize,
+        ready: bool,
+    }
+
+    impl tokio::io::AsyncRead for Trickle {
+        fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+            self.ready = !self.ready;
+            if !self.ready {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if self.at < self.bytes.len() && buf.remaining() > 0 {
+                buf.put_slice(&[self.bytes[self.at]]);
+                self.at += 1;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A length in a byte and that many bytes.
+    fn frame(bytes: &[u8]) -> Result<Prefix<Vec<u8>>, Error> {
+        let Some(&len) = bytes.first() else { return Ok(Prefix::Needed(1)) };
+        let whole = 1 + len as usize;
+        Ok(match bytes.get(1..whole) {
+            Some(body) => Prefix::Value(body.to_vec(), whole),
+            None => Prefix::Needed(whole),
+        })
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(f)
+    }
+
+    #[test]
+    fn values_are_read_off_an_async_socket_a_byte_at_a_time() {
+        let mut bytes = Vec::new();
+        for n in 0..20u8 {
+            bytes.push(n);
+            bytes.extend(0..n);
+        }
+        let mut stream = Buffered::new(Trickle { bytes: bytes.clone(), at: 0, ready: false });
+        let (got, reads) = run(async {
+            let (mut got, mut reads) = (Vec::new(), 0);
+            while let Some(v) = stream
+                .next_async(|b| {
+                    reads += 1;
+                    frame(b)
+                })
+                .await
+                .unwrap()
+            {
+                got.push(v);
+            }
+            (got, reads)
+        });
+        assert_eq!(got, (0..20u8).map(|n| (0..n).collect::<Vec<u8>>()).collect::<Vec<_>>());
+        // Once at the length, once whole.
+        assert!(reads <= 2 * 20 + 1, "{reads} reads");
+        // Cut inside the last, and past the limit.
+        let mut stream = Buffered::new(Trickle { bytes: bytes[..bytes.len() - 3].to_vec(), at: 0, ready: false });
+        let e = run(async {
+            loop {
+                match stream.next_async(frame).await {
+                    Ok(Some(_)) => {}
+                    other => break other.unwrap_err(),
+                }
+            }
+        });
+        assert!(matches!(e.kind(), crate::error::ErrorKind::Eof { expected: Expected::More { count: 3, .. }, .. }), "{e}");
+        let mut stream = Buffered::new(Trickle { bytes, at: 0, ready: false }).with_max_message(10);
+        let e = run(async {
+            loop {
+                match stream.next_async(frame).await {
+                    Ok(Some(_)) => {}
+                    other => break other.unwrap_err(),
+                }
+            }
+        });
+        assert!(matches!(e.kind(), crate::error::ErrorKind::Limit { limit: 10, .. }), "{e}");
+        assert_eq!(e.offset(), Some((0..10).map(|n| 1 + n).sum::<usize>()));
     }
 }

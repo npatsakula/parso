@@ -204,6 +204,15 @@ at the value's first byte, and nothing more is read for it, the source
 asked for no more than the limit's bytes. `bytes`, `more`, `consume`
 and `offset` are the same by hand, for a value that borrows.
 
+**Async.** With the `tokio` feature (off by default, `tokio =1.52.3`
+pinned, `io-util` only), `Buffered<R: AsyncRead + Unpin>` has
+`next_async` and `more_async`: the same loop, the same steps (one
+`turn` that reads what is kept, one `space` that makes room), only the
+source awaited. A future dropped between two reads of the source loses
+nothing: what came is kept in the buffer and the next call reads from
+it. Held to by a socket that gives a byte a read and is pending before
+each.
+
 **What it costs.** A value is read again from its first byte each time
 as many bytes as it needs have come. A BSON document, a DER value or a
 protobuf message under its length is read at most once a byte of its

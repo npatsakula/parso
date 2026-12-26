@@ -10,6 +10,10 @@ serde = { version = "1", optional = true }
 # off by default, the versions pinned.
 ariadne = { version = "=0.6.0", optional = true }
 miette = { version = "=7.6.0", optional = true, default-features = false }
+# `stream::Buffered::next_async` over a tokio `AsyncRead`: off by
+# default, the version pinned.
+tokio = { version = "=1.52.3", optional = true, default-features = false, features = ["io-util"] }
 
 [dev-dependencies]
+tokio = { version = "=1.52.3", default-features = false, features = ["io-util", "rt"] }
 proptest = "1"

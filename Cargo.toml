@@ -79,6 +79,9 @@ der = ["dep:parso-der", "macros"]
 # `parso_protobuf` as `parso::protobuf`.
 protobuf = ["dep:parso-protobuf", "macros"]
 macros = ["dep:parso-macros"]
+# `parso::stream::Buffered::next_async`, the stream of values over a
+# tokio `AsyncRead`: off by default, tokio's version pinned.
+tokio = ["parso-core/tokio"]
 # `parso_jit_cranelift` as `parso::jit`: a back end that compiles the
 # walk of a handle's tables while a program runs. The one crate with
 # `unsafe`, and Cranelift with it; nothing has them without this.

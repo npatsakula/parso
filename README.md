@@ -116,8 +116,8 @@ while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))
 ```
 
 HTTP heads are refused once over `parso::http::Limits` (header count,
-head and line length). With the `tokio` feature, `parso::stream::AsyncBuffered`
-is the same loop over an `AsyncRead`. `docs/streaming.md` and
+head and line length). With the `tokio` feature (off by default, tokio pinned),
+`Buffered::next_async` is the same loop over a tokio `AsyncRead`. `docs/streaming.md` and
 `docs/writejson.md` say how.
 
 `parso-derive` is what the derives are built from, for a format of your
