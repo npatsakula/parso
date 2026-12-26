@@ -1642,6 +1642,11 @@ struct GrammarInput {
     start: Option<Ident>,
     labels: Vec<(char, String)>,
     token_labels: Vec<(String, String)>,
+    /// `terminal '<char>' = <Variant>;` — the exact-terminal side of
+    /// the scanner↔parser bridge. PRESENCE-GATED discipline: zero
+    /// declarations keep today's linkage (payload markers only);
+    /// any declaration opts the whole grammar into closure checks.
+    terminals: Vec<(char, Ident)>,
     rules: Vec<(Ident, Vec<(Vec<SeqItem>, String)>)>,
 }
 
@@ -1713,6 +1718,7 @@ impl Parse for GrammarInput {
             start: None,
             labels: Vec::new(),
             token_labels: Vec::new(),
+            terminals: Vec::new(),
             rules: Vec::new(),
         };
         while !content.is_empty() {
@@ -1759,10 +1765,20 @@ impl Parse for GrammarInput {
                     }
                     out.rules.push((rule, alts));
                 }
+                "terminal" => {
+                    let c: syn::LitChar = content.parse()?;
+                    content.parse::<Token![=]>()?;
+                    let id: Ident = content.parse()?;
+                    content.parse::<Token![;]>()?;
+                    out.terminals.push((c.value(), id));
+                }
                 other => {
                     return Err(syn::Error::new(
                         kw.span(),
-                        format!("expected `tokens`, `start`, `label` or `rule`, got `{other}`"),
+                        format!(
+                            "expected `tokens`, `start`, `label`, \
+                             `terminal` or `rule`, got `{other}`"
+                        ),
                     ));
                 }
             }
@@ -1890,6 +1906,55 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         return syn::Error::new(start.span(), "start names no rule").to_compile_error();
     }
 
+    // ---- the scanner↔parser bridge (C1's syntactic half) --------
+    // Presence-gated: zero `terminal` declarations keep today's
+    // linkage (payload markers only — pure-CFG grammars and formats
+    // not yet migrated ride undeclared); any declaration opts the
+    // WHOLE grammar into closure discipline. The value proof
+    // (bijection + spellings) runs at runtime construction
+    // (parso_core::compat::Bridge); these are the checks the macro
+    // can see.
+    let strict_bridge = !parsed.terminals.is_empty();
+    if strict_bridge && parsed.tokens_path.is_none() {
+        return syn::Error::new(
+            parsed.name.span(),
+            "terminal declarations need a `tokens <module>;` path — \
+             they name variants of a lexer!",
+        )
+        .to_compile_error();
+    }
+    {
+        let mut seen_char = std::collections::BTreeSet::new();
+        let mut seen_var = std::collections::BTreeSet::new();
+        for (c, id) in &parsed.terminals {
+            if !seen_char.insert(*c) {
+                return syn::Error::new(
+                    id.span(),
+                    format!("terminal '{c}' is declared twice — one \
+                             char, one token"),
+                )
+                .to_compile_error();
+            }
+            if !seen_var.insert(id.to_string()) {
+                return syn::Error::new(
+                    id.span(),
+                    format!(
+                        "`{id}` backs two terminals — one token, one \
+                         terminal",
+                    ),
+                )
+                .to_compile_error();
+            }
+            if rule_names.contains(&id.to_string()) {
+                return syn::Error::new(
+                    id.span(),
+                    format!("`{id}` is a rule, not a lexer token"),
+                )
+                .to_compile_error();
+            }
+        }
+    }
+
     // Lower every rule, distributing groups first.
     let mut rows: Vec<Row> = Vec::new();
     let mut token_refs: Vec<String> = Vec::new();
@@ -1939,6 +2004,59 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         let name = rule.to_string();
         if !reach.contains(&name) {
             return syn::Error::new(rule.span(), "unreachable rule").to_compile_error();
+        }
+    }
+
+    // The bridge's vocabulary checks (still presence-gated): every
+    // exact char the rules use is declared, every declaration is
+    // used, and a variant cannot be both an exact terminal and a
+    // payload.
+    if strict_bridge {
+        let declared: std::collections::BTreeSet<char> =
+            parsed.terminals.iter().map(|(c, _)| *c).collect();
+        let used: std::collections::BTreeSet<char> = rows
+            .iter()
+            .flat_map(|(_, _, _, syms)| syms.iter())
+            .filter_map(|s| match s {
+                parso_core::cfg::Sym::Exact(c) => Some(*c),
+                _ => None,
+            })
+            .collect();
+        for c in &used {
+            if !declared.contains(c) {
+                return syn::Error::new(
+                    parsed.name.span(),
+                    format!(
+                        "the grammar uses '{c}' but no `terminal \
+                         '{c}' = …;` declares it — closure \
+                         discipline is on: declare every exact \
+                         terminal",
+                    ),
+                )
+                .to_compile_error();
+            }
+        }
+        for (c, id) in &parsed.terminals {
+            if !used.contains(c) {
+                return syn::Error::new(
+                    id.span(),
+                    format!(
+                        "terminal '{c}' (`{id}`) is declared but no \
+                         rule uses it — dead vocabulary",
+                    ),
+                )
+                .to_compile_error();
+            }
+            if token_refs.contains(&id.to_string()) {
+                return syn::Error::new(
+                    id.span(),
+                    format!(
+                        "`{id}` cannot be both an exact terminal and \
+                         a payload (it is also used bare in a rule)",
+                    ),
+                )
+                .to_compile_error();
+            }
         }
     }
 
@@ -2098,6 +2216,92 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             .collect(),
         None => Vec::new(),
     };
+
+    // ---- the bridge tables (C1): declared terminals + their kinds.
+    // Payload terminals ride along under strict discipline (their
+    // kinds are the same named ABI); the whole mapping is proved
+    // closed at RUNTIME construction (parso_core::compat::Bridge)
+    // — the macro links names, the runtime proves values.
+    let (bridge_tables, bridge_markers): (
+        Vec<TokenStream2>,
+        Vec<TokenStream2>,
+    ) = if strict_bridge {
+        let path = parsed.tokens_path.as_ref().expect("checked above");
+        // payload terminals in first-use order, then the declared
+        // exacts — order is not semantic (the runtime bridge is
+        // kind-indexed), only determinism is
+        let mut payloads: Vec<&String> = Vec::new();
+        for t in &token_refs {
+            if !payloads.contains(&t) {
+                payloads.push(t);
+            }
+        }
+        let term_exprs: Vec<TokenStream2> = payloads
+            .iter()
+            .map(|p| {
+                quote! { #runtime::compat::Term::Payload(#p) }
+            })
+            .chain(parsed.terminals.iter().map(|(c, _)| {
+                quote! { #runtime::compat::Term::Exact(#c) }
+            }))
+            .collect();
+        let kind_exprs: Vec<TokenStream2> = payloads
+            .iter()
+            .map(|p| {
+                let k = format_ident!("K_{}", p);
+                quote! { #path::#k }
+            })
+            .chain(parsed.terminals.iter().map(|(_, id)| {
+                let k = format_ident!("K_{}", id);
+                quote! { #path::#k }
+            }))
+            .collect();
+        let n = term_exprs.len();
+        let tables = vec![quote! {
+            /// The scanner↔parser bridge's terminal table (C1):
+            /// parallel with [`TERMINAL_KINDS`] — payload terminals
+            /// in first-use order, then the declared exacts. Proved
+            /// closed against the lexer's rules at construction
+            /// (`parso_core::compat::Bridge`).
+            pub const TERMINALS:
+                [#runtime::compat::Term<char, &'static str>; #n] =
+                [#(#term_exprs),*];
+
+            /// The lexer kinds of [`TERMINALS`]' entries (the
+            /// named kind ABI the `lexer!` emitted).
+            pub const TERMINAL_KINDS: [u8; #n] = {
+                use super::*;
+                [#(#kind_exprs),*]
+            };
+        }];
+        let markers = parsed
+            .terminals
+            .iter()
+            .map(|(_, id)| {
+                let marker = format_ident!("__token_{}", id);
+                quote! {
+                    const _: () = {
+                        use super::*;
+                        let _proof: #path::#marker = #path::#marker;
+                    };
+                }
+            })
+            .collect();
+        if dump {
+            eprintln!(
+                "grammar {}: {} terminals linked ({} payload, {} \
+                 exact) — closure proved at construction by \
+                 parso_core::compat",
+                parsed.name,
+                n,
+                payloads.len(),
+                parsed.terminals.len(),
+            );
+        }
+        (tables, markers)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     quote! {
         pub mod #module {
             pub const START: &str = #start_str;
@@ -2127,6 +2331,10 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             }
 
             #(#token_markers)*
+
+            #(#bridge_tables)*
+
+            #(#bridge_markers)*
         }
     }
 }
@@ -2184,6 +2392,163 @@ mod grammar_tests {
         assert!(
             out.contains("derives no terminal string"),
             "got: {out}"
+        );
+    }
+
+    // ---- the scanner↔parser bridge (C1): the terminal gates -----
+
+    #[test]
+    fn terminal_declarations_emit_the_bridge() {
+        let out = expand(quote! {
+            Tk {
+                tokens lex;
+                start s;
+                terminal 'a' = A;
+                rule s { 'a' P = "one" }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        // the marker existence proof and the named kind ABI
+        assert!(out.contains("__token_A"), "{out}");
+        assert!(out.contains("K_A"), "{out}");
+        // the parallel tables, payload-first-use then exacts
+        assert!(out.contains("TERMINALS"), "{out}");
+        assert!(out.contains("TERMINAL_KINDS"), "{out}");
+        assert!(out.contains("Term :: Payload (\"P\")"), "{out}");
+        assert!(out.contains("Term :: Exact ('a')"), "{out}");
+        assert!(out.contains("K_P"), "{out}");
+    }
+
+    /// Presence-gated discipline: a `tokens` grammar with UNDECLARED
+    /// exact chars and zero declarations still expands (payload
+    /// markers only) — the compat-preserving pin that keeps
+    /// not-yet-migrated formats (parso-xml, pure-CFG test grammars)
+    /// green; migration adds declarations and inherits the checks.
+    #[test]
+    fn undeclared_grammars_still_expand() {
+        let out = expand(quote! {
+            Legacy {
+                tokens lex;
+                start s;
+                rule s { 'x' = "one" }
+            }
+        });
+        assert!(!out.contains("compile_error"), "{out}");
+        assert!(
+            !out.contains("TERMINALS"),
+            "no declarations, no bridge tables: {out}"
+        );
+    }
+
+    #[test]
+    fn undeclared_exact_terminal_is_a_compile_error() {
+        let out = expand(quote! {
+            Gap {
+                tokens lex;
+                start s;
+                terminal 'a' = A;
+                rule s { 'a' 'b' = "two" }
+            }
+        });
+        assert!(
+            out.contains("the grammar uses 'b' but no") && out.contains("declare every exact terminal"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn declared_but_unused_terminal_is_a_compile_error() {
+        let out = expand(quote! {
+            Dead {
+                tokens lex;
+                start s;
+                terminal 'a' = A;
+                terminal 'b' = B;
+                rule s { 'a' = "one" }
+            }
+        });
+        assert!(
+            out.contains("dead vocabulary") && out.contains("'b'"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn duplicate_terminal_char_and_variant_error() {
+        let out = expand(quote! {
+            Dup1 {
+                tokens lex;
+                start s;
+                terminal 'a' = A;
+                terminal 'a' = B;
+                rule s { 'a' = "one" }
+            }
+        });
+        assert!(
+            out.contains("terminal 'a' is declared twice"),
+            "{out}"
+        );
+        let out = expand(quote! {
+            Dup2 {
+                tokens lex;
+                start s;
+                terminal 'a' = A;
+                terminal 'b' = A;
+                rule s { 'a' 'b' = "two" }
+            }
+        });
+        assert!(
+            out.contains("`A` backs two terminals"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn terminal_naming_a_rule_is_rejected() {
+        let out = expand(quote! {
+            NotTok {
+                tokens lex;
+                start s;
+                terminal 'a' = s;
+                rule s { 'a' = "one" }
+            }
+        });
+        assert!(
+            out.contains("`s` is a rule, not a lexer token"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn terminal_declarations_need_tokens_path() {
+        let out = expand(quote! {
+            NoPath {
+                start s;
+                terminal 'a' = A;
+                rule s { 'a' = "one" }
+            }
+        });
+        assert!(
+            out.contains("need a `tokens <module>;` path"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_variant_cannot_be_exact_and_payload() {
+        // A is used BARE (payload) and declared exact — one token
+        // cannot be both halves of the bridge.
+        let out = expand(quote! {
+            Both {
+                tokens lex;
+                start s;
+                terminal 'a' = A;
+                rule s { 'a' A = "two" }
+            }
+        });
+        assert!(
+            out.contains("cannot be both an exact terminal and a payload"),
+            "{out}"
         );
     }
 }

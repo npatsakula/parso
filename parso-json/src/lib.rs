@@ -208,6 +208,19 @@ grammar! {
         label 't' = "true";
         label 'f' = "false";
         label 'n' = "null";
+        // The scanner↔parser bridge (C1): every exact terminal
+        // linked to the token that produces it — the mapping is
+        // declared here once, proved closed at construction
+        // (parso_core::compat::Bridge), and never hand-mirrored.
+        terminal '{' = LBrace;
+        terminal '}' = RBrace;
+        terminal '[' = LBracket;
+        terminal ']' = RBracket;
+        terminal ',' = Comma;
+        terminal ':' = Colon;
+        terminal 't' = True;
+        terminal 'f' = False;
+        terminal 'n' = Null;
 
         rule value {
             '{' members '}' = "object",
