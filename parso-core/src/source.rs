@@ -15,7 +15,9 @@
 //! recorded, and the walk surfaces it exactly once (idempotently)
 //! with the same `LexError` data the batch paths report.
 
-use crate::lex::Spanned;
+use crate::lex::{LexError, Spanned};
+use crate::scanner::Scanner;
+use std::marker::PhantomData;
 
 /// The register token: kind + span, 12 bytes, `Copy` — the hot pull
 /// protocol. `kind == TK_END` means no token (end of input, or the
@@ -99,6 +101,101 @@ pub trait TokSource<'i, E> {
     /// sources ignore it — they reconstruct paths from spans).
     fn set_frame_key_dyn(&mut self, _key: &str) {}
     fn bump_frame(&mut self) {}
+}
+
+/// The compiled pull core over any baked scanner: ws skip, then one
+/// `Scanner::scan_one` per pull — maximal munch WITH grammar
+/// validation in the single walk, the engine's own `LexError` riding
+/// the sticky protocol. Nothing here knows a grammar; `Sc` supplies
+/// the tables (the `lexer!` emission implements the trait). The
+/// format's wrapper binds the error and owns its path state.
+pub struct ScanSource<'a, Sc: Scanner> {
+    input: &'a str,
+    pos: usize,
+    /// The recorded scanner failure: set when a pull hits a stuck
+    /// byte, surfaced once by the wrapper — the same `LexError` data
+    /// the batch paths report, kept idempotent.
+    sticky: Option<LexError>,
+    _sc: PhantomData<fn() -> Sc>,
+}
+
+impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
+    pub fn new(input: &'a str) -> Self {
+        ScanSource {
+            input,
+            pos: 0,
+            sticky: None,
+            _sc: PhantomData,
+        }
+    }
+
+    /// Scans the next token from the cursor — the register protocol:
+    /// one 12-byte [`Tok`], no `Result` on the hot path; a stuck byte
+    /// returns [`TK_END`] and records the error for
+    /// [`Self::take_sticky`].
+    #[inline]
+    pub fn next_tok(&mut self) -> Tok {
+        let b = self.input.as_bytes();
+        let mut p = self.pos;
+        while p < b.len() && Sc::is_ws(b[p]) {
+            p += 1;
+        }
+        self.pos = p;
+        if p >= b.len() {
+            return Tok { kind: TK_END, start: 0, len: 0 };
+        }
+        match Sc::scan_one(b, p) {
+            Ok((kind, len)) => {
+                self.pos = p + len;
+                Tok {
+                    kind,
+                    start: p as u32,
+                    len: len as u32,
+                }
+            }
+            Err(e) => {
+                self.sticky = Some(e);
+                Tok { kind: TK_END, start: 0, len: 0 }
+            }
+        }
+    }
+
+    /// The recorded scanner failure, when the last pull stuck
+    /// (idempotent — a clone).
+    pub fn take_sticky(&mut self) -> Option<LexError> {
+        self.sticky.clone()
+    }
+
+    /// Takes the recorded failure outright (the skip paths consume
+    /// it).
+    pub fn drain_sticky(&mut self) -> Option<LexError> {
+        self.sticky.take()
+    }
+
+    pub fn clear_sticky(&mut self) {
+        self.sticky = None;
+    }
+
+    /// The next pull's byte offset (errors).
+    pub fn offset(&self) -> usize {
+        self.pos
+    }
+
+    pub fn index(&self) -> usize {
+        self.pos
+    }
+
+    pub fn set_index(&mut self, i: usize) {
+        self.pos = i;
+    }
+
+    pub fn input(&self) -> &'a str {
+        self.input
+    }
+
+    pub fn text(&self, span: Spanned) -> &str {
+        &self.input[span.start..span.start + span.len]
+    }
 }
 
 #[cfg(test)]

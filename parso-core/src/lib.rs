@@ -20,6 +20,8 @@ mod bytes;
 pub mod simd;
 pub mod scanner;
 pub mod simd_bridge;
+#[cfg(feature = "simd")]
+pub mod mask_source;
 pub mod source;
 pub mod lr;
 pub mod lex;

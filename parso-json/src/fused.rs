@@ -11,9 +11,9 @@
 //! verdicts — because both derive from the same automata; that
 //! equality is the rung's differential.
 
-use crate::typed::{Tok, TokSource, TK_END};
+use crate::typed::{Tok, TokSource};
 use crate::{Error, Spanned};
-use parso_core::scanner::Scanner;
+use parso_core::source::ScanSource;
 
 /// The grammar's baked scanner (lexer! emitted the tables at
 /// expansion — static data, no runtime construction).
@@ -145,79 +145,45 @@ impl PathFrames {
     }
 }
 
-/// The fused pull cursor over a resident input.
+/// The fused pull cursor over a resident input: the compiled pull
+/// core ([`ScanSource`] — ws skip, one `scan_one` per token, the
+/// sticky `LexError` mapped at the boundary) plus json's maintained
+/// path and the walk's json-flavored helpers.
 pub struct FusedCursor<'i> {
-    input: &'i str,
-    pos: usize,
-    /// The recorded scanner failure (sticky-error protocol): set when
-    /// a pull hits a stuck byte, surfaced once by the walk's error
-    /// path — the same `LexError` data the batch paths report, kept
-    /// idempotent.
-    sticky: Option<Error>,
+    core: ScanSource<'i, Sc>,
     path: PathFrames,
 }
 
 impl<'i> FusedCursor<'i> {
     pub fn new(input: &'i str) -> Result<Self, Error> {
         Ok(FusedCursor {
-            input,
-            pos: 0,
-            sticky: None,
+            core: ScanSource::new(input),
             path: PathFrames::new(),
         })
     }
 
-    fn bytes(&self) -> &[u8] {
-        self.input.as_bytes()
-    }
-
-    fn skip_ws(&mut self) {
-        let b = self.input.as_bytes();
-        let mut p = self.pos;
-        while p < b.len() && Sc::is_ws(b[p]) {
-            p += 1;
-        }
-        self.pos = p;
-    }
-
-    /// Scans the next token from the cursor: first-kind dispatch,
-    /// then the compiled one-token form to longest accepting.
-    /// Advances the cursor past it — the register protocol: one
-    /// 12-byte `Tok`, no `Result` on the hot path; a stuck byte
+    /// Scans the next token from the cursor — the register protocol:
+    /// one 12-byte `Tok`, no `Result` on the hot path; a stuck byte
     /// returns [`TK_END`] and records the error for
     /// [`FusedSource::take_sticky`].
     #[inline]
     pub fn next_tok(&mut self) -> Tok {
-        self.skip_ws();
-        let b = self.bytes();
-        if self.pos >= b.len() {
-            return Tok { kind: TK_END, start: 0, len: 0 };
-        }
-        let start = self.pos;
-        match Sc::scan_one(b, start) {
-            Ok((kind, len)) => {
-                self.pos = start + len;
-                Tok {
-                    kind,
-                    start: start as u32,
-                    len: len as u32,
-                }
-            }
-            Err(e) => {
-                self.sticky = Some(crate::Error::from_lex(e));
-                Tok { kind: TK_END, start: 0, len: 0 }
-            }
-        }
+        self.core.next_tok()
     }
 
     /// The recorded scanner failure, when the last pull stuck.
     pub fn take_sticky(&mut self) -> Option<Error> {
-        self.sticky.clone()
+        self.core.take_sticky().map(Error::from_lex)
+    }
+
+    pub fn clear_sticky(&mut self) {
+        self.core.clear_sticky();
     }
 
     /// Container bookkeeping (a frame per container, not per token).
     pub fn enter(&mut self, key: &'static str) -> Result<(), Error> {
-        self.path.push(key, self.pos)
+        let at = self.core.offset();
+        self.path.push(key, at)
     }
 
     pub fn exit(&mut self) {
@@ -237,7 +203,7 @@ impl<'i> FusedCursor<'i> {
 
     /// The next token's byte offset (errors).
     pub fn offset(&self) -> usize {
-        self.pos
+        self.core.offset()
     }
 
     /// An error at the cursor with the maintained path.
@@ -251,6 +217,24 @@ impl<'i> FusedCursor<'i> {
         }
     }
 
+    /// The resident input (the adapter's `text`/`input`).
+    pub fn input(&self) -> &'i str {
+        self.core.input()
+    }
+
+    /// The byte under the cursor (the adapter's index protocol).
+    pub fn index(&self) -> usize {
+        self.core.index()
+    }
+
+    pub fn set_index(&mut self, i: usize) {
+        self.core.set_index(i);
+    }
+
+    pub fn text(&self, span: Spanned) -> &str {
+        self.core.text(span)
+    }
+
     /// Skips one value — depth counting over pulls; every skipped
     /// byte touched exactly once (the scanner would have walked them
     /// in its pass; no re-walk).
@@ -259,11 +243,11 @@ impl<'i> FusedCursor<'i> {
         loop {
             let t = self.next_tok();
             if t.is_end() {
-                if let Some(e) = self.sticky.take() {
-                    return Err(e);
+                if let Some(e) = self.core.drain_sticky() {
+                    return Err(Error::from_lex(e));
                 }
                 return Err(Error::syntax(
-                    self.pos,
+                    self.core.offset(),
                     "expected a value, found end of input",
                 ));
             }
@@ -322,7 +306,7 @@ impl<'a> TokSource<'a, Error> for FusedSource<'a> {
         self.cursor.take_sticky()
     }
     fn clear_sticky(&mut self) {
-        self.cursor.sticky = None;
+        self.cursor.clear_sticky();
     }
     fn frame_mark(&self) -> usize {
         self.cursor.path.mark()
@@ -334,8 +318,7 @@ impl<'a> TokSource<'a, Error> for FusedSource<'a> {
         self.cursor.offset()
     }
     fn text(&self, span: Spanned) -> &str {
-        let i = self.cursor.input;
-        &i[span.start..span.start + span.len]
+        self.cursor.text(span)
     }
     // The raw arrays do not exist — the lowered index-mode derive
     // cannot ride this source (by design; pull-mode is the tier). The
@@ -347,18 +330,18 @@ impl<'a> TokSource<'a, Error> for FusedSource<'a> {
         &[]
     }
     fn input(&self) -> &'a str {
-        self.cursor.input
+        self.cursor.input()
     }
     fn index(&self) -> usize {
-        self.cursor.pos
+        self.cursor.index()
     }
     fn set_index(&mut self, i: usize) {
-        self.cursor.pos = i;
+        self.cursor.set_index(i);
     }
     fn push_frame(&mut self, key: &'static str) {
         // The hook cannot fail (the walk checked depth at f_enter);
         // the depth still tracks.
-        let _ = self.cursor.path.push(key, self.cursor.pos);
+        let _ = self.cursor.path.push(key, self.cursor.core.offset());
     }
     fn pop_frame(&mut self) {
         self.cursor.path.pop();

@@ -805,3 +805,25 @@ with full tree building. Not comparable to the typed tiers (it builds
 telling the truth. The parse-side walk tiers are untouched by the
 bridge — `map_tokens` maps, it does not scan — and their entries
 above are unchanged.
+
+## The source protocol to core (2026-11-02)
+
+`cargo bench -p parso-json --features simd --bench json -- 'mask|fused'`,
+criterion `--save-baseline`/`--baseline` pair around the rung (the code
+moved crates; the bars were "within noise"), idle machine:
+
+| group | change | verdict |
+|---|---|---|
+| `json/typed/fused-tokens` | −0.2% (p = 0.85) | no change |
+| `json/typed/fused-native` | **−6.1%** (p = 0.00) | improved |
+| `json/typed/mask-native` | −0.6% (p = 0.35) | no change |
+| `json/stages/mask-tokens` | **−19.1%** (p = 0.00) | improved |
+
+The mask tier's win is a dead per-token read: the json binding cached
+`BridgeFacts` behind a `OnceLock` and consulted it **on every pull**
+(`facts().and_then(|f| f.pure_structural(c))`); the generic core stores
+the `&'static BridgeFacts` it was constructed with, so tier 1 is one
+inline table load. The fused-native win rides the same boundary cleanup
+(the cursor's scanning core is the generic `ScanSource` now; sticky
+`LexError`s map at the take instead of the store). No group regressed —
+the generalization's tax was zero where it did not pay.
