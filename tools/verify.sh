@@ -85,4 +85,5 @@ export CARGO_TARGET_DIR="$TD"
 cargo test --release -p parso-macros --lib nix_expands -- --ignored 2>&1 | grep "^test result" | awk '{print "nix digest: "$4" passed "$6" failed"}'
 lap agree+digest
 python3 tools/plan-lab/pins.py spans
+python3 tools/plan-lab/pins.py builds
 lap pins
