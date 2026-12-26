@@ -782,10 +782,10 @@ fn a_strict_reader_names_what_it_wasnt_asked_for() {
         ("<shelf id='1'><title>t</title><x/></shelf>", "byte 30: unknown element `x` (path: shelf)", "an unasked child"),
         ("<shelf id='1'><x><title>not ours</title></x><title>t</title></shelf>", "byte 14: unknown element `x` (path: shelf)", "an unasked child with children"),
         ("<shelf id='1'><title>t</title><Book n='1'>a</Book></shelf>", "byte 30: unknown element `Book` (path: shelf)", "a name in another case"),
-        ("<shelf id='1' label='l'><title>t</title></shelf>", "byte 0: unknown attribute `label` (path: shelf)", "an unasked attribute"),
-        ("<shelf id='1' lang='la'><title>t</title></shelf>", "byte 0: unknown attribute `lang` (path: shelf)", "the field's name where its tag is another"),
-        ("<shelf id='1' xmlnsx='u'><title>t</title></shelf>", "byte 0: unknown attribute `xmlnsx` (path: shelf)", "a name that only starts like a declaration"),
-        ("<shelf id='1'><title>t</title><inner id='2' q='1'><title>u</title></inner></shelf>", "byte 30: unknown attribute `q` (path: shelf.inner)", "an unasked attribute inside"),
+        ("<shelf id='1' label='l'><title>t</title></shelf>", "byte 14: unknown attribute `label` (path: shelf)", "an unasked attribute"),
+        ("<shelf id='1' lang='la'><title>t</title></shelf>", "byte 14: unknown attribute `lang` (path: shelf)", "the field's name where its tag is another"),
+        ("<shelf id='1' xmlnsx='u'><title>t</title></shelf>", "byte 14: unknown attribute `xmlnsx` (path: shelf)", "a name that only starts like a declaration"),
+        ("<shelf id='1'><title>t</title><inner id='2' q='1'><title>u</title></inner></shelf>", "byte 44: unknown attribute `q` (path: shelf.inner)", "an unasked attribute inside"),
         ("<shelf id='1'><title>t</title><inner id='2'><title>u</title><y/></inner></shelf>", "byte 60: unknown element `y` (path: shelf.inner)", "an unasked child inside"),
     ];
     for (doc, needle, why) in cases {

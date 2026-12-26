@@ -93,6 +93,15 @@ impl<'e> ElementHead<'e> {
         T::parse_attr(&a.value)
     }
 
+    /// Where `attr`, one of this tag's, starts in bytes of the document.
+    /// Its name is a piece of the text the tag's name is, the tag being
+    /// whole in what a walk holds of the input, so this is found and
+    /// not kept: an attribute is as wide as it was.
+    pub fn offset_of(&self, attr: &Attr<'_>) -> usize {
+        // The name stands right after the `<` at `at`.
+        self.at + 1 + (attr.name.as_ptr() as usize).wrapping_sub(self.name.as_ptr() as usize)
+    }
+
     /// An error about this element, for a `head` that refuses it. It is
     /// given the element's offset and path where it surfaces.
     pub fn error(&self, what: impl std::fmt::Display) -> Error {
@@ -106,7 +115,9 @@ impl<'e> ElementHead<'e> {
     pub fn only(&self, names: &[&str]) -> Result<(), Error> {
         for a in self.attrs {
             if !names.contains(&&*a.name) && a.name != "xmlns" && !a.name.starts_with("xmlns:") {
-                return Err(Error::new(crate::ErrorKind::Unknown { what: "attribute", name: a.name.to_string(), nearest: None }));
+                let kind = crate::ErrorKind::Unknown { what: "attribute", name: a.name.to_string(), nearest: None };
+                let at = self.offset_of(a);
+                return Err(Error::new(kind).with_span(at..at + a.name.len()));
             }
         }
         Ok(())
@@ -281,6 +292,8 @@ fn within(path: &[PathSeg<'_>], mut e: Error) -> Error {
 /// `(path: library.book[0])`).
 fn anchor(path: &[PathSeg<'_>], at: usize, e: Error) -> Error {
     match e.offset() {
+        // Placed in the tag, an attribute: in the element's path all the same.
+        Some(_) if e.path().is_empty() => within(path, e),
         Some(_) => e,
         None => within(path, e.with_span(at..at)),
     }

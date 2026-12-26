@@ -112,7 +112,7 @@ not have it.)
    `#[parso(deny_unknown)]` on a struct, spelled as `ReadJson`'s is, makes a
    child or an attribute no field reads an error that names it,
    `unknown element <x>` at the child's `<` and ``unknown attribute
-   `x` `` at the element's; `xmlns` and `xmlns:…` are let be, being
+   `x` `` under the attribute's name; `xmlns` and `xmlns:…` are let be, being
    declarations about the names in an element and not attributes of
    it, and `xml:lang` is not, being one. It is the struct's own: a
    child's type passes over what it always did unless it says so

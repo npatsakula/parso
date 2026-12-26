@@ -299,8 +299,8 @@ quoted; one with an escape in it was made and stands at its value),
 MessagePack's, CBOR's and BSON's first byte. Its path is the one to the
 map the key is in, `in \`server\`` for `{"server":{"prot":1}}` and
 nothing at the top, the key's own name being the message's. XML's
-unknown attribute is still at its element's `<`: an attribute event has
-no offset of its own.
+unknown attribute is drawn under its name, an attribute event saying
+where it starts (`Attr::at`), its path the element's.
 
 ### `flatten` without a buffer
 
