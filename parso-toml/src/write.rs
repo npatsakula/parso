@@ -7,6 +7,7 @@
 //! holds.
 
 use crate::{Datetime, Error, Toml};
+use parso_core::escape::{EscapeMap, EscapeSpec};
 use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -204,22 +205,36 @@ fn key(out: &mut String, name: &str) {
     }
 }
 
+/// What a basic string holds escaped: the controls, DEL among them,
+/// and its quote and escape mark.
+const ESCAPED: EscapeSpec<3> = EscapeSpec { ceiling: 0x20, needles: [b'"', b'\\', 0x7F] };
+
+/// How a byte of [`ESCAPED`] is written: by its letter where it has one,
+/// else as `\uXXXX`.
+struct Escapes;
+
+impl EscapeMap for Escapes {
+    fn simple(&self, b: u8) -> Option<char> {
+        Some(match b {
+            b'"' | b'\\' => b as char,
+            b'\n' => 'n',
+            b'\r' => 'r',
+            b'\t' => 't',
+            0x08 => 'b',
+            0x0C => 'f',
+            _ => return None,
+        })
+    }
+
+    fn control(&self, b: u8, out: &mut String) {
+        write!(out, "\\u{:04X}", b).expect("a String takes it")
+    }
+}
+
 /// A basic string: what can't stand in one as it is, escaped.
 fn string(out: &mut String, text: &str) {
     out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c.is_ascii_control() => write!(out, "\\u{:04X}", c as u32).expect("a String takes it"),
-            c => out.push(c),
-        }
-    }
+    ESCAPED.escape_into(text, out, &Escapes);
     out.push('"');
 }
 
