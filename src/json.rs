@@ -280,7 +280,7 @@ fn lr_error(
                 format!("{acc}, {p}")
             }
         });
-    Error::custom(format!("syntax error at byte {offset}: expected {list}, {found}"))
+    Error::syntax(offset, format!("expected {list}, {found}"))
 }
 
 /// A reusable JSON parser: all construction — the six lexer checks, the
@@ -341,9 +341,7 @@ impl Json {
         let spans: Vec<Spanned> = self
             .byte_lexer
             .lex_str(input)
-            .map_err(|e| {
-                Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
-            })?;
+            .map_err(Error::from_lex)?;
         let tokens: Vec<Tok<char, JsonTok<'_>>> = map_tokens(input, &spans);
         let mut asts = match &self.lr {
             Some(lr) => match lr.parse(&convert, &tokens) {
@@ -362,9 +360,7 @@ impl Json {
     /// streaming: no AST is materialized (see the deserialization
     /// section), and structural errors carry byte offsets.
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
-        let index = structural_index(input).map_err(|e| {
-            Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
-        })?;
+        let index = structural_index(input).map_err(Error::from_lex)?;
         let mut stream = Stream {
             input,
             index,
@@ -375,10 +371,7 @@ impl Json {
         };
         let value = T::deserialize(&mut stream)?;
         if stream.pos != stream.index.len() {
-            return Err(Error::custom(format!(
-                "syntax error at byte {}: trailing characters",
-                stream.offset()
-            )));
+            return Err(Error::syntax(stream.offset(), "trailing characters"));
         }
         Ok(value)
     }
@@ -448,18 +441,63 @@ impl<T: serde::de::DeserializeOwned> JsonParser<T> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
-    msg: String,
+    kind: ErrorKind,
+}
+
+/// One of two shapes: free-form text (serde contract messages,
+/// escapes, duplicate and missing fields) or an engine-backed syntax
+/// error carrying its byte offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ErrorKind {
+    Message(String),
+    Syntax { offset: usize, what: String },
 }
 
 impl Error {
     fn custom(msg: impl Into<String>) -> Error {
-        Error { msg: msg.into() }
+        Error {
+            kind: ErrorKind::Message(msg.into()),
+        }
+    }
+
+    /// A syntax error at `offset`, rendered in the house format.
+    fn syntax(offset: usize, what: impl std::fmt::Display) -> Error {
+        Error {
+            kind: ErrorKind::Syntax {
+                offset,
+                what: what.to_string(),
+            },
+        }
+    }
+
+    /// A lexing failure, carrying the engine's expected set and found
+    /// byte.
+    fn from_lex(e: LexError) -> Error {
+        Error {
+            kind: ErrorKind::Syntax {
+                offset: e.offset,
+                what: e.detail(),
+            },
+        }
+    }
+
+    /// The byte offset this error points at, when it has one.
+    pub fn offset(&self) -> Option<usize> {
+        match &self.kind {
+            ErrorKind::Message(_) => None,
+            ErrorKind::Syntax { offset, .. } => Some(*offset),
+        }
     }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.msg)
+        match &self.kind {
+            ErrorKind::Message(msg) => f.write_str(msg),
+            ErrorKind::Syntax { offset, what } => {
+                write!(f, "syntax error at byte {offset}: {what}")
+            }
+        }
     }
 }
 
@@ -507,12 +545,7 @@ pub struct Entry {
 /// (the derive default), duplicates last-wins, missing fields error.
 pub fn read_entries(input: &str) -> Result<Vec<Entry>> {
     let b = input.as_bytes();
-    let index = structural_index(input).map_err(|e| {
-        Error::custom(format!(
-            "syntax error at byte {}: invalid token",
-            e.offset
-        ))
-    })?;
+    let index = structural_index(input).map_err(Error::from_lex)?;
     // Past the last token: a kind that matches nothing, so every
     // expect-path errors with the end-of-input offset.
     const K_EOF: usize = 200;
@@ -523,7 +556,7 @@ pub fn read_entries(input: &str) -> Result<Vec<Entry>> {
             .get(p)
             .map(|&(s, _)| s as usize)
             .unwrap_or(b.len());
-        Error::custom(format!("syntax error at byte {offset}: {what}"))
+        Error::syntax(offset, what)
     };
     let mut p = 0usize;
     // '['
@@ -981,10 +1014,7 @@ impl<'de> Stream<'de> {
     }
 
     fn err<T>(&self, what: &str) -> Result<T> {
-        Err(Error::custom(format!(
-            "syntax error at byte {}: {what}",
-            self.offset()
-        )))
+        Err(Error::syntax(self.offset(), what))
     }
 
     /// The text of a span (for strings: with quotes).
@@ -2544,5 +2574,36 @@ mod serializer_tests {
                 reference::to_string_reference(&shape).unwrap()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+
+    #[test]
+    fn error_kinds_render_in_the_house_format() {
+        assert_eq!(
+            Error::syntax(7, "expected ','").to_string(),
+            "syntax error at byte 7: expected ','"
+        );
+        assert_eq!(Error::custom("duplicate field `id`").to_string(), "duplicate field `id`");
+        assert_eq!(Error::syntax(7, "expected ','").offset(), Some(7));
+        assert_eq!(Error::custom("boom").offset(), None);
+    }
+
+    #[test]
+    fn lex_failures_carry_the_engine_expected_set() {
+        // The facade no longer flattens a lex error into "invalid
+        // token": the engine's set and found byte flow through.
+        let json = crate::json::Json::new().unwrap();
+        let err = json.parse::<serde_json::Value>("\"a\\q\"").unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("byte 0") && text.contains("found `q`"),
+            "got: {text}"
+        );
+        assert!(text.contains("expected"), "got: {text}");
+        assert_eq!(err.offset(), Some(0));
     }
 }

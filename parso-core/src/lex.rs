@@ -198,29 +198,38 @@ impl LexError {
 
 impl fmt::Display for LexError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "syntax error at byte {}: ", self.offset)?;
+        write!(f, "syntax error at byte {}: {}", self.offset, self.detail())
+    }
+}
+
+impl LexError {
+    /// The part of the [`Display`](fmt::Display::fmt) text after the
+    /// `syntax error at byte N: ` prefix — what was expected and what
+    /// was found. Consumers wrapping the error in their own prefix use
+    /// this instead of string surgery.
+    pub fn detail(&self) -> String {
         match &self.expected {
-            Expected::Unknown => f.write_str("invalid token"),
+            Expected::Unknown => "invalid token".to_string(),
             Expected::Bytes(set) => {
-                if set.is_full() {
-                    f.write_str("expected any byte")?;
+                let mut out = if set.is_full() {
+                    "expected any byte".to_string()
                 } else {
-                    write!(f, "expected ")?;
-                    write_byte_ranges(f, set, 6)?;
-                }
+                    format!("expected {}", byte_ranges_text(set, 6))
+                };
                 match self.found {
-                    Some(b) => write!(f, ", found `{}`", escape_byte(b)),
-                    None => f.write_str(", found end of input"),
+                    Some(b) => out.push_str(&format!(", found `{}`", escape_byte(b))),
+                    None => out.push_str(", found end of input"),
                 }
+                out
             }
         }
     }
 }
 
-/// Renders a byte set as at most `cap` entries (`'a'`, `'0'..='9'`)
-/// joined with commas and a final "or"; a longer set shows `cap`
-/// entries then `...`.
-fn write_byte_ranges(f: &mut fmt::Formatter<'_>, set: &ByteSet, cap: usize) -> fmt::Result {
+/// A byte set as at most `cap` entries (`'a'`, `'0'..='9'`) joined
+/// with commas and a final "or"; a longer set shows `cap` entries then
+/// `...`.
+fn byte_ranges_text(set: &ByteSet, cap: usize) -> String {
     let ranges = set.ranges();
     let capped = ranges.len() > cap;
     let entries: Vec<String> = ranges
@@ -234,20 +243,21 @@ fn write_byte_ranges(f: &mut fmt::Formatter<'_>, set: &ByteSet, cap: usize) -> f
             }
         })
         .collect();
+    let mut out = String::new();
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
             if !capped && i + 1 == entries.len() {
-                f.write_str(" or ")?;
+                out.push_str(" or ");
             } else {
-                f.write_str(", ")?;
+                out.push_str(", ");
             }
         }
-        f.write_str(entry)?;
+        out.push_str(entry);
     }
     if capped {
-        f.write_str(", ...")?;
+        out.push_str(", ...");
     }
-    Ok(())
+    out
 }
 
 /// A byte as source text: printable ASCII as-is, the rest `\xNN`.
