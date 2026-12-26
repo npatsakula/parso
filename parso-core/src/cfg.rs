@@ -1580,26 +1580,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parse_print_round_trips() {
-        // Whatever parses, prints; and re-parsing the print output yields
-        // the same single AST.
-        let g = expr_grammar();
-        let conv = |_: &&'static str| "id";
-        let inputs: Vec<Vec<T>> = vec![
-            parse_toks(&[pe("a")]),
-            parse_toks(&[pe("a"), ex("+"), pe("a"), ex("*"), pe("a")]),
-            parse_toks(&[ex("("), pe("a"), ex(")")]),
-            parse_toks(&[pe("a"), ex("*"), ex("("), pe("a"), ex("+"), pe("a"), ex(")")]),
-        ];
-        for tokens in inputs {
-            for ast in g.parse(&"expr", conv, &tokens) {
-                let printed = g.print(&"expr", conv, &ast).expect("parsed AST must print");
-                assert_eq!(g.parse(&"expr", conv, &printed), vec![ast]);
-            }
-        }
-    }
-
     // -----------------------------------------------------------------
     // Ambiguity checking (CheckCFGAmbiguity port)
 
@@ -1835,13 +1815,9 @@ mod tests {
     }
 
     #[test]
+    /// The doc grammar's is a property in tests/cfg.rs.
     fn compiled_parser_matches_forest_exhaustively() {
         let cases: Vec<(G, &'static str, Vec<T>)> = vec![
-            (
-                expr_grammar(),
-                "expr",
-                vec![pe("a"), ex("+"), ex("*"), ex("("), ex(")")],
-            ),
             (
                 o_test_grammar(),
                 "A0",
@@ -1895,18 +1871,6 @@ mod tests {
             compiled.parse(conv, &tokens),
             g.parse(&"e", conv, &tokens)
         );
-    }
-
-    #[test]
-    fn compiled_parser_round_trips_through_print() {
-        let g = expr_grammar();
-        let compiled = g.compile(&"expr").unwrap();
-        let conv = |_: &&'static str| "id";
-        let tokens = parse_toks(&[pe("a"), ex("+"), ex("("), pe("a"), ex("*"), pe("a"), ex(")")]);
-        let asts = compiled.parse(conv, &tokens);
-        assert_eq!(asts.len(), 1);
-        let printed = compiled.print(conv, &asts[0]).unwrap();
-        assert_eq!(compiled.parse(conv, &printed), asts);
     }
 
     #[test]
