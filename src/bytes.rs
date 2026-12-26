@@ -12,6 +12,15 @@
 //! Class lookup is a direct table index — no search — and single-symbol
 //! ASCII whitespace becomes an 8-bytes-at-a-time SWAR skip.
 //!
+//! The per-token automata are additionally merged into **one** product
+//! automaton: a state is a tuple of per-token states, so scanning is a
+//! single table lookup per byte instead of one per token regex. Check 2
+//! (pairwise disjoint token languages) guarantees at most one component
+//! accepts at any length, so every state carries a single kind tag and
+//! longest-match needs no arbitration. Adversarial token sets can blow
+//! the product up exponentially; past a state cap the lexer falls back
+//! to the per-token scan.
+//!
 //! Spans and error offsets are in **bytes** (that is what tokenizer
 //! consumers usually want); equivalence with the char-level engine is
 //! enforced by differential tests.
@@ -253,6 +262,114 @@ fn compile_byte_dfa(char_dfa: &Dfa<char>, leaves: &BTreeSet<char>) -> ByteDfa {
     }
 }
 
+/// Cap on the merged product automaton; past this the lexer falls back
+/// to the per-token scan (adversarial token sets are exponential).
+const MERGED_STATE_LIMIT: usize = 4096;
+
+/// The merged token automaton: states are reachable tuples of per-token
+/// byte-DFA states, so scanning is one table lookup per byte. Each
+/// state's accepting tag is the (unique) accepting component — unique
+/// because the token languages are pairwise disjoint (lexer check 2).
+struct MergedByteDfa {
+    transitions: Vec<u32>,
+    accepting: Vec<Option<usize>>,
+    start: u32,
+}
+
+impl MergedByteDfa {
+    fn scan_at(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut state = self.start;
+        let mut best: Option<(usize, usize)> = None; // (kind, byte len)
+        let mut i = from;
+        while i < bytes.len() {
+            state = self.transitions[state as usize * 256 + bytes[i] as usize];
+            if state == 0 {
+                break;
+            }
+            i += 1;
+            if let Some(kind) = self.accepting[state as usize] {
+                best = Some((kind, i - from));
+            }
+        }
+        best
+    }
+}
+
+/// Product-BFS over the per-token byte automata. Returns `None` past
+/// the state cap (caller falls back to the per-token scan) or for an
+/// empty token set.
+fn compile_merged(tokens: &[ByteDfa]) -> Option<MergedByteDfa> {
+    let n = tokens.len();
+    if n == 0 {
+        return None;
+    }
+    let mut index: HashMap<Vec<u32>, u32> = HashMap::new();
+    let intern = |tuple: &[u32],
+                  states: &mut Vec<Vec<u32>>,
+                  index: &mut HashMap<Vec<u32>, u32>|
+     -> Option<u32> {
+        if let Some(&i) = index.get(tuple) {
+            return Some(i);
+        }
+        if states.len() >= MERGED_STATE_LIMIT {
+            return None;
+        }
+        let i = states.len() as u32;
+        states.push(tuple.to_vec());
+        index.insert(tuple.to_vec(), i);
+        Some(i)
+    };
+
+    // State 0: every component dead — the sink.
+    let dead = vec![0u32; n];
+    let mut states: Vec<Vec<u32>> = vec![dead];
+    index.insert(vec![0u32; n], 0);
+    let start_tuple: Vec<u32> = tokens.iter().map(|d| d.start).collect();
+    let start = intern(&start_tuple, &mut states, &mut index)?;
+
+    let mut transitions: Vec<u32> = Vec::new();
+    let mut accepting: Vec<Option<usize>> = Vec::new();
+    let mut next: Vec<u32> = Vec::with_capacity(n);
+    let mut cursor = 0usize;
+    while cursor < states.len() {
+        let tuple = states[cursor].clone();
+        // Accepting tag: disjointness ⇒ at most one accepting component.
+        let mut tag = None;
+        for (kind, dfa) in tokens.iter().enumerate() {
+            let s = tuple[kind];
+            if s != 0 && dfa.is_accepting(s) {
+                debug_assert!(tag.is_none(), "token languages overlap");
+                tag = Some(kind);
+            }
+        }
+        accepting.push(tag);
+        for byte in 0..=u8::MAX {
+            next.clear();
+            let mut all_dead = true;
+            for (kind, dfa) in tokens.iter().enumerate() {
+                let s = dfa.trans(tuple[kind], byte);
+                if s != 0 {
+                    all_dead = false;
+                }
+                next.push(s);
+            }
+            let id = if all_dead {
+                0
+            } else {
+                intern(next.as_slice(), &mut states, &mut index)?
+            };
+            transitions.push(id);
+        }
+        cursor += 1;
+    }
+
+    Some(MergedByteDfa {
+        transitions,
+        accepting,
+        start,
+    })
+}
+
 /// If the whitespace is structurally a union of single ASCII symbols,
 /// whitespace skipping is a run skip over that byte set.
 fn single_char_ws(ws: &Re<char>) -> Option<Vec<u8>> {
@@ -308,6 +425,9 @@ pub struct ByteLexer {
     /// General path: whitespace as a byte DFA.
     ws: ByteDfa,
     tokens: Vec<ByteDfa>,
+    /// The merged product automaton over `tokens`, when it fits the
+    /// state cap (one lookup per byte); otherwise the per-token scan.
+    merged: Option<MergedByteDfa>,
 }
 
 pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
@@ -326,10 +446,12 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
     {
         return None;
     }
+    let merged = compile_merged(&tokens);
     Some(ByteLexer {
         ws_bytes,
         ws,
         tokens,
+        merged,
     })
 }
 
@@ -360,8 +482,13 @@ impl ByteLexer {
             if pos == bytes.len() {
                 return Ok(out);
             }
-            // 2. Maximal munch across all token automata in one pass.
-            match self.scan_tokens_at(bytes, pos, &mut states) {
+            // 2. Maximal munch: the merged automaton when available,
+            //    the per-token scan otherwise.
+            let matched = match &self.merged {
+                Some(merged) => merged.scan_at(bytes, pos),
+                None => self.scan_tokens_at(bytes, pos, &mut states),
+            };
+            match matched {
                 Some((kind, len)) => {
                     out.push(Spanned { kind, start: pos, len });
                     pos += len;
@@ -408,5 +535,87 @@ impl ByteLexer {
             i += 1;
         }
         best
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lex::Lexer;
+    use crate::re::Re;
+
+    fn s(x: &str) -> Re<char> {
+        Re::string(x.chars())
+    }
+
+    /// Keywords sharing prefixes with an identifier class, plus `<<`/`<`
+    /// maximal munch: the product automaton actually branches here.
+    fn prefix_sharing_lexer() -> Lexer<char> {
+        let ab = Re::set(['a', 'b']);
+        let mut ident = ab.plus();
+        for kw in ["ab", "aab", "aa"] {
+            ident = ident.inter(s(kw).complement());
+        }
+        Lexer::new(
+            ' ',
+            Re::sym(' '),
+            vec![s("ab"), s("aab"), s("aa"), ident, s("<<"), s("<"), Re::sym('=')],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn merged_scan_matches_per_token_scan() {
+        let lexer = prefix_sharing_lexer();
+        let byte = lexer.compile_bytes().unwrap();
+        assert!(
+            byte.merged.is_some(),
+            "the prefix-sharing set should fit the state cap"
+        );
+        let merged = byte.merged.as_ref().unwrap();
+
+        // Exhaustive over the interesting alphabet, every position:
+        // merged and per-token scans must agree, and both must agree
+        // with the char-level engine.
+        let alphabet = [b'a', b'b', b'<', b'=', b' '];
+        let mut inputs: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for seq in &inputs {
+                for &c in &alphabet {
+                    let mut x = seq.clone();
+                    x.push(c);
+                    next.push(x);
+                }
+            }
+            inputs.extend(next);
+        }
+        let mut states = Vec::new();
+        for bytes in &inputs {
+            for from in 0..=bytes.len() {
+                assert_eq!(
+                    merged.scan_at(bytes, from),
+                    byte.scan_tokens_at(bytes, from, &mut states),
+                    "merged/per-token divergence on {:?} at {from}",
+                    String::from_utf8_lossy(bytes)
+                );
+            }
+            let text = std::str::from_utf8(bytes).unwrap();
+            let project = |r: Result<Vec<crate::lex::Spanned>, _>| {
+                r.map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>())
+            };
+            assert_eq!(
+                project(lexer.lex_spans(text.chars())),
+                project(byte.lex_str(text)),
+                "byte/char divergence on {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merged_declines_empty_token_set() {
+        let lexer = Lexer::new(' ', Re::sym(' '), vec![]).unwrap();
+        let byte = lexer.compile_bytes().unwrap();
+        assert!(byte.merged.is_none());
     }
 }
