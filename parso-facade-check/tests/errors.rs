@@ -105,7 +105,14 @@ fn an_error_says_its_line_and_column_and_shows_them() {
     assert!(shown.ends_with('^'), "{shown}");
 }
 
-// A grammar of calc, as examples/calc.rs has it.
+// docs/errors.md, as it says: a grammar of calc, as examples/calc.rs has it.
+
+#[derive(Debug, parso::json::ReadJson)]
+#[allow(dead_code)]
+pub struct DocServer { pub host: String, pub port: u16 }
+#[derive(Debug, parso::json::ReadJson)]
+#[allow(dead_code)]
+pub struct DocConfig { pub servers: Vec<DocServer> }
 
 parso::parser! {
     calc {
@@ -142,4 +149,52 @@ fn a_grammar_says_the_rules_it_was_parsing() {
     );
     let ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e}") };
     assert_eq!(contexts.iter().map(|c| (&*c.rule, c.at)).collect::<Vec<_>>(), [("expr", Some(5)), ("atom", Some(4)), ("term", Some(0))]);
+}
+
+/// docs/errors.md's examples, as it says them.
+#[test]
+fn the_docs_say_what_the_errors_say() {
+    use parso::diagnostic::{render, Config};
+    let text = r#"{"servers": [{"host": "a", "port": 80}, {"host": "b", "port": 70000}]}"#;
+    let e = parso::json::read::<DocConfig>(text).unwrap_err();
+    assert!(matches!(e.kind(), ErrorKind::Range { value, target } if value == "70000" && target == "u16"));
+    assert_eq!(e.path_text(), "servers[1].port");
+    assert_eq!(e.to_string(), "at `servers[1].port`: 70000 does not fit u16 (byte 62)");
+    let at = e.line_col(text.as_bytes()).unwrap();
+    assert_eq!((at.line, at.column, at.utf8, at.utf16), (1, 63, 62, 62));
+
+    let src = "[server]\nport = 80\n\n[server]\nport = 81\n";
+    let e = parso::toml::Document::parse(src).map(|_| ()).unwrap_err();
+    assert_eq!(
+        render(&e, src, "in.toml", &Config::default()),
+        "\
+Error[parso::duplicate]: table `server` given twice
+   ╭─[in.toml:4:2]
+   │
+ 1 │ [server]
+   │ ┬
+   │ ╰── first given here
+   ┆
+ 4 │ [server]
+   │  ┬
+   │  ╰── given again here
+───╯
+"
+    );
+
+    let e = parso::Error::unknown_among(1, "field", "hots", &["host", "port"]);
+    assert_eq!(
+        render(&e, "{hots = 1}", "in.toml", &Config::default()),
+        "\
+Error[parso::unknown]: unknown field `hots`, perhaps `host`
+   ╭─[in.toml:1:2]
+   │
+ 1 │ {hots = 1}
+   │  ┬
+   │  ╰── unknown field
+   │
+   │ Help: did you mean `host`?
+───╯
+"
+    );
 }

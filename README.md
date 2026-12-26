@@ -80,6 +80,10 @@ assert_eq!(e.to_string(), "at `servers[1].port`: 70000 does not fit u16 (byte 36
 println!("{}", e.render(text.as_bytes())); // the line, and a caret under 70000
 ```
 
+An error is also a `parso::Diagnostic`, with a stable code, labels and
+notes, which `parso::diagnostic::render` draws in the layout of
+`ariadne`. `docs/errors.md` says both layers.
+
 `parso-derive` is what the derives are built from, for a format of your
 own. `parso-plan-lab` holds the benchmarks and the agreement runs against
 other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,
@@ -90,5 +94,5 @@ other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,
 `docs/` says how each part works: `runtime.md` the engine, `lexer-modes.md`
 modes, `ir.md` the IR and its back ends, `streaming.md` reading from a
 stream, `readjson.md` and `writejson.md` the JSON derive, `typed.md` the
-typed tree. Each format crate's own documentation says what it reads and
+typed tree, `errors.md` the error and its diagnostic. Each format crate's own documentation says what it reads and
 what it refuses.

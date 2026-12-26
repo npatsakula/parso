@@ -163,6 +163,8 @@
 // has in its signatures and errors, and the format traits.
 pub use parso_core::counted;
 pub use parso_dsl as dsl;
+pub use parso_core::diagnostic;
+pub use parso_core::diagnostic::Diagnostic;
 pub use parso_core::error;
 pub use parso_core::error::{Error, ErrorKind};
 pub use parso_core::format;

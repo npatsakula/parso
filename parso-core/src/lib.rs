@@ -9,6 +9,7 @@
 
 pub mod cfg;
 pub mod compat;
+pub mod diagnostic;
 pub mod error;
 pub mod escape;
 pub mod facts;
