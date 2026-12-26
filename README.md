@@ -35,22 +35,31 @@ Depend on `parso` with a format's feature (`json`, `xml`, `toml`,
 `msgpack`, `cbor`, `bson`, `der`, `protobuf`, `http`, `nix`) and name it as
 `parso::json` and so on, or on the format's crate alone.
 
-| crate | what | in one line |
+| dir | crate | what |
 |---|---|---|
-| `parso` | the facade: `lexer!`, `grammar!`, `parser!` (feature `macros`) and the formats | `parso::parser! { … }` |
-| `parso-core` | the engine: lexers, LR tables, the IR and its walks | `parso_core::lr::Lr` |
-| `parso-json` | JSON, by derive or serde | `parso_json::read::<Point>(r#"{"x":1,"y":2}"#)?` |
-| `parso-toml` | TOML | `parso_toml::read::<Config>(text)?` |
-| `parso-msgpack` | MessagePack, extensions, timestamps | `parso_msgpack::write(&point)?` |
-| `parso-cbor` | CBOR, its deterministic encoding (RFC 8949 §4.2.1) written and held to | `parso_cbor::read::<Point>(&bytes)?`, `parso_cbor::write_canonical(&map)?`, `parso_cbor::read_canonical::<Cose>(&bytes)?` |
-| `parso-bson` | BSON, `doc!`, projection, Extended JSON | `parso_bson::project::<Doc>(&bytes, &["a", "b.c"])?` |
-| `parso-der` | ASN.1 DER, X.509 and PEM | `parso_der::read::<x509::Certificate>(&pem::decode_one(text, "CERTIFICATE")?)?` |
-| `parso-protobuf` | the protobuf wire format, a message a struct, or the types of a `.proto` by `include_proto!` | `parso_protobuf::read::<Person>(&bytes)?` |
-| `parso-protobuf-schema` | a `.proto` read by a `parser!`, what `include_proto!` expands from | `include_proto!("api.proto")` |
-| `parso-xml` | XML events, a DOM, typed reads and writes, streaming | `parso_xml::read::<Item>(text, "item")?`, `parso_xml::write(&item, "item")?`, `parso_xml::each::<Item>(text, &["rss", "channel"], "item", f)?` |
-| `parso-http` | HTTP/1 heads (RFC 9112 strict, or `httparse`'s language by profile), `body_kind()`, chunked bodies | `parso_http::request(bytes)?`, `Parser::new(Profile::Lenient).response(bytes)?` |
-| `parso-nix` | the Nix language, read into a tree | `parso_nix::parse("{ a = 1; }")?` |
-| `parso-cli` | `parso`, the command over a description in a file: check, report, ebnf, a tree as S-expressions | `parso parse calc.parso input.txt` |
+| `.` | `parso` | the facade: `lexer!`, `grammar!`, `parser!` (feature `macros`) and each format by its feature |
+| `core/core` | `parso-core` | the engine: lexers, LR tables, the IR and its walks |
+| `core/macros` | `parso-macros` | `lexer!`, `grammar!` and `parser!` |
+| `core/dsl` | `parso-dsl` | a description as a value, read from text or built while a program runs |
+| `core/derive` | `parso-derive` | what a format's derive is built from, for a format of your own |
+| `core/record`, `core/record-derive` | `parso-record`, `parso-record-derive` | lines of fields read into types; the derives of MessagePack, CBOR, BSON and TOML |
+| `core/jit-cranelift` | `parso-jit-cranelift` | the IR compiled with Cranelift while a program runs |
+| [`parsers/json`](parsers/json) | `parso-json`, `parso-json-derive` | JSON, by derive or serde |
+| [`parsers/xml`](parsers/xml) | `parso-xml`, `parso-xml-derive` | XML events, a DOM, typed reads and writes, streaming |
+| [`parsers/toml`](parsers/toml) | `parso-toml` | TOML, and documents edited in place |
+| [`parsers/msgpack`](parsers/msgpack) | `parso-msgpack` | MessagePack, extensions, timestamps |
+| [`parsers/cbor`](parsers/cbor) | `parso-cbor` | CBOR and its deterministic encoding (RFC 8949 §4.2.1) |
+| [`parsers/bson`](parsers/bson) | `parso-bson` | BSON, `doc!`, projection, Extended JSON |
+| [`parsers/der`](parsers/der) | `parso-der`, `parso-der-derive` | ASN.1 DER, X.509 and PEM |
+| [`parsers/protobuf`](parsers/protobuf) | `parso-protobuf`, `parso-protobuf-derive`, `parso-protobuf-schema` | the protobuf wire format, and the types of a `.proto` by `include_proto!` |
+| [`parsers/http`](parsers/http) | `parso-http` | HTTP/1 heads (RFC 9112, or `httparse`'s language by profile), body lengths, chunked bodies |
+| [`parsers/nix`](parsers/nix) | `parso-nix` | the Nix language, read into a tree |
+| `tools/cli` | `parso-cli` | `parso`, the command over a description in a file |
+| `tools/plan-lab` | `parso-plan-lab` | the benchmarks and the agreement runs against other crates |
+| `tools/refusals`, `tools/facade-check` | `parso-refusals`, `parso-facade-check` | what the macros say of programs they refuse, pinned; the facade as a user alone sees it |
+
+Each `parsers/<format>/README.md` says what the crate reads and writes,
+what it refuses and what it is tested against.
 
 A type is read and written by deriving the format's pair:
 
@@ -139,10 +148,9 @@ time. With the `tokio` feature (off by default, tokio pinned),
 `Buffered::next_async` is the same loop over a tokio `AsyncRead`.
 `docs/streaming.md` says how.
 
-`parso-derive` is what the derives are built from, for a format of your
-own. `parso-plan-lab` holds the benchmarks and the agreement runs against
-other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,
-`toml`, `prost`, `httparse`, `rnix`).
+`parso-plan-lab` runs the agreement checks against other crates
+(`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`, `toml`, `prost`,
+`httparse`, `rnix`).
 
 ## Reading order
 
