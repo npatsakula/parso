@@ -521,10 +521,10 @@ impl<'a> Gen<'a, '_> {
     fn first(&self, m: usize, byte: usize) -> To {
         match self.modes[m].begin.first() {
             Some(begin) => To { block: *begin, shown: false },
-            None => {
-                let u = self.modes[m].tokens[0];
-                self.led(u, self.aut(u).start(), byte)
-            }
+            None => match self.modes[m].tokens.first() {
+                Some(&u) => self.led(u, self.aut(u).start(), byte),
+                None => To { block: self.refused, shown: false },
+            },
         }
     }
 

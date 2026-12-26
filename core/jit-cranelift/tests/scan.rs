@@ -429,3 +429,20 @@ fn a_way_of_every_byte_is_passed_to_the_end_as_it_is_by_the_interpreter() {
         assert!(!scanned_alike(&scans, input), "{input:?}");
     }
 }
+
+/// An empty `Tables::Apart(&[])` mode must compile cleanly and refuse any
+/// non-whitespace input instead of panicking in `scan.rs::first`.
+#[test]
+fn empty_apart_mode_declines_input_without_panicking() {
+    use parso_core::ir::{Alphabet, Tables, baked};
+    use parso_core::lex::ByteSet;
+    let ir = baked::ir(
+        Alphabet::Raw,
+        vec![baked::mode(None, ByteSet::empty(), None, 0, 0, Tables::Apart(std::borrow::Cow::Borrowed(&[])))].leak(),
+        vec![].leak(),
+    );
+    ir.verify().unwrap();
+    let scans = scans(ir);
+    assert!(scanned_alike(&scans, ""));
+    assert!(!scanned_alike(&scans, "a"));
+}

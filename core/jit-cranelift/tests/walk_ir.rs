@@ -640,3 +640,78 @@ fn differential_multi_scc_walk_ir_vs_parse_ir_and_jit() {
         assert_eq!(jit.stack(input), ref_interp.stack(input), "stack mismatch for {input:?}");
     }
 }
+
+/// An empty-only child NT (`Op::EmptyChild`) when `any_dynamic_follow == false`
+/// must compile cleanly without indexing an empty `cur_follow` slice.
+#[test]
+fn empty_only_child_without_dynamic_follow_compiles_and_matches() {
+    let g: G = Grammar::from_prods([
+        ("s", "s", Some("wrap"), vec![ex("("), nt("opt"), ex(")")]),
+        ("opt", "opt", Some("none"), vec![]),
+    ])
+    .unwrap();
+    let checked = g.checked(&"s").expect("checked");
+    let plan = checked.plan();
+    let lr = checked.lr().expect("lr");
+    let nt_kinds = vec![NtKind::Rule; plan.nonterminals().len()];
+    let wir = WalkIr::build(&plan, &lr, &nt_kinds, None).expect("WalkIr::build");
+    let pir = ParseIr::of(&lr).expect("ParseIr::of");
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let jit = Cranelift::checked().walk_structured(&wir, &pir, &col_of).expect("jit checked");
+    let input = cols_of(&plan, &["(", ")"]);
+    let mut tape = Vec::new();
+    assert_eq!(jit.walk(&input, &mut tape), Ok(()));
+    assert_eq!(tape.len(), 2);
+}
+
+/// `Cranelift::checked().walk_structured` must succeed on grammars with
+/// `silent` rules (both predictive root and `LrSubwalk` root).
+#[test]
+fn checked_walk_structured_handles_silent_rules_and_lr_subwalk_root() {
+    // Predictive root with a silent helper NT.
+    let g_pred: G = Grammar::from_prods([
+        ("s", "s", Some("pair"), vec![ex("("), nt("mid"), ex(")")]),
+        ("mid", "mid", Some("m"), vec![ex("a")]),
+    ])
+    .unwrap();
+    let checked = g_pred.checked(&"s").expect("checked");
+    let plan = checked.plan();
+    let lr = checked.lr().expect("lr");
+    let mid_idx = plan.nonterminals().iter().position(|n| *n == "mid").unwrap();
+    let mut nt_kinds = vec![NtKind::Rule; plan.nonterminals().len()];
+    nt_kinds[mid_idx] = NtKind::Silent;
+    let wir = WalkIr::build(&plan, &lr, &nt_kinds, None).expect("WalkIr::build");
+    let pir = ParseIr::of(&lr).expect("ParseIr::of");
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let jit = Cranelift::checked().walk_structured(&wir, &pir, &col_of).expect("jit checked");
+    let input = cols_of(&plan, &["(", "a", ")"]);
+    let mut tape = Vec::new();
+    assert_eq!(jit.walk(&input, &mut tape), Ok(()));
+    assert_eq!(tape.len(), 1);
+
+    // Left-recursive (`LrSubwalk`) root with a silent helper NT.
+    let g_lr: G = Grammar::from_prods([
+        ("e", "e", Some("add"), vec![nt("e"), ex("+"), nt("atom")]),
+        ("e", "e", Some("one"), vec![nt("atom")]),
+        ("atom", "atom", Some("n"), vec![ex("n")]),
+    ])
+    .unwrap();
+    let checked = g_lr.checked(&"e").expect("checked");
+    let plan = checked.plan();
+    let lr = checked.lr().expect("lr");
+    let atom_idx = plan.nonterminals().iter().position(|n| *n == "atom").unwrap();
+    let mut nt_kinds = vec![NtKind::Rule; plan.nonterminals().len()];
+    nt_kinds[atom_idx] = NtKind::Silent;
+    let wir = WalkIr::build(&plan, &lr, &nt_kinds, None).expect("WalkIr::build");
+    assert_eq!(wir.nts[wir.start as usize].scc_kind, SccKind::LrSubwalk);
+    let pir = ParseIr::of(&lr).expect("ParseIr::of");
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let jit = Cranelift::checked().walk_structured(&wir, &pir, &col_of).expect("jit checked");
+    let input = cols_of(&plan, &["n", "+", "n"]);
+    let mut tape = Vec::new();
+    assert_eq!(jit.walk(&input, &mut tape), Ok(()));
+    assert!(
+        tape.iter().all(|r| !wir.rules[r.rule.0 as usize].silent),
+        "silent rules must not appear on tape: {tape:?}"
+    );
+}

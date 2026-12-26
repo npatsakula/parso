@@ -360,7 +360,7 @@ impl Lowered {
             let (_, form) = self.top.as_ref().expect("an error of the top form");
             return Error::new(form.pos, format!("the lexer fails construction: {e}"));
         }
-        if *e == E::TooLarge {
+        if *e == E::TooLarge || *e == E::TooManyKinds {
             return Error::new(self.pos, format!("the lexer fails construction: {e}"));
         }
         let (at, what) = match *e {
@@ -377,7 +377,7 @@ impl Lowered {
                 ),
             ),
             E::FieldOutsideHeader(i) | E::UnknownKind(i) | E::NothingCloses(i) => (i, e.to_string()),
-            E::TopIsNoContainer | E::TooLarge => unreachable!("said above"),
+            E::TopIsNoContainer | E::TooLarge | E::TooManyKinds => unreachable!("said above"),
             E::ZeroTimes(i) => (i, format!("a count of `{}` is multiplied by zero", name(i))),
         };
         Error::new(forms[at].1.pos, format!("the lexer fails construction: {what}"))

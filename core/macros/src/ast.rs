@@ -145,13 +145,17 @@ pub(super) struct NameSpans<'a> {
 
 /// A field's name as Rust has it: a keyword raw, `r#in`.
 fn field_ident(name: &str) -> Result<Ident, String> {
-    if matches!(name, "self" | "Self" | "super" | "crate" | "_") {
+    let raw = name.strip_prefix("r#").unwrap_or(name);
+    if raw.is_empty() || matches!(raw, "self" | "Self" | "super" | "crate" | "_") {
         return Err(format!("`ast`: `{name}` can't name a field"));
     }
-    Ok(match syn::parse_str::<Ident>(name) {
-        Ok(id) => id,
-        Err(_) => Ident::new_raw(name, proc_macro2::Span::call_site()),
-    })
+    if let Ok(id) = syn::parse_str::<Ident>(raw) {
+        return Ok(id);
+    }
+    if syn::parse_str::<Ident>(&format!("r#{raw}")).is_ok() {
+        return Ok(Ident::new_raw(raw, proc_macro2::Span::call_site()));
+    }
+    Err(format!("`ast`: `{name}` is not a valid Rust identifier"))
 }
 
 fn spanned(name: &str, at: Option<&(String, proc_macro2::Span)>) -> Ident {
@@ -603,10 +607,22 @@ impl<'a, 'g> AstModel<'a, 'g> {
         names[a] = type_name;
     }
 
+    for reserved in ["Root", "Text", "Leaf", "Build", "SpanRepr"] {
+        if let Some(other) = taken.get(reserved) {
+            return Err(format!(
+                "`ast`: rule `{other}` would be the type `{reserved}`, which is reserved by `ast`"
+            ));
+        }
+    }
     if spanned && let Some(other) = taken.get("Span") {
         return Err(format!("`ast`: rule `{other}` would be the type `Span`, which is the tree's own"));
     }
-    let sparam = ["S", "Sp", "SpanOf"].into_iter().find(|p| !taken.contains_key(*p)).expect("three names are not all rules'");
+    let sparam = ["S", "Sp", "SpanOf"]
+        .into_iter()
+        .map(str::to_string)
+        .chain((0usize..).map(|i| format!("SpanOf{i}")))
+        .find(|p| !taken.contains_key(p))
+        .unwrap();
     let sparam = format_ident!("{}", sparam);
     let mut cx = Cx { plan, class, canon, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans, spanned, sparam };
 

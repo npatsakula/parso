@@ -4117,3 +4117,167 @@ fn sep_move_only_nesting_and_acyclic_tail_loop() {
         assert_eq!(acyclic_sep_demo::semantics::parse_cursor(&mut ahead, &mut AcycSepState).unwrap(), exp);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Batch 1 regression tests
+// ---------------------------------------------------------------------------
+
+// 1. Byte parser with `ignore` compiles and parses input containing ignored tokens.
+parso::parser! {
+    pub bytes byte_ignore_demo {
+        Pad = 0x00;
+        Val = 0x01;
+        ignore Pad;
+        start doc;
+        semantics;
+        rule doc {
+            Val+ = "vals",
+        }
+    }
+}
+
+struct ByteIgnoreState;
+impl<'i> byte_ignore_demo::semantics::Semantics<'i> for ByteIgnoreState {
+    type Error = &'static str;
+    type Doc = usize;
+    fn doc_vals(&mut self, _: Span, vals: Vec<()>) -> Result<usize, &'static str> {
+        Ok(vals.len())
+    }
+}
+
+#[test]
+fn byte_parser_with_ignore_parses_ignored_tokens() {
+    let input = b"\x00\x01\x00\x01\x00";
+    assert_eq!(byte_ignore_demo::semantics::parse(input, &mut ByteIgnoreState).unwrap(), 2);
+}
+
+// 2. Moded lexer `PopAtBase` does not emit the illegal popping token from `next_chunk`.
+parso::lexer! {
+    pub ModedPopDemo {
+        ws = [' '];
+        Open = '(' => push inner;
+        Word = ['a'..='z']+;
+        StrayClose = ')' => pop;
+        mode inner {
+            ws = [' '];
+            InnerWord = ['a'..='z']+;
+            Close = ')' => pop;
+        }
+    }
+}
+
+#[test]
+fn moded_lexer_pop_at_base_does_not_leak_illegal_token() {
+    let mut src = modedpopdemo::TokenSource::new(")");
+    let mut out = modedpopdemo::Structural { spans: Vec::new(), kinds: Vec::new() };
+    let res = src.next_chunk(&mut out);
+    assert!(res.is_err(), "expected PopAtBase error, got {res:?}");
+    assert!(out.kinds.is_empty(), "illegal token must not be emitted: {:?}", out.kinds);
+
+    let mut src2 = modedpopdemo::TokenSource::new("abc )");
+    let mut out2 = modedpopdemo::Structural { spans: Vec::new(), kinds: Vec::new() };
+    let res2 = src2.next_chunk(&mut out2);
+    assert_eq!(res2, Ok(modedpopdemo::Chunk::More), "valid tokens before PopAtBase yield first, got {res2:?}");
+    assert_eq!(out2.kinds.len(), 1, "only valid token before StrayClose should be emitted: {:?}", out2.kinds);
+    let res3 = src2.next_chunk(&mut out2);
+    assert!(res3.is_err(), "expected PopAtBase error on follow-up call, got {res3:?}");
+    assert!(out2.kinds.is_empty(), "illegal token must not be emitted: {:?}", out2.kinds);
+}
+
+// 3. `parse_cursor` empty reduction at `tok_idx == 0` with leading whitespace produces `Span::new(0, 0)`.
+parso::parser! {
+    pub leading_empty_demo {
+        ws = [' '];
+        Id = ['a'..='z']+;
+        start doc;
+        semantics;
+        rule doc {
+            opt Id = "doc",
+        }
+        rule opt {
+            = "empty",
+        }
+    }
+}
+
+struct LeadingEmptyState;
+impl<'i> leading_empty_demo::semantics::Semantics<'i> for LeadingEmptyState {
+    type Error = &'static str;
+    type Doc = (u32, u32);
+    type Opt = (u32, u32);
+    fn opt_empty(&mut self, sp: Span) -> Result<(u32, u32), &'static str> {
+        Ok((sp.start, sp.end))
+    }
+    fn doc_doc(&mut self, _: Span, opt: (u32, u32), _: &'i str) -> Result<(u32, u32), &'static str> {
+        Ok(opt)
+    }
+}
+
+#[test]
+fn parse_cursor_empty_span_at_start_matches_parse_tokens() {
+    let input = "   abc";
+    let tok = leading_empty_demo::semantics::parse(input, &mut LeadingEmptyState).unwrap();
+    let mut ahead = leading_empty_demo::token::ahead(input);
+    let cur = leading_empty_demo::semantics::parse_cursor(&mut ahead, &mut LeadingEmptyState).unwrap();
+    assert_eq!(cur, (0, 0));
+    assert_eq!(cur, tok);
+}
+
+// 4. `parse_one` succeeds on two consecutive values of a `Lazy({EOF})` start rule.
+parso::parser! {
+    pub lazy_parse_one_demo {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start item;
+        semantics;
+        rule item {
+            "(" Num ")" = "wrap",
+        }
+    }
+}
+
+struct LazyOneState;
+impl<'i> lazy_parse_one_demo::semantics::Semantics<'i> for LazyOneState {
+    type Error = &'static str;
+    type Item = i64;
+    fn item_wrap(&mut self, _: Span, n: &'i str) -> Result<i64, &'static str> {
+        Ok(n.parse().unwrap())
+    }
+}
+
+#[test]
+fn parse_one_reads_consecutive_lazy_start_values() {
+    let mut ahead = lazy_parse_one_demo::token::ahead("(1) (2)");
+    assert_eq!(lazy_parse_one_demo::semantics::parse_one(&mut ahead, &mut LazyOneState).unwrap(), 1);
+    assert_eq!(lazy_parse_one_demo::semantics::parse_one(&mut ahead, &mut LazyOneState).unwrap(), 2);
+}
+
+// 5. `sess_nesting_check_at` updates `Parser::position()` on nesting overflow.
+// 6. `advance_kinds(..., true, ...)` -> `advance(Input::Pending, ...)` resumes cleanly on fast Cyclic SCC.
+#[test]
+fn session_nesting_updates_position_and_pending_resume_after_eof_works() {
+    let input = "[[[[[[[[[1]]]]]]]]]";
+    let scan = cyclic_sep_move_only::token::structural(input).unwrap();
+    let mut state = OwnDropState::new(None);
+    let mut sess = cyclic_sep_move_only::semantics::Parser::new(input, &scan.spans);
+    let p = sess.advance_kinds(&scan.kinds, true, u32::MAX, &mut state);
+    assert!(matches!(p, cyclic_sep_move_only::semantics::Progress::Error), "expected nesting error: {p:?}");
+    assert!(sess.position() > 0, "position must advance past base on nesting overflow, got 0");
+    assert_eq!(state.alive.get(), 0);
+
+    // Resume via `Input::Pending` after `advance_kinds(..., true, 1, ...)`.
+    let input2 = "[[1,2],[3,4]]";
+    let scan2 = cyclic_sep_demo::token::structural(input2).unwrap();
+    let mut sess2 = cyclic_sep_demo::semantics::Parser::new(input2, &scan2.spans);
+    let mut p = sess2.advance_kinds(&scan2.kinds, true, 1, &mut SepState);
+    while matches!(p, cyclic_sep_demo::semantics::Progress::Output) {
+        if sess2.position() == scan2.kinds.len() {
+            p = sess2.advance(cyclic_sep_demo::semantics::Input::Pending, &mut SepState);
+        } else {
+            p = sess2.advance_kinds(&scan2.kinds[sess2.position()..], true, 1, &mut SepState);
+        }
+    }
+    assert!(matches!(p, cyclic_sep_demo::semantics::Progress::Finished), "unexpected progress: {p:?}");
+    let want2 = cyclic_sep_demo::semantics::parse(input2, &mut SepState).unwrap();
+    assert_eq!(sess2.take_root(), want2);
+}

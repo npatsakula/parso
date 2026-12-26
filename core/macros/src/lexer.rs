@@ -376,7 +376,9 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     let vis = &parsed.vis;
     let name = &parsed.name;
     // The module carries the name's span, so an editor goes from `module::…` to the DSL.
-    let module = Ident::new(&name.to_string().to_lowercase(), name.span());
+    let raw_name = name.to_string();
+    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
+    let module = Ident::new(&lower, name.span());
     // The top mode's tokens, named by where they stood, and its
     // whitespace: what the emission reads of the lowered lexer.
     let main = &parsed.lowered.modes[0];
@@ -438,11 +440,11 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
         (ws_skip_code(quote! { *pos }, &runtime), quote! {})
     } else {
         (
-            quote! { *pos = IR.mode(0).skip(bytes, *pos); },
+            quote! { *pos = IR.mode(0).skip_with(bytes, *pos, true); },
             quote! {
                 #[inline]
                 fn skip_ws(b: &[u8], p: usize) -> usize {
-                    IR.mode(0).skip(b, p)
+                    IR.mode(0).skip_with(b, p, true)
                 }
             },
         )

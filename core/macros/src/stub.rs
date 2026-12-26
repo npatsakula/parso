@@ -16,7 +16,9 @@ use crate::head::head;
 
 
 fn module_of(name: &Ident) -> Ident {
-    Ident::new(&name.to_string().to_lowercase(), name.span())
+    let raw_name = name.to_string();
+    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
+    Ident::new(&lower, name.span())
 }
 
 /// The names at the start of `Name = …;` statements, modes looked into.

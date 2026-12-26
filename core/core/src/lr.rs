@@ -9028,10 +9028,12 @@ where
         if (entry_nt as usize) >= n_nts || accept_cols.is_empty() {
             return None;
         }
-        // Fast path: if this subwalk matches the whole grammar's start and EOF.
+        // Fast path: if this subwalk matches the whole grammar's start and EOF
+        // and no rule is stripped as a unit rule.
         if self.rules.first().is_some_and(|r| r.syms.as_slice() == [LrSym::Nt(entry_nt)])
             && accept_cols.len() == 1
             && accept_cols.contains(&self.eof_col)
+            && !self.rules[1..].iter().any(|r| r.syms.len() == 1 && matches!(r.syms[0], LrSym::Nt(_)) && unit(r.key.as_ref()))
         {
             let pir = crate::ir_walk::ParseIr::of(self)?;
             pir.verify().ok()?;

@@ -89,11 +89,15 @@ struct CompiledWalkIr {
     _memory: Memory,
     fallback: Arc<dyn CompiledWalk>,
     saved_regs: usize,
+    silent: Vec<bool>,
     checked: bool,
 }
 
 impl CompiledWalk for CompiledWalkIr {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
+        if kinds.len() > u32::MAX as usize {
+            return Err(u32::MAX as usize);
+        }
         let from = tape.len();
         if !self.checked {
             const INLINE_STACK: usize = 256;
@@ -202,16 +206,8 @@ impl CompiledWalk for CompiledWalkIr {
         }
         let guard = Guard::of(self.checked);
         let canary = Reduction { rule: RuleId(CANARY as u16), end: CANARY };
-        let mut stack_room = if self.checked {
-            1
-        } else {
-            (kinds.len() / 2 + 256).min(1 << 20)
-        };
-        let mut tape_room = if self.checked {
-            1
-        } else {
-            kinds.len().saturating_mul(2).max(64)
-        };
+        let mut stack_room = 1;
+        let mut tape_room = 1;
         let mut stack = vec![0u32; stack_room];
         let mut regs = vec![0u64; self.saved_regs];
         let mut pos = 0usize;
@@ -281,9 +277,16 @@ impl CompiledWalk for CompiledWalkIr {
                     if self.checked {
                         let mut theirs = tape[..from].to_vec();
                         let want = self.fallback.walk(kinds, &mut theirs);
+                        let mut filtered = theirs[..from].to_vec();
+                        filtered.extend(
+                            theirs[from..]
+                                .iter()
+                                .copied()
+                                .filter(|r| !self.silent.get(r.rule.0 as usize).copied().unwrap_or(false)),
+                        );
                         assert_eq!(answer, want, "the compiled structured walk and the interpreter answer apart");
                         assert!(
-                            answer.is_err() || *tape == theirs,
+                            answer.is_err() || *tape == filtered,
                             "the compiled structured walk and the interpreter write apart"
                         );
                     }
@@ -307,12 +310,14 @@ pub(crate) fn walk_structured(
     checked: bool,
 ) -> Result<Arc<dyn CompiledWalk>, Declined> {
     let fallback = Interp.walk(ir, col_of)?;
+    let silent: Vec<bool> = walk_ir.rules.iter().enumerate().map(|(i, rp)| i == 0 || rp.silent).collect();
     let (memory, code, saved_regs) = compile(walk_ir, col_of, checked).map_err(Declined)?;
     Ok(Arc::new(CompiledWalkIr {
         code,
         _memory: memory,
         fallback,
         saved_regs,
+        silent,
         checked,
     }))
 }
@@ -1300,6 +1305,11 @@ impl EmitCx<'_> {
             b.switch_to_block(sent_blk);
             self.emit_ret(b, ret);
 
+            if tail_rules.is_empty() {
+                b.switch_to_block(next_blk);
+                b.ins().jump(self.broken, &[]);
+                return;
+            }
             for (idx, &r) in tail_rules.iter().enumerate() {
                 b.switch_to_block(next_blk);
                 let handle_blk = b.create_block();
@@ -1728,7 +1738,12 @@ impl EmitCx<'_> {
         let col_of = self.col_of;
         let entry_active = match &self.nt_follow[entry_nt as usize] {
             FollowLattice::Static(w) => ActiveFollow::Const(w.clone()),
-            FollowLattice::Dynamic | FollowLattice::Unreached => ActiveFollow::Dyn,
+            FollowLattice::Dynamic => ActiveFollow::Dyn,
+            FollowLattice::Unreached => {
+                b.switch_to_block(self.nt_entry[entry_nt as usize]);
+                b.ins().jump(self.broken, &[]);
+                return;
+            }
         };
 
         let state_blk: Vec<Block> = (0..states).map(|_| b.create_block()).collect();
@@ -2193,7 +2208,12 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
         for a in 0..n_nts {
             let active = match &cx.nt_follow[a] {
                 FollowLattice::Static(w) => ActiveFollow::Const(w.clone()),
-                FollowLattice::Dynamic | FollowLattice::Unreached => ActiveFollow::Dyn,
+                FollowLattice::Dynamic => ActiveFollow::Dyn,
+                FollowLattice::Unreached => {
+                    b.switch_to_block(cx.nt_entry[a]);
+                    b.ins().jump(cx.broken, &[]);
+                    continue;
+                }
             };
             match ir.nts[a].scc_kind {
                 SccKind::LrSubwalk => {
@@ -2231,13 +2251,19 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             }
             let active = match &cx.nt_follow[lhs] {
                 FollowLattice::Static(w) => ActiveFollow::Const(w.clone()),
-                FollowLattice::Dynamic | FollowLattice::Unreached => ActiveFollow::Dyn,
+                FollowLattice::Dynamic => ActiveFollow::Dyn,
+                FollowLattice::Unreached => {
+                    b.switch_to_block(cx.rule_body[r]);
+                    b.ins().jump(cx.broken, &[]);
+                    continue;
+                }
             };
             b.switch_to_block(cx.rule_body[r]);
             let ops = &ir.ops[rp.ops_start as usize..rp.ops_start as usize + rp.ops_len as usize];
             let first_real = ops.iter().find(|op| !matches!(op, Op::Begin { .. }));
             let skip_first_shift = matches!(first_real, Some(Op::Shift { .. } | Op::LeafChild { .. }))
-                && ir.nts[lhs].nullable_rule != Some(r as u32);
+                && ir.nts[lhs].nullable_rule != Some(r as u32)
+                && ir.nts[lhs].empty_rule != Some(r as u32);
             cx.emit_ops(
                 &mut b,
                 ops,
@@ -2252,6 +2278,15 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
 
         // Emit every continuation frame's `resume_entry` / `resume_body`.
         for fid in 0..ir.frames.len() {
+            if matches!(cx.frame_follow[fid], FollowLattice::Unreached) {
+                if cx.frame_needs_follow[fid] {
+                    b.switch_to_block(cx.resume_entry[fid]);
+                    b.ins().jump(cx.broken, &[]);
+                }
+                b.switch_to_block(cx.resume_body[fid]);
+                b.ins().jump(cx.broken, &[]);
+                continue;
+            }
             let fp = &ir.frames[fid];
             let owner_nt = frame_owner_nt(ir, fid);
             let ops = &ir.resume_ops
@@ -2299,7 +2334,8 @@ fn compile(ir: &WalkIr, col_of: &[u32], verify: bool) -> Result<(Memory, WalkCod
             }
             let active = match &cx.frame_follow[fid] {
                 FollowLattice::Static(w) => ActiveFollow::Const(w.clone()),
-                FollowLattice::Dynamic | FollowLattice::Unreached => ActiveFollow::Dyn,
+                FollowLattice::Dynamic => ActiveFollow::Dyn,
+                FollowLattice::Unreached => unreachable!("handled above"),
             };
             cx.emit_ops(&mut b, ops, &active, &RetTarget::Nt(owner_nt), None, None, false, 0);
         }

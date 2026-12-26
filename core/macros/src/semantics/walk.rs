@@ -167,7 +167,7 @@ pub(super) fn emit(
 ) -> syn::Result<WalkOut> {
     let ctx = Ctx::new(model, ir, runtime, nesting);
     let helpers = ctx.emit_helpers();
-    let has_cursor_walk = !ctx.has_subwalks();
+    let has_cursor_walk = !ctx.has_subwalks() && (!is_bytes || ignored.is_empty());
     let batch_fn = if is_bytes && has_cursor_walk {
         let mut out = ctx.emit_bytes_tokens_shim();
         ctx.batch_input.set(BatchInput::Cursor);
@@ -1336,14 +1336,22 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         }
     }
 
-    fn batch_sig_generics(&self) -> TokenStream2 {
+    fn batch_sig_generics_with_one(&self, with_one: bool) -> TokenStream2 {
         match self.bi() {
             BatchInput::Tokens => self.batch_generics(),
             BatchInput::Cursor => {
                 let rt = self.runtime;
-                quote! { <'i, __A: #rt::read::Lookahead<'i, Text = Text>, S: Semantics<'i>> }
+                if with_one {
+                    quote! { <'i, const ONE: bool, __A: #rt::read::Lookahead<'i, Text = Text>, S: Semantics<'i>> }
+                } else {
+                    quote! { <'i, __A: #rt::read::Lookahead<'i, Text = Text>, S: Semantics<'i>> }
+                }
             }
         }
+    }
+
+    fn batch_sig_generics(&self) -> TokenStream2 {
+        self.batch_sig_generics_with_one(false)
     }
 
     fn batch_sig_params(&self) -> TokenStream2 {
@@ -1851,12 +1859,14 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 ::core::option::Option::None => {
                     let __off = #spans_expr.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
                     *first = ::core::option::Option::Some(__parso_nesting_err(__off));
+                    *pos = __pos;
                     return Outcome::Finding;
                 }
             };
             if __deep > #limit {
                 let __off = #spans_expr.get((#end_expr).saturating_sub(1)).map_or(input.len(), |&(from, _)| from as usize);
                 *first = ::core::option::Option::Some(__parso_nesting_err(__off));
+                *pos = __pos;
                 return Outcome::Finding;
             }
         };
@@ -2173,17 +2183,67 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
 
     fn can_emit_parse_one(&self) -> bool {
         let s = self.start as usize;
+        if self.takes_follow[s]
+            || self.ir.nts[s].empty_rule.is_some()
+            || self.ir.nts[s].nullable_rule.is_some()
+        {
+            return false;
+        }
+        let s_scc = self.ir.nts[s].scc;
+        let s_kind = self.ir.nts[s].scc_kind;
         let eof_col = self.ir.eof_col as usize;
-        !self.takes_follow[s]
-            && self.ir.nts[s].empty_rule.is_none()
-            && self.ir.nts[s].nullable_rule.is_none()
-            && self.model.rules_of[s].iter().all(|&r| match self.ir.rules[r as usize].schedule {
-                ReduceSchedule::Eager | ReduceSchedule::Empty => true,
-                ReduceSchedule::Lazy(m) => {
+        let mask_has_col = |bits: &[u64], c: usize| ((bits[c / 64] >> (c % 64)) & 1) != 0;
+        let mask_has_all = |bits: &[u64]| (0..=eof_col).all(|c| mask_has_col(bits, c));
+
+        // Walk right-edge NTs reachable from `start` (those whose trailing
+        // lookahead is FOLLOW(start)).
+        let mut seen = vec![false; self.model.n];
+        let mut work = vec![s];
+        seen[s] = true;
+        while let Some(a) = work.pop() {
+            if a != s
+                && (self.takes_follow[a]
+                    || self.ir.nts[a].empty_rule.is_some()
+                    || self.ir.nts[a].nullable_rule.is_some())
+            {
+                return false;
+            }
+            for &r in &self.model.rules_of[a] {
+                if let ReduceSchedule::Lazy(m) = self.ir.rules[r as usize].schedule {
                     let bits = self.mask_bits(m);
-                    ((bits[eof_col / 64] >> (eof_col % 64)) & 1) != 0
+                    if a == s {
+                        let ok_const_one = matches!(s_kind, SccKind::Acyclic | SccKind::Cyclic)
+                            && mask_has_col(bits, eof_col);
+                        if !ok_const_one && !mask_has_all(bits) {
+                            return false;
+                        }
+                    } else {
+                        let in_start_cyclic =
+                            s_kind == SccKind::Cyclic && self.ir.nts[a].scc == s_scc;
+                        if !in_start_cyclic && !mask_has_all(bits) {
+                            return false;
+                        }
+                    }
                 }
-            })
+                let syms = &self.syms_of[r as usize];
+                for sym in syms.iter().rev() {
+                    match *sym {
+                        PlanSym::Term(_) => break,
+                        PlanSym::Nt(b) => {
+                            let bi = b as usize;
+                            if !seen[bi] {
+                                seen[bi] = true;
+                                work.push(bi);
+                            }
+                            if !self.ir.nts[bi].nullable {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     fn emit_cursor_batch(&self, helpers: &TokenStream2, _tokens: &syn::Path) -> syn::Result<TokenStream2> {
@@ -2218,7 +2278,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     TokenStream2::new()
                 };
-                let raw = quote! { #sfn(#start_args, #entry_lit #f_arg)? };
+                let raw = quote! { #sfn::<ONE, __A, S>(#start_args, #entry_lit #f_arg)? };
                 if self.nesting.is_some() {
                     let uw = self.batch_scc_val_unwrap(scc, start, quote! { __ret.0 });
                     quote! { { let __ret = #raw; #uw } }
@@ -2236,7 +2296,12 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 } else {
                     TokenStream2::new()
                 };
-                let raw = quote! { #fn_name(#start_args #f_arg)? };
+                let turbo = if self.ir.nts[start as usize].scc_kind == SccKind::Acyclic {
+                    quote! { ::<ONE, __A, S> }
+                } else {
+                    TokenStream2::new()
+                };
+                let raw = quote! { #fn_name #turbo(#start_args #f_arg)? };
                 if self.nesting.is_some() {
                     quote! { #raw.0 }
                 } else {
@@ -2360,7 +2425,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 #helpers
                 #nesting_err
                 let mut tok_idx: u32 = 0;
-                let mut last_end: u32 = #rt::read::Lookahead::pos(ahead) as u32;
+                let mut last_end: u32 = 0u32;
                 #ls_init
                 let mut la: u8 = #rt::read::Lookahead::kind(ahead);
                 #(#fns)*
@@ -3068,8 +3133,22 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     let check = self.bits_pat_check(quote! { *la }, mb);
                     let owner = active.last().map(|ar| self.model.lhs(ar.rule));
                     let nerr = self.batch_syntax_err_mask(mb, owner);
+                    let is_cursor = self.bi() == BatchInput::Cursor;
+                    let guard = match &mode {
+                        BatchMode::Acyclic if is_cursor && owner == Some(self.start) => {
+                            quote! { !ONE && !(#check) }
+                        }
+                        BatchMode::Cyclic { scc, .. }
+                            if is_cursor
+                                && *scc == self.ir.nts[self.start as usize].scc
+                                && owner.is_some() =>
+                        {
+                            quote! { !(ONE && conts.is_empty()) && !(#check) }
+                        }
+                        _ => quote! { !(#check) },
+                    };
                     code.extend(quote! {
-                        if !(#check) { return ::core::result::Result::Err(#nerr); }
+                        if #guard { return ::core::result::Result::Err(#nerr); }
                     });
                 }
                 Op::Close { rule, slot, parent_slot, .. } => {
@@ -3645,7 +3724,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let (f_param, f_expr) = self.batch_follow_param(a);
         let active_follow = self.effective_follow_for_nt(a, "follow");
 
-        let batch_generics = self.batch_sig_generics();
+        let batch_generics = self.batch_sig_generics_with_one(self.bi() == BatchInput::Cursor && a == self.start);
         let batch_params = self.batch_sig_params();
         let call_args = self.batch_call_args();
         let nt_err = self.batch_syntax_err_nt(a);
@@ -4825,7 +4904,7 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         };
 
-        let batch_generics = self.batch_sig_generics();
+        let batch_generics = self.batch_sig_generics_with_one(self.bi() == BatchInput::Cursor && scc == self.ir.nts[self.start as usize].scc);
         let batch_params = self.batch_sig_params();
         let _ = (scc, f_expr);
         Ok(quote! {
@@ -6633,10 +6712,13 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     if let Status::Finished = self.status {
                         return Progress::Finished;
                     }
-                    ::core::assert!(!self.walk.eof, "the owned buffer is past eof");
+                    ::core::assert!(!self.walk.eof || eof, "the owned buffer is past eof");
                     self.walk.pending = false;
                     #b_bind
                     let end = upto.min(self.walk.kinds.len());
+                    if eof {
+                        self.walk.eof = true;
+                    }
                     let said = {
                         let Walk { input, spans, frames, pending_ret, #scc_cont_destr_ts #td_destr #sw_destr pos, kinds, root, first, pending, told, committed, .. } = &mut self.walk;
                         let slice = &kinds[..end];
@@ -6673,12 +6755,15 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                     if let Status::Finished = self.status {
                         return Progress::Finished;
                     }
-                    ::core::assert!(self.walk.pos == self.walk.kinds.len() && !self.walk.eof, "the slice is given from where the walk stands, nothing kept");
+                    ::core::assert!(self.walk.pos == self.walk.kinds.len() && (!self.walk.eof || kinds.is_empty()), "the slice is given from where the walk stands, nothing kept");
                     self.walk.pending = false;
                     let base = self.walk.pos;
                     let said = self.walk.run_slice(kinds, base, eof, budget.max(1), state);
                     let take = (self.walk.pos - base + usize::from(::core::matches!(said, Outcome::Refused))).min(kinds.len());
                     self.walk.kinds.extend_from_slice(&kinds[..take]);
+                    if eof && take == kinds.len() {
+                        self.walk.eof = true;
+                    }
                     match said {
                         Outcome::NeedInput => Progress::NeedInput,
                         Outcome::Output => Progress::Output,

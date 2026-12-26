@@ -242,7 +242,9 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
     let (tokens, end) = tokens(&parsed);
     let top = lowered.top.as_ref();
 
-    let module = Ident::new(&name.to_string().to_lowercase(), name.span());
+    let raw_name = name.to_string();
+    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
+    let module = Ident::new(&lower, name.span());
     let counted = quote! { #runtime::counted };
     // A form's header and what follows it, baked: the value each is, as
     // the Rust of it (`Re::bake`, `Then::bake`) — a class one literal
@@ -713,6 +715,13 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
             #[inline]
             pub fn structural(input: &[u8]) -> ::core::result::Result<Structural, #counted::CountedError> {
                 lex(input)
+            }
+
+            /// [`structural`] with an open-mode depth of `0` (byte lexers have no modes).
+            #[allow(dead_code)]
+            #[inline]
+            pub fn structural_open(input: &[u8]) -> ::core::result::Result<(Structural, usize), #counted::CountedError> {
+                lex(input).map(|s| (s, 0))
             }
         }
     };

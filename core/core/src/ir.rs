@@ -197,46 +197,6 @@ pub(crate) open spec fn dfa_walk(
 }
 
 /// Skipping any self-loop run `bytes[i..j]` at `state` and updating `best`
-/// once at `j` (when `accept[state] != 0`) is identical to stepping the DFA
-/// byte-by-byte across `i..j` (preserving longest-match and token-priority).
-pub(crate) proof fn lemma_self_loop_run_equiv(
-    trans: Seq<u16>,
-    accept: Seq<u16>,
-    bytes: Seq<u8>,
-    state: int,
-    i: int,
-    j: int,
-    best: Option<(int, int)>,
-)
-    requires
-        accept.len() >= 1,
-        trans.len() == accept.len() * 256,
-        0 < state < accept.len(),
-        0 <= i <= j <= bytes.len(),
-        forall|k: int| i <= k < j ==> trans[state * 256 + bytes[k] as int] as int == state,
-        accept[state] != 0 ==> best == Some((accept[state] as int - 1, i)),
-    ensures
-        ({
-            let best_after = if accept[state] != 0 {
-                Some((accept[state] as int - 1, j))
-            } else {
-                best
-            };
-            dfa_walk(trans, accept, bytes, state, i, best)
-                == dfa_walk(trans, accept, bytes, state, j, best_after)
-        }),
-    decreases j - i,
-{
-    if i < j {
-        let next_best = if accept[state] != 0 {
-            Some((accept[state] as int - 1, i + 1))
-        } else {
-            best
-        };
-        lemma_self_loop_run_equiv(trans, accept, bytes, state, i + 1, j, next_best);
-    }
-}
-
 /// At a final state (`state >= first_final`), no byte can extend the match:
 /// for every extension `ext`, the longest match stays `Some((accept[state] - 1, i))`.
 pub(crate) proof fn lemma_final_state_stops(
@@ -531,6 +491,7 @@ fn skip_way(
     mut i: usize,
     whole: bool,
     Ghost(trans): Ghost<Seq<u16>>,
+    Ghost(accept): Ghost<Seq<u16>>,
     Ghost(state): Ghost<int>,
     Ghost(plain): Ghost<usize>,
     Ghost(first_final): Ghost<usize>,
@@ -539,16 +500,35 @@ fn skip_way(
         idx < ways@.len(),
         i <= bytes@.len(),
         state == plain + 1 + idx,
+        0 < state < accept.len(),
+        trans.len() == accept.len() * 256,
         wf_ways(trans, ways@, plain, first_final, whole),
     ensures
         i <= j <= bytes@.len(),
-        forall|k: int| i <= k < j ==> trans[state * 256 + bytes@[k] as int] as int == state,
+        forall|ext: Seq<u8>, best: Option<(int, int)>|
+            #[trigger] dfa_walk(trans, accept, bytes@ + ext, state, i as int, best)
+                == dfa_walk(
+                    trans,
+                    accept,
+                    bytes@ + ext,
+                    state,
+                    j as int,
+                    if j > i && accept[state] != 0 {
+                        Some((accept[state] as int - 1, j as int))
+                    } else {
+                        best
+                    },
+                ),
     no_unwind
 {
     let len = bytes.len();
     match ways[idx].search() {
         Search::Every => {
-            i = len;
+            if whole {
+                i = len;
+            } else {
+                i = skip_high_bit(bytes, i);
+            }
         }
         Search::HighBit => {
             i = skip_high_bit(bytes, i);
@@ -702,25 +682,20 @@ pub(crate) fn token_exec(
                 i,
                 whole,
                 Ghost(trans@),
+                Ghost(accept@),
                 Ghost(state as int),
                 Ghost(plain),
                 Ghost(first_final),
             );
             proof {
-                lemma_self_loop_run_equiv(
-                    trans@,
-                    accept@,
-                    bytes@,
-                    state as int,
-                    before_skip as int,
-                    i as int,
-                    best_at_enter,
-                );
-                let ghost best_after_skip = if accept@[state as int] != 0 {
+                let ghost best_after_skip = if i > before_skip && accept@[state as int] != 0 {
                     Some((accept@[state as int] as int - 1, i as int))
                 } else {
                     best_at_enter
                 };
+                assert(bytes@ + Seq::<u8>::empty() =~= bytes@);
+                assert(dfa_walk(trans@, accept@, bytes@ + Seq::<u8>::empty(), state as int, before_skip as int, best_at_enter)
+                    == dfa_walk(trans@, accept@, bytes@ + Seq::<u8>::empty(), state as int, i as int, best_after_skip));
                 assert forall|ext: Seq<u8>|
                     #[trigger] dfa_walk(trans@, accept@, bytes@ + ext, state as int, i as int, best_after_skip)
                         == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None)
@@ -728,16 +703,8 @@ pub(crate) fn token_exec(
                     assert((bytes@ + ext)[prev_i as int] == byte);
                     assert(dfa_walk(trans@, accept@, bytes@ + ext, prev_state as int, prev_i as int, opt_match_int(prev_best))
                         == dfa_walk(trans@, accept@, bytes@ + ext, start as int, from as int, None));
-                    assert forall|k: int| before_skip as int <= k < i as int implies (bytes@ + ext)[k] == bytes@[k] by {};
-                    lemma_self_loop_run_equiv(
-                        trans@,
-                        accept@,
-                        bytes@ + ext,
-                        state as int,
-                        before_skip as int,
-                        i as int,
-                        best_at_enter,
-                    );
+                    assert(dfa_walk(trans@, accept@, bytes@ + ext, state as int, before_skip as int, best_at_enter)
+                        == dfa_walk(trans@, accept@, bytes@ + ext, state as int, i as int, best_after_skip));
                 };
             }
         } else {
@@ -1112,20 +1079,20 @@ pub(crate) fn walk_exec(
                 i,
                 whole,
                 Ghost(trans@),
+                Ghost(accept@),
                 Ghost(state as int),
                 Ghost(plain),
                 Ghost(first_final),
             );
             proof {
-                lemma_self_loop_run_equiv(
-                    trans@,
-                    accept@,
-                    bytes@,
-                    state as int,
-                    before_skip as int,
-                    i as int,
-                    best_at_enter,
-                );
+                let ghost best_after_skip = if i > before_skip && accept@[state as int] != 0 {
+                    Some((accept@[state as int] as int - 1, i as int))
+                } else {
+                    best_at_enter
+                };
+                assert(bytes@ + Seq::<u8>::empty() =~= bytes@);
+                assert(dfa_walk(trans@, accept@, bytes@ + Seq::<u8>::empty(), state as int, before_skip as int, best_at_enter)
+                    == dfa_walk(trans@, accept@, bytes@ + Seq::<u8>::empty(), state as int, i as int, best_after_skip));
             }
         }
         let kind = accept[state];
@@ -2113,7 +2080,7 @@ impl LexIr {
         if let [mode] = &*self.modes {
             let mut pos = 0;
             loop {
-                pos = mode.skip(bytes, pos);
+                pos = mode.skip_with(bytes, pos, whole);
                 if pos == bytes.len() {
                     return Ok(0);
                 }
@@ -2129,7 +2096,7 @@ impl LexIr {
         loop {
             let m = stack.current();
             let mode = &self.modes[m];
-            pos = mode.skip(bytes, pos);
+            pos = mode.skip_with(bytes, pos, whole);
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
@@ -2176,7 +2143,7 @@ impl LexIr {
     /// `pos`, the token there, `pos` after it; `None` at the end.
     pub fn next_span(&self, input: &str, pos: &mut usize, failed: &mut Failed) -> Result<Option<Spanned>, LexError> {
         let (mode, bytes) = (&self.modes[0], input.as_bytes());
-        *pos = mode.skip(bytes, *pos);
+        *pos = mode.skip_with(bytes, *pos, true);
         if *pos == bytes.len() {
             return Ok(None);
         }
@@ -2585,9 +2552,18 @@ impl ModeIr {
     }
 
     /// Past the whitespace at `pos`: its bytes, or its automaton where
-    /// it is no set of them.
+    /// it is no set of them. Assumes raw bytes (`whole = false`); use
+    /// [`ModeIr::skip_with`] with `whole = true` when `bytes` is known
+    /// valid UTF-8.
     #[inline(always)]
-    pub fn skip(&self, bytes: &[u8], mut pos: usize) -> usize {
+    pub fn skip(&self, bytes: &[u8], pos: usize) -> usize {
+        self.skip_with(bytes, pos, false)
+    }
+
+    /// Past the whitespace at `pos`: its bytes, or its automaton where
+    /// it is no set of them, passing `whole` to the gap automaton.
+    #[inline(always)]
+    pub fn skip_with(&self, bytes: &[u8], mut pos: usize, whole: bool) -> usize {
         match &self.gap {
             None => {
                 while pos < bytes.len() && self.skips[bytes[pos] as usize] {
@@ -2595,7 +2571,7 @@ impl ModeIr {
                 }
             }
             Some(gap) => {
-                while let (_, Some((_, end))) = gap.token(bytes, pos, true) {
+                while let (_, Some((_, end))) = gap.token(bytes, pos, whole) {
                     pos = end;
                 }
             }
@@ -2878,5 +2854,76 @@ mod tests {
         let reference: Vec<_> = lexer.lex_spans(input.iter().copied()).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect();
         assert_eq!(out, reference);
         assert_eq!(ir.spans_bytes(input).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>(), reference);
+    }
+
+    #[test]
+    fn utf8_search_every_and_gap_reject_invalid_bytes() {
+        // `Re::any().plus()` in a UTF-8 lexer lowers to `Search::Every` via `utf8_closed`.
+        let lexer = Lexer::<char>::new(' ', Re::sym(' '), vec![Re::not_set([' ']).plus()]).unwrap();
+        let ir = LexIr::of_text(&lexer).unwrap();
+        ir.verify().unwrap();
+        assert_eq!(ir.spans("aé").unwrap().len(), 1);
+        assert!(ir.spans_bytes(b"a\xff").is_err());
+        assert!(ir.spans_bytes(b"a\xc3").is_err());
+
+        // Construct a UTF-8 automaton directly whose `Way::Needles` has `n=0, below=0, high=true` (`Search::Every`)
+        // using valid UTF-8 continuation transitions (so `utf8_closed` holds while raw `0xFF`/`0xC3` do not stay in state 4).
+        // Layout: 0 = dead, 1..=3 = plain (1 = start, 2/3 = UTF-8 continuation), 4 = way state (`plain = 3, first_final = 5`).
+        let mut trans = vec![0u16; 5 * 256];
+        // State 1 (start): 'a' -> 4 (accepts kind 0)
+        trans[256 + b'a' as usize] = 4;
+        // State 4 (accepts kind 0, Search::Every via utf8_closed): ASCII -> 4, 2-byte lead 0xC2..=0xDF -> 2, 3-byte -> 3 -> 2
+        for b in 0u8..0x80 {
+            trans[4 * 256 + b as usize] = 4;
+        }
+        for b in 0xC2u8..=0xDF {
+            trans[4 * 256 + b as usize] = 2;
+        }
+        for b in 0xE0u8..=0xEF {
+            trans[4 * 256 + b as usize] = 3;
+        }
+        for b in 0x80u8..=0xBF {
+            trans[2 * 256 + b as usize] = 4;
+            trans[3 * 256 + b as usize] = 2;
+        }
+        let raw_ir = baked::ir(
+            Alphabet::Utf8,
+            vec![baked::mode(
+                None,
+                ByteSet::empty(),
+                None,
+                0,
+                1,
+                Tables::Merged(baked::automaton(
+                    trans.leak(),
+                    vec![0u16, 0, 0, 0, 1].leak(),
+                    1,
+                    3,
+                    5,
+                    vec![Way::Needles { needles: [0; 3], n: 0, below: 0, high: true }].leak(),
+                )),
+            )]
+            .leak(),
+            vec![Transition::Stay].leak(),
+        );
+        // State 4 uses `Search::Every` via `utf8_closed`; verify `skip_way` respects `whole = false`.
+        let Tables::Merged(a) = raw_ir.mode(0).tables() else { unreachable!() };
+        assert_eq!(a.token(b"a\xc3\xa9", 0, false).1, Some((0, 3)));
+        assert_eq!(a.token(b"a\xff", 0, false).1, Some((0, 1)));
+        assert_eq!(a.token(b"a\xc3", 0, false).1, Some((0, 1)));
+        assert!(raw_ir.spans_bytes(b"a\xff").is_err());
+        assert!(raw_ir.spans_bytes(b"a\xc3").is_err());
+
+        // A UTF-8 gap automaton (comment `#...` to newline) must also reject invalid bytes when `whole == false`.
+        let ws = Re::union_all([
+            Re::sym(' '),
+            Re::sym('#').concat(Re::not_set(['\n']).star()).concat(Re::sym('\n')),
+        ]);
+        let lexer = Lexer::<char>::new(' ', ws, vec![Re::set('a'..='z').plus()]).unwrap();
+        let ir = LexIr::of_text(&lexer).unwrap();
+        ir.verify().unwrap();
+        assert_eq!(ir.spans("#ok\nab").unwrap().len(), 1);
+        assert!(ir.spans_bytes(b"#\xff\nab").is_err());
+        assert!(ir.spans_bytes(b"#\xc3").is_err());
     }
 }

@@ -314,6 +314,8 @@ pub enum CountedCtorError {
     /// The top form, [`CountedLexer::with_top`], is no container that
     /// says its length in bytes.
     TopIsNoContainer,
+    /// More token kinds than fit in a byte below `TK_END` (`255`).
+    TooManyKinds,
     /// The checks would do more than [`WORK_LIMIT`](crate::re::WORK_LIMIT):
     /// the headers' automata are too large.
     TooLarge,
@@ -334,6 +336,7 @@ impl fmt::Display for CountedCtorError {
             Self::UnknownKind(i) => write!(f, "form {i} names a kind that does not exist"),
             Self::NothingCloses(i) => write!(f, "form {i} opens a container that no form closes"),
             Self::TopIsNoContainer => write!(f, "the top form is no container that says its length in bytes"),
+            Self::TooManyKinds => write!(f, "more than 254 token kinds cannot be represented without colliding with TK_END (255)"),
             Self::TooLarge => write!(f, "the headers' automata are past the checks' limit of work"),
         }
     }
@@ -464,6 +467,9 @@ impl CountedLexer {
     }
 
     fn checked(kinds: usize, forms: Vec<Form>) -> Result<Self, CountedCtorError> {
+        if kinds >= 255 {
+            return Err(CountedCtorError::TooManyKinds);
+        }
         // The headers as automata, made once for the checks of each and
         // of every pair of them.
         let langs: Vec<Option<Lang<u8>>> = forms.iter().map(|form| Lang::of(&form.header)).collect();
@@ -475,11 +481,11 @@ impl CountedLexer {
             if form.then == Then::OPEN && !forms.iter().any(|form| form.then == Then::CLOSE) {
                 return Err(CountedCtorError::NothingCloses(i));
             }
-            if matches!(form.then, Then::OPEN | Then::CLOSE) {
-                continue;
-            }
             if form.header.nullable() {
                 return Err(CountedCtorError::Nullable(i));
+            }
+            if matches!(form.then, Then::OPEN | Then::CLOSE) {
+                continue;
             }
             let (Then::Bytes(count) | Then::Items(count)) = form.then else {
                 continue;
@@ -1455,10 +1461,10 @@ impl<'a, H: Headers> Cursor<'a, H> {
 
     /// The cursor at `place` over `whole`, the bytes it stood on and
     /// more after them.
-    fn resume(headers: &'a H, whole: &'a [u8], place: Place) -> Self {
+    fn resume(headers: &'a H, whole: &'a [u8], place: Place, max_depth: usize) -> Self {
         let Place { pos, owed, opened, frames, limits, ends, stop } = place;
         let input = &whole[..stop.unwrap_or(whole.len())];
-        Cursor { input, pos, owed, opened, frames, limits, ends, ..Cursor::new(headers, whole, usize::MAX) }
+        Cursor { input, pos, owed, opened, frames, limits, ends, ..Cursor::new(headers, whole, max_depth) }
     }
 }
 
@@ -1468,12 +1474,18 @@ impl<'a, H: Headers> Cursor<'a, H> {
 /// CBOR's, is whole, each byte walked once, so the value is read once.
 pub struct Walk<H: 'static> {
     headers: &'static H,
+    max_depth: usize,
     place: Option<Place>,
 }
 
 impl<H: Headers> Walk<H> {
     pub fn new(headers: &'static H) -> Self {
-        Walk { headers, place: None }
+        Walk { headers, max_depth: CountedLexer::DEFAULT_MAX_DEPTH, place: None }
+    }
+
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
     }
 }
 
@@ -1481,8 +1493,8 @@ impl<H: Headers + Sync> crate::stream::Ends for Walk<H> {
     fn walk(&mut self, bytes: &[u8]) -> Result<crate::stream::Prefix<()>, Error> {
         use crate::stream::Prefix;
         let mut cursor = match self.place.take() {
-            Some(place) => Cursor::resume(self.headers, bytes, place),
-            None => Cursor::new(self.headers, bytes, usize::MAX),
+            Some(place) => Cursor::resume(self.headers, bytes, place, self.max_depth),
+            None => Cursor::new(self.headers, bytes, self.max_depth),
         };
         let len = bytes.len();
         let needed = loop {
@@ -1920,6 +1932,43 @@ mod tests {
         // `room_for::<u8>(2)` must not clamp to `input.len() - cursor.pos() == 1`.
         let ahead_short = Ahead::new(&tabled, b"[x");
         assert_eq!(ahead_short.room_for::<u8>(2), 2);
+    }
+
+    #[test]
+    fn walk_enforces_default_depth_limit() {
+        use crate::stream::Ends;
+        // Static leaked header table matching `[` (open), `]` (close), `x` (plain).
+        let tabled: &'static Tabled<false> = Box::leak(Box::new(Tabled { first: test_tabled(), end: 2 }));
+        let mut walk = Walk::new(tabled);
+        let deep = vec![b'['; CountedLexer::DEFAULT_MAX_DEPTH + 10];
+        assert!(walk.walk(&deep).is_err());
+    }
+
+    #[test]
+    fn checked_rejects_nullable_open_close_and_too_many_kinds() {
+        assert_eq!(
+            CountedLexer::new(
+                1,
+                vec![
+                    Form { kind: 0, header: Re::sym(b'[').opt(), then: Then::OPEN },
+                    Form { kind: 1, header: Re::sym(b']'), then: Then::CLOSE },
+                ],
+            )
+            .unwrap_err(),
+            CountedCtorError::Nullable(0),
+        );
+        assert_eq!(
+            CountedLexer::new(
+                1,
+                vec![
+                    Form { kind: 0, header: Re::sym(b'['), then: Then::OPEN },
+                    Form { kind: 1, header: Re::sym(b']').opt(), then: Then::CLOSE },
+                ],
+            )
+            .unwrap_err(),
+            CountedCtorError::Nullable(1),
+        );
+        assert_eq!(CountedLexer::new(255, vec![]).unwrap_err(), CountedCtorError::TooManyKinds);
     }
 }
 

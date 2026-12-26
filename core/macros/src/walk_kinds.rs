@@ -320,10 +320,23 @@ pub(super) fn emit_walk_kinds(wir: &WalkIr, runtime: &TokenStream2) -> TokenStre
                 }
                 Op::LeafChild { col, rule, .. } => {
                     let rule_u16 = rule as u16;
+                    let lazy_check = match wir.rules[rule as usize].schedule {
+                        ReduceSchedule::Lazy(mask_id) => {
+                            let check = test_static_mask(wir, mask_id, &la_ident);
+                            quote! {
+                                let #la_ident = kinds.get(*pos).map_or(__PARSO_EOF, |&k| k as u16);
+                                if !(#check) {
+                                    return false;
+                                }
+                            }
+                        }
+                        ReduceSchedule::Eager | ReduceSchedule::Empty => quote! {},
+                    };
                     if skip_first_shift && !skipped {
                         skipped = true;
                         stmts.push(quote! {
                             *pos += 1;
+                            #lazy_check
                             tape.push(#runtime::tape::Reduction {
                                 rule: #runtime::lr::RuleId(#rule_u16),
                                 end: *pos as u32,
@@ -336,6 +349,7 @@ pub(super) fn emit_walk_kinds(wir: &WalkIr, runtime: &TokenStream2) -> TokenStre
                                 return false;
                             }
                             *pos += 1;
+                            #lazy_check
                             tape.push(#runtime::tape::Reduction {
                                 rule: #runtime::lr::RuleId(#rule_u16),
                                 end: *pos as u32,

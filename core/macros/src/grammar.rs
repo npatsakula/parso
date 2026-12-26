@@ -383,7 +383,9 @@ pub(crate) fn expand_grammar(
     };
 
     // Emission.
-    let module = Ident::new(&parsed.name.to_string().to_lowercase(), parsed.name.span());
+    let raw_name = parsed.name.to_string();
+    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
+    let module = Ident::new(&lower, parsed.name.span());
     // A row's node is its nonterminal, by construction (see the vocabulary
     // note); the row said in its parts, the quote's repetition taking them
     // in lockstep with the row's symbols one level in.

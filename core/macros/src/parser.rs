@@ -64,7 +64,8 @@ pub(crate) fn wrap(
     export: Option<TokenStream2>,
 ) -> TokenStream2 {
     let dsl = dsl.map(|text| crate::lexer::dsl_const("parser", text));
-    let module = Ident::new(&name.to_string(), name.span());
+    let raw_name = name.to_string();
+    let module = Ident::new(raw_name.strip_prefix("r#").unwrap_or(&raw_name), name.span());
     let uses = if whole {
         let reader = reader.then(|| quote_spanned! { name.span() =>
             #[doc(inline)]

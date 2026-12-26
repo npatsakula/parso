@@ -92,7 +92,8 @@ impl Spans {
     /// The identifier a description kept as its text.
     pub(crate) fn ident(&self, name: &str, pos: At) -> Ident {
         match name.strip_prefix("r#") {
-            Some(raw) => Ident::new_raw(raw, self.span(pos)),
+            Some(raw) if syn::parse_str::<Ident>(&format!("r#{raw}")).is_ok() => Ident::new_raw(raw, self.span(pos)),
+            Some(raw) => Ident::new(raw, self.span(pos)),
             None => Ident::new(name, self.span(pos)),
         }
     }

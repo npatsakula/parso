@@ -41,7 +41,8 @@
 //! # What the `unsafe` here rests on
 //!
 //! This is the one crate of parso that does not forbid `unsafe`, and
-//! it has eight blocks of it. For the walk and for the scan each: the
+//! it has 14 `unsafe` blocks (plus one `unsafe fn`, `Guard::close`).
+//! For the walk, the structured walk, and the scan each: the
 //! pointer to the code is made a function, the function is called, and
 //! the vectors written are closed. Once for both: a vector closed is
 //! made as long as what was written, the words past it read back in the
@@ -205,7 +206,9 @@ impl Backend for Cranelift {
             walk_ir.verify()?;
             ir.verify()
         })?;
-        if walk_ir.nts[walk_ir.start as usize].scc_kind == SccKind::LrSubwalk {
+        if walk_ir.nts[walk_ir.start as usize].scc_kind == SccKind::LrSubwalk
+            && !walk_ir.rules.iter().skip(1).any(|r| r.silent)
+        {
             return self.walk(ir, col_of);
         }
         walk_ir::walk_structured(walk_ir, ir, col_of, self.checked)
@@ -350,7 +353,7 @@ impl Compiled {
         // and gone on with.
         let mut stack: Vec<u32> = vec![0; if checked { 1 } else { 256 }];
         stack[0] = self.initial;
-        let mut room = if checked { 1 } else { kinds.len() * 2 + 64 };
+        let mut room = if checked { 1 } else { kinds.len().saturating_mul(2).saturating_add(64) };
         let mut frame =
             Frame { kinds: kinds.as_ptr(), count: kinds.len(), stack: std::ptr::null_mut(), stack_room: 0, tape: std::ptr::null_mut(), tape_room: 0, pos: 0, sp: 1, tp: 0, end: end as usize };
         let canary = Reduction { rule: RuleId(CANARY as u16), end: CANARY };
@@ -397,6 +400,9 @@ impl Compiled {
 
 impl CompiledWalk for Compiled {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
+        if kinds.len() > u32::MAX as usize {
+            return Err(u32::MAX as usize);
+        }
         let from = tape.len();
         let (code, pos, _) = self.run(kinds, tape, true);
         // Given the end, the walk stops at it or at the token refused.

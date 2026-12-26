@@ -493,36 +493,32 @@ fn moded_chunks_agree_with_structural_open_at_every_size() {
     }
 }
 
-/// A pop at the base and a stuck byte: the error after the chunk's tokens
-/// gives them first with `More`, the error on the next call, the same one
-/// on every call after and no tokens with it; one before any token is the
-/// call's own.
+/// A pop at the base and a stuck byte: the error after the chunk's valid
+/// tokens gives them first with `More` (never emitting the illegal popping
+/// token itself), the error on the next call, the same one on every call
+/// after and no tokens with it; one before any token is the call's own.
 #[test]
 fn moded_errors_are_sticky_and_follow_their_tokens() {
     let mut src = tpl::TokenSource::new("x }");
     let mut out = tpl::Structural { spans: vec![], kinds: vec![] };
     assert_eq!(src.next_chunk(&mut out), Ok(tpl::Chunk::More));
-    assert_eq!((out.spans.clone(), out.kinds.clone()), (vec![(0, 1), (2, 3)], vec![tpl::K_Ident, tpl::K_RBrace]));
+    assert_eq!((out.spans.clone(), out.kinds.clone()), (vec![(0, 1)], vec![tpl::K_Ident]));
     let pop = ModedLexError::PopAtBase { offset: 2 };
     assert_eq!(tpl::structural_open("x }"), Err(pop.clone()));
     assert_eq!(src.next_chunk(&mut out), Err(pop.clone()));
     assert!(out.spans.is_empty() && out.kinds.is_empty(), "no tokens with the error");
     assert_eq!(src.next_chunk(&mut out), Err(pop));
     assert!(out.spans.is_empty());
-    // One token a chunk: the pop alone is a chunk, its error the next call's.
+    // One token a chunk: the valid token is yielded, then PopAtBase on the next call.
     let mut src = tpl::TokenSource::new("x }");
     assert_eq!(src.next_chunk_with_limit(&mut out, 1), Ok(tpl::Chunk::More));
     assert_eq!(out.spans.clone(), vec![(0, 1)]);
-    assert_eq!(src.next_chunk_with_limit(&mut out, 1), Ok(tpl::Chunk::More));
-    assert_eq!(out.spans.clone(), vec![(2, 3)]);
     assert_eq!(src.next_chunk_with_limit(&mut out, 1), Err(ModedLexError::PopAtBase { offset: 2 }));
     assert!(out.spans.is_empty());
-    // The pop alone: its token is the chunk's, the error the next call's,
-    // as after any token; a stuck byte alone is the call's own.
+    // The pop alone: never emitted, the error is the call's own.
     let mut src = tpl::TokenSource::new("}");
-    assert_eq!(src.next_chunk(&mut out), Ok(tpl::Chunk::More));
-    assert_eq!(out.spans.clone(), vec![(0, 1)]);
     assert_eq!(src.next_chunk(&mut out), Err(ModedLexError::PopAtBase { offset: 0 }));
+    assert!(out.spans.is_empty());
     assert!(out.spans.is_empty());
     let mut src = comments::TokenSource::new("*/");
     let mut out = comments::Structural { spans: vec![], kinds: vec![] };

@@ -230,7 +230,15 @@ fn given(group: &Group) -> Result<Given, Refused> {
 /// the `use` naming it is, so a path that is no parser's is said there.
 pub(crate) fn fetch(path: &str, at: Span, original: &TokenStream2, fetched: &[(String, Fetched)]) -> TokenStream2 {
     // The path as it is written, each segment at the `use`.
-    let segments: Vec<Ident> = path.split("::").filter(|segment| !segment.is_empty()).map(|segment| Ident::new(segment, at)).collect();
+    let segments: Vec<Ident> = path
+        .split("::")
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| match segment.strip_prefix("r#") {
+            Some(raw) if syn::parse_str::<Ident>(&format!("r#{raw}")).is_ok() => Ident::new_raw(raw, at),
+            Some(raw) => Ident::new(raw, at),
+            None => Ident::new(segment, at),
+        })
+        .collect();
     let mut name = TokenStream2::new();
     for (nth, segment) in segments.iter().enumerate() {
         if nth > 0 || path.starts_with("::") {

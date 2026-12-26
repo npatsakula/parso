@@ -718,3 +718,59 @@ fn hybrid_first_first_conflict_subwalk() {
         }
     }
 }
+
+/// `WalkIr::build_without_units` must strip matching unit rules on both root
+/// and non-root `LrSubwalk`s without panicking in `WalkIr::interp`.
+#[test]
+fn build_without_units_root_and_non_root_subwalks() {
+    // Root left-recursive subwalk with a unit rule `e -> atom`.
+    let g_root: G = Grammar::from_prods([
+        ("e", "e", Some("add"), vec![nt("e"), ex("+"), nt("atom")]),
+        ("e", "e", Some("one"), vec![nt("atom")]),
+        ("atom", "atom", Some("num"), vec![ex("n")]),
+    ])
+    .unwrap();
+    let checked = g_root.checked(&"e").expect("checked");
+    let plan = checked.plan();
+    let lr = checked.lr().expect("lr");
+    let nt_kinds = default_kinds(&plan, &[], &[]);
+    let ir = WalkIr::build_without_units(&plan, &lr, &nt_kinds, None, |pr| pr.is_some_and(|p| *p == "one"))
+        .expect("build_without_units root");
+    ir.verify().expect("verify root");
+    let col_of = identity_col_of(&plan);
+    let input = cols_of(&plan, &["n", "+", "n"]);
+    let mut events = Vec::new();
+    ir.interp(&input, &col_of, None, &mut events).expect("interp root");
+    assert!(
+        events.iter().all(|e| plan.rule_prod(e.rule.0 as u32) != Some(&"one")),
+        "unit rule `one` should be stripped: {events:?}"
+    );
+
+    // Non-root `LrSubwalk` with a unit rule `sub -> atom` wrapped inside an acyclic outer rule.
+    let g_nested: G = Grammar::from_prods([
+        ("doc", "doc", Some("doc"), vec![ex("("), nt("sub"), ex(")")]),
+        ("sub", "sub", Some("add"), vec![nt("sub"), ex("+"), nt("atom")]),
+        ("sub", "sub", Some("one"), vec![nt("atom")]),
+        ("atom", "atom", Some("num"), vec![ex("n")]),
+    ])
+    .unwrap();
+    let checked = g_nested.checked(&"doc").expect("checked");
+    let plan = checked.plan();
+    let lr = checked.lr().expect("lr");
+    let nt_kinds = default_kinds(&plan, &[], &[]);
+    let ir = WalkIr::build_without_units(&plan, &lr, &nt_kinds, None, |pr| pr.is_some_and(|p| *p == "one"))
+        .expect("build_without_units nested");
+    ir.verify().expect("verify nested");
+    let col_of = identity_col_of(&plan);
+    let input = cols_of(&plan, &["(", "n", "+", "n", ")"]);
+    let mut events = Vec::new();
+    ir.interp(&input, &col_of, None, &mut events).expect("interp nested");
+    assert!(
+        events.iter().all(|e| plan.rule_prod(e.rule.0 as u32) != Some(&"one")),
+        "unit rule `one` should be stripped: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| plan.rule_prod(e.rule.0 as u32) == Some(&"doc")),
+        "outer `doc` should reduce: {events:?}"
+    );
+}

@@ -58,7 +58,7 @@ fn verify_walk_ir_rejects_bad_mask_shape() {
             &[],
             &[],
             &[],
-            0,
+            &[],
             &[],
         )
         .is_err()
@@ -152,7 +152,7 @@ fn verify_walk_ir_rejects_bad_subwalk_rank() {
             &[],
             &[],
             &[],
-            0,
+            &[],
             &subwalks,
         )
         .is_err()
@@ -227,7 +227,7 @@ fn verify_walk_ir_rejects_bad_leaf_child_rhs() {
             &[],
             &[],
             &[],
-            0,
+            &[],
             &[],
         )
         .is_err()
@@ -328,7 +328,7 @@ fn verify_walk_ir_rejects_push_frame_target_mismatch() {
             &frames,
             &[],
             &[0],
-            1,
+            &[FrameSlot { rule: 1, dot: 0, slot: 0 }],
             &[],
         )
         .is_err()
@@ -380,9 +380,7 @@ fn verify_walk_ir_rejects_oob_frame_slots() {
     let start_idx: u32 = kani::any();
     let chain_len: u16 = kani::any();
     kani::assume(chain_len >= 1 && chain_len <= 4);
-    let slots_len: usize = kani::any();
-    kani::assume(slots_len <= 4);
-    kani::assume((start_idx as usize).saturating_add(chain_len as usize) > slots_len);
+    kani::assume((start_idx as usize).saturating_add(chain_len as usize) > 1);
     let frames = [FramePlan {
         target_nt: 0,
         owner_topo_rank: 0,
@@ -409,7 +407,285 @@ fn verify_walk_ir_rejects_oob_frame_slots() {
             &frames,
             &[],
             &[start_idx],
-            slots_len,
+            &[FrameSlot { rule: 1, dot: 0, slot: 0 }],
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_walk_ir_rejects_push_frame_in_acyclic() {
+    let masks = [0u64; 1];
+    let nts = [
+        NtPlan {
+            kind: NtKind::Rule,
+            scc: 0,
+            scc_kind: SccKind::Acyclic,
+            topo_rank: 0,
+            nullable: false,
+            needs_follow: false,
+            single_prod: None,
+            dispatch_start: 0,
+            dispatch_len: 0,
+            empty_rule: None,
+            nullable_rule: None,
+            subwalk: None,
+        },
+        NtPlan {
+            kind: NtKind::Rule,
+            scc: 0,
+            scc_kind: SccKind::Cyclic,
+            topo_rank: 0,
+            nullable: false,
+            needs_follow: false,
+            single_prod: None,
+            dispatch_start: 0,
+            dispatch_len: 0,
+            empty_rule: None,
+            nullable_rule: None,
+            subwalk: None,
+        },
+    ];
+    let ops = [Op::PushFrame {
+        frame_id: 0,
+        target_nt: 1,
+        follow: FollowRef::Static(0),
+    }];
+    let rules = [
+        RulePlan {
+            lhs: 0,
+            rhs_start: 0,
+            rhs_len: 0,
+            schedule: ReduceSchedule::Empty,
+            bumps_depth: false,
+            silent: true,
+            ops_start: 0,
+            ops_len: 0,
+            max_slots: 1,
+        },
+        RulePlan {
+            lhs: 0,
+            rhs_start: 0,
+            rhs_len: 0,
+            schedule: ReduceSchedule::Empty,
+            bumps_depth: true,
+            silent: false,
+            ops_start: 0,
+            ops_len: 1,
+            max_slots: 1,
+        },
+    ];
+    let frames = [FramePlan {
+        target_nt: 1,
+        owner_topo_rank: 0,
+        chain_len: 1,
+        slots_saved: 1,
+        max_slots: 1,
+        child_parent_slot: 0,
+        resume_ops_start: 0,
+        resume_ops_len: 0,
+    }];
+    assert!(
+        verify_walk_ir(
+            4,
+            3,
+            1,
+            1,
+            0,
+            &masks,
+            &nts,
+            &[],
+            &rules,
+            &[],
+            &ops,
+            &frames,
+            &[],
+            &[0],
+            &[FrameSlot { rule: 1, dot: 0, slot: 0 }],
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_walk_ir_rejects_cross_scc_push_frame() {
+    let masks = [0u64; 1];
+    let scc_a: u32 = kani::any();
+    let scc_b: u32 = kani::any();
+    kani::assume(scc_a != scc_b);
+    let nts = [
+        NtPlan {
+            kind: NtKind::Rule,
+            scc: scc_a,
+            scc_kind: SccKind::Cyclic,
+            topo_rank: 0,
+            nullable: false,
+            needs_follow: false,
+            single_prod: None,
+            dispatch_start: 0,
+            dispatch_len: 0,
+            empty_rule: None,
+            nullable_rule: None,
+            subwalk: None,
+        },
+        NtPlan {
+            kind: NtKind::Rule,
+            scc: scc_b,
+            scc_kind: SccKind::Cyclic,
+            topo_rank: 0,
+            nullable: false,
+            needs_follow: false,
+            single_prod: None,
+            dispatch_start: 0,
+            dispatch_len: 0,
+            empty_rule: None,
+            nullable_rule: None,
+            subwalk: None,
+        },
+    ];
+    let ops = [Op::PushFrame {
+        frame_id: 0,
+        target_nt: 1,
+        follow: FollowRef::Static(0),
+    }];
+    let rules = [
+        RulePlan {
+            lhs: 0,
+            rhs_start: 0,
+            rhs_len: 0,
+            schedule: ReduceSchedule::Empty,
+            bumps_depth: false,
+            silent: true,
+            ops_start: 0,
+            ops_len: 0,
+            max_slots: 1,
+        },
+        RulePlan {
+            lhs: 0,
+            rhs_start: 0,
+            rhs_len: 0,
+            schedule: ReduceSchedule::Empty,
+            bumps_depth: true,
+            silent: false,
+            ops_start: 0,
+            ops_len: 1,
+            max_slots: 1,
+        },
+    ];
+    let frames = [FramePlan {
+        target_nt: 1,
+        owner_topo_rank: 0,
+        chain_len: 1,
+        slots_saved: 1,
+        max_slots: 1,
+        child_parent_slot: 0,
+        resume_ops_start: 0,
+        resume_ops_len: 0,
+    }];
+    assert!(
+        verify_walk_ir(
+            4,
+            3,
+            1,
+            1,
+            0,
+            &masks,
+            &nts,
+            &[],
+            &rules,
+            &[],
+            &ops,
+            &frames,
+            &[],
+            &[0],
+            &[FrameSlot { rule: 1, dot: 0, slot: 0 }],
+            &[],
+        )
+        .is_err()
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn verify_walk_ir_rejects_slots_saved_exceeding_max_slots() {
+    let masks = [0u64; 1];
+    let caller_max: u16 = kani::any();
+    let saved: u16 = kani::any();
+    kani::assume(saved >= 1 && saved <= 4 && caller_max < saved);
+    let nts = [NtPlan {
+        kind: NtKind::Rule,
+        scc: 0,
+        scc_kind: SccKind::Cyclic,
+        topo_rank: 0,
+        nullable: false,
+        needs_follow: false,
+        single_prod: None,
+        dispatch_start: 0,
+        dispatch_len: 0,
+        empty_rule: None,
+        nullable_rule: None,
+        subwalk: None,
+    }];
+    let ops = [Op::PushFrame {
+        frame_id: 0,
+        target_nt: 0,
+        follow: FollowRef::Static(0),
+    }];
+    let rules = [
+        RulePlan {
+            lhs: 0,
+            rhs_start: 0,
+            rhs_len: 0,
+            schedule: ReduceSchedule::Empty,
+            bumps_depth: false,
+            silent: true,
+            ops_start: 0,
+            ops_len: 0,
+            max_slots: 1,
+        },
+        RulePlan {
+            lhs: 0,
+            rhs_start: 0,
+            rhs_len: 0,
+            schedule: ReduceSchedule::Empty,
+            bumps_depth: true,
+            silent: false,
+            ops_start: 0,
+            ops_len: 1,
+            max_slots: caller_max,
+        },
+    ];
+    let frames = [FramePlan {
+        target_nt: 0,
+        owner_topo_rank: 0,
+        chain_len: 1,
+        slots_saved: saved,
+        max_slots: saved,
+        child_parent_slot: 0,
+        resume_ops_start: 0,
+        resume_ops_len: 0,
+    }];
+    assert!(
+        verify_walk_ir(
+            4,
+            3,
+            1,
+            1,
+            0,
+            &masks,
+            &nts,
+            &[],
+            &rules,
+            &[],
+            &ops,
+            &frames,
+            &[],
+            &[0],
+            &[FrameSlot { rule: 1, dot: 0, slot: 0 }],
             &[],
         )
         .is_err()

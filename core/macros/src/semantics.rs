@@ -128,13 +128,17 @@ fn action(r: u32) -> Ident {
 /// non-identifier spelling raw, and a name Rust cannot write even raw
 /// refused at its place.
 pub(super) fn ident(name: &str, span: Span) -> syn::Result<Ident> {
-    if matches!(name, "self" | "Self" | "super" | "crate" | "_") {
+    let raw = name.strip_prefix("r#").unwrap_or(name);
+    if raw.is_empty() || matches!(raw, "self" | "Self" | "super" | "crate" | "_") {
         return Err(syn::Error::new(span, format!("`semantics`: `{name}` can't name a rule, group or action")));
     }
-    Ok(match syn::parse_str::<Ident>(name) {
-        Ok(id) => id,
-        Err(_) => Ident::new_raw(name, span),
-    })
+    if let Ok(id) = syn::parse_str::<Ident>(raw) {
+        return Ok(id);
+    }
+    if syn::parse_str::<Ident>(&format!("r#{raw}")).is_ok() {
+        return Ok(Ident::new_raw(raw, span));
+    }
+    Err(syn::Error::new(span, format!("`semantics`: `{name}` is not a valid Rust identifier")))
 }
 
 /// Where a group's type is named by the field that holds it: `op:( … )`
@@ -2539,5 +2543,62 @@ mod tests {
             !cur_code.contains("insert (0") && !cur_code.contains("insert(0"),
             "cursor walk must not call Vec::insert(0, ...) for cyclic sep:\n{cur_code}"
         );
+    }
+
+    #[test]
+    fn parse_one_emits_for_lazy_start_and_omits_for_right_edge_list() {
+        let lazy_start = parser(quote! {
+            pub lazy_one {
+                ws = [' '];
+                Num = ['0'..='9']+;
+                start pair;
+                semantics;
+                rule pair {
+                    "(" Num ")" = "p",
+                }
+            }
+        });
+        assert!(!lazy_start.contains("compile_error"), "{lazy_start}");
+        assert!(lazy_start.contains("pub fn parse_one <"), "{lazy_start}");
+
+        let right_list = parser(quote! {
+            pub rlist {
+                ws = [' '];
+                Num = ['0'..='9']+;
+                start doc;
+                semantics;
+                rule doc {
+                    Num ("+" Num)* = "d",
+                }
+            }
+        });
+        assert!(!right_list.contains("compile_error"), "{right_list}");
+        assert!(!right_list.contains("pub fn parse_one <"), "right-edge list must not emit parse_one:\n{right_list}");
+    }
+
+    #[test]
+    fn invalid_dsl_idents_and_ast_reserved_root_error_without_panic() {
+        let sp = proc_macro2::Span::call_site();
+        assert!(ident(&super::snake("__"), sp).is_err());
+        assert!(ident(&super::snake("_1"), sp).is_err());
+        assert!(ident("r#self", sp).is_err());
+        assert!(ident("r#super", sp).is_err());
+        assert!(ident("r#crate", sp).is_err());
+        assert!(ident("r#Self", sp).is_err());
+        assert!(ident("r#_", sp).is_err());
+        assert!(ident("r#type", sp).is_ok());
+
+        let out = parser(quote! {
+            pub bad_ast {
+                ws = [' '];
+                Num = ['0'..='9']+;
+                start root;
+                ast;
+                rule root {
+                    Num = "num",
+                }
+            }
+        });
+        assert!(out.contains("compile_error") && out.contains("reserved by `ast`"), "{out}");
     }
 }

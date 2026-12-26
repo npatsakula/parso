@@ -187,20 +187,58 @@ impl ir_arms::Site for FusedModeSite<'_> {
             ir_arms::Kind::Is(kind) => {
                 let flat = first + kind as u8;
                 let push = push(quote! { #flat });
-                let on = self.emit_transition(self.trans[kind]);
-                quote! { #push #on }
+                let trans = self.trans[kind];
+                if matches!(trans, Transition::Pop) {
+                    quote! {
+                        match stack.pop_mode() {
+                            ::core::result::Result::Ok(__next) => {
+                                #push
+                                cur_mode = __next;
+                                continue 'modes;
+                            }
+                            ::core::result::Result::Err(_) => {
+                                if bn > 0 {
+                                    __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                                }
+                                return ::core::result::Result::Err(__refuse_pop(start));
+                            }
+                        }
+                    }
+                } else {
+                    let on = self.emit_transition(trans);
+                    quote! { #push #on }
+                }
             }
             ir_arms::Kind::In(kind, class) => {
                 let push = push(quote! { #kind + #first });
-                let on = self.emit_transition(self.decode_class(class));
-                quote! { #push #on }
+                let trans = self.decode_class(class);
+                if matches!(trans, Transition::Pop) {
+                    quote! {
+                        match stack.pop_mode() {
+                            ::core::result::Result::Ok(__next) => {
+                                #push
+                                cur_mode = __next;
+                                continue 'modes;
+                            }
+                            ::core::result::Result::Err(_) => {
+                                if bn > 0 {
+                                    __flush(out, kinds, &bs[..bn], &bk[..bn]);
+                                }
+                                return ::core::result::Result::Err(__refuse_pop(start));
+                            }
+                        }
+                    }
+                } else {
+                    let on = self.emit_transition(trans);
+                    quote! { #push #on }
+                }
             }
             ir_arms::Kind::Any(kind) => {
                 let push = push(quote! { #kind + #first });
                 quote! {
-                    #push
                     match stack.apply(THEN[(#kind + #first) as usize]) {
                         ::core::result::Result::Ok(()) => {
+                            #push
                             cur_mode = stack.current();
                             continue 'modes;
                         }
@@ -522,9 +560,12 @@ fn moded_structural_code(
                     .map_err(|start| __refuse_stuck(__cur, bytes, start))?;
                     if scan.kinds.len() > mark {
                         let start = scan.out[scan.out.len() - 1].0 as usize;
-                        stack
-                            .apply(THEN[scan.kinds[scan.kinds.len() - 1] as usize])
-                            .map_err(|_| __refuse_pop(start))?;
+                        let kind = scan.kinds[scan.kinds.len() - 1] as usize;
+                        if stack.apply(THEN[kind]).is_err() {
+                            scan.out.pop();
+                            scan.kinds.pop();
+                            return ::core::result::Result::Err(__refuse_pop(start));
+                        }
                     }
                     if CHUNKED && scan.kinds.len() >= stop {
                         break;
@@ -807,7 +848,9 @@ pub(crate) fn expand_moded_lexer(
     let vis = &parsed.vis;
     let name = &parsed.name;
     // The module carries the name's span, so an editor goes from `module::…` to the DSL.
-    let module = Ident::new(&name.to_string().to_lowercase(), name.span());
+    let raw_name = name.to_string();
+    let lower = raw_name.strip_prefix("r#").unwrap_or(&raw_name).to_lowercase();
+    let module = Ident::new(&lower, name.span());
     let kind_arms = variants
         .iter()
         .enumerate()
