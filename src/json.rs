@@ -21,11 +21,57 @@ use serde::Deserialize;
 use serde::de::DeserializeSeed;
 use serde::Serialize;
 
+crate::lexer! {
+    JsonTok {
+        ws     = [' ' '\t' '\n' '\r'];
+        Str    = '"' ( [^'"' '\\'] | '\\' ['"' '\\' '/' 'b' 'f' 'n' 'r' 't'] | '\\' 'u' ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] ['0'..='9' 'a'..='f' 'A'..='F'] )* '"';
+        Num    = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+        LBrace = "{";
+        RBrace = "}";
+        LBracket = "[";
+        RBracket = "]";
+        Comma  = ",";
+        Colon  = ":";
+        True   = "true";
+        False  = "false";
+        Null   = "null";
+    }
+}
+
+/// The generated scanner's kinds, mapped to the runtime regex order
+/// (K_STRING … K_NULL) that `Stream` matches on.
+pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
+    use jsontok::JsonTok;
+    jsontok::lex(input).map(|spans| {
+        spans
+            .into_iter()
+            .map(|(k, range)| Spanned {
+                kind: match k {
+                    JsonTok::Str => K_STRING,
+                    JsonTok::Num => K_NUMBER,
+                    JsonTok::LBrace => K_LBRACE,
+                    JsonTok::RBrace => K_RBRACE,
+                    JsonTok::LBracket => K_LBRACKET,
+                    JsonTok::RBracket => K_RBRACKET,
+                    JsonTok::Comma => K_COMMA,
+                    JsonTok::Colon => K_COLON,
+                    JsonTok::True => K_TRUE,
+                    JsonTok::False => K_FALSE,
+                    JsonTok::Null => K_NULL,
+                },
+                start: range.start,
+                len: range.end - range.start,
+            })
+            .collect()
+    })
+}
+
 use crate::cfg::Ast;
 use crate::cfg::Grammar;
 use crate::cfg::Sym;
 use crate::cfg::Tok;
 use crate::lex::LexCtorError;
+use crate::lex::LexError;
 use crate::lex::Lexer;
 use crate::lex::Spanned;
 use crate::re::Re;
@@ -233,12 +279,9 @@ impl Json {
     /// streaming: no AST is materialized (see the deserialization
     /// section), and structural errors carry byte offsets.
     pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
-        let spans = self
-            .byte_lexer
-            .lex_str(input)
-            .map_err(|e| {
-                Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
-            })?;
+        let spans = scan(input).map_err(|e| {
+            Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
+        })?;
         let mut stream = Stream {
             input,
             spans,

@@ -289,28 +289,28 @@ fn to_re(expr: &Expr) -> Re<char> {
     }
 }
 
-fn to_tokens(expr: &Expr) -> TokenStream2 {
+fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
     match &expr.kind {
-        ExprKind::Sym(c) => quote! { ::parso::re::Re::sym(#c) },
-        ExprKind::Str(s) => quote! { ::parso::re::Re::string(#s.chars()) },
+        ExprKind::Sym(c) => quote! { #runtime::re::Re::sym(#c) },
+        ExprKind::Str(s) => quote! { #runtime::re::Re::string(#s.chars()) },
         ExprKind::Class(ranges, false) => {
             let chars = expand_ranges(ranges);
-            quote! { ::parso::re::Re::set([#(#chars),*]) }
+            quote! { #runtime::re::Re::set([#(#chars),*]) }
         }
         ExprKind::Class(ranges, true) => {
             let chars = expand_ranges(ranges);
-            quote! { ::parso::re::Re::not_set([#(#chars),*]) }
+            quote! { #runtime::re::Re::not_set([#(#chars),*]) }
         }
         ExprKind::Concat(parts) => {
-            let parts = parts.iter().map(to_tokens);
-            quote! { ::parso::re::Re::concat_all([#(#parts),*]) }
+            let parts = parts.iter().map(|p| to_tokens(p, runtime));
+            quote! { #runtime::re::Re::concat_all([#(#parts),*]) }
         }
         ExprKind::Alt(parts) => {
-            let parts = parts.iter().map(to_tokens);
-            quote! { ::parso::re::Re::union_all([#(#parts),*]) }
+            let parts = parts.iter().map(|p| to_tokens(p, runtime));
+            quote! { #runtime::re::Re::union_all([#(#parts),*]) }
         }
         ExprKind::Diff(parts) => {
-            let parts = parts.iter().map(to_tokens);
+            let parts = parts.iter().map(|p| to_tokens(p, runtime));
             quote! {{
                 let mut iter = [#(#parts),*].into_iter();
                 let mut acc = iter.next().expect("nonempty");
@@ -321,15 +321,15 @@ fn to_tokens(expr: &Expr) -> TokenStream2 {
             }}
         }
         ExprKind::Star(inner) => {
-            let inner = to_tokens(inner);
+            let inner = to_tokens(inner, runtime);
             quote! { #inner.star() }
         }
         ExprKind::Plus(inner) => {
-            let inner = to_tokens(inner);
+            let inner = to_tokens(inner, runtime);
             quote! { #inner.plus() }
         }
         ExprKind::Opt(inner) => {
-            let inner = to_tokens(inner);
+            let inner = to_tokens(inner, runtime);
             quote! { #inner.opt() }
         }
     }
@@ -374,13 +374,32 @@ pub fn lexer(input: TokenStream) -> TokenStream {
 
     // Resolve the runtime crate's real name (the user may have renamed
     // the `parso` dependency).
-    let runtime = match proc_macro_crate::crate_name("parso") {
-        Ok(proc_macro_crate::FoundCrate::Itself) => quote! { ::parso },
-        Ok(proc_macro_crate::FoundCrate::Name(name)) => {
-            let ident = Ident::new(&name, proc_macro2::Span::call_site());
+    // Resolution: downstream users name the facade (`parso` or a
+    // rename); inside our own workspace the facade is `Itself`, where
+    // `::parso` does not resolve — but `parso-core` is always a
+    // dependency there, so fall through to it.
+    let parso_lookup = proc_macro_crate::crate_name("parso");
+    let core_lookup = proc_macro_crate::crate_name("parso-core");
+    let runtime = match (&parso_lookup, &core_lookup) {
+        (Ok(proc_macro_crate::FoundCrate::Name(name)), _) => {
+            let ident = Ident::new(name, proc_macro2::Span::call_site());
             quote! { ::#ident }
         }
-        Err(_) => quote! { ::parso },
+        (_, Ok(proc_macro_crate::FoundCrate::Name(name))) => {
+            let ident = Ident::new(name, proc_macro2::Span::call_site());
+            quote! { ::#ident }
+        }
+        _ => {
+            return syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "parso lexer!: cannot resolve the runtime crate \
+                     (parso: {parso_lookup:?}, parso-core: {core_lookup:?})"
+                ),
+            )
+            .to_compile_error()
+            .into()
+        }
     };
 
     // Compile-time checking: run the real construction checks on the
@@ -418,8 +437,8 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     let module = format_ident!("{}", name.to_string().to_lowercase());
     let variants: Vec<&Ident> = parsed.tokens.iter().map(|(n, _)| n).collect();
     let runtime_regexes: Vec<TokenStream2> =
-        parsed.tokens.iter().map(|(_, e)| to_tokens(e)).collect();
-    let runtime_ws = to_tokens(&parsed.ws);
+        parsed.tokens.iter().map(|(_, e)| to_tokens(e, &runtime)).collect();
+    let runtime_ws = to_tokens(&parsed.ws, &runtime);
     let lexers_ident = format_ident!("__PARSO_LEXERS_{}", name);
     let kind_arms: Vec<TokenStream2> = variants
         .iter()

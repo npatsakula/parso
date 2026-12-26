@@ -20,7 +20,10 @@ pub use parso_core::lex;
 pub use parso_core::re;
 
 #[cfg(feature = "serde")]
-pub use parso_core::json;
+pub mod json;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::lexer;
+
+#[cfg(feature = "serde")]
+pub use parso_core::lr;

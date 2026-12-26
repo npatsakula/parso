@@ -414,9 +414,6 @@ dependencies = [
 [[package]]
 name = "parso-core"
 version = "0.1.0"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "parso-macros"

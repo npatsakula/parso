@@ -11,8 +11,6 @@ pub mod cfg;
 pub mod re;
 pub mod shape;
 
-#[cfg(feature = "serde")]
-pub mod json;
 mod bytes;
-mod lr;
+pub mod lr;
 pub mod lex;

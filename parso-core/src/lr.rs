@@ -49,7 +49,7 @@ enum Action {
     Error,
 }
 
-pub(crate) struct Lr<Ex, Pn, Pr, Nd> {
+pub struct Lr<Ex, Pn, Pr, Nd> {
     terms: Vec<LrTerm<Ex, Pn>>,
     rules: Vec<LrRule<Pr>>,
     node_of: Vec<Nd>,
@@ -69,7 +69,7 @@ where
 {
     /// Builds canonical LR(1) tables, or `None` on any conflict or size
     /// blow-up (the caller falls back to the span-forest engine).
-    pub(crate) fn try_compile<Nt: Ord + Clone>(
+    pub fn try_compile<Nt: Ord + Clone>(
         grammar: &Grammar<Ex, Pn, Nt, Pr, Nd>,
         start: &Nt,
     ) -> Option<Lr<Ex, Pn, Pr, Nd>> {
@@ -272,7 +272,7 @@ where
 
     /// The single AST if the input parses; empty otherwise (an LR(1)
     /// table without conflicts admits exactly one parse).
-    pub(crate) fn parse<Pl: Clone>(
+    pub fn parse<Pl: Clone>(
         &self,
         convert: &impl Fn(&Pl) -> Pn,
         tokens: &[Tok<Ex, Pl>],

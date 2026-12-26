@@ -233,3 +233,31 @@ fn borrowed_fields_parse_zero_copy() {
     assert!(v[0].name.as_ptr() < doc.as_ptr().wrapping_add(doc.len()), "borrowed from input");
     assert_eq!(v[0].name, "user1");
 }
+
+
+#[test]
+fn generated_scanner_agrees_with_checked_engine() {
+    // The lexer!-generated scanner must agree byte-for-byte with the
+    // runtime table engine (spans, kinds, error offsets).
+    let json = json();
+    let engine = json.lexer().compile_bytes().unwrap();
+    let mut docs: Vec<&str> = DOCS.to_vec();
+    docs.extend_from_slice(&[
+        "[1,]", "{\"a\":}", "[1] 2", "", "[-]", "\"a\\q\"", "{", "}",
+        "[", "{\"a\" 1}", "{\"a\":1,}", "tru", "01", "   ", "[[[]]]",
+    ]);
+    for doc in &docs {
+        let generated = parso::json::scan(doc);
+        let runtime = engine.lex_str(doc);
+        match (generated, runtime) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.len(), b.len(), "count on {doc:?}");
+                for (x, y) in a.iter().zip(b.iter()) {
+                    assert_eq!((x.kind, x.start, x.len), (y.kind, y.start, y.len), "span on {doc:?}");
+                }
+            }
+            (Err(e1), Err(e2)) => assert_eq!(e1, e2, "error on {doc:?}"),
+            (a, b) => panic!("verdict on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
