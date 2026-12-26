@@ -94,8 +94,13 @@ impl Tag {
     pub const UTF8_STRING: Tag = Tag::universal(12);
     pub const SEQUENCE: Tag = Tag::universal(16);
     pub const SET: Tag = Tag::universal(17);
+    pub const NUMERIC_STRING: Tag = Tag::universal(18);
     pub const PRINTABLE_STRING: Tag = Tag::universal(19);
+    pub const TELETEX_STRING: Tag = Tag::universal(20);
     pub const IA5_STRING: Tag = Tag::universal(22);
+    pub const VISIBLE_STRING: Tag = Tag::universal(26);
+    pub const UNIVERSAL_STRING: Tag = Tag::universal(28);
+    pub const BMP_STRING: Tag = Tag::universal(30);
     pub const UTC_TIME: Tag = Tag::universal(23);
     pub const GENERALIZED_TIME: Tag = Tag::universal(24);
 
@@ -125,10 +130,15 @@ impl fmt::Display for Tag {
                 12 => "UTF8String",
                 16 => "SEQUENCE",
                 17 => "SET",
+                18 => "NumericString",
                 19 => "PrintableString",
+                20 => "TeletexString",
                 22 => "IA5String",
                 23 => "UTCTime",
                 24 => "GeneralizedTime",
+                26 => "VisibleString",
+                28 => "UniversalString",
+                30 => "BMPString",
                 _ => return write!(f, "[UNIVERSAL {number}]"),
             }),
             Class::Application => write!(f, "[APPLICATION {number}]"),

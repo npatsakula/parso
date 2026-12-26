@@ -174,6 +174,9 @@ fn main() {
         Some(arg) if arg.parse::<usize>().is_err() => args.next().unwrap(),
         _ => "/etc/ssl/cert.pem".to_string(),
     };
+    // `ab.py` hands every lab binary the corpora's directory; the
+    // certificates are the system's.
+    let path = if std::path::Path::new(&path).is_dir() { "/etc/ssl/cert.pem".to_string() } else { path };
     let passes = args.next().and_then(|n| n.parse().ok()).unwrap_or(9);
     let pem = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let certs = certificates(&pem);

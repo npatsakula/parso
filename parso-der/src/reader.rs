@@ -42,6 +42,13 @@ impl<'i> Reader<'i> {
         T::read(self)
     }
 
+    /// The whole input, for the bytes of a value read between two of
+    /// [`Reader::pos`]: a `SET OF`'s values, held to their order.
+    #[inline]
+    pub fn input(&self) -> &'i [u8] {
+        self.cur.lexer().input()
+    }
+
     /// Where the value ahead starts.
     #[inline]
     pub fn pos(&self) -> usize {

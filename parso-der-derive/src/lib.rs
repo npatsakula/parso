@@ -27,20 +27,78 @@ enum Tagged {
     Implicit(u32),
 }
 
-/// DER's own keys: `#[der(explicit = 0)]` and `#[der(implicit = 0)]`.
+/// DER's own keys: `#[der(explicit = 0)]`, `#[der(implicit = 0)]`, and
+/// on a variant `#[der(oid = "1.2.840.113549.1.1.11")]`.
 const OWN: &[OwnKey] = &[
     OwnKey { key: "explicit", places: &[Place::Field, Place::Variant], valued: true },
     OwnKey { key: "implicit", places: &[Place::Field, Place::Variant], valued: true },
+    OwnKey { key: "oid", places: &[Place::Variant], valued: true },
 ];
 
+/// What a field or a variant says beside its tag.
+struct Marks {
+    tagged: Tagged,
+    /// `DEFAULT`: the value it has where it is absent, and is not written
+    /// as (X.690 §11.5). `default` alone is `Default::default()`.
+    default: Option<TokenStream2>,
+    /// The object identifier a variant is chosen by, as its bytes.
+    oid: Option<(Vec<u8>, String)>,
+}
+
 fn tagged(attrs: &[syn::Attribute], place: Place) -> syn::Result<Tagged> {
+    marks(attrs, place).map(|m| m.tagged)
+}
+
+/// An object identifier's dotted text as its contents' bytes (X.690
+/// §8.19), or why it is none.
+fn oid_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let arcs: Vec<u64> = text
+        .split('.')
+        .map(|a| if a.is_empty() || (a.len() > 1 && a.starts_with('0')) { None } else { a.parse().ok() })
+        .collect::<Option<_>>()
+        .ok_or_else(|| format!("`{text}` is no object identifier: numbers with dots between"))?;
+    let (first, second) = match arcs[..] {
+        [first, second, ..] if first < 2 && second < 40 || first == 2 => (first, second),
+        _ => return Err(format!("`{text}` is no object identifier: two numbers at least, the first 0, 1 or 2, and under 0 and 1 a second below 40")),
+    };
+    let lead = (first * 40).checked_add(second).ok_or_else(|| format!("`{text}`'s first two numbers are too large"))?;
+    let mut bytes = Vec::new();
+    for arc in std::iter::once(lead).chain(arcs[2..].iter().copied()) {
+        let groups = (64 - arc.leading_zeros()).div_ceil(7).max(1);
+        for group in (0..groups).rev() {
+            let seven = (arc >> (7 * group)) as u8 & 0x7F;
+            bytes.push(if group == 0 { seven } else { seven | 0x80 });
+        }
+    }
+    Ok(bytes)
+}
+
+fn marks(attrs: &[syn::Attribute], place: Place) -> syn::Result<Marks> {
     let mut found = Tagged::Own;
+    let mut default = None;
+    let mut oid = None;
     for s in model::said(attrs, Fmt::Der, place, OWN)? {
         let explicit = match s.key.as_str() {
             "explicit" => true,
             "implicit" => false,
+            "default" if place == Place::Field => {
+                default = Some(match &s.value {
+                    Value::Expr(e) => quote! { #e },
+                    _ => quote! { ::core::default::Default::default() },
+                });
+                continue;
+            }
+            "oid" => {
+                let text = match &s.value {
+                    Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(t), .. })) => t.value(),
+                    _ => return Err(syn::Error::new(s.span, "`oid` is the identifier's numbers, a string: `#[der(oid = \"1.2.840.113549.1.1.11\")]`")),
+                };
+                let bytes = oid_bytes(&text).map_err(|e| syn::Error::new(s.span, e))?;
+                oid = Some((bytes, text));
+                continue;
+            }
             key => {
-                return Err(syn::Error::new(s.span, format!("`{key}` is not read from DER: a field is under its own tag, `explicit = n` or `implicit = n`")));
+                return Err(syn::Error::new(s.span, format!("`{key}` is not read from DER: a field is under its own tag, `explicit = n` or `implicit = n`, and may have a `default`; a variant may be chosen by its `oid`")));
             }
         };
         if !matches!(found, Tagged::Own) {
@@ -53,7 +111,7 @@ fn tagged(attrs: &[syn::Attribute], place: Place) -> syn::Result<Tagged> {
         };
         found = if explicit { Tagged::Explicit(number) } else { Tagged::Implicit(number) };
     }
-    Ok(found)
+    Ok(Marks { tagged: found, default, oid })
 }
 
 /// The type a value of `ty` is read as, and what makes the value of it.
@@ -120,11 +178,18 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
             let mut reads = Vec::new();
             let mut names = Vec::new();
             for (place, field) in data.fields.iter().enumerate() {
-                let tagged = match tagged(&field.attrs, Place::Field) {
-                    Ok(tagged) => tagged,
+                let Marks { tagged, default, .. } = match marks(&field.attrs, Place::Field) {
+                    Ok(m) => m,
                     Err(e) => return e.to_compile_error(),
                 };
                 let (optional, inner) = option_inner(&field.ty);
+                if optional && default.is_some() {
+                    return syn::Error::new_spanned(
+                        &field.ty,
+                        "an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type",
+                    )
+                    .to_compile_error();
+                }
                 if optional
                     && matches!(tagged, Tagged::Own)
                     && place + 1 < data.fields.len()
@@ -146,8 +211,28 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                     None => quote! { e.in_index(#place) },
                 };
-                let read = read_of(&field.ty, &tagged, step);
-                reads.push(quote! { let #held = #read; });
+                let read = read_of(&field.ty, &tagged, step.clone());
+                match default {
+                    None => reads.push(quote! { let #held = #read; }),
+                    Some(default) => {
+                        // Absent, it is the default; written, it is not it
+                        // (X.690 §11.5), which DER leaves out.
+                        let (ty, at) = (&field.ty, at_of(&field.ty, &tagged));
+                        reads.push(quote! {
+                            let #held: #ty = if #at {
+                                let __at = cur.pos();
+                                let __v: #ty = #read;
+                                if __v == #default {
+                                    let e = #KRATE::__private::written_default(__at);
+                                    return ::core::result::Result::Err(#step);
+                                }
+                                __v
+                            } else {
+                                #default
+                            };
+                        });
+                    }
+                }
                 names.push(match &field.ident {
                     Some(ident) => quote! { #ident: #held },
                     None => quote! { #held },
@@ -168,6 +253,10 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 },
             )
         }
+        Data::Enum(data) if by_oid(data) => match oid_read(name, data) {
+            Ok(read) => (quote! { cur.at(#KRATE::Tag::SEQUENCE) }, read),
+            Err(e) => return e.to_compile_error(),
+        },
         Data::Enum(data) => {
             let mut ats = Vec::new();
             let mut arms = Vec::new();
@@ -205,9 +294,13 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     let life = trait_lifetime(&input.generics);
     let echoed = echoed_params(&input.generics);
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
-    // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace; a
-    // choice has none.
-    let own_tag = matches!(input.data, Data::Struct(_))
+    // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace, and
+    // so is a choice by an identifier; a choice of values has none.
+    let own_tag = match &input.data {
+        Data::Struct(_) => true,
+        Data::Enum(e) => by_oid(e),
+        Data::Union(_) => false,
+    }
         .then(|| quote! { impl #impl_generics #KRATE::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
         const _: () = {
@@ -245,6 +338,134 @@ fn held_by(variant: &syn::Variant) -> syn::Result<(&syn::Type, Tagged)> {
     }
 }
 
+/// Whether an enum is a choice by an object identifier: a variant of it
+/// says `oid`.
+fn by_oid(data: &syn::DataEnum) -> bool {
+    data.variants.iter().any(|v| marks(&v.attrs, Place::Variant).is_ok_and(|m| m.oid.is_some()))
+}
+
+/// A variant of a choice by an identifier: its identifier's bytes, or
+/// none for the last, which holds the identifier and the rest; and what
+/// it holds after the identifier, if anything.
+struct ByOid<'a> {
+    ident: &'a syn::Ident,
+    oid: Option<(Vec<u8>, String)>,
+    rest: Option<&'a syn::Type>,
+}
+
+/// The variants of a choice by an identifier, held to its shapes: each
+/// says `oid` and holds nothing (no parameters) or one value (the
+/// parameters, `Option<T>` where they may be absent); the last may say
+/// none and hold the identifier and the rest, `Other(Oid<'a>, Option<Raw<'a>>)`.
+fn by_oid_variants(data: &syn::DataEnum) -> syn::Result<Vec<ByOid<'_>>> {
+    let n = data.variants.len();
+    let mut out: Vec<ByOid<'_>> = Vec::new();
+    for (place, v) in data.variants.iter().enumerate() {
+        let m = marks(&v.attrs, Place::Variant)?;
+        if !matches!(m.tagged, Tagged::Own) {
+            return Err(syn::Error::new_spanned(v, "a choice by an object identifier is a SEQUENCE of it and what follows; its variants take no tag"));
+        }
+        let fields: Vec<&syn::Type> = v.fields.iter().map(|f| &f.ty).collect();
+        match (&m.oid, fields.len(), matches!(v.fields, Fields::Named(_))) {
+            (_, _, true) => return Err(syn::Error::new_spanned(v, "a variant holds the parameters, `Name(Type)`, or nothing")),
+            (Some(_), 0 | 1, _) => {}
+            (Some(_), _, _) => return Err(syn::Error::new_spanned(v, "a variant chosen by its `oid` holds the parameters, one value, or nothing")),
+            (None, 2, _) if place + 1 == n => {}
+            (None, ..) => {
+                return Err(syn::Error::new_spanned(
+                    v,
+                    "in a choice by an object identifier every variant says its `oid`, but the last, which may hold any other: `Other(Oid<'a>, Option<Raw<'a>>)`",
+                ))
+            }
+        }
+        if let Some((bytes, text)) = &m.oid
+            && let Some(twice) = out.iter().find(|o| o.oid.as_ref().is_some_and(|(b, _)| b == bytes))
+        {
+            return Err(syn::Error::new_spanned(v, format!("`{text}` chooses `{}` already", twice.ident)));
+        }
+        out.push(ByOid { ident: &v.ident, oid: m.oid, rest: match fields.len() { 1 => Some(fields[0]), 2 => Some(fields[1]), _ => None } });
+    }
+    Ok(out)
+}
+
+/// A choice by an identifier read: the SEQUENCE, the identifier, the
+/// variant whose `oid` it is and what it holds, and the end.
+fn oid_read(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+    let vs = by_oid_variants(data)?;
+    let mut arms = Vec::new();
+    let mut other = None;
+    for v in &vs {
+        let ident = v.ident;
+        match (&v.oid, v.rest) {
+            (Some((bytes, _)), None) => {
+                let bytes = proc_macro2::Literal::byte_string(bytes);
+                arms.push(quote! { #bytes => #name::#ident, });
+            }
+            (Some((bytes, text)), Some(ty)) => {
+                let bytes = proc_macro2::Literal::byte_string(bytes);
+                arms.push(quote! {
+                    #bytes => #name::#ident(<#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| e.in_field(#text))?),
+                });
+            }
+            (None, Some(ty)) => {
+                other = Some(quote! {
+                    _ => #name::#ident(__oid, <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| e.in_field("parameters"))?),
+                });
+            }
+            (None, None) => unreachable!("held to its shapes"),
+        }
+    }
+    let other = other.unwrap_or_else(|| quote! {
+        _ => return ::core::result::Result::Err(#KRATE::__private::unknown_oid(__at, &__oid)),
+    });
+    Ok(quote! {
+        cur.begin(#KRATE::Tag::SEQUENCE)?;
+        let __at = cur.pos();
+        let __oid = <#KRATE::Oid<'_> as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?;
+        let __v = match __oid.as_bytes() {
+            #(#arms)*
+            #other
+        };
+        cur.end()?;
+        ::core::result::Result::Ok(__v)
+    })
+}
+
+/// A choice by an identifier written: a SEQUENCE of the variant's
+/// identifier and what it holds.
+fn oid_write(name: &syn::Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+    let vs = by_oid_variants(data)?;
+    let arms = vs.iter().map(|v| {
+        let ident = v.ident;
+        match (&v.oid, v.rest) {
+            (Some((bytes, _)), None) => {
+                let bytes = proc_macro2::Literal::byte_string(bytes);
+                quote! { #name::#ident => out.primitive(#KRATE::Tag::OBJECT_IDENTIFIER, #bytes), }
+            }
+            (Some((bytes, _)), Some(_)) => {
+                let bytes = proc_macro2::Literal::byte_string(bytes);
+                quote! {
+                    #name::#ident(held) => {
+                        out.primitive(#KRATE::Tag::OBJECT_IDENTIFIER, #bytes)?;
+                        #KRATE::Write::<#KRATE::Der>::write(held, out)
+                    }
+                }
+            }
+            (None, _) => quote! {
+                #name::#ident(oid, held) => {
+                    #KRATE::Write::<#KRATE::Der>::write(oid, out)?;
+                    #KRATE::Write::<#KRATE::Der>::write(held, out)
+                }
+            },
+        }
+    });
+    Ok(quote! {
+        out.constructed(#KRATE::Tag::SEQUENCE, |out| match self {
+            #(#arms)*
+        })
+    })
+}
+
 fn expand_write(input: TokenStream2) -> TokenStream2 {
     let input: DeriveInput = match syn::parse2(input) {
         Ok(input) => input,
@@ -255,8 +476,8 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         Data::Struct(data) => {
             let mut writes = Vec::new();
             for (place, field) in data.fields.iter().enumerate() {
-                let tagged = match tagged(&field.attrs, Place::Field) {
-                    Ok(tagged) => tagged,
+                let Marks { tagged, default, .. } = match marks(&field.attrs, Place::Field) {
+                    Ok(m) => m,
                     Err(e) => return e.to_compile_error(),
                 };
                 let value = match &field.ident {
@@ -266,7 +487,18 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                         quote! { &self.#index }
                     }
                 };
-                writes.push(write_of(value, &field.ty, &tagged));
+                let write = write_of(value.clone(), &field.ty, &tagged);
+                writes.push(match default {
+                    None => write,
+                    Some(default) => {
+                        let ty = &field.ty;
+                        quote! {
+                            if *#value != { let __d: #ty = #default; __d } {
+                                #write
+                            }
+                        }
+                    }
+                });
             }
             quote! {
                 out.constructed(#KRATE::Tag::SEQUENCE, |out| {
@@ -275,6 +507,10 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 })
             }
         }
+        Data::Enum(data) if by_oid(data) => match oid_write(name, data) {
+            Ok(write) => write,
+            Err(e) => return e.to_compile_error(),
+        },
         Data::Enum(data) => {
             let mut arms = Vec::new();
             for (place, variant) in data.variants.iter().enumerate() {

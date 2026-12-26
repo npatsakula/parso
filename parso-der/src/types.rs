@@ -161,6 +161,14 @@ impl<'i> Oid<'i> {
         &self.0
     }
 
+    /// The identifier whose contents' bytes `bytes` are, unchecked: what
+    /// [`oid!`](crate::oid) makes, its bytes encoded and checked when the
+    /// program is compiled.
+    #[doc(hidden)]
+    pub const fn __from_encoded(bytes: &'static [u8]) -> Oid<'static> {
+        Oid(Cow::Borrowed(bytes))
+    }
+
     /// Its numbers.
     pub fn arcs(&self) -> impl Iterator<Item = u64> + '_ {
         let mut bytes = self.0.iter();
@@ -283,8 +291,13 @@ impl<const N: u32, T: Write<Der>> Write<Der> for Implicit<N, T> {
     }
 }
 
-/// `SET OF`: written with its values in the order of their bytes, as
-/// the rules have it, and read in the order they stand in.
+/// `SET OF`: its values in the order of their encodings' bytes, as
+/// X.690 §11.6 has DER put them — written so, and read only so, a value
+/// before the one ahead of it refused at its first byte. Two alike may
+/// stand together. (The rule compares the encodings as octet strings,
+/// the shorter padded with zeros at its end; two whole encodings, each
+/// its tag, its length and that many bytes, are never one the other's
+/// beginning, so that is their bytes' order.)
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SetOf<T>(pub Vec<T>);
 
@@ -292,12 +305,34 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for SetOf<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.begin(Tag::SET)?;
         let mut out = Vec::new();
+        // The bytes of the value before, as where they start and end: a
+        // set of one, as most of a name's are, compares nothing.
+        let (mut from, mut to) = (0, 0);
         while cur.more() {
+            let at = cur.pos();
             out.push(T::read(cur)?);
+            if to != 0 && in_order(cur.input(), from..to, at..cur.pos()).is_err() {
+                return Err(out_of_order(at));
+            }
+            (from, to) = (at, cur.pos());
         }
         cur.end()?;
         Ok(SetOf(out))
     }
+}
+
+/// Whether the value at `this` is not before the one at `before`.
+#[inline(never)]
+fn in_order(input: &[u8], before: std::ops::Range<usize>, this: std::ops::Range<usize>) -> Result<(), ()> {
+    match input[this] < input[before] {
+        true => Err(()),
+        false => Ok(()),
+    }
+}
+
+#[cold]
+fn out_of_order(at: usize) -> Error {
+    Error::syntax(at, "a SET OF's values in the order of their bytes (X.690 §11.6)", "one before the value ahead of it")
 }
 
 impl<'i, T: Read<'i, Der>> At<'i> for SetOf<T> {
@@ -350,6 +385,11 @@ pub enum Value<'i> {
 }
 
 impl<'i> Read<'i, Der> for Value<'i> {
+    // Inlined into the reader's crate, where the lexer it calls is: in
+    // this one, with `x509`'s code beside it, the two fell into different
+    // codegen units and the lexer was not inlined (+4% instructions on
+    // the lab's `dom` row).
+    #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.peek_tag() {
             Some((tag, false)) => Ok(Value::Primitive(tag, Cow::Borrowed(cur.primitive(tag)?))),
@@ -384,4 +424,114 @@ impl Write<Der> for Value<'_> {
             }
         }
     }
+}
+
+/// An identifier's dotted numbers as its contents' bytes (X.690 §8.19),
+/// into `out` where it has room, and their count: what [`oid!`](crate::oid)
+/// calls twice when the program is compiled, once to count and once to
+/// fill. A text that is no identifier stops the compiling, saying why.
+#[doc(hidden)]
+pub const fn oid_encode_into(text: &str, out: &mut [u8]) -> usize {
+    let t = text.as_bytes();
+    let (mut i, mut n, mut place) = (0, 0, 0);
+    let mut first = 0u64;
+    while i <= t.len() {
+        // One number, up to a dot or the end.
+        let start = i;
+        let mut arc = 0u64;
+        while i < t.len() && t[i] != b'.' {
+            let d = t[i];
+            if d < b'0' || d > b'9' {
+                panic!("an object identifier is numbers with dots between");
+            }
+            arc = match arc.checked_mul(10) {
+                Some(a) => match a.checked_add((d - b'0') as u64) {
+                    Some(a) => a,
+                    None => panic!("an object identifier's number is past 64 bits"),
+                },
+                None => panic!("an object identifier's number is past 64 bits"),
+            };
+            i += 1;
+        }
+        if i == start || (i - start > 1 && t[start] == b'0') {
+            panic!("an object identifier is numbers with dots between, none empty or led by a zero");
+        }
+        i += 1;
+        let value = match place {
+            0 => {
+                if arc > 2 {
+                    panic!("an object identifier's first number is 0, 1 or 2");
+                }
+                first = arc;
+                place = 1;
+                continue;
+            }
+            1 => {
+                if first < 2 && arc >= 40 {
+                    panic!("under 0 and 1, an object identifier's second number is below 40");
+                }
+                match (first * 40).checked_add(arc) {
+                    Some(v) => v,
+                    None => panic!("an object identifier's first two numbers are too large"),
+                }
+            }
+            _ => arc,
+        };
+        place += 1;
+        // Seven bits a byte, the high one set on all but the last.
+        let mut groups = 1;
+        while groups < 10 && value >> (7 * groups) != 0 {
+            groups += 1;
+        }
+        let mut g = groups;
+        while g > 0 {
+            g -= 1;
+            let seven = (value >> (7 * g)) as u8 & 0x7F;
+            if n < out.len() {
+                out[n] = if g == 0 { seven } else { seven | 0x80 };
+            }
+            n += 1;
+        }
+    }
+    if place < 2 {
+        panic!("an object identifier has two numbers at least");
+    }
+    n
+}
+
+/// [`oid_encode_into`] into an array of the length it counted.
+#[doc(hidden)]
+pub const fn oid_encode<const N: usize>(text: &str) -> [u8; N] {
+    let mut out = [0u8; N];
+    oid_encode_into(text, &mut out);
+    out
+}
+
+/// The count of [`oid_encode_into`].
+#[doc(hidden)]
+pub const fn oid_len(text: &str) -> usize {
+    oid_encode_into(text, &mut [])
+}
+
+/// An [`Oid`] from its dotted numbers, encoded when the program is
+/// compiled: a constant, compared with what is read by its bytes, and a
+/// text that is no identifier is an error of the compiling.
+///
+/// ```
+/// use parso_der::{oid, Oid};
+///
+/// const SHA256_WITH_RSA: Oid<'static> = oid!("1.2.840.113549.1.1.11");
+/// assert_eq!(SHA256_WITH_RSA.as_bytes(), b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b");
+/// assert_eq!(SHA256_WITH_RSA, Oid::new(&[1, 2, 840, 113549, 1, 1, 11]).unwrap());
+/// ```
+///
+/// ```compile_fail
+/// const BAD: parso_der::Oid<'static> = parso_der::oid!("3.1");
+/// ```
+#[macro_export]
+macro_rules! oid {
+    ($text:literal) => {{
+        const __BYTES: &[u8] = &$crate::__private::oid_encode::<{ $crate::__private::oid_len($text) }>($text);
+        $crate::Oid::__from_encoded(__BYTES)
+    }};
 }

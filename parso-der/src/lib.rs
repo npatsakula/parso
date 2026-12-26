@@ -34,7 +34,15 @@
 //! variant `#[der(explicit = 0)]` is `[0] EXPLICIT`, a tag around the value,
 //! and `#[der(implicit = 0)]` is `[0] IMPLICIT`, a tag in place of its own.
 //! An `Option` is `OPTIONAL`: there if a value of its type stands
-//! there, by its tag.
+//! there, by its tag. `#[der(default)]` (or `default = <expr>`) is
+//! `DEFAULT`: left out of the bytes where it has that value, and
+//! refused where it is written with it (X.690 §11.5).
+//!
+//! An enum whose variants say `#[der(oid = "1.2.840.10045.2.1")]` is a
+//! choice by object identifier, `SEQUENCE { OBJECT IDENTIFIER, … }` as an
+//! `AlgorithmIdentifier` is: each variant its identifier and what follows
+//! it, none or one value, a last variant `(Oid, T)` taking any other.
+//! [`oid!`] is an identifier made at compile time, a constant.
 //!
 //! The std types: an integer is an `INTEGER` of any width up to 128
 //! bits, a `bool` a `BOOLEAN`, `()` is `NULL`, a `String` and a `&str`
@@ -46,7 +54,18 @@
 //! * [`Integer`], [`OctetString`], [`BitString`], [`Oid`], [`UtcTime`],
 //!   [`GeneralizedTime`] and [`SetOf`] are the values that are ASN.1's
 //!   own, borrowed from the input; [`Explicit`] and [`Implicit`] are a
-//!   tag as a type, for where there is no field to put it on.
+//!   tag as a type, for where there is no field to put it on. A
+//!   `SetOf` is written in the order of its elements' bytes and refused
+//!   where it is read in another (X.690 §11.6).
+//! * The character strings, each under its own tag and held to its
+//!   alphabet: [`Utf8String`], [`PrintableString`], [`Ia5String`],
+//!   [`NumericString`], [`VisibleString`] borrowed as text, and
+//!   [`BmpString`], [`UniversalString`], [`TeletexString`] as bytes made
+//!   text on asking.
+//! * [`x509`]: certificates as RFC 5280 has them, read borrowed and
+//!   written back to their bytes — the names, the validity as
+//!   `SystemTime`, the key, the extensions with `basicConstraints`,
+//!   `keyUsage` and `subjectAltName` decoded — and PEM.
 //! * [`Raw`] is one value of any kind, whole, its bytes: `ANY`, a
 //!   string that may be of several kinds, and what a signature is made
 //!   over. [`Value`] is any value as a tree.
@@ -60,11 +79,13 @@
 //!   them, the shortest, so BER that is not DER is refused by every
 //!   reader here.
 //!
-//! Not here: a default, a field left out when it has the value the
-//! type says, which is an `Option` to this crate; a set's order, which
-//! is written and not required of what is read; a time's date, which
-//! is its text; the strings that are not ASCII or UTF-8.
+//! Not here: a signature's or a chain's checking; the other
+//! extensions decoded (each is its bytes, [`x509::Extension::value_as`]
+//! reads them as a type of one's own); BER, the encodings DER is one of.
 #![forbid(unsafe_code)]
+
+// The derives name the crate by its name, as its users do, here too.
+extern crate self as parso_der;
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use grammar::{Class, Tag};
@@ -73,6 +94,7 @@ pub use parso_der_derive::{ReadDer, WriteDer};
 pub use read::{read, read_prefix, read_prefix_with, read_with, At, OwnTag};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::Reader;
+pub use strings::{BmpString, Ia5String, NumericString, PrintableString, TeletexString, UniversalString, Utf8String, VisibleString};
 pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
 pub use write::{encoded_len, write, write_into, write_to, Writer};
 
@@ -93,9 +115,30 @@ impl Format for Der {
     type WriteError = Error;
 }
 
+/// What derived code names and nothing else should.
+#[doc(hidden)]
+pub mod __private {
+    use crate::{Error, ErrorKind, Oid};
+    pub use crate::types::{oid_encode, oid_len};
+
+    /// A field written with its `DEFAULT` value, which DER leaves out.
+    #[cold]
+    pub fn written_default(at: usize) -> Error {
+        Error::syntax(at, "no value equal to the field's DEFAULT, which DER leaves out (X.690 §11.5)", "that value written")
+    }
+
+    /// An identifier no variant of a choice by one has.
+    #[cold]
+    pub fn unknown_oid(at: usize, oid: &Oid<'_>) -> Error {
+        Error::at(at, ErrorKind::Unknown { what: "object identifier", name: oid.to_string(), nearest: None })
+    }
+}
+
 mod error;
 pub mod grammar;
 mod read;
 mod reader;
+mod strings;
 mod types;
 mod write;
+pub mod x509;

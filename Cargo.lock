@@ -1230,11 +1230,15 @@ dependencies = [
 name = "parso-der"
 version = "0.1.0"
 dependencies = [
+ "const-oid",
  "der",
  "parso-core",
  "parso-der-derive",
  "parso-macros",
+ "pem-rfc7468",
  "proptest",
+ "spki",
+ "x509-cert",
 ]
 
 [[package]]
