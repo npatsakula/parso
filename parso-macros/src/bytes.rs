@@ -643,6 +643,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     let indices: Vec<usize> = (0..variants.len()).collect();
     let kinds: Vec<Ident> = variants.iter().map(|v| format_ident!("K_{}", v)).collect();
     let markers: Vec<Ident> = variants.iter().map(|v| format_ident!("__token_{}", v)).collect();
+    let token_trait = super::token_trait(name, &variants);
     let kind_count = variants.len();
     let end_kind = tokens.len();
 
@@ -892,6 +893,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                 #[doc(hidden)]
                 pub struct #markers;
             )*
+            #token_trait
 
             #(
                 #[doc(hidden)]

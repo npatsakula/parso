@@ -211,8 +211,15 @@ impl Spans {
         self.spans[pos.0 as usize]
     }
 
+    /// A refusal as plain lines, `note: …` and `help: …` after its
+    /// message, at its place; each other place it is about an error of
+    /// its own there, a macro's error having one span.
     fn error(&self, e: &parso_dsl::Error) -> syn::Error {
-        syn::Error::new(self.span(e.at), &e.message)
+        let mut error = syn::Error::new(self.span(e.at), e.to_string());
+        for (at, said) in &e.labels {
+            error.combine(syn::Error::new(self.span(*at), said));
+        }
+        error
     }
 
     /// The identifier a description kept as its text.
@@ -1034,6 +1041,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // token name in a grammar fails to compile with "cannot find type
     // `__token_X` in module …" — proc macros cannot enumerate another
     // macro's output, but they can name its types.
+    let token_trait = token_trait(name, &variants);
     let markers = variants.iter().map(|v| {
         let marker = format_ident!("__token_{}", v);
         quote! {
@@ -1087,6 +1095,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             }
 
             #(#markers)*
+            #token_trait
 
             #[allow(non_upper_case_globals)]
             const WS: [bool; 256] = [#(#ws_table),*];
@@ -1646,6 +1655,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
         quote! { #name::#v => #k, }
     });
     let s_consts = spelling_consts(modes.iter().flat_map(|m| m.tokens.iter().map(|t| (t.0, t.1))));
+    let token_trait = token_trait(name, &variants);
     let markers = variants.iter().map(|v| {
         let marker = format_ident!("__token_{}", v);
         quote! {
@@ -1670,6 +1680,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             }
 
             #(#markers)*
+            #token_trait
 
             /// Flat kind → variant.
             #[inline]
@@ -1857,6 +1868,10 @@ struct GrammarInput {
     /// For a parser's grammar, what each exact terminal stands for, as
     /// an error shows it.
     spelling: Vec<(char, String)>,
+    /// For a parser's grammar, the tokens of its lexer, which the macro
+    /// knows: a name of none is refused here, in words, and not by what
+    /// the emission asks of the lexer's module.
+    known: Option<Vec<String>>,
 }
 
 fn named(spans: &mut Spans, name: &Ident) -> Named {
@@ -2084,6 +2099,7 @@ impl GrammarInput {
             },
             spans: Spans::default(),
             spelling: Vec::new(),
+            known: None,
         };
         let mut spans = Spans { text, ..spans };
         let mut rules: Vec<Rule> = Vec::new();
@@ -2270,10 +2286,98 @@ fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, pr
     }
 }
 
-/// `<prefix><name>` with the span of where a rule names `name`.
-fn spanned_token(prefix: &str, name: &str, spans: &[(String, proc_macro2::Span)]) -> Ident {
-    let span = spans.iter().find(|(n, _)| n == name).map_or_else(proc_macro2::Span::call_site, |(_, s)| *s);
-    Ident::new(&format!("{prefix}{name}"), span)
+/// The key a lexer's `IsToken` knows a token's name by: FNV-1a over
+/// the name, 128 bits wide.
+fn token_key(name: &str) -> u128 {
+    let name = name.strip_prefix("r#").unwrap_or(name);
+    name.bytes().fold(0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128, |hash, byte| {
+        (hash ^ u128::from(byte)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b)
+    })
+}
+
+/// What a lexer answers a grammar with of its tokens: `IsToken<key>`,
+/// a token's kind by a key of its name, for anything. A proc macro sees
+/// nothing of another's output, so a grammar asks for each token it
+/// names, and a name the lexer has none of is an error, in words:
+/// "`Number` is no token of the lexer `Vocab`", under the name.
+pub(crate) fn token_trait(lexer: &Ident, variants: &[&Ident]) -> TokenStream2 {
+    let message = format!("`{{Self}}` is no token of the lexer `{lexer}`");
+    let label = format!("no token of `{lexer}`");
+    let names: Vec<String> = variants.iter().map(|v| format!("`{}`", v.to_string().trim_start_matches("r#"))).collect();
+    let note = match names.as_slice() {
+        [] => format!("the lexer `{lexer}` makes no token"),
+        [one] => format!("the lexer `{lexer}` makes {one}"),
+        [init @ .., last] => format!("the lexer `{lexer}` makes {} and {last}", init.join(", ")),
+    };
+    let keys = variants.iter().map(|v| proc_macro2::Literal::u128_unsuffixed(token_key(&v.to_string())));
+    let kinds = variants.iter().map(|v| format_ident!("K_{}", v));
+    quote! {
+        /// A token's kind by a key of its name, which a grammar asks for
+        /// each token it names.
+        #[doc(hidden)]
+        #[diagnostic::on_unimplemented(message = #message, label = #label, note = #note)]
+        pub trait IsToken<const KEY: u128> {
+            const KIND: u8;
+        }
+        #(impl<T: ?::core::marker::Sized> IsToken<#keys> for T {
+            const KIND: u8 = #kinds;
+        })*
+    }
+}
+
+/// The kind of the token `name` the grammar asks its lexer for, by
+/// the constant [`token_queries`] makes of it.
+fn token_kind(name: &str, span: Span) -> TokenStream2 {
+    let name = format_ident!("__TOKEN_{}", name.trim_start_matches("r#"), span = span);
+    quote! { #name }
+}
+
+/// What a grammar asks the lexer at `path` of each token it names: a
+/// constant of its kind, by the lexer's `IsToken`, and so an error under
+/// the name where the lexer has no token of it, once a token. The type
+/// asked about is a unit struct of the token's name, in a module of the
+/// grammar's.
+fn token_queries(path: &syn::Path, names: &[(String, Span)]) -> TokenStream2 {
+    // Not the first name of the path, which it would hide.
+    let first = path.segments.first().map(|segment| segment.ident.to_string());
+    let holder = format_ident!("{}", if first.as_deref() == Some("tokens") { "tokens_named" } else { "tokens" });
+    let structs = names.iter().map(|(name, span)| {
+        let named = match name.strip_prefix("r#") {
+            Some(raw) => Ident::new_raw(raw, *span),
+            None => Ident::new(name, *span),
+        };
+        quote::quote_spanned! {*span=> pub struct #named; }
+    });
+    let consts = names.iter().map(|(name, span)| {
+        let key = proc_macro2::Literal::u128_unsuffixed(token_key(name));
+        let constant = token_kind(name, *span);
+        let named = match name.strip_prefix("r#") {
+            Some(raw) => Ident::new_raw(raw, *span),
+            None => Ident::new(name, *span),
+        };
+        // Every token of what is asked under the name, so that the error
+        // is there and not at the whole macro.
+        let (holder, trait_) = (Ident::new(&holder.to_string(), *span), Ident::new("__IsToken", *span));
+        let asked = quote::quote_spanned! {*span=> <#holder::#named as #trait_<#key>>::KIND };
+        quote! {
+            #[doc(hidden)]
+            #[allow(non_upper_case_globals, dead_code)]
+            const #constant: u8 = {
+                #[allow(unused_imports)]
+                use super::*;
+                use #path::IsToken as #trait_;
+                #asked
+            };
+        }
+    });
+    quote! {
+        #[doc(hidden)]
+        #[allow(non_camel_case_types, dead_code)]
+        mod #holder {
+            #(#structs)*
+        }
+        #(#consts)*
+    }
 }
 
 #[proc_macro]
@@ -2358,7 +2462,11 @@ fn parser_tokens(input: TokenStream2) -> TokenStream2 {
         }
     };
     let mut grammar = match syn::parse2::<GrammarInput>(lowered.grammar.clone()) {
-        Ok(parsed) => expand_grammar(GrammarInput { spelling: lowered.spelling, ..parsed }),
+        Ok(parsed) => expand_grammar(GrammarInput {
+            spelling: lowered.spelling,
+            known: Some(stub::lexer_tokens(lowered.lexer.clone())),
+            ..parsed
+        }),
         Err(e) => e.to_compile_error(),
     };
     // A refusal of either half keeps that half's names: see `stub`.
@@ -2407,6 +2515,12 @@ fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
     grammar.labels = split.labels.clone();
     grammar.token_labels = split.token_labels.clone();
     grammar.spelling = spelling;
+    grammar.known = Some(match &tokens {
+        Tokens::Text(lexer) => {
+            lexer.tokens.iter().chain(lexer.modes.iter().flat_map(|mode| &mode.tokens)).map(|token| token.name.clone()).collect()
+        }
+        Tokens::Bytes(lexer) => lexer.tokens.iter().map(|token| token.name.clone()).chain(lexer.end.iter().map(|end| end.name.clone())).collect(),
+    });
     let reader = split.reader;
     grammar.model = split;
     let spans = grammar.spans.clone();
@@ -2439,6 +2553,11 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     };
     let start = parsed.start.as_ref().expect("a lowered grammar has its start");
     let (rows, token_refs, strict_bridge) = (&lowered.rows, &lowered.token_refs, lowered.strict_bridge);
+    if let Some(known) = &parsed.known
+        && let Some(e) = parsed.model.unknown(known)
+    {
+        return parsed.spans.error(&e).to_compile_error();
+    }
 
     // Compile-time construction: the same engine the runtime uses.
     use parso_core::cfg::Sym;
@@ -2463,7 +2582,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         eprint!("grammar {}: {}", parsed.name, grammar.parse_plan(&start_nt).dump());
     }
     let certificate = grammar.certify(&start_nt);
-    if let Some(e) = lowered.refusal(&certificate, &parsed.spelling) {
+    if let Some(e) = lowered.refusal(&grammar, &certificate, &parsed.spelling) {
         return parsed.spans.error(&e).to_compile_error();
     }
     match certificate {
@@ -2604,24 +2723,28 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             collect_ref_spans(items, &parsed.spans, &mut ref_spans);
         }
     }
+    let token_span = |name: &str| match parsed.terminals.iter().find(|(_, id)| *id == name) {
+        Some((_, id)) => id.span(),
+        None => ref_spans.iter().find(|(n, _)| n == name).map_or_else(Span::call_site, |(_, s)| *s),
+    };
     let token_label_arms = parsed.token_labels.iter().map(|(name, text)| {
         quote! { #runtime::lr::ExpectedTerm::Payload(#name) => ::std::format!("{}", #text), }
     });
     // A label of a rule's name is the words an error says it in.
     let rule_label_arms = parsed.token_labels.iter().map(|(name, text)| quote! { #name => ::core::option::Option::Some(#text), });
+    let ref_span = |name: &str| ref_spans.iter().find(|(n, _)| n == name).map_or_else(Span::call_site, |(_, s)| *s);
+    // Each token the grammar names, asked of the lexer once.
     let token_markers: Vec<_> = match parsed.tokens_path.as_ref() {
-        Some(path) => token_refs
-            .iter()
-            .map(|t| {
-                let marker = spanned_token("__token_", &t.to_string(), &ref_spans);
-                quote! {
-                    const _: () = {
-                        use super::*;
-                        let _proof: #path::#marker = #path::#marker;
-                    };
+        Some(path) => {
+            let mut names: Vec<(String, Span)> = Vec::new();
+            let named = token_refs.iter().map(|t| (t.clone(), ref_span(t)));
+            for (name, span) in named.chain(parsed.terminals.iter().map(|(_, id)| (id.to_string(), id.span()))) {
+                if !names.iter().any(|(n, _)| *n == name) {
+                    names.push((name, span));
                 }
-            })
-            .collect(),
+            }
+            vec![token_queries(path, &names)]
+        }
         None => Vec::new(),
     };
 
@@ -2634,7 +2757,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         Vec<TokenStream2>,
         Vec<TokenStream2>,
     ) = if strict_bridge {
-        let path = parsed.tokens_path.as_ref().expect("checked above");
         // payload terminals in first-use order, then the declared
         // exacts — order is not semantic (the runtime bridge is
         // kind-indexed), only determinism is
@@ -2655,14 +2777,8 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             .collect();
         let kind_exprs: Vec<TokenStream2> = payloads
             .iter()
-            .map(|p| {
-                let k = spanned_token("K_", &p.to_string(), &ref_spans);
-                quote! { #path::#k }
-            })
-            .chain(parsed.terminals.iter().map(|(_, id)| {
-                let k = format_ident!("K_{}", id);
-                quote! { #path::#k }
-            }))
+            .map(|p| token_kind(p, ref_span(p)))
+            .chain(parsed.terminals.iter().map(|(_, id)| token_kind(&id.to_string(), id.span())))
             .collect();
         let n = term_exprs.len();
         let tables = vec![quote! {
@@ -2682,19 +2798,8 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 [#(#kind_exprs),*]
             };
         }];
-        let markers = parsed
-            .terminals
-            .iter()
-            .map(|(_, id)| {
-                let marker = format_ident!("__token_{}", id);
-                quote! {
-                    const _: () = {
-                        use super::*;
-                        let _proof: #path::#marker = #path::#marker;
-                    };
-                }
-            })
-            .collect();
+        // The terminals are asked of the lexer with the rest.
+        let markers = Vec::new();
         if dump {
             eprintln!(
                 "grammar {}: {} terminals linked ({} payload, {} \
@@ -2715,7 +2820,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // lexer's dense kinds. Needs the strict bridge for those kinds; other
     // grammars stay on `Lr::parse` or the forest.
     let direct_tier = if strict_bridge {
-        let path = parsed.tokens_path.as_ref().expect("checked above");
         parso_core::lr::Lr::try_compile(&grammar, &start_nt).and_then(|lr| {
             // A tier's step to the next makes nothing, so the tables do it in none.
             let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
@@ -2737,8 +2841,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                         unreachable!("the end of input has no kind")
                     }
                 };
-                let k = spanned_token("K_", &id.to_string(), &ref_spans);
-                quote! { #path::#k }
+                token_kind(&id, token_span(&id))
             };
             let prod_of = |p: &str| {
                 prod_vocab
@@ -2781,8 +2884,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
                 parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
             };
-            let k = spanned_token("K_", &id.to_string(), &ref_spans);
-            quote! { #path::#k }
+            token_kind(&id, token_span(&id))
         };
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
         let prod_ident = |p: &str| {
@@ -2903,7 +3005,6 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             // names the descent tier gave them, or gives them here.
             let one_pass = plan.is_ll1();
             if one_pass && first_descent.is_none() {
-                let path = parsed.tokens_path.as_ref().expect("the direct tier has `tokens`");
                 let exact_ids = &parsed.terminals;
                 let kind_of = |t: &parso_core::lr::ExpectedTerm<char, &str>| {
                     let id = match t {
@@ -2916,8 +3017,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                         parso_core::lr::ExpectedTerm::Payload(p) => p.to_string(),
                         parso_core::lr::ExpectedTerm::Eof => unreachable!("the end of input has no kind"),
                     };
-                    let k = spanned_token("K_", &id.to_string(), &ref_spans);
-                    quote! { #path::#k }
+                    token_kind(&id, token_span(&id))
                 };
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
@@ -3151,15 +3251,15 @@ mod grammar_tests {
             }
         });
         assert!(!out.contains("compile_error"), "{out}");
-        // the marker existence proof and the named kind ABI
-        assert!(out.contains("__token_A"), "{out}");
-        assert!(out.contains("K_A"), "{out}");
+        // each token asked of the lexer once, by its `IsToken`
+        assert_eq!(out.matches("const __TOKEN_A").count(), 1, "{out}");
+        assert_eq!(out.matches("const __TOKEN_P").count(), 1, "{out}");
+        assert!(out.contains("use lex :: IsToken as __IsToken"), "{out}");
         // the parallel tables, payload-first-use then exacts
         assert!(out.contains("TERMINALS"), "{out}");
         assert!(out.contains("TERMINAL_KINDS"), "{out}");
         assert!(out.contains("Term :: Payload (\"P\")"), "{out}");
         assert!(out.contains("Term :: Exact ('a')"), "{out}");
-        assert!(out.contains("K_P"), "{out}");
     }
 
     /// Presence-gated discipline: a `tokens` grammar with UNDECLARED

@@ -237,7 +237,7 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
         }
     };
     let certificate = built.certify(&start);
-    let certificate = match (&certificate, lowered.refusal(&certificate, spelling)) {
+    let certificate = match (&certificate, lowered.refusal(&built, &certificate, spelling)) {
         (_, Some(refusal)) => Err(refusal.message),
         (Certificate::Noncanonical { lookahead }, _) => {
             Ok(format!("unambiguous by the noncanonical test with {lookahead} of lookahead; parsed by the forest and not by tables"))

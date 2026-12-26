@@ -49,7 +49,14 @@ assert_eq!((tree.rule(root), tree.label(root)), ("expr", "add"));
 ```
 
 `Handle::build` refuses what `parser!` refuses, in its words: tokens that
-overlap, a rule nothing reaches, an ambiguity with its witness. A handle
+overlap, a rule nothing reaches, a name that is no rule and no token at
+the name, an ambiguity with its witness, both its trees, where the LR(1)
+tables stop and what to write instead, at the productions involved
+(docs/errors.md, "A grammar refused"). The `parso_dsl::Error` has the
+label, the other places, the notes and the help as data, and
+`error.render(src, name, &Config)` draws it over the description's text.
+`Refused::message` of an extension is the whole text, notes and help after
+the message. A handle
 of a `lexer!` and a `grammar!` written apart is `Handle::from_parts`.
 
 It reads as the emitted parser of the same description reads: the same

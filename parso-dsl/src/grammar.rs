@@ -1,8 +1,8 @@
 //! A grammar: rules over a lexer's tokens, their operators in tiers.
 
 use crate::{Error, Pos};
-use parso_core::cfg::{Grammar as Checked, Sym, Tok};
-use parso_core::nu::{Certificate, Position};
+use parso_core::cfg::{Grammar as Checked, Sym};
+use parso_core::nu::Certificate;
 use std::collections::BTreeSet;
 
 /// One element of a production, sugar and all.
@@ -171,6 +171,30 @@ pub struct Lowered {
     pub strict_bridge: bool,
     /// The names of the symbols of each production that names them.
     pub fields: Fields,
+    /// Where each production is written, by its label: what a refusal
+    /// points at.
+    pub places: Vec<Place>,
+    /// What each nonterminal the sugar makes is as it is written.
+    pub sugar: Vec<Sugar>,
+}
+
+/// A production of a rule or of a tier, by its nonterminal and label,
+/// and where its label is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub nt: String,
+    pub label: String,
+    pub pos: Pos,
+}
+
+/// A nonterminal of `x?`, `x*`, `x+`, a group or `sep`: the item as it
+/// is written, and the production it is written in, by nonterminal and
+/// label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sugar {
+    pub nt: String,
+    pub item: Item,
+    pub owner: (String, String),
 }
 
 /// Every name in `items` that is a tier's, as that tier.
@@ -265,20 +289,26 @@ fn fresh(counter: &mut usize) -> usize {
 }
 
 /// Lowers one sequence, emitting fresh-nt rows into `rows`.
+#[allow(clippy::too_many_arguments)]
 fn lower_seq(
     items: &[Item],
     rule: &str,
+    owner: &(String, String),
     rows: &mut Vec<Row>,
+    sugar: &mut Vec<Sugar>,
     rule_names: &BTreeSet<String>,
     token_refs: &mut Vec<String>,
     counter: &mut usize,
     fields: &mut Fields,
 ) -> Vec<Sym<char, String, String>> {
+    let made = |nt: &String, item: &Item, sugar: &mut Vec<Sugar>| {
+        sugar.push(Sugar { nt: nt.clone(), item: item.clone(), owner: owner.clone() })
+    };
     let mut syms = Vec::new();
     for item in items {
         match item {
             Item::Named(_, inner) => {
-                syms.extend(lower_seq(std::slice::from_ref(&**inner), rule, rows, rule_names, token_refs, counter, fields));
+                syms.extend(lower_seq(std::slice::from_ref(&**inner), rule, owner, rows, sugar, rule_names, token_refs, counter, fields));
             }
             Item::Char(c) => syms.push(Sym::Exact(*c)),
             Item::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
@@ -293,14 +323,16 @@ fn lower_seq(
             }
             Item::Opt(inner) => {
                 let nt = format!("{rule}$opt{}", fresh(counter));
-                let body = lower_seq(inner, rule, rows, rule_names, token_refs, counter, fields);
+                made(&nt, item, sugar);
+                let body = lower_seq(inner, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 rows.push((nt.clone(), nt.clone(), Some("empty".into()), vec![]));
                 rows.push((nt.clone(), nt.clone(), Some("some".into()), body));
                 syms.push(Sym::NonTerm(nt));
             }
             Item::Rep { items: inner, plus } => {
                 let nt = format!("{rule}$rep{}", fresh(counter));
-                let body = lower_seq(inner, rule, rows, rule_names, token_refs, counter, fields);
+                made(&nt, item, sugar);
+                let body = lower_seq(inner, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let mut more = body.clone();
                 more.push(Sym::NonTerm(nt.clone()));
                 if *plus {
@@ -317,8 +349,9 @@ fn lower_seq(
                 // tells apart. `sep_trailing` may be nothing and has no
                 // `x s`, which `x s self` with nothing after is.
                 let nt = format!("{rule}$trail{}", fresh(counter));
-                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter, fields);
-                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter, fields);
+                made(&nt, &Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: true }, sugar);
+                let body = lower_seq(item, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
+                let between = lower_seq(sep, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let mut last = body.clone();
                 last.extend(between);
                 let mut more = last.clone();
@@ -339,8 +372,11 @@ fn lower_seq(
                 let n = fresh(counter);
                 let nt = format!("{rule}$sep{n}");
                 let tail = format!("{rule}$tail{n}");
-                let body = lower_seq(item, rule, rows, rule_names, token_refs, counter, fields);
-                let between = lower_seq(sep, rule, rows, rule_names, token_refs, counter, fields);
+                let whole = Item::Sep { item: item.clone(), sep: sep.clone(), plus: *plus, trailing: false };
+                made(&nt, &whole, sugar);
+                made(&tail, &whole, sugar);
+                let body = lower_seq(item, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
+                let between = lower_seq(sep, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                 let mut more = between;
                 more.extend(body.iter().cloned());
                 more.push(Sym::NonTerm(tail.clone()));
@@ -361,8 +397,9 @@ fn lower_seq(
                 // sequences cannot share the enclosing rule's prod
                 // name.
                 let nt = format!("{rule}$grp{}", fresh(counter));
+                made(&nt, item, sugar);
                 for (i, alt) in alts.iter().enumerate() {
-                    let body = lower_seq(&alt.items, rule, rows, rule_names, token_refs, counter, fields);
+                    let body = lower_seq(&alt.items, rule, owner, rows, sugar, rule_names, token_refs, counter, fields);
                     let label = alt.label.as_ref().map_or_else(|| format!("alt{i}"), |label| label.name.clone());
                     let names = names_of(&alt.items);
                     if !names.is_empty() {
@@ -378,6 +415,32 @@ fn lower_seq(
 }
 
 impl Grammar {
+    /// The first name a rule says that is no rule, no tier and none of
+    /// `tokens`, a lexer's, or that a `terminal` or `ignore` says and is
+    /// none of `tokens`: refused at the name.
+    pub fn unknown(&self, tokens: &[String]) -> Option<Error> {
+        fn first<'i>(items: &'i [Item], bad: &dyn Fn(&str) -> bool) -> Option<(&'i str, Pos)> {
+            items.iter().find_map(|item| match item {
+                Item::Ref(name, pos) if bad(name) => Some((name.as_str(), *pos)),
+                Item::Ref(..) | Item::Char(_) | Item::Text(..) | Item::Tier(_) => None,
+                Item::Opt(inner) | Item::Rep { items: inner, .. } => first(inner, bad),
+                Item::Group(alts) => alts.iter().find_map(|alt| first(&alt.items, bad)),
+                Item::Sep { item, sep, .. } => first(item, bad).or_else(|| first(sep, bad)),
+                Item::Named(_, inner) => first(std::slice::from_ref(&**inner), bad),
+            })
+        }
+        let rules = self.rules.iter().map(|rule| &rule.name);
+        let tiers = self.rules.iter().flat_map(|rule| &rule.tiers).filter_map(|tier| tier.name.as_ref()).map(|n| &n.name);
+        let names: Vec<&String> = rules.chain(tiers).chain(tokens).collect();
+        let bad = |name: &str| !names.iter().any(|known| *known == name);
+        let alts = self.rules.iter().flat_map(|rule| rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts));
+        if let Some((name, pos)) = alts.clone().find_map(|alt| first(&alt.items, &bad)) {
+            return Some(Error::new(pos, format!("`{name}` is no rule and no token of the lexer")));
+        }
+        let named = self.terminals.iter().map(|terminal| &terminal.token).chain(&self.ignores);
+        named.into_iter().find(|n| !tokens.contains(&n.name)).map(|n| Error::new(n.pos, format!("`{}` is no token of the lexer", n.name)))
+    }
+
     /// The rules with their tiers made nonterminals. Tiers stand
     /// loosest first, and after them the productions that are in none,
     /// which bind tightest. In a tier a production's own rule at its
@@ -539,6 +602,7 @@ impl Grammar {
         // Lower every rule, distributing groups first.
         let mut rows: Vec<Row> = Vec::new();
         let mut token_refs: Vec<String> = Vec::new();
+        let mut sugar: Vec<Sugar> = Vec::new();
         let mut counter = 0usize;
         let mut fields: Fields = Vec::new();
         for (rule, pos, alts) in &rules {
@@ -547,7 +611,8 @@ impl Grammar {
                 if !seen_prods.insert(prod.clone()) {
                     return Err(Error::new(*pos, format!("duplicate production `{prod}` in rule `{rule}`")));
                 }
-                let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter, &mut fields);
+                let owner = (rule.clone(), prod.clone());
+                let syms = lower_seq(items, rule, &owner, &mut rows, &mut sugar, &rule_names, &mut token_refs, &mut counter, &mut fields);
                 let names = names_of(items);
                 if !names.is_empty() {
                     fields.push((rule.clone(), prod.clone(), names));
@@ -559,12 +624,23 @@ impl Grammar {
         // lowers to in them is named after the rule.
         for (nt, rule, alts) in &tiers {
             for (items, prod) in alts {
-                let syms = lower_seq(items, rule, &mut rows, &rule_names, &mut token_refs, &mut counter, &mut fields);
+                let owner = (nt.clone(), prod.clone());
+                let syms = lower_seq(items, rule, &owner, &mut rows, &mut sugar, &rule_names, &mut token_refs, &mut counter, &mut fields);
                 let names = names_of(items);
                 if !names.is_empty() {
                     fields.push((nt.clone(), prod.clone(), names));
                 }
                 rows.push((nt.clone(), nt.clone(), Some(prod.clone()), syms));
+            }
+        }
+        // Where each production is written: a tier's are its
+        // nonterminal's, as `tiers` names them.
+        let mut places = Vec::new();
+        for rule in &self.rules {
+            let nt = |i: usize| if i == 0 { rule.name.clone() } else { format!("{}$lvl{i}", rule.name) };
+            let tiers = rule.tiers.iter().enumerate().map(|(i, tier)| (nt(i), &tier.alts));
+            for (nt, alts) in tiers.chain([(nt(rule.tiers.len()), &rule.alts)]) {
+                places.extend(alts.iter().map(|alt| Place { nt: nt.clone(), label: alt.label.clone(), pos: alt.pos }));
             }
         }
 
@@ -633,7 +709,19 @@ impl Grammar {
                 }
             }
         }
-        Ok(Lowered { name: self.name.clone(), pos: self.pos, start: start.name.clone(), rules, tiers, rows, token_refs, strict_bridge, fields })
+        Ok(Lowered {
+            name: self.name.clone(),
+            pos: self.pos,
+            start: start.name.clone(),
+            rules,
+            tiers,
+            rows,
+            token_refs,
+            strict_bridge,
+            places,
+            sugar,
+            fields,
+        })
     }
 }
 
@@ -665,7 +753,8 @@ impl Lowered {
         Ok(grammar)
     }
 
-    /// What a certificate refuses the grammar for, if it does.
+    /// What a certificate refuses the grammar for, if it does, said in
+    /// the grammar's own words: see [`crate::refusal`].
     ///
     /// The ambiguity stance (the original's `contextFree`: reject at
     /// construction, never resolve silently). First the empty-language
@@ -681,56 +770,11 @@ impl Lowered {
     /// remain the permissive tier for callers that want ambiguity
     /// surfaced instead of rejected.
     ///
-    /// `spelling` is what a parser's exact terminals stand for, each as
-    /// it is to be shown; one that has none is shown as its character.
-    pub fn refusal(&self, certificate: &Certificate<char, &str, &str>, spelling: &[(char, String)]) -> Option<Error> {
-        let exact = |c: &char| match spelling.iter().find(|(exact, _)| exact == c) {
-            Some((_, shown)) => shown.clone(),
-            None => format!("'{c}'"),
-        };
-        let describe_sym = |sym: &Sym<char, &str, &str>| match sym {
-            Sym::Exact(c) => exact(c),
-            Sym::Payload(p) => p.to_string(),
-            Sym::NonTerm(n) => n.to_string(),
-        };
-        let describe_position = |pos: &Position<char, &str, &str>| {
-            let mut parts: Vec<String> = pos.rhs.iter().map(describe_sym).collect();
-            parts.insert(pos.dot.min(parts.len()), "•".to_string());
-            format!("{} → {}", pos.lhs.unwrap_or("start"), parts.join(" "))
-        };
-        let message = match certificate {
-            Certificate::Lr1 | Certificate::Noncanonical { .. } => return None,
-            Certificate::EmptyLanguage => "the grammar derives no terminal string (empty language)".to_string(),
-            Certificate::Ambiguous(witness) => {
-                let w = witness
-                    .iter()
-                    .map(|t| match t {
-                        Tok::Exact(c) => exact(c),
-                        Tok::Payload(p) => p.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!(
-                    "the grammar is ambiguous: `{w}` parses to two or more trees (the DSL rejects ambiguous grammars — \
-                     parso_core::cfg::Grammar with the forest engine is the permissive tier)"
-                )
-            }
-            Certificate::Unproven { conflict, searched } => {
-                let at = match conflict {
-                    Some((x, y)) => format!(
-                        "the positions `{}` and `{}` may be two trees of one sentence",
-                        describe_position(x),
-                        describe_position(y)
-                    ),
-                    None => "the proof ran out of budget".to_string(),
-                };
-                format!(
-                    "cannot prove the grammar unambiguous: it is not LR(1), and {at}; no ambiguous string of up to \
-                     {searched} tokens was found, which is not a proof (the DSL accepts only proven grammars — \
-                     parso_core::cfg::Grammar with the forest engine is the permissive tier)"
-                )
-            }
-        };
-        Some(Error::new(self.pos, message))
+    /// `built` is [`Lowered::built`]'s, whose tables and parses say
+    /// why; `spelling` is what a parser's exact terminals stand for,
+    /// each as it is to be shown; one that has none is shown as its
+    /// character. Nothing is worked out for a grammar that is proven.
+    pub fn refusal(&self, built: &Built<'_>, certificate: &Certificate<char, &str, &str>, spelling: &[(char, String)]) -> Option<Error> {
+        crate::refusal::refusal(self, built, certificate, spelling)
     }
 }

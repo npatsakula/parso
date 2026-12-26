@@ -49,6 +49,51 @@ fn a_description_is_refused() {
     assert_eq!(refused(&ignores), "`Remark` is no token of the lexer");
     let ambiguous = CALC.replace("left { expr \"*\" expr = \"mul\" }", "").replace("left { expr \"+\" expr = \"add\" }", "").replace("Num = \"num\",", "expr \"+\" expr = \"add\", Num = \"num\",");
     assert!(refused(&ambiguous).starts_with("the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees"));
+    let unknown = CALC.replace("Id = \"id\"", "Name = \"id\"");
+    assert_eq!(refused(&unknown), "`Name` is no rule and no token of the lexer");
+}
+
+/// A refusal of a grammar says why in the grammar's words, at the
+/// productions it is about: both trees of the sentence, where the
+/// tables stop, and what to write, drawn over the description's text.
+#[test]
+fn a_refusal_is_drawn_over_the_description() {
+    let src = r#"logic {
+    ws = [' '];
+    Id = ['a'..='z']+;
+    start e;
+    rule e {
+        e "and" e = "and",
+        "not" e = "not",
+        Id = "id",
+    }
+}"#;
+    let Err(error) = Handle::build(&text::parser(src).unwrap()) else { panic!("taken") };
+    assert_eq!(error.message, "the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees");
+    assert_eq!(&src[error.at.0 as usize..][..5], "\"and\"");
+    assert_eq!(error.labels.len(), 1);
+    assert_eq!(&src[error.labels[0].0.0 as usize..][..5], "\"not\"");
+    let shown = error.render(src, "logic.parso", &parso_core::diagnostic::Config::ascii());
+    let expected = [
+        "Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees",
+        " 6 |         e \"and\" e = \"and\",",
+        "   |                     --^--",
+        "   |                       `-- a production of a tree of it: `e → e 'and' e` (\"and\")",
+        " 7 |         \"not\" e = \"not\",",
+        "   |                     `-- a production of another tree of it: `e → 'not' e` (\"not\")",
+        "('not' Id) 'and' Id",
+        "'not' (Id 'and' Id)",
+        "after `'not' e`, with 'and' next",
+        "Help: put them in tiers at the head of `rule e { … }`",
+        "`left { e \"and\" e = \"and\" } right { \"not\" e = \"not\" }`",
+    ];
+    for line in expected {
+        assert!(shown.contains(line), "{line:?} is not in\n{shown}");
+    }
+    // Nothing the lowering makes is said.
+    for made in ["$", "\u{e000}", "__token", "K_"] {
+        assert!(!shown.contains(made), "{made:?} in\n{shown}");
+    }
 }
 
 /// A tree as text: a node its rule and label around its children, a
@@ -206,7 +251,7 @@ fn an_extension_is_refused() {
         (more[refused.at.0 as usize..more.len().min(refused.at.0 as usize + 6)].to_string(), refused.message)
     };
     let cases = [
-        ("more { rule expr { expr \"-\" expr = \"sub\" } }", "more {", "the grammar is ambiguous: `'(' Id '-' Id '*' Id ')'` parses to two or more trees"),
+        ("more { rule expr { expr \"-\" expr = \"sub\" } }", "\"sub\" ", "the grammar is ambiguous: `'(' Id '-' Id '*' Id ')'` parses to two or more trees"),
         ("more { ws = [' ']; }", "[' '];", "an extension says no `ws`: it is the parser's"),
         ("more { start expr; }", "expr; ", "an extension says no `start`: it is the parser's"),
         ("more { nesting 4; }", "more {", "an extension says no `nesting`: it is the parser's"),
@@ -226,7 +271,7 @@ fn an_extension_is_refused() {
         ("more { rule expr { Num = \"num\" } }", "more {", "the grammar fails construction: production `num` used twice"),
         ("more { rule other { Id = \"id\" } }", "other ", "unreachable rule"),
         ("more { rule expr { Id Id = } }", "} }", "unexpected end of input, expected string literal"),
-        ("more { rule expr { Word = \"word\" } }", "more {", "a rule names `Word`, which is no rule and no token of the lexer"),
+        ("more { rule expr { Word = \"word\" } }", "Word =", "`Word` is no rule and no token of the lexer"),
     ];
     for (more, at, message) in cases {
         let (said_at, said) = refused(more);

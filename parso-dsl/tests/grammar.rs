@@ -89,7 +89,7 @@ fn tiers_are_nonterminals() {
     let built = lowered.built().unwrap();
     let certificate = built.certify(&"e");
     assert_eq!(certificate, Certificate::Lr1);
-    assert_eq!(lowered.refusal(&certificate, &[]), None);
+    assert_eq!(lowered.refusal(&built, &certificate, &[]), None);
 }
 
 /// `x?`, `x*`, `x+`, `(a | b)` and `sep(x, ',')` are nonterminals named
@@ -148,13 +148,39 @@ fn a_refusal_stands_where_it_was_said() {
 }
 
 /// An ambiguous grammar is built, and refused by its certificate with
-/// the sentence that has two trees.
+/// the sentence that has two trees: both trees, where the tables stop,
+/// at the production, and the tier that says how it groups.
 #[test]
 fn an_ambiguous_grammar_is_refused_with_its_witness() {
-    let e = rule("e", 1, vec![alt(vec![r("e"), Item::Char('+'), r("e")], "add"), alt(vec![r("Id")], "one")]);
+    let add = Alt { pos: Pos(7), ..alt(vec![r("e"), Item::Char('+'), r("e")], "add") };
+    let e = rule("e", 1, vec![add, alt(vec![r("Id")], "one")]);
     let lowered = grammar("e", vec![e]).lower().unwrap();
     let built = lowered.built().unwrap();
-    let refusal = lowered.refusal(&built.certify(&"e"), &[]).unwrap();
-    assert_eq!(refusal.at.0, 100);
-    assert!(refusal.message.starts_with("the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees"), "{refusal}");
+    let refusal = lowered.refusal(&built, &built.certify(&"e"), &[]).unwrap();
+    assert_eq!(refusal.at.0, 7);
+    assert_eq!(refusal.message, "the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees");
+    assert_eq!(refusal.label, "a production of a tree of it: `e → e '+' e` (\"add\")");
+    assert!(refusal.labels.is_empty(), "{refusal:?}");
+    let trees = &refusal.notes[0];
+    assert!(trees.contains("(Id '+' Id) '+' Id") && trees.contains("Id '+' (Id '+' Id)"), "{trees}");
+    assert!(refusal.notes[1].contains("after `e '+' e`, with '+' next"), "{}", refusal.notes[1]);
+    assert!(refusal.notes[1].contains("end `e → e '+' e` (\"add\")"), "{}", refusal.notes[1]);
+    assert!(refusal.notes[1].contains("read '+', going on in `e → e • '+' e` (\"add\")"), "{}", refusal.notes[1]);
+    assert!(refusal.help.as_deref().is_some_and(|help| help.contains("`left { e '+' e = \"add\" }`")), "{refusal}");
+}
+
+/// What the sugar lowers to is said as it is written: `Id*`, and no
+/// nonterminal the lowering makes.
+#[test]
+fn a_conflict_is_said_in_the_grammars_words() {
+    let list = Item::Rep { items: vec![r("Id")], plus: false };
+    let one = Alt { pos: Pos(3), ..alt(vec![list.clone(), r("Id")], "one") };
+    let two = Alt { pos: Pos(4), ..alt(vec![list, r("Id"), r("Id")], "two") };
+    let s = rule("s", 1, vec![one, two]);
+    let lowered = grammar("s", vec![s]).lower().unwrap();
+    let built = lowered.built().unwrap();
+    let refusal = lowered.refusal(&built, &built.certify(&"s"), &[]).unwrap();
+    let all = refusal.to_string();
+    assert!(!all.contains('$'), "{all}");
+    assert!(all.contains("Id*"), "{all}");
 }

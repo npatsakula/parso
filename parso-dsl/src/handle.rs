@@ -162,8 +162,8 @@ impl Handle {
     /// only the grammar is built.
     pub fn extend(&self, more: &str) -> Result<Handle, Refused> {
         let refused = |e: Error| match e.at.0 >= text::EXTENSION {
-            true => Refused { in_extension: true, at: Pos(e.at.0 - text::EXTENSION), message: e.message },
-            false => Refused { in_extension: false, at: e.at, message: e.message },
+            true => Refused { in_extension: true, at: Pos(e.at.0 - text::EXTENSION), message: e.to_string() },
+            false => Refused { in_extension: false, at: e.at, message: e.to_string() },
         };
         let Some(parser) = &self.parser else {
             return Err(Refused {
@@ -232,25 +232,21 @@ impl Handle {
                 (names, Arc::new(Scanner::Counted(engine)))
             }
         };
-        // The grammar is held to what the macro holds it to.
+        // The grammar is held to what the macro holds it to: its names
+        // first, at the name, and then its proof.
         let lowered = grammar.lower()?;
-        let built = lowered.built()?;
-        if let Some(refusal) = lowered.refusal(&built.certify(&lowered.start.as_str()), spelling) {
-            return Err(refusal);
+        if let Some(unknown) = grammar.unknown(&names) {
+            return Err(unknown);
         }
-        if let Some(name) = lowered.token_refs.iter().find(|name| !names.contains(name)) {
-            return Err(Error::new(grammar.pos, format!("a rule names `{name}`, which is no rule and no token of the lexer")));
+        let built = lowered.built()?;
+        if let Some(refusal) = lowered.refusal(&built, &built.certify(&lowered.start.as_str()), spelling) {
+            return Err(refusal);
         }
         let mut ignored = vec![false; names.len()];
         for name in &grammar.ignores {
-            match names.iter().position(|token| *token == name.name) {
-                Some(kind) => ignored[kind] = true,
-                None => return Err(Error::new(name.pos, format!("`{}` is no token of the lexer", name.name))),
+            if let Some(kind) = names.iter().position(|token| *token == name.name) {
+                ignored[kind] = true;
             }
-        }
-        let known = |name: &String| names.iter().position(|token| token == name);
-        if let Some(terminal) = grammar.terminals.iter().find(|terminal| known(&terminal.token.name).is_none()) {
-            return Err(Error::new(terminal.token.pos, format!("`{}` is no token of the lexer", terminal.token.name)));
         }
         // The tables, of the same rows in the same order as the macro's.
         let rows: Vec<Row> = lowered.rows.clone();

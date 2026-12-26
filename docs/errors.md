@@ -90,6 +90,98 @@ The errors of *building* a parser stay their own types, for they are
 about a grammar and not an input: `LexCtorError`, `CfgError`,
 `AmbiguityError`, `Ambiguity` and `PrintError`, each a `Diagnostic`.
 
+## A grammar refused
+
+`grammar!` and `parser!` take only a grammar they prove unambiguous,
+and say why they refuse one in the words it is written in: a tier is its
+rule, `x*`, `sep(x, ",")` and a group `( … )` are what they are, a
+terminal is its spelling, and nothing the lowering makes (`expr$lvl2`,
+`list$rep3`, a private character a parser's text became) is said. The
+error stands on the production at fault, a second one on the other
+production where there are two, with notes and a help after the message:
+
+```text
+error: the grammar is ambiguous: `Num '+' Num '+' Num` parses to two or more trees
+       note: it is read as
+           Num '+' (Num '+' Num)
+         and as
+           (Num '+' Num) '+' Num
+       note: one token of lookahead does not decide: after `e '+' e`, with '+' next, the LR(1) tables can
+           end `e → e '+' e` ("add")
+         or
+           read '+', going on in `e → e • '+' e` ("add")
+       note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier
+       help: say how "add" groups by a tier at the head of `rule e { … }`: `left { e "+" e = "add" }` groups it to the left, `right { … }` to the right, and `none { … }` not at all
+ --> examples/refuse_parser_ambiguous.rs:9:23
+  |
+9 |             e "+" e = "add",
+  |                       ^^^^^
+```
+
+The trees are the two parses of the shortest sentence the search found,
+a production in parentheses (each with its label, `add(…)`, where the
+parentheses alone show the two alike). The second note is where the
+LR(1) construction stops: what is read to there, the token next, and its
+two moves, a production ending or the token read on in another. The help
+is a tier where the productions are operators of one rule (an infix,
+`e "+" e`; a prefix, `"not" e`, which goes in a `right` tier; a
+postfix), one of two productions written the same twice, and otherwise
+which productions to rewrite. A grammar no proof clears and no sentence
+of two trees refutes, a dangling `else`, says the conflict the same way,
+on both productions (`parso-refusals/examples/refuse_parser_dangling_else.rs`).
+
+A name a rule says that is no rule and no token is an error under the
+name. A `parser!` knows its lexer's tokens: "`tail` is no rule and no
+token of the lexer". A `grammar!` does not see what another macro made,
+and asks the lexer for each token it names by the lexer's `IsToken`,
+whose answer for a name it has no token of is the error, under the name:
+
+```text
+error[E0277]: `Number` is no token of the lexer `Vocab`
+  --> examples/refuse_grammar_unknown_token.rs:16:20
+   |
+16 |             Id '+' Number = "add",
+   |                    ^^^^^^ no token of `Vocab`
+   |
+help: the trait `IsToken<15844593289091614927823962608919207632>` is not implemented for `Number`
+   = note: the lexer `Vocab` makes `Id` and `Plus`
+```
+
+The help line rustc adds to a trait's own message says the trait and the
+key of the name, which is what remains of the mechanism. Two names are
+still asked of the lexer by its constants, and a wrong one is first said
+by rustc as a value it cannot find: a `terminal '+' = Plsu;` (its
+spelling, `S_Plsu`, before "`Plsu` is no token of the lexer `Vocab`"),
+and in a `grammar!` with `ast;` an `ignore Remark;` (`K_Remark`).
+
+`parso_dsl::Handle::build` refuses the same description for the same
+reasons, and its `parso_dsl::Error` has them as data: `message`, the
+`label` at `at`, other `labels`, `notes` and `help`; `Display` is the
+message with the notes and help after it, `error.render(src, name,
+&Config)` draws it over the description's text:
+
+```text
+Error[parso::refused]: the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees
+   ,-[logic.parso:6:21]
+   |
+ 6 |         e "and" e = "and",
+   |                     --^--
+   |                       `-- a production of a tree of it: `e → e 'and' e` ("and")
+ 7 |         "not" e = "not",
+   |                   --^--
+   |                     `-- a production of another tree of it: `e → 'not' e` ("not")
+   |
+   | Note: it is read as
+                ('not' Id) 'and' Id
+              and as
+                'not' (Id 'and' Id)
+   | Note: one token of lookahead does not decide: after `'not' e`, with 'and' next, …
+   | Help: put them in tiers at the head of `rule e { … }`, …: `left { e "and" e = "and" } right { "not" e = "not" }`; …
+---'
+```
+
+(`parso-dsl/tests/handle.rs` `a_refusal_is_drawn_over_the_description`.)
+
 ## The diagnostic layer
 
 ```rust

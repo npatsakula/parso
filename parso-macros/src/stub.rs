@@ -65,6 +65,14 @@ fn token_names(body: TokenStream2, out: &mut Vec<Ident>) {
     }
 }
 
+/// The tokens a lexer's description names, read from its raw tokens.
+pub(crate) fn lexer_tokens(input: TokenStream2) -> Vec<String> {
+    let Some((_, _, body)) = head(input) else { return Vec::new() };
+    let mut names = Vec::new();
+    token_names(body, &mut names);
+    names.iter().map(Ident::to_string).collect()
+}
+
 /// The module of a `lexer!` that was refused: the token enum, a kind and
 /// a marker a token, as the real one names them.
 pub(crate) fn lexer(input: TokenStream2, runtime: Option<TokenStream2>) -> TokenStream2 {
@@ -78,6 +86,7 @@ pub(crate) fn lexer(input: TokenStream2, runtime: Option<TokenStream2>) -> Token
     let kinds = variants.iter().map(|v| Ident::new(&format!("K_{v}"), v.span()));
     let spellings = variants.iter().map(|v| Ident::new(&format!("S_{v}"), v.span()));
     let markers = variants.iter().map(|v| Ident::new(&format!("__token_{v}"), v.span()));
+    let token_trait = super::token_trait(&name, &variants.iter().collect::<Vec<_>>());
     // What a grammar's `reader` stands on, so that it has no error of
     // its own to add to the lexer's.
     let ahead = runtime.map(|runtime| {
@@ -95,6 +104,7 @@ pub(crate) fn lexer(input: TokenStream2, runtime: Option<TokenStream2>) -> Token
             pub enum #name { #(#variants),* }
             #(pub const #kinds: u8 = #name::#variants as u8;)*
             #(#[doc(hidden)] pub struct #markers;)*
+            #token_trait
             #(#[doc(hidden)] pub const #spellings: &str = "";)*
             pub type Text = str;
             #ahead
