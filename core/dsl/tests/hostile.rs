@@ -83,6 +83,12 @@ fn grammar_text_is_bounded() {
         // Rules empty and repeated in each other: the ambiguity search
         // parsed each string to all its trees (4 minutes and 3.7 GB).
         (Of::Grammar, AMBIGUOUS_EVERYWHERE.to_string()),
+        // A class of thousands of characters, copied with each
+        // derivative the checks take, one for each of its characters.
+        (Of::Lexer, "T { ws = [' ']; X = ['a'..='\\u{4000}']+; }".to_string()),
+        (Of::Lexer, "T { ws = [' ']; X = ['a'..='\\u{FFFD}']+; }".to_string()),
+        (Of::Lexer, format!("T {{ ws = [' ']; X = ['a'..='\\u{{4000}}'] {}; }}", "'b' ".repeat(1000))),
+        (Of::Lexer, format!("T {{ ws = [' ']; X = {}['a'..='\\u{{4000}}']+; }}", "['a'..='\\u{4000}'] ".repeat(100))),
     ];
     for (of, src) in cases {
         let what = &src[..src.len().min(60)];

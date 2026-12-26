@@ -15,6 +15,73 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
+
+/// The members of a character class, shared: a derivative keeps what
+/// follows the symbol it reads, and a class of thousands of characters
+/// kept by each of thousands of derivatives (one a character) is one
+/// class, not thousands of copies. Two are compared by their members,
+/// the same allocation at once.
+#[derive(Debug, Hash)]
+pub struct Class<T>(Arc<BTreeSet<T>>);
+
+impl<T> Clone for Class<T> {
+    fn clone(&self) -> Self {
+        Class(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::ops::Deref for Class<T> {
+    type Target = BTreeSet<T>;
+    fn deref(&self) -> &BTreeSet<T> {
+        &self.0
+    }
+}
+
+impl<T: Ord> Ord for Class<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) { std::cmp::Ordering::Equal } else { self.0.cmp(&other.0) }
+    }
+}
+
+impl<T: PartialOrd> PartialOrd for Class<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if Arc::ptr_eq(&self.0, &other.0) { Some(std::cmp::Ordering::Equal) } else { self.0.partial_cmp(&other.0) }
+    }
+}
+
+impl<T: PartialEq> PartialEq for Class<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl<T: Eq> Eq for Class<T> {}
+
+/// Every class of `res` with the same members as one before it made
+/// that one, so that the checks compare it by its place in memory: the
+/// derivatives of `[…] [same] [same]+` meet the same class at different
+/// places in what they keep, and each meeting would read every member.
+pub(crate) fn share_classes<'a, T: Ord + 'a>(res: impl IntoIterator<Item = &'a mut Re<T>>) {
+    fn walk<T: Ord>(re: &mut Re<T>, seen: &mut BTreeSet<Class<T>>) {
+        match re {
+            Re::Set(class) | Re::SetNot(class) => match seen.get(class) {
+                Some(first) => *class = first.clone(),
+                None => {
+                    seen.insert(class.clone());
+                }
+            },
+            Re::Concat(parts) => parts.iter_mut().for_each(|part| walk(part, seen)),
+            Re::Union(parts) | Re::Inter(parts) => {
+                *parts = std::mem::take(parts).into_iter().map(|mut part| { walk(&mut part, seen); part }).collect();
+            }
+            Re::Star(inner) | Re::Complement(inner) => walk(inner, seen),
+            Re::Empty | Re::Eps | Re::Sym(_) | Re::Any => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    res.into_iter().for_each(|re| walk(re, &mut seen));
+}
 
 /// An extended regular expression over symbols of type `T`.
 ///
@@ -37,9 +104,9 @@ pub enum Re<T> {
     /// compatible with the leaf-based equivalence checks.
     Any,
     /// Any single symbol from the set (a one-symbol class).
-    Set(BTreeSet<T>),
+    Set(Class<T>),
     /// Any single symbol outside the set (Σ¹ ∖ S).
-    SetNot(BTreeSet<T>),
+    SetNot(Class<T>),
     /// Concatenation of 2+ parts; flattened, contains no `Empty`/`Eps`.
     Concat(Vec<Re<T>>),
     /// Union of 2+ alternatives; flattened, sorted, deduplicated,
@@ -77,7 +144,7 @@ impl<T: Clone + Ord> Re<T> {
         match set.len() {
             0 => Re::Empty,
             1 => Re::Sym(set.into_iter().next().expect("len == 1")),
-            _ => Re::Set(set),
+            _ => Re::Set(Class(Arc::new(set))),
         }
     }
 
@@ -92,7 +159,7 @@ impl<T: Clone + Ord> Re<T> {
         if set.is_empty() {
             Re::Any
         } else {
-            Re::SetNot(set)
+            Re::SetNot(Class(Arc::new(set)))
         }
     }
 
@@ -281,7 +348,21 @@ impl<T: Clone + Ord> Re<T> {
             Re::Union(parts) => Self::union_all(parts.iter().map(|p| p.derive(c))),
             Re::Inter(parts) => Self::inter_all(parts.iter().map(|p| p.derive(c))),
             Re::Complement(inner) => inner.derive(c).complement(),
-            Re::Star(inner) => inner.derive(c).concat((**inner).clone().star()),
+            Re::Star(inner) => {
+                spend(inner.nodes() / COPIED_PER_WORK);
+                inner.derive(c).concat((**inner).clone().star())
+            }
+        }
+    }
+
+    /// How many nodes it is, a class one (its members are shared): what
+    /// copying it copies.
+    fn nodes(&self) -> u64 {
+        match self {
+            Re::Concat(parts) => 1 + parts.iter().map(Re::nodes).sum::<u64>(),
+            Re::Union(parts) | Re::Inter(parts) => 1 + parts.iter().map(Re::nodes).sum::<u64>(),
+            Re::Star(inner) | Re::Complement(inner) => 1 + inner.nodes(),
+            _ => 1,
         }
     }
 
@@ -536,6 +617,12 @@ pub(crate) struct Dfa<T> {
 /// (intersection-heavy) can be exponential.
 pub(crate) const DFA_STATE_LIMIT: usize = 1 << 16;
 
+/// The nodes a derivative copies that are one unit of [`WORK_LIMIT`]:
+/// the checks take a derivative for each symbol a token is told apart
+/// by, each copying what follows it. At 16 the workspace descriptions
+/// spend 133k of their 1M at most (the largest copies 1.7M nodes).
+const COPIED_PER_WORK: u64 = 16;
+
 /// Cap for [`Re::repeat`] bounds — construction-time misuse.
 pub(crate) const REPEAT_LIMIT: usize = 1024;
 
@@ -605,7 +692,8 @@ fn intern<T: Ord + Clone>(
     pending: &mut VecDeque<Re<T>>,
     index: &mut BTreeMap<Re<T>, u32>,
 ) -> Result<u32, DfaCompileError> {
-    if let Some(&i) = index.get(&re) {
+    // A state met again was made all the same: past the work, stop.
+    if let Some(&i) = index.get(&re).filter(|_| spend(0)) {
         return Ok(i);
     }
     if index.len() >= DFA_STATE_LIMIT || !spend(re.weight()) {
@@ -822,6 +910,9 @@ impl<T: Probe> Lang<T> {
 fn derive_concat<T: Clone + Ord>(parts: &[Re<T>], c: &T) -> Re<T> {
     // D(r1 r2 … rn) = D(r1)·r2…rn  ∪  δ(r1)·D(r2…rn)
     let (head, rest) = parts.split_first().expect("Concat has 2+ parts");
+    // What follows is copied into the derivative: charged as made, for
+    // the checks take one for each symbol a token is told apart by.
+    spend(rest.iter().map(Re::nodes).sum::<u64>() / COPIED_PER_WORK);
     let left = Re::concat_all(
         std::iter::once(head.derive(c)).chain(rest.iter().cloned()),
     );

@@ -208,7 +208,8 @@ impl<T: Probe> ModedLexer<T> {
     /// Runs the construction checks: nullable, disjoint, and for modes
     /// with whitespace token-vs-ws, separator-in-ws and ws-too-long, each
     /// per mode; then adjacency across transitions.
-    pub fn new(modes: Vec<Mode<T>>) -> Result<Self, ModedCtorError> {
+    pub fn new(mut modes: Vec<Mode<T>>) -> Result<Self, ModedCtorError> {
+        crate::re::share_classes(modes.iter_mut().flat_map(|mode| mode.ws.iter_mut().map(|(_, ws)| ws).chain(mode.tokens.iter_mut().map(|t| &mut t.re))));
         if modes.is_empty() {
             return Err(ModedCtorError::NoModes);
         }

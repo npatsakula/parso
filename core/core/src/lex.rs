@@ -315,7 +315,8 @@ impl<T: Probe> Lexer<T> {
     /// Matching runs on Brzozowski derivatives — the reference oracle
     /// engine, and the only char-level engine: what runs is the IR
     /// ([`LexIr`](crate::ir::LexIr)) or the emitted modules.
-    pub fn new(ws_out: T, ws: Re<T>, regexes: Vec<Re<T>>) -> Result<Self, LexCtorError> {
+    pub fn new(ws_out: T, mut ws: Re<T>, mut regexes: Vec<Re<T>>) -> Result<Self, LexCtorError> {
+        crate::re::share_classes(std::iter::once(&mut ws).chain(&mut regexes));
         crate::re::bounded(|| Self::check(&ws_out, &ws, &regexes)).unwrap_or(Err(LexCtorError::TooLarge))?;
         Ok(Lexer { ws, ws_out, regexes })
     }
