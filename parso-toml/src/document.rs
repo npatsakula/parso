@@ -7,10 +7,10 @@
 use crate::datetime::Datetime;
 use crate::grammar::toml_grammar::ast::{Document, Fields, Item, Items, Key, Line, Pair, Part, Value};
 use crate::grammar::{toml_grammar, tomllex};
-use crate::{text, Error};
+use crate::{text, Error, ErrorKind, Expected, Found};
 use parso_core::lr::ParseError;
 use parso_core::modes::ModedLexError;
-use parso_core::syntax::{Lexing, SyntaxError};
+use parso_core::syntax::{unexpected, Lexing};
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
@@ -70,6 +70,14 @@ impl What<'_> {
     }
 }
 
+/// What a node is, as a refusal to add to it says.
+fn held(node: &Node<'_>) -> &'static str {
+    match (&node.how, &node.what) {
+        (How::Value, What::Table(_)) => "an inline table, closed where it stands",
+        (_, what) => what.name(),
+    }
+}
+
 fn table(at: usize, how: How) -> Node<'static> {
     Node { at, how, what: What::Table(Table::new()) }
 }
@@ -103,7 +111,7 @@ fn nesting(scan: &tomllex::Structural) -> Result<(), Error> {
             tomllex::K_Array | tomllex::K_Nested | tomllex::K_Inline | tomllex::K_Table => {
                 depth += 1;
                 if depth > MAX_DEPTH {
-                    return Err(Error::at(from as usize, format!("nested deeper than {MAX_DEPTH}")));
+                    return Err(Error::limit(from as usize, "nesting", MAX_DEPTH));
                 }
             }
             tomllex::K_End | tomllex::K_EndInline => depth = depth.saturating_sub(1),
@@ -128,7 +136,7 @@ fn refused(input: &str, scan: &tomllex::Structural, e: &ParseError<char, &'stati
             expected.push(said);
         }
     }
-    SyntaxError::unexpected(offset, &expected, found).into()
+    unexpected(offset, expected, found)
 }
 
 /// The lexer's refusal, which is in bytes, in the format's words where
@@ -143,21 +151,17 @@ fn no_token(input: &str, e: ModedLexError) -> Error {
         matches!(scan.kinds.last(), Some(&(tomllex::K_Eq | tomllex::K_Pad)))
     });
     let rest = &input[at.min(input.len())..];
-    let said = match rest.as_bytes().first() {
-        _ if !after_eq => return e.into_syntax(input.len()).into(),
+    match rest.as_bytes().first() {
+        _ if !after_eq => e.into_syntax(input.len()),
         // A string that began: the lexer knows what it wanted inside it.
         Some(b'"' | b'\'') => match stuck.found {
-            None | Some(b'\n' | b'\r') => "this string is not closed".to_string(),
-            Some(_) => format!("in this string, {}", stuck.detail()),
+            None => Error::unclosed(input.len(), "this string", Some(at..at + 1)),
+            Some(b'\n' | b'\r') => Error::syntax(at, "the string's closing quote", "the end of the line"),
+            Some(_) => e.into_syntax(input.len()),
         },
-        None => "expected a value, found end of input".to_string(),
-        Some(b'\n' | b'\r') => "expected a value, found the end of the line".to_string(),
-        Some(_) => {
-            let word = rest.split([' ', '\t', '\r', '\n', ',', ']', '}', '#']).next().unwrap_or(rest);
-            format!("expected a value, found `{}`", word.chars().take(24).collect::<String>())
-        }
-    };
-    Error::at(at, said)
+        None => Error::unexpected(at, ["a value"], None),
+        _ => Error::syntax(at, Expected::Names(vec!["a value".into()]), word_at(input, at)),
+    }
 }
 
 struct Build<'i> {
@@ -204,7 +208,7 @@ impl<'i> Build<'i> {
                     _ => unreachable!("an array by headers holds tables, and one at least"),
                 },
                 node => {
-                    return Err(Error::at(name_at, format!("{} can't hold a table: it is {}", shown(self.input, name_at), node.what.name())));
+                    return Err(Error::mismatch(name_at, format!("{} to be a table to add to", shown(self.input, name_at)), held(node)));
                 }
             };
         }
@@ -220,14 +224,13 @@ impl<'i> Build<'i> {
                     (false, Node { how: how @ How::Passed, what: What::Table(_), at: was }) => (*how, *was) = (How::Header, at),
                     (true, Node { how: How::Header, what: What::Array(items), .. }) => items.push(table(at, How::Header)),
                     _ => {
-                        let said = match (&node.what, node.how) {
-                            (What::Table(_), How::Header) => "is a table defined before".to_string(),
-                            (What::Table(_), How::Dotted) => "is a table a dotted key defined".to_string(),
-                            (What::Table(_), How::Passed) => "is a table, and no array of them".to_string(),
-                            (What::Array(_), How::Header) => "is an array of tables".to_string(),
-                            (what, _) => format!("is {} defined before", what.name()),
+                        let what = match (&node.what, node.how) {
+                            (What::Table(_), How::Passed) if tables => "table, and no array of them,",
+                            (What::Table(_), _) => "table",
+                            (What::Array(_), How::Header) => "array of tables",
+                            _ => "key",
                         };
-                        return Err(Error::at(name_at, format!("{} {said}", shown(self.input, name_at))));
+                        return Err(twice(self.input, name_at, what, node.at));
                     }
                 }
                 node
@@ -257,10 +260,10 @@ impl<'i> Build<'i> {
             within = match node {
                 Node { how: How::Dotted | How::Passed, what: What::Table(table), .. } => table,
                 Node { what: What::Table(_), .. } => {
-                    return Err(Error::at(name_at, format!("{} is a table defined before, and a dotted key can't add to it", shown(self.input, name_at))));
+                    return Err(twice(self.input, name_at, "table", node.at));
                 }
                 node => {
-                    return Err(Error::at(name_at, format!("{} can't hold a key: it is {}", shown(self.input, name_at), node.what.name())));
+                    return Err(Error::mismatch(name_at, format!("{} to be a table to add to", shown(self.input, name_at)), held(node)));
                 }
             };
         }
@@ -270,7 +273,7 @@ impl<'i> Build<'i> {
                 vacant.insert(self.value(value.into())?);
                 Ok(())
             }
-            Entry::Occupied(_) => Err(Error::at(name_at, format!("{} is defined twice", shown(self.input, name_at)))),
+            Entry::Occupied(was) => Err(twice(self.input, name_at, "key", was.get().at)),
         }
     }
 
@@ -287,7 +290,7 @@ impl<'i> Build<'i> {
             Item::Float(token) => What::Float(text::float(token, at)?),
             Item::Boolean(token) => What::Boolean(token == "true"),
             Item::DateTime(token) | Item::Date(token) | Item::Time(token) => What::Datetime(Datetime::parse(token, at)?),
-            Item::Zoned(_) => return Err(Error::at(at, "a time with an offset stands a space after a date, and here is none")),
+            Item::Zoned(_) => return Err(Error::syntax(at, "a date and a space before a time with an offset", "none")),
             Item::Array(_, items) => What::Array(self.items(items)?),
             Item::Inline(_, fields) => What::Table(self.fields(fields)?),
         };
@@ -315,7 +318,7 @@ impl<'i> Build<'i> {
                     let node = out.last_mut().expect("the date is there");
                     node.what = What::Datetime(Datetime::parse(&self.input[from..at + token.len()], from)?);
                 }
-                (false, ..) => return Err(Error::at(at, "expected ',' between an array's items")),
+                (false, ..) => return Err(Error::syntax(at, "',' between an array's items", word_at(self.input, at))),
             }
             date = match item_date(self.input, at, token) {
                 true => Some(token),
@@ -338,7 +341,7 @@ impl<'i> Build<'i> {
                 let at = match *first {
                     Part::Bare(token) | Part::Literal(token) | Part::Quoted(token) => self.at(token),
                 };
-                return Err(Error::at(at, "expected ',' between an inline table's keys"));
+                return Err(Error::syntax(at, "',' between an inline table's keys", word_at(self.input, at)));
             }
             self.pair(&mut table, pair)?;
             comma = after.is_some();
@@ -376,6 +379,26 @@ fn close(table: &mut Table<'_>) {
 }
 
 /// The key at `at` as the input has it, for an error.
+/// A key defined a second time at `at`, its first `first`.
+#[cold]
+fn twice(input: &str, at: usize, what: &'static str, first: usize) -> Error {
+    let name = shown(input, at);
+    Error::at(at, ErrorKind::Duplicate { what, name: name[1..name.len() - 1].to_string(), first: Some(first..first) })
+}
+
+/// What stands at `at`, as an error shows it: a word, or the line's end.
+fn word_at(input: &str, at: usize) -> Found {
+    let rest = &input[at.min(input.len())..];
+    match rest.as_bytes().first() {
+        None => Found::End,
+        Some(b'\n' | b'\r') => Found::Named("the end of the line".into()),
+        Some(_) => {
+            let word = rest.split([' ', '\t', '\r', '\n', ',', ']', '}', '#']).next().filter(|w| !w.is_empty()).unwrap_or(&rest[..rest.chars().next().map_or(0, char::len_utf8)]);
+            Found::Text(word.chars().take(24).collect())
+        }
+    }
+}
+
 fn shown(input: &str, at: usize) -> String {
     let rest = &input[at..];
     let end = match rest.as_bytes()[0] {

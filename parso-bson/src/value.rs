@@ -78,7 +78,7 @@ pub enum Value<'i> {
 
 /// Text that is a part of a token, an error at the token where it is not UTF-8.
 fn utf8(bytes: &[u8], token: crate::Token) -> Result<&str, Error> {
-    std::str::from_utf8(bytes).map_err(|_| Error::at(token.start(), "the text is not UTF-8"))
+    std::str::from_utf8(bytes).map_err(|_| Error::syntax(token.start(), "UTF-8 text", "bytes that are not UTF-8"))
 }
 
 macro_rules! one_element {
@@ -87,7 +87,7 @@ macro_rules! one_element {
             fn read($cur: &mut Reader<'i>) -> Result<Self, Error> {
                 match $cur.next_element($what)? {
                     (Prod::$prod, $token) => $made,
-                    (_, token) => Err($cur.unexpected(token, $what)),
+                    (_, token) => Err($cur.mismatch(token, $what)),
                 }
             }
         }
@@ -138,7 +138,7 @@ impl<'i> Read<'i, Bson> for Value<'i> {
         if cur.peek_element() == Some(Prod::array) {
             return Vec::read(cur).map(Value::Array);
         }
-        let malformed = |token: crate::Token, what: &str| Error::at(token.start(), format!("{what} is not as its lengths say"));
+        let malformed = |token: crate::Token, what: &str| Error::syntax(token.start(), format!("{what} as its lengths say"), "one that is not");
         let (prod, token) = cur.next_element("a value")?;
         let bytes = cur.lexer().bytes(token);
         Ok(match prod {

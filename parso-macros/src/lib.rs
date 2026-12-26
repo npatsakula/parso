@@ -2234,7 +2234,7 @@ fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
 /// A lexer and a grammar written as one: tokens as in [`lexer!`], rules
 /// as in [`grammar!`] with punctuation and keywords written as the text
 /// they are, and a module out with the tree's types and
-/// `parse(&str) -> Result<Root, SyntaxError>`.
+/// `parse(&str) -> Result<Root, Error>`.
 ///
 /// ```text
 /// parso::parser! {

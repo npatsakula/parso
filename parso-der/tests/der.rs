@@ -247,6 +247,13 @@ fn refusal<'i, T: Read<'i, Der> + Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
+/// Where an error is and what it says, its path first: "at `id`: 2: …".
+fn placed<'i, T: Read<'i, Der> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+    let e = read::<T>(bytes).unwrap_err();
+    let path = if e.path().is_empty() { String::new() } else { format!("at `{}`: ", e.path_text()) };
+    format!("{path}{}: {}", e.offset().unwrap(), e.message())
+}
+
 /// Each refusal at its byte, and each one `der`'s too.
 #[test]
 fn the_traps() {
@@ -269,54 +276,54 @@ fn the_traps() {
         (vec![0x7F, 0x90, 0x80, 0x80, 0x80, 0x00, 0x00], "0: expected '\\x00'..='\\x7f', found `\\x80`"),
         // A value past the one it is in, and a header cut by it.
         (vec![0x30, 0x03, 0x02, 0x02, 0x00], "2: the input ends 1 byte short of this token's length"),
-        (vec![0x30, 0x01, 0x02, 0x01, 0x00], "2: runs past the end of the container it is in"),
-        (vec![0x30, 0x00, 0x00], "2: trailing bytes after the value"),
+        (vec![0x30, 0x01, 0x02, 0x01, 0x00], "2: expected a value inside its container, found one past the container's end"),
+        (vec![0x30, 0x00, 0x00], "2: expected the end of the input, found more bytes"),
         (vec![0x30, 0x05, 0x02, 0x01, 0x00], "0: the input ends 2 bytes short of this token's length"),
     ];
     for (bytes, said) in &traps {
-        assert_eq!(refusal::<Value<'_>>(bytes), format!("syntax error at byte {said}"), "{bytes:02x?}");
+        assert_eq!(placed::<Value<'_>>(bytes), *said);
         assert!(!theirs_takes(bytes), "{bytes:02x?}");
     }
 
     fn typed<'i, T: Read<'i, Der> + Debug>(bytes: &'i [u8], said: &str) {
-        assert_eq!(refusal::<T>(bytes), format!("syntax error at byte {said}"), "{bytes:02x?}");
+        assert_eq!(placed::<T>(bytes), said);
     }
     typed::<u8>(&[0x02, 0x02, 0x01, 0x00], "0: 256 does not fit u8");
     typed::<u8>(&[0x02, 0x01, 0xFF], "0: -1 does not fit u8");
-    typed::<u8>(&[0x02, 0x02, 0x00, 0x01], "0: an integer in more bytes than say it");
-    typed::<i8>(&[0x02, 0x02, 0xFF, 0x80], "0: an integer in more bytes than say it");
-    typed::<u8>(&[0x02, 0x00], "0: an integer of no bytes");
-    typed::<u64>(&[&[0x02u8, 0x12][..], &[1; 18]].concat(), "0: an integer of 18 bytes is more than 128 bits hold");
-    typed::<bool>(&[0x01, 0x01, 0x01], "0: a BOOLEAN is one byte, 0x00 or 0xFF");
-    typed::<()>(&[0x05, 0x01, 0x00], "0: a NULL has no bytes");
+    typed::<u8>(&[0x02, 0x02, 0x00, 0x01], "0: expected an INTEGER in the fewest bytes that say it, found one in more");
+    typed::<i8>(&[0x02, 0x02, 0xFF, 0x80], "0: expected an INTEGER in the fewest bytes that say it, found one in more");
+    typed::<u8>(&[0x02, 0x00], "0: expected an INTEGER of one byte at least, found one of no bytes");
+    typed::<u64>(&[&[0x02u8, 0x12][..], &[1; 18]].concat(), "0: bytes of an INTEGER past the limit of 16");
+    typed::<bool>(&[0x01, 0x01, 0x01], "0: expected a BOOLEAN of one byte, 0x00 or 0xFF, found another");
+    typed::<()>(&[0x05, 0x01, 0x00], "0: expected a NULL of no bytes, found one of bytes");
     typed::<u8>(&[0x01, 0x01, 0xFF], "0: expected INTEGER, found BOOLEAN");
-    typed::<&str>(&[0x0C, 0x01, 0xFF], "0: the string is not UTF-8");
-    typed::<&str>(&[0x13, 0x02, 0xC3, 0xA9], "0: a PrintableString is ASCII");
+    typed::<&str>(&[0x0C, 0x01, 0xFF], "0: expected UTF-8 text, found bytes that are not UTF-8");
+    typed::<&str>(&[0x13, 0x02, 0xC3, 0xA9], "0: expected a PrintableString in ASCII, found bytes that are not ASCII");
     typed::<Vec<u8>>(&[0x31, 0x00], "0: expected SEQUENCE, found SET");
-    typed::<(u8, u8)>(&[0x30, 0x09, 2, 1, 1, 2, 1, 2, 2, 1, 3], "8: the value has more in it than was expected");
+    typed::<(u8, u8)>(&[0x30, 0x09, 2, 1, 1, 2, 1, 2, 2, 1, 3], "8: expected the end of a value's bytes, found more in it");
     typed::<(u8, u8)>(&[0x30, 0x03, 2, 1, 1], "5: expected INTEGER, found the end of a value's bytes");
     // The same tag in the other form.
     typed::<OctetString<'_>>(&[0x24, 0x00], "0: expected OCTET STRING primitive, found it constructed");
     typed::<Vec<u8>>(&[0x10, 0x00], "0: expected SEQUENCE constructed, found it primitive");
-    let bits = "0: a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero";
+    let bits = "0: expected a BIT STRING: a count of unused bits, 0 to 7, and bytes whose unused bits are zero, found another";
     typed::<BitString<'_>>(&[0x03, 0x02, 0x01, 0x01], bits);
     typed::<BitString<'_>>(&[0x03, 0x00], bits);
-    let numbers = "0: an OBJECT IDENTIFIER's numbers are not as they are written";
+    let numbers = "0: expected an OBJECT IDENTIFIER's numbers as they are written, found bytes that are not";
     typed::<Oid<'_>>(&[0x06, 0x02, 0x2A, 0x80], numbers);
     typed::<Oid<'_>>(&[0x06, 0x03, 0x2A, 0x80, 0x01], numbers);
     typed::<Oid<'_>>(&[0x06, 0x00], numbers);
-    typed::<Explicit<0, u8>>(&[0xA0, 0x06, 2, 1, 1, 2, 1, 2], "5: the value has more in it than was expected");
+    typed::<Explicit<0, u8>>(&[0xA0, 0x06, 2, 1, 1, 2, 1, 2], "5: expected the end of a value's bytes, found more in it");
     typed::<Explicit<0, u8>>(&[0xA1, 0x03, 2, 1, 1], "0: expected [0], found [1]");
     typed::<Implicit<0, u8>>(&[0x02, 0x01, 0x01], "0: expected [0], found INTEGER");
     let any = "a value of any kind has no tag of its own for another to stand in place of";
     // `Implicit<0, Raw>` is not read at all: a `Raw` has no `OwnTag`.
     typed::<UtcTime<'_>>(&[0x18, 0x01, b'Z'], "0: expected UTCTime, found GeneralizedTime");
-    typed::<GeneralizedTime<'_>>(&[0x18, 0x01, 0xFF], "0: a time is ASCII");
+    typed::<GeneralizedTime<'_>>(&[0x18, 0x01, 0xFF], "0: expected a time in ASCII, found bytes that are not ASCII");
 
     // What is not written.
     let unwritten = |made: parso_der::Result<Vec<u8>>| made.unwrap_err().to_string();
-    assert_eq!(unwritten(write(&Integer(Cow::Borrowed(&[0, 1])))), "an integer in more bytes than say it");
-    assert_eq!(unwritten(write(&BitString { unused: 9, bytes: Cow::Borrowed(&[1]) })), &bits[3..]);
+    assert_eq!(unwritten(write(&Integer(Cow::Borrowed(&[0, 1])))), "expected an INTEGER in the fewest bytes that say it, found one in more");
+    assert_eq!(unwritten(write(&BitString { unused: 9, bytes: Cow::Borrowed(&[1]) })), "a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero");
     assert_eq!(unwritten(write(&Implicit::<0, Raw<'_>>(Raw(&[5, 0])))), any);
 }
 
@@ -382,7 +389,7 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
 
     let deep = nested(3000);
     let said = refusal::<Value<'_>>(&deep);
-    assert!(said.ends_with("nested too deep"), "{said}");
+    assert!(said.starts_with("nesting past the limit of 512"), "{said}");
     assert_eq!(Reader::new(&deep).skip_value().unwrap_err().to_string(), said);
 }
 

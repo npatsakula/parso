@@ -384,26 +384,26 @@ fn fields_borrow_the_input_and_a_tuple_is_a_message() {
 fn the_refusals() {
     let refusal = |bytes: &[u8]| read::<Odd>(bytes).unwrap_err().to_string();
     // An enum's number that is no variant, alone and packed.
-    assert_eq!(refusal(&[0x08, 0x02, 0x38, 0x09]), "syntax error at byte 2: 9 is no `Color`");
-    assert_eq!(refusal(&[0x42, 0x02, 0x01, 0x09]), "syntax error at byte 0: a number that is no `Color`");
+    assert_eq!(refusal(&[0x08, 0x02, 0x38, 0x09]), "at `color`: 9 does not fit `Color` (byte 2)");
+    assert_eq!(refusal(&[0x42, 0x02, 0x01, 0x09]), "at `colors[1]`: 9 does not fit `Color` (byte 0)");
     assert_eq!(read::<Odd>(&[0x42, 0x02, 0x01, 0x05]).unwrap().colors, [Color::Green, Color::Blue]);
     // A field of another kind than its type's.
-    assert_eq!(refusal(&[0x0A, 0x01, 0x00]), "syntax error at byte 0: expected a varint field, found a field of bytes under a length");
-    assert_eq!(refusal(&[0x18, 0x01]), "syntax error at byte 0: expected a field of four bytes, found a varint field");
+    assert_eq!(refusal(&[0x0A, 0x01, 0x00]), "at `a`: expected a varint field, found a field of bytes under a length (byte 0)");
+    assert_eq!(refusal(&[0x18, 0x01]), "at `c`: expected a field of four bytes, found a varint field (byte 0)");
     // Numbers packed that end inside one.
-    assert_eq!(refusal(&[0x52, 0x03, 1, 2, 3]), "syntax error at byte 0: a packed field that ends inside a number");
-    assert_eq!(refusal(&[0x4A, 0x01, 0x80]), "syntax error at byte 0: a packed field that ends inside a varint, or one past ten bytes");
+    assert_eq!(refusal(&[0x52, 0x03, 1, 2, 3]), "at `fours[0]`: syntax error at byte 0: expected a number of its bytes, found a packed field that ends inside one");
+    assert_eq!(refusal(&[0x4A, 0x01, 0x80]), "at `zigzags[0]`: syntax error at byte 0: expected a varint of at most ten bytes, found a packed field that ends inside one, or one longer");
     let refusal = |bytes: &[u8]| read::<Shared>(bytes).unwrap_err().to_string();
     // Text that is not, in a field, in a list, in a map's key.
-    assert_eq!(refusal(&[0x42, 0x01, 0xFF]), "syntax error at byte 0: a string that is not UTF-8");
-    assert_eq!(refusal(&[0x08, 0x01, 0x6A, 0x01, 0xFF]), "syntax error at byte 2: a string that is not UTF-8");
-    assert_eq!(refusal(&[0x9A, 0x01, 0x03, 0x0A, 0x01, 0xFF]), "syntax error at byte 3: a string that is not UTF-8");
+    assert_eq!(refusal(&[0x42, 0x01, 0xFF]), "at `s`: syntax error at byte 0: expected UTF-8 text, found bytes that are not UTF-8");
+    assert_eq!(refusal(&[0x08, 0x01, 0x6A, 0x01, 0xFF]), "at `names[0]`: syntax error at byte 2: expected UTF-8 text, found bytes that are not UTF-8");
+    assert_eq!(refusal(&[0x9A, 0x01, 0x03, 0x0A, 0x01, 0xFF]), "at `counts`: syntax error at byte 3: expected UTF-8 text, found bytes that are not UTF-8");
     // A message that is no field of bytes, and one whose bytes are no fields.
-    assert_eq!(refusal(&[0x88, 0x01, 0x01]), "syntax error at byte 0: expected a message, found a varint field");
-    assert_eq!(refusal(&[0x8A, 0x01, 0x01, 0x0C]), "syntax error at byte 3: expected a field, found a group's end");
-    assert_eq!(refusal(&[0x8A, 0x01, 0x02, 0x08, 0x80]), "syntax error at byte 3: expected any byte, found end of input");
+    assert_eq!(refusal(&[0x88, 0x01, 0x01]), "at `inner`: expected a message, found a varint field (byte 0)");
+    assert_eq!(refusal(&[0x8A, 0x01, 0x01, 0x0C]), "at `inner`: syntax error at byte 3: expected a field, found a group's end");
+    assert_eq!(refusal(&[0x8A, 0x01, 0x02, 0x08, 0x80]), "at `inner`: expected any byte, found end of input (byte 3)");
     // A field of a `oneof` of another kind than its variant's.
-    assert_eq!(refusal(&[0xF0, 0x01, 0x01]), "syntax error at byte 0: expected a field of bytes under a length, found a varint field");
+    assert_eq!(refusal(&[0xF0, 0x01, 0x01]), "expected a field of bytes under a length, found a varint field at byte 0");
 }
 
 proptest! {

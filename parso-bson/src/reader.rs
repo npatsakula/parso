@@ -70,7 +70,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin_document(&mut self) -> Result<Items, Error> {
         if !self.at_document() {
-            return Err(self.refused("a document"));
+            return Err(self.mistyped("a document"));
         }
         self.next("a document")?;
         Ok(Items(false))
@@ -81,7 +81,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin_array(&mut self) -> Result<Items, Error> {
         if self.peek_element() != Some(Prod::array) {
-            return Err(self.refused("an array"));
+            return Err(self.mistyped("an array"));
         }
         self.next("an array")?;
         Ok(Items(false))
@@ -124,7 +124,7 @@ impl<'i> Reader<'i> {
     fn name(&mut self) -> Result<&'i [u8], Error> {
         match self.peek() {
             Some(token) if self.peek_element().is_some() => Ok(name(self.lexer().bytes(token))),
-            _ => Err(self.refused("an element")),
+            _ => Err(self.mistyped("an element")),
         }
     }
 
@@ -132,7 +132,7 @@ impl<'i> Reader<'i> {
     pub fn key_str(&mut self) -> Result<&'i str, Error> {
         let at = self.pos() + 1;
         let name = self.name()?;
-        std::str::from_utf8(name).map_err(|e| Error::at(at + e.valid_up_to(), "the name is not UTF-8"))
+        std::str::from_utf8(name).map_err(|e| Error::syntax(at + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"))
     }
 
     /// Takes the opening of a struct's fields, a document of them by
@@ -142,7 +142,7 @@ impl<'i> Reader<'i> {
         match self.peek_element() {
             Some(Prod::array) => Ok((Record::Array, self.begin_array()?)),
             _ if self.at_document() => Ok((Record::Map, self.begin_document()?)),
-            _ => Err(self.refused("a document or an array")),
+            _ => Err(self.mistyped("a document or an array")),
         }
     }
 
@@ -155,7 +155,7 @@ impl<'i> Reader<'i> {
     /// Takes the end of an array of `len` values, all read.
     pub fn end_array_of(&mut self, len: usize) -> Result<(), Error> {
         if self.peek_element().is_some() {
-            return Err(self.error_here(format!("expected an array of {len}, found a longer one")));
+            return Err(Error::mismatch(self.pos(), format!("an array of {len}"), "a longer one"));
         }
         self.close()
     }
@@ -171,7 +171,7 @@ impl<'i> Reader<'i> {
         let at = self.pos();
         let mut items = self.begin_document()?;
         if !self.more(&mut items)? {
-            return Err(Error::at(at, "expected a document of one element, a variant, found one of none"));
+            return Err(Error::mismatch(at, "a document of one element, a variant", "one of none"));
         }
         Ok((self.key_str()?, true))
     }
@@ -182,7 +182,7 @@ impl<'i> Reader<'i> {
             return Ok(());
         }
         if self.peek_element().is_some() {
-            return Err(self.error_here("expected a document of one element, a variant, found one of more"));
+            return Err(Error::mismatch(self.pos(), "a document of one element, a variant", "one of more"));
         }
         self.close()
     }

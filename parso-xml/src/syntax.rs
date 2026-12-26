@@ -214,16 +214,23 @@ pub(crate) fn is_entity(kind: u8) -> bool {
 
 /// The message for a token [`next`] refused. A DOCTYPE and a second
 /// element are named for what they are; anything else is shown.
-pub(crate) fn refused(place: Place, kind: u8, text: &str) -> String {
-    let found = format!("found `{}`", text.escape_debug());
-    match place {
-        Place::Inside => format!("expected text or '<', {found}"),
-        Place::Doctyped if kind == xmllex::K_DocOpen => "a second DOCTYPE".to_string(),
-        Place::Prolog | Place::Doctyped => format!("expected an element, {found}"),
-        Place::Epilog if kind == xmllex::K_DocOpen => "a DOCTYPE after the document element".to_string(),
-        Place::Epilog if kind == xmllex::K_Open => "content after the document element".to_string(),
-        Place::Epilog => format!("content after the document element, {found}"),
-    }
+pub(crate) fn refused(place: Place, kind: u8, text: &str) -> crate::ErrorKind {
+    use crate::{ErrorKind, Expected, Found};
+    let names = |names: &[&'static str]| Expected::Names(names.iter().map(|&n| n.into()).collect());
+    let shown = || Found::Text(text.escape_debug().to_string());
+    let (expected, found) = match place {
+        Place::Inside => (names(&["text", "'<'"]), shown()),
+        Place::Doctyped if kind == xmllex::K_DocOpen => (names(&["an element"]), Found::Named("a second DOCTYPE".into())),
+        Place::Prolog | Place::Doctyped => (names(&["an element"]), shown()),
+        Place::Epilog if kind == xmllex::K_DocOpen => {
+            (names(&["the end of the document"]), Found::Named("a DOCTYPE after the document element".into()))
+        }
+        Place::Epilog if kind == xmllex::K_Open => {
+            (names(&["the end of the document"]), Found::Named("content after the document element".into()))
+        }
+        Place::Epilog => (names(&["the end of the document"]), shown()),
+    };
+    ErrorKind::Syntax { expected, found, contexts: Vec::new() }
 }
 
 #[cfg(test)]

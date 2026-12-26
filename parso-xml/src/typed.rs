@@ -21,7 +21,7 @@
 //!   `child_body` and `skip_child`, and a `Vec<Book>` field is a slot
 //!   it pushes to, not a `ReadXml for Vec`.
 
-use crate::{Attr, Error, Event, Events};
+use crate::{Attr, Error, ErrorKind, Event, Events, Found};
 use std::borrow::Cow;
 
 // ---------------------------------------------------------------------
@@ -89,7 +89,7 @@ impl<'e> ElementHead<'e> {
     pub fn require<T: HeadValue>(&self, name: &str) -> Result<T, Error> {
         let a = self
             .attr(name)
-            .ok_or_else(|| Error::custom(format!("missing attribute `{name}`")))?;
+            .ok_or_else(|| Error::new(ErrorKind::Missing { field: format!("@{name}").into() }))?;
         T::parse_attr(&a.value)
     }
 
@@ -106,7 +106,7 @@ impl<'e> ElementHead<'e> {
     pub fn only(&self, names: &[&str]) -> Result<(), Error> {
         for a in self.attrs {
             if !names.contains(&&*a.name) && a.name != "xmlns" && !a.name.starts_with("xmlns:") {
-                return Err(Error::custom(format!("unknown attribute `{}`", a.name)));
+                return Err(Error::new(crate::ErrorKind::Unknown { what: "attribute", name: a.name.to_string(), nearest: None }));
             }
         }
         Ok(())
@@ -134,8 +134,13 @@ pub trait HeadValue: Sized {
     }
 }
 
-fn value_err(value: &str, what: &str) -> Error {
-    Error::custom(format!("invalid value `{value}`: {what}"))
+fn value_err(value: &str, ty: &'static str) -> Error {
+    Error::new(not_a(value, ty))
+}
+
+/// `value`, which is no `ty`.
+fn not_a(value: &str, ty: &'static str) -> ErrorKind {
+    ErrorKind::Type { expected: ty.into(), found: format!("`{value}`").into() }
 }
 
 /// A number or a boolean as XML Schema spells one: whitespace about it
@@ -176,7 +181,7 @@ macro_rules! head_value_via_from_str {
     ($($t:ty),*) => {$(
         impl HeadValue for $t {
             fn parse_attr(value: &str) -> Result<Self, Error> {
-                <$t as Lexical>::lexical(value).ok_or_else(|| value_err(value, "cannot parse"))
+                <$t as Lexical>::lexical(value).ok_or_else(|| value_err(value, stringify!($t)))
             }
         }
     )*};
@@ -253,22 +258,21 @@ pub struct Typed<'p, S> {
 }
 
 /// `at byte N (path: a.b[2])` — rendered only on errors.
-fn err_at(path: &[PathSeg<'_>], offset: usize, what: impl std::fmt::Display) -> Error {
-    let mut p = String::new();
-    for seg in path {
-        if !p.is_empty() {
-            p.push('.');
-        }
-        p.push_str(&seg.tag);
+#[cold]
+fn err_at(path: &[PathSeg<'_>], offset: usize, kind: ErrorKind) -> Error {
+    within(path, Error::at(offset, kind))
+}
+
+/// `e` inside the elements of `path`.
+#[cold]
+fn within(path: &[PathSeg<'_>], mut e: Error) -> Error {
+    for seg in path.iter().rev() {
         if let Some(i) = seg.index {
-            p.push_str(&format!("[{i}]"));
+            e = e.in_index(i);
         }
+        e = e.in_field(seg.tag.to_owned());
     }
-    if p.is_empty() {
-        Error::syntax(offset, what.to_string())
-    } else {
-        Error::syntax(offset, format!("{what} (path: {p})"))
-    }
+    e
 }
 
 /// Head-phase errors arrive without an offset — anchor them at the
@@ -276,10 +280,9 @@ fn err_at(path: &[PathSeg<'_>], offset: usize, what: impl std::fmt::Display) -> 
 /// first draft dropping it: `invalid value \`x\`` with no
 /// `(path: library.book[0])`).
 fn anchor(path: &[PathSeg<'_>], at: usize, e: Error) -> Error {
-    if e.is_syntax() {
-        e
-    } else {
-        err_at(path, at, e.to_string())
+    match e.offset() {
+        Some(_) => e,
+        None => within(path, e.with_span(at..at)),
     }
 }
 
@@ -294,21 +297,29 @@ impl<'p, S: EventSource> Typed<'p, S> {
     }
 
     /// The current path (tests and error rendering).
-    pub fn error_here(&self, what: impl std::fmt::Display) -> Error {
-        err_at(&self.path, self.src.offset(), what)
+    pub fn error_here(&self, kind: ErrorKind) -> Error {
+        err_at(&self.path, self.src.offset(), kind)
     }
 
     /// An error about the child [`Self::child`] last opened, at its `<`: one
     /// that shouldn't have come, found before its body is read.
-    pub fn error_at_child(&self, what: impl std::fmt::Display) -> Error {
-        err_at(&self.path, self.child_at, what)
+    pub fn error_at_child(&self, kind: ErrorKind) -> Error {
+        err_at(&self.path, self.child_at, kind)
     }
 
     /// An error about the open element as a whole, at its `<`: a child it
     /// should have had, known only at its end tag.
-    pub fn error_in_element(&self, what: impl std::fmt::Display) -> Error {
+    pub fn error_in_element(&self, kind: ErrorKind) -> Error {
         let at = self.path.last().map_or_else(|| self.src.offset(), |seg| seg.at);
-        err_at(&self.path, at, what)
+        err_at(&self.path, at, kind)
+    }
+
+    /// `e`, a refusal of the open element's text, placed at its `<` and in
+    /// its path where it has no byte of its own, its kind kept.
+    #[doc(hidden)]
+    pub fn in_element(&self, e: Error) -> Error {
+        let at = self.path.last().map_or_else(|| self.src.offset(), |seg| seg.at);
+        anchor(&self.path, at, e)
     }
 
     /// Reads one `<want>…</want>` (or `<want/>`) element as `T`.
@@ -330,7 +341,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 Ok(Some(e)) => e,
                 Ok(None) => {
                     return Err(err_at(path, at,
-                        format!("expected <{want}>, found end of input")))
+                        wanted(format!("<{want}>"), Found::End)))
                 }
                 Err(e) => return Err(e),
             };
@@ -341,11 +352,11 @@ impl<'p, S: EventSource> Typed<'p, S> {
         };
         let Event::StartTag { name, attrs, self_closing } = &ev else {
             return Err(err_at(path, at,
-                format!("expected <{want}>, found {ev:?}")));
+                wanted(format!("<{want}>"), Found::Named(format!("{ev:?}").into()))));
         };
         let Some(want) = tag_of::<T>(name, want) else {
             return Err(err_at(path, at,
-                format!("expected <{want}>, found <{name}>")));
+                wanted(format!("<{want}>"), Found::Named(format!("<{name}>").into()))));
         };
         path.push(PathSeg { tag: want, index: None, at });
         let state = match T::head(&ElementHead { name, at, attrs }) {
@@ -384,12 +395,12 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 Ok(Some(other)) => {
                     self.path.pop();
                     return Err(err_at(&self.path, at,
-                        format!("expected </{want}>, found {other:?}")));
+                        wanted(format!("</{want}>"), Found::Named(format!("{other:?}").into()))));
                 }
                 Ok(None) => {
                     self.path.pop();
                     return Err(err_at(&self.path, at,
-                        format!("expected </{want}>, found end of input")));
+                        wanted(format!("</{want}>"), Found::End)));
                 }
                 Err(e) => return Err(e),
             }
@@ -420,9 +431,9 @@ impl<'p, S: EventSource> Typed<'p, S> {
         match src.next_event() {
             Ok(Some(Event::Text(t))) => Ok(t),
             Ok(Some(other)) => Err(err_at(path, at,
-                format!("expected text, found {other:?}"))),
+                wanted(format!("text"), Found::Named(format!("{other:?}").into())))),
             Ok(None) => Err(err_at(path, at,
-                "expected text, found end of input")),
+                wanted(format!("text"), Found::End))),
             Err(e) => Err(e),
         }
     }
@@ -444,15 +455,14 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 Ok(Some(e)) => e,
                 Ok(None) => {
                     return Err(err_at(path, at,
-                        "expected the end tag, found end of input"))
+                        wanted(format!("the end tag"), Found::End)))
                 }
                 Err(e) => return Err(e),
             };
             match ev {
                 Event::StartTag { name, attrs, self_closing } => {
                     let Some(tag) = tag_of::<T>(name, tag) else {
-                        return Err(err_at(path, at, format!(
-                            "expected <{tag}> or the end tag, found <{name}>")));
+                        return Err(err_at(path, at, wanted(format!("<{tag}> or the end tag"), Found::Named(format!("<{name}>").into()))));
                     };
                     path.push(PathSeg {
                         tag,
@@ -488,7 +498,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 }
                 other => {
                     return Err(err_at(path, at,
-                        format!("unexpected {other:?}")))
+                        wanted(format!("an element or the end tag"), Found::Named(format!("{other:?}").into()))))
                 }
             }
         }
@@ -543,14 +553,14 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 }
                 Some(Event::Text(t)) => match text.as_deref_mut() {
                     Some(out) => out.push_str(&t),
-                    None => return Err(err_at(path, at, "expected an element or the end tag, found text")),
+                    None => return Err(err_at(path, at, wanted(format!("an element or the end tag"), Found::Named("text".into())))),
                 },
                 Some(Event::Cdata(t)) => match text.as_deref_mut() {
                     Some(out) => out.push_str(t),
-                    None => return Err(err_at(path, at, "expected an element or the end tag, found CDATA")),
+                    None => return Err(err_at(path, at, wanted(format!("an element or the end tag"), Found::Named("CDATA".into())))),
                 },
                 Some(Event::Comment(_) | Event::PI { .. }) => {}
-                None => return Err(err_at(path, at, "expected the end tag, found end of input")),
+                None => return Err(err_at(path, at, wanted(format!("the end tag"), Found::End))),
             }
         }
     }
@@ -595,8 +605,8 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     *end_consumed = true;
                     return Ok(out);
                 }
-                Some(other) => return Err(err_at(path, at, format!("expected text, found {other:?}"))),
-                None => return Err(err_at(path, at, "expected text, found end of input")),
+                Some(other) => return Err(err_at(path, at, wanted(format!("text"), Found::Named(format!("{other:?}").into())))),
+                None => return Err(err_at(path, at, wanted(format!("text"), Found::End))),
             }
         }
     }
@@ -628,17 +638,16 @@ macro_rules! text_element_via_from_str {
                 closed: bool,
             ) -> Result<Self, Error> {
                 if closed {
-                    return Err(cur.error_here("expected text, element was self-closing"));
+                    return Err(cur.error_here(ErrorKind::Type { expected: "text".into(), found: "a self-closing element".into() }));
                 }
                 let t = cur.text()?;
                 match <$t as Lexical>::lexical(&t) {
                     Some(v) => Ok(v),
                     None => {
-                        // the message while `t` still borrows; the
+                        // the kind while `t` still borrows; the
                         // error after its last use
-                        let msg =
-                            format!("invalid value `{t}`: cannot parse");
-                        Err(cur.error_here(msg))
+                        let kind = not_a(&t, stringify!($t));
+                        Err(cur.error_here(kind))
                     }
                 }
             }
@@ -700,22 +709,20 @@ impl ReadXml for Cdata {
         closed: bool,
     ) -> Result<Cdata, Error> {
         if closed {
-            return Err(cur.error_here("expected a verbatim body"));
+            return Err(cur.error_here(ErrorKind::Type { expected: "a verbatim body".into(), found: "a self-closing element".into() }));
         }
         cur.src.skip_blank()?;
-        let content: Result<String, String> =
+        let content: Result<String, Found> =
             match cur.next_raw_at()? {
             Some((Event::Cdata(t), _)) => Ok(t.to_string()),
             Some((Event::Text(t), _)) => Ok(t.into_owned()),
             Some((Event::EndTag { .. }, _)) => Ok(String::new()),
-            Some((other, _)) => {
-                Err(format!("expected verbatim content, found {other:?}"))
-            }
-            None => Err("expected verbatim content".to_string()),
+            Some((other, _)) => Err(Found::Named(format!("{other:?}").into())),
+            None => Err(Found::End),
         };
         let content = match content {
             Ok(c) => c,
-            Err(msg) => return Err(cur.error_here(msg)),
+            Err(found) => return Err(cur.error_here(Error::syntax(0, "verbatim content", found).kind().clone())),
         };
         // The element's own end tag belongs to the `element` wrapper
         // (body_and_end consumes it) — a body never eats its own
@@ -770,7 +777,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 }
                 Some(Event::EndTag { .. }) => depth -= 1,
                 Some(_) => {}
-                None => return Err(self.error_here("expected the end tag")),
+                None => return Err(self.error_here(ErrorKind::Eof { expected: "the end tag".into(), open: None })),
             }
         }
     }
@@ -784,7 +791,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         let mut roots: Vec<Any> = Vec::new();
         let mut open: Vec<(String, usize, Vec<Any>)> = Vec::new();
         loop {
-            let outcome: Result<Option<Any>, String> = match self
+            let outcome: Result<Option<Any>, Error> = match self
                 .next_raw_at()?
             {
                 // A self-closing tag has no end tag to wait for.
@@ -824,10 +831,8 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     text: t.to_string(),
                     at,
                 })),
-                Some((other, _)) => Err(format!(
-                    "unexpected {other:?} in mixed content"
-                )),
-                None => Err("expected the end tag".to_string()),
+                Some((other, _)) => Err(Error::syntax(0, "mixed content", Found::Named(format!("{other:?}").into()))),
+                None => Err(Error::syntax(0, "the end tag", Found::End)),
             };
             match outcome {
                 Ok(Some(node)) => {
@@ -837,7 +842,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
                     }
                 }
                 Ok(None) => {}
-                Err(msg) => return Err(self.error_here(msg)),
+                Err(e) => return Err(self.error_here(e.kind().clone())),
             }
         }
     }
@@ -850,4 +855,10 @@ impl<'p, S: EventSource> Typed<'p, S> {
 /// [`Xml::events`](crate::Xml::events).
 pub fn read<T: ReadXml>(input: &str, root: &str) -> Result<T, Error> {
     Typed::new(crate::events(input)).element(root)
+}
+
+/// `expected` where `found` stands, or the end of input.
+#[cold]
+fn wanted(expected: String, found: Found) -> ErrorKind {
+    Error::syntax(0, crate::Expected::Names(vec![expected.into()]), found).kind().clone()
 }

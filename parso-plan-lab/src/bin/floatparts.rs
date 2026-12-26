@@ -15,7 +15,7 @@ impl<'i> parso_json::Read<'i, parso_json::Json> for Kept {
     fn read(cur: &mut Reader<'i>) -> Result<Self, parso_json::Error> {
         let t = cur.pull_value()?;
         if parso_json::grammar::json_grammar::choose_value(t.kind as u8) != Some(parso_json::grammar::json_grammar::Prod::number) {
-            return Err(cur.error_here("expected a number"));
+            return Err(cur.error_here("a number", "another value"));
         }
         Ok(Kept(t.start as f64))
     }

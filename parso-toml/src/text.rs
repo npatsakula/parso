@@ -3,7 +3,7 @@
 //! is refused here is what a shape can't say: a code point that is no
 //! character, a number past the type.
 
-use crate::Error;
+use crate::{Error, Found};
 use std::borrow::Cow;
 
 /// A `"basic"` string's token.
@@ -46,7 +46,7 @@ fn unescape(body: &str, at: usize) -> Result<Cow<'_, str>, Error> {
         let hex = |digits: usize| -> Result<char, Error> {
             let code = u32::from_str_radix(&body[slash + 2..slash + 2 + digits], 16).expect("hex digits by the lexer");
             char::from_u32(code)
-                .ok_or_else(|| Error::at(at + slash, format!("`{}` is no character", &body[slash..slash + 2 + digits])))
+                .ok_or_else(|| Error::syntax(at + slash, "a character's code", Found::Text(body[slash..slash + 2 + digits].to_string())))
         };
         let (c, len) = match bytes[slash + 1] {
             b'b' => ('\u{8}', 2),
@@ -94,12 +94,12 @@ pub(crate) fn integer(token: &str, at: usize) -> Result<i64, Error> {
         let digit = (digit as char).to_digit(radix).expect("digits by the lexer") as i64;
         n = match n.checked_mul(radix as i64).and_then(|n| n.checked_sub(digit)) {
             Some(n) => n,
-            None => return Err(Error::at(at, format!("{token} does not fit a 64-bit integer"))),
+            None => return Err(Error::range(at, token, "a 64-bit integer")),
         };
     }
     match negative {
         true => Ok(n),
-        false => n.checked_neg().ok_or_else(|| Error::at(at, format!("{token} does not fit a 64-bit integer"))),
+        false => n.checked_neg().ok_or_else(|| Error::range(at, token, "a 64-bit integer")),
     }
 }
 
@@ -112,7 +112,7 @@ pub(crate) fn float(token: &str, at: usize) -> Result<f64, Error> {
     }
     .expect("a float by the lexer");
     match parsed.is_infinite() && !token.ends_with("inf") {
-        true => Err(Error::at(at, format!("{token} does not fit a 64-bit float"))),
+        true => Err(Error::range(at, token, "a 64-bit float")),
         false => Ok(parsed),
     }
 }

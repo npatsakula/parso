@@ -57,10 +57,10 @@ impl Date {
             4 | 6 | 9 | 11 => 30,
             2 if leap => 29,
             2 => 28,
-            _ => return Err(Error::at(at + 5, format!("a month is 01 to 12, and this is {month:02}"))),
+            _ => return Err(Error::range(at + 5, format!("{month:02}"), "a month, 01 to 12")),
         };
         if day == 0 || day > days {
-            return Err(Error::at(at + 8, format!("{year:04}-{month:02} has {days} days, and this is day {day:02}")));
+            return Err(Error::range(at + 8, format!("{day:02}"), format!("a day of {year:04}-{month:02}, 01 to {days}")));
         }
         Ok(Date { year, month, day })
     }
@@ -86,13 +86,13 @@ impl Time {
             }
         }
         if hour > 23 {
-            return Err(Error::at(at, format!("an hour is 00 to 23, and this is {hour:02}")));
+            return Err(Error::range(at, format!("{hour:02}"), "an hour, 00 to 23"));
         }
         if minute > 59 {
-            return Err(Error::at(at + 3, format!("a minute is 00 to 59, and this is {minute:02}")));
+            return Err(Error::range(at + 3, format!("{minute:02}"), "a minute, 00 to 59"));
         }
         if second > 60 {
-            return Err(Error::at(at + 6, format!("a second is 00 to 60, and this is {second:02}")));
+            return Err(Error::range(at + 6, format!("{second:02}"), "a second, 00 to 60"));
         }
         Ok((Time { hour, minute, second, nanosecond }, len))
     }
@@ -106,10 +106,10 @@ impl Offset {
         }
         let (hours, minutes) = (two(text, 1), two(text, 4));
         if hours > 23 {
-            return Err(Error::at(at + 1, format!("an offset's hours are 00 to 23, and these are {hours:02}")));
+            return Err(Error::range(at + 1, format!("{hours:02}"), "an offset's hours, 00 to 23"));
         }
         if minutes > 59 {
-            return Err(Error::at(at + 4, format!("an offset's minutes are 00 to 59, and these are {minutes:02}")));
+            return Err(Error::range(at + 4, format!("{minutes:02}"), "an offset's minutes, 00 to 59"));
         }
         let total = i16::from(hours) * 60 + i16::from(minutes);
         Ok(Offset::Minutes(if text[0] == b'-' { -total } else { total }))

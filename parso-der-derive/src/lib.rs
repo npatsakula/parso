@@ -50,7 +50,8 @@ fn tagged(attrs: &[syn::Attribute]) -> syn::Result<Tagged> {
 }
 
 /// The type a value of `ty` is read as, and what makes the value of it.
-fn read_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
+/// `step` is what an error read under it has put in front of its path.
+fn read_of(ty: &syn::Type, tagged: &Tagged, step: TokenStream2) -> TokenStream2 {
     let (optional, inner) = option_inner(ty);
     let wrapped = |of: &syn::Type| match tagged {
         Tagged::Own => quote! { #of },
@@ -58,15 +59,15 @@ fn read_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
         Tagged::Implicit(n) => quote_spanned! {of.span()=> #KRATE::Implicit<#n, #of> },
     };
     match (tagged, optional, inner) {
-        (Tagged::Own, ..) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur)? },
+        (Tagged::Own, ..) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)? },
         (_, true, Some(inner)) => {
             let wrapped = wrapped(&inner);
-            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.map(|tagged| tagged.0) }
+            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)?.map(|tagged| tagged.0) }
         }
         _ => {
             // Spanned at the type, where a tag it cannot take is said.
             let wrapped = wrapped(ty);
-            quote_spanned! {ty.span()=> <#wrapped as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.0 }
+            quote_spanned! {ty.span()=> <#wrapped as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)?.0 }
         }
     }
 }
@@ -130,7 +131,15 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     .to_compile_error();
                 }
                 let held = format_ident!("__f{place}");
-                let read = read_of(&field.ty, &tagged);
+                let step = match &field.ident {
+                    Some(ident) => {
+                        let name = ident.to_string();
+                        let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
+                        quote! { e.in_field(#name) }
+                    }
+                    None => quote! { e.in_index(#place) },
+                };
+                let read = read_of(&field.ty, &tagged, step);
                 reads.push(quote! { let #held = #read; });
                 names.push(match &field.ident {
                     Some(ident) => quote! { #ident: #held },
@@ -168,7 +177,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     )
                     .to_compile_error();
                 }
-                let (ident, at, read) = (&variant.ident, at_of(ty, &tagged), read_of(ty, &tagged));
+                let (ident, at, read) = (&variant.ident, at_of(ty, &tagged), read_of(ty, &tagged, quote! { e }));
                 arms.push(quote! {
                     if #at {
                         return ::core::result::Result::Ok(#name::#ident(#read));

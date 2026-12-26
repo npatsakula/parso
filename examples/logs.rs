@@ -66,7 +66,7 @@ fn main() -> std::io::Result<()> {
                             for line in part {
                                 match line {
                                     Ok(access) => sums.add(&access),
-                                    Err(e) => eprintln!("line {}: {e}", line_of(log, e.offset)),
+                                    Err(e) => eprintln!("line {}: {e}", line_of(log, e.offset().unwrap_or(0))),
                                 }
                             }
                             sums

@@ -106,11 +106,24 @@ The **handle pattern**: `X::new()` runs everything constructible once
 `Lr::try_compile`); parse reuses. Document what free functions cost
 (json: 2.78 ms construct vs 259 ns small parse).
 
-**Errors**: one structured type, `Message(String)` for
-format-contract texts, `Syntax { offset, what }` for anything with a
-byte position; `Display` renders `syntax error at byte N: …`. Lex
-failures pass through via `LexError::detail()` (engine-computed
-expected set + found byte — never flatten to "invalid token").
+**Errors**: one type for every format, `parso_core::error::Error`
+(`parso::Error`); a format's `error.rs` is `pub use
+parso_core::error::{Error, ErrorKind, Expected, Found, LineCol, Result,
+Segment, ...};`. An error is data: each `ErrorKind` holds its evidence
+and `Display` is computed from it, only `Custom` has free text. Give
+each refusal its kind: `Error::syntax(at, expected, found)` for bytes
+not in the format (an `Eof` where `found` is the end),
+`Error::unexpected(at, names, found)` for a grammar's refusal,
+`Error::unclosed(end, what, Some(opener))` where the input ends inside
+something, `Error::mismatch` / `cur.mismatch` for a value of another
+kind (`Type`), `Error::range(at, value, "u8")`, `Error::missing`,
+`Error::duplicate`, `Error::unknown_among(at, what, name, &names)` (it
+finds the nearest name), `Error::limit(at, "nesting", max)`;
+`Error::custom` for a hand-written read only. A field's or an item's read
+is wrapped `.map_err(|e| e.in_field("name"))` / `.in_index(i)`, the path
+built on the error's way out only. Lex failures pass through
+`Lexing::into_syntax`, which keeps the engine's byte set and found byte
+as data (never flatten to "invalid token").
 `#![forbid(unsafe_code)]`, zero runtime deps (serde only if the format
 wants serde integration — json only).
 
@@ -339,7 +352,7 @@ says which in its `headers:` line. **Don't write a cursor**: with
 (docs/reader.md), `next_value`, `peek_value`, `skip_value`, the errors
 in the grammar's `label`s, and a format's reader is an inherent `impl`
 on `Reader<'i, Error>` with its own words; give every token a `label`
-and the format's error a `From<SyntaxError>`. A typed read takes a
+and the format's error is `parso::Error` itself. A typed read takes a
 container's count with `open()` and reads that many items, no end
 token. Never mark the lexer's `advance` inline: a recognizer calls it
 in hundreds of places. Every tag byte stays in `grammar.rs` beside

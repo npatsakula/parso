@@ -21,7 +21,7 @@
 //!
 //! ```text
 //! krate::{Format, Key, Read, Write, Marker, Error, Reader, Record}
-//! Error::at(offset: usize, what) -> Error
+//! Error::{missing, duplicate, unknown_among, mismatch, in_field}   // parso_core::error::Error
 //! Record::{Map, Array}
 //! Reader::pos(&self) -> usize
 //! Reader::value<T: Read<'i, Marker>>(&mut self) -> Result<T, Error>
@@ -218,45 +218,49 @@ fn read_record(krate: &TokenStream2, path: TokenStream2, shown: &str, fields: &[
         let names = std::iter::once(&f.name)
             .chain(&f.aliases)
             .map(|name| proc_macro2::Literal::byte_string(name.as_bytes()));
-        let twice = format!("`{shown}` has its field `{}` twice", f.name);
+        let name = &f.name;
         quote! {
             #krate::Key::Text(#(#names)|*) => {
                 if #slot.is_some() {
-                    return ::core::result::Result::Err(#krate::Error::at(__key_at, #twice));
+                    return ::core::result::Result::Err(#krate::Error::duplicate(__key_at, "field", #name));
                 }
-                #slot = ::core::option::Option::Some(cur.value()?);
+                #slot = ::core::option::Option::Some(cur.value().map_err(|e| e.in_field(#name))?);
             }
         }
     });
     let unknown = if deny_unknown {
-        let message = format!("`{shown}` has no field `{{}}`");
-        let other = format!("`{shown}` has a key that is not text, and no field is named by one");
+        let names = fields.iter().map(|f| &f.name);
         quote! {
             #krate::Key::Text(__other) => return ::core::result::Result::Err(
-                #krate::Error::at(
+                #krate::Error::unknown_among(
                     __key_at,
-                    ::std::format!(#message, ::std::string::String::from_utf8_lossy(__other)),
+                    "field",
+                    &::std::string::String::from_utf8_lossy(__other),
+                    &[#(#names),*],
                 ),
             ),
-            #krate::Key::Other => return ::core::result::Result::Err(#krate::Error::at(__key_at, #other)),
+            #krate::Key::Other => {
+                return ::core::result::Result::Err(#krate::Error::mismatch(__key_at, "a field's name", "a key that is not text"));
+            }
         }
     } else {
         // A key of another kind is taken whole already, its value not.
         quote! { _ => cur.skip_value()?, }
     };
-    let by_place = slots.iter().map(|slot| {
+    let by_place = fields.iter().zip(&slots).map(|(f, slot)| {
+        let name = &f.name;
         quote! {
             if cur.more(&mut __items)? {
-                #slot = ::core::option::Option::Some(cur.value()?);
+                #slot = ::core::option::Option::Some(cur.value().map_err(|e| e.in_field(#name))?);
             }
         }
     });
     let longer = if deny_unknown {
-        let message = format!("{shown} has more in it than was expected");
+        let wanted = format!("an array of {} for `{shown}`", fields.len());
         quote! {
             let __end = cur.pos();
             if cur.more(&mut __items)? {
-                return ::core::result::Result::Err(#krate::Error::at(__end, #message));
+                return ::core::result::Result::Err(#krate::Error::mismatch(__end, #wanted, "a longer one"));
             }
         }
     } else {
@@ -272,9 +276,9 @@ fn read_record(krate: &TokenStream2, path: TokenStream2, shown: &str, fields: &[
             (true, _) => quote! { ::core::option::Option::None },
             (false, Some(path)) => quote! { #path::default() },
             (false, None) => {
-                let message = format!("`{shown}` is missing its field `{}`", f.name);
+                let name = &f.name;
                 quote! {
-                    return ::core::result::Result::Err(#krate::Error::at(__at, #message))
+                    return ::core::result::Result::Err(#krate::Error::missing(__at, #name))
                 }
             }
         };
@@ -312,10 +316,10 @@ fn read_enum(krate: &TokenStream2, name: &Ident, vars: &[Var], deny_unknown: boo
         let (vident, vname) = (&v.ident, &v.name);
         let shown = format!("{name}::{vident}");
         let holds = !matches!(v.kind, VarKind::Unit);
-        let wrong = if holds {
-            format!("`{shown}` holds a value: a map of its name to it was expected")
+        let (wanted, found) = if holds {
+            (format!("a map of `{shown}`'s name to its value"), "its name alone")
         } else {
-            format!("`{shown}` holds nothing: its name alone was expected")
+            (format!("`{shown}`'s name alone"), "a map of its name to a value")
         };
         let value = match &v.kind {
             VarKind::Unit => quote! { #name::#vident },
@@ -337,20 +341,20 @@ fn read_enum(krate: &TokenStream2, name: &Ident, vars: &[Var], deny_unknown: boo
         quote! {
             #vname => {
                 if __held != #holds {
-                    return ::core::result::Result::Err(#krate::Error::at(__at, #wrong));
+                    return ::core::result::Result::Err(#krate::Error::mismatch(__at, #wanted, #found));
                 }
                 #value
             }
         }
     });
-    let unknown = format!("`{name}` has no variant `{{}}`");
+    let names = vars.iter().map(|v| &v.name);
     quote! {{
         let __at = cur.pos();
         let (__name, __held) = cur.begin_variant()?;
         let __variant = match __name {
             #(#arms)*
             __other => return ::core::result::Result::Err(
-                #krate::Error::at(__at, ::std::format!(#unknown, __other)),
+                #krate::Error::unknown_among(__at, "variant", &__other, &[#(#names),*]),
             ),
         };
         cur.end_variant(__held)?;

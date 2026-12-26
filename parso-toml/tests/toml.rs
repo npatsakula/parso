@@ -278,7 +278,7 @@ fn a_type_may_borrow_the_document() {
     let read: Borrowed = doc.read().unwrap();
     assert_eq!(read, Borrowed { name: "parso", escaped: "a\tb", all: BTreeMap::from([("x", Cow::Borrowed("y"))]) });
     assert_eq!(doc.get::<&str>("name").unwrap(), "parso");
-    assert_eq!(doc.get::<u8>("nope").unwrap_err().to_string(), "syntax error at byte 0: the document has no key `nope`");
+    assert_eq!(doc.get::<u8>("nope").unwrap_err().to_string(), "missing field `nope` at byte 0");
 }
 
 #[test]
@@ -302,44 +302,44 @@ fn what_is_wrong_is_said_at_its_byte() {
     assert!(read::<Server>(good).is_ok());
     for (text, error) in [
         // What the lexer and the grammar refuse.
-        ("host = ", "syntax error at byte 7: expected a value, found end of input"),
+        ("host = ", "expected a value, found end of input at byte 7"),
         ("host = \nport = 1", "syntax error at byte 7: expected a value, found the end of the line"),
         ("host = yes", "syntax error at byte 7: expected a value, found `yes`"),
         ("host = 'a' port = 1", "syntax error at byte 11: expected a comment, a newline or end of input, found `port`"),
         ("host 'a'", "syntax error at byte 5: expected '.' or '=', found `'a'`"),
         ("= 1", "syntax error at byte 0: expected a comment, a key, '[', a newline, '[[' or end of input, found `=`"),
-        ("[limits", "syntax error at byte 7: expected '.' or ']', found end of input"),
-        ("tags = [1, 2", "syntax error at byte 12: expected ']', ',', a value, a newline or a comment, found end of input"),
-        ("tags = [1 2]", "syntax error at byte 10: expected ',' between an array's items"),
+        ("[limits", "expected '.' or ']', found end of input at byte 7"),
+        ("tags = [1, 2", "expected ']', ',', a value, a newline or a comment, found end of input at byte 12"),
+        ("tags = [1 2]", "syntax error at byte 10: expected ',' between an array's items, found `2`"),
         ("tags = [1,,2]", "syntax error at byte 10: expected ']', a value, a newline or a comment, found `,`"),
-        ("limits = { rate = 1 burst = 2 }", "syntax error at byte 20: expected ',' between an inline table's keys"),
-        ("host = \"a\\qb\"", "syntax error at byte 7: in this string, expected '\"', 'U', '\\', 'b', 'e'..='f', 'n', ..., found `q`"),
-        ("host = \"a", "syntax error at byte 7: this string is not closed"),
+        ("limits = { rate = 1 burst = 2 }", "syntax error at byte 20: expected ',' between an inline table's keys, found `burst`"),
+        ("host = \"a\\qb\"", "syntax error at byte 7: expected '\"', 'U', '\\', 'b', 'e'..='f', 'n', ..., found `q`"),
+        ("host = \"a", "the input ends inside this string at byte 9"),
         // What a document may not say.
-        ("host = 'a'\nhost = 'b'", "syntax error at byte 11: `host` is defined twice"),
-        ("[limits]\n[limits]", "syntax error at byte 10: `limits` is a table defined before"),
-        ("limits.rate = 1\n[limits]", "syntax error at byte 17: `limits` is a table a dotted key defined"),
-        ("limits = { rate = 1 }\nlimits.burst = 2", "syntax error at byte 22: `limits` is a table defined before, and a dotted key can't add to it"),
-        ("limits = { rate = 1 }\n[limits.more]", "syntax error at byte 23: `limits` can't hold a table: it is a table"),
-        ("tags = []\n[[tags]]", "syntax error at byte 12: `tags` is an array defined before"),
-        ("[[tags]]\n[tags]", "syntax error at byte 10: `tags` is an array of tables"),
-        ("port = 99999999999999999999", "syntax error at byte 7: 99999999999999999999 does not fit a 64-bit integer"),
-        ("rate = 1e999", "syntax error at byte 7: 1e999 does not fit a 64-bit float"),
-        ("d = 2023-02-29", "syntax error at byte 12: 2023-02 has 28 days, and this is day 29"),
-        ("d = 2023-13-01", "syntax error at byte 9: a month is 01 to 12, and this is 13"),
-        ("t = 24:00:00", "syntax error at byte 4: an hour is 00 to 23, and this is 24"),
-        ("d = [2023-01-01 10:00:00Z, 10:00:00Z]", "syntax error at byte 27: a time with an offset stands a space after a date, and here is none"),
-        ("s = \"\\uD800\"", "syntax error at byte 5: `\\uD800` is no character"),
+        ("host = 'a'\nhost = 'b'", "key `host` given twice at byte 11"),
+        ("[limits]\n[limits]", "table `limits` given twice at byte 10"),
+        ("limits.rate = 1\n[limits]", "table `limits` given twice at byte 17"),
+        ("limits = { rate = 1 }\nlimits.burst = 2", "table `limits` given twice at byte 22"),
+        ("limits = { rate = 1 }\n[limits.more]", "expected `limits` to be a table to add to, found an inline table, closed where it stands at byte 23"),
+        ("tags = []\n[[tags]]", "key `tags` given twice at byte 12"),
+        ("[[tags]]\n[tags]", "array of tables `tags` given twice at byte 10"),
+        ("port = 99999999999999999999", "99999999999999999999 does not fit a 64-bit integer at byte 7"),
+        ("rate = 1e999", "1e999 does not fit a 64-bit float at byte 7"),
+        ("d = 2023-02-29", "29 does not fit a day of 2023-02, 01 to 28 at byte 12"),
+        ("d = 2023-13-01", "13 does not fit a month, 01 to 12 at byte 9"),
+        ("t = 24:00:00", "24 does not fit an hour, 00 to 23 at byte 4"),
+        ("d = [2023-01-01 10:00:00Z, 10:00:00Z]", "syntax error at byte 27: expected a date and a space before a time with an offset, found none"),
+        ("s = \"\\uD800\"", "syntax error at byte 5: expected a character's code, found `\\uD800`"),
         // What the type refuses of a document that is one.
-        ("host = 1\nport = 80\ntags = []\nlimits = { rate = 1 }", "syntax error at byte 7: expected a string, found an integer"),
-        ("host = 'a'\nport = 70000\ntags = []\nlimits = { rate = 1 }", "syntax error at byte 18: 70000 does not fit u16"),
-        ("host = 'a'\nport = 80\ntags = ['x', 2]\nlimits = { rate = 1 }", "syntax error at byte 34: expected a string, found an integer"),
-        ("host = 'a'\nport = 80\ntags = []\nlimits = 3", "syntax error at byte 40: expected a table, found an integer"),
-        ("host = 'a'\nport = 80\ntags = []\n[limits]\nburst = 1", "syntax error at byte 31: `Limits` is missing its field `rate`"),
-        ("host = 'a'\nport = 80\ntags = []\nextra = 1\n[limits]\nrate = 1", "syntax error at byte 39: `Server` has no field `extra`"),
-        ("port = 80\ntags = []\n[limits]\nrate = 1", "syntax error at byte 0: `Server` is missing its field `host`"),
+        ("host = 1\nport = 80\ntags = []\nlimits = { rate = 1 }", "at `host`: expected a string, found an integer (byte 7)"),
+        ("host = 'a'\nport = 70000\ntags = []\nlimits = { rate = 1 }", "at `port`: 70000 does not fit u16 (byte 18)"),
+        ("host = 'a'\nport = 80\ntags = ['x', 2]\nlimits = { rate = 1 }", "at `tags[1]`: expected a string, found an integer (byte 34)"),
+        ("host = 'a'\nport = 80\ntags = []\nlimits = 3", "at `limits`: expected a table, found an integer (byte 40)"),
+        ("host = 'a'\nport = 80\ntags = []\n[limits]\nburst = 1", "at `limits`: missing field `rate` (byte 31)"),
+        ("host = 'a'\nport = 80\ntags = []\nextra = 1\n[limits]\nrate = 1", "unknown field `extra` at byte 39"),
+        ("port = 80\ntags = []\n[limits]\nrate = 1", "missing field `host` at byte 0"),
     ] {
-        assert_eq!(said(text), error, "{text:?}");
+        assert_eq!(said(text), error);
     }
 }
 
@@ -368,7 +368,7 @@ fn nesting_has_a_limit_and_no_stack() {
     assert!(Document::parse(&deep(parso_toml::MAX_DEPTH)).is_ok());
     assert_eq!(
         Document::parse(&deep(parso_toml::MAX_DEPTH + 1)).unwrap_err().to_string(),
-        format!("syntax error at byte {}: nested deeper than 128", 4 + parso_toml::MAX_DEPTH)
+        format!("nesting past the limit of 128 at byte {}", 4 + parso_toml::MAX_DEPTH)
     );
     assert!(Document::parse(&format!("a = {}", "[".repeat(100_000))).is_err());
     // A list as long as a file is no nesting: an array of 200,000 and as many lines.

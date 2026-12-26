@@ -466,11 +466,11 @@ fn parse_is_the_lexer_and_the_tree_in_one_call() {
     // The grammar refused a token, at its first byte.
     assert_eq!(said("1 + * 2"), "syntax error at byte 4: expected '(', '-', Id or Num, found `*`");
     // It wanted more.
-    assert_eq!(said("(1 + 2"), "syntax error at byte 6: expected ')', '*', '+' or '-', found end of input");
+    assert_eq!(said("(1 + 2"), "expected ')', '*', '+' or '-', found end of input at byte 6");
     // The lexer refused a byte.
     let e = calc::parse("1 + $").unwrap_err();
-    assert_eq!(e.offset, 4);
-    assert!(e.message.contains("found `$`"), "{e}");
+    assert_eq!(e.offset(), Some(4));
+    assert!(e.message().contains("found `$`"), "{e}");
     // A tree that borrows nothing has no lifetime to name, and parses the same way.
     assert!(data::parse("[1, (a: 2!)]").is_ok());
 }

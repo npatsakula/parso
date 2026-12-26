@@ -127,7 +127,7 @@ impl<'i> Reader<'i> {
         match self.peek_value() {
             Some(Prod::array) => Ok(Items(self.lexer_mut().open())),
             Some(Prod::array_open) => self.next("an array").map(|_| Items(UNCOUNTED)),
-            _ => Err(self.refused("an array")),
+            _ => Err(self.mistyped("an array")),
         }
     }
 
@@ -137,8 +137,8 @@ impl<'i> Reader<'i> {
         let at = self.pos();
         match self.begin_array()?.count() {
             Some(found) if found == len => Ok(()),
-            Some(found) => Err(Error::at(at, format!("expected an array of {len}, found one of {found}"))),
-            None => Err(Error::at(at, format!("expected an array of {len} that says its count"))),
+            Some(found) => Err(Error::mismatch(at, format!("an array of {len}"), format!("one of {found}"))),
+            None => Err(Error::mismatch(at, format!("an array of {len} that says its count"), "one that does not")),
         }
     }
 
@@ -150,7 +150,7 @@ impl<'i> Reader<'i> {
         match self.peek_value() {
             Some(Prod::map) => Ok(Items(self.lexer_mut().open() / 2)),
             Some(Prod::map_open) => self.next("a map").map(|_| Items(UNCOUNTED)),
-            _ => Err(self.refused("a map")),
+            _ => Err(self.mistyped("a map")),
         }
     }
 
@@ -170,9 +170,9 @@ impl<'i> Reader<'i> {
     #[cold]
     fn other_key(&mut self) -> Result<Key<'i>, Error> {
         match self.peek_value() {
-            Some(Prod::text_chunks) => Err(self.refused("a key that says its length")),
+            Some(Prod::text_chunks) => Err(self.mistyped("a key that says its length")),
             Some(_) => self.skip_value().map(|()| Key::Other),
-            None => Err(self.refused("a key")),
+            None => Err(self.mistyped("a key")),
         }
     }
 
@@ -187,7 +187,7 @@ impl<'i> Reader<'i> {
                 let joined = self.chunks(Prod::text, "a string's chunk")?;
                 Ok(Cow::Owned(String::from_utf8(joined).expect("each chunk was UTF-8")))
             }
-            (_, token) => Err(self.unexpected(token, "a string")),
+            (_, token) => Err(self.mismatch(token, "a string")),
         }
     }
 
@@ -198,7 +198,7 @@ impl<'i> Reader<'i> {
         match self.item("bytes")? {
             (Prod::bytes, token) => Ok(Cow::Borrowed(self.lexer().body(token))),
             (Prod::bytes_chunks, _) => self.chunks(Prod::bytes, "a chunk of bytes").map(Cow::Owned),
-            (_, token) => Err(self.unexpected(token, "bytes")),
+            (_, token) => Err(self.mismatch(token, "bytes")),
         }
     }
 
@@ -210,7 +210,7 @@ impl<'i> Reader<'i> {
         while let Some(found) = self.peek_value() {
             let (_, token) = self.next_value(what)?;
             if found != whole {
-                return Err(self.unexpected(token, what));
+                return Err(self.mismatch(token, what));
             }
             let chunk = self.lexer().body(token);
             if whole == Prod::text {
@@ -231,7 +231,7 @@ impl<'i> Reader<'i> {
         match self.peek_value() {
             Some(Prod::map | Prod::map_open) => Ok((Record::Map, self.begin_map()?)),
             Some(Prod::array | Prod::array_open) => Ok((Record::Array, self.begin_array()?)),
-            _ => Err(self.refused("a map or an array")),
+            _ => Err(self.mistyped("a map or an array")),
         }
     }
 
@@ -246,9 +246,9 @@ impl<'i> Reader<'i> {
             Some(Prod::map | Prod::map_open) => match self.begin_map()?.count() {
                 Some(1) => Ok((self.value()?, true)),
                 Some(pairs) => {
-                    Err(Error::at(at, format!("expected a map of one pair, a variant, found one of {pairs}")))
+                    Err(Error::mismatch(at, format!("a map of one pair, a variant"), format!("one of {pairs}")))
                 }
-                None => Err(Error::at(at, "expected a map of one pair, a variant, that says its count")),
+                None => Err(Error::mismatch(at, "a map of one pair, a variant, that says its count", "one that does not")),
             },
             _ => Ok((self.value()?, false)),
         }
@@ -272,5 +272,5 @@ impl<'i> Reader<'i> {
 #[inline]
 pub(crate) fn utf8(body: &[u8], token: Token) -> Result<&str, Error> {
     std::str::from_utf8(body)
-        .map_err(|e| Error::at(token.start() + token.header() + e.valid_up_to(), "the string is not UTF-8"))
+        .map_err(|e| Error::syntax(token.start() + token.header() + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"))
 }

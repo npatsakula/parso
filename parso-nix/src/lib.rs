@@ -10,7 +10,8 @@
 //! assert!(matches!(binds[0], Bind::Set(..)));
 //!
 //! let error = parse("{ a = 1 }").unwrap_err();
-//! assert_eq!(error.offset, 8);
+//! assert_eq!(error.offset(), Some(8));
+//! assert!(matches!(error.kind(), parso_nix::ErrorKind::Syntax { .. }));
 //! ```
 //!
 //! The whole of it is [`grammar`], one `parser!`: the tokens, in modes, a
@@ -50,5 +51,5 @@ pub mod syntax {
     pub use crate::grammar::nix::*;
 }
 
-pub use parso_core::syntax::SyntaxError;
+pub use parso_core::error::{Error, ErrorKind};
 pub use syntax::{parse, Expr};

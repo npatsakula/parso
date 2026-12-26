@@ -25,7 +25,8 @@
 //! on the error path only (the hot path carries no path state).
 
 use crate::grammar::json_grammar::steps as st;
-use crate::{Error, Json, Read};
+use crate::{Error, ErrorKind, Json, Read};
+use parso_core::syntax::Lexing;
 use parso_core::lex::Spanned;
 use parso_core::read::{Batch, Lookahead};
 use parso_core::source::{Tok, TK_END};
@@ -157,7 +158,7 @@ impl<'i> Reader<'i> {
     pub fn new(input: &'i str) -> Result<Self, Error> {
         // The buffers of the reader this thread dropped last, if it kept them.
         let (mut spans, mut kinds) = SPARE.take();
-        crate::grammar::jsontoken::structural_into(input, &mut spans, &mut kinds).map_err(Error::from_lex)?;
+        crate::grammar::jsontoken::structural_into(input, &mut spans, &mut kinds).map_err(|e| e.into_syntax(input.len()))?;
         Ok(Reader {
             src: Batch::new(input, spans, kinds),
             depth: 0,
@@ -177,47 +178,44 @@ impl<'i> Reader<'i> {
     /// The error renderer: the path is reconstructed here (cold) —
     /// from the source's CURRENT index (driver flows) — the lowering
     /// passes its own index through [`Self::err_at`].
-    fn render_err(
-        &self,
-        index_for_path: usize,
-        offset: usize,
-        what: impl std::fmt::Display,
-    ) -> Error {
+    #[cold]
+    fn render_err(&self, kind: ErrorKind, index_for_path: usize, offset: usize) -> Error {
         let segs = reconstruct_path(self.src.spans(), self.src.kinds(), index_for_path, self.src.input());
-        let mut p = String::new();
-        for (key, idx) in &segs {
-            if key.is_empty() {
-                if let Some(i) = idx {
-                    p.push_str(&format!("[{i}]"));
-                }
-                continue;
-            }
-            if !p.is_empty() {
-                p.push('.');
-            }
-            p.push_str(key);
+        let mut e = Error::at(offset, kind);
+        for (key, idx) in segs.into_iter().rev() {
+            e = match (key.is_empty(), idx) {
+                (true, Some(i)) => e.in_index(i),
+                (true, None) => e,
+                (false, _) => e.in_field(key),
+            };
         }
-        if p.is_empty() {
-            Error::syntax(offset, what)
-        } else {
-            Error::syntax(offset, format!("{what} (path: .{p})"))
-        }
+        e
     }
 
-    pub fn error_here(&self, what: impl std::fmt::Display) -> Error {
+    /// A syntax error at the next token, with the path to it:
+    /// `expected` where `found` stands.
+    #[cold]
+    pub fn error_here(&self, expected: impl Into<crate::Expected>, found: impl Into<crate::Found>) -> Error {
+        let e = Error::syntax(0, expected, found);
+        self.error_of(e.kind().clone())
+    }
+
+    /// An error of `kind` at the next token, with the path to it.
+    #[cold]
+    pub fn error_of(&self, kind: ErrorKind) -> Error {
         let offset = self.src.pos();
-        self.render_err(self.src.index(), offset, what)
+        self.render_err(kind, self.src.index(), offset)
     }
 
     /// An error at token index `p` (the lowering's channel): the
     /// offset is the token's start, the path reconstructed at `p`.
-    pub(crate) fn err_at(&self, p: usize, what: impl std::fmt::Display) -> Error {
+    pub(crate) fn err_at(&self, p: usize, kind: ErrorKind) -> Error {
         let offset = self
             .src
             .spans()
             .get(p)
             .map_or(self.src.input().len(), |&(s, _)| s as usize);
-        self.render_err(p, offset, what)
+        self.render_err(kind, p, offset)
     }
 
     // --- the raw protocol (the lowering's data) -------------------
@@ -264,9 +262,17 @@ impl<'i> Reader<'i> {
     pub fn enter(&mut self) -> Result<(), Error> {
         self.depth += 1;
         if self.depth > self.max_depth {
-            return Err(self.error_here("nesting limit exceeded"));
+            return Err(self.too_deep());
         }
         Ok(())
+    }
+
+    /// Past the nesting limit: the error, its kind made here and not in
+    /// the caller's frame.
+    #[cold]
+    #[inline(never)]
+    fn too_deep(&self) -> Error {
+        self.error_of(ErrorKind::Limit { what: "nesting", limit: self.max_depth as usize })
     }
 
     #[doc(hidden)]
@@ -312,17 +318,37 @@ impl<'i> Reader<'i> {
     #[doc(hidden)]
     /// The mismatch/end error for a raw-pulled token: the lexer's own
     /// error when the pull stuck, the EOF message at end of input,
-    /// otherwise `what, found `<tok>`` — message-identical to the
-    /// `Result` tier, pinned by the traps.
+    /// otherwise `expected <what>, found `<tok>`` — message-identical
+    /// to the `Result` tier, pinned by the traps.
+    #[cold]
+    #[inline(never)]
     pub fn tok_err(&mut self, t: Tok, what: &str) -> Error {
+        self.tok_err_expected(t, names(what))
+    }
+
+    #[cold]
+    fn tok_err_expected(&mut self, t: Tok, expected: crate::Expected) -> Error {
         if t.is_end() {
-            return self.error_here("expected a value, found end of input");
+            return self.value_eof_err();
         }
-        let found = self.text_i(t);
-        self.err_tok(
-            t,
-            format!("{what}, found `{}`", found.escape_debug()),
-        )
+        let found = crate::Found::Text(self.text_i(t).escape_debug().to_string());
+        let kind = ErrorKind::Syntax { expected, found, contexts: Vec::new() };
+        self.render_err(kind, self.src.index(), t.start as usize)
+    }
+
+    #[doc(hidden)]
+    /// [`Self::tok_err`] where a value stood that is of another kind
+    /// than the one wanted: an [`ErrorKind::Type`] if `t` begins a value.
+    #[cold]
+    pub fn type_err(&mut self, t: Tok, what: &str) -> Error {
+        match crate::grammar::json_grammar::choose_value(t.kind as u8) {
+            Some(_) if !t.is_end() => {
+                let found = format!("`{}`", self.text_i(t).escape_debug());
+                let kind = ErrorKind::Type { expected: what.to_string().into(), found: found.into() };
+                self.render_err(kind, self.src.index(), t.start as usize)
+            }
+            _ => self.tok_err(t, what),
+        }
     }
 
     #[doc(hidden)]
@@ -330,8 +356,10 @@ impl<'i> Reader<'i> {
     /// Not `#[cold]`, which `tok_err` isn't either: marked cold, the
     /// derived walks that call it read number arrays about a tenth slower
     /// (BENCHMARKS.md, "Readers on the grammar's choices").
+    #[cold]
+    #[inline(never)]
     pub fn expected_err(&mut self, t: Tok, what: &str) -> Error {
-        self.tok_err(t, &format!("expected {what}"))
+        self.tok_err(t, what)
     }
 
     #[doc(hidden)]
@@ -346,14 +374,10 @@ impl<'i> Reader<'i> {
     #[doc(hidden)]
     /// [`Self::refused`] for a step that was handed a token already
     /// pulled and refused it.
+    #[cold]
+    #[inline(never)]
     pub fn refused_held(&mut self, (r, t): (&crate::grammar::json_grammar::steps::Refused, Tok)) -> Error {
         self.expected_err(t, r.words)
-    }
-
-    /// An error at a raw token's position (custom message — the
-    /// number-parse failure path).
-    pub(crate) fn err_tok(&self, t: Tok, what: impl std::fmt::Display) -> Error {
-        self.render_err(self.src.index(), t.start as usize, what)
     }
 
     #[doc(hidden)]
@@ -393,25 +417,39 @@ impl<'i> Reader<'i> {
 
     /// The driver tier's error for a token that isn't `what`: the lexer's
     /// own where the scan stuck, the end of input said as such.
+    #[cold]
+    #[inline(never)]
     fn not(&mut self, t: Tok, what: &str) -> Error {
         if t.is_end() {
-            return self.error_here(format!("expected {what}, found end of input"));
+            return self.error_of(ErrorKind::Eof { expected: names(what), open: None });
         }
         self.found(Spanned { kind: t.kind as usize, start: t.start as usize, len: t.len as usize }, what)
     }
 
+    /// [`Self::not`] at a value's place: a value of another kind is an
+    /// [`ErrorKind::Type`].
+    #[cold]
+    fn not_value(&mut self, t: Tok, what: &str) -> Error {
+        match crate::grammar::json_grammar::choose_value(t.kind as u8) {
+            Some(_) if !t.is_end() => self.type_err(t, what),
+            _ => self.not(t, what),
+        }
+    }
+
     /// [`Self::not`] where the end of input has words of its own.
+    #[cold]
+    #[inline(never)]
     fn not_or_end(&mut self, t: Tok, what: &str, at_end: &str) -> Error {
         if t.is_end() {
-            return self.error_here(at_end);
+            return self.error_of(ErrorKind::Eof { expected: names(at_end), open: None });
         }
         self.not(t, what)
     }
 
     #[cold]
     fn found(&self, t: Spanned, what: &str) -> Error {
-        let found = self.text_at(t);
-        self.error_here(format!("expected {what}, found `{}`", found.escape_debug()))
+        let found = crate::Found::Text(self.text_at(t).escape_debug().to_string());
+        self.error_of(ErrorKind::Syntax { expected: names(what), found, contexts: Vec::new() })
     }
 
     /// Consumes `{`; `false` when the object is empty (`}` consumed,
@@ -420,7 +458,7 @@ impl<'i> Reader<'i> {
         self.enter()?;
         let t = st::pull(self);
         let Ok(st::Choice_value::object(open)) = st::begin_value().choose(t.kind()) else {
-            return Err(self.not(t.tok(), "'{'"));
+            return Err(self.not_value(t.tok(), "'{'"));
         };
         let members = driver_accept!(self, open, t).enter();
         let t = st::pull(self);
@@ -430,7 +468,7 @@ impl<'i> Reader<'i> {
                 self.depth -= 1;
                 Ok(false)
             }
-            _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "expected '}' or a key")),
+            _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "'}' or a key")),
             // A key, or what `next_key` will refuse as none, given back.
             _ => {
                 self.src.set_index(self.src.index() - 1);
@@ -483,7 +521,7 @@ impl<'i> Reader<'i> {
         let raw = self.text_at(span);
         crate::string::unescape(&raw[1..raw.len() - 1])
             .map(|k| k.into_owned())
-            .map_err(|e| Error::syntax(span.start + 1, e.to_string()))
+            .map_err(|e| e.with_span(span.start + 1..span.start + 1))
     }
 
     /// Consumes `[`; `false` when the array is empty.
@@ -491,7 +529,7 @@ impl<'i> Reader<'i> {
         self.enter()?;
         let t = st::pull(self);
         let Ok(st::Choice_value::array(open)) = st::begin_value().choose(t.kind()) else {
-            return Err(self.not(t.tok(), "'['"));
+            return Err(self.not_value(t.tok(), "'['"));
         };
         let elements = driver_accept!(self, open, t).enter();
         let t = st::pull(self);
@@ -501,7 +539,7 @@ impl<'i> Reader<'i> {
                 self.depth -= 1;
                 Ok(false)
             }
-            _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "expected ']' or a value")),
+            _ if t.kind() == TK_END => Err(self.not_or_end(t.tok(), "", "']' or a value")),
             // A value's first token, or what its reader will refuse, given back.
             _ => {
                 self.src.set_index(self.src.index() - 1);
@@ -524,7 +562,7 @@ impl<'i> Reader<'i> {
                 Ok(false)
             }
             Err(refused) => {
-                Err(self.not_or_end(s.tok(), refused.words, "expected ']' or a value, found end of input"))
+                Err(self.not_or_end(s.tok(), refused.words, "']' or a value"))
             }
         }
     }
@@ -546,7 +584,7 @@ impl<'i> Reader<'i> {
 
     #[cold]
     fn value_eof_err(&self) -> Error {
-        self.error_here("expected a value, found end of input")
+        self.error_of(ErrorKind::Eof { expected: names("a value"), open: None })
     }
 
     /// Peeks the next token's kind and span WITHOUT consuming it (the
@@ -582,8 +620,9 @@ impl<'i> Reader<'i> {
     /// An error at a pulled token's position (the raw-tier channel:
     /// the offset is the token's start; the path from the source).
     #[inline]
-    pub fn err_span(&self, t: Tok, what: impl std::fmt::Display) -> Error {
-        self.render_err(self.src.index(), t.start as usize, what)
+    #[cold]
+    pub fn err_span(&self, t: Tok, kind: ErrorKind) -> Error {
+        self.render_err(kind, self.src.index(), t.start as usize)
     }
 
     #[doc(hidden)]
@@ -608,8 +647,8 @@ impl<'i> Reader<'i> {
             Ok(()) => Ok(()),
             Err(state) => {
                 let t = self.pull_raw();
-                let what = format!("expected {}", crate::grammar::expected_list(skip_value_expected(state)));
-                Err(self.tok_err(t, &what))
+                let names = crate::grammar::expected_names(skip_value_expected(state));
+                Err(self.tok_err_expected(t, crate::Expected::Names(names.into_iter().map(Into::into).collect())))
             }
         }
     }
@@ -632,4 +671,9 @@ impl<'i> parso_core::source::Toks for Reader<'i> {
     fn take(&mut self) -> Tok {
         self.pull_raw()
     }
+}
+
+/// What the grammar or a reader names as expected, as the error keeps it.
+fn names(what: &str) -> crate::Expected {
+    crate::Expected::Names(vec![what.to_string().into()])
 }

@@ -904,7 +904,7 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
     let (_, generics, ty) = header(input, &quote! { #r::Scan<#life> });
     let where_clause = &input.generics.where_clause;
     let name = &input.ident;
-    let error = quote! { #rt::SyntaxError };
+    let error = quote! { #rt::Error };
     let inside = of_a_type(input);
     let asserts: TokenStream2 = model.records.iter().map(|record| assertions(record, rt, inside)).collect();
     // Beside the `impl`, or in `scan`.
@@ -990,7 +990,7 @@ fn scan_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream2
                         })()
                     };
                     if let ::core::result::Result::Err(e) = said {
-                        if e.offset > furthest.as_ref().map_or(from, |f: &#error| f.offset) {
+                        if e.offset().unwrap_or(from) > furthest.as_ref().map_or(from, |f: &#error| f.offset().unwrap_or(from)) {
                             furthest = ::core::option::Option::Some(e);
                         }
                     }
@@ -1100,7 +1100,7 @@ pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
                 const CONTINUE: #rt::ByteSet = #rt::ByteSet::empty();
                 const WHAT: &'static str = "";
 
-                fn scan(_: &#life [u8], _: &mut usize) -> ::core::result::Result<Self, #rt::SyntaxError> {
+                fn scan(_: &#life [u8], _: &mut usize) -> ::core::result::Result<Self, #rt::Error> {
                     ::core::unimplemented!()
                 }
             }

@@ -51,7 +51,7 @@
 //! when asked for; bytes of kind 2, whose inner length is not looked at.
 #![forbid(unsafe_code)]
 
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_bson_derive::{ReadBson, WriteBson};
 pub use parso_core::format::{Format, Key, Read, Write};
 pub use read::{read, read_prefix};

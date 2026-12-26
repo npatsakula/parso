@@ -567,7 +567,7 @@ fn a_count_the_input_cannot_hold_is_refused_at_its_token() {
     assert_eq!(lexer.lex(&[0x01, 0xc1]), Err(CountedError::Stuck(LexError::at(1))));
     assert_eq!(oracle(&[0xc1]), Some(Value::Nil));
     let deep = vec![0x91; 600];
-    assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512 }));
+    assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512, limit: 512 }));
     assert_eq!(
         lexer.lex(&[0xc1]).unwrap_err().to_string(),
         "syntax error at byte 0: invalid token"
@@ -659,7 +659,7 @@ fn a_container_of_no_count_runs_to_its_closing_token() {
         "syntax error at byte 0: the input ends before this container is closed"
     );
     let deep = vec![0x9F; 600];
-    assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512 }));
+    assert_eq!(lexer.lex(&deep), Err(CountedError::TooDeep { offset: 512, limit: 512 }));
 
     // A form that opens with none that closes, and a close of a kind that is no end.
     let form = |kind, header, then| Form { kind, header, then };
@@ -972,11 +972,11 @@ mod parsed {
         let say = |bytes: &[u8]| mp::parse(bytes).unwrap_err().to_string();
         // Two values where one is the whole input.
         assert_eq!(say(&[0xc0, 0xc0]), "syntax error at byte 1: expected end of input, found `0xc0`");
-        assert_eq!(say(&[]), "syntax error at byte 0: expected Nil, False, True, Array, Bin, Ext, ..., found end of input");
+        assert_eq!(say(&[]), "expected Nil, False, True, Array, Bin, Ext, ..., found end of input at byte 0");
         // The lexer's own: a string cut short, the reserved byte, an array owed an item.
         assert_eq!(
             say(&[0x92, 0xd9, 0x05, b'a']),
-            "syntax error at byte 1: the input ends 4 bytes short of this token's length"
+            "the input ends 4 bytes short of this token's length at byte 1"
         );
         assert_eq!(
             say(&[0x91, 0xc1]),
@@ -984,7 +984,7 @@ mod parsed {
         );
         assert_eq!(
             say(&[0x92, 0x01]),
-            "syntax error at byte 0: the input ends 1 item short of this container's count"
+            "the input ends 1 item short of this container's count at byte 0"
         );
     }
 
@@ -1260,7 +1260,7 @@ fn what_a_container_of_bytes_cannot_hold_is_refused_where_it_stands() {
         around.extend(deep);
         deep = around;
     }
-    let Err(CountedError::TooDeep { offset }) = extents().lex(&deep) else { panic!("600 deep was lexed") };
+    let Err(CountedError::TooDeep { offset, .. }) = extents().lex(&deep) else { panic!("600 deep was lexed") };
     assert_eq!(extents().lex(&deep[offset..]).unwrap().len(), 2 * (600 - 512));
 
     // A field wider than eight bytes, and a varint a header need not end.
@@ -1465,8 +1465,8 @@ fn a_string_entered_is_the_container_it_would_be_said_as() {
     }
     assert_eq!(both(&deep).1, None);
     // The string was a token before it was one container too many.
-    assert_eq!(entering(&deep, 7).1, Some(CountedError::TooDeep { offset: 14 }));
-    assert_eq!(said(&deep, 7).1, Some(CountedError::TooDeep { offset: 14 }));
+    assert_eq!(entering(&deep, 7).1, Some(CountedError::TooDeep { offset: 14, limit: 7 }));
+    assert_eq!(said(&deep, 7).1, Some(CountedError::TooDeep { offset: 14, limit: 7 }));
 }
 
 proptest! {

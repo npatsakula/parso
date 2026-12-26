@@ -66,9 +66,10 @@ fn main() {
     let input = std::env::args().nth(1).unwrap_or_else(|| "2 * (3 + 4) - 1".to_string());
     match calc::parse(&input) {
         Ok(tree) => println!("{input} = {}", expr(&tree)),
-        // `syntax error at byte 4: expected '(', '-' or a number, found `*``
+        // `syntax error at byte 4: expected '(', '-' or a number, found `*``,
+        // and the line with a caret under the `*`.
         Err(e) => {
-            eprintln!("{input}\n{:>width$}\n{e}", "^", width = e.offset + 1);
+            eprintln!("{}", e.render(input.as_bytes()));
             std::process::exit(1);
         }
     }

@@ -143,10 +143,11 @@ fn object_walk(
             };
             let body = quote! {
                 if #acc.is_some() {
-                    let m = concat!("duplicate field `", #n, "`");
-                    return ::core::result::Result::Err(
-                        cur.error_here(m),
-                    );
+                    return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Duplicate {
+                        what: "field",
+                        name: ::std::string::String::from(#n),
+                        first: ::core::option::Option::None,
+                    }));
                 }
                 #store
             };
@@ -183,15 +184,15 @@ fn object_walk(
     // the plain-key tail: skip-keys first (even in strict mode),
     // then deny-or-skip — one chain built whole so the struct case
     // (no skip keys) splices nothing
+    let field_names: Vec<&String> = fs.iter().map(|f| &f.name).collect();
     let unknown_tail = match skip_cond {
         None => quote! {
             else if #deny_unknown {
-                return ::core::result::Result::Err(
-                    cur.error_here(::std::format!(
-                        "unknown field `{}`",
-                        raw,
-                    )),
-                );
+                return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                    what: "field",
+                    name: ::std::string::String::from(raw),
+                    nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]),
+                }));
             } else {
                 cur.skip_value()?;
             }
@@ -200,12 +201,11 @@ fn object_walk(
             else if #c {
                 cur.skip_value()?;
             } else if #deny_unknown {
-                return ::core::result::Result::Err(
-                    cur.error_here(::std::format!(
-                        "unknown field `{}`",
-                        raw,
-                    )),
-                );
+                return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                    what: "field",
+                    name: ::std::string::String::from(raw),
+                    nearest: #KRATE::__private::nearest(raw, &[#( #field_names ),*]),
+                }));
             } else {
                 cur.skip_value()?;
             }
@@ -222,9 +222,9 @@ fn object_walk(
             } else if let Some(p) = &f.default {
                 quote! { #i: #acc.unwrap_or_else(|| #p::default()), }
             } else {
-                quote! { #i: #acc.ok_or_else(|| cur.error_here(
-                    concat!("missing field `", #n, "`"),
-                ))?, }
+                quote! { #i: #acc.ok_or_else(|| cur.error_of(#KRATE::ErrorKind::Missing {
+                    field: ::std::borrow::Cow::Borrowed(#n),
+                }))?, }
             }
         })
         .collect();
@@ -243,7 +243,7 @@ fn object_walk(
         let t = #st::pull(cur);
         let ::core::result::Result::Ok(#st::Choice_value::object(open)) = at_value.choose(t.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(t.tok(), "expected '{'"),
+                cur.type_err(t.tok(), "'{'"),
             );
         };
         let members = #open.enter();
@@ -278,14 +278,11 @@ fn object_walk(
                                     #( #skip_decoded )*
                                     _ => {
                                         if #deny_unknown {
-                                            return ::core::result::Result::Err(
-                                                cur.error_here(
-                                                    ::std::format!(
-                                                        "unknown field `{}`",
-                                                        key,
-                                                    ),
-                                                ),
-                                            );
+                                            return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Unknown {
+                                                what: "field",
+                                                nearest: #KRATE::__private::nearest(&key, &[#( #field_names ),*]),
+                                                name: key,
+                                            }));
                                         }
                                         cur.skip_value()?
                                     }
@@ -330,8 +327,8 @@ fn fixed_array(
 ) -> TokenStream2 {
     let st = steps();
     let short = |k: usize| {
-        let message = short(k as u32);
-        quote! { return ::core::result::Result::Err(cur.error_here(#message)) }
+        let kind = short(k as u32);
+        quote! { return ::core::result::Result::Err(cur.error_of(#kind)) }
     };
     let mut parts = Vec::new();
     for (k, (bind, expr)) in binds.iter().zip(elems).enumerate() {
@@ -383,7 +380,7 @@ fn fixed_array(
             let b = #st::pull(cur);
             let ::core::result::Result::Ok(#st::Choice_value::array(open)) = at_value.choose(b.kind()) else {
                 return ::core::result::Result::Err(
-                    cur.tok_err(b.tok(), "expected '['"),
+                    cur.type_err(b.tok(), "'['"),
                 );
             };
             let elements = #open.enter();
@@ -392,7 +389,7 @@ fn fixed_array(
             let e = #st::pull(cur);
             let ::core::result::Result::Ok(#closing) = #at_end else {
                 return ::core::result::Result::Err(
-                    cur.tok_err(e.tok(), "expected ']'"),
+                    cur.tok_err(e.tok(), "']'"),
                 );
             };
             let done = #closed;
@@ -868,15 +865,11 @@ fn untagged_body(
                     }
                     ::core::result::Result::Err(last) => {
                         let _ = last;
-                        return ::core::result::Result::Err(
-                            cur.error_here(
-                                ::std::format!(
-                                    "no variant of untagged enum \
-                                     `{}` matched (tried {})",
-                                    #name_str, #n,
-                                ),
-                            ),
-                        );
+                        let _ = #n;
+                        return ::core::result::Result::Err(cur.error_of(#KRATE::ErrorKind::Type {
+                            expected: ::std::format!("a value of a variant of `{}`", #name_str).into(),
+                            found: ::std::borrow::Cow::Borrowed("one of none"),
+                        }));
                     }
                 }
             };
@@ -937,11 +930,7 @@ fn enum_body(
             ));
         }
     }
-    let expected: String = vars
-        .iter()
-        .map(|v| format!("`{}`", v.name))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
 
     // ---- shape 1: the bare string names a UNIT variant ----------
     let string_entries: Vec<_> = vars
@@ -955,7 +944,10 @@ fn enum_body(
                 },
                 _ => quote! {
                     ::core::result::Result::Err(
-                        cur.err_span(t, "expected a unit variant"),
+                        cur.err_span(t, #KRATE::ErrorKind::Type {
+                            expected: ::std::borrow::Cow::Borrowed("a variant that holds a value"),
+                            found: ::std::borrow::Cow::Borrowed("its name alone"),
+                        }),
                     )
                 },
             };
@@ -979,14 +971,11 @@ fn enum_body(
                     #( #string_decoded )*
                     _ => {
                         return ::core::result::Result::Err(
-                            cur.err_span(
-                                t,
-                                ::std::format!(
-                                    "unknown variant `{}`, \
-                                     expected one of {}",
-                                    name, #expected,
-                                ),
-                            ),
+                            cur.err_span(t, #KRATE::ErrorKind::Unknown {
+                                what: "variant",
+                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]),
+                                name: name,
+                            }),
                         );
                     }
                 }
@@ -1006,7 +995,10 @@ fn enum_body(
                     // object form never carries a unit variant
                     // (Stream: "expected a newtype variant")
                     return ::core::result::Result::Err(
-                        cur.error_here("expected a newtype variant"),
+                        cur.error_of(#KRATE::ErrorKind::Type {
+                            expected: ::std::borrow::Cow::Borrowed("a variant's name alone"),
+                            found: ::std::borrow::Cow::Borrowed("a map of it to a value"),
+                        }),
                     );
                 }},
                 VarKind::Newtype(ty) => {
@@ -1021,10 +1013,10 @@ fn enum_body(
                     let elems: Vec<_> = tys.iter().map(|ty| val_expr(life, ty)).collect();
                     let short = |k: u32| {
                         quote! {
-                            ::std::format!(
-                                "invalid length {}, expected {} elements for variant `{}`",
-                                #k, #n, #vname,
-                            )
+                            #KRATE::ErrorKind::Type {
+                                expected: ::std::format!("an array of {} for variant `{}`", #n, #vname).into(),
+                                found: ::std::format!("one of {}", #k).into(),
+                            }
                         }
                     };
                     let read = fixed_array(&binds, &elems, &short, quote! { #path(#( #binds ),*) });
@@ -1060,7 +1052,7 @@ fn enum_body(
         let k = #st::pull(cur);
         let ::core::result::Result::Ok(#st::Choice_members::cons(first)) = members.choose(k.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(k.tok(), "expected a variant name"),
+                cur.tok_err(k.tok(), "a variant name"),
             );
         };
         let (k, colon) = #key;
@@ -1070,7 +1062,7 @@ fn enum_body(
             ::core::result::Result::Ok(value) => value,
             ::core::result::Result::Err((_, c)) => {
                 return ::core::result::Result::Err(
-                    cur.tok_err(c, "expected ':' after variant name"),
+                    cur.tok_err(c, "':' after variant name"),
                 );
             }
         };
@@ -1088,14 +1080,11 @@ fn enum_body(
                     #( #object_decoded )*
                     _ => {
                         return ::core::result::Result::Err(
-                            cur.err_span(
-                                k,
-                                ::std::format!(
-                                    "unknown variant `{}`, \
-                                     expected one of {}",
-                                    name, #expected,
-                                ),
-                            ),
+                            cur.err_span(k, #KRATE::ErrorKind::Unknown {
+                                what: "variant",
+                                nearest: #KRATE::__private::nearest(&name, &[#( #variant_names ),*]),
+                                name: name,
+                            }),
                         );
                     }
                 }
@@ -1104,7 +1093,7 @@ fn enum_body(
         let cl = #st::pull(cur);
         let ::core::result::Result::Ok(#st::Choice_members_rest::nil(close)) = value.delegated().enter().choose(cl.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(cl.tok(), "expected '}'"),
+                cur.tok_err(cl.tok(), "'}'"),
             );
         };
         #closed;
@@ -1123,7 +1112,7 @@ fn enum_body(
             ::core::result::Result::Ok(#st::Choice_value::object(open)) => { #object_dispatch }
             _ => {
                 return ::core::result::Result::Err(
-                    cur.tok_err(t.tok(), "expected an enum"),
+                    cur.type_err(t.tok(), "an enum"),
                 );
             }
         }
@@ -1206,11 +1195,7 @@ fn tagged_body(
             }
         }
     }
-    let expected: String = vars
-        .iter()
-        .map(|v| format!("`{}`", v.name))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let variant_names: Vec<&String> = vars.iter().map(|v| &v.name).collect();
     let deny = has_deny_unknown(enum_attrs);
     let tag_first = tag.as_bytes()[0];
     let tag_len = tag.len() as u32;
@@ -1263,7 +1248,7 @@ fn tagged_body(
         let t = #st::pull(cur);
         let ::core::result::Result::Ok(#st::Choice_value::object(open)) = #st::begin_value().choose(t.kind()) else {
             return ::core::result::Result::Err(
-                cur.tok_err(t.tok(), "expected '{'"),
+                cur.type_err(t.tok(), "'{'"),
             );
         };
         let members = #open.enter();
@@ -1299,15 +1284,17 @@ fn tagged_body(
                 if __hit {
                     if __tag.is_some() {
                         return ::core::result::Result::Err(
-                            cur.error_here(concat!(
-                                "duplicate field `", #tag, "`",
-                            )),
+                            cur.error_of(#KRATE::ErrorKind::Duplicate {
+                                what: "field",
+                                name: ::std::string::String::from(#tag),
+                                first: ::core::option::Option::None,
+                            }),
                         );
                     }
                     let v = #st::pull(cur);
                     let ::core::result::Result::Ok(#st::Choice_value::string(name)) = #st::begin_value().choose(v.kind()) else {
                         return ::core::result::Result::Err(
-                            cur.tok_err(v.tok(), "expected a variant name"),
+                            cur.tok_err(v.tok(), "a variant name"),
                         );
                     };
                     let (v, _) = #name;
@@ -1326,14 +1313,11 @@ fn tagged_body(
                                 #( #validate_decoded )*
                                 _ => {
                                     return ::core::result::Result::Err(
-                                        cur.err_span(
-                                            v,
-                                            ::std::format!(
-                                                "unknown variant `{}`, \
-                                                 expected one of {}",
-                                                __vname, #expected,
-                                            ),
-                                        ),
+                                        cur.err_span(v, #KRATE::ErrorKind::Unknown {
+                                            what: "variant",
+                                            nearest: #KRATE::__private::nearest(&__vname, &[#( #variant_names ),*]),
+                                            name: __vname,
+                                        }),
                                     );
                                 }
                             }
@@ -1362,9 +1346,7 @@ fn tagged_body(
             ::core::option::Option::None => {
                 cur.exit();
                 return ::core::result::Result::Err(
-                    cur.error_here(concat!(
-                        "missing field `", #tag, "`",
-                    )),
+                    cur.error_of(#KRATE::ErrorKind::Missing { field: ::std::borrow::Cow::Borrowed(#tag) }),
                 );
             }
         };
@@ -1377,10 +1359,11 @@ fn tagged_body(
                 // pass 1 validated the name; this is unreachable —
                 // total without panicking in user code
                 return ::core::result::Result::Err(
-                    cur.error_here(::std::format!(
-                        "unknown variant `{}`, expected one of {}",
-                        __name, #expected,
-                    )),
+                    cur.error_of(#KRATE::ErrorKind::Unknown {
+                        what: "variant",
+                        nearest: ::core::option::Option::None,
+                        name: __name,
+                    }),
                 );
             }
         }
@@ -1410,16 +1393,16 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let v = cur.pull_raw();
             if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
-                    cur.tok_err(v, "expected a string"),
+                    cur.type_err(v, "a string"),
                 );
             }
             if cur.text_i(v).as_bytes().contains(&b'\\') {
                 return ::core::result::Result::Err(
-                    cur.err_span(
-                        v,
-                        "string contains escapes and cannot borrow \
-                         — use Cow or String",
-                    ),
+                    cur.err_span(v, #KRATE::ErrorKind::Custom {
+                        message: ::std::string::String::from(
+                            "a string with escapes, which a `&str` cannot borrow: read a `Cow<str>` or a `String`",
+                        ),
+                    }),
                 );
             }
             cur.borrow_range(v.start + 1, v.start + v.len - 1)
@@ -1433,7 +1416,10 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         let elems: Vec<_> = tt.elems.iter().map(|ty| val_expr(life, ty)).collect();
         let short = |k: u32| {
             quote! {
-                ::std::format!("invalid length {}, expected {} elements for a tuple", #k, #n)
+                #KRATE::ErrorKind::Type {
+                    expected: ::std::format!("an array of {}", #n).into(),
+                    found: ::std::format!("one of {}", #k).into(),
+                }
             }
         };
         let read = fixed_array(&binds, &elems, &short, quote! { ( #( #binds, )* ) });
@@ -1460,22 +1446,20 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             } else {
                 quote! { cur.text_i(v).parse::<#t>() }
             };
+            let target = id.to_string();
             quote! {{
                 let v = cur.pull_raw();
                 if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::number))  {
                     return ::core::result::Result::Err(
-                        cur.tok_err(v, "expected a number"),
+                        cur.type_err(v, "a number"),
                     );
                 }
                 match #parsed {
                     ::core::result::Result::Ok(x) => x,
                     ::core::result::Result::Err(_) => {
-                        let m = ::std::format!(
-                            "invalid number `{}`",
-                            cur.text_i(v)
-                        );
+                        let value = ::std::string::String::from(cur.text_i(v));
                         return ::core::result::Result::Err(
-                            cur.err_span(v, m),
+                            cur.err_span(v, #KRATE::ErrorKind::Range { value, target: ::std::borrow::Cow::Borrowed(#target) }),
                         );
                     }
                 }
@@ -1488,7 +1472,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                 ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::r#false) => false,
                 _ => {
                     return ::core::result::Result::Err(
-                        cur.tok_err(v, "expected a boolean"),
+                        cur.type_err(v, "a boolean"),
                     )
                 }
             }
@@ -1497,7 +1481,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let v = cur.pull_raw();
             if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
-                    cur.tok_err(v, "expected a string"),
+                    cur.type_err(v, "a string"),
                 );
             }
             let body = cur.borrow_range(
@@ -1515,7 +1499,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             let v = cur.pull_raw();
             if !::core::matches!(#KRATE::__private::json_grammar::choose_value(v.kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::string))  {
                 return ::core::result::Result::Err(
-                    cur.tok_err(v, "expected a string"),
+                    cur.type_err(v, "a string"),
                 );
             }
             let body = cur.borrow_range(
@@ -1558,7 +1542,7 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
                 let v = #st::pull(cur);
                 let ::core::result::Result::Ok(#st::Choice_value::array(open)) = at_value.choose(v.kind()) else {
                     return ::core::result::Result::Err(
-                        cur.tok_err(v.tok(), "expected '['"),
+                        cur.type_err(v.tok(), "'['"),
                     );
                 };
                 let elements = #open.enter();

@@ -22,9 +22,11 @@ best ideas shape the layer; its costs name what we refuse to pay.
 - **Lossless buffering.** Where the typed layer must buffer (mixed
   content), the buffer carries spans — positions survive, the way
   deser records events "together with everything the format knew."
-- **Errors as `at byte N (path: library.book[3].title)`.** We have
+- **Errors as `at `library.book[3].title`: … (byte N)`.** We have
   the offset everywhere, engine-computed and differentially pinned;
-  the path is the layer's one missing piece.
+  the path is the layer's one missing piece. (Now `parso::Error`:
+  its `kind()`, `span()`, `path()` of fields and indexes, and
+  `line_col`/`render` for a person.)
 
 ## What we deliberately do not take
 
@@ -89,7 +91,7 @@ not have it.)
    text) and the first adapters (`Option`, `Vec`, `NonEmpty`,
    `FromStr`). Acceptance: a hand-typed read of the bench document's
    `book` against the DOM path — content and verdicts equal — and
-   error pins of the `at byte N (path: library.book[3].pages)` form.
+   error pins of the `at `library.book[3].pages`: … (byte N)` form.
    Bench: the typed read against the events walk (same band; the
    typed layer must pay for nothing it does not read).
 3. **Mixed content + `Any`**: span-preserving capture, the lossless

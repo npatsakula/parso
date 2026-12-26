@@ -33,7 +33,7 @@
 mod error;
 pub mod grammar;
 
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 
 use grammar::http::grammar::Prod;
 use grammar::http::token::{K_Blank, K_Header};
@@ -115,7 +115,7 @@ impl<'i> Framing<'i> {
         match header.name.len() {
             14 if header.name.eq_ignore_ascii_case("content-length") => {
                 if self.length.is_some_and(|length| length != header.value) {
-                    return Err(Error::at(at, "a second Content-Length, of another value"));
+                    return Err(Error::duplicate(at, "header", "Content-Length"));
                 }
                 self.length = Some(header.value);
             }
@@ -123,7 +123,7 @@ impl<'i> Framing<'i> {
             _ => return Ok(()),
         }
         if self.chunked && self.length.is_some() {
-            return Err(Error::at(at, "Content-Length and Transfer-Encoding both, which say the body's length two ways"));
+            return Err(Error::syntax(at, "the body's length said once", "Content-Length and Transfer-Encoding both"));
         }
         Ok(())
     }

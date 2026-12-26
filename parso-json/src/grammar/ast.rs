@@ -9,7 +9,7 @@
 //! all in [`JsonGrammar::new`], which is why that costs a millisecond and
 //! a reader costs none.
 
-use super::{expected_list, json_grammar, jsontoken, scan};
+use super::{json_grammar, jsontoken, scan};
 use crate::Error;
 use parso_core::cfg::{Ast, Grammar, Tok};
 use parso_core::lex::Spanned;
@@ -41,15 +41,8 @@ fn lr_error(
     pe: &parso_core::lr::ParseError<char, &'static str>,
 ) -> Error {
     let offset = spans.get(pe.pos).map(|s| s.start).unwrap_or(input.len());
-    let found = spans
-        .get(pe.pos)
-        .map(|s| {
-            let text = &input[s.start..s.start + s.len];
-            format!("found `{}`", text.escape_debug())
-        })
-        .unwrap_or_else(|| "found end of input".to_string());
-    let list = expected_list(&pe.expected);
-    Error::syntax(offset, format!("expected {list}, {found}"))
+    let found = spans.get(pe.pos).map(|s| crate::Found::Text(input[s.start..s.start + s.len].escape_debug().to_string()));
+    Error::unexpected(offset, crate::grammar::expected_names(&pe.expected), found)
 }
 
 /// The grammar path's handle: the validated grammar, the proved bridge
@@ -116,7 +109,7 @@ impl JsonGrammar {
     > {
         // The emitted scanner (the runtime tables' equal, pinned by
         // the differential; the handle carries no engine of its own).
-        let spans: Vec<Spanned> = scan(input).map_err(Error::from_lex)?;
+        let spans: Vec<Spanned> = scan(input).map_err(|e| parso_core::syntax::Lexing::into_syntax(e, input.len()))?;
         let tokens: Vec<Tok<char, JsonTok<'_>>> = self.map_tokens(input, &spans)?;
         let mut asts = match &self.lr {
             Some(lr) => match lr.parse(&convert, &tokens) {

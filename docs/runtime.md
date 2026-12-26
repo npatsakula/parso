@@ -54,7 +54,8 @@ of a `lexer!` and a `grammar!` written apart is `Handle::from_parts`.
 
 It reads as the emitted parser of the same description reads: the same
 tokens at the same bytes, the same reductions, the same error at the
-same byte in the same words, the same `nesting` limit. That is held on
+same byte in the same words, the same `nesting` limit; the error is
+`parso::Error`, every reader's. That is held on
 JSON, TOML, Nix and MessagePack, on documents and on damaged ones.
 
 A `Tree` has no types to give, so a node is known by names: `rule` and

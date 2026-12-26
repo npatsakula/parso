@@ -190,7 +190,7 @@ fn the_traps() {
     let at = |bytes: &[u8], offset: usize, said: &str| {
         let error = read::<Vec<Field<'_>>>(bytes).unwrap_err();
         assert_eq!(error.offset(), Some(offset), "{bytes:02x?}: {error}");
-        assert!(error.to_string().ends_with(said), "{bytes:02x?}: {error}");
+        assert!(error.message().ends_with(said), "{bytes:02x?}: {error}");
         assert!(!theirs_takes(bytes), "{bytes:02x?}");
     };
     // A field's number is no zero, in one byte or in two.
@@ -216,8 +216,8 @@ fn the_traps() {
     // A group: an end with no start, a start with no end, an end under another number.
     at(&[0x0C], 0, "expected a field, found a group's end");
     at(&[0x0B, 0x08, 0x01], 3, "expected a group's end, found end of input");
-    at(&[0x0B, 0x14], 1, "a group's end under another number than its start");
-    at(&[0x0B, 0x13, 0x14, 0x14], 3, "a group's end under another number than its start");
+    at(&[0x0B, 0x14], 1, "expected a group's end under the number of its start, found one under another");
+    at(&[0x0B, 0x13, 0x14, 0x14], 3, "expected a group's end under the number of its start, found one under another");
 
     // What is taken: a length, a varint and a tag in more bytes than say them.
     let padded = [0x12, 0x81, 0x00, b'a', 0x08, 0x81, 0x80, 0x00, 0x98, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x05];
@@ -265,25 +265,25 @@ fn a_reader_is_driven_by_hand() {
     assert_eq!(cur.begin_group().unwrap(), 4);
     assert_eq!(cur.varint().unwrap(), 1);
     assert_eq!(cur.field(), None);
-    assert_eq!(cur.end_group(5).unwrap_err().to_string(), "syntax error at byte 21: a group's end under another number than its start");
+    assert_eq!(cur.end_group(5).unwrap_err().to_string(), "syntax error at byte 21: expected a group's end under the number of its start, found one under another");
     cur.end_group(4).unwrap();
     assert_eq!(cur.varint().unwrap(), 2);
     assert!(cur.is_done().unwrap());
     // Outside every message there is none to leave.
-    assert_eq!(cur.end_message().unwrap_err().to_string(), "syntax error at byte 24: expected a field, found end of input");
+    assert_eq!(cur.end_message().unwrap_err().to_string(), "expected a field, found end of input at byte 24");
 
     // The kind asked for is the kind there.
     let mut cur = Reader::new(&bytes);
-    assert_eq!(cur.bytes().unwrap_err().to_string(), "syntax error at byte 0: expected a field of bytes under a length, found a varint field");
-    assert_eq!(cur.fixed64().unwrap_err().to_string(), "syntax error at byte 0: expected a field of eight bytes, found a varint field");
-    assert_eq!(cur.begin_message().unwrap_err().to_string(), "syntax error at byte 0: expected a message, found a varint field");
+    assert_eq!(cur.bytes().unwrap_err().to_string(), "expected a field of bytes under a length, found a varint field at byte 0");
+    assert_eq!(cur.fixed64().unwrap_err().to_string(), "expected a field of eight bytes, found a varint field at byte 0");
+    assert_eq!(cur.begin_message().unwrap_err().to_string(), "expected a message, found a varint field at byte 0");
     assert_eq!(cur.begin_group().unwrap_err().to_string(), "syntax error at byte 0: expected a group's start, found a varint field");
     // What a message's bytes hold is held to them.
     let over = [0x1A, 0x02, 0x12, 0x05, 0x00];
     let mut cur = Reader::new(&over);
     cur.begin_message().unwrap();
     assert_eq!(cur.field(), None);
-    assert_eq!(cur.end_message().unwrap_err().to_string(), "syntax error at byte 2: runs past the end of the container it is in");
+    assert_eq!(cur.end_message().unwrap_err().to_string(), "syntax error at byte 2: expected a value inside its container, found one past the container's end");
 }
 
 /// Messages in messages: entered as deep as the lexer's limit and
@@ -312,7 +312,7 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     assert_eq!(descend(&mut Reader::new(&shallow)).unwrap(), 500);
     let deep = nested(600);
     let said = descend(&mut Reader::new(&deep)).unwrap_err().to_string();
-    assert!(said.ends_with("nested too deep"), "{said}");
+    assert!(said.starts_with("nesting past the limit of 512"), "{said}");
     assert_eq!(read::<Vec<Field<'_>>>(&deep).unwrap().len(), 1);
 
     // Groups in groups are the reader's to count.
@@ -322,7 +322,7 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
         bytes
     };
     assert!(read::<Vec<Field<'_>>>(&groups(100)).is_ok());
-    assert_eq!(refusal::<Vec<Field<'_>>>(&groups(101)), "syntax error at byte 100: groups nested too deep");
+    assert_eq!(refusal::<Vec<Field<'_>>>(&groups(101)), "nesting of groups past the limit of 100 at byte 100");
     let many = groups(100_000);
     let mut cur = Reader::new(&many);
     cur.skip().unwrap();

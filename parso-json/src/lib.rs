@@ -34,7 +34,7 @@
 //!   compiles, so nothing is built at run time, and text the grammar
 //!   refuses (`01`, `"a\q"`, a trailing comma) is refused by all of them.
 
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
 pub use parso_core::format::{Read, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
@@ -72,4 +72,5 @@ pub mod __private {
     pub use crate::number::{parse_f64, write_f64, write_i64, write_u64};
     pub use crate::string::{unescape, write_json_string};
     pub use crate::write::RECORD_HINT;
+    pub use parso_core::error::nearest;
 }

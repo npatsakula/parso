@@ -17,7 +17,7 @@
 //!
 //! // An error says where it is: the second score is cut off.
 //! let e = parso_msgpack::read::<BTreeMap<&str, Vec<u32>>>(&bytes[..7]).unwrap_err();
-//! assert_eq!(e.to_string(), "syntax error at byte 5: the input ends 1 item short of this container's count");
+//! assert_eq!(e.to_string(), "the input ends 1 item short of this container's count at byte 5");
 //! # Ok::<(), parso_msgpack::Error>(())
 //! ```
 //!
@@ -65,7 +65,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Key, Read, Write};
 pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix};

@@ -1,10 +1,17 @@
 //! The typed experiment's acceptance bar (docs/typed.md rung 2): the
 //! same `ReadXml` over BOTH sources (resident walker, streaming
 //! driver), content parity with the DOM path, and the path-error
-//! pins — `at byte N (path: library.book[0].pages)`.
+//! pins — an error's `path()`, `library.book[0].pages`, and its byte.
 
-use parso_xml::{ElementHead, Error, Event, EventSource, ReadXml, Typed, Xml};
+use parso_xml::{ElementHead, Error, ErrorKind, Event, EventSource, ReadXml, Typed, Xml};
 use std::io::Cursor;
+
+/// An error's byte, message and path in one line, `byte 9: … (path: a.b[0])`, for
+/// the tables below to find their words in whatever the kind.
+fn placed(e: &Error) -> String {
+    let path = if e.path().is_empty() { String::new() } else { format!(" (path: {})", e.path_text()) };
+    format!("byte {}: {}{path}", e.offset().unwrap_or(0), e.message())
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Book {
@@ -27,7 +34,7 @@ impl ReadXml for Book {
         closed: bool,
     ) -> Result<Book, Error> {
         if closed {
-            return Err(cur.error_here("expected a book's children"));
+            return Err(cur.error_here(ErrorKind::Custom { message: "expected a book's children".to_string() }));
         }
         let title = cur.element::<String>("title")?;
         let author = cur.element::<String>("author")?;
@@ -52,7 +59,7 @@ impl ReadXml for Book {
             match step {
                 Ok(true) => break,
                 Ok(false) => {}
-                Err(msg) => return Err(cur.error_here(msg)),
+                Err(msg) => return Err(cur.error_here(ErrorKind::Custom { message: msg.to_string() })),
             }
         }
         let note = match cur.next_raw_at()? {
@@ -63,7 +70,7 @@ impl ReadXml for Book {
             None => "__err__: expected CDATA".to_string(),
         };
         if let Some(msg) = note.strip_prefix("__err__: ") {
-            return Err(cur.error_here(msg));
+            return Err(cur.error_here(ErrorKind::Custom { message: msg.to_string() }));
         }
         let closed: Result<(), String> = match cur.next_raw_at()? {
             Some((Event::EndTag { .. }, _)) => Ok(()),
@@ -73,7 +80,7 @@ impl ReadXml for Book {
             None => Err("expected </note>".to_string()),
         };
         if let Err(msg) = closed {
-            return Err(cur.error_here(msg));
+            return Err(cur.error_here(ErrorKind::Custom { message: msg.to_string() }));
         }
         let abstract_text = cur.element::<String>("abstract")?;
         Ok(Book { id, title, author, pages, note, abstract_text })
@@ -96,7 +103,7 @@ impl ReadXml for Library {
         closed: bool,
     ) -> Result<Library, Error> {
         if closed {
-            return Err(cur.error_here("expected the library's children"));
+            return Err(cur.error_here(ErrorKind::Custom { message: "expected the library's children".to_string() }));
         }
         Ok(Library { books: cur.elements::<Book>("book")? })
     }
@@ -196,8 +203,9 @@ fn path_errors_carry_offsets_and_paths() {
     let bad = "<library><book id=\"x\"><title>t</title></book></library>";
     let err = read_resident(&xml, bad).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("invalid value `x`"), "{msg}");
-    assert!(msg.contains("(path: library.book[0])"), "{msg}");
+    assert!(msg.contains("expected u64, found `x`"), "{msg}");
+    assert_eq!(err.path_text(), "library.book[0]", "{msg}");
+    assert!(matches!(err.kind(), ErrorKind::Type { .. }), "{err:?}");
     assert_eq!(err.offset(), Some("<library>".len()));
 
     // A bad number body: the leaf's own path.
@@ -206,15 +214,15 @@ fn path_errors_carry_offsets_and_paths() {
                <abstract>a</abstract></book></library>";
     let err = read_streaming(&xml, bad).unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("invalid value `xx`"), "{msg}");
-    assert!(msg.contains("(path: library.book[0].pages)"), "{msg}");
+    assert!(msg.contains("expected u64, found `xx`"), "{msg}");
+    assert_eq!(err.path_text(), "library.book[0].pages", "{msg}");
 
     // Wrong order: the next element names what it found.
     let bad = "<library><book id=\"1\"><author>a</author></book></library>";
     let err = read_resident(&xml, bad).unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("expected <title>, found <author>"), "{msg}");
-    assert!(msg.contains("(path: library.book[0])"), "{msg}");
+    assert_eq!(err.path_text(), "library.book[0]", "{msg}");
 }
 
 // ---------------------------------------------------------------------
@@ -274,8 +282,8 @@ fn derive_path_errors_match_hand_errors() {
         .element::<DerivedLibrary>("library")
         .unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("invalid value `x`"), "{msg}");
-    assert!(msg.contains("(path: library.book[0])"), "{msg}");
+    assert!(msg.contains("expected u64, found `x`"), "{msg}");
+    assert_eq!(err.path_text(), "library.book[0]", "{msg}");
 }
 
 // ---------------------------------------------------------------------
@@ -539,25 +547,25 @@ fn children_are_read_by_name() {
 #[test]
 fn what_a_reader_by_name_refuses() {
     let cases: &[(&str, &str, &str)] = &[
-        ("<shelf id='1'><note>n</note></shelf>", "byte 0: missing <title> (path: shelf)", "a required child"),
-        ("<shelf id='1'/>", "byte 0: missing <title> (path: shelf)", "an empty element"),
-        ("<shelf><title>t</title></shelf>", "byte 0: missing attribute `id` (path: shelf)", "a required attribute"),
-        ("<shelf id='1'><title>t</title><title>u</title></shelf>", "byte 30: a second <title> (path: shelf)", "a child twice"),
-        ("<shelf id='1'><note>a</note><title>t</title><note>b</note></shelf>", "byte 44: a second <note> (path: shelf)", "an optional child twice"),
+        ("<shelf id='1'><note>n</note></shelf>", "byte 0: missing field `<title>` (path: shelf)", "a required child"),
+        ("<shelf id='1'/>", "byte 0: missing field `<title>` (path: shelf)", "an empty element"),
+        ("<shelf><title>t</title></shelf>", "byte 0: missing field `@id` (path: shelf)", "a required attribute"),
+        ("<shelf id='1'><title>t</title><title>u</title></shelf>", "byte 30: element `title` given twice (path: shelf)", "a child twice"),
+        ("<shelf id='1'><note>a</note><title>t</title><note>b</note></shelf>", "byte 44: element `note` given twice (path: shelf)", "an optional child twice"),
         ("<shelf id='1'>loose<title>t</title></shelf>", "byte 14: expected an element or the end tag, found text (path: shelf)", "text with nowhere to go"),
         ("<shelf id='1'><![CDATA[x]]><title>t</title></shelf>", "byte 14: expected an element or the end tag, found CDATA (path: shelf)", "CDATA with nowhere to go"),
-        ("<shelf id='1'><title>t</title><book n='x'>b</book></shelf>", "byte 30: invalid value `x`: cannot parse (path: shelf.book[0])", "a child's attribute"),
-        ("<shelf id='1'><book n='1'>a</book><title>t</title><book>b</book></shelf>", "byte 50: missing attribute `n` (path: shelf.book[1])", "the second of many"),
-        ("<shelf id='1'><flag n='-'>b</flag></shelf>", "byte 14: invalid value `-`: cannot parse (path: shelf.flag[0])", "a variant's attribute"),
-        ("<shelf id='1'><title>t</title><empty><q/></empty></shelf>", "byte 37: <empty> is read empty and has a child (path: shelf.empty[0])", "a unit variant with a child"),
+        ("<shelf id='1'><title>t</title><book n='x'>b</book></shelf>", "byte 30: expected u32, found `x` (path: shelf.book[0])", "a child's attribute"),
+        ("<shelf id='1'><book n='1'>a</book><title>t</title><book>b</book></shelf>", "byte 50: missing field `@n` (path: shelf.book[1])", "the second of many"),
+        ("<shelf id='1'><flag n='-'>b</flag></shelf>", "byte 14: expected u32, found `-` (path: shelf.flag[0])", "a variant's attribute"),
+        ("<shelf id='1'><title>t</title><empty><q/></empty></shelf>", "byte 37: expected an empty <empty>, found one with a child (path: shelf.empty[0])", "a unit variant with a child"),
         ("<shelf id='1'><title>a<b/></title></shelf>", "byte 22: expected text, found StartTag { name: \"b\", attrs: [], self_closing: true } (path: shelf.title)", "an element where text was wanted"),
-        ("<shelf id='1'><title>t</title><star>x</star></shelf>", "byte 37: invalid value `x`: cannot parse (path: shelf.star[0])", "a variant's text"),
-        ("<shelf id='1'><title>t</title>", "byte 0: unclosed element `shelf`", "the end, which is the walk's to refuse"),
+        ("<shelf id='1'><title>t</title><star>x</star></shelf>", "byte 37: expected u32, found `x` (path: shelf.star[0])", "a variant's text"),
+        ("<shelf id='1'><title>t</title>", "byte 30: the input ends inside element `shelf`", "the end, which is the walk's to refuse"),
     ];
     for (doc, needle, why) in cases {
         match shelf(doc) {
             Ok(read) => panic!("{why}: read {read:?}"),
-            Err(e) => assert!(e.to_string().contains(needle), "{why}: {e}"),
+            Err(e) => assert!(placed(&e).contains(needle), "{why}: {e}"),
         }
         // The streaming driver refuses what the resident one does.
         let streamed = Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(5)).element::<Shelf>("shelf");
@@ -771,24 +779,24 @@ fn a_strict_reader_names_what_it_wasnt_asked_for() {
 
     // What it refuses, each read by the lax twin.
     let cases: &[(&str, &str, &str)] = &[
-        ("<shelf id='1'><title>t</title><x/></shelf>", "byte 30: unknown element <x> (path: shelf)", "an unasked child"),
-        ("<shelf id='1'><x><title>not ours</title></x><title>t</title></shelf>", "byte 14: unknown element <x> (path: shelf)", "an unasked child with children"),
-        ("<shelf id='1'><title>t</title><Book n='1'>a</Book></shelf>", "byte 30: unknown element <Book> (path: shelf)", "a name in another case"),
+        ("<shelf id='1'><title>t</title><x/></shelf>", "byte 30: unknown element `x` (path: shelf)", "an unasked child"),
+        ("<shelf id='1'><x><title>not ours</title></x><title>t</title></shelf>", "byte 14: unknown element `x` (path: shelf)", "an unasked child with children"),
+        ("<shelf id='1'><title>t</title><Book n='1'>a</Book></shelf>", "byte 30: unknown element `Book` (path: shelf)", "a name in another case"),
         ("<shelf id='1' label='l'><title>t</title></shelf>", "byte 0: unknown attribute `label` (path: shelf)", "an unasked attribute"),
         ("<shelf id='1' lang='la'><title>t</title></shelf>", "byte 0: unknown attribute `lang` (path: shelf)", "the field's name where its tag is another"),
         ("<shelf id='1' xmlnsx='u'><title>t</title></shelf>", "byte 0: unknown attribute `xmlnsx` (path: shelf)", "a name that only starts like a declaration"),
         ("<shelf id='1'><title>t</title><inner id='2' q='1'><title>u</title></inner></shelf>", "byte 30: unknown attribute `q` (path: shelf.inner)", "an unasked attribute inside"),
-        ("<shelf id='1'><title>t</title><inner id='2'><title>u</title><y/></inner></shelf>", "byte 60: unknown element <y> (path: shelf.inner)", "an unasked child inside"),
+        ("<shelf id='1'><title>t</title><inner id='2'><title>u</title><y/></inner></shelf>", "byte 60: unknown element `y` (path: shelf.inner)", "an unasked child inside"),
     ];
     for (doc, needle, why) in cases {
         let (strict, lax) = both(doc);
         assert!(lax.is_ok(), "{why}: {lax:?}");
         match strict {
             Ok(read) => panic!("{why}: read {read:?}"),
-            Err(e) => assert!(e.to_string().contains(needle), "{why}: {e}"),
+            Err(e) => assert!(placed(&e).contains(needle), "{why}: {e}"),
         }
         let streamed = Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(5)).element::<StrictShelf>("shelf");
-        assert!(streamed.unwrap_err().to_string().contains(needle), "{why}, streamed");
+        assert!(placed(&streamed.unwrap_err()).contains(needle), "{why}, streamed");
     }
     // Strictness is the struct's own: `Entry` isn't strict, so what it passes over
     // inside a strict shelf it still passes over.
@@ -840,7 +848,7 @@ fn strict_is_lax_where_nothing_is_unasked() {
                 if r.next(12) == 0 {
                     let x = ["x", "titles", "shelf"][r.next(3)];
                     doc.push_str(&format!("<{x}><title>not ours</title></{x}>"));
-                    first_unasked.get_or_insert(format!("unknown element <{x}>"));
+                    first_unasked.get_or_insert(format!("unknown element `{x}`"));
                 }
             }
             tails.push((tag, after));
@@ -853,7 +861,7 @@ fn strict_is_lax_where_nothing_is_unasked() {
                 doc.push_str(&piece);
                 if r.next(12) == 0 {
                     doc.push_str("<late/>");
-                    late.get_or_insert("unknown element <late>".to_string());
+                    late.get_or_insert("unknown element `late`".to_string());
                 }
             }
             doc.push_str(&format!("</{tag}>"));

@@ -40,7 +40,7 @@ impl<'i> Document<'i> {
         };
         match table.get(key) {
             Some(node) => Reader::new(node).value(),
-            None => Err(Error::at(0, format!("the document has no key `{key}`"))),
+            None => Err(Error::missing(0, key.to_owned())),
         }
     }
 }
@@ -61,7 +61,7 @@ macro_rules! integers {
                 };
                 match <$t>::try_from(n) {
                     Ok(n) => Ok(n),
-                    Err(_) => Err(Error::at(node.at, format!("{n} does not fit {}", stringify!($t)))),
+                    Err(_) => Err(Error::range(node.at, n, stringify!($t))),
                 }
             }
         }
@@ -142,7 +142,8 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
         let mut left = cur.begin_array()?;
         let mut items = Vec::with_capacity(left);
         while cur.more(&mut left)? {
-            items.push(T::read(cur)?);
+            let item = T::read(cur).map_err(|e| e.in_index(items.len()))?;
+            items.push(item);
         }
         Ok(items)
     }
@@ -154,8 +155,9 @@ impl<'t, K: From<&'t str> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<
         let mut left = cur.begin_table()?;
         let mut map = BTreeMap::new();
         while cur.more(&mut left)? {
-            let key = K::from(cur.key_str()?);
-            map.insert(key, V::read(cur)?);
+            let name = cur.key_str()?;
+            let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
+            map.insert(K::from(name), value);
         }
         Ok(map)
     }
@@ -171,8 +173,9 @@ where
         let mut left = cur.begin_table()?;
         let mut map = HashMap::with_capacity_and_hasher(left, S::default());
         while cur.more(&mut left)? {
-            let key = K::from(cur.key_str()?);
-            map.insert(key, V::read(cur)?);
+            let name = cur.key_str()?;
+            let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
+            map.insert(K::from(name), value);
         }
         Ok(map)
     }

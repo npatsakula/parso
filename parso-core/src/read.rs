@@ -18,9 +18,9 @@ use crate::lex::Step;
 use crate::modes::{ModeStack, ModedLexError};
 use crate::scanner::Scanner;
 use crate::source::{Kinds, ScanSource, Tok, TK_END};
-use crate::syntax::{Found, Lexing, SyntaxError};
+use crate::error::{Error, Expected, Found};
+use crate::syntax::{Found as _, Lexing};
 use std::cell::Cell;
-use std::fmt::Display;
 use std::marker::PhantomData;
 
 /// A lexer with one token lexed ahead.
@@ -52,7 +52,7 @@ pub trait Lookahead<'i>: Kinds {
     fn text(&self, token: Self::Token) -> &'i Self::Text;
 
     /// The lexer's error, where that is why no token is ahead.
-    fn failure(&self) -> Option<SyntaxError>;
+    fn failure(&self) -> Option<Error>;
 
     /// Whether no token is ahead because the input ran out: at its end,
     /// or inside a token that more bytes could finish. A lexer of an
@@ -63,16 +63,16 @@ pub trait Lookahead<'i>: Kinds {
 
     /// How an error shows a token it didn't expect; `words` is what the
     /// grammar calls its kind.
-    fn found(&self, token: Self::Token, words: &str) -> String;
+    fn found(&self, token: Self::Token, words: &str) -> crate::error::Found;
 }
 
 /// A cursor over a [`Lookahead`]: tokens taken one at a time, and the
 /// errors for the ones that were not what was wanted. `E` is the error
-/// a read returns, made from a [`SyntaxError`] where one arises.
+/// a read returns, made from an [`Error`] where one arises.
 ///
 /// What the lexer has of its own, a token's parts or a container's
 /// count, is [`Reader::lexer`]'s.
-pub struct Reader<'i, A, E = SyntaxError> {
+pub struct Reader<'i, A, E = Error> {
     ahead: A,
     /// A recognizer's scratch space, kept so that skipping allocates once.
     skip_stack: Vec<u16>,
@@ -81,7 +81,7 @@ pub struct Reader<'i, A, E = SyntaxError> {
     marker: PhantomData<(&'i (), fn() -> E)>,
 }
 
-impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
+impl<'i, A: Lookahead<'i>, E: From<Error>> Reader<'i, A, E> {
     pub fn over(ahead: A) -> Self {
         Reader { ahead, skip_stack: Vec::new(), ran_out: Cell::new(false), marker: PhantomData }
     }
@@ -127,16 +127,17 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
         self.ahead.text(token)
     }
 
-    /// An error at a byte of the input.
+    /// Input not in the format at a byte of it: `expected`, where
+    /// `found` stands.
     #[cold]
-    pub fn error_at(&self, offset: usize, what: impl Display) -> E {
-        SyntaxError { offset, message: what.to_string() }.into()
+    pub fn error_at(&self, offset: usize, expected: impl Into<Expected>, found: impl Into<Found>) -> E {
+        Error::syntax(offset, expected, found).into()
     }
 
-    /// An error at the next token.
+    /// [`Reader::error_at`] the next token.
     #[cold]
-    pub fn error_here(&self, what: impl Display) -> E {
-        self.error_at(self.pos(), what)
+    pub fn error_here(&self, expected: impl Into<Expected>, found: impl Into<Found>) -> E {
+        self.error_at(self.pos(), expected, found)
     }
 
     /// The error for a token that is not `what`: `expected <what>,
@@ -145,7 +146,15 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
     #[cold]
     pub fn unexpected(&self, token: A::Token, what: &str, words: &str) -> E {
         let found = self.ahead.found(token, words);
-        self.error_at(A::start_of(token), format_args!("expected {what}, found {found}"))
+        Error::unexpected(A::start_of(token), [what.to_owned()], Some(found)).into()
+    }
+
+    /// [`Reader::unexpected`] of a value of another kind than a typed
+    /// read asked for: an [`ErrorKind::Type`](crate::error::ErrorKind::Type).
+    #[cold]
+    pub fn mismatch(&self, token: A::Token, what: &str, words: &str) -> E {
+        let found = self.ahead.found(token, words);
+        Error::mismatch(A::start_of(token), what.to_owned(), found.to_string()).into()
     }
 
     /// [`Reader::unexpected`] for the token ahead: the lexer's own error
@@ -160,7 +169,18 @@ impl<'i, A: Lookahead<'i>, E: From<SyntaxError>> Reader<'i, A, E> {
         }
         match self.ahead.failure() {
             Some(lexing) => lexing.into(),
-            None => self.error_here(format_args!("expected {what}, found end of input")),
+            None => Error::unexpected(self.pos(), [what.to_owned()], None).into(),
+        }
+    }
+
+    /// [`Reader::refused`] of a typed read: the token ahead, there, is a
+    /// value of another kind than `what`, an
+    /// [`ErrorKind::Type`](crate::error::ErrorKind::Type).
+    #[cold]
+    pub fn mistyped(&self, what: &str, words: &str) -> E {
+        match self.ahead.kind() != TK_END {
+            true => self.mismatch(self.ahead.token(), what, words),
+            false => self.refused(what, words),
         }
     }
 
@@ -275,13 +295,13 @@ impl<'i, Sc: Scanner> Lookahead<'i> for TextAhead<'i, Sc> {
     }
 
     #[cold]
-    fn failure(&self) -> Option<SyntaxError> {
+    fn failure(&self) -> Option<Error> {
         let end = self.source.input().len();
         self.source.sticky().map(|lexing| lexing.clone().into_syntax(end))
     }
 
     /// Text is shown as it is written, whatever its kind is called.
-    fn found(&self, token: Tok, _words: &str) -> String {
+    fn found(&self, token: Tok, _words: &str) -> crate::error::Found {
         self.text(token).found()
     }
 }
@@ -301,7 +321,7 @@ pub struct Batch<'i> {
     /// Each token's kind, and [`TK_END`] after the last.
     kinds: Vec<u8>,
     at: usize,
-    failure: Option<SyntaxError>,
+    failure: Option<Error>,
 }
 
 impl<'i> Batch<'i> {
@@ -311,8 +331,8 @@ impl<'i> Batch<'i> {
         Batch::ending(input, spans, kinds, None)
     }
 
-    fn ending(input: &'i str, mut spans: Vec<(u32, u32)>, mut kinds: Vec<u8>, failure: Option<SyntaxError>) -> Self {
-        let end = failure.as_ref().map_or(input.len(), |lexing| lexing.offset) as u32;
+    fn ending(input: &'i str, mut spans: Vec<(u32, u32)>, mut kinds: Vec<u8>, failure: Option<Error>) -> Self {
+        let end = failure.as_ref().map_or(input.len(), |lexing| lexing.offset().unwrap_or(input.len())) as u32;
         spans.push((end, end));
         kinds.push(TK_END);
         Batch { input, spans, kinds, at: 0, failure }
@@ -463,11 +483,11 @@ impl<'i> Lookahead<'i> for Batch<'i> {
     }
 
     #[cold]
-    fn failure(&self) -> Option<SyntaxError> {
+    fn failure(&self) -> Option<Error> {
         self.failure.clone()
     }
 
-    fn found(&self, token: Tok, _words: &str) -> String {
+    fn found(&self, token: Tok, _words: &str) -> crate::error::Found {
         self.text(token).found()
     }
 }
@@ -514,12 +534,12 @@ impl<'i, T: ?Sized + 'i> Lookahead<'i> for Refused<'i, T> {
         unreachable!("a refused lexer has no tokens")
     }
 
-    fn failure(&self) -> Option<SyntaxError> {
+    fn failure(&self) -> Option<Error> {
         None
     }
 
-    fn found(&self, _token: Tok, words: &str) -> String {
-        words.to_string()
+    fn found(&self, _token: Tok, words: &str) -> crate::error::Found {
+        crate::error::Found::Named(words.to_string().into())
     }
 }
 

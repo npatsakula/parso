@@ -15,7 +15,7 @@
 //! `split` and `lines` take a row to be a line.
 
 use super::{end, named, refused, Records, Scan};
-use parso_core::syntax::SyntaxError;
+use parso_core::error::Error;
 use std::borrow::Cow;
 use std::marker::PhantomData;
 
@@ -44,7 +44,7 @@ impl Cell<'_> {
 /// Reads the cell at `at`, up to the delimiter or the end of the row,
 /// neither of which is taken.
 #[inline(always)]
-pub fn cell<'i>(input: &'i [u8], at: &mut usize, delimiter: u8) -> Result<Cell<'i>, SyntaxError> {
+pub fn cell<'i>(input: &'i [u8], at: &mut usize, delimiter: u8) -> Result<Cell<'i>, Error> {
     let from = *at;
     if input.get(from) == Some(&b'"') {
         return quoted(input, at, delimiter);
@@ -59,12 +59,12 @@ pub fn cell<'i>(input: &'i [u8], at: &mut usize, delimiter: u8) -> Result<Cell<'
     Ok(Cell { bytes, offset: from, quoted: false, doubled: false })
 }
 
-fn quoted<'i>(input: &'i [u8], at: &mut usize, delimiter: u8) -> Result<Cell<'i>, SyntaxError> {
+fn quoted<'i>(input: &'i [u8], at: &mut usize, delimiter: u8) -> Result<Cell<'i>, Error> {
     let from = *at + 1;
     let (mut i, mut doubled) = (from, false);
     loop {
         let Some(found) = input[i..].iter().position(|&b| b == b'"') else {
-            return Err(SyntaxError { offset: *at, message: "a cell's quote is not closed".to_string() });
+            return Err(Error::unclosed(input.len(), "a quoted cell", Some(*at..*at + 1)));
         };
         i += found + 1;
         if input.get(i) != Some(&b'"') {
@@ -85,7 +85,7 @@ fn quoted<'i>(input: &'i [u8], at: &mut usize, delimiter: u8) -> Result<Cell<'i>
 /// Takes the delimiter between two cells; `next` is the column a row
 /// that ends here is short of.
 #[inline(always)]
-pub fn delimiter(input: &[u8], at: &mut usize, delimiter: u8, next: &str) -> Result<(), SyntaxError> {
+pub fn delimiter(input: &[u8], at: &mut usize, delimiter: u8, next: &str) -> Result<(), Error> {
     if input.get(*at) == Some(&delimiter) {
         *at += 1;
         return Ok(());
@@ -94,8 +94,8 @@ pub fn delimiter(input: &[u8], at: &mut usize, delimiter: u8, next: &str) -> Res
 }
 
 #[cold]
-fn short(offset: usize, next: &str) -> SyntaxError {
-    SyntaxError { offset, message: format!("the row ends before its column `{next}`") }
+fn short(offset: usize, next: &str) -> Error {
+    Error::syntax(offset, format!("its column `{next}`"), "the end of the row")
 }
 
 /// A field made of one cell.
@@ -110,12 +110,12 @@ fn short(offset: usize, next: &str) -> SyntaxError {
 )]
 pub trait FromCell<'i>: Sized {
     /// The field `name` of what `cell` holds.
-    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, SyntaxError>;
+    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error>;
 }
 
 impl<'i, T: Scan<'i>> FromCell<'i> for T {
     #[inline(always)]
-    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, SyntaxError> {
+    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error> {
         let mut at = 0;
         match T::scan(cell.bytes, &mut at) {
             Ok(value) if at == cell.bytes.len() => Ok(value),
@@ -127,22 +127,19 @@ impl<'i, T: Scan<'i>> FromCell<'i> for T {
 
 /// The error of a part of the input, placed in the whole.
 #[cold]
-fn moved(mut error: SyntaxError, by: usize) -> SyntaxError {
-    error.offset += by;
-    error
+fn moved(error: Error, by: usize) -> Error {
+    error.shifted(by)
 }
 
 #[cold]
-fn borrowed_doubled(cell: Cell<'_>, name: &str) -> SyntaxError {
-    SyntaxError {
-        offset: cell.offset,
-        message: format!("a quote written twice in `{name}`, which is borrowed: make the field a `Cow<str>` or a `String`"),
-    }
+fn borrowed_doubled(cell: Cell<'_>, name: &str) -> Error {
+    Error::custom(format!("a quote written twice in `{name}`, which is borrowed: make the field a `Cow<str>` or a `String`"))
+        .with_span(cell.offset..cell.offset)
 }
 
 impl<'i> FromCell<'i> for &'i [u8] {
     #[inline(always)]
-    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, SyntaxError> {
+    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error> {
         match cell.doubled {
             false => Ok(cell.bytes),
             true => Err(borrowed_doubled(cell, name)),
@@ -152,7 +149,7 @@ impl<'i> FromCell<'i> for &'i [u8] {
 
 impl<'i> FromCell<'i> for &'i str {
     #[inline(always)]
-    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, SyntaxError> {
+    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error> {
         match cell.doubled {
             false => super::text(cell.bytes, cell.offset, name),
             true => Err(borrowed_doubled(cell, name)),
@@ -162,7 +159,7 @@ impl<'i> FromCell<'i> for &'i str {
 
 impl<'i> FromCell<'i> for Cow<'i, str> {
     #[inline(always)]
-    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, SyntaxError> {
+    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error> {
         let text = super::text(cell.bytes, cell.offset, name)?;
         Ok(match cell.doubled {
             false => Cow::Borrowed(text),
@@ -173,7 +170,7 @@ impl<'i> FromCell<'i> for Cow<'i, str> {
 
 impl<'i> FromCell<'i> for String {
     #[inline(always)]
-    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, SyntaxError> {
+    fn from_cell(cell: Cell<'i>, name: &str) -> Result<Self, Error> {
         Cow::from_cell(cell, name).map(Cow::into_owned)
     }
 }
@@ -218,29 +215,29 @@ pub trait Row<'i>: Scan<'i> {
     /// Reads a row of a file whose columns are `columns`: for each cell
     /// in turn which of [`Row::COLUMNS`] it is, or a number past them
     /// all for a cell that is none.
-    fn mapped(input: &'i [u8], at: &mut usize, columns: &[usize]) -> Result<Self, SyntaxError>;
+    fn mapped(input: &'i [u8], at: &mut usize, columns: &[usize]) -> Result<Self, Error>;
 }
 
 /// [`delimiter`] in a row read by its header: `column` is which of
 /// `names` the next cell is, or past them for one that is no field.
 #[doc(hidden)]
 #[inline(always)]
-pub fn between(input: &[u8], at: &mut usize, delimiter: u8, names: &[&str], column: usize) -> Result<(), SyntaxError> {
+pub fn between(input: &[u8], at: &mut usize, delimiter: u8, names: &[&str], column: usize) -> Result<(), Error> {
     if input.get(*at) == Some(&delimiter) {
         *at += 1;
         return Ok(());
     }
     Err(match names.get(column) {
         Some(next) => short(*at, next),
-        None => SyntaxError { offset: *at, message: "the row has fewer cells than its header has columns".to_string() },
+        None => Error::syntax(*at, "as many cells as the header has columns", "the end of the row"),
     })
 }
 
 /// The error for a field no cell of a mapped row was.
 #[doc(hidden)]
 #[cold]
-pub fn absent(offset: usize, name: &str) -> SyntaxError {
-    SyntaxError { offset, message: format!("the header has no column `{name}`") }
+pub fn absent(offset: usize, name: &str) -> Error {
+    Error::missing(offset, name.to_owned())
 }
 
 /// The rows of a file with a header, by [`rows`].
@@ -259,7 +256,7 @@ impl<T> Rows<'_, T> {
 }
 
 impl<'i, T: Row<'i>> Iterator for Rows<'i, T> {
-    type Item = Result<T, SyntaxError>;
+    type Item = Result<T, Error>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -276,7 +273,7 @@ impl<'i, T: Row<'i>> Iterator for Rows<'i, T> {
 /// type has fields, and may be without one whose field is an `Option`.
 /// A column named twice, or a field with no column, is refused here.
 /// For a file with no header, [`records`](super::records).
-pub fn rows<'i, T: Row<'i>>(input: &'i [u8]) -> Result<Rows<'i, T>, SyntaxError> {
+pub fn rows<'i, T: Row<'i>>(input: &'i [u8]) -> Result<Rows<'i, T>, Error> {
     let mut at = if input.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
     let (mut columns, mut seen) = (Vec::with_capacity(T::COLUMNS.len()), vec![false; T::COLUMNS.len()]);
     loop {
@@ -284,7 +281,7 @@ pub fn rows<'i, T: Row<'i>>(input: &'i [u8]) -> Result<Rows<'i, T>, SyntaxError>
         let named: Cow<'_, str> = FromCell::from_cell(cell, "the header")?;
         let column = T::COLUMNS.iter().position(|column| *column == named).unwrap_or(usize::MAX);
         if let Some(seen) = seen.get_mut(column) && std::mem::replace(seen, true) {
-            return Err(SyntaxError { offset: cell.offset, message: format!("the column `{named}` is in the header twice") });
+            return Err(Error::duplicate(cell.offset, "column", named));
         }
         columns.push(column);
         if input.get(at) != Some(&T::DELIMITER) {

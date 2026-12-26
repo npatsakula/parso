@@ -55,10 +55,7 @@ impl Json {
         let mut cur = Reader::new(input)?.with_max_depth(self.max_depth);
         let dom = cur.value::<Value>()?;
         if !cur.peek_raw().is_end() {
-            return Err(Error::syntax(
-                cur.peek_raw().start as usize,
-                "trailing characters",
-            ));
+            return Err(Error::syntax(cur.peek_raw().start as usize, "the end of the input", "more after the value"));
         }
         T::deserialize(de::ValueDe(&dom))
     }

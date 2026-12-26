@@ -62,13 +62,13 @@
 //!     }
 //! }
 //! use nums::grammar::Prod;
-//! use parso::syntax::SyntaxError;
+//! use parso::Error;
 //!
 //! /// The numbers of an item, added up.
-//! fn sum(cur: &mut nums::Reader) -> Result<u64, SyntaxError> {
+//! fn sum(cur: &mut nums::Reader) -> Result<u64, Error> {
 //!     let at = cur.pos();
 //!     match cur.next_item("a number or a list")? {
-//!         (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number too long")),
+//!         (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number of 64 bits", "one too long")),
 //!         (Prod::list, _) => {
 //!             let mut total = 0;
 //!             while cur.peek_item().is_some() {
@@ -86,7 +86,7 @@
 //! let mut cur = nums::Reader::new("[1 [2");
 //! assert_eq!(
 //!     sum(&mut cur).unwrap_err().to_string(),
-//!     "syntax error at byte 5: expected a number, a list or ']', found end of input"
+//!     "expected a number, a list or ']', found end of input at byte 5"
 //! );
 //! # }
 //! ```

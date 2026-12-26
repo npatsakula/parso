@@ -16,7 +16,7 @@ pub fn read<'i, T: Read<'i, Bson>>(input: &'i [u8]) -> Result<T, Error> {
     // Whatever is after it, a document or less than one.
     let at = cur.pos();
     if cur.is_done().ok() != Some(true) {
-        return Err(Error::at(at, "trailing bytes after the document"));
+        return Err(Error::syntax(at, "the end of the input", "more bytes"));
     }
     Ok(value)
 }
@@ -51,10 +51,10 @@ pub(crate) fn integer(cur: &Reader<'_>, prod: &Prod, token: Token) -> Option<i64
 #[inline]
 pub(crate) fn text<'i>(cur: &Reader<'i>, token: Token) -> Result<&'i str, Error> {
     let Some(bytes) = string(cur.lexer().body(token)) else {
-        return Err(Error::at(token.start(), "a string's length counts a zero byte after it, which is not there"));
+        return Err(Error::syntax(token.start(), "a zero byte after a string, which its length counts", "another byte"));
     };
     std::str::from_utf8(bytes)
-        .map_err(|e| Error::at(token.start() + token.header() + e.valid_up_to(), "the string is not UTF-8"))
+        .map_err(|e| Error::syntax(token.start() + token.header() + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8"))
 }
 
 macro_rules! integers {
@@ -64,11 +64,11 @@ macro_rules! integers {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_element("an integer")?;
                 let Some(n) = integer(cur, &prod, token) else {
-                    return Err(cur.unexpected(token, "an integer"));
+                    return Err(cur.mismatch(token, "an integer"));
                 };
                 match <$t>::try_from(n) {
                     Ok(n) => Ok(n),
-                    Err(_) => Err(Error::at(token.start(), format!("{n} does not fit {}", stringify!($t)))),
+                    Err(_) => Err(Error::range(token.start(), n, stringify!($t))),
                 }
             }
         }
@@ -85,7 +85,7 @@ impl<'i> Read<'i, Bson> for f64 {
             Prod::double => Ok(f64::from_le_bytes(fixed(cur.lexer().bytes(token)))),
             _ => match integer(cur, &prod, token) {
                 Some(n) => Ok(n as f64),
-                None => Err(cur.unexpected(token, "a number")),
+                None => Err(cur.mismatch(token, "a number")),
             },
         }
     }
@@ -103,7 +103,7 @@ impl<'i> Read<'i, Bson> for bool {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_element("a boolean")? {
             (Prod::bool, token) => Ok(fixed::<1>(cur.lexer().bytes(token)) == [1]),
-            (_, token) => Err(cur.unexpected(token, "a boolean")),
+            (_, token) => Err(cur.mismatch(token, "a boolean")),
         }
     }
 }
@@ -112,7 +112,7 @@ impl<'i> Read<'i, Bson> for () {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_element("null")? {
             (Prod::null, _) => Ok(()),
-            (_, token) => Err(cur.unexpected(token, "null")),
+            (_, token) => Err(cur.mismatch(token, "null")),
         }
     }
 }
@@ -122,7 +122,7 @@ impl<'i> Read<'i, Bson> for &'i str {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_element("a string")? {
             (Prod::string, token) => text(cur, token),
-            (_, token) => Err(cur.unexpected(token, "a string")),
+            (_, token) => Err(cur.mismatch(token, "a string")),
         }
     }
 }
@@ -159,7 +159,10 @@ impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Vec<T> {
         let mut items = cur.begin_array()?;
         let mut out = Vec::new();
         while cur.more(&mut items)? {
-            out.push(T::read(cur)?);
+            match T::read(cur) {
+                Ok(item) => out.push(item),
+                Err(e) => return Err(e.in_index(out.len())),
+            }
         }
         Ok(out)
     }
@@ -171,8 +174,9 @@ impl<'i, K: From<&'i str> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<
         let mut items = cur.begin_document()?;
         let mut out = BTreeMap::new();
         while cur.more(&mut items)? {
-            let key = K::from(cur.key_str()?);
-            out.insert(key, V::read(cur)?);
+            let name = cur.key_str()?;
+            let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
+            out.insert(K::from(name), value);
         }
         Ok(out)
     }
@@ -183,8 +187,9 @@ impl<'i, K: From<&'i str> + Eq + Hash, V: Read<'i, Bson>, S: BuildHasher + Defau
         let mut items = cur.begin_document()?;
         let mut out = HashMap::default();
         while cur.more(&mut items)? {
-            let key = K::from(cur.key_str()?);
-            out.insert(key, V::read(cur)?);
+            let name = cur.key_str()?;
+            let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
+            out.insert(K::from(name), value);
         }
         Ok(out)
     }

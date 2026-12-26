@@ -739,11 +739,11 @@ fn free_entry_points_agree_with_the_handle() {
 #[test]
 fn wellformedness_errors_carry_offsets() {
     let cases: &[(&str, usize, &str)] = &[
-        ("<a></b>", 3, "mismatched end tag: expected `</a>`, found `</b>`"),
-        ("<a><b></a></b>", 6, "mismatched end tag"),
-        ("<a b=\"1\" b=\"2\"/>", 9, "duplicate attribute `b`"),
-        ("<a><a><a>", 6, "unclosed element `a`"),
-        ("<a>", 0, "unclosed element `a`"),
+        ("<a></b>", 3, "expected `</a>`, found `</b>`"),
+        ("<a><b></a></b>", 6, "expected `</b>`, found `</a>`"),
+        ("<a b=\"1\" b=\"2\"/>", 9, "attribute `b` given twice"),
+        ("<a><a><a>", 9, "the input ends inside element `a`"),
+        ("<a>", 3, "the input ends inside element `a`"),
         ("</a>", 1, "expected '>'"),
         ("<a/></a>", 4, "content after the document element"),
         ("<a/>tail", 4, "expected"),
@@ -762,7 +762,7 @@ fn wellformedness_errors_carry_offsets() {
             "message on {input:?}: {err}"
         );
         assert!(
-            err.to_string().starts_with("syntax error at byte"),
+            err.to_string().contains(&format!("byte {offset}")),
             "house format on {input:?}: {err}"
         );
     }
@@ -786,7 +786,7 @@ fn nesting_limit_guards_untrusted_input() {
     assert!(walk_all(&xml, &ok).is_ok());
     let deep = format!("{}{}", "<a>".repeat(200), "</a>".repeat(200));
     let err = walk_all(&xml, &deep).unwrap_err();
-    assert!(err.to_string().contains("nesting limit"), "got: {err}");
+    assert!(err.to_string().contains("nesting past the limit of 128"), "got: {err}");
     let generous = Xml::with_max_depth(300);
     assert!(walk_all(&generous, &deep).is_ok());
     // The DOM builder is iterative but its consumers are not: the same
@@ -1154,7 +1154,7 @@ fn the_bridge_proves_at_construction() {
 #[test]
 fn token_batches_agree_with_the_scanner() {
     use parso_core::read::{Batch, Reader};
-    use parso_core::syntax::SyntaxError;
+    use parso_core::error::Error as SyntaxError;
 
     fn stream(batch: Batch<'_>) -> Result<Vec<(usize, u32, u32)>, String> {
         let mut cur: Reader<'_, _, SyntaxError> = Reader::over(batch);
@@ -1175,7 +1175,7 @@ fn token_batches_agree_with_the_scanner() {
                     .map(|(&(start, end), &k)| (k as usize, start, end))
                     .collect()
             })
-            .map_err(|e| e.to_string())
+            .map_err(|e| parso_core::syntax::Lexing::into_syntax(e, d.len()).to_string())
     };
 
     let mut docs: Vec<&str> = DOCS.to_vec();
@@ -1340,7 +1340,7 @@ fn the_streaming_walk_holds_to_the_nesting_limit() {
         assert_eq!(streamed.is_ok(), depth <= limit as usize);
     }
     let err = read_all(Xml::with_max_depth(2).events_reader(b"<a><b><c>".as_slice())).unwrap_err();
-    assert_eq!(err.to_string(), "syntax error at byte 6: nesting limit exceeded");
+    assert_eq!(err.to_string(), "nesting past the limit of 2 at byte 6");
 }
 
 /// The reader driver's window grows only to its limit, and an event
@@ -1351,5 +1351,5 @@ fn the_reader_window_grows_to_its_limit_and_no_further() {
     let doc = format!("<a>{}</a>", "x".repeat(1000));
     assert!(read_all(xml.events_reader(doc.as_bytes()).with_window(64).with_max_window(2048)).is_ok());
     let err = read_all(xml.events_reader(doc.as_bytes()).with_window(64).with_max_window(512)).unwrap_err();
-    assert_eq!(err.to_string(), "syntax error at byte 3: an event longer than the window's limit of 512 bytes");
+    assert_eq!(err.to_string(), "bytes of an event past the limit of 512 at byte 3");
 }

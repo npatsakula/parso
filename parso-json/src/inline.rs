@@ -4,7 +4,7 @@
 use crate::{read, Json, Read, Write};
 use parso_core::lex::ByteSet;
 use parso_record::{refused, Print, Scan};
-use parso_core::syntax::SyntaxError;
+use crate::Error;
 
 /// A `T` read from the JSON that stands in a record, wherever in the
 /// line it stands:
@@ -94,20 +94,23 @@ impl<'i, T: Read<'i, Json>> Scan<'i> for Inline<T> {
     const WHAT: &'static str = "a JSON value";
 
     #[inline]
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError> {
+    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, Error> {
         let from = *at;
         let Some(end) = extent(input, from) else {
             return Err(refused(input, from, Self::WHAT));
         };
         let Ok(text) = std::str::from_utf8(&input[from..end]) else {
-            return Err(SyntaxError { offset: from, message: "JSON that is not UTF-8".to_string() });
+            return Err(Error::syntax(from, "UTF-8 text", "bytes that are not UTF-8"));
         };
         match read::<T>(text) {
             Ok(value) => {
                 *at = end;
                 Ok(Inline(value))
             }
-            Err(e) => Err(SyntaxError { offset: from + e.offset().unwrap_or(0), message: e.what().to_string() }),
+            Err(e) => Err(match e.offset() {
+                Some(_) => e.shifted(from),
+                None => e.with_span(from..from),
+            }),
         }
     }
 }
@@ -146,10 +149,10 @@ mod tests {
         let mut at = 4;
         let error = Inline::<u32>::scan(b"id: [1] x", &mut at).unwrap_err();
         assert_eq!(at, 4, "nothing is taken where the value is refused");
-        assert!(error.offset >= 4 && error.message.contains("expected a number"), "{error}");
+        assert!(error.offset().unwrap() >= 4 && error.message().contains("expected a number"), "{error}");
         let mut at = 0;
         let error = Inline::<Vec<u32>>::scan(b"[1,x] y", &mut at).unwrap_err();
-        assert_eq!(error.offset, 3, "{error}");
+        assert_eq!(error.offset(), Some(3), "{error}");
         let mut at = 0;
         assert_eq!(Inline::<Vec<u32>>::scan(b"[1, 2] y", &mut at), Ok(Inline(vec![1, 2])));
         assert_eq!(at, 6);

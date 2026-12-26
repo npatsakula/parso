@@ -354,6 +354,13 @@ fn refusal<'i, T: Read<'i, parso_bson::Bson> + Debug>(bytes: &'i [u8]) -> String
     read::<T>(bytes).unwrap_err().to_string()
 }
 
+/// Where an error is and what it says, its path first: "at `id`: 2: …".
+fn placed<'i, T: Read<'i, parso_bson::Bson> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+    let e = read::<T>(bytes).unwrap_err();
+    let path = if e.path().is_empty() { String::new() } else { format!("at `{}`: ", e.path_text()) };
+    format!("{path}{}: {}", e.offset().unwrap(), e.message())
+}
+
 /// Each refusal at its byte, and each one `bson`'s too.
 #[test]
 fn the_traps() {
@@ -362,40 +369,39 @@ fn the_traps() {
         (vec![], "0: expected a value, found end of input"),
         (vec![5, 0, 0, 0], "0: the input ends 1 byte short of this token's length"),
         (vec![4, 0, 0, 0, 0], "4: expected an element, found the end of a document's bytes"),
-        (vec![3, 0, 0, 0, 0], "0: says a length less than the bytes that say it"),
+        (vec![3, 0, 0, 0, 0], "0: expected a length of its header's bytes at least, found a shorter one"),
         (vec![6, 0, 0, 0, 0, 0], "5: expected the end of a document's bytes, found the end of a document"),
-        (vec![5, 0, 0, 0, 0, 0], "5: trailing bytes after the document"),
+        (vec![5, 0, 0, 0, 0, 0], "5: expected the end of the input, found more bytes"),
         // An element of no kind, and a boolean of 2.
         ([&[8u8, 0, 0, 0, 0x20][..], b"a\0", &[0]].concat(), "4: expected '\\x00'..='\\x13', '\\x7f' or '\\xff', found ` `"),
         ([&[9u8, 0, 0, 0, 0x08][..], b"a\0", &[2, 0]].concat(), "4: expected '\\x00'..='\\x01', found `\\x02`"),
         // A string of no bytes, one that ends in no zero, one not UTF-8.
-        (string(0, b""), "4: a string's length counts a zero byte after it, which is not there"),
-        (string(2, b"xy"), "4: a string's length counts a zero byte after it, which is not there"),
-        (string(2, b"\xFF\0"), "11: the string is not UTF-8"),
-        (vec![8, 0, 0, 0, 0x0A, 0xFF, 0, 0], "5: the name is not UTF-8"),
+        (string(0, b""), "4: expected a zero byte after a string, which its length counts, found another byte"),
+        (string(2, b"xy"), "4: expected a zero byte after a string, which its length counts, found another byte"),
+        (string(2, b"\xFF\0"), "11: expected UTF-8 text, found bytes that are not UTF-8"),
+        (vec![8, 0, 0, 0, 0x0A, 0xFF, 0, 0], "5: expected UTF-8 text, found bytes that are not UTF-8"),
         // A string and a document that say more bytes than the document they are in has.
-        (string(9, b"x\0"), "4: runs past the end of the container it is in"),
+        (string(9, b"x\0"), "4: expected a value inside its container, found one past the container's end"),
         ([&[13u8, 0, 0, 0, 0x03][..], b"a\0", &[9, 0, 0, 0, 0, 0]].concat(), "4: the input ends 3 bytes short of this token's length"),
         ([&[8u8, 0, 0, 0, 0x0A][..], b"abc"].concat(), "4: expected any byte, found end of input"),
     ];
     for (bytes, said) in &traps {
-        assert_eq!(refusal::<Value<'_>>(bytes), format!("syntax error at byte {said}"), "{bytes:02x?}");
+        assert_eq!(placed::<Value<'_>>(bytes), *said, "{bytes:02x?}");
         assert!(theirs_read(bytes).is_none(), "{bytes:02x?}");
     }
 
-    let typed = |said: &str| format!("syntax error at byte {said}");
     type Ints = BTreeMap<String, u8>;
-    assert_eq!(refusal::<Ints>(&one("a", Value::String("x".into()))), typed("4: expected an integer, found a string"));
-    assert_eq!(refusal::<Ints>(&one("a", Value::Int32(300))), typed("4: 300 does not fit u8"));
-    assert_eq!(refusal::<Ints>(&[]), typed("0: expected a document, found end of input"));
+    assert_eq!(placed::<Ints>(&one("a", Value::String("x".into()))), "at `a`: 4: expected an integer, found a string");
+    assert_eq!(placed::<Ints>(&one("a", Value::Int32(300))), "at `a`: 4: 300 does not fit u8");
+    assert_eq!(placed::<Ints>(&[]), "0: expected a document, found end of input");
     let three = write(&BTreeMap::from([("t", (1u8, 2u8, 3u8))])).unwrap();
-    assert_eq!(refusal::<BTreeMap<&str, (u8, u8)>>(&three), typed("25: expected an array of 2, found a longer one"));
+    assert_eq!(placed::<BTreeMap<&str, (u8, u8)>>(&three), "at `t`: 25: expected an array of 2, found a longer one");
     assert_eq!(
-        refusal::<BTreeMap<&str, (u8, u8, u8, u8)>>(&three),
-        typed("32: expected an integer, found the end of a document")
+        placed::<BTreeMap<&str, (u8, u8, u8, u8)>>(&three),
+        "at `t`: 32: expected an integer, found the end of a document"
     );
-    assert_eq!(refusal::<Vec<u8>>(&three), typed("0: expected an array, found a document"));
-    assert_eq!(refusal::<u8>(&three), typed("0: expected an integer, found a document"));
+    assert_eq!(placed::<Vec<u8>>(&three), "0: expected an array, found a document");
+    assert_eq!(placed::<u8>(&three), "0: expected an integer, found a document");
 
     // What is no document, and what the format has no place for.
     let unwritten = |made: parso_bson::Result<Vec<u8>>| made.unwrap_err().to_string();
@@ -433,8 +439,8 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     assert!(cur.is_done().unwrap());
 
     let deep = nested(10_000);
-    assert_eq!(refusal::<Value<'_>>(&deep), "syntax error at byte 3070: nested too deep");
-    assert_eq!(Reader::new(&deep).skip_value().unwrap_err().to_string(), "syntax error at byte 3070: nested too deep");
+    assert_eq!(refusal::<Value<'_>>(&deep), "nesting past the limit of 512 at byte 3070");
+    assert_eq!(Reader::new(&deep).skip_value().unwrap_err().to_string(), "nesting past the limit of 512 at byte 3070");
 }
 
 /// A document cut short is an error wherever it is cut.

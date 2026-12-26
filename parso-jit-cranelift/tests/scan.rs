@@ -52,7 +52,7 @@ fn handles(text: &str) -> [Handle; 3] {
 }
 
 fn lexed(handle: &Handle, input: &str) -> Result<Scan, (usize, String)> {
-    handle.lex(input).map_err(|e| (e.offset, e.message))
+    handle.lex(input).map_err(|e| (e.offset().unwrap(), e.message()))
 }
 
 /// The three handles lex `input` alike; whether it was taken.
@@ -159,9 +159,9 @@ fn made_texts_are_lexed_alike() {
 fn a_handle_parses_as_it_did() {
     let handles = handles(TPL);
     for input in ["a 1 \"s\" {b {c}} <k=0f flag 'q'> # c\n d", "", "{ # c", "a } b", "<a=>", "1.2.3", "{{{{a}}}}"] {
-        let want = handles[0].parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset, e.message));
+        let want = handles[0].parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset().unwrap(), e.message()));
         for handle in &handles[1..] {
-            assert_eq!(handle.parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset, e.message)), want, "{input:?}");
+            assert_eq!(handle.parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset().unwrap(), e.message())), want, "{input:?}");
         }
     }
 }

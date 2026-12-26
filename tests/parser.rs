@@ -108,7 +108,7 @@ fn one_macro_is_the_two() {
                 let two = leaves(&|f| apart_grammar::ast::leaves(&two, &mut |l| if let apart_grammar::ast::Leaf::Payload(_, t) = l { f(t) }));
                 assert_eq!(one, two, "{text}");
             }
-            (Err(one), Err(two)) => assert_eq!(one.offset, two.offset, "{text}: {one} / {two}"),
+            (Err(one), Err(two)) => assert_eq!(one.offset(), two.offset(), "{text}: {one} / {two}"),
             (one, two) => panic!("{text}: {:?} / {:?}", one.is_ok(), two.is_ok()),
         }
     }
@@ -119,7 +119,7 @@ fn one_macro_is_the_two() {
 #[test]
 fn errors_are_in_the_grammars_words() {
     let said = |text: &str| calc::parse(text).unwrap_err().to_string();
-    assert_eq!(said("1 +"), "syntax error at byte 3: expected '(', '@', a name or a number, found end of input");
+    assert_eq!(said("1 +"), "expected '(', '@', a name or a number, found end of input at byte 3");
     assert_eq!(said("@ 3"), "syntax error at byte 2: expected a name, found `3`");
     // Text of two characters is one terminal, called by its text.
     assert_eq!(said("@x 3"), "syntax error at byte 3: expected ':=', found `3`");
@@ -158,14 +158,14 @@ mod by_hand {
     use super::lists::grammar::Prod;
     use super::lists::token::K_RBracket;
     use super::lists::Reader;
-    use parso::syntax::SyntaxError;
+    use parso::Error as SyntaxError;
 
     /// The numbers of an item added up: a reader written by hand over
     /// the grammar's own cursor.
     pub fn sum(cur: &mut Reader<'_>) -> Result<u64, SyntaxError> {
         let at = cur.pos();
         match cur.next_item("an item")? {
-            (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number too long")),
+            (Prod::num, token) => cur.text(token).parse().map_err(|_| cur.error_at(at, "a number of 64 bits", "one too long")),
             (Prod::word, _) => Ok(0),
             (_, _) => {
                 let mut total = 0;
@@ -201,7 +201,7 @@ mod by_hand {
         let total = sum(&mut cur)?;
         match cur.is_done()? {
             true => Ok(total),
-            false => Err(cur.error_here("more after the item")),
+            false => Err(cur.error_here("the end of the input", "more after the item")),
         }
     }
 }
@@ -211,11 +211,11 @@ fn a_reader_by_hand_asks_the_grammar_what_a_token_begins() {
     assert_eq!(by_hand::whole("7"), Ok(7));
     assert_eq!(by_hand::whole("[1 [2 x] 3]"), Ok(6));
     assert_eq!(by_hand::whole(" [ ] "), Ok(0));
-    let mut cur = lists::Reader::<parso::syntax::SyntaxError>::new("[1 [2 [x 9]] 3 [] y]");
+    let mut cur = lists::Reader::<parso::Error>::new("[1 [2 [x 9]] 3 [] y]");
     assert_eq!(by_hand::shallow(&mut cur), Ok(4));
     assert_eq!(cur.is_done(), Ok(true));
     // A token not taken is still there.
-    let mut cur = lists::Reader::<parso::syntax::SyntaxError>::new("x 5");
+    let mut cur = lists::Reader::<parso::Error>::new("x 5");
     assert_eq!(cur.peek_item(), Some(lists::grammar::Prod::word));
     assert!(cur.expect(lists::token::K_Num, "a number").is_err());
     assert_eq!(cur.pos(), 0);
@@ -229,20 +229,20 @@ fn a_reader_by_hand_asks_the_grammar_what_a_token_begins() {
 fn a_readers_errors_are_where_and_what() {
     let said = |text: &str| by_hand::whole(text).unwrap_err().to_string();
     assert_eq!(said("]"), "syntax error at byte 0: expected an item, found `]`");
-    assert_eq!(said(""), "syntax error at byte 0: expected an item, found end of input");
-    assert_eq!(said("[1 2"), "syntax error at byte 4: expected an item or ']', found end of input");
-    assert_eq!(said("1 2"), "syntax error at byte 2: more after the item");
+    assert_eq!(said(""), "expected an item, found end of input at byte 0");
+    assert_eq!(said("[1 2"), "expected an item or ']', found end of input at byte 4");
+    assert_eq!(said("1 2"), "syntax error at byte 2: expected the end of the input, found more after the item");
     // What the lexer refuses is its error, where it is, whoever asks.
     for text in ["[1 ? 2]", "?", "[1 2] ?"] {
         assert_eq!(by_hand::whole(text).unwrap_err(), lists::parse(text).unwrap_err(), "{text}");
     }
     // A skip is the grammar's verdict on what it passes over.
     let skipped = |text: &str| {
-        let mut cur = lists::Reader::<parso::syntax::SyntaxError>::new(text);
+        let mut cur = lists::Reader::<parso::Error>::new(text);
         by_hand::shallow(&mut cur).map_err(|e| e.to_string())
     };
     assert_eq!(skipped("[[1 [2] x] 3]"), Ok(3));
-    assert_eq!(skipped("[[1 [2 x] 3]").unwrap_err(), "syntax error at byte 12: expected an item or ']', found end of input");
+    assert_eq!(skipped("[[1 [2 x] 3]").unwrap_err(), "expected an item or ']', found end of input at byte 12");
     assert_eq!(skipped("[[1 ? ] 3]").unwrap_err(), lists::parse("[[1 ? ] 3]").unwrap_err().to_string());
     assert_eq!(skipped("7").unwrap_err(), "syntax error at byte 0: expected a list, found `7`");
 }
@@ -270,8 +270,8 @@ fn a_reader_by_hand_and_the_grammar_agree_on_what_is_in_the_language() {
         // stops at the first thing wrong, of either kind.
         if let (Err(by_hand), Err(by_grammar)) = (&by_hand, &by_grammar) {
             match lists::token::lex(text) {
-                Ok(_) => assert_eq!(by_hand.offset, by_grammar.offset, "{text:?}: {by_hand} and {by_grammar}"),
-                Err(_) => assert!(by_hand.offset <= by_grammar.offset, "{text:?}: {by_hand} and {by_grammar}"),
+                Ok(_) => assert_eq!(by_hand.offset(), by_grammar.offset(), "{text:?}: {by_hand} and {by_grammar}"),
+                Err(_) => assert!(by_hand.offset() <= by_grammar.offset(), "{text:?}: {by_hand} and {by_grammar}"),
             }
         }
         taken += usize::from(by_hand.is_ok());

@@ -222,23 +222,23 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(read::<Loose<'_>>(&[0x9f, 7, 0x61, b'n', 1, 2, 0xf6, 0x9f, 0xf5, 0xff, 0xff]).unwrap(), long);
     // A tag before the record or a field's value is passed over.
     assert_eq!(read::<Loose<'_>>(&[0xc1, 0xa2, 0x62, b'i', b'd', 0xc2, 7, 0x64, b'n', b'a', b'm', b'e', 0x61, b'n']).unwrap(), got);
-    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 0x62, b'i', b'd', 7]), "syntax error at byte 0: `Loose` is missing its field `name`");
-    assert_eq!(refusal::<Loose<'_>>(&[0xbf, 0x62, b'i', b'd', 7, 0xff]), "syntax error at byte 0: `Loose` is missing its field `name`");
-    assert_eq!(refusal::<Loose<'_>>(&[0x81, 7]), "syntax error at byte 0: `Loose` is missing its field `name`");
+    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 0x62, b'i', b'd', 7]), "missing field `name` at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0xbf, 0x62, b'i', b'd', 7, 0xff]), "missing field `name` at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x81, 7]), "missing field `name` at byte 0");
     assert_eq!(
         refusal::<Loose<'_>>(&[0xa2, 0x62, b'i', b'd', 7, 0x62, b'I', b'D', 8]),
-        "syntax error at byte 5: `Loose` has its field `id` twice"
+        "field `id` given twice at byte 5"
     );
     // A key that is no string names no field, and is skipped with its
     // value as an unknown name is: an integer, an array, a tagged one.
-    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 1, 2]), "syntax error at byte 0: `Loose` is missing its field `id`");
+    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 1, 2]), "missing field `id` at byte 0");
     assert_eq!(
         read::<Loose<'_>>(&[0xa4, 0x62, b'i', b'd', 7, 1, 2, 0x82, 1, 2, 0xc1, 0x80, 0x64, b'n', b'a', b'm', b'e', 0x61, b'n']).unwrap(),
         Loose { id: 7, name: "n", count: 0, level: 3, note: None }
     );
     // A key in chunks is refused: it may be a field's name.
-    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 0x7f, 0x61, b'i', 0xff, 7]), "syntax error at byte 1: expected a key that says its length, found a string");
-    assert_eq!(refusal::<Loose<'_>>(&[0x07]), "syntax error at byte 0: expected a map or an array, found an integer");
+    assert_eq!(refusal::<Loose<'_>>(&[0xa1, 0x7f, 0x61, b'i', 0xff, 7]), "expected a key that says its length, found a string at byte 1");
+    assert_eq!(refusal::<Loose<'_>>(&[0x07]), "expected a map or an array, found an integer at byte 0");
 
     #[derive(Debug, PartialEq, ReadCbor)]
     #[deny_unknown]
@@ -249,14 +249,14 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(read::<Strict>(&[0x9f, 1, 0xff]).unwrap(), Strict { a: 1 });
     assert_eq!(
         refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 0x61, b'b', 2]),
-        "syntax error at byte 4: `Strict` has no field `b`"
+        "unknown field `b`, perhaps `a` at byte 4"
     );
     assert_eq!(
         refusal::<Strict>(&[0xa2, 0x61, b'a', 1, 5, 2]),
-        "syntax error at byte 4: `Strict` has a key that is not text, and no field is named by one"
+        "expected a field's name, found a key that is not text at byte 4"
     );
-    assert_eq!(refusal::<Strict>(&[0x82, 1, 2]), "syntax error at byte 2: Strict has more in it than was expected");
-    assert_eq!(refusal::<Strict>(&[0x9f, 1, 2, 0xff]), "syntax error at byte 2: Strict has more in it than was expected");
+    assert_eq!(refusal::<Strict>(&[0x82, 1, 2]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
+    assert_eq!(refusal::<Strict>(&[0x9f, 1, 2, 0xff]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
 }
 
 #[test]
@@ -280,30 +280,30 @@ fn under_array_a_struct_is_its_fields_in_order() {
 #[test]
 fn variants_by_their_names() {
     assert_eq!(read::<Shape>(b"\x65Empty").unwrap(), Shape::Empty);
-    assert_eq!(refusal::<Shape>(b"\x64Oval"), "syntax error at byte 0: `Shape` has no variant `Oval`");
+    assert_eq!(refusal::<Shape>(b"\x64Oval"), "unknown variant `Oval` at byte 0");
     assert_eq!(
         refusal::<Shape>(b"\x63Dot"),
-        "syntax error at byte 0: `Shape::Dot` holds a value: a map of its name to it was expected"
+        "expected a map of `Shape::Dot`'s name to its value, found its name alone at byte 0"
     );
     assert_eq!(
         refusal::<Shape>(b"\xa1\x65Empty\xf6"),
-        "syntax error at byte 0: `Shape::Empty` holds nothing: its name alone was expected"
+        "expected `Shape::Empty`'s name alone, found a map of its name to a value at byte 0"
     );
     assert_eq!(
         refusal::<Shape>(b"\xa2\x65Empty\xf6\x65Empty\xf6"),
-        "syntax error at byte 0: expected a map of one pair, a variant, found one of 2"
+        "expected a map of one pair, a variant, found one of 2 at byte 0"
     );
     assert_eq!(
         refusal::<Shape>(b"\xbf\x63Dot\x82\x01\x02\xff"),
-        "syntax error at byte 0: expected a map of one pair, a variant, that says its count"
+        "expected a map of one pair, a variant, that says its count, found one that does not at byte 0"
     );
-    assert_eq!(refusal::<Shape>(&[0x01]), "syntax error at byte 0: expected a string, found an integer");
+    assert_eq!(refusal::<Shape>(&[0x01]), "expected a string, found an integer at byte 0");
     // A tuple variant is an array of its length.
     let line = write(&Shape::Line(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })).unwrap();
     assert_eq!(line, b"\xa1\x64Line\x82\xa2\x61x\x01\x61y\x02\xa2\x61x\x03\x61y\x04");
     assert_eq!(
         refusal::<Shape>(b"\xa1\x64Line\x81\x82\x01\x02"),
-        "syntax error at byte 6: expected an array of 2, found one of 1"
+        "expected an array of 2, found one of 1 at byte 6"
     );
 
     #[derive(Debug, PartialEq, ReadCbor, WriteCbor, Serialize, Deserialize)]

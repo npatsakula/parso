@@ -121,7 +121,7 @@ fn main() {
                         ours += 1;
                         if printed < shown {
                             printed += 1;
-                            let from = damaged.char_indices().map(|(i, _)| i).filter(|i| *i + 30 >= e.offset).next().unwrap_or(0);
+                            let from = damaged.char_indices().map(|(i, _)| i).filter(|i| *i + 30 >= e.offset().unwrap_or(0)).next().unwrap_or(0);
                             let near: String = damaged[from..].chars().take(60).collect();
                             eprintln!("  we refuse: {e}: {near:?}");
                         }

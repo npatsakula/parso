@@ -46,7 +46,8 @@
 //! let e = parso_toml::read::<Package>("name = parso").unwrap_err();
 //! assert_eq!(e.to_string(), "syntax error at byte 7: expected a value, found `parso`");
 //! let e = parso_toml::read::<Package>("name = 'a'\n[[bin]]\nname = 'b'\n").unwrap_err();
-//! assert_eq!(e.to_string(), "syntax error at byte 11: `Target` is missing its field `path`");
+//! assert!(matches!(e.kind(), parso_toml::ErrorKind::Missing { .. }));
+//! assert_eq!(e.to_string(), "at `bin[0]`: missing field `path` (byte 11)");
 //! # Ok::<(), parso_toml::Error>(())
 //! ```
 //!
@@ -98,7 +99,7 @@
 
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use document::MAX_DEPTH;
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Key, Read, Write};
 pub use parso_toml_derive::{ReadToml, WriteToml};
 pub use read::{read, Document};

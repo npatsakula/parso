@@ -235,7 +235,7 @@ fn nesting_limit_guards_untrusted_input() {
     assert!(json.parse::<serde_json::Value>(&ok).is_ok());
     let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
     let err = json.parse::<serde_json::Value>(&deep).unwrap_err();
-    assert!(err.to_string().contains("nesting limit"), "got: {err}");
+    assert!(err.to_string().contains("nesting past the limit of 128"), "got: {err}");
 
     // Object-form enums nest through deserialize_enum too.
     let mut enum_deep = String::new();
@@ -870,15 +870,15 @@ fn string_bodies_decode_as_serde_json_decodes_them() {
     assert!(decoded > 100_000 && refused > 10_000 && borrowed > 5_000, "{decoded} {refused} {borrowed}");
     // What a refusal says.
     for (body, why) in [
-        ("a\\ud83d", "lone leading surrogate in \\u escape"),
-        ("a\\ud83dx", "lone leading surrogate in \\u escape"),
-        ("\\ud83d\\u0041", "invalid low surrogate in \\u escape"),
-        ("\\ude00", "lone trailing surrogate in \\u escape"),
-        ("\\u12g4", "invalid \\u escape"),
-        ("\\u12", "invalid \\u escape"),
-        ("\\x", "invalid escape in string"),
-        ("abc\\", "invalid escape in string"),
-        ("\\é", "invalid escape in string"),
+        ("a\\ud83d", "expected an escape, found a leading surrogate alone"),
+        ("a\\ud83dx", "expected an escape, found a leading surrogate alone"),
+        ("\\ud83d\\u0041", "expected an escape, found a leading surrogate before no trailing one"),
+        ("\\ude00", "expected an escape, found a trailing surrogate alone"),
+        ("\\u12g4", "expected an escape, found a `\\u` of no four hex digits"),
+        ("\\u12", "expected an escape, found a `\\u` of no four hex digits"),
+        ("\\x", "expected an escape, found an escape no character has"),
+        ("abc\\", "expected an escape, found an escape no character has"),
+        ("\\é", "expected an escape, found an escape no character has"),
     ] {
         assert_eq!(parso_json::__private::unescape(body).unwrap_err().to_string(), why, "{body}");
     }

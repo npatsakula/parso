@@ -28,8 +28,9 @@ one thing), but everything else transfers directly —
   `Option<T>`, `Vec<T>` — json's adapters-as-types: `Vec<T>` IS a
   natural `ReadJson` here, unlike xml where the tag name forces the
   cursor method);
-* **path+offset errors** — `at byte N (path: .listeners[1].port)`,
-  the machinery already proven;
+* **path+offset errors** — `at `listeners[1].port`: 70000 does not
+  fit u16 (byte N)`, the path rebuilt from the tokens on the error's
+  way out only, into `parso::Error`'s `path()`, its kind `Range`;
 * **a derive that IS the optimal shape** — the generated code makes
   direct monomorphized pulls, no visitor, no enum-shuffling.
 

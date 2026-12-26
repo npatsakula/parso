@@ -36,7 +36,8 @@ use std::fmt;
 use crate::lex::{ByteLexer, ByteSet, Expected, LexError, Lexed, Lexer, Spanned, lang_empty};
 use crate::read::Lookahead;
 use crate::source::{Kinds, TK_END};
-use crate::syntax::{Lexing, SyntaxError};
+use crate::error::Error;
+use crate::syntax::Lexing;
 use crate::re::Probe;
 use crate::re::Re;
 
@@ -311,7 +312,7 @@ pub enum CountedError {
     /// say it.
     TooShort { offset: usize },
     /// The container at `offset` is nested deeper than the limit.
-    TooDeep { offset: usize },
+    TooDeep { offset: usize, limit: usize },
     /// The input is over four gigabytes, more than a span can say.
     TooLong,
 }
@@ -326,14 +327,14 @@ impl CountedError {
             | Self::StrayClose { offset }
             | Self::Overrun { offset }
             | Self::TooShort { offset }
-            | Self::TooDeep { offset } => offset,
+            | Self::TooDeep { offset, .. } => offset,
             Self::TooLong => 0,
         }
     }
 }
 
 /// `n` of `what`, the word plural but for one: `1 byte`, `2 bytes`.
-fn count(n: u64, what: &str) -> String {
+pub(crate) fn count(n: u64, what: &str) -> String {
     if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
 }
 
@@ -965,7 +966,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
         let bytes = self.count as usize;
         let start = self.pos - bytes - self.header;
         if self.frames.len() == self.max_depth {
-            return Err(CountedError::TooDeep { offset: start });
+            return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
         }
         self.frames.push((self.owed, self.opened));
         self.limits.push(self.input.len());
@@ -1038,7 +1039,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                     return Err(self.short(start, n - left, false));
                 }
                 if self.frames.len() == self.max_depth {
-                    return Err(CountedError::TooDeep { offset: start });
+                    return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
                 }
                 self.count = n;
                 self.frames.push((self.owed, self.opened));
@@ -1055,7 +1056,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 if n == 0 {
                     self.no_items(then, start)?;
                 } else if self.frames.len() == self.max_depth {
-                    return Err(CountedError::TooDeep { offset: start });
+                    return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
                 } else {
                     self.frames.push((self.owed, self.opened));
                     (self.owed, self.opened) = (n, start);
@@ -1072,7 +1073,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
         match then {
             Then::OPEN => {
                 if self.frames.len() == self.max_depth {
-                    return Err(CountedError::TooDeep { offset: start });
+                    return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
                 }
                 self.frames.push((self.owed, self.opened));
                 (self.owed, self.opened) = (UNCOUNTED, start);
@@ -1117,7 +1118,7 @@ impl<'a, H: Headers> Cursor<'a, H> {
                 });
             }
             if self.max_depth == 0 {
-                return Err(CountedError::TooDeep { offset: start });
+                return Err(CountedError::TooDeep { offset: start, limit: self.max_depth });
             }
             (self.header, self.count) = (header, n);
             self.frames.push((self.owed, self.opened));
@@ -1526,13 +1527,13 @@ impl<'i, H: Headers> Lookahead<'i> for Ahead<'i, H> {
     }
 
     #[cold]
-    fn failure(&self) -> Option<SyntaxError> {
+    fn failure(&self) -> Option<Error> {
         self.failed.clone().map(|lexing| lexing.into_syntax(self.input.len()))
     }
 
     /// Bytes are shown by what the grammar calls them.
-    fn found(&self, _token: Token, words: &str) -> String {
-        words.to_string()
+    fn found(&self, _token: Token, words: &str) -> crate::error::Found {
+        crate::error::Found::Named(words.to_string().into())
     }
 
     /// The input's end, or a token it cuts: a header, a token's bytes,

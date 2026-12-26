@@ -891,10 +891,11 @@ pub(super) fn ast_mod(
         ),
         None => (TokenStream2::new(), TokenStream2::new(), TokenStream2::new()),
     };
-    let too_deep_said = nesting.map(|_| {
+    let too_deep_said = nesting.map(|limit| {
+        let limit = limit as usize;
         quote! {
             if e.expected.is_empty() {
-                return SyntaxError { offset, message: ::std::string::String::from("nested too deep") };
+                return Error::limit(offset, "nesting", #limit);
             }
         }
     });
@@ -943,10 +944,11 @@ pub(super) fn ast_mod(
                 use super::super::*;
                 let ignored = |kind: u8| #(kind == #tokens::#ignored)||*;
                 if open > 1 || (open == 1 && !scan.kinds.last().is_some_and(|kind| ignored(*kind))) {
-                    return ::core::result::Result::Err(SyntaxError {
-                        offset: input.len(),
-                        message: ::std::format!("the input ends with {open} still open"),
-                    });
+                    return ::core::result::Result::Err(#runtime::error::Error::unclosed(
+                        input.len(),
+                        if open == 1 { ::std::string::String::from("1 mode") } else { ::std::format!("{open} modes") },
+                        ::core::option::Option::None,
+                    ));
                 }
                 #[allow(unused_imports)]
                 use super::super::*;
@@ -996,8 +998,10 @@ pub(super) fn ast_mod(
             /// Parses `input` into the tree: the lexer named by `tokens`,
             /// then [`parse_tokens`]. The error says where, in bytes, and
             /// what could have stood there, by the grammar's `label`s.
-            pub fn parse<'i>(input: &'i Text) -> ::core::result::Result<#root_use, #runtime::syntax::SyntaxError> {
-                use #runtime::syntax::{Lexing, SyntaxError};
+            pub fn parse<'i>(input: &'i Text) -> ::core::result::Result<#root_use, #runtime::error::Error> {
+                #[allow(unused_imports)]
+                use #runtime::error::Error;
+                use #runtime::syntax::Lexing;
                 #scan
                 parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| {
                     let (offset, found): (usize, ::core::option::Option<&Text>) = match scan.spans.get(e.pos) {
@@ -1009,7 +1013,7 @@ pub(super) fn ast_mod(
                     #too_deep_said
                     let expected: ::std::vec::Vec<::std::string::String> =
                         e.expected.iter().map(super::describe_expected).collect();
-                    SyntaxError::unexpected(offset, &expected, found)
+                    #runtime::syntax::unexpected(offset, expected, found)
                 })
             }
 

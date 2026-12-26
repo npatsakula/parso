@@ -136,21 +136,7 @@ grammar! {
 
 /// An expected set in words, through the grammar's `label`s: `a`, `a or
 /// b`, `a, b or c`, cut at six.
-pub(crate) fn expected_list(
-    expected: &[parso_core::lr::ExpectedTerm<char, &'static str>],
-) -> String {
-    let mut parts: Vec<String> = expected.iter().map(json_grammar::describe_expected).collect();
-    if parts.len() > 6 {
-        parts.truncate(6);
-        parts.push("...".to_string());
-    }
-    parts.iter().enumerate().fold(String::new(), |acc, (i, p)| {
-        if i == 0 {
-            p.clone()
-        } else if i + 1 == parts.len() {
-            format!("{acc} or {p}")
-        } else {
-            format!("{acc}, {p}")
-        }
-    })
+pub(crate) fn expected_names(expected: &[parso_core::lr::ExpectedTerm<char, &'static str>]) -> Vec<String> {
+    expected.iter().map(json_grammar::describe_expected).collect()
 }
+

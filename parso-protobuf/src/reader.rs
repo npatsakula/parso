@@ -34,7 +34,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn varint(&mut self) -> Result<u64, Error> {
         if self.peek_field() != Some(Prod::varint) {
-            return Err(self.refused("a varint field"));
+            return Err(self.mistyped("a varint field"));
         }
         let token = self.next("a varint field")?;
         let bytes = self.lexer().bytes(token);
@@ -45,7 +45,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn fixed32(&mut self) -> Result<[u8; 4], Error> {
         if self.peek_field() != Some(Prod::fixed32) {
-            return Err(self.refused("a field of four bytes"));
+            return Err(self.mistyped("a field of four bytes"));
         }
         let token = self.next("a field of four bytes")?;
         Ok(self.lexer().body(token).try_into().expect("four by the lexer"))
@@ -55,7 +55,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn fixed64(&mut self) -> Result<[u8; 8], Error> {
         if self.peek_field() != Some(Prod::fixed64) {
-            return Err(self.refused("a field of eight bytes"));
+            return Err(self.mistyped("a field of eight bytes"));
         }
         let token = self.next("a field of eight bytes")?;
         Ok(self.lexer().body(token).try_into().expect("eight by the lexer"))
@@ -72,7 +72,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn bytes(&mut self) -> Result<&'i [u8], Error> {
         if !self.at_bytes() {
-            return Err(self.refused("a field of bytes under a length"));
+            return Err(self.mistyped("a field of bytes under a length"));
         }
         let token = self.next("a field of bytes under a length")?;
         Ok(self.lexer().body(token))
@@ -82,7 +82,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn string(&mut self) -> Result<&'i str, Error> {
         let at = self.pos();
-        std::str::from_utf8(self.bytes()?).map_err(|_| Error::at(at, "a string that is not UTF-8"))
+        std::str::from_utf8(self.bytes()?).map_err(|_| Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8"))
     }
 
     /// Enters a field of bytes as the message it holds: its fields are
@@ -91,7 +91,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn begin_message(&mut self) -> Result<(), Error> {
         if !self.at_bytes() {
-            return Err(self.refused("a message"));
+            return Err(self.mistyped("a message"));
         }
         self.lexer_mut().enter();
         Ok(())
@@ -126,7 +126,7 @@ impl<'i> Reader<'i> {
                 self.bump();
                 Ok(())
             }
-            Some(_) => Err(Error::at(at, "a group's end under another number than its start")),
+            Some(_) => Err(Error::syntax(at, "a group's end under the number of its start", "one under another")),
             None => Err(self.refused("a group's end")),
         }
     }
@@ -149,7 +149,7 @@ impl<'i> Reader<'i> {
             } else if token.kind != K_Stop {
                 self.skip_field()?;
             } else if open.pop() != Some(found) {
-                return Err(Error::at(at, "a group's end under another number than its start"));
+                return Err(Error::syntax(at, "a group's end under the number of its start", "one under another"));
             } else {
                 self.bump();
                 if open.is_empty() {

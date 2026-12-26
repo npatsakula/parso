@@ -99,7 +99,7 @@ mod syntax;
 mod typed;
 
 pub use dom::{Document, Element, Node, dom};
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use events::{Attr, Event, Events, events};
 pub use stream::{DEFAULT_MAX_WINDOW, EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, read};
@@ -165,7 +165,7 @@ impl Xml {
                     })
                     .collect()
             })
-            .map_err(Error::from_moded)
+            .map_err(error::moded)
     }
 
     /// The streaming event walk — the flagship path. The document is

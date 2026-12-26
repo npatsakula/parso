@@ -11,7 +11,7 @@ use parso_core::source::Tok;
 
 use crate::grammar::xmllex;
 use crate::syntax::{self, st, Next, Place};
-use crate::{DEFAULT_MAX_DEPTH, Error, Result, checks};
+use crate::{DEFAULT_MAX_DEPTH, Error, Found, Result, checks};
 
 /// The kind of a fetched token, for a choice; the end of input is the
 /// kind no production has.
@@ -209,7 +209,7 @@ impl<'a> Events<'a> {
             Some(Next::Cdata) => Ok(Some(Event::Cdata(self.slice(span, 9, 3)))),
             Some(Next::Pi) => self.pi(span),
             Some(Next::Doctype) => self.doctype(span),
-            None => Err(Error::syntax(span.start, syntax::refused(place, span.kind as u8, self.text(span)))),
+            None => Err(Error::at(span.start, syntax::refused(place, span.kind as u8, self.text(span)))),
         }
     }
 
@@ -232,7 +232,7 @@ impl<'a> Events<'a> {
         self.seen_doctype = true;
         match syntax::doctype(span, |s| s.kind as u8, || self.next_token())? {
             Ok(_whole) => self.next_event(),
-            Err((_, None)) => Err(Error::syntax(span.start, "unclosed DOCTYPE")),
+            Err((_, None)) => Err(Error::unclosed(self.input.len(), "a DOCTYPE", Some(span.start..span.start + 9))),
             Err((words, found)) => Err(self.refused(words, found)),
         }
     }
@@ -245,19 +245,16 @@ impl<'a> Events<'a> {
         &self.input[span.start + open..span.start + span.len - close]
     }
 
-    fn found(&self, span: Spanned) -> String {
-        format!("found `{}`", self.text(span).escape_debug())
+    fn found(&self, span: Spanned) -> Found {
+        Found::Text(self.text(span).escape_debug().to_string())
     }
 
     fn at_eof(&mut self) -> Result<Option<Event<'a>>, Error> {
         if !self.seen_root {
-            return Err(Error::syntax(
-                self.input.len(),
-                "expected an element, found end of input",
-            ));
+            return Err(Error::unexpected(self.input.len(), ["an element"], None));
         }
         if let Some(&(name, offset, _)) = self.stack.last() {
-            return Err(Error::syntax(offset, format!("unclosed element `{name}`")));
+            return Err(Error::unclosed(self.input.len(), format!("element `{name}`"), Some(offset..offset + 1 + name.len())));
         }
         Ok(None)
     }
@@ -267,8 +264,8 @@ impl<'a> Events<'a> {
     #[cold]
     fn refused(&self, words: &str, found: Option<Spanned>) -> Error {
         match found {
-            Some(s) => Error::syntax(s.start, format!("expected {words}, {}", self.found(s))),
-            None => Error::syntax(self.input.len(), format!("expected {words}, found end of input")),
+            Some(s) => Error::unexpected(s.start, [words.to_string()], Some(self.found(s))),
+            None => Error::unexpected(self.input.len(), [words.to_string()], None),
         }
     }
 
@@ -288,7 +285,7 @@ impl<'a> Events<'a> {
                     let (s, (_, eq)) = accept!(self, attr.enter().only(), t);
                     let attr_name = self.text(s);
                     if attrs.iter().any(|a| a.name == attr_name) {
-                        return Err(Error::syntax(s.start, checks::duplicate(attr_name)));
+                        return Err(Error::at(s.start, checks::duplicate(attr_name)));
                     }
                     let (_, value) = accept!(self, eq, self.next_token()?);
                     let v = self.next_token()?;
@@ -316,7 +313,7 @@ impl<'a> Events<'a> {
         if let Some(open) = open {
             self.depth += 1;
             if self.depth > self.max_depth {
-                return Err(Error::syntax(span.start, "nesting limit exceeded"));
+                return Err(Error::at(span.start, checks::too_deep(self.max_depth)));
             }
             self.stack.push((name, span.start, open));
         }
@@ -335,7 +332,7 @@ impl<'a> Events<'a> {
         let name = self.text(name_span);
         let _whole: st::Root = accept!(self, at, self.next_token()?).1;
         if open != name {
-            return Err(Error::syntax(span.start, checks::mismatched(open, name)));
+            return Err(Error::at(span.start, checks::mismatched(open, name)));
         }
         Ok(Some(Event::EndTag { name }))
     }
@@ -378,7 +375,7 @@ impl<'a> Events<'a> {
     fn pi(&mut self, span: Spanned) -> Result<Option<Event<'a>>, Error> {
         match checks::pi_parts(self.slice(span, 2, 2)) {
             Some((target, data)) => Ok(Some(Event::PI { target, data })),
-            None => Err(Error::syntax(span.start, checks::NO_PI_TARGET)),
+            None => Err(Error::at(span.start, checks::no_pi_target())),
         }
     }
 }
@@ -403,25 +400,25 @@ pub(crate) fn expand_entity(tok: &str, offset: usize) -> Result<char> {
             // Beyond eight digits the value cannot be a scalar; the
             // bound also keeps the fold inside u32.
             if digits.is_empty() || digits.len() > 8 {
-                return Err(Error::syntax(
-                    offset,
-                    format!("invalid character reference `{tok}`"),
-                ));
+                return Err(no_character(offset, tok));
             }
             u32::from_str_radix(digits, radix).map_err(|_| {
-                Error::syntax(offset, format!("invalid character reference `{tok}`"))
+                no_character(offset, tok)
             })?
         }
         _ => {
-            return Err(Error::syntax(
-                offset,
-                format!("undefined entity `{tok}`"),
-            ))
+            return Err(Error::unknown(offset, "entity", tok))
         }
     };
     char::from_u32(code).ok_or_else(|| {
-        Error::syntax(offset, format!("invalid character reference `{tok}`"))
+        no_character(offset, tok)
     })
+}
+
+/// A character reference that names no character.
+#[cold]
+fn no_character(offset: usize, tok: &str) -> Error {
+    Error::syntax(offset, "a reference to a character", Found::Text(tok.to_string()))
 }
 
 /// Decodes an attribute value: strip the quotes, expand entities, and

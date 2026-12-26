@@ -13,7 +13,7 @@ pub fn read<'i, T: Read<'i, Msgpack>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
     let value = cur.value::<T>()?;
     if !cur.is_done()? {
-        return Err(cur.error_here("trailing bytes after the value"));
+        return Err(cur.error_here("the end of the input", "more bytes"));
     }
     Ok(value)
 }
@@ -106,7 +106,7 @@ macro_rules! integers {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.next_value("an integer")?;
                 let Some(n) = integer(cur, &prod, token) else {
-                    return Err(cur.unexpected(token, "an integer"));
+                    return Err(cur.mismatch(token, "an integer"));
                 };
                 let fits = match n {
                     Int::Unsigned(n) => <$t>::try_from(n).ok(),
@@ -114,7 +114,7 @@ macro_rules! integers {
                 };
                 match fits {
                     Some(n) => Ok(n),
-                    None => Err(Error::at(token.start(), format!("{n} does not fit {}", stringify!($t)))),
+                    None => Err(Error::range(token.start(), n, stringify!($t))),
                 }
             }
         }
@@ -139,7 +139,7 @@ impl<'i> Read<'i, Msgpack> for f64 {
 fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Error> {
     match integer(cur, &prod, token) {
         Some(n) => Ok(n.as_f64()),
-        None => Err(cur.unexpected(token, "a number")),
+        None => Err(cur.mismatch(token, "a number")),
     }
 }
 
@@ -156,7 +156,7 @@ impl<'i> Read<'i, Msgpack> for bool {
         match cur.next_value("a boolean")? {
             (Prod::r#true, _) => Ok(true),
             (Prod::r#false, _) => Ok(false),
-            (_, token) => Err(cur.unexpected(token, "a boolean")),
+            (_, token) => Err(cur.mismatch(token, "a boolean")),
         }
     }
 }
@@ -167,7 +167,7 @@ impl<'i> Read<'i, Msgpack> for () {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("nil")? {
             (Prod::nil, _) => Ok(()),
-            (_, token) => Err(cur.unexpected(token, "nil")),
+            (_, token) => Err(cur.mismatch(token, "nil")),
         }
     }
 }
@@ -179,8 +179,8 @@ impl<'i> Read<'i, Msgpack> for &'i str {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("a string")? {
             (Prod::str, token) => std::str::from_utf8(cur.lexer().body(token))
-                .map_err(|e| Error::at(token.start() + token.header() + e.valid_up_to(), "the string is not UTF-8")),
-            (_, token) => Err(cur.unexpected(token, "a string")),
+                .map_err(|e| Error::syntax(token.start() + token.header() + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")),
+            (_, token) => Err(cur.mismatch(token, "a string")),
         }
     }
 }
@@ -206,7 +206,7 @@ impl<'i> Read<'i, Msgpack> for &'i [u8] {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.next_value("bytes")? {
             (Prod::bin, token) => Ok(cur.lexer().body(token)),
-            (_, token) => Err(cur.unexpected(token, "bytes")),
+            (_, token) => Err(cur.mismatch(token, "bytes")),
         }
     }
 }
@@ -229,7 +229,10 @@ impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Vec<T> {
         let len = cur.begin_array()?;
         let mut out = Vec::with_capacity(cur.lexer().room_for(len));
         for _ in 0..len {
-            out.push(T::read(cur)?);
+            match T::read(cur) {
+                Ok(item) => out.push(item),
+                Err(e) => return Err(e.in_index(out.len())),
+            }
         }
         Ok(out)
     }

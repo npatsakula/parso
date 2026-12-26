@@ -40,7 +40,7 @@ impl<'i> Reader<'i> {
     pub fn begin_array(&mut self) -> Result<usize, Error> {
         match self.peek_value() {
             Some(Prod::array) => Ok(self.lexer_mut().open()),
-            _ => Err(self.refused("an array")),
+            _ => Err(self.mistyped("an array")),
         }
     }
 
@@ -49,7 +49,7 @@ impl<'i> Reader<'i> {
         let at = self.pos();
         match self.begin_array()? {
             found if found == len => Ok(()),
-            found => Err(Error::at(at, format!("expected an array of {len}, found one of {found}"))),
+            found => Err(Error::mismatch(at, format!("an array of {len}"), format!("one of {found}"))),
         }
     }
 
@@ -59,7 +59,7 @@ impl<'i> Reader<'i> {
     pub fn begin_map(&mut self) -> Result<usize, Error> {
         match self.peek_value() {
             Some(Prod::map) => Ok(self.lexer_mut().open() / 2),
-            _ => Err(self.refused("a map")),
+            _ => Err(self.mistyped("a map")),
         }
     }
 
@@ -89,7 +89,7 @@ impl<'i> Reader<'i> {
     fn other_key(&mut self) -> Result<Key<'i>, Error> {
         match self.peek_value() {
             Some(_) => self.skip_value().map(|()| Key::Other),
-            None => Err(self.refused("a key")),
+            None => Err(self.mistyped("a key")),
         }
     }
 
@@ -101,7 +101,7 @@ impl<'i> Reader<'i> {
         match self.peek_value() {
             Some(Prod::map) => Ok((Record::Map, self.lexer_mut().open() / 2)),
             Some(Prod::array) => Ok((Record::Array, self.lexer_mut().open())),
-            _ => Err(self.refused("a map or an array")),
+            _ => Err(self.mistyped("a map or an array")),
         }
     }
 
@@ -114,7 +114,7 @@ impl<'i> Reader<'i> {
         match self.peek_value() {
             Some(Prod::map) => match self.begin_map()? {
                 1 => Ok((self.value()?, true)),
-                pairs => Err(Error::at(at, format!("expected a map of one pair, a variant, found one of {pairs}"))),
+                pairs => Err(Error::mismatch(at, format!("a map of one pair, a variant"), format!("one of {pairs}"))),
             },
             _ => Ok((self.value()?, false)),
         }

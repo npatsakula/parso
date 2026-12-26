@@ -184,8 +184,10 @@ fn the_tree_keeps_what_was_written() {
 fn an_error_says_where_and_what_could_stand_there() {
     let said = |text: &str| parse(text).unwrap_err().to_string();
     assert!(said("{ a = 1 }").starts_with("syntax error at byte 8: expected ") && said("{ a = 1 }").ends_with("found `}`"));
-    assert!(said("let a = 1; a").starts_with("syntax error at byte 12: expected "), "{}", said("let a = 1; a"));
-    assert_eq!(said("\"abc"), "syntax error at byte 4: the input ends with 1 still open");
+    assert_eq!(said("let a = 1; a"), "expected '.' or '=', found end of input at byte 12");
+    let cut = parse("let a = 1; a").unwrap_err();
+    assert!(matches!(cut.kind(), parso_nix::ErrorKind::Eof { .. }), "{cut:?}");
+    assert_eq!(said("\"abc"), "the input ends inside 1 mode at byte 4");
 }
 
 /// Nesting is counted where the tree is built, whichever way it nests,
@@ -197,7 +199,7 @@ fn nesting_has_a_limit_and_no_stack_to_overflow() {
     assert!(parse(&deep("[", "]", 500)).is_ok());
     for text in [deep("(", ")", 200_000), deep("[", "]", 200_000), deep("x: ", "", 200_000), deep("!", "", 200_000), deep("", " + 1", 200_000)] {
         let said = parse(&text).unwrap_err().to_string();
-        assert!(said.ends_with("nested too deep"), "{said}");
+        assert!(said.starts_with("nesting past the limit of 2048"), "{said}");
     }
     // A list is as long as it likes.
     assert!(parse(&format!("[{}]", " 1".repeat(200_000))).is_ok());
@@ -214,6 +216,6 @@ mod a_glob_of_the_root {
         let text: String = String::from("a.b");
         let tree: Expr = parse(&text).unwrap();
         assert!(matches!(tree, Expr::Select(..)), "{tree:?}");
-        let _: Option<SyntaxError> = parse("{").err();
+        let _: Option<parso_nix::Error> = parse("{").err();
     }
 }

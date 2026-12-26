@@ -210,7 +210,11 @@ fn expand_struct(
             quote! {
                 __Pending::Unknown(name) => {
                     let _ = closed;
-                    return Err(cur.error_at_child(::std::format!("unknown element <{}>", name)));
+                    return Err(cur.error_at_child(::parso_xml::ErrorKind::Unknown {
+                        what: "element",
+                        name: ::std::string::ToString::to_string(&name),
+                        nearest: ::core::option::Option::None,
+                    }));
                 }
             },
         )
@@ -266,7 +270,11 @@ fn expand_struct(
             _ => quote! {
                 __Pending::#v(st, tag) => {
                     if #s.is_some() {
-                        return Err(cur.error_at_child(concat!("a second <", #tag, ">")));
+                        return Err(cur.error_at_child(::parso_xml::ErrorKind::Duplicate {
+                            what: "element",
+                            name: ::std::string::String::from(#tag),
+                            first: ::core::option::Option::None,
+                        }));
                     }
                     #s = ::core::option::Option::Some(
                         cur.child_body::<#ty>(st, closed, tag, ::core::option::Option::None)?,
@@ -282,7 +290,9 @@ fn expand_struct(
                 #f: match #s {
                     ::core::option::Option::Some(v) => v,
                     ::core::option::Option::None => {
-                        return Err(cur.error_in_element(concat!("missing <", #tag, ">")));
+                        return Err(cur.error_in_element(::parso_xml::ErrorKind::Missing {
+                            field: ::std::borrow::Cow::Borrowed(concat!("<", #tag, ">")),
+                        }));
                     }
                 },
             },
@@ -296,7 +306,7 @@ fn expand_struct(
             quote! {
                 #f: match <#ty as ::parso_xml::HeadValue>::from_text(__text) {
                     Ok(v) => v,
-                    Err(e) => return Err(cur.error_in_element(e)),
+                    Err(e) => return Err(cur.in_element(e)),
                 },
             },
         ),
@@ -418,7 +428,10 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> 
             None => quote! {
                 #state_name::#s => {
                     if !closed && cur.child(::core::option::Option::None, |_| Ok::<(), _>(()))?.is_some() {
-                        return Err(cur.error_at_child(concat!("<", #tag, "> is read empty and has a child")));
+                        return Err(cur.error_at_child(::parso_xml::ErrorKind::Type {
+                            expected: ::std::borrow::Cow::Borrowed(concat!("an empty <", #tag, ">")),
+                            found: ::std::borrow::Cow::Borrowed("one with a child"),
+                        }));
                     }
                     Ok(#name::#ident)
                 }
@@ -512,9 +525,9 @@ mod tests {
             assert!(s.contains(part), "{part}\n{s}");
         }
         // Only a child that must be there can be missing.
-        assert_eq!(s.matches("error_in_element (concat ! (\"missing <\"").count(), 0, "{s}");
+        assert_eq!(s.matches("error_in_element (:: parso_xml :: ErrorKind :: Missing").count(), 0, "{s}");
         let s = expand("struct A { c: B }").unwrap();
-        assert_eq!(s.matches("error_in_element (concat ! (\"missing <\"").count(), 1, "{s}");
+        assert_eq!(s.matches("error_in_element (:: parso_xml :: ErrorKind :: Missing").count(), 1, "{s}");
         // Strict: the tag's attributes are held to the fields', an unasked child is
         // an error with its name, and nothing is passed over; not strict, neither.
         let d = expand("#[deny_unknown] struct A { #[attr] a: Option<u8>, #[attr] #[tag = \"x:b\"] b: u8, c: B }").unwrap();
@@ -522,12 +535,12 @@ mod tests {
             "head . only (& [\"a\" , \"x:b\"]) ?",
             "Unknown (:: std :: string :: String)",
             "__Pending :: Unknown (:: std :: string :: String :: from (head . name))",
-            "\"unknown element <{}>\"",
+            ":: parso_xml :: ErrorKind :: Unknown {",
         ] {
             assert!(d.contains(part), "{part}\n{d}");
         }
         assert!(!d.contains("skip_child"), "{d}");
-        assert!(!s.contains("head . only") && !s.contains("unknown element"), "{s}");
+        assert!(!s.contains("head . only") && !s.contains("ErrorKind :: Unknown"), "{s}");
         let e = expand("enum E { LinearGradient(B), #[tag = \"true\"] True, Dict(B) }").unwrap();
         assert!(e.contains("Some (& [\"linearGradient\" , \"true\" , \"dict\"])"), "{e}");
     }

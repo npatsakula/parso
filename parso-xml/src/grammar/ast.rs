@@ -97,7 +97,7 @@ impl XmlGrammar {
         // A byte order mark is passed over, as the event walks pass it.
         let bom = crate::events::bom_len(input.as_bytes()).unwrap_or(0);
         let scanned = xmllex::structural_open(&input[bom..])
-            .map_err(|e| Error::from_moded(e).shifted(bom))?
+            .map_err(|e| crate::error::moded(e).shifted(bom))?
             .0;
         let spans: Vec<Spanned> = scanned
             .spans
@@ -221,34 +221,8 @@ fn lr_error(
         .get(pe.pos)
         .map(|s| s.start)
         .unwrap_or(input.len());
-    let found = spans
-        .get(pe.pos)
-        .map(|s| {
-            let text = &input[s.start..s.start + s.len];
-            format!("found `{}`", text.escape_debug())
-        })
-        .unwrap_or_else(|| "found end of input".to_string());
-    let mut parts: Vec<String> = pe
-        .expected
-        .iter()
-        .map(xml_grammar::describe_expected)
-        .collect();
-    if parts.len() > 6 {
-        parts.truncate(6);
-        parts.push("...".to_string());
-    }
-    let list = parts
-        .iter()
-        .enumerate()
-        .fold(String::new(), |acc, (i, p)| {
-            if i == 0 {
-                p.clone()
-            } else if i + 1 == parts.len() {
-                format!("{acc} or {p}")
-            } else {
-                format!("{acc}, {p}")
-            }
-        });
-    Error::syntax(offset, format!("expected {list}, {found}"))
+    let found = spans.get(pe.pos).map(|s| crate::Found::Text(input[s.start..s.start + s.len].escape_debug().to_string()));
+    let expected: Vec<String> = pe.expected.iter().map(xml_grammar::describe_expected).collect();
+    Error::unexpected(offset, expected, found)
 }
 

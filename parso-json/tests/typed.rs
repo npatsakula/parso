@@ -44,7 +44,7 @@ fn native_reads_match_serde_values() {
 fn traps_are_rejected_with_reasons() {
     // duplicate key
     let e = read::<Entry>(r#"{"id": 1, "id": 2, "name": "a"}"#).unwrap_err();
-    assert!(e.to_string().contains("duplicate field `id`"), "{e}");
+    assert!(e.to_string().contains("field `id` given twice"), "{e}");
     // missing required
     let e = read::<Entry>(r#"{"id": 1}"#).unwrap_err();
     assert!(e.to_string().contains("missing field `name`"), "{e}");
@@ -58,7 +58,7 @@ fn traps_are_rejected_with_reasons() {
         r#"{"id": 1, "name": "a", "score": null, "score": null}"#,
     ] {
         let e = read::<Entry>(doc).unwrap_err();
-        assert!(e.to_string().contains("duplicate field `score`"), "{e}");
+        assert!(e.to_string().contains("field `score` given twice"), "{e}");
     }
     // a required field still refuses null
     assert!(read::<Entry>(r#"{"id": null, "name": "a"}"#).is_err());
@@ -66,10 +66,10 @@ fn traps_are_rejected_with_reasons() {
     let e = read::<Entry>(r#"{"id": "x", "name": "a"}"#).unwrap_err();
     let msg = e.to_string();
     assert!(msg.contains("expected a number"), "{msg}");
-    assert!(msg.contains("(path: .id)"), "{msg}");
+    assert!(msg.contains("at `id`"), "{msg}");
     // trailing characters
     let e = read::<Entry>(r#"{"id": 1, "name": "a"} null"#).unwrap_err();
-    assert!(e.to_string().contains("trailing"), "{e}");
+    assert!(e.to_string().contains("expected the end of the input, found more after the value"), "{e}");
     // malformed json passes the lexer error through
     let e = read::<Entry>(r#"{"id": }"#).unwrap_err();
     assert!(e.offset().is_some(), "{e}");
@@ -107,7 +107,7 @@ fn traps_are_rejected_with_reasons() {
         s
     };
     let e = read::<Node>(&deep).unwrap_err();
-    assert!(e.to_string().contains("nesting limit"), "{e}");
+    assert!(e.to_string().contains("nesting past the limit"), "{e}");
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn array_paths_carry_indices() {
     .unwrap_err();
     let msg = e.to_string();
     assert!(msg.contains("expected a number"), "{msg}");
-    assert!(msg.contains("(path: .items[1].id)"), "{msg}");
+    assert!(msg.contains("at `items[1].id`"), "{msg}");
 }
 
 #[test]
@@ -425,10 +425,10 @@ fn enum_traps_are_rejected_with_reasons() {
         ("{}", "expected a variant name"),
         (r#"{"Circle"}"#, "expected ':' after variant name"),
         // non-unit name in the bare-string form
-        (r#""Circle""#, "expected a unit variant"),
-        (r#""Rect""#, "expected a unit variant"),
+        (r#""Circle""#, "expected a variant that holds a value, found its name alone"),
+        (r#""Rect""#, "expected a variant that holds a value, found its name alone"),
         // unit name in the object form
-        (r#"{"Unit":null}"#, "expected a newtype variant"),
+        (r#"{"Unit":null}"#, "expected a variant's name alone, found a map of it to a value"),
         // multi-entry objects die at the comma
         (
             r#"{"Circle":1,"Rect":{"w":1,"h":2}}"#,
@@ -436,21 +436,18 @@ fn enum_traps_are_rejected_with_reasons() {
         ),
         // tuple payload kind and arity
         (r#"{"Pair":1}"#, "expected '['"),
-        (r#"{"Pair":[]}"#, "invalid length 0, expected 2 elements"),
-        (r#"{"Pair":[1]}"#, "invalid length 1, expected 2 elements"),
+        (r#"{"Pair":[]}"#, "expected an array of 2 for variant `Pair`, found one of 0"),
+        (r#"{"Pair":[1]}"#, "expected an array of 2 for variant `Pair`, found one of 1"),
         (r#"{"Pair":[1 2]}"#, "expected ',' or ']'"),
         (r#"{"Pair":[1,"x",3]}"#, "expected ']'"),
         // struct payload kind
         (r#"{"Rect":[]}"#, "expected '{'"),
         // unknown variants, both forms
         (r#""Nope""#, "unknown variant `Nope`"),
-        (
-            r#"{"Nope":1}"#,
-            "unknown variant `Nope`, expected one of",
-        ),
+        (r#"{"Nope":1}"#, "unknown variant `Nope`"),
         // struct-variant body traps ride the shared walk
         (r#"{"Rect":{"w":1}}"#, "missing field `h`"),
-        (r#"{"Rect":{"w":1,"w":2,"h":3}}"#, "duplicate field `w`"),
+        (r#"{"Rect":{"w":1,"w":2,"h":3}}"#, "field `w` given twice"),
         // payload type mismatches
         (r#"{"Circle":"x"}"#, "expected a number"),
         (r#"{"Pair":["x","y"]}"#, "expected a number"),
@@ -469,9 +466,8 @@ fn enum_traps_are_rejected_with_reasons() {
         let in_house_only = matches!(
             *want,
             "unknown variant `Nope`"
-                | "unknown variant `Nope`, expected one of"
-                | "invalid length 0, expected 2 elements"
-                | "invalid length 1, expected 2 elements"
+                | "expected an array of 2 for variant `Pair`, found one of 0"
+                | "expected an array of 2 for variant `Pair`, found one of 1"
                 | "expected ']'"
         );
         if !in_house_only {
@@ -496,7 +492,7 @@ fn enum_recursion_is_depth_guarded() {
     let doc = format!("{doc}{}", "}".repeat(200));
     let err = parso_json::read::<Deep>(&doc).unwrap_err().to_string();
     assert!(
-        err.contains("nesting limit"),
+        err.contains("nesting past the limit"),
         "depth guard must fire through variant recursion: {err}"
     );
 
@@ -523,7 +519,7 @@ fn enum_recursion_is_depth_guarded() {
     let err = parso_json::read::<Tree>(&deep)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("nesting limit"), "tree depth: {err}");
+    assert!(err.contains("nesting past the limit"), "tree depth: {err}");
 }
 
 #[test]
@@ -540,7 +536,7 @@ fn enum_variant_names_carry_in_paths() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("(path: .shape.Rect.w)"),
+        err.contains("at `shape.Rect.w`"),
         "variant name in path: {err}"
     );
 }
@@ -574,12 +570,12 @@ fn tuple_fields_round_trip_and_trap() {
     // arity traps, direct field and inside composition
     for (bad, want) in [
         (r#"{"pair":[7],"zero":[],"nested":[],"opt":null}"#,
-         "invalid length 1, expected 2 elements"),
+         "expected an array of 2, found one of 1"),
         (r#"{"pair":[7,"x",9],"zero":[],"nested":[],"opt":null}"#,
          "expected ']'"),
         (
             r#"{"pair":[7,"x"],"zero":[],"nested":[["a"]],"opt":null}"#,
-            "invalid length 1, expected 2 elements",
+            "expected an array of 2, found one of 1",
         ),
         (r#"{"pair":[7,"x"],"zero":{},"nested":[],"opt":null}"#,
          "expected '['"),
@@ -697,14 +693,14 @@ fn untagged_enums_read_write_and_rewind() {
         parso_json::read::<IntOrStr>("true").unwrap_err().to_string();
     assert!(
         err.contains(
-            "no variant of untagged enum `IntOrStr` matched (tried 2)"
+            "expected a value of a variant of `IntOrStr`, found one of none"
         ),
         "{err}"
     );
     let err = parso_json::read::<Many>(r#"[{"k":1}]"#)
         .unwrap_err()
         .to_string();
-    assert!(err.contains("no variant of untagged enum `Many` matched"), "{err}");
+    assert!(err.contains("expected a value of a variant of `Many`, found one of none"), "{err}");
 
     // write: the payload alone, no tag
     assert_eq!(parso_json::write(&IntOrStr::Int(5)).unwrap(), "5");
@@ -1041,7 +1037,7 @@ assert_eq!(
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("duplicate field `type`"), "{err}");
+    assert!(err.contains("field `type` given twice"), "{err}");
     let err = parso_json::read::<Figure>(r#"{"w":3}"#)
         .unwrap_err()
         .to_string();
@@ -1050,7 +1046,6 @@ assert_eq!(
         .unwrap_err()
         .to_string();
     assert!(err.contains("unknown variant `Tri`"), "{err}");
-    assert!(err.contains("`Rect`, `Circle`, `Point`"), "{err}");
     let err = parso_json::read::<Figure>(r#"{"type":3}"#)
         .unwrap_err()
         .to_string();
@@ -1122,9 +1117,9 @@ fn a_repeated_map_key_is_an_error() {
     use std::collections::{BTreeMap, HashMap};
     for doc in [r#"{"a":1,"a":2}"#, r#"{"a":1,"\u0061":2}"#] {
         let e = read::<BTreeMap<String, u32>>(doc).unwrap_err().to_string();
-        assert!(e.contains("duplicate key `a`"), "{e}");
+        assert!(e.contains("key `a` given twice"), "{e}");
         let e = read::<HashMap<String, u32>>(doc).unwrap_err().to_string();
-        assert!(e.contains("duplicate key `a`"), "{e}");
+        assert!(e.contains("key `a` given twice"), "{e}");
         assert!(serde_json::from_str::<BTreeMap<String, u32>>(doc).is_ok());
     }
 }
@@ -1263,7 +1258,7 @@ fn the_driver_tier_reads_only_json() {
         }
         match cur.next_token()? {
             None => Ok(out),
-            Some(_) => Err(cur.error_here("trailing")),
+            Some(_) => Err(cur.error_here("the end of the input", "trailing bytes")),
         }
     }
     assert_eq!(keys(r#"{}"#).unwrap(), Vec::<String>::new());

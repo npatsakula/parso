@@ -30,7 +30,7 @@
 //! assert_eq!(lines.next().unwrap().unwrap().bytes, None);
 //! // A line that doesn't read is its own error, and the next line is read.
 //! let error = lines.next().unwrap().unwrap_err();
-//! assert_eq!(error.to_string(), "syntax error at byte 239: expected a number, found `OK 12` in `status`");
+//! assert_eq!(error.to_string(), "at `status`: syntax error at byte 239: expected a number, found `OK 12`");
 //! assert!(lines.next().is_none());
 //!
 //! let mut out = Vec::new();
@@ -285,7 +285,7 @@
 //!                 slowest = step.name.to_string();
 //!             }
 //!         }
-//!         Err(e) => assert_eq!(e.to_string(), "line 2: syntax error at byte 21: expected a number, found `fast` in `took`"),
+//!         Err(e) => assert_eq!(e.to_string(), "line 2: at `took`: syntax error at byte 21: expected a number, found `fast`"),
 //!     }
 //! }
 //! assert_eq!((total, slowest.as_str()), (15.5, "fetch"));

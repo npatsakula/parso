@@ -68,7 +68,7 @@ pub(super) fn reader(
     words: &dyn Fn(u32) -> String,
 ) -> TokenStream2 {
     let read = quote! { #runtime::read };
-    let syntax_error = quote! { #runtime::syntax::SyntaxError };
+    let syntax_error = quote! { #runtime::error::Error };
     let kinds = (0..plan.eof_col()).map(|col| {
         let (kind, said) = (kind_const(col), words(col));
         quote! { #kind => #said, }
@@ -146,10 +146,10 @@ pub(super) fn reader(
         "A cursor over one input of `{grammar}`, for a reader written by hand: the tokens \
          one at a time, and for the rules the grammar has `choose` and `skip` for, what \
          the next token begins and a way past what nobody reads. `E` is the error a read \
-         returns, anything a [`SyntaxError`]({}) turns into.\n\n\
+         returns, anything an [`Error`]({}) turns into.\n\n\
          It derefs to the cursor every grammar has, `parso::read::Reader`, with `pos`, \
          `next`, `peek`, `text`, `is_done` and `error_here`, and `lexer` for what the lexer has of its own.{}",
-        "::parso::syntax::SyntaxError",
+        "::parso::Error",
         peek_alone(chosen)
     );
     quote! {
@@ -199,12 +199,27 @@ pub(super) fn reader(
                 self.0.unexpected(token, what, kind_words(<read_lexed::Ahead<'i> as #read::Lookahead<'i>>::kind_of(token)))
             }
 
+            /// The error for a token taken that is a value of another
+            /// kind than a typed read wants: `expected <what>, found
+            /// <the token>`, a [`parso::ErrorKind::Type`](::parso::ErrorKind::Type).
+            #[cold]
+            pub fn mismatch(&self, token: Token, what: &str) -> E {
+                self.0.mismatch(token, what, kind_words(<read_lexed::Ahead<'i> as #read::Lookahead<'i>>::kind_of(token)))
+            }
+
             /// [`Reader::unexpected`] for the next token, not taken: the
             /// lexer's error where it failed there, and the end of the
             /// input said as such.
             #[cold]
             pub fn refused(&self, what: &str) -> E {
                 self.0.refused(what, kind_words(self.0.lexer().kind()))
+            }
+
+            /// [`Reader::refused`] of a typed read: the next token, not
+            /// taken, is a value of another kind than `what`.
+            #[cold]
+            pub fn mistyped(&self, what: &str) -> E {
+                self.0.mistyped(what, kind_words(self.0.lexer().kind()))
             }
 
             /// Takes the next token if it is of `kind`, one of the

@@ -1,67 +1,161 @@
-//! The one error type of every reader: what went wrong, of what kind,
-//! where in the input, and in which field.
+//! The one error type of every reader: what went wrong, as data, where
+//! in the input, and in which field.
 //!
 //! An [`Error`] is a pointer wide, so that `Result<(), Error>` is one
 //! word and `Result<u64, Error>` two, and a read that succeeds carries
-//! nothing of it. Everything an error says is built where it is made,
-//! on the error's own path: a derive names the field a value was read
-//! into only when that read failed, by [`Error::in_field`] in a
-//! `map_err`.
+//! nothing of it. What it says is its [`ErrorKind`], and each kind holds
+//! its evidence: a syntax error what could have stood there, as the
+//! grammar's names or as the lexer's set of bytes, and what stood there
+//! instead; a range error the value and what it did not fit; an unknown
+//! name the name. The message is computed from that, and only
+//! [`ErrorKind::Custom`] holds text of its own. The errors of *building*
+//! a parser, a lexer's or a grammar's, are their own types and not this
+//! one, which is about the input.
+//!
+//! Everything an error says is built where it is made, on the error's
+//! own path: a derive names the field a value was read into only when
+//! that read failed, by [`Error::in_field`] in a `map_err`.
 //!
 //! ```
 //! use parso_core::error::{Error, ErrorKind};
 //!
-//! let e = Error::at(ErrorKind::Range, 19, "70000 does not fit u16").in_field("port").in_index(2).in_field("servers");
-//! assert_eq!(e.kind(), ErrorKind::Range);
+//! let e = Error::range(19, 70000, "u16").in_field("port").in_index(2).in_field("servers");
+//! assert!(matches!(e.kind(), ErrorKind::Range { value, target } if value == "70000" && target == "u16"));
 //! assert_eq!(e.to_string(), "at `servers[2].port`: 70000 does not fit u16 (byte 19)");
 //! let src = b"[[servers]]\nport = 70000\n";
 //! assert_eq!(e.line_col(src).map(|at| (at.line, at.column)), Some((2, 8)));
 //! ```
 
+use crate::lex::ByteSet;
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
 
-/// What kind of thing went wrong.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What went wrong, with what shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// The input is not in the format: a token the grammar refuses, bytes
-    /// no token is, a value malformed in its encoding.
-    Syntax,
-    /// The input ends inside a value: more of it might have read.
-    Truncated,
-    /// A value of another kind than the one asked for: a number where a
-    /// string was to be.
-    Type,
-    /// A value of the right kind that does not fit: 300 into a `u8`.
-    Range,
+    /// The input is not in the format: `expected` could have stood
+    /// where `found` does, `contexts` the rules in progress there,
+    /// innermost first, where a grammar's reader says.
+    Syntax { expected: Expected, found: Found, contexts: Vec<Context> },
+    /// The input ends where `expected` was still to come, inside `open`
+    /// where the reader knows what is open: more of it might have read.
+    Eof { expected: Expected, open: Option<Open> },
+    /// A value of another kind than the one asked for: `expected` a
+    /// string, `found` a number.
+    Type { expected: Cow<'static, str>, found: Cow<'static, str> },
+    /// A value of the right kind that does not fit: `value` 300 into the
+    /// `target` u8.
+    Range { value: String, target: Cow<'static, str> },
     /// A field a struct must have is absent.
-    Missing,
-    /// A field or variant of a name the type has none of, where unknown
-    /// names are refused.
-    Unknown,
-    /// A field, key or attribute given twice.
-    Duplicate,
-    /// A limit of the reader's: nesting too deep, a value too long.
-    Limit,
+    Missing { field: Cow<'static, str> },
+    /// A `what` (field, variant, element, ...) of a `name` the type has
+    /// none of, `nearest` the one it may have meant.
+    Unknown { what: &'static str, name: String, nearest: Option<&'static str> },
+    /// A `what` of `name` given twice, `first` where the first one is
+    /// when the reader knows.
+    Duplicate { what: &'static str, name: String, first: Option<Range<usize>> },
+    /// A limit of the reader's: `what` past `limit`.
+    Limit { what: &'static str, limit: usize },
     /// What a hand-written read or write says, or a writer's refusal.
-    Custom,
+    Custom { message: String },
 }
 
-impl fmt::Display for ErrorKind {
+/// What is still open where the input ends: `element `a``, and where it
+/// opened when the reader knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Open {
+    pub what: Cow<'static, str>,
+    pub at: Option<Range<usize>>,
+}
+
+/// A rule in progress where a syntax error is: its name in the
+/// grammar, and the byte it started at when the reader knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Context {
+    pub rule: Cow<'static, str>,
+    pub at: Option<usize>,
+}
+
+/// What could have stood where an error is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Expected {
+    /// What the grammar names: tokens and rules, `',' or ']'`; all of
+    /// them, where a message shows six.
+    Names(Vec<Cow<'static, str>>),
+    /// The bytes the lexer could have gone on with; a full set is any
+    /// byte.
+    Bytes(ByteSet),
+    /// A token, where a lexer that reads characters does not say which.
+    Token,
+    /// `count` more `unit`s of `of`: 2 more bytes of a token's length.
+    More { count: usize, unit: &'static str, of: &'static str },
+    /// What the format's encoding asks for, as its reader says it: `a
+    /// BOOLEAN of one byte, 0x00 or 0xFF`.
+    Rule(Cow<'static, str>),
+}
+
+/// What stood where an error is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Found {
+    /// The end of the input.
+    End,
+    /// The byte the lexer stopped at.
+    Byte(u8),
+    /// The input's text, shown as it is (bytes in hex): `` `}` ``.
+    Text(String),
+    /// What stands there, named: `a string`, `the end of a container`.
+    Named(Cow<'static, str>),
+}
+
+impl From<&'static str> for Expected {
+    fn from(name: &'static str) -> Expected {
+        Expected::Rule(Cow::Borrowed(name))
+    }
+}
+
+impl From<String> for Expected {
+    fn from(name: String) -> Expected {
+        Expected::Rule(Cow::Owned(name))
+    }
+}
+
+impl From<&'static str> for Found {
+    fn from(name: &'static str) -> Found {
+        Found::Named(Cow::Borrowed(name))
+    }
+}
+
+impl From<String> for Found {
+    fn from(name: String) -> Found {
+        Found::Named(Cow::Owned(name))
+    }
+}
+
+impl fmt::Display for Expected {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ErrorKind::Syntax => "syntax error",
-            ErrorKind::Truncated => "unexpected end of input",
-            ErrorKind::Type => "wrong type",
-            ErrorKind::Range => "out of range",
-            ErrorKind::Missing => "missing field",
-            ErrorKind::Unknown => "unknown name",
-            ErrorKind::Duplicate => "given twice",
-            ErrorKind::Limit => "over a limit",
-            ErrorKind::Custom => "error",
-        })
+        match self {
+            Expected::Names(names) => f.write_str(&list(names)),
+            Expected::Bytes(set) if set.is_full() => f.write_str("any byte"),
+            Expected::Bytes(set) => f.write_str(&list(&crate::lex::byte_ranges(set))),
+            Expected::Token => f.write_str("a token"),
+            Expected::More { count, unit, of } => write!(f, "{} more of {of}", crate::counted::count(*count as u64, unit)),
+            Expected::Rule(rule) => f.write_str(rule),
+        }
+    }
+}
+
+impl fmt::Display for Found {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Found::End => f.write_str("end of input"),
+            Found::Byte(b) => write!(f, "`{}`", crate::lex::escape_byte(*b)),
+            Found::Text(text) => write!(f, "`{text}`"),
+            Found::Named(name) => f.write_str(name),
+        }
     }
 }
 
@@ -81,10 +175,6 @@ pub struct Error(Box<Inner>);
 struct Inner {
     kind: ErrorKind,
     span: Option<Range<usize>>,
-    /// The message; empty where `expected` and `found` say it.
-    what: String,
-    expected: Vec<Cow<'static, str>>,
-    found: Option<String>,
     /// Outermost first.
     path: Vec<Segment>,
 }
@@ -95,79 +185,120 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 impl Error {
     /// An error of `kind` at no byte of the input.
     #[cold]
-    pub fn new(kind: ErrorKind, what: impl Into<String>) -> Error {
-        Error(Box::new(Inner {
-            kind,
-            span: None,
-            what: what.into(),
-            expected: Vec::new(),
-            found: None,
-            path: Vec::new(),
-        }))
+    pub fn new(kind: ErrorKind) -> Error {
+        Error(Box::new(Inner { kind, span: None, path: Vec::new() }))
     }
 
     /// An error of `kind` at the byte `offset`.
     #[cold]
-    pub fn at(kind: ErrorKind, offset: usize, what: impl Into<String>) -> Error {
-        Error::new(kind, what).with_span(offset..offset)
+    pub fn at(offset: usize, kind: ErrorKind) -> Error {
+        Error::new(kind).with_span(offset..offset)
     }
 
     /// An error at no byte of the input, as a hand-written `Read`
     /// refuses a value it was given whole, or a writer what it was given.
     #[cold]
-    pub fn custom(what: impl Into<String>) -> Error {
-        Error::new(ErrorKind::Custom, what)
+    pub fn custom(what: impl fmt::Display) -> Error {
+        Error::new(ErrorKind::Custom { message: what.to_string() })
     }
 
-    /// Input that is not in the format, at the byte `offset`.
+    /// Input not in the format at `offset`: `expected`, as the reader
+    /// says what the format asks for, where `found` stands. A `found` of
+    /// [`Found::End`] makes it [`ErrorKind::Eof`].
     #[cold]
-    pub fn syntax(offset: usize, what: impl Into<String>) -> Error {
-        Error::at(ErrorKind::Syntax, offset, what)
+    pub fn syntax(offset: usize, expected: impl Into<Expected>, found: impl Into<Found>) -> Error {
+        let (expected, found) = (expected.into(), found.into());
+        Error::at(offset, match found {
+            Found::End => ErrorKind::Eof { expected, open: None },
+            found => ErrorKind::Syntax { expected, found, contexts: Vec::new() },
+        })
     }
 
-    /// A token the grammar refuses at `offset`, `found` being its text
-    /// as shown, and `None` at the end of input, which is
-    /// [`ErrorKind::Truncated`]: `expected a, b or c, found x`.
+    /// A token the grammar refuses at `offset`, `found` being its text,
+    /// and `None` at the end of input, which is [`ErrorKind::Eof`]:
+    /// `expected a, b or c, found `x``.
     #[cold]
     pub fn unexpected<S: Into<Cow<'static, str>>>(
         offset: usize,
         expected: impl IntoIterator<Item = S>,
-        found: Option<String>,
+        found: Option<Found>,
     ) -> Error {
-        let kind = if found.is_some() { ErrorKind::Syntax } else { ErrorKind::Truncated };
-        let mut e = Error::at(kind, offset, String::new());
-        e.0.expected = expected.into_iter().map(Into::into).collect();
-        e.0.found = found;
-        e
+        let expected = Expected::Names(expected.into_iter().map(Into::into).collect());
+        Error::syntax(offset, expected, found.unwrap_or(Found::End))
+    }
+
+    /// The input ends at `offset` where `expected` was to come.
+    #[cold]
+    pub fn eof(offset: usize, expected: impl Into<Expected>) -> Error {
+        Error::at(offset, ErrorKind::Eof { expected: expected.into(), open: None })
+    }
+
+    /// The input ends at `offset` inside `what`, which opened at `at`
+    /// when the reader knows: `the input ends inside element `a``.
+    #[cold]
+    pub fn unclosed(offset: usize, what: impl Into<Cow<'static, str>>, at: Option<Range<usize>>) -> Error {
+        let open = Some(Open { what: what.into(), at });
+        Error::at(offset, ErrorKind::Eof { expected: Expected::Names(Vec::new()), open })
+    }
+
+    /// The same syntax error with the rules in progress where it is,
+    /// innermost first.
+    #[cold]
+    pub fn with_contexts(mut self, rules: Vec<Context>) -> Error {
+        if let ErrorKind::Syntax { contexts, .. } = &mut self.0.kind {
+            *contexts = rules;
+        }
+        self
     }
 
     /// A value of another kind than `expected`, at `offset`:
     /// `expected a string, found a number`.
     #[cold]
-    pub fn mismatch(offset: usize, expected: impl Into<Cow<'static, str>>, found: impl Into<String>) -> Error {
-        let mut e = Error::at(ErrorKind::Type, offset, String::new());
-        e.0.expected = vec![expected.into()];
-        e.0.found = Some(found.into());
-        e
+    pub fn mismatch(offset: usize, expected: impl Into<Cow<'static, str>>, found: impl Into<Cow<'static, str>>) -> Error {
+        Error::at(offset, ErrorKind::Type { expected: expected.into(), found: found.into() })
     }
 
-    /// A struct read without its field `name`: `missing field `name``.
+    /// `value` at `offset`, which does not fit `target`: `300 does not fit u8`.
     #[cold]
-    pub fn missing(offset: usize, name: &str) -> Error {
-        Error::at(ErrorKind::Missing, offset, format!("missing field `{name}`"))
+    pub fn range(offset: usize, value: impl fmt::Display, target: impl Into<Cow<'static, str>>) -> Error {
+        Error::at(offset, ErrorKind::Range { value: value.to_string(), target: target.into() })
+    }
+
+    /// A struct read without its `field`: `missing field `name``.
+    #[cold]
+    pub fn missing(offset: usize, field: impl Into<Cow<'static, str>>) -> Error {
+        Error::at(offset, ErrorKind::Missing { field: field.into() })
+    }
+
+    /// A `what` of a `name` the type has none of: `unknown field `x``.
+    #[cold]
+    pub fn unknown(offset: usize, what: &'static str, name: impl fmt::Display) -> Error {
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: None })
+    }
+
+    /// As [`unknown`](Self::unknown), with the name of `among` nearest
+    /// to `name`, if one is near enough to be what was meant.
+    #[cold]
+    pub fn unknown_among(offset: usize, what: &'static str, name: &str, among: &[&'static str]) -> Error {
+        Error::at(offset, ErrorKind::Unknown { what, name: name.to_string(), nearest: nearest(name, among) })
+    }
+
+    /// A `what` of `name` given a second time at `offset`.
+    #[cold]
+    pub fn duplicate(offset: usize, what: &'static str, name: impl fmt::Display) -> Error {
+        Error::at(offset, ErrorKind::Duplicate { what, name: name.to_string(), first: None })
+    }
+
+    /// `what` past the reader's `limit` at `offset`: nesting past 128.
+    #[cold]
+    pub fn limit(offset: usize, what: &'static str, limit: usize) -> Error {
+        Error::at(offset, ErrorKind::Limit { what, limit })
     }
 
     /// The same error with `span` for where it is.
     #[cold]
     pub fn with_span(mut self, span: Range<usize>) -> Error {
         self.0.span = Some(span);
-        self
-    }
-
-    /// The same error of another kind.
-    #[cold]
-    pub fn with_kind(mut self, kind: ErrorKind) -> Error {
-        self.0.kind = kind;
         self
     }
 
@@ -195,12 +326,29 @@ impl Error {
         if let Some(span) = &mut self.0.span {
             *span = span.start + by..span.end + by;
         }
+        match &mut self.0.kind {
+            ErrorKind::Duplicate { first: Some(first), .. } | ErrorKind::Eof { open: Some(Open { at: Some(first), .. }), .. } => {
+                *first = first.start + by..first.end + by;
+            }
+            ErrorKind::Syntax { contexts, .. } => {
+                for at in contexts.iter_mut().filter_map(|c| c.at.as_mut()) {
+                    *at += by;
+                }
+            }
+            _ => {}
+        }
         self
     }
 
-    /// What kind of thing went wrong.
-    pub fn kind(&self) -> ErrorKind {
-        self.0.kind
+    /// What went wrong, with what shows it.
+    pub fn kind(&self) -> &ErrorKind {
+        &self.0.kind
+    }
+
+    /// What went wrong, to change: a reader that knows more than the one
+    /// that made the error says it here, as where a duplicate's first is.
+    pub fn kind_mut(&mut self) -> &mut ErrorKind {
+        &mut self.0.kind
     }
 
     /// The bytes of the input the error is at, a point where `start ==
@@ -214,16 +362,23 @@ impl Error {
         self.0.span.as_ref().map(|span| span.start)
     }
 
-    /// What could have stood where the error is, as the grammar or the
-    /// reader names it; all of it, where the message shows six.
-    pub fn expected(&self) -> &[Cow<'static, str>] {
-        &self.0.expected
+    /// What could have stood where a syntax error is, or was still to
+    /// come where the input ends.
+    pub fn expected(&self) -> Option<&Expected> {
+        match &self.0.kind {
+            ErrorKind::Syntax { expected, .. } | ErrorKind::Eof { expected, .. } => Some(expected),
+            _ => None,
+        }
     }
 
-    /// What stood there instead, as shown: `None` at the end of input
-    /// and where the error does not say.
-    pub fn found(&self) -> Option<&str> {
-        self.0.found.as_deref()
+    /// What stood there instead, for a syntax error, and [`Found::End`]
+    /// where the input ends.
+    pub fn found(&self) -> Option<&Found> {
+        match &self.0.kind {
+            ErrorKind::Syntax { found, .. } => Some(found),
+            ErrorKind::Eof { .. } => Some(&Found::End),
+            _ => None,
+        }
     }
 
     /// The fields and indexes to the value the error is in, outermost
@@ -252,17 +407,41 @@ impl Error {
         out
     }
 
-    /// What is wrong, without where: the message the error was made
-    /// with, or `expected …, found …`.
-    pub fn message(&self) -> Cow<'_, str> {
-        if !self.0.what.is_empty() || self.0.expected.is_empty() {
-            return Cow::Borrowed(&self.0.what);
+    /// What is wrong, without where, in words made of the kind's
+    /// evidence.
+    pub fn message(&self) -> String {
+        match &self.0.kind {
+            ErrorKind::Syntax { expected, found, contexts } => {
+                let mut out = match expected {
+                    Expected::Token => format!("no token starts with {found}"),
+                    expected => format!("expected {expected}, found {found}"),
+                };
+                for (i, context) in contexts.iter().enumerate() {
+                    out.push_str(if i == 0 { " while parsing `" } else { " in `" });
+                    out.push_str(&context.rule);
+                    out.push('`');
+                }
+                out
+            }
+            ErrorKind::Eof { expected: Expected::More { count, unit, of }, .. } => {
+                format!("the input ends {} short of {of}", crate::counted::count(*count as u64, unit))
+            }
+            ErrorKind::Eof { expected: Expected::Names(names), open: Some(open) } if names.is_empty() => {
+                format!("the input ends inside {}", open.what)
+            }
+            ErrorKind::Eof { expected, open: Some(open) } => {
+                format!("expected {expected}, found end of input inside {}", open.what)
+            }
+            ErrorKind::Eof { expected, open: None } => format!("expected {expected}, found end of input"),
+            ErrorKind::Type { expected, found } => format!("expected {expected}, found {found}"),
+            ErrorKind::Range { value, target } => format!("{value} does not fit {target}"),
+            ErrorKind::Missing { field } => format!("missing field `{field}`"),
+            ErrorKind::Unknown { what, name, nearest: Some(near) } => format!("unknown {what} `{name}`, perhaps `{near}`"),
+            ErrorKind::Unknown { what, name, nearest: None } => format!("unknown {what} `{name}`"),
+            ErrorKind::Duplicate { what, name, .. } => format!("{what} `{name}` given twice"),
+            ErrorKind::Limit { what, limit } => format!("{what} past the limit of {limit}"),
+            ErrorKind::Custom { message } => message.clone(),
         }
-        let mut out = String::from("expected ");
-        list(&mut out, &self.0.expected);
-        out.push_str(", found ");
-        out.push_str(self.0.found.as_deref().unwrap_or("end of input"));
-        Cow::Owned(out)
     }
 
     /// The line and columns of the error's first byte in `src`, the input
@@ -285,8 +464,44 @@ impl Error {
     }
 }
 
+/// The name of `among` nearest to `name` by edits, if it is near enough
+/// to be what was meant: a third of its letters at most, and one at least.
+pub fn nearest(name: &str, among: &[&'static str]) -> Option<&'static str> {
+    let most = (name.chars().count() / 3).max(1);
+    among
+        .iter()
+        .map(|&near| (edits(name, near), near))
+        .filter(|&(d, _)| d <= most)
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, near)| near)
+}
+
+/// Edits from `a` to `b` in characters: a letter put in, taken out,
+/// changed, or two side by side swapped.
+fn edits(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let changed = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + changed);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
 /// `a, b or c`, cut at six: `a, b, c, d, e, f, ...`.
-fn list(out: &mut String, items: &[Cow<'static, str>]) {
+fn list<S: AsRef<str>>(items: &[S]) -> String {
+    let mut out = String::new();
     let shown = &items[..items.len().min(6)];
     for (i, part) in shown.iter().enumerate() {
         let last = i + 1 == shown.len() && shown.len() == items.len();
@@ -295,11 +510,12 @@ fn list(out: &mut String, items: &[Cow<'static, str>]) {
             _ if last => " or ",
             _ => ", ",
         });
-        out.push_str(part);
+        out.push_str(part.as_ref());
     }
     if shown.len() < items.len() {
         out.push_str(", ...");
     }
+    out
 }
 
 impl fmt::Display for Error {
@@ -309,9 +525,8 @@ impl fmt::Display for Error {
             write!(f, "at `{}`: ", self.path_text())?;
         }
         let message = self.message();
-        match (self.0.kind, self.offset()) {
-            (ErrorKind::Syntax, Some(at)) => write!(f, "syntax error at byte {at}: {message}"),
-            (ErrorKind::Syntax, None) if message.is_empty() => f.write_str("syntax error"),
+        match (&self.0.kind, self.offset()) {
+            (ErrorKind::Syntax { .. }, Some(at)) => write!(f, "syntax error at byte {at}: {message}"),
             (_, Some(at)) if pathed => write!(f, "{message} (byte {at})"),
             (_, Some(at)) => write!(f, "{message} at byte {at}"),
             (_, None) => f.write_str(&message),
@@ -322,7 +537,7 @@ impl fmt::Display for Error {
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut d = f.debug_struct("Error");
-        d.field("kind", &self.0.kind).field("span", &self.0.span).field("message", &self.message());
+        d.field("kind", &self.0.kind).field("span", &self.0.span);
         if !self.0.path.is_empty() {
             d.field("path", &self.path_text());
         }
@@ -402,55 +617,55 @@ impl fmt::Display for Rendered<'_> {
 
 #[cfg(feature = "serde")]
 mod with_serde {
-    use super::{Error, ErrorKind};
+    use super::{nearest, Error, ErrorKind};
     use std::fmt::Display;
 
     impl serde::de::Error for Error {
         #[cold]
         fn custom<T: Display>(msg: T) -> Self {
-            Error::custom(msg.to_string())
+            Error::custom(msg)
         }
 
         #[cold]
         fn invalid_type(unexp: serde::de::Unexpected<'_>, exp: &dyn serde::de::Expected) -> Self {
-            Error::new(ErrorKind::Type, format!("expected {exp}, found {unexp}"))
+            Error::new(ErrorKind::Type { expected: exp.to_string().into(), found: unexp.to_string().into() })
         }
 
         #[cold]
         fn invalid_value(unexp: serde::de::Unexpected<'_>, exp: &dyn serde::de::Expected) -> Self {
-            Error::new(ErrorKind::Range, format!("{unexp} is not {exp}"))
+            Error::new(ErrorKind::Range { value: unexp.to_string(), target: exp.to_string().into() })
         }
 
         #[cold]
         fn invalid_length(len: usize, exp: &dyn serde::de::Expected) -> Self {
-            Error::new(ErrorKind::Type, format!("expected {exp}, found {len} items"))
+            Error::new(ErrorKind::Type { expected: exp.to_string().into(), found: format!("{len} items").into() })
         }
 
         #[cold]
         fn unknown_variant(variant: &str, expected: &'static [&'static str]) -> Self {
-            Error::new(ErrorKind::Unknown, format!("unknown variant `{variant}`, expected one of {expected:?}"))
+            Error::new(ErrorKind::Unknown { what: "variant", name: variant.to_string(), nearest: nearest(variant, expected) })
         }
 
         #[cold]
         fn unknown_field(field: &str, expected: &'static [&'static str]) -> Self {
-            Error::new(ErrorKind::Unknown, format!("unknown field `{field}`, expected one of {expected:?}"))
+            Error::new(ErrorKind::Unknown { what: "field", name: field.to_string(), nearest: nearest(field, expected) })
         }
 
         #[cold]
         fn missing_field(field: &'static str) -> Self {
-            Error::new(ErrorKind::Missing, format!("missing field `{field}`"))
+            Error::new(ErrorKind::Missing { field: field.into() })
         }
 
         #[cold]
         fn duplicate_field(field: &'static str) -> Self {
-            Error::new(ErrorKind::Duplicate, format!("duplicate field `{field}`"))
+            Error::new(ErrorKind::Duplicate { what: "field", name: field.to_string(), first: None })
         }
     }
 
     impl serde::ser::Error for Error {
         #[cold]
         fn custom<T: Display>(msg: T) -> Self {
-            Error::custom(msg.to_string())
+            Error::custom(msg)
         }
     }
 }
@@ -470,31 +685,47 @@ mod tests {
     #[test]
     fn an_expected_list_reads_as_a_sentence() {
         let s = |n: usize| -> Vec<String> { (0..n).map(|i| format!("t{i}")).collect() };
-        let say = |n: usize, found: Option<&str>| Error::unexpected(3, s(n), found.map(|f| format!("`{f}`"))).to_string();
+        let say = |n: usize, found: Option<&str>| Error::unexpected(3, s(n), found.map(|f| Found::Text(f.into()))).to_string();
         assert_eq!(say(1, Some("x")), "syntax error at byte 3: expected t0, found `x`");
         assert_eq!(say(2, None), "expected t0 or t1, found end of input at byte 3");
         assert_eq!(say(3, Some("x")), "syntax error at byte 3: expected t0, t1 or t2, found `x`");
         assert_eq!(say(6, Some("x")), "syntax error at byte 3: expected t0, t1, t2, t3, t4 or t5, found `x`");
         assert_eq!(say(7, Some("x")), "syntax error at byte 3: expected t0, t1, t2, t3, t4, t5, ..., found `x`");
         let seven = Error::unexpected(3, s(7), None);
-        assert_eq!((seven.kind(), seven.expected().len(), seven.found()), (ErrorKind::Truncated, 7, None));
-        assert_eq!(seven.expected()[6], "t6");
+        let ErrorKind::Eof { expected: Expected::Names(names), open: None } = seven.kind() else { panic!("{seven:?}") };
+        assert_eq!((names.len(), &*names[6]), (7, "t6"));
+        assert_eq!(seven.found(), Some(&Found::End));
     }
 
     #[test]
-    fn each_kind_says_itself_in_words() {
-        assert_eq!(Error::mismatch(12, "a string", "a number").to_string(), "expected a string, found a number at byte 12");
-        assert_eq!(Error::mismatch(12, "a string", "a number").kind(), ErrorKind::Type);
-        assert_eq!(Error::missing(0, "host").to_string(), "missing field `host` at byte 0");
-        assert_eq!(Error::new(ErrorKind::Range, "300 does not fit u8").to_string(), "300 does not fit u8");
+    fn each_kind_says_itself_from_its_evidence() {
+        let said = |e: Error| e.to_string();
+        assert_eq!(said(Error::mismatch(12, "a string", "a number")), "expected a string, found a number at byte 12");
+        assert_eq!(said(Error::missing(0, "host")), "missing field `host` at byte 0");
+        assert_eq!(said(Error::range(5, 300, "u8")), "300 does not fit u8 at byte 5");
+        assert_eq!(said(Error::unknown(1, "field", "hots")), "unknown field `hots` at byte 1");
+        assert_eq!(said(Error::unknown_among(1, "field", "hots", &["host", "port"])), "unknown field `hots`, perhaps `host` at byte 1");
+        assert_eq!(Error::unknown_among(1, "field", "zzzz", &["host", "port"]).kind(), &ErrorKind::Unknown { what: "field", name: "zzzz".into(), nearest: None });
+        assert_eq!(said(Error::duplicate(9, "key", "id")), "key `id` given twice at byte 9");
+        assert_eq!(said(Error::limit(4, "nesting", 128)), "nesting past the limit of 128 at byte 4");
+        assert_eq!(said(Error::eof(4, Expected::More { count: 1, unit: "byte", of: "this token's length" })), "the input ends 1 byte short of this token's length at byte 4");
+        assert_eq!(said(Error::unclosed(4, "element `a`", Some(0..3))), "the input ends inside element `a` at byte 4");
+        let context = |rule: &'static str, at| Context { rule: rule.into(), at: Some(at) };
+        let inner = Error::unexpected(9, ["')'"], Some(Found::Text(";".into()))).with_contexts(vec![context("call", 4), context("expr", 0)]);
+        assert_eq!(said(inner.clone()), "syntax error at byte 9: expected ')', found `;` while parsing `call` in `expr`");
+        assert_eq!(inner.shifted(1).kind(), Error::unexpected(10, ["')'"], Some(Found::Text(";".into()))).with_contexts(vec![context("call", 5), context("expr", 1)]).kind());
+        assert_eq!(said(Error::syntax(7, Expected::Bytes(ByteSet::single(b',').union(ByteSet::single(b']'))), Found::Byte(b'x'))), "syntax error at byte 7: expected ',' or ']', found `x`");
+        assert_eq!(said(Error::syntax(7, Expected::Token, Found::Byte(0xff))), "syntax error at byte 7: no token starts with `\\xff`");
+        assert_eq!(said(Error::syntax(7, "a NULL of no bytes", "bytes")), "syntax error at byte 7: expected a NULL of no bytes, found bytes");
+        assert!(matches!(Error::syntax(7, "a value", Found::End).kind(), ErrorKind::Eof { .. }));
         assert_eq!(Error::custom("boom").offset(), None);
-        assert_eq!(Error::syntax(7, "expected ','").to_string(), "syntax error at byte 7: expected ','");
-        assert_eq!(Error::syntax(7, "x").shifted(3).span(), Some(10..10));
+        assert_eq!(said(Error::custom("boom")), "boom");
+        assert_eq!(Error::range(7, 1, "u8").shifted(3).span(), Some(10..10));
     }
 
     #[test]
     fn a_path_is_outermost_first_and_printed_before() {
-        let e = Error::at(ErrorKind::Range, 41, "70000 does not fit u16").in_field("port").in_index(2).in_field("servers");
+        let e = Error::range(41, 70000, "u16").in_field("port").in_index(2).in_field("servers");
         assert_eq!(e.path(), &[Segment::Field("servers".into()), Segment::Index(2), Segment::Field("port".into())]);
         assert_eq!(e.to_string(), "at `servers[2].port`: 70000 does not fit u16 (byte 41)");
         assert_eq!(Error::custom("x").in_index(0).to_string(), "at `[0]`: x");
@@ -517,7 +748,7 @@ mod tests {
     fn a_rendered_error_shows_its_line_and_a_caret() {
         let src = "[server]\nnamé = 70000\n".as_bytes();
         let start = src.windows(5).position(|w| w == b"70000").unwrap();
-        let e = Error::at(ErrorKind::Range, start, "70000 does not fit u16").with_span(start..start + 5).in_field("port");
+        let e = Error::range(start, 70000, "u16").with_span(start..start + 5).in_field("port");
         let shown = e.render(src).to_string();
         assert_eq!(
             shown,

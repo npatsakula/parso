@@ -66,7 +66,7 @@
 //! is its text; the strings that are not ASCII or UTF-8.
 #![forbid(unsafe_code)]
 
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use grammar::{Class, Tag};
 pub use parso_core::format::{Format, Read, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};

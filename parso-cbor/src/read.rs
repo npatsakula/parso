@@ -14,7 +14,7 @@ pub fn read<'i, T: Read<'i, Cbor>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
     let value = cur.value::<T>()?;
     if !cur.is_done()? {
-        return Err(cur.error_here("trailing bytes after the value"));
+        return Err(cur.error_here("the end of the input", "more bytes"));
     }
     Ok(value)
 }
@@ -67,11 +67,11 @@ macro_rules! integers {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let (prod, token) = cur.item("an integer")?;
                 let Some(n) = integer(cur, &prod, token) else {
-                    return Err(cur.unexpected(token, "an integer"));
+                    return Err(cur.mismatch(token, "an integer"));
                 };
                 match <$t>::try_from(n) {
                     Ok(n) => Ok(n),
-                    Err(_) => Err(Error::at(token.start(), format!("{n} does not fit {}", stringify!($t)))),
+                    Err(_) => Err(Error::range(token.start(), n, stringify!($t))),
                 }
             }
         }
@@ -98,8 +98,8 @@ fn whole_as_float(cur: &Reader<'_>, prod: Prod, token: Token) -> Result<f64, Err
         // An integer past 2^53 has no f64 of its own; it is refused, not
         // read as a neighbour.
         Some(n) if n as f64 as i128 == n => Ok(n as f64),
-        Some(n) => Err(Error::at(token.start(), format!("{n} is not exactly an f64"))),
-        None => Err(cur.unexpected(token, "a number")),
+        Some(n) => Err(Error::range(token.start(), n, "an f64 exactly")),
+        None => Err(cur.mismatch(token, "a number")),
     }
 }
 
@@ -122,7 +122,7 @@ impl<'i> Read<'i, Cbor> for f32 {
 
 #[cold]
 fn not_f32(at: usize, wide: f64) -> Error {
-    Error::at(at, format!("{wide} is not exactly an f32"))
+    Error::range(at, wide, "an f32 exactly")
 }
 
 impl<'i> Read<'i, Cbor> for bool {
@@ -131,7 +131,7 @@ impl<'i> Read<'i, Cbor> for bool {
         match cur.item("a boolean")? {
             (Prod::r#true, _) => Ok(true),
             (Prod::r#false, _) => Ok(false),
-            (_, token) => Err(cur.unexpected(token, "a boolean")),
+            (_, token) => Err(cur.mismatch(token, "a boolean")),
         }
     }
 }
@@ -142,7 +142,7 @@ impl<'i> Read<'i, Cbor> for () {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("null")? {
             (Prod::null, _) => Ok(()),
-            (_, token) => Err(cur.unexpected(token, "null")),
+            (_, token) => Err(cur.mismatch(token, "null")),
         }
     }
 }
@@ -155,11 +155,8 @@ impl<'i> Read<'i, Cbor> for &'i str {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("a string")? {
             (Prod::text, token) => utf8(cur.lexer().body(token), token),
-            (Prod::text_chunks, token) => Err(Error::at(
-                token.start(),
-                "a string in chunks, which is borrowed: make the field a `Cow<str>` or a `String`",
-            )),
-            (_, token) => Err(cur.unexpected(token, "a string")),
+            (Prod::text_chunks, token) => Err(Error::custom("a string in chunks, which is borrowed: make the field a `Cow<str>` or a `String`").with_span(token.start()..token.start())),
+            (_, token) => Err(cur.mismatch(token, "a string")),
         }
     }
 }
@@ -185,11 +182,8 @@ impl<'i> Read<'i, Cbor> for &'i [u8] {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.item("bytes")? {
             (Prod::bytes, token) => Ok(cur.lexer().body(token)),
-            (Prod::bytes_chunks, token) => Err(Error::at(
-                token.start(),
-                "bytes in chunks, which are borrowed: make the field a `Cow<[u8]>`",
-            )),
-            (_, token) => Err(cur.unexpected(token, "bytes")),
+            (Prod::bytes_chunks, token) => Err(Error::custom("bytes in chunks, which are borrowed: make the field a `Cow<[u8]>`").with_span(token.start()..token.start())),
+            (_, token) => Err(cur.mismatch(token, "bytes")),
         }
     }
 }
@@ -220,7 +214,10 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
         let mut items = cur.begin_array()?;
         let mut out = Vec::with_capacity(cur.lexer().room_for(items.count().unwrap_or(0)));
         while cur.more(&mut items)? {
-            out.push(T::read(cur)?);
+            match T::read(cur) {
+                Ok(item) => out.push(item),
+                Err(e) => return Err(e.in_index(out.len())),
+            }
         }
         Ok(out)
     }
@@ -236,8 +233,9 @@ impl<'i, K: Read<'i, Cbor> + Ord, V: Read<'i, Cbor>> Read<'i, Cbor> for BTreeMap
         while cur.more(&mut pairs)? {
             let at = cur.pos();
             let key = K::read(cur)?;
+            let end = cur.pos();
             if out.insert(key, V::read(cur)?).is_some() {
-                return Err(twice(at));
+                return Err(twice(at, &cur.lexer().input()[at..end]));
             }
         }
         Ok(out)
@@ -245,8 +243,9 @@ impl<'i, K: Read<'i, Cbor> + Ord, V: Read<'i, Cbor>> Read<'i, Cbor> for BTreeMap
 }
 
 #[cold]
-fn twice(at: usize) -> Error {
-    Error::at(at, "the map has this key twice")
+fn twice(at: usize, key: &[u8]) -> Error {
+    use parso_core::syntax::Found;
+    Error::duplicate(at, "key", key.found())
 }
 
 impl<'i, K, V, S> Read<'i, Cbor> for HashMap<K, V, S>
@@ -263,8 +262,9 @@ where
         while cur.more(&mut pairs)? {
             let at = cur.pos();
             let key = K::read(cur)?;
+            let end = cur.pos();
             if out.insert(key, V::read(cur)?).is_some() {
-                return Err(twice(at));
+                return Err(twice(at, &cur.lexer().input()[at..end]));
             }
         }
         Ok(out)

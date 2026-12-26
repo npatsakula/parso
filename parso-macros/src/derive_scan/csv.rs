@@ -117,7 +117,7 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
             const WHAT: &'static str = #what;
 
             #[inline]
-            fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #rt::SyntaxError> {
+            fn scan(input: &#life [u8], at: &mut usize) -> ::core::result::Result<Self, #rt::Error> {
                 let mut p = *at;
                 #(#reads)*
                 *at = p;
@@ -135,7 +135,7 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
                 input: &#life [u8],
                 at: &mut usize,
                 columns: &[usize],
-            ) -> ::core::result::Result<Self, #rt::SyntaxError> {
+            ) -> ::core::result::Result<Self, #rt::Error> {
                 let mut p = *at;
                 #( let mut #binds: ::core::option::Option<#tys> = ::core::option::Option::None; )*
                 for (__place, &__column) in columns.iter().enumerate() {

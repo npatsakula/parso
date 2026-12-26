@@ -10,7 +10,7 @@ use parso_core::cfg::Ast;
 
 use crate::grammar::xml_grammar::{Node, Prod};
 use crate::events::{attr_value, expand_entity};
-use crate::error::ErrorKind;
+use crate::error::{ErrorKind, Expected, Found};
 use crate::grammar::XmlTok;
 use crate::Error;
 
@@ -24,25 +24,33 @@ pub(crate) fn pi_parts(body: &str) -> Option<(&str, &str)> {
     (!target.is_empty()).then_some((target, data))
 }
 
-pub(crate) const NO_PI_TARGET: &str = "expected a processing instruction target";
-pub(crate) const TOO_DEEP: &str = "nesting limit exceeded";
+/// A processing instruction of no target.
+pub(crate) fn no_pi_target() -> ErrorKind {
+    ErrorKind::Syntax { expected: "a processing instruction's target".into(), found: "none".into(), contexts: Vec::new() }
+}
+
+/// Elements nested past `limit`.
+pub(crate) fn too_deep(limit: u32) -> ErrorKind {
+    ErrorKind::Limit { what: "nesting", limit: limit as usize }
+}
 
 /// An end tag that closes another element than the open one.
-pub(crate) fn mismatched(open: &str, found: &str) -> String {
-    format!("mismatched end tag: expected `</{open}>`, found `</{found}>`")
+pub(crate) fn mismatched(open: &str, found: &str) -> ErrorKind {
+    ErrorKind::Syntax {
+        expected: Expected::Names(vec![format!("`</{open}>`").into()]),
+        found: Found::Text(format!("</{found}>")),
+        contexts: Vec::new(),
+    }
 }
 
 /// An attribute named twice in one tag.
-pub(crate) fn duplicate(name: &str) -> String {
-    format!("duplicate attribute `{name}`")
+pub(crate) fn duplicate(name: &str) -> ErrorKind {
+    ErrorKind::Duplicate { what: "attribute", name: name.to_string(), first: None }
 }
 
 /// The walk's finding without its offset, which the AST can't give.
 fn contract(e: Error) -> Error {
-    match e.kind {
-        ErrorKind::Syntax { what, .. } => Error::custom(what),
-        ErrorKind::Message(_) => e,
-    }
+    Error::new(e.kind().clone())
 }
 
 /// Every check, at `depth` open elements against the handle's limit.
@@ -68,13 +76,13 @@ fn check_values(
             attr_value(q, 0).map(drop).map_err(contract)
         }
         Ast::Terminal(XmlTok::PI(t) | XmlTok::TopPI(t)) => {
-            pi_parts(&t[2..t.len() - 2]).map(drop).ok_or_else(|| Error::custom(NO_PI_TARGET))
+            pi_parts(&t[2..t.len() - 2]).map(drop).ok_or_else(|| Error::new(no_pi_target()))
         }
         Ast::Terminal(_) => Ok(()),
         Ast::NonTerminal { node, prod, children } => {
             let inner = depth + matches!((node, prod), (Node::close, Prod::pair)) as u32;
             if inner > max_depth {
-                return Err(Error::custom(TOO_DEEP));
+                return Err(Error::new(too_deep(max_depth)));
             }
             for child in children {
                 check_values(child, inner, max_depth)?;
@@ -104,7 +112,7 @@ pub(crate) fn check_names(
                     return Err(Error::custom("malformed element"));
                 };
                 if a != b {
-                    return Err(Error::custom(mismatched(a, b)));
+                    return Err(Error::new(mismatched(a, b)));
                 }
                 check_names(content)?;
             }
@@ -114,7 +122,7 @@ pub(crate) fn check_names(
             collect_attr_names(ast, &mut names);
             // The walk's own finding: the first name that was seen before.
             if let Some(i) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
-                return Err(Error::custom(duplicate(names[i])));
+                return Err(Error::new(duplicate(names[i])));
             }
             for child in children {
                 check_names(child)?;

@@ -50,7 +50,7 @@ fn records_nest_and_braces_are_literals() {
     assert_eq!(wide, hop);
     // An error inside a nested record is at its byte and names the inner field and the outer.
     let error = scan::<Hop>(b"10.0.0.1:443 -> 10.0.0.2:http {} 1ms x").unwrap_err();
-    assert_eq!(error.to_string(), "syntax error at byte 25: expected a number, found `http {} 1ms x` in `port` in `to`");
+    assert_eq!(error.to_string(), "at `to.port`: syntax error at byte 25: expected a number, found `http {} 1ms x`");
 }
 
 /// A field made by a function of its text, and text that may be absent.
@@ -78,10 +78,10 @@ fn a_field_is_made_of_its_text_and_text_can_be_absent() {
     assert_eq!(<Reading as Scan>::WHAT, "a reading");
     // The function's error is the record's, where the field stands.
     let error = scan::<Reading>(b"0.25 kg [x] y\nhalf kg [x] y".split(|&b| b == b'\n').nth(1).unwrap()).unwrap_err();
-    assert_eq!(error.to_string(), "syntax error at byte 0: invalid float literal in `ratio`");
+    assert_eq!(error.to_string(), "at `ratio`: invalid float literal (byte 0)");
     let mut both = records::<Reading>(b"0.25 kg [x] y\n0.5 kg [\xff] y\n");
     assert!(both.next().unwrap().is_ok());
-    assert_eq!(both.next().unwrap().unwrap_err().to_string(), "syntax error at byte 22: bytes that are not UTF-8 in `tag`");
+    assert_eq!(both.next().unwrap().unwrap_err().to_string(), "at `tag`: syntax error at byte 22: expected text, found bytes that are not UTF-8");
 }
 
 /// A record of no fields: a line that is only what it says.
@@ -143,7 +143,7 @@ fn keywords_are_an_enum_and_the_longer_is_tried_first() {
     );
     assert_eq!(
         scan::<Leveled>(b"DEBUG: 1").unwrap_err().to_string(),
-        "syntax error at byte 0: expected INFO, INFORM or WARN, found `DEBUG: 1` in `level`"
+        "at `level`: syntax error at byte 0: expected INFO, INFORM or WARN, found `DEBUG: 1`"
     );
     // `INFO` could go on with the `R` of `INFORM`, and says so to what it is put before.
     assert!(Level::CONTINUE.contains(b'R') && !Level::CONTINUE.contains(b'O'));
@@ -193,8 +193,8 @@ fn a_line_is_the_variant_its_pattern_reads() {
     // The error is of the variant that read furthest.
     let error = |line: &str| scan::<Change>(line.as_bytes()).unwrap_err().to_string();
     assert_eq!(error("@@ 12 pages"), "syntax error at byte 6: expected `items`, found `pages`");
-    assert_eq!(error("@@ x"), "syntax error at byte 3: expected a number, found `x` in `from`");
-    assert_eq!(error("WARN 10.0.0.1"), "syntax error at byte 13: expected `:`, found the end of the record in `1`");
+    assert_eq!(error("@@ x"), "at `from`: syntax error at byte 3: expected a number, found `x`");
+    assert_eq!(error("WARN 10.0.0.1"), "at `1`: syntax error at byte 13: expected `:`, found the end of the record");
     assert_eq!(error("? what"), "syntax error at byte 0: expected `Change`, found `? what`");
 }
 
@@ -283,13 +283,13 @@ fn floats_addresses_and_booleans_end_themselves() {
     let error = |line: &str| scan::<Request>(line.as_bytes()).unwrap_err().to_string();
     assert_eq!(
         error("203.0.113 [::1]:1 3s 2 cached=no"),
-        "syntax error at byte 0: expected an IP address, found `203.0.113 [::1]:…` in `client`"
+        "at `client`: syntax error at byte 0: expected an IP address, found `203.0.113 [::1]:…`"
     );
     assert_eq!(
         error("::1 [::1]:1 3s 2 cached=no"),
-        "syntax error at byte 24: expected true or false, found `no` in `cached`"
+        "at `cached`: syntax error at byte 24: expected true or false, found `no`"
     );
-    assert_eq!(error("::1 [::1]:1 fast 2 cached=no"), "syntax error at byte 12: expected a number, found `fast 2 cached=no` in `took`");
+    assert_eq!(error("::1 [::1]:1 fast 2 cached=no"), "at `took`: syntax error at byte 12: expected a number, found `fast 2 cached=no`");
 }
 
 /// A stream is read a line at a time, a record borrowing the line held.
@@ -307,7 +307,7 @@ fn a_stream_is_read_a_line_at_a_time() {
     }
     assert_eq!(notes, [(3, "first".to_string()), (4, "last".to_string())]);
     assert_eq!(input.line(), 3);
-    assert_eq!(bad, [(2, 47, "line 2: syntax error at byte 47: expected an IPv4 address, found `not a hop` in `host` in `from`".to_string())]);
+    assert_eq!(bad, [(2, 47, "line 2: at `from.host`: syntax error at byte 47: expected an IPv4 address, found `not a hop`".to_string())]);
     assert!(input.read::<Hop>().is_none());
 
     struct Broken;
@@ -352,10 +352,10 @@ mod json {
         parso::record::Print::print(&Inline(vec![(1u8, "a b")]), &mut out);
         assert_eq!(out, br#"[[1,"a b"]]"#);
         let error = scan::<Event>(br#"200 {"user":"x","action":"a"} 12ms []"#).unwrap_err();
-        assert_eq!(error.offset, 12, "{error}");
-        assert!(error.message.ends_with("in `payload`"), "{error}");
+        assert_eq!(error.offset(), Some(12), "{error}");
+        assert_eq!(error.path_text(), "payload.user", "{error}");
         let error = scan::<Event>(br#"200 {"user":1 12ms []"#).unwrap_err();
-        assert_eq!(error.to_string(), "syntax error at byte 4: expected a JSON value, found `{\\\"user\\\":1 12ms […` in `payload`");
+        assert_eq!(error.to_string(), "at `payload`: syntax error at byte 4: expected a JSON value, found `{\\\"user\\\":1 12ms […`");
     }
 }
 
@@ -427,8 +427,8 @@ fn a_record_of_a_parameter_and_fields_written_by_a_function() {
     );
     assert_eq!(printed(&served), "12ms 0aff 10.0.0.1:8080");
     let error = |line: &str| scan::<Served>(line.as_bytes()).unwrap_err().to_string();
-    assert_eq!(error("12s 0aff /x"), "syntax error at byte 0: a duration is in ms in `took`");
-    assert_eq!(error("12ms 0afg /x"), "syntax error at byte 5: a digest is hex in `digest`");
+    assert_eq!(error("12s 0aff /x"), "at `took`: a duration is in ms (byte 0)");
+    assert_eq!(error("12ms 0afg /x"), "at `digest`: a digest is hex (byte 5)");
 }
 
 mod csv {
@@ -496,17 +496,17 @@ mod csv {
     #[test]
     fn what_is_wrong_with_a_row_is_said_where_it_is() {
         let error = |line: &str| scan::<City>(line.as_bytes()).unwrap_err().to_string();
-        assert_eq!(error("Oslo,NO,709037"), "syntax error at byte 14: the row ends before its column `latitude`");
-        assert_eq!(error("Oslo,NO,many,59.91,"), "syntax error at byte 8: expected a number, found `many` in `population`");
-        assert_eq!(error("Oslo,NO,70x,59.91,"), "syntax error at byte 10: expected the end of the cell, found `x` in `population`");
-        assert_eq!(error("\"Oslo,NO,1,2.0,"), "syntax error at byte 0: a cell's quote is not closed");
+        assert_eq!(error("Oslo,NO,709037"), "syntax error at byte 14: expected its column `latitude`, found the end of the row");
+        assert_eq!(error("Oslo,NO,many,59.91,"), "at `population`: syntax error at byte 8: expected a number, found `many`");
+        assert_eq!(error("Oslo,NO,70x,59.91,"), "at `population`: syntax error at byte 10: expected the end of the cell, found `x`");
+        assert_eq!(error("\"Oslo,NO,1,2.0,"), "the input ends inside a quoted cell at byte 15");
         assert_eq!(
             error("\"Oslo\"x,NO,1,2.0,"),
             "syntax error at byte 6: expected the end of the cell after its closing quote, found `x,NO,1,2.0,`"
         );
         assert_eq!(
             error("Oslo,\"N\"\"O\",1,2.0,"),
-            "syntax error at byte 6: a quote written twice in `country`, which is borrowed: make the field a `Cow<str>` or a `String`"
+            "a quote written twice in `country`, which is borrowed: make the field a `Cow<str>` or a `String` at byte 6"
         );
         assert_eq!(error("Oslo,NO,1,2.0,,more"), "syntax error at byte 14: expected the end of the record, found `,more`");
     }
@@ -522,7 +522,7 @@ mod csv {
         assert_eq!(read[0].as_ref().unwrap().name, "Oslo");
         // A row that doesn't read is its own error, and the next is read from the line after the
         // one it began on: here the rest of that row, an error of its own, and then a row again.
-        assert!(read[1].as_ref().unwrap_err().message.ends_with("in `population`"), "{:?}", read[1]);
+        assert_eq!(read[1].as_ref().unwrap_err().path_text(), "population", "{:?}", read[1]);
         assert!(read[2].is_err());
         assert_eq!(read[3].as_ref().unwrap().name, "Bergen");
         // With no header the same rows are `records`, and one may go over lines.
@@ -533,11 +533,11 @@ mod csv {
         assert_eq!(header("name,Country code,population,latitude,note"), None);
         assert_eq!(
             header("name,country,population,latitude,note\n"),
-            Some("syntax error at byte 37: the header has no column `Country code`".to_string())
+            Some("missing field `Country code` at byte 37".to_string())
         );
         assert_eq!(
             header("name,Country code,name,population,latitude\n"),
-            Some("syntax error at byte 18: the column `name` is in the header twice".to_string())
+            Some("column `name` given twice at byte 18".to_string())
         );
     }
 
@@ -556,11 +556,11 @@ mod csv {
         );
         assert_eq!(rows[1].as_ref().unwrap().name, "Washington, D.C.");
         let error = |row: usize| rows[row].as_ref().unwrap_err().to_string();
-        assert_eq!(error(2), "syntax error at byte 117: expected a number, found `many` in `population`");
-        assert_eq!(error(3), "syntax error at byte 166: the row has fewer cells than its header has columns");
+        assert_eq!(error(2), "at `population`: syntax error at byte 117: expected a number, found `many`");
+        assert_eq!(error(3), "syntax error at byte 166: expected as many cells as the header has columns, found the end of the row");
         assert_eq!(rows.len(), 4);
         let short = csv::rows::<City>(b"name,latitude,population,Country code\nOslo,59.91\n").unwrap().next().unwrap();
-        assert_eq!(short.unwrap_err().to_string(), "syntax error at byte 48: the row ends before its column `population`");
+        assert_eq!(short.unwrap_err().to_string(), "syntax error at byte 48: expected its column `population`, found the end of the row");
 
         // The type's own order is read by place, and gives the same.
         let placed = "name,Country code,population,latitude,note\nOslo,NO,709037,59.91,\n";

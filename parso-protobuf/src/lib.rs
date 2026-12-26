@@ -89,7 +89,7 @@
 //! both.
 #![forbid(unsafe_code)]
 
-pub use error::{Error, Result};
+pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Read, Write};
 pub use parso_protobuf_derive::{ReadProto, WriteProto};
 pub use read::{read, Merge, ReadField, ReadOneof, ReadValue};

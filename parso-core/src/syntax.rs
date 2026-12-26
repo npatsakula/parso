@@ -1,106 +1,92 @@
-//! The error a generated `parse` returns: where in the input, and what
-//! was expected there in the grammar's own words.
+//! How a grammar's refusal becomes an [`Error`]: what was expected, in
+//! the grammar's own words or as the lexer's bytes, and what was found.
 
 use crate::counted::CountedError;
-use crate::lex::LexError;
+use crate::error::{Error, Expected, Found as Shown};
+use crate::lex::{self, LexError};
 use crate::modes::ModedLexError;
-use std::fmt;
 
-/// A piece of input that is not in the language, by its byte offset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyntaxError {
-    /// The byte the error is at; the input's length for one at its end.
-    pub offset: usize,
-    /// What was expected and what was found.
-    pub message: String,
-}
-
-impl SyntaxError {
-    /// A token the grammar refuses: `expected a, b or c, found `x``,
-    /// the list cut at six, `found` being `None` at the end of input.
-    pub fn unexpected<T: Found + ?Sized>(offset: usize, expected: &[String], found: Option<&T>) -> SyntaxError {
-        let shown = &expected[..expected.len().min(6)];
-        let mut list = String::new();
-        for (i, part) in shown.iter().enumerate() {
-            let last = i + 1 == shown.len() && shown.len() == expected.len();
-            list.push_str(match i {
-                0 => "",
-                _ if last => " or ",
-                _ => ", ",
-            });
-            list.push_str(part);
-        }
-        if shown.len() < expected.len() {
-            list.push_str(", ...");
-        }
-        let found = match found {
-            Some(text) => text.found(),
-            None => "end of input".to_string(),
-        };
-        SyntaxError { offset, message: format!("expected {list}, found {found}") }
-    }
+/// A token the grammar refuses: `expected a, b or c, found `x``, `found`
+/// being `None` at the end of input. The [`Error`] keeps every name;
+/// its message shows six.
+#[cold]
+pub fn unexpected<T: Found + ?Sized>(offset: usize, expected: Vec<String>, found: Option<&T>) -> Error {
+    Error::unexpected(offset, expected, found.map(Found::found))
 }
 
 /// A token's text as an error shows it.
 pub trait Found {
-    fn found(&self) -> String;
+    fn found(&self) -> Shown;
 }
 
 impl Found for str {
-    fn found(&self) -> String {
-        format!("`{self}`")
+    fn found(&self) -> Shown {
+        Shown::Text(self.to_string())
     }
 }
 
 /// Bytes in hex, the first four of a longer token: `0xd9 0x05 0x68 0x65…`.
 /// A token of no bytes is a container's end.
 impl Found for [u8] {
-    fn found(&self) -> String {
+    fn found(&self) -> Shown {
         if self.is_empty() {
-            return "the end of a container".to_string();
+            return Shown::Named("the end of a container".into());
         }
         let shown: Vec<String> = self.iter().take(4).map(|b| format!("{b:#04x}")).collect();
-        format!("`{}{}`", shown.join(" "), if self.len() > 4 { "…" } else { "" })
+        Shown::Text(format!("{}{}", shown.join(" "), if self.len() > 4 { "…" } else { "" }))
     }
 }
 
-impl fmt::Display for SyntaxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "syntax error at byte {}: {}", self.offset, self.message)
-    }
-}
-
-impl std::error::Error for SyntaxError {}
-
-/// A lexer's error as a [`SyntaxError`]; `end` is the input's length,
-/// where an error that has no offset of its own is.
+/// A lexer's error as an [`Error`]; `end` is the input's length, where
+/// an error that has no offset of its own is.
 pub trait Lexing {
-    fn into_syntax(self, end: usize) -> SyntaxError;
+    fn into_syntax(self, end: usize) -> Error;
 }
 
+/// The lexer's evidence kept: the set of bytes that could have gone on
+/// and the byte that stopped it, or the end of input.
 impl Lexing for LexError {
-    fn into_syntax(self, _end: usize) -> SyntaxError {
-        SyntaxError { offset: self.offset, message: self.detail() }
+    #[cold]
+    fn into_syntax(self, _end: usize) -> Error {
+        let expected = match self.expected {
+            lex::Expected::Bytes(set) => Expected::Bytes(set),
+            lex::Expected::Unknown => Expected::Token,
+        };
+        Error::syntax(self.offset, expected, self.found.map_or(Shown::End, Shown::Byte))
     }
 }
 
 impl Lexing for CountedError {
-    fn into_syntax(self, _end: usize) -> SyntaxError {
-        SyntaxError { offset: self.offset(), message: self.detail() }
+    #[cold]
+    fn into_syntax(self, end: usize) -> Error {
+        let at = self.offset();
+        match self {
+            CountedError::Stuck(e) => e.into_syntax(end),
+            CountedError::TruncatedBytes { missing, .. } => {
+                Error::eof(at, Expected::More { count: missing as usize, unit: "byte", of: "this token's length" })
+            }
+            CountedError::TruncatedItems { missing, .. } => {
+                Error::eof(at, Expected::More { count: missing as usize, unit: "item", of: "this container's count" })
+            }
+            CountedError::Unclosed { .. } => Error::unclosed(end, "this container", Some(at..at)),
+            CountedError::StrayClose { .. } => Error::syntax(at, "a value", "a close of nothing open"),
+            CountedError::Overrun { .. } => Error::syntax(at, "a value inside its container", "one past the container's end"),
+            CountedError::TooShort { .. } => Error::syntax(at, "a length of its header's bytes at least", "a shorter one"),
+            CountedError::TooDeep { limit, .. } => Error::limit(at, "nesting", limit),
+            CountedError::TooLong => Error::limit(0, "bytes of input", u32::MAX as usize),
+        }
     }
 }
 
 impl Lexing for ModedLexError {
-    fn into_syntax(self, end: usize) -> SyntaxError {
+    #[cold]
+    fn into_syntax(self, end: usize) -> Error {
         match self {
             ModedLexError::Stuck(e) => e.into_syntax(end),
-            ModedLexError::PopAtBase { offset } => {
-                SyntaxError { offset, message: "closes nothing that is open".to_string() }
+            ModedLexError::PopAtBase { offset } => Error::syntax(offset, "a token", "a close of nothing open"),
+            ModedLexError::Unclosed { depth } => {
+                Error::unclosed(end, if depth == 1 { "1 mode".to_string() } else { format!("{depth} modes") }, None)
             }
-            ModedLexError::Unclosed { depth } => SyntaxError {
-                offset: end,
-                message: format!("the input ends with {depth} still open"),
-            },
         }
     }
 }
@@ -108,33 +94,29 @@ impl Lexing for ModedLexError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_expected_list_reads_as_a_sentence() {
-        let s = |n: usize| -> Vec<String> { (0..n).map(|i| format!("t{i}")).collect() };
-        let say = |n: usize, found: Option<&str>| SyntaxError::unexpected(3, &s(n), found).to_string();
-        assert_eq!(say(1, Some("x")), "syntax error at byte 3: expected t0, found `x`");
-        assert_eq!(say(2, None), "syntax error at byte 3: expected t0 or t1, found end of input");
-        assert_eq!(say(3, Some("x")), "syntax error at byte 3: expected t0, t1 or t2, found `x`");
-        assert_eq!(say(6, Some("x")), "syntax error at byte 3: expected t0, t1, t2, t3, t4 or t5, found `x`");
-        assert_eq!(say(7, Some("x")), "syntax error at byte 3: expected t0, t1, t2, t3, t4, t5, ..., found `x`");
-    }
+    use crate::error::ErrorKind;
 
     #[test]
     fn found_bytes_are_shown_in_hex() {
-        let say = |found: &[u8]| SyntaxError::unexpected(0, &["a value".to_string()], Some(found)).message;
+        let say = |found: &[u8]| unexpected(0, vec!["a value".to_string()], Some(found)).message();
         assert_eq!(say(&[0xc1]), "expected a value, found `0xc1`");
         assert_eq!(say(&[0xd9, 5, b'h', b'e', b'l']), "expected a value, found `0xd9 0x05 0x68 0x65…`");
         assert_eq!(say(&[]), "expected a value, found the end of a container");
         let cut = CountedError::TruncatedBytes { offset: 3, missing: 2 }.into_syntax(9);
-        assert_eq!(cut.to_string(), "syntax error at byte 3: the input ends 2 bytes short of this token's length");
+        assert!(matches!(cut.kind(), ErrorKind::Eof { expected: Expected::More { count: 2, .. }, .. }));
+        assert_eq!(cut.to_string(), "the input ends 2 bytes short of this token's length at byte 3");
     }
 
     #[test]
-    fn lexer_errors_keep_their_offset() {
-        assert_eq!(LexError::at(4).into_syntax(9).offset, 4);
-        assert_eq!(ModedLexError::PopAtBase { offset: 2 }.into_syntax(9).offset, 2);
+    fn lexer_errors_keep_their_offset_and_their_evidence() {
+        assert_eq!(LexError::at(4).into_syntax(9).offset(), Some(4));
+        let set = lex::ByteSet::range(b'0', b'9');
+        let stuck = LexError { offset: 4, expected: lex::Expected::Bytes(set), found: Some(b'x') }.into_syntax(9);
+        assert_eq!(stuck.kind(), &ErrorKind::Syntax { expected: Expected::Bytes(set), found: Shown::Byte(b'x'), contexts: vec![] });
+        assert_eq!(stuck.to_string(), "syntax error at byte 4: expected '0'..='9', found `x`");
+        assert_eq!(ModedLexError::PopAtBase { offset: 2 }.into_syntax(9).offset(), Some(2));
         let open = ModedLexError::Unclosed { depth: 2 }.into_syntax(9);
-        assert_eq!((open.offset, open.message.as_str()), (9, "the input ends with 2 still open"));
+        assert_eq!((open.offset(), open.message().as_str()), (Some(9), "the input ends inside 2 modes"));
+        assert!(matches!(open.kind(), ErrorKind::Eof { .. }));
     }
 }

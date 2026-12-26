@@ -173,9 +173,19 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     Some(ident) => syn::Member::Named(ident.clone()),
                     None => syn::Member::Unnamed(syn::Index::from(at)),
                 };
+                // The field's name, or its place, put in front of the path of
+                // an error read under it, on the error's way out only.
+                let step = match &field.ident {
+                    Some(ident) => {
+                        let name = ident.to_string();
+                        let name = name.strip_prefix("r#").unwrap_or(&name).to_string();
+                        quote! { e.in_field(#name) }
+                    }
+                    None => quote! { e.in_index(#at) },
+                };
                 match place {
                     Place::Number(number) => {
-                        arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur)?, });
+                        arms.push(quote! { #number => #krate::ReadField::merge(&mut self.#member, cur).map_err(|e| #step)?, });
                     }
                     Place::Oneof => {
                         oneofs.push(quote! { if #krate::__private::read_oneof(&mut self.#member, number, cur)? {} else });
@@ -232,12 +242,11 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
                 };
                 let (idents, numbers): (Vec<_>, Vec<_>) = variants.into_iter().unzip();
-                let refusal = format!("a number that is no `{name}`");
                 let (other, other_unpacked) = match open {
                     Some(open) => (quote! { _ => #result::Ok(#name::#open(said)), }, quote! { said => #result::Ok(#name::#open(said)), }),
                     None => (
-                        quote! { _ => #result::Err(#krate::Error::at(at, ::std::format!("{said} is no `{}`", ::core::stringify!(#name)))), },
-                        quote! { _ => #result::Err(#refusal), },
+                        quote! { _ => #result::Err(#krate::Error::range(at, said, ::core::concat!("`", ::core::stringify!(#name), "`"))), },
+                        quote! { said => #result::Err(#krate::Error::range(0, said, ::core::concat!("`", ::core::stringify!(#name), "`"))), },
                     ),
                 };
                 quote! {
@@ -262,7 +271,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                         }
 
                         #[inline]
-                        fn unpack(packed: &mut &#life [u8]) -> #result<Self, &'static str> {
+                        fn unpack(packed: &mut &#life [u8]) -> #result<Self, #krate::Error> {
                             match <i32 as #krate::ReadValue>::unpack(packed)? {
                                 #(#numbers => #result::Ok(#name::#idents),)*
                                 #other_unpacked

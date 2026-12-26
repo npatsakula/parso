@@ -68,7 +68,7 @@ impl<'t> Reader<'t> {
                     }
                     node
                 }
-                _ => return Err(Error::at(self.at, "a value was read where the document has none")),
+                _ => return Err(Error::custom("a value was read where the document has none").with_span(self.at..self.at)),
             },
         };
         self.at = node.at;
@@ -78,7 +78,7 @@ impl<'t> Reader<'t> {
     /// An error at `node` for a reader that wanted something else.
     #[cold]
     pub(crate) fn unexpected(node: &Node<'_>, expected: &str) -> Error {
-        Error::at(node.at, format!("expected {expected}, found {}", node.what.name()))
+        Error::mismatch(node.at, expected.to_owned(), node.what.name())
     }
 
     /// Reads one value of `T`.
@@ -140,7 +140,7 @@ impl<'t> Reader<'t> {
         let at = self.pos();
         match self.begin_array()? {
             found if found == len => Ok(()),
-            found => Err(Error::at(at, format!("expected an array of {len}, found one of {found}"))),
+            found => Err(Error::mismatch(at, format!("an array of {len}"), format!("one of {found}"))),
         }
     }
 
@@ -159,7 +159,7 @@ impl<'t> Reader<'t> {
     /// The next key of the table entered, as text.
     pub fn key_str(&mut self) -> Result<&'t str, Error> {
         let Some(Open::Table(pairs)) = self.open.last_mut() else {
-            return Err(Error::at(self.at, "a key was read where no table is open"));
+            return Err(Error::custom("a key was read where no table is open").with_span(self.at..self.at));
         };
         let (key, node) = pairs.next().expect("an open table has a key left");
         if pairs.len() == 0 {

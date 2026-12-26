@@ -34,8 +34,8 @@ fn a_parser_of_text_lexes() {
     assert_eq!(handle.lex_bytes(input.as_bytes()).unwrap(), scan);
 
     let refused = handle.lex("a + ?").unwrap_err();
-    assert_eq!(refused.offset, 4);
-    assert_eq!(handle.lex_bytes(b"a + \xFF").unwrap_err().offset, 4);
+    assert_eq!(refused.offset().unwrap(), 4);
+    assert_eq!(handle.lex_bytes(b"a + \xFF").unwrap_err().offset().unwrap(), 4);
 }
 
 /// What a handle is refused for before it lexes anything.
@@ -120,7 +120,7 @@ fn an_input_is_refused_in_the_grammars_words() {
     let handle = Handle::build(&text::parser(&labelled).unwrap()).unwrap();
     let refused = |input: &str| {
         let error = handle.parse(input).err().expect("refused");
-        (error.offset, error.message)
+        (error.offset().unwrap(), error.message())
     };
     assert_eq!(refused("a + * b"), (4, "expected '(', a name or a number, found `*`".to_string()));
     assert_eq!(refused("(a"), (2, "expected ')', '*' or '+', found end of input".to_string()));
@@ -191,7 +191,7 @@ fn a_handle_is_extended() {
         "(expr.add (expr.id Id:a) (expr.mul (expr.rem (expr.id Id:b) (expr.num Num:2)) (expr.call (call.of Id:f (expr.id Id:x)))))"
     );
     // The handle that was extended does not know `%`.
-    assert_eq!(base.parse(input).err().map(|e| e.offset), Some(6));
+    assert_eq!(base.parse(input).err().map(|e| e.offset().unwrap()), Some(6));
     assert_eq!(base.parse("a + b * c").unwrap().tape(), base.extend("none { }").unwrap().parse("a + b * c").unwrap().tape());
 }
 

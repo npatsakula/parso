@@ -64,23 +64,26 @@ pub trait ReadValue<'i>: Sized {
     }
 
     /// Takes one value off the front of a packed field's bytes.
-    fn unpack(_packed: &mut &'i [u8]) -> Result<Self, &'static str> {
-        Err("a value that is never packed")
+    ///
+    /// An error is placed at the packed field by the caller, its offset
+    /// here none.
+    fn unpack(_packed: &mut &'i [u8]) -> Result<Self, Error> {
+        Err(Error::mismatch(0, "a value that is packed", "one that is never packed"))
     }
 }
 
 /// A varint off the front of a packed field's bytes.
 #[inline]
-fn unpack_varint(packed: &mut &[u8]) -> Result<u64, &'static str> {
-    let (n, len) = varint(packed).ok_or("a packed field that ends inside a varint, or one past ten bytes")?;
+fn unpack_varint(packed: &mut &[u8]) -> Result<u64, Error> {
+    let (n, len) = varint(packed).ok_or_else(|| Error::syntax(0, "a varint of at most ten bytes", "a packed field that ends inside one, or one longer"))?;
     *packed = &packed[len..];
     Ok(n)
 }
 
 /// `N` bytes off the front of a packed field's bytes.
 #[inline]
-fn unpack_fixed<const N: usize>(packed: &mut &[u8]) -> Result<[u8; N], &'static str> {
-    let (bytes, rest) = packed.split_first_chunk::<N>().ok_or("a packed field that ends inside a number")?;
+fn unpack_fixed<const N: usize>(packed: &mut &[u8]) -> Result<[u8; N], Error> {
+    let (bytes, rest) = packed.split_first_chunk::<N>().ok_or_else(|| Error::syntax(0, "a number of its bytes", "a packed field that ends inside one"))?;
     *packed = rest;
     Ok(*bytes)
 }
@@ -111,7 +114,7 @@ macro_rules! varints {
             }
 
             #[inline]
-            fn unpack(packed: &mut &'i [u8]) -> Result<Self, &'static str> {
+            fn unpack(packed: &mut &'i [u8]) -> Result<Self, Error> {
                 unpack_varint(packed).map($of)
             }
         }
@@ -135,7 +138,7 @@ macro_rules! fixeds {
             }
 
             #[inline]
-            fn unpack(packed: &mut &'i [u8]) -> Result<Self, &'static str> {
+            fn unpack(packed: &mut &'i [u8]) -> Result<Self, Error> {
                 unpack_fixed::<$n>(packed).map($of)
             }
         }
@@ -226,7 +229,8 @@ impl<'i, T: ReadValue<'i>> ReadField<'i> for Vec<T> {
     #[inline]
     fn merge(&mut self, cur: &mut Reader<'i>) -> Result<(), Error> {
         if !(T::PACKED && cur.at_bytes()) {
-            self.push(T::read(cur)?);
+            let item = T::read(cur).map_err(|e| e.in_index(self.len()))?;
+            self.push(item);
             return Ok(());
         }
         let at = cur.pos();
@@ -234,7 +238,8 @@ impl<'i, T: ReadValue<'i>> ReadField<'i> for Vec<T> {
         // What the tag and the length were is not kept: the place of a
         // number that is no number is its field's.
         while !packed.is_empty() {
-            self.push(T::unpack(&mut packed).map_err(|what| Error::at(at, what))?);
+            let item = T::unpack(&mut packed).map_err(|e| e.with_span(at..at).in_index(self.len()))?;
+            self.push(item);
         }
         Ok(())
     }

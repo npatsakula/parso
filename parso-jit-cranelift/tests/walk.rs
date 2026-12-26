@@ -183,9 +183,9 @@ fn a_damaged_input_is_refused_as_the_tables_refuse_it() {
 fn a_handle_parses_as_it_did() {
     let [interp, jit, checked] = handles(CALC);
     for input in ["a + 12 * (b)", "[a, b + c, []] * d", "", "a +", "a + * b", "(a", "[a,, b]", "a ? b"] {
-        let want = interp.parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset, e.message));
+        let want = interp.parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset(), e.message()));
         for handle in [&jit, &checked] {
-            assert_eq!(handle.parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset, e.message)), want, "{input:?}");
+            assert_eq!(handle.parse(input).map(|tree| tree.tape().to_vec()).map_err(|e| (e.offset(), e.message())), want, "{input:?}");
         }
     }
     // A handle extended keeps its back end.

@@ -149,12 +149,12 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(read::<Loose<'_>>(&back).unwrap(), got);
 
     let (seven, n) = (Value::Int64(7), Value::String("n".into()));
-    assert_eq!(refusal::<Loose<'_>>(&doc(&[("id", seven.clone())])), "syntax error at byte 0: `Loose` is missing its field `name`");
+    assert_eq!(refusal::<Loose<'_>>(&doc(&[("id", seven.clone())])), "missing field `name` at byte 0");
     assert_eq!(
         refusal::<Loose<'_>>(&doc(&[("id", seven.clone()), ("ID", seven.clone())])),
-        "syntax error at byte 16: `Loose` has its field `id` twice"
+        "field `id` given twice at byte 16"
     );
-    assert_eq!(refusal::<Loose<'_>>(&[]), "syntax error at byte 0: expected a document or an array, found end of input");
+    assert_eq!(refusal::<Loose<'_>>(&[]), "expected a document or an array, found end of input at byte 0");
 
     #[derive(Debug, PartialEq, ReadBson)]
     #[deny_unknown]
@@ -164,7 +164,7 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(read::<Strict>(&doc(&[("a", Value::Int32(1))])).unwrap(), Strict { a: 1 });
     assert_eq!(
         refusal::<Strict>(&doc(&[("a", Value::Int32(1)), ("b", n.clone())])),
-        "syntax error at byte 11: `Strict` has no field `b`"
+        "unknown field `b`, perhaps `a` at byte 11"
     );
 
     // As an element a struct is read from an array too, by place: a
@@ -180,11 +180,11 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(read::<Holder<'_>>(&long).unwrap().held, Loose { id: 7, name: "n", count: 1, level: 2, note: None });
     assert_eq!(
         refusal::<Holder<'_>>(&doc(&[("in", Value::Array(vec![seven]))])),
-        "syntax error at byte 4: `Loose` is missing its field `name`"
+        "at `in`: missing field `name` (byte 4)"
     );
     assert_eq!(
         refusal::<Holder<'_>>(&doc(&[("in", n)])),
-        "syntax error at byte 4: expected a document or an array, found a string"
+        "at `in`: expected a document or an array, found a string (byte 4)"
     );
 }
 
@@ -235,34 +235,34 @@ fn variants_by_their_names() {
     assert_eq!(read::<Has>(&has(Value::String("Empty".into()))).unwrap(), Has { shape: Shape::Empty });
     assert_eq!(
         refusal::<Has>(&has(Value::String("Oval".into()))),
-        "syntax error at byte 4: `Shape` has no variant `Oval`"
+        "at `shape`: unknown variant `Oval` (byte 4)"
     );
     assert_eq!(
         refusal::<Has>(&has(Value::String("Dot".into()))),
-        "syntax error at byte 4: `Shape::Dot` holds a value: a map of its name to it was expected"
+        "at `shape`: expected a map of `Shape::Dot`'s name to its value, found its name alone (byte 4)"
     );
     assert_eq!(
         refusal::<Has>(&named("Empty", Value::Null)),
-        "syntax error at byte 4: `Shape::Empty` holds nothing: its name alone was expected"
+        "at `shape`: expected `Shape::Empty`'s name alone, found a map of its name to a value (byte 4)"
     );
     assert_eq!(
         refusal::<Has>(&has(Value::Document(vec![]))),
-        "syntax error at byte 4: expected a document of one element, a variant, found one of none"
+        "at `shape`: expected a document of one element, a variant, found one of none (byte 4)"
     );
     let two = Value::Document(vec![("x".into(), Value::Int32(1)), ("y".into(), Value::Int32(2))]);
     assert_eq!(
         refusal::<Has>(&has(Value::Document(vec![("Dot".into(), two.clone()), ("Dot".into(), two.clone())]))),
-        "syntax error at byte 39: expected a document of one element, a variant, found one of more"
+        "at `shape`: expected a document of one element, a variant, found one of more (byte 39)"
     );
-    assert_eq!(refusal::<Has>(&has(Value::Int32(1))), "syntax error at byte 4: expected a string, found an integer");
+    assert_eq!(refusal::<Has>(&has(Value::Int32(1))), "at `shape`: expected a string, found an integer (byte 4)");
     // A tuple variant is an array of its length.
     assert_eq!(
         refusal::<Has>(&named("Line", Value::Array(vec![two.clone()]))),
-        "syntax error at byte 47: expected a document or an array, found the end of a document"
+        "at `shape`: expected a document or an array, found the end of a document (byte 47)"
     );
     assert_eq!(
         refusal::<Has>(&named("Line", Value::Array(vec![two.clone(), two.clone(), two.clone()]))),
-        "syntax error at byte 69: expected an array of 2, found a longer one"
+        "at `shape`: expected an array of 2, found a longer one (byte 69)"
     );
     // An enum by itself is no document, a variant of no fields being a string.
     assert_eq!(write(&Shape::Empty).unwrap_err().to_string(), "a document is a struct or a map, and this is a string");

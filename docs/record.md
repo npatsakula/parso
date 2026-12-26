@@ -29,7 +29,7 @@ pub trait Scan<'i>: Sized {
     const FIRST: ByteSet;     // the bytes one can begin with
     const CONTINUE: ByteSet;  // the bytes that could make a complete one longer
     const WHAT: &'static str; // what an error calls one
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError>;
+    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, Error>; // parso::Error
 }
 ```
 

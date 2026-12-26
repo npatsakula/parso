@@ -260,8 +260,11 @@ fn a_certificate_is_read_and_written_back() {
     }
 }
 
-fn refusal<'i, T: Read<'i, Der> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
-    read::<T>(bytes).unwrap_err().to_string()
+/// Where an error is and what it says, its path first: "at `id`: 2: …".
+fn placed<'i, T: Read<'i, Der> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+    let e = read::<T>(bytes).unwrap_err();
+    let path = if e.path().is_empty() { String::new() } else { format!("at `{}`: ", e.path_text()) };
+    format!("{path}{}: {}", e.offset().unwrap(), e.message())
 }
 
 #[test]
@@ -278,15 +281,15 @@ fn fields_in_their_order_and_no_other() {
     assert_eq!(bytes, [0x30, 0x0B, 2, 1, 7, 0x0C, 1, b'n', 0xA0, 3, 2, 1, 3]);
     assert_eq!(read::<Two<'_>>(&bytes).unwrap(), two);
     assert_eq!(read::<Two<'_>>(&[0x30, 3, 2, 1, 7]).unwrap(), Two { id: 7, name: None, level: None });
-    let said = |refused: String, what: &str| assert_eq!(refused, format!("syntax error at byte {what}"));
-    said(refusal::<Two<'_>>(&[0x30, 0]), "2: expected INTEGER, found the end of a value's bytes");
+    let said = |refused: String, what: &str| assert_eq!(refused, what);
+    said(placed::<Two<'_>>(&[0x30, 0]), "at `id`: 2: expected INTEGER, found the end of a value's bytes");
     // A field out of its place, and one the type has not.
-    said(refusal::<Two<'_>>(&[0x30, 8, 0xA0, 3, 2, 1, 3, 2, 1, 7]), "2: expected INTEGER, found [0]");
-    said(refusal::<Two<'_>>(&[0x30, 6, 2, 1, 7, 1, 1, 0]), "5: the value has more in it than was expected");
-    said(refusal::<Two<'_>>(&[0x31, 3, 2, 1, 7]), "0: expected SEQUENCE, found SET");
+    said(placed::<Two<'_>>(&[0x30, 8, 0xA0, 3, 2, 1, 3, 2, 1, 7]), "at `id`: 2: expected INTEGER, found [0]");
+    said(placed::<Two<'_>>(&[0x30, 6, 2, 1, 7, 1, 1, 0]), "5: expected the end of a value's bytes, found more in it");
+    said(placed::<Two<'_>>(&[0x31, 3, 2, 1, 7]), "0: expected SEQUENCE, found SET");
     // A choice none of whose variants stands there says the type.
-    said(refusal::<Time<'_>>(&[2, 1, 7]), "0: expected `Time`, found INTEGER");
-    said(refusal::<Time<'_>>(&[]), "0: expected `Time`, found end of input");
-    said(refusal::<Name>(&[0xA4, 3, 2, 1, 7]), "2: expected SEQUENCE, found INTEGER");
+    said(placed::<Time<'_>>(&[2, 1, 7]), "0: expected `Time`, found INTEGER");
+    said(placed::<Time<'_>>(&[]), "0: expected `Time`, found end of input");
+    said(placed::<Name>(&[0xA4, 3, 2, 1, 7]), "2: expected SEQUENCE, found INTEGER");
     assert_eq!(read::<Option<Time<'_>>>(&[]).unwrap(), None);
 }

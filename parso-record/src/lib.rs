@@ -42,7 +42,7 @@
 #![forbid(unsafe_code)]
 
 pub use parso_core::lex::ByteSet;
-pub use parso_core::syntax::SyntaxError;
+pub use parso_core::error::{Error, ErrorKind, Expected, Found};
 use std::marker::PhantomData;
 
 pub mod csv;
@@ -63,7 +63,7 @@ pub trait Scan<'i>: Sized {
 
     /// Reads one at `at` and moves `at` past it. On an error `at` is
     /// where it was.
-    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, SyntaxError>;
+    fn scan(input: &'i [u8], at: &mut usize) -> Result<Self, Error>;
 }
 
 /// A value written as it is read: what a record's [`Scan`] takes back.
@@ -131,23 +131,23 @@ pub const fn first_of(literal: &[u8]) -> ByteSet {
 
 /// The error for what stands at `at` and is not `what`.
 #[cold]
-pub fn refused(input: &[u8], at: usize, what: &str) -> SyntaxError {
+pub fn refused(input: &[u8], at: usize, what: &str) -> Error {
     let line = &input[at..];
     let line = &line[..line.iter().position(|&b| b == b'\n').unwrap_or(line.len())];
     let found = match line {
-        [] => "the end of the record".to_string(),
+        [] => Found::Named("the end of the record".into()),
         _ => {
             let shown = String::from_utf8_lossy(&line[..line.len().min(16)]);
-            format!("`{}{}`", shown.escape_debug(), if line.len() > 16 { "…" } else { "" })
+            Found::Text(format!("{}{}", shown.escape_debug(), if line.len() > 16 { "…" } else { "" }))
         }
     };
-    SyntaxError { offset: at, message: format!("expected {what}, found {found}") }
+    Error::unexpected(at, [what.to_owned()], Some(found))
 }
 
 /// Reads the field `name` of a type that ends itself, and names the
 /// field where it can't.
 #[inline(always)]
-pub fn field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, name: &str) -> Result<T, SyntaxError> {
+pub fn field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, name: &str) -> Result<T, Error> {
     match T::scan(input, at) {
         Ok(value) => Ok(value),
         Err(e) => Err(named(e, name)),
@@ -156,14 +156,13 @@ pub fn field<'i, T: Scan<'i>>(input: &'i [u8], at: &mut usize, name: &str) -> Re
 
 /// An error with the field it is about.
 #[cold]
-pub fn named(mut e: SyntaxError, name: &str) -> SyntaxError {
-    e.message = format!("{} in `{name}`", e.message);
-    e
+pub fn named(e: Error, name: &str) -> Error {
+    e.in_field(name.to_owned())
 }
 
 /// Takes a literal, exactly.
 #[inline(always)]
-pub fn literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Result<(), SyntaxError> {
+pub fn literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Result<(), Error> {
     match try_literal(input, at, literal) {
         Some(()) => Ok(()),
         None => Err(refused(input, *at, &format!("`{}`", String::from_utf8_lossy(literal).escape_debug()))),
@@ -180,7 +179,7 @@ pub fn try_literal(input: &[u8], at: &mut usize, literal: &'static [u8]) -> Opti
 
 /// Takes one or more spaces or tabs.
 #[inline(always)]
-pub fn space(input: &[u8], at: &mut usize) -> Result<(), SyntaxError> {
+pub fn space(input: &[u8], at: &mut usize) -> Result<(), Error> {
     match try_space(input, at) {
         Some(()) => Ok(()),
         None => Err(refused(input, *at, "a space")),
@@ -200,7 +199,7 @@ pub fn try_space(input: &[u8], at: &mut usize) -> Option<()> {
 /// The bytes up to `stop` on this line, which is taken too: a field
 /// that the literal after it ends.
 #[inline(always)]
-pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result<&'i [u8], SyntaxError> {
+pub fn until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Result<&'i [u8], Error> {
     match try_until(input, at, stop) {
         Some(bytes) => Ok(bytes),
         None => Err(refused(
@@ -233,7 +232,7 @@ pub fn try_until<'i>(input: &'i [u8], at: &mut usize, stop: &'static [u8]) -> Op
 /// The bytes up to the next space or tab, at least one: a field that a
 /// space ends. The space is not taken.
 #[inline(always)]
-pub fn word<'i>(input: &'i [u8], at: &mut usize, name: &str) -> Result<&'i [u8], SyntaxError> {
+pub fn word<'i>(input: &'i [u8], at: &mut usize, name: &str) -> Result<&'i [u8], Error> {
     match try_word(input, at) {
         Some(bytes) => Ok(bytes),
         None => Err(named(refused(input, *at, "a word"), name)),
@@ -271,7 +270,7 @@ pub fn rest<'i>(input: &'i [u8], at: &mut usize) -> &'i [u8] {
 
 /// A field's bytes as text. `offset` is where they stand, for the error.
 #[inline(always)]
-pub fn text<'i>(bytes: &'i [u8], offset: usize, name: &str) -> Result<&'i str, SyntaxError> {
+pub fn text<'i>(bytes: &'i [u8], offset: usize, name: &str) -> Result<&'i str, Error> {
     match std::str::from_utf8(bytes) {
         Ok(text) => Ok(text),
         Err(e) => Err(not_text(offset + e.valid_up_to(), name)),
@@ -285,8 +284,8 @@ pub fn try_text(bytes: &[u8]) -> Option<&str> {
 }
 
 #[cold]
-fn not_text(offset: usize, name: &str) -> SyntaxError {
-    SyntaxError { offset, message: format!("bytes that are not UTF-8 in `{name}`") }
+fn not_text(offset: usize, name: &str) -> Error {
+    Error::syntax(offset, "text", "bytes that are not UTF-8").in_field(name.to_owned())
 }
 
 /// A field's bytes, handed to a parser of all of them: `with` is
@@ -298,11 +297,11 @@ pub fn with<'i, T, E: std::fmt::Display>(
     offset: usize,
     name: &str,
     with: impl FnOnce(&'i str) -> Result<T, E>,
-) -> Result<T, SyntaxError> {
+) -> Result<T, Error> {
     let text = text(bytes, offset, name)?;
     match with(text) {
         Ok(value) => Ok(value),
-        Err(e) => Err(SyntaxError { offset, message: format!("{e} in `{name}`") }),
+        Err(e) => Err(Error::custom(e).with_span(offset..offset).in_field(name.to_owned())),
     }
 }
 
@@ -320,10 +319,10 @@ pub fn with_bytes<'i, T, E: std::fmt::Display>(
     offset: usize,
     name: &str,
     with: impl FnOnce(&'i [u8]) -> Result<T, E>,
-) -> Result<T, SyntaxError> {
+) -> Result<T, Error> {
     match with(bytes) {
         Ok(value) => Ok(value),
-        Err(e) => Err(SyntaxError { offset, message: format!("{e} in `{name}`") }),
+        Err(e) => Err(Error::custom(e).with_span(offset..offset).in_field(name.to_owned())),
     }
 }
 
@@ -373,7 +372,7 @@ pub fn or_none<'i, T: Scan<'i>>(
     at: &mut usize,
     none: &'static [u8],
     name: &str,
-) -> Result<Option<T>, SyntaxError> {
+) -> Result<Option<T>, Error> {
     if input[*at..].starts_with(none) {
         *at += none.len();
         return Ok(None);
@@ -389,14 +388,14 @@ macro_rules! unsigned {
             const WHAT: &'static str = "a number";
 
             #[inline(always)]
-            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, Error> {
                 let from = *at;
                 let mut n: $t = 0;
                 let mut i = from;
                 while let Some(digit) = input.get(i).map(|b| b.wrapping_sub(b'0')).filter(|&d| d < 10) {
                     n = match n.checked_mul(10).and_then(|n| n.checked_add(digit as $t)) {
                         Some(n) => n,
-                        None => return Err(too_large(from, stringify!($t))),
+                        None => return Err(too_large(input, from, stringify!($t))),
                     };
                     i += 1;
                 }
@@ -430,8 +429,9 @@ macro_rules! floats {
 floats!(f32, f64);
 
 #[cold]
-fn too_large(offset: usize, ty: &str) -> SyntaxError {
-    SyntaxError { offset, message: format!("a number too large for {ty}") }
+fn too_large(input: &[u8], offset: usize, ty: &'static str) -> Error {
+    let digits = input[offset..].iter().enumerate().take_while(|&(i, &b)| b.is_ascii_digit() || (i == 0 && b == b'-')).count();
+    Error::range(offset, String::from_utf8_lossy(&input[offset..offset + digits]), ty)
 }
 
 macro_rules! signed {
@@ -442,14 +442,11 @@ macro_rules! signed {
             const WHAT: &'static str = "a number";
 
             #[inline(always)]
-            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, Error> {
                 let from = *at;
                 let negative = input.get(from) == Some(&b'-');
                 let mut i = from + usize::from(negative);
-                let magnitude = <$u as Scan>::scan(input, &mut i).map_err(|mut e| {
-                    e.offset = from;
-                    e
-                })?;
+                let magnitude = <$u as Scan>::scan(input, &mut i).map_err(|e| e.with_span(from..from))?;
                 let value = match negative {
                     false => <$t>::try_from(magnitude).ok(),
                     true => <$t>::checked_sub_unsigned(0, magnitude),
@@ -459,7 +456,7 @@ macro_rules! signed {
                         *at = i;
                         Ok(value)
                     }
-                    None => Err(too_large(from, stringify!($t))),
+                    None => Err(too_large(input, from, stringify!($t))),
                 }
             }
         }
@@ -479,7 +476,7 @@ impl Scan<'_> for std::net::Ipv4Addr {
     const WHAT: &'static str = "an IPv4 address";
 
     #[inline]
-    fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+    fn scan(input: &[u8], at: &mut usize) -> Result<Self, Error> {
         let from = *at;
         let mut i = from;
         let mut parts = [0u8; 4];
@@ -513,7 +510,7 @@ macro_rules! floats_scan {
             const WHAT: &'static str = "a number";
 
             #[inline]
-            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, Error> {
                 let from = *at;
                 let digits = |mut i: usize| {
                     while input.get(i).is_some_and(u8::is_ascii_digit) {
@@ -556,7 +553,7 @@ impl Scan<'_> for bool {
     const WHAT: &'static str = "true or false";
 
     #[inline]
-    fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+    fn scan(input: &[u8], at: &mut usize) -> Result<Self, Error> {
         let here = &input[*at..];
         let (value, len) = match (here.starts_with(b"true"), here.starts_with(b"false")) {
             (true, _) => (true, 4),
@@ -591,7 +588,7 @@ macro_rules! addresses {
             const WHAT: &'static str = $what;
 
             #[inline]
-            fn scan(input: &[u8], at: &mut usize) -> Result<Self, SyntaxError> {
+            fn scan(input: &[u8], at: &mut usize) -> Result<Self, Error> {
                 let from = *at;
                 let len = input[from..].iter().position(|&b| !ADDRESS.contains(b)).unwrap_or(input.len() - from);
                 match std::str::from_utf8(&input[from..from + len]).ok().and_then(|text| text.parse().ok()) {
@@ -614,7 +611,7 @@ macro_rules! addresses {
 addresses!(std::net::IpAddr: "an IP address", std::net::Ipv6Addr: "an IPv6 address");
 
 /// Reads one record, all of `input`: a line, with or without its newline.
-pub fn scan<'i, T: Scan<'i>>(input: &'i [u8]) -> Result<T, SyntaxError> {
+pub fn scan<'i, T: Scan<'i>>(input: &'i [u8]) -> Result<T, Error> {
     let mut at = 0;
     let record = T::scan(input, &mut at)?;
     end(input, &mut at)?;
@@ -627,7 +624,7 @@ pub fn scan<'i, T: Scan<'i>>(input: &'i [u8]) -> Result<T, SyntaxError> {
 /// Takes the end of a record: a newline, with a `\r` before it or not,
 /// or the end of the input.
 #[inline(always)]
-pub fn end(input: &[u8], at: &mut usize) -> Result<(), SyntaxError> {
+pub fn end(input: &[u8], at: &mut usize) -> Result<(), Error> {
     match &input[*at..] {
         [] => Ok(()),
         [b'\n', ..] => {
@@ -690,7 +687,7 @@ impl<'i, T> Records<'i, T> {
 }
 
 impl<'i, T: Scan<'i>> Iterator for Records<'i, T> {
-    type Item = Result<T, SyntaxError>;
+    type Item = Result<T, Error>;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -702,7 +699,7 @@ impl<'i, T> Records<'i, T> {
     /// The next record as `read` reads it, and its end; after one that
     /// doesn't read, the line after the one it began on.
     #[inline(always)]
-    fn step(&mut self, read: impl FnOnce(&'i [u8], &mut usize) -> Result<T, SyntaxError>) -> Option<Result<T, SyntaxError>> {
+    fn step(&mut self, read: impl FnOnce(&'i [u8], &mut usize) -> Result<T, Error>) -> Option<Result<T, Error>> {
         if self.at == self.input.len() {
             return None;
         }
@@ -724,7 +721,7 @@ pub enum ReadError {
     Io(std::io::Error),
     /// A line that is no record: which line, the first being 1, and
     /// what is wrong with it, at its offset in the stream.
-    Syntax { line: u64, error: SyntaxError },
+    Syntax { line: u64, error: Error },
 }
 
 impl std::fmt::Display for ReadError {
@@ -790,8 +787,8 @@ impl<R: std::io::BufRead> Lines<R> {
         }
         Some(match scan(&self.held) {
             Ok(record) => Ok(record),
-            Err(mut e) => {
-                e.offset += self.offset;
+            Err(e) => {
+                let e = e.shifted(self.offset);
                 Err(ReadError::Syntax { line: self.line, error: e })
             }
         })

@@ -21,7 +21,9 @@ use parso_core::ir_walk::{self, Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
 use parso_core::lr::{ExpectedTerm, Lr};
 use parso_core::modes::ModedLexError;
-use parso_core::syntax::{Found, Lexing, SyntaxError};
+// The input's error, beside the crate's own of a grammar.
+use parso_core::error::Error as SyntaxError;
+use parso_core::syntax::{Found, Lexing};
 use parso_core::tape::{Child, Reduction, RuleSym};
 
 use crate::grammar::{Grammar, NEXT_TIER, Row};
@@ -103,11 +105,11 @@ struct Rule {
     level: bool,
 }
 
-/// A token's text, already as an error shows it.
-struct Said(String);
+/// A token, already as an error shows it.
+struct Said(parso_core::error::Found);
 
 impl Found for Said {
-    fn found(&self) -> String {
+    fn found(&self) -> parso_core::error::Found {
         self.0.clone()
     }
 }
@@ -329,7 +331,7 @@ impl Handle {
             }
             _ => match std::str::from_utf8(input) {
                 Ok(text) => self.lex(text),
-                Err(e) => Err(SyntaxError { offset: e.valid_up_to(), message: "the input is not UTF-8".to_string() }),
+                Err(e) => Err(SyntaxError::syntax(e.valid_up_to(), "UTF-8", parso_core::error::Found::Byte(input[e.valid_up_to()]))),
             },
         }
     }
@@ -346,7 +348,7 @@ impl Handle {
         if !matches!(*self.scanner, Scanner::Counted(_)) {
             return match std::str::from_utf8(input) {
                 Ok(text) => self.parse(text),
-                Err(e) => Err(SyntaxError { offset: e.valid_up_to(), message: "the input is not UTF-8".to_string() }),
+                Err(e) => Err(SyntaxError::syntax(e.valid_up_to(), "UTF-8", parso_core::error::Found::Byte(input[e.valid_up_to()]))),
             };
         }
         let scan = self.lex_bytes(input)?;
@@ -384,7 +386,7 @@ impl Handle {
 
     /// `found` is a token's text as an error shows it, the token being
     /// at these bytes.
-    fn tree(&self, scan: Scan, end: usize, found: impl Fn(usize, usize) -> String) -> Result<Tree<'_>, SyntaxError> {
+    fn tree(&self, scan: Scan, end: usize, found: impl Fn(usize, usize) -> parso_core::error::Found) -> Result<Tree<'_>, SyntaxError> {
         let at = |pos: usize| match scan.spans.get(pos) {
             Some(&(from, to)) => (from as usize, Some(Said(found(from as usize, to as usize)))),
             None => (end, None),
@@ -400,7 +402,7 @@ impl Handle {
                     self.said[col].clone()
                 })
                 .collect();
-            return Err(SyntaxError::unexpected(offset, &expected, found.as_ref()));
+            return Err(parso_core::syntax::unexpected(offset, expected, found.as_ref()));
         }
         // The fold: a node a production, its children in `kids`; beside
         // each value where it starts and how deep it is.
@@ -430,7 +432,7 @@ impl Handle {
             let deep = deep + u32::from(rule.level);
             if self.nesting.is_some_and(|limit| deep > limit) {
                 let (offset, _) = at((r.end as usize).saturating_sub(1));
-                return Err(SyntaxError { offset, message: "nested too deep".to_string() });
+                return Err(SyntaxError::limit(offset, "nesting", self.nesting.unwrap_or(0) as usize));
             }
             stack.push((nodes.len() as u32, cursor, deep));
             nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });

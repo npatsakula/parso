@@ -59,7 +59,7 @@ fn field<'i>(cur: &mut Reader<'i>, depth: usize) -> Result<Field<'i>, Error> {
         Some(Prod::fixed32) => Value::Fixed32(cur.fixed32()?),
         Some(Prod::fixed64) => Value::Fixed64(cur.fixed64()?),
         Some(Prod::len) => Value::Bytes(Cow::Borrowed(cur.bytes()?)),
-        _ if depth == GROUPS => return Err(cur.error_here("groups nested too deep")),
+        _ if depth == GROUPS => return Err(Error::limit(cur.pos(), "nesting of groups", GROUPS)),
         _ => {
             cur.begin_group()?;
             let mut fields = Vec::new();

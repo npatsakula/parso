@@ -47,9 +47,9 @@ impl<'i> Reader<'i> {
         self.cur.ran_out()
     }
 
-    /// An error at the value ahead.
-    pub fn error_here(&self, what: impl Display) -> Error {
-        self.cur.error_here(what)
+    /// An error at the value ahead: `expected` where `found` stands.
+    pub fn error_here(&self, expected: impl Into<crate::Expected>, found: impl Into<crate::Found>) -> Error {
+        self.cur.error_here(expected, found)
     }
 
     /// Whether the input is read to its end.
@@ -115,7 +115,7 @@ impl<'i> Reader<'i> {
     #[inline]
     pub fn end(&mut self) -> Result<(), Error> {
         if self.more() {
-            return Err(self.error_here("the value has more in it than was expected"));
+            return Err(self.error_here("the end of a value's bytes", "more in it"));
         }
         self.cur.expect(K_End, "the end of a value's bytes").map(|_| ())
     }
@@ -130,7 +130,7 @@ impl<'i> Reader<'i> {
     /// length included.
     pub fn raw(&mut self) -> Result<&'i [u8], Error> {
         if self.implicit.is_some() {
-            return Err(self.error_here("a value of any kind has no tag of its own for another to stand in place of"));
+            return Err(Error::custom("a value of any kind has no tag of its own for another to stand in place of").with_span(self.cur.pos()..self.cur.pos()));
         }
         let Some(token) = self.cur.peek().filter(|_| self.more()) else {
             return Err(self.cur.refused("a value"));
@@ -143,7 +143,7 @@ impl<'i> Reader<'i> {
     /// The refusal of the value ahead, which is not `want`.
     pub fn refuse(&self, want: impl Display) -> Error {
         match self.peek_tag() {
-            Some((found, _)) => self.error_here(format!("expected {want}, found {found}")),
+            Some((found, _)) => Error::mismatch(self.cur.pos(), want.to_string(), found.to_string()),
             None => self.cur.refused(&want.to_string()),
         }
     }
@@ -153,7 +153,7 @@ impl<'i> Reader<'i> {
         let form = |constructed| if constructed { "constructed" } else { "primitive" };
         match self.peek_tag() {
             Some((found, is)) if found == want => {
-                self.error_here(format!("expected {want} {}, found it {}", form(constructed), form(is)))
+                Error::mismatch(self.cur.pos(), format!("{want} {}", form(constructed)), format!("it {}", form(is)))
             }
             _ => self.refuse(want),
         }

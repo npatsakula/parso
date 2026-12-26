@@ -310,7 +310,7 @@ fn refused(name: &str, handle: &Handle, mark: &str, docs: &[(String, Vec<&str>)]
                         let lexed = handle.lex(doc).is_ok();
                         assert_eq!((lexed, handle.parse(doc).is_ok()), [(true, true), (false, false), (true, false)][at], "{name}");
                     }
-                    cost(passes, mode, &docs, &|doc| handle.parse(doc).map_or_else(|e| e.offset, |tree| tree.tape().len()))
+                    cost(passes, mode, &docs, &|doc| handle.parse(doc).map_or_else(|e| e.offset().unwrap_or(0), |tree| tree.tape().len()))
                 })
             })
             .collect();

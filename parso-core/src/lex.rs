@@ -232,19 +232,9 @@ impl LexError {
 /// with commas and a final "or"; a longer set shows `cap` entries then
 /// `...`.
 fn byte_ranges_text(set: &ByteSet, cap: usize) -> String {
-    let ranges = set.ranges();
-    let capped = ranges.len() > cap;
-    let entries: Vec<String> = ranges
-        .iter()
-        .take(cap)
-        .map(|&(lo, hi)| {
-            if lo == hi {
-                format!("'{}'", escape_byte(lo))
-            } else {
-                format!("'{}'..='{}'", escape_byte(lo), escape_byte(hi))
-            }
-        })
-        .collect();
+    let capped = set.ranges().len() > cap;
+    let mut entries = byte_ranges(set);
+    entries.truncate(cap);
     let mut out = String::new();
     for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
@@ -262,8 +252,22 @@ fn byte_ranges_text(set: &ByteSet, cap: usize) -> String {
     out
 }
 
+/// Every entry of a byte set as source text: `'a'`, `'0'..='9'`.
+pub(crate) fn byte_ranges(set: &ByteSet) -> Vec<String> {
+    set.ranges()
+        .iter()
+        .map(|&(lo, hi)| {
+            if lo == hi {
+                format!("'{}'", escape_byte(lo))
+            } else {
+                format!("'{}'..='{}'", escape_byte(lo), escape_byte(hi))
+            }
+        })
+        .collect()
+}
+
 /// A byte as source text: printable ASCII as-is, the rest `\xNN`.
-fn escape_byte(b: u8) -> String {
+pub(crate) fn escape_byte(b: u8) -> String {
     match b {
         0x20..=0x7e => (b as char).to_string(),
         _ => format!("\\x{b:02x}"),

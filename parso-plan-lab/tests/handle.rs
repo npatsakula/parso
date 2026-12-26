@@ -17,7 +17,8 @@
 use std::path::Path;
 
 use parso_core::lr::{ExpectedTerm, ParseError};
-use parso_core::syntax::{Lexing, SyntaxError};
+use parso_core::error::Error as SyntaxError;
+use parso_core::syntax::{unexpected, Lexing};
 use parso_core::tape::Reduction;
 use parso_dsl::handle::Handle;
 use parso_dsl::parser::Tokens;
@@ -238,8 +239,8 @@ fn json_is_read_as_emitted() {
             let Err(e) = json_grammar::parse_kinds(&scan.kinds, &mut Vec::new()) else { return Some(None) };
             let expected: Vec<String> = e.expected.iter().map(json_grammar::describe_expected).collect();
             Some(Some(match scan.spans.get(e.pos) {
-                Some(&(from, to)) => SyntaxError::unexpected(from as usize, &expected, Some(&input[from as usize..to as usize])),
-                None => SyntaxError::unexpected(input.len(), &expected, None::<&str>),
+                Some(&(from, to)) => unexpected(from as usize, expected.clone(), Some(&input[from as usize..to as usize])),
+                None => unexpected(input.len(), expected.clone(), None::<&str>),
             }))
         },
     };
@@ -340,7 +341,7 @@ fn nix_is_read_as_emitted() {
             Err(e) => return Some(Err(e.into_syntax(input.len()))),
         };
         if open > 1 || (open == 1 && !scan.kinds.last().is_some_and(|kind| ignored.contains(kind))) {
-            return Some(Err(SyntaxError { offset: input.len(), message: format!("the input ends with {open} still open") }));
+            return Some(Err(SyntaxError::unclosed(input.len(), if open == 1 { "1 mode".to_string() } else { format!("{open} modes") }, None)));
         }
         let kept: Vec<usize> = (0..scan.kinds.len()).filter(|at| !ignored.contains(&scan.kinds[*at])).collect();
         Some(Ok((kept.iter().map(|at| scan.kinds[*at] as u32).collect(), kept.iter().map(|at| scan.spans[*at]).collect())))
@@ -363,7 +364,7 @@ fn nix_is_read_as_emitted() {
     println!("{taken} parsed of {cases}");
     assert!(cases > 500 && taken >= 6 && taken < cases, "{taken} of {cases}");
     let too_deep = handle.parse(&format!("{}x{}", "(".repeat(3000), ")".repeat(3000))).err().expect("past the limit");
-    assert_eq!(too_deep.message, "nested too deep");
+    assert_eq!(too_deep.message(), "nesting past the limit of 2048");
 }
 
 #[test]

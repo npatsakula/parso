@@ -307,15 +307,15 @@ mod tests {
         let status = ACCESS.find(" 200 ").unwrap() + 1;
         assert_eq!(
             error(&ACCESS.replace(" 200 ", " OK ")),
-            format!("syntax error at byte {status}: expected a number, found `OK 5123 \\\"-\\\" \\\"cur…` in `status`")
+            format!("at `status`: syntax error at byte {status}: expected a number, found `OK 5123 \\\"-\\\" \\\"cur…`")
         );
         assert_eq!(
             error(&ACCESS.replace("203.0.113.9", "203.0.113")),
-            "syntax error at byte 0: expected an IPv4 address, found `203.0.113 - alic…` in `ip`"
+            "at `ip`: syntax error at byte 0: expected an IPv4 address, found `203.0.113 - alic…`"
         );
         assert_eq!(
             error(&ACCESS.replace(" 200 ", " 70000 ")),
-            format!("syntax error at byte {status}: a number too large for u16 in `status`")
+            format!("at `status`: 70000 does not fit u16 (byte {status})")
         );
         assert_eq!(
             error(&ACCESS[..ACCESS.len() - 1]),
@@ -347,7 +347,7 @@ mod tests {
         assert!(all.next().unwrap().is_ok());
         assert_eq!(
             all.next().unwrap().unwrap_err().to_string(),
-            format!("syntax error at byte {}: expected an IPv4 address, found `not a record` in `ip`", ACCESS.len() + 2)
+            format!("at `ip`: syntax error at byte {}: expected an IPv4 address, found `not a record`", ACCESS.len() + 2)
         );
         assert!(all.next().unwrap().is_ok());
         assert!(all.next().is_none());
@@ -361,8 +361,8 @@ mod tests {
         assert_eq!(event.level, Level::Warn);
         let bad = line.replace("4821", "\"x\"");
         let error = scan::<Event>(bad.as_bytes()).unwrap_err();
-        assert_eq!(error.offset, 26, "{error}");
-        assert!(error.message.ends_with("in `payload`"), "{error}");
+        assert_eq!(error.offset(), Some(26), "{error}");
+        assert_eq!(error.path_text(), "payload", "{error}");
     }
 
     /// What is written is what was read, on generated lines, and a

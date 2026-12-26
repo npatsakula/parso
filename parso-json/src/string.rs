@@ -2,7 +2,13 @@
 //! and written on the way out, from one table.
 
 use crate::grammar::jsontoken;
-use crate::{Error, Result};
+use crate::{Error, ErrorKind, Result};
+
+/// An escape that is none, at no byte yet: the caller places it.
+#[cold]
+fn bad(found: &'static str) -> Error {
+    Error::new(ErrorKind::Syntax { expected: "an escape".into(), found: found.into(), contexts: Vec::new() })
+}
 use parso_core::escape::{EscapeMap, EscapeSpec};
 use std::borrow::Cow;
 
@@ -54,7 +60,7 @@ pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
     loop {
         // `bytes[i]` is a backslash.
         let Some(&e) = bytes.get(i + 1) else {
-            return Err(Error::custom("invalid escape in string"));
+            return Err(bad("an escape no character has"));
         };
         if e == b'u' {
             let hi = hex4(bytes, i + 2)?;
@@ -62,24 +68,24 @@ pub fn unescape(raw: &str) -> Result<Cow<'_, str>> {
             let code = if (0xD800..0xDC00).contains(&hi) {
                 // Surrogate pair: expect a low surrogate next.
                 if !(bytes.get(i) == Some(&b'\\') && bytes.get(i + 1) == Some(&b'u')) {
-                    return Err(Error::custom("lone leading surrogate in \\u escape"));
+                    return Err(bad("a leading surrogate alone"));
                 }
                 let lo = hex4(bytes, i + 2)?;
                 i += 6;
                 if !(0xDC00..0xE000).contains(&lo) {
-                    return Err(Error::custom("invalid low surrogate in \\u escape"));
+                    return Err(bad("a leading surrogate before no trailing one"));
                 }
                 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
             } else if (0xDC00..0xE000).contains(&hi) {
-                return Err(Error::custom("lone trailing surrogate in \\u escape"));
+                return Err(bad("a trailing surrogate alone"));
             } else {
                 hi
             };
-            out.push(char::from_u32(code).ok_or_else(|| Error::custom("invalid \\u escape"))?);
+            out.push(char::from_u32(code).ok_or_else(|| bad("a `\\u` of no four hex digits"))?);
         } else {
             match PLAIN.get(e as usize).copied().flatten() {
                 Some(p) => out.push(p as char),
-                None => return Err(Error::custom("invalid escape in string")),
+                None => return Err(bad("an escape no character has")),
             }
             i += 2;
         }
@@ -133,12 +139,12 @@ fn backslash(bytes: &[u8], from: usize) -> Option<usize> {
 #[inline]
 fn hex4(bytes: &[u8], at: usize) -> Result<u32> {
     let Some(&[a, b, c, d]) = bytes.get(at..at + 4).and_then(|four| <&[u8; 4]>::try_from(four).ok()) else {
-        return Err(Error::custom("invalid \\u escape"));
+        return Err(bad("a `\\u` of no four hex digits"));
     };
     let (a, b, c, d) = (HEX[a as usize], HEX[b as usize], HEX[c as usize], HEX[d as usize]);
     // 255 for a byte that is no digit, so one test for the four.
     if (a | b | c | d) > 15 {
-        return Err(Error::custom("invalid \\u escape"));
+        return Err(bad("a `\\u` of no four hex digits"));
     }
     Ok((a as u32) << 12 | (b as u32) << 8 | (c as u32) << 4 | d as u32)
 }

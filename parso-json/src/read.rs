@@ -7,7 +7,7 @@
 use crate::grammar::json_grammar::{self as g, steps as st, Prod};
 use crate::reader::{accept, Reader};
 use crate::string::unescape;
-use crate::{Error, Json};
+use crate::{Error, ErrorKind, Json};
 use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -18,12 +18,23 @@ pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
     let mut cur = Reader::new(input)?;
     let v = cur.value::<T>()?;
     if let Some(t) = cur.next_token()? {
-        return Err(Error::syntax(
-            t.start,
-            "trailing characters after the value",
-        ));
+        return Err(Error::syntax(t.start, "the end of the input", "more after the value"));
     }
     Ok(v)
+}
+
+/// The number at `t` does not fit `target`.
+#[cold]
+#[inline(never)]
+fn out_of_range(cur: &Reader<'_>, t: parso_core::lex::Spanned, target: &'static str) -> Error {
+    cur.error_of(ErrorKind::Range { value: cur.text_at(t).to_string(), target: target.into() })
+}
+
+/// The value at `t` is of another kind than `expected`.
+#[cold]
+fn mistyped(cur: &Reader<'_>, t: parso_core::lex::Spanned, expected: &'static str) -> Error {
+    let found = format!("`{}`", cur.text_at(t).escape_debug());
+    cur.error_of(ErrorKind::Type { expected: expected.into(), found: found.into() })
 }
 
 macro_rules! number_via_parse {
@@ -32,22 +43,11 @@ macro_rules! number_via_parse {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let t = cur.pull_value()?;
                 if g::choose_value(t.kind as u8) != Some(Prod::number) {
-                    let found = cur.span_text(t);
-                    let msg = format!(
-                        "expected a number, found `{}`",
-                        found.escape_debug()
-                    );
-                    return Err(cur.error_here(msg));
+                    return Err(mistyped(cur, t, "a number"));
                 }
                 match cur.span_text(t).parse::<$t>() {
                     Ok(v) => Ok(v),
-                    Err(_) => {
-                        let msg = format!(
-                            "invalid number `{}`",
-                            cur.span_text(t)
-                        );
-                        Err(cur.error_here(msg))
-                    }
+                    Err(_) => Err(out_of_range(cur, t, stringify!($t))),
                 }
             }
         }
@@ -59,19 +59,11 @@ impl<'i> Read<'i, Json> for f64 {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
-            let found = cur.span_text(t);
-            let msg = format!(
-                "expected a number, found `{}`",
-                found.escape_debug()
-            );
-            return Err(cur.error_here(msg));
+            return Err(mistyped(cur, t, "a number"));
         }
         match crate::number::parse_f64(cur.span_text(t)) {
             Some(v) => Ok(v),
-            None => {
-                let msg = format!("invalid number `{}`", cur.span_text(t));
-                Err(cur.error_here(msg))
-            }
+            None => Err(out_of_range(cur, t, "f64")),
         }
     }
 }
@@ -82,16 +74,11 @@ impl<'i> Read<'i, Json> for f32 {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::number) {
-            let found = cur.span_text(t);
-            let msg = format!("expected a number, found `{}`", found.escape_debug());
-            return Err(cur.error_here(msg));
+            return Err(mistyped(cur, t, "a number"));
         }
         match cur.span_text(t).parse::<f32>() {
             Ok(v) => Ok(v),
-            Err(_) => {
-                let msg = format!("invalid number `{}`", cur.span_text(t));
-                Err(cur.error_here(msg))
-            }
+            Err(_) => Err(out_of_range(cur, t, "f32")),
         }
     }
 }
@@ -102,7 +89,7 @@ impl<'i> Read<'i, Json> for bool {
         match g::choose_value(t.kind as u8) {
             Some(Prod::r#true) => Ok(true),
             Some(Prod::r#false) => Ok(false),
-            _ => Err(cur.error_here("expected a boolean")),
+            _ => Err(mistyped(cur, t, "a boolean")),
         }
     }
 }
@@ -111,17 +98,12 @@ impl<'i> Read<'i, Json> for String {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
-            let found = cur.span_text(t);
-            let msg = format!(
-                "expected a string, found `{}`",
-                found.escape_debug()
-            );
-            return Err(cur.error_here(msg));
+            return Err(mistyped(cur, t, "a string"));
         }
         let raw = cur.span_text(t);
         let decoded = match unescape(&raw[1..raw.len() - 1]) {
             Ok(d) => d.into_owned(),
-            Err(e) => return Err(Error::syntax(t.start + 1, e.to_string())),
+            Err(e) => return Err(e.with_span(t.start + 1..t.start + 1)),
         };
         Ok(decoded)
     }
@@ -174,7 +156,8 @@ fn read_map<'i, V: Read<'i, Json>>(
         let key = cur.decode_key(t)?;
         let value = cur.value::<V>()?;
         if let Some(key) = insert(key, value) {
-            return Err(cur.err_at(at, format!("duplicate key `{key}`")));
+            let first = None;
+            return Err(cur.err_at(at, ErrorKind::Duplicate { what: "key", name: key, first }));
         }
     }
 }
@@ -218,18 +201,12 @@ impl<'i> Read<'i, Json> for &'i str {
     ) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
-            let found = cur.span_text(t);
-            let msg = format!(
-                "expected a string, found `{}`",
-                found.escape_debug()
-            );
-            return Err(cur.error_here(msg));
+            return Err(mistyped(cur, t, "a string"));
         }
         let raw = cur.text_at(t);
         if raw.as_bytes().contains(&b'\\') {
-            return Err(cur.error_here(
-                "string contains escapes and cannot borrow — use Cow or String",
-            ));
+            return Err(Error::custom("a string with escapes, which a `&str` cannot borrow: read a `Cow<str>` or a `String`")
+                .with_span(t.start..t.start));
         }
         Ok(&raw[1..raw.len() - 1])
     }
@@ -243,18 +220,13 @@ impl<'i> Read<'i, Json> for Cow<'i, str> {
     ) -> Result<Self, Error> {
         let t = cur.pull_value()?;
         if g::choose_value(t.kind as u8) != Some(Prod::string) {
-            let found = cur.span_text(t);
-            let msg = format!(
-                "expected a string, found `{}`",
-                found.escape_debug()
-            );
-            return Err(cur.error_here(msg));
+            return Err(mistyped(cur, t, "a string"));
         }
         let raw = cur.text_at(t);
         if !raw.as_bytes().contains(&b'\\') {
             return Ok(Cow::Borrowed(&raw[1..raw.len() - 1]));
         }
-        Ok(unescape(&raw[1..raw.len() - 1])?)
+        Ok(unescape(&raw[1..raw.len() - 1]).map_err(|e| e.with_span(t.start + 1..t.start + 1))?)
     }
 }
 
@@ -269,12 +241,12 @@ impl<'i> Read<'i, Json> for () {
     ) -> Result<Self, Error> {
         let v = st::pull(cur);
         let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
-            return Err(cur.tok_err(v.tok(), "expected '['"));
+            return Err(cur.type_err(v.tok(), "'['"));
         };
         let elements = accept!(cur, open, v).enter();
         let e = st::pull(cur);
         let Ok(st::Choice_elements::nil(close)) = elements.choose(e.kind()) else {
-            return Err(cur.tok_err(e.tok(), "expected ']'"));
+            return Err(cur.tok_err(e.tok(), "']'"));
         };
         Ok(accept!(cur, close, e).give(()))
     }
@@ -282,7 +254,7 @@ impl<'i> Read<'i, Json> for () {
 
 #[cold]
 fn tuple_short<'i>(cur: &Reader<'i>, have: usize, want: usize) -> Error {
-    cur.error_here(format!("invalid length {have}, expected {want} elements for a tuple"))
+    cur.error_of(ErrorKind::Type { expected: format!("an array of {want}").into(), found: format!("one of {have}").into() })
 }
 
 macro_rules! tuple_json {
@@ -294,7 +266,7 @@ macro_rules! tuple_json {
                 let v = st::pull(cur);
                 {
                     let Ok(st::Choice_value::array(open)) = st::begin_value().choose(v.kind()) else {
-                        return Err(cur.tok_err(v.tok(), "expected '['"));
+                        return Err(cur.type_err(v.tok(), "'['"));
                     };
                     let elements = accept!(cur, open, v).enter();
                     cur.enter()?;
@@ -322,7 +294,7 @@ macro_rules! tuple_json {
                     )*
                     let e = st::pull(cur);
                     let Ok(st::Choice_elements_rest::nil(close)) = rest.choose(e.kind()) else {
-                        return Err(cur.tok_err(e.tok(), "expected ']'"));
+                        return Err(cur.tok_err(e.tok(), "']'"));
                     };
                     let done = accept!(cur, close, e);
                     cur.exit();

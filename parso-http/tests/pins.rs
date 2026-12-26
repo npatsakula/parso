@@ -112,15 +112,15 @@ fn a_length_said_two_ways_is_refused() {
     let said = |bytes: &[u8]| request(bytes).unwrap_err().to_string();
     assert_eq!(
         said(b"POST / HTTP/1.1\r\nContent-Length: 3\r\ncontent-length: 4\r\n\r\n"),
-        "syntax error at byte 36: a second Content-Length, of another value"
+        "header `Content-Length` given twice at byte 36"
     );
     assert_eq!(
         said(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n"),
-        "syntax error at byte 45: Content-Length and Transfer-Encoding both, which say the body's length two ways"
+        "syntax error at byte 45: expected the body's length said once, found Content-Length and Transfer-Encoding both"
     );
     assert_eq!(
         response(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap_err().to_string(),
-        "syntax error at byte 36: Content-Length and Transfer-Encoding both, which say the body's length two ways"
+        "syntax error at byte 36: expected the body's length said once, found Content-Length and Transfer-Encoding both"
     );
     // The same length twice says it one way.
     let (head, _) = request(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length:  3\r\n\r\n").unwrap().unwrap();

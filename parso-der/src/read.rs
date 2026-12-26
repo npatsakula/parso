@@ -42,7 +42,7 @@ pub fn read<'i, T: Read<'i, Der>>(input: &'i [u8]) -> Result<T, Error> {
     let value = cur.value::<T>()?;
     let at = cur.pos();
     if cur.is_done().ok() != Some(true) {
-        return Err(Error::at(at, "trailing bytes after the value"));
+        return Err(Error::syntax(at, "the end of the input", "more bytes"));
     }
     Ok(value)
 }
@@ -69,8 +69,8 @@ macro_rules! integers {
             #[inline]
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let at = cur.pos();
-                let n = $wide(cur.primitive(Tag::INTEGER)?).map_err(|what| Error::at(at, what))?;
-                <$t>::try_from(n).map_err(|_| Error::at(at, format!("{n} does not fit {}", stringify!($t))))
+                let n = $wide(cur.primitive(Tag::INTEGER)?).map_err(|e| e.at(at))?;
+                <$t>::try_from(n).map_err(|_| Error::range(at, n, stringify!($t)))
             }
         }
 
@@ -94,7 +94,7 @@ impl<'i> Read<'i, Der> for bool {
         match cur.primitive(Tag::BOOLEAN)? {
             [0x00] => Ok(false),
             [0xFF] => Ok(true),
-            _ => Err(Error::at(at, "a BOOLEAN is one byte, 0x00 or 0xFF")),
+            _ => Err(Error::syntax(at, "a BOOLEAN of one byte, 0x00 or 0xFF", "another")),
         }
     }
 }
@@ -111,7 +111,7 @@ impl<'i> Read<'i, Der> for () {
         let at = cur.pos();
         match cur.primitive(Tag::NULL)? {
             [] => Ok(()),
-            _ => Err(Error::at(at, "a NULL has no bytes")),
+            _ => Err(Error::syntax(at, "a NULL of no bytes", "one of bytes")),
         }
     }
 }
@@ -133,9 +133,9 @@ impl<'i> Read<'i, Der> for &'i str {
         let tag = TEXT.into_iter().find(|tag| cur.at(*tag)).unwrap_or(Tag::UTF8_STRING);
         let body = cur.primitive(tag)?;
         if tag != Tag::UTF8_STRING && !body.is_ascii() {
-            return Err(Error::at(at, format!("a {tag} is ASCII")));
+            return Err(Error::syntax(at, format!("a {tag} in ASCII"), "bytes that are not ASCII"));
         }
-        std::str::from_utf8(body).map_err(|_| Error::at(at, "the string is not UTF-8"))
+        std::str::from_utf8(body).map_err(|_| Error::syntax(at, "UTF-8 text", "bytes that are not UTF-8"))
     }
 }
 
@@ -204,7 +204,8 @@ impl<'i, T: Read<'i, Der>> Read<'i, Der> for Vec<T> {
         cur.begin(Tag::SEQUENCE)?;
         let mut out = Vec::new();
         while cur.more() {
-            out.push(T::read(cur)?);
+            let item = T::read(cur).map_err(|e| e.in_index(out.len()))?;
+            out.push(item);
         }
         cur.end()?;
         Ok(out)

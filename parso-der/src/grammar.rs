@@ -162,24 +162,56 @@ pub fn tag(token: &[u8]) -> Tag {
     Tag { class, number }
 }
 
+/// Why an INTEGER's bytes are not one, or not one that is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegerError {
+    /// No bytes.
+    Empty,
+    /// More bytes than say the number: a first byte of only its sign.
+    Padded,
+    /// More bytes than 128 bits hold.
+    Wide(usize),
+    /// A negative number, read as one with no sign.
+    Negative(i128),
+}
+
+impl IntegerError {
+    /// The error of the INTEGER at `at`.
+    #[cold]
+    pub fn at(self, at: usize) -> Error {
+        match self {
+            IntegerError::Empty => Error::syntax(at, "an INTEGER of one byte at least", "one of no bytes"),
+            IntegerError::Padded => Error::syntax(at, "an INTEGER in the fewest bytes that say it", "one in more"),
+            IntegerError::Wide(_) => Error::limit(at, "bytes of an INTEGER", 16),
+            IntegerError::Negative(n) => Error::range(at, n, "u128"),
+        }
+    }
+}
+
+impl std::fmt::Display for IntegerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.at(0).message())
+    }
+}
+
 /// An integer's bytes, held to the fewest that say it: two's
 /// complement, the high byte first.
 #[inline]
-pub fn integer(body: &[u8]) -> Result<&[u8], &'static str> {
+pub fn integer(body: &[u8]) -> Result<&[u8], IntegerError> {
     match body {
-        [] => Err("an integer of no bytes"),
-        [0x00, next, ..] if next & 0x80 == 0 => Err("an integer in more bytes than say it"),
-        [0xFF, next, ..] if next & 0x80 != 0 => Err("an integer in more bytes than say it"),
+        [] => Err(IntegerError::Empty),
+        [0x00, next, ..] if next & 0x80 == 0 => Err(IntegerError::Padded),
+        [0xFF, next, ..] if next & 0x80 != 0 => Err(IntegerError::Padded),
         _ => Ok(body),
     }
 }
 
 /// An integer's number, one that 128 bits with a sign hold.
 #[inline]
-pub fn signed(body: &[u8]) -> Result<i128, String> {
+pub fn signed(body: &[u8]) -> Result<i128, IntegerError> {
     let body = integer(body)?;
     if body.len() > 16 {
-        return Err(format!("an integer of {} bytes is more than 128 bits hold", body.len()));
+        return Err(IntegerError::Wide(body.len()));
     }
     let sign = if body[0] & 0x80 != 0 { -1i128 } else { 0 };
     Ok(body.iter().fold(sign, |n, &byte| n << 8 | i128::from(byte)))
@@ -188,12 +220,12 @@ pub fn signed(body: &[u8]) -> Result<i128, String> {
 /// An integer's number, one that 128 bits with no sign hold: what
 /// [`signed`] reads, and a zero byte before sixteen more.
 #[inline]
-pub fn unsigned(body: &[u8]) -> Result<u128, String> {
+pub fn unsigned(body: &[u8]) -> Result<u128, IntegerError> {
     match integer(body)? {
         [0x00, rest @ ..] if rest.len() == 16 => Ok(rest.iter().fold(0, |n, &byte| n << 8 | u128::from(byte))),
         _ => {
             let n = signed(body)?;
-            u128::try_from(n).map_err(|_| format!("{n} is negative"))
+            u128::try_from(n).map_err(|_| IntegerError::Negative(n))
         }
     }
 }

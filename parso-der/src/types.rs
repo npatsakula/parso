@@ -54,7 +54,7 @@ macro_rules! of_bytes {
 }
 of_bytes! {
     (Integer<'i>, INTEGER,
-        |body, at| integer(body).map(|body| Integer(Cow::Borrowed(body))).map_err(|what| Error::at(at, what)))
+        |body, at| integer(body).map(|body| Integer(Cow::Borrowed(body))).map_err(|e| e.at(at)))
     (OctetString<'i>, OCTET_STRING, |body, _at| Ok(OctetString(Cow::Borrowed(body))))
     (BitString<'i>, BIT_STRING,
         |body, at| match body {
@@ -63,7 +63,7 @@ of_bytes! {
             {
                 Ok(BitString { unused: *unused, bytes: Cow::Borrowed(bytes) })
             }
-            _ => Err(Error::at(at, "a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero")),
+            _ => Err(Error::syntax(at, "a BIT STRING: a count of unused bits, 0 to 7, and bytes whose unused bits are zero", "another")),
         })
     (UtcTime<'i>, UTC_TIME, |body, at| ascii(body, at).map(UtcTime))
     (GeneralizedTime<'i>, GENERALIZED_TIME, |body, at| ascii(body, at).map(GeneralizedTime))
@@ -72,13 +72,13 @@ of_bytes! {
 fn ascii(body: &[u8], at: usize) -> Result<&str, Error> {
     match std::str::from_utf8(body) {
         Ok(text) if text.is_ascii() => Ok(text),
-        _ => Err(Error::at(at, "a time is ASCII")),
+        _ => Err(Error::syntax(at, "a time in ASCII", "bytes that are not ASCII")),
     }
 }
 
 impl Write<Der> for Integer<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        out.primitive(Tag::INTEGER, integer(&self.0).map_err(Error::custom)?)
+        out.primitive(Tag::INTEGER, integer(&self.0).map_err(|e| Error::custom(e))?)
     }
 }
 
@@ -211,7 +211,7 @@ impl<'i> Read<'i, Der> for Oid<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let body = cur.primitive(Tag::OBJECT_IDENTIFIER)?;
-        Oid::from_bytes(body).ok_or_else(|| Error::at(at, "an OBJECT IDENTIFIER's numbers are not as they are written"))
+        Oid::from_bytes(body).ok_or_else(|| Error::syntax(at, "an OBJECT IDENTIFIER's numbers as they are written", "bytes that are not"))
     }
 }
 

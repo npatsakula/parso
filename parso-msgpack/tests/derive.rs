@@ -195,20 +195,20 @@ fn fields_absent_unknown_and_twice() {
         read::<Loose<'_>>(&[0x96, 7, 0xa1, b'n', 1, 2, 0xc0, 0x91, 0xc3]).unwrap(),
         Loose { id: 7, name: "n", count: 1, level: 2, note: None }
     );
-    assert_eq!(refusal::<Loose<'_>>(&[0x81, 0xa2, b'i', b'd', 7]), "syntax error at byte 0: `Loose` is missing its field `name`");
-    assert_eq!(refusal::<Loose<'_>>(&[0x91, 7]), "syntax error at byte 0: `Loose` is missing its field `name`");
+    assert_eq!(refusal::<Loose<'_>>(&[0x81, 0xa2, b'i', b'd', 7]), "missing field `name` at byte 0");
+    assert_eq!(refusal::<Loose<'_>>(&[0x91, 7]), "missing field `name` at byte 0");
     assert_eq!(
         refusal::<Loose<'_>>(&[0x82, 0xa2, b'i', b'd', 7, 0xa2, b'I', b'D', 8]),
-        "syntax error at byte 5: `Loose` has its field `id` twice"
+        "field `id` given twice at byte 5"
     );
     // A key that is no string names no field, and is skipped with its
     // value as an unknown name is: an integer, an array.
-    assert_eq!(refusal::<Loose<'_>>(&[0x81, 1, 2]), "syntax error at byte 0: `Loose` is missing its field `id`");
+    assert_eq!(refusal::<Loose<'_>>(&[0x81, 1, 2]), "missing field `id` at byte 0");
     assert_eq!(
         read::<Loose<'_>>(&[0x84, 0xa2, b'i', b'd', 7, 1, 2, 0x92, 1, 2, 0x80, 0xa4, b'n', b'a', b'm', b'e', 0xa1, b'n']).unwrap(),
         Loose { id: 7, name: "n", count: 0, level: 3, note: None }
     );
-    assert_eq!(refusal::<Loose<'_>>(&[0x07]), "syntax error at byte 0: expected a map or an array, found an integer");
+    assert_eq!(refusal::<Loose<'_>>(&[0x07]), "expected a map or an array, found an integer at byte 0");
 
     #[derive(Debug, PartialEq, ReadMsgpack)]
     #[deny_unknown]
@@ -218,42 +218,42 @@ fn fields_absent_unknown_and_twice() {
     assert_eq!(read::<Strict>(&[0x81, 0xa1, b'a', 1]).unwrap(), Strict { a: 1 });
     assert_eq!(
         refusal::<Strict>(&[0x82, 0xa1, b'a', 1, 0xa1, b'b', 2]),
-        "syntax error at byte 4: `Strict` has no field `b`"
+        "unknown field `b`, perhaps `a` at byte 4"
     );
     assert_eq!(
         refusal::<Strict>(&[0x82, 0xa1, b'a', 1, 5, 2]),
-        "syntax error at byte 4: `Strict` has a key that is not text, and no field is named by one"
+        "expected a field's name, found a key that is not text at byte 4"
     );
-    assert_eq!(refusal::<Strict>(&[0x92, 1, 2]), "syntax error at byte 2: Strict has more in it than was expected");
+    assert_eq!(refusal::<Strict>(&[0x92, 1, 2]), "expected an array of 1 for `Strict`, found a longer one at byte 2");
 }
 
 #[test]
 fn variants_by_their_names() {
     assert_eq!(read::<Shape>(b"\xa5Empty").unwrap(), Shape::Empty);
-    assert_eq!(refusal::<Shape>(b"\xa4Oval"), "syntax error at byte 0: `Shape` has no variant `Oval`");
+    assert_eq!(refusal::<Shape>(b"\xa4Oval"), "unknown variant `Oval` at byte 0");
     assert_eq!(
         refusal::<Shape>(b"\xa3Dot"),
-        "syntax error at byte 0: `Shape::Dot` holds a value: a map of its name to it was expected"
+        "expected a map of `Shape::Dot`'s name to its value, found its name alone at byte 0"
     );
     assert_eq!(
         refusal::<Shape>(b"\x81\xa5Empty\xc0"),
-        "syntax error at byte 0: `Shape::Empty` holds nothing: its name alone was expected"
+        "expected `Shape::Empty`'s name alone, found a map of its name to a value at byte 0"
     );
     assert_eq!(
         refusal::<Shape>(b"\x82\xa5Empty\xc0\xa5Empty\xc0"),
-        "syntax error at byte 0: expected a map of one pair, a variant, found one of 2"
+        "expected a map of one pair, a variant, found one of 2 at byte 0"
     );
-    assert_eq!(refusal::<Shape>(&[0x01]), "syntax error at byte 0: expected a string, found an integer");
+    assert_eq!(refusal::<Shape>(&[0x01]), "expected a string, found an integer at byte 0");
     // A tuple variant is an array of its length.
     let line = write(&Shape::Line(Point { x: 1, y: 2 }, Point { x: 3, y: 4 })).unwrap();
     assert_eq!(line, b"\x81\xa4Line\x92\x82\xa1x\x01\xa1y\x02\x82\xa1x\x03\xa1y\x04");
     assert_eq!(
         refusal::<Shape>(b"\x81\xa4Line\x91\x92\x01\x02"),
-        "syntax error at byte 6: expected an array of 2, found one of 1"
+        "expected an array of 2, found one of 1 at byte 6"
     );
     assert_eq!(
         refusal::<Shape>(b"\x81\xa4Line\x93\x92\x01\x02\x92\x03\x04\xc0"),
-        "syntax error at byte 6: expected an array of 2, found one of 3"
+        "expected an array of 2, found one of 3 at byte 6"
     );
 
     #[derive(Debug, PartialEq, ReadMsgpack, WriteMsgpack, Serialize, Deserialize)]

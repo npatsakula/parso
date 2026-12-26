@@ -183,16 +183,11 @@ impl StreamEvents {
                 // The stream ended cleanly between events — the same
                 // end-of-input semantics the resident walk reports.
                 if !self.seen_root {
-                    return Err(Halt::Err(Error::syntax(
-                        self.pos as usize,
-                        "expected an element, found end of input",
-                    )));
+                    return Err(Halt::Err(Error::unexpected(self.pos as usize, ["an element"], None)));
                 }
                 if let Some((name, at)) = self.stack.last() {
-                    return Err(Halt::Err(Error::syntax(
-                        *at as usize,
-                        format!("unclosed element `{name}`"),
-                    )));
+                    let at = *at as usize;
+                    return Err(Halt::Err(Error::unclosed(self.pos as usize, format!("element `{name}`"), Some(at..at + 1 + name.len()))));
                 }
                 return Err(Halt::Done);
             }
@@ -213,15 +208,12 @@ impl StreamEvents {
             }
             Some(Next::Pi) => match checks::pi_parts(wstr(window, base, first.start + 2, first.end - 2)) {
                 Some((target, data)) => Ok(EventStep::Event(Event::PI { target, data })),
-                None => Err(Halt::Err(Error::syntax(first.start as usize, checks::NO_PI_TARGET))),
+                None => Err(Halt::Err(Error::at(first.start as usize, checks::no_pi_target()))),
             },
             Some(Next::Doctype) => self.doctype(first, window, base, last),
             None => {
                 let text = wstr(window, base, first.start, first.end);
-                Err(Halt::Err(Error::syntax(
-                    first.start as usize,
-                    syntax::refused(place, first.kind as u8, text),
-                )))
+                Err(Halt::Err(Error::at(first.start as usize, syntax::refused(place, first.kind as u8, text))))
             }
         }
     }
@@ -250,7 +242,10 @@ impl StreamEvents {
     ) -> PResult<EventStep<'b>> {
         match syntax::doctype(open, |t| t.kind as u8, || self.fetch(window, base, last))? {
             Ok(_whole) => {}
-            Err((_, None)) => return Err(Halt::Err(Error::syntax(open.start as usize, "unclosed DOCTYPE"))),
+            Err((_, None)) => {
+                let at = open.start as usize;
+                return Err(Halt::Err(Error::unclosed(self.pos as usize, "a DOCTYPE", Some(at..at + 9))));
+            }
             Err((words, found)) => return Err(self.refused(words, found, window, base)),
         }
         self.seen_doctype = true;
@@ -278,7 +273,7 @@ impl StreamEvents {
             }
             Step::NeedInput { .. } => Err(Halt::Need),
             Step::Done => Err(Halt::Done),
-            Step::Stuck(e) => Err(Halt::Err(Error::from_lex(e))),
+            Step::Stuck(e) => Err(Halt::Err(parso_core::syntax::Lexing::into_syntax(e, 0))),
         }
     }
 
@@ -291,7 +286,7 @@ impl StreamEvents {
         let t = self.peek(window, base, last)?;
         self.pending = None;
         self.modes.apply(self.engine.then(t.kind)).map_err(|_| {
-            Halt::Err(Error::syntax(t.start as usize, "closes nothing that is open"))
+            Halt::Err(Error::syntax(t.start as usize, "a token", "a close of nothing open"))
         })?;
         Ok(t)
     }
@@ -315,11 +310,11 @@ impl StreamEvents {
     #[cold]
     fn refused(&self, words: &str, found: Option<Tok>, window: &[u8], base: u64) -> Halt {
         Halt::Err(match found {
-            Some(t) => Error::syntax(
-                t.start as usize,
-                format!("expected {words}, found `{}`", wstr(window, base, t.start, t.end).escape_debug()),
-            ),
-            None => Error::syntax(self.pos as usize, format!("expected {words}, found end of input")),
+            Some(t) => {
+                let found = crate::Found::Text(wstr(window, base, t.start, t.end).escape_debug().to_string());
+                Error::unexpected(t.start as usize, [words.to_string()], Some(found))
+            }
+            None => Error::unexpected(self.pos as usize, [words.to_string()], None),
         })
     }
 
@@ -348,7 +343,7 @@ impl StreamEvents {
                     let (t, (_, eq)) = accept!(self, attr.enter().only(), t, window, base);
                     let aname = wstr(window, base, t.start, t.end);
                     if attrs.iter().any(|a| a.name == aname) {
-                        return Err(Halt::Err(Error::syntax(t.start as usize, checks::duplicate(aname))));
+                        return Err(Halt::Err(Error::at(t.start as usize, checks::duplicate(aname))));
                     }
                     let (_, value) = accept!(self, eq, self.fetch(window, base, last)?, window, base);
                     let q = self.fetch(window, base, last)?;
@@ -379,7 +374,7 @@ impl StreamEvents {
         // to look an event ahead, and a place can't be.
         if let Some(_inside) = open {
             if self.stack.len() >= self.max_depth as usize {
-                return Err(Halt::Err(Error::syntax(lt.start as usize, "nesting limit exceeded")));
+                return Err(Halt::Err(Error::at(lt.start as usize, checks::too_deep(self.max_depth))));
             }
             self.stack.push((name.to_string(), lt.start));
         }
@@ -403,10 +398,7 @@ impl StreamEvents {
         let _whole: st::Root = accept!(self, at, self.fetch(window, base, last)?, window, base).1;
         let (open, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
         if open != name {
-            return Err(Halt::Err(Error::syntax(
-                ltslash.start as usize,
-                checks::mismatched(&open, name),
-            )));
+            return Err(Halt::Err(Error::at(ltslash.start as usize, checks::mismatched(&open, name))));
         }
         Ok(EventStep::Event(Event::EndTag { name }))
     }
@@ -604,10 +596,7 @@ impl<R: std::io::Read> ReaderEvents<R> {
                         || (keep == 0 && self.filled == self.buf.len())
                     {
                         if self.buf.len() >= self.max_window {
-                            return Err(Error::syntax(
-                                carry_from as usize,
-                                format!("an event longer than the window's limit of {} bytes", self.max_window),
-                            ));
+                            return Err(Error::limit(carry_from as usize, "bytes of an event", self.max_window));
                         }
                         let grown = (self.buf.len() * 2).min(self.max_window);
                         self.buf.resize(grown, 0);

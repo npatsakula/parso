@@ -33,8 +33,12 @@ is said first.
 **The cursor every grammar has.** `read::Reader<'i, A, E>` over a
 `Lookahead`: `pos`, `next`, `peek`, `bump`, `text`, `is_done`,
 `error_here`, `error_at`, `unexpected`, `refused`. `E` is the error a
-read returns, anything a `SyntaxError` turns into, so a format's own
-error is what comes back and no reader converts one by hand. What only
+read returns, anything `parso::Error` turns into: every format's error
+is that one type, so what comes back is it and no reader converts one
+by hand. `unexpected` says a token the grammar refuses, a
+`Syntax` error; `mismatch` and `mistyped` a value of another kind than
+a typed read wanted, a `Type` error, with what was expected and found
+kept as data. What only
 the lexer has, a counted token's `body`, a container's `open`, a
 batch's `after`, is asked of `lexer()`: the cursor doesn't deref to it,
 so a reader's completions are the reader's.

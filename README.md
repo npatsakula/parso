@@ -59,6 +59,27 @@ let p: Point = parso_json::read(r#"{"x": 1, "y": 2}"#)?;
 assert_eq!(parso_json::write(&p)?, r#"{"x":1,"y":2}"#);
 ```
 
+Every reader returns one error type, `parso::Error`, a pointer wide. Its
+`kind()` is data, each kind holding its evidence: `Syntax { expected,
+found, contexts }`, `Eof { expected, open }`, `Type { expected, found }`,
+`Range { value, target }`, `Missing { field }`, `Unknown { name, nearest
+}`, `Duplicate { name, first }`, `Limit { what, limit }`, and `Custom`,
+the one of free text; with it the bytes it is at and the path of fields
+to it. The message is computed from that:
+
+```rust
+#[derive(ReadJson)]
+struct Server { port: u16 }
+#[derive(ReadJson)]
+struct Config { servers: Vec<Server> }
+
+let text = r#"{"servers": [{"port": 80}, {"port": 70000}]}"#;
+let e = parso_json::read::<Config>(text).unwrap_err();
+assert!(matches!(e.kind(), parso::ErrorKind::Range { value, target } if value == "70000" && target == "u16"));
+assert_eq!(e.to_string(), "at `servers[1].port`: 70000 does not fit u16 (byte 36)");
+println!("{}", e.render(text.as_bytes())); // the line, and a caret under 70000
+```
+
 `parso-derive` is what the derives are built from, for a format of your
 own. `parso-plan-lab` holds the benchmarks and the agreement runs against
 other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,

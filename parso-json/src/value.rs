@@ -78,7 +78,12 @@ impl std::ops::Deref for NumText<'_> {
 /// number spellings borrow from the document (the crate's borrowing
 /// tier applied to the DOM — zero copy); escaped content owns
 /// through `Cow`.
+///
+/// The tag is a word, as wide as what follows it: a `Result<Value, Error>`
+/// keeps its error in the tag's spare values, and with a byte of tag a
+/// value moved out of one went across in pieces, around the padding.
 #[derive(Clone, Debug, PartialEq)]
+#[repr(u64)]
 pub enum Value<'i> {
     Null,
     Bool(bool),
