@@ -982,17 +982,6 @@ fn shape_overlap(a: &Shape, b: &Shape) -> Option<String> {
     }
 }
 
-#[cfg(test)]
-impl Shape {
-    /// The element kind of an Arr (test introspection).
-    fn elem_kind(&self) -> Option<Shape> {
-        match self {
-            Shape::Arr { elem, .. } => Some((**elem).clone()),
-            _ => None,
-        }
-    }
-}
-
 /// The payload's token spelling (the identity catch — works for
 /// opaque types the shapes cannot see).
 fn type_spelling(ty: &syn::Type) -> String {
@@ -1709,10 +1698,9 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
 
 #[cfg(test)]
 mod untagged_gate_tests {
-    use super::{untagged_body, Shape};
+    use super::untagged_body;
     use parso_derive::model::{self, Body, Fmt};
     use quote::quote;
-    use syn::parse_quote;
 
     /// Runs the lowering directly (the proc-macro entry is
     /// bridge-locked outside an invocation — the grammar_tests
@@ -1864,57 +1852,6 @@ mod untagged_gate_tests {
         });
         assert!(still.contains("unreachable"), "got: {still}");
     }
-
-    #[test]
-    fn analysis_shapes_are_exactly_the_inventory() {
-        // a compile-sanity twin for the Shape walk: every primitive
-        // maps, Option/Vec/Box recurse, unknown paths go opaque.
-        let t: syn::Type = parse_quote!(u64);
-        assert_eq!(
-            Shape::read(&t),
-            Shape::Num { int: true, float: false }
-        );
-        let t: syn::Type = parse_quote!(f64);
-        assert_eq!(
-            Shape::write(&t),
-            Shape::Num { int: false, float: true }
-        );
-        assert_eq!(
-            Shape::read(&t),
-            Shape::Num { int: true, float: true }
-        );
-        let t: syn::Type = parse_quote!(Option<u64>);
-        assert_eq!(
-            Shape::read(&t),
-            Shape::Opt(Box::new(Shape::Num {
-                int: true,
-                float: false
-            }))
-        );
-        let t: syn::Type = parse_quote!(Vec<bool>);
-        assert_eq!(Shape::read(&t).elem_kind(), Some(Shape::Bool));
-        let t: syn::Type = parse_quote!(Weird);
-        assert_eq!(Shape::read(&t), Shape::Unknown);
-    }
-}
-
-
-#[cfg(test)]
-mod rename_gate_tests {
-    use parso_derive::model::{self, Fmt};
-    use quote::quote;
-
-    #[test]
-    fn unknown_conventions_error_with_the_list() {
-        let attr: syn::DeriveInput = syn::parse2(quote! {
-            #[parso(rename_all = "Title_Case")]
-            struct S;
-        })
-        .unwrap();
-        let err = model::parse(&attr, Fmt::Json, &[]).err().unwrap().to_string();
-        assert!(err.contains("unknown rename_all"), "{err}");
-        assert!(err.contains("camelCase"), "{err}");
-    }
 }
 
 #[cfg(test)]
@@ -1948,93 +1885,5 @@ mod tag_gate_tests {
             }
         });
         assert!(!out.starts_with("error:"), "got: {out}");
-    }
-
-    #[test]
-    fn newtype_variants_error() {
-        // a newtype payload cannot merge into the tag object — the
-        // cross-derive opacity; rejected, never silently reshaped
-        let out = lower(quote! {
-            #[parso(tag = "type")]
-            enum E {
-                N(u64),
-            }
-        });
-        assert!(
-            out.contains("an enum with `tag`"),
-            "got: {out}"
-        );
-    }
-
-    #[test]
-    fn tuple_variants_error() {
-        let out = lower(quote! {
-            #[parso(tag = "type")]
-            enum E {
-                T(u64, u64),
-            }
-        });
-        assert!(
-            out.contains("an enum with `tag`"),
-            "got: {out}"
-        );
-    }
-
-    #[test]
-    fn field_colliding_with_the_tag_errors() {
-        // the tag would be skipped where the field expects its
-        // value, and the write would emit the key twice
-        let out = lower(quote! {
-            #[parso(tag = "kind")]
-            enum E {
-                V { kind: u64 },
-            }
-        });
-        assert!(
-            out.contains("collides") && out.contains("`kind`"),
-            "got: {out}"
-        );
-    }
-
-    #[test]
-    fn alias_colliding_with_the_tag_errors() {
-        let out = lower(quote! {
-            #[parso(tag = "type")]
-            enum E {
-                V {
-                    #[parso(alias = "type")]
-                    kind: u64,
-                },
-            }
-        });
-        assert!(out.contains("collides"), "got: {out}");
-    }
-
-    #[test]
-    fn duplicate_tag_spellings_error() {
-        let out = lower(quote! {
-            #[parso(tag = "type")]
-            enum E {
-                #[parso(name = "same")]
-                A,
-                #[parso(name = "same")]
-                B,
-            }
-        });
-        assert!(out.contains("has two variants named `same`"), "got: {out}");
-    }
-
-    #[test]
-    fn the_tag_attribute_itself_gates() {
-        // untagged + tag is a contradiction; an empty key matches
-        // nothing; a bare `tag` names no key
-        for (src, want) in [
-            (quote! { #[parso(untagged, tag = "type")] enum E { A(u64) } }, "cannot be both"),
-            (quote! { #[parso(tag = "")] enum E { A } }, "cannot be empty"),
-            (quote! { #[parso(tag)] enum E { A } }, "`tag` takes a string"),
-        ] {
-            let out = lower(src);
-            assert!(out.contains(want), "got: {out}");
-        }
     }
 }

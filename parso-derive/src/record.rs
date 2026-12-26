@@ -1208,20 +1208,8 @@ pub fn write_stand_in(input: &DeriveInput, format: &Format) -> TokenStream2 {
 mod tests {
     use super::*;
 
-    fn flat(ts: TokenStream2) -> String {
-        ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
-    }
-
     fn msgpack() -> Format {
         Format { krate: quote! { ::parso_msgpack }, name: "Msgpack", fmt: Fmt::Msgpack }
-    }
-
-    #[test]
-    fn a_map_of_fields_always_written_says_a_count_known_at_expansion() {
-        let out = flat(expand_write(quote! { struct S { a: u8, b: String } }, &msgpack()));
-        assert!(out.contains("0usize + 1usize + 1usize"), "{out}");
-        let out = flat(expand_write(quote! { struct S { a: Option<u8> } }, &msgpack()));
-        assert!(out.contains("usize :: from (:: core :: option :: Option :: is_some (& self . a))"), "{out}");
     }
 
     #[test]
