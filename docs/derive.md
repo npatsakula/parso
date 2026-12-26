@@ -150,14 +150,17 @@ assert_eq!(parso::json::write(&Event::LinearGradient).unwrap(), r#""linear-gradi
 A `flatten` field's own fields are read and written as keys of the
 parent, with `prefix` prepended to each. Nothing is buffered: the parent
 offers each key it does not know to its flattened fields. Two fields that
-read the same key are a compile error. A flattened `BTreeMap` or
-`HashMap` takes every key no field before it took, so it comes after
-the other flattened fields. A flattened enum with `tag` has its tag
-among the parent's keys, before or after its variant's: its keys'
-values are skipped where they stand and, once the tag is known, read
-again from there by the variant it names. A `rest` field, of type
-`parso::format::Rest<'i>`, keeps every pair no field took as its bytes
-in the input, and the writer writes them back unchanged.
+read, or write, the same key are a compile error: what is written twice
+would be read as given twice. The check of a variant's flattened fields
+is the variant's own, one variant alone ever read or written. A
+flattened `BTreeMap` or `HashMap` takes every key no field before it
+took, so it comes after the other flattened fields. A flattened enum
+with `tag` has its tag among the parent's keys, before or after its
+variant's: its keys' values are skipped where they stand and, once the
+tag is known, read again from there by the variant it names. A `rest`
+field, of type `parso::format::Rest<'i>`, keeps every pair no field
+took as its bytes in the input, and the writer writes them back
+unchanged.
 
 ```rust
 use parso::json::{ReadJson, WriteJson};
@@ -193,7 +196,8 @@ the name, to its content. These attributes change that:
   whose fields stand beside the tag (a variant's field may also be
   `flatten`ed, as a struct's is). The reader finds the tag anywhere in the
   map, then reads the map again from its start; a missing or repeated
-  tag is an error, and a field named like the tag is a compile error.
+  tag is an error, and a field — a variant's own, or one a flattened
+  field reads or writes — named like the tag is a compile error.
 - `tag = "t", content = "c"` (adjacently tagged): a map of two keys,
   the name under `t` and the variant's content under `c`; a unit
   variant's map has the tag alone. The keys may come in either order:

@@ -256,6 +256,10 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         quote! { #id }
     };
     let mut fields_impl = quote! {};
+    // A write names no lifetime: the lifetime argument of the keys'
+    // helpers, which the write's `of` ignores, is `'static`.
+    let life = quote! { 'static };
+    let (mut vchecks, mut vheld) = (quote! {}, quote! {});
     let body = if let Some(repr) = model::repr_write(
         c,
         &quote! { #krate::Write::<#krate::Json>::write },
@@ -285,8 +289,25 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                             .iter()
                             .filter(|f| !f.skip())
                             .map(|f| field_count(krate, f, by_self(f)));
+                        // The keys it writes, and each flattened field's
+                        // check that no field before it writes one of
+                        // its too: what a write refuses before writing
+                        // a key twice.
+                        let (keys, checks, held) = model::keys(
+                            c,
+                            fields,
+                            &quote! { #krate::__private },
+                            &quote! { #life },
+                            |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#krate::Json>> },
+                            false,
+                            None,
+                            model::Names::Write,
+                        );
+                        vheld = held;
                         fields_impl = quote! {
+                            #checks
                             impl #impl_generics #krate::__private::WriteFields<#krate::Json> for #name #ty_generics #where_clause {
+                                #keys
                                 fn count(&self) -> usize {
                                     0usize #(+ #count)*
                                 }
@@ -313,6 +334,24 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
             }
             Body::Enum(vars) => {
                 let skipped = c.skipped_arms(&quote! { #krate::Error });
+                // The keys' checks of the struct variants that have a
+                // flattened field, each variant's alone, and under a
+                // `tag` the tag's assert against what they write.
+                let (checks, held) = model::variant_keys(
+                    c,
+                    vars,
+                    &quote! { #krate::__private },
+                    &life,
+                    |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#krate::Json>> },
+                    false,
+                    match &c.tagging {
+                        Tagging::Internal(tag) => Some(tag.as_str()),
+                        _ => None,
+                    },
+                    model::Names::Write,
+                );
+                vheld = held;
+                vchecks = checks;
                 match &c.tagging {
                     Tagging::Untagged => untagged_body(krate, name, vars, &by_bind, &skipped)?,
                     Tagging::Internal(tag) => {
@@ -347,10 +386,12 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     &self,
                     out: &mut ::std::string::String,
                 ) -> ::core::result::Result<(), #krate::Error> {
+                    #vheld
                     #body
                     ::core::result::Result::Ok(())
                 }
             }
+            #vchecks
             #fields_impl
         };
     })
@@ -491,6 +532,21 @@ fn tagged_write_fields(
     let name = &c.ident;
     let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
     let where_clause = model::where_clause(c, |_| quote! { #krate::Write<#krate::Json> });
+    // The keys every variant writes beside the tag — the union, as the
+    // read's `Fields` holds it: only one variant is written, so no
+    // field of another's is a key this writes twice. The checks are
+    // each variant's, in `variant_keys`.
+    let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
+    let (keys, _, _) = model::keys(
+        c,
+        &all,
+        &quote! { #krate::__private },
+        &quote! { 'static },
+        |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#krate::Json>> },
+        false,
+        Some(tag),
+        model::Names::Write,
+    );
     let (mut counts, mut writes) = (Vec::new(), Vec::new());
     for v in vars {
         let vident = &v.ident;
@@ -535,6 +591,7 @@ fn tagged_write_fields(
     };
     quote! {
         impl #impl_generics #krate::__private::WriteFields<#krate::Json> for #name #ty_generics #where_clause {
+            #keys
             #[allow(unused_variables)]
             fn count(&self) -> usize {
                 match self { #(#counts)* #skipped_count }
@@ -686,5 +743,61 @@ fn enum_body(
             #(#arms)*
             #skipped
         }
+    }
+}
+
+/// The write's keys — `WriteFields::KEYS` from the write names, the
+/// flattened fields' checks against them, and the tag's assert of a
+/// variant of one value against what it writes — over
+/// `expand_container` (the proc-macro entry is bridge-locked outside
+/// an invocation).
+#[cfg(test)]
+mod keys_tests {
+    use super::expand_container;
+    use parso_derive::model::{self, Fmt};
+    use quote::quote;
+
+    fn lower(src: proc_macro2::TokenStream) -> String {
+        let input: syn::DeriveInput = syn::parse2(src).unwrap();
+        let c = match model::parse(&input, Fmt::Json, &[]) {
+            Ok(c) => c.directed(false),
+            Err(e) => return format!("error: {e}"),
+        };
+        let krate = c.krate("parso-json", "json");
+        expand_container(&krate, &c).map(|t| t.to_string()).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    /// A write's keys are checked as a read's: `WriteFields::KEYS`,
+    /// said from the write names — the `skip_read` field's among them,
+    /// which the read's keys would not hold — and each flattened
+    /// field's check that no field before it writes one of its too.
+    /// The parent compiled this and wrote `{"x":1,"x":2,"x":3}`, the
+    /// key three times over (the review's j2h).
+    #[test]
+    fn a_write_s_keys_are_checked_as_a_read_s() {
+        let out = lower(quote! {
+            struct S {
+                #[parso(skip_read)] x: i64,
+                #[parso(flatten)] a: Inner,
+                #[parso(flatten)] b: Inner,
+            }
+        });
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("Keys::refused(&<S<>as::parso_json::__private::WriteFields<::parso_json::Json>>::KEYS,0usize,true)"), "{out}");
+        assert!(said.contains("constKEYS:::parso_json::__private::Keys=::parso_json::__private::Keys{own:&[\"x\"]"), "{out}");
+    }
+
+    /// A variant of one value under a `tag` asserts the tag is none of
+    /// that value's written keys: what only the write names — a
+    /// `skip_read` field — the read's assert would not see. The parent
+    /// compiled this and wrote the tag twice (the review's j3c).
+    #[test]
+    fn a_tagged_newtype_s_value_asserts_the_tag_is_none_of_its_written_keys() {
+        let out = lower(quote! { #[parso(tag = "t")] enum E { N(Inner) } });
+        assert!(
+            out.contains("the tag key `t` is written by a flattened field of variant `N` too")
+                && out.contains("the tag would be written twice"),
+            "{out}"
+        );
     }
 }

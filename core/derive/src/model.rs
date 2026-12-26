@@ -2195,17 +2195,29 @@ mod tests {
     }
 }
 
-/// A struct's `Fields::KEYS`, and for each field it flattens a check at
-/// compile time that the field keeps no `rest` and reads no key another
-/// field before it reads (`Keys::refused`). `private` is the format
-/// crate's `__private`, `of` names a type's `Fields` impl over `life`;
-/// `ints` says the format's keys may be integers.
+/// Which names a [`keys`] call is of: the names a struct's fields are
+/// read by, with their aliases — a read offers each — or the one name
+/// each is written by, no alias among them, so what is written reads
+/// back. The tag is read by its aliases and written by itself alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Names {
+    Read,
+    Write,
+}
+
+/// A struct's `Fields::KEYS` or its `WriteFields::KEYS` — `names`
+/// saying which — and for each field it flattens a check at compile
+/// time that the field keeps no `rest` and takes no key another field
+/// before it takes (`Keys::refused`). `private` is the format crate's
+/// `__private`, `of` names a type's impl over `life`; `ints` says the
+/// format's keys may be integers.
 ///
 /// The checks of a struct are constants beside its impl, and those of a
 /// struct with type parameters, which no constant outside can name, a
 /// statement for the struct's `read`, held where the type is built with its
 /// parameters said (`cargo build`, not `cargo check`). Returned are the
 /// constant `KEYS`, the checks beside the impl, and the statement.
+#[allow(clippy::too_many_arguments)]
 pub fn keys(
     c: &Container,
     fields: &[Field],
@@ -2214,15 +2226,28 @@ pub fn keys(
     of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
     ints: bool,
     tag: Option<&str>,
+    names: Names,
 ) -> (TokenStream2, TokenStream2, TokenStream2) {
+    // The keys the tag itself is read or written by, for an enum whose
+    // impl is a variant's: the tag and its aliases read, the tag alone
+    // written. The fields of a write's container are already its write
+    // names, and no alias is written.
+    let tag_own: Vec<String> = match (tag, names) {
+        (Some(t), Names::Read) => std::iter::once(t.to_owned()).chain(c.tag_aliases.iter().cloned()).collect(),
+        (Some(t), Names::Write) => vec![t.to_owned()],
+        (None, _) => Vec::new(),
+    };
     let read = fields.iter().filter(|f| f.is_keyed());
-    let own: Vec<String> = tag.map(str::to_owned).into_iter().chain(read
+    let own: Vec<String> = tag_own.into_iter().chain(read
         .flat_map(|f| {
             let first = match (ints, f.key) {
                 (true, Some(n)) => format!("\0{n}"),
                 _ => f.name.clone(),
             };
-            std::iter::once(first).chain(f.aliases.iter().cloned())
+            match names {
+                Names::Read => std::iter::once(first).chain(f.aliases.iter().cloned()).collect::<Vec<_>>(),
+                Names::Write => vec![first],
+            }
         }))
         .collect();
     let flat: Vec<(&Field, &str)> = fields.iter().filter_map(|f| Some((f, f.flatten()?))).collect();
@@ -2238,9 +2263,10 @@ pub fn keys(
         return (konst, quote! {}, quote! {});
     }
     let generics = &c.input.generics;
+    let written = names == Names::Write;
     let check = |outer: &TokenStream2, i: usize, f: &Field| {
         quote::quote_spanned! { f.member.span()=>
-            if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i) {
+            if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#outer::KEYS, #i, #written) {
                 ::core::panic!("{}", __m.as_str())
             }
         }
@@ -2258,6 +2284,117 @@ pub fn keys(
         quote::quote_spanned! { f.member.span()=> const _: () = #check; }
     });
     (konst, quote! { #(#checks)* }, quote! {})
+}
+
+/// The checks of an enum's struct variants that have a `flatten` field,
+/// each variant's alone: only one variant is ever read or written, so
+/// the keys' checks are each variant's, and not the union of them all
+/// (two variants may take one key, and `tag = "…"`'s `Fields` holds
+/// that union only to offer it). And under a `tag`, that the tag is
+/// none of a variant's flattened field's unprefixed keys — a variant
+/// of one value under a `tag` is its one value's fields beside the tag,
+/// so a key of theirs that is the tag's would be read where the tag is
+/// and written twice. `tag` is the enum's under internal tagging, else
+/// `None`; the rest of the arguments are [`keys`]'.
+///
+/// A variant is no type, so no impl holds its keys: they are said
+/// where they are checked, the checks of an enum with no parameters at
+/// all constants beside the impl and those of one with parameters a
+/// statement for its `read` or `write`. Returned are the two.
+#[allow(clippy::too_many_arguments)]
+pub fn variant_keys(
+    c: &Container,
+    vars: &[Var],
+    private: &TokenStream2,
+    life: &TokenStream2,
+    of: impl Fn(&syn::Type, &TokenStream2) -> TokenStream2,
+    ints: bool,
+    tag: Option<&str>,
+    names: Names,
+) -> (TokenStream2, TokenStream2) {
+    // A variant is no type, so no impl holds its keys: an enum with no
+    // parameters at all has them said with `'static` — nameable beside
+    // the impl, where its checks are constants — and one with
+    // parameters a statement for its `read` or `write`, where they and
+    // the impl's lifetime are in scope.
+    let concrete = c.input.generics.params.is_empty();
+    let at = match concrete {
+        true => quote! { 'static },
+        false => life.clone(),
+    };
+    // A variant's own keyed names, and its flattened fields with their
+    // prefixes and the paths of their `KEYS`s, named with `at`.
+    #[allow(clippy::type_complexity)]
+    let mut variants: Vec<(Ident, Vec<String>, Vec<(&Field, &str, TokenStream2)>)> = Vec::new();
+    for v in vars.iter().filter(|v| v.shape.fields().iter().any(|f| f.flatten().is_some())) {
+        let mut own = Vec::new();
+        let mut flat = Vec::new();
+        for f in v.shape.fields() {
+            if f.is_keyed() {
+                own.push(match (ints, f.key) {
+                    (true, Some(n)) => format!("\0{n}"),
+                    _ => f.name.clone(),
+                });
+            }
+            if let Some(prefix) = f.flatten() {
+                let of = of(&f.ty, &at);
+                flat.push((f, prefix, of));
+            }
+        }
+        variants.push((v.ident.clone(), own, flat));
+    }
+    if variants.is_empty() {
+        return (quote! {}, quote! {});
+    }
+    let written = names == Names::Write;
+    // The variant's keys as a value, what `Keys::refused` is asked of,
+    // spelled where it is checked.
+    let mut checks: Vec<TokenStream2> = Vec::new();
+    for (_v, own, flat) in &variants {
+        let pairs = flat.iter().map(|(f, prefix, of)| {
+            quote::quote_spanned! { f.member.span()=> (#prefix, &#of::KEYS) }
+        });
+        let keys = quote! { #private::Keys { own: &[#(#own,)*], flat: &[#(#pairs,)*], rest: false, all: false } };
+        for (i, (f, _, _)) in flat.iter().enumerate() {
+            checks.push(quote::quote_spanned! { f.member.span()=>
+                if let ::core::option::Option::Some(__m) = #private::Keys::refused(&#keys, #i, #written) {
+                    ::core::panic!("{}", __m.as_str())
+                }
+            });
+        }
+    }
+    // The tag is none of a flattened field's unprefixed keys: a variant
+    // of one value under a `tag` is its one value's fields beside the
+    // tag, flattened with no prefix, so a key of theirs that is the
+    // tag's would be read where the tag is and written twice.
+    if let Some(tag) = tag {
+        let (what, held) = match written {
+            false => ("read", "the tag would be read where the field is and written twice"),
+            true => ("written", "the tag would be written twice"),
+        };
+        for (v, _, flat) in &variants {
+            for (_f, _prefix, of) in flat.iter().filter(|(_, prefix, _)| prefix.is_empty()) {
+                let msg = format!(
+                    "the tag key `{tag}` is {what} by a flattened field of variant `{v}` too: {held}; \
+                     rename the field or the tag"
+                );
+                checks.push(quote::quote_spanned! { v.span()=>
+                    ::core::assert!(!#private::Keys::has_text(&#of::KEYS, #tag), #msg)
+                });
+            }
+        }
+    }
+    // Said beside the impl they are constants of their own; said in
+    // the fn they are the statements of one `const` block, which the
+    // fn's parameters are in scope of and a constant item — a separate
+    // item — would not be.
+    match concrete {
+        true => {
+            let items = checks.into_iter().map(|c| quote::quote_spanned! { c.span()=> const _: () = #c; });
+            (quote! { #(#items)* }, quote! {})
+        }
+        false => (quote! {}, quote! { const { #(#checks)* }; }),
+    }
 }
 
 /// The struct put together by `build`, given whether the container's

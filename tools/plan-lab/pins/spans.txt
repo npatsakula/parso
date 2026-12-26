@@ -30,6 +30,7 @@ refuse_derive_keys.rs:36:5-36:6 `SameName` has two fields named `x`
 refuse_derive_keys.rs:41:9-41:17 an enum cannot be both `untagged` and `tag = "…"`: untagged dispatches on the payload's shape, `tag` on a key
 refuse_derive_keys.rs:50:5-50:6 an enum with `tag` writes its variants' fields beside the tag: a variant of fields by place has none to write there (make it a struct variant, or one of one value whose fields are written)
 refuse_derive_keys.rs:54:10-54:19 `i64` has no fields to write beside others
+refuse_derive_keys.rs:57:7-57:10 `i64` has no fields to write beside others
 refuse_derive_keys.rs:63:7-63:12 cannot find attribute `field` in this scope
 refuse_derive_keys.rs:71:5-71:6 a struct written as an array has no keys to `flatten` or keep in `rest`
 refuse_derive_keys.rs:84:5-84:11 this field has no number where another field says its own: say every field's, `key = n`, or none
@@ -49,12 +50,17 @@ refuse_derive_shared.rs:75:5-75:6 one variant is `other`, what an unknown name r
 refuse_derive_shared.rs:83:9-83:13 `repr` is said of an enum of unit variants, each read and written as its discriminant, by no name, tag or conversion
 refuse_derive_shared.rs:90:9-90:18 `tag_alias` is another key of the tag: say `tag = "…"` too
 refuse_derive_shared.rs:99:23-99:31 `validate` checks a value read by its type, `from` or `try_from`: a `with` module checks its own, and a `flatten`, `rest`, `skip` or `bytes` field is not read so
+refuse_flatten.rs:117:9-117:14 evaluation panicked: the key `x` is read by another field too
+refuse_flatten.rs:127:5-127:6 evaluation panicked: the tag key `t` is read by a flattened field of variant `N` too: the tag would be read where the field is and written twice; rename the field or the tag
+refuse_flatten.rs:148:5-148:6 evaluation panicked: the key `k` is read by another field too
 refuse_flatten.rs:19:5-19:9 evaluation panicked: a flattened struct keeps no `rest`: the keys no field takes are the outer struct's, so put `rest` there
 refuse_flatten.rs:32:5-32:6 evaluation panicked: the key `a_x` is read by another field too
 refuse_flatten.rs:40:5-40:6 evaluation panicked: the key `x` is read by another flattened field too
 refuse_flatten.rs:54:5-54:11 evaluation panicked: the key `in_x` is read by another field too
 refuse_flatten.rs:69:5-69:8 evaluation panicked: the key `1` is read by another field too
 refuse_flatten.rs:81:5-81:10 evaluation panicked: a flattened map before this field takes every key it is offered: flatten the map last
+refuse_flatten.rs:93:5-93:6 evaluation panicked: the key `x` is written by another field too
+refuse_flatten.rs:95:5-95:6 evaluation panicked: the key `x` is written by another field too
 refuse_grammar_ambiguous.rs:16:23-16:28 the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees note: it is read as Id '+' (Id '+' Id) and as (Id '+' Id) '+' Id note: one token of lookahead does not decide: after `e '+' e`, with '+' next, the LR(1) tables can end `e → e '+' e` ("add") or read '+', going on in `e → e • '+' e` ("add") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: say how "add" groups by a tier at the head of `rule e { … }`: `left { e '+' e = "add" }` groups it to the left, `right { … }` to the right, and `none { … }` not at all
 refuse_grammar_eps_cycle.rs:9:18-9:25 cannot prove the grammar unambiguous: it is not LR(1), and the positions `start → a •` and `a → a •` may be two trees of one sentence; no ambiguous string of up to 8 tokens was found, which is not a proof note: one token of lookahead does not decide: after `a`, with end of input next, the LR(1) tables can end the input or end `a → a` ("again") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: rewrite the production "again" so that the next token decides between them: a rule of its own for what they share, or a token that tells them apart sooner
 refuse_grammar_no_start.rs:12:15-12:22 start names no rule

@@ -1790,6 +1790,34 @@ fn a_variant_flattens_a_field_and_a_tagged_newtype_its_fields() {
     assert_eq!(read::<Plain>(&parso_json::write(&plain).unwrap()).unwrap(), plain);
 }
 
+/// A generic enum's variant may `flatten` too: its keys' checks are
+/// said in the `read` and the `write` themselves, as statements of a
+/// `const` block — a constant item beside the impl could not name the
+/// type parameter — and hold at the instantiation.
+#[test]
+fn a_generic_enum_s_variant_flattens() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Held<T> {
+        v: T,
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    enum Generic<T> {
+        V {
+            x: i64,
+            #[parso(flatten)]
+            held: Held<T>,
+        },
+        W {
+            #[parso(flatten, prefix = "p_")]
+            held: Held<T>,
+        },
+    }
+    let v = Generic::<u8>::V { x: 1, held: Held { v: 2 } };
+    assert_eq!(read::<Generic<u8>>(&parso_json::write(&v).unwrap()).unwrap(), v);
+    let w = Generic::<u8>::W { held: Held { v: 3 } };
+    assert_eq!(read::<Generic<u8>>(&parso_json::write(&w).unwrap()).unwrap(), w);
+}
+
 /// A flattened `Option` of a struct is `None` where none of its keys is
 /// there and `Some` where they are; `None` writes none — before, an
 /// `Option` had no fields to flatten (the review's j04).

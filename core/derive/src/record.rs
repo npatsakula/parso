@@ -648,6 +648,8 @@ impl Gen<'_> {
         let where_clause = model::where_clause(c, |_| quote! { #read_trait });
         let header = quote! { impl<#life #(, #echoed)*> };
         let mut fields_impl = quote! {};
+        let (mut vchecks, mut vheld) = (quote! {}, quote! {});
+        let (ints, marker) = (matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor), self.f.marker());
         let kind = quote! { #krate::__private::kind };
         let kinds = if let Some(from) = c.from.as_ref().or(c.try_from.as_ref()) {
             quote! { <#from as #read_trait>::KINDS }
@@ -695,6 +697,22 @@ impl Gen<'_> {
                     }
                 }
                 Body::Enum(vars) => {
+                    // The keys' checks of the struct variants that have
+                    // a flattened field, each variant's alone, and under
+                    // a `tag` the tag's assert against what they read.
+                    (vchecks, vheld) = model::variant_keys(
+                        c,
+                        vars,
+                        &quote! { #krate::__private },
+                        &quote! { #life },
+                        |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> },
+                        ints,
+                        match &c.tagging {
+                            Tagging::Internal(tag) => Some(tag.as_str()),
+                            _ => None,
+                        },
+                        model::Names::Read,
+                    );
                     if let Tagging::Internal(tag) = &c.tagging {
                         fields_impl = self.tagged_fields_impl(vars, tag, &header, &ty_generics, &where_clause);
                     }
@@ -714,9 +732,11 @@ impl Gen<'_> {
                 const KINDS: u16 = #kinds;
                 #[allow(unused_variables, unused_mut, unreachable_code, unused_labels, clippy::all)]
                 fn read(cur: &mut #krate::Reader<#life>) -> ::core::result::Result<Self, #krate::Error> {
+                    #vheld
                     #body
                 }
             }
+            #vchecks
             #fields_impl
         }
     }
@@ -733,7 +753,7 @@ impl Gen<'_> {
         let build = self.build(quote! { Self }, fields);
         let all = self.names(fields);
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
-        let (keys, checks, held) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints, None);
+        let (keys, checks, held) = model::keys(self.c, fields, &quote! { #krate::__private }, &quote! { #life }, |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #marker>> }, ints, None, model::Names::Read);
         let fields_impl = quote! {
             #checks
             #header #krate::__private::Fields<#life, #marker> for #name #ty_generics #where_clause {
@@ -1039,7 +1059,7 @@ impl Gen<'_> {
         let of = |ty: &syn::Type, life: &TokenStream2| quote! { <#ty as #krate::__private::Fields<#life, #marker>> };
         // Two variants may read one key: only one is read, so the keys'
         // checks are each variant's, made where it is read.
-        let (keys, _, _) = model::keys(self.c, &all, &quote! { #krate::__private }, &quote! { #life }, of, ints, Some(tag));
+        let (keys, _, _) = model::keys(self.c, &all, &quote! { #krate::__private }, &quote! { #life }, of, ints, Some(tag), model::Names::Read);
         let missing = match vars.iter().find(|v| v.default) {
             Some(v) => {
                 let vname = &v.name;
@@ -1589,6 +1609,10 @@ impl Gen<'_> {
             quote! { #id }
         };
         let mut fields_impl = quote! {};
+        // A write names no lifetime: the lifetime argument of the keys'
+        // helpers, which the write's `of` ignores, is `'static`.
+        let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
+        let (mut vchecks, mut vheld) = (quote! {}, quote! {});
         let body = if let Some(repr) = model::repr_write(c, &write, &quote! { #krate::Error }) {
             repr
         } else if let Some(into) = &c.into {
@@ -1604,8 +1628,25 @@ impl Gen<'_> {
                         (Some(only), _) => self.write_value(only, &by_self(only)),
                         (None, Shape::Named(fields)) => {
                             let (count, stmts) = self.write_map(fields, &by_self, None);
+                            // The keys it writes, and each flattened
+                            // field's check that no field before it
+                            // writes one of its too: what a write
+                            // refuses before writing a key twice.
+                            let (keys, checks, held) = model::keys(
+                                c,
+                                fields,
+                                &quote! { #krate::__private },
+                                &quote! { 'static },
+                                |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#marker>> },
+                                ints,
+                                None,
+                                model::Names::Write,
+                            );
+                            vheld = held;
                             fields_impl = quote! {
+                                #checks
                                 impl #impl_generics #krate::__private::WriteFields<#marker> for #name #ty_generics #where_clause {
+                                    #keys
                                     #[inline]
                                     fn count(&self) -> usize {
                                         #count
@@ -1631,10 +1672,44 @@ impl Gen<'_> {
                     }
                 }
                 Body::Enum(vars) => {
+                    // The keys' checks of the struct variants that have
+                    // a flattened field, each variant's alone, and under
+                    // a `tag` the tag's assert against what they write.
+                    let (checks, held) = model::variant_keys(
+                        c,
+                        vars,
+                        &quote! { #krate::__private },
+                        &quote! { 'static },
+                        |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#marker>> },
+                        ints,
+                        match &c.tagging {
+                            Tagging::Internal(tag) => Some(tag.as_str()),
+                            _ => None,
+                        },
+                        model::Names::Write,
+                    );
+                    vchecks = checks;
+                    vheld = held;
                     if let Tagging::Internal(tag) = &c.tagging {
                         let (count, stmts) = self.tagged_write_fields(vars, tag, &by_bind);
+                        // The keys every variant writes beside the tag —
+                        // the union, as the read's `Fields` holds it:
+                        // only one variant is written, so no field of
+                        // another's is a key this writes twice.
+                        let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
+                        let (keys, _, _) = model::keys(
+                            c,
+                            &all,
+                            &quote! { #krate::__private },
+                            &quote! { 'static },
+                            |ty, _life| quote! { <#ty as #krate::__private::WriteFields<#marker>> },
+                            ints,
+                            Some(tag),
+                            model::Names::Write,
+                        );
                         fields_impl = quote! {
                             impl #impl_generics #krate::__private::WriteFields<#marker> for #name #ty_generics #where_clause {
+                                #keys
                                 #[allow(unused_variables)]
                                 fn count(&self) -> usize {
                                     #count
@@ -1667,10 +1742,12 @@ impl Gen<'_> {
             impl #impl_generics #write_trait for #name #ty_generics #where_clause {
                 #[allow(unused_variables, clippy::all)]
                 fn write(&self, out: &mut #out) -> ::core::result::Result<(), #krate::Error> {
+                    #vheld
                     #body
                     ::core::result::Result::Ok(())
                 }
             }
+            #vchecks
             #fields_impl
         }
     }
@@ -1911,6 +1988,77 @@ mod tests {
         assert!(!out.contains("not told apart by kind"), "{out}");
     }
 
+    /// A write's keys are checked as a read's: `WriteFields::KEYS`,
+    /// said from the write names — the `skip_read` field's among them,
+    /// which the read's keys would not hold — and each flattened
+    /// field's check that no field before it writes one of its too.
+    /// The parent compiled this and wrote the key three times over
+    /// (the review's j2h).
+    #[test]
+    fn a_write_s_keys_are_checked_as_a_read_s() {
+        let src = quote! {
+            struct S {
+                #[parso(skip_read)] x: u8,
+                #[parso(flatten)] a: Inner,
+                #[parso(flatten)] b: Inner,
+            }
+        };
+        let out = expand_write(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("Keys::refused(&<S<>as::parso_msgpack::__private::WriteFields<::parso_msgpack::Msgpack>>::KEYS,0usize,true)"), "{out}");
+        assert!(said.contains("constKEYS:::parso_msgpack::__private::Keys=::parso_msgpack::__private::Keys{own:&[\"x\"]"), "{out}");
+    }
+
+    /// A struct variant's flattened field is checked against the
+    /// variant's own fields, the variant's keys alone and not the
+    /// union of every variant's: two variants may take one key. The
+    /// parent emitted no check at all, so `V` read `x` twice — its own
+    /// field taking the key, the flattened one never seeing it (the
+    /// review's j2p).
+    #[test]
+    fn a_variant_s_flattened_field_is_checked_against_the_variant_s_own() {
+        let src = quote! { enum E { V { x: u8, #[parso(flatten)] inner: Inner } } };
+        let out = expand_read(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("Keys::refused(&::parso_msgpack::__private::Keys{own:&[\"x\",]"), "{out}");
+    }
+
+    /// A variant of one value under a `tag` asserts the tag is none of
+    /// that value's keys — its fields stand beside the tag, so a key of
+    /// theirs that is the tag's would be read where the tag is and
+    /// written twice. The read asserts it and the write against what
+    /// the value writes (the review's j3c).
+    #[test]
+    fn a_tagged_newtype_s_value_asserts_the_tag_is_none_of_its_keys() {
+        let src = quote! { #[parso(tag = "t")] enum E { N(Inner) } };
+        let out = expand_read(src.clone(), &msgpack()).to_string();
+        assert!(
+            out.contains("the tag key `t` is read by a flattened field of variant `N` too")
+                && out.contains("the tag would be read where the field is and written twice"),
+            "{out}"
+        );
+        let out = expand_write(src, &msgpack()).to_string();
+        assert!(
+            out.contains("the tag key `t` is written by a flattened field of variant `N` too")
+                && out.contains("the tag would be written twice"),
+            "{out}"
+        );
+    }
+
+    /// A write names no aliases and the tag's alone: `WriteFields::KEYS`
+    /// of a tagged enum holds the tag and the write names, and the
+    /// read's holds the tag's aliases beside.
+    #[test]
+    fn the_tag_s_keys_are_its_aliases_read_and_itself_alone_written() {
+        let src = quote! { #[parso(tag = "t", tag_alias = "k")] enum E { A { a: u8 }, N(Inner) } };
+        let out = expand_read(src.clone(), &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("own:&[\"t\",\"k\",\"a\"]"), "the read's own: {out}");
+        let out = expand_write(src, &msgpack()).to_string();
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("own:&[\"t\",\"a\"]"), "the write's own: {out}");
+    }
+
     /// An `other` that holds the name, where a variant's `index` is the
     /// tag: both derives refuse it — before, only the read's emission
     /// did, so a `WriteMsgpack` of it compiled.
@@ -1923,3 +2071,4 @@ mod tests {
         }
     }
 }
+

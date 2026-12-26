@@ -627,6 +627,24 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
     let where_clause = model::where_clause(c, |_| read_trait.clone());
     let mut fields_impl = quote! {};
     let kinds = container_kinds(krate, c, &read_trait);
+    // The keys' checks of the struct variants that have a flattened
+    // field, each variant's alone, and under a `tag` the tag's assert.
+    let (vchecks, vheld) = match &c.body {
+        Body::Enum(vars) => model::variant_keys(
+            c,
+            vars,
+            &quote! { #krate::__private },
+            &quote! { #life },
+            |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #krate::Json>> },
+            false,
+            match &c.tagging {
+                Tagging::Internal(tag) => Some(tag.as_str()),
+                _ => None,
+            },
+            model::Names::Read,
+        ),
+        Body::Struct(_) => (quote! {}, quote! {}),
+    };
     let via = model::read_via(
         c,
         &read_trait,
@@ -760,9 +778,11 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                 fn read(
                     cur: &mut #krate::Reader<#life>,
                 ) -> ::core::result::Result<Self, #krate::Error> {
+                    #vheld
                     #body
                 }
             }
+            #vchecks
             #fields_impl
         };
     })
@@ -1015,6 +1035,7 @@ fn tagged_fields_impl(
         |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #krate::Json>> },
         false,
         Some(tag),
+        model::Names::Read,
     );
     let tag_name =
         index_tag(krate, vars).unwrap_or_else(|| quote! { cur.value::<::std::string::String>()? });
@@ -1164,6 +1185,7 @@ fn fields_impl_of(
         |ty, life| quote! { <#ty as #krate::__private::Fields<#life, #krate::Json>> },
         false,
         None,
+        model::Names::Read,
     );
     let fields_impl = quote! {
         #checks
@@ -2647,3 +2669,85 @@ mod tag_gate_tests {
         assert!(!out.starts_with("error:"), "got: {out}");
     }
 }
+
+/// The keys' checks of the struct variants that have a flattened
+/// field, and the tag's assert of a variant of one value, over
+/// `expand_container` (the proc-macro entry is bridge-locked outside
+/// an invocation).
+#[cfg(test)]
+mod keys_tests {
+    use super::expand_container;
+    use parso_derive::model::{self, Fmt};
+    use quote::quote;
+
+    fn lower(src: proc_macro2::TokenStream) -> String {
+        let input: syn::DeriveInput = syn::parse2(src).unwrap();
+        let c = match model::parse(&input, Fmt::Json, &[]) {
+            Ok(c) => c.directed(true),
+            Err(e) => return format!("error: {e}"),
+        };
+        let krate = c.krate("parso-json", "json");
+        expand_container(&krate, &c).map(|t| t.to_string()).unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    /// A struct variant's flattened field is checked against the
+    /// variant's own fields, the variant's keys alone: the parent
+    /// emitted no check, so `V` read `x` twice — its own field taking
+    /// the key, the flattened one never seeing it (the review's j2p).
+    #[test]
+    fn a_variant_s_flattened_field_is_checked_against_the_variant_s_own() {
+        let out = lower(quote! { enum E { V { x: i64, #[parso(flatten)] inner: Inner } } });
+        let said: String = out.split_whitespace().collect();
+        assert!(said.contains("Keys::refused(&::parso_json::__private::Keys{own:&[\"x\",]"), "{out}");
+        // The check of a variant with no flattened field is none.
+        let plain = lower(quote! { enum E { V { x: i64 } } });
+        assert!(!plain.contains("Keys :: refused"), "{plain}");
+    }
+
+    /// A variant of one value under a `tag` asserts the tag is none of
+    /// that value's keys: its fields stand beside the tag, so a key of
+    /// theirs that is the tag's would be read where the tag is and
+    /// written twice. The parent compiled this and wrote the tag twice
+    /// (the review's j3c).
+    #[test]
+    fn a_tagged_newtype_s_value_asserts_the_tag_is_none_of_its_keys() {
+        let out = lower(quote! { #[parso(tag = "t")] enum E { N(Inner) } });
+        assert!(
+            out.contains("the tag key `t` is read by a flattened field of variant `N` too")
+                && out.contains("the tag would be read where the field is and written twice"),
+            "{out}"
+        );
+    }
+
+    /// The keys an enum with a tag is read by hold the tag's aliases
+    /// too, so a struct that flattens it is refused a field of one:
+    /// the parent's `k` would take the key where the tag's alias
+    /// stands (the review's j3y).
+    #[test]
+    fn a_flattened_tagged_enum_s_keys_hold_the_tag_s_aliases() {
+        let src = quote! {
+            #[parso(tag = "t", tag_alias = "k")]
+            enum E {
+                A { a: u64 },
+            }
+        };
+        let input: syn::DeriveInput = syn::parse2(src).unwrap();
+        let c = model::parse(&input, Fmt::Json, &[]).unwrap().directed(true);
+        let parso_derive::model::Body::Enum(vars) = &c.body else { panic!("test inputs are enums") };
+        let all: Vec<parso_derive::model::Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
+        let (keys, _, _) = model::keys(
+            &c,
+            &all,
+            &quote! { ::parso_json::__private },
+            &quote! { 'i },
+            |ty, life| quote! { <#ty as ::parso_json::__private::Fields<#life, ::parso_json::Json>> },
+            false,
+            Some("t"),
+            model::Names::Read,
+        );
+        let said: String = keys.to_string().split_whitespace().collect();
+        assert!(said.contains("own:&[\"t\",\"k\",\"a\"]"), "{keys}");
+    }
+}
+
+
