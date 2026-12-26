@@ -32,8 +32,7 @@
 //! `&#13;`, which a reader would otherwise make a line feed; in an
 //! attribute also `"`, and a tab, a line feed and a carriage return as
 //! references, which a reader would otherwise make spaces. Text that is
-//! only whitespace is written as references, which a typed reader keeps
-//! and passes over no longer. [`Cdata`](crate::Cdata) is written as a
+//! only whitespace is written as references, which a typed reader keeps. [`Cdata`](crate::Cdata) is written as a
 //! CDATA section, a `]]>` in it split across two. A character XML 1.0 has
 //! no place for (a control character other than a tab, a line feed and a
 //! carriage return, U+FFFE, U+FFFF) is an error, as a name that is no

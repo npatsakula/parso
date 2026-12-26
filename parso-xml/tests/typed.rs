@@ -236,8 +236,8 @@ fn any_reads_through_the_streaming_driver() {
     ));
 }
 
-// A self-closing child used to stay open, so the capture swallowed the end
-// tags after it and the reader failed further up.
+// A self-closing child is closed at once: left open, the capture would
+// swallow the end tags after it and the reader fail further up.
 #[test]
 fn any_captures_a_self_closing_child() {
     #[derive(ReadXml, Debug)]

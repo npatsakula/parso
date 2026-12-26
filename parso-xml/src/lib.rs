@@ -57,7 +57,7 @@
 //!
 //! An element holds one stack slot however long it runs, and the stack mirrors the
 //! nesting, though end-tag names stay the walk's to check. Attribute values, comments,
-//! CDATA and PIs are single tokens that decide their own contents, as they always have.
+//! CDATA and PIs are single tokens that decide their own contents.
 //!
 //! # Printing
 //!
@@ -76,9 +76,12 @@
 //! * **DTD entities and validation.** Only the five predefined entities plus numeric
 //!   `&#123;` and `&#x1F;`. `&nbsp;` is a lex error at the `&`, with the engine's
 //!   expected set, not a passthrough.
-//! * **Namespace resolution** (`xml:lang` is a plain name), **XML Name-production
-//!   validation** (a name is whatever the token accepts), and **encoding declarations**
-//!   (input is UTF-8, period).
+//! * **Prefixed attribute names by namespace.** An element of a type under
+//!   `#[xml(ns = …)]` is matched by its namespace URI, but an attribute is matched by
+//!   its name as written, `xml:lang` or `xlink:href`, prefix included; the writer
+//!   declares a default namespace and never writes a prefix.
+//! * **XML Name-production validation** (a name is whatever the token accepts) and
+//!   **encoding declarations** (input is UTF-8).
 //! * **Line-ending normalization.** `\r\n` in text stays `\r\n`.
 //! * **`]]>` in text.** XML forbids it. The lexer can't see it, since longest match would
 //!   only split the run, and the walk doesn't look, so it reads as text, as in quick-xml.
