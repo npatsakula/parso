@@ -524,3 +524,14 @@ the bridge's shape, and the refusal is the result.
   not a patch. The kernel stays landed and generic; the simd source
   stays feature-gated and off by default; the 25% stage-1 gate
   remains the bar any future attempt must clear.
+
+### The fused-walk E1 probe (2026-11-01)
+
+The reader merge's ceiling, measured before building (examples/
+fused_floor.rs, throwaway): batch derive 1.300 ms / 419 MiB/s vs
+hand-fused one-pass 0.934 ms / 583 MiB/s on the bench doc — a 39%
+ceiling for scan+walk fusion (no spans batch, tokens in registers,
+first-kind dispatch instead of automaton steps on structural chars).
+Realistic target with full validation semantics kept: 20–30%.
+Design note: docs/fused-walk.md (the data-driven cursor, pull-mode
+derive lowering, the path stack, the rungs).
