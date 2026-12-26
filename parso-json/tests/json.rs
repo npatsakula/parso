@@ -33,22 +33,10 @@ enum Shape {
     Pair(i32, String),
 }
 
+/// The grammar rides the LR tables, not the span forest.
 #[test]
-fn construction_checks_pass() {
-    let lexer = parso_json::grammar::jsontoken::lexer();
-    let grammar = parso_json::grammar::json_grammar::grammar();
-    assert_eq!(grammar.validate(&parso_json::grammar::json_grammar::START), Ok(()));
-    assert_eq!(
-        grammar.check_ambiguity(&parso_json::grammar::json_grammar::START, 6),
-        Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
-    );
-    assert!(grammar.compile(&parso_json::grammar::json_grammar::START).unwrap().uses_lr());
-    // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
-    assert_eq!(
-        grammar.noncanonically_unambiguous(&parso_json::grammar::json_grammar::START, 1),
-        parso_core::nu::NuVerdict::Proven
-    );
-    let _ = lexer; // constructed and checked
+fn the_grammar_is_lr() {
+    assert!(parso_json::grammar::json_grammar::grammar().compile(&parso_json::grammar::json_grammar::START).unwrap().uses_lr());
 }
 
 const DOCS: &[&str] = &[

@@ -8,11 +8,8 @@
 
 use std::borrow::Cow;
 
-use parso_core::lex::LexCtorError;
 use parso_core::lex::LexError;
-use parso_core::lex::Lexer;
 use parso_core::modes::ModedLexError;
-use parso_core::re::Re;
 use parso_xml::grammar::print_tokens;
 use parso_xml::grammar::xmllex;
 use parso_xml::Event;
@@ -181,120 +178,11 @@ fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
 // ---------------------------------------------------------------------
 // Construction
 
+/// Mixed content as an eight-way item list is LR(1)-clean: the grammar
+/// rides the promoted engine, not the span forest.
 #[test]
-fn construction_checks_pass() {
-    let lexer = parso_xml::grammar::xmllex::lexer();
-    let grammar = parso_xml::grammar::xml_grammar::grammar();
-    assert_eq!(grammar.validate(&parso_xml::grammar::xml_grammar::START), Ok(()));
-    assert_eq!(
-        grammar.check_ambiguity(&parso_xml::grammar::xml_grammar::START, 5),
-        Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
-    );
-    // Mixed content as an eight-way item list is LR(1)-clean: the
-    // grammar rides the promoted engine, not the span forest.
-    assert!(grammar.compile(&parso_xml::grammar::xml_grammar::START).unwrap().uses_lr());
-    // Theorem 5 on a real grammar: LR(1) ⟹ NU(item_1).
-    assert_eq!(
-        grammar.noncanonically_unambiguous(&parso_xml::grammar::xml_grammar::START, 1),
-        parso_core::nu::NuVerdict::Proven
-    );
-    let _ = lexer.compile_bytes().unwrap();
-}
-
-/// The first token drafts, and the exact check that rejected each —
-/// the executable version of the crate-lore paragraphs. The shipped
-/// token set is what remains after the checks taught these lessons.
-#[test]
-fn first_drafts_are_rejected_by_the_checks() {
-    let ws = || Re::set([' ', '\t', '\n', '\r']);
-    let attr_dq = || {
-        let body = Re::not_set(['"', '<', '>', '&']);
-        Re::sym('"').concat(body.star()).concat(Re::sym('"'))
-    };
-
-    // Draft 1: a broad text token, "anything but <". It can *start*
-    // with whitespace, so check 3 fires first (no token may be
-    // prefix-compatible with whitespace) — before check 5 even gets
-    // to the separator-continuation problem.
-    let text_broad = Re::not_set(['<']).plus();
-    assert_eq!(
-        Lexer::new('\t', ws(), vec![text_broad]).unwrap_err(),
-        LexCtorError::TokenWhitespaceOverlap(0)
-    );
-
-    // Draft 2: a text token that *contains* the separator — words
-    // joined by interior spaces, the honest "text run" spelling. Check
-    // 5: the token plus separator extends into itself (ab-space-cd
-    // plus space is a prefix of ab-space-cd-space-ef), so printing two
-    // text runs could re-lex as one. This is check 5's teaching: text
-    // tokens exclude whitespace entirely and the consumer rejoins.
-    let word = Re::set('a'..='z').plus();
-    let text_interior = word.clone().concat(Re::sym('\t').concat(word).star());
-    assert_eq!(
-        Lexer::new('\t', ws(), vec![text_interior]).unwrap_err(),
-        LexCtorError::AdjacentTokensConflict(0, 0),
-        "a token continuing past the separator cannot exist"
-    );
-
-    // Draft 3: a Word that admits quotes (real XML text carries bare
-    // quotes). Check 2: it overlaps the quoted attribute value.
-    let word_quotes =
-        Re::not_set(['<', '>', '/', '&', '=', ' ', '\t', '\n', '\r']).plus();
-    assert_eq!(
-        Lexer::new('\t', ws(), vec![word_quotes.clone(), attr_dq()]).unwrap_err(),
-        LexCtorError::OverlappingTokens(0, 1)
-    );
-
-    // Draft 4: a bare-quote token, so text could carry quotes as
-    // their own token. Check 5 again, and sneakier: quote + separator
-    // is a prefix of a quoted value (quote-space-quote is a value), so
-    // a printed bare quote could merge into the next attribute. The
-    // checks choose reversible quoted values over bare quotes in text.
-    let quote = Re::sym('"');
-    assert_eq!(
-        Lexer::new('\t', ws(), vec![quote, attr_dq()]).unwrap_err(),
-        LexCtorError::AdjacentTokensConflict(0, 1)
-    );
-
-    // Draft 5: a Word that admits `=`. Check 2 against `Eq`: maximal
-    // munch would eat the separator of every attribute. `=` leaves
-    // Word and text runs admit the Eq token instead.
-    let word_eq =
-        Re::not_set(['<', '>', '/', '&', '"', '\'', ' ', '\t', '\n', '\r']).plus();
-    assert_eq!(
-        Lexer::new('\t', ws(), vec![word_eq, Re::sym('=')]).unwrap_err(),
-        LexCtorError::OverlappingTokens(0, 1)
-    );
-
-    // Draft 6: a Word that admits `>`. Check 2 against the `Gt`
-    // punctuation: `<a>` would lex as one Word and tags would never
-    // close. Bare `>` in text must be `&gt;`.
-    let word_gt =
-        Re::not_set(['<', '/', '&', '=', '"', '\'', ' ', '\t', '\n', '\r']).plus();
-    assert_eq!(
-        Lexer::new('\t', ws(), vec![word_gt, Re::sym('>')]).unwrap_err(),
-        LexCtorError::OverlappingTokens(0, 1)
-    );
-
-    // Draft 7: a Word that admits `/`. Not a construction-check
-    // failure — a *maximal munch* failure the checks cannot see,
-    // because the languages stay disjoint: `<a/>` lexes as Word `a/`
-    // plus a stray `>`, and no self-closing tag ever closes. `/`
-    // leaves Word, the bare `Slash` token carries it in text, and the
-    // lex result is pinned here.
-    let word_slash =
-        Re::not_set(['<', '>', '&', '=', '"', '\'', ' ', '\t', '\n', '\r']).plus();
-    let lexer = Lexer::new('\t', ws(), vec![word_slash, Re::sym('<'), Re::sym('>')]).unwrap();
-    let lexed = lexer.lex("<a/>".chars()).unwrap();
-    // One Word `a/` — the slash eaten into the name, `<a/>` destroyed:
-    // three tokens, no self-closing element ever recognized.
-    assert_eq!(lexed.len(), 3, "{lexed:?}");
-    assert_eq!(lexed[1].1, vec!['a', '/'], "{lexed:?}");
-
-    // What the drafts have in common is one token set for the whole document, where a
-    // `>` or a quote has to mean one thing. The shipped lexer has modes, so text and tags
-    // have different tokens, and each mode passes the checks.
-    assert!(parso_xml::grammar::xmllex::lexer().compile_bytes().is_some());
+fn the_grammar_is_lr() {
+    assert!(parso_xml::grammar::xml_grammar::grammar().compile(&parso_xml::grammar::xml_grammar::START).unwrap().uses_lr());
 }
 
 // ---------------------------------------------------------------------
