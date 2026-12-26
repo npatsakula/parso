@@ -78,6 +78,8 @@ pub fn derive_write_json(input: TokenStream) -> TokenStream {
 // The DSL's abstract syntax
 
 struct LexerInput {
+    /// Forced speed choices, from `#[plan(...)]` before the lexer.
+    overrides: parso_core::planner::PlanOverrides,
     vis: syn::Visibility,
     name: Ident,
     ws: Expr,
@@ -142,8 +144,89 @@ fn parse_mode_body(name: Ident, body: ParseStream) -> syn::Result<ModeInput> {
     Ok(ModeInput { name, ws, tokens })
 }
 
+/// `#[plan(key = shape, key(site) = shape, …)]` before a lexer: forces speed
+/// choices for testing and measurement. Inside the braces any `ident = expr`
+/// is a token, so options can't live there.
+fn parse_plan_attr(
+    input: ParseStream,
+) -> syn::Result<parso_core::planner::PlanOverrides> {
+    use parso_core::planner::{BodySkip, ClassTest, DfaSkip, PlanOverrides, RunWalk, SingleByteArms};
+    let mut o = PlanOverrides::default();
+    if !input.peek(Token![#]) {
+        return Ok(o);
+    }
+    input.parse::<Token![#]>()?;
+    let attr;
+    syn::bracketed!(attr in input);
+    let name: Ident = attr.parse()?;
+    if name != "plan" {
+        return Err(syn::Error::new(name.span(), "the only attribute here is `#[plan(...)]`"));
+    }
+    let items;
+    syn::parenthesized!(items in attr);
+    while !items.is_empty() {
+        let key: Ident = items.parse()?;
+        let site = if items.peek(syn::token::Paren) {
+            let at;
+            syn::parenthesized!(at in items);
+            Some((at.parse::<syn::LitInt>()?.base10_parse::<usize>()?, key.span()))
+        } else {
+            None
+        };
+        items.parse::<Token![=]>()?;
+        let value: Ident = items.parse()?;
+        let shape = value.to_string();
+        let bad = |options: &str| {
+            syn::Error::new(value.span(), format!("`{key}` takes one of: {options}"))
+        };
+        match key.to_string().as_str() {
+            "staged_run" => {
+                let walk = RunWalk::from_name(&shape)
+                    .ok_or_else(|| bad("bytes, swar, head2, head4, head8"))?;
+                match site {
+                    Some((at, _)) => o.staged_run_at.push((at, walk)),
+                    None => o.staged_run = Some(walk),
+                }
+            }
+            "single_byte_arms" | "body_skip" | "run_test" | "dfa_skip" if site.is_some() => {
+                return Err(syn::Error::new(key.span(), format!("`{key}` has no sites")));
+            }
+            "single_byte_arms" => {
+                o.single_byte_arms = Some(
+                    SingleByteArms::from_name(&shape).ok_or_else(|| bad("split, merged"))?,
+                );
+            }
+            "body_skip" => {
+                o.body_skip = Some(
+                    BodySkip::from_name(&shape)
+                        .ok_or_else(|| bad("dispatch, head1, head2, head4"))?,
+                );
+            }
+            "run_test" => {
+                o.run_test =
+                    Some(ClassTest::from_name(&shape).ok_or_else(|| bad("compares, table"))?);
+            }
+            "dfa_skip" => {
+                o.dfa_skip =
+                    Some(DfaSkip::from_name(&shape).ok_or_else(|| bad("walk, needles"))?);
+            }
+            _ => {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "`#[plan]` keys are `staged_run`, `single_byte_arms`, `body_skip`, `run_test`, `dfa_skip`",
+                ));
+            }
+        }
+        if !items.is_empty() {
+            items.parse::<Token![,]>()?;
+        }
+    }
+    Ok(o)
+}
+
 impl Parse for LexerInput {
     fn parse(input: ParseStream) -> syn::Result<Self> {
+        let overrides = parse_plan_attr(input)?;
         let vis: syn::Visibility = input.parse()?;
         let name: Ident = input.parse()?;
         if name == "ws" {
@@ -187,7 +270,7 @@ impl Parse for LexerInput {
         if tokens.is_empty() {
             return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
         }
-        Ok(LexerInput { vis, name, ws, tokens, thens, modes })
+        Ok(LexerInput { overrides, vis, name, ws, tokens, thens, modes })
     }
 }
 
@@ -538,6 +621,7 @@ fn group_arms_code(
     variants: &[&Ident],
     runtime: &TokenStream2,
     tail: Tail,
+    body_skip: parso_core::planner::BodySkip,
 ) -> Vec<TokenStream2> {
     plan.groups
         .iter()
@@ -547,7 +631,7 @@ fn group_arms_code(
             let member_code: Vec<TokenStream2> = group
                 .members
                 .iter()
-                .map(|m| emit_group_member(m, variants, runtime, tail))
+                .map(|m| emit_group_member(m, variants, runtime, tail, body_skip))
                 .collect();
             match tail {
                 Tail::Batch => quote! {
@@ -989,6 +1073,13 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     if !parsed.modes.is_empty()
         || parsed.thens.iter().any(|t| !matches!(t, Then::Stay))
     {
+        if !parsed.overrides.is_empty() {
+            return syn::Error::new(
+                parsed.name.span(),
+                "`#[plan]` has nothing to force on a lexer with modes: they have no planner path",
+            )
+            .to_compile_error();
+        }
         return expand_moded_lexer(parsed, &runtime);
     }
     // The kind ABI's cap: a kind is a byte and 255 is the none
@@ -1146,24 +1237,39 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // staged or run shape, no first-byte collisions, ASCII shapes —
     // the module also emits the simdjson-style stage-1 scan: one
     // validating pass, one (start, end) pair per token.
+    let structural_planned = facts
+        .as_ref()
+        .and_then(|f| {
+            parso_core::planner::plan_over(
+                f,
+                &lowered,
+                &ws_bytes,
+                parso_core::planner::Mode::Structural,
+            )
+        })
+        .or_else(|| {
+            parso_core::planner::plan(
+                &lowered,
+                &ws_bytes,
+                parso_core::planner::Mode::Structural,
+            )
+        });
+    // Every speed choice for this lexer, made once. Tiers below render it.
+    let decisions = match parso_core::planner::decide(
+        &plan,
+        structural_planned.as_ref(),
+        &parsed.overrides,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            return syn::Error::new(parsed.name.span(), e).to_compile_error();
+        }
+    };
+    if std::env::var_os("PARSO_DUMP").is_some() {
+        eprintln!("{}", decisions.dump());
+    }
     let structural_code = {
-        facts
-            .as_ref()
-            .and_then(|f| {
-                parso_core::planner::plan_over(
-                    f,
-                    &lowered,
-                    &ws_bytes,
-                    parso_core::planner::Mode::Structural,
-                )
-            })
-            .or_else(|| {
-                parso_core::planner::plan(
-                    &lowered,
-                    &ws_bytes,
-                    parso_core::planner::Mode::Structural,
-                )
-            })
+        structural_planned
         .map(|planned| {
             if std::env::var_os("PARSO_DUMP").is_some() {
                 eprintln!("{}", planned.dump());
@@ -1173,20 +1279,6 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             else {
                 unreachable!("Mode::Structural plans arms")
             };
-                let single: Vec<usize> = arms
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, arm)| {
-                        matches!(
-                            arm,
-                            parso_core::shape::StructuralArm::Lit(l)
-                                if l.len() == 1
-                        ) && (0..256usize)
-                            .any(|b| dispatch[b] == (*k + 1) as u8)
-                    })
-                    .map(|(k, _)| k)
-                    .collect();
-                let merge = single.len() >= 2;
                 let mut arm_code: Vec<TokenStream2> = arms
                     .iter()
                     .enumerate()
@@ -1196,15 +1288,16 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                         // carries them); their standalone arms are
                         // unreachable and would emit an empty pattern.
                         (0..256usize).any(|b| dispatch[b] == (*k + 1) as u8)
-                            && !(merge && single.contains(k))
+                            && !decisions.merged_arms.contains(k)
                     })
                     .map(|(k, arm)| {
-                        structural_arm_code(arm, &dispatch, k, &runtime)
+                        structural_arm_code(arm, &dispatch, k, &runtime, &decisions)
                     })
                     .collect();
-                if merge {
+                if !decisions.merged_arms.is_empty() {
                     arm_code.push(structural_single_byte_arm(
-                        &single, &dispatch,
+                        &decisions.merged_arms,
+                        &dispatch,
                     ));
                 }
                 // The wildcard's expected set: every byte that starts
@@ -1281,9 +1374,9 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     // exactly the algorithm of `shape::scan`, unrolled per group —
     // once per tail over the same plan.
     let group_arms =
-        group_arms_code(&plan, &variants, &runtime, Tail::Batch);
+        group_arms_code(&plan, &variants, &runtime, Tail::Batch, decisions.body_skip);
     let pull_group_arms =
-        group_arms_code(&plan, &variants, &runtime, Tail::Pull);
+        group_arms_code(&plan, &variants, &runtime, Tail::Pull, decisions.body_skip);
 
     // Class-table consts for every run member, escape tables for every
     // delimited member, and the SWAR helper when any delimited exists.
@@ -3426,5 +3519,92 @@ mod lexer_tests {
             }
         });
         assert!(out.contains("at most 254 tokens"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod plan_attr_tests {
+    use super::*;
+    use quote::quote;
+
+    fn expand(src: TokenStream2) -> String {
+        expand_lexer(syn::parse2::<LexerInput>(src).expect("parses")).to_string()
+    }
+
+    fn numbers(attr: TokenStream2) -> String {
+        expand(quote! {
+            #attr
+            pub Numbers {
+                ws = [' '];
+                Num = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)?;
+                Str = '"' [^'"' '\\']* '"';
+                Comma = ',';
+                Colon = ':';
+            }
+        })
+    }
+
+    #[test]
+    fn the_default_keeps_byte_loops_and_two_inline_words() {
+        let e = numbers(quote! {});
+        assert!(!e.contains("range_run_end"), "default must not use word walks");
+        assert!(e.contains("find_any_of :: < 2usize >"));
+        assert!(e.contains("KINDS"), "default merges single-byte arms");
+    }
+
+    #[test]
+    fn forced_shapes_reach_the_emission() {
+        let e = numbers(quote! { #[plan(staged_run = head4)] });
+        assert_eq!(e.matches("range_run_end :: < 4usize >").count(), 2);
+        let e = numbers(quote! { #[plan(staged_run = swar)] });
+        assert_eq!(e.matches("range_run_end :: < 0usize >").count(), 2);
+        let e = numbers(quote! { #[plan(staged_run(1) = head8)] });
+        assert_eq!(e.matches("range_run_end").count(), 1);
+        assert!(e.contains("range_run_end :: < 8usize >"));
+        let e = numbers(quote! { #[plan(body_skip = dispatch)] });
+        assert!(e.contains("find_any_of :: < 0usize >"));
+        assert!(!e.contains("find_any_of :: < 2usize >"));
+        let e = numbers(quote! { #[plan(single_byte_arms = split)] });
+        assert!(!e.contains("KINDS"));
+    }
+
+    #[test]
+    fn refusals_name_the_problem() {
+        for (attr, want) in [
+            (quote! { #[plan(staged_run(7) = swar)] }, "out of range"),
+            (quote! { #[plan(staged_run = fast)] }, "takes one of"),
+            (quote! { #[plan(body_skip(1) = head1)] }, "has no sites"),
+            (quote! { #[plan(nonsense = head1)] }, "keys are"),
+        ] {
+            let parsed = syn::parse2::<LexerInput>(quote! {
+                #attr
+                pub Numbers {
+                    ws = [' '];
+                    Num = '-'? ['1'..='9'] ['0'..='9']*;
+                    Comma = ',';
+                    Colon = ':';
+                }
+            });
+            let msg = match parsed {
+                Ok(p) => expand_lexer(p).to_string(),
+                Err(e) => e.to_string(),
+            };
+            assert!(msg.contains(want), "{want}: {msg}");
+        }
+    }
+
+    #[test]
+    fn a_moded_lexer_refuses_the_attribute() {
+        let e = expand(quote! {
+            #[plan(body_skip = head1)]
+            pub Moded {
+                ws = [' '];
+                Open = "{" => push inner;
+                mode inner {
+                    Close = "}" => pop;
+                }
+            }
+        });
+        assert!(e.contains("no planner path"), "{e}");
     }
 }

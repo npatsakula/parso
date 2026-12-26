@@ -1,0 +1,4 @@
+decisions:
+  run_test table
+  dfa_skip needles
+  single_byte_arms merged [2 6]

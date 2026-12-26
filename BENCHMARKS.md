@@ -1386,7 +1386,8 @@ strings and little per-token unpredictability for it to remove.
 
 **Number digits are a real scalar gap.** Adding byte digit loops to the control
 takes canada from 842 to 1064 µs, which is `structural`'s number. The ladder saw
-no such cost on the generated documents, whose numbers are short. Not fixed yet.
+no such cost on the generated documents, whose numbers are short. Not fixed yet;
+what happened when I tried is below.
 
 **Code layout is also a real effect.** `structural`'s range on twitter is the
 same source and input in two probe binaries: 195 µs in one, 267–276 in the
@@ -1394,3 +1395,132 @@ other, stable within each. Layout is the likely cause but isn't proven, and it
 is larger than every single-shape effect on that file. Treat differences on
 string-heavy documents between binaries as unmeasured, including the earlier
 126–199 µs swing on the strings document.
+
+### The digit walk, and the noise floor
+
+**Three shapes for `[0-9]` runs in staged tokens,** builds alternated over five
+rounds against the byte loop:
+
+| | SWAR from the first byte | 4 bytes, then SWAR |
+|---|---:|---:|
+| canada | −2.5% | −30% |
+| `dsl/nums/structural` | **+126%** | −10% |
+| `dsl/random-nums/structural` | +28% | −9% |
+| `json/stages/structural` | +8% | +3% |
+| twitter | +2% | +5% |
+| citm_catalog | 0% | +2% |
+
+Why SWAR alone loses on short mixed numbers is unexplained. In isolation the same
+slowdown reproduces (2.43 → 5.39 ns per number), so it is the walk's shape and not
+the emitter. The 4 was never derived: only 4 and 8 were tried. So neither shape
+shipped, and `RANGE_HEAD` didn't land.
+
+**The noise floor** (`parso-plan-lab/floor.py`): same source, 8 shuffled function
+orders, 8 input alignments or 4 environment sizes, 3 rounds each, 14 JSON and 6
+XML documents, repo release profile. Spread across settings, with the wobble
+between repeats of one setting for comparison:
+
+| | function order, median / worst | alignment, median / worst | environment, median / worst | repeats, median |
+|---|---:|---:|---:|---:|
+| json `structural` | 6.3% / 11.5% | 6.0% / 12.6% | 2.1% / 6.8% | 3.6–4.6% |
+| json `lex` | 4.9% / 14.8% | 4.7% / 12.2% | 3.4% / 10.9% | 3.4–4.7% |
+| xml `structural` | 7.9% / 32.5% | 3.6% / 11.8% | 2.3% / 11.1% | 3.4–4.1% |
+| xml `lex` | 2.6% / 10.0% | 2.2% / 8.9% | 1.9% / 10.5% | 2.1–3.0% |
+
+Alignment and environment barely exceed repeat wobble. Function order does on some
+documents: `gigantic.svg` `structural` runs 550–728 µs on 6% repeats. So a timing
+difference only counts past that document's own floor. The canada −30% clears its
+7%; the `nums` −10% would clear a median floor but not the worst, so effects that
+size need counters as well.
+
+**The 195/276 gap is still unexplained.** All 745 instructions of `scan_structural`
+match between those two fat-LTO binaries, only the address differs, and disabling
+neighbouring variants at run time moves it 6%. But relinking the repo profile moves
+twitter only 4.4%, so relinking didn't reproduce it. Either fat LTO behaves
+differently or relinking misses the cause.
+
+**What real documents look like** (`profile` in the lab): strings average 12–89
+bytes on most, numbers 1.5–14 characters, whitespace is 0–71% of bytes. Two XML
+files, `large.plist` and `sample_rss.xml`, are rejected and left out of the numbers
+above. That is `parso-xml`'s documented choice of reversible quoted values over bare
+quotes in text, pinned in its tests, and not a defect here: `<a>Let's</a>` is
+well-formed XML that it refuses. Two of eight real files hit it.
+
+### Speed decisions, and where XML's scan time went
+
+Every speed choice is now one `ScanDecisions`, made once by `planner::decide` and
+printed under `PARSO_DUMP`. `#[plan(...)]` forces a shape for testing and refuses
+one that can't apply. `parso-plan-lab/screen.py` times each forced shape over 8
+shuffled link layouts against the default, with `counters` run on the same builds.
+The format left unpatched is the control: it moved 0.3–0.8% at the median and
+3% at worst, which is what a rebuild does by itself.
+
+**The two XML changes, now the defaults.** `structural`, time and instructions
+against the old defaults, MB/s after:
+
+| | floor | `Word` table | DFA skip | both | instructions per token | MB/s before → after |
+|---|---:|---:|---:|---:|---:|---:|
+| `gigantic.svg` | 9.1% | +25.6% | −76.8% | −77.3% | 3,657 → 775 | 2,247 → 9,911 |
+| `medium.svg` | 3.5% | −3.5% | −64.0% | −68.8% | 252 → 145 | 906 → 2,906 |
+| `rpm_other.xml` | 4.4% | −11.5% | −36.9% | −49.0% | 165 → 116 | 868 → 1,701 |
+| `huge.xml` | 3.8% | −15.8% | −23.5% | −41.9% | 177 → 113 | 1,240 → 2,135 |
+| `libreoffice_document.fodt` | 1.9% | −15.4% | −18.0% | −35.9% | 169 → 109 | 1,077 → 1,681 |
+| `rpm_primary.xml` | 1.8% | −14.4% | −13.9% | −33.2% | 132 → 96 | 1,005 → 1,505 |
+
+The `Word` arm was a nine-range `matches!`. The skip applies to a body state that
+doesn't accept and that at most four bytes leave, high bytes counted, so it can't
+change where the automaton goes. Those are facts of the grammar, not of the
+documents. `medium.svg` goes from IPC 3.42 to 6.52, which fits losing the
+automaton's serial dependency on its own state. The `Word` table alone makes
+`gigantic.svg` worse because the extra table costs the automaton loop a register,
+reloading an address inside it, 2 more instructions on 14. That loop's speed
+depended on unrelated code nearby, which is also why forcing arms split moved that
+file 23%. With the skip on, those bytes rarely reach the loop.
+
+Tokens and errors are unchanged: 8,844 results on the real documents and 200 seeded
+damages of each, 4,826 of them errors, digest equal before and after; dropping one
+needle moves 3,232. The JSON expansion is byte-identical.
+
+**It stops at the scan.** Old and new defaults on the generated 1.1 MB document,
+3 alternating rounds, one layout, no floor measured:
+
+| | old | new | |
+|---|---:|---:|---:|
+| `xml/structural` | 2.19 ms | 1.86 ms | −14.9% |
+| `xml/ast` | 23.5 ms | 23.2 ms | −1.2% |
+| `xml/events` | 4.75 ms | 4.89 ms | +3.1% |
+| `xml/typed` | 5.35 ms | 5.46 ms | +2.1% |
+| `xml/dom` | 5.56 ms | 5.58 ms | +0.3% |
+| `xml/lex` | 2.29 ms | 2.33 ms | +1.7% |
+| `xml/scan-tokens` | 2.59 ms | 2.72 ms | +4.9% |
+| `xml/mask-tokens` | 2.48 ms | 2.58 ms | +4.0% |
+| `quick-xml/events` | 1.54 ms | 1.54 ms | −0.3% |
+
+The other 21 `dsl` and `lex` benches moved 0.5% at the median, 2.8% at worst. The
++2–5% rows are the size of layout noise, so they are neither regressions nor clear
+of being ones. `xml/ast` reads 23 ms inside the whole suite and 18.4–19.6 ms run
+alone, in both trees, so the 18.4 ms recorded above is not contradicted. Scan is
+about 8% of it. The generated document also undersells the scan gain, −15% against
+−33 to −77% on real files.
+
+**What the screen said about the rest.** No default changed for these.
+
+- *Digit runs in staged tokens:* nearly all of the gain is the fraction site, `canada`
+  −23%, `numbers` −14%, `mesh.pretty` −11%, `mesh` −10%; integer and exponent sites
+  alone clear no floor. `head4` and `head8` lose nothing past a floor on any real
+  document. `head2` costs `marine_ik` +8% and pure SWAR +14%. `lex` doesn't move
+  because it never runs this code: `shape.rs:803` keeps numbers out of its groups, on
+  a measurement from before word walks existed.
+- *Single-byte arm merge:* JSON moves 0.7–6.4% in time and under 1% in instructions.
+- *Body skip:* no inline head costs up to +28% (`twitterescaped`), so a head stays;
+  `head4` against `head2` is noise, except `update-center` at −6.1% on a 6.0% floor.
+
+**Instructions and misses don't explain everything.** Cycles match timing in every
+row checked, but a body skip with no head adds 33% cycles on `twitterescaped` at the
+same instruction count, IPC 5.46 → 4.08, and pure SWAR adds 24% on `marine_ik` with
+6% fewer instructions. Mispredicts are 2–7% of cycles on real files, too few to be
+it. The likely cause is data dependency: a byte loop's position is predicted, while
+a word walk's next position is computed from the load. That would also explain
+SWAR's +126% on short numbers. It is not tested yet.
+
+All of this is one M4 Max.

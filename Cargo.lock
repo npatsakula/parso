@@ -547,6 +547,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-plan-lab"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "parso-json",
+ "parso-xml",
+]
+
+[[package]]
 name = "parso-xml"
 version = "0.1.0"
 dependencies = [

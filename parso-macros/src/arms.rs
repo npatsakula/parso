@@ -252,12 +252,34 @@ fn dfa_consts(
 /// order differs, so the shared algorithm starts at the loop, not at
 /// the `let`s).
 fn emit_dfa_walk(
+    d: &parso_core::shape::Delimited,
+    runtime: &TokenStream2,
+    decisions: &parso_core::planner::ScanDecisions,
     table: &TokenStream2,
     acc: &TokenStream2,
     on_success: TokenStream2,
 ) -> TokenStream2 {
+    use parso_core::planner::{DfaSkip, skip_states};
+    use parso_core::shape::BodyScan;
+    let skips: Vec<TokenStream2> = match (&d.body, decisions.dfa_skip) {
+        (BodyScan::Dfa(dfa), DfaSkip::Needles) => skip_states(dfa)
+            .into_iter()
+            .map(|(st, needles)| {
+                let skip =
+                    emit_body_skip(runtime, &quote! { j }, &needles, decisions.body_skip);
+                quote! {
+                    if st == #st {
+                        #skip
+                        if j >= bytes.len() { break; }
+                    }
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     quote! {
         while j < bytes.len() {
+            #(#skips)*
             let ns = #table[st as usize * 256 + bytes[j] as usize];
             if ns == 0 { break; }
             st = ns;
@@ -296,22 +318,17 @@ pub(super) fn run_scan_code(
     }
 }
 
-/// The form of the needle body skip a site wants: the structural
-/// arms emit the cfg pair (an avx2 fixed-trip mask accumulation and
-/// The needle body skip — one emitter now, one kernel: advance `var`
-/// to the first needle byte (or end). The scan primitive carries the
-/// tiers (fearless vector chunks, the 8-byte SWAR — byte-identical in
-/// behavior to the inline body skip the emission used to carry, a hit
-/// chunk resolved by ≤7 scalar bytes — and the scalar tail); the old
-/// emission forms (the cfg(avx2) auto-vectorization bait and the
-/// inline SWAR) retire with the gate that chose between them.
+/// The needle body skip: advance `var` to the first needle byte (or end),
+/// with as many inline words as the plan decided.
 fn emit_body_skip(
     runtime: &TokenStream2,
     var: &TokenStream2,
     needles: &[u8],
+    body_skip: parso_core::planner::BodySkip,
 ) -> TokenStream2 {
+    let head = body_skip.head_words();
     quote! {
-        #var = #runtime::scan::find_any_of(
+        #var = #runtime::scan::find_any_of::<#head>(
             bytes,
             #var,
             &[#(#needles),*],
@@ -409,6 +426,7 @@ fn family_dispatch(
     runtime: &TokenStream2,
     outer_bare: &TokenStream2,
     pat: Option<&TokenStream2>,
+    decisions: &parso_core::planner::ScanDecisions,
 ) -> TokenStream2 {
     use parso_core::shape::{Family, FamilyBranch};
     let plen = f.prefix.len();
@@ -448,6 +466,9 @@ fn family_dispatch(
                 let open_len = d.open.len();
                 let open_end = plen + open_len;
                 let walk = emit_dfa_walk(
+                    d,
+                    runtime,
+                    decisions,
                     &table,
                     &acc,
                     quote! {
@@ -473,7 +494,7 @@ fn family_dispatch(
                 }
             }
             FamilyBranch::Nested(inner) => {
-                family_dispatch(inner, runtime, &bare, None)
+                family_dispatch(inner, runtime, &bare, None, decisions)
             }
         };
         arms.push(quote! { #lead => { #body } });
@@ -499,9 +520,8 @@ fn family_dispatch(
 }
 
 /// The arm shared by every single-byte literal: the kind is a table load
-/// instead of a branch per byte. Separate arms cost about a quarter of the
-/// scan on unpredictable token order, because each literal gets its own
-/// branch target. The kind table is indexed by a `u8`, so no bounds check.
+/// instead of a branch per byte. The kind table is indexed by a `u8`, so no
+/// bounds check.
 pub(super) fn structural_single_byte_arm(
     single: &[usize],
     dispatch: &[u8; 256],
@@ -533,11 +553,37 @@ pub(super) fn structural_single_byte_arm(
     }
 }
 
+/// Advances `var` past a staged run in the shape the plan decided.
+fn staged_run_walk(
+    runtime: &TokenStream2,
+    class: &[char],
+    site: &parso_core::planner::StagedRunSite,
+    var: TokenStream2,
+) -> TokenStream2 {
+    match (site.walk.head(), site.range) {
+        (Some(head), Some((lo, hi))) => quote! {
+            #var = #runtime::scan::range_run_end::<#head>(bytes, #var, #lo, #hi);
+        },
+        (None, _) => {
+            let m = class_matches(class, quote! { bytes[#var] });
+            quote! {
+                while #var < bytes.len() && #m {
+                    #var += 1;
+                }
+            }
+        }
+        (Some(_), None) => {
+            unreachable!("planner::decide refuses word walks on mixed classes")
+        }
+    }
+}
+
 pub(super) fn structural_arm_code(
     arm: &parso_core::shape::StructuralArm,
     dispatch: &[u8; 256],
     k: usize,
     runtime: &TokenStream2,
+    decisions: &parso_core::planner::ScanDecisions,
 ) -> TokenStream2 {
     use parso_core::shape::{
         Escape, Run as RunShape, SeqPart, Stage, StructuralArm,
@@ -589,11 +635,28 @@ pub(super) fn structural_arm_code(
         }
         StructuralArm::Run(run_shape) => {
             let RunShape { class, excluded, high_continues } = run_shape;
-            let m = class_matches(class, quote! { bytes[i] });
-            let m = if *high_continues {
-                quote! { (#m || bytes[i] >= 128u8) }
-            } else {
-                m
+            let (table, m) = match decisions.run_test {
+                parso_core::planner::ClassTest::Compares => {
+                    let m = class_matches(class, quote! { bytes[i] });
+                    let m = if *high_continues {
+                        quote! { (#m || bytes[i] >= 128u8) }
+                    } else {
+                        m
+                    };
+                    (quote! {}, m)
+                }
+                parso_core::planner::ClassTest::Table => {
+                    let members: Vec<bool> = (0..=255u8)
+                        .map(|b| {
+                            class.iter().any(|c| *c as u32 == b as u32)
+                                || *high_continues && b >= 128
+                        })
+                        .collect();
+                    (
+                        quote! { const __PARSO_RUN: [bool; 256] = [#(#members),*]; },
+                        quote! { __PARSO_RUN[bytes[i] as usize] },
+                    )
+                }
             };
             let cases: Vec<(usize, TokenStream2)> = excluded
                 .iter()
@@ -621,6 +684,7 @@ pub(super) fn structural_arm_code(
             );
             quote! {
                 #pat => {
+                    #table
                     i += 1;
                     #walk
                     #shrink_code
@@ -645,6 +709,9 @@ pub(super) fn structural_arm_code(
                 let open_b = lit_bytes(&d.open);
                 let open_n = d.open.len();
                 let walk = emit_dfa_walk(
+                    d,
+                    runtime,
+                    decisions,
                     &table,
                     &acc,
                     quote! {
@@ -813,7 +880,7 @@ pub(super) fn structural_arm_code(
                 &d.open,
             );
             let body_skip =
-                emit_body_skip(runtime, &quote! { j }, &d.needles);
+                emit_body_skip(runtime, &quote! { j }, &d.needles, decisions.body_skip);
             let alt_fallback = if esc0_is_close {
                 let close_at_p = inline_starts(
                     quote! { bytes },
@@ -895,10 +962,15 @@ pub(super) fn structural_arm_code(
                     },
                 )
             };
-            family_dispatch(f, runtime, &bare_err, Some(&pat))
+            family_dispatch(f, runtime, &bare_err, Some(&pat), decisions)
         }
         StructuralArm::Staged(st) => {
             let mut body: Vec<TokenStream2> = Vec::new();
+            let mut sites =
+                decisions.staged_runs.iter().filter(|site| site.arm == k);
+            let mut next_site = || {
+                sites.next().expect("planner::decide lists every staged run")
+            };
             for stage in &st.stages {
                 match stage {
                     Stage::OptChar(cs) => {
@@ -911,6 +983,12 @@ pub(super) fn structural_arm_code(
                     }
                     Stage::Run(cs) => {
                         let m = class_matches(cs, quote! { bytes[i] });
+                        let walk = staged_run_walk(
+                            runtime,
+                            cs,
+                            next_site(),
+                            quote! { i },
+                        );
                         let set = byte_set_expr(
                             runtime,
                             cs.iter().map(|c| *c as u32 as u8).collect(),
@@ -918,9 +996,7 @@ pub(super) fn structural_arm_code(
                         body.push(quote! {
                             if i < bytes.len() && #m {
                                 i += 1;
-                                while i < bytes.len() && #m {
-                                    i += 1;
-                                }
+                                #walk
                             } else {
                                 return ::core::result::Result::Err(
                                     #runtime::lex::LexError {
@@ -935,7 +1011,12 @@ pub(super) fn structural_arm_code(
                     Stage::FirstDigit { lit, head, rest } => {
                         let l = *lit as u32 as u8;
                         let hm = class_matches(head, quote! { bytes[i] });
-                        let rm = class_matches(rest, quote! { bytes[i] });
+                        let walk = staged_run_walk(
+                            runtime,
+                            rest,
+                            next_site(),
+                            quote! { i },
+                        );
                         let mut bytes_set: Vec<u8> =
                             head.iter().map(|c| *c as u32 as u8).collect();
                         bytes_set.push(l);
@@ -945,9 +1026,7 @@ pub(super) fn structural_arm_code(
                                 i += 1;
                             } else if i < bytes.len() && #hm {
                                 i += 1;
-                                while i < bytes.len() && #rm {
-                                    i += 1;
-                                }
+                                #walk
                             } else {
                                 return ::core::result::Result::Err(
                                     #runtime::lex::LexError {
@@ -992,15 +1071,17 @@ pub(super) fn structural_arm_code(
                                         class,
                                         quote! { bytes[j] },
                                     );
+                                    let walk = staged_run_walk(
+                                        runtime,
+                                        class,
+                                        next_site(),
+                                        quote! { j },
+                                    );
                                     if *min1 {
                                         pbody.push(quote! {
                                             if j < bytes.len() && #m {
                                                 j += 1;
-                                                while j < bytes.len()
-                                                    && #m
-                                                {
-                                                    j += 1;
-                                                }
+                                                #walk
                                             } else {
                                                 break 'parts;
                                             }
@@ -1009,11 +1090,7 @@ pub(super) fn structural_arm_code(
                                         pbody.push(quote! {
                                             if j < bytes.len() && #m {
                                                 j += 1;
-                                                while j < bytes.len()
-                                                    && #m
-                                                {
-                                                    j += 1;
-                                                }
+                                                #walk
                                             }
                                         });
                                     }
@@ -1057,6 +1134,7 @@ pub(super) fn emit_group_member(
     variants: &[&Ident],
     runtime: &TokenStream2,
     tail: Tail,
+    body_skip: parso_core::planner::BodySkip,
 ) -> TokenStream2 {
     use parso_core::shape::Member;
     match m {
@@ -1193,7 +1271,7 @@ pub(super) fn emit_group_member(
             };
 
             let body_skip =
-                emit_body_skip(runtime, &quote! { i }, needles);
+                emit_body_skip(runtime, &quote! { i }, needles, body_skip);
             quote! {{
                 // Delimited body: verify open, SWAR-skip the
                 // body, handle escapes, verify close.

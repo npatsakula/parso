@@ -49,9 +49,6 @@ pub const MAX_EXITS: usize = 16;
 /// consultation, and the emitted code calls here once per run.
 static LEVEL: OnceLock<Level> = OnceLock::new();
 
-/// SWAR words `find_any_of` tries inline before it dispatches.
-const FIND_HEAD_CHUNKS: usize = 2;
-
 // ---------------------------------------------------------------------
 // The SWAR helpers (the 8-byte middle layer; dependency-free).
 
@@ -156,6 +153,50 @@ fn class_run_end_vec<S: Simd>(
 }
 
 // ---------------------------------------------------------------------
+// range_run_end
+
+/// Index of the first byte at/after `from` outside `lo..=hi`, or
+/// `bytes.len()`: up to `HEAD` bytes singly, then a word at a time. How
+/// many is the caller's choice: see `planner::RunWalk`.
+///
+/// A byte is flagged if it is high, below `lo` (the subtraction wraps to
+/// a high byte) or above `hi` (the addition reaches one). Only a flagged
+/// byte can carry or borrow into the next, so the lowest flag is exact
+/// even where later ones aren't. `hi` must be ASCII.
+#[inline(always)]
+pub fn range_run_end<const HEAD: usize>(
+    bytes: &[u8],
+    from: usize,
+    lo: u8,
+    hi: u8,
+) -> usize {
+    debug_assert!(lo <= hi && hi < 0x80);
+    let below = ONES * lo as u64;
+    let above = ONES * (0x7F - hi) as u64;
+    let mut i = from;
+    let mut head = HEAD;
+    while head > 0 && i < bytes.len() && (lo..=hi).contains(&bytes[i]) {
+        i += 1;
+        head -= 1;
+    }
+    if head > 0 {
+        return i;
+    }
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let flags = (w | w.wrapping_sub(below) | w.wrapping_add(above)) & HIGH;
+        if flags != 0 {
+            return i + (flags.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && (lo..=hi).contains(&bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+// ---------------------------------------------------------------------
 // find_any_of
 
 /// Index of the first byte at/after `from` that is one of `needles`,
@@ -164,15 +205,17 @@ fn class_run_end_vec<S: Simd>(
 /// behavior to the inline body skip the emission carried (a hit chunk
 /// breaks the fast path, ≤7 scalar bytes resolve it).
 ///
-/// Most bodies are short, so the first [`FIND_HEAD_CHUNKS`] SWAR words
-/// run inline, before the level load and the dispatch. On a dense JSON
-/// document those two per-string costs were nearly all of a 27% gap to
-/// a safe scalar control (docs/codegen-revision.md).
+/// `HEAD` SWAR words run inline, before the level load and the dispatch.
+/// How many is the caller's choice: see `planner::BodySkip`.
 #[inline]
-pub fn find_any_of(bytes: &[u8], from: usize, needles: &[u8]) -> usize {
+pub fn find_any_of<const HEAD: usize>(
+    bytes: &[u8],
+    from: usize,
+    needles: &[u8],
+) -> usize {
     debug_assert!(!needles.is_empty());
     let mut i = from;
-    for _ in 0..FIND_HEAD_CHUNKS {
+    for _ in 0..HEAD {
         let Some(word) = bytes.get(i..i + 8) else {
             return find_any_of_swar(bytes, i, needles);
         };
@@ -327,6 +370,37 @@ mod tests {
         t
     }
 
+    /// Every byte value, in every position of a word, against every range
+    /// shape that matters, with bytes above the stop that could carry.
+    #[test]
+    fn range_run_end_is_exact_on_every_byte() {
+        for &(lo, hi) in &[
+            (b'0', b'9'), (b'a', b'z'), (0, 0x7F), (0, 0), (0x7F, 0x7F),
+            (b'x', b'x'), (1, 0x7E),
+        ] {
+            for stop in 0..=255u8 {
+                for at in 0..24 {
+                    for &after in &[0u8, b'5', 0x7F, 0x80, 0xFF] {
+                        let mut doc = vec![lo; at];
+                        doc.push(stop);
+                        doc.extend_from_slice(&[after; 9]);
+                        let mut want = 0;
+                        while want < doc.len()
+                            && (lo..=hi).contains(&doc[want])
+                        {
+                            want += 1;
+                        }
+                        let ctx = (lo, hi, stop, at, after);
+                        assert_eq!(range_run_end::<0>(&doc, 0, lo, hi), want, "{ctx:?}");
+                        assert_eq!(range_run_end::<2>(&doc, 0, lo, hi), want, "{ctx:?}");
+                        assert_eq!(range_run_end::<4>(&doc, 0, lo, hi), want, "{ctx:?}");
+                        assert_eq!(range_run_end::<8>(&doc, 0, lo, hi), want, "{ctx:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn class_run_finds_every_edge() {
         let class = class_of(EXITS, true);
@@ -394,9 +468,12 @@ mod tests {
             let mut v = vec![b'a'; pos];
             v.push(b'"');
             v.extend(std::iter::repeat(b'b').take(70));
-            assert_eq!(find_any_of(&v, 0, b"\""), pos, "needle at {pos}");
+            assert_eq!(find_any_of::<0>(&v, 0, b"\""), pos, "needle at {pos}");
+            assert_eq!(find_any_of::<1>(&v, 0, b"\""), pos, "needle at {pos}");
+            assert_eq!(find_any_of::<2>(&v, 0, b"\""), pos, "needle at {pos}");
+            assert_eq!(find_any_of::<4>(&v, 0, b"\""), pos, "needle at {pos}");
             assert_eq!(
-                find_any_of(&v, 0, &[b'"', b'\\']),
+                find_any_of::<2>(&v, 0, &[b'"', b'\\']),
                 pos,
                 "two needles at {pos}"
             );
@@ -442,6 +519,37 @@ mod proptests {
 
     use proptest::prelude::*;
 
+    fn range_walk(bytes: &[u8], from: usize, lo: u8, hi: u8) -> usize {
+        let mut i = from;
+        while i < bytes.len() && (lo..=hi).contains(&bytes[i]) {
+            i += 1;
+        }
+        i
+    }
+
+    proptest! {
+        #[test]
+        fn range_run_end_matches_the_walk(
+            bytes in proptest::collection::vec(any::<u8>(), 0..64),
+            members in proptest::collection::vec(0x30u8..=0x39, 0..64),
+            from in any::<usize>(),
+            a in 0u8..0x80,
+            b in 0u8..0x80,
+        ) {
+            // Mostly-member runs first, so word boundaries get hit.
+            let mut doc = members;
+            doc.extend_from_slice(&bytes);
+            let from = from % (doc.len() + 1);
+            for (lo, hi) in [(a.min(b), a.max(b)), (b'0', b'9')] {
+                let want = range_walk(&doc, from, lo, hi);
+                prop_assert_eq!(range_run_end::<0>(&doc, from, lo, hi), want);
+                prop_assert_eq!(range_run_end::<2>(&doc, from, lo, hi), want);
+                prop_assert_eq!(range_run_end::<4>(&doc, from, lo, hi), want);
+                prop_assert_eq!(range_run_end::<8>(&doc, from, lo, hi), want);
+            }
+        }
+    }
+
     proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
 
@@ -480,7 +588,15 @@ mod proptests {
         ) {
             let from = from % (bytes.len() + 1);
             prop_assert_eq!(
-                find_any_of(&bytes, from, &[1, 4]),
+                find_any_of::<2>(&bytes, from, &[1, 4]),
+                ref_find_any_of(&bytes, from, &[1, 4]),
+            );
+            prop_assert_eq!(
+                find_any_of::<0>(&bytes, from, &[1, 4]),
+                ref_find_any_of(&bytes, from, &[1, 4]),
+            );
+            prop_assert_eq!(
+                find_any_of::<4>(&bytes, from, &[1, 4]),
                 ref_find_any_of(&bytes, from, &[1, 4]),
             );
         }

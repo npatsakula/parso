@@ -1,0 +1,123 @@
+//! The measuring ground for scan decisions. See `Cargo.toml`.
+
+pub mod counters;
+pub mod profile;
+
+use std::path::Path;
+
+pub type Tokens = (Vec<(u32, u32)>, Vec<u8>);
+
+/// One scanning entry point. `count` is what gets timed; `tokens` feeds the
+/// profile.
+pub struct Surface {
+    pub name: &'static str,
+    pub count: fn(&str) -> Option<usize>,
+    pub tokens: fn(&str) -> Option<Tokens>,
+}
+
+pub fn surfaces(grammar: &str) -> Vec<Surface> {
+    match grammar {
+        "json" => vec![
+            Surface {
+                name: "structural",
+                count: |t| parso_json::scan_structural(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_json::scan_structural(t).ok().map(|s| (s.spans, s.kinds)),
+            },
+            Surface {
+                name: "lex",
+                count: |t| parso_json::scan(t).ok().map(|s| s.len()),
+                tokens: |t| parso_json::scan_structural(t).ok().map(|s| (s.spans, s.kinds)),
+            },
+        ],
+        "xml" => vec![
+            Surface {
+                name: "structural",
+                count: |t| parso_xml::xmllex::structural(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_xml::xmllex::structural(t).ok().map(|s| (s.spans, s.kinds)),
+            },
+            Surface {
+                name: "lex",
+                count: |t| parso_xml::xmllex::lex(t).ok().map(|s| s.spans.len()),
+                tokens: |t| parso_xml::xmllex::lex(t).ok().map(|s| (s.spans, s.kinds)),
+            },
+        ],
+        other => panic!("no surfaces for grammar {other}"),
+    }
+}
+
+pub struct Doc {
+    pub grammar: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// Every manifest document found under `dir` that is valid UTF-8. Skips
+/// nothing silently: a missing or non-UTF-8 file is an error.
+pub fn corpora(dir: &Path, manifest: &str) -> Vec<Doc> {
+    manifest
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .map(|l| {
+            let mut f = l.split_whitespace();
+            let (grammar, name) = (f.next().unwrap(), f.next().unwrap());
+            let path = dir.join(grammar).join(name);
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+                panic!("{}: {e}; run fetch-corpora.sh", path.display())
+            });
+            Doc { grammar: grammar.into(), name: name.into(), text }
+        })
+        .collect()
+}
+
+pub const MANIFEST: &str = include_str!("../corpora.txt");
+
+pub fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// The text placed at `offset` bytes past a 4 KiB boundary, so input alignment
+/// can be varied. The buffer owns the copy; the `&str` borrows it.
+pub struct Placed {
+    buf: Vec<u8>,
+    start: usize,
+    len: usize,
+}
+
+impl Placed {
+    pub fn new(text: &str, offset: usize) -> Placed {
+        let mut buf = vec![b' '; text.len() + 2 * 4096 + offset];
+        let base = buf.as_ptr() as usize;
+        let start = (4096 - base % 4096) % 4096 + offset;
+        buf[start..start + text.len()].copy_from_slice(text.as_bytes());
+        Placed { buf, start, len: text.len() }
+    }
+
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.buf[self.start..self.start + self.len]).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_keeps_the_text_at_the_asked_offset() {
+        for off in [0, 1, 7, 63, 100] {
+            let p = Placed::new("héllo", off);
+            assert_eq!(p.text(), "héllo");
+            assert_eq!(p.text().as_ptr() as usize % 4096, off);
+        }
+    }
+
+    #[test]
+    fn the_manifest_names_known_grammars() {
+        for l in MANIFEST.lines().filter(|l| !l.starts_with('#')) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            assert_eq!(f.len(), 4, "{l}");
+            assert_eq!(f[2].len(), 64, "{l}");
+            assert!(!surfaces(f[0]).is_empty());
+        }
+    }
+}

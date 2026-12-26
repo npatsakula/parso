@@ -11,6 +11,7 @@ members = [
     "parso-xml",
     "parso-msgpack",
     "parso-facade-check",
+    "parso-plan-lab",
 ]
 
 [dependencies]

@@ -14,6 +14,9 @@ fn golden(name: &str) -> &'static str {
         "json" => include_str!("plan_golden/json.txt"),
         "xml" => include_str!("plan_golden/xml.txt"),
         "sql" => include_str!("plan_golden/sql.txt"),
+        "decisions_json" => include_str!("plan_golden/decisions_json.txt"),
+        "decisions_xml" => include_str!("plan_golden/decisions_xml.txt"),
+        "decisions_sql" => include_str!("plan_golden/decisions_sql.txt"),
         _ => unreachable!("known grammars only"),
     }
 }
@@ -26,6 +29,26 @@ fn check_or_update(name: &str, d: &str) {
         return;
     }
     assert_eq!(d, golden(name), "{name} golden drift");
+}
+
+/// The default speed choices. Separate from the plan goldens, which stay the
+/// no-move gate for what the planner proposes.
+fn decisions(regexes: &[parso::re::Re<char>], ws_chars: &[char]) -> String {
+    let ws = ws_bytes(ws_chars);
+    let Some(parso::planner::Planned::Groups(lex)) = plan(regexes, &ws, Mode::Lex) else {
+        panic!("lex always plans")
+    };
+    let structural = plan(regexes, &ws, Mode::Structural);
+    parso::planner::decide(&lex, structural.as_ref(), &Default::default())
+        .expect("no overrides, nothing to refuse")
+        .dump()
+}
+
+#[test]
+fn golden_decisions() {
+    check_or_update("decisions_json", &decisions(&json(), &[' ']));
+    check_or_update("decisions_xml", &decisions(&xml(), &[' ', '\t', '\n', '\r']));
+    check_or_update("decisions_sql", &decisions(&sql(), &[' ']));
 }
 
 #[test]
