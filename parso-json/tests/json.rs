@@ -968,7 +968,7 @@ fn the_scan_is_the_table_engines() {
 #[test]
 fn the_baked_ir_is_the_ir_of_the_lexer() {
     use parso_json::grammar::jsontoken;
-    let ir = parso_core::ir::LexIr::of_text(jsontoken::lexer()).unwrap();
+    let ir = parso_core::ir::LexIr::of_text(&jsontoken::lexer()).unwrap();
     assert_eq!(jsontoken::IR, ir);
     jsontoken::IR.verify().unwrap();
 }

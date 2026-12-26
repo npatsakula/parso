@@ -320,5 +320,7 @@ Two seams closed after `Scanner`/`TokSource`:
   second walker to serve consts would be a twin. (2026-11-16: there is
   no `stepper()` now. A lexer's expansion has `IR`, its
   `parso::ir::LexIr` as a constant, and streaming is `IR.scan_step`,
-  the errors the whole input's.) Also declined: the
+  the errors the whole input's; `lexer()` builds its lexer on the
+  call, behind no lock, and a handle is proved against `LITERALS`.)
+  Also declined: the
   escape-spec seam (pinned twice already — machinery, not proof).

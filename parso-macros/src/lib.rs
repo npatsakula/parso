@@ -151,6 +151,26 @@ fn ir_static(lowered: &parso_dsl::lexer::Lowered, runtime: &TokenStream2) -> Tok
     }
 }
 
+/// `LITERALS`, the item a lexer of text has: by kind, the one text a
+/// token's language is, where it is one.
+fn literals_static(lowered: &parso_dsl::lexer::Lowered) -> TokenStream2 {
+    let literals = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| {
+        match parso_core::shape::literal(&token.expr.re()) {
+            Some(chars) => {
+                let text: String = chars.into_iter().collect();
+                quote! { ::core::option::Option::Some(#text) }
+            }
+            None => quote! { ::core::option::Option::None },
+        }
+    });
+    quote! {
+        /// By kind, the text a token is where its language is one text
+        /// and no more: what a `compat::Bridge` is proved against, and
+        /// what it prints such a token as.
+        pub static LITERALS: &[::core::option::Option<&str>] = &[#(#literals),*];
+    }
+}
+
 fn dsl_const(what: &str, text: &str) -> TokenStream2 {
     let doc = format!(
         " This {what} as it is written, comments and layout aside: what the macro was given, and what \
@@ -1645,6 +1665,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
     let ir = ir_static(&parsed.lowered, &runtime);
+    let literals = literals_static(&parsed.lowered);
     let expanded = quote! {
         #vis mod #module {
             #dsl
@@ -1725,25 +1746,16 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 }
             }
 
-            /// The runtime `Lexer<char>` from the same parsed rules
-            /// the construction checks validated at expansion — one
-            /// source for the DSL's rule list, never a hand mirror.
-            /// Construction is DETERMINISTIC (the checks re-run the
-            /// same inputs, always Ok), so the instance is built once
-            /// behind a `OnceLock` and lent out.
+            #literals
+
+            /// The lexer over characters, the reference: built on the
+            /// call and held to the construction checks again, which
+            /// passed as the macro expanded. A caller that asks often
+            /// keeps it.
             #[allow(dead_code)]
-            pub fn lexer() -> &'static #runtime::lex::Lexer<char> {
-                static LOCK: ::std::sync::OnceLock<
-                    #runtime::lex::Lexer<char>,
-                > = ::std::sync::OnceLock::new();
-                LOCK.get_or_init(|| {
-                    #runtime::lex::Lexer::new(
-                        #ws_out,
-                        #runtime_ws,
-                        ::std::vec![#(#runtime_regexes),*],
-                    )
+            pub fn lexer() -> #runtime::lex::Lexer<char> {
+                #runtime::lex::Lexer::new(#ws_out, #runtime_ws, ::std::vec![#(#runtime_regexes),*])
                     .expect("the checks validated this at expansion")
-                })
             }
 
             /// The grammar-data channel: the facts snapshot (exact
@@ -2272,6 +2284,7 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
     let kind_count = variants.len();
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
     let ir = ir_static(&parsed.lowered, &runtime);
+    let literals = literals_static(&parsed.lowered);
     let expanded = quote! {
         #vis mod #module {
             #dsl
@@ -2316,17 +2329,16 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
                 }
             }
 
-            /// The runtime moded lexer from the rules the checks
-            /// validated at expansion, built once.
+            #literals
+
+            /// The moded lexer over characters, the reference: built
+            /// on the call and held to the construction checks again,
+            /// which passed as the macro expanded. A caller that asks
+            /// often keeps it.
             #[allow(dead_code)]
-            pub fn lexer() -> &'static #runtime::modes::ModedLexer<char> {
-                static LOCK: ::std::sync::OnceLock<
-                    #runtime::modes::ModedLexer<char>,
-                > = ::std::sync::OnceLock::new();
-                LOCK.get_or_init(|| {
-                    #runtime::modes::ModedLexer::new(::std::vec![#(#mode_code),*])
-                        .expect("the checks validated this at expansion")
-                })
+            pub fn lexer() -> #runtime::modes::ModedLexer<char> {
+                #runtime::modes::ModedLexer::new(::std::vec![#(#mode_code),*])
+                    .expect("the checks validated this at expansion")
             }
 
             // What a walk of a mode's tables looks for a run's end with.

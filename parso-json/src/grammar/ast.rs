@@ -88,9 +88,9 @@ impl JsonGrammar {
         // runtime lexer's rules and the grammar's vocabulary —
         // bijection both directions, spellings derived from the
         // rules. A drifted mapping dies HERE.
-        let bridge = parso_core::compat::Bridge::new(
+        let bridge = parso_core::compat::Bridge::of_literals(
             &grammar,
-            jsontoken::lexer().regexes(),
+            jsontoken::LITERALS,
             &json_grammar::TERMINALS,
             &json_grammar::TERMINAL_KINDS,
         )

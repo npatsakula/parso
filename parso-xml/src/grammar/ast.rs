@@ -70,9 +70,9 @@ impl XmlGrammar {
         // lexer's rules and the grammar's vocabulary — bijection both
         // directions, every exact terminal's spelling derived from
         // its rule (`LtSlash` prints "</", the grammar's `\`).
-        let bridge = parso_core::compat::Bridge::new(
+        let bridge = parso_core::compat::Bridge::of_literals(
             &grammar,
-            xmllex::lexer().regexes(),
+            xmllex::LITERALS,
             &xml_grammar::TERMINALS,
             &xml_grammar::TERMINAL_KINDS,
         )

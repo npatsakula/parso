@@ -9,7 +9,7 @@ use parso::ir::LexIr;
 use parso::compat::{Bridge, Term};
 use parso::lex::{LexCtorError, Lexed, Lexer, Spanned, Step};
 use parso::modes::{
-    Mode, ModeStack, ModeToken, ModedByteLexer, ModedCtorError, ModedLexError, ModedLexer,
+    Mode, ModeStack, ModeToken, ModedCtorError, ModedLexError, ModedLexer,
     Transition,
 };
 use parso::re::Re;
@@ -862,12 +862,22 @@ fn the_step_is_pure_and_the_stack_is_the_callers() {
 /// the lexer while the program runs, and lexes as the byte engine does.
 #[test]
 fn the_baked_ir_is_the_ir_of_the_lexer() {
-    assert_eq!(markup::IR, LexIr::of_modes(markup::lexer()).unwrap());
-    assert_eq!(tpl::IR, LexIr::of_modes(tpl::lexer()).unwrap());
-    assert_eq!(comments::IR, LexIr::of_modes(comments::lexer()).unwrap());
-    assert_eq!(sh::IR, LexIr::of_modes(sh::lexer()).unwrap());
+    assert_eq!(markup::IR, LexIr::of_modes(&markup::lexer()).unwrap());
+    assert_eq!(tpl::IR, LexIr::of_modes(&tpl::lexer()).unwrap());
+    assert_eq!(comments::IR, LexIr::of_modes(&comments::lexer()).unwrap());
+    assert_eq!(sh::IR, LexIr::of_modes(&sh::lexer()).unwrap());
     for ir in [&markup::IR, &tpl::IR, &comments::IR, &sh::IR] {
         ir.verify().unwrap();
+    }
+    // `LITERALS` is what a bridge reads of the lexer's rules
+    for (literals, lexer) in [(markup::LITERALS, markup::lexer()), (tpl::LITERALS, tpl::lexer())] {
+        let of_rules: Vec<Option<String>> = lexer
+            .regexes()
+            .iter()
+            .map(|re| parso::shape::literal(re).map(|chars| chars.into_iter().collect()))
+            .collect();
+        assert_eq!(literals.iter().map(|l| l.map(str::to_string)).collect::<Vec<_>>(), of_rules);
+        assert!(literals.iter().any(Option::is_some) && literals.iter().any(Option::is_none));
     }
     let src = "`a ${ { x } } b${`in ${y}`}$c`";
     let mut by_ir = Vec::new();

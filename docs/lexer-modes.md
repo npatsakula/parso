@@ -121,7 +121,8 @@ the raw mode.
 
 `ModedLexer` runs on the derivative engine and is the reference.
 `ModedByteLexer` holds one `ByteLexer` per mode. `lexer!` emits `lexer()` for
-the first and, where the second was, the constant `IR`, the lexer's
+the first, built on the call and the caller's to keep, `LITERALS`, by kind the
+text of a token that is one text, and, where the second was, the constant `IR`, the lexer's
 `parso::ir::LexIr`: `IR.spans` reads a whole input and `IR.scan_step` a stream
 a piece at a time, the mode an argument and the stack the caller's.
 

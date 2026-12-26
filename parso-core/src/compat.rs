@@ -167,13 +167,29 @@ where
         terminals: &[Term<char, Pn>],
         kinds: &[u8],
     ) -> Result<Self, CompatError<char, Pn>> {
+        let literals: Vec<Option<String>> =
+            regexes.iter().map(|re| shape::literal(re).map(|chars| chars.into_iter().collect())).collect();
+        let literals: Vec<Option<&str>> = literals.iter().map(Option::as_deref).collect();
+        Self::of_literals(grammar, &literals, terminals, kinds)
+    }
+
+    /// [`Bridge::new`] of what it reads of a rule list: by kind, the
+    /// one text the rule's language is, where it is one. A `lexer!`
+    /// expansion has it as `LITERALS`, so nothing of the lexer is
+    /// built for the proof.
+    pub fn of_literals<Nt, Pr, Nd>(
+        grammar: &Grammar<char, Pn, Nt, Pr, Nd>,
+        literals: &[Option<&str>],
+        terminals: &[Term<char, Pn>],
+        kinds: &[u8],
+    ) -> Result<Self, CompatError<char, Pn>> {
         if terminals.len() != kinds.len() {
             return Err(CompatError::LengthMismatch {
                 terminals: terminals.len(),
                 kinds: kinds.len(),
             });
         }
-        let rules = regexes.len();
+        let rules = literals.len();
         // Parallel → kind-indexed: every kind in range, first claim
         // wins reporting on the second.
         let mut kind_term: Vec<Option<Term<char, Pn>>> =
@@ -242,9 +258,7 @@ where
             .iter()
             .enumerate()
             .map(|(kind, term)| match term {
-                Term::Exact(_) => shape::literal(&regexes[kind]).map(
-                    |chars| chars.into_iter().collect::<String>(),
-                ),
+                Term::Exact(_) => literals[kind].map(str::to_string),
                 Term::Payload(_) => None,
             })
             .collect();

@@ -225,10 +225,7 @@ grammar! {
 /// attribute values, comments, CDATA and PIs come back exactly. `None` for a sequence
 /// that doesn't replay through the modes or wouldn't lex back.
 pub fn print_tokens(input: &str, spans: &[Spanned]) -> Option<String> {
-    let tokens: Vec<_> = spans
-        .iter()
-        .map(|s| (s.kind, input[s.start..s.start + s.len].chars().collect::<Vec<char>>()))
-        .collect();
-    xmllex::lexer().print(&tokens).map(|chars| chars.into_iter().collect())
+    let tokens: Vec<_> = spans.iter().map(|s| (s.kind, input[s.start..s.start + s.len].as_bytes())).collect();
+    String::from_utf8(xmllex::IR.print(&tokens)?).ok()
 }
 
