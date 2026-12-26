@@ -4,50 +4,8 @@
 //! tables written out — so nothing is built or proved again when a
 //! program asks for it.
 
-use parso_core::lr::Lr;
-use proc_macro2::{TokenStream as TokenStream2, TokenTree};
+use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use std::cell::RefCell;
-
-thread_local! {
-    /// `Some` while a `parser!` that will have a `handle()` expands its
-    /// grammar: the tables, written out, once the grammar has them.
-    static TABLES: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
-}
-
-/// The grammar's tables, as `grammar!` built them, kept for the
-/// `parser!` expanding them where it asked.
-pub(crate) fn stash(lr: &Lr<char, &str, &str, &str>) {
-    TABLES.with(|tables| {
-        if let Some(slot) = tables.borrow_mut().as_mut() {
-            *slot = Some(parso_dsl::baked::encode(&lr.to_parts()));
-        }
-    });
-}
-
-/// `expand` with the grammar's tables kept, where `want`: what
-/// `expand` gave and the tables, written out, if its grammar had them.
-pub(crate) fn keeping<T>(want: bool, expand: impl FnOnce() -> T) -> (T, Option<String>) {
-    if !want {
-        return (expand(), None);
-    }
-    TABLES.with(|tables| *tables.borrow_mut() = Some(None));
-    let out = expand();
-    let kept = TABLES.with(|tables| tables.borrow_mut().take().flatten());
-    (out, kept)
-}
-
-
-/// Whether the lexer's expansion, `pub mod token { … }`, has an `IR`.
-pub(crate) fn has_ir(lexer: &TokenStream2) -> bool {
-    lexer.clone().into_iter().any(|tree| match tree {
-        TokenTree::Group(module) => {
-            let trees: Vec<TokenTree> = module.stream().into_iter().collect();
-            trees.windows(2).any(|pair| matches!(pair, [TokenTree::Ident(s), TokenTree::Ident(ir)] if s == "static" && ir == "IR"))
-        }
-        _ => false,
-    })
-}
 
 /// The items of `handle()`: `ir` whether the lexer is one of text with
 /// its `IR`, which is then the handle's.

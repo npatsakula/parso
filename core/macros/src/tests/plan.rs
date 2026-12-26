@@ -3,7 +3,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 
 fn expand(src: TokenStream2) -> String {
-    expand_lexer(syn::parse2::<LexerInput>(src).expect("parses")).to_string()
+    let out = expand_lexer(syn::parse2::<LexerInput>(src).expect("parses")).expect("expands");
+    out.module.to_string()
 }
 
 /// `let` names a part of a token: what says the name is what wrote the
@@ -149,7 +150,10 @@ fn refusals_name_the_problem() {
             }
         });
         let msg = match parsed {
-            Ok(p) => expand_lexer(p).to_string(),
+            Ok(p) => match expand_lexer(p) {
+                Ok(out) => out.module.to_string(),
+                Err(refused) => refused.out.to_string(),
+            },
             Err(e) => e.to_string(),
         };
         assert!(msg.contains(want), "{want}: {msg}");

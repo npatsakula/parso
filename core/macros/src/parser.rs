@@ -35,13 +35,14 @@ use quote::{quote, quote_spanned};
 
 use crate::bytes;
 use crate::file;
-use crate::grammar::{expand_grammar, GrammarInput};
+use crate::grammar::{expand_grammar, GrammarInput, GrammarOut};
 use crate::handle;
 use crate::head::head;
-use crate::lexer::{expand_lexer, LexerSource};
+use crate::lexer::{expand_lexer, KindAbi, LexerOut, LexerSource};
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
 use crate::stub;
+use crate::Refused;
 
 /// The module both halves go in, with the tree and `parse` at its top.
 pub(crate) fn wrap(
@@ -84,9 +85,16 @@ pub(crate) fn wrap(
 /// expands it. Where anything is refused, the refusal, and beside it the
 /// names a refused half has (see `stub`).
 pub(crate) fn parser_tokens(input: TokenStream2) -> TokenStream2 {
+    parser_stayed(input).unwrap_or_else(|refused| refused.out)
+}
+
+/// `parser!` on tokens: the expansion, or its refusal with the names
+/// kept (see `stub`) — what `file` expands of a description's own
+/// file, too.
+pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused> {
     use parso_dsl::parser::{Split, Tokens};
-    if let Some(out) = file::expand(&input, file::Kind::Parser, parser_tokens) {
-        return out;
+    if let Some(out) = file::expand(&input, file::Kind::Parser, parser_stayed) {
+        return Ok(out);
     }
     let head = head(input.clone());
     let bytes = bytes::is_byte_lexer(&input);
@@ -99,13 +107,14 @@ pub(crate) fn parser_tokens(input: TokenStream2) -> TokenStream2 {
         Ok(read) => read,
         Err(e) => {
             // Nothing read: the names are what the tokens say.
-            let mut out = e.to_compile_error();
+            let mut refused = Refused::from(e);
             if let Some((vis, name, body)) = head {
                 let lexer = stub::lexer(quote! { pub Token { #body } }, resolve_runtime().ok());
                 let grammar = stub::grammar(quote! { grammar { #body } });
-                out.extend(wrap(&vis, &name, lexer, grammar, false, false, None));
+                refused.stayed = wrap(&vis, &name, lexer, grammar, false, false, None);
+                refused.out.extend(refused.stayed.clone());
             }
-            return out;
+            return Err(refused);
         }
     };
     let (vis, name, _) = head.expect("a parser read has a name and a body");
@@ -125,51 +134,78 @@ pub(crate) fn parser_tokens(input: TokenStream2) -> TokenStream2 {
         }
         Tokens::Bytes(lexer) => lexer.tokens.iter().map(|token| token.name.clone()).chain(lexer.end.iter().map(|end| end.name.clone())).collect(),
     };
-    grammar.known = Some(known.clone());
     let reader = grammar.reader.is_some();
     let (nodes, prods) = stub::grammar_names(&grammar.model);
 
     let token_enum = Ident::new("Token", name.span());
-    let mut lexer = match tokens {
+    // The parse of a half is its refusal too, and reaches the names
+    // the dance keeps with the rest.
+    let lexer: Result<LexerOut, Refused> = match tokens {
         Tokens::Text(model) => {
             let source = LexerSource { overrides: None, vis: syn::parse_quote!(pub), name: token_enum.clone(), model, spans };
-            source.input().map_or_else(|e| e.to_compile_error(), expand_lexer)
+            source.input().map_err(Refused::from).and_then(expand_lexer)
         }
         Tokens::Bytes(model) => {
             let source = bytes::ByteSource { vis: syn::parse_quote!(pub), name: token_enum.clone(), model, spans };
-            match (source.input(), resolve_runtime()) {
-                (Ok(parsed), Ok(runtime)) => bytes::expand(parsed, &runtime),
-                (Err(e), _) | (_, Err(e)) => e.to_compile_error(),
-            }
+            source.input().map_err(Refused::from).and_then(|parsed| {
+                let runtime = resolve_runtime().map_err(Refused::from)?;
+                bytes::expand(parsed, &runtime)
+            })
         }
     };
     let dsl_path = crate::paths::resolve_dsl();
-    let (mut grammar, tables) = handle::keeping(dsl_path.is_some(), || expand_grammar(grammar));
-    let (lexer_refused, grammar_refused) = (stub::is_only_error(&lexer), stub::is_only_error(&grammar));
-    if lexer_refused || grammar_refused {
-        // A half refused keeps its names, and the other, whole, would
-        // stand on what is refused: it is its names too.
-        let names: Vec<Ident> = known.iter().map(|name| Ident::new(name, here)).collect();
-        let token_names = || stub::lexer_module(&quote! { pub }, &token_enum, &names, resolve_runtime().ok());
-        let grammar_names = || stub::grammar_module(&Ident::new("grammar", here), &nodes, &prods);
-        match lexer_refused {
-            true => lexer.extend(token_names()),
-            false if grammar_refused => {}
-            false => lexer = token_names(),
-        }
-        match grammar_refused {
-            true => grammar.extend(grammar_names()),
-            false => grammar = grammar_names(),
-        }
-        return wrap(&vis, &name, lexer, grammar, false, false, None);
-    }
-    // `handle()`, where the crate sees `parso::dsl` and the grammar has
-    // its tables: a lexer of text by its `IR`, which one has where a
-    // handle can be had of it at all.
-    let ir = !bytes && handle::has_ir(&lexer);
-    let handle = match (dsl_path, tables) {
-        (Some(path), Some(tables)) if bytes || ir => handle::emit(&path, &tables, ir),
-        _ => TokenStream2::new(),
+    // The kind ABI of the lexer's half, which the grammar's vocabulary
+    // is held to — the half's where it expanded, the split's where it
+    // was refused and so has none of its own.
+    let split_abi = KindAbi { names: known.clone() };
+    let abi = match &lexer {
+        Ok(out) => &out.kinds,
+        Err(_) => &split_abi,
     };
-    wrap(&vis, &name, lexer, quote! { #grammar #handle }, true, reader, Some(&dsl))
+    let grammar: Result<GrammarOut, Refused> = expand_grammar(grammar, dsl_path.is_some(), Some(abi));
+    match (lexer, grammar) {
+        (Ok(lexer), Ok(grammar)) => {
+            // `handle()`, where the crate sees `parso::dsl` and the grammar has
+            // its tables: a lexer of text by its `IR`, which one has where a
+            // handle can be had of it at all.
+            let ir = !bytes && lexer.ir.is_some();
+            let handle = match (dsl_path, grammar.tables) {
+                (Some(path), Some(tables)) if bytes || ir => handle::emit(&path, &tables, ir),
+                _ => TokenStream2::new(),
+            };
+            let grammar = grammar.module;
+            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle }, true, reader, Some(&dsl)))
+        }
+        (lexer, grammar) => {
+            // A half refused keeps its names, and the other, whole, would
+            // stand on what is refused: it is its names too.
+            let names: Vec<Ident> = known.iter().map(|name| Ident::new(name, here)).collect();
+            let token_names = || stub::lexer_module(&quote! { pub }, &token_enum, &names, resolve_runtime().ok());
+            let grammar_names = || stub::grammar_module(&Ident::new("grammar", here), &nodes, &prods);
+            let lexer_half = match &lexer {
+                // Not refused: the lexer's own module stands.
+                Ok(out) => out.module.clone(),
+                Err(refused) => {
+                    let mut half = refused.out.clone();
+                    half.extend(token_names());
+                    half
+                }
+            };
+            let grammar_half = match &grammar {
+                // Not refused: it would stand on what is refused, so its names.
+                Ok(_) => grammar_names(),
+                Err(refused) => {
+                    let mut half = refused.out.clone();
+                    half.extend(grammar_names());
+                    half
+                }
+            };
+            let out = wrap(&vis, &name, lexer_half, grammar_half, false, false, None);
+            let stayed = match &lexer {
+                Ok(out) => wrap(&vis, &name, out.module.clone(), grammar_names(), false, false, None),
+                Err(_) => wrap(&vis, &name, token_names(), grammar_names(), false, false, None),
+            };
+            Err(Refused { out, stayed })
+        }
+    }
 }

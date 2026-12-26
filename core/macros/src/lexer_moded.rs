@@ -4,13 +4,15 @@
 
 use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use std::sync::Arc;
 
 use parso_dsl::lexer::{Expr, Then};
 
 use crate::bridge::token_trait;
 use crate::dump::dumping;
 use crate::ir_arms;
-use crate::lexer::{dsl_const, ir_static, literals_static, LexerInput, spelling_consts, to_tokens, ws_skip_code};
+use crate::lexer::{dsl_const, ir_static, literals_static, spelling_consts, to_tokens, ws_skip_code, KindAbi, LexerInput, LexerOut};
+use crate::Refused;
 
 /// A mode of a lexer as the place its scanner's code is put: a token
 /// pushed with its flat kind, and the loop gone round or, where the
@@ -213,7 +215,11 @@ fn moded_structural_code(
     })
 }
 
-pub(crate) fn expand_moded_lexer(parsed: LexerInput, moded: parso_dsl::lexer::Moded, runtime: &TokenStream2) -> TokenStream2 {
+pub(crate) fn expand_moded_lexer(
+    parsed: LexerInput,
+    moded: parso_dsl::lexer::Moded,
+    runtime: &TokenStream2,
+) -> Result<LexerOut, Refused> {
     struct Lowered<'a> {
         ws: Option<&'a Expr>,
         tokens: Vec<(&'a Ident, &'a Expr, &'a Then)>,
@@ -283,8 +289,11 @@ pub(crate) fn expand_moded_lexer(parsed: LexerInput, moded: parso_dsl::lexer::Mo
         let budget = parsed.overrides.unwrap_or(ir_arms::CODED_STATES);
         let code = ir.as_ref().and_then(|ir| moded_structural_code(ir, &mode_thens, &transition_codes, runtime, budget));
         if parsed.overrides.is_some() && code.is_none() {
-            return syn::Error::new(parsed.name.span(), "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`")
-                .to_compile_error();
+            return Err(syn::Error::new(
+                parsed.name.span(),
+                "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`",
+            )
+            .into());
         }
         code
     };
@@ -321,12 +330,12 @@ pub(crate) fn expand_moded_lexer(parsed: LexerInput, moded: parso_dsl::lexer::Mo
     });
     let kind_count = variants.len();
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
-    let ir = ir_static(ir.as_ref(), runtime);
+    let ir_item = ir_static(ir.as_ref(), runtime);
     let literals = literals_static(&parsed.lowered);
     let expanded = quote! {
         #vis mod #module {
             #dsl
-            #ir
+            #ir_item
 
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]
@@ -386,5 +395,9 @@ pub(crate) fn expand_moded_lexer(parsed: LexerInput, moded: parso_dsl::lexer::Mo
     if dumping() {
         eprintln!("{expanded}");
     }
-    expanded
+    Ok(LexerOut {
+        module: expanded,
+        ir: ir.map(Arc::new),
+        kinds: KindAbi { names: variants.iter().map(|v| v.to_string()).collect() },
+    })
 }

@@ -50,10 +50,10 @@ use parso_dsl::grammar::{Item as SeqItem, Named, NEXT_TIER};
 
 use crate::bridge::{token_kind, token_queries};
 use crate::dump::{dumping, explaining};
-use crate::lexer::dsl_const;
+use crate::lexer::{dsl_const, KindAbi};
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
-use crate::{ast, descent, file, handle, lr_arms, reader, steps, stub};
+use crate::{ast, descent, file, lr_arms, reader, steps, stub, Refused};
 
 pub(crate) struct GrammarInput {
     name: Ident,
@@ -101,10 +101,6 @@ pub(crate) struct GrammarInput {
     /// For a parser's grammar, what each exact terminal stands for, as
     /// an error shows it.
     pub(crate) spelling: Vec<(char, String)>,
-    /// For a parser's grammar, the tokens of its lexer, which the macro
-    /// knows: a name of none is refused here, in words, and not by what
-    /// the emission asks of the lexer's module.
-    pub(crate) known: Option<Vec<String>>,
 }
 
 impl Parse for GrammarInput {
@@ -158,7 +154,6 @@ impl GrammarInput {
             model,
             spans,
             spelling: Vec::new(),
-            known: None,
         }
     }
 }
@@ -184,47 +179,68 @@ fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, pr
     }
 }
 
-/// `grammar!` on tokens, which a test can make.
-pub(crate) fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
-    if let Some(out) = file::expand(&raw, file::Kind::Grammar, grammar_tokens) {
-        return out;
-    }
-    let mut out = match syn::parse2::<GrammarInput>(raw.clone()) {
-        Ok(parsed) => expand_grammar(parsed),
-        Err(e) => e.to_compile_error(),
-    };
-    // A refusal keeps the names: see `stub`.
-    if stub::is_only_error(&out) {
-        out.extend(stub::grammar(raw));
-    }
-    out
+/// What a grammar's expansion gave: the module it emitted, and its LR(1)
+/// tables written out where a `parser!` asks them of it (see `handle`).
+pub(crate) struct GrammarOut {
+    /// `pub mod … { … }`, the whole emitted module.
+    pub(crate) module: TokenStream2,
+    /// The LR(1) tables, encoded as `parso_dsl::baked` has them, where
+    /// the grammar was asked to keep them.
+    pub(crate) tables: Option<String>,
 }
 
-pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
-    let runtime = match resolve_runtime() {
-        Ok(r) => r,
-        Err(e) => return e.to_compile_error(),
-    };
+/// `grammar!` on tokens, which a test can make.
+pub(crate) fn grammar_tokens(raw: TokenStream2) -> TokenStream2 {
+    grammar_stayed(raw).unwrap_or_else(|refused| refused.out)
+}
+
+/// `grammar!` on tokens: the expansion, or its refusal with the names
+/// kept (see `stub`) — what `file` expands of a description's own
+/// file, too.
+pub(crate) fn grammar_stayed(raw: TokenStream2) -> Result<TokenStream2, Refused> {
+    if let Some(out) = file::expand(&raw, file::Kind::Grammar, grammar_stayed) {
+        return Ok(out);
+    }
+    // The parse of the half is its refusal too, and reaches the stub
+    // with the rest.
+    syn::parse2::<GrammarInput>(raw.clone())
+        .map_err(Refused::from)
+        .and_then(|parsed| expand_grammar(parsed, false, None).map(|out| out.module))
+        .map_err(|mut refused| {
+            // A refusal keeps the names: see `stub`.
+            let stub = stub::grammar(raw);
+            refused.out.extend(stub.clone());
+            refused.stayed = stub;
+            refused
+        })
+}
+
+pub(crate) fn expand_grammar(
+    parsed: GrammarInput,
+    tables: bool,
+    lexer: Option<&KindAbi>,
+) -> Result<GrammarOut, Refused> {
+    let runtime = resolve_runtime()?;
     // What the grammar lowers to, and what is refused of it before the
     // engine sees it: its tiers, its start, a rule twice or out of
     // reach, the scanner↔parser bridge's vocabulary.
-    let lowered = match parsed.model.lower() {
-        Ok(lowered) => lowered,
-        Err(e) => return parsed.spans.error(&e).to_compile_error(),
-    };
+    let lowered = parsed.model.lower().map_err(|e| parsed.spans.error(&e))?;
     let start = parsed.start.as_ref().expect("a lowered grammar has its start");
     let (rows, token_refs, strict_bridge) = (&lowered.rows, &lowered.token_refs, lowered.strict_bridge);
-    if let Some(known) = &parsed.known
-        && let Some(e) = parsed.model.unknown(known)
+    // The tokens of the lexer beside it, where the macro knows them: a
+    // name of none is refused here, in words, and not by what the
+    // emission asks of the lexer's module.
+    if let Some(lexer) = lexer
+        && let Some(e) = parsed.model.unknown(&lexer.names)
     {
-        return parsed.spans.error(&e).to_compile_error();
+        return Err(parsed.spans.error(&e).into());
     }
 
     // Compile-time construction: the same engine the runtime uses.
     use parso_core::cfg::Sym;
     let grammar = match lowered.built() {
         Ok(grammar) => grammar,
-        Err(e) => return parsed.spans.error(&e).to_compile_error(),
+        Err(e) => return Err(parsed.spans.error(&e).into()),
     };
     let start_str = start.to_string();
     // The ambiguity stance: what no proof clears is a COMPILE ERROR,
@@ -260,7 +276,7 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         None => lowered.refusal(&grammar, &certificate, &parsed.spelling),
     };
     if let Some(e) = refused {
-        return parsed.spans.error(&e).to_compile_error();
+        return Err(parsed.spans.error(&e).into());
     }
     match certificate {
         parso_core::nu::Certificate::Lr1 if dump => {
@@ -331,15 +347,13 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let mut prod_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
     for (_, nt, _, _) in rows {
         let span = lowered.rules.iter().find(|(r, _, _)| r == nt).map(|(_, pos, _)| parsed.spans.span(*pos));
-        if let Err(e) = vocab(&mut node_vocab, nt, span) {
-            return e.to_compile_error();
-        }
+        vocab(&mut node_vocab, nt, span)?;
     }
     for (_, _, prod, _) in rows {
         if let Some(p) = prod
             && let Err(e) = vocab(&mut prod_vocab, p, parsed.label_spans.iter().find(|(l, _)| l == p).map(|(_, s)| *s))
         {
-            return e.to_compile_error();
+            return Err(e.into());
         }
     }
     let node_of = |name: &str| -> &proc_macro2::Ident {
@@ -505,11 +519,16 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     // ---- the direct-coded tier: the LR(1) tables as code, over the
     // lexer's dense kinds. Needs the strict bridge for those kinds; other
     // grammars stay on `Lr::parse` or the forest.
+    // The tables, written out where a `parser!`'s `handle()` asks them
+    // of the grammar (see `handle`).
+    let mut kept: Option<String> = None;
     let direct_tier = if strict_bridge {
         lr.and_then(|lr| {
             // A tier's step to the next makes nothing, so the tables do it in none.
             let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
-            handle::stash(&lr);
+            if tables {
+                kept = Some(parso_dsl::baked::encode(&lr.to_parts()));
+            }
             if dump {
                 eprintln!("grammar {}: {}", parsed.name, lr.plan().dump());
             }
@@ -534,12 +553,12 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         parsed.skips.first().or(parsed.chooses.first()).map(|i| i.span()).or(parsed.steps).or(parsed.reader);
     if let Some(first) = first_descent {
         let Some(path) = parsed.tokens_path.as_ref().filter(|_| strict_bridge) else {
-            return syn::Error::new(
+            return Err(syn::Error::new(
                 first,
                 "`skip`, `choose`, `steps` and `reader` read the lexer's kinds, so a grammar with any of them \
                  needs `tokens` and a `terminal` declaration for every exact terminal",
             )
-            .to_compile_error();
+            .into());
         };
         let plan = plan();
         descent_tier.extend(descent::kind_consts(&plan, &kind_of));
@@ -570,16 +589,13 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         for (what, rule) in declared {
             let name = rule.to_string();
             let Some(nt) = plan.nonterminals().iter().position(|n| *n == name.as_str()) else {
-                return syn::Error::new(rule.span(), format!("`{what} {name}`: no such rule"))
-                    .to_compile_error();
+                return Err(syn::Error::new(rule.span(), format!("`{what} {name}`: no such rule")).into());
             };
             if !seen.insert((what, name.clone())) {
-                return syn::Error::new(rule.span(), format!("`{what} {name}` is declared twice"))
-                    .to_compile_error();
+                return Err(syn::Error::new(rule.span(), format!("`{what} {name}` is declared twice")).into());
             }
             if !plan.predictive(nt as u32) {
-                return syn::Error::new(rule.span(), descent::why_not(&plan, nt as u32))
-                    .to_compile_error();
+                return Err(syn::Error::new(rule.span(), descent::why_not(&plan, nt as u32)).into());
             }
             descent_tier.extend(if what == "skip" {
                 descent::skip_fn(&plan, nt as u32, rule, &runtime)
@@ -621,11 +637,11 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         }
         if let Some(span) = parsed.steps {
             if let Some(nt) = (0..plan.nonterminals().len() as u32).find(|&nt| !plan.predictive(nt)) {
-                return syn::Error::new(
+                return Err(syn::Error::new(
                     span,
                     format!("`steps` needs every rule decided by one token: {}", descent::why_not(&plan, nt)),
                 )
-                .to_compile_error();
+                .into());
             }
             let start_ix = plan
                 .nonterminals()
@@ -641,13 +657,13 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     let ast_tier = match parsed.ast {
         None => TokenStream2::new(),
         Some(span) if direct_tier.is_none() => {
-            return syn::Error::new(
+            return Err(syn::Error::new(
                 span,
                 "`ast` folds the tape of the direct LR tier, which this grammar doesn't have: \
                  it needs `tokens`, a `terminal` declaration for every exact terminal, and \
                  to be LR(1)",
             )
-            .to_compile_error();
+            .into());
         }
         Some(span) => {
             let plan = plan();
@@ -673,7 +689,7 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             let one_pass = one_pass && parsed.nesting.is_none();
             match ast::ast_mod(&plan, start_ix, &runtime, one_pass, tokens, &spans, &ignored, parsed.nesting, parsed.ast_spans) {
                 Ok(m) => m,
-                Err(why) => return syn::Error::new(span, why).to_compile_error(),
+                Err(why) => return Err(syn::Error::new(span, why).into()),
             }
         }
     };
@@ -713,7 +729,7 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         }
     };
     let dsl = dsl_const("grammar", &parso_dsl::print::grammar(&parsed.model));
-    quote! {
+    let expanded = quote! {
         pub mod #module {
             #dsl
 
@@ -812,7 +828,8 @@ pub(crate) fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             #descent_tier
             #ast_tier
         }
-    }
+    };
+    Ok(GrammarOut { module: expanded, tables: kept })
 }
 
 /// The typed vocabulary's variant: the DSL spelling verbatim, `$`

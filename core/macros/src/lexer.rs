@@ -4,6 +4,7 @@
 
 use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
+use std::sync::Arc;
 use syn::parse::{Parse, ParseStream};
 
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
@@ -15,7 +16,27 @@ use crate::ir_arms;
 use crate::lexer_moded::expand_moded_lexer;
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
-use crate::{bytes, file, stub};
+use crate::{bytes, file, stub, Refused};
+
+/// The kind ABI a lexer's expansion emitted: the tokens' names, which
+/// a grammar's vocabulary is held to — `K_*` by name (see `bridge`).
+pub(crate) struct KindAbi {
+    /// The tokens' names, in declaration order.
+    pub(crate) names: Vec<String>,
+}
+
+/// What a lexer's expansion gave: the module it emitted, the `IR` it
+/// has where it has one, and its kind ABI. The seam a grammar's
+/// expansion reads of the lexer beside it.
+pub(crate) struct LexerOut {
+    /// `pub mod … { … }`, the whole emitted module.
+    pub(crate) module: TokenStream2,
+    /// The lexer's `IR` where it has one: what a `parser!`'s
+    /// `handle()` is built of (see `handle`).
+    pub(crate) ir: Option<Arc<parso_core::ir::LexIr>>,
+    /// The kind ABI the module emitted.
+    pub(crate) kinds: KindAbi,
+}
 
 /// What a token that ended does: pushed, the scan going on, or returned.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -328,32 +349,39 @@ fn body_exits(a: &parso_core::ir::Automaton) -> Vec<(usize, Vec<u8>)> {
 
 /// `lexer!` on tokens, which a test can make.
 pub(crate) fn lexer_tokens(raw: TokenStream2) -> TokenStream2 {
-    if let Some(out) = file::expand(&raw, file::Kind::Lexer, lexer_tokens) {
-        return out;
+    lexer_stayed(raw).unwrap_or_else(|refused| refused.out)
+}
+
+/// `lexer!` on tokens: the expansion, or its refusal with the names
+/// kept (see `stub`) — what `file` expands of a description's own
+/// file, too.
+pub(crate) fn lexer_stayed(raw: TokenStream2) -> Result<TokenStream2, Refused> {
+    if let Some(out) = file::expand(&raw, file::Kind::Lexer, lexer_stayed) {
+        return Ok(out);
     }
-    let input = raw.clone();
-    let mut out = if bytes::is_byte_lexer(&raw) {
-        match (syn::parse2::<bytes::ByteLexerInput>(input), resolve_runtime()) {
-            (Ok(parsed), Ok(runtime)) => bytes::expand(parsed, &runtime),
-            (Err(e), _) | (_, Err(e)) => e.to_compile_error(),
-        }
+    // The parse of the half is its refusal too, and reaches the stub
+    // with the rest.
+    let half = if bytes::is_byte_lexer(&raw) {
+        syn::parse2::<bytes::ByteLexerInput>(raw.clone()).map_err(Refused::from).and_then(|parsed| {
+            let runtime = resolve_runtime().map_err(Refused::from)?;
+            bytes::expand(parsed, &runtime)
+        })
     } else {
-        match syn::parse2::<LexerInput>(input) {
-            Ok(parsed) => expand_lexer(parsed),
-            Err(e) => e.to_compile_error(),
-        }
+        syn::parse2::<LexerInput>(raw.clone()).map_err(Refused::from).and_then(expand_lexer)
     };
-    // A refusal keeps the names: see `stub`.
-    if stub::is_only_error(&out) {
-        out.extend(stub::lexer(raw, resolve_runtime().ok()));
-    }
-    out
+    half.map(|out| out.module).map_err(|mut refused| {
+        // A refusal keeps the names: see `stub`.
+        let stub = stub::lexer(raw, resolve_runtime().ok());
+        refused.out.extend(stub.clone());
+        refused.stayed = stub;
+        refused
+    })
 }
 
 /// The lexer! lowering (the `expand_grammar` shape — the proc-macro
 /// entry is bridge-locked outside an invocation, so the emission is
 /// unit-testable through this fn).
-pub(crate) fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
+pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     if explaining()
         && let Ok(report) = parso_dsl::report::lexer(&parsed.model)
     {
@@ -364,21 +392,18 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     {
         eprint!("lexer {}\n{}", parsed.model.name, ir.dump());
     }
-    let runtime = match resolve_runtime() {
-        Ok(r) => r,
-        Err(e) => return e.to_compile_error(),
-    };
+    let runtime = resolve_runtime()?;
     // The kind ABI's cap, a kind being a byte and 255 the none sentinel
     // (FIRST_KIND/TK_END): an emitted lexer's own, a runtime one has none.
     if let Err(e) = parsed.lowered.fits_a_byte() {
-        return parsed.spans.error(&e).to_compile_error();
+        return Err(parsed.spans.error(&e).into());
     }
     // The checked lexer, built once: the construction checks run here,
     // and its IR is of the same instance.
     let parso_dsl::lexer::Plain { ws_chars, checked } = match parsed.lowered.build() {
         Ok(parso_dsl::lexer::Built::Plain(plain)) => plain,
         Ok(parso_dsl::lexer::Built::Moded(moded)) => return expand_moded_lexer(parsed, moded, &runtime),
-        Err(e) => return parsed.spans.error(&e).to_compile_error(),
+        Err(e) => return Err(parsed.spans.error(&e).into()),
     };
     let ws_out = *ws_chars.iter().min().expect("ws_chars is nonempty");
     let ir = parso_core::ir::LexIr::of_text(&checked).ok();
@@ -479,8 +504,11 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         Some((ir_arms::token(a, &site(Tail::Batch), budget)?, ir_arms::token(a, &site(Tail::Pull), budget)?))
     });
     if parsed.overrides.is_some() && printed.is_none() {
-        return syn::Error::new(parsed.name.span(), "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`")
-            .to_compile_error();
+        return Err(syn::Error::new(
+            parsed.name.span(),
+            "`#[plan]` has nothing to force: this lexer's scanner is not printed, it is lexed by its `IR`",
+        )
+        .into());
     }
     let (structural_token, pull_token) = match printed {
         Some((batch, pull)) => (
@@ -554,12 +582,12 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 
 
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
-    let ir = ir_static(ir.as_ref(), &runtime);
+    let ir_item = ir_static(ir.as_ref(), &runtime);
     let literals = literals_static(&parsed.lowered);
     let expanded = quote! {
         #vis mod #module {
             #dsl
-            #ir
+            #ir_item
 
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]
@@ -846,5 +874,9 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     if dumping() {
         eprintln!("{expanded}");
     }
-    expanded
+    Ok(LexerOut {
+        module: expanded,
+        ir: ir.map(Arc::new),
+        kinds: KindAbi { names: variants.iter().map(|v| v.to_string()).collect() },
+    })
 }

@@ -13,8 +13,6 @@ use quote::quote;
 
 use crate::head::head;
 
-pub(crate) use parso_derive::is_only_error;
-
 
 fn module_of(name: &Ident) -> Ident {
     Ident::new(&name.to_string().to_lowercase(), name.span())

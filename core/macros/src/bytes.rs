@@ -43,7 +43,9 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::Ident;
 
+use crate::lexer::{KindAbi, LexerOut};
 use crate::spans::Spans;
+use crate::Refused;
 use parso_core::counted::{Count, CountFrom, Then, Written};
 use parso_dsl::bytes::{Bytes, LoweredForm};
 
@@ -281,7 +283,7 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
     }
 }
 
-pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStream2 {
+pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<LexerOut, Refused> {
     if crate::dump::explaining()
         && let Ok(report) = parso_dsl::report::bytes(&parsed.model)
     {
@@ -291,7 +293,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     let listed = forms(&parsed);
     let lexer = match parsed.lowered.checked() {
         Ok(lexer) => lexer,
-        Err(e) => return parsed.spans.error(&e).to_compile_error(),
+        Err(e) => return Err(parsed.spans.error(&e).into()),
     };
 
     let module = Ident::new(&name.to_string().to_lowercase(), name.span());
@@ -503,7 +505,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                 ir.bake(&runtime.to_string()).parse().expect("an expression")
             };
             let Some(headers) = lexer.headers_ir().map(bake) else {
-                return syn::Error::new(name.span(), "a header of this lexer has no automaton").to_compile_error();
+                return Err(syn::Error::new(name.span(), "a header of this lexer has no automaton").into());
             };
             let top_ir = match (&top, lexer.top_ir().map(bake)) {
                 (None, _) => quote! { ::core::option::Option::None },
@@ -514,7 +516,9 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                         ::core::option::Option::Some((&TOP, #kind, #then))
                     }}
                 }
-                (Some(_), None) => return syn::Error::new(name.span(), "the top header of this lexer has no automaton").to_compile_error(),
+                (Some(_), None) => {
+                    return Err(syn::Error::new(name.span(), "the top header of this lexer has no automaton").into())
+                }
             };
             quote! {
                 static HEADERS: #runtime::ir::LexIr = #headers;
@@ -539,7 +543,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     };
 
     let dsl = crate::lexer::dsl_const("lexer", &parso_dsl::print::bytes(&parsed.model));
-    quote! {
+    let expanded = quote! {
         #[allow(non_camel_case_types, non_upper_case_globals)]
         #vis mod #module {
             #dsl
@@ -661,7 +665,13 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
                 lex(input)
             }
         }
-    }
+    };
+    Ok(LexerOut {
+        module: expanded,
+        // A lexer of bytes has no IR: its scanner is its own tables.
+        ir: None,
+        kinds: KindAbi { names: variants.iter().map(|v| v.to_string()).collect() },
+    })
 }
 
 #[cfg(test)]
@@ -673,17 +683,19 @@ mod tests {
     }
 
     fn expanded(text: &str) -> String {
-        expand(parse(text).expect("parses"), &quote! { ::parso }).to_string()
+        expand(parse(text).expect("parses"), &quote! { ::parso })
+            .expect("expands")
+            .module
+            .to_string()
     }
 
     fn refused(text: &str) -> String {
         match parse(text) {
             Err(e) => e.to_string(),
-            Ok(parsed) => {
-                let out = expand(parsed, &quote! { ::parso }).to_string();
-                assert!(out.contains("compile_error"), "{out}");
-                out
-            }
+            Ok(parsed) => match expand(parsed, &quote! { ::parso }) {
+                Err(refused) => refused.out.to_string(),
+                Ok(out) => panic!("not refused: {}", out.module),
+            },
         }
     }
 

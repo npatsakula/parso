@@ -1,16 +1,22 @@
 use crate::grammar::{expand_grammar, GrammarInput};
-use crate::lexer::{expand_lexer, LexerInput};
+use crate::lexer::{expand_lexer, lexer_stayed, LexerInput};
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 
 /// A grammar's expansion, or what its parse refused.
 fn grammar(src: TokenStream2) -> String {
-    syn::parse2::<GrammarInput>(src).map_or_else(|e| e.to_string(), |g| expand_grammar(g).to_string())
+    syn::parse2::<GrammarInput>(src).map_or_else(|e| e.to_string(), |g| match expand_grammar(g, false, None) {
+        Ok(out) => out.module.to_string(),
+        Err(refused) => refused.out.to_string(),
+    })
 }
 
 /// A lexer's expansion, or what its parse refused.
 fn lexer(src: TokenStream2) -> String {
-    syn::parse2::<LexerInput>(src).map_or_else(|e| e.to_string(), |l| expand_lexer(l).to_string())
+    syn::parse2::<LexerInput>(src).map_or_else(|e| e.to_string(), |l| match expand_lexer(l) {
+        Ok(out) => out.module.to_string(),
+        Err(refused) => refused.out.to_string(),
+    })
 }
 
 /// What the macros refuse that no other layer does: the bridge's
@@ -155,4 +161,20 @@ fn the_kind_abi_is_emitted() {
         }
         assert!(!out.contains("compile_error") && !out.contains("const S_Id") && !out.contains("const S_Word"));
     }
+}
+
+/// A refusal carries what stays of the names: `out` is the errors the
+/// entry emits beside them, `stayed` the names alone — what a file
+/// says over its own text instead (see `file`).
+#[test]
+fn a_refusal_carries_what_stays_of_it() {
+    let raw = quote! { pub Words { ws = [' ']; Id = ['a'..='z']+ | ; } };
+    let Err(refused) = lexer_stayed(raw) else {
+        panic!("the broken lexer is not refused");
+    };
+    let out = refused.out.to_string();
+    assert!(out.contains("compile_error") && out.contains("pub mod words"), "{out}");
+    let stayed = refused.stayed.to_string();
+    assert!(stayed.contains("pub mod words") && stayed.contains("pub enum Words { Id }"), "{stayed}");
+    assert!(!stayed.contains("compile_error"), "{stayed}");
 }

@@ -10,8 +10,10 @@
 //! text, `path:line:col` and drawn, at the macro. The file is
 //! `include_str!`ed, so cargo builds again when it changes.
 
-use proc_macro2::{Delimiter, Group, Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Delimiter, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
+
+use crate::Refused;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -57,8 +59,14 @@ pub(crate) fn is_file_form(input: &TokenStream2) -> bool {
 }
 
 /// The expansion of a description in a file, or `None` where `input` is
-/// no `file = "…"`. `again` is the macro, given the file's tokens.
-pub(crate) fn expand(input: &TokenStream2, kind: Kind, again: fn(TokenStream2) -> TokenStream2) -> Option<TokenStream2> {
+/// no `file = "…"`. `again` is the macro's expansion, given the file's
+/// tokens: what it gave, or its refusal — the errors as the entry
+/// emits them, and the same with them taken out (see `stub`).
+pub(crate) fn expand(
+    input: &TokenStream2,
+    kind: Kind,
+    again: fn(TokenStream2) -> Result<TokenStream2, Refused>,
+) -> Option<TokenStream2> {
     let (vis, lit) = read(input)?;
     let Some(dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
         return Some(syn::Error::new(lit.span(), "`file = …` is read from CARGO_MANIFEST_DIR, which is not set").to_compile_error());
@@ -72,16 +80,13 @@ pub(crate) fn expand(input: &TokenStream2, kind: Kind, again: fn(TokenStream2) -
     // Cargo builds again when the file changes.
     let include = quote! { const _: &str = ::core::include_str!(#full); };
     let shown = lit.value();
-    let out = match text.parse::<TokenStream2>() {
-        Ok(tokens) => {
-            let out = again(quote! { #vis #tokens });
-            if !has_error(&out) {
-                return Some(quote! { #include #out });
-            }
-            out
-        }
+    let (out, stayed) = match text.parse::<TokenStream2>() {
+        Ok(tokens) => match again(quote! { #vis #tokens }) {
+            Ok(out) => return Some(quote! { #include #out }),
+            Err(refused) => (refused.out, refused.stayed),
+        },
         // Text that is no Rust tokens: what the reader says of it below.
-        Err(_) => TokenStream2::new(),
+        Err(_) => (TokenStream2::new(), TokenStream2::new()),
     };
     // Refused: said over the file, where `parso-dsl` finds it; else the
     // macro's own words, which have no place in the file to point at.
@@ -95,8 +100,7 @@ pub(crate) fn expand(input: &TokenStream2, kind: Kind, again: fn(TokenStream2) -
         None => return Some(quote! { #include #out }),
     };
     let error = syn::Error::new(Span::call_site(), message).to_compile_error();
-    let out = without_errors(out);
-    Some(quote! { #include #error #out })
+    Some(quote! { #include #error #stayed })
 }
 
 /// What `parso-dsl` refuses the text for, as the macro would.
@@ -127,57 +131,6 @@ fn line_col(text: &str, at: usize) -> (usize, usize) {
     (line, col)
 }
 
-fn is_compile_error(trees: &[TokenTree], at: usize) -> bool {
-    matches!(&trees[at], TokenTree::Ident(i) if i == "compile_error")
-        && matches!(trees.get(at + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-        && matches!(trees.get(at + 2), Some(TokenTree::Group(_)))
-}
-
-fn has_error(out: &TokenStream2) -> bool {
-    let trees: Vec<TokenTree> = out.clone().into_iter().collect();
-    (0..trees.len()).any(|at| match &trees[at] {
-        TokenTree::Group(g) => has_error(&g.stream()),
-        _ => is_compile_error(&trees, at),
-    })
-}
-
-/// `out` with each `::core::compile_error! { … }` taken out, at any depth.
-fn without_errors(out: TokenStream2) -> TokenStream2 {
-    let trees: Vec<TokenTree> = out.into_iter().collect();
-    let mut kept: Vec<TokenTree> = Vec::with_capacity(trees.len());
-    let mut at = 0;
-    while at < trees.len() {
-        if is_compile_error(&trees, at) {
-            // The path before it, `::core::`.
-            let path = |kept: &[TokenTree]| match kept {
-                [.., TokenTree::Punct(a), TokenTree::Punct(b), TokenTree::Ident(core), TokenTree::Punct(c), TokenTree::Punct(d)] => {
-                    [a, b, c, d].iter().all(|p| p.as_char() == ':') && (core == "core" || core == "std")
-                }
-                _ => false,
-            };
-            if path(&kept) {
-                kept.truncate(kept.len() - 5);
-            }
-            at += 3;
-            // A `;` after a parenthesized invocation.
-            if matches!(trees.get(at), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
-                at += 1;
-            }
-            continue;
-        }
-        kept.push(match &trees[at] {
-            TokenTree::Group(g) => {
-                let mut inner = Group::new(g.delimiter(), without_errors(g.stream()));
-                inner.set_span(g.span());
-                TokenTree::Group(inner)
-            }
-            tree => tree.clone(),
-        });
-        at += 1;
-    }
-    kept.into_iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,17 +147,26 @@ mod tests {
     }
 
     #[test]
-    fn errors_are_taken_out_at_any_depth() {
-        let out = quote! { pub mod m { ::core::compile_error! { "no" } pub fn f() {} } ::core::compile_error!("no"); struct S; };
-        assert!(has_error(&out));
-        let left = without_errors(out);
-        assert!(!has_error(&left));
-        assert_eq!(left.to_string(), quote! { pub mod m { pub fn f() {} } struct S; }.to_string());
-    }
-
-    #[test]
     fn a_place_is_its_line_and_column() {
         assert_eq!(line_col("ab\ncd", 0), (1, 1));
         assert_eq!(line_col("ab\ncd", 4), (2, 2));
+    }
+
+    /// What a refused description in a file says: the dsl's error over
+    /// the file's text, `path:line:col` and drawn, at the macro — and
+    /// beside it the names that stay of what was refused, not the
+    /// macro's own words.
+    #[test]
+    fn a_refused_description_in_a_file_is_said_over_the_file() {
+        let input = quote! { file = "src/refused.parso" };
+        let out = expand(&input, Kind::Parser, crate::parser::parser_stayed).expect("a file form");
+        let out = out.to_string();
+        assert!(out.contains("compile_error"), "{out}");
+        assert!(out.contains("src/refused.parso:8:19: the grammar is ambiguous"), "{out}");
+        assert!(out.contains("Error[parso::refused]: the grammar is ambiguous"), "{out}");
+        // The names that stay: the lexer half, whole, its own module —
+        // and the grammar's, refused, its stub names.
+        assert!(out.contains("mod calc") && out.contains("pub enum Token { Plus , Num }"), "{out}");
+        assert!(out.contains("pub enum Node { e }") && out.contains("pub enum Prod { add , num }"), "{out}");
     }
 }
