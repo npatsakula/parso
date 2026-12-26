@@ -86,22 +86,25 @@ pub(crate) fn parse(input: &str, depth: usize) -> Result<Node<'_>, Error> {
     // An input that ends in a mode ends in a comment, or the grammar refuses it.
     let Document::Document(first, rest) =
         toml_grammar::ast::parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| refused(input, &scan, &e))?;
-    let build = Build { input };
+    let build = Build { input, max: depth };
     let mut root = Table::new();
     let mut current = &mut root;
+    // The tables the last header made, the level its lines are at.
+    let mut level = 0;
     for line in std::iter::once(first).chain(rest.into_iter().map(|(_, line)| line)) {
         match line {
             Line::Blank => {}
-            Line::Pair(pair) => build.pair(current, pair)?,
-            Line::Table(open, key) => current = build.header(&mut root, open, key, false)?,
-            Line::Tables(open, key) => current = build.header(&mut root, open, key, true)?,
+            Line::Pair(pair) => build.pair(current, pair, level)?,
+            Line::Table(open, key) => (current, level) = build.header(&mut root, open, key, false)?,
+            Line::Tables(open, key) => (current, level) = build.header(&mut root, open, key, true)?,
         }
     }
     Ok(Node { at: 0, how: How::Header, what: What::Table(root) })
 }
 
-/// Refuses a document nested past `max`, 128 unless said,
-/// before a tree that deep is made.
+/// Refuses arrays and inline tables nested past `max`, 128 unless
+/// said, before the grammar makes a tree that deep; the tables keys make
+/// are counted as the document is built.
 fn nesting(scan: &tomllex::Structural, max: usize) -> Result<(), Error> {
     let mut depth = 0usize;
     for (&kind, &(from, _)) in scan.kinds.iter().zip(&scan.spans) {
@@ -164,6 +167,10 @@ fn no_token(input: &str, e: ModedLexError) -> Error {
 
 struct Build<'i> {
     input: &'i str,
+    /// The levels a document may nest: a table for each part of a header
+    /// and of a dotted key but its last, an array and an inline table
+    /// each. Each step down is given the level it is at.
+    max: usize,
 }
 
 impl<'i> Build<'i> {
@@ -188,9 +195,11 @@ impl<'i> Build<'i> {
         open: &'i str,
         key: Key<'i>,
         tables: bool,
-    ) -> Result<&'t mut Table<'i>, Error> {
-        let (parts, last) = split(key);
+    ) -> Result<(&'t mut Table<'i>, usize), Error> {
         let at = self.at(open);
+        let Key::Key(_, rest) = &key;
+        let level = self.nest(at, 0, rest.len() + 1)?;
+        let (parts, last) = split(key);
         let mut within = root;
         for part in parts {
             let (name, name_at) = self.part(part)?;
@@ -234,23 +243,25 @@ impl<'i> Build<'i> {
                 node
             }
         };
-        Ok(match &mut node.what {
+        let table = match &mut node.what {
             What::Table(table) => table,
             What::Array(items) => match items.last_mut() {
                 Some(Node { what: What::Table(table), .. }) => table,
                 _ => unreachable!("a table was just put there"),
             },
             _ => unreachable!("a header makes a table or an array of them"),
-        })
+        };
+        Ok((table, level))
     }
 
     /// `key = value` in `within`: the key's parts before its last are
     /// tables of dotted keys, made here or by an earlier line.
-    fn pair(&self, mut within: &mut Table<'i>, pair: Pair<'i>) -> Result<(), Error> {
+    fn pair(&self, mut within: &mut Table<'i>, pair: Pair<'i>, mut level: usize) -> Result<(), Error> {
         let Pair::Pair(key, _, value) = pair;
         let (parts, last) = split(key);
         for part in parts {
             let (name, name_at) = self.part(part)?;
+            level = self.nest(name_at, level, 1)?;
             let node = match within.entry(name) {
                 Entry::Vacant(vacant) => vacant.insert(table(name_at, How::Dotted)),
                 Entry::Occupied(occupied) => occupied.into_mut(),
@@ -268,15 +279,24 @@ impl<'i> Build<'i> {
         let (name, name_at) = self.part(last)?;
         match within.entry(name) {
             Entry::Vacant(vacant) => {
-                vacant.insert(self.value(value.into())?);
+                vacant.insert(self.value(value.into(), level)?);
                 Ok(())
             }
             Entry::Occupied(was) => Err(twice(self.input, name_at, "key", was.get().at)),
         }
     }
 
+    /// `levels` more open at `at` than `level`, refused past the limit.
+    #[inline]
+    fn nest(&self, at: usize, level: usize, levels: usize) -> Result<usize, Error> {
+        match level + levels {
+            level if level > self.max => Err(too_deep(at, self.max)),
+            level => Ok(level),
+        }
+    }
+
     /// What stands after `=` or in an array.
-    fn value(&self, item: Item<'i>) -> Result<Node<'i>, Error> {
+    fn value(&self, item: Item<'i>, level: usize) -> Result<Node<'i>, Error> {
         let token = token_of(&item);
         let at = self.at(token);
         let what = match item {
@@ -289,8 +309,8 @@ impl<'i> Build<'i> {
             Item::Boolean(token) => What::Boolean(token == "true"),
             Item::DateTime(token) | Item::Date(token) | Item::Time(token) => What::Datetime(Datetime::parse(token, at)?),
             Item::Zoned(_) => return Err(Error::syntax(at, "a date and a space before a time with an offset", "none")),
-            Item::Array(_, items) => What::Array(self.items(items)?),
-            Item::Inline(_, fields) => What::Table(self.fields(fields)?),
+            Item::Array(_, items) => What::Array(self.items(items, level + 1)?),
+            Item::Inline(_, fields) => What::Table(self.fields(fields, self.nest(at, level, 1)?)?),
         };
         Ok(Node { at, how: How::Value, what })
     }
@@ -298,7 +318,7 @@ impl<'i> Build<'i> {
     /// An array's items. The grammar says of each whether a comma is
     /// after it; here only the last may be without one, but for a date
     /// and the time a space after it, which are one value.
-    fn items(&self, items: Items<'i>) -> Result<Vec<Node<'i>>, Error> {
+    fn items(&self, items: Items<'i>, level: usize) -> Result<Vec<Node<'i>>, Error> {
         let Items::Items(_, items) = items;
         let mut out: Vec<Node<'i>> = Vec::with_capacity(items.len());
         // The date before this item with no comma between, if that is what was there.
@@ -308,7 +328,7 @@ impl<'i> Build<'i> {
             let token = token_of(&item);
             let at = self.at(token);
             match (comma, date, &item) {
-                (true, _, _) => out.push(self.value(item)?),
+                (true, _, _) => out.push(self.value(item, level)?),
                 (false, Some(date), Item::Time(_) | Item::Zoned(_))
                     if self.input.as_bytes()[at - 1] == b' ' && self.at(date) + date.len() + 1 == at =>
                 {
@@ -329,7 +349,7 @@ impl<'i> Build<'i> {
 
     /// An inline table's pairs, a comma after each but the last, which
     /// may have one.
-    fn fields(&self, fields: Fields<'i>) -> Result<Table<'i>, Error> {
+    fn fields(&self, fields: Fields<'i>, level: usize) -> Result<Table<'i>, Error> {
         let Fields::Fields(_, pairs) = fields;
         let mut table = Table::new();
         let mut comma = true;
@@ -341,7 +361,7 @@ impl<'i> Build<'i> {
                 };
                 return Err(Error::syntax(at, "',' between an inline table's keys", word_at(self.input, at)));
             }
-            self.pair(&mut table, pair)?;
+            self.pair(&mut table, pair, level)?;
             comma = after.is_some();
         }
         // What dotted keys made in it is closed with it.
@@ -351,6 +371,11 @@ impl<'i> Build<'i> {
 }
 
 /// A key's parts before its last, and its last.
+#[cold]
+fn too_deep(at: usize, max: usize) -> Error {
+    Error::limit(at, "nesting", max)
+}
+
 fn split(key: Key<'_>) -> (impl Iterator<Item = Part<'_>>, Part<'_>) {
     let Key::Key(first, mut rest) = key;
     let (first, last) = match rest.pop() {

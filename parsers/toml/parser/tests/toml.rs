@@ -372,6 +372,35 @@ fn nesting_has_a_limit_and_no_stack() {
         format!("nesting past the limit of 128 at byte {}", 4 + <parso_toml::Toml as parso_toml::Format>::LIMITS.depth)
     );
     assert!(Document::parse(&format!("a = {}", "[".repeat(100_000))).is_err());
+    // A table for each part of a key, before any is made: a dotted key, a
+    // header, an array of tables' header, a dotted key in an inline table.
+    let limit = <parso_toml::Toml as parso_toml::Format>::LIMITS.depth;
+    let key = |n: usize| vec!["a"; n].join(".");
+    for (doc, n) in [
+        (format!("{} = 1", key(limit + 1)), limit + 1),
+        (format!("[{}]", key(limit)), limit),
+        (format!("[[{}]]", key(limit)), limit),
+        (format!("x = {{{} = 1}}", key(limit)), limit),
+        (format!("[{}]\n{} = 1", key(limit / 2), key(limit / 2 + 1)), limit + 1),
+    ] {
+        assert!(Document::parse(&doc).is_ok(), "{doc}");
+        let over = doc.replacen('a', "a.a", 1);
+        assert!(Document::parse(&over).unwrap_err().to_string().starts_with("nesting past the limit of 128"), "{over}");
+        assert_eq!(doc.matches('a').count(), n);
+    }
+    // 10,000 parts once took the stack down, on every path to a document.
+    let long = format!("{} = 1", key(10_000));
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let nested = |e: parso_toml::Error| e.to_string().starts_with("nesting past the limit of 128");
+            assert!(nested(Document::parse(&long).unwrap_err()));
+            assert!(nested(parso_toml::Editor::parse(long.as_str()).unwrap_err()));
+            assert!(nested(parso_toml::read::<BTreeMap<String, u32>>(&long).unwrap_err()));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     // A list as long as a file is no nesting: an array of 200,000 and as many lines.
     let long = format!("a = [{}]\n{}", "1,".repeat(200_000), (0..200_000).map(|i| format!("k{i} = {i}\n")).collect::<String>());
     let doc = Document::parse(&long).unwrap();
