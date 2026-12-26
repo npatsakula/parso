@@ -1759,6 +1759,33 @@ where
         }
     }
 
+    fn follow_after_chain(
+        &mut self,
+        r: u32,
+        d: usize,
+        chain: &[(u32, usize, u16)],
+    ) -> FollowRef {
+        let mut cols = BTreeSet::new();
+        let (c0, mut rest_null) = seq_first(&self.rule_syms[r as usize][d + 1..], self.first, self.nullable);
+        cols.extend(c0);
+        if rest_null {
+            for &(cr, cd, _) in chain.iter().rev() {
+                let (ci, null_i) = seq_first(&self.rule_syms[cr as usize][cd + 1..], self.first, self.nullable);
+                cols.extend(ci);
+                if !null_i {
+                    rest_null = false;
+                    break;
+                }
+            }
+        }
+        let mask_id = self.mask_pool.intern(&cols);
+        if rest_null {
+            FollowRef::Union(mask_id)
+        } else {
+            FollowRef::Static(mask_id)
+        }
+    }
+
     fn is_commit(&self, r: u32) -> bool {
         match self.commits {
             Some(c) => c[r as usize],
@@ -1958,7 +1985,7 @@ where
                         out.push(Op::LeafChild { col, payload, rule: leaf_r, parent_slot: slot });
                         continue;
                     }
-                    let follow = self.follow_after(r, d);
+                    let follow = self.follow_after_chain(r, d, chain);
                     if let Some(empty_r) = (self.empty_only_of)(b) {
                         out.push(Op::EmptyChild { rule: empty_r, follow, parent_slot: slot });
                         continue;

@@ -29,6 +29,7 @@ mod semantics;
 mod spans;
 mod steps;
 mod stub;
+mod walk_kinds;
 
 #[cfg(test)]
 mod tests;

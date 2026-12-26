@@ -579,6 +579,7 @@ pub(crate) fn expand_grammar(
             lr_arms::direct_lr(
                 &lr,
                 walked,
+                parsed.is_bytes,
                 &runtime,
                 &|n: &str| node_of(n).clone(),
                 &prod_of,

@@ -34,6 +34,7 @@ type MacroLr<'g> = Lr<char, &'g str, &'g str, &'g str>;
 pub(super) fn direct_lr(
     lr: &MacroLr<'_>,
     tables: bool,
+    is_bytes: bool,
     runtime: &TokenStream2,
     node_of: &dyn Fn(&str) -> proc_macro2::Ident,
     prod_of: &dyn Fn(&str) -> proc_macro2::Ident,
@@ -135,18 +136,19 @@ pub(super) fn direct_lr(
         let n = plan.rule_len(RuleId(id));
         let goto = goto_fn(plan.rule_lhs(RuleId(id)).0 as usize);
         // The stack is the states under the one the walk is in; a rule of
-        // nothing puts that one under it instead of taking any off.
-        let (pop, top) = if n == 0 {
-            (quote! { stack.push(cursor.state); }, quote! { cursor.state })
-        } else {
-            (
+        // nothing puts that one under it instead of taking any off, and a
+        // rule of one leaves the stack length unchanged.
+        let (pop, top) = match n {
+            0 => (quote! { stack.push(cursor.state); }, quote! { cursor.state }),
+            1 => (quote! { let under = stack[stack.len() - 1]; }, quote! { under }),
+            _ => (
                 quote! {
                     let at = stack.len() - #n;
                     let under = stack[at];
                     stack.truncate(at + 1);
                 },
                 quote! { under },
-            )
+            ),
         };
         quote! {
             let paused = ::core::matches!(reduce.reduce(#runtime::lr::RuleId(#id), cursor.pos as u32), Control::Pause);
@@ -218,21 +220,36 @@ pub(super) fn direct_lr(
         }
     });
 
-    // A goto is a `match` on the state under: in each reduction that
-    // asks it where the states are few, and a function of its own, for
-    // the compiler to place, where they are a language's. It says where
-    // the goto lands and whether the walk stopped in the landing's rules,
-    // which it keeps through `landing`; a word and a bit, in registers,
-    // so the walk's state stays a known few to the compiler.
-    let inline = (states <= 256).then(|| quote! { #[inline(always)] });
+    // A goto groups identical landings so shared targets collapse to a single
+    // arm, and inlines tiny gotos regardless of total state count.
     let goto_fns = (0..plan.nonterminals()).map(|nt| {
         let name = goto_fn(nt);
-        let arms = (0..states).filter_map(|s| {
-            ir.goto(s, Nt(nt as u32)).map(|landing| {
-                let (s, land) = (s as u16, landed(landing, false));
-                quote! { #s => { #land } }
-            })
-        });
+        let mut by_landing: Vec<(Landing<'_>, Vec<u16>)> = Vec::new();
+        for s in 0..states {
+            if let Some(landing) = ir.goto(s, Nt(nt as u32)) {
+                match by_landing.iter_mut().find(|(l, _)| *l == landing) {
+                    Some((_, pats)) => pats.push(s as u16),
+                    None => by_landing.push((landing, vec![s as u16])),
+                }
+            }
+        }
+        let inline = (states <= 256 || by_landing.len() <= 2).then(|| quote! { #[inline(always)] });
+        let body = if by_landing.len() == 1 {
+            let (landing, _) = by_landing.into_iter().next().unwrap();
+            let land = landed(landing, false);
+            quote! { #land }
+        } else {
+            let arms = by_landing.into_iter().map(|(landing, pats)| {
+                let land = landed(landing, false);
+                quote! { #(#pats)|* => { #land } }
+            });
+            quote! {
+                match top {
+                    #(#arms)*
+                    _ => ::core::unreachable!("goto exists for reachable reduction"),
+                }
+            }
+        };
         quote! {
             #inline
             #[allow(dead_code, unused_variables)]
@@ -246,10 +263,7 @@ pub(super) fn direct_lr(
             where
                 R: Reduce,
             {
-                match top {
-                    #(#arms)*
-                    _ => ::core::unreachable!("goto exists for reachable reduction"),
-                }
+                #body
             }
         }
     });
@@ -406,7 +420,7 @@ pub(super) fn direct_lr(
     // holding the states a symbol was taken in; from tables, on top of the
     // stack, as `ParseIr::step` reads and leaves it, each step taken from
     // the walk the interpreter's batch folds.
-    let (stack_elem, cursor_state, cursor_start, stack_new, stack_start, walk) = if tabled {
+    let (stack_elem, cursor_state, cursor_start, stack_new, stack_start, sink_stack_start, walk) = if tabled {
         let stack_new = quote! {{
             let mut stack = ::std::vec::Vec::with_capacity(64);
             stack.push(#initial as u32);
@@ -418,6 +432,7 @@ pub(super) fn direct_lr(
             quote! {},
             stack_new,
             quote! { self.stack.push(#initial as u32); },
+            quote! { stack.push(#initial as u32); },
             quote! {
                 /// The walk from the tables, the same run for
                 /// [`Parser::advance`] and for the batch fold: the column
@@ -488,6 +503,7 @@ pub(super) fn direct_lr(
                 state: #initial,
             },
             quote! { ::std::vec::Vec::with_capacity(64) },
+            quote! {},
             quote! {},
             quote! {
                 /// The walk from the state it is in, on the token `kind`
@@ -841,19 +857,34 @@ pub(super) fn direct_lr(
     // The batch fold: the parser's stack and cursor in hand, the walk's
     // state in registers where the cursor keeps it, and the run given each
     // token itself, as `advance` would.
+    let stack_tls = quote! {
+        ::std::thread_local! {
+            static __PARSO_STACK: ::core::cell::Cell<::std::vec::Vec<#stack_elem>> =
+                const { ::core::cell::Cell::new(::std::vec::Vec::new()) };
+        }
+    };
     let sink_body = quote! {
-        let mut stack = #stack_new;
+        let mut stack = __PARSO_STACK.with(|s| s.take());
+        stack.clear();
+        if stack.capacity() < 64 {
+            stack.reserve(64);
+        }
+        #sink_stack_start
         let mut cursor = Cursor::start();
         let mut kind = kinds.first().map_or(__PARSO_EOF, |&k| k as u16);
         let mut reduce = reduce;
-        loop {
+        let res = loop {
             match __parso_run(&mut cursor, &mut stack, kind, &mut reduce) {
                 Outcome::NeedInput => kind = kinds.get(cursor.pos).map_or(__PARSO_EOF, |&k| k as u16),
                 Outcome::Output => ::core::unreachable!("a callback that goes on does not pause the walk"),
-                Outcome::Finished => return ::core::result::Result::Ok(()),
-                Outcome::Refused => return ::core::result::Result::Err(__parso_error(kinds, cursor.pos)),
+                Outcome::Finished => break ::core::result::Result::Ok(()),
+                Outcome::Refused => break ::core::result::Result::Err(__parso_error(kinds, cursor.pos)),
             }
+        };
+        if stack.capacity() <= 4096 {
+            __PARSO_STACK.with(|s| s.set(stack));
         }
+        res
     };
     let sink_doc = if tabled {
         quote! {
@@ -877,6 +908,8 @@ pub(super) fn direct_lr(
         }
     };
     let sink = quote! {
+        #stack_tls
+
         #sink_doc
         #[doc(hidden)]
         pub fn __parso_reduce_kinds<R>(
@@ -909,6 +942,24 @@ pub(super) fn direct_lr(
             ///
         }
     };
+    let wir_kinds = if !tabled && !is_bytes {
+        let gplan = parso_core::gplan::ParsePlan::from_lr(lr);
+        let nt_kinds = vec![parso_core::walk_ir::NtKind::Rule; gplan.nonterminals().len()];
+        parso_core::walk_ir::WalkIr::build(&gplan, lr, &nt_kinds, None)
+            .filter(|wir| crate::walk_kinds::eligible(wir))
+            .map(|wir| crate::walk_kinds::emit_walk_kinds(&wir, runtime))
+    } else {
+        None
+    };
+    let parse_kinds_call = if wir_kinds.is_some() {
+        quote! { let walked = __wir_parse_kinds(kinds, tape); }
+    } else {
+        quote! {
+            let walked = __parso_reduce_kinds(kinds, &mut |rule, end| {
+                tape.push(#runtime::tape::Reduction { rule, end });
+            });
+        }
+    };
     let parse_kinds = quote! {
         #parse_kinds_doc
         /// What a refused input leaves in `tape` is not what the tables
@@ -926,12 +977,12 @@ pub(super) fn direct_lr(
             let out = tape;
             let mut own = ::core::mem::take(out);
             let tape = &mut own;
-            let walked = __parso_reduce_kinds(kinds, &mut |rule, end| {
-                tape.push(#runtime::tape::Reduction { rule, end });
-            });
+            #parse_kinds_call
             *out = own;
             walked
         }
+
+        #wir_kinds
     };
     let parse_kinds = if tabled {
         // The IR the direct form is printed from, baked and walked.
