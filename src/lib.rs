@@ -11,3 +11,4 @@ pub mod cfg;
 pub mod re;
 
 mod lr;
+pub mod lex;
