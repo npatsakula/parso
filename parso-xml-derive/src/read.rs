@@ -349,11 +349,7 @@ fn expand_struct(
     };
 
     let ns_const = ns_const(ns);
-    let field_types = children.iter().map(|c| &c.ty);
-    let namespaced = quote! {
-        const NAMESPACED: bool = <#name as ::parso_xml::ReadXml>::NS.is_some()
-            #( || <#field_types as ::parso_xml::ReadXml>::NS.is_some() )*;
-    };
+    let namespaced = ladder(name, children.iter().map(|c| &c.ty));
     Ok(quote! {
         const _: () = {
             #[doc(hidden)]
@@ -410,6 +406,23 @@ fn expand_struct(
     })
 }
 
+/// `NAMESPACED` and its ladder (`ReadXml::NAMESPACED`), spelled out by
+/// `parso_xml::__ns_ladder!`: rung 0 the type's own `NS`, each rung above
+/// it or its fields' types' rung below, `NAMESPACED` the top. Each field
+/// type is named once.
+fn ladder<'t>(name: &Ident, types: impl Iterator<Item = &'t syn::Type>) -> TokenStream2 {
+    let mut seen: Vec<String> = Vec::new();
+    let types: Vec<&syn::Type> = types
+        .filter(|t| {
+            let k = quote!(#t).to_string();
+            let new = !seen.contains(&k);
+            seen.push(k);
+            new
+        })
+        .collect();
+    quote! { ::parso_xml::__ns_ladder!(#name; #( #types ),*); }
+}
+
 fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::Result<TokenStream2> {
     struct Variant {
         ident: Ident,
@@ -456,11 +469,7 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
         None => quote! { #s, },
     });
     let ns_const = ns_const(ns);
-    let variant_types = variants.iter().filter_map(|v| v.ty.as_ref());
-    let namespaced = quote! {
-        const NAMESPACED: bool = <#name as ::parso_xml::ReadXml>::NS.is_some()
-            #( || <#variant_types as ::parso_xml::ReadXml>::NS.is_some() )*;
-    };
+    let namespaced = ladder(name, variants.iter().filter_map(|v| v.ty.as_ref()));
     let heads: Vec<TokenStream2> = variants.iter().zip(&slot).map(|(v, s)| {
         let tag = &v.tag;
         match &v.ty {
@@ -577,7 +586,7 @@ mod tests {
         for part in [
             "const NS : :: core :: option :: Option < & 'static str > = :: core :: option :: Option :: Some (\"urn:a\") ;",
             ":: parso_xml :: __private :: tag_in :: < B > (head , \"b\" , < A as :: parso_xml :: ReadXml > :: NS) . map_err",
-            "const NAMESPACED : bool = < A as :: parso_xml :: ReadXml > :: NS . is_some () || < B as :: parso_xml :: ReadXml > :: NS . is_some () ;",
+            ":: parso_xml :: __ns_ladder ! (A ; B) ;",
         ] {
             assert!(s.contains(part), "{part}\n{s}");
         }

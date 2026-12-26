@@ -174,23 +174,119 @@ fn the_head_says_its_namespace() {
     read::<Probe>("<xml:lang/>", "lang").unwrap();
 }
 
-/// Namespaced types two levels down: the scope is kept where asked, and
-/// without it the read is refused, saying why.
+/// Namespaced types two levels down: found at compile time, the scope
+/// kept unasked.
 #[derive(ReadXml, Debug, PartialEq)]
 struct Page {
     drawing: Drawing,
 }
 
 #[test]
-fn a_namespace_deeper_than_the_root_asks_for_the_scope() {
+fn a_namespace_deeper_than_the_root_keeps_the_scope() {
     let doc = "<page xmlns:s='urn:shapes'><drawing><s:dot/></drawing></page>";
     let xml = Xml::new();
-    let e = Typed::new(xml.events(doc)).element::<Page>("page").unwrap_err();
-    assert!(e.to_string().contains("Typed::namespaces"), "{e}");
+    let page = Typed::new(xml.events(doc)).element::<Page>("page").unwrap();
+    assert_eq!(page.drawing.shape, vec![Shape::Dot]);
+    let page = Typed::new(xml.events_reader(doc.as_bytes()).with_window(5)).element::<Page>("page").unwrap();
+    assert_eq!(page.drawing.shape, vec![Shape::Dot]);
     let page = Typed::new(xml.events(doc)).namespaces().element::<Page>("page").unwrap();
     assert_eq!(page.drawing.shape, vec![Shape::Dot]);
-    let page = Typed::new(xml.events_reader(doc.as_bytes()).with_window(5)).namespaces().element::<Page>("page").unwrap();
-    assert_eq!(page.drawing.shape, vec![Shape::Dot]);
-    // The root's type or a field of it saying one keeps it unasked.
-    const { assert!(!<Page as ReadXml>::NAMESPACED && <Drawing as ReadXml>::NAMESPACED && <Feed as ReadXml>::NAMESPACED) };
+    const { assert!(<Page as ReadXml>::NAMESPACED && <Drawing as ReadXml>::NAMESPACED && <Feed as ReadXml>::NAMESPACED) };
+    const { assert!(!<Link as ReadXml>::NAMESPACED) };
+}
+
+/// A type that holds itself, and two that hold each other, over a
+/// namespaced leaf: no cycle of constants, and the namespace found.
+#[derive(ReadXml, Debug, PartialEq)]
+struct Div {
+    div: Vec<Div>,
+    pic: Option<Pic>,
+}
+
+#[derive(ReadXml, Debug, PartialEq)]
+#[xml(ns = "urn:pic")]
+struct Pic {
+    #[xml(attr)]
+    w: u32,
+}
+
+#[derive(ReadXml, Debug, PartialEq)]
+struct Article {
+    section: Section,
+}
+
+#[derive(ReadXml, Debug, PartialEq)]
+struct Section {
+    node: Vec<Node>,
+}
+
+#[derive(ReadXml, Debug, PartialEq)]
+enum Node {
+    Section(Box<Section>),
+    Para(Para),
+}
+
+#[derive(ReadXml, Debug, PartialEq)]
+struct Para {
+    pic: Vec<Pic>,
+}
+
+/// Neither holds a namespace however deep it goes.
+#[derive(ReadXml, Debug, PartialEq)]
+struct Plain {
+    plain: Vec<Plain>,
+    #[xml(attr)]
+    n: Option<u8>,
+}
+
+#[test]
+fn recursive_types_find_a_namespace_below_them() {
+    const { assert!(<Div as ReadXml>::NAMESPACED && <Article as ReadXml>::NAMESPACED && <Section as ReadXml>::NAMESPACED && <Node as ReadXml>::NAMESPACED) };
+    const { assert!(!<Plain as ReadXml>::NAMESPACED) };
+    let doc = "<div xmlns:p='urn:pic'><div><div><p:pic w='3'/></div></div><pic w='9'/></div>";
+    let d = parso_xml::read::<Div>(doc, "div").unwrap();
+    assert_eq!(d.div[0].div[0].pic, Some(Pic { w: 3 }));
+    // `<pic>` in no namespace is not the field's.
+    assert_eq!(d.pic, None);
+    let doc = "<article xmlns='urn:pic'><section><section><para><pic w='1'/><pic xmlns='' w='2'/></para></section></section></article>";
+    let a = Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(5)).element::<Article>("article").unwrap();
+    let Node::Section(s) = &a.section.node[0] else { panic!("{a:?}") };
+    assert_eq!(s.node, vec![Node::Para(Para { pic: vec![Pic { w: 1 }] })]);
+}
+
+// A chain of types, each holding the next, the last namespaced.
+macro_rules! chain {
+    ($last:ident; $($t:ident > $next:ident,)*) => {
+        $(
+            #[derive(ReadXml, Debug, PartialEq)]
+            #[allow(non_snake_case)]
+            struct $t { $next: $next }
+        )*
+        #[derive(ReadXml, Debug, PartialEq)]
+        #[xml(ns = "urn:last")]
+        struct $last {
+            #[xml(attr)]
+            v: u8,
+        }
+    };
+}
+chain!(L16; L0 > L1, L1 > L2, L2 > L3, L3 > L4, L4 > L5, L5 > L6, L6 > L7, L7 > L8, L8 > L9, L9 > L10,
+    L10 > L11, L11 > L12, L12 > L13, L13 > L14, L14 > L15, L15 > L16,);
+
+/// `NS_DEPTH` levels are found unasked; one more is refused, saying to ask,
+/// and read where asked.
+#[test]
+fn a_namespace_past_the_ladder_asks_for_the_scope() {
+    const { assert!(<L1 as ReadXml>::NAMESPACED && !<L0 as ReadXml>::NAMESPACED && parso_xml::NS_DEPTH == 16) };
+    let open: String = (1..=15).map(|i| format!("<L{i}>")).collect();
+    let close: String = (1..=15).rev().map(|i| format!("</L{i}>")).collect();
+    let inner = format!("{open}<L16 xmlns='urn:last' v='7'/>{close}");
+    let l1 = parso_xml::read::<L1>(&inner, "L1").unwrap();
+    assert_eq!(l1.L2.L3.L4.L5.L6.L7.L8.L9.L10.L11.L12.L13.L14.L15.L16, L16 { v: 7 });
+    let doc = format!("<L0>{inner}</L0>");
+    let xml = Xml::new();
+    let e = Typed::new(xml.events(&doc)).element::<L0>("L0").unwrap_err();
+    assert!(e.to_string().contains("Typed::namespaces"), "{e}");
+    let l0 = Typed::new(xml.events(&doc)).namespaces().element::<L0>("L0").unwrap();
+    assert_eq!(l0.L1.L2.L3.L4.L5.L6.L7.L8.L9.L10.L11.L12.L13.L14.L15.L16, L16 { v: 7 });
 }

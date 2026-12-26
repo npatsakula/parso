@@ -278,6 +278,46 @@ impl HeadValue for String {
 // ---------------------------------------------------------------------
 // The typed reader trait: head then body.
 
+/// How many levels of types below the document element's type a
+/// namespace is found at without [`Typed::namespaces`]: the rungs of
+/// [`ReadXml::NAMESPACED`]'s ladder, the type's own and fifteen below.
+pub const NS_DEPTH: usize = 16;
+
+/// A derived type's [`ReadXml::NAMESPACED`] and its ladder:
+/// `__ns_ladder!(Type; FieldType, …)`, `__NS_0` the type's own `NS`, each
+/// rung above it or the field types' rung below, `NAMESPACED` the top —
+/// a type that holds itself reads a lower rung of itself, so there is no
+/// cycle of constants. Called by `#[derive(ReadXml)]` alone.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __ns_ladder {
+    ($own:ty; $($t:ty),*) => {
+        $crate::__ns_ladder!(@first $own; [$($t),*]; __NS_0 __NS_1 __NS_2 __NS_3 __NS_4 __NS_5 __NS_6
+            __NS_7 __NS_8 __NS_9 __NS_10 __NS_11 __NS_12 __NS_13 __NS_14 NAMESPACED);
+    };
+    (@first $own:ty; $ts:tt; $first:ident $($rest:ident)*) => {
+        const $first: bool = <$own as $crate::ReadXml>::NS.is_some();
+        $crate::__ns_ladder!(@up $own; $ts; $first $($rest)*);
+    };
+    (@up $own:ty; [$($t:ty),*]; $below:ident $this:ident $($rest:ident)*) => {
+        const $this: bool = <$own as $crate::ReadXml>::NS.is_some() $( || <$t as $crate::ReadXml>::$below )*;
+        $crate::__ns_ladder!(@up $own; [$($t),*]; $this $($rest)*);
+    };
+    (@up $own:ty; $ts:tt; $top:ident) => {};
+}
+
+/// The hidden rungs of [`ReadXml::NAMESPACED`]'s ladder: by default each
+/// is the type's `NAMESPACED` (a hand-written impl that says one says it
+/// at every rung); `Box<T>` forwards `T`'s.
+macro_rules! ns_ladder {
+    (default: $($rung:ident)*) => {
+        $( #[doc(hidden)] const $rung: bool = Self::NAMESPACED; )*
+    };
+    (forward $t:ident: $($rung:ident)*) => {
+        $( const $rung: bool = $t::$rung; )*
+    };
+}
+
 /// A type that reads itself from one element: attributes in `head`
 /// (no pulls — the head is borrowed), children in `body` (the pulling
 /// cursor). `closed` says the element was self-closing — text readers
@@ -294,10 +334,17 @@ pub trait ReadXml: Sized {
     /// as written, or, as a field of a type that has one, in that one.
     const NS: Option<&'static str> = None;
     /// Whether reading this type as the document element needs the
-    /// declarations of namespaces kept: it, or a field of it, says one. A
-    /// type with none whose fields' types say none, over a namespaced
-    /// type deeper in, is read with [`Typed::namespaces`].
+    /// declarations of namespaces kept: it says one, or a type it holds
+    /// does, at any depth up to [`NS_DEPTH`] types below it. The derive
+    /// counts it by a ladder of hidden constants, each one level deeper
+    /// than the last (`__NS_0` this type's own `NS`, `__NS_k` it or its
+    /// fields' types' `__NS_{k-1}`), so a type that holds itself, or two
+    /// that hold each other, are no cycle of constants. A namespaced type
+    /// deeper than that, below types that say none, is read with
+    /// [`Typed::namespaces`].
     const NAMESPACED: bool = Self::NS.is_some();
+    ns_ladder!(default: __NS_0 __NS_1 __NS_2 __NS_3 __NS_4 __NS_5 __NS_6 __NS_7
+        __NS_8 __NS_9 __NS_10 __NS_11 __NS_12 __NS_13 __NS_14);
     fn head(_head: &ElementHead<'_>) -> Result<Self::State, Error>;
     fn body<S: EventSource>(
         cur: &mut Typed<S>,
@@ -339,7 +386,8 @@ pub fn tag_in<'p, T: ReadXml>(head: &ElementHead<'_>, place: &'p str, parent: Op
 fn untracked(ns: &str) -> Error {
     Error::custom(format!(
         "a type in the namespace `{ns}` is read where no namespace declarations are kept: \
-         they are where the document element's type or a field of it says one, or by `Typed::namespaces`"
+         they are where the document element's type or a type it holds says one, to sixteen levels of types \
+         below it, and by `Typed::namespaces` deeper"
     ))
 }
 
@@ -412,9 +460,11 @@ impl<'p, S: EventSource> Typed<'p, S> {
 
     /// Keeps the declarations of namespaces as it reads, which a type of
     /// `#[xml(ns = "…")]` is matched by. They are kept without asking where
-    /// the document element's type, or a field of it, says a namespace
-    /// ([`ReadXml::NAMESPACED`]); a document whose namespaced types are
-    /// deeper than that asks here, and is refused, saying so, without it.
+    /// the document element's type, or a type it holds to [`NS_DEPTH`]
+    /// levels, says a namespace ([`ReadXml::NAMESPACED`]); a reader whose
+    /// namespaced types are deeper than that, or behind a hand-written
+    /// impl that does not say so, asks here, and is refused, saying so,
+    /// without it.
     pub fn namespaces(mut self) -> Self {
         self.scope.get_or_insert_with(Vec::new);
         self
@@ -955,6 +1005,8 @@ impl<T: ReadXml> ReadXml for Box<T> {
     const TAGS: Option<&'static [&'static str]> = T::TAGS;
     const NS: Option<&'static str> = T::NS;
     const NAMESPACED: bool = T::NAMESPACED;
+    ns_ladder!(forward T: __NS_0 __NS_1 __NS_2 __NS_3 __NS_4 __NS_5 __NS_6 __NS_7
+        __NS_8 __NS_9 __NS_10 __NS_11 __NS_12 __NS_13 __NS_14);
     fn head(head: &ElementHead<'_>) -> Result<T::State, Error> {
         T::head(head)
     }

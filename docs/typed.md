@@ -157,11 +157,18 @@ not have it.)
    as written, as before. The driver keeps the declarations of the open
    elements, each at its depth, dropping a closed element's at the
    next start tag — where it is to: the document element's type or a
-   field of it says a namespace (`ReadXml::NAMESPACED`, of the types'
-   `NS` constants and not of each other's, so a type that holds itself
-   is no cycle), or the reader asks, `Typed::new(src).namespaces()`. A
-   namespaced type read where no scope is kept is an error that says
-   so, not a silent mismatch. Kept always, at every start tag, it cost
+   type it holds, at any depth to `NS_DEPTH` (16) levels of types,
+   says a namespace (`ReadXml::NAMESPACED`, known at compile time), or
+   the reader asks, `Typed::new(src).namespaces()`. The derive counts
+   `NAMESPACED` by a ladder of hidden constants, `__NS_0` the type's
+   own `NS` and each rung above it or its fields' types' rung below,
+   `NAMESPACED` the top: a type that holds itself, or two that hold
+   each other (a plist's `dict` and `array`), read a lower rung of
+   themselves, so there is no cycle of constants, and a namespace is
+   found however the types nest, to that depth. A namespaced type
+   deeper than that below types that say none, or behind a
+   hand-written impl that does not say so, read where no scope is
+   kept, is an error that says to ask, not a silent mismatch. Kept always, at every start tag, it cost
    1–2.5% more instructions on rpm_primary.xml and sample_rss.xml typed
    rows over five layouts of the code tried, which no reader of a
    document without namespaces should pay. A type without a namespace
