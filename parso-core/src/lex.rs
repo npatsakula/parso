@@ -18,9 +18,6 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::re::compile_merged_dfas;
-use crate::re::Dfa;
-use crate::re::MergedDfa;
 use crate::re::Re;
 
 /// A token lexed from input: index of the regex that matched, and the
@@ -365,21 +362,6 @@ pub struct Spanned {
     pub len: usize,
 }
 
-/// Matching engine inside a [`Lexer`]: compiled automata (the default),
-/// or the derivative reference implementation (always available, and
-/// used as the differential-testing oracle).
-#[derive(Debug)]
-enum Engine<T> {
-    Dfa {
-        ws: Dfa<T>,
-        tokens: Vec<Dfa<T>>,
-        /// The merged product automaton over `tokens` (one lookup per
-        /// symbol); `None` past the state cap — the per-token scan then.
-        merged: Option<MergedDfa<T>>,
-    },
-    Reference,
-}
-
 pub use crate::bytes::ByteLexer;
 pub use crate::bytes::MergedAutomatonData;
 pub use crate::bytes::RunSkip;
@@ -391,48 +373,34 @@ pub struct Lexer<T> {
     ws: Re<T>,
     ws_out: T,
     regexes: Vec<Re<T>>,
-    engine: Engine<T>,
 }
 
 impl<T: Probe> Lexer<T> {
     /// Constructs a lexer, running the six construction-time checks
-    /// (in the same order as `Lex.hs`, so error priorities match), then
-    /// compiles each regex to a [`Dfa`] for table-driven matching.
-    /// If compilation exceeds the state limit, the lexer silently
-    /// falls back to the derivative reference engine — same results,
-    /// slower scanning.
+    /// (in the same order as `Lex.hs`, so error priorities match).
+    ///
+    /// Matching runs on Brzozowski derivatives — the reference oracle
+    /// engine, and the only char-level engine: the byte side
+    /// (`compile_bytes`) is the execution tier, and the char engines
+    /// that used to live here (per-token DFAs and a merged product,
+    /// the twins of the byte scanners) were deleted once a grep
+    /// showed no consumer — the facades lex through `ByteLexer` or
+    /// the emitted modules, and construction stopped paying for
+    /// char-DFA compilation nobody scanned with.
     pub fn new(ws_out: T, ws: Re<T>, regexes: Vec<Re<T>>) -> Result<Self, LexCtorError> {
         Self::check(&ws_out, &ws, &regexes)?;
-        let engine = match (ws.compile_dfa(), compile_all(&regexes)) {
-            (Ok(ws), Ok(tokens)) => {
-                let merged = compile_merged_dfas(&tokens);
-                Engine::Dfa { ws, tokens, merged }
-            }
-            _ => Engine::Reference,
-        };
-        Ok(Lexer {
-            ws,
-            ws_out,
-            regexes,
-            engine,
-        })
+        Ok(Lexer { ws, ws_out, regexes })
     }
 
-    /// Like [`Lexer::new`], but always uses the derivative reference
-    /// engine. Same checks, same results, slower scanning — useful as
-    /// the oracle in differential tests and benchmarks.
+    /// Like [`Lexer::new`] — the derivative engine is the engine now;
+    /// kept because the differential suites pin their oracle through
+    /// this constructor.
     pub fn new_reference(
         ws_out: T,
         ws: Re<T>,
         regexes: Vec<Re<T>>,
     ) -> Result<Self, LexCtorError> {
-        Self::check(&ws_out, &ws, &regexes)?;
-        Ok(Lexer {
-            ws,
-            ws_out,
-            regexes,
-            engine: Engine::Reference,
-        })
+        Self::new(ws_out, ws, regexes)
     }
 
     /// The six construction-time checks, in `Lex.hs` order.
@@ -518,10 +486,7 @@ impl<T: Probe> Lexer<T> {
             if scanner.at_end() {
                 break;
             }
-            let matched = match &self.engine {
-                Engine::Dfa { ws, .. } => scan_longest_dfa(ws, scanner),
-                Engine::Reference => scan_longest_re(&self.ws, scanner),
-            };
+            let matched = scan_longest_re(&self.ws, scanner);
             match matched {
                 Some(n) if n > 0 => {
                     scanner.commit(n);
@@ -533,23 +498,15 @@ impl<T: Probe> Lexer<T> {
             return Advance::End;
         }
         // Maximal munch over tokens; the unique longest is guaranteed
-        // by construction (check 2). The DFA engine scans all automata
-        // in a single pass over the symbols.
-        let best = match &self.engine {
-            Engine::Dfa { tokens: _, merged: Some(m), .. } => scan_merged(m, scanner),
-            Engine::Dfa { tokens, merged: None, .. } => scan_tokens(tokens, scanner),
-            Engine::Reference => {
-                let mut best: Option<(usize, usize)> = None;
-                for (i, re) in self.regexes.iter().enumerate() {
-                    if let Some(n) = scan_longest_re(re, scanner)
-                        && best.is_none_or(|(_, bn)| n > bn)
-                    {
-                        best = Some((i, n));
-                    }
-                }
-                best
+        // by construction (check 2).
+        let mut best: Option<(usize, usize)> = None;
+        for (i, re) in self.regexes.iter().enumerate() {
+            if let Some(n) = scan_longest_re(re, scanner)
+                && best.is_none_or(|(_, bn)| n > bn)
+            {
+                best = Some((i, n));
             }
-        };
+        }
         match best {
             Some((kind, len)) => Advance::Token { kind, len },
             None => Advance::Stuck {
@@ -668,10 +625,6 @@ struct Scanner<T, I: Iterator<Item = T>> {
     src: I,
     buf: VecDeque<T>,
     offset: usize,
-    /// Reused per-scan scratch: symbols read by the current scan.
-    scratch_syms: Vec<T>,
-    /// Reused per-scan scratch: one automaton state per token DFA.
-    scratch_states: Vec<u32>,
 }
 
 impl<T, I: Iterator<Item = T>> Scanner<T, I> {
@@ -680,16 +633,6 @@ impl<T, I: Iterator<Item = T>> Scanner<T, I> {
             src,
             buf: VecDeque::new(),
             offset: 0,
-            scratch_syms: Vec::new(),
-            scratch_states: Vec::new(),
-        }
-    }
-
-    /// Pushes everything from `scratch_syms` back to the front of the
-    /// buffer, in order, and clears the scratch.
-    fn unread_scratch(&mut self) {
-        for t in self.scratch_syms.drain(..).rev() {
-            self.buf.push_front(t);
         }
     }
 
@@ -772,109 +715,6 @@ where
     }
     scanner.unread(read);
     best
-}
-
-/// [`scan_longest_re`], table-driven: one lookup per symbol. Uses the
-/// scanner's scratch buffer — no allocation in the steady state.
-fn scan_longest_dfa<T, I>(dfa: &Dfa<T>, scanner: &mut Scanner<T, I>) -> Option<usize>
-where
-    T: Clone + Ord,
-    I: Iterator<Item = T>,
-{
-    let mut state = dfa.start();
-    let mut best = if dfa.is_accepting(state) { Some(0) } else { None };
-    loop {
-        let Some(c) = scanner.pull() else {
-            break; // end of input
-        };
-        scanner.scratch_syms.push(c.clone());
-        state = dfa.step_sym(state, &c);
-        if state == dfa.dead() {
-            break; // no extension of the read so far can match
-        }
-        if dfa.is_accepting(state) {
-            best = Some(scanner.scratch_syms.len());
-        }
-    }
-    scanner.unread_scratch();
-    best
-}
-
-/// Single-pass maximal munch across *all* token DFAs at once: each
-/// symbol is pulled once and stepped through every automaton, instead
-/// of re-scanning the buffer once per regex. Tracks each automaton's
-/// last accepting position; construction guarantees the longest match
-/// is unique.
-fn scan_tokens<T, I>(dfas: &[Dfa<T>], scanner: &mut Scanner<T, I>) -> Option<(usize, usize)>
-where
-    T: Clone + Ord,
-    I: Iterator<Item = T>,
-{
-    if dfas.is_empty() {
-        return None;
-    }
-    scanner.scratch_states.clear();
-    scanner.scratch_states.extend(dfas.iter().map(Dfa::start));
-    let mut best: Option<(usize, usize)> = None; // (kind, len)
-    loop {
-        let Some(c) = scanner.pull() else {
-            break; // end of input
-        };
-        scanner.scratch_syms.push(c.clone());
-        let read = scanner.scratch_syms.len();
-        let mut any_alive = false;
-        for (i, dfa) in dfas.iter().enumerate() {
-            let state = scanner.scratch_states[i];
-            if state == dfa.dead() {
-                continue;
-            }
-            let next = dfa.step_sym(state, &c);
-            scanner.scratch_states[i] = next;
-            if next != dfa.dead() {
-                any_alive = true;
-                if dfa.is_accepting(next) {
-                    best = Some((i, read));
-                }
-            }
-        }
-        if !any_alive {
-            break;
-        }
-    }
-    scanner.unread_scratch();
-    best
-}
-
-/// [`scan_tokens`], merged: one automaton, one lookup per symbol.
-fn scan_merged<T, I>(merged: &MergedDfa<T>, scanner: &mut Scanner<T, I>) -> Option<(usize, usize)>
-where
-    T: Clone + Ord,
-    I: Iterator<Item = T>,
-{
-    let mut state = merged.start();
-    let mut best: Option<(usize, usize)> = None; // (kind, len)
-    loop {
-        let Some(c) = scanner.pull() else {
-            break; // end of input
-        };
-        scanner.scratch_syms.push(c.clone());
-        state = merged.step_sym(state, &c);
-        if state == merged.dead() {
-            break; // no extension of the read so far can match
-        }
-        if let Some(kind) = merged.accepting_kind(state) {
-            best = Some((kind, scanner.scratch_syms.len()));
-        }
-    }
-    scanner.unread_scratch();
-    best
-}
-
-/// Compiles every regex, or fails with the first failure.
-fn compile_all<T: Probe>(
-    regexes: &[Re<T>],
-) -> Result<Vec<Dfa<T>>, crate::re::DfaCompileError> {
-    regexes.iter().map(Re::compile_dfa).collect()
 }
 
 #[cfg(test)]
