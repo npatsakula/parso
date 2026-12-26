@@ -30,7 +30,7 @@
 //! the word it is beside the token for names, and a rule's operators in
 //! `left`, `right` and `none` tiers.
 
-use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
+use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 
 use crate::Refused;
@@ -46,6 +46,8 @@ use crate::spans::Spans;
 use crate::stub;
 
 /// The module both halves go in, with the tree and `parse` at its top.
+/// `export` is the description's, where one was read: the macro beside
+/// the module's other names.
 pub(crate) fn wrap(
     vis: &TokenStream2,
     name: &Ident,
@@ -54,6 +56,7 @@ pub(crate) fn wrap(
     whole: bool,
     reader: bool,
     dsl: Option<&str>,
+    export: Option<TokenStream2>,
 ) -> TokenStream2 {
     let dsl = dsl.map(|text| crate::lexer::dsl_const("parser", text));
     let module = Ident::new(&name.to_string(), name.span());
@@ -75,12 +78,77 @@ pub(crate) fn wrap(
     quote! {
         #vis mod #module {
             #dsl
+            #export
             #lexer
             #grammar
             #uses
         }
     }
 }
+
+/// The digest of a description's text, FNV-1a 64 bits: the export's
+/// disambiguator — two parsers of one name in one crate, each
+/// `#[macro_export]`ed to the crate's root, are distinct macros unless
+/// their descriptions are one.
+fn digest(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Whether the parser is `pub` — bare, and not `pub(crate)` or
+/// `pub(in …)`: what another crate may name, whose export crosses the
+/// crate's edge.
+fn is_pub(vis: &TokenStream2) -> bool {
+    matches!(vis.clone().into_iter().collect::<Vec<_>>()[..], [TokenTree::Ident(ref word)] if word == "pub")
+}
+
+/// `description!`, what a parser of text exports beside its module: a
+/// parser that includes it — a `use` naming this one, in a description
+/// another `parser!` reads — invokes the macro with a callback of its
+/// own, and the callback is fed the crate the description is of, the
+/// description's tokens, and what the invocation was given:
+/// `cb! { @included "<crate>" { <tokens> } <given> }`. This is the
+/// export half of the include lane; the include half, a `parser!`
+/// whose `use` resolves to this macro, comes later.
+///
+/// A parser over bytes exports nothing — nothing includes one — and
+/// neither does one whose description was not read: there is no
+/// description to feed back. A refused one still exports, the export
+/// riding the module beside the stub as much as the whole, so a parser
+/// that includes it still sees the description.
+///
+/// The re-export under the module's path is `pub` only where the
+/// parser is, and it needs `#[macro_export]` — the root's name — to
+/// cross the crate's edge at all; a private parser's is `pub(crate)`,
+/// which names nothing outside. The `allow` is for a re-export no one
+/// invokes yet: the include half that will is not written.
+fn description(name: &Ident, vis: &TokenStream2, dsl: &str) -> TokenStream2 {
+    let called = Ident::new(
+        &format!("__parso_{}_h{:016x}", name.to_string().trim_start_matches("r#"), digest(dsl)),
+        name.span(),
+    );
+    // The crate the description is of: how an includer in another crate
+    // names the source of it.
+    let of = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
+    // The description's text, as tokens again — what a `macro_rules!`
+    // template can carry and feed back. No `$` of its own: the reader
+    // takes a punctuation only as the fixed word of a construct, so a
+    // bare one — which a template would read as its own — is refused
+    // before the description is.
+    let tokens: TokenStream2 = dsl.parse().expect("the printed description is Rust tokens");
+    let pub_ = is_pub(vis);
+    let export = pub_.then(|| quote! { #[macro_export] });
+    let use_ = if pub_ { quote! { pub } } else { quote! { pub(crate) } };
+    quote! {
+        #[doc(hidden)]
+        #export
+        macro_rules! #called {
+            (($($cb:tt)*) $($given:tt)*) => { $($cb)* { @included #of { #tokens } $($given)* } };
+        }
+        #[allow(unused_imports)]
+        #use_ use #called as description;
+    }
+}
+
 /// `parser!` on tokens, which a test can make: the description read
 /// and split by `parso-dsl`, and each half expanded as its own macro
 /// expands it. Where anything is refused, the refusal, and beside it the
@@ -112,7 +180,7 @@ pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused
             if let Some((vis, name, body)) = head {
                 let lexer = stub::lexer(quote! { pub Token { #body } }, resolve_runtime().ok());
                 let grammar = stub::grammar(quote! { grammar { #body } });
-                refused.stayed = wrap(&vis, &name, lexer, grammar, false, false, None);
+                refused.stayed = wrap(&vis, &name, lexer, grammar, false, false, None, None);
                 refused.out.extend(refused.stayed.clone());
             }
             return Err(refused);
@@ -120,6 +188,10 @@ pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused
     };
     let (vis, name, _) = head.expect("a parser read has a name and a body");
     let dsl = parso_dsl::print::parser(&written);
+    // The export: a parser of text describes itself, refused as much as
+    // whole, so another parser can include it; a parser over bytes does
+    // not, for nothing includes one.
+    let export = (!bytes).then(|| description(&name, &vis, &dsl));
 
     // The grammar: what `split` made of it, said again for the emission.
     let here = Span::call_site();
@@ -175,7 +247,7 @@ pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused
                 _ => TokenStream2::new(),
             };
             let grammar = grammar.module;
-            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle }, true, reader, Some(&dsl)))
+            Ok(wrap(&vis, &name, lexer.module, quote! { #grammar #handle }, true, reader, Some(&dsl), export))
         }
         (lexer, grammar) => {
             // A half refused keeps its names, and the other, whole, would
@@ -201,10 +273,10 @@ pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused
                     half
                 }
             };
-            let out = wrap(&vis, &name, lexer_half, grammar_half, false, false, None);
+            let out = wrap(&vis, &name, lexer_half, grammar_half, false, false, None, export.clone());
             let stayed = match &lexer {
-                Ok(out) => wrap(&vis, &name, out.module.clone(), grammar_names(), false, false, None),
-                Err(_) => wrap(&vis, &name, token_names(), grammar_names(), false, false, None),
+                Ok(out) => wrap(&vis, &name, out.module.clone(), grammar_names(), false, false, None, export.clone()),
+                Err(_) => wrap(&vis, &name, token_names(), grammar_names(), false, false, None, export),
             };
             Err(Refused { out, stayed })
         }

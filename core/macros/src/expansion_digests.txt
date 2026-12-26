@@ -10,7 +10,7 @@ parsers/json/parser/src/grammar.rs 1 grammar! 171706 bytes c68d6cab25d15ab3
 parsers/json/parser/src/jsonc.rs 0 lexer! 109521 bytes 5670578dd8d2470a
 parsers/msgpack/parser/src/grammar.rs 0 parser! 715896 bytes eed3b58b85f25541
 parsers/protobuf/parser/src/grammar.rs 0 parser! 653346 bytes 94cdc96ec7792c4e
-parsers/protobuf/schema/src/syntax.rs 0 parser! 1488262 bytes 8813dfb22c1ecfc6
+parsers/protobuf/schema/src/syntax.rs 0 parser! 1493178 bytes 71ee527074bbf49c
 parsers/toml/parser/src/grammar.rs 0 lexer! 621285 bytes c0c5f7971d7339e4
 parsers/toml/parser/src/grammar.rs 1 grammar! 231522 bytes 6fd09fff4e22930e
 parsers/xml/parser/src/grammar.rs 0 lexer! 406371 bytes 4e52b6972e5901c4

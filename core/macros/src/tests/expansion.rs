@@ -1,7 +1,13 @@
 use crate::grammar::{expand_grammar, GrammarInput};
 use crate::lexer::{expand_lexer, lexer_stayed, LexerInput};
+use crate::parser::parser_tokens;
 use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
+
+/// A parser's expansion, or what its parse refused.
+fn parser(src: TokenStream2) -> String {
+    parser_tokens(src).to_string()
+}
 
 /// A grammar's expansion, or what its parse refused.
 fn grammar(src: TokenStream2) -> String {
@@ -233,4 +239,63 @@ fn a_refusal_carries_what_stays_of_it() {
     let stayed = refused.stayed.to_string();
     assert!(stayed.contains("pub mod words") && stayed.contains("pub enum Words { Id }"), "{stayed}");
     assert!(!stayed.contains("compile_error"), "{stayed}");
+}
+
+/// What a parser of text exports, `description!`, and what does not:
+/// the callback fed the crate the description is of, its tokens, and
+/// what it was given — a `pub` parser's re-export crossing the crate's
+/// edge (`#[macro_export]`, the root's name), a private one's within
+/// the crate, a refused one's beside the stub, and a parser over bytes
+/// nothing at all.
+#[test]
+fn a_parser_of_text_exports_its_description() {
+    let of_text = quote! {
+        P {
+            ws = [' '];
+            Id = ['a'..='z']+;
+            start s;
+            rule s { Id = "id", }
+        }
+    };
+    let pubbed = parser(quote! { pub #of_text });
+    assert!(
+        pubbed.contains("macro_rules ! __parso_P_h") && pubbed.contains("# [macro_export]") && pubbed.contains("pub use __parso_P_"),
+        "{pubbed}"
+    );
+    let quiet = parser(of_text.clone());
+    assert!(
+        quiet.contains("macro_rules ! __parso_P_") && quiet.contains("pub (crate) use __parso_P_") && !quiet.contains("macro_export"),
+        "{quiet}"
+    );
+    // Both feed the callback: the crate, the description, the given.
+    for out in [&pubbed, &quiet] {
+        let at = out.find("@ included").expect("the fed-back shape");
+        assert!(out[at..].starts_with(r#"@ included "parso-macros" { P { ws = "#), "{}", &out[at..]);
+        assert!(out.contains(r#"$ ($ given : tt) *"#), "the given passes through: {out}");
+    }
+    // A refused parser still exports, beside the stub.
+    let refused = parser(quote! {
+        pub P {
+            ws = [' '];
+            Id = ['a'..='z']+;
+            start s;
+            rule s { s s = "two", Id = "id", }
+        }
+    });
+    assert!(refused.contains("compile_error"), "{refused}");
+    assert!(refused.contains("macro_rules ! __parso_P_") && refused.contains("pub use __parso_P_"), "{refused}");
+    // A parser over bytes exports nothing, and neither does one whose
+    // description was not read.
+    let bytes = parser(quote! {
+        pub bytes B {
+            P = 0x61;
+            start s;
+            rule s { P = "p", }
+        }
+    });
+    assert!(!bytes.contains("compile_error"), "{bytes}");
+    assert!(!bytes.contains("macro_rules") && !bytes.contains("as description ;"), "{bytes}");
+    let unread = parser(quote! { pub P { ws = [' ']; Id = | ; } });
+    assert!(unread.contains("compile_error"), "{unread}");
+    assert!(!unread.contains("macro_rules"), "{unread}");
 }
