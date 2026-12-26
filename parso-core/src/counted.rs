@@ -169,20 +169,26 @@ impl CountedError {
     }
 }
 
-impl fmt::Display for CountedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "syntax error at byte {}: ", self.offset())?;
+impl CountedError {
+    /// The message without its `syntax error at byte N: `.
+    pub fn detail(&self) -> String {
         match self {
-            Self::Stuck(error) => write!(f, "{}", error.detail()),
+            Self::Stuck(error) => error.detail(),
             Self::TruncatedBytes { missing, .. } => {
-                write!(f, "the input ends {missing} bytes short of this token's length")
+                format!("the input ends {missing} bytes short of this token's length")
             }
             Self::TruncatedItems { missing, .. } => {
-                write!(f, "the input ends {missing} items short of this container's count")
+                format!("the input ends {missing} items short of this container's count")
             }
-            Self::TooDeep { .. } => write!(f, "nested too deep"),
-            Self::TooLong => write!(f, "the input is longer than four gigabytes"),
+            Self::TooDeep { .. } => "nested too deep".to_string(),
+            Self::TooLong => "the input is longer than four gigabytes".to_string(),
         }
+    }
+}
+
+impl fmt::Display for CountedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "syntax error at byte {}: {}", self.offset(), self.detail())
     }
 }
 

@@ -33,6 +33,8 @@ pub(crate) struct Lowered {
     pub name: Ident,
     pub lexer: TokenStream2,
     pub grammar: TokenStream2,
+    /// `bytes` before the name: the lexer half is a byte lexer.
+    pub bytes: bool,
 }
 
 /// A piece of text a rule names as itself.
@@ -58,7 +60,10 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     let (Some(at), Some(TokenTree::Ident(name))) = (at, at.and_then(|at| tokens.get(at - 1))) else {
         return Err(syn::Error::new(Span::call_site(), "expected `name { … }` or `pub name { … }`"));
     };
-    let vis: TokenStream2 = tokens[..at - 1].iter().cloned().collect();
+    // `bytes` before the name: a byte lexer, its tokens named in rules
+    // and never written as text.
+    let bytes = at >= 2 && matches!(&tokens[at - 2], TokenTree::Ident(i) if i == "bytes");
+    let vis: TokenStream2 = tokens[..at - 1 - usize::from(bytes)].iter().cloned().collect();
     let TokenTree::Group(body) = &tokens[at] else { unreachable!("found as a group") };
 
     // Statements end at `;`, but for `rule name { … }`, which ends at its
@@ -95,12 +100,25 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
             Some(TokenTree::Ident(kw)) if kw == "rule" => rules.push(s),
             Some(TokenTree::Ident(kw)) if kw == "ast" => {}
             Some(TokenTree::Ident(kw)) if GRAMMAR_WORDS.iter().any(|w| kw == w) => grammar.push(s),
+            // A byte lexer's `end Name;`: a token of no bytes, exact.
+            Some(TokenTree::Ident(kw)) if bytes && kw == "end" => {
+                if let Some(TokenTree::Ident(named)) = s.get(1) {
+                    declared.push((named.clone(), named.to_string()));
+                }
+                lexer.push(s);
+            }
             Some(TokenTree::Ident(token)) => {
                 if let [_, TokenTree::Punct(eq), text, TokenTree::Punct(_)] = s.as_slice()
                     && eq.as_char() == '='
-                    && let Some(text) = text_of(text)
                 {
-                    declared.push((token.clone(), text));
+                    // A token that is one literal carries nothing a tree
+                    // would keep. Bytes have no text to be named by in a
+                    // rule, so such a token is known by its name.
+                    if bytes && is_byte_literal(text) {
+                        declared.push((token.clone(), token.to_string()));
+                    } else if !bytes && let Some(text) = text_of(text) {
+                        declared.push((token.clone(), text));
+                    }
                 }
                 lexer.push(s);
             }
@@ -134,8 +152,9 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     });
     let terminals = lits.iter().map(|l| {
         let (ch, token) = (l.ch, &l.token);
-        // An error names a terminal by its text, in quotes as it is written.
-        let words = format!("'{}'", l.text);
+        // An error names a terminal by its text, in quotes as it is
+        // written, or a byte lexer's by its token's name.
+        let words = if bytes { l.text.clone() } else { format!("'{}'", l.text) };
         quote! { terminal #ch = #token; label #ch = #words; }
     });
     let lexer_statements = lexer.into_iter().map(|s| s.into_iter().collect::<TokenStream2>());
@@ -146,7 +165,12 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
         name: name.clone(),
         // Text before names: where a keyword is also a word a named token
         // matches, the keyword is the one declared first.
-        lexer: quote! { pub #token_enum { #(#made)* #(#lexer_statements)* } },
+        lexer: if bytes {
+            quote! { pub bytes #token_enum { #(#made)* #(#lexer_statements)* } }
+        } else {
+            quote! { pub #token_enum { #(#made)* #(#lexer_statements)* } }
+        },
+        bytes,
         grammar: quote! {
             #grammar_name {
                 tokens token;
@@ -163,6 +187,15 @@ fn regroup(like: &Group, stream: TokenStream2) -> TokenTree {
     let mut g = Group::new(like.delimiter(), stream);
     g.set_span(like.span());
     TokenTree::Group(g)
+}
+
+/// Whether a token's whole expression is one byte or one string of them.
+fn is_byte_literal(t: &TokenTree) -> bool {
+    let TokenTree::Literal(_) = t else { return false };
+    matches!(
+        syn::parse2::<syn::Lit>(t.clone().into()),
+        Ok(syn::Lit::Byte(_) | syn::Lit::ByteStr(_) | syn::Lit::Int(_))
+    )
 }
 
 /// The text of a string or character literal.
@@ -286,6 +319,35 @@ mod tests {
 
     fn flat(ts: &TokenStream2) -> String {
         ts.to_string().split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// A byte parser: a token that is one literal, and the end token,
+    /// are exact terminals by their names; the rest are payloads.
+    #[test]
+    fn a_byte_parser_names_its_literal_tokens_as_exact_terminals() {
+        let l = lower(quote! {
+            pub bytes mp {
+                Nil = 0xC0;
+                Int = [0x00..=0x7F];
+                List = [0x90..=0x9F] items(tag & 0x0F);
+                end End;
+                start value;
+                rule value {
+                    Nil = "nil",
+                    Int = "int",
+                    List value* End = "list",
+                }
+            }
+        })
+        .unwrap();
+        assert!(l.bytes);
+        assert_eq!(flat(&l.vis), "pub");
+        let (lexer, grammar) = (flat(&l.lexer), flat(&l.grammar));
+        assert!(lexer.starts_with("pub bytes Token { Nil = 0xC0 ;"), "{lexer}");
+        assert!(lexer.contains("end End ;"), "{lexer}");
+        assert!(grammar.contains("terminal '\\u{e000}' = Nil ; label '\\u{e000}' = \"Nil\" ;"), "{grammar}");
+        assert!(grammar.contains("terminal '\\u{e001}' = End ; label '\\u{e001}' = \"End\" ;"), "{grammar}");
+        assert!(grammar.contains("'\\u{e000}' = \"nil\" , Int = \"int\" , List value * '\\u{e001}' = \"list\""), "{grammar}");
     }
 
     #[test]

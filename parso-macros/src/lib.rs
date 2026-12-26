@@ -1740,6 +1740,10 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             #[allow(dead_code)]
             pub const KIND_COUNT: usize = #kind_count;
 
+            /// What this lexer reads.
+            #[allow(dead_code)]
+            pub type Text = str;
+
             impl #name {
                 /// The variant's kind index (declaration order — the
                 /// ABI the `K_*` constants spell).
@@ -2368,6 +2372,10 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
             #[allow(dead_code)]
             pub const KIND_COUNT: usize = #kind_count;
 
+            /// What this lexer reads.
+            #[allow(dead_code)]
+            pub type Text = str;
+
             impl #name {
                 /// The variant's flat kind (declaration order).
                 #[allow(dead_code)]
@@ -2907,9 +2915,16 @@ pub fn parser(input: TokenStream) -> TokenStream {
         Ok(l) => l,
         Err(e) => return e.to_compile_error().into(),
     };
-    let mut lexer = match syn::parse2::<LexerInput>(lowered.lexer.clone()) {
-        Ok(parsed) => expand_lexer(parsed),
-        Err(e) => e.to_compile_error(),
+    let mut lexer = if lowered.bytes {
+        match (syn::parse2::<bytes::ByteLexerInput>(lowered.lexer.clone()), resolve_runtime()) {
+            (Ok(parsed), Ok(runtime)) => bytes::expand(parsed, &runtime),
+            (Err(e), _) | (_, Err(e)) => e.to_compile_error(),
+        }
+    } else {
+        match syn::parse2::<LexerInput>(lowered.lexer.clone()) {
+            Ok(parsed) => expand_lexer(parsed),
+            Err(e) => e.to_compile_error(),
+        }
     };
     let mut grammar = match syn::parse2::<GrammarInput>(lowered.grammar.clone()) {
         Ok(parsed) => expand_grammar(parsed),
@@ -3669,7 +3684,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 let doc = format!("How the terminal `{c:?}` is written: the text of token `{id}`.");
                 quote! {
                     #[doc = #doc]
-                    pub const #id: &str = {
+                    pub const #id: &lexed::Text = {
                         #[allow(unused_imports)]
                         use super::super::*;
                         #path::#s
@@ -3684,6 +3699,11 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
                 /// terminal whose token is not one literal doesn't compile.
                 #[allow(non_upper_case_globals)]
                 pub mod spelling {
+                    #[allow(unused_imports)]
+                    mod lexed {
+                        use super::super::super::*;
+                        pub type Text = #path::Text;
+                    }
                     #(#consts)*
                 }
             }
@@ -4307,7 +4327,9 @@ mod rejection_tests {
             "List (:: std :: vec :: Vec < E < 'i > >)",
             "pub enum EGroup",
             "Alt1 (:: std :: boxed :: Box < E < 'i > >)",
-            ":: core :: option :: Option < & 'i str >",
+            ":: core :: option :: Option < & 'i Text >",
+            // The text is what the lexer reads, `str` here by its module.
+            "pub type Text = toks :: Text ;",
             "pub fn fold < 'i >",
             "pub fn parse_tokens < 'i >",
             "pub fn leaves < 'i >",
@@ -4370,7 +4392,7 @@ mod rejection_tests {
         assert!(out.contains("fn skip_atom"), "{out}");
         // Each exact terminal's text, from its token's spelling.
         assert!(out.contains("pub mod spelling"), "{out}");
-        assert!(out.contains("pub const Plus : & str = {"), "{out}");
+        assert!(out.contains("pub const Plus : & lexed :: Text = {"), "{out}");
         assert!(out.contains("toks :: S_Plus"), "{out}");
     }
 

@@ -485,6 +485,18 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         })
     });
 
+    // An end token is no bytes, and a grammar may name it as an exact terminal.
+    let end_spelling = end.iter().map(|v| {
+        let spelled = format_ident!("S_{}", v);
+        quote! {
+            /// The end token is spelled with nothing: it is where a
+            /// container's last item stops.
+            #[allow(dead_code, non_upper_case_globals)]
+            pub const #spelled: &[u8] = &[];
+        }
+    });
+    let end_spelling = quote! { #(#end_spelling)* };
+
     let form_kinds: Vec<usize> = listed.iter().map(|(kind, _)| *kind).collect();
     let form_headers: Vec<TokenStream2> = listed.iter().map(|(_, form)| form.header.tokens(&re)).collect();
     let form_thens: Vec<TokenStream2> = listed.iter().map(|(_, form)| then_tokens(form.then, &counted)).collect();
@@ -549,6 +561,12 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
             )*
 
             #(#spellings)*
+
+            /// What this lexer reads.
+            #[allow(dead_code)]
+            pub type Text = [u8];
+
+            #end_spelling
 
             /// The kind count: `K_*` spans `0 .. KIND_COUNT`.
             #[doc(hidden)]

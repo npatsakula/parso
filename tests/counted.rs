@@ -251,6 +251,12 @@ fn value() -> impl Strategy<Value = Value> {
     })
 }
 
+/// A value as it prints: damage can make a float a NaN, which is the
+/// same reading on both sides and not equal to itself.
+fn shown(value: &Option<Value>) -> String {
+    format!("{value:?}")
+}
+
 fn cases() -> u32 {
     std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000)
 }
@@ -297,7 +303,7 @@ proptest! {
                 break;
             }
         }
-        prop_assert_eq!(read(lexer, &g, &bytes), oracle(&bytes));
+        prop_assert_eq!(shown(&read(lexer, &g, &bytes)), shown(&oracle(&bytes)));
     }
 
     #[test]
@@ -618,5 +624,156 @@ mod emitted {
         assert_eq!(lexed.kinds, [pairs::K_Ab, pairs::K_Ac, pairs::K_Run, pairs::K_Ab]);
         assert_eq!(lexed.spans, [(0, 2), (2, 4), (4, 8), (8, 10)]);
         assert_eq!(pairs::lex(b"ad").unwrap_err().offset(), 0);
+    }
+}
+
+/// The format as one `parser!`: tokens and rules in one place, the
+/// tree in types, `parse` from bytes.
+#[cfg(feature = "macros")]
+mod parsed {
+    use super::*;
+
+    parso::parser! {
+        pub bytes mp {
+            Nil   = 0xC0;
+            False = 0xC2;
+            True  = 0xC3;
+            Int   = [0x00..=0x7F] | [0xE0..=0xFF]
+                  | 0xCC any | 0xCD any{2} | 0xCE any{4} | 0xCF any{8}
+                  | 0xD0 any | 0xD1 any{2} | 0xD2 any{4} | 0xD3 any{8};
+            Float = 0xCA any{4} | 0xCB any{8};
+            Str   = [0xA0..=0xBF] bytes(tag & 0x1F) | 0xD9 bytes(u8) | 0xDA bytes(u16) | 0xDB bytes(u32);
+            Bin   = 0xC4 bytes(u8) | 0xC5 bytes(u16) | 0xC6 bytes(u32);
+            Ext   = 0xD4 any{2} | 0xD5 any{3} | 0xD6 any{5} | 0xD7 any{9} | 0xD8 any{17}
+                  | 0xC7 bytes(u8 + 1) | 0xC8 bytes(u16 + 1) | 0xC9 bytes(u32 + 1);
+            Array = [0x90..=0x9F] items(tag & 0x0F) | 0xDC items(u16) | 0xDD items(u32);
+            Map   = [0x80..=0x8F] items(2 * (tag & 0x0F)) | 0xDE items(2 * u16) | 0xDF items(2 * u32);
+            end End;
+
+            start value;
+            skip value;
+            steps;
+            rule value {
+                Nil              = "nil",
+                False            = "false",
+                True             = "true",
+                Int              = "int",
+                Float            = "float",
+                Str              = "str",
+                Bin              = "bin",
+                Ext              = "ext",
+                Array value* End = "array",
+                Map pair* End    = "map",
+            }
+            rule pair {
+                value value = "pair",
+            }
+        }
+    }
+
+    use mp::{Pair, Value as Tree};
+
+    fn scalar(mut token: &[u8]) -> Value {
+        rmpv::decode::read_value(&mut token).expect("a token is a value")
+    }
+
+    fn value_of(tree: &Tree<'_>) -> Value {
+        match tree {
+            Tree::Nil => Value::Nil,
+            Tree::False => Value::Boolean(false),
+            Tree::True => Value::Boolean(true),
+            Tree::Int(t) | Tree::Float(t) | Tree::Str(t) | Tree::Bin(t) | Tree::Ext(t) => scalar(t),
+            Tree::Array(_, items) => Value::Array(items.iter().map(value_of).collect()),
+            Tree::Map(_, pairs) => Value::Map(
+                pairs.iter().map(|Pair::Pair(k, v)| (value_of(k), value_of(v))).collect(),
+            ),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(cases()))]
+
+        #[test]
+        fn the_typed_tree_is_the_value(v in value(), wider in 0u8..3) {
+            let mut bytes = Vec::new();
+            encode(&v, wider, &mut bytes);
+            let tree = mp::parse(&bytes).expect("parses");
+            prop_assert_eq!(value_of(&tree), v);
+            // The leaves are the tokens, the exact ones named: the end
+            // of each container is in the sentence, with no bytes.
+            let mut leaves = 0;
+            mp::leaves(&tree, &mut |_| leaves += 1);
+            prop_assert_eq!(leaves, mp::token::lex(&bytes).expect("lexes").kinds.len());
+        }
+
+        #[test]
+        fn damage_is_an_error_where_the_runtime_grammar_refuses(
+            v in value(),
+            wider in 0u8..3,
+            hits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>(), 0u8..3), 1..4),
+        ) {
+            let g = grammar();
+            let mut bytes = Vec::new();
+            encode(&v, wider, &mut bytes);
+            for (at, byte, how) in hits {
+                if bytes.is_empty() {
+                    break;
+                }
+                let at = at.index(bytes.len());
+                match how {
+                    0 => bytes[at] = byte,
+                    1 => bytes.insert(at, byte),
+                    _ => bytes.truncate(at),
+                }
+            }
+            let by_macro = mp::parse(&bytes).ok().map(|tree| value_of(&tree));
+            prop_assert_eq!(shown(&by_macro), shown(&read(msgpack(), &g, &bytes)));
+            // What is skipped is what parses: the recognizer over the
+            // same kinds, to the end of them.
+            if let Ok(scan) = mp::token::lex(&bytes) {
+                let mut kinds = parso::source::KindSlice { kinds: &scan.kinds, at: 0 };
+                let skipped = mp::grammar::skip_value(&mut kinds, &mut Vec::new()).is_ok()
+                    && kinds.at == scan.kinds.len();
+                prop_assert_eq!(skipped, by_macro.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn an_error_says_where_and_what_in_the_grammars_words() {
+        let say = |bytes: &[u8]| mp::parse(bytes).unwrap_err().to_string();
+        // Two values where one is the whole input.
+        assert_eq!(say(&[0xc0, 0xc0]), "syntax error at byte 1: expected end of input, found `0xc0`");
+        assert_eq!(say(&[]), "syntax error at byte 0: expected Nil, False, True, Array, Bin, Ext, ..., found end of input");
+        // The lexer's own: a string cut short, the reserved byte, an array owed an item.
+        assert_eq!(
+            say(&[0x92, 0xd9, 0x05, b'a']),
+            "syntax error at byte 1: the input ends 4 bytes short of this token's length"
+        );
+        assert_eq!(
+            say(&[0x91, 0xc1]),
+            "syntax error at byte 1: expected '\\x00'..='\\xc0' or '\\xc2'..='\\xff', found `\\xc1`"
+        );
+        assert_eq!(
+            say(&[0x92, 0x01]),
+            "syntax error at byte 0: the input ends 1 items short of this container's count"
+        );
+    }
+
+    #[test]
+    fn a_tree_nested_two_hundred_thousand_deep_is_built_off_the_call_stack() {
+        let depth = 200_000;
+        let mut bytes = vec![0x91; depth];
+        bytes.push(0xc0);
+        let scan = mp::token::scanner();
+        let tokens: Vec<_> = parso::counted::Cursor::new(scan, &bytes, usize::MAX)
+            .collect::<Result<_, _>>()
+            .expect("lexes");
+        let spans: Vec<(u32, u32)> =
+            tokens.iter().map(|s: &Spanned| (s.start as u32, (s.start + s.len) as u32)).collect();
+        let kinds: Vec<u8> = tokens.iter().map(|s| s.kind as u8).collect();
+        let tree = mp::parse_tokens(&bytes, &spans, &kinds).expect("parses");
+        // Dropping it recurses; let it go.
+        std::mem::forget(tree);
     }
 }

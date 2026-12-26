@@ -94,6 +94,7 @@ pub(crate) fn lexer(input: TokenStream2) -> TokenStream2 {
             #(pub const #kinds: u8 = #name::#variants as u8;)*
             #(#[doc(hidden)] pub struct #markers;)*
             #(#[doc(hidden)] pub const #spellings: &str = "";)*
+            pub type Text = str;
         }
     }
 }

@@ -235,7 +235,7 @@ impl Cx<'_, '_> {
     fn sym_ty(&self, sym: &PlanSym, place: Place) -> Option<TokenStream2> {
         match *sym {
             PlanSym::Term(col) => {
-                matches!(self.plan.term(col), ExpectedTerm::Payload(_)).then(|| quote! { &'i str })
+                matches!(self.plan.term(col), ExpectedTerm::Payload(_)).then(|| quote! { &'i Text })
             }
             PlanSym::Nt(b) => {
                 let t = self.ty(b);
@@ -485,7 +485,7 @@ pub(super) fn ast_mod(
                     if matches!(plan.term(col), ExpectedTerm::Payload(_)) {
                         let v = format_ident!("v{}", d);
                         takes.push(quote! {
-                            let #v: &'i str = {
+                            let #v: &'i Text = {
                                 let (s, e) = spans[pos as usize];
                                 &input[s as usize..e as usize]
                             };
@@ -612,7 +612,7 @@ pub(super) fn ast_mod(
             #[doc = #doc]
             #[inline]
             pub(super) fn #act(&mut self, end: u32) {
-                let (input, spans): (&'i str, &[(u32, u32)]) = (self.input, self.spans);
+                let (input, spans): (&'i Text, &[(u32, u32)]) = (self.input, self.spans);
                 let Self { starts, #(#stacks,)* .. } = self;
                 let mut pos = end;
                 #(#takes)*
@@ -743,7 +743,7 @@ pub(super) fn ast_mod(
             /// an input this pass refuses is parsed again by the tables
             /// for what they say of it.
             pub fn parse_tokens<'i>(
-                input: &'i str,
+                input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
             ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
@@ -761,7 +761,7 @@ pub(super) fn ast_mod(
             /// tree in two passes, kept to hold the one pass to.
             #[cold]
             pub fn parse_tokens_by_tape<'i>(
-                input: &'i str,
+                input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
             ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
@@ -777,7 +777,7 @@ pub(super) fn ast_mod(
             /// `spans` find each payload's text in `input`. The error is
             /// the LR tier's, its `pos` an index into `kinds`.
             pub fn parse_tokens<'i>(
-                input: &'i str,
+                input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
             ) -> ::core::result::Result<#root_use, #runtime::lr::ParseError<char, &'static str>> {
@@ -814,6 +814,15 @@ pub(super) fn ast_mod(
         /// comparing or printing one nested very deeply recurses that
         /// deep; the fold that builds it does not.
         pub mod ast {
+            #[allow(unused_imports)]
+            mod lexed {
+                use super::super::super::*;
+                /// What the lexer named by `tokens` reads: `str`, or
+                /// `[u8]` for a byte lexer.
+                pub type Text = #tokens::Text;
+            }
+            pub use self::lexed::Text;
+
             #(#types)*
 
             #[doc = #doc_start]
@@ -822,7 +831,7 @@ pub(super) fn ast_mod(
             /// Parses `input` into the tree: the lexer named by `tokens`,
             /// then [`parse_tokens`]. The error says where, in bytes, and
             /// what could have stood there, by the grammar's `label`s.
-            pub fn parse<'i>(input: &'i str) -> ::core::result::Result<#root_use, #runtime::syntax::SyntaxError> {
+            pub fn parse<'i>(input: &'i Text) -> ::core::result::Result<#root_use, #runtime::syntax::SyntaxError> {
                 use #runtime::syntax::{Lexing, SyntaxError};
                 let scanned = {
                     #[allow(unused_imports)]
@@ -834,7 +843,7 @@ pub(super) fn ast_mod(
                     ::core::result::Result::Err(e) => return ::core::result::Result::Err(e.into_syntax(input.len())),
                 };
                 parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| {
-                    let (offset, found) = match scan.spans.get(e.pos) {
+                    let (offset, found): (usize, ::core::option::Option<&Text>) = match scan.spans.get(e.pos) {
                         ::core::option::Option::Some(&(from, to)) => {
                             (from as usize, ::core::option::Option::Some(&input[from as usize..to as usize]))
                         }
@@ -855,7 +864,7 @@ pub(super) fn ast_mod(
             /// over tokens of these spans.
             #[allow(unused_variables, unused_mut, unused_assignments, clippy::let_unit_value)]
             pub fn fold<'i>(
-                input: &'i str,
+                input: &'i Text,
                 spans: &[(u32, u32)],
                 tape: &[#runtime::tape::Reduction],
             ) -> #root_use {
@@ -874,7 +883,7 @@ pub(super) fn ast_mod(
             /// since a completed production says only where it ended.
             #[allow(dead_code)]
             pub(super) struct Build<'i, 's> {
-                input: &'i str,
+                input: &'i Text,
                 spans: &'s [(u32, u32)],
                 starts: ::std::vec::Vec<u32>,
                 #(#stack_fields)*
@@ -882,7 +891,7 @@ pub(super) fn ast_mod(
 
             #[allow(unused_variables, unused_mut, unused_assignments, dead_code, clippy::let_unit_value)]
             impl<'i, 's> Build<'i, 's> {
-                pub(super) fn new(input: &'i str, spans: &'s [(u32, u32)]) -> Self {
+                pub(super) fn new(input: &'i Text, spans: &'s [(u32, u32)]) -> Self {
                     Build {
                         input,
                         spans,
@@ -904,7 +913,7 @@ pub(super) fn ast_mod(
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             pub enum Leaf<'i> {
                 Exact(char),
-                Payload(&'static str, &'i str),
+                Payload(&'static str, &'i Text),
             }
 
             #(#leaf_fns)*
