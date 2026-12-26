@@ -300,7 +300,7 @@ an ordered collection of them, sorted by place on asking.
 An unknown key is drawn under the key, and its path, a note, stops at
 the map it is in: `Error::path_said` is `path_text` without a last
 segment that is the unknown name itself, which the message says
-already, and `Display` and the note say that one (docs/readjson.md).
+already, and `Display` and the note say that one.
 
 `diagnostic::lsp_range(src, span)` gives a span as an editor's protocol
 counts it: the line from 0 and the character in UTF-16 units, the
