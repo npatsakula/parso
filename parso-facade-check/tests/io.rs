@@ -1,0 +1,210 @@
+//! Input, output and limits, in every format: a value written into a
+//! buffer kept for the next, into an `io::Write`, its length; JSON laid
+//! out for a reader.
+
+use parso::ErrorKind;
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(parso::json::ReadJson, parso::json::WriteJson)]
+#[derive(parso::toml::ReadToml, parso::toml::WriteToml)]
+#[derive(parso::msgpack::ReadMsgpack, parso::msgpack::WriteMsgpack)]
+#[derive(parso::cbor::ReadCbor, parso::cbor::WriteCbor)]
+#[derive(parso::bson::ReadBson, parso::bson::WriteBson)]
+struct Server {
+    host: String,
+    port: u16,
+    tags: Vec<String>,
+    limits: Limits,
+    empty: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(parso::json::ReadJson, parso::json::WriteJson)]
+#[derive(parso::toml::ReadToml, parso::toml::WriteToml)]
+#[derive(parso::msgpack::ReadMsgpack, parso::msgpack::WriteMsgpack)]
+#[derive(parso::cbor::ReadCbor, parso::cbor::WriteCbor)]
+#[derive(parso::bson::ReadBson, parso::bson::WriteBson)]
+struct Limits {
+    rate: f64,
+    burst: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, parso::der::ReadDer, parso::der::WriteDer)]
+struct Cert {
+    serial: i64,
+    names: Vec<String>,
+    ok: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, parso::protobuf::ReadProto, parso::protobuf::WriteProto)]
+struct Event {
+    #[parso(key = 1)]
+    id: u64,
+    #[parso(key = 2)]
+    name: String,
+    #[parso(key = 3)]
+    scores: Vec<i32>,
+}
+
+fn server(n: u16) -> Server {
+    Server {
+        host: format!("db{n}.example.com"),
+        port: 5432 + n,
+        tags: vec!["primary".into(), "a \"quoted\" tag, with: punctuation [x]".into()],
+        limits: Limits { rate: 1.5, burst: -40 },
+        empty: vec![],
+    }
+}
+
+fn cert(n: i64) -> Cert {
+    Cert { serial: n, names: vec!["example.com".into(); n as usize % 4], ok: n % 2 == 0 }
+}
+
+fn event(n: u64) -> Event {
+    Event { id: n, name: "x".repeat(n as usize * 50), scores: (0..n as i32).collect() }
+}
+
+/// A sink that takes `room` bytes and then fails.
+struct Full {
+    room: usize,
+    got: Vec<u8>,
+}
+
+impl std::io::Write for Full {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.room == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "the sink is full"));
+        }
+        let n = buf.len().min(self.room);
+        self.room -= n;
+        self.got.extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `write_into` appends to what the buffer holds and is `write`;
+/// `write_to` writes the same bytes into a sink; `encoded_len` is their
+/// length; a sink that fails is an `Io` error.
+macro_rules! sinks {
+    ($fmt:ident, $make:ident, $n:expr) => {{
+        use parso::$fmt::{encoded_len, read, write, write_into, write_to};
+        let mut buf = b"kept".to_vec();
+        let mut ends = vec![4];
+        for i in 1..=$n {
+            let value = $make(i);
+            let alone = write(&value).unwrap();
+            write_into(&value, &mut buf).unwrap();
+            assert_eq!(&buf[*ends.last().unwrap()..], &alone[..], "{} {i}", stringify!($fmt));
+            ends.push(buf.len());
+            assert_eq!(encoded_len(&value).unwrap(), alone.len());
+            let mut sink = Vec::new();
+            write_to(&value, &mut sink).unwrap();
+            assert_eq!(sink, alone);
+            assert_eq!(read::<_>(&alone).ok(), Some(value.clone()));
+            let full = write_to(&value, Full { room: 3, got: Vec::new() }).unwrap_err();
+            assert!(matches!(full.kind(), ErrorKind::Io { kind: std::io::ErrorKind::StorageFull, .. }), "{full}");
+        }
+        assert_eq!(&buf[..4], b"kept");
+        // The buffer grew to hold them all and was not made anew.
+        let cap = buf.capacity();
+        buf.truncate(4);
+        write_into(&$make(1), &mut buf).unwrap();
+        assert_eq!(buf.capacity(), cap);
+    }};
+}
+
+#[test]
+fn every_binary_format_writes_into_a_buffer_a_sink_and_a_length() {
+    sinks!(msgpack, server, 5);
+    sinks!(cbor, server, 5);
+    sinks!(bson, server, 5);
+    sinks!(der, cert, 5);
+}
+
+#[test]
+fn protobuf_writes_into_a_buffer_a_sink_and_a_length_and_under_a_length() {
+    use parso::protobuf::{encoded_len, read, write, write_delimited, write_into, write_to};
+    let mut buf = vec![9];
+    let mut delimited = Vec::new();
+    for i in 1..=5 {
+        let value = event(i);
+        let alone = write(&value);
+        let at = buf.len();
+        write_into(&value, &mut buf);
+        assert_eq!(&buf[at..], &alone[..]);
+        assert_eq!(encoded_len(&value), alone.len());
+        let mut sink = Vec::new();
+        write_to(&value, &mut sink).unwrap();
+        assert_eq!(sink, alone);
+        assert_eq!(read::<Event>(&alone).unwrap(), value);
+        write_delimited(&value, &mut delimited);
+    }
+    // Under its length, a varint of one byte or two.
+    let mut at = 0;
+    for i in 1..=5 {
+        let alone = write(&event(i));
+        let (len, took) = if delimited[at] < 0x80 {
+            (delimited[at] as usize, 1)
+        } else {
+            ((delimited[at] & 0x7F) as usize | (delimited[at + 1] as usize) << 7, 2)
+        };
+        assert_eq!(len, alone.len());
+        assert_eq!(&delimited[at + took..at + took + len], &alone[..]);
+        at += took + len;
+    }
+    assert_eq!(at, delimited.len());
+}
+
+#[test]
+fn a_write_that_fails_leaves_the_buffer_as_it_was() {
+    // A map whose key is no string is no BSON document, nor a number.
+    let mut buf = b"kept".to_vec();
+    assert!(parso::bson::write_into(&5u32, &mut buf).is_err());
+    assert_eq!(buf, b"kept");
+    let mut text = String::from("kept");
+    assert!(parso::json::write_into(&f64::NAN, &mut text).is_err());
+    assert_eq!(text, "kept");
+    assert!(parso::toml::write_into(&5u32, &mut text).is_err());
+    assert_eq!(text, "kept");
+}
+
+#[test]
+fn the_text_formats_write_into_a_string_and_a_sink() {
+    let mut text = String::new();
+    for i in 1..=3 {
+        let at = text.len();
+        parso::json::write_into(&server(i), &mut text).unwrap();
+        assert_eq!(&text[at..], parso::json::write(&server(i)).unwrap());
+        text.push('\n');
+    }
+    let mut sink = Vec::new();
+    parso::json::write_to(&server(1), &mut sink).unwrap();
+    assert_eq!(sink, parso::json::write(&server(1)).unwrap().into_bytes());
+    let mut sink = Vec::new();
+    parso::toml::write_to(&server(1), &mut sink).unwrap();
+    assert_eq!(String::from_utf8(sink).unwrap(), parso::toml::write(&server(1)).unwrap());
+    let mut text = String::from("# a comment\n");
+    parso::toml::write_into(&server(1), &mut text).unwrap();
+    assert_eq!(parso::toml::read::<Server>(&text).unwrap(), server(1));
+}
+
+#[test]
+fn json_is_laid_out_as_serde_json_lays_it_out() {
+    for i in 0..3 {
+        let ours = parso::json::write_pretty(&server(i), "  ").unwrap();
+        assert_eq!(ours, serde_json::to_string_pretty(&server(i)).unwrap());
+        assert_eq!(parso::json::read::<Server>(&ours).unwrap(), server(i));
+    }
+    let tabs = parso::json::write_pretty(&vec![vec![1u8], vec![]], "\t").unwrap();
+    assert_eq!(tabs, "[\n\t[\n\t\t1\n\t],\n\t[]\n]");
+    // Text laid out again, its strings as they were.
+    let text = r#" { "a" : [ 1 , { } , "x, [y]: \"z\"" ] , "b":{"c":null} } "#;
+    assert_eq!(
+        parso::json::pretty(text, "  "),
+        "{\n  \"a\": [\n    1,\n    {},\n    \"x, [y]: \\\"z\\\"\"\n  ],\n  \"b\": {\n    \"c\": null\n  }\n}"
+    );
+    assert_eq!(parso::json::write_pretty(&7u8, "  ").unwrap(), "7");
+}

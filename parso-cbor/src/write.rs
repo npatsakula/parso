@@ -14,6 +14,26 @@ pub fn write<T: Write<Cbor> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// [`write`] appended to `out`, a buffer kept for the next value: a
+/// loop of writes into one buffer allocates no more after the first.
+/// Where the write fails, `out` is as it was.
+pub fn write_into<T: Write<Cbor> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
+    parso_core::format::sink::append(out, |out| value.write(out))
+}
+
+/// [`write`] into `sink`, an [`std::io::Write`]: the value is written
+/// into a buffer the thread keeps and the buffer into the sink, whole.
+/// A failure of the sink is an [`ErrorKind::Io`](crate::ErrorKind::Io).
+pub fn write_to<T: Write<Cbor> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
+    parso_core::format::sink::to_io(&mut sink, |out| value.write(out))
+}
+
+/// How many bytes [`write`] makes of `value`: it writes them, into a
+/// buffer the thread keeps, and costs what a write costs.
+pub fn encoded_len<T: Write<Cbor> + ?Sized>(value: &T) -> Result<usize, Error> {
+    parso_core::format::sink::measure(|out| value.write(out))
+}
+
 macro_rules! unsigned {
     ($($t:ty),*) => {$(
         impl Write<Cbor> for $t {

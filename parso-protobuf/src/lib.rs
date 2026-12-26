@@ -95,7 +95,7 @@ pub use parso_protobuf_derive::{ReadProto, WriteProto};
 pub use read::{read, Merge, ReadField, ReadOneof, ReadValue};
 pub use reader::Reader;
 pub use types::{Field, Fixed, Sint, Value};
-pub use write::{write, WriteField, WriteOneof, WriteValue};
+pub use write::{encoded_len, write, write_delimited, write_into, write_to, WriteField, WriteOneof, WriteValue};
 
 /// Protocol Buffers as a [`Format`]: a message is read from a [`Reader`]
 /// and written into bytes. A message is read by [`Read<'_, Proto>`] and,

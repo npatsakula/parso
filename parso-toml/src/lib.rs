@@ -108,7 +108,7 @@ pub use parso_toml_derive::{ReadToml, WriteToml};
 pub use read::{read, Document};
 pub use reader::{Items, Reader, Record};
 pub use value::Value;
-pub use write::{write, Writer};
+pub use write::{write, write_into, write_to, Writer};
 
 /// TOML as a [`Format`]: a value is read from a [`Reader`] over a
 /// [`Document`] and written into a [`Writer`]. A type is read by

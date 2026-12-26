@@ -16,6 +16,36 @@ pub fn write<T: Write<Proto> + ?Sized>(message: &T) -> Vec<u8> {
     out
 }
 
+/// [`write`] appended to `out`, a buffer kept for the next message: a
+/// loop of writes into one buffer allocates no more after the first.
+pub fn write_into<T: Write<Proto> + ?Sized>(message: &T, out: &mut Vec<u8>) {
+    let Ok(()) = message.write(out);
+}
+
+/// [`write`] into `sink`, an [`std::io::Write`]: the message is written
+/// into a buffer the thread keeps and the buffer into the sink, whole.
+/// The only failure is the sink's, an [`ErrorKind::Io`](crate::ErrorKind::Io).
+pub fn write_to<T: Write<Proto> + ?Sized>(message: &T, mut sink: impl std::io::Write) -> Result<(), crate::Error> {
+    parso_core::format::sink::to_io(&mut sink, |out| {
+        write_into(message, out);
+        Ok::<(), crate::Error>(())
+    })
+}
+
+/// How many bytes [`write`] makes of `message`: it writes them, into a
+/// buffer the thread keeps, and costs what a write costs.
+pub fn encoded_len<T: Write<Proto> + ?Sized>(message: &T) -> usize {
+    let Ok(len) = parso_core::format::sink::measure(|out| message.write(out));
+    len
+}
+
+/// A message under its length, a varint, appended to `out`: what a
+/// stream of messages is, the length saying where each ends, read back
+/// by [`read_delimited`](crate::read_delimited).
+pub fn write_delimited<T: Write<Proto> + ?Sized>(message: &T, out: &mut Vec<u8>) {
+    self::message(message, out);
+}
+
 /// What a field of a message is declared as: how it is written under
 /// its number. A number that is zero and a string that is empty are
 /// not written, nor an `Option` that is `None`.

@@ -42,7 +42,7 @@ pub use read::read;
 pub use reader::Reader;
 pub use value::{NumText, Value};
 pub use with_serde::{Json, DEFAULT_MAX_DEPTH};
-pub use write::write;
+pub use write::{pretty, write, write_into, write_pretty, write_to};
 
 /// JSON as a [`parso_core::format::Format`]: a value is read from a
 /// [`Reader`] and written into a `String`.

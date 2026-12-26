@@ -73,7 +73,7 @@ pub use parso_der_derive::{ReadDer, WriteDer};
 pub use read::{read, read_prefix, At, OwnTag};
 pub use reader::Reader;
 pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
-pub use write::{write, Writer};
+pub use write::{encoded_len, write, write_into, write_to, Writer};
 
 /// DER as a [`Format`]: a value is read from a [`Reader`] and written
 /// into a [`Writer`]. A type is read by [`Read<'_, Der>`] and, to be

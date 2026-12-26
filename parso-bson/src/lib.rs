@@ -56,7 +56,7 @@ pub use parso_core::format::{Format, Key, Read, Write};
 pub use read::{read, read_prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
-pub use write::{write, Writer};
+pub use write::{encoded_len, write, write_into, write_to, Writer};
 
 /// BSON as a [`Format`]: a value is read from a [`Reader`] and written
 /// into a [`Writer`]. A type is read by [`Read<'_, Bson>`] and written

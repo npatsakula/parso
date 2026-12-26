@@ -105,7 +105,7 @@ pub use parso_core::format::{Format, Key, Read, Write};
 pub use read::{read, read_prefix};
 pub use reader::{Items, Reader, Record, Token};
 pub use value::{Tagged, Value};
-pub use write::write;
+pub use write::{encoded_len, write, write_into, write_to};
 
 /// CBOR as a [`Format`]: a value is read from a [`Reader`] and written
 /// into bytes. A type is read by [`Read<'_, Cbor>`] and written by

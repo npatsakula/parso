@@ -297,6 +297,95 @@ impl<F: Format, T: Write<F>> Write<F> for WithRaw<'_, T> {
     }
 }
 
+/// What a format's `write_into`, `write_to` and `encoded_len` are made
+/// of: a write into bytes in memory, said once for every format.
+///
+/// A format's writer writes into a buffer and nowhere else: BSON, DER
+/// and protobuf write a length before what it counts and fill it in
+/// after, and TOML writes a table's plain values before its tables, so
+/// none of them could write a byte into a sink before the value is
+/// whole. What a sink is given is that buffer, and the buffer is the
+/// caller's where they have one: `write_into` appends to it, and a
+/// loop that writes many values into one buffer allocates no more
+/// after the first.
+pub mod sink {
+    use crate::error::Error;
+    use std::cell::Cell;
+    use std::io;
+
+    /// `write` appends to `out`; where it fails, `out` is left as it was.
+    #[inline]
+    pub fn append<B: Truncate, E>(out: &mut B, write: impl FnOnce(&mut B) -> Result<(), E>) -> Result<(), E> {
+        let at = out.len();
+        let written = write(out);
+        if written.is_err() {
+            out.truncate(at);
+        }
+        written
+    }
+
+    /// A buffer that [`append`] can put back as it was.
+    pub trait Truncate {
+        fn len(&self) -> usize;
+        fn truncate(&mut self, len: usize);
+    }
+
+    impl Truncate for Vec<u8> {
+        fn len(&self) -> usize {
+            Vec::len(self)
+        }
+        fn truncate(&mut self, len: usize) {
+            Vec::truncate(self, len)
+        }
+    }
+
+    impl Truncate for String {
+        fn len(&self) -> usize {
+            String::len(self)
+        }
+        fn truncate(&mut self, len: usize) {
+            String::truncate(self, len)
+        }
+    }
+
+    // The buffer a thread writes into for a sink or a length, kept for
+    // the next: a loop of writes allocates once. Only small ones.
+    thread_local! {
+        static SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    }
+
+    /// The most bytes a thread keeps a buffer of.
+    const KEPT: usize = 1 << 20;
+
+    /// `f` given a buffer, empty, that the thread keeps between calls.
+    fn scratch<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+        let mut buf = SCRATCH.with(Cell::take);
+        buf.clear();
+        let made = f(&mut buf);
+        if buf.capacity() <= KEPT {
+            let _ = SCRATCH.try_with(|kept| kept.set(buf));
+        }
+        made
+    }
+
+    /// The bytes `write` makes, written into `sink` whole: what a
+    /// format's `write_to` is. An error of the sink is an
+    /// [`ErrorKind::Io`](crate::error::ErrorKind::Io).
+    pub fn to_io<E: From<Error>>(sink: &mut impl io::Write, write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+        scratch(|buf| {
+            write(buf)?;
+            sink.write_all(buf).map_err(|e| E::from(Error::io(e)))
+        })
+    }
+
+    /// How many bytes `write` makes: what a format's `encoded_len` is.
+    /// It writes them, into a buffer the thread keeps, so it costs what
+    /// a write costs and allocates nothing after the first.
+    pub fn measure<E>(write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<usize, E> {
+        scratch(|buf| write(buf).map(|()| buf.len()))
+    }
+}
+
 /// A format: what its values are read from and written into.
 pub trait Format {
     /// The cursor a value is read from, over input that lives for `'i`.

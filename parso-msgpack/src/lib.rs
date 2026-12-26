@@ -74,7 +74,7 @@ pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix};
 pub use reader::{Reader, Record, Token};
 pub use value::Value;
-pub use write::write;
+pub use write::{encoded_len, write, write_into, write_to};
 
 /// MessagePack as a [`Format`]: a value is read from a [`Reader`] and
 /// written into bytes. A type is read by [`Read<'_, Msgpack>`] and

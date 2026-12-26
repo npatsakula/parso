@@ -174,6 +174,7 @@ impl Diagnostic for Error {
             ErrorKind::Unknown { .. } => "parso::unknown",
             ErrorKind::Duplicate { .. } => "parso::duplicate",
             ErrorKind::Limit { .. } => "parso::limit",
+            ErrorKind::Io { .. } => "parso::io",
             _ => "parso::custom",
         })
     }

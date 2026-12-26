@@ -17,13 +17,30 @@ use std::fmt::Write as _;
 /// What is written reads back as it was, by [`read`](crate::read) and
 /// by any reader of the format.
 pub fn write<T: Write<Toml> + ?Sized>(value: &T) -> Result<String, Error> {
+    let mut text = String::new();
+    write_into(value, &mut text)?;
+    Ok(text)
+}
+
+/// [`write`] into `sink`, an [`std::io::Write`]: the document is made
+/// whole and then written into the sink. A failure of the sink is an
+/// [`ErrorKind::Io`](crate::ErrorKind::Io).
+pub fn write_to<T: Write<Toml> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
+    let text = write(value)?;
+    sink.write_all(text.as_bytes()).map_err(Error::io)
+}
+
+/// [`write`] appended to `text`; where the write fails, `text` is as it
+/// was. A document appended to another reads as one only where their
+/// tables do not meet.
+pub fn write_into<T: Write<Toml> + ?Sized>(value: &T, text: &mut String) -> Result<(), Error> {
     let mut out = Writer::default();
     value.write(&mut out)?;
     match out.done {
         Some(Made::Table(pairs)) if out.open.is_empty() => {
-            let mut text = String::with_capacity(out.text.len() * 2);
-            table(&mut text, &mut String::new(), &out.text, &pairs);
-            Ok(text)
+            text.reserve(out.text.len() * 2);
+            table(text, &mut String::new(), &out.text, &pairs);
+            Ok(())
         }
         Some(made) if out.open.is_empty() => {
             Err(Error::custom(format!("a document is a table, and this is {}", made.name())))

@@ -9,9 +9,41 @@ use std::collections::{BTreeMap, HashMap};
 /// at the top, a name that is no string or holds a zero byte, an
 /// integer past 64 bits with a sign, and a length past 31 bits.
 pub fn write<T: Write<Bson> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
-    let mut out = Writer::new();
-    value.write(&mut out)?;
-    out.finish()
+    let mut out = Vec::new();
+    write_into(value, &mut out)?;
+    Ok(out)
+}
+
+/// [`write`] appended to `out`, a buffer kept for the next document: a
+/// loop of writes into one buffer allocates no more after the first.
+/// Where the write fails, `out` is as it was.
+pub fn write_into<T: Write<Bson> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
+    let at = out.len();
+    let mut writer = Writer::over(std::mem::take(out));
+    let written = value.write(&mut writer);
+    let (bytes, whole) = writer.finish();
+    *out = bytes;
+    match written.and(whole) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            out.truncate(at);
+            Err(e)
+        }
+    }
+}
+
+/// [`write`] into `sink`, an [`std::io::Write`]: the document is
+/// written into a buffer the thread keeps, its lengths filled in, and
+/// the buffer into the sink, whole. A failure of the sink is an
+/// [`ErrorKind::Io`](crate::ErrorKind::Io).
+pub fn write_to<T: Write<Bson> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
+    parso_core::format::sink::to_io(&mut sink, |out| write_into(value, out))
+}
+
+/// How many bytes [`write`] makes of `value`: it writes them, into a
+/// buffer the thread keeps, and costs what a write costs.
+pub fn encoded_len<T: Write<Bson> + ?Sized>(value: &T) -> Result<usize, Error> {
+    parso_core::format::sink::measure(|out| write_into(value, out))
 }
 
 /// What a [`Write<Bson>`](crate::Write) writes into: the bytes so far, and for each
@@ -45,14 +77,16 @@ struct Open {
 }
 
 impl Writer {
-    fn new() -> Self {
-        Writer { out: Vec::new(), open: Vec::new(), owed: NOWHERE, started: false }
+    /// A writer appending to `out`.
+    fn over(out: Vec<u8>) -> Self {
+        Writer { out, open: Vec::new(), owed: NOWHERE, started: false }
     }
 
-    fn finish(self) -> Result<Vec<u8>, Error> {
+    /// The bytes, and whether a whole document was written into them.
+    fn finish(self) -> (Vec<u8>, Result<(), Error>) {
         match self.open.is_empty() && self.started {
-            true => Ok(self.out),
-            false => Err(Error::custom("a document was opened for more than was written into it")),
+            true => (self.out, Ok(())),
+            false => (self.out, Err(Error::custom("a document was opened for more than was written into it"))),
         }
     }
 

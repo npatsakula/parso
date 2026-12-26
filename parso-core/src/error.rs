@@ -58,6 +58,9 @@ pub enum ErrorKind {
     Duplicate { what: &'static str, name: String, first: Option<Range<usize>> },
     /// A limit of the reader's: `what` past `limit`.
     Limit { what: &'static str, limit: usize },
+    /// The source read from or the sink written to failed: `kind` is
+    /// its [`std::io::ErrorKind`], `message` what it said.
+    Io { kind: std::io::ErrorKind, message: String },
     /// What a hand-written read or write says, or a writer's refusal.
     Custom { message: String },
 }
@@ -371,6 +374,12 @@ impl Error {
         Error::at(offset, ErrorKind::Limit { what, limit })
     }
 
+    /// The source or the sink failed.
+    #[cold]
+    pub fn io(e: std::io::Error) -> Error {
+        Error::new(ErrorKind::Io { kind: e.kind(), message: e.to_string() })
+    }
+
     /// The same error with `span` for where it is.
     #[cold]
     pub fn with_span(mut self, span: Range<usize>) -> Error {
@@ -543,6 +552,7 @@ impl Error {
             ErrorKind::Unknown { what, name, nearest: None } => format!("unknown {what} `{name}`"),
             ErrorKind::Duplicate { what, name, .. } => format!("{what} `{name}` given twice"),
             ErrorKind::Limit { what, limit } => format!("{what} past the limit of {limit}"),
+            ErrorKind::Io { message, .. } => message.clone(),
             ErrorKind::Custom { message } => message.clone(),
         }
     }
@@ -649,6 +659,13 @@ impl fmt::Debug for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    #[cold]
+    fn from(e: std::io::Error) -> Error {
+        Error::io(e)
+    }
+}
 
 /// Where a byte of a text is, for a person: its line from 1, its column
 /// from 1 in characters, and from 0 in UTF-8 bytes and in UTF-16 code

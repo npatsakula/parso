@@ -44,6 +44,109 @@ pub fn write<T: Write<Json> + ?Sized>(value: &T) -> Result<String, Error> {
     Ok(out)
 }
 
+/// [`write`] appended to `out`, a string kept for the next value: a
+/// loop of writes into one string allocates no more after the first.
+/// Where the write fails, `out` is as it was.
+pub fn write_into<T: Write<Json> + ?Sized>(value: &T, out: &mut String) -> Result<(), Error> {
+    parso_core::format::sink::append(out, |out| value.write(out))
+}
+
+/// [`write`] into `sink`, an [`std::io::Write`]: the value is written
+/// into a string and the string into the sink, whole. A failure of the
+/// sink is an [`ErrorKind::Io`](crate::ErrorKind::Io).
+pub fn write_to<T: Write<Json> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
+    let text = write(value)?;
+    sink.write_all(text.as_bytes()).map_err(Error::io)
+}
+
+/// [`write`] laid out for a reader: each member and item on a line of
+/// its own, `indent` once more for each level it is in, `": "` between
+/// a key and its value, and an empty object or array as `{}` and `[]`.
+/// `write_pretty(v, "  ")` is what `serde_json::to_string_pretty` writes.
+pub fn write_pretty<T: Write<Json> + ?Sized>(value: &T, indent: &str) -> Result<String, Error> {
+    let compact = write(value)?;
+    let mut out = String::with_capacity(compact.len() * 2);
+    pretty_into(&compact, indent, &mut out);
+    Ok(out)
+}
+
+/// JSON text laid out as [`write_pretty`] lays out a value: `text` is
+/// held to be JSON, as what [`write`] gives is, and the whitespace
+/// between its tokens is replaced. A string's bytes are kept as they
+/// are.
+pub fn pretty(text: &str, indent: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    pretty_into(text, indent, &mut out);
+    out
+}
+
+fn pretty_into(text: &str, indent: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let newline = |out: &mut String, depth: usize| {
+        out.push('\n');
+        for _ in 0..depth {
+            out.push_str(indent);
+        }
+    };
+    let mut i = 0;
+    // The text between structural bytes is copied in runs.
+    let mut run = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                // To the closing quote, past every escaped byte.
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(bytes.len());
+                continue;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                out.push_str(&text[run..i]);
+                run = i + 1;
+            }
+            open @ (b'{' | b'[') => {
+                out.push_str(&text[run..=i]);
+                let close = if open == b'{' { b'}' } else { b']' };
+                let mut next = i + 1;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if bytes.get(next) == Some(&close) {
+                    out.push(close as char);
+                    i = next + 1;
+                    run = i;
+                    continue;
+                }
+                depth += 1;
+                newline(out, depth);
+                run = i + 1;
+            }
+            b'}' | b']' => {
+                out.push_str(&text[run..i]);
+                depth = depth.saturating_sub(1);
+                newline(out, depth);
+                run = i;
+            }
+            b',' => {
+                out.push_str(&text[run..=i]);
+                newline(out, depth);
+                run = i + 1;
+            }
+            b':' => {
+                out.push_str(&text[run..=i]);
+                out.push(' ');
+                run = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&text[run..]);
+}
+
 macro_rules! write_int {
     ($($t:ty => $w:ident),*) => {$(
         impl Write<Json> for $t {

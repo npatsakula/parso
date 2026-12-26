@@ -121,11 +121,43 @@ DOM's writer is the instructions it was (BENCHMARKS.md, "Writers spelled by the
 lexer"). The quotes of a string stay in `write_json_string`: `Str` is not one
 literal, and its escaper is already the grammar's.
 
+## Where it is written (2026-11-17)
+
+A writer writes into a buffer in memory and nowhere else, in every
+format: BSON, DER and protobuf put a length before what it counts and
+fill it in after, TOML writes a table's plain values before its
+tables, and the `String` of JSON's is what the derive's pushes are
+measured on. What changes is whose buffer it is:
+
+| | JSON, TOML | MessagePack, CBOR, BSON, DER | protobuf |
+|---|---|---|---|
+| a new one | `write(&v) -> String` | `write(&v) -> Vec<u8>` | `write(&v) -> Vec<u8>` |
+| the caller's, appended to | `write_into(&v, &mut String)` | `write_into(&v, &mut Vec<u8>)` | `write_into`, `write_delimited` |
+| an `io::Write` | `write_to(&v, sink)` | `write_to(&v, sink)` | `write_to(&v, sink)` |
+| its length | | `encoded_len(&v)` | `encoded_len(&v)` |
+
+`write_into` leaves the buffer as it was where the write fails, and a
+loop that writes many values into one buffer it clears allocates no
+more after the first. `write_to` writes the value into a buffer the
+thread keeps and that into the sink whole, a failure of the sink an
+`ErrorKind::Io`; `encoded_len` writes it there too and says the length,
+so it costs a write. The shared pieces are `parso_core::format::sink`.
+`write` is `write_into` a new buffer, the same loop: the `write` rows of
+`ab.py` are the evidence that nothing moved.
+
+`write_pretty(&v, indent)` lays the text out for a reader, a member or
+item a line and `indent` a level, `": "` after a key and `{}`/`[]` for
+an empty one: with `"  "` it is `serde_json::to_string_pretty`'s text to
+the byte. It writes compactly and lays that out, one pass over the
+text that steps over strings whole, so the compact writer is left as
+it was; `pretty(text, indent)` is the second half alone, for any JSON.
+
 ## Non-goals (recorded)
 
 Maps and char stay on the serde path (this tier mirrors
 `ReadJson`'s surface — symmetric derives, one attribute). ryu-class
-float formatting is a separate measured rung. Streaming write (a
-`Write`-sink twin) follows when a consumer needs it. XML's write
+float formatting is a separate measured rung. A writer that hands
+bytes to a sink before the value is whole is not built: four of the
+formats could not, and for the others the buffer is the measured path. XML's write
 tier comes on the same core pieces (`escape.rs`, the needles
 emission) in a later round.
