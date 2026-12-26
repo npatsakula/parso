@@ -410,6 +410,14 @@ impl<T: Write<Toml>> Write<Toml> for Option<T> {
     }
 }
 
+/// `()` is a table of no keys, the format having no null: an empty
+/// document, `{}` in a table. What a unit struct is written as.
+impl Write<Toml> for () {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.table(0)
+    }
+}
+
 impl<T: Write<Toml>> Write<Toml> for [T] {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.array(self.len())?;
@@ -443,7 +451,7 @@ impl<K: parso_format::TextKey, V: Write<Toml>, S> Write<Toml> for HashMap<K, V, 
     }
 }
 
-/// A tuple as an array of as many items.
+/// A tuple as an array of as many items, up to twelve.
 macro_rules! tuples {
     ($(($len:literal: $($t:ident $i:tt),+))*) => {$(
         impl<$($t: Write<Toml>),+> Write<Toml> for ($($t,)+) {
@@ -460,6 +468,14 @@ tuples! {
     (2: A 0, B 1)
     (3: A 0, B 1, C 2)
     (4: A 0, B 1, C 2, D 3)
+    (5: A 0, B 1, C 2, D 3, E 4)
+    (6: A 0, B 1, C 2, D 3, E 4, F 5)
+    (7: A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (8: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+    (9: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8)
+    (10: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9)
+    (11: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10)
+    (12: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11)
 }
 
 /// `value` as it stands after `=`, on one line: a table an inline one.

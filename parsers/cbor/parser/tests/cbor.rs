@@ -490,6 +490,18 @@ fn the_traps() {
     // A tuple is an array of its length, no shorter and no longer.
     assert_eq!(read::<(u8, bool)>(&[0x82, 1, 0xf5]).unwrap(), (1, true));
     assert_eq!(refusal::<(u8, bool)>(&[0x81, 1]), "expected an array of 2, found one of 1 at byte 0");
+    // Twelve is the most, as in every format that holds a tuple (four before).
+    type Twelve = (u8, i8, u16, i16, u32, i32, u64, i64, bool, char, String, Option<(u8, u8)>);
+    let twelve: Twelve = (1, -2, 3, -4, 5, -6, 7, -8, true, 'x', "nine".to_string(), Some((10, 11)));
+    assert_eq!(read::<Twelve>(&write(&twelve).unwrap()).unwrap(), twelve);
+    // Eleven is not twelve, and thirteen said with thirteen there is a
+    // longer one at the end.
+    assert_eq!(refusal::<Twelve>(&[0x8b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), "the input ends 1 item short of this container's count at byte 0");
+    let mut longer = write(&twelve).unwrap();
+    assert_eq!(longer[0], 0x8c);
+    longer[0] = 0x8d;
+    longer.push(0);
+    assert_eq!(refusal::<Twelve>(&longer), "expected an array of 12, found one of 13 at byte 0");
     // A key a map has twice is refused, at the later; `Value` keeps both.
     let twice = [0xa2, 1, 2, 1, 3];
     assert_eq!(refusal::<BTreeMap<u8, u8>>(&twice), "key ``0x01`` given twice at byte 3");

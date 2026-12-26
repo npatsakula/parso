@@ -1315,6 +1315,14 @@ fn parse_field(
             _ => {}
         }
     }
+    // A field of `PhantomData<…>`, nothing said of it, is absent and
+    // not required: neither read nor written, as `skip` says of one,
+    // for it holds nothing of the format's — a parameter the type is
+    // of. Before, it was a field as any other: written as `()` is and
+    // asked of the input, `{"marker":null}` for `marker: PhantomData<u8>`.
+    if !skip && !flatten && !rest && inside(&field.ty, "PhantomData").is_some() {
+        skip = true;
+    }
     field.aliases = own_aliases.unwrap_or(aliases);
     if let Some(n) = key {
         write_name = None;
@@ -2352,6 +2360,35 @@ mod tests {
         assert_eq!(field("struct S(#[parso(skip_write)] u8);", Direction::Write), (true, false), "unwritten, no value consumed");
         assert_eq!(field("struct S(#[parso(skip, skip_read)] u8);", Direction::Read), (true, false), "a plain `skip` beside a one-way key: both ways");
         assert_eq!(field("struct S { #[parso(skip_read)] a: u8 }", Direction::Read), (true, false), "by its name: its default");
+    }
+
+    /// A field of `PhantomData<…>`, nothing said of it, is a skip both
+    /// ways, as `#[parso(skip)]` says: never read, never written, no
+    /// place in a tuple, and a parameter only it names bound by
+    /// nothing. What is said of it stands.
+    #[test]
+    fn a_phantom_data_field_is_skipped_by_its_spelling() {
+        let field = |src: &str, dir: Direction| {
+            let c = parse(&syn::parse_str(src).unwrap(), &JSON, dir).unwrap();
+            let f = &c.fields()[0];
+            (f.skip(), f.placed(), f.is_keyed())
+        };
+        for dir in [Direction::Read, Direction::Write] {
+            assert_eq!(field("struct S { m: PhantomData<u8> }", dir), (true, false, false));
+            assert_eq!(field("struct S { m: std::marker::PhantomData<u8> }", dir), (true, false, false));
+            assert_eq!(field("struct S { m: ::core::marker::PhantomData<&'static str> }", dir), (true, false, false));
+            assert_eq!(field("struct S(PhantomData<u8>, u8);", dir), (true, false, false), "no place held");
+            // Said of it: a flatten is a flatten, and the spelling
+            // alone is no wrapper — `Option<PhantomData<u8>>` is a field.
+            assert_eq!(field("struct S { #[parso(flatten)] m: PhantomData<u8> }", dir), (false, false, false));
+            assert_eq!(field("struct S { m: Option<PhantomData<u8>> }", dir), (false, false, true));
+        }
+        // A tuple of a value and a marker is the value's newtype; the
+        // parameter only the marker names is bound by nothing.
+        let c = parse(&syn::parse_str("struct S<T, U>(u8, PhantomData<(T, U)>);").unwrap(), &JSON, Direction::Read).unwrap();
+        assert!(matches!(&c.body, Body::Struct { layout: Layout::Newtype(0), .. }), "the value's newtype");
+        let c = parse(&syn::parse_str("struct S<T> { a: u8, m: PhantomData<T> }").unwrap(), &JSON, Direction::Read).unwrap();
+        assert_eq!(crate::emit::where_clause(&c, |_| quote! { X }).to_string(), "");
     }
 
     #[test]

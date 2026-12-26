@@ -305,6 +305,20 @@ fn the_traps() {
     );
     // An integer key is its text, the name `"1"`.
     assert_eq!(read::<BTreeMap<u8, u8>>(&write(&BTreeMap::from([(1u8, 1u8)])).unwrap()).unwrap(), BTreeMap::from([(1, 1)]));
+    // A name the document has twice is refused, at the later, as CBOR's
+    // is — before, the later element took the earlier's place.
+    let one = write(&BTreeMap::from([("a", 1u8)])).unwrap();
+    let element = &one[4..one.len() - 1];
+    let mut twice = (5 + 2 * element.len() as u32).to_le_bytes().to_vec();
+    twice.extend_from_slice(element);
+    twice.extend_from_slice(element);
+    twice.push(0);
+    assert_eq!(placed::<BTreeMap<String, u8>>(&twice), "11: key `a` given twice");
+    // Twelve is the most a tuple is, as in every format that holds one (four before).
+    type Twelve = (u8, i8, u16, i16, u32, i32, u64, i64, bool, char, String, Option<(u8, u8)>);
+    let twelve: Twelve = (1, -2, 3, -4, 5, -6, 7, -8, true, 'x', "nine".to_string(), Some((10, 11)));
+    let held = BTreeMap::from([("t", twelve)]);
+    assert_eq!(read::<BTreeMap<&str, Twelve>>(&write(&held).unwrap()).unwrap(), held);
     assert_eq!(unwritten(write(&BTreeMap::from([("a\0b", 1u8)]))), "the name \"a\\0b\" holds a zero byte, where a name ends");
 }
 

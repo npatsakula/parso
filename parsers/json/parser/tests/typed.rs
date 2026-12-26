@@ -578,6 +578,17 @@ fn tuple_fields_round_trip_and_trap() {
             "on {bad}: got {err:?}, wanted {want:?}"
         );
     }
+
+    // Twelve is the most, as in every format that holds a tuple (eight
+    // before here, four in the others): the plain tuple, and as a field.
+    type Twelve = (u8, i8, u16, i16, u32, i32, u64, i64, bool, char, String, Option<(u8, u8)>);
+    let twelve: Twelve = (1, -2, 3, -4, 5, -6, 7, -8, true, 'x', "nine".to_string(), Some((10, 11)));
+    let text = parso_json::write(&twelve).unwrap();
+    assert_eq!(text, r#"[1,-2,3,-4,5,-6,7,-8,true,"x","nine",[10,11]]"#);
+    assert_eq!(parso_json::read::<Twelve>(&text).unwrap(), twelve);
+    let eleven = text.replace(",[10,11]]", "]");
+    let err = parso_json::read::<Twelve>(&eleven).unwrap_err().to_string();
+    assert!(err.contains("expected an array of 12, found one of 11"), "on {eleven}: {err}");
 }
 
 // ---------------------------------------------------------------------

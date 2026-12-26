@@ -44,7 +44,7 @@ the key, with the nearest valid key suggested.
 | `alias_all = "…"` | struct, enum, variant | each field (of an enum, each variant) is read by its name in this convention too |
 | `default`, `default = expr` | field | an absent field is `Default::default()` or `expr`; an `Option` field with one (or under the struct's `default`) keeps its `None`, written as null, so it reads back; not on a field read by its place, which is always there |
 | `default` | struct | absent fields are taken from the type's `Default` value |
-| `skip` | field | neither read nor written; it gets its default |
+| `skip` | field | neither read nor written; it gets its default — as a field of `PhantomData<…>` is with nothing said of it, it holding nothing of the format's |
 | `skip_read`, `skip_write` | field | not read (it gets its default), or not written; of a field read by its place (`array`, a tuple) skipped one way alone, the value is read and dropped, so the places after it stay theirs |
 | `skip_if = path` | field | not written when `path(&field)` returns `true`; not beside `flatten` or `rest`, whose pairs are not the field's one |
 | `keep_none` | field | a `None` is written as null instead of left out |
@@ -87,16 +87,36 @@ one — `VecDeque`, `BTreeSet` and `HashSet` as an array of their items
 (a `VecDeque<u8>` reads a byte string and writes an array) and
 `[T; N]` by its slice; `char` as a string of one character; `NonZeroU32` and the
 other `NonZero` integers as their integer; `Wrapping`, `Saturating`,
-`Reverse` and a `Cell` as what they hold; `PhantomData` as `()`;
-`Duration` as the array `[secs, nanos]`, a `Range` or `RangeInclusive`
-as `[start, end]` (deser writes `{"start", "end"}`); `IpAddr`, `SocketAddr` and the
+`Reverse` and a `Cell` as what they hold; `Duration` as the array
+`[secs, nanos]`, a `Range` or `RangeInclusive` as `[start, end]`
+(deser writes `{"start", "end"}`); a tuple of up to twelve as an array
+of exactly its length (a `SEQUENCE` in DER, which reads and writes one
+too; XML and protobuf hold no tuple, an element being one value and a
+message its numbered fields); `IpAddr`, `SocketAddr` and the
 other `std::net` addresses, and `PathBuf`, as text; `SystemTime` as
 the format's moment: RFC 3339 text in JSON (`"2012-12-24T12:15:30.501Z"`),
 an offset date-time in TOML, MessagePack's timestamp, CBOR's tag 0
 (and tag 1 read), BSON's date (to the millisecond, finer dropped). A
 `u128` or `i128` is its digits in JSON, and in MessagePack and CBOR
-what 64 bits hold, an error past them. A value that is not
-one, an array of the wrong length or a `0`, is an error at its span.
+what 64 bits hold, an error past them. A float no `f32` holds — `1e300`
+into an `f32` field — is an error where it stood in every format, and
+not the infinity a cast makes; MessagePack and CBOR, whose `f32` is a
+value of their own, refuse one their `f64` would round as well, and
+JSON rounds once from the text. A map's key given twice is an error at
+the later one in every format. A value that is not one, an array of the
+wrong length or a `0`, is an error at its span.
+
+A field of `PhantomData<…>`, with nothing said of it, is absent and not
+required where the record derive and JSON's read it: never written,
+never asked of the input, as `skip` says — `Marked { marker:
+PhantomData<u8> }` is `{}` in JSON, an empty map in MessagePack, CBOR
+and BSON, an empty document in TOML. (DER's, XML's and protobuf's
+derives walk the fields as `syn` gives them and do not ask: there a
+`PhantomData` field is as any other, a NULL in DER's sequence, and not
+read in XML's and protobuf's, which have no `()`.) `()` itself is an
+empty array in JSON, the null in MessagePack, CBOR and BSON, a `NULL`
+in DER, and an empty table in TOML, which has no null: a unit struct an
+empty document there, a `()` field a table of no keys.
 
 A map's key in JSON, TOML and BSON is text: `String`, `Cow<str>`,
 `&str`, `Box<str>`, `Rc<str>` and `Arc<str>` as themselves, and an

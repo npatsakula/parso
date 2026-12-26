@@ -377,6 +377,55 @@ fn what_cannot_be_written_is_refused() {
     assert_eq!(write(&BTreeMap::from([("nan", f64::NAN), ("inf", f64::NEG_INFINITY), ("one", 1.0)])).unwrap(), "inf = -inf\nnan = nan\none = 1.0\n");
 }
 
+/// `()` is a table of no keys, the format having no null: a unit struct
+/// an empty document, a `()` field a table of no keys under its header.
+/// A tuple is twelve at the most, as in every format that holds one
+/// (four before). A float no `f32` holds is refused where it stood, and
+/// not read as the infinity the cast makes — before, `ratio = 1e300`
+/// into an `f32` field gave `inf`.
+#[test]
+fn a_unit_is_an_empty_table_a_tuple_is_twelve_and_a_wide_float_is_refused() {
+    #[derive(Debug, PartialEq, ReadToml, WriteToml)]
+    struct Unit;
+    type Twelve = (u8, i8, u16, i16, u32, i32, u64, i64, bool, char, String, Option<(u8, u8)>);
+    #[derive(Debug, PartialEq, ReadToml, WriteToml)]
+    struct Held {
+        name: String,
+        nothing: (),
+        twelve: Twelve,
+        ratio: f32,
+    }
+    assert_eq!(write(&Unit).unwrap(), "");
+    assert_eq!(read::<Unit>("").unwrap(), Unit);
+    assert_eq!(write(&()).unwrap(), "");
+    assert_eq!(read::<()>("").unwrap(), ());
+    assert_eq!(read::<()>("[a]\n").unwrap_err().to_string(), "expected an empty table, found a table of 1 key at byte 0");
+    assert_eq!(read::<()>("a = {}\n").unwrap_err().to_string(), "expected an empty table, found a table of 1 key at byte 0");
+    let v = Held {
+        name: "n".to_string(),
+        nothing: (),
+        twelve: (1, -2, 3, -4, 5, -6, 7, -8, true, 'x', "nine".to_string(), Some((10, 11))),
+        ratio: 0.1,
+    };
+    let text = write(&v).unwrap();
+    // An `f32` is written as the `f64` it is, which reads back as it.
+    assert_eq!(text, "name = \"n\"\ntwelve = [1, -2, 3, -4, 5, -6, 7, -8, true, \"x\", \"nine\", [10, 11]]\nratio = 0.10000000149011612\n\n[nothing]\n");
+    assert_eq!(read::<Held>(&text).unwrap(), v);
+    assert_eq!(
+        read::<Held>("name = \"n\"\nnothing = {}\ntwelve = [1, -2, 3, -4, 5, -6, 7, -8, true, \"x\", \"nine\", [10, 11]]\nratio = 1e300\n").unwrap_err().to_string(),
+        format!("at `ratio`: {wide} does not fit an f32 (byte {at})", wide = 1e300_f64, at = "name = \"n\"\nnothing = {}\ntwelve = [1, -2, 3, -4, 5, -6, 7, -8, true, \"x\", \"nine\", [10, 11]]\nratio = ".len())
+    );
+    assert_eq!(read::<Held>("name = \"n\"\nnothing = {}\ntwelve = [1, -2, 3, -4, 5, -6, 7, -8, true, \"x\", \"nine\", [10, 11]]\nratio = 0.1\n").unwrap(), v);
+    // The plain tuple, as a field's value: a document is a table.
+    type Dozen = (u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8, u8);
+    let dozen: Dozen = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+    assert_eq!(read::<BTreeMap<String, Dozen>>(&write(&BTreeMap::from([("t".to_string(), dozen)])).unwrap()).unwrap(), BTreeMap::from([("t".to_string(), dozen)]));
+    assert_eq!(
+        read::<BTreeMap<String, Dozen>>(&write(&BTreeMap::from([("t", vec![0u8; 13])])).unwrap()).unwrap_err().to_string(),
+        "at `t`: expected an array of 12, found one of 13 (byte 4)"
+    );
+}
+
 /// A date or time is one of the format's four kinds, of parts the format
 /// writes: no `Datetime` writes as nothing, no offset or day out of range.
 #[test]

@@ -48,7 +48,12 @@ parso_format::std_reads! {
             },
         }
     },
-    |cur: &mut Reader<'_>| <f64 as Read<'_, Bson>>::read(cur).map(|value| value as f32),
+    |cur: &mut Reader<'_>| {
+        // The format's one float is an `f64`: one no finite `f32` holds
+        // is an error where it stood, and not the `inf` the cast makes.
+        let at = cur.pos();
+        <f64 as Read<'_, Bson>>::read(cur).and_then(|wide| parso_format::narrow(wide).map_err(|e| e.with_span(at..at)))
+    },
     |cur: &mut Reader<'_>| match cur.next_element("a boolean")? {
         (Prod::bool, token) => Ok(fixed::<1>(cur.lexer().bytes(token)) == [1]),
         (_, token) => Err(cur.mismatch(token, "a boolean")),
@@ -109,7 +114,9 @@ impl<'i> Read<'i, Bson> for Cow<'i, [u8]> {
     }
 }
 
-/// A document, its names the keys.
+/// A document, its names the keys; a name the document has twice is
+/// refused, at the later, as CBOR's is — before, the later took the
+/// earlier's place.
 impl<'i, K: parso_format::FromTextKey<'i> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
@@ -119,7 +126,10 @@ impl<'i, K: parso_format::FromTextKey<'i> + Ord, V: Read<'i, Bson>> Read<'i, Bso
             let at = cur.pos();
             let name = cur.key_str()?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            out.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
+            let key = K::from_text(Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?;
+            if out.insert(key, value).is_some() {
+                return Err(Error::duplicate(at, "key", name));
+            }
         }
         Ok(out)
     }
@@ -134,7 +144,10 @@ impl<'i, K: parso_format::FromTextKey<'i> + Eq + Hash, V: Read<'i, Bson>, S: Bui
             let at = cur.pos();
             let name = cur.key_str()?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            out.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
+            let key = K::from_text(Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?;
+            if out.insert(key, value).is_some() {
+                return Err(Error::duplicate(at, "key", name));
+            }
         }
         Ok(out)
     }

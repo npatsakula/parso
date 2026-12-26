@@ -997,6 +997,31 @@ pub const fn seq_kinds<'i, F: Format, T: Read<'i, F>>() -> u16 {
     if <T as Read<'i, F>>::OF_BYTES.is_some() { kind::BYTES } else { kind::ARRAY }
 }
 
+/// An `f64` as the `f32` nearest it, or an error where no finite `f32`
+/// holds it: a finite number the cast would make an infinity, `1e300`
+/// being past `f32::MAX`. What a format whose floats are all `f64`s,
+/// TOML's and BSON's, reads an `f32` through, where before the cast
+/// gave `inf` in silence. A `NaN` and an infinity are read as
+/// themselves, and the loss of a digit is not refused here — the
+/// format's `f32` is what it is; MessagePack and CBOR, whose `f32` is
+/// a value of their own, refuse a rounding too, and JSON rounds once
+/// from the text. The error stands at no byte: the read places it
+/// where the number stood, [`with_span`](parso_core::error::Error::with_span).
+pub fn narrow(x: f64) -> Result<f32, parso_core::error::Error> {
+    let narrow = x as f32;
+    if x.is_finite() && narrow.is_infinite() {
+        return Err(too_wide(x));
+    }
+    Ok(narrow)
+}
+
+/// The error of [`narrow`]: [`ErrorKind::Range`](parso_core::error::ErrorKind::Range),
+/// `1e300 does not fit an f32`, at no byte.
+#[cold]
+fn too_wide(x: f64) -> parso_core::error::Error {
+    parso_core::error::Error::new(parso_core::error::ErrorKind::Range { value: x.to_string(), target: "an f32".into() })
+}
+
 /// The kinds of value a format's reader tells apart before it reads
 /// one, a bit each: a type's [`Read::KINDS`] says the kinds it is read
 /// from and its [`Read::WRITTEN`] the kinds its write makes, a reader
@@ -1264,6 +1289,14 @@ macro_rules! std_writes {
         $crate::std_writes!(@tuple $fmt, 2: A 0, B 1);
         $crate::std_writes!(@tuple $fmt, 3: A 0, B 1, C 2);
         $crate::std_writes!(@tuple $fmt, 4: A 0, B 1, C 2, D 3);
+        $crate::std_writes!(@tuple $fmt, 5: A 0, B 1, C 2, D 3, E 4);
+        $crate::std_writes!(@tuple $fmt, 6: A 0, B 1, C 2, D 3, E 4, F 5);
+        $crate::std_writes!(@tuple $fmt, 7: A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+        $crate::std_writes!(@tuple $fmt, 8: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+        $crate::std_writes!(@tuple $fmt, 9: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8);
+        $crate::std_writes!(@tuple $fmt, 10: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9);
+        $crate::std_writes!(@tuple $fmt, 11: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10);
+        $crate::std_writes!(@tuple $fmt, 12: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
 
         /// A value's bytes as they were read, written as they stood.
         impl $crate::Write<$fmt> for $crate::Raw<'_> {
@@ -1427,6 +1460,14 @@ macro_rules! std_reads {
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 2: A 0, B 1);
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 3: A 0, B 1, C 2);
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 4: A 0, B 1, C 2, D 3);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 5: A 0, B 1, C 2, D 3, E 4);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 6: A 0, B 1, C 2, D 3, E 4, F 5);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 7: A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 8: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 9: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 10: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 11: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10);
+        $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 12: A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11);
     };
     (@ints $fmt:ident, $reader:ident, $next:ident, (arms $unsigned:path, $negative:path, $integer:ident), $($t:ty)+) => {$(
         $crate::std_reads!(@int $fmt, $reader, $next, (arms $unsigned, $negative, $integer), $t,
@@ -1634,6 +1675,27 @@ mod tests {
         // An integer key's NUL-and-digits spelling is never a text's.
         assert!(!ONE.has_text("1") && ONE.has_text("\u{0}1"));
         assert!(ALL.has_text("anything") && ALL.has_text(""));
+    }
+
+    /// [`narrow`]: the `f32` nearest, a digit's loss not refused; the
+    /// infinities and a `NaN` as themselves; a finite number no `f32`
+    /// holds an error saying so, at no byte, for the read to place.
+    #[test]
+    fn a_float_is_narrowed_to_the_nearest_f32_and_refused_past_the_widest() {
+        use parso_core::error::ErrorKind;
+        assert_eq!(narrow(1.5), Ok(1.5));
+        assert_eq!(narrow(0.1), Ok(0.1f32));
+        assert_eq!(narrow(f64::from(f32::MAX)), Ok(f32::MAX));
+        assert_eq!(narrow(f64::from(f32::MIN)), Ok(f32::MIN));
+        assert_eq!((narrow(f64::INFINITY), narrow(f64::NEG_INFINITY)), (Ok(f32::INFINITY), Ok(f32::NEG_INFINITY)));
+        assert!(narrow(f64::NAN).unwrap().is_nan());
+        // Too small is the format's to lose too: zero is a value.
+        assert_eq!(narrow(f64::MIN_POSITIVE * 2.0), Ok(0.0));
+        for wide in [1e300, -1e300, f64::from(f32::MAX) * 2.0, f64::from(f32::MIN) * 2.0] {
+            let e = narrow(wide).unwrap_err();
+            assert!(matches!(e.kind(), ErrorKind::Range { target, .. } if target == "an f32") && e.offset().is_none(), "{e}");
+            assert_eq!(e.to_string(), format!("{} does not fit an f32", wide), "{e}");
+        }
     }
 
     /// A test format for [`std_reads`]: one byte, one value. `[` and a

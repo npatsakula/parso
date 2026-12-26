@@ -204,15 +204,20 @@ impl<'i> Read<'i, Msgpack> for Cow<'i, [u8]> {
     }
 }
 
-/// A later pair of the same key replaces an earlier one.
+/// A key the map has twice is refused, at the later, as CBOR's and
+/// BSON's are — before, the later pair took the earlier's place.
 impl<'i, K: Read<'i, Msgpack> + Ord, V: Read<'i, Msgpack>> Read<'i, Msgpack> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut out = BTreeMap::new();
         for _ in 0..cur.begin_map()? {
+            let at = cur.pos();
             let key = K::read(cur)?;
-            out.insert(key, V::read(cur)?);
+            let end = cur.pos();
+            if out.insert(key, V::read(cur)?).is_some() {
+                return Err(twice(at, &cur.lexer().input()[at..end]));
+            }
         }
         Ok(out)
     }
@@ -230,11 +235,21 @@ where
         let len = cur.begin_map()?;
         let mut out = HashMap::with_capacity_and_hasher(cur.lexer().room_for::<(K, V)>(len), S::default());
         for _ in 0..len {
+            let at = cur.pos();
             let key = K::read(cur)?;
-            out.insert(key, V::read(cur)?);
+            let end = cur.pos();
+            if out.insert(key, V::read(cur)?).is_some() {
+                return Err(twice(at, &cur.lexer().input()[at..end]));
+            }
         }
         Ok(out)
     }
+}
+
+#[cold]
+fn twice(at: usize, key: &[u8]) -> Error {
+    use parso_core::syntax::Found;
+    Error::duplicate(at, "key", key.found())
 }
 
 /// A value's bytes as they stood, unread: `Raw`, `Spanned` and `WithRaw`.

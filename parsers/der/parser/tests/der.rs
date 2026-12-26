@@ -310,6 +310,19 @@ fn the_traps() {
     typed::<Vec<u8>>(&[0x31, 0x00], "0: expected SEQUENCE, found SET");
     typed::<(u8, u8)>(&[0x30, 0x09, 2, 1, 1, 2, 1, 2, 2, 1, 3], "8: expected the end of a value's bytes, found more in it");
     typed::<(u8, u8)>(&[0x30, 0x03, 2, 1, 1], "5: expected INTEGER, found the end of a value's bytes");
+    // Twelve is the most a tuple is, a SEQUENCE of them (four before),
+    // and its end is exact as a two's is.
+    type Twelve = (u8, u16, u32, u64, i8, i16, i32, i64, bool, String, (), Vec<u8>);
+    let twelve: Twelve = (1, 2, 3, 4, -5, -6, -7, -8, true, "ten".to_string(), (), vec![11, 12]);
+    assert_eq!(read::<Twelve>(&write(&twelve).unwrap()).unwrap(), twelve);
+    // Thirteen in the sequence, twelve wanted: the end is not where the
+    // tuple's fields end.
+    let mut thirteen = write(&twelve).unwrap();
+    assert_eq!(thirteen[0], 0x30);
+    let end = 2 + thirteen[1] as usize;
+    thirteen[1] += 3;
+    thirteen.extend_from_slice(&[0x02, 0x01, 0x0d]);
+    assert_eq!(placed::<Twelve>(&thirteen), format!("{end}: expected the end of a value's bytes, found more in it"));
     // The same tag in the other form.
     typed::<OctetString<'_>>(&[0x24, 0x00], "0: expected OCTET STRING primitive, found it constructed");
     typed::<Vec<u8>>(&[0x10, 0x00], "0: expected SEQUENCE constructed, found it primitive");

@@ -335,13 +335,31 @@ fn the_traps() {
         refusal::<(u8, bool)>(&[0x93, 1, 0xc3, 0xc0]),
         "expected an array of 2, found one of 3 at byte 0"
     );
-    // A later pair of a key replaces an earlier; `Value` keeps both.
+    // Twelve is the most, as in every format that holds a tuple (four before).
+    type Twelve = (u8, i8, u16, i16, u32, i32, u64, i64, bool, char, String, Option<(u8, u8)>);
+    let twelve: Twelve = (1, -2, 3, -4, 5, -6, 7, -8, true, 'x', "nine".to_string(), Some((10, 11)));
+    assert_eq!(read::<Twelve>(&write(&twelve).unwrap()).unwrap(), twelve);
+    // Eleven is not twelve, nor thirteen.
+    assert_eq!(refusal::<Twelve>(&write(&(0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)).unwrap()), "expected an array of 12, found one of 11 at byte 0");
+    let mut longer = write(&twelve).unwrap();
+    assert_eq!(longer[0], 0x9c);
+    longer[0] = 0x9d;
+    longer.push(0);
+    assert_eq!(refusal::<Twelve>(&longer), "expected an array of 12, found one of 13 at byte 0");
+    // A key a map has twice is refused, at the later, as CBOR's is —
+    // before, the later pair took the earlier's place; `Value` keeps both.
     let twice = [0x82, 1, 2, 1, 3];
-    assert_eq!(read::<BTreeMap<u8, u8>>(&twice).unwrap(), BTreeMap::from([(1, 3)]));
+    assert_eq!(refusal::<BTreeMap<u8, u8>>(&twice), "key ``0x01`` given twice at byte 3");
+    assert_eq!(refusal::<HashMap<u8, u8>>(&twice), "key ``0x01`` given twice at byte 3");
     assert_eq!(
         read::<Value<'_>>(&twice).unwrap(),
         Value::Map(vec![(Value::Int(1u8.into()), Value::Int(2u8.into())), (Value::Int(1u8.into()), Value::Int(3u8.into()))])
     );
+    // A text key too, shown as the bytes it stood on.
+    let named = write(&BTreeMap::from([("a", 1u8), ("b", 2u8)])).unwrap();
+    let mut twice = named[..4].to_vec();
+    twice.extend_from_slice(&named[1..4]);
+    assert_eq!(refusal::<BTreeMap<String, u8>>(&twice), "key ``0xa1 0x61`` given twice at byte 4");
     // Nil is `None`, and `Some(None)` is not told from it.
     assert_eq!(read::<Option<u8>>(&[0xc0]).unwrap(), None);
     assert_eq!(read::<Option<Option<u8>>>(&[0xc0]).unwrap(), None);

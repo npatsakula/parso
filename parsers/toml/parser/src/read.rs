@@ -104,7 +104,10 @@ impl<'t> Read<'t, Toml> for f32 {
     const KINDS: u16 = kind::NUMBER;
     const WRITTEN: u16 = kind::FLOAT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
-        f64::read(cur).map(|f| f as f32)
+        // The format's floats are `f64`s: one no finite `f32` holds is
+        // an error where it stood, and not the `inf` the cast makes.
+        let at = cur.pos();
+        f64::read(cur).and_then(|wide| parso_format::narrow(wide).map_err(|e| e.with_span(at..at)))
     }
 }
 
@@ -205,6 +208,20 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Option<T> {
     }
 }
 
+/// `()` is a table of no keys, the format having no null: an empty
+/// document, `{}` in a table. What a unit struct is read as, a record
+/// of no fields; a table with a key in it is not nothing.
+impl<'t> Read<'t, Toml> for () {
+    const KINDS: u16 = kind::MAP;
+    fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
+        let at = cur.pos();
+        match cur.begin_table()? {
+            0 => Ok(()),
+            keys => Err(Error::mismatch(at, "an empty table", format!("a table of {keys} key{}", if keys == 1 { "" } else { "s" }))),
+        }
+    }
+}
+
 impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
     const KINDS: u16 = kind::ARRAY;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
@@ -254,7 +271,7 @@ where
     }
 }
 
-/// A tuple from an array of as many items.
+/// A tuple from an array of as many items, up to twelve.
 macro_rules! tuples {
     ($(($len:literal: $($t:ident),+))*) => {$(
         impl<'t, $($t: Read<'t, Toml>),+> Read<'t, Toml> for ($($t,)+) {
@@ -271,4 +288,12 @@ tuples! {
     (2: A, B)
     (3: A, B, C)
     (4: A, B, C, D)
+    (5: A, B, C, D, E)
+    (6: A, B, C, D, E, F)
+    (7: A, B, C, D, E, F, G)
+    (8: A, B, C, D, E, F, G, H)
+    (9: A, B, C, D, E, F, G, H, I)
+    (10: A, B, C, D, E, F, G, H, I, J)
+    (11: A, B, C, D, E, F, G, H, I, J, K)
+    (12: A, B, C, D, E, F, G, H, I, J, K, L)
 }

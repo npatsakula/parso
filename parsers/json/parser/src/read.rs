@@ -289,7 +289,7 @@ impl<'i> Read<'i, Json> for Cow<'i, str> {
 
 // Tuples as ordinary types (composition: Option<(A, B)>,
 // Vec<(K, V)>, …). The derive lowers direct tuple fields inline;
-// these impls serve every other position. Arity 0..=8; the read
+// these impls serve every other position. Arity 0..=12; the read
 // side carries the same arity messages as the derive's inline arm,
 // and like it asks the grammar what each separator decides.
 impl<'i> Read<'i, Json> for () {
@@ -371,6 +371,10 @@ tuple_json!(5; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4);
 tuple_json!(6; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5);
 tuple_json!(7; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6);
 tuple_json!(8; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7);
+tuple_json!(9; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7, T8 e8 8);
+tuple_json!(10; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7, T8 e8 8, T9 e9 9);
+tuple_json!(11; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7, T8 e8 8, T9 e9 9, T10 e10 10);
+tuple_json!(12; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7, T8 e8 8, T9 e9 9, T10 e10 10, T11 e11 11);
 
 /// A value's text as it stood, unread: `Raw`, `Spanned` and `WithRaw`.
 impl<'i> Read<'i, Json> for parso_format::Raw<'i> {
