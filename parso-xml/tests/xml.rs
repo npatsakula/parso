@@ -16,6 +16,7 @@ use parso_core::re::Re;
 use parso_xml::grammar::print_tokens;
 use parso_xml::grammar::xmllex;
 use parso_xml::Event;
+use parso_xml::EventStep;
 use parso_xml::Xml;
 
 fn xml() -> Xml {
@@ -892,79 +893,74 @@ fn text_borrowing_tiers() {
     assert_eq!(t, "<tag>");
 }
 
+/// An event as text, a borrowed one and an owned one alike.
+fn render(ev: &Event<'_>) -> String {
+    match ev {
+        Event::StartTag { name, attrs, self_closing } => format!(
+            "start {name} [{}] {:?}",
+            attrs.iter().map(|a| format!("{}={}", a.name, a.value)).collect::<Vec<_>>().join(", "),
+            self_closing
+        ),
+        Event::EndTag { name } => format!("end {name}"),
+        Event::Text(t) => format!("text {t}"),
+        Event::Comment(c) => format!("comment {c}"),
+        Event::Cdata(c) => format!("cdata {c}"),
+        Event::PI { target, data } => format!("pi {target}|{data}"),
+    }
+}
+
+/// The resident walk's events, and the offset of its error if any.
+fn resident(xml: &Xml, doc: &str) -> (Vec<String>, Option<usize>) {
+    let (mut out, mut ev) = (Vec::new(), xml.events(doc));
+    loop {
+        match ev.next_event() {
+            Ok(Some(e)) => out.push(render(&e)),
+            Ok(None) => return (out, None),
+            Err(e) => return (out, e.offset()),
+        }
+    }
+}
+
+/// The streaming walk's events over windows of `cs` bytes, grown where
+/// a token is longer, and the offset of its error if any.
+fn drive(xml: &Xml, doc: &str, cs: usize) -> (Vec<String>, Option<usize>) {
+    let bytes = doc.as_bytes();
+    let mut cur = xml.events_stream();
+    let mut win_start = 0usize;
+    let mut win_end = cs.min(bytes.len());
+    let mut out = Vec::new();
+    loop {
+        let last = win_end == bytes.len();
+        match cur.next_event_step(
+            &bytes[win_start..win_end],
+            win_start as u64,
+            last,
+        ) {
+            Ok(EventStep::Event(e)) => out.push(render(&e)),
+            Ok(EventStep::NeedInput { carry_from }) => {
+                let grew = carry_from as usize == win_start;
+                win_start = carry_from as usize;
+                if grew {
+                    win_end = (win_end + cs).min(bytes.len());
+                } else {
+                    win_end = (win_start + cs).max(win_end).min(bytes.len());
+                }
+            }
+            Ok(EventStep::Done) => return (out, None),
+            Err(e) => return (out, e.offset()),
+        }
+    }
+}
+
 #[test]
 fn streaming_events_match_resident() {
     // docs/streaming.md rung 2b's acceptance bar: the window-driven
     // event pull must reproduce the resident events exactly — event
     // sequences (rendered Cow-insensitively), verdicts, and error
     // offsets — at every chunk size, traps included.
-    use parso_xml::EventStep;
-
-    fn render(ev: &Event<'_>) -> String {
-        match ev {
-            Event::StartTag { name, attrs, self_closing } => format!(
-                "start {name} [{}] {:?}",
-                attrs
-                    .iter()
-                    .map(|a| format!("{}={}", a.name, a.value))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                self_closing
-            ),
-            Event::EndTag { name } => format!("end {name}"),
-            Event::Text(t) => format!("text {t}"),
-            Event::Comment(c) => format!("comment {c}"),
-            Event::Cdata(c) => format!("cdata {c}"),
-            Event::PI { target, data } => format!("pi {target}|{data}"),
-        }
-    }
-
-    fn drive(xml: &Xml, doc: &str, cs: usize) -> (Vec<String>, Option<usize>) {
-        let bytes = doc.as_bytes();
-        let mut cur = xml.events_stream();
-        let mut win_start = 0usize;
-        let mut win_end = cs.min(bytes.len());
-        let mut out = Vec::new();
-        loop {
-            let last = win_end == bytes.len();
-            match cur.next_event_step(
-                &bytes[win_start..win_end],
-                win_start as u64,
-                last,
-            ) {
-                Ok(EventStep::Event(e)) => out.push(render(&e)),
-                Ok(EventStep::NeedInput { carry_from }) => {
-                    let grew = carry_from as usize == win_start;
-                    win_start = carry_from as usize;
-                    if grew {
-                        win_end = (win_end + cs).min(bytes.len());
-                    } else {
-                        win_end = (win_start + cs).max(win_end).min(bytes.len());
-                    }
-                }
-                Ok(EventStep::Done) => return (out, None),
-                Err(e) => return (out, e.offset()),
-            }
-        }
-    }
-
     let xml = Xml::new();
     for doc in DOCS.iter().chain(TRAPS.iter()) {
-        let mut resident = Vec::new();
-        let mut resident_err = None;
-        {
-            let mut ev = xml.events(doc);
-            loop {
-                match ev.next_event() {
-                    Ok(Some(e)) => resident.push(render(&e)),
-                    Ok(None) => break,
-                    Err(e) => {
-                        resident_err = e.offset();
-                        break;
-                    }
-                }
-            }
-        }
+        let (resident, resident_err) = resident(&xml, doc);
         for cs in [1usize, 2, 3, 7, 8, 9, 16, 64, 4096] {
             let streamed = drive(&xml, doc, cs);
             if resident_err.is_some() || streamed.1.is_some() {
@@ -993,42 +989,9 @@ fn reader_wrapper_matches_resident() {
     // the keep-slide, and the growth path.
     use std::io::Cursor;
 
-    fn render(ev: &Event<'_>) -> String {
-        match ev {
-            Event::StartTag { name, attrs, self_closing } => format!(
-                "start {name} [{}] {:?}",
-                attrs
-                    .iter()
-                    .map(|a| format!("{}={}", a.name, a.value))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                self_closing
-            ),
-            Event::EndTag { name } => format!("end {name}"),
-            Event::Text(t) => format!("text {t}"),
-            Event::Comment(c) => format!("comment {c}"),
-            Event::Cdata(c) => format!("cdata {c}"),
-            Event::PI { target, data } => format!("pi {target}|{data}"),
-        }
-    }
-
     let xml = Xml::new();
     for doc in DOCS.iter().chain(TRAPS.iter()) {
-        let mut resident = Vec::new();
-        let mut resident_err = None;
-        {
-            let mut ev = xml.events(doc);
-            loop {
-                match ev.next_event() {
-                    Ok(Some(e)) => resident.push(render(&e)),
-                    Ok(None) => break,
-                    Err(e) => {
-                        resident_err = e.offset();
-                        break;
-                    }
-                }
-            }
-        }
+        let (resident, resident_err) = resident(&xml, doc);
         for win in [64usize, 128, 1024, 8192] {
             let mut streamed = Vec::new();
             let mut err = None;
@@ -1352,4 +1315,48 @@ fn the_reader_window_grows_to_its_limit_and_no_further() {
     assert!(read_all(xml.events_reader(doc.as_bytes()).with_window(64).with_max_window(2048)).is_ok());
     let err = read_all(xml.events_reader(doc.as_bytes()).with_window(64).with_max_window(512)).unwrap_err();
     assert_eq!(err.to_string(), "bytes of an event past the limit of 512 at byte 3");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig { cases: 2048, ..proptest::prelude::ProptestConfig::default() })]
+
+    /// A document overwritten, inserted into or cut, one to three times,
+    /// by XML's own bytes or any: the resident walk, the grammar and the
+    /// streaming walk over small windows say the same verdict, the two
+    /// walks the same offset where they refuse and the same events where
+    /// they read.
+    #[test]
+    fn the_three_readers_agree_on_damage(
+        doc in proptest::sample::select(DOCS),
+        hits in proptest::collection::vec(
+            (proptest::prelude::any::<proptest::sample::Index>(), proptest::prop_oneof![proptest::sample::select(b"<>&/\"'=?!-[]; ;a#x".to_vec()), proptest::prelude::any::<u8>()], 0u8..3),
+            1..4,
+        ),
+    ) {
+        let mut bytes = doc.as_bytes().to_vec();
+        for (at, byte, how) in hits {
+            if bytes.is_empty() {
+                break;
+            }
+            let at = at.index(bytes.len());
+            match how {
+                0 => bytes[at] = byte,
+                1 => bytes.insert(at, byte),
+                _ => bytes.truncate(at),
+            }
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(()) };
+        let xml = xml();
+        let (events, err) = resident(&xml, text);
+        let grammared = parso_xml::grammar::XmlGrammar::new().unwrap().validate(text).is_ok();
+        proptest::prop_assert_eq!(err.is_none(), grammared, "{:?}", text);
+        proptest::prop_assert_eq!(walk_all(&xml, text).is_ok(), grammared, "{:?}", text);
+        for cs in [1usize, 3, 64] {
+            let (streamed, at) = drive(&xml, text, cs);
+            proptest::prop_assert_eq!(at, err, "{:?} at chunk {}", text, cs);
+            if err.is_none() {
+                proptest::prop_assert_eq!(&streamed, &events, "{:?} at chunk {}", text, cs);
+            }
+        }
+    }
 }
