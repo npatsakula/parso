@@ -432,7 +432,7 @@ fn bench_json(c: &mut Criterion) {
     // Stage breakdown, prebuilt handles.
     let byte_lexer = json.lexer().compile_bytes().unwrap();
     let json_grammar = parso_json::grammar();
-    let parser = json_grammar.compile(&"value").unwrap();
+    let parser = json_grammar.compile(&parso_json::json_grammar::START).unwrap();
     let mut g = c.benchmark_group("json/stages");
     g.throughput(Throughput::Bytes(big.len() as u64))
         .warm_up_time(Duration::from_millis(300))

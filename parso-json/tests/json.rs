@@ -29,12 +29,12 @@ enum Shape {
 fn construction_checks_pass() {
     let lexer = parso_json::lexer();
     let grammar = parso_json::grammar();
-    assert_eq!(grammar.validate(&"value"), Ok(()));
+    assert_eq!(grammar.validate(&parso_json::json_grammar::START), Ok(()));
     assert_eq!(
-        grammar.check_ambiguity(&"value", 6),
+        grammar.check_ambiguity(&parso_json::json_grammar::START, 6),
         Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
-    assert!(grammar.compile(&"value").unwrap().uses_lr());
+    assert!(grammar.compile(&parso_json::json_grammar::START).unwrap().uses_lr());
     let _ = lexer; // constructed and checked
 }
 

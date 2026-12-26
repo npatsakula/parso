@@ -265,7 +265,8 @@ grammar! {
 
 /// The element-structure grammar: a thin delegate over the
 /// compile-time-checked DSL module.
-pub fn grammar() -> Grammar<char, &'static str, &'static str, &'static str, &'static str> {
+pub fn grammar(
+) -> Grammar<char, &'static str, xml_grammar::Node, xml_grammar::Prod, xml_grammar::Node> {
     xml_grammar::grammar()
 }
 
@@ -403,8 +404,21 @@ fn lr_error(
 /// [`Xml::parse_ast`] reuse everything.
 pub struct Xml {
     byte_lexer: ByteLexer,
-    grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
-    lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
+    grammar: Grammar<
+        char,
+        &'static str,
+        xml_grammar::Node,
+        xml_grammar::Prod,
+        xml_grammar::Node,
+    >,
+    lr: Option<
+        parso_core::lr::Lr<
+            char,
+            &'static str,
+            xml_grammar::Prod,
+            xml_grammar::Node,
+        >,
+    >,
     /// The PROVED scanner↔parser bridge (C1): kind↔terminal bijection
     /// plus derived print spellings, closed at construction — a
     /// drifted mapping is a construction failure, never a silent
@@ -445,7 +459,7 @@ impl Xml {
             .expect("the XML lexer compiles a byte lexer");
         let grammar = grammar();
         grammar
-            .validate(&"document")
+            .validate(&xml_grammar::START)
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
         // The closure proof (C1): the declared mapping vs the runtime
         // lexer's rules and the grammar's vocabulary — bijection both
@@ -460,7 +474,7 @@ impl Xml {
         .map_err(|e| {
             Error::custom(format!("scanner↔parser bridge failed: {e}"))
         })?;
-        let lr = parso_core::lr::Lr::try_compile(&grammar, &"document");
+        let lr = parso_core::lr::Lr::try_compile(&grammar, &xml_grammar::START);
         Ok(Xml {
             byte_lexer,
             grammar,
@@ -502,7 +516,7 @@ impl Xml {
     pub fn parse_ast<'a>(
         &self,
         input: &'a str,
-    ) -> Result<Ast<XmlTok<'a>, &'static str, &'static str>, Error> {
+    ) -> Result<Ast<XmlTok<'a>, xml_grammar::Node, xml_grammar::Prod>, Error> {
         let spans = self.lex(input)?;
         let tokens = self.map_tokens(input, &spans)?;
         let mut asts = match &self.lr {
@@ -510,7 +524,7 @@ impl Xml {
                 Ok(ast) => vec![ast],
                 Err(pe) => return Err(lr_error(input, &spans, &pe)),
             },
-            None => self.grammar.parse(&"document", convert, &tokens),
+            None => self.grammar.parse(&xml_grammar::START, convert, &tokens),
         };
         if asts.len() != 1 {
             return Err(Error::custom("syntax error: not a single XML document"));

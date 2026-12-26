@@ -3,7 +3,7 @@
 
 #![cfg(feature = "macros")]
 
-use parso::cfg::{Grammar, Sym, Tok};
+use parso::cfg::{Ast, Grammar, Sym, Tok};
 use parso::lr::ExpectedTerm;
 
 parso::lexer! {
@@ -39,6 +39,59 @@ parso::grammar! {
 
 type G = Grammar<char, &'static str, &'static str, &'static str, &'static str>;
 
+/// The typed vocabulary forced the mirrors through a projection: the
+/// hand twins stay STRING grammars (the independent restatement — the
+/// whole point), the DSL side renders through `Display` (which spells
+/// the original names, `$` included), and the row lists compare.
+fn rows_of<Ex: std::fmt::Display, Pn, Nt, Pr, Nd>(
+    g: &Grammar<Ex, Pn, Nt, Pr, Nd>,
+) -> Vec<String>
+where
+    Pn: std::fmt::Display,
+    Nt: std::fmt::Display + Ord,
+    Pr: std::fmt::Display + Ord,
+    Nd: std::fmt::Display + Ord,
+{
+    let mut out = Vec::new();
+    for (node, nts) in &g.nodes {
+        for (nt, prods) in nts {
+            for (prod, syms) in prods {
+                let syms: Vec<String> = syms
+                    .iter()
+                    .map(|s| match s {
+                        Sym::Exact(c) => format!("'{c}'"),
+                        Sym::Payload(p) => p.to_string(),
+                        Sym::NonTerm(n) => n.to_string(),
+                    })
+                    .collect();
+                out.push(format!(
+                    "{node} / {nt} / {} / {}",
+                    prod.as_ref().map_or("-".to_string(), |p| p.to_string()),
+                    syms.join(" "),
+                ));
+            }
+        }
+    }
+    // The typed vocabulary's `Ord` is declaration order; the string
+    // twin's is alphabetical — the projection exists for EQUALITY,
+    // so it canonicalizes.
+    out.sort();
+    out
+}
+
+/// The Ast twin of [`rows_of`] — node/prod through `Display`.
+fn show<Pl: std::fmt::Debug, Nd: std::fmt::Display, Pr: std::fmt::Display>(
+    a: &Ast<Pl, Nd, Pr>,
+) -> String {
+    match a {
+        Ast::Terminal(p) => format!("T:{p:?}"),
+        Ast::NonTerminal { node, prod, children } => format!(
+            "N:{node}/{prod}[{}]",
+            children.iter().map(show).collect::<Vec<_>>().join(",")
+        ),
+    }
+}
+
 fn hand_calc() -> G {
     use Sym::{Exact as e, NonTerm as n, Payload as p};
     G::from_prods([
@@ -71,8 +124,8 @@ fn convert(c: &char) -> &'static str {
 
 #[test]
 fn lowers_to_the_hand_built_grammar_exactly() {
-    assert_eq!(calc::grammar(), hand_calc());
-    assert_eq!(calc::START, "expr");
+    assert_eq!(rows_of(&calc::grammar()), rows_of(&hand_calc()));
+    assert_eq!(calc::START.to_string(), "expr");
 }
 
 #[test]
@@ -86,7 +139,9 @@ fn parses_and_prints_like_the_twin() {
         let toks = tokens(text);
         let a = dsl.parse(convert, &toks);
         let b = hand.parse(convert, &toks);
-        assert_eq!(a, b, "ast divergence on {text}");
+        let sa: Vec<_> = a.iter().map(show).collect();
+        let sb: Vec<_> = b.iter().map(show).collect();
+        assert_eq!(sa, sb, "ast divergence on {text}");
         assert_eq!(a.len(), 1, "one parse on {text}");
         // And the printer closes the loop.
         let printed = dsl.print(convert, &a[0]).unwrap();
@@ -140,7 +195,7 @@ fn sugar_lowers_to_its_desugared_twin() {
         ("list$rep2", "list$rep2", Some("more"), vec![e(';'), p("Id"), n("list$rep2")]),
     ])
     .unwrap();
-    assert_eq!(lists::grammar(), hand);
+    assert_eq!(rows_of(&lists::grammar()), rows_of(&hand));
     // The sugar stays LR(1)-clean: the construction-time ambiguity
     // stance costs these grammars nothing (promotion is the proof).
     assert!(
@@ -184,10 +239,22 @@ fn groups_become_fresh_nonterminals() {
         ("item$grp1", "item$grp1", Some("alt1"), vec![e('b')]),
     ])
     .unwrap();
-    assert_eq!(grouped::grammar(), hand);
+    assert_eq!(rows_of(&grouped::grammar()), rows_of(&hand));
     // Same stance pin as `lists`: promotion proves unambiguity.
     assert!(
         grouped::grammar().compile(&grouped::START).unwrap().uses_lr(),
         "the group grammar must stay LR(1)-promotable"
     );
+}
+
+/// The typed vocabulary's variants keep the DSL's spelling — `$`
+/// sanitized to `_`, `Display` rendering the ORIGINAL (the mirrors
+/// above compare through it; this pins the sanitizer itself).
+#[test]
+fn sugar_variants_render_the_original_spelling() {
+    assert_eq!(lists::Node::list_opt1.to_string(), "list$opt1");
+    assert_eq!(lists::Node::list_rep2.to_string(), "list$rep2");
+    assert_eq!(lists::Prod::empty.to_string(), "empty");
+    assert_eq!(grouped::Node::item_grp1.to_string(), "item$grp1");
+    assert_eq!(grouped::Prod::alt0.to_string(), "alt0");
 }

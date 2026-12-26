@@ -2183,23 +2183,104 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         }
     }
 
+    // ---- the typed vocabulary --------------------------------------
+    // One enum for the node AND nonterminal namespaces (they coincide:
+    // every row's node IS its nt — plain rules and sugar both lower
+    // to `(nt, nt, …)`), one for the productions. The matched
+    // vocabulary stops being strings: consumers match variants, a
+    // renamed rule or prod is a compile error, and no fall-through
+    // can quietly swallow a check. `Pn` (payload names) STAYS
+    // `&'static str` — its seam to the lexer is already proved (the
+    // marker types + the runtime bridge). Variants keep the DSL's
+    // spelling (`$` sanitized); `Display` renders the original, so no
+    // error message moves. The runtime is already generic over these
+    // params (`Grammar<Ex, Pn, Nt, Pr, Nd>`) — the macro now
+    // instantiates with types instead of strings; core's string
+    // instantiation stays the floor for hand-built grammars.
+    let vocab = |names: &mut Vec<(proc_macro2::Ident, String)>,
+                     orig: &str|
+     -> syn::Result<()> {
+        if names.iter().any(|(_, o)| o == orig) {
+            return Ok(());
+        }
+        let v = variant_of(orig);
+        if let Some((_, other)) = names
+            .iter()
+            .find(|(id, _)| *id == v)
+        {
+            return Err(syn::Error::new(
+                parsed.name.span(),
+                format!(
+                    "`{orig}` and `{other}` share the variant `{v}` — \
+                     the typed vocabulary is the proof surface, rename \
+                     one"
+                ),
+            ));
+        }
+        names.push((v, orig.to_string()));
+        Ok(())
+    };
+    let mut node_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
+    let mut prod_vocab: Vec<(proc_macro2::Ident, String)> = Vec::new();
+    for (_, nt, _, _) in &rows {
+        if let Err(e) = vocab(&mut node_vocab, nt) {
+            return e.to_compile_error();
+        }
+    }
+    for (_, _, prod, _) in &rows {
+        if let Some(p) = prod
+            && let Err(e) = vocab(&mut prod_vocab, p)
+        {
+            return e.to_compile_error();
+        }
+    }
+    let node_of = |name: &str| -> &proc_macro2::Ident {
+        &node_vocab
+            .iter()
+            .find(|(_, o)| o == name)
+            .expect("every row's nt entered the vocabulary")
+            .0
+    };
+
     // Emission.
     let module = format_ident!("{}", parsed.name.to_string().to_lowercase());
     let row_code = rows.iter().map(|(node, nt, prod, syms)| {
+        // node == nt by construction (see the vocabulary note)
+        let _ = node;
+        let nv = node_of(nt);
         let sym_code = syms.iter().map(|s| match s {
             Sym::Exact(c) => quote! { #runtime::cfg::Sym::Exact(#c) },
             Sym::Payload(p) => quote! { #runtime::cfg::Sym::Payload(#p) },
-            Sym::NonTerm(n) => quote! { #runtime::cfg::Sym::NonTerm(#n) },
+            Sym::NonTerm(n) => {
+                let v = node_of(n);
+                quote! { #runtime::cfg::Sym::NonTerm(Node::#v) }
+            }
         });
         match prod {
-            Some(p) => quote! {
-                (#node, #nt, ::core::option::Option::Some(#p), ::std::vec![#(#sym_code),*]),
-            },
+            Some(p) => {
+                let pv = &prod_vocab
+                    .iter()
+                    .find(|(_, o)| o == p)
+                    .expect("every prod entered the vocabulary")
+                    .0;
+                quote! {
+                    (Node::#nv, Node::#nv, ::core::option::Option::Some(Prod::#pv), ::std::vec![#(#sym_code),*]),
+                }
+            }
             None => quote! {
-                (#node, #nt, ::core::option::Option::None, ::std::vec![#(#sym_code),*]),
+                (Node::#nv, Node::#nv, ::core::option::Option::None, ::std::vec![#(#sym_code),*]),
             },
         }
     });
+    let node_variants = node_vocab.iter().map(|(v, _)| quote! { #v });
+    let prod_variants = prod_vocab.iter().map(|(v, _)| quote! { #v });
+    let node_display = node_vocab.iter().map(|(v, o)| {
+        quote! { Self::#v => f.write_str(#o), }
+    });
+    let prod_display = prod_vocab.iter().map(|(v, o)| {
+        quote! { Self::#v => f.write_str(#o), }
+    });
+    let start_variant = node_of(&start.to_string());
     let label_arms = parsed.labels.iter().map(|(c, text)| {
         quote! { #runtime::lr::ExpectedTerm::Exact(#c) => ::std::format!("{}", #text), }
     });
@@ -2309,12 +2390,59 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
     };
     quote! {
         pub mod #module {
-            pub const START: &str = #start_str;
+            /// The grammar's node vocabulary — also its nonterminal
+            /// vocabulary (every row's node IS its nt). The DSL's
+            /// spelling, `$` sanitized; [`fmt::Display`](core::fmt::Display)
+            /// renders the original. Match THIS, never a string: a
+            /// renamed rule is a compile error here, not a silent
+            /// fall-through.
+            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[allow(non_camel_case_types)]
+            pub enum Node {
+                #(#node_variants),*
+            }
+
+            /// The grammar's production vocabulary, shared across
+            /// rules (`nil`/`cons` serve every list shape). The DSL's
+            /// spelling; Display renders the original.
+            #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[allow(non_camel_case_types)]
+            pub enum Prod {
+                #(#prod_variants),*
+            }
+
+            impl ::core::fmt::Display for Node {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    match self {
+                        #(#node_display)*
+                    }
+                }
+            }
+
+            impl ::core::fmt::Display for Prod {
+                fn fmt(
+                    &self,
+                    f: &mut ::core::fmt::Formatter<'_>,
+                ) -> ::core::fmt::Result {
+                    match self {
+                        #(#prod_display)*
+                    }
+                }
+            }
+
+            /// The start nonterminal — the one entry point, typed.
+            pub const START: Node = Node::#start_variant;
 
             /// The grammar — construction and validation ran at compile
-            /// time; this rebuilds the same checked tables.
+            /// time; this rebuilds the same checked tables, over the
+            /// typed vocabulary (`Node`/`Prod` in the node, nonterminal
+            /// and production slots; payload names stay strings — their
+            /// lexer seam is the proved bridge's).
             pub fn grammar(
-            ) -> #runtime::cfg::Grammar<char, &'static str, &'static str, &'static str, &'static str> {
+            ) -> #runtime::cfg::Grammar<char, &'static str, Node, Prod, Node> {
                 #runtime::cfg::Grammar::from_prods([
                     #(#row_code)*
                 ])
@@ -2342,6 +2470,18 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
             #(#bridge_markers)*
         }
     }
+}
+
+/// The typed vocabulary's variant: the DSL spelling verbatim, `$`
+/// (illegal in identifiers) becomes `_`, keywords ride `r#` (json's
+/// `"true"`/`"false"` prods) — Display still renders the original.
+fn variant_of(name: &str) -> proc_macro2::Ident {
+    let sanitized = name.replace('$', "_");
+    if let Ok(id) = syn::parse_str::<proc_macro2::Ident>(&sanitized) {
+        return id;
+    }
+    syn::parse_str::<proc_macro2::Ident>(&format!("r#{sanitized}"))
+        .expect("sanitized names are ident-shaped")
 }
 
 fn sym_ref(s: &parso_core::cfg::Sym<char, String, String>) -> parso_core::cfg::Sym<char, &str, &str> {

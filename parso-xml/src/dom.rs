@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use crate::events::{Attr, Event, Events};
+use crate::events::{Attr, Event};
 use crate::{Error, Xml};
 
     /// Parses a whole document to the DOM (an owned-or-borrowed

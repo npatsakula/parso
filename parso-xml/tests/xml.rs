@@ -158,14 +158,14 @@ fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
 fn construction_checks_pass() {
     let lexer = parso_xml::lexer();
     let grammar = parso_xml::grammar();
-    assert_eq!(grammar.validate(&"document"), Ok(()));
+    assert_eq!(grammar.validate(&parso_xml::xml_grammar::START), Ok(()));
     assert_eq!(
-        grammar.check_ambiguity(&"document", 6),
+        grammar.check_ambiguity(&parso_xml::xml_grammar::START, 6),
         Ok(parso_core::cfg::Ambiguity::SeemsUnambiguous)
     );
     // Mixed content as an eight-way item list is LR(1)-clean: the
     // grammar rides the promoted engine, not the span forest.
-    assert!(grammar.compile(&"document").unwrap().uses_lr());
+    assert!(grammar.compile(&parso_xml::xml_grammar::START).unwrap().uses_lr());
     let _ = lexer.compile_bytes().unwrap();
 }
 

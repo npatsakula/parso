@@ -31,7 +31,9 @@ fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
 
 
 
-type AstOwn = Ast<JsonTokOwn, &'static str, &'static str>;
+use crate::json_grammar::{Node, Prod};
+
+type AstOwn = Ast<JsonTokOwn, Node, Prod>;
 
 #[derive(Debug, Clone, PartialEq)]
 enum JsonTokOwn {
@@ -46,20 +48,20 @@ fn convert_own(t: &JsonTokOwn) -> &'static str {
     }
 }
 
-fn value_ast(prod: &'static str, children: Vec<AstOwn>) -> AstOwn {
+fn value_ast(prod: Prod, children: Vec<AstOwn>) -> AstOwn {
     Ast::NonTerminal {
-        node: "value",
+        node: Node::value,
         prod,
         children,
     }
 }
 
 fn terminal_str(s: String) -> AstOwn {
-    value_ast("string", vec![Ast::Terminal(JsonTokOwn::Str(s))])
+    value_ast(Prod::string, vec![Ast::Terminal(JsonTokOwn::Str(s))])
 }
 
 fn terminal_num(s: String) -> AstOwn {
-    value_ast("number", vec![Ast::Terminal(JsonTokOwn::Num(s))])
+    value_ast(Prod::number, vec![Ast::Terminal(JsonTokOwn::Num(s))])
 }
 
 /// Right-folds items into the nil/cons/more chain the grammar prints.
@@ -67,24 +69,24 @@ fn elements_chain(items: Vec<AstOwn>) -> AstOwn {
     // Built right-to-left with pure moves: each cons is referenced
     // exactly once (cloning the accumulated chain would be quadratic).
     let nil_rest = || Ast::NonTerminal {
-        node: "elements_rest",
-        prod: "nil",
+        node: Node::elements_rest,
+        prod: Prod::nil,
         children: vec![],
     };
     let mut rest: Option<AstOwn> = None;
     let mut elements = Ast::NonTerminal {
-        node: "elements",
-        prod: "nil",
+        node: Node::elements,
+        prod: Prod::nil,
         children: vec![],
     };
     for (i, item) in items.into_iter().enumerate().rev() {
         // The head cons belongs to `elements`; a cons after a comma
         // belongs to `elements1`.
-        let node = if i == 0 { "elements" } else { "elements1" };
+        let node = if i == 0 { Node::elements } else { Node::elements1 };
         let r = rest.take().unwrap_or_else(nil_rest);
         let cons = Ast::NonTerminal {
             node,
-            prod: "cons",
+            prod: Prod::cons,
             children: vec![item, r],
         };
         if i == 0 {
@@ -92,8 +94,8 @@ fn elements_chain(items: Vec<AstOwn>) -> AstOwn {
         } else {
             // more = [E ',', N elements1] → one child.
             rest = Some(Ast::NonTerminal {
-                node: "elements_rest",
-                prod: "more",
+                node: Node::elements_rest,
+                prod: Prod::more,
                 children: vec![cons],
             });
         }
@@ -104,32 +106,32 @@ fn elements_chain(items: Vec<AstOwn>) -> AstOwn {
 fn members_chain(pairs: Vec<AstOwn>) -> AstOwn {
     // Built right-to-left with pure moves (cloning would be quadratic).
     let nil_rest = || Ast::NonTerminal {
-        node: "members_rest",
-        prod: "nil",
+        node: Node::members_rest,
+        prod: Prod::nil,
         children: vec![],
     };
     let mut rest: Option<AstOwn> = None;
     let mut members = Ast::NonTerminal {
-        node: "members",
-        prod: "nil",
+        node: Node::members,
+        prod: Prod::nil,
         children: vec![],
     };
     for (i, pair) in pairs.into_iter().enumerate().rev() {
         // The head cons belongs to `members`; a cons after a comma
         // belongs to `members1`.
-        let node = if i == 0 { "members" } else { "members1" };
+        let node = if i == 0 { Node::members } else { Node::members1 };
         let r = rest.take().unwrap_or_else(nil_rest);
         let cons = Ast::NonTerminal {
             node,
-            prod: "cons",
+            prod: Prod::cons,
             children: vec![pair, r],
         };
         if i == 0 {
             members = cons;
         } else {
             rest = Some(Ast::NonTerminal {
-                node: "members_rest",
-                prod: "more",
+                node: Node::members_rest,
+                prod: Prod::more,
                 children: vec![cons],
             });
         }
@@ -140,8 +142,8 @@ fn members_chain(pairs: Vec<AstOwn>) -> AstOwn {
 fn pair_ast(key: String, value: AstOwn) -> AstOwn {
     // pair = [P str, E ':', N value] → children = [key, value].
     Ast::NonTerminal {
-        node: "pair",
-        prod: "pair",
+        node: Node::pair,
+        prod: Prod::pair,
         children: vec![Ast::Terminal(JsonTokOwn::Str(key)), value],
     }
 }
@@ -160,7 +162,7 @@ impl serde::Serializer for RefSer {
     type SerializeStructVariant = StructVariantSer;
 
     fn serialize_bool(self, v: bool) -> Result<AstOwn> {
-        Ok(value_ast(if v { "true" } else { "false" }, vec![]))
+        Ok(value_ast(if v { Prod::r#true } else { Prod::r#false }, vec![]))
     }
 
     fn serialize_i8(self, v: i8) -> Result<AstOwn> {
@@ -214,7 +216,7 @@ impl serde::Serializer for RefSer {
     }
 
     fn serialize_none(self) -> Result<AstOwn> {
-        Ok(value_ast("null", vec![]))
+        Ok(value_ast(Prod::null, vec![]))
     }
 
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<AstOwn> {
@@ -222,11 +224,11 @@ impl serde::Serializer for RefSer {
     }
 
     fn serialize_unit(self) -> Result<AstOwn> {
-        Ok(value_ast("null", vec![]))
+        Ok(value_ast(Prod::null, vec![]))
     }
 
     fn serialize_unit_struct(self, _name: &'static str) -> Result<AstOwn> {
-        Ok(value_ast("null", vec![]))
+        Ok(value_ast(Prod::null, vec![]))
     }
 
     fn serialize_unit_variant(
@@ -255,7 +257,7 @@ impl serde::Serializer for RefSer {
     ) -> Result<AstOwn> {
         let inner = value.serialize(RefSer)?;
         let members = members_chain(vec![pair_ast(variant.to_string(), inner)]);
-        Ok(value_ast("object", vec![members]))
+        Ok(value_ast(Prod::object, vec![members]))
     }
 
     fn serialize_seq(self, _len: Option<usize>) -> Result<SeqSer> {
@@ -314,7 +316,7 @@ struct SeqSer {
 
 impl SeqSer {
     fn finish(self) -> AstOwn {
-        value_ast("array", vec![elements_chain(self.items)])
+        value_ast(Prod::array, vec![elements_chain(self.items)])
     }
 }
 
@@ -373,9 +375,9 @@ impl serde::ser::SerializeTupleVariant for TupleVariantSer {
     }
 
     fn end(self) -> Result<AstOwn> {
-        let array = value_ast("array", vec![elements_chain(self.items)]);
+        let array = value_ast(Prod::array, vec![elements_chain(self.items)]);
         let members = members_chain(vec![pair_ast(self.variant, array)]);
-        Ok(value_ast("object", vec![members]))
+        Ok(value_ast(Prod::object, vec![members]))
     }
 }
 
@@ -394,7 +396,7 @@ impl MapSer {
                 _ => unreachable!("keys are validated strings"),
             })
             .collect();
-        value_ast("object", vec![members_chain(pairs)])
+        value_ast(Prod::object, vec![members_chain(pairs)])
     }
 }
 
@@ -407,7 +409,7 @@ impl serde::ser::SerializeMap for MapSer {
         match ast {
             // Keys serialize as value/string nodes; store the bare
             // terminal the pair node carries.
-            Ast::NonTerminal { prod: "string", children, .. } if matches!(
+            Ast::NonTerminal { prod: Prod::string, children, .. } if matches!(
                 children.first(),
                 Some(Ast::Terminal(JsonTokOwn::Str(_)))
             ) =>
@@ -475,7 +477,7 @@ impl serde::ser::SerializeStructVariant for StructVariantSer {
         }
         .finish();
         let members = members_chain(vec![pair_ast(self.variant.clone(), inner)]);
-        Ok(value_ast("object", vec![members]))
+        Ok(value_ast(Prod::object, vec![members]))
     }
 }
 
@@ -487,7 +489,7 @@ pub(super) fn to_string_reference<T: ?Sized + Serialize>(
 ) -> Result<String, Error> {
     let ast = value.serialize(RefSer)?;
     let tokens = grammar()
-        .print(&"value", convert_own, &ast)
+        .print(&crate::json_grammar::START, convert_own, &ast)
         .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
     render(tokens)
 }

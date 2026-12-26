@@ -186,7 +186,8 @@ grammar! {
 /// nil/cons/rest shape (ε-productions are fine; the span-forest and
 /// LR(1) engines both handle them). A thin delegate over the
 /// compile-time-checked DSL module.
-pub fn grammar() -> Grammar<char, &'static str, &'static str, &'static str, &'static str> {
+pub fn grammar(
+) -> Grammar<char, &'static str, json_grammar::Node, json_grammar::Prod, json_grammar::Node> {
     json_grammar::grammar()
 }
 
@@ -253,8 +254,21 @@ fn lr_error(
 /// [`Json::parse`] and [`Json::to_string`] reuse everything.
 pub struct Json {
     byte_lexer: parso_core::lex::ByteLexer,
-    grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
-    lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
+    grammar: Grammar<
+        char,
+        &'static str,
+        json_grammar::Node,
+        json_grammar::Prod,
+        json_grammar::Node,
+    >,
+    lr: Option<
+        parso_core::lr::Lr<
+            char,
+            &'static str,
+            json_grammar::Prod,
+            json_grammar::Node,
+        >,
+    >,
     /// The PROVED scanner↔parser bridge (C1): the kind↔terminal
     /// bijection plus the derived print spellings — closed at
     /// construction below, so a drifted mapping is a construction
@@ -297,7 +311,7 @@ impl Json {
             .expect("the JSON lexer compiles a byte lexer");
         let grammar = grammar();
         grammar
-            .validate(&"value")
+            .validate(&json_grammar::START)
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
         // The closure proof (C1): the DSL's declared mapping vs the
         // runtime lexer's rules and the grammar's vocabulary —
@@ -310,7 +324,7 @@ impl Json {
             &json_grammar::TERMINAL_KINDS,
         )
         .map_err(|e| Error::custom(format!("scanner↔parser bridge failed: {e}")))?;
-        let lr = parso_core::lr::Lr::try_compile(&grammar, &"value");
+        let lr = parso_core::lr::Lr::try_compile(&grammar, &json_grammar::START);
         Ok(Json {
             byte_lexer,
             grammar,
@@ -331,7 +345,10 @@ impl Json {
     pub fn parse_ast<'a>(
         &self,
         input: &'a str,
-    ) -> Result<Ast<JsonTok<'a>, &'static str, &'static str>, Error> {
+    ) -> Result<
+        Ast<JsonTok<'a>, json_grammar::Node, json_grammar::Prod>,
+        Error,
+    > {
         // The byte-level lexer: spans and offsets are bytes, and it is
         // the fast path anyway.
         let spans: Vec<Spanned> = self.byte_lexer.lex_str(input).map_err(Error::from_lex)?;
@@ -341,7 +358,7 @@ impl Json {
                 Ok(ast) => vec![ast],
                 Err(pe) => return Err(lr_error(input, &spans, &pe)),
             },
-            None => self.grammar.parse(&"value", convert, &tokens),
+            None => self.grammar.parse(&json_grammar::START, convert, &tokens),
         };
         if asts.len() != 1 {
             return Err(Error::custom("syntax error: not a single JSON value"));
