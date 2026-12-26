@@ -718,3 +718,39 @@ landed (kernel + mask source feature-gated off by default, the
 streaming/partial-read contract available to whoever wants it), and
 the engine question is answered — the headroom this round went
 looking for in kernels was already spent in the arms.
+
+### The reversible write tier (2026-11-01)
+
+The print half of the original's (parse, print) pairs, ported (plan:
+docs/writejson.md). Rungs: the escape derivation (body-exit needles
+baked by `lexer!` from the Delimited shape + format policy, ONE
+mapping table both directions — pins: set ≡ hand set over 256 bytes,
+SWAR mask no-false-negative (measured 1.6M lanes: rare borrow false
+positives, zero false negatives — every consumer branches to exact
+paths on any bit), payload-level relex-and-decode law; the SWAR
+genericity A/B +0.08% at p=0.69), construction-time ambiguity
+rejection in `grammar!` (LR promotion = the unambiguity proof; the
+exact productivity fixed point catches LR-promotable-but-empty
+grammars the original's EmptyLang check exists for; budgeted
+check_ambiguity on demotion, compile error with witness — expansion
+cost unmeasurable, 0.23 vs 0.22 s touch-rebuild), and `WriteJson`
+(the derive: direct emission over the shared single-source helpers;
+the section law `read(write(v)) == v` pinned by corpus + 512-case
+proptest; the law caught a latent READ bug on first contact —
+key-signature collisions (name/note, both ('n',4)) dispatched only
+the later collider's guard, so the first unguarded arm swallowed
+both keys; every member of a multi-member signature group now
+guards).
+
+Receipts (idle machine, same session, bench doc):
+
+| writer | time |
+|---|---|
+| serde `Ser` (handle) | 1.427 ms |
+| derived `WriteJson` | **1.203 ms** (−16%) |
+| serde_json | 845 µs |
+
+The −16% is the serde-dispatch removal (~30% of the Ser profile);
+the remaining gap to serde_json is float formatting (core Grisu vs
+ryu) — the deferred number-formatting rung now has a write-side
+stake too.

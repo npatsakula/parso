@@ -258,6 +258,24 @@ fn bench_json(c: &mut Criterion) {
     g.bench_function("serde_json", |b| {
         b.iter(|| serde_json::to_string(black_box(&value)).unwrap())
     });
+    // The write tier (docs/writejson.md): the derived direct-emission
+    // writer over the bench document's own shape — no serde
+    // dispatch, no Value tree on either side.
+    {
+        use parso_json::ReadJson;
+        #[derive(ReadJson, parso_json::WriteJson)]
+        struct WEntry {
+            id: u64,
+            name: String,
+            tags: Vec<String>,
+            active: bool,
+            score: f64,
+        }
+        let entries: Vec<WEntry> = parso_json::read(&big).unwrap();
+        g.bench_function("parso-native", |b| {
+            b.iter(|| parso_json::write(black_box(&entries)).unwrap().len())
+        });
+    }
     g.finish();
 
     // Typed target: no Value tree on either side.
