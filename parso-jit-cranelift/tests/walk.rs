@@ -42,16 +42,37 @@ fn walked(handle: &Handle, kinds: &[u32]) -> Result<Vec<Reduction>, (usize, Stri
     }
 }
 
-/// Every run of up to six kinds, one of them no kind of the grammar's
-/// and one past the table: the three handles answer alike, the tape or
+/// Rules a state is left by alone, one after another: a shift by `Num`
+/// writes three, more than the checked mode's first room.
+const CHAIN: &str = r#"chain {
+    ws      = [' '];
+    Num     = ['0'..='9']+;
+    start e;
+    rule e { t = "et", e "+" t = "plus" }
+    rule t { f = "tf" }
+    rule f { Num = "num" }
+}"#;
+
+/// Every run of up to six kinds, one of them the first past the
+/// grammar's, which the compiled walk once took as the end, and one
+/// further past the table: the three handles answer alike, the tape or
 /// the token refused and what could have stood there.
 #[test]
 fn every_short_input_is_walked_as_the_interpreter_walks_it() {
-    let [interp, jit, checked] = handles(CALC);
+    let (taken, refused) = every_short_input(CALC, 6);
+    assert!(taken > 200 && refused > 1_000_000, "{taken} taken, {refused} refused");
+    // The checked mode once gave no step more than two reductions of room.
+    let (taken, refused) = every_short_input(CHAIN, 7);
+    // `1`, `1+1`, `1+1+1` and `1+1+1+1`.
+    assert!(taken == 4 && refused > 20_000, "{taken} taken, {refused} refused");
+}
+
+fn every_short_input(grammar: &str, most: u32) -> (usize, usize) {
+    let [interp, jit, checked] = handles(grammar);
     let kinds = interp.kinds().len() as u32;
-    let alphabet: Vec<u32> = (0..kinds).chain([kinds + 3]).collect();
+    let alphabet: Vec<u32> = (0..kinds).chain([kinds, kinds + 3]).collect();
     let (mut taken, mut refused) = (0, 0);
-    for len in 0..=6u32 {
+    for len in 0..=most {
         for mut code in 0..alphabet.len().pow(len) {
             let input: Vec<u32> = (0..len)
                 .map(|_| {
@@ -73,7 +94,7 @@ fn every_short_input_is_walked_as_the_interpreter_walks_it() {
             }
         }
     }
-    assert!(taken > 200 && refused > 1_000_000, "{taken} taken, {refused} refused");
+    (taken, refused)
 }
 
 /// The back end's own walk, with no handle to walk again where it

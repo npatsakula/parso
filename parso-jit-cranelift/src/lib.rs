@@ -285,8 +285,11 @@ impl Compiled {
             unsafe { tape.set_len(from + frame.tp) };
             match code {
                 STACK_FULL => stack.resize(stack_room * 2, 0),
-                // A step writes 256 reductions at most.
-                TAPE_FULL => room = frame.tp + if checked { 2 } else { room.max(256) },
+                // A step writes 256 reductions at most. The checked
+                // mode gives one more each time, so that a step that
+                // writes a chain of rules fits after as many stops as
+                // it writes.
+                TAPE_FULL => room = if checked { room + 1 } else { frame.tp + room.max(256) },
                 stopped => {
                     stack.truncate(frame.sp);
                     return (stopped, frame.pos, stack);
@@ -356,8 +359,12 @@ fn write(b: &mut FunctionBuilder, cx: &Cx, rule: u16) {
 /// stack is.
 fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory, Code), String> {
     let (states, nts, eof_col) = (ir.states(), ir.nonterminals(), ir.cols() - 1);
-    // A kind as the code is shown it, and one more: the end of input.
+    // A kind as the code is shown it, and one more: the end of input,
+    // shown as `end_kind`, past every kind a `u32` is, so that no kind
+    // read is taken as the end; its low word is `eof`, its place in a
+    // table.
     let eof = col_of.len();
+    let end_kind = 1i64 << 32 | eof as i64;
     let cell = |s: usize, kind: usize| match if kind == eof { eof_col } else { col_of[kind] as usize } {
         col if col > eof_col || (col == eof_col && kind != eof) => Cell::Refuse,
         col => ir.cell(s, col),
@@ -462,7 +469,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                     let end = field(&mut b, 9);
                     b.ins().brif(end, ended, &[], more, &[]);
                     b.switch_to_block(ended);
-                    let kind = b.ins().iconst(types::I64, eof as i64);
+                    let kind = b.ins().iconst(types::I64, end_kind);
                     b.ins().jump(state[s], &[BlockArg::Value(kind)]);
                 } else {
                     let shown = b.block_params(block)[0];
@@ -575,17 +582,26 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                     if taken.len() <= CHAIN {
                         for (kind, cell) in taken {
                             let (block, rest) = (of(&mut b, cell), b.create_block());
-                            let is = b.ins().icmp_imm_u(IntCC::Equal, shown, kind as i64);
+                            let is = b.ins().icmp_imm_u(IntCC::Equal, shown, if kind == eof { end_kind } else { kind as i64 });
                             b.ins().brif(is, block, &[], rest, &[]);
                             b.switch_to_block(rest);
                         }
                         b.ins().jump(refused, &[]);
                     } else {
                         // A kind past the table is refused, a jump by a
-                        // table going to its default past its end.
+                        // table going to its default past its end; at
+                        // `eof`, the end is told from the kind `eof`.
                         let calls: Vec<_> = (0..=eof)
                             .map(|kind| {
-                                let block = of(&mut b, cell(s, kind));
+                                let mut block = of(&mut b, cell(s, kind));
+                                if kind == eof && block != refused {
+                                    let (ended, here) = (block, b.current_block().expect("in a state"));
+                                    block = b.create_block();
+                                    b.switch_to_block(block);
+                                    let is = b.ins().icmp_imm_u(IntCC::Equal, shown, end_kind);
+                                    b.ins().brif(is, ended, &[], refused, &[]);
+                                    b.switch_to_block(here);
+                                }
                                 b.func.dfg.block_call(block, &[])
                             })
                             .collect();
