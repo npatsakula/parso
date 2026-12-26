@@ -30,6 +30,42 @@
 mod csv;
 
 use parso_derive::model::trait_lifetime;
+
+/// Where the record tier's `__private` is for emitted code: the facade's
+/// `parso-record` through `parso`, or `parso-record` itself where the
+/// crate depends on that alone (`parso_derive::runtime`, the one
+/// resolver); a crate with neither is refused in words.
+fn resolve_record() -> Result<TokenStream2, syn::Error> {
+    let krate = parso_derive::runtime("parso-record", "record");
+    let found = |of: &str| {
+        use proc_macro_crate::{FoundCrate, crate_name};
+        matches!(crate_name(of), Ok(FoundCrate::Name(_) | FoundCrate::Itself))
+    };
+    if !found("parso-record") && !found("parso") {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "parso: cannot resolve the record tier's crate, `parso` or `parso-record`",
+        ));
+    }
+    Ok(quote! { #krate::__private })
+}
+
+/// `#[derive(Scan)]`: a record, a line of fields, read by the pattern
+/// in `#[scan("{ip} - {user} [{time}] {status}")]` on the type. A field
+/// that is text is ended by what follows it; any other type ends itself
+/// and is a `Scan`; what would let a record be read two ways is refused
+/// where the type is compiled.
+#[proc_macro_derive(Scan, attributes(scan))]
+pub fn derive_scan(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    expand_scan(input.into()).into()
+}
+
+/// `#[derive(Print)]`: a record written by the pattern `#[derive(Scan)]`
+/// reads it by, a space of the pattern as one space.
+#[proc_macro_derive(Print, attributes(scan))]
+pub fn derive_print(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    expand_print(input.into()).into()
+}
 use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
@@ -1074,7 +1110,7 @@ fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream
 /// `#[derive(Scan)]`. A refusal leaves the trait implemented by a body
 /// never reached, so the one mistake is the one error.
 pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
-    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::paths::resolve_record()) {
+    let (input, rt) = match (syn::parse2::<DeriveInput>(input), resolve_record()) {
         (Ok(input), Ok(rt)) => (input, rt),
         (Err(e), _) | (_, Err(e)) => return e.to_compile_error(),
     };
@@ -1101,7 +1137,7 @@ pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
 
 /// `#[derive(Print)]`, with the same stand-in where it is refused.
 pub(crate) fn expand_print(input: TokenStream2) -> TokenStream2 {
-    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::paths::resolve_record()) {
+    let (input, rt) = match (syn::parse2::<DeriveInput>(input), resolve_record()) {
         (Ok(input), Ok(rt)) => (input, rt),
         (Err(e), _) | (_, Err(e)) => return e.to_compile_error(),
     };

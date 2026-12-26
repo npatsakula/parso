@@ -305,4 +305,4 @@ assert_eq!((total, slowest.as_str()), (15.5, "fetch"));
 
 pub use parso_record::*;
 #[cfg(feature = "macros")]
-pub use parso_macros::{Print, Scan};
+pub use parso_record_derive::{Print, Scan};

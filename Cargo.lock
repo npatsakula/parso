@@ -1163,6 +1163,7 @@ dependencies = [
  "parso-nix",
  "parso-protobuf",
  "parso-record",
+ "parso-record-derive",
  "parso-toml",
  "parso-xml",
  "proptest",
@@ -1409,6 +1410,7 @@ dependencies = [
  "parso-nix",
  "parso-protobuf",
  "parso-record",
+ "parso-record-derive",
  "parso-toml",
  "parso-xml",
  "prost",
@@ -1464,6 +1466,17 @@ name = "parso-record"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+]
+
+[[package]]
+name = "parso-record-derive"
+version = "0.1.0"
+dependencies = [
+ "parso-derive",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

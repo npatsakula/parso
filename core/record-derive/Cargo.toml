@@ -1,0 +1,15 @@
+[package]
+name = "parso-record-derive"
+version = "0.1.0"
+edition = "2024"
+description = "`#[derive(Scan)]` and `#[derive(Print)]`: a record read and written by the pattern in its `#[scan(\"…\")`, the derives of the `parso-record` tier"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+parso-derive = { path = "../derive", version = "0.1.0" }
+syn = { version = "2", features = ["parsing"] }
+quote = "1"
+proc-macro2 = "1"
+proc-macro-crate = "3"

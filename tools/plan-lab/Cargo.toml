@@ -42,6 +42,7 @@ httparse = "1.10"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../../core/core" }
 parso-record = { path = "../../core/record" }
+parso-record-derive = { path = "../../core/record-derive" }
 # For `handle`: a parser built at run time, held to the one the macros emit.
 parso-dsl = { path = "../../core/dsl" }
 parso-jit-cranelift = { path = "../../core/jit-cranelift" }

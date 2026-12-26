@@ -1,7 +1,7 @@
-//! The procedural macros of parso: `lexer!`, `grammar!`, `parser!`, and
-//! `derive(Scan)` and `derive(Print)` for records. Use them through the
-//! `parso` facade, whose `parso::guide::language` is their language with
-//! examples that run.
+//! The procedural macros of parso: `lexer!`, `grammar!` and `parser!`. Use
+//! them through the `parso` facade, whose `parso::guide::language` is their
+//! language with examples that run. (`derive(Scan)` and `derive(Print)`
+//! for records are `parso-record-derive`'s.)
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -28,8 +28,6 @@ mod reader;
 mod spans;
 mod steps;
 mod stub;
-
-mod derive_scan;
 
 #[cfg(test)]
 mod tests;
@@ -67,23 +65,6 @@ impl From<syn::Error> for Refused {
 /// printers of those values stood before, one per shape.
 pub(crate) fn baked(text: &str) -> TokenStream2 {
     text.parse().expect("a bake writes an expression")
-}
-
-/// `#[derive(Scan)]`: a record, a line of fields, read by the pattern
-/// in `#[scan("{ip} - {user} [{time}] {status}")]` on the type. A field
-/// that is text is ended by what follows it; any other type ends itself
-/// and is a `Scan`; what would let a record be read two ways is refused
-/// where the type is compiled (attribute syntax in `derive_scan.rs`).
-#[proc_macro_derive(Scan, attributes(scan))]
-pub fn derive_scan(input: TokenStream) -> TokenStream {
-    derive_scan::expand_scan(input.into()).into()
-}
-
-/// `#[derive(Print)]`: a record written by the pattern `#[derive(Scan)]`
-/// reads it by, a space of the pattern as one space.
-#[proc_macro_derive(Print, attributes(scan))]
-pub fn derive_print(input: TokenStream) -> TokenStream {
-    derive_scan::expand_print(input.into()).into()
 }
 
 #[proc_macro]

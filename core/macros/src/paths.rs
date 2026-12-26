@@ -38,24 +38,6 @@ pub(crate) fn resolve_runtime() -> Result<TokenStream2, syn::Error> {
         None => Ok(quote! { #krate::__private }),
     }
 }
-
-/// Where the record tier is for what `derive(Scan)` and `derive(Print)`
-/// emit: `record` of the facade where the user names that, the crate
-/// itself in our own workspace.
-pub(crate) fn resolve_record() -> Result<TokenStream2, syn::Error> {
-    // The crate, and its `__private` within: as the runtime's.
-    let krate = parso_derive::runtime("parso-record", "record");
-    match neither("parso-record") {
-        Some(neither) => Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            format!(
-                "parso: cannot resolve the record tier's crate, `parso` or `parso-record` {neither}"
-            ),
-        )),
-        None => Ok(quote! { #krate::__private }),
-    }
-}
-
 /// Where `parso_dsl` is for emitted code: the facade's `dsl`, or the
 /// crate itself where it is a dependency. `None` for a crate that has
 /// neither, which then has no `handle()`.

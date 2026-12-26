@@ -5,7 +5,7 @@
 //! application's log with a level and a thread, and one whose payload
 //! is JSON.
 
-use parso_macros::{Print, Scan};
+use parso_record_derive::{Print, Scan};
 use std::net::Ipv4Addr;
 
 /// A web server's combined access log.
