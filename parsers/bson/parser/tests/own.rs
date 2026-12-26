@@ -39,18 +39,30 @@ fn floats_read(v: serde_json::Value) -> serde_json::Value {
 }
 
 /// The value with every date past 9999 brought before it.
-fn tame(v: Value<'static>) -> Value<'static> {
-    match v {
-        Value::DateTime(at) => Value::DateTime(DateTime::from_millis(at.timestamp_millis() % 253_402_300_800_000)),
-        Value::Document(e) => Value::Document(e.into_iter().map(|(k, v)| (k, tame(v))).collect()),
-        Value::Array(a) => Value::Array(a.into_iter().map(tame).collect()),
-        Value::JavaScriptWithScope(scoped) => {
-            let (c, s) = scoped.into_parts();
-            let scope = tame(read::<Value>(&s).unwrap().into_owned());
-            Value::JavaScriptWithScope(JavaScriptWithScope::new(c, Cow::Owned(write(&scope).unwrap())).unwrap())
+fn tame(mut v: Value<'static>) -> Value<'static> {
+    match &mut v {
+        Value::DateTime(at) => {
+            *at = DateTime::from_millis(at.timestamp_millis() % 253_402_300_800_000);
         }
-        other => other,
+        Value::Document(e) => {
+            for (_, val) in e {
+                let inner = std::mem::replace(val, Value::Null);
+                *val = tame(inner);
+            }
+        }
+        Value::Array(a) => {
+            for val in a {
+                let inner = std::mem::replace(val, Value::Null);
+                *val = tame(inner);
+            }
+        }
+        Value::JavaScriptWithScope(scoped) => {
+            let scope = tame(read::<Value>(scoped.scope()).unwrap().into_owned());
+            *scoped = JavaScriptWithScope::new(Cow::Owned(scoped.code().to_owned()), Cow::Owned(write(&scope).unwrap())).unwrap();
+        }
+        _ => {}
     }
+    v
 }
 
 fn to_serde(v: &parso_json::Value<'_>) -> serde_json::Value {

@@ -178,7 +178,7 @@ pub trait Fields<'i, F: Format>: Sized {
     /// Reads the value at the cursor into the field `key` names, if one
     /// does, and says whether one did; the cursor is left alone where
     /// none did. A repeated key is an error, at `at`, where the key stands.
-    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error>;
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, borrowed: Option<&'i [u8]>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error>;
     /// The struct from its fields, at the end of the map: an absent
     /// field its default or an error at `at`, named after `prefix`.
     fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, parso_core::error::Error>;
@@ -197,8 +197,8 @@ impl<'i, F: Format, T: Fields<'i, F>> Fields<'i, F> for Option<T> {
     fn slots() -> Self::Slots {
         (T::slots(), false)
     }
-    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
-        let took = T::offer(&mut slots.0, key, at, cur)?;
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, borrowed: Option<&'i [u8]>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
+        let took = T::offer(&mut slots.0, key, borrowed, at, cur)?;
         slots.1 |= took;
         Ok(took)
     }
@@ -237,28 +237,39 @@ const ALL: Keys = Keys { own: &[], flat: &[], rest: false, all: true };
 /// read as `V`; an integer key is taken as its digits.
 fn offer_to_map<'i, F: Format, K: FromTextKey<'i>, V: Read<'i, F>>(
     key: Key<'_>,
+    borrowed: Option<&'i [u8]>,
     at: usize,
     cur: &mut F::Reader<'i>,
     mut insert: impl FnMut(K, V) -> bool,
 ) -> Result<bool, parso_core::error::Error> {
-    let text = match key {
-        Key::Text(bytes) => match std::str::from_utf8(bytes) {
-            Ok(s) => s.to_owned(),
-            Err(e) => {
-                return Err(parso_core::error::Error::syntax(
-                    at + e.valid_up_to(),
-                    "UTF-8 text",
-                    "bytes that are not UTF-8",
-                ));
+    let (text, raw_bytes, raw_int): (Cow<'i, str>, Option<&[u8]>, Option<i64>) = match key {
+        Key::Text(bytes) => {
+            if let Some(b) = borrowed {
+                let s = std::str::from_utf8(b).map_err(|e| {
+                    parso_core::error::Error::syntax(at + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")
+                })?;
+                (Cow::Borrowed(s), Some(bytes), None)
+            } else {
+                let s = std::str::from_utf8(bytes).map_err(|e| {
+                    parso_core::error::Error::syntax(at + e.valid_up_to(), "UTF-8 text", "bytes that are not UTF-8")
+                })?;
+                (Cow::Owned(s.to_owned()), Some(bytes), None)
             }
-        },
-        Key::Int(n) => n.to_string(),
+        }
+        Key::Int(n) => (Cow::Owned(n.to_string()), None, Some(n)),
         _ => return Ok(false),
     };
-    let k = K::from_text(Cow::Owned(text.clone())).map_err(|e| parso_core::error::Error::custom(e).with_span(at..at))?;
+    let k = K::from_text(text).map_err(|e| parso_core::error::Error::custom(e).with_span(at..at))?;
     match insert(k, V::read(cur)?) {
         true => Ok(true),
-        false => Err(parso_core::error::Error::duplicate(at, "key", text)),
+        false => {
+            let name = match (raw_bytes, raw_int) {
+                (Some(b), _) => String::from_utf8_lossy(b).into_owned(),
+                (_, Some(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            Err(parso_core::error::Error::duplicate(at, "key", name))
+        }
     }
 }
 
@@ -267,8 +278,8 @@ impl<'i, F: Format, K: FromTextKey<'i> + Ord, V: Read<'i, F>> Fields<'i, F> for 
     fn slots() -> Self {
         Self::new()
     }
-    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
-        offer_to_map::<F, K, V>(key, at, cur, |k, v| slots.insert(k, v).is_none())
+    fn offer(slots: &mut Self, key: Key<'_>, borrowed: Option<&'i [u8]>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
+        offer_to_map::<F, K, V>(key, borrowed, at, cur, |k, v| slots.insert(k, v).is_none())
     }
     fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, parso_core::error::Error> {
         Ok(slots)
@@ -288,8 +299,8 @@ where
     fn slots() -> Self {
         Self::default()
     }
-    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
-        offer_to_map::<F, K, V>(key, at, cur, |k, v| slots.insert(k, v).is_none())
+    fn offer(slots: &mut Self, key: Key<'_>, borrowed: Option<&'i [u8]>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
+        offer_to_map::<F, K, V>(key, borrowed, at, cur, |k, v| slots.insert(k, v).is_none())
     }
     fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, parso_core::error::Error> {
         Ok(slots)
@@ -500,7 +511,8 @@ impl Keys {
 }
 
 const fn push(mut pieces: Pieces, piece: &'static str) -> Pieces {
-    if pieces.1 < pieces.0.len() && !piece.is_empty() {
+    if !piece.is_empty() {
+        assert!(pieces.1 < pieces.0.len(), "flattened key prefix exceeds 16 segments");
         pieces.0[pieces.1] = piece;
         pieces.1 += 1;
     }
@@ -2112,6 +2124,7 @@ mod tests {
         let mut cur = Cursor { input: b"1", at: 0 };
         let err = offer_to_map::<Bytes, String, u8>(
             Key::Text(b"a\xffb"),
+            None,
             10,
             &mut cur,
             |_, _| true,

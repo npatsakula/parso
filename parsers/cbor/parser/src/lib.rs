@@ -116,8 +116,8 @@
 //!
 //! Not here: a tuple or an enum's variant that says no count, which is
 //! refused; big numbers, tags 2 and 3, which are a tag and bytes like
-//! any other; a simple value written in two bytes that one would hold,
-//! which is read as it stands (and refused by [`read_canonical`]); the
+//! any other; a simple value written in two bytes that one would hold
+//! (`0xF8 0x00..=0x1F`), which the grammar already refuses at lex time; the
 //! length-first order of RFC 7049 §3.9 (RFC 8949 §4.2.3), which some
 //! protocols ask for in place of the bytewise one.
 #![forbid(unsafe_code)]

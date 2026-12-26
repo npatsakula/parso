@@ -121,7 +121,69 @@ fn transfer_coding(headers: &[Header<'_>], minor: u8) -> Result<Option<bool>> {
             let elem = bytes[start..i].trim_ascii();
             if !elem.is_empty() {
                 let (name, has_params) = match elem.iter().position(|&b| b == b';') {
-                    Some(semi) => (elem[..semi].trim_ascii(), true),
+                    Some(semi) => {
+                        let mut p = &elem[semi + 1..];
+                        loop {
+                            let mut j = 0usize;
+                            let mut pq = false;
+                            let mut pesc = false;
+                            while j < p.len() {
+                                let b = p[j];
+                                if pq {
+                                    if pesc {
+                                        pesc = false;
+                                    } else if b == b'\\' {
+                                        pesc = true;
+                                    } else if b == b'"' {
+                                        pq = false;
+                                    }
+                                } else if b == b'"' {
+                                    pq = true;
+                                } else if b == b';' {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            let param = p[..j].trim_ascii();
+                            let Some(eq) = param.iter().position(|&b| b == b'=') else {
+                                return refused("a valid transfer parameter", param);
+                            };
+                            let pkey = param[..eq].trim_ascii();
+                            let pval = param[eq + 1..].trim_ascii();
+                            if pkey.is_empty() || !pkey.iter().all(|&b| is_tchar(b)) {
+                                return refused("a valid transfer parameter name", param);
+                            }
+                            let valid_val = if pval.len() >= 2 && pval.starts_with(b"\"") && pval.ends_with(b"\"") {
+                                let inner = &pval[1..pval.len() - 1];
+                                let mut k = 0;
+                                let mut ok = true;
+                                while k < inner.len() {
+                                    if inner[k] == b'\\' {
+                                        k += 1;
+                                        if k >= inner.len() {
+                                            ok = false;
+                                            break;
+                                        }
+                                    } else if inner[k] == b'"' {
+                                        ok = false;
+                                        break;
+                                    }
+                                    k += 1;
+                                }
+                                ok
+                            } else {
+                                !pval.is_empty() && pval.iter().all(|&b| is_tchar(b))
+                            };
+                            if !valid_val {
+                                return refused("a valid transfer parameter value", param);
+                            }
+                            if j == p.len() {
+                                break;
+                            }
+                            p = &p[j + 1..];
+                        }
+                        (elem[..semi].trim_ascii(), true)
+                    }
                     None => (elem, false),
                 };
                 if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {

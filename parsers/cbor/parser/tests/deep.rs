@@ -54,6 +54,50 @@ fn an_embedded_item_counts_the_depth_around_it() {
     assert!(read(100).is_ok());
     let error = read(2_000).expect_err("past the depth");
     assert!(matches!(error.kind(), parso_cbor::ErrorKind::Limit { what: "nesting", .. }), "{error}");
+    // 500 arrays wrapping tag(24) wrapping 500 arrays must be refused (total depth 1002 > 512).
+    let mut inner = vec![0x80u8];
+    for _ in 0..500 {
+        let mut next = vec![0x81u8];
+        next.extend_from_slice(&inner);
+        inner = next;
+    }
+    let mut doc = vec![0xd8, 0x18, 0x5a];
+    doc.extend((inner.len() as u32).to_be_bytes());
+    doc.extend(inner);
+    for _ in 0..500 {
+        let mut next = vec![0x81u8];
+        next.extend_from_slice(&doc);
+        doc = next;
+    }
+    let bypass = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || parso_cbor::read::<parso_cbor::Value>(&doc).map(drop))
+        .unwrap()
+        .join()
+        .expect("does not overflow");
+    // Value does not enter tag 24, so test through Embedded<Value>.
+    let mut inner = vec![0x80u8];
+    for _ in 0..500 {
+        let mut next = vec![0x81u8];
+        next.extend_from_slice(&inner);
+        inner = next;
+    }
+    let mut emb = vec![0xd8, 0x18, 0x5a];
+    emb.extend((inner.len() as u32).to_be_bytes());
+    emb.extend(inner);
+    assert!(bypass.is_ok());
+    let mut outer = emb;
+    for _ in 0..500 {
+        let mut next = vec![0x81u8];
+        next.extend_from_slice(&outer);
+        outer = next;
+    }
+    let mut cur = parso_cbor::Reader::new(&outer);
+    for _ in 0..500 {
+        let _ = cur.begin_array().unwrap();
+    }
+    let err = <parso_cbor::Embedded<parso_cbor::Value> as parso_cbor::Read<parso_cbor::Cbor>>::read(&mut cur).unwrap_err();
+    assert!(matches!(err.kind(), parso_cbor::ErrorKind::Limit { what: "nesting", .. }), "{err}");
 }
 
 /// A value built by hand one past the depth the reader reads, or
@@ -69,8 +113,7 @@ fn a_value_built_past_the_depth_is_refused_by_the_write() {
             let v = nested(depth);
             let e = parso_cbor::write(&v).unwrap_err();
             assert!(matches!(e.kind(), parso_cbor::ErrorKind::Limit { limit: l, .. } if *l == limit), "{e}");
-            // Its drop recurses as deep, which is not this test's.
-            std::mem::forget(v);
+            drop(v);
         }
     });
 }

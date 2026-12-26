@@ -191,28 +191,125 @@ impl Value<'_> {
     /// The value with nothing borrowed, to outlive its input.
     pub fn into_owned(self) -> Value<'static> {
         let own = |c: Cow<'_, str>| Cow::Owned(c.into_owned());
-        match self {
-            Value::Double(v) => Value::Double(v),
-            Value::String(t) => Value::String(own(t)),
-            Value::Document(e) => Value::Document(e.into_iter().map(|(k, v)| (own(k), v.into_owned())).collect()),
-            Value::Array(a) => Value::Array(a.into_iter().map(Value::into_owned).collect()),
-            Value::Binary(b) => Value::Binary(Binary { subtype: b.subtype, bytes: Cow::Owned(b.bytes.into_owned()) }),
-            Value::Undefined => Value::Undefined,
-            Value::ObjectId(id) => Value::ObjectId(id),
-            Value::Boolean(b) => Value::Boolean(b),
-            Value::DateTime(t) => Value::DateTime(t),
-            Value::Null => Value::Null,
-            Value::Regex(r) => Value::Regex(Regex { pattern: own(r.pattern), options: own(r.options) }),
-            Value::DbPointer(ns, id) => Value::DbPointer(own(ns), id),
-            Value::JavaScript(c) => Value::JavaScript(own(c)),
-            Value::Symbol(s) => Value::Symbol(own(s)),
-            Value::JavaScriptWithScope(scoped) => Value::JavaScriptWithScope(scoped.into_owned()),
-            Value::Int32(n) => Value::Int32(n),
-            Value::Timestamp(t) => Value::Timestamp(t),
-            Value::Int64(n) => Value::Int64(n),
-            Value::Decimal128(d) => Value::Decimal128(d),
-            Value::MaxKey => Value::MaxKey,
-            Value::MinKey => Value::MinKey,
+        enum Frame<'a> {
+            Doc {
+                iter: std::vec::IntoIter<(Cow<'a, str>, Value<'a>)>,
+                cur_key: Option<Cow<'static, str>>,
+                out: Vec<(Cow<'static, str>, Value<'static>)>,
+            },
+            Arr {
+                iter: std::vec::IntoIter<Value<'a>>,
+                out: Vec<Value<'static>>,
+            },
+        }
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut cur = self;
+        loop {
+            let owned = match &mut cur {
+                Value::Document(e) => {
+                    let e = std::mem::take(e);
+                    stack.push(Frame::Doc {
+                        iter: e.into_iter(),
+                        cur_key: None,
+                        out: Vec::new(),
+                    });
+                    match stack.last_mut().unwrap() {
+                        Frame::Doc { iter, cur_key, .. } => match iter.next() {
+                            Some((k, v)) => {
+                                *cur_key = Some(own(k));
+                                cur = v;
+                                continue;
+                            }
+                            None => match stack.pop().unwrap() {
+                                Frame::Doc { out, .. } => Value::Document(out),
+                                _ => unreachable!(),
+                            },
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+                Value::Array(a) => {
+                    let a = std::mem::take(a);
+                    stack.push(Frame::Arr {
+                        iter: a.into_iter(),
+                        out: Vec::new(),
+                    });
+                    match stack.last_mut().unwrap() {
+                        Frame::Arr { iter, .. } => match iter.next() {
+                            Some(v) => {
+                                cur = v;
+                                continue;
+                            }
+                            None => match stack.pop().unwrap() {
+                                Frame::Arr { out, .. } => Value::Array(out),
+                                _ => unreachable!(),
+                            },
+                        },
+                        _ => unreachable!(),
+                    }
+                }
+                Value::Double(v) => Value::Double(*v),
+                Value::String(t) => Value::String(own(std::mem::take(t))),
+                Value::Binary(b) => Value::Binary(Binary {
+                    subtype: b.subtype,
+                    bytes: Cow::Owned(std::mem::take(&mut b.bytes).into_owned()),
+                }),
+                Value::Undefined => Value::Undefined,
+                Value::ObjectId(id) => Value::ObjectId(*id),
+                Value::Boolean(b) => Value::Boolean(*b),
+                Value::DateTime(t) => Value::DateTime(*t),
+                Value::Null => Value::Null,
+                Value::Regex(r) => Value::Regex(Regex {
+                    pattern: own(std::mem::take(&mut r.pattern)),
+                    options: own(std::mem::take(&mut r.options)),
+                }),
+                Value::DbPointer(ns, id) => Value::DbPointer(own(std::mem::take(ns)), *id),
+                Value::JavaScript(c) => Value::JavaScript(own(std::mem::take(c))),
+                Value::Symbol(s) => Value::Symbol(own(std::mem::take(s))),
+                Value::JavaScriptWithScope(scoped) => {
+                    let moved = std::mem::replace(
+                        scoped,
+                        crate::JavaScriptWithScope::from_written_scope(Cow::Borrowed(""), Cow::Borrowed(&[])),
+                    );
+                    Value::JavaScriptWithScope(moved.into_owned())
+                }
+                Value::Int32(n) => Value::Int32(*n),
+                Value::Timestamp(t) => Value::Timestamp(*t),
+                Value::Int64(n) => Value::Int64(*n),
+                Value::Decimal128(d) => Value::Decimal128(*d),
+                Value::MaxKey => Value::MaxKey,
+                Value::MinKey => Value::MinKey,
+            };
+            let mut produced = owned;
+            loop {
+                match stack.last_mut() {
+                    None => return produced,
+                    Some(Frame::Doc { iter, cur_key, out }) => {
+                        let k = cur_key.take().expect("key set before descending");
+                        out.push((k, produced));
+                        if let Some((next_k, next_v)) = iter.next() {
+                            *cur_key = Some(own(next_k));
+                            cur = next_v;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Doc { out, .. } => produced = Value::Document(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Some(Frame::Arr { iter, out }) => {
+                        out.push(produced);
+                        if let Some(next_v) = iter.next() {
+                            cur = next_v;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Arr { out, .. } => produced = Value::Array(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
         }
     }
 }

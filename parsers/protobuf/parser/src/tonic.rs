@@ -26,6 +26,20 @@ pub struct ProtoCodec<E, D> {
     _types: PhantomData<fn(E) -> D>,
 }
 
+impl<E, D> Clone for ProtoCodec<E, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E, D> Copy for ProtoCodec<E, D> {}
+
+impl<E, D> std::fmt::Debug for ProtoCodec<E, D> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtoCodec").finish()
+    }
+}
+
 impl<E, D> Default for ProtoCodec<E, D> {
     fn default() -> Self {
         ProtoCodec { _types: PhantomData }
@@ -63,9 +77,13 @@ impl<E: Write<Proto>> Encoder for ProtoEncoder<E> {
     type Error = Status;
 
     fn encode(&mut self, item: E, dst: &mut EncodeBuf<'_>) -> Result<(), Status> {
+        const KEPT: usize = 64 * 1024;
         self.buf.clear();
         crate::write_into(&item, &mut self.buf);
         dst.put_slice(&self.buf);
+        if self.buf.capacity() > KEPT {
+            self.buf.shrink_to(KEPT);
+        }
         Ok(())
     }
 }

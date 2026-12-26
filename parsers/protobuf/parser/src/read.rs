@@ -92,6 +92,12 @@ pub trait ReadValue<'i>: Sized {
     /// Takes the field ahead as one value.
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error>;
 
+    /// Takes the field ahead directly into a heap-allocated `Box<Self>`.
+    #[inline]
+    fn read_boxed(cur: &mut Reader<'i>) -> Result<Box<Self>, Error> {
+        Self::read(cur).map(Box::new)
+    }
+
     /// Takes the field ahead into a value there is already: the value
     /// read, but for a message, which is the fields of both.
     #[inline]
@@ -229,7 +235,7 @@ impl<'i> ReadValue<'i> for Vec<u8> {
 impl<'i, T: ReadValue<'i>> ReadValue<'i> for Box<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        T::read(cur).map(Box::new)
+        T::read_boxed(cur)
     }
 
     #[inline]

@@ -97,12 +97,17 @@ impl Dialect for Json<'_> {
     fn pending(&self) -> Pending {
         let krate = self.krate;
         let of = self.fields_of(&syn::parse_quote! { Self });
+        let life = self.life();
         Pending {
-            slots: quote! { ::std::vec::Vec<(::std::vec::Vec<u8>, (usize, u32))> },
+            slots: quote! { ::std::vec::Vec<(::std::borrow::Cow<#life, [u8]>, (usize, u32))> },
             offer: quote! {
                 match __key {
                     #krate::__private::Key::Text(__t) if #of::KEYS.has(__key) => {
-                        __slots.1.push((__t.to_vec(), cur.checkpoint()));
+                        let __saved = match __borrowed {
+                            ::core::option::Option::Some(__b) => ::std::borrow::Cow::Borrowed(__b),
+                            ::core::option::Option::None => ::std::borrow::Cow::Owned(__t.to_vec()),
+                        };
+                        __slots.1.push((__saved, cur.checkpoint()));
                         cur.skip_value()?;
                         ::core::result::Result::Ok(true)
                     }
@@ -118,7 +123,10 @@ impl Dialect for Json<'_> {
         quote! {
             for (__k, __mark) in &__pending {
                 cur.reread(*__mark)?;
-                let __key = #krate::__private::Key::Text(__k);
+                let (__key, __borrowed) = match __k {
+                    ::std::borrow::Cow::Borrowed(__b) => (#krate::__private::Key::Text(*__b), ::core::option::Option::Some(*__b)),
+                    ::std::borrow::Cow::Owned(__t) => (#krate::__private::Key::Text(__t), ::core::option::Option::None),
+                };
                 let __key_at = 0usize;
                 let ( #(#names,)* ) = ( #(&mut #own,)* );
                 if !(#offer) && __deny_unknown_replay {

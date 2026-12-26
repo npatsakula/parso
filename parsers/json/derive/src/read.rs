@@ -386,10 +386,11 @@ fn rich_fallback(
     let offers = flats.iter().map(|f| {
         let (i, of, prefix) = (flat_ident(&f.ident), fields_of(krate, life, &f.ty), f.flatten().unwrap_or_default());
         quote! {
-            if let ::core::option::Option::Some(__k) = #krate::__private::Key::Text(__kb).strip(#prefix)
-                && #of::offer(&mut #i, __k, 0, cur)?
-            {
-                break '__key;
+            if let ::core::option::Option::Some(__k) = #krate::__private::Key::Text(__kb).strip(#prefix) {
+                let __b = __borrowed.and_then(|__s| __s.strip_prefix(#prefix.as_bytes()));
+                if #of::offer(&mut #i, __k, __b, 0, cur)? {
+                    break '__key;
+                }
             }
         }
     });
@@ -421,16 +422,16 @@ fn rich_fallback(
         '__key: {
             let raw = cur.borrow_range(ks, ke);
             let __esc: ::std::string::String;
-            let __kb: &[u8] = if raw.as_bytes().contains(&b'\\') {
+            let (__kb, __borrowed): (&[u8], ::core::option::Option<&#life [u8]>) = if raw.as_bytes().contains(&b'\\') {
                 __esc = #krate::__private::unescape(raw).map_err(|e| e.with_span((t.start + 1) as usize..(t.start + 1) as usize))?.into_owned();
                 match __esc.as_str() {
                     #( #decoded )*
                     #( #skip_decoded )*
                     _ => {}
                 }
-                __esc.as_bytes()
+                (__esc.as_bytes(), ::core::option::Option::None)
             } else {
-                raw.as_bytes()
+                (raw.as_bytes(), ::core::option::Option::Some(raw.as_bytes()))
             };
             #( #skips )*
             #( #offers )*
@@ -595,9 +596,8 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         &quote! { #kind::NULL },
         // A variant is named by text or an object of it: no number.
         &quote! { #kind::TEXT | #kind::MAP },
-        // An untagged variant's tuple of one field is its value even
-        // where the field is skipped: the walk reads it so.
-        true,
+        // Skipped tuple fields are excluded from the read shape.
+        false,
     );
     let written = emit::container_written(
         c,
@@ -608,9 +608,8 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         // Written, a variant is named by text, and what it holds is
         // the object of one pair: no number.
         &quote! { #kind::TEXT | #kind::MAP },
-        // An untagged variant's tuple of one field is its value even
-        // where the field is skipped: the write writes it so.
-        true,
+        // Skipped tuple fields are excluded from the written shape.
+        false,
     );
     // The untagged order check's side of JSON, as the shared emitter
     // takes it from a format: this crate and its `Read`, a unit the
@@ -879,27 +878,27 @@ fn untagged_body(
     let tries = vars.iter().map(|v| {
         let vident = &v.ident;
         let path = quote! { #name::#vident };
-        // The walk's unit is the literal, and a variant's tuple of one
-        // field is its value even where the field is skipped: the walk
-        // reads it so.
-        let kinds = emit::shape_kinds(krate, c, &read_trait, &quote! { #kind::NULL }, true, &v.shape);
+        // Skipped tuple fields are excluded so a single active field
+        // matches the value's own kind rather than `ARRAY`.
+        let kinds = emit::shape_kinds(krate, c, &read_trait, &quote! { #kind::NULL }, false, &v.shape);
         let value = match &v.shape {
             MShape::Tuple(f) => {
                 let active: Vec<usize> = f.iter().enumerate().filter(|(_, fl)| !fl.skip() || fl.placed()).map(|(i, _)| i).collect();
                 if active.len() == 1 {
                     let keep = active[0];
-                    let expr = field_read(krate, life, &f[keep]);
                     let args: Vec<_> = f.iter().enumerate().map(|(i, fl)| {
                         if i == keep {
-                            quote! { __v }
-                        } else if fl.placed() {
-                            quote! { cur.pos() }
+                            if fl.skip() && fl.placed() {
+                                let d = fl.place_default();
+                                quote! {{ cur.skip_value()?; #d }}
+                            } else {
+                                field_read(krate, life, fl)
+                            }
                         } else {
-                            quote! { #krate::__private::Default::default() }
+                            fl.place_default()
                         }
                     }).collect();
                     quote! { (|| -> ::core::result::Result<_, #krate::Error> {
-                        let __v = #expr;
                         ::core::result::Result::Ok(#path(#(#args),*))
                     })() }
                 } else {
@@ -1042,20 +1041,19 @@ fn enum_body(
                     let active: Vec<usize> = fields.iter().enumerate().filter(|(_, fl)| !fl.skip() || fl.placed()).map(|(i, _)| i).collect();
                     if active.len() == 1 {
                         let keep = active[0];
-                        let expr = field_read(krate, life, &fields[keep]);
                         let args: Vec<_> = fields.iter().enumerate().map(|(i, fl)| {
                             if i == keep {
-                                quote! { __v }
-                            } else if fl.placed() {
-                                quote! { cur.pos() }
+                                if fl.skip() && fl.placed() {
+                                    let d = fl.place_default();
+                                    quote! {{ cur.skip_value()?; #d }}
+                                } else {
+                                    field_read(krate, life, fl)
+                                }
                             } else {
-                                quote! { #krate::__private::Default::default() }
+                                fl.place_default()
                             }
                         }).collect();
-                        quote! {{
-                            let __v = #expr;
-                            #path(#(#args),*)
-                        }}
+                        quote! { #path(#(#args),*) }
                     } else {
                         tuple_read(krate, life, path, fields, &format!("variant `{vname}`"))
                     }
@@ -1222,20 +1220,19 @@ fn adjacent_body(
                     let active: Vec<usize> = fields.iter().enumerate().filter(|(_, fl)| !fl.skip() || fl.placed()).map(|(i, _)| i).collect();
                     if active.len() == 1 {
                         let keep = active[0];
-                        let expr = field_read(krate, life, &fields[keep]);
                         let args: Vec<_> = fields.iter().enumerate().map(|(i, fl)| {
                             if i == keep {
-                                quote! { __v }
-                            } else if fl.placed() {
-                                quote! { cur.pos() }
+                                if fl.skip() && fl.placed() {
+                                    let d = fl.place_default();
+                                    quote! {{ cur.skip_value()?; #d }}
+                                } else {
+                                    field_read(krate, life, fl)
+                                }
                             } else {
-                                quote! { #krate::__private::Default::default() }
+                                fl.place_default()
                             }
                         }).collect();
-                        quote! {{
-                            let __v = #expr;
-                            #path(#(#args),*)
-                        }}
+                        quote! { #path(#(#args),*) }
                     } else {
                         tuple_read(krate, life, path, fields, &format!("variant `{}`", v.name))
                     }
@@ -1436,12 +1433,18 @@ fn tagged_body(
             let vident = &v.ident;
             let path = quote! { #name::#vident };
             let vname = &v.name;
-            if Container::holds_name(v) {
-                // The name it holds is the one read; the rest is skipped.
-                return quote! { #vname => {
-                    cur.skip_value()?;
-                    ::core::result::Result::Ok(#path(::core::convert::From::from(__other_name.unwrap_or_default())))
-                } };
+            if v.other {
+                return if Container::holds_name(v) {
+                    quote! { #vname => {
+                        cur.skip_value()?;
+                        ::core::result::Result::Ok(#path(::core::convert::From::from(__other_name.unwrap_or_default())))
+                    } }
+                } else {
+                    quote! { #vname => {
+                        cur.skip_value()?;
+                        ::core::result::Result::Ok(#path)
+                    } }
+                };
             }
             let walk = object_walk(krate, life, path, v.shape.fields(), deny, &skip_tags, None);
             quote! { #vname => { #walk } }

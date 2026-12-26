@@ -681,8 +681,9 @@ impl<'i, T> Records<'i, T> {
     /// for as many threads. An error's offset is still the buffer's.
     pub fn split(self, parts: usize) -> Vec<Records<'i, T>> {
         let (input, end) = (self.input, self.input.len());
+        let parts = parts.clamp(1, (end - self.at).max(1));
         let mut cuts = vec![self.at];
-        for part in 1..parts.max(1) {
+        for part in 1..parts {
             let aim = self.at + (end - self.at) / parts * part;
             let cut = aim + line_len(&input[aim..]);
             let cut = (cut + 1).min(end);

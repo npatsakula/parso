@@ -243,7 +243,7 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
         quote! { &self.#m }
     };
     let by_bind = |f: &Field| {
-        let id = &f.ident;
+        let id = emit::field_bind(f);
         quote! { #id }
     };
     let mut fields_impl = quote! {};

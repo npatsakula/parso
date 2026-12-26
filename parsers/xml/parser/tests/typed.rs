@@ -451,7 +451,7 @@ fn what_a_reader_by_name_refuses() {
         ("<shelf id='1'><flag n='-'>b</flag></shelf>", "byte 14: expected u32, found `-` (path: shelf.flag[0])", "a variant's attribute"),
         ("<shelf id='1'><title>t</title><empty><q/></empty></shelf>", "byte 37: expected an empty <empty>, found one with a child (path: shelf.empty[0])", "a unit variant with a child"),
         ("<shelf id='1'><title>a<b/></title></shelf>", "byte 22: expected text, found StartTag { name: \"b\", attrs: [], self_closing: true } (path: shelf.title)", "an element where text was wanted"),
-        ("<shelf id='1'><title>t</title><star>x</star></shelf>", "byte 37: expected u32, found `x` (path: shelf.star[0])", "a variant's text"),
+        ("<shelf id='1'><title>t</title><star>x</star></shelf>", "byte 36: expected u32, found `x` (path: shelf.star[0])", "a variant's text"),
         ("<shelf id='1'><title>t</title>", "byte 30: the input ends inside element `shelf`", "the end, which is the walk's to refuse"),
     ];
     for (doc, needle, why) in cases {
@@ -853,4 +853,10 @@ fn regression_comments_pis_cdata_and_generic_xml_derive() {
     out.clear();
     parso_xml::write_into(&c, "item", &mut out).unwrap();
     assert_eq!(parso_xml::read::<Choice<u32>>(&out, "item").unwrap(), c);
+}
+
+#[test]
+fn regression_scalar_trailing_comment_and_cdata() {
+    assert_eq!(parso_xml::read::<u32>("<n>1<!-- trailing --></n>", "n").unwrap(), 1);
+    assert_eq!(parso_xml::read::<u32>("<n>1<![CDATA[2]]></n>", "n").unwrap(), 12);
 }

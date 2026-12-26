@@ -462,7 +462,8 @@ fn nesting_has_a_limit_and_no_stack() {
     for (doc, n) in [
         (format!("{} = 1", key(limit + 1)), limit + 1),
         (format!("[{}]", key(limit)), limit),
-        (format!("[[{}]]", key(limit)), limit),
+        // An array-of-tables header adds an Array wrapper around the leaf Table.
+        (format!("[[{}]]", key(limit - 1)), limit - 1),
         (format!("x = {{{} = 1}}", key(limit)), limit),
         (format!("[{}]\n{} = 1", key(limit / 2), key(limit / 2 + 1)), limit + 1),
     ] {

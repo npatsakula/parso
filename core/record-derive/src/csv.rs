@@ -36,7 +36,13 @@ pub(super) fn row(input: &DeriveInput) -> syn::Result<Option<Row>> {
         _ => return Err(syn::Error::new(name.span(), "a CSV row is a struct of one field a column")),
     };
     let read = fields.iter().enumerate().map(|(place, f)| field(place, f, true)).collect::<syn::Result<Vec<_>>>()?;
-    let binds = read.iter().map(|f| &f.bind);
+    let binds = read.iter().map(|f| {
+        let bind = &f.bind;
+        match &f.member {
+            Some(m) => quote! { #m: #bind },
+            None => quote! { #bind },
+        }
+    });
     let made = match fields {
         Fields::Named(_) => quote! { #name { #(#binds),* } },
         _ => quote! { #name ( #(#binds),* ) },

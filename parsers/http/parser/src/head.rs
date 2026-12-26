@@ -83,8 +83,8 @@ impl crate::Ends for HeadEnds {
             let line = &bytes[start..end];
             let spaces = line.iter().all(|b| b" \t\r\n".contains(b));
             match (self.lines, spaces) {
-                (0, true) if line.len() <= 2 => continue,
-                (_, true) if line.len() <= 2 || self.lines < 2 => return Ok(Prefix::Value((), end)),
+                (0, true) if matches!(line, b"\r\n" | b"\n") => continue,
+                (_, true) if matches!(line, b"\r\n" | b"\n") || self.lines < 2 => return Ok(Prefix::Value((), end)),
                 _ if line.len() > self.limits.line => return Ok(Prefix::Value((), end)),
                 _ => self.lines += usize::from(self.lines == 0 || !matches!(line[0], b' ' | b'\t')),
             }

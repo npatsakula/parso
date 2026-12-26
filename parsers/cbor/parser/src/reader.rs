@@ -54,6 +54,34 @@ impl<'i> Reader<'i> {
         self
     }
 
+    /// Remaining nesting depth before the token currently ahead.
+    #[doc(hidden)]
+    #[inline]
+    pub fn remaining_depth(&self) -> usize {
+        self.lexer().max_depth().saturating_sub(self.lexer().depth_before())
+    }
+
+    /// Lightweight base snapshot holding the whole input with empty stacks.
+    #[doc(hidden)]
+    #[inline]
+    pub fn base_snapshot(&self) -> Self {
+        Reader::from_ahead(self.lexer().base_snapshot())
+    }
+
+    /// Reconstructs a zero-frame reader over `input[start..end]` with `max_depth`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn slice_value(&self, start: usize, end: usize, max_depth: usize) -> Self {
+        Reader::from_ahead(self.lexer().slice_at(start, end, max_depth))
+    }
+
+    /// Marks the pending value ahead for replay.
+    #[doc(hidden)]
+    #[inline]
+    pub fn save_pending(&self) -> usize {
+        self.pos()
+    }
+
     /// The input's bytes from `at` to the next token: what a value read
     /// since `at` stood on, as a kept field's raw bytes are taken.
     #[doc(hidden)]

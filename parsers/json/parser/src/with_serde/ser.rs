@@ -416,29 +416,43 @@ impl<'a> serde::Serializer for KeySer<'a> {
     fn serialize_bool(self, _v: bool) -> Result<()> {
         key_reject()
     }
-    fn serialize_i8(self, _v: i8) -> Result<()> {
-        key_reject()
+    fn serialize_i8(self, v: i8) -> Result<()> {
+        self.serialize_i64(v as i64)
     }
-    fn serialize_i16(self, _v: i16) -> Result<()> {
-        key_reject()
+    fn serialize_i16(self, v: i16) -> Result<()> {
+        self.serialize_i64(v as i64)
     }
-    fn serialize_i32(self, _v: i32) -> Result<()> {
-        key_reject()
+    fn serialize_i32(self, v: i32) -> Result<()> {
+        self.serialize_i64(v as i64)
     }
-    fn serialize_i64(self, _v: i64) -> Result<()> {
-        key_reject()
+    fn serialize_i64(self, v: i64) -> Result<()> {
+        use std::fmt::Write as _;
+        let _ = write!(self.out, "\"{v}\"");
+        Ok(())
     }
-    fn serialize_u8(self, _v: u8) -> Result<()> {
-        key_reject()
+    fn serialize_u8(self, v: u8) -> Result<()> {
+        self.serialize_u64(v as u64)
     }
-    fn serialize_u16(self, _v: u16) -> Result<()> {
-        key_reject()
+    fn serialize_u16(self, v: u16) -> Result<()> {
+        self.serialize_u64(v as u64)
     }
-    fn serialize_u32(self, _v: u32) -> Result<()> {
-        key_reject()
+    fn serialize_u32(self, v: u32) -> Result<()> {
+        self.serialize_u64(v as u64)
     }
-    fn serialize_u64(self, _v: u64) -> Result<()> {
-        key_reject()
+    fn serialize_u64(self, v: u64) -> Result<()> {
+        use std::fmt::Write as _;
+        let _ = write!(self.out, "\"{v}\"");
+        Ok(())
+    }
+    fn serialize_i128(self, v: i128) -> Result<()> {
+        use std::fmt::Write as _;
+        let _ = write!(self.out, "\"{v}\"");
+        Ok(())
+    }
+    fn serialize_u128(self, v: u128) -> Result<()> {
+        use std::fmt::Write as _;
+        let _ = write!(self.out, "\"{v}\"");
+        Ok(())
     }
     fn serialize_f32(self, _v: f32) -> Result<()> {
         key_reject()

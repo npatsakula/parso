@@ -129,6 +129,10 @@ pub struct Chunked {
     /// Where the trailer section began within the current buffer (`0`
     /// before the last chunk).
     trailer_start: usize,
+    /// Number of `\n` bytes seen in the trailer section so far, and the
+    /// index within `input` up to which they have been counted.
+    trailer_lines: usize,
+    trailer_checked: usize,
 }
 
 impl Default for Chunked {
@@ -145,7 +149,7 @@ impl Chunked {
 
     /// At a body's first byte, under `limits`.
     pub fn with_limits(limits: ChunkLimits) -> Chunked {
-        Chunked { state: State::Line { after_data: false }, limits, seen: 0, scanned: 0, trailer_start: 0 }
+        Chunked { state: State::Line { after_data: false }, limits, seen: 0, scanned: 0, trailer_start: 0, trailer_lines: 0, trailer_checked: 0 }
     }
 
     /// Whether the body's end was read: [`Piece::End`] was given.
@@ -180,6 +184,11 @@ impl Chunked {
                     && let Some(rest) = input.get(self.scanned - 1..)
                     && !rest.windows(3).any(|w| w == b"\n\r\n")
                 {
+                    if self.trailer_start > 0 {
+                        let from = self.trailer_checked.max(self.trailer_start).min(input.len());
+                        self.trailer_lines += input[from..].iter().filter(|&&b| b == b'\n').count();
+                        self.trailer_checked = input.len();
+                    }
                     self.scanned = self.scanned.max(input.len() - 2);
                     return self.bounded(input, input.len() + 1);
                 }
@@ -188,7 +197,7 @@ impl Chunked {
                 let read = Prefix::of_read(read, cur.ran_out(), input.len())?;
                 match read {
                     Prefix::Value((piece, state), took) => {
-                        (self.state, self.scanned, self.trailer_start) = (state, 0, 0);
+                        (self.state, self.scanned, self.trailer_start, self.trailer_lines, self.trailer_checked) = (state, 0, 0, 0, 0);
                         if let Piece::Chunk { size, .. } = piece {
                             self.seen += size;
                         }
@@ -229,6 +238,8 @@ impl Chunked {
         let start = token.start() + token.len();
         self.scanned = start;
         self.trailer_start = start;
+        self.trailer_lines = 0;
+        self.trailer_checked = start;
         let limits = &self.limits.trailers;
         let mut trailers = Vec::new();
         loop {
@@ -257,8 +268,12 @@ impl Chunked {
     /// one and its trailers, whose bytes there already pass them.
     fn bounded<T>(&self, input: &[u8], needed: usize) -> Result<Prefix<T>> {
         if self.trailer_start > 0 {
-            if input.len().saturating_sub(self.trailer_start) > self.limits.trailers.head {
+            let tail = &input[self.trailer_start.min(input.len())..];
+            if tail.len() > self.limits.trailers.head {
                 return Err(Error::limit(self.trailer_start, "bytes in a trailer section", self.limits.trailers.head));
+            }
+            if self.trailer_lines > self.limits.trailers.headers {
+                return Err(Error::limit(self.trailer_start, "trailer fields", self.limits.trailers.headers));
             }
             let start = input.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
             if input.len() - start > self.limits.trailers.line {

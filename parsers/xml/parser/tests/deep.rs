@@ -103,3 +103,11 @@ fn xml_readers_agree_on_empty_element_depth_contract() {
         assert!(saw_err, "events_reader must reject nesting past max_depth");
     });
 }
+
+#[test]
+fn parse_ast_enforces_max_depth() {
+    let g = parso_xml::grammar::XmlGrammar::with_limits(Limits::depth(2)).unwrap();
+    assert!(g.parse_ast("<a><b/></a>").is_ok());
+    let err = g.parse_ast("<a><b><c></c></b></a>").unwrap_err();
+    assert!(matches!(err.kind(), parso_xml::ErrorKind::Limit { what: "nesting", limit: 2 }), "{err}");
+}

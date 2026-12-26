@@ -209,8 +209,22 @@ impl XmlGrammar {
         input: &'a str,
         spans: &[Spanned],
     ) -> Result<Vec<Tok<char, XmlTok<'a>>>, Error> {
+        use xmllex::Token as K;
         let mut out = Vec::with_capacity(spans.len());
+        let mut depth = 0usize;
         for s in spans {
+            match xmllex::kind_of(s.kind) {
+                K::Enter => {
+                    if depth >= self.max_depth as usize {
+                        return Err(Error::limit(s.start, "nesting", self.max_depth as usize));
+                    }
+                    depth += 1;
+                }
+                K::Closing => {
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
             out.push(self.map_token(s.kind, &input[s.start..s.start + s.len])?);
         }
         Ok(out)

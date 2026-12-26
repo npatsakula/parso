@@ -382,8 +382,8 @@ impl<'i> Builder<'i> {
         self.flush_active();
         self.current_path.clear();
         let first = self.first_key.take().expect("a key part");
-        let n = 1 + self.key_rest.len();
-        let level = self.nest(at, 0, n)?;
+        let max = self.max;
+        let mut depth_add = 1 + self.key_rest.len() + usize::from(tables);
         let mut within = &mut self.root;
         let last = if self.key_rest.is_empty() {
             first
@@ -403,6 +403,7 @@ impl<'i> Builder<'i> {
                     }
                     Node { how: How::Header, what: What::Array(items), .. } => match items.last_mut() {
                         Some(Node { what: What::Table(table), .. }) => {
+                            depth_add += 1;
                             self.current_path.push(PathStep::ArrayLast(slot));
                             table
                         }
@@ -415,6 +416,10 @@ impl<'i> Builder<'i> {
             }
             self.key_rest[last_idx]
         };
+        if depth_add > max {
+            return Err(too_deep(at, max));
+        }
+        let level = depth_add;
         let (kind, token, name_at) = last;
         let name = decode_part(kind, token, name_at)?;
         let slot = match within.entry_slot(name) {

@@ -67,6 +67,10 @@ impl<'i> JavaScriptWithScope<'i> {
         Ok(JavaScriptWithScope { code, scope })
     }
 
+    pub(crate) fn from_written_scope(code: Cow<'i, str>, scope: Cow<'i, [u8]>) -> Self {
+        JavaScriptWithScope { code, scope }
+    }
+
     /// The code.
     pub fn code(&self) -> &str {
         &self.code
@@ -103,16 +107,21 @@ fn validate_scope(scope: &[u8], max_depth: usize) -> Result<(), Error> {
         }
         let mut cur = Reader::new(bytes);
         cur.lexer_mut().set_max_depth(limit);
-        let mut containers = vec![cur.begin_document()?];
-        while let Some(items) = containers.last_mut() {
+        let mut containers = vec![(cur.begin_document()?, true)];
+        while let Some((items, is_doc)) = containers.last_mut() {
+            let is_doc = *is_doc;
             if !cur.more(items)? {
                 containers.pop();
                 continue;
             }
-            let _name = cur.key()?;
+            if is_doc {
+                let _name = cur.key_str()?;
+            } else {
+                let _name = cur.key()?;
+            }
             match cur.peek_element() {
-                Some(Prod::sub) => containers.push(cur.begin_document()?),
-                Some(Prod::array) => containers.push(cur.begin_array()?),
+                Some(Prod::sub) => containers.push((cur.begin_document()?, true)),
+                Some(Prod::array) => containers.push((cur.begin_array()?, false)),
                 Some(Prod::scoped) => {
                     let (_, token) = cur.next_element("code with a scope")?;
                     let (code, nested_scope) = grammar::scoped(cur.lexer().body(token))
@@ -123,6 +132,24 @@ fn validate_scope(scope: &[u8], max_depth: usize) -> Result<(), Error> {
                         return Err(Error::limit(token.start(), "nesting", cur.lexer().max_depth()));
                     }
                     pending.push((nested_scope, left));
+                }
+                Some(Prod::regex) => {
+                    let (_, token) = cur.next_element("a regular expression")?;
+                    let (_, rest) = bson_name_and_body(cur.lexer().bytes(token));
+                    let at = token.start();
+                    let plen = rest.iter().position(|&c| c == 0).expect("pattern ends in NUL by lexer");
+                    let pattern = &rest[..plen];
+                    let after_p = &rest[plen + 1..];
+                    let olen = after_p.iter().position(|&c| c == 0).expect("options end in NUL by lexer");
+                    let _ = bson_utf8(pattern, at)?;
+                    let _ = bson_utf8(&after_p[..olen], at)?;
+                }
+                Some(Prod::pointer) => {
+                    let (_, token) = cur.next_element("a database pointer")?;
+                    let (_, rest) = bson_name_and_body(cur.lexer().bytes(token));
+                    let at = token.start();
+                    let (ns, _) = grammar::pointer(&rest[4..]).ok_or_else(|| bad_pointer(at))?;
+                    let _ = bson_utf8(ns, at)?;
                 }
                 Some(Prod::string | Prod::code | Prod::symbol) => {
                     let (_, token) = cur.next_element("a string")?;
@@ -136,6 +163,27 @@ fn validate_scope(scope: &[u8], max_depth: usize) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+impl Drop for Value<'_> {
+    fn drop(&mut self) {
+        fn take<'i>(v: &mut Value<'i>, stack: &mut Vec<Value<'i>>) {
+            match v {
+                Value::Document(elems) => {
+                    for (_, val) in std::mem::take(elems) {
+                        stack.push(val);
+                    }
+                }
+                Value::Array(vals) => stack.extend(std::mem::take(vals)),
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
 }
 
 /// A document: its elements in the order they stand in, a name twice
@@ -656,24 +704,25 @@ impl Dynamic for Bson {
         cur.pos()
     }
 
-    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+    fn content<'i>(mut v: Self::Value<'i>) -> Result<Content<'i>, Error> {
         let of = <Self as Dynamic>::content;
-        Ok(match v {
-            Value::Double(f) => Content::Float(f),
-            Value::String(s) => Content::Text(s),
+        Ok(match &mut v {
+            Value::Double(f) => Content::Float(*f),
+            Value::String(s) => Content::Text(std::mem::take(s)),
             Value::Document(elements) => {
+                let elements = std::mem::take(elements);
                 let mut out = Vec::with_capacity(elements.len());
                 for (k, v) in elements {
                     out.push((Content::Text(k), of(v)?));
                 }
                 Content::Map(out)
             }
-            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
-            Value::Binary(b) => Content::Bytes(b.bytes),
+            Value::Array(items) => Content::Seq(std::mem::take(items).into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Binary(b) => Content::Bytes(std::mem::take(&mut b.bytes)),
             Value::Undefined | Value::Null => Content::Null,
-            Value::Boolean(b) => Content::Bool(b),
-            Value::Int32(n) => Content::Int(i128::from(n)),
-            Value::Int64(n) => Content::Int(i128::from(n)),
+            Value::Boolean(b) => Content::Bool(*b),
+            Value::Int32(n) => Content::Int(i128::from(*n)),
+            Value::Int64(n) => Content::Int(i128::from(*n)),
             Value::ObjectId(_) => return Err(Error::custom("a BSON object id has no serde form")),
             Value::DateTime(_) => return Err(Error::custom("a BSON date has no serde form")),
             Value::Regex(_) => return Err(Error::custom("a BSON regular expression has no serde form")),

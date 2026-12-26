@@ -44,6 +44,28 @@ pub enum Content<'i> {
     Map(Vec<(Content<'i>, Content<'i>)>),
 }
 
+impl Drop for Content<'_> {
+    fn drop(&mut self) {
+        fn take<'i>(v: &mut Content<'i>, stack: &mut Vec<Content<'i>>) {
+            match v {
+                Content::Seq(items) => stack.extend(std::mem::take(items)),
+                Content::Map(entries) => {
+                    for (k, val) in std::mem::take(entries) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
+
 /// A format whose DOM speaks for serde: [`Content`] is made of its
 /// [`Value`](Self::Value) and the DOM of [`Content`], which [`Serde`]
 /// reads and writes any serde type through. The five formats that have
@@ -326,21 +348,21 @@ impl<'de> MapAccess<'de> for ContentMapAccess<'_, 'de> {
 }
 
 /// A variant's name as the deserializer of it: text, and an enum.
-struct NameDe<'a>(&'a str);
+struct NameDe<'a, 'de>(&'a Cow<'de, str>);
 
-impl<'de> Deserializer<'de> for NameDe<'_> {
+impl<'de> Deserializer<'de> for NameDe<'_, 'de> {
     type Error = Error;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_str(self.0)
+        visit_str(self.0, visitor)
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_str(self.0)
+        visit_str(self.0, visitor)
     }
 
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
-        visitor.visit_str(self.0)
+        visit_str(self.0, visitor)
     }
 
     fn deserialize_enum<V: Visitor<'de>>(
@@ -349,7 +371,7 @@ impl<'de> Deserializer<'de> for NameDe<'_> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value> {
-        visitor.visit_enum(ContentEnumAccess { name: Cow::Owned(self.0.to_owned()), value: None })
+        visitor.visit_enum(ContentEnumAccess { name: self.0.clone(), value: None })
     }
 
     serde::forward_to_deserialize_any! {

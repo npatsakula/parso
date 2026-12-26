@@ -443,6 +443,10 @@ impl Gen<'_> {
                     while cur.more(&mut __items)? {
                         let __key_at = cur.pos();
                         let __key = cur.key()?;
+                        let __borrowed = match __key {
+                            #krate::Key::Text(__b) => ::core::option::Option::Some(__b),
+                            _ => ::core::option::Option::None,
+                        };
                         let __taken = {
                             let ( #(#names,)* ) = &mut __s;
                             #offer
@@ -654,6 +658,10 @@ impl Gen<'_> {
                     while cur.more(&mut __items)? {
                         let __key_at = cur.pos();
                         let __key = cur.key()?;
+                        let __borrowed = match __key {
+                            #krate::Key::Text(__b) => ::core::option::Option::Some(__b),
+                            _ => ::core::option::Option::None,
+                        };
                         let __taken = {
                             let ( #(#names,)* ) = ( #(&mut #own,)* );
                             #offer
@@ -1227,7 +1235,7 @@ impl Gen<'_> {
             quote! { &self.#m }
         };
         let by_bind = |f: &Field| {
-            let id = &f.ident;
+            let id = emit::field_bind(f);
             quote! { #id }
         };
         let mut fields_impl = quote! {};
@@ -1451,17 +1459,54 @@ impl Dialect for Gen<'_> {
         let (krate, key) = (self.krate(), self.key());
         let life = &self.life;
         let of = self.fields_of(&syn::parse_quote! { Self });
+        let is_toml = self.f.name == "Toml";
+        if is_toml {
+            return Pending {
+                slots: quote! {
+                    ::std::vec::Vec<(::core::result::Result<::std::borrow::Cow<#life, [u8]>, i64>, usize, #krate::Reader<#life>)>
+                },
+                offer: quote! {
+                    let __k = match __key {
+                        _ if !#of::KEYS.has(__key) => return ::core::result::Result::Ok(false),
+                        #key::Text(__t) => ::core::result::Result::Ok(match __borrowed {
+                            ::core::option::Option::Some(__b) => ::std::borrow::Cow::Borrowed(__b),
+                            ::core::option::Option::None => ::std::borrow::Cow::Owned(__t.to_vec()),
+                        }),
+                        #key::Int(__n) => ::core::result::Result::Err(__n),
+                        _ => return ::core::result::Result::Ok(false),
+                    };
+                    __slots.1.push((__k, __key_at, ::core::clone::Clone::clone(&*cur)));
+                    cur.skip_value()?;
+                    ::core::result::Result::Ok(true)
+                },
+                finish: quote! {},
+            };
+        }
         Pending {
-            slots: quote! { ::std::vec::Vec<(::core::result::Result<::std::vec::Vec<u8>, i64>, usize, #krate::Reader<#life>)> },
+            slots: quote! {
+                (
+                    ::core::option::Option<(#krate::Reader<#life>, usize)>,
+                    ::std::vec::Vec<(::core::result::Result<::std::borrow::Cow<#life, [u8]>, i64>, usize, usize, usize)>,
+                )
+            },
             offer: quote! {
                 let __k = match __key {
                     _ if !#of::KEYS.has(__key) => return ::core::result::Result::Ok(false),
-                    #key::Text(__t) => ::core::result::Result::Ok(__t.to_vec()),
+                    #key::Text(__t) => ::core::result::Result::Ok(match __borrowed {
+                        ::core::option::Option::Some(__b) => ::std::borrow::Cow::Borrowed(__b),
+                        ::core::option::Option::None => ::std::borrow::Cow::Owned(__t.to_vec()),
+                    }),
                     #key::Int(__n) => ::core::result::Result::Err(__n),
                     _ => return ::core::result::Result::Ok(false),
                 };
-                __slots.1.push((__k, __key_at, ::core::clone::Clone::clone(&*cur)));
+                if __slots.1.0.is_none() {
+                    let __rem = cur.remaining_depth();
+                    __slots.1.0 = ::core::option::Option::Some((cur.base_snapshot(), __rem));
+                }
+                let __start = cur.pos();
                 cur.skip_value()?;
+                let __end = cur.pos();
+                __slots.1.1.push((__k, __key_at, __start, __end));
                 ::core::result::Result::Ok(true)
             },
             finish: quote! {},
@@ -1470,20 +1515,44 @@ impl Dialect for Gen<'_> {
 
     fn replay(&self, names: &[Ident], own: &[Ident], offer: &TokenStream2) -> TokenStream2 {
         let (krate, key) = (self.krate(), self.key());
-        quote! {
-            for (__k, __key_at, mut __c) in __pending {
-                let cur = &mut __c;
-                let __key = match &__k {
-                    ::core::result::Result::Ok(__t) => #key::Text(__t),
-                    ::core::result::Result::Err(__n) => #key::Int(*__n),
-                };
-                let ( #(#names,)* ) = ( #(&mut #own,)* );
-                if !(#offer) && __deny_unknown_replay {
-                    let __name = match &__k {
-                        ::core::result::Result::Ok(__t) => ::std::string::String::from_utf8_lossy(__t).into_owned(),
-                        ::core::result::Result::Err(__n) => ::std::string::ToString::to_string(__n),
+        if self.f.name == "Toml" {
+            return quote! {
+                for (__k, __key_at, mut __c) in __pending {
+                    let cur = &mut __c;
+                    let (__key, __borrowed) = match &__k {
+                        ::core::result::Result::Ok(::std::borrow::Cow::Borrowed(__b)) => (#key::Text(*__b), ::core::option::Option::Some(*__b)),
+                        ::core::result::Result::Ok(::std::borrow::Cow::Owned(__t)) => (#key::Text(__t), ::core::option::Option::None),
+                        ::core::result::Result::Err(__n) => (#key::Int(*__n), ::core::option::Option::None),
                     };
-                    return ::core::result::Result::Err(#krate::Error::unknown(__key_at, "field", &__name));
+                    let ( #(#names,)* ) = ( #(&mut #own,)* );
+                    if !(#offer) && __deny_unknown_replay {
+                        let __name = match &__k {
+                            ::core::result::Result::Ok(__t) => ::std::string::String::from_utf8_lossy(__t).into_owned(),
+                            ::core::result::Result::Err(__n) => ::std::string::ToString::to_string(__n),
+                        };
+                        return ::core::result::Result::Err(#krate::Error::unknown(__key_at, "field", &__name));
+                    }
+                }
+            };
+        }
+        quote! {
+            if let (::core::option::Option::Some((__base, __rem)), __entries) = __pending {
+                for (__k, __key_at, __start, __end) in __entries {
+                    let mut __c = __base.slice_value(__start, __end, __rem);
+                    let cur = &mut __c;
+                    let (__key, __borrowed) = match &__k {
+                        ::core::result::Result::Ok(::std::borrow::Cow::Borrowed(__b)) => (#key::Text(*__b), ::core::option::Option::Some(*__b)),
+                        ::core::result::Result::Ok(::std::borrow::Cow::Owned(__t)) => (#key::Text(__t), ::core::option::Option::None),
+                        ::core::result::Result::Err(__n) => (#key::Int(*__n), ::core::option::Option::None),
+                    };
+                    let ( #(#names,)* ) = ( #(&mut #own,)* );
+                    if !(#offer) && __deny_unknown_replay {
+                        let __name = match &__k {
+                            ::core::result::Result::Ok(__t) => ::std::string::String::from_utf8_lossy(__t).into_owned(),
+                            ::core::result::Result::Err(__n) => ::std::string::ToString::to_string(__n),
+                        };
+                        return ::core::result::Result::Err(#krate::Error::unknown(__key_at, "field", &__name));
+                    }
                 }
             }
         }

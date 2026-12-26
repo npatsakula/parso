@@ -190,10 +190,11 @@ pub fn offer_block(d: &dyn Dialect, fields: &[Field]) -> TokenStream2 {
         if let Some(prefix) = f.flatten() {
             let of = d.fields_of(&f.ty);
             flat.push(quote! {
-                if let ::core::option::Option::Some(__k) = __key.strip(#prefix)
-                    && #of::offer(#s, __k, __key_at, cur)?
-                {
-                    break '__offer true;
+                if let ::core::option::Option::Some(__k) = __key.strip(#prefix) {
+                    let __b = __borrowed.and_then(|__s| __s.strip_prefix(#prefix.as_bytes()));
+                    if #of::offer(#s, __k, __b, __key_at, cur)? {
+                        break '__offer true;
+                    }
                 }
             });
             continue;
@@ -348,6 +349,7 @@ pub fn fields_impl(d: &dyn Dialect, fields: &[Field]) -> (TokenStream2, TokenStr
             fn offer(
                 __slots: &mut Self::Slots,
                 __key: #key<'_>,
+                __borrowed: ::core::option::Option<&#life [u8]>,
                 __key_at: usize,
                 cur: &mut #krate::Reader<#life>,
             ) -> ::core::result::Result<bool, #krate::Error> {
@@ -470,12 +472,13 @@ pub fn tagged_fields_impl(d: &dyn Dialect, vars: &[Var], tag: &str) -> TokenStre
                 #pending_slots,
             );
             fn slots() -> Self::Slots {
-                (::core::option::Option::None, ::std::vec::Vec::new())
+                (::core::option::Option::None, ::core::default::Default::default())
             }
             #[allow(unused_variables, unreachable_code, clippy::all)]
             fn offer(
                 __slots: &mut Self::Slots,
                 __key: #key<'_>,
+                __borrowed: ::core::option::Option<&#life [u8]>,
                 __key_at: usize,
                 cur: &mut #krate::Reader<#life>,
             ) -> ::core::result::Result<bool, #krate::Error> {

@@ -66,3 +66,14 @@ fn a_type_that_holds_itself_built_past_the_depth_is_refused_by_the_write() {
         }
     });
 }
+
+#[test]
+fn array_of_tables_header_enforces_depth_limit() {
+    let limit = parso_toml::Limits::DEFAULT.depth;
+    // Nested `[[a]]`, `[[a.a]]`, ... makes each prefix hit `PathStep::ArrayLast`.
+    let doc: String = (1..=limit / 2 + 1)
+        .map(|k| format!("[[{}]]\n", vec!["a"; k].join(".")))
+        .collect();
+    let err = parso_toml::Document::parse(&doc).unwrap_err();
+    assert!(matches!(err.kind(), parso_toml::ErrorKind::Limit { what: "nesting", .. }), "{err}");
+}

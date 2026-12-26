@@ -299,14 +299,20 @@ pub fn with_default(
 // The record derive and JSON's each had a copy of these; the merged one
 // emits what each did, a parameter saying where they differ.
 
+/// Hygienic binding identifier for a variant field inside `bind`.
+pub fn field_bind(f: &Field) -> Ident {
+    match &f.member {
+        syn::Member::Named(id) => format_ident!("__parso_f_{}", id.to_string().trim_start_matches("r#")),
+        syn::Member::Unnamed(_) => f.ident.clone(),
+    }
+}
+
 /// The pattern binding a variant's fields by reference.
 pub fn bind(v: &Var) -> TokenStream2 {
     let binds = v.shape.fields().iter().map(|f| {
-        let (member, ident) = (&f.member, &f.ident);
-        match member {
-            syn::Member::Named(_) => quote! { #ident },
-            syn::Member::Unnamed(_) => quote! { #member: #ident },
-        }
+        let member = &f.member;
+        let bind = field_bind(f);
+        quote! { #member: #bind }
     });
     quote! { { #(#binds),* } }
 }

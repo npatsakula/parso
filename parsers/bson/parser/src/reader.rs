@@ -85,6 +85,40 @@ impl<'i> Reader<'i> {
         self
     }
 
+    /// Remaining nesting depth before the token currently ahead.
+    #[doc(hidden)]
+    #[inline]
+    pub fn remaining_depth(&self) -> usize {
+        self.lexer().max_depth().saturating_sub(self.lexer().depth_before())
+    }
+
+    /// Lightweight base snapshot holding the whole input with empty stacks.
+    #[doc(hidden)]
+    #[inline]
+    pub fn base_snapshot(&self) -> Self {
+        Reader {
+            cur: crate::grammar::bson::Reader::from_ahead(self.lexer().base_snapshot()),
+            filter: self.filter.clone(),
+        }
+    }
+
+    /// Lightweight zero-frame reader over `input[start..end]` with `max_depth`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn slice_value(&self, start: usize, end: usize, max_depth: usize) -> Self {
+        Reader {
+            cur: crate::grammar::bson::Reader::from_ahead(self.lexer().slice_at(start, end, max_depth)),
+            filter: self.filter.clone(),
+        }
+    }
+
+    /// Marks the pending value ahead for replay.
+    #[doc(hidden)]
+    #[inline]
+    pub fn save_pending(&self) -> usize {
+        self.pos()
+    }
+
     /// The input's bytes from `at` to the next token: what a value read
     /// since `at` stood on, as a kept field's raw bytes are taken.
     #[doc(hidden)]
@@ -287,6 +321,13 @@ impl<'i> Reader<'i> {
 
     /// Takes the end of an array of `len` values, all read.
     pub fn end_array_of(&mut self, len: usize) -> Result<(), Error> {
+        if self.filter.is_some() {
+            let mut rest = Items(PROJECTED);
+            if self.more(&mut rest)? {
+                return Err(Error::mismatch(self.pos(), format!("an array of {len}"), "a longer one"));
+            }
+            return Ok(());
+        }
         if self.peek_element().is_some() {
             return Err(Error::mismatch(self.pos(), format!("an array of {len}"), "a longer one"));
         }
@@ -312,6 +353,13 @@ impl<'i> Reader<'i> {
     /// Takes the end of a variant's document, what it holds read.
     pub fn end_variant(&mut self, held: bool) -> Result<(), Error> {
         if !held {
+            return Ok(());
+        }
+        if self.filter.is_some() {
+            let mut rest = Items(PROJECTED);
+            if self.more(&mut rest)? {
+                return Err(Error::mismatch(self.pos(), "a document of one element, a variant", "one of more"));
+            }
             return Ok(());
         }
         if self.peek_element().is_some() {

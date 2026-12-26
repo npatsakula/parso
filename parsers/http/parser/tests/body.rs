@@ -486,3 +486,37 @@ fn transfer_encoding_quoted_params_and_chunked_trailer_offset() {
     assert_eq!(used1 + used2 + used3, msg.len());
     assert!(chunked.is_done());
 }
+
+#[test]
+fn regression_head_ends_transfer_params_and_trailer_lines() {
+    use parso_http::{Ends, Prefix};
+
+    // Leading `" \n"` must NOT be silently skipped as an empty line.
+    let mut ends = parso_http::ends();
+    let res = ends.walk(b" \nGET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    assert!(matches!(res, Prefix::Value((), 2)), "expected HeadEnds to stop at ` \\n`, got {res:?}");
+
+    // Invalid transfer parameters (missing `=`, empty key) must be rejected.
+    for hdr in [
+        &b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ext; bad, chunked\r\n\r\n"[..],
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ext; =v, chunked\r\n\r\n",
+        b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ext; a=\"x\"y, chunked\r\n\r\n",
+    ] {
+        let Prefix::Value(req, _) = parso_http::request(hdr).unwrap() else { panic!("expected head") };
+        assert!(req.body_kind().is_err(), "expected error for {:?}", String::from_utf8_lossy(hdr));
+    }
+
+    // Chunked trailer line limit is enforced before the terminating `\n\r\n`.
+    let mut limits = parso_http::ChunkLimits::DEFAULT;
+    limits.trailers.headers = 1;
+    let mut chunked = Chunked::with_limits(limits);
+    let Prefix::Value(parso_http::Piece::Chunk { size: 1, .. }, used1) = chunked.read(b"1\r\na\r\n").unwrap() else {
+        panic!("expected chunk");
+    };
+    let _ = used1;
+    let Prefix::Value(parso_http::Piece::Data(b"a"), _) = chunked.read(b"a\r\n").unwrap() else {
+        panic!("expected data");
+    };
+    let err = chunked.read(b"\r\n0\r\nX-1: a\r\nX-2: b\r\n").unwrap_err();
+    assert!(err.to_string().contains("trailer"), "{err}");
+}

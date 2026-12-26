@@ -342,6 +342,13 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     }
 
                     #[inline]
+                    fn read_boxed(cur: &mut #krate::Reader<#life>) -> #result<::std::boxed::Box<Self>, #krate::Error> {
+                        let mut message = ::std::boxed::Box::new(#name { #(#members: ::core::default::Default::default()),* });
+                        #krate::__private::merge_message(&mut *message, cur)?;
+                        #result::Ok(message)
+                    }
+
+                    #[inline]
                     fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
                         #krate::__private::merge_message(self, cur)
                     }
@@ -497,17 +504,8 @@ fn oneof_numbers(
             checks.push(quote::quote_spanned! { span => if #krate::__private::meet(#other, #of) { ::core::panic!(#said) } });
         }
     }
-    if generic {
+    if generic || input.generics.lifetimes().count() > 1 {
         return (TokenStream2::new(), quote! { const { #(#checks)* }; });
-    }
-    if input.generics.lifetimes().count() > 1 {
-        let mut s = quote! { #(#checks)* }.to_string();
-        if let Some(first_life) = input.generics.lifetimes().next() {
-            let fl = first_life.lifetime.to_string();
-            s = s.replace(&format!("ReadOneof < {fl}"), "ReadOneof < 'static");
-        }
-        let check_ts: TokenStream2 = s.parse().unwrap_or_else(|_| quote! { #(#checks)* });
-        return (quote! { const _: () = { #check_ts }; }, TokenStream2::new());
     }
     let outside = quote! {
         impl #impl_generics #name #ty_generics #where_clause {

@@ -32,8 +32,7 @@ fn a_value_built_past_the_depth_is_refused_by_the_write() {
             let v = nested(depth);
             let e = parso_msgpack::write(&v).unwrap_err();
             assert!(matches!(e.kind(), parso_msgpack::ErrorKind::Limit { limit: l, .. } if *l == limit), "{e}");
-            // Its drop recurses as deep, which is not this test's.
-            std::mem::forget(v);
+            drop(v);
         }
     });
 }

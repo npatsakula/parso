@@ -50,7 +50,7 @@ impl<'i> NumText<'i> {
         // core the fused cursor rides)
         type Tok = crate::grammar::json::token::Token;
         match Tok::scan_one(s.as_bytes(), 0, &mut Default::default()) {
-            Ok((1, len)) if len == s.len() => {
+            Ok((k, len)) if k == crate::grammar::json::token::K_Num && len == s.len() => {
                 Some(NumText(Cow::Owned(s.to_owned())))
             }
             _ => None,
@@ -122,14 +122,72 @@ impl Value<'_> {
     }
 
     /// The same value owning its strings, keys and numbers' text.
-    pub fn into_owned(self) -> Value<'static> {
-        match self {
-            Value::Null => Value::Null,
-            Value::Bool(b) => Value::Bool(b),
-            Value::Number(n) => Value::Number(n.into_owned()),
-            Value::String(s) => Value::String(Cow::Owned(s.into_owned())),
-            Value::Array(items) => Value::Array(items.into_iter().map(Value::into_owned).collect()),
-            Value::Object(entries) => Value::Object(entries.into_iter().map(|(k, v)| (Cow::Owned(k.into_owned()), v.into_owned())).collect()),
+    pub fn into_owned(mut self) -> Value<'static> {
+        enum Frame<'a> {
+            Arr { iter: std::vec::IntoIter<Value<'a>>, out: Vec<Value<'static>> },
+            Obj { iter: std::vec::IntoIter<(Cow<'a, str>, Value<'a>)>, cur_k: Option<Cow<'static, str>>, out: Vec<(Cow<'static, str>, Value<'static>)> },
+        }
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut cur = std::mem::replace(&mut self, Value::Null);
+        loop {
+            let owned = match std::mem::replace(&mut cur, Value::Null) {
+                Value::Null => Value::Null,
+                Value::Bool(b) => Value::Bool(b),
+                Value::Number(ref mut n) => Value::Number(std::mem::replace(n, NumText(Cow::Borrowed("0"))).into_owned()),
+                Value::String(ref mut s) => Value::String(Cow::Owned(std::mem::take(s).into_owned())),
+                Value::Array(ref mut items) => {
+                    let items = std::mem::take(items);
+                    let cap = items.len();
+                    let mut iter = items.into_iter();
+                    if let Some(v) = iter.next() {
+                        stack.push(Frame::Arr { iter, out: Vec::with_capacity(cap) });
+                        cur = v;
+                        continue;
+                    }
+                    Value::Array(Vec::new())
+                }
+                Value::Object(ref mut entries) => {
+                    let entries = std::mem::take(entries);
+                    let cap = entries.len();
+                    let mut iter = entries.into_iter();
+                    if let Some((k, v)) = iter.next() {
+                        stack.push(Frame::Obj { iter, cur_k: Some(Cow::Owned(k.into_owned())), out: Vec::with_capacity(cap) });
+                        cur = v;
+                        continue;
+                    }
+                    Value::Object(Vec::new())
+                }
+            };
+            let mut val = owned;
+            loop {
+                match stack.last_mut() {
+                    None => return val,
+                    Some(Frame::Arr { iter, out }) => {
+                        out.push(val);
+                        if let Some(next) = iter.next() {
+                            cur = next;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Arr { out, .. } => val = Value::Array(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Some(Frame::Obj { iter, cur_k, out }) => {
+                        let k = cur_k.take().expect("key set before descending");
+                        out.push((k, val));
+                        if let Some((nk, nv)) = iter.next() {
+                            *cur_k = Some(Cow::Owned(nk.into_owned()));
+                            cur = nv;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Obj { out, .. } => val = Value::Object(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -400,48 +458,87 @@ impl Value<'_> {
     }
 
     fn write_in(&self, out: &mut String, left: usize, limit: usize) -> Result<(), Error> {
-        match self {
-            Value::Null => crate::spell!(out, sp::Null),
-            Value::Bool(true) => crate::spell!(out, sp::True),
-            Value::Bool(false) => crate::spell!(out, sp::False),
-            Value::Number(text) => out.push_str(text.as_str()),
-            Value::String(s) => write_json_string(s, out),
-            Value::Array(items) => {
-                let left = left
-                    .checked_sub(1)
-                    .ok_or_else(|| parso_format::nest::too_deep(limit))?;
-                out.reserve(room_unknown(items.len()));
-                crate::spell!(out, sp::LBracket);
-                let mut first = true;
-                for v in items {
-                    if !first {
-                        crate::spell!(out, sp::Comma);
-                    }
-                    first = false;
-                    v.write_in(out, left, limit)?;
+        enum Frame<'a, 'i> {
+            Val(&'a Value<'i>, usize),
+            ArrSep(&'a Value<'i>, usize),
+            ObjSep(&'a str, &'a Value<'i>, usize),
+            Close(&'static str),
+        }
+        let mut stack: Vec<Frame<'_, '_>> = vec![Frame::Val(self, left)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Close(s) => out.push_str(s),
+                Frame::ArrSep(v, d) => {
+                    crate::spell!(out, sp::Comma);
+                    stack.push(Frame::Val(v, d));
                 }
-                crate::spell!(out, sp::RBracket);
-            }
-            Value::Object(entries) => {
-                let left = left
-                    .checked_sub(1)
-                    .ok_or_else(|| parso_format::nest::too_deep(limit))?;
-                out.reserve(room_unknown(entries.len()));
-                crate::spell!(out, sp::LBrace);
-                let mut first = true;
-                for (k, v) in entries {
-                    if !first {
-                        crate::spell!(out, sp::Comma);
-                    }
-                    first = false;
+                Frame::ObjSep(k, v, d) => {
+                    crate::spell!(out, sp::Comma);
                     write_json_string(k, out);
                     crate::spell!(out, sp::Colon);
-                    v.write_in(out, left, limit)?;
+                    stack.push(Frame::Val(v, d));
                 }
-                crate::spell!(out, sp::RBrace);
+                Frame::Val(val, cur_left) => match val {
+                    Value::Null => crate::spell!(out, sp::Null),
+                    Value::Bool(true) => crate::spell!(out, sp::True),
+                    Value::Bool(false) => crate::spell!(out, sp::False),
+                    Value::Number(text) => out.push_str(text.as_str()),
+                    Value::String(s) => write_json_string(s, out),
+                    Value::Array(items) => {
+                        let next_left = cur_left
+                            .checked_sub(1)
+                            .ok_or_else(|| parso_format::nest::too_deep(limit))?;
+                        out.reserve(room_unknown(items.len()));
+                        crate::spell!(out, sp::LBracket);
+                        stack.push(Frame::Close(sp::RBracket));
+                        if let Some((first, rest)) = items.split_first() {
+                            for v in rest.iter().rev() {
+                                stack.push(Frame::ArrSep(v, next_left));
+                            }
+                            stack.push(Frame::Val(first, next_left));
+                        }
+                    }
+                    Value::Object(entries) => {
+                        let next_left = cur_left
+                            .checked_sub(1)
+                            .ok_or_else(|| parso_format::nest::too_deep(limit))?;
+                        out.reserve(room_unknown(entries.len()));
+                        crate::spell!(out, sp::LBrace);
+                        stack.push(Frame::Close(sp::RBrace));
+                        if let Some(((fk, fv), rest)) = entries.split_first() {
+                            for (k, v) in rest.iter().rev() {
+                                stack.push(Frame::ObjSep(k, v, next_left));
+                            }
+                            write_json_string(fk, out);
+                            crate::spell!(out, sp::Colon);
+                            stack.push(Frame::Val(fv, next_left));
+                        }
+                    }
+                },
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for Value<'_> {
+    fn drop(&mut self) {
+        fn take<'i>(v: &mut Value<'i>, stack: &mut Vec<Value<'i>>) {
+            match v {
+                Value::Array(items) => stack.extend(std::mem::take(items)),
+                Value::Object(entries) => {
+                    for (_, val) in std::mem::take(entries) {
+                        stack.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
     }
 }
 
@@ -457,15 +554,16 @@ impl Dynamic for Json {
         cur.byte_pos() as usize
     }
 
-    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+    fn content<'i>(mut v: Self::Value<'i>) -> Result<Content<'i>, Error> {
         let of = <Self as Dynamic>::content;
-        Ok(match v {
+        Ok(match &mut v {
             Value::Null => Content::Null,
-            Value::Bool(b) => Content::Bool(b),
-            Value::Number(t) => number(t)?,
-            Value::String(s) => Content::Text(s),
-            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Bool(b) => Content::Bool(*b),
+            Value::Number(t) => number(std::mem::replace(t, NumText(Cow::Borrowed("0"))))?,
+            Value::String(s) => Content::Text(std::mem::take(s)),
+            Value::Array(items) => Content::Seq(std::mem::take(items).into_iter().map(of).collect::<Result<_, _>>()?),
             Value::Object(entries) => {
+                let entries = std::mem::take(entries);
                 let mut out = Vec::with_capacity(entries.len());
                 for (k, v) in entries {
                     out.push((Content::Text(k), of(v)?));

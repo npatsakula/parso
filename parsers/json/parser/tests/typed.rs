@@ -2326,3 +2326,39 @@ fn regression_serde_to_string_enforces_depth_limit() {
     assert!(matches!(err.kind(), parso_json::ErrorKind::Limit { what: "nesting", .. }), "{err}");
     std::mem::forget(arr);
 }
+
+#[test]
+fn regression_single_active_tuple_variant_and_unit_other_deny_unknown() {
+    #[derive(Debug, PartialEq, ReadJson)]
+    #[parso(untagged)]
+    enum Untag {
+        Pair(#[parso(skip)] u8, u32),
+        Text(String),
+    }
+    assert_eq!(read::<Untag>("42").unwrap(), Untag::Pair(0, 42));
+    assert_eq!(read::<Untag>("\"hi\"").unwrap(), Untag::Text("hi".into()));
+
+    #[derive(Debug, PartialEq, ReadJson)]
+    enum Ext {
+        One(#[parso(skip)] u8, u32),
+    }
+    assert_eq!(read::<Ext>(r#"{"One":7}"#).unwrap(), Ext::One(0, 7));
+
+    #[derive(Debug, PartialEq, ReadJson)]
+    #[parso(tag = "t", content = "c")]
+    enum Adj {
+        One(#[parso(skip)] u8, u32),
+    }
+    assert_eq!(read::<Adj>(r#"{"t":"One","c":7}"#).unwrap(), Adj::One(0, 7));
+
+    #[derive(Debug, PartialEq, ReadJson)]
+    #[parso(tag = "t", deny_unknown)]
+    enum Closed {
+        Known { x: u32 },
+        #[parso(other)]
+        Other,
+    }
+    assert_eq!(read::<Closed>(r#"{"t":"Known","x":1}"#).unwrap(), Closed::Known { x: 1 });
+    assert_eq!(read::<Closed>(r#"{"t":"Unknown","extra":true}"#).unwrap(), Closed::Other);
+    assert!(read::<Closed>(r#"{"t":"Known","x":1,"extra":true}"#).is_err());
+}

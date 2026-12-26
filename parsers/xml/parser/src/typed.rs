@@ -864,12 +864,10 @@ impl<'p, S: EventSource> Typed<'p, S> {
             match self.src.next_event() {
                 Ok(Some(Event::EndTag { name })) if name == want || name.split_once(':').is_some_and(|(_, l)| l == want) => {}
                 Ok(Some(other)) => {
-                    self.path.pop();
                     return Err(err_at(&self.path, at,
                         wanted(format!("</{want}>"), Found::Named(format!("{other:?}").into()))));
                 }
                 Ok(None) => {
-                    self.path.pop();
                     return Err(err_at(&self.path, at,
                         wanted(format!("</{want}>"), Found::End)));
                 }
@@ -1398,14 +1396,17 @@ macro_rules! text_element_via_from_str {
                 if closed {
                     return Err(cur.error_here(ErrorKind::Type { expected: "text".into(), found: "a self-closing element".into() }));
                 }
-                let t = cur.text()?;
+                let fallback_at = cur.src.offset();
+                let mut places = Vec::new();
+                let t = cur.text_content_at(&mut places)?;
                 match <$t as Lexical>::lexical(&t) {
                     Some(v) => Ok(v),
                     None => {
+                        let at = places.first().map_or(fallback_at, |p| p.at);
                         // the kind while `t` still borrows; the
                         // error after its last use
                         let kind = not_a(&t, stringify!($t));
-                        Err(cur.error_here(kind))
+                        Err(err_at(&cur.path, at, kind))
                     }
                 }
             }

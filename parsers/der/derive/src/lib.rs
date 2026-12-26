@@ -286,6 +286,13 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     Err(e) => return e.to_compile_error(),
                 };
                 let default = f.default.as_ref();
+                if f.optional() && default.is_some() {
+                    return syn::Error::new_spanned(
+                        &field.ty,
+                        "an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type",
+                    )
+                    .to_compile_error();
+                }
                 let optional = f.optional();
                 let absent = default.is_some() || optional && !matches!(tagged, Tagged::Own);
                 // What the field's value is read as: its own type, or its
@@ -410,38 +417,21 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         read_preds.push(quote! { #id: #krate::Read<#life, #krate::Der> + #krate::At<#life> });
     }
     let where_read = if read_preds.is_empty() { quote! {} } else { quote! { where #(#read_preds),* } };
-    // The checks of the tags, a constant beside the impls, or for a type
-    // of parameters, which no constant outside can name, one in `read`,
-    // held where the type is built with its parameters said.
-    let (outside, inside) = match (checks.is_empty(), generic) {
+    let (outside, inside) = match (checks.is_empty(), generic || input.generics.lifetimes().count() > 1) {
         (true, _) => (TokenStream2::new(), TokenStream2::new()),
         (_, true) => (TokenStream2::new(), quote! { const { #checks }; }),
         _ => {
             let statics = input.generics.lifetimes().map(|_| quote! { 'static });
-            let check_life = input.generics.lifetimes().count();
-            if check_life > 1 {
-                let mut check_checks = checks.to_string();
-                let first_life = input.generics.lifetimes().next().unwrap().lifetime.to_string();
-                check_checks = check_checks.replace(&format!("At < {first_life}"), "At < 'static");
-                let check_tokens: TokenStream2 = check_checks.parse().unwrap_or(checks);
-                (
-                    quote! {
-                        const _: () = { #check_tokens };
-                    },
-                    TokenStream2::new(),
-                )
-            } else {
-                (
-                    quote! {
-                        impl #impl_generics #name #ty_generics #where_clause {
-                            #[doc(hidden)]
-                            const __PARSO_DER_TAGS: () = { #checks };
-                        }
-                        const _: () = #name::<#(#statics),*>::__PARSO_DER_TAGS;
-                    },
-                    TokenStream2::new(),
-                )
-            }
+            (
+                quote! {
+                    impl #impl_generics #name #ty_generics #where_clause {
+                        #[doc(hidden)]
+                        const __PARSO_DER_TAGS: () = { #checks };
+                    }
+                    const _: () = #name::<#(#statics),*>::__PARSO_DER_TAGS;
+                },
+                TokenStream2::new(),
+            )
         }
     };
     // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace, and
@@ -691,6 +681,13 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                     Err(e) => return e.to_compile_error(),
                 };
                 let default = f.default.as_ref();
+                if f.optional() && default.is_some() {
+                    return syn::Error::new_spanned(
+                        &field.ty,
+                        "an `Option` is OPTIONAL, absent as `None`; a DEFAULT goes on a field of the value's own type",
+                    )
+                    .to_compile_error();
+                }
                 let value = match &field.ident {
                     Some(ident) => quote! { &self.#ident },
                     None => {

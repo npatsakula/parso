@@ -82,3 +82,14 @@ proptest! {
         agree(&doc);
     }
 }
+
+#[test]
+fn skip_value_enforces_depth_limit() {
+    let limits = parso_json::Limits { depth: 2, ..parso_json::Limits::DEFAULT };
+    let mut ok_cur = parso_json::Reader::new("[[1]]").unwrap().with_limits(limits);
+    ok_cur.skip_value().unwrap();
+
+    let mut deep_cur = parso_json::Reader::new("[[[1]]]").unwrap().with_limits(limits);
+    let err = deep_cur.skip_value().unwrap_err();
+    assert!(matches!(err.kind(), parso_json::ErrorKind::Limit { what: "nesting", limit: 2 }), "{err}");
+}

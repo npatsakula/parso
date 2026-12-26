@@ -37,6 +37,24 @@ pub enum Value<'i> {
     Group(Vec<Field<'i>>),
 }
 
+impl Drop for Value<'_> {
+    fn drop(&mut self) {
+        let mut stack: Vec<Value<'_>> = Vec::new();
+        if let Value::Group(fields) = self {
+            for f in std::mem::take(fields) {
+                stack.push(f.value);
+            }
+        }
+        while let Some(mut v) = stack.pop() {
+            if let Value::Group(fields) = &mut v {
+                for f in std::mem::take(fields) {
+                    stack.push(f.value);
+                }
+            }
+        }
+    }
+}
+
 impl Value<'_> {
     /// The fields of bytes that are a message.
     pub fn message(&self) -> Result<Vec<Field<'_>>, Error> {
@@ -156,25 +174,41 @@ impl<'i> Merge<'i> for Vec<Field<'i>> {
 
 impl Write<Proto> for [Field<'_>] {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Infallible> {
-        for Field { number, value } in self {
-            match value {
-                Value::Varint(n) => {
-                    put::tag(out, *number, wire::VARINT);
-                    put::varint(out, *n);
-                }
-                Value::Fixed32(bytes) => {
-                    put::tag(out, *number, wire::FIXED32);
-                    out.extend_from_slice(bytes);
-                }
-                Value::Fixed64(bytes) => {
-                    put::tag(out, *number, wire::FIXED64);
-                    out.extend_from_slice(bytes);
-                }
-                Value::Bytes(bytes) => put::delimited(out, *number, |out| out.extend_from_slice(bytes)),
-                Value::Group(fields) => {
-                    put::tag(out, *number, wire::START);
-                    fields.as_slice().write(out)?;
-                    put::tag(out, *number, wire::STOP);
+        enum Frame<'a, 'i> {
+            Fields(&'a [Field<'i>]),
+            Stop(u32),
+        }
+        let mut stack: Vec<Frame<'_, '_>> = vec![Frame::Fields(self)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Stop(number) => put::tag(out, number, wire::STOP),
+                Frame::Fields(fields) => {
+                    for (idx, Field { number, value }) in fields.iter().enumerate() {
+                        match value {
+                            Value::Varint(n) => {
+                                put::tag(out, *number, wire::VARINT);
+                                put::varint(out, *n);
+                            }
+                            Value::Fixed32(bytes) => {
+                                put::tag(out, *number, wire::FIXED32);
+                                out.extend_from_slice(bytes);
+                            }
+                            Value::Fixed64(bytes) => {
+                                put::tag(out, *number, wire::FIXED64);
+                                out.extend_from_slice(bytes);
+                            }
+                            Value::Bytes(bytes) => put::delimited(out, *number, |out| out.extend_from_slice(bytes)),
+                            Value::Group(inner) => {
+                                put::tag(out, *number, wire::START);
+                                if idx + 1 < fields.len() {
+                                    stack.push(Frame::Fields(&fields[idx + 1..]));
+                                }
+                                stack.push(Frame::Stop(*number));
+                                stack.push(Frame::Fields(inner.as_slice()));
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

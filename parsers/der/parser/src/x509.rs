@@ -513,6 +513,11 @@ impl<'a> Extension<'a> {
             Cow::Owned(_) => Err(Error::custom("an extension's value is read where it is borrowed from the certificate")),
         }
     }
+
+    /// Its value read as `T`, borrowing from `self` (works for both borrowed and owned extensions).
+    pub fn parse_value<'b, T: Read<'b, Der>>(&'b self) -> Result<T, Error> {
+        crate::read(&self.value.0)
+    }
 }
 
 /// `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
@@ -576,6 +581,9 @@ impl<'i> At<'i> for KeyUsage {
 
 impl Write<Der> for KeyUsage {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        if self.0 & !0x01FF != 0 {
+            return Err(Error::custom("KeyUsage has reserved bits 9..16 set (RFC 5280 §4.2.1.3)"));
+        }
         let used = 16 - self.0.leading_zeros() as usize;
         let mut bytes = vec![0u8; used.div_ceil(8)];
         for k in 0..used {

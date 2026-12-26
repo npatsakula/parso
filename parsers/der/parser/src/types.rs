@@ -487,6 +487,20 @@ impl<'i, T: At<'i>> At<'i> for WithRaw<'i, T> {
     const FIRST: Tags = T::FIRST;
 }
 
+impl Drop for Value<'_> {
+    fn drop(&mut self) {
+        let mut stack: Vec<Value<'_>> = Vec::new();
+        if let Value::Constructed(_, items) = self {
+            stack.extend(std::mem::take(items));
+        }
+        while let Some(mut v) = stack.pop() {
+            if let Value::Constructed(_, items) = &mut v {
+                stack.extend(std::mem::take(items));
+            }
+        }
+    }
+}
+
 /// Any value as a tree: a primitive one its tag and bytes, a
 /// constructed one its tag and the values in it.
 #[derive(Clone, Debug, PartialEq, Eq)]

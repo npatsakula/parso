@@ -166,9 +166,10 @@ impl Kind {
 }
 
 struct Field {
-    /// What it is bound to where it is read and written: its own name,
-    /// or `__0` for the first of a tuple.
+    /// What it is bound to where it is read and written: a hygienic local.
     bind: Ident,
+    /// The struct member ident, where named.
+    member: Option<Ident>,
     /// What the pattern and an error call it.
     name: String,
     /// The field's type as written.
@@ -223,9 +224,9 @@ fn kind_of(ty: &Type) -> Kind {
 /// A field and what its `#[scan(…)]` says. In a CSV row, `csv`, a cell
 /// of no bytes is what stands for `None` where nothing else is said.
 fn field(place: usize, f: &syn::Field, csv: bool) -> syn::Result<Field> {
-    let (bind, name) = match &f.ident {
-        Some(ident) => (ident.clone(), ident.to_string().trim_start_matches("r#").to_string()),
-        None => (format_ident!("__{}", place), place.to_string()),
+    let (bind, member, name) = match &f.ident {
+        Some(ident) => (format_ident!("__parso_f_{place}"), Some(ident.clone()), ident.to_string().trim_start_matches("r#").to_string()),
+        None => (format_ident!("__parso_f_{place}"), None, place.to_string()),
     };
     let (mut none, mut with, mut with_bytes, mut print, mut column) = (None, None, None, None, None);
     for attr in f.attrs.iter().filter(|a| a.path().is_ident("scan")) {
@@ -287,7 +288,7 @@ fn field(place: usize, f: &syn::Field, csv: bool) -> syn::Result<Field> {
         }
         none => none.map(|(none, _)| none),
     };
-    Ok(Field { bind, name, ty: f.ty.clone(), value, kind, none, print, column })
+    Ok(Field { bind, member, name, ty: f.ty.clone(), value, kind, none, print, column })
 }
 
 /// What `#[scan(…)]` says on a type or a variant.
@@ -363,7 +364,13 @@ impl Record {
 /// pattern `pattern`; `owner` is what an error calls it.
 fn record(path: TokenStream2, owner: &Ident, fields: &Fields, pattern: &LitStr) -> syn::Result<Record> {
     let read = fields.iter().enumerate().map(|(place, f)| field(place, f, false)).collect::<syn::Result<Vec<_>>>()?;
-    let binds = read.iter().map(|f| &f.bind);
+    let binds = read.iter().map(|f| {
+        let bind = &f.bind;
+        match &f.member {
+            Some(m) => quote! { #m: #bind },
+            None => quote! { #bind },
+        }
+    });
     let made = match fields {
         Fields::Named(_) => quote! { #path { #(#binds),* } },
         Fields::Unnamed(_) => quote! { #path ( #(#binds),* ) },

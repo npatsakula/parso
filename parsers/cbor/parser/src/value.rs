@@ -32,6 +32,32 @@ pub enum Value<'i> {
     Simple(u8),
 }
 
+impl Drop for Value<'_> {
+    fn drop(&mut self) {
+        fn take<'i>(v: &mut Value<'i>, stack: &mut Vec<Value<'i>>) {
+            match v {
+                Value::Array(items) => stack.extend(std::mem::take(items)),
+                Value::Map(entries) => {
+                    for (k, val) in std::mem::take(entries) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
+                }
+                Value::Tag(_, inner) => {
+                    let moved = std::mem::replace(inner.as_mut(), Value::Null);
+                    stack.push(moved);
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
+
 /// Reads as deep as the lexer lets a document nest, which is 512. A
 /// container that said no count is one that says it when written back.
 impl<'i> Read<'i, Cbor> for Value<'i> {
@@ -365,8 +391,22 @@ impl<const N: u64, T: Write<Cbor>> Write<Cbor> for Required<N, T> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Embedded<T>(pub T);
 
+#[inline(never)]
+fn read_embedded<'i, T: Read<'i, Cbor>>(body: &'i [u8], left: usize) -> Result<T, Error> {
+    let mut inner = Box::new(Reader::new(body).with_limits(crate::Limits::depth(left)));
+    let value = T::read(&mut inner)?;
+    match inner.is_done()? {
+        true => Ok(value),
+        false => Err(inner.refused("the end of the input")),
+    }
+}
+
 impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Embedded<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        // Read depth BEFORE consuming `tag(24)`: `cur.tag()` calls `open()`,
+        // and once `next_value("bytes")` completes, `item_done()` pops both
+        // tag 24 and any enclosing containers that ended with it.
+        let (max, depth) = (cur.lexer().max_depth(), cur.lexer().depth());
         let at = cur.pos();
         match cur.tag() {
             Some(24) => {}
@@ -380,20 +420,19 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Embedded<T> {
         }
         // Under the depth left, the embedding a level of its own: each
         // is a frame of reading, containers in it or not.
-        let (max, depth) = (cur.lexer().max_depth(), cur.lexer().depth());
         let left = max.saturating_sub(depth + 1);
         if left == 0 {
             return Err(Error::limit(token.start(), "nesting", max));
         }
         let body = cur.lexer().body(token);
-        crate::read_with::<T>(body, crate::Limits::depth(left)).map(Embedded).map_err(|e| e.shifted(token.start() + token.header()))
+        read_embedded::<T>(body, left).map(Embedded).map_err(|e| e.shifted(token.start() + token.header()))
     }
 }
 
 impl<T: Write<Cbor>> Write<Cbor> for Embedded<T> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
         put::tag(out, 24);
-        let inner = crate::write(&self.0)?;
+        let inner = nest::deeper(Cbor::LIMITS.depth, || crate::write(&self.0))?;
         put::bytes(out, &inner)
     }
 }
@@ -443,24 +482,25 @@ impl Dynamic for Cbor {
         cur.pos()
     }
 
-    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+    fn content<'i>(mut v: Self::Value<'i>) -> Result<Content<'i>, Error> {
         let of = <Self as Dynamic>::content;
-        Ok(match v {
+        Ok(match &mut v {
             Value::Null | Value::Undefined => Content::Null,
-            Value::Bool(b) => Content::Bool(b),
-            Value::Int(n) => Content::Int(n),
-            Value::Float(f) => Content::Float(f),
-            Value::Text(s) => Content::Text(s),
-            Value::Bytes(b) => Content::Bytes(b),
-            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::Bool(b) => Content::Bool(*b),
+            Value::Int(n) => Content::Int(*n),
+            Value::Float(f) => Content::Float(*f),
+            Value::Text(s) => Content::Text(std::mem::take(s)),
+            Value::Bytes(b) => Content::Bytes(std::mem::take(b)),
+            Value::Array(items) => Content::Seq(std::mem::take(items).into_iter().map(of).collect::<Result<_, _>>()?),
             Value::Map(pairs) => {
+                let pairs = std::mem::take(pairs);
                 let mut out = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
                     out.push((of(k)?, of(v)?));
                 }
                 Content::Map(out)
             }
-            Value::Tag(_, held) => of(*held)?,
+            Value::Tag(_, held) => of(std::mem::replace(held.as_mut(), Value::Null))?,
             Value::Simple(_) => return Err(Error::custom("a CBOR simple value has no serde form")),
         })
     }

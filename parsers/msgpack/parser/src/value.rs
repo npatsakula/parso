@@ -29,6 +29,28 @@ pub enum Value<'i> {
     Ext(i8, &'i [u8]),
 }
 
+impl Drop for Value<'_> {
+    fn drop(&mut self) {
+        fn take<'i>(v: &mut Value<'i>, stack: &mut Vec<Value<'i>>) {
+            match v {
+                Value::Array(items) => stack.extend(std::mem::take(items)),
+                Value::Map(entries) => {
+                    for (k, val) in std::mem::take(entries) {
+                        stack.push(k);
+                        stack.push(val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut stack = Vec::new();
+        take(self, &mut stack);
+        while let Some(mut v) = stack.pop() {
+            take(&mut v, &mut stack);
+        }
+    }
+}
+
 /// A MessagePack integer: from `-2^63` to `2^64 - 1`, the format's
 /// range, and only that, so a write of one is never refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -314,18 +336,19 @@ impl Dynamic for Msgpack {
         cur.pos()
     }
 
-    fn content<'i>(v: Self::Value<'i>) -> Result<Content<'i>, Error> {
+    fn content<'i>(mut v: Self::Value<'i>) -> Result<Content<'i>, Error> {
         let of = <Self as Dynamic>::content;
-        Ok(match v {
+        Ok(match &mut v {
             Value::Nil => Content::Null,
-            Value::Bool(b) => Content::Bool(b),
+            Value::Bool(b) => Content::Bool(*b),
             Value::Int(n) => Content::Int(n.to_i128()),
-            Value::F32(f) => Content::F32(f),
-            Value::F64(f) => Content::Float(f),
-            Value::Str(s) => Content::Text(Cow::Borrowed(s)),
-            Value::Bin(b) => Content::Bytes(Cow::Borrowed(b)),
-            Value::Array(items) => Content::Seq(items.into_iter().map(of).collect::<Result<_, _>>()?),
+            Value::F32(f) => Content::F32(*f),
+            Value::F64(f) => Content::Float(*f),
+            Value::Str(s) => Content::Text(Cow::Borrowed(*s)),
+            Value::Bin(b) => Content::Bytes(Cow::Borrowed(*b)),
+            Value::Array(items) => Content::Seq(std::mem::take(items).into_iter().map(of).collect::<Result<_, _>>()?),
             Value::Map(pairs) => {
+                let pairs = std::mem::take(pairs);
                 let mut out = Vec::with_capacity(pairs.len());
                 for (k, v) in pairs {
                     out.push((of(k)?, of(v)?));

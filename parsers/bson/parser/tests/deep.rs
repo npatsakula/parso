@@ -92,7 +92,7 @@ fn value_and_derived_write_past_depth_are_refused() {
             let v = nested_val(depth);
             let e = parso_bson::write(&v).unwrap_err();
             assert!(matches!(e.kind(), parso_bson::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit), "{e}");
-            std::mem::forget(v);
+            drop(v);
 
             let n = nested_node(depth);
             let e = parso_bson::write(&n).unwrap_err();

@@ -138,7 +138,7 @@ fn choice() -> impl Strategy<Value = Option<Choice>> {
     ]
 }
 
-fn flat() -> impl Strategy<Value = Shared> {
+fn flat() -> BoxedStrategy<Shared> {
     let numbers = (long(), long(), any::<u32>(), any::<u64>(), any::<bool>(), float(), float());
     let strings = (text(), blob(), proptest::option::of(long()), proptest::option::of(text()));
     let lists = (
@@ -180,7 +180,7 @@ fn flat() -> impl Strategy<Value = Shared> {
         choice: messages.4,
         next: None,
         last: messages.5,
-    })
+    }).boxed()
 }
 
 /// One in another, three deep at most.

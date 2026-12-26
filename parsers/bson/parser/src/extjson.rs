@@ -89,22 +89,96 @@ impl Value<'_> {
     /// [`Value::to_extjson`] with `left` documents and arrays still to
     /// go into.
     fn extjson(&self, mode: Mode, left: usize) -> Result<Json<'_>, Error> {
-        Ok(match self {
-            Value::String(text) => s(text.as_ref()),
-            Value::Document(elements) => {
-                let left = deeper(left)?;
-                Json::Object(elements.iter().map(|(k, v)| Ok((Cow::Borrowed(k.as_ref()), v.extjson(mode, left)?))).collect::<Result<_, Error>>()?)
+        enum Frame<'a, 'i> {
+            Doc {
+                iter: std::slice::Iter<'a, (Cow<'i, str>, Value<'i>)>,
+                cur_key: Option<Cow<'a, str>>,
+                out: Vec<(Cow<'a, str>, Json<'a>)>,
+                left: usize,
+            },
+            Arr {
+                iter: std::slice::Iter<'a, Value<'i>>,
+                out: Vec<Json<'a>>,
+                left: usize,
+            },
+        }
+        let mut stack: Vec<Frame<'_, '_>> = Vec::new();
+        let mut cur: &Value<'_> = self;
+        let mut cur_left = left;
+        loop {
+            let produced: Json<'_> = match cur {
+                Value::String(text) => s(text.as_ref()),
+                Value::Document(elements) => {
+                    let next_left = deeper(cur_left)?;
+                    let mut iter = elements.iter();
+                    if let Some((k, v)) = iter.next() {
+                        stack.push(Frame::Doc {
+                            iter,
+                            cur_key: Some(Cow::Borrowed(k.as_ref())),
+                            out: Vec::with_capacity(elements.len()),
+                            left: next_left,
+                        });
+                        cur = v;
+                        cur_left = next_left;
+                        continue;
+                    }
+                    Json::Object(Vec::new())
+                }
+                Value::Array(values) => {
+                    let next_left = deeper(cur_left)?;
+                    let mut iter = values.iter();
+                    if let Some(v) = iter.next() {
+                        stack.push(Frame::Arr {
+                            iter,
+                            out: Vec::with_capacity(values.len()),
+                            left: next_left,
+                        });
+                        cur = v;
+                        cur_left = next_left;
+                        continue;
+                    }
+                    Json::Array(Vec::new())
+                }
+                Value::JavaScriptWithScope(scoped) => {
+                    let scope_val = crate::value::read_validated_scope(scoped.scope(), cur_left)?;
+                    let scope_json = scope_val.into_extjson(mode, cur_left)?;
+                    obj([("$code", s(scoped.code())), ("$scope", scope_json)])
+                }
+                leaf => leaf.leaf(mode),
+            };
+            let mut val = produced;
+            loop {
+                match stack.last_mut() {
+                    None => return Ok(val),
+                    Some(Frame::Doc { iter, cur_key, out, left: fleft }) => {
+                        let k = cur_key.take().expect("key set before descending");
+                        out.push((k, val));
+                        if let Some((nk, nv)) = iter.next() {
+                            *cur_key = Some(Cow::Borrowed(nk.as_ref()));
+                            cur = nv;
+                            cur_left = *fleft;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Doc { out, .. } => val = Json::Object(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Some(Frame::Arr { iter, out, left: fleft }) => {
+                        out.push(val);
+                        if let Some(nv) = iter.next() {
+                            cur = nv;
+                            cur_left = *fleft;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Arr { out, .. } => val = Json::Array(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
             }
-            Value::Array(values) => {
-                let left = deeper(left)?;
-                Json::Array(values.iter().map(|v| v.extjson(mode, left)).collect::<Result<_, Error>>()?)
-            }
-            // The scope is read here, and what it says moved into its place.
-            Value::JavaScriptWithScope(scoped) => {
-                obj([("$code", s(scoped.code())), ("$scope", crate::value::read_validated_scope(scoped.scope(), left)?.into_extjson(mode, left)?)])
-            }
-            leaf => leaf.leaf(mode),
-        })
+        }
     }
 }
 
@@ -112,26 +186,116 @@ impl<'i> Value<'i> {
     /// [`Value::extjson`] of a value given up: its names and strings
     /// moved into the JSON, a scope's read from the bytes it borrows.
     fn into_extjson(self, mode: Mode, left: usize) -> Result<Json<'i>, Error> {
-        Ok(match self {
-            Value::String(text) => Json::String(text),
-            Value::Document(elements) => {
-                let left = deeper(left)?;
-                Json::Object(elements.into_iter().map(|(k, v)| Ok((k, v.into_extjson(mode, left)?))).collect::<Result<_, Error>>()?)
+        enum Frame<'i> {
+            Doc {
+                iter: std::vec::IntoIter<(Cow<'i, str>, Value<'i>)>,
+                cur_key: Option<Cow<'i, str>>,
+                out: Vec<(Cow<'i, str>, Json<'i>)>,
+                left: usize,
+            },
+            Arr {
+                iter: std::vec::IntoIter<Value<'i>>,
+                out: Vec<Json<'i>>,
+                left: usize,
+            },
+            Scope {
+                code: Cow<'i, str>,
+            },
+        }
+        let mut stack: Vec<Frame<'i>> = Vec::new();
+        let mut cur = self;
+        let mut cur_left = left;
+        loop {
+            let produced: Json<'i> = match &mut cur {
+                Value::String(text) => Json::String(std::mem::take(text)),
+                Value::Document(elements) => {
+                    let elements = std::mem::take(elements);
+                    let next_left = deeper(cur_left)?;
+                    let cap = elements.len();
+                    let mut iter = elements.into_iter();
+                    if let Some((k, v)) = iter.next() {
+                        stack.push(Frame::Doc {
+                            iter,
+                            cur_key: Some(k),
+                            out: Vec::with_capacity(cap),
+                            left: next_left,
+                        });
+                        cur = v;
+                        cur_left = next_left;
+                        continue;
+                    }
+                    Json::Object(Vec::new())
+                }
+                Value::Array(values) => {
+                    let values = std::mem::take(values);
+                    let next_left = deeper(cur_left)?;
+                    let cap = values.len();
+                    let mut iter = values.into_iter();
+                    if let Some(v) = iter.next() {
+                        stack.push(Frame::Arr {
+                            iter,
+                            out: Vec::with_capacity(cap),
+                            left: next_left,
+                        });
+                        cur = v;
+                        cur_left = next_left;
+                        continue;
+                    }
+                    Json::Array(Vec::new())
+                }
+                Value::JavaScriptWithScope(scoped) => {
+                    let moved = std::mem::replace(
+                        scoped,
+                        JavaScriptWithScope::from_written_scope(Cow::Borrowed(""), Cow::Borrowed(&[])),
+                    );
+                    let (code, scope) = moved.into_parts();
+                    let scope_val = match scope {
+                        Cow::Borrowed(bytes) => crate::value::read_validated_scope(bytes, cur_left)?,
+                        Cow::Owned(bytes) => crate::value::read_validated_scope(&bytes, cur_left)?.into_owned(),
+                    };
+                    stack.push(Frame::Scope { code });
+                    cur = scope_val;
+                    continue;
+                }
+                leaf => leaf.leaf(mode).into_owned(),
+            };
+            let mut val = produced;
+            loop {
+                match stack.last_mut() {
+                    None => return Ok(val),
+                    Some(Frame::Doc { iter, cur_key, out, left: fleft }) => {
+                        let k = cur_key.take().expect("key set before descending");
+                        out.push((k, val));
+                        if let Some((nk, nv)) = iter.next() {
+                            *cur_key = Some(nk);
+                            cur = nv;
+                            cur_left = *fleft;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Doc { out, .. } => val = Json::Object(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Some(Frame::Arr { iter, out, left: fleft }) => {
+                        out.push(val);
+                        if let Some(nv) = iter.next() {
+                            cur = nv;
+                            cur_left = *fleft;
+                            break;
+                        }
+                        match stack.pop().unwrap() {
+                            Frame::Arr { out, .. } => val = Json::Array(out),
+                            _ => unreachable!(),
+                        }
+                    }
+                    Some(Frame::Scope { .. }) => match stack.pop().unwrap() {
+                        Frame::Scope { code } => val = obj([("$code", s(code)), ("$scope", val)]),
+                        _ => unreachable!(),
+                    },
+                }
             }
-            Value::Array(values) => {
-                let left = deeper(left)?;
-                Json::Array(values.into_iter().map(|v| v.into_extjson(mode, left)).collect::<Result<_, Error>>()?)
-            }
-            Value::JavaScriptWithScope(scoped) => {
-                let (code, scope) = scoped.into_parts();
-                let scope = match scope {
-                    Cow::Borrowed(bytes) => crate::value::read_validated_scope(bytes, left)?.into_extjson(mode, left)?,
-                    Cow::Owned(bytes) => crate::value::read_validated_scope(&bytes, left)?.into_extjson(mode, left)?.into_owned(),
-                };
-                obj([("$code", s(code)), ("$scope", scope)])
-            }
-            leaf => leaf.leaf(mode).into_owned(),
-        })
+        }
     }
 
     /// A value that holds no other, the same in both walks.
@@ -204,25 +368,132 @@ impl Value<'_> {
 }
 
 fn from_extjson_in(json: &Json<'_>, left: usize) -> Result<Value<'static>, Error> {
-    Ok(match json {
-        Json::Null => Value::Null,
-        Json::Bool(b) => Value::Boolean(*b),
-        Json::Number(n) => number(n.as_str())?,
-        Json::String(text) => Value::String(Cow::Owned(text.to_string())),
-        Json::Array(values) => {
-            let left = deeper(left)?;
-            Value::Array(values.iter().map(|v| from_extjson_in(v, left)).collect::<Result<_, _>>()?)
-        }
-        Json::Object(entries) => {
-            let left = deeper(left)?;
-            match wrapper(entries, left)? {
-                Some(v) => v,
-                None => Value::Document(
-                    entries.iter().map(|(k, v)| Ok((Cow::Owned(k.to_string()), from_extjson_in(v, left)?))).collect::<Result<_, Error>>()?,
-                ),
+    enum Frame<'a, 'j> {
+        Arr {
+            iter: std::slice::Iter<'a, Json<'j>>,
+            out: Vec<Value<'static>>,
+            left: usize,
+        },
+        Doc {
+            iter: std::slice::Iter<'a, (Cow<'j, str>, Json<'j>)>,
+            cur_key: Option<Cow<'static, str>>,
+            out: Vec<(Cow<'static, str>, Value<'static>)>,
+            left: usize,
+        },
+        Scope {
+            code: String,
+            first: String,
+        },
+    }
+    let mut stack: Vec<Frame<'_, '_>> = Vec::new();
+    let mut cur = json;
+    let mut cur_left = left;
+    loop {
+        let produced = match cur {
+            Json::Null => Value::Null,
+            Json::Bool(b) => Value::Boolean(*b),
+            Json::Number(n) => number(n.as_str())?,
+            Json::String(text) => Value::String(Cow::Owned(text.to_string())),
+            Json::Array(values) => {
+                let next_left = deeper(cur_left)?;
+                let mut iter = values.iter();
+                if let Some(v) = iter.next() {
+                    stack.push(Frame::Arr {
+                        iter,
+                        out: Vec::with_capacity(values.len()),
+                        left: next_left,
+                    });
+                    cur = v;
+                    cur_left = next_left;
+                    continue;
+                }
+                Value::Array(Vec::new())
+            }
+            Json::Object(entries) => {
+                let next_left = deeper(cur_left)?;
+                let is_scoped = matches!(
+                    entries.first().map(|(k, _)| k.as_ref()),
+                    Some("$code" | "$scope")
+                ) && entries.len() == 2
+                    && entries.iter().any(|(k, _)| k.as_ref() == "$code")
+                    && entries.iter().any(|(k, _)| k.as_ref() == "$scope");
+                if is_scoped {
+                    let first = entries[0].0.as_ref();
+                    let bad = |what: &str| Error::custom(format!("`{first}` holds {what}"));
+                    let code = match field_of(entries, "$code") {
+                        Json::String(t) => t.to_string(),
+                        _ => return Err(bad("a string")),
+                    };
+                    stack.push(Frame::Scope { code, first: first.to_string() });
+                    cur = field_of(entries, "$scope");
+                    continue;
+                }
+                match wrapper(entries, next_left)? {
+                    Some(v) => v,
+                    None => {
+                        let mut iter = entries.iter();
+                        if let Some((k, v)) = iter.next() {
+                            stack.push(Frame::Doc {
+                                iter,
+                                cur_key: Some(Cow::Owned(k.to_string())),
+                                out: Vec::with_capacity(entries.len()),
+                                left: next_left,
+                            });
+                            cur = v;
+                            cur_left = next_left;
+                            continue;
+                        }
+                        Value::Document(Vec::new())
+                    }
+                }
+            }
+        };
+        let mut val = produced;
+        loop {
+            match stack.last_mut() {
+                None => return Ok(val),
+                Some(Frame::Arr { iter, out, left: fleft }) => {
+                    out.push(val);
+                    if let Some(nv) = iter.next() {
+                        cur = nv;
+                        cur_left = *fleft;
+                        break;
+                    }
+                    match stack.pop().unwrap() {
+                        Frame::Arr { out, .. } => val = Value::Array(out),
+                        _ => unreachable!(),
+                    }
+                }
+                Some(Frame::Doc { iter, cur_key, out, left: fleft }) => {
+                    let k = cur_key.take().expect("key set before descending");
+                    out.push((k, val));
+                    if let Some((nk, nv)) = iter.next() {
+                        *cur_key = Some(Cow::Owned(nk.to_string()));
+                        cur = nv;
+                        cur_left = *fleft;
+                        break;
+                    }
+                    match stack.pop().unwrap() {
+                        Frame::Doc { out, .. } => val = Value::Document(out),
+                        _ => unreachable!(),
+                    }
+                }
+                Some(Frame::Scope { .. }) => match stack.pop().unwrap() {
+                    Frame::Scope { code, first } => {
+                        let scope = match val {
+                            d @ Value::Document(_) => crate::write(&d)?,
+                            _ => return Err(Error::custom(format!("`{first}` holds a document as its scope"))),
+                        };
+                        val = Value::JavaScriptWithScope(JavaScriptWithScope::from_written_scope(
+                            Cow::Owned(code),
+                            Cow::Owned(scope),
+                        ));
+                    }
+                    _ => unreachable!(),
+                },
             }
         }
-    })
+    }
 }
 
 /// A relaxed number: the narrowest integer that holds it, a float where
@@ -307,7 +578,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)], left: usize) -> Result<Option<V
                 d @ Value::Document(_) => crate::write(&d)?,
                 _ => return Err(bad("a document as its scope")),
             };
-            Value::JavaScriptWithScope(JavaScriptWithScope::new(Cow::Owned(code), Cow::Owned(scope))?)
+            Value::JavaScriptWithScope(JavaScriptWithScope::from_written_scope(Cow::Owned(code), Cow::Owned(scope)))
         }
         ["$timestamp"] => {
             exactly(value, &["t", "i"])?;

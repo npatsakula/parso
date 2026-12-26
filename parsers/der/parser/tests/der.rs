@@ -237,7 +237,7 @@ proptest! {
         prop_assert!(!theirs || ours.is_ok(), "{:?} of {:02x?}", ours, bytes);
         if let Ok(read) = ours {
             prop_assert!(theirs || !der_has_its_tags(&read), "{:?} of {:02x?}", read, bytes);
-            prop_assert_eq!(write(&read).expect("writes"), bytes);
+            prop_assert_eq!(&write(&read).expect("writes"), &bytes);
         }
     }
 }

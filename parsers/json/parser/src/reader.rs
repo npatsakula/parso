@@ -845,10 +845,53 @@ impl<'i> Reader<'i> {
     /// to the same syntax as one somebody does. It reads the kinds alone.
     pub fn skip_value(&mut self) -> Result<(), Error> {
         use crate::grammar::json::grammar::{skip_value, skip_value_expected};
-        let mut s = parso_core::source::KindSlice { kinds: self.src.kinds(), at: self.src.index() };
+        use crate::grammar::json::token as tk;
+        struct BoundedKinds<'k> {
+            kinds: &'k [u8],
+            at: usize,
+            depth: u32,
+            max_depth: u32,
+            too_deep: bool,
+        }
+        impl parso_core::source::Kinds for BoundedKinds<'_> {
+            #[inline(always)]
+            fn peek_kind(&mut self) -> u8 {
+                if self.too_deep {
+                    return TK_END;
+                }
+                self.kinds.get(self.at).copied().unwrap_or(TK_END)
+            }
+            #[inline(always)]
+            fn advance(&mut self) {
+                let Some(&k) = self.kinds.get(self.at) else { return };
+                if k == tk::K_LBrace || k == tk::K_LBracket {
+                    match self.depth.checked_add(1) {
+                        Some(next) if next <= self.max_depth => self.depth = next,
+                        _ => {
+                            self.too_deep = true;
+                            return;
+                        }
+                    }
+                } else if k == tk::K_RBrace || k == tk::K_RBracket {
+                    self.depth = self.depth.saturating_sub(1);
+                }
+                self.at += 1;
+            }
+        }
+        let mut s = BoundedKinds {
+            kinds: self.src.kinds(),
+            at: self.src.index(),
+            depth: self.depth,
+            max_depth: self.max_depth,
+            too_deep: false,
+        };
         let failed = skip_value(&mut s, &mut self.skip_stack);
         let at = s.at;
+        let too_deep = s.too_deep;
         self.src.set_index(at);
+        if too_deep {
+            return Err(self.too_deep());
+        }
         match failed {
             Ok(()) => Ok(()),
             Err(state) => {
