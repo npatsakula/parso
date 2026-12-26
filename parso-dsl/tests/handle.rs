@@ -313,3 +313,35 @@ fn an_extension_is_refused() {
     assert!(!refused.in_extension);
     assert_eq!(refused.to_string(), "the parser extended is refused: a handle of a lexer and a grammar written apart is not extended");
 }
+
+/// A lexer built while a program runs counts its kinds in `u32`, so the
+/// byte an emitted lexer holds a kind in bounds it not: 300 words, each a
+/// token a rule names, lexed and parsed, the last of them kind 299; and
+/// the same lexer is one `lexer!` refuses, by `fits_a_byte`.
+#[test]
+fn a_runtime_lexer_has_more_than_254_tokens() {
+    let letter = |n: usize| (b'a' + (n % 26) as u8) as char;
+    let word = |i: usize| format!("w{}{}{}", letter(i / 676), letter(i / 26), letter(i));
+    let alternatives: Vec<String> = (0..300).map(|i| format!("\"{}\" = \"l{i}\"", word(i))).collect();
+    let src = format!(
+        "big {{\n    ws = [' '];\n    start words;\n    rule words {{ = \"none\", words word = \"more\" }}\n    rule word {{ {} }}\n}}",
+        alternatives.join(", ")
+    );
+    let parser = text::parser(&src).unwrap();
+    let handle = Handle::build(&parser).unwrap();
+    assert_eq!(handle.kinds().len(), 300);
+    let input = format!("{} {} {}", word(0), word(299), word(254));
+    let scan = handle.lex(&input).unwrap();
+    let texts: Vec<&str> = scan.spans.iter().map(|(start, end)| &input[*start as usize..*end as usize]).collect();
+    assert_eq!(texts, [word(0), word(299), word(254)]);
+    assert!(scan.kinds.iter().any(|kind| *kind > 254), "{:?}", scan.kinds);
+    assert_eq!(handle.lex_bytes(input.as_bytes()).unwrap(), scan);
+    let tree = handle.parse(&input).unwrap();
+    let shown = shown(&tree, &input);
+    assert_eq!(shown, "(words.more (words.more (words.more (words.none) (word.l0)) (word.l299)) (word.l254))");
+
+    let split = parso_dsl::parser::split(&parser).unwrap();
+    let parso_dsl::parser::Tokens::Text(lexer) = split.tokens else { panic!("a lexer of text") };
+    let refused = lexer.lower().unwrap().fits_a_byte().unwrap_err();
+    assert!(refused.to_string().contains("at most 254 tokens, this one 300"), "{refused}");
+}

@@ -897,6 +897,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         Ok(r) => r,
         Err(e) => return e.to_compile_error(),
     };
+    // The kind ABI's cap, a kind being a byte and 255 the none sentinel
+    // (FIRST_KIND/TK_END): an emitted lexer's own, a runtime one has none.
+    if let Err(e) = parsed.lowered.fits_a_byte() {
+        return parsed.spans.error(&e).to_compile_error();
+    }
     if !parsed.modes.is_empty()
         || parsed.thens.iter().any(|t| !matches!(t, Then::Stay))
     {

@@ -6,7 +6,9 @@ use parso_core::lex::{LexCtorError, Lexer as Checked};
 use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedLexer, Transition};
 use parso_core::re::Re;
 
-/// The most tokens a lexer declares: a kind is a byte, and 255 is none.
+/// The most tokens a lexer `lexer!` emits declares: an emitted kind is
+/// a byte, and 255 is none. A lexer built while a program runs (a
+/// `Handle`) counts its kinds in `u32` and has no such bound.
 pub const MAX_TOKENS: usize = 254;
 
 /// A token's expression, or a part of one.
@@ -409,6 +411,25 @@ impl Lowered {
         })
     }
 
+    /// Whether the lexer's kinds fit the byte an emitted lexer holds a
+    /// kind in: at most `MAX_TOKENS`, across its modes, 255 being none.
+    /// `lexer!` and `parser!` ask it; a lexer built while a program runs
+    /// does not, its kinds being `u32`.
+    pub fn fits_a_byte(&self) -> Result<(), Error> {
+        let count: usize = self.modes.iter().map(|m| m.tokens.len()).sum();
+        if count > MAX_TOKENS {
+            let across = if self.modes.len() > 1 { " across its modes" } else { "" };
+            return Err(Error::new(
+                self.pos,
+                format!(
+                    "an emitted lexer declares at most 254 tokens{across}, this one {count} — kind 255 is the none \
+                     sentinel (FIRST_KIND/TK_END); a lexer built while a program runs (`parso::dsl::Handle`) has no such bound"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_moded(&self) -> bool {
         self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay)
     }
@@ -417,12 +438,6 @@ impl Lowered {
     /// checks, an error under the later of the two tokens it is about.
     pub fn plain(&self) -> Result<Plain, Error> {
         let main = &self.modes[0];
-        if main.tokens.len() > MAX_TOKENS {
-            return Err(Error::new(
-                self.pos,
-                "a lexer declares at most 254 tokens — kind 255 is the none sentinel (FIRST_KIND/TK_END)",
-            ));
-        }
         let ws = main.ws.as_ref().expect("the top level has whitespace");
         let regexes: Vec<Re<char>> = main.tokens.iter().map(|t| t.expr.re()).collect();
         let ws_chars = ws.ws_chars()?;
@@ -482,12 +497,6 @@ impl Lowered {
             if all[..i].iter().any(|before| before.name == token.name) {
                 return Err(Error::new(token.pos, "duplicate token name: a token belongs to exactly one mode"));
             }
-        }
-        if all.len() > MAX_TOKENS {
-            return Err(Error::new(
-                self.pos,
-                "a lexer declares at most 254 tokens across its modes — kind 255 is the none sentinel (FIRST_KIND/TK_END)",
-            ));
         }
         let (mut seps, mut transitions, mut modes) = (Vec::new(), Vec::new(), Vec::new());
         for mode in &self.modes {

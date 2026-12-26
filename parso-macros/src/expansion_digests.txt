@@ -29,6 +29,9 @@ tests/ast.rs 1 grammar! 48913 bytes 0696692c1563e686
 tests/ast.rs 2 grammar! 100314 bytes c82b1bddccab220f
 tests/ast.rs 3 grammar! 106945 bytes bf369c5913669fee
 tests/ast.rs 4 grammar! 203170 bytes d80c04e521ffd4c6
+tests/comments.rs 0 lexer! 55004 bytes 684897cab1b14930
+tests/comments.rs 1 lexer! 54506 bytes 6a0133d9f199c8d7
+tests/comments.rs 2 parser! 92513 bytes be45400339d31e68
 tests/counted.rs 0 lexer! 71381 bytes f305b19b255873e4
 tests/counted.rs 1 lexer! 21390 bytes 52248f1bd975e5e2
 tests/counted.rs 2 lexer! 668247 bytes 5a5a0f9fdc0e0f3b
@@ -68,6 +71,8 @@ tests/modes.rs 1 lexer! 44718 bytes 101a4d0c74d844f1
 tests/modes.rs 2 lexer! 44594 bytes a8ad815b735e513e
 tests/modes.rs 3 grammar! 29386 bytes 2ed85fcd5ef15894
 tests/modes.rs 4 lexer! 65906 bytes 41468dd08a7f84c4
+tests/nocase.rs 0 lexer! 33875 bytes 184ce451b78b3653
+tests/nocase.rs 1 parser! 93254 bytes e68da8090606cdca
 tests/parser.rs 0 parser! 103584 bytes 9bc86bb84e7408fd
 tests/parser.rs 1 lexer! 38656 bytes 436113559f07efc3
 tests/parser.rs 2 grammar! 51619 bytes 31787fd098d3c8b1

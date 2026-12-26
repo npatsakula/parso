@@ -34,7 +34,9 @@ parso::lexer! {
 - A pop at the base and an input ending inside a mode are errors
   (`ModedLexError::PopAtBase`, `ModedLexError::Unclosed`).
 - A token belongs to one mode. Kinds are one flat space in declaration
-  order, capped at 254 across all modes, so `K_*`, `tokens path;` and
+  order, capped at 254 across all modes in an emitted lexer (a kind is a
+  byte there; a `Handle` built while a program runs counts kinds in `u32`
+  and has no cap, `Lowered::fits_a_byte` being asked by `lexer!` alone), so `K_*`, `tokens path;` and
   `compat::Bridge` work as they do for a plain lexer. To parse, map each
   kind through `Bridge::term_of`.
 
