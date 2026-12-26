@@ -445,6 +445,19 @@ and unknown variants listed. Where they differ:
   cannot read (`tag`, `default`, `alias`); deser has no such formats.
   A `Limits::depth` raised far past its default can overflow the stack
   (`Limits::depth` says what holds).
+- **Depth: what is read is bounded; what you build is yours.** Every
+  reader stops at `Limits::depth` (128 by default), so no input makes a
+  value deeper than that. A value your program builds deeper is yours to
+  bound, as with serde: MessagePack's and CBOR's `Value` writes, the
+  TOML, DER and XML writers, and a derived JSON, MessagePack or CBOR
+  write of a type that holds itself directly refuse nesting past the
+  depth their reader reads (`Error` of kind `Limit`), but a JSON `Value`
+  write, the BSON writer, protobuf writes, a type that holds itself
+  through another, and drop, `Clone`, `Debug` and `PartialEq` of any
+  `Value` recurse, and 100,000 levels on a small stack overflow it.
+  deser keeps nesting on the heap and has no such bound; here the
+  readers stay recursive for speed, and the checks that would cover the
+  rest cost the `Value` reads and writes up to tens of percent.
 
 ## What a derive emits
 
