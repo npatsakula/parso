@@ -139,50 +139,48 @@ protocol is a protocol change, not a derive feature — recorded);
 `#[serde(tag)]`-style configuration is a different product decision.
 
 
-## Untagged enums (`#[untagged]`, serde's semantics)
+## Untagged enums (`#[untagged]`, serde's reading semantics, OUR guarantees)
 
 Newtype variants only, declaration order, first match wins; the
-write side is the payload alone. What made it possible — the
-recorded exclusion ("can't rewind the pull protocol") was too
-strong: `set_pos` exists on every source (token index on the batch,
-byte position on the lazy cursors), and maximal munch is a pure
-function of `(bytes, start)`, so re-scanning from a value's start is
-exact. The real gaps were three and are now machinery: a failed try
-**clears its sticky error** (a stale scan failure would poison the
-retry), **truncates its path frames** (a struct-shaped variant that
-failed mid-walk leaves its frames dangling), and **restores depth**
-with them — `JsonTyped::checkpoint`/`rewind` over
-(`clear_sticky`, `frame_mark`/`frame_truncate` on the
-maintained-frame sources; the batch sources reconstruct paths and
-no-op).
+write side is the payload alone. The rewind machinery:
+`JsonTyped::checkpoint`/`rewind` over (position, depth, frames,
+sticky) — the recorded "can't rewind" exclusion was too strong
+(`set_pos` exists on every source; maximal munch is a pure function
+of `(bytes, start)`).
 
-**A format property, not a derive feature** — this lives in the
-JSON derive because JSON's values are self-delimiting and its
-grammar re-scans exactly. Binary formats may lack both (and the
-write side can be outright ambiguous: a `u8` and a one-byte array
-are the same tagless bytes — which variant made them is unknowable).
-A future binary-format derive simply does not offer the arm.
+**The section law is a construction guarantee, not a corpus.** An
+untagged variant set that breaks `read(write(v)) == v` is rejected
+AT DERIVE TIME, exactly as `grammar!` rejects ambiguous CFGs. The
+soundness condition for first-match-wins: for variants `j < k`,
+`write-language(W_k) ∩ read-language(R_j) = ∅` — a write of variant
+`k` must never re-read as an earlier variant. The check is a shape
+analysis over the derive's closed type inventory:
 
+- number shapes split into integer and float-carrying texts — a
+  float READ accepts both, a float WRITE emits only floats (the
+  `.0` rule), so `u64` before `f64` is sound and `f64` before
+  `u64` is a compile error ("shadowed … both accept an integer");
+- identical payload spellings are always an error ("unreachable …
+  every write of `B` re-reads as `A`") — even for opaque types;
+- `Vec` overlaps `Vec` through `[]`, `Option<T>` shadows `T`
+  through both arms — all named with witnesses;
+- opaque payloads (types riding the trait fallback — including
+  nested derived types, which one macro cannot see into) make a
+  pair UNDECIDED: rejected unless the enum carries
+  `#[allow_undecided]`, the explicit carrier of "I know their reads
+  never overlap". A proven overlap still errors with the opt-out.
 
-## The serde surface is an adapter; the DOM is native
+The lesson that forced this gate, recorded: the first cut shipped
+serde's semantics wholesale — including serde's silent shadowing
+footgun — because "serde parity" was the oracle. The oracle governs
+VALUES on accepted inputs; the HOUSE CONTRACT governs what is
+accepted. When parity and contract conflict, the contract wins and
+the divergence is pinned. And every derive feature ships its
+rejection tests in the same rung as its acceptance tests — the
+input space is part of the API.
 
-`Json::parse::<T: Deserialize>` is now `read::<Value>` (the pinned
-read tier) followed by a **pure translation** — `ValueDe` in
-`src/serde_de.rs` dispatches serde's visitor calls onto the
-materialized DOM and contains no JSON knowledge (no tokens, no
-spans, no grammar). The hand `Stream` deserializer — the last
-hand-spelled walk, ~540 lines of token-level serde plumbing — is
-retired: the JSON structure lives once, in `Value`'s `ReadJson` impl,
-and every byte decision it makes is pinned by the DOM's own laws
-(section, idempotence, serde-oracle, verdict parity). The adapter's
-externally-tagged enum contract mirrors the read tier's; numbers
-follow serde_json's u64→i64→f64 ladder including the negative-zero
-rule (`-0` reads as `f64`, pinned).
-
-**The receipts** (bench doc, idle machine): the native DOM
-(`read::<parso_json::Value>`) reads at **2.12 ms vs serde_json's
-3.27 — 1.54×**, the fastest DOM in the comparison and a borrowing
-one (clean strings are slices of the input). The serde-compat entry
-pays the detour honestly (4.9 ms vs the retired direct-visit's
-~4.0): `Json::parse` materializes the DOM then translates — use the
-native tier when you don't need serde types.
+**A format property, not a derive feature** — the lowering lives in
+the JSON derive because JSON's values are self-delimiting and its
+grammar re-scans exactly; binary formats may lack both (and the
+write side can be outright ambiguous). A future binary-format
+derive simply does not offer the arm.

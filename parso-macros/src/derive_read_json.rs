@@ -288,7 +288,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
         },
         Data::Enum(e) => {
             let built = if untagged {
-                untagged_body(&trait_life, name, e)
+                untagged_body(&trait_life, name, e, &input.attrs)
             } else {
                 enum_body(&trait_life, name, e)
             };
@@ -399,7 +399,201 @@ fn parse_field(f: &syn::Field) -> Result<Field, syn::Error> {
     })
 }
 
-/// The untagged lowering (serde's semantics): newtype variants
+// ---- untagged ambiguity analysis -----------------------------------
+//
+// The section law is a CONSTRUCTION guarantee, not a corpus: an
+// untagged enum whose variant set breaks `read(write(v)) == v` is
+// rejected at derive time, exactly as `grammar!` rejects ambiguous
+// CFGs. The soundness condition for first-match-wins: for variants
+// j < k,
+//     write-language(W_k) ∩ read-language(R_j) = ∅
+// — otherwise a write of variant k re-reads as variant j. Decidable
+// over the closed inventory the derive lowers (float WRITES always
+// carry '.'/'e' — the `.0` rule — so int and float write-texts never
+// overlap, which is why u64-before-f64 is sound and f64-before-u64
+// is not). Opaque payloads (the trait fallback) are Unknown — the
+// pair is then rejected unless the spellings differ AND the enum
+// carries `#[allow_undecided]`; identical spellings always error.
+
+#[derive(Clone, Debug, PartialEq)]
+enum Shape {
+    Null,
+    Bool,
+    Str,
+    /// Number texts: `int` = integer spellings, `float` =
+    /// float-carrying spellings ('.'/'e'). Disjoint classes — a
+    /// float READ accepts both, a float WRITE emits only floats.
+    Num { int: bool, float: bool },
+    /// `[elem; min..=max]` (Vec: 0..∞; tuple: exact).
+    Arr { elem: Box<Shape>, min: u32, max: u32 },
+    /// `{key: shape}` — reads accept superfluous keys; writes emit
+    /// these (Option fields when `Some`).
+    Obj(Vec<(String, Shape)>),
+    /// `null` ∪ the inner shape (Option).
+    Opt(Box<Shape>),
+    /// An opaque payload riding the trait fallback — undecided.
+    Unknown,
+}
+
+const SHAPE_INF: u32 = u32::MAX;
+
+fn shape_arg(seg: &syn::PathSegment) -> Option<&syn::Type> {
+    match &seg.arguments {
+        syn::PathArguments::AngleBracketed(a) if a.args.len() == 1 => {
+            match a.args.first() {
+                Some(syn::GenericArgument::Type(t)) => Some(t),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+impl Shape {
+    fn read(ty: &syn::Type) -> Shape {
+        Self::walk(ty, false)
+    }
+    fn write(ty: &syn::Type) -> Shape {
+        Self::walk(ty, true)
+    }
+
+    fn walk(ty: &syn::Type, writing: bool) -> Shape {
+        let ty = match ty {
+            syn::Type::Reference(r) => &r.elem,
+            t => t,
+        };
+        let path = match ty {
+            syn::Type::Path(p) => p,
+            _ => return Shape::Unknown,
+        };
+        let seg = match path.path.segments.last() {
+            Some(s) => s,
+            None => return Shape::Unknown,
+        };
+        match seg.ident.to_string().as_str() {
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16"
+            | "i32" | "i64" | "isize" => Shape::Num {
+                int: true,
+                float: false,
+            },
+            // reads accept any number text; writes emit floats only
+            // (the `.0` rule guarantees the carry)
+            "f32" | "f64" => Shape::Num {
+                int: !writing,
+                float: true,
+            },
+            "bool" => Shape::Bool,
+            "String" | "Cow" => Shape::Str,
+            "Box" => match shape_arg(seg) {
+                Some(inner) => Self::walk(inner, writing),
+                None => Shape::Unknown,
+            },
+            "Option" => match shape_arg(seg) {
+                Some(inner) => Shape::Opt(Box::new(Self::walk(
+                    inner,
+                    writing,
+                ))),
+                None => Shape::Unknown,
+            },
+            "Vec" => match shape_arg(seg) {
+                Some(inner) => Shape::Arr {
+                    elem: Box::new(Self::walk(inner, writing)),
+                    min: 0,
+                    max: SHAPE_INF,
+                },
+                None => Shape::Unknown,
+            },
+            _ => Shape::Unknown,
+        }
+    }
+}
+
+/// Non-empty intersection with a human witness, or `None` (empty or
+/// undecided — only a proven witness errors).
+fn shape_overlap(a: &Shape, b: &Shape) -> Option<String> {
+    match (a, b) {
+        (Shape::Unknown, _) | (_, Shape::Unknown) => None,
+        (Shape::Null, Shape::Null) => Some("null".into()),
+        (Shape::Opt(inner), other) => {
+            shape_overlap(&Shape::Null.clone(), other).or_else(|| {
+                shape_overlap(inner, other)
+            })
+        }
+        (other, Shape::Opt(inner)) => {
+            shape_overlap(other, &Shape::Null.clone()).or_else(|| {
+                shape_overlap(other, inner)
+            })
+        }
+        (Shape::Bool, Shape::Bool) => Some("true".into()),
+        (Shape::Str, Shape::Str) => Some("a string".into()),
+        (
+            Shape::Num { int: i1, float: f1 },
+            Shape::Num { int: i2, float: f2 },
+        ) => {
+            if *i1 && *i2 {
+                Some("an integer".into())
+            } else if *f1 && *f2 {
+                Some("a float".into())
+            } else {
+                None
+            }
+        }
+        (
+            Shape::Arr { elem: e1, min: m1, max: x1 },
+            Shape::Arr { elem: e2, min: m2, max: x2 },
+        ) => {
+            let lo = (*m1).max(*m2);
+            let hi = (*x1).min(*x2);
+            if lo > hi {
+                return None;
+            }
+            if lo == 0 {
+                // the empty array witnesses every pair of array
+                // shapes with min 0
+                return Some("`[]`".into());
+            }
+            let w = shape_overlap(e1, e2)?;
+            Some(format!("an array of {w}"))
+        }
+        (Shape::Obj(k1), Shape::Obj(k2)) => {
+            // a write of k1 emits its keys; a read of k2 requires
+            // k2's — nonempty iff every k2 key is emittable with an
+            // overlapping value
+            let mut witness = Vec::new();
+            for (key, rj) in k2 {
+                let wk = k1
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, s)| s)?;
+                let w = shape_overlap(wk, rj)?;
+                witness.push(format!("{key}: {w}"));
+            }
+            if witness.is_empty() && !k2.is_empty() {
+                return None;
+            }
+            Some(format!("an object with {}", witness.join(", ")))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+impl Shape {
+    /// The element kind of an Arr (test introspection).
+    fn elem_kind(&self) -> Option<Shape> {
+        match self {
+            Shape::Arr { elem, .. } => Some((**elem).clone()),
+            _ => None,
+        }
+    }
+}
+
+/// The payload's token spelling (the identity catch — works for
+/// opaque types the shapes cannot see).
+fn type_spelling(ty: &syn::Type) -> String {
+    quote::ToTokens::to_token_stream(ty).to_string()
+}
+
 /// only, declaration order, first match wins — each try rewinds the
 /// cursor (position, depth, frames, sticky) before the next. The
 /// write side is the payload without a tag.
@@ -407,6 +601,7 @@ fn untagged_body(
     life: &syn::Lifetime,
     name: &Ident,
     e: &syn::DataEnum,
+    enum_attrs: &[syn::Attribute],
 ) -> Result<TokenStream2, syn::Error> {
     let variants: Vec<&Variant> = e.variants.iter().collect();
     if variants.is_empty() {
@@ -415,13 +610,13 @@ fn untagged_body(
             "ReadJson derives on enums with at least one variant",
         ));
     }
-    let mut arms = Vec::new();
+    let mut arms: Vec<(Ident, syn::Type, Ident)> = Vec::new();
     for v in &variants {
-        let vident = &v.ident;
+        let vident = v.ident.clone();
         match &v.fields {
             Fields::Unnamed(u) if u.unnamed.len() == 1 => {
                 let ty = &u.unnamed[0].ty;
-                arms.push((vident, ty.clone()));
+                arms.push((vident.clone(), ty.clone(), vident));
             }
             _ => {
                 return Err(syn::Error::new(
@@ -432,11 +627,81 @@ fn untagged_body(
             }
         }
     }
+    // ---- the construction gate -----------------------------------
+    // Soundness for first-match-wins: for j < k,
+    // W(variant_k) ∩ R(variant_j) = ∅. A proven overlap is a
+    // compile error with the witness; an undecided pair (opaque
+    // payloads) is rejected unless the enum carries
+    // `#[allow_undecided]`; identical spellings always error.
+    // enum-level container attribute
+    let allow_undecided = enum_attrs
+        .iter()
+        .any(|a| a.path().is_ident("allow_undecided"));
+    for (k, (_, ty_k, vident_k)) in arms.iter().enumerate() {
+        let w_k = Shape::write(ty_k);
+        for (j, (_, ty_j, vident_j)) in arms.iter().enumerate() {
+            if j >= k {
+                continue;
+            }
+            if type_spelling(ty_k) == type_spelling(ty_j) {
+                return Err(syn::Error::new(
+                    vident_k.span(),
+                    format!(
+                        "untagged variant `{k}` is unreachable: its \
+                         payload is identical to `{j}`'s — every \
+                         write of `{k}` re-reads as `{j}`, breaking \
+                         the section law `read(write(v)) == v` \
+                         (differentiate the payloads)",
+                        k = vident_k,
+                        j = vident_j,
+                    ),
+                ));
+            }
+            let undecided = matches!(
+                (w_k.clone(), Shape::read(ty_j)),
+                (Shape::Unknown, _) | (_, Shape::Unknown)
+            );
+            if undecided {
+                if !allow_undecided {
+                    return Err(syn::Error::new(
+                        vident_k.span(),
+                        format!(
+                            "untagged variants `{j}` and `{k}` cannot \
+                             be proven disjoint (opaque payloads) — if \
+                             you know their reads never overlap, add \
+                             `#[allow_undecided]` to the enum; \
+                             otherwise the section law is not \
+                             guaranteed",
+                            j = vident_j,
+                            k = vident_k,
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if let Some(witness) =
+                shape_overlap(&w_k, &Shape::read(ty_j))
+            {
+                return Err(syn::Error::new(
+                    vident_k.span(),
+                    format!(
+                        "untagged variant `{k}` is shadowed by `{j}`: \
+                         its writes re-read as `{j}` (both accept \
+                         {witness}), breaking the section law \
+                         `read(write(v)) == v` — reorder or \
+                         differentiate",
+                        k = vident_k,
+                        j = vident_j,
+                    ),
+                ));
+            }
+        }
+    }
     let n = arms.len();
     let name_str = name.to_string();
     // nested tries: each rewinds before the next; the last reports
     let mut out = quote! {};
-    for (k, (vident, ty)) in arms.iter().enumerate() {
+    for (k, (vident, ty, _)) in arms.iter().enumerate() {
         let is_last = k + 1 == n;
         let read_one = quote! {
             <#ty as ::parso_json::ReadJson<#life>>::read(cur)
@@ -1073,5 +1338,198 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
         _ => quote! {{
             <#ty as ::parso_json::ReadJson<#life>>::read(cur)?
         }},
+    }
+}
+
+
+#[cfg(test)]
+mod untagged_gate_tests {
+    use super::{untagged_body, Shape};
+    use quote::quote;
+    use syn::parse_quote;
+
+    /// Runs the lowering directly (the proc-macro entry is
+    /// bridge-locked outside an invocation — the grammar_tests
+    /// pattern).
+    fn lower(src: proc_macro2::TokenStream) -> String {
+        let input: syn::DeriveInput = syn::parse2(src).unwrap();
+        let name = input.ident.clone();
+        let life = syn::Lifetime::new(
+            "'i",
+            proc_macro2::Span::call_site(),
+        );
+        let syn::Data::Enum(e) = &input.data else {
+            panic!("test inputs are enums");
+        };
+        untagged_body(&life, &name, e, &input.attrs)
+            .map(|t| t.to_string())
+            .unwrap_or_else(|err| format!("error: {}", err))
+    }
+
+    /// The section law is a construction guarantee: variant sets
+    /// whose writes re-read as an earlier variant are rejected at
+    /// derive time, with the witness.
+    #[test]
+    fn identical_payloads_error() {
+        let out = lower(quote! {
+            #[untagged]
+            enum Dup {
+                A(u64),
+                B(u64),
+            }
+        });
+        assert!(
+            out.contains("unreachable")
+                && out.contains("section law"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn float_before_int_errors() {
+        // f64 writes of whole numbers carry ".0"… but f64 READS
+        // accept integers, so the u64 variant's writes ("5") re-read
+        // as the f64 variant — shadowed.
+        let out = lower(quote! {
+            #[untagged]
+            enum Bad {
+                F(f64),
+                U(u64),
+            }
+        });
+        assert!(
+            out.contains("shadowed") && out.contains("an integer"),
+            "got: {out}"
+        );
+    }
+
+    #[test]
+    fn int_before_float_is_sound() {
+        // the .0 rule: float writes never look like integers
+        let out = lower(quote! {
+            #[untagged]
+            enum Good {
+                U(u64),
+                F(f64),
+            }
+        });
+        assert!(
+            !out.starts_with("error:"),
+            "u64-then-f64 is sound: {out}"
+        );
+    }
+
+    #[test]
+    fn disjoint_kinds_pass() {
+        let out = lower(quote! {
+            #[untagged]
+            enum Shape {
+                N(f64),
+                S(String),
+                B(bool),
+            }
+        });
+        assert!(!out.starts_with("error:"), "got: {out}");
+    }
+
+    #[test]
+    fn vec_overlap_errors_through_the_empty_array() {
+        let out = lower(quote! {
+            #[untagged]
+            enum Vs {
+                A(Vec<u64>),
+                B(Vec<String>),
+            }
+        });
+        assert!(
+            out.contains("shadowed") && out.contains("`[]`"),
+            "the empty array witnesses both: {out}"
+        );
+    }
+
+    #[test]
+    fn option_shadows_plain() {
+        let out = lower(quote! {
+            #[untagged]
+            enum Opt {
+                A(Option<u64>),
+                B(u64),
+            }
+        });
+        assert!(
+            out.contains("shadowed"),
+            "Option accepts everything the plain does: {out}"
+        );
+    }
+
+    #[test]
+    fn opaque_pairs_need_the_opt_out() {
+        let err = lower(quote! {
+            #[untagged]
+            enum Opaque {
+                A(std::collections::BTreeMap<u8, u8>),
+                B(SomeOpaque),
+            }
+        });
+        assert!(
+            err.contains("cannot be proven disjoint")
+                && err.contains("allow_undecided"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn the_opt_out_silences_only_undecided() {
+        let ok = lower(quote! {
+            #[untagged]
+            #[allow_undecided]
+            enum Opaque {
+                A(std::collections::BTreeMap<u8, u8>),
+                B(SomeOpaque),
+            }
+        });
+        assert!(!ok.starts_with("error:"), "got: {ok}");
+        // …but a PROVEN overlap still errors with the opt-out
+        let still = lower(quote! {
+            #[untagged]
+            #[allow_undecided]
+            enum Dup {
+                A(u64),
+                B(u64),
+            }
+        });
+        assert!(still.contains("unreachable"), "got: {still}");
+    }
+
+    #[test]
+    fn analysis_shapes_are_exactly_the_inventory() {
+        // a compile-sanity twin for the Shape walk: every primitive
+        // maps, Option/Vec/Box recurse, unknown paths go opaque.
+        let t: syn::Type = parse_quote!(u64);
+        assert_eq!(
+            Shape::read(&t),
+            Shape::Num { int: true, float: false }
+        );
+        let t: syn::Type = parse_quote!(f64);
+        assert_eq!(
+            Shape::write(&t),
+            Shape::Num { int: false, float: true }
+        );
+        assert_eq!(
+            Shape::read(&t),
+            Shape::Num { int: true, float: true }
+        );
+        let t: syn::Type = parse_quote!(Option<u64>);
+        assert_eq!(
+            Shape::read(&t),
+            Shape::Opt(Box::new(Shape::Num {
+                int: true,
+                float: false
+            }))
+        );
+        let t: syn::Type = parse_quote!(Vec<bool>);
+        assert_eq!(Shape::read(&t).elem_kind(), Some(Shape::Bool));
+        let t: syn::Type = parse_quote!(Weird);
+        assert_eq!(Shape::read(&t), Shape::Unknown);
     }
 }

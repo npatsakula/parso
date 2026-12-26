@@ -804,7 +804,11 @@ enum IntOrStr {
     Debug,
     PartialEq,
 )]
+// `Nested` is opaque to the derive-time analysis (one macro cannot
+// see another's payloads) — the user knows `{"k":9}` never reads as
+// f64 or a Vec, so the opt-out carries that knowledge explicitly.
 #[untagged]
+#[allow_undecided]
 enum Many {
     Num(f64),
     List(Vec<IntOrStr>),
