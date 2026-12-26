@@ -89,7 +89,7 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
             Some(Prod::str) => return <&str>::read(cur).map(Value::Str),
             Some(Prod::array) => {
                 let len = cur.begin_array()?;
-                let mut items = Vec::with_capacity(cur.lexer().room_for(len));
+                let mut items = Vec::with_capacity(cur.lexer().room_for::<Value>(len));
                 for _ in 0..len {
                     items.push(Value::read(cur)?);
                 }
@@ -97,7 +97,7 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
             }
             Some(Prod::map) => {
                 let len = cur.begin_map()?;
-                let mut pairs = Vec::with_capacity(cur.lexer().room_for(len));
+                let mut pairs = Vec::with_capacity(cur.lexer().room_for::<(Value, Value)>(len));
                 for _ in 0..len {
                     let key = Value::read(cur)?;
                     pairs.push((key, Value::read(cur)?));

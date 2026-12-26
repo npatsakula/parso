@@ -42,7 +42,7 @@ impl<'i> Read<'i, Cbor> for Value<'i> {
             Some(Prod::bytes | Prod::bytes_chunks) => return cur.bytes().map(Value::Bytes),
             Some(Prod::array | Prod::array_open) => {
                 let mut left = cur.begin_array()?;
-                let mut items = Vec::with_capacity(cur.lexer().room_for(left.count().unwrap_or(0)));
+                let mut items = Vec::with_capacity(cur.lexer().room_for::<Value>(left.count().unwrap_or(0)));
                 while cur.more(&mut left)? {
                     items.push(Value::read(cur)?);
                 }
@@ -50,7 +50,7 @@ impl<'i> Read<'i, Cbor> for Value<'i> {
             }
             Some(Prod::map | Prod::map_open) => {
                 let mut left = cur.begin_map()?;
-                let mut pairs = Vec::with_capacity(cur.lexer().room_for(left.count().unwrap_or(0)));
+                let mut pairs = Vec::with_capacity(cur.lexer().room_for::<(Value, Value)>(left.count().unwrap_or(0)));
                 while cur.more(&mut left)? {
                     let key = Value::read(cur)?;
                     pairs.push((key, Value::read(cur)?));

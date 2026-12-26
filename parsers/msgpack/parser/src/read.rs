@@ -258,7 +258,7 @@ impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for Vec<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_array()?;
-        let mut out = Vec::with_capacity(cur.lexer().room_for(len));
+        let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(len));
         for _ in 0..len {
             match T::read(cur) {
                 Ok(item) => out.push(item),
@@ -293,7 +293,7 @@ where
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let len = cur.begin_map()?;
-        let mut out = HashMap::with_capacity_and_hasher(cur.lexer().room_for(len), S::default());
+        let mut out = HashMap::with_capacity_and_hasher(cur.lexer().room_for::<(K, V)>(len), S::default());
         for _ in 0..len {
             let key = K::read(cur)?;
             out.insert(key, V::read(cur)?);

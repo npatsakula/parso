@@ -191,6 +191,8 @@ All by the operations the six checks of a char lexer already use.
   million in five bytes is `TruncatedItems { offset: 0, missing: … }`. A
   count of eight bytes is held under what `times` and `plus` could carry
   past a `u64`, every such number being more than any input holds.
+- A reader makes room for a count's items up to 4 MiB (`Ahead::room_for`),
+  so arrays in arrays that each claim the bytes left reserve that much a level.
 - Nesting is a heap stack with a limit, 512 by default.
 - Input past four gigabytes is refused: a span is two `u32`.
 - `print` joins the tokens' bytes and takes the result only if it lexes

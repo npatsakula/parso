@@ -154,3 +154,24 @@ fn bson_extjson_scope() {
         v.to_extjson_string(parso_bson::extjson::Mode::Relaxed).unwrap();
     });
 }
+
+
+/// 500 MessagePack arrays, each in the one before and each claiming as
+/// many items as there are bytes left, then nils to 256 KiB: room made
+/// at every level for what the count says would be 500 times the input
+/// times a value's size.
+#[test]
+fn room_for_a_count_is_capped_in_bytes() {
+    let (levels, size) = (500, 256 << 10);
+    let mut doc = Vec::with_capacity(size);
+    for _ in 0..levels {
+        let left = (size - doc.len() - 5) as u32;
+        doc.push(0xdd);
+        doc.extend(left.to_be_bytes());
+    }
+    doc.resize(size, 0xc0);
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, _, peak) = cost(&mut || drop(parso_msgpack::read::<parso_msgpack::Value>(&doc)));
+    eprintln!("msgpack nested counts: peak {peak} bytes of a {size}-byte input");
+    assert!(peak <= 64 * size + levels * parso_core::counted::ROOM, "peak {peak}");
+}

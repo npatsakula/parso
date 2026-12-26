@@ -890,6 +890,9 @@ const UNCOUNTED: u64 = u64::MAX;
 /// the bytes left. Above it a frame is one of no count.
 const COUNTED_MOST: u64 = u64::MAX >> 1;
 
+/// The most bytes [`Ahead::room_for`] makes room for at once.
+pub const ROOM: usize = 4 << 20;
+
 /// The longest header a token may have: what [`Token::header`] holds.
 pub const HEADER_MOST: usize = u16::MAX as usize;
 
@@ -1597,11 +1600,14 @@ impl<'i, H: Headers> Ahead<'i, H> {
         &self.bytes(token)[1..]
     }
 
-    /// How many items to make room for when a container says `count`:
-    /// never more than the bytes left, an item being at least one.
+    /// How many items of `T` to make room for when a container says
+    /// `count`: never more than the bytes left, an item being at least
+    /// one, nor more than [`ROOM`] bytes of them, so that containers
+    /// nested in containers that each claim the input reserve no more
+    /// than that a level. More items than that grow as pushed.
     #[inline]
-    pub fn room_for(&self, count: usize) -> usize {
-        count.min(self.input.len() - self.cursor.pos())
+    pub fn room_for<T>(&self, count: usize) -> usize {
+        count.min(self.input.len() - self.cursor.pos()).min(ROOM / size_of::<T>().max(1))
     }
 
     /// Enters the token ahead, one of bytes: what is ahead is then the

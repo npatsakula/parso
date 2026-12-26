@@ -200,7 +200,7 @@ impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for Vec<T> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_array()?;
-        let mut out = Vec::with_capacity(cur.lexer().room_for(items.count().unwrap_or(0)));
+        let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(items.count().unwrap_or(0)));
         while cur.more(&mut items)? {
             match T::read(cur) {
                 Ok(item) => out.push(item),
@@ -247,7 +247,7 @@ where
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut pairs = cur.begin_map()?;
-        let room = cur.lexer().room_for(pairs.count().unwrap_or(0));
+        let room = cur.lexer().room_for::<(K, V)>(pairs.count().unwrap_or(0));
         let mut out = HashMap::with_capacity_and_hasher(room, S::default());
         while cur.more(&mut pairs)? {
             let at = cur.pos();
