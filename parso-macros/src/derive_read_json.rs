@@ -255,6 +255,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
+    // `#[untagged]` is a CONTAINER attribute (serde's placement).
+    let untagged = input
+        .attrs
+        .iter()
+        .any(|a| a.path().is_ident("untagged"));
     let (read_body, slow_body) = match &input.data {
         Data::Struct(s) => match &s.fields {
             Fields::Named(f) => {
@@ -281,10 +286,17 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 .into();
             }
         },
-        Data::Enum(e) => match enum_body(&trait_life, name, e) {
-            Ok(b) => (b, None),
-            Err(err) => return err.to_compile_error().into(),
-        },
+        Data::Enum(e) => {
+            let built = if untagged {
+                untagged_body(&trait_life, name, e)
+            } else {
+                enum_body(&trait_life, name, e)
+            };
+            match built {
+                Ok(b) => (b, None),
+                Err(err) => return err.to_compile_error().into(),
+            }
+        }
         _ => {
             return syn::Error::new(
                 name.span(),
@@ -385,6 +397,92 @@ fn parse_field(f: &syn::Field) -> Result<Field, syn::Error> {
         optional,
         inner_ty,
     })
+}
+
+/// The untagged lowering (serde's semantics): newtype variants
+/// only, declaration order, first match wins — each try rewinds the
+/// cursor (position, depth, frames, sticky) before the next. The
+/// write side is the payload without a tag.
+fn untagged_body(
+    life: &syn::Lifetime,
+    name: &Ident,
+    e: &syn::DataEnum,
+) -> Result<TokenStream2, syn::Error> {
+    let variants: Vec<&Variant> = e.variants.iter().collect();
+    if variants.is_empty() {
+        return Err(syn::Error::new(
+            name.span(),
+            "ReadJson derives on enums with at least one variant",
+        ));
+    }
+    let mut arms = Vec::new();
+    for v in &variants {
+        let vident = &v.ident;
+        match &v.fields {
+            Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+                let ty = &u.unnamed[0].ty;
+                arms.push((vident, ty.clone()));
+            }
+            _ => {
+                return Err(syn::Error::new(
+                    v.ident.span(),
+                    "untagged enums take NEWTYPE variants only \
+                     (one payload type per variant to try)",
+                ));
+            }
+        }
+    }
+    let n = arms.len();
+    let name_str = name.to_string();
+    // nested tries: each rewinds before the next; the last reports
+    let mut out = quote! {};
+    for (k, (vident, ty)) in arms.iter().enumerate() {
+        let is_last = k + 1 == n;
+        let read_one = quote! {
+            <#ty as ::parso_json::ReadJson<#life>>::read(cur)
+        };
+        if is_last {
+            out = quote! {
+                #out
+                match #read_one {
+                    ::core::result::Result::Ok(v) => {
+                        ::core::result::Result::Ok(#name::#vident(v))
+                    }
+                    ::core::result::Result::Err(last) => {
+                        let _ = last;
+                        return ::core::result::Result::Err(
+                            cur.error_here(
+                                ::std::format!(
+                                    "no variant of untagged enum \
+                                     `{}` matched (tried {})",
+                                    #name_str, #n,
+                                ),
+                            ),
+                        );
+                    }
+                }
+            };
+        } else {
+            out = quote! {
+                #out
+                {
+                    let __mark = cur.checkpoint();
+                    match #read_one {
+                        ::core::result::Result::Ok(v) => {
+                            return ::core::result::Result::Ok(
+                                #name::#vident(v),
+                            );
+                        }
+                        ::core::result::Result::Err(first) => {
+                            let _ = first;
+                            cur.rewind(__mark);
+                        }
+                    }
+                }
+            };
+        }
+    }
+    Ok(quote! { #out })
 }
 
 // ---- the enum lowering ----------------------------------------------

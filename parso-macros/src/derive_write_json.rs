@@ -263,6 +263,11 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
+    // `#[untagged]` is a CONTAINER attribute (serde's placement).
+    let untagged = input
+        .attrs
+        .iter()
+        .any(|a| a.path().is_ident("untagged"));
     let body: TokenStream2 = match &input.data {
         Data::Struct(s) => match &s.fields {
             Fields::Named(f) => {
@@ -298,10 +303,17 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 .into();
             }
         },
-        Data::Enum(e) => match enum_body(name, e) {
-            Ok(b) => b,
-            Err(err) => return err.to_compile_error().into(),
-        },
+        Data::Enum(e) => {
+            let built = if untagged {
+                untagged_body(name, e)
+            } else {
+                enum_body(name, e)
+            };
+            match built {
+                Ok(b) => b,
+                Err(err) => return err.to_compile_error().into(),
+            }
+        }
         _ => {
             return syn::Error::new(
                 name.span(),
@@ -347,6 +359,39 @@ fn option_inner(ty: &syn::Type) -> (bool, Option<syn::Type>) {
     } else {
         (false, None)
     }
+}
+
+/// The untagged write: the payload alone, no tag (the read side's
+/// mirror — a format property, json's self-delimiting values; binary
+/// formats where tagless payloads are ambiguous do not offer this).
+fn untagged_body(
+    name: &Ident,
+    e: &syn::DataEnum,
+) -> Result<TokenStream2, syn::Error> {
+    let mut arms = Vec::new();
+    for v in &e.variants {
+        let vident = &v.ident;
+        match &v.fields {
+            Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+                let ty = &u.unnamed[0].ty;
+                let code = write_expr(quote! { f0 }, ty);
+                arms.push(quote! {
+                    #name::#vident(f0) => { #code }
+                });
+            }
+            _ => {
+                return Err(syn::Error::new(
+                    v.ident.span(),
+                    "untagged enums take NEWTYPE variants only",
+                ));
+            }
+        }
+    }
+    Ok(quote! {
+        match self {
+            #( #arms )*
+        }
+    })
 }
 
 /// The externally tagged four-form `match` (D1: struct variants ride

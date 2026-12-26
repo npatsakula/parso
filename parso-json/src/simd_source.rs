@@ -221,6 +221,15 @@ impl<'a> JsonSource<'a> for MaskSource<'a> {
     fn take_sticky(&mut self) -> Option<Error> {
         self.sticky.clone()
     }
+    fn clear_sticky(&mut self) {
+        self.sticky = None;
+    }
+    fn frame_mark(&self) -> usize {
+        self.path.mark()
+    }
+    fn frame_truncate(&mut self, len: usize) {
+        self.path.truncate(len);
+    }
     fn offset(&self) -> usize {
         self.pos
     }

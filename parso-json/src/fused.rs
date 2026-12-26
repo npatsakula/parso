@@ -125,6 +125,20 @@ impl PathFrames {
         p
     }
 
+    /// The stack depth (a rewind checkpoint).
+    pub(crate) fn mark(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Truncates to a checkpoint — frames AND depth together (the
+    /// failed try pushed both).
+    pub(crate) fn truncate(&mut self, len: usize) {
+        while self.frames.len() > len {
+            self.frames.pop();
+            self.depth -= 1;
+        }
+    }
+
     /// The frames (the adapter's path_here).
     pub(crate) fn frames(&self) -> &[Frame] {
         &self.frames
@@ -306,6 +320,15 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
     #[inline]
     fn take_sticky(&mut self) -> Option<Error> {
         self.cursor.take_sticky()
+    }
+    fn clear_sticky(&mut self) {
+        self.cursor.sticky = None;
+    }
+    fn frame_mark(&self) -> usize {
+        self.cursor.path.mark()
+    }
+    fn frame_truncate(&mut self, len: usize) {
+        self.cursor.path.truncate(len);
     }
     fn offset(&self) -> usize {
         self.cursor.offset()

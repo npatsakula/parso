@@ -776,3 +776,125 @@ fn tuple_fields_round_trip_and_trap() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// Untagged enums (serde's semantics, json-specific by construction:
+// self-delimiting values + exact re-scan from a start offset — the
+// format properties binary formats may lack; recorded in the docs).
+// The rewind (position, depth, frames, sticky) is what the protocol
+// needed: checkpoint/rewind on JsonTyped, clear_sticky and
+// frame-truncate on the maintained-frame sources.
+#[derive(
+    parso_json::ReadJson,
+    parso_json::WriteJson,
+    Clone,
+    Debug,
+    PartialEq,
+)]
+#[untagged]
+enum IntOrStr {
+    Int(i64),
+    Text(String),
+}
+
+#[derive(
+    parso_json::ReadJson,
+    parso_json::WriteJson,
+    Clone,
+    Debug,
+    PartialEq,
+)]
+#[untagged]
+enum Many {
+    Num(f64),
+    List(Vec<IntOrStr>),
+    Nested(Nested),
+}
+
+#[derive(
+    parso_json::ReadJson,
+    parso_json::WriteJson,
+    Clone,
+    Debug,
+    PartialEq,
+)]
+struct Nested {
+    k: u8,
+}
+
+#[test]
+fn untagged_enums_read_write_and_rewind() {
+    // both spellings, nested in a struct, through BOTH sources —
+    // the fused source is the rewind correctness pin (a lazy cursor
+    // re-scanning from the value start must reproduce the stream).
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Event {
+        id: u64,
+        payload: IntOrStr,
+    }
+    let docs = [
+        (r#"{"id":1,"payload":42}"#, IntOrStr::Int(42)),
+        (r#"{"id":2,"payload":"hi"}"#, IntOrStr::Text("hi".into())),
+        (r#"{"id":3,"payload":-7}"#, IntOrStr::Int(-7)),
+    ];
+    for (doc, want) in docs {
+        let v = parso_json::read::<Event>(doc).unwrap();
+        assert_eq!(v.payload, want, "{doc}");
+        let back = parso_json::write(&v).unwrap();
+        assert_eq!(
+            parso_json::read::<Event>(&back).unwrap(),
+            v,
+            "section on {doc}"
+        );
+        // the fused source: same values, same verdicts
+        let mut cur = parso_json::JsonTyped::new(
+            parso_json::FusedSource::new(doc).unwrap(),
+        );
+        let fused: Event = cur.value().unwrap();
+        assert_eq!(fused.payload, want, "fused on {doc}");
+    }
+
+    // declaration order wins: Int before Text
+    assert_eq!(
+        parso_json::read::<IntOrStr>("42").unwrap(),
+        IntOrStr::Int(42)
+    );
+
+    // multi-variant tries with a struct at the end — each failed try
+    // must rewind cleanly (frames truncate; the second try's paths
+    // stay right)
+    let m = parso_json::read::<Many>(r#"{"k":9}"#).unwrap();
+    assert_eq!(m, Many::Nested(Nested { k: 9 }));
+    let m = parso_json::read::<Many>(r#"[1,"two"]"#).unwrap();
+    assert_eq!(
+        m,
+        Many::List(vec![IntOrStr::Int(1), IntOrStr::Text("two".into())])
+    );
+
+    // traps: no variant matches; paths survive the failed tries
+    let err =
+        parso_json::read::<IntOrStr>("true").unwrap_err().to_string();
+    assert!(
+        err.contains(
+            "no variant of untagged enum `IntOrStr` matched (tried 2)"
+        ),
+        "{err}"
+    );
+    let err = parso_json::read::<Many>(r#"[{"k":1}]"#)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no variant of untagged enum `Many` matched"), "{err}");
+
+    // write: the payload alone, no tag
+    assert_eq!(parso_json::write(&IntOrStr::Int(5)).unwrap(), "5");
+    assert_eq!(
+        parso_json::write(&IntOrStr::Text("x".into())).unwrap(),
+        r#""x""#
+    );
+}

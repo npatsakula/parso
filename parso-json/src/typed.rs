@@ -71,6 +71,17 @@ pub trait JsonSource<'i> {
     fn take_sticky(&mut self) -> Option<Error> {
         None
     }
+    /// Clears a recorded failure (the untagged tier's rewind: a
+    /// failed variant try must not poison the retry). No-ops on the
+    /// batch sources (they never stick).
+    fn clear_sticky(&mut self) {}
+    /// The maintained path stack's depth (a rewind checkpoint).
+    fn frame_mark(&self) -> usize {
+        0
+    }
+    /// Truncates the maintained path stack to a checkpoint (and the
+    /// depth with it). No-ops on the batch sources.
+    fn frame_truncate(&mut self, _len: usize) {}
     fn offset(&self) -> usize;
     fn text(&self, span: Spanned) -> &str;
     /// The raw protocol the lowering targets.
@@ -1787,6 +1798,24 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     /// number-parse failure path).
     pub fn err_tok(&self, t: Tok, what: impl std::fmt::Display) -> Error {
         self.render_err(self.src.index(), t.start as usize, what)
+    }
+
+    /// A rewind checkpoint for the untagged tier: the cursor
+    /// position, the walk's depth, and the maintained path stack's
+    /// length — everything a failed variant try may have advanced.
+    #[inline]
+    pub fn checkpoint(&self) -> (usize, u32, usize) {
+        (self.pos(), self.depth, self.src.frame_mark())
+    }
+
+    /// Rewinds to a [`Self::checkpoint`]: position, depth, frames,
+    /// and any sticky failure from the aborted try.
+    #[inline]
+    pub fn rewind(&mut self, mark: (usize, u32, usize)) {
+        self.set_pos(mark.0);
+        self.depth = mark.1;
+        self.src.frame_truncate(mark.2);
+        self.src.clear_sticky();
     }
 
     /// The driver tier's pull, over the same protocol.

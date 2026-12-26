@@ -137,3 +137,28 @@ recursive types need them.
 Non-goals: untagged and tag-attribute forms (backtracking the pull
 protocol is a protocol change, not a derive feature — recorded);
 `#[serde(tag)]`-style configuration is a different product decision.
+
+
+## Untagged enums (`#[untagged]`, serde's semantics)
+
+Newtype variants only, declaration order, first match wins; the
+write side is the payload alone. What made it possible — the
+recorded exclusion ("can't rewind the pull protocol") was too
+strong: `set_pos` exists on every source (token index on the batch,
+byte position on the lazy cursors), and maximal munch is a pure
+function of `(bytes, start)`, so re-scanning from a value's start is
+exact. The real gaps were three and are now machinery: a failed try
+**clears its sticky error** (a stale scan failure would poison the
+retry), **truncates its path frames** (a struct-shaped variant that
+failed mid-walk leaves its frames dangling), and **restores depth**
+with them — `JsonTyped::checkpoint`/`rewind` over
+(`clear_sticky`, `frame_mark`/`frame_truncate` on the
+maintained-frame sources; the batch sources reconstruct paths and
+no-op).
+
+**A format property, not a derive feature** — this lives in the
+JSON derive because JSON's values are self-delimiting and its
+grammar re-scans exactly. Binary formats may lack both (and the
+write side can be outright ambiguous: a `u8` and a one-byte array
+are the same tagless bytes — which variant made them is unknowable).
+A future binary-format derive simply does not offer the arm.
