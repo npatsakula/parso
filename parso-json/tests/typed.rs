@@ -727,3 +727,52 @@ fn enum_variant_names_carry_in_paths() {
         "variant name in path: {err}"
     );
 }
+
+// ---------------------------------------------------------------------
+// Tuples as ordinary field types: the section law + arity traps.
+#[test]
+fn tuple_fields_round_trip_and_trap() {
+    #[derive(
+        parso_json::ReadJson,
+        parso_json::WriteJson,
+        Clone,
+        Debug,
+        PartialEq,
+    )]
+    struct Tup {
+        pair: (u64, String),
+        zero: (),
+        nested: Vec<(String, u8)>,
+        opt: Option<(u8, u8)>,
+    }
+    let v = Tup {
+        pair: (7, "a\"b".into()),
+        zero: (),
+        nested: vec![("x".into(), 1), (String::new(), 0)],
+        opt: Some((3, 4)),
+    };
+    let doc = parso_json::write(&v).unwrap();
+    assert_eq!(parso_json::read::<Tup>(&doc).unwrap(), v);
+
+    // arity traps, direct field and inside composition
+    for (bad, want) in [
+        (r#"{"pair":[7],"zero":[],"nested":[],"opt":null}"#,
+         "invalid length 1, expected 2 elements"),
+        (r#"{"pair":[7,"x",9],"zero":[],"nested":[],"opt":null}"#,
+         "expected ']'"),
+        (
+            r#"{"pair":[7,"x"],"zero":[],"nested":[["a"]],"opt":null}"#,
+            "invalid length 1, expected 2 elements",
+        ),
+        (r#"{"pair":[7,"x"],"zero":{},"nested":[],"opt":null}"#,
+         "expected '['"),
+    ] {
+        let err = parso_json::read::<Tup>(bad)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(want),
+            "on {bad}: got {err:?}, wanted {want:?}"
+        );
+    }
+}

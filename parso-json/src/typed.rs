@@ -419,6 +419,1067 @@ impl<T: WriteJson> WriteJson for Vec<T> {
     }
 }
 
+// Tuples as ordinary types (composition: Option<(A, B)>,
+// Vec<(K, V)>, …). The derive lowers direct tuple fields inline;
+// these impls serve every other position. Arity 0..=8; the read
+// side carries the same arity messages as the derive's inline arm
+// (kinds as literals — the raw tier's Tok is u8).
+
+impl<'i> ReadJson<'i> for () {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        Ok(())
+    }
+}
+
+impl WriteJson for () {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push_str("[]");
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>> ReadJson<'i> for (T0, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 1;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0,))
+    }
+}
+
+impl<T0: WriteJson> WriteJson for (T0, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>> ReadJson<'i> for (T0, T1, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 2;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson> WriteJson for (T0, T1, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>, T2: ReadJson<'i>> ReadJson<'i> for (T0, T1, T2, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 3;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 2, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 2, N,
+                )));
+            }
+            cur.f_bump();
+            let e2 = <T2 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1, e2,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson, T2: WriteJson> WriteJson for (T0, T1, T2, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(',');
+        WriteJson::write(&self.2, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>, T2: ReadJson<'i>, T3: ReadJson<'i>> ReadJson<'i> for (T0, T1, T2, T3, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 4;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 2, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 2, N,
+                )));
+            }
+            cur.f_bump();
+            let e2 = <T2 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 3, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 3, N,
+                )));
+            }
+            cur.f_bump();
+            let e3 = <T3 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1, e2, e3,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson, T2: WriteJson, T3: WriteJson> WriteJson for (T0, T1, T2, T3, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(',');
+        WriteJson::write(&self.2, out)?;
+        out.push(',');
+        WriteJson::write(&self.3, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>, T2: ReadJson<'i>, T3: ReadJson<'i>, T4: ReadJson<'i>> ReadJson<'i> for (T0, T1, T2, T3, T4, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 5;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 2, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 2, N,
+                )));
+            }
+            cur.f_bump();
+            let e2 = <T2 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 3, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 3, N,
+                )));
+            }
+            cur.f_bump();
+            let e3 = <T3 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 4, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 4, N,
+                )));
+            }
+            cur.f_bump();
+            let e4 = <T4 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1, e2, e3, e4,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson, T2: WriteJson, T3: WriteJson, T4: WriteJson> WriteJson for (T0, T1, T2, T3, T4, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(',');
+        WriteJson::write(&self.2, out)?;
+        out.push(',');
+        WriteJson::write(&self.3, out)?;
+        out.push(',');
+        WriteJson::write(&self.4, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>, T2: ReadJson<'i>, T3: ReadJson<'i>, T4: ReadJson<'i>, T5: ReadJson<'i>> ReadJson<'i> for (T0, T1, T2, T3, T4, T5, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 6;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 2, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 2, N,
+                )));
+            }
+            cur.f_bump();
+            let e2 = <T2 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 3, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 3, N,
+                )));
+            }
+            cur.f_bump();
+            let e3 = <T3 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 4, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 4, N,
+                )));
+            }
+            cur.f_bump();
+            let e4 = <T4 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 5, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 5, N,
+                )));
+            }
+            cur.f_bump();
+            let e5 = <T5 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1, e2, e3, e4, e5,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson, T2: WriteJson, T3: WriteJson, T4: WriteJson, T5: WriteJson> WriteJson for (T0, T1, T2, T3, T4, T5, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(',');
+        WriteJson::write(&self.2, out)?;
+        out.push(',');
+        WriteJson::write(&self.3, out)?;
+        out.push(',');
+        WriteJson::write(&self.4, out)?;
+        out.push(',');
+        WriteJson::write(&self.5, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>, T2: ReadJson<'i>, T3: ReadJson<'i>, T4: ReadJson<'i>, T5: ReadJson<'i>, T6: ReadJson<'i>> ReadJson<'i> for (T0, T1, T2, T3, T4, T5, T6, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 7;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 2, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 2, N,
+                )));
+            }
+            cur.f_bump();
+            let e2 = <T2 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 3, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 3, N,
+                )));
+            }
+            cur.f_bump();
+            let e3 = <T3 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 4, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 4, N,
+                )));
+            }
+            cur.f_bump();
+            let e4 = <T4 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 5, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 5, N,
+                )));
+            }
+            cur.f_bump();
+            let e5 = <T5 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 6, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 6, N,
+                )));
+            }
+            cur.f_bump();
+            let e6 = <T6 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1, e2, e3, e4, e5, e6,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson, T2: WriteJson, T3: WriteJson, T4: WriteJson, T5: WriteJson, T6: WriteJson> WriteJson for (T0, T1, T2, T3, T4, T5, T6, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(',');
+        WriteJson::write(&self.2, out)?;
+        out.push(',');
+        WriteJson::write(&self.3, out)?;
+        out.push(',');
+        WriteJson::write(&self.4, out)?;
+        out.push(',');
+        WriteJson::write(&self.5, out)?;
+        out.push(',');
+        WriteJson::write(&self.6, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
+impl<'i, T0: ReadJson<'i>, T1: ReadJson<'i>, T2: ReadJson<'i>, T3: ReadJson<'i>, T4: ReadJson<'i>, T5: ReadJson<'i>, T6: ReadJson<'i>, T7: ReadJson<'i>> ReadJson<'i> for (T0, T1, T2, T3, T4, T5, T6, T7, ) {
+    fn read<S: JsonSource<'i>>(
+        cur: &mut JsonTyped<'i, S>,
+    ) -> Result<Self, Error> {
+        const N: usize = 8;
+        let v = cur.pull_raw();
+        if v.kind != 4 {
+            return Err(cur.tok_err(v, "expected '['"));
+        }
+        cur.f_enter("")?;
+        let mut first = true;
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 0, N,
+                )));
+            }
+            cur.f_bump();
+            let e0 = <T0 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 1, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 1, N,
+                )));
+            }
+            cur.f_bump();
+            let e1 = <T1 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 2, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 2, N,
+                )));
+            }
+            cur.f_bump();
+            let e2 = <T2 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 3, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 3, N,
+                )));
+            }
+            cur.f_bump();
+            let e3 = <T3 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 4, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 4, N,
+                )));
+            }
+            cur.f_bump();
+            let e4 = <T4 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 5, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 5, N,
+                )));
+            }
+            cur.f_bump();
+            let e5 = <T5 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 6, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 6, N,
+                )));
+            }
+            cur.f_bump();
+            let e6 = <T6 as ReadJson>::read(cur)?;
+            if !first {
+                let s = cur.pull_raw();
+                match s.kind {
+                    6 => {}
+                    5 => {
+                        return Err(cur.error_here(format!(
+                            "invalid length {}, expected {} \
+                             elements for a tuple", 7, N,
+                        )));
+                    }
+                    _ => {
+                        return Err(cur.tok_err(s, "expected ',' or ']'"));
+                    }
+                }
+            }
+            first = false;
+            if cur.peek_raw().kind == 5 {
+                return Err(cur.error_here(format!(
+                    "invalid length {}, expected {} elements \
+                     for a tuple", 7, N,
+                )));
+            }
+            cur.f_bump();
+            let e7 = <T7 as ReadJson>::read(cur)?;
+        let e = cur.pull_raw();
+        if e.kind != 5 {
+            return Err(cur.tok_err(e, "expected ']'"));
+        }
+        cur.f_exit();
+        Ok((e0, e1, e2, e3, e4, e5, e6, e7,))
+    }
+}
+
+impl<T0: WriteJson, T1: WriteJson, T2: WriteJson, T3: WriteJson, T4: WriteJson, T5: WriteJson, T6: WriteJson, T7: WriteJson> WriteJson for (T0, T1, T2, T3, T4, T5, T6, T7, ) {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        out.push('[');
+        WriteJson::write(&self.0, out)?;
+        out.push(',');
+        WriteJson::write(&self.1, out)?;
+        out.push(',');
+        WriteJson::write(&self.2, out)?;
+        out.push(',');
+        WriteJson::write(&self.3, out)?;
+        out.push(',');
+        WriteJson::write(&self.4, out)?;
+        out.push(',');
+        WriteJson::write(&self.5, out)?;
+        out.push(',');
+        WriteJson::write(&self.6, out)?;
+        out.push(',');
+        WriteJson::write(&self.7, out)?;
+        out.push(']');
+        Ok(())
+    }
+}
+
 impl<T: WriteJson + ?Sized> WriteJson for Box<T> {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {

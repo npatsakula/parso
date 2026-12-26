@@ -582,6 +582,34 @@ fn writejson_derive_matches_the_serde_path() {
         "Option<enum> value position"
     );
 
+    // Tuples as ordinary field types: `[a, b, …]` positionally,
+    // byte-equal to serde (which writes the same shape).
+    // NOTE: `()` is deliberately absent — serde writes unit as
+    // `null`, our section law forces the arity-0 tuple to write
+    // `[]` (read expects `[`), pinned below.
+    #[derive(
+        serde::Serialize, parso_json::WriteJson, Debug, PartialEq,
+    )]
+    struct Tup {
+        pair: (u64, String),
+        three: (i32, f64, bool),
+        nested: Vec<(String, u8)>,
+        list: Vec<Option<(u8, u8)>>,
+    }
+    let t = Tup {
+        pair: (7, "x\"y".to_string()),
+        three: (-1, 2.5, true),
+        nested: vec![("a".to_string(), 1), ("b".to_string(), 2)],
+        list: vec![Some((3, 4)), None],
+    };
+    assert_eq!(
+        parso_json::write(&t).unwrap(),
+        json.to_string(&t).unwrap(),
+        "tuple byte forms"
+    );
+    assert_eq!(parso_json::write(&()).unwrap(), "[]");
+    assert_eq!(parso_json::read::<()>(&parso_json::write(&()).unwrap()).unwrap(), ());
+
     // degenerate variants: arity-0 tuple and zero-field struct
     #[derive(
         serde::Serialize, parso_json::WriteJson, Debug, PartialEq,

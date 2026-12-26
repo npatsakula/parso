@@ -759,6 +759,83 @@ fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
             cur.borrow_range(v.start + 1, v.start + v.len - 1)
         }};
     }
+    // Tuples: `[a, b, …]` positionally, fixed arity (the same
+    // peek-short/separator scaffold tuple variants use).
+    if let syn::Type::Tuple(tt) = ty {
+        let n = tt.elems.len();
+        let mut parts = Vec::new();
+        let mut binds = Vec::new();
+        for (k, elem_ty) in tt.elems.iter().enumerate() {
+            let ku = k as u32;
+            let bind = format_ident!("e{k}");
+            let expr = val_expr(life, elem_ty);
+            if k > 0 {
+                parts.push(quote! {
+                    let s = cur.pull_raw();
+                    match s.kind {
+                        6 => {}
+                        5 => {
+                            return ::core::result::Result::Err(
+                                cur.error_here(
+                                    ::std::format!(
+                                        "invalid length {}, \
+                                         expected {} elements for \
+                                         a tuple",
+                                        #ku, #n,
+                                    ),
+                                ),
+                            );
+                        }
+                        _ => {
+                            return ::core::result::Result::Err(
+                                cur.tok_err(s, "expected ',' or ']'"),
+                            );
+                        }
+                    }
+                });
+            }
+            parts.push(quote! {
+                if cur.peek_raw().kind == 5 {
+                    return ::core::result::Result::Err(
+                        cur.error_here(
+                            ::std::format!(
+                                "invalid length {}, expected {} \
+                                 elements for a tuple",
+                                #ku, #n,
+                            ),
+                        ),
+                    );
+                }
+                cur.f_bump();
+                let #bind = #expr;
+            });
+            binds.push(quote! { #bind });
+        }
+        let elems = quote! { #(#parts)* };
+        let ctor = if binds.is_empty() {
+            quote! { () }
+        } else {
+            quote! { ( #( #binds, )* ) }
+        };
+        return quote! {{
+            let v = cur.pull_raw();
+            if v.kind != 4 {
+                return ::core::result::Result::Err(
+                    cur.tok_err(v, "expected '['"),
+                );
+            }
+            cur.f_enter("")?;
+            #elems
+            let e = cur.pull_raw();
+            if e.kind != 5 {
+                return ::core::result::Result::Err(
+                    cur.tok_err(e, "expected ']'"),
+                );
+            }
+            cur.f_exit();
+            #ctor
+        }};
+    }
     let path = match ty {
         syn::Type::Path(p) => p.clone(),
         _ => {

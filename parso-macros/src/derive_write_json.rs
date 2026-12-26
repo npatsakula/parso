@@ -96,6 +96,27 @@ fn write_expr(val: TokenStream2, ty: &syn::Type) -> TokenStream2 {
             };
         }
     };
+    // Tuples: `[a, b, …]` positionally (`val` is a reference
+    // expression; each element is borrowed out of it).
+    if let syn::Type::Tuple(tt) = ty {
+        let mut parts: Vec<TokenStream2> = Vec::new();
+        for (k, elem_ty) in tt.elems.iter().enumerate() {
+            if k > 0 {
+                parts.push(quote! { out.push(','); });
+            }
+            let ek = syn::Index::from(k);
+            parts.push(write_expr(
+                quote! { &((#val).#ek) },
+                elem_ty,
+            ));
+        }
+        let elems = quote! { #(#parts)* };
+        return quote! {{
+            out.push('[');
+            #elems
+            out.push(']');
+        }};
+    }
     let seg = path.path.segments.last().expect("non-empty path").clone();
     let id = seg.ident.to_string();
     // `val` is always a REFERENCE expression (a field place
