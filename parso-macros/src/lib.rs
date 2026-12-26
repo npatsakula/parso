@@ -436,11 +436,21 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         .and_then(|b| b.merged_automaton_data());
 
     // -----------------------------------------------------------------
-    // Group planning: the same planner the runtime uses, over the
-    // lowered regexes — one shape analysis, two consumers. Groups with
-    // any Other-shaped member or a non-ASCII shape emit nothing and
-    // fall back to the tables.
-    let plan = parso_core::shape::plan(&lowered);
+    // Planning: the middle-end's single entry, over the lowered
+    // regexes — one analysis, two modes. `PARSO_DUMP=plan` prints the
+    // decisions (groups, arms, which gate declined what) so a lexer's
+    // plan can be read without expanding the module.
+    let ws_bytes: Vec<u8> =
+        ws_chars.iter().map(|c| *c as u32 as u8).collect();
+    let lex_plan =
+        parso_core::planner::plan(&lowered, &ws_bytes, parso_core::planner::Mode::Lex)
+            .expect("the lex mode always plans");
+    if std::env::var_os("PARSO_DUMP").is_some() {
+        eprintln!("{}", lex_plan.dump());
+    }
+    let parso_core::planner::Planned::Groups(plan) = lex_plan else {
+        unreachable!("Mode::Lex plans groups")
+    };
 
     // -----------------------------------------------------------------
     // Emission.
@@ -475,10 +485,20 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     // the module also emits the simdjson-style stage-1 scan: one
     // validating pass, one (start, end) pair per token.
     let structural_code = {
-        let ws_bytes: Vec<u8> =
-            ws_chars.iter().map(|c| *c as u32 as u8).collect();
-        parso_core::shape::structural_arms(&lowered, &ws_bytes).map(
-            |(arms, dispatch)| {
+        parso_core::planner::plan(
+            &lowered,
+            &ws_bytes,
+            parso_core::planner::Mode::Structural,
+        )
+        .map(|planned| {
+            if std::env::var_os("PARSO_DUMP").is_some() {
+                eprintln!("{}", planned.dump());
+            }
+            let parso_core::planner::Planned::Structural { arms, dispatch } =
+                planned
+            else {
+                unreachable!("Mode::Structural plans arms")
+            };
                 let arm_code: Vec<TokenStream2> = arms
                     .iter()
                     .enumerate()

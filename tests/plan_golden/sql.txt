@@ -1,0 +1,9 @@
+plan: lex
+  group 0
+    kind 0 delimited "'".."'" plain
+  group 1
+    kind 1 run [az]
+plan: structural
+  arm 0: delimited "'".."'" plain
+  arm 1: staged
+  dispatch: 27 bytes live

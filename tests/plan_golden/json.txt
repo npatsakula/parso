@@ -1,0 +1,20 @@
+plan: lex
+  group 0
+    kind 6 lit ","
+  group 1
+    kind 7 lit ":"
+  group 2
+    kind 4 lit "["
+  group 3
+    kind 5 lit "]"
+  group 4
+    kind 9 lit "false"
+  group 5
+    kind 10 lit "null"
+  group 6
+    kind 8 lit "true"
+  group 7
+    kind 2 lit "{"
+  group 8
+    kind 3 lit "}"
+plan: Structural declined

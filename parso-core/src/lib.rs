@@ -9,6 +9,7 @@
 
 pub mod cfg;
 pub mod facts;
+pub mod planner;
 pub mod re;
 pub mod shape;
 
