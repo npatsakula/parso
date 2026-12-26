@@ -148,6 +148,7 @@ mod tests {
 
     /// Every kind at every place, written out: the table both walks run on.
     #[test]
+    #[allow(non_upper_case_globals)]
     fn every_kind_at_every_place() {
         let all = [
             K_Open, K_TopComment, K_TopPI, K_DocOpen, K_Name, K_Eq, K_AttrDq, K_AttrSq, K_Enter, K_Empty,

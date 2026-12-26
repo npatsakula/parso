@@ -143,6 +143,8 @@ stay ahead on the files where they were ahead.
 
 - Check 5 over-approximates through raw modes, which is why the `SubText` tokens are shaped
   the way they are. A tighter check could remove that.
-- `ReadXml`'s strict order and its lack of a text-with-attributes derive keep real structs
-  to the two rpm files. The other six can only be read through `Any` today.
+- `ReadXml` read children in declaration order and had no text beside attributes, which
+  kept real structs to the two rpm files. It reads by name now (docs/typed.md, rung 4),
+  and three of the other six read as derived structs; the office document mixes text and
+  elements and stays with `Any`.
 - `]]>` in text is accepted and `>` in a value is refused, both listed in `lib.rs`.

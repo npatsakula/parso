@@ -258,7 +258,10 @@ content is raw: quotes and `>` are text there. The grammar is predictive
 throughout, and both event walks ask it what a token begins through one
 module, `syntax.rs` over `choose_*`; what a CFG can't say is `checks.rs`,
 shared with `validate`. A new format's walk should start that way: no
-match on token kinds in the walk. Out of scope, documented in the crate:
+match on token kinds in the walk. `#[derive(ReadXml)]` reads children
+by name in any order (`Vec`, `Option`, `#[attr]`, `#[text]`, enums by
+tag; docs/typed.md rung 4), so try it on a real document before
+writing a reader by hand. Out of scope, documented in the crate:
 DTD entities beyond the five + numeric, namespaces, Name validation,
 encodings, byte-exact printing.
 

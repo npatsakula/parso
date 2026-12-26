@@ -94,9 +94,22 @@ not have it.)
    typed layer must pay for nothing it does not read).
 3. **Mixed content + `Any`**: span-preserving capture, the lossless
    rule applied; errors keep positions through the buffer.
-4. **`#[derive(ReadXml)]`** — only after the hand-written traits have
-   proven their shape: expression-valued attributes, `as =` adapters,
-   the deser precedent for both.
+4. **`#[derive(ReadXml)]`** — on a struct or an enum
+   (`parso-macros/src/derive_read_xml.rs`). A struct's children are
+   read **by name in whatever order they come**: `Vec<T>` is every
+   child of that name wherever it stands, `Option<T>` one that may be
+   missing, anything else one that must be there; `#[attr]` is an
+   attribute and `Option` makes it optional; `#[text]` is the
+   element's own text, CDATA included, beside attributes and children;
+   a child no field names is passed over. An enum is one of several
+   elements, a variant each, and a `Vec` of it is a run of different
+   elements in document order. It first read children in declaration
+   order and nothing else, which kept it to two documents of the lab's
+   eight; by name it reads a feed, a property list and a drawing
+   (`BENCHMARKS.md`, "Derived XML readers on real documents"). Not
+   built: expression-valued attributes and `as =` adapters, a field
+   that takes every child whatever its name, a `deny_unknown`, and
+   `Box` for a type that holds itself outside a `Vec`.
 5. **External fixtures, not external oracles**: deser's XML test
    documents (Apache-2.0/MIT) join the trap corpus as *inputs* —
    real-world weird documents for the trap suite, verdicts ours. An
@@ -106,8 +119,10 @@ not have it.)
    that. Oracles must share the specification; ours are the six
    checks, the print∘lex round-trip, and the differentials between
    our own tiers. (Namespace matching remains a recorded decision to
-   revisit: deser matches by namespace, quick-xml ignores them, our
-   v1 matches local names.)
+   revisit: deser matches by namespace, quick-xml's serde reader
+   matches local names, and ours matches the name as written, prefix
+   included, so `itunes:author` and `author` are two children here and
+   one field there.)
 
 ## Non-goals (recorded, not forever)
 

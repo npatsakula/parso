@@ -386,7 +386,9 @@ fn indentation_is_dropped_and_positions_point_past_it() {
     assert_eq!(read.0, "x");
 
     // An error names the element, not the whitespace before it, on both walks.
-    let doc = "<r>\n     <wrong/></r>";
+    // A child no field names is passed over, so the wrong element is one where
+    // text was wanted.
+    let doc = "<r>\n     <name>\n   <wrong/></name></r>";
     let at = doc.find("<wrong").unwrap().to_string();
     let e = Typed::new(xml.events(doc)).element::<Indented>("r").unwrap_err().to_string();
     assert!(e.contains(&at), "{e}");
@@ -450,4 +452,250 @@ fn skip_passes_over_an_element() {
     assert_eq!(Typed::new(xml.events_reader(doc.as_bytes())).element::<Doc>("r").unwrap(), want);
     // A skip doesn't relax the walk: a mismatched end tag inside still fails.
     assert!(Typed::new(xml.events("<r><a><b></a></b></a><b/><c>x</c></r>")).element::<Doc>("r").is_err());
+}
+
+// ---------------------------------------------------------------------
+// Children by name: any order, some missing, some unasked for, text with
+// attributes, one of several elements as an enum.
+
+#[derive(Debug, PartialEq, ReadXml)]
+struct Shelf {
+    #[attr]
+    id: u32,
+    #[attr]
+    label: Option<String>,
+    title: String,
+    note: Option<String>,
+    #[tag = "book"]
+    books: Vec<Entry>,
+    marks: Vec<Mark>,
+}
+
+#[derive(Debug, Clone, PartialEq, ReadXml)]
+struct Entry {
+    #[attr]
+    n: u32,
+    #[attr]
+    lang: Option<String>,
+    #[text]
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, ReadXml)]
+enum Mark {
+    Star(u32),
+    #[tag = "flag"]
+    Flagged(Entry),
+    Empty,
+    DogEar(String),
+}
+
+fn shelf(doc: &str) -> Result<Shelf, parso_xml::Error> {
+    Typed::new(Xml::new().unwrap().events(doc)).element::<Shelf>("shelf")
+}
+
+#[test]
+fn children_are_read_by_name() {
+    let doc = "<shelf label='top' id='7'>
+        <star>3</star>
+        <!-- a comment between -->
+        <book n='1'>one</book>
+        <unasked a='b'><deep>x</deep><deep/></unasked>
+        <dogEar/>
+        <title>T</title>
+        <book lang='la' n='2'>t<![CDATA[w<o]]> &amp; 2<!-- inside --></book>
+        <flag n='9'>f</flag>
+        <unasked/>
+        <empty></empty>
+        <empty/>
+    </shelf>";
+    let entry = |n, lang: Option<&str>, text: &str| Entry { n, lang: lang.map(str::to_string), text: text.to_string() };
+    let want = Shelf {
+        id: 7,
+        label: Some("top".to_string()),
+        title: "T".to_string(),
+        note: None,
+        books: vec![entry(1, None, "one"), entry(2, Some("la"), "tw<o & 2")],
+        marks: vec![Mark::Star(3), Mark::DogEar(String::new()), Mark::Flagged(entry(9, None, "f")), Mark::Empty, Mark::Empty],
+    };
+    assert_eq!(shelf(doc).unwrap(), want);
+    let xml = Xml::new().unwrap();
+    for window in [1, 7, 64, 4096] {
+        let streamed = Typed::new(xml.events_reader(doc.as_bytes()).with_window(window)).element::<Shelf>("shelf");
+        assert_eq!(streamed.unwrap(), want, "window {window}");
+    }
+    // An enum reads whichever of its elements stands there, whatever the caller calls it.
+    let mark = |doc: &'static str| Typed::new(xml.events(doc)).element::<Mark>("mark");
+    assert_eq!(mark("<star>5</star>").unwrap(), Mark::Star(5));
+    assert_eq!(mark("<empty/>").unwrap(), Mark::Empty);
+    assert!(mark("<mark/>").unwrap_err().to_string().contains("expected <mark>, found <mark>"));
+    assert_eq!(parso_xml::tag_of::<Mark>("dogEar", "anything"), Some("dogEar"));
+    assert_eq!(parso_xml::tag_of::<Mark>("DogEar", "anything"), None);
+    assert_eq!(parso_xml::tag_of::<Entry>("book", "book"), Some("book"));
+    assert_eq!(parso_xml::tag_of::<Entry>("entry", "book"), None);
+}
+
+/// What a derived reader refuses, with where and under which path.
+#[test]
+fn what_a_reader_by_name_refuses() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("<shelf id='1'><note>n</note></shelf>", "byte 0: missing <title> (path: shelf)", "a required child"),
+        ("<shelf id='1'/>", "byte 0: missing <title> (path: shelf)", "an empty element"),
+        ("<shelf><title>t</title></shelf>", "byte 0: missing attribute `id` (path: shelf)", "a required attribute"),
+        ("<shelf id='1'><title>t</title><title>u</title></shelf>", "byte 30: a second <title> (path: shelf)", "a child twice"),
+        ("<shelf id='1'><note>a</note><title>t</title><note>b</note></shelf>", "byte 44: a second <note> (path: shelf)", "an optional child twice"),
+        ("<shelf id='1'>loose<title>t</title></shelf>", "byte 14: expected an element or the end tag, found text (path: shelf)", "text with nowhere to go"),
+        ("<shelf id='1'><![CDATA[x]]><title>t</title></shelf>", "byte 14: expected an element or the end tag, found CDATA (path: shelf)", "CDATA with nowhere to go"),
+        ("<shelf id='1'><title>t</title><book n='x'>b</book></shelf>", "byte 30: invalid value `x`: cannot parse (path: shelf.book[0])", "a child's attribute"),
+        ("<shelf id='1'><book n='1'>a</book><title>t</title><book>b</book></shelf>", "byte 50: missing attribute `n` (path: shelf.book[1])", "the second of many"),
+        ("<shelf id='1'><flag n='-'>b</flag></shelf>", "byte 14: invalid value `-`: cannot parse (path: shelf.flag[0])", "a variant's attribute"),
+        ("<shelf id='1'><title>t</title><empty><q/></empty></shelf>", "byte 37: <empty> is read empty and has a child (path: shelf.empty[0])", "a unit variant with a child"),
+        ("<shelf id='1'><title>a<b/></title></shelf>", "byte 22: expected text, found StartTag { name: \"b\", attrs: [], self_closing: true } (path: shelf.title)", "an element where text was wanted"),
+        ("<shelf id='1'><title>t</title><star>x</star></shelf>", "byte 37: invalid value `x`: cannot parse (path: shelf.star[0])", "a variant's text"),
+        ("<shelf id='1'><title>t</title>", "byte 0: unclosed element `shelf`", "the end, which is the walk's to refuse"),
+    ];
+    for (doc, needle, why) in cases {
+        match shelf(doc) {
+            Ok(read) => panic!("{why}: read {read:?}"),
+            Err(e) => assert!(e.to_string().contains(needle), "{why}: {e}"),
+        }
+        // The streaming driver refuses what the resident one does.
+        let streamed = Typed::new(Xml::new().unwrap().events_reader(doc.as_bytes()).with_window(5)).element::<Shelf>("shelf");
+        assert!(streamed.is_err(), "{why}");
+    }
+    // A child no field names is passed over wherever it stands, in an element read for
+    // its text as well.
+    let read = shelf("<shelf id='1'><title>t</title><book n='1'>a<b>not text</b>c</book></shelf>").unwrap();
+    assert_eq!(read.books[0].text, "ac");
+}
+
+/// Documents written by a generator that knows what they hold: the children of a
+/// shelf in a shuffled order, the optional ones there or not, unasked ones and
+/// comments among them, text cut into runs, CDATA and references.
+#[test]
+fn generated_shelves_read_as_what_was_written() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+    // Text as a document writes it and as it reads: runs, CDATA, references, a comment.
+    fn text(r: &mut Rng) -> (String, String) {
+        let (mut wrote, mut reads) = (String::new(), String::new());
+        for _ in 0..1 + r.next(4) {
+            let word = ["a", "bc", "d e", "x-y", "9"][r.next(5)];
+            match r.next(5) {
+                0 => {
+                    wrote.push_str(&format!("<![CDATA[{word}<&]]>"));
+                    reads.push_str(&format!("{word}<&"));
+                }
+                1 => {
+                    wrote.push_str(&format!("{word}&lt;&#65;"));
+                    reads.push_str(&format!("{word}<A"));
+                }
+                2 => {
+                    wrote.push_str(&format!("{word}<!-- c -->"));
+                    reads.push_str(word);
+                }
+                _ => {
+                    wrote.push_str(word);
+                    reads.push_str(word);
+                }
+            }
+        }
+        (wrote, reads)
+    }
+    fn entry(r: &mut Rng, tag: &str) -> (String, Entry) {
+        let n = r.next(1000) as u32;
+        let lang = (r.next(2) == 0).then(|| ["en", "la"][r.next(2)].to_string());
+        let (wrote, reads) = text(r);
+        let attrs = match (&lang, r.next(2)) {
+            (Some(l), 0) => format!(" lang=\"{l}\" n='{n}'"),
+            (Some(l), _) => format!(" n=\"{n}\" lang='{l}' other=\"x\""),
+            (None, _) => format!(" n='{n}'"),
+        };
+        (format!("<{tag}{attrs}>{wrote}</{tag}>"), Entry { n, lang, text: reads })
+    }
+    enum Piece {
+        Title(String),
+        Note(String),
+        Book(Entry),
+        Mark(Mark),
+        Nothing,
+    }
+    let xml = Xml::new().unwrap();
+    let mut r = Rng(0x5eed);
+    let (mut optional, mut unasked, mut total) = (0, 0, 0);
+    for case in 0..3_000 {
+        let mut pieces: Vec<(String, Piece)> = Vec::new();
+        let (w, t) = text(&mut r);
+        pieces.push((format!("<title>{w}</title>"), Piece::Title(t)));
+        if r.next(2) == 0 {
+            let (w, t) = text(&mut r);
+            pieces.push((format!("<note>{w}</note>"), Piece::Note(t)));
+            optional += 1;
+        }
+        for _ in 0..r.next(4) {
+            let (w, e) = entry(&mut r, "book");
+            pieces.push((w, Piece::Book(e)));
+        }
+        for _ in 0..r.next(4) {
+            let piece = match r.next(4) {
+                0 => {
+                    let n = r.next(100) as u32;
+                    (format!("<star>{n}</star>"), Mark::Star(n))
+                }
+                1 => {
+                    let (w, e) = entry(&mut r, "flag");
+                    (w, Mark::Flagged(e))
+                }
+                2 => (["<empty/>", "<empty></empty>", "<empty> <!-- c --> </empty>"][r.next(3)].to_string(), Mark::Empty),
+                _ => {
+                    let (w, t) = text(&mut r);
+                    (format!("<dogEar>{w}</dogEar>"), Mark::DogEar(t))
+                }
+            };
+            pieces.push((piece.0, Piece::Mark(piece.1)));
+        }
+        for _ in 0..r.next(3) {
+            let w = ["<x/>", "<x a='1'><title>not ours</title><book n='0'>nor this</book></x>", "<!-- c -->", "<?pi d?>", "<books><book n='1'>z</book></books>"][r.next(5)];
+            pieces.push((w.to_string(), Piece::Nothing));
+            unasked += 1;
+        }
+        // Fisher–Yates: the order the document has is the order `Vec`s must come back in.
+        for i in (1..pieces.len()).rev() {
+            pieces.swap(i, r.next(i + 1));
+        }
+        let id = r.next(50) as u32;
+        let label = (r.next(2) == 0).then(|| "l b".to_string());
+        let mut want = Shelf { id, label: label.clone(), title: String::new(), note: None, books: Vec::new(), marks: Vec::new() };
+        let mut doc = match &label {
+            Some(l) => format!("<shelf id='{id}' label=\"{l}\">"),
+            None => format!("<shelf id=\"{id}\">"),
+        };
+        for (wrote, piece) in pieces {
+            doc.push_str(["", "\n  ", " "][r.next(3)]);
+            doc.push_str(&wrote);
+            match piece {
+                Piece::Title(t) => want.title = t,
+                Piece::Note(t) => want.note = Some(t),
+                Piece::Book(e) => want.books.push(e),
+                Piece::Mark(m) => want.marks.push(m),
+                Piece::Nothing => {}
+            }
+        }
+        doc.push_str(["", "\n"][r.next(2)]);
+        doc.push_str("</shelf>");
+        assert_eq!(shelf(&doc).unwrap_or_else(|e| panic!("case {case}: {e}\n{doc}")), want, "case {case}\n{doc}");
+        if case % 10 == 0 {
+            let window = [1, 3, 16, 256][r.next(4)];
+            let streamed = Typed::new(xml.events_reader(doc.as_bytes()).with_window(window)).element::<Shelf>("shelf");
+            assert_eq!(streamed.unwrap(), want, "case {case}, window {window}\n{doc}");
+        }
+        total += want.books.len() + want.marks.len();
+    }
+    // The generator did reach what it is for.
+    assert!(optional > 1_000 && unasked > 2_000 && total > 6_000, "{optional} {unasked} {total}");
 }

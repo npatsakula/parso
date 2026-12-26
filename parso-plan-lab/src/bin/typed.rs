@@ -67,21 +67,178 @@ struct RpmOtherPackage {
     version: RpmVersion,
     changelog: Vec<RpmChange>,
 }
-/// Attributes and text on one element, which the derive doesn't do, so by hand.
-#[derive(Deserialize, Debug, PartialEq)]
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
 struct RpmChange {
-    #[serde(rename = "@author")] author: String,
-    #[serde(rename = "@date")] date: u64,
-    #[serde(rename = "$text")] text: String,
+    #[attr] #[serde(rename = "@author")] author: String,
+    #[attr] #[serde(rename = "@date")] date: u64,
+    #[text] #[serde(rename = "$text")] text: String,
 }
-impl ReadXml for RpmChange {
-    type State = (String, u64);
-    fn head(h: &parso_xml::ElementHead<'_>) -> Result<(String, u64), parso_xml::Error> {
-        Ok((h.require("author")?, h.require("date")?))
-    }
-    fn body<S: parso_xml::EventSource>(cur: &mut Typed<S>, (author, date): (String, u64), _: bool) -> Result<RpmChange, parso_xml::Error> {
-        Ok(RpmChange { author, date, text: cur.text()?.into_owned() })
-    }
+
+// A feed: children in whatever order the generator wrote them, some of them missing
+// from some items, most of them not asked for, text in CDATA. quick-xml matches a field
+// by an element's local name, so nothing here names a child whose local name two
+// elements share (`link` and `atom10:link`, `description` and `media:description`, `author` and
+// `itunes:author`).
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+#[serde(rename = "rss")]
+struct Rss {
+    #[attr] #[serde(rename = "@version")] version: String,
+    channel: RssChannel,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct RssChannel {
+    title: String,
+    language: String,
+    generator: Option<String>,
+    #[tag = "pubDate"] #[serde(rename = "pubDate")] pub_date: String,
+    #[tag = "lastBuildDate"] #[serde(rename = "lastBuildDate")] last_build: Option<String>,
+    #[tag = "managingEditor"] #[serde(rename = "managingEditor")] editor: Option<String>,
+    item: Vec<RssItem>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct RssItem {
+    title: String,
+    link: String,
+    description: Option<String>,
+    #[tag = "pubDate"] #[serde(rename = "pubDate")] pub_date: String,
+    enclosure: RssEnclosure,
+    guid: RssGuid,
+    #[tag = "itunes:duration"] #[serde(rename = "duration")] duration: Option<String>,
+    #[tag = "itunes:summary"] #[serde(rename = "summary")] summary: Option<String>,
+    #[tag = "dc:creator"] #[serde(rename = "creator")] creator: Option<String>,
+    #[tag = "media:thumbnail"] #[serde(rename = "thumbnail")] thumbnail: RssThumbnail,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct RssEnclosure {
+    #[attr] #[serde(rename = "@url")] url: String,
+    #[attr] #[serde(rename = "@length")] length: u64,
+    #[attr] #[tag = "type"] #[serde(rename = "@type")] kind: String,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct RssGuid {
+    #[attr] #[tag = "isPermaLink"] #[serde(rename = "@isPermaLink")] permalink: Option<bool>,
+    #[text] #[serde(rename = "$text")] id: String,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct RssThumbnail { #[attr] #[serde(rename = "@url")] url: String }
+
+// A property list: every value is one of seven elements, and a dict is keys and values
+// in turn, so the children are an enum and the order is the data.
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+#[serde(rename = "plist")]
+struct Plist {
+    #[attr] #[serde(rename = "@version")] version: String,
+    dict: PlistItems,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct PlistItems { #[serde(rename = "$value", default)] items: Vec<PlistValue> }
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum PlistValue {
+    Key(String),
+    String(String),
+    Integer(i64),
+    Array(PlistItems),
+    Dict(PlistItems),
+    True,
+    False,
+}
+
+// A drawing: six kinds of element under the root and four under a group, each kind
+// repeated with the others between, and most attributes on only some of them.
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+#[serde(rename = "svg")]
+struct Svg {
+    #[attr] #[serde(rename = "@width")] width: f64,
+    #[attr] #[serde(rename = "@height")] height: f64,
+    #[tag = "linearGradient"] #[serde(rename = "linearGradient", default)] linear: Vec<SvgLinear>,
+    #[tag = "radialGradient"] #[serde(rename = "radialGradient", default)] radial: Vec<SvgRadial>,
+    #[tag = "clipPath"] #[serde(rename = "clipPath", default)] clip: Vec<SvgClip>,
+    #[serde(default)] filter: Vec<SvgFilter>,
+    #[serde(default)] path: Vec<SvgPath>,
+    #[serde(default)] g: Vec<SvgGroup>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgStop {
+    #[attr] #[serde(rename = "@offset")] offset: f64,
+    #[attr] #[tag = "stop-color"] #[serde(rename = "@stop-color")] color: Option<String>,
+    #[attr] #[tag = "stop-opacity"] #[serde(rename = "@stop-opacity")] opacity: Option<f64>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgLinear {
+    #[attr] #[serde(rename = "@id")] id: String,
+    #[attr] #[serde(rename = "@x1")] x1: Option<f64>,
+    #[attr] #[serde(rename = "@x2")] x2: Option<f64>,
+    #[attr] #[serde(rename = "@y1")] y1: Option<f64>,
+    #[attr] #[serde(rename = "@y2")] y2: Option<f64>,
+    #[attr] #[tag = "xlink:href"] #[serde(rename = "@href")] href: Option<String>,
+    #[serde(default)] stop: Vec<SvgStop>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgRadial {
+    #[attr] #[serde(rename = "@id")] id: String,
+    #[attr] #[serde(rename = "@cx")] cx: f64,
+    #[attr] #[serde(rename = "@cy")] cy: f64,
+    #[attr] #[serde(rename = "@r")] r: f64,
+    #[attr] #[serde(rename = "@fx")] fx: Option<f64>,
+    #[attr] #[serde(rename = "@fy")] fy: Option<f64>,
+    #[attr] #[tag = "gradientTransform"] #[serde(rename = "@gradientTransform")] transform: Option<String>,
+    #[attr] #[tag = "xlink:href"] #[serde(rename = "@href")] href: Option<String>,
+    #[serde(default)] stop: Vec<SvgStop>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgClip {
+    #[attr] #[serde(rename = "@id")] id: String,
+    #[serde(default)] ellipse: Vec<SvgEllipse>,
+    #[serde(default)] path: Vec<SvgPath>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgEllipse {
+    #[attr] #[serde(rename = "@cx")] cx: f64,
+    #[attr] #[serde(rename = "@cy")] cy: f64,
+    #[attr] #[serde(rename = "@rx")] rx: f64,
+    #[attr] #[serde(rename = "@ry")] ry: f64,
+    #[attr] #[serde(rename = "@transform")] transform: Option<String>,
+    #[attr] #[serde(rename = "@fill")] fill: Option<String>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgPath {
+    #[attr] #[serde(rename = "@d")] d: String,
+    #[attr] #[serde(rename = "@fill")] fill: Option<String>,
+    #[attr] #[serde(rename = "@stroke")] stroke: Option<String>,
+    #[attr] #[tag = "stroke-width"] #[serde(rename = "@stroke-width")] stroke_width: Option<f64>,
+    #[attr] #[tag = "fill-opacity"] #[serde(rename = "@fill-opacity")] fill_opacity: Option<f64>,
+    #[attr] #[serde(rename = "@transform")] transform: Option<String>,
+    #[attr] #[serde(rename = "@filter")] filter: Option<String>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgFilter {
+    #[attr] #[serde(rename = "@id")] id: String,
+    #[attr] #[serde(rename = "@x")] x: Option<f64>,
+    #[attr] #[serde(rename = "@y")] y: Option<f64>,
+    #[attr] #[serde(rename = "@width")] width: Option<f64>,
+    #[attr] #[serde(rename = "@height")] height: Option<f64>,
+    #[tag = "feGaussianBlur"] #[serde(rename = "feGaussianBlur", default)] blur: Vec<SvgBlur>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgBlur { #[attr] #[tag = "stdDeviation"] #[serde(rename = "@stdDeviation")] deviation: String }
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgGroup {
+    #[attr] #[serde(rename = "@transform")] transform: Option<String>,
+    #[attr] #[tag = "clip-path"] #[serde(rename = "@clip-path")] clip_path: Option<String>,
+    #[attr] #[serde(rename = "@opacity")] opacity: Option<f64>,
+    #[serde(default)] path: Vec<SvgPath>,
+    #[serde(default)] circle: Vec<SvgCircle>,
+    #[serde(default)] g: Vec<SvgGroup>,
+    #[serde(default)] ellipse: Vec<SvgEllipse>,
+}
+#[derive(ReadXml, Deserialize, Debug, PartialEq)]
+struct SvgCircle {
+    #[attr] #[serde(rename = "@cx")] cx: f64,
+    #[attr] #[serde(rename = "@cy")] cy: f64,
+    #[attr] #[serde(rename = "@r")] r: f64,
+    #[attr] #[tag = "fill-opacity"] #[serde(rename = "@fill-opacity")] fill_opacity: Option<f64>,
+    #[attr] #[serde(rename = "@fill")] fill: Option<String>,
 }
 
 /// Times `f`, and counts it when `k` is there.
@@ -163,7 +320,9 @@ where
     b.row(name, "quick-serde", n, tokens, || { black_box(quick_xml::de::from_str::<T>(black_box(text)).unwrap()); });
 }
 
-fn event_rows(b: &Bench, name: &str, text: &str) {
+/// The rows for a document read without a struct; only the capture's where `typed`
+/// rows already gave the others.
+fn event_rows(b: &Bench, name: &str, text: &str, typed_above: bool) {
     let xml = parso_xml::Xml::new().unwrap();
     let mut ev = xml.events(text);
     loop {
@@ -178,13 +337,15 @@ fn event_rows(b: &Bench, name: &str, text: &str) {
     }
     let tokens = parso_xml::xmllex::structural(text).unwrap().spans.len();
     let n = text.len();
-    b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
-    b.row(name, "events", n, tokens, || {
-        let mut ev = xml.events(black_box(text));
-        let mut c = 0usize;
-        while let Some(e) = ev.next_event().unwrap() { black_box(&e); c += 1; }
-        black_box(c);
-    });
+    if !typed_above {
+        b.row(name, "scan-struct", n, tokens, || { black_box(parso_xml::xmllex::structural(black_box(text)).unwrap()); });
+        b.row(name, "events", n, tokens, || {
+            let mut ev = xml.events(black_box(text));
+            let mut c = 0usize;
+            while let Some(e) = ev.next_event().unwrap() { black_box(&e); c += 1; }
+            black_box(c);
+        });
+    }
     // The capture, on any document: the root's name is whatever the first start tag says.
     let root = {
         let mut ev = xml.events(text);
@@ -195,7 +356,9 @@ fn event_rows(b: &Bench, name: &str, text: &str) {
         }
     };
     let xml_deep = parso_xml::Xml::with_max_depth(4096).unwrap();
-    b.row(name, "grammar", n, tokens, || { black_box(xml_deep.validate(black_box(text)).unwrap()); });
+    if !typed_above {
+        b.row(name, "grammar", n, tokens, || { black_box(xml_deep.validate(black_box(text)).unwrap()); });
+    }
     b.row(name, "any", n, tokens, || {
         let mut cur = Typed::new(xml_deep.events(black_box(text)));
         black_box(cur.element::<parso_xml::Any>(root).unwrap());
@@ -224,7 +387,64 @@ where T: ReadXml + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug {
     let xml = parso_xml::Xml::new().unwrap();
     let a = Typed::new(xml.events(text)).element::<T>(root).unwrap_or_else(|e| panic!("{name} parso: {e}"));
     let b = quick_xml::de::from_str::<T>(text).unwrap_or_else(|e| panic!("{name} quick-xml: {e}"));
-    assert!(a == b, "{name}: the readers disagree");
+    if a == b {
+        return;
+    }
+    // quick-xml's serde reader drops whitespace at the ends of text, and parso keeps a
+    // run that isn't all whitespace as the document has it. So the two are held equal
+    // up to that, on how they print, and the strings it touched are counted out loud.
+    let (x, edge) = trimmed(&format!("{a:?}"));
+    let (y, _) = trimmed(&format!("{b:?}"));
+    if x == y {
+        eprintln!("{name}: same as quick-xml but for {edge} strings whose outer whitespace quick-xml drops");
+        return;
+    }
+    let at = x.bytes().zip(y.bytes()).position(|(p, q)| p != q).unwrap_or(x.len().min(y.len()));
+    let from = (0..=at.saturating_sub(120)).rev().find(|&i| x.is_char_boundary(i) && y.is_char_boundary(i)).unwrap_or(0);
+    let cut = |s: &str| s[from..].chars().take(260).collect::<String>();
+    panic!("{name}: the readers disagree\n parso: {}\n quick: {}", cut(&x), cut(&y));
+}
+
+/// A `Debug` rendering with every string literal in it trimmed of the whitespace at
+/// its ends, and how many literals that changed.
+fn trimmed(debug: &str) -> (String, usize) {
+    let (mut out, mut changed) = (String::with_capacity(debug.len()), 0);
+    let mut rest = debug;
+    while let Some(open) = rest.find('"') {
+        out.push_str(&rest[..=open]);
+        rest = &rest[open + 1..];
+        // The literal ends at the first quote no backslash escapes.
+        let (mut close, mut escaped) = (rest.len(), false);
+        for (i, c) in rest.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => {
+                    close = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut body = &rest[..close];
+        let before = body.len();
+        loop {
+            let next = [" ", "\\n", "\\t", "\\r"].iter().find_map(|w| body.strip_prefix(w).or_else(|| body.strip_suffix(w)));
+            match next {
+                Some(shorter) => body = shorter,
+                None => break,
+            }
+        }
+        changed += (body.len() != before) as usize;
+        out.push_str(body);
+        rest = &rest[close..];
+        if let Some(after) = rest.strip_prefix('"') {
+            out.push('"');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    (out, changed)
 }
 
 fn main() {
@@ -259,10 +479,14 @@ fn main() {
     json!(RandomDoc, "random.json");
     xml!(RpmMetadata, "rpm_primary.xml", "metadata");
     xml!(RpmOther, "rpm_other.xml", "otherdata");
-    // No structs for these: their elements repeat in no fixed order, or mix with text,
-    // and a derived struct reads children in document order. The event walk and `Any`.
+    xml!(Rss, "sample_rss.xml", "rss");
+    xml!(Plist, "large.plist", "plist");
+    xml!(Svg, "gigantic.svg", "svg");
+    // The capture, on all six that had only it: three now read as structs above, and
+    // three still don't, text and elements mixing in one (the office document) and the
+    // other two being more schema than a lab wants to write out.
     for name in ["huge.xml", "medium.svg", "gigantic.svg", "libreoffice_document.fodt", "large.plist", "sample_rss.xml"] {
-        event_rows(&b, name, &read("xml", name));
+        event_rows(&b, name, &read("xml", name), matches!(name, "gigantic.svg" | "large.plist" | "sample_rss.xml"));
     }
     if let Some(k) = k { k.close(); }
 }

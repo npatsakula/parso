@@ -86,7 +86,7 @@ pub use dom::{Document, Element, Node, dom};
 pub use events::{Attr, Event, EventCursor, Events, OwnedEvents, events};
 pub use source::{BatchSource, ScanTokSource};
 pub use stream::{EventStep, ReaderEvents, StreamEvents};
-pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed};
+pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, tag_of};
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
 pub use parso_macros::ReadXml;

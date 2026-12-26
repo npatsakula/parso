@@ -1935,3 +1935,72 @@ the table in `syntax.rs` the last, a second DOCTYPE read as an element, which is
 refused either way and only says something else. The assertion also found three
 documents filed as traps since before modes: `<a>></a>`, `<a>/></a>` and `<a>--></a>`
 read, content being raw. No floor was measured. All one M4 Max.
+
+## Derived XML readers on real documents (2026-11-12, M4 Max, parso-plan-lab)
+
+`#[derive(ReadXml)]` read a struct's children in declaration order, one of each or a
+`Vec` last, with no text beside attributes. Of the lab's eight documents that fit the
+two rpm files, and the other six were read only through the `Any` capture. It now takes
+children by name in whatever order they come, with `Option`, `#[text]`, attributes that
+may be missing, unasked children passed over, and enums by tag (docs/typed.md, rung 4).
+Three of the six read as derived structs:
+
+- `sample_rss.xml`, a feed: channel and items, ten fields of an item of which four are
+  missing from some items, text in CDATA, most children not asked for.
+- `large.plist`, a property list: every value one of seven elements, so the children
+  are an enum and a dict is `Vec<PlistValue>`, keys and values in turn.
+- `gigantic.svg`, a drawing: six kinds of element under the root and four under a
+  group, each kind repeated with the others between.
+
+Each is held to quick-xml's serde reader on the same type, `agree_xml` in the lab's
+`typed`. The feed and the drawing are equal. The property list is equal but for one
+string, `Open `, whose trailing space quick-xml drops and parso keeps, the document
+having it; the lab compares up to whitespace at the ends of strings and prints how many
+strings that touched.
+
+MB/s, median of 5 runs of 15 passes, one binary:
+
+| document | events | typed | any | quick-xml events | quick-xml serde |
+|---|---:|---:|---:|---:|---:|
+| `sample_rss.xml` | 1,450 | 1,076 | 765 | 2,882 | 797 |
+| `large.plist` | 551 | 373 | 246 | 1,046 | 280 |
+| `gigantic.svg` | 4,887 | 4,137 | 4,566 | 23,218 | 1,322 |
+
+`typed` and `quick-xml serde` are the same work, one type from one document, and typed
+is 1.35×, 1.33× and 3.1× of it. `any` is not the same work: it keeps every node and
+decodes no number, which is why it is ahead on the drawing, where nearly everything is
+attributes the struct parses as `f64`. quick-xml's event reader stays 1.9× to 4.8×
+ahead of parso's events, as it was.
+
+**The readers that were there.** The derive is rewritten, so the two rpm structs now
+go through the by-name loop, and `RpmChange`, text beside two attributes, is derived
+where it was written by hand. Against the last commit, two binaries alternating, 5
+rounds of 15 passes: `rpm_primary.xml` typed 543 → 557 and `rpm_other.xml` 568 → 560,
+with the last commit's own rounds spreading 15.0% and 13.1% in that run and 1.3% and
+1.6% in the one before, where the changes were +1.5% and −1.4%. The first build of
+this lost 5.8% on `rpm_other.xml`: `#[text]` gathered the text in a `String` and then
+parsed it through `HeadValue::parse_attr`, which for a `String` field is a copy;
+`from_text` hands the buffer over.
+
+`any` on `libreoffice_document.fodt` read 526 → 496 (−5.7%) and on `medium.svg`
+1,010 → 963 (−4.7%) in these runs, and within ±1.6% on the other four. Nothing on that
+path was edited: `mixed` and `next_raw_at` are as they were, and what changed around
+them is one field in the path segment and one in the driver. A link layout moves a row
+that far (up to 6.6% on the JSON readers), and no layouts were built here to tell the
+two apart, so it is recorded and not explained.
+
+**What it doesn't do.** A name is matched as written, prefix included, where quick-xml
+matches the local name; so the lab's feed types name no child whose local name two
+elements share, since quick-xml would call it a duplicate. `huge.xml` and `medium.svg`
+could be derived and aren't, being more schema than a lab wants; the office document
+mixes text with elements and is what `Any` is for. No field takes every child whatever
+its name, and there is no `deny_unknown`.
+
+**Receipts:** `parso-xml/tests/typed.rs` reads 3,000 generated documents as what the
+generator wrote, children shuffled, optional ones there or not, unasked ones and
+comments among them, text cut into runs with CDATA and references, one in ten also
+through the streaming driver at a window of 1 to 256 bytes; fourteen refusals pinned
+with their byte and path. 23 seeded mutants in `typed.rs` and the derive, all caught by
+that suite. Thirteen compile-time refusals and the emitted shapes pinned in the macro
+crate. All one M4 Max.
+

@@ -14,10 +14,12 @@
 //!   everything crossing a pull boundary is owned. One deliberate
 //!   divergence from the note's deser aspirations, recorded here:
 //!   value adapters compose as types (`HeadValue`), but *structure*
-//!   composes as cursor methods (`element`, `elements`, `text`) —
-//!   repeated children carry a tag name, which a `Vec<T>` cannot
-//!   know. If a derive later wants `Vec<Book>`, it lowers to
-//!   `elements` calls, not to a `ReadXml for Vec`.
+//!   composes as cursor methods — a child carries a tag name, which a
+//!   `Vec<T>` cannot know. A hand reader that knows its order calls
+//!   `element`, `elements` and `text`; the derive, which takes
+//!   children by name in whatever order they come, calls `child`,
+//!   `child_body` and `skip_child`, and a `Vec<Book>` field is a slot
+//!   it pushes to, not a `ReadXml for Vec`.
 
 use crate::{Attr, Error, Event, Events};
 use std::borrow::Cow;
@@ -91,6 +93,12 @@ impl<'e> ElementHead<'e> {
         T::parse_attr(&a.value)
     }
 
+    /// An error about this element, for a `head` that refuses it. It is
+    /// given the element's offset and path where it surfaces.
+    pub fn error(&self, what: impl std::fmt::Display) -> Error {
+        Error::custom(what.to_string())
+    }
+
     /// An optional attribute, typed.
     pub fn optional<T: HeadValue>(
         &self,
@@ -106,6 +114,11 @@ impl<'e> ElementHead<'e> {
 /// Attribute-value parsing — the primitive side of the head phase.
 pub trait HeadValue: Sized {
     fn parse_attr(value: &str) -> Result<Self, Error>;
+    /// The same from text a reader already owns, an element's `#[text]`
+    /// gathered over its runs, so a `String` is that buffer and not a copy.
+    fn from_text(text: String) -> Result<Self, Error> {
+        Self::parse_attr(&text)
+    }
 }
 
 fn value_err(value: &str, what: &str) -> Error {
@@ -129,6 +142,9 @@ impl HeadValue for String {
     fn parse_attr(value: &str) -> Result<Self, Error> {
         Ok(value.to_string())
     }
+    fn from_text(text: String) -> Result<Self, Error> {
+        Ok(text)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -140,6 +156,11 @@ impl HeadValue for String {
 /// error there rather than inventing an empty value.
 pub trait ReadXml: Sized {
     type State;
+    /// The element names this type reads, where it is the type that says: an
+    /// enum is one of several elements and each variant has its own. `None`
+    /// is every other type, which reads whatever element its place names, a
+    /// field's name or the tag a caller asks for.
+    const TAGS: Option<&'static [&'static str]> = None;
     fn head(_head: &ElementHead<'_>) -> Result<Self::State, Error>;
     fn body<S: EventSource>(
         cur: &mut Typed<S>,
@@ -148,12 +169,26 @@ pub trait ReadXml: Sized {
     ) -> Result<Self, Error>;
 }
 
+/// The name `T` is read under where `name` stands for it: `place`, the
+/// field's own tag, for a type that takes its place's name, and the
+/// variant's tag for an enum. `None` where `name` isn't `T`'s.
+#[inline]
+pub fn tag_of<'p, T: ReadXml>(name: &str, place: &'p str) -> Option<&'p str> {
+    match T::TAGS {
+        None => (name == place).then_some(place),
+        Some(tags) => tags.iter().copied().find(|t| *t == name),
+    }
+}
+
 // ---------------------------------------------------------------------
 // The driver.
 
 struct PathSeg<'p> {
     tag: &'p str,
     index: Option<usize>,
+    /// Where the element's `<` stands, for an error about the element as a
+    /// whole, found only once its end tag is behind.
+    at: usize,
 }
 
 /// The typed driver over any [`EventSource`].
@@ -167,6 +202,9 @@ pub struct Typed<'p, S> {
     /// A body consumed the enclosing end tag (via `elements`);
     /// `element_at` must not expect it again.
     end_consumed: bool,
+    /// Where the child [`Typed::child`] last opened starts, kept for
+    /// [`Typed::child_body`], which is called once the event is gone.
+    child_at: usize,
 }
 
 /// `at byte N (path: a.b[2])` — rendered only on errors.
@@ -202,7 +240,7 @@ fn anchor(path: &[PathSeg<'_>], at: usize, e: Error) -> Error {
 
 impl<'p, S: EventSource> Typed<'p, S> {
     pub fn new(src: S) -> Self {
-        Typed { src, path: Vec::new(), end_consumed: false }
+        Typed { src, path: Vec::new(), end_consumed: false, child_at: 0 }
     }
 
     /// The source, returned — readers that finish early hand it back.
@@ -213,6 +251,19 @@ impl<'p, S: EventSource> Typed<'p, S> {
     /// The current path (tests and error rendering).
     pub fn error_here(&self, what: impl std::fmt::Display) -> Error {
         err_at(&self.path, self.src.offset(), what)
+    }
+
+    /// An error about the child [`Self::child`] last opened, at its `<`: one
+    /// that shouldn't have come, found before its body is read.
+    pub fn error_at_child(&self, what: impl std::fmt::Display) -> Error {
+        err_at(&self.path, self.child_at, what)
+    }
+
+    /// An error about the open element as a whole, at its `<`: a child it
+    /// should have had, known only at its end tag.
+    pub fn error_in_element(&self, what: impl std::fmt::Display) -> Error {
+        let at = self.path.last().map_or_else(|| self.src.offset(), |seg| seg.at);
+        err_at(&self.path, at, what)
     }
 
     /// Reads one `<want>…</want>` (or `<want/>`) element as `T`.
@@ -247,11 +298,11 @@ impl<'p, S: EventSource> Typed<'p, S> {
             return Err(err_at(path, at,
                 format!("expected <{want}>, found {ev:?}")));
         };
-        if *name != want {
+        let Some(want) = tag_of::<T>(name, want) else {
             return Err(err_at(path, at,
                 format!("expected <{want}>, found <{name}>")));
-        }
-        path.push(PathSeg { tag: want, index: None });
+        };
+        path.push(PathSeg { tag: want, index: None, at });
         let state = match T::head(&ElementHead { name, at, attrs }) {
             Ok(st) => st,
             Err(e) => {
@@ -341,7 +392,7 @@ impl<'p, S: EventSource> Typed<'p, S> {
         // deser's listeners[1].port) — not the parent.
         let mut index = 0usize;
         loop {
-            let Typed { src, path, end_consumed } = self;
+            let Typed { src, path, end_consumed, .. } = self;
             src.skip_blank()?;
             let at = src.offset();
             let ev = match src.next_event() {
@@ -354,13 +405,14 @@ impl<'p, S: EventSource> Typed<'p, S> {
             };
             match ev {
                 Event::StartTag { name, attrs, self_closing } => {
-                    if name != tag {
+                    let Some(tag) = tag_of::<T>(name, tag) else {
                         return Err(err_at(path, at, format!(
                             "expected <{tag}> or the end tag, found <{name}>")));
-                    }
+                    };
                     path.push(PathSeg {
                         tag,
                         index: Some(index),
+                        at,
                     });
                     index += 1;
                     let state =
@@ -395,6 +447,123 @@ impl<'p, S: EventSource> Typed<'p, S> {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Children by name: what a derived struct reads its body with.
+
+impl<'p, S: EventSource> Typed<'p, S> {
+    /// The next child of the open element, for a reader that takes its
+    /// children by name, in whatever order they come.
+    ///
+    /// A start tag is shown to `head` while the event that holds it lives,
+    /// which is the only time its name and attributes can be read; what
+    /// `head` makes of them comes back with whether the element was empty,
+    /// and the caller then reads the body with [`Self::child_body`] or
+    /// passes over it with [`Self::skip_child`]. A `head` that refuses says
+    /// which child it took the element for, its tag and its place among
+    /// its siblings, so the error carries that child's path. `None` is the
+    /// enclosing element's end tag, taken here, as [`Self::elements`]
+    /// takes it.
+    ///
+    /// Text and CDATA go to `text` when the reader has somewhere to put
+    /// them and are an error otherwise; a run that is only whitespace is
+    /// dropped either way, and so are comments and processing instructions.
+    pub fn child<P>(
+        &mut self,
+        mut text: Option<&mut String>,
+        head: impl FnOnce(&ElementHead<'_>) -> Result<P, (Error, &'p str, Option<usize>)>,
+    ) -> Result<Option<(P, bool)>, Error> {
+        loop {
+            let Typed { src, path, end_consumed, child_at } = self;
+            src.skip_blank()?;
+            let at = src.offset();
+            match src.next_event()? {
+                Some(Event::StartTag { name, attrs, self_closing }) => {
+                    *child_at = at;
+                    return match head(&ElementHead { name, at, attrs: &attrs[..] }) {
+                        Ok(p) => Ok(Some((p, self_closing))),
+                        Err((e, tag, index)) => {
+                            path.push(PathSeg { tag, index, at });
+                            let anchored = anchor(path, at, e);
+                            path.pop();
+                            Err(anchored)
+                        }
+                    };
+                }
+                Some(Event::EndTag { .. }) => {
+                    *end_consumed = true;
+                    return Ok(None);
+                }
+                Some(Event::Text(t)) => match text.as_deref_mut() {
+                    Some(out) => out.push_str(&t),
+                    None => return Err(err_at(path, at, "expected an element or the end tag, found text")),
+                },
+                Some(Event::Cdata(t)) => match text.as_deref_mut() {
+                    Some(out) => out.push_str(t),
+                    None => return Err(err_at(path, at, "expected an element or the end tag, found CDATA")),
+                },
+                Some(Event::Comment(_) | Event::PI { .. }) => {}
+                None => return Err(err_at(path, at, "expected the end tag, found end of input")),
+            }
+        }
+    }
+
+    /// The body and end tag of the child whose head [`Self::child`] just
+    /// read, under `tag` in the path, with its place among its siblings
+    /// when it is one of many.
+    pub fn child_body<T: ReadXml>(
+        &mut self,
+        state: T::State,
+        closed: bool,
+        tag: &'p str,
+        index: Option<usize>,
+    ) -> Result<T, Error> {
+        self.path.push(PathSeg { tag, index, at: self.child_at });
+        let v = Self::body_and_end::<T>(self, state, closed, tag);
+        self.path.pop();
+        v
+    }
+
+    /// An element's text as one string: its text runs and CDATA sections
+    /// joined, comments and processing instructions passed over, up to the
+    /// end tag, taken here. An element with nothing in it is the empty
+    /// string. A child element is an error.
+    pub fn text_content(&mut self) -> Result<String, Error> {
+        let Typed { src, path, end_consumed, .. } = self;
+        src.skip_blank()?;
+        let mut out = String::new();
+        loop {
+            let at = src.offset();
+            match src.next_event()? {
+                Some(Event::Text(t)) => {
+                    if out.is_empty() {
+                        out = t.into_owned();
+                    } else {
+                        out.push_str(&t);
+                    }
+                }
+                Some(Event::Cdata(t)) => out.push_str(t),
+                Some(Event::Comment(_) | Event::PI { .. }) => {}
+                Some(Event::EndTag { .. }) => {
+                    *end_consumed = true;
+                    return Ok(out);
+                }
+                Some(other) => return Err(err_at(path, at, format!("expected text, found {other:?}"))),
+                None => return Err(err_at(path, at, "expected text, found end of input")),
+            }
+        }
+    }
+
+    /// Passes over the child [`Self::child`] just opened, end tag included.
+    pub fn skip_child(&mut self, closed: bool) -> Result<(), Error> {
+        if !closed {
+            self.skip()?;
+            // The end tag `skip` took was the child's, not the reader's own.
+            self.end_consumed = false;
+        }
+        Ok(())
     }
 }
 
@@ -445,9 +614,9 @@ impl ReadXml for String {
         closed: bool,
     ) -> Result<Self, Error> {
         if closed {
-            return Err(cur.error_here("expected text, element was self-closing"));
+            return Ok(String::new());
         }
-        Ok(cur.text()?.into_owned())
+        cur.text_content()
     }
 }
 

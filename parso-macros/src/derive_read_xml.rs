@@ -1,22 +1,34 @@
-//! `#[derive(ReadXml)]` (docs/typed.md rung 4): the ceremony-hider.
-//! The generated code *is* the optimal shape — direct monomorphized
-//! calls on the `Typed` cursor, no visitor contract to route around,
-//! nothing the compiler cannot specialize. Attributes in `head`
-//! (borrowed, pull-free), children in `body` (declaration order,
-//! tags known at compile time).
+//! `#[derive(ReadXml)]`: a struct or an enum read from one element.
 //!
-//! Attribute syntax (v1):
+//! The generated code is direct calls on the `Typed` cursor, with no
+//! visitor between. Attributes are read in `head`, while the start tag's
+//! event lives; children are read in `body`, taken **by name in whatever
+//! order they come**, which is how real documents write them.
 //!
-//! * `#[attr]` — a head-phase attribute read: `require::<T>("name")`.
-//! * `Vec<T>` fields — repeated children: `elements::<T>("tag")`.
-//! * everything else — one child element: `element::<T>("tag")`.
-//! * `#[tag = "..."]` overrides the attribute name or element tag
-//!   (field name is the default for both).
+//! On a struct's fields:
 //!
-//! The state crossing the phases is a generated struct hidden in a
-//! `const _` block (serde's hygiene pattern); the paths are absolute
-//! `::parso_xml::` — this derive is parso-xml's trait, unlike the
-//! runtime-agnostic `lexer!`.
+//! * `#[attr]` — an attribute. `Option<T>` is one that may be missing.
+//! * `#[text]` — the element's own text, CDATA included, parsed as the
+//!   field's type. At most one.
+//! * `Vec<T>` — every child of that name, wherever among the others it
+//!   stands, in document order.
+//! * `Option<T>` — a child that may be missing.
+//! * anything else — one child, required.
+//! * `#[tag = "..."]` gives the attribute's or the element's name where
+//!   the field's own isn't it.
+//!
+//! A child no field names is passed over. A child that comes twice for a
+//! field that isn't a `Vec` is an error, and so is text in a struct with
+//! no `#[text]`.
+//!
+//! On an enum, each variant is one element name, the variant's with its
+//! first letter lowered or its `#[tag]`: `Variant(T)` reads that element
+//! as `T`, and a unit variant reads it empty. A field of an enum's type
+//! takes every child any variant names, so `Vec<Shape>` is a run of
+//! circles and paths in the order they stand.
+//!
+//! What crosses from `head` to `body` is a generated type in a `const _`
+//! block (serde's hygiene pattern); paths are absolute `::parso_xml::`.
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -28,146 +40,238 @@ pub fn expand(input: TokenStream) -> TokenStream {
         Ok(i) => i,
         Err(e) => return e.to_compile_error().into(),
     };
-    let name = &input.ident;
-    let fields = match &input.data {
-        Data::Struct(s) => match &s.fields {
-            Fields::Named(f) => &f.named,
-            _ => {
-                return syn::Error::new(
-                    name.span(),
-                    "ReadXml derives on structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new(
-                name.span(),
-                "ReadXml derives on structs",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
+    expand_input(&input).unwrap_or_else(|e| e.to_compile_error()).into()
+}
 
+fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
+    match &input.data {
+        Data::Struct(s) => match &s.fields {
+            Fields::Named(f) => expand_struct(&input.ident, &f.named),
+            _ => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs with named fields")),
+        },
+        Data::Enum(e) => expand_enum(&input.ident, e),
+        Data::Union(_) => Err(syn::Error::new(input.ident.span(), "ReadXml derives on structs and enums")),
+    }
+}
+
+/// What the attributes on a field or a variant say.
+struct Marks {
+    attr: bool,
+    text: bool,
+    tag: Option<String>,
+}
+
+fn marks(attrs: &[syn::Attribute]) -> syn::Result<Marks> {
+    let mut m = Marks { attr: false, text: false, tag: None };
+    for a in attrs {
+        if a.path().is_ident("attr") {
+            m.attr = true;
+        } else if a.path().is_ident("text") {
+            m.text = true;
+        } else if a.path().is_ident("tag") {
+            match &a.meta {
+                syn::Meta::NameValue(syn::MetaNameValue {
+                    value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }),
+                    ..
+                }) => m.tag = Some(s.value()),
+                _ => return Err(syn::Error::new_spanned(a, "expected #[tag = \"...\"]")),
+            }
+        }
+        // Every other attribute belongs to someone else.
+    }
+    Ok(m)
+}
+
+/// `Wrapper<Inner>` for the named wrapper, as the field's type spells it.
+fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
+    if let syn::Type::Path(p) = ty
+        && let Some(seg) = p.path.segments.last()
+        && seg.ident == wrapper
+        && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
+        && args.args.len() == 1
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return Some(inner);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Many {
+    One,
+    Maybe,
+    All,
+}
+
+fn expand_struct(
+    name: &Ident,
+    fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>,
+) -> syn::Result<TokenStream2> {
     struct Head {
         field: Ident,
         ty: syn::Type,
         name: String,
+        optional: bool,
     }
     struct Child {
         field: Ident,
         ty: syn::Type,
         tag: String,
-        repeated: bool,
+        many: Many,
     }
     let mut heads: Vec<Head> = Vec::new();
     let mut children: Vec<Child> = Vec::new();
+    let mut text: Option<(Ident, syn::Type)> = None;
 
     for f in fields {
-        let mut is_attr = false;
-        let mut rename: Option<String> = None;
-        for a in &f.attrs {
-            if a.path().is_ident("attr") {
-                is_attr = true;
-            } else if a.path().is_ident("tag") {
-                // `#[tag = "..."]` is a name-value attribute.
-                match &a.meta {
-                    syn::Meta::NameValue(syn::MetaNameValue {
-                        value:
-                            syn::Expr::Lit(syn::ExprLit {
-                                lit: syn::Lit::Str(s),
-                                ..
-                            }),
-                        ..
-                    }) => rename = Some(s.value()),
-                    _ => {
-                        return syn::Error::new(
-                            proc_macro2::Span::call_site(),
-                            "expected #[tag = \"...\"]",
-                        )
-                        .to_compile_error()
-                        .into();
-                    }
-                }
-            }
-            // Every other attribute belongs to someone else.
-        }
+        let m = marks(&f.attrs)?;
         let field = f.ident.clone().expect("named fields have idents");
-        let default_name = syn::ext::IdentExt::unraw(&field).to_string();
-        if is_attr {
+        let own = syn::ext::IdentExt::unraw(&field).to_string();
+        if m.attr && m.text {
+            return Err(syn::Error::new(field.span(), "a field is an attribute or the text, not both"));
+        }
+        if m.attr {
+            let inner = inside(&f.ty, "Option");
             heads.push(Head {
                 field,
-                ty: f.ty.clone(),
-                name: rename.unwrap_or(default_name),
+                ty: inner.unwrap_or(&f.ty).clone(),
+                name: m.tag.unwrap_or(own),
+                optional: inner.is_some(),
             });
-        } else {
-            // Vec<Inner> → repeated children over Inner (elements
-            // already builds the Vec).
-            let mut repeated = false;
-            let mut elem_ty = f.ty.clone();
-            if let syn::Type::Path(p) = &f.ty
-                && let Some(seg) = p.path.segments.last()
-                && seg.ident == "Vec"
-                && let syn::PathArguments::AngleBracketed(args) = &seg.arguments
-                && args.args.len() == 1
-                && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
-            {
-                repeated = true;
-                elem_ty = inner.clone();
+        } else if m.text {
+            if text.is_some() {
+                return Err(syn::Error::new(field.span(), "an element has one text, so one `#[text]` field"));
             }
-            children.push(Child {
-                field,
-                ty: elem_ty,
-                tag: rename.unwrap_or(default_name),
-                repeated,
-            });
+            if m.tag.is_some() {
+                return Err(syn::Error::new(field.span(), "`#[text]` is the element's own text and has no tag"));
+            }
+            text = Some((field, f.ty.clone()));
+        } else {
+            let (ty, many) = match (inside(&f.ty, "Vec"), inside(&f.ty, "Option")) {
+                (Some(t), _) => (t, Many::All),
+                (_, Some(t)) => (t, Many::Maybe),
+                _ => (&f.ty, Many::One),
+            };
+            children.push(Child { field, ty: ty.clone(), tag: m.tag.unwrap_or(own), many });
+        }
+    }
+    for (i, c) in children.iter().enumerate() {
+        if children[..i].iter().any(|d| d.tag == c.tag) {
+            return Err(syn::Error::new(c.field.span(), format!("two fields read the child `{}`", c.tag)));
         }
     }
 
     let state_name = format_ident!("__ParsoReadXmlState_{}", name);
     let head_fields = heads.iter().map(|h| {
-        let f = &h.field;
-        let ty = &h.ty;
-        quote! { pub #f: #ty, }
+        let (f, ty) = (&h.field, &h.ty);
+        if h.optional {
+            quote! { pub #f: ::core::option::Option<#ty>, }
+        } else {
+            quote! { pub #f: #ty, }
+        }
     });
     let head_reads = heads.iter().map(|h| {
-        let f = &h.field;
-        let n = &h.name;
-        quote! { #f: head.require(#n)?, }
+        let (f, n) = (&h.field, &h.name);
+        if h.optional {
+            quote! { #f: head.optional(#n)?, }
+        } else {
+            quote! { #f: head.require(#n)?, }
+        }
     });
     let state_destructure = heads.iter().map(|h| {
         let f = &h.field;
         quote! { #f: state.#f, }
     });
-    let body_reads = children.iter().map(|c| {
-        let f = &c.field;
+
+    let slot: Vec<Ident> = (0..children.len()).map(|i| format_ident!("__c{}", i)).collect();
+    let variant: Vec<Ident> = (0..children.len()).map(|i| format_ident!("C{}", i)).collect();
+    let pending_variants = children.iter().zip(&variant).map(|(c, v)| {
         let ty = &c.ty;
-        let tag = &c.tag;
-        if c.repeated {
-            quote! { #f: cur.elements::<#ty>(#tag)?, }
-        } else {
-            quote! { #f: cur.element::<#ty>(#tag)?, }
+        quote! { #v(<#ty as ::parso_xml::ReadXml>::State, &'static str), }
+    });
+    let slots = children.iter().zip(&slot).map(|(c, s)| {
+        let ty = &c.ty;
+        match c.many {
+            Many::All => quote! { let mut #s: ::std::vec::Vec<#ty> = ::std::vec::Vec::new(); },
+            _ => quote! { let mut #s: ::core::option::Option<#ty> = ::core::option::Option::None; },
         }
     });
-    let closed_guard = if children.is_empty() {
-        quote! {}
-    } else {
+    let routes = children.iter().zip(&variant).zip(&slot).map(|((c, v), s)| {
+        let (ty, tag) = (&c.ty, &c.tag);
+        let index = match c.many {
+            Many::All => quote! { ::core::option::Option::Some(#s.len()) },
+            _ => quote! { ::core::option::Option::None },
+        };
         quote! {
-            if closed {
-                return Err(cur.error_here(
-                    concat!("expected ", stringify!(#name), "'s children"),
-                ));
+            if let ::core::option::Option::Some(tag) = ::parso_xml::tag_of::<#ty>(head.name, #tag) {
+                return match <#ty as ::parso_xml::ReadXml>::head(head) {
+                    Ok(st) => Ok(__Pending::#v(st, tag)),
+                    Err(e) => Err((e, tag, #index)),
+                };
             }
         }
+    });
+    let takes = children.iter().zip(&variant).zip(&slot).map(|((c, v), s)| {
+        let (ty, tag) = (&c.ty, &c.tag);
+        match c.many {
+            Many::All => quote! {
+                __Pending::#v(st, tag) => {
+                    let at = #s.len();
+                    #s.push(cur.child_body::<#ty>(st, closed, tag, ::core::option::Option::Some(at))?);
+                }
+            },
+            _ => quote! {
+                __Pending::#v(st, tag) => {
+                    if #s.is_some() {
+                        return Err(cur.error_at_child(concat!("a second <", #tag, ">")));
+                    }
+                    #s = ::core::option::Option::Some(
+                        cur.child_body::<#ty>(st, closed, tag, ::core::option::Option::None)?,
+                    );
+                }
+            },
+        }
+    });
+    let gives = children.iter().zip(&slot).map(|(c, s)| {
+        let (f, tag) = (&c.field, &c.tag);
+        match c.many {
+            Many::One => quote! {
+                #f: match #s {
+                    ::core::option::Option::Some(v) => v,
+                    ::core::option::Option::None => {
+                        return Err(cur.error_in_element(concat!("missing <", #tag, ">")));
+                    }
+                },
+            },
+            _ => quote! { #f: #s, },
+        }
+    });
+    let (text_slot, text_arg, text_give) = match &text {
+        Some((f, ty)) => (
+            quote! { let mut __text = ::std::string::String::new(); },
+            quote! { ::core::option::Option::Some(&mut __text) },
+            quote! {
+                #f: match <#ty as ::parso_xml::HeadValue>::from_text(__text) {
+                    Ok(v) => v,
+                    Err(e) => return Err(cur.error_in_element(e)),
+                },
+            },
+        ),
+        None => (quote! {}, quote! { ::core::option::Option::None }, quote! {}),
     };
 
-    let expanded: TokenStream2 = quote! {
+    Ok(quote! {
         const _: () = {
             #[doc(hidden)]
+            #[allow(non_camel_case_types)]
             pub struct #state_name {
                 #( #head_fields )*
+            }
+
+            #[allow(non_camel_case_types)]
+            enum __Pending {
+                #( #pending_variants )*
+                Unknown,
             }
 
             impl ::parso_xml::ReadXml for #name {
@@ -182,14 +286,189 @@ pub fn expand(input: TokenStream) -> TokenStream {
                     state: #state_name,
                     closed: bool,
                 ) -> Result<#name, ::parso_xml::Error> {
-                    #closed_guard
+                    #( #slots )*
+                    #text_slot
+                    if !closed {
+                        while let ::core::option::Option::Some((pending, closed)) = cur.child(
+                            #text_arg,
+                            |head: &::parso_xml::ElementHead<'_>| {
+                                #( #routes )*
+                                let _ = head;
+                                Ok(__Pending::Unknown)
+                            },
+                        )? {
+                            match pending {
+                                #( #takes )*
+                                __Pending::Unknown => cur.skip_child(closed)?,
+                            }
+                        }
+                    }
                     Ok(#name {
                         #( #state_destructure )*
-                        #( #body_reads )*
+                        #( #gives )*
+                        #text_give
                     })
                 }
             }
         };
-    };
-    expanded.into()
+    })
+}
+
+fn expand_enum(name: &Ident, data: &syn::DataEnum) -> syn::Result<TokenStream2> {
+    struct Variant {
+        ident: Ident,
+        tag: String,
+        ty: Option<syn::Type>,
+    }
+    let mut variants: Vec<Variant> = Vec::new();
+    for v in &data.variants {
+        let m = marks(&v.attrs)?;
+        if m.attr || m.text {
+            return Err(syn::Error::new(v.ident.span(), "a variant is an element; `#[attr]` and `#[text]` go on a struct's fields"));
+        }
+        let ty = match &v.fields {
+            Fields::Unit => None,
+            Fields::Unnamed(f) if f.unnamed.len() == 1 => Some(f.unnamed[0].ty.clone()),
+            _ => {
+                return Err(syn::Error::new(
+                    v.ident.span(),
+                    "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one",
+                ))
+            }
+        };
+        let own = syn::ext::IdentExt::unraw(&v.ident).to_string();
+        let mut chars = own.chars();
+        let lowered = match chars.next() {
+            Some(c) => c.to_lowercase().chain(chars).collect(),
+            None => own.clone(),
+        };
+        let tag = m.tag.unwrap_or(lowered);
+        if variants.iter().any(|w| w.tag == tag) {
+            return Err(syn::Error::new(v.ident.span(), format!("two variants read the element `{tag}`")));
+        }
+        variants.push(Variant { ident: v.ident.clone(), tag, ty });
+    }
+    if variants.is_empty() {
+        return Err(syn::Error::new(name.span(), "an enum with no variants reads no element"));
+    }
+
+    let state_name = format_ident!("__ParsoReadXmlState_{}", name);
+    let slot: Vec<Ident> = (0..variants.len()).map(|i| format_ident!("V{}", i)).collect();
+    let tags: Vec<&String> = variants.iter().map(|v| &v.tag).collect();
+    let state_variants = variants.iter().zip(&slot).map(|(v, s)| match &v.ty {
+        Some(ty) => quote! { #s(<#ty as ::parso_xml::ReadXml>::State), },
+        None => quote! { #s, },
+    });
+    let heads = variants.iter().zip(&slot).map(|(v, s)| {
+        let tag = &v.tag;
+        match &v.ty {
+            Some(ty) => quote! { #tag => Ok(#state_name::#s(<#ty as ::parso_xml::ReadXml>::head(head)?)), },
+            None => quote! { #tag => Ok(#state_name::#s), },
+        }
+    });
+    let bodies = variants.iter().zip(&slot).map(|(v, s)| {
+        let (ident, tag) = (&v.ident, &v.tag);
+        match &v.ty {
+            Some(ty) => quote! {
+                #state_name::#s(st) => Ok(#name::#ident(<#ty as ::parso_xml::ReadXml>::body(cur, st, closed)?)),
+            },
+            None => quote! {
+                #state_name::#s => {
+                    if !closed && cur.child(::core::option::Option::None, |_| Ok::<(), _>(()))?.is_some() {
+                        return Err(cur.error_at_child(concat!("<", #tag, "> is read empty and has a child")));
+                    }
+                    Ok(#name::#ident)
+                }
+            },
+        }
+    });
+
+    Ok(quote! {
+        const _: () = {
+            #[doc(hidden)]
+            #[allow(non_camel_case_types)]
+            pub enum #state_name {
+                #( #state_variants )*
+            }
+
+            impl ::parso_xml::ReadXml for #name {
+                type State = #state_name;
+                const TAGS: ::core::option::Option<&'static [&'static str]> =
+                    ::core::option::Option::Some(&[ #( #tags ),* ]);
+                fn head(
+                    head: &::parso_xml::ElementHead<'_>,
+                ) -> Result<#state_name, ::parso_xml::Error> {
+                    match head.name {
+                        #( #heads )*
+                        _ => Err(head.error(concat!("no variant of ", stringify!(#name), " reads this element"))),
+                    }
+                }
+                fn body<S: ::parso_xml::EventSource>(
+                    cur: &mut ::parso_xml::Typed<S>,
+                    state: #state_name,
+                    closed: bool,
+                ) -> Result<#name, ::parso_xml::Error> {
+                    match state {
+                        #( #bodies )*
+                    }
+                }
+            }
+        };
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expand(src: &str) -> Result<String, String> {
+        let input: DeriveInput = syn::parse_str(src).expect("the test's own source parses");
+        expand_input(&input).map(|t| t.to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Each thing the derive won't read, by what it says.
+    #[test]
+    fn refusals_by_name() {
+        let cases = [
+            ("struct A(u8);", "ReadXml derives on structs with named fields"),
+            ("struct A;", "ReadXml derives on structs with named fields"),
+            ("union A { a: u8 }", "ReadXml derives on structs and enums"),
+            ("struct A { #[attr] #[text] a: String }", "a field is an attribute or the text, not both"),
+            ("struct A { #[text] a: String, #[text] b: String }", "an element has one text, so one `#[text]` field"),
+            ("struct A { #[text] #[tag = \"t\"] a: String }", "`#[text]` is the element's own text and has no tag"),
+            ("struct A { a: String, #[tag = \"a\"] b: Vec<String> }", "two fields read the child `a`"),
+            ("struct A { #[tag(a)] a: String }", "expected #[tag = \"...\"]"),
+            ("enum A {}", "an enum with no variants reads no element"),
+            ("enum A { B { c: u8 } }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
+            ("enum A { B(u8, u8) }", "a variant reads one element: `Variant(T)` as `T`, or a unit variant as an empty one"),
+            ("enum A { #[attr] B(u8) }", "a variant is an element; `#[attr]` and `#[text]` go on a struct's fields"),
+            ("enum A { Bc(u8), #[tag = \"bc\"] D }", "two variants read the element `bc`"),
+        ];
+        for (src, why) in cases {
+            assert_eq!(expand(src).expect_err(src), why, "{src}");
+        }
+    }
+
+    /// What is emitted: an attribute and a child that may be missing are read as such,
+    /// a child is routed by `tag_of` under the field's tag, and an enum names its tags.
+    #[test]
+    fn emitted_shapes() {
+        let s = expand("struct A { #[attr] a: Option<u8>, #[attr] b: u8, #[tag = \"x:c\"] c: Option<B>, d: Vec<B>, #[text] t: String }").unwrap();
+        for part in [
+            "a : head . optional (\"a\") ?",
+            "b : head . require (\"b\") ?",
+            ":: parso_xml :: tag_of :: < B > (head . name , \"x:c\")",
+            ":: parso_xml :: tag_of :: < B > (head . name , \"d\")",
+            "from_text (__text)",
+            "__Pending :: Unknown => cur . skip_child (closed) ?",
+        ] {
+            assert!(s.contains(part), "{part}\n{s}");
+        }
+        // Only a child that must be there can be missing.
+        assert_eq!(s.matches("error_in_element (concat ! (\"missing <\"").count(), 0, "{s}");
+        let s = expand("struct A { c: B }").unwrap();
+        assert_eq!(s.matches("error_in_element (concat ! (\"missing <\"").count(), 1, "{s}");
+        let e = expand("enum E { LinearGradient(B), #[tag = \"true\"] True, Dict(B) }").unwrap();
+        assert!(e.contains("Some (& [\"linearGradient\" , \"true\" , \"dict\"])"), "{e}");
+    }
 }
