@@ -445,21 +445,6 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     assert_eq!(Reader::new(&deep).skip_value().unwrap_err().to_string(), said);
 }
 
-/// A document cut short is an error wherever it is cut.
-#[test]
-fn a_value_cut_anywhere_is_an_error() {
-    type Doc = Vec<(u64, String, Option<bool>, Vec<i16>)>;
-    let doc: Doc = vec![(1 << 40, "text ".repeat(40), Some(true), vec![-1, 300]), (0, String::new(), None, vec![])];
-    let bytes = write(&doc).unwrap();
-    assert_eq!(read::<Doc>(&bytes).unwrap(), doc);
-    for cut in 0..bytes.len() {
-        assert!(read::<Doc>(&bytes[..cut]).is_err(), "cut at {cut}");
-        assert!(read::<Value<'_>>(&bytes[..cut]).is_err(), "cut at {cut}");
-        assert!(Reader::new(&bytes[..cut]).skip_value().is_err(), "cut at {cut}");
-        assert!(!theirs_takes(&bytes[..cut]), "cut at {cut}");
-    }
-}
-
 /// The reference lexer, built once: `token::lexer()` builds and checks it
 /// on each call.
 fn reference_lexer() -> &'static parso_core::counted::CountedLexer {

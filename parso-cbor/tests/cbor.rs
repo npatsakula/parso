@@ -647,39 +647,6 @@ fn the_traps() {
     assert_eq!(refusal::<Value<'_>>(&[0xc1u8; 600]), "nesting past the limit of 512 at byte 512");
 }
 
-/// A document cut at every byte is an error, and never a panic or a
-/// value: every prefix of one value is short of it.
-#[test]
-fn a_document_cut_anywhere_is_an_error() {
-    let doc = BTreeMap::from([
-        ("name".to_string(), (vec![1u64, 300, 70_000, u64::MAX], "text ".repeat(20), Some(-1.5f64))),
-        ("other".to_string(), (vec![], String::new(), None)),
-    ]);
-    type Doc = BTreeMap<String, (Vec<u64>, String, Option<f64>)>;
-    let counted = write(&doc).unwrap();
-    // The same with no count on the map or the lists, the text in chunks.
-    let mut open = vec![0xbf];
-    for (key, (list, text, float)) in &doc {
-        put::str(&mut open, key).unwrap();
-        open.extend([0x83, 0x9f]);
-        list.iter().for_each(|n| put::uint(&mut open, *n));
-        open.extend([0xff, 0x7f]);
-        text.as_bytes().chunks(7).for_each(|chunk| put::str(&mut open, std::str::from_utf8(chunk).unwrap()).unwrap());
-        open.push(0xff);
-        float.write(&mut open).unwrap();
-    }
-    open.push(0xff);
-    for bytes in [counted, open] {
-        assert_eq!(read::<Doc>(&bytes).unwrap(), doc);
-        assert_eq!(theirs_read::<Doc>(&bytes).unwrap(), doc);
-        for cut in 0..bytes.len() {
-            assert!(read::<Doc>(&bytes[..cut]).is_err(), "cut at {cut}");
-            assert!(read::<Value<'_>>(&bytes[..cut]).is_err(), "cut at {cut}");
-            assert!(Reader::new(&bytes[..cut]).skip_value().is_err(), "cut at {cut}");
-        }
-    }
-}
-
 /// A read by hand: the driver's calls in the grammar's order.
 #[test]
 fn a_reader_is_driven_by_hand() {

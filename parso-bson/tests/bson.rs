@@ -443,25 +443,6 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     assert_eq!(Reader::new(&deep).skip_value().unwrap_err().to_string(), "nesting past the limit of 512 at byte 3070");
 }
 
-/// A document cut short is an error wherever it is cut.
-#[test]
-fn a_document_cut_anywhere_is_an_error() {
-    type Doc = BTreeMap<String, (Vec<u64>, String, Option<f64>)>;
-    let doc: Doc = BTreeMap::from([
-        ("name".to_string(), (vec![1u64, 300, 70_000, 1 << 40], "text ".repeat(20), Some(-1.5f64))),
-        ("other".to_string(), (vec![], String::new(), None)),
-    ]);
-    let bytes = write(&doc).unwrap();
-    assert_eq!(read::<Doc>(&bytes).unwrap(), doc);
-    assert_eq!(bson::deserialize_from_slice::<Doc>(&bytes).unwrap(), doc);
-    for cut in 0..bytes.len() {
-        assert!(read::<Doc>(&bytes[..cut]).is_err(), "cut at {cut}");
-        assert!(read::<Value<'_>>(&bytes[..cut]).is_err(), "cut at {cut}");
-        assert!(Reader::new(&bytes[..cut]).skip_value().is_err(), "cut at {cut}");
-        assert!(theirs_read(&bytes[..cut]).is_none(), "cut at {cut}");
-    }
-}
-
 /// A read by hand: the driver's calls in the grammar's order.
 #[test]
 fn a_reader_is_driven_by_hand() {

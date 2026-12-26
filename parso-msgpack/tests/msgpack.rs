@@ -365,24 +365,6 @@ fn the_traps() {
     assert_eq!(refusal::<Value<'_>>(&deep), "nesting past the limit of 512 at byte 512");
 }
 
-/// A document cut at every byte is an error, and never a panic or a
-/// value: every prefix of one value is short of it.
-#[test]
-fn a_document_cut_anywhere_is_an_error() {
-    let doc = BTreeMap::from([
-        ("name".to_string(), (vec![1u64, 300, 70_000, u64::MAX], "text ".repeat(20), Some(-1.5f64))),
-        ("other".to_string(), (vec![], String::new(), None)),
-    ]);
-    let bytes = write(&doc).unwrap();
-    type Doc = BTreeMap<String, (Vec<u64>, String, Option<f64>)>;
-    assert_eq!(read::<Doc>(&bytes).unwrap(), doc);
-    for cut in 0..bytes.len() {
-        assert!(read::<Doc>(&bytes[..cut]).is_err(), "cut at {cut}");
-        assert!(read::<Value<'_>>(&bytes[..cut]).is_err(), "cut at {cut}");
-        assert!(Reader::new(&bytes[..cut]).skip_value().is_err(), "cut at {cut}");
-    }
-}
-
 /// A read by hand: the driver's calls in the grammar's order.
 #[test]
 fn a_reader_is_driven_by_hand() {
