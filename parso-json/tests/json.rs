@@ -951,6 +951,21 @@ fn skips(text: &str) -> bool {
     cur.skip_value().is_ok() && matches!(cur.next_token(), Ok(None))
 }
 
+/// RFC 8259 §7: a control character in a string is escaped, and one
+/// raw is refused by every path, as serde_json refuses it.
+#[test]
+fn a_raw_control_character_in_a_string_is_refused() {
+    for text in ["\"a\u{0}b\"", "{\"\n\":1}", "[\"\u{1f}\"]", "\"tab\there\""] {
+        assert!(serde_json::from_str::<serde_json::Value>(text).is_err(), "{text:?}");
+        assert!(json().parse::<serde_json::Value>(text).is_err(), "{text:?}");
+        assert!(parso_json::read::<parso_json::Value>(text).is_err(), "{text:?}");
+        assert!(parso_json::read::<String>(text).is_err() || !text.starts_with('"'), "{text:?}");
+        assert!(parso_json::grammar::JsonGrammar::new().unwrap().parse_ast(text).is_err(), "{text:?}");
+        assert!(!skips(text), "{text:?}");
+    }
+    assert!(parso_json::read::<String>("\"\\u0000 \x7f\"").is_ok());
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 2048, ..ProptestConfig::default() })]
 
@@ -998,16 +1013,7 @@ proptest! {
             return Ok(());
         };
         let shown = format!("{text:?}");
-        // Pinned: RFC 8259 §7 has a control character (U+0000 to U+001F)
-        // in a string escaped, and serde_json refuses one raw; ours, its
-        // `Str` token's body `[^'"' '\\']`, reads it. Refusing it puts 34
-        // bytes where the body's needles are two, which the scanner's skip
-        // is built on: left to its own change, measured.
         let passed = serde_json::from_slice::<serde::de::IgnoredAny>(&bytes);
-        let raw_control = |e: &serde_json::Error| e.to_string().contains("control character");
-        if theirs.as_ref().is_err_and(raw_control) || passed.as_ref().is_err_and(raw_control) {
-            return Ok(());
-        }
         prop_assert_eq!(json().parse::<serde_json::Value>(text).ok(), theirs.as_ref().ok().cloned(), "{}", shown);
         // `Value`, the grammar and a skip keep a number's text and read
         // no number out of it, so a number past `f64` (`-1e88306`) is

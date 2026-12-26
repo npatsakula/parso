@@ -167,9 +167,9 @@ const HEX: [u8; 256] = {
 
 /// The Str token's escape set, as data: the derived body-exit bytes
 /// (baked by `lexer!` from the token's own shape — the same needles
-/// the scanner's SWAR skip watches) joined with json's policy bytes
-/// (control conservatism `< 0x20`, which the body class genuinely
-/// admits). The union is exactly the hand-written set it replaces —
+/// the scanner's SWAR skip watches) joined with the control characters
+/// below 0x20, which the body refuses raw (RFC 8259 §7) and its skip
+/// stops at too. The union is exactly the hand-written set it replaces —
 /// pinned byte-for-byte by `escape_set_is_the_derived_union`.
 
 const STR_ESCAPE: EscapeSpec<2> = EscapeSpec {

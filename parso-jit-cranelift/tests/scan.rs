@@ -10,14 +10,14 @@ use parso_jit_cranelift::Cranelift;
 use std::sync::Arc;
 
 /// Modes that are pushed, left and gone to, a number that may have to
-/// give back a dot, a string with escapes, one that ends at any of four
-/// bytes, whitespace of two bytes and of ten, and a comment the grammar
-/// does not see.
+/// give back a dot, a string with escapes and no control character, one
+/// that ends at any of four bytes, whitespace of two bytes and of ten,
+/// and a comment the grammar does not see.
 const TPL: &str = r#"tpl {
     ws    = [' ' '\n'];
     Num   = ['0'..='9']+ ( '.' ['0'..='9']+ )?;
     Id    = ['a'..='z'] ['a'..='z' '0'..='9' '_']*;
-    Str   = '"' ( [^'"' '\\'] | '\\' [^'\u{0}'] )* '"';
+    Str   = '"' ( [^'"' '\\' '\u{0}'..='\u{1f}'] | '\\' [^'\u{0}'] )* '"';
     Open  = '{' => push main;
     Close = '}' => pop;
     Tag   = '<' => push tag;

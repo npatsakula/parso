@@ -124,9 +124,9 @@ enum Pass {
     None,
     /// Every byte stays: to the end.
     All,
-    /// All bytes stay but these: `find_any_of`, said where the state is
-    /// come to.
-    Search(Vec<u8>),
+    /// All bytes stay but these and those below the second: `find_any_of`,
+    /// said where the state is come to.
+    Search(Vec<u8>, u8),
     /// The bytes of `lo..=hi` but the holes stay, and a few besides:
     /// `span_run_end`.
     Span { stays: [bool; 256], lo: u8, hi: u8, holes: Vec<u8> },
@@ -148,16 +148,18 @@ const SPAN_HEAD: usize = 16;
 fn pass_of(a: &Automaton, s: usize, text: bool) -> Pass {
     match a.way(s) {
         None => Pass::None,
-        Some(Way::Needles { n: 0, high: true, .. }) => Pass::All,
-        Some(Way::Needles { needles, n, high: true }) => Pass::Search(needles[..n as usize].to_vec()),
-        Some(Way::Needles { needles, n, high: false }) => Pass::Table(std::array::from_fn(|b| b < 0x80 && !needles[..n as usize].contains(&(b as u8)))),
+        Some(Way::Needles { n: 0, below: 0, high: true, .. }) => Pass::All,
+        Some(Way::Needles { needles, n, below, high: true }) => Pass::Search(needles[..n as usize].to_vec(), below),
+        Some(Way::Needles { needles, n, below, high: false }) => {
+            Pass::Table(std::array::from_fn(|b| (below as usize..0x80).contains(&b) && !needles[..n as usize].contains(&(b as u8))))
+        }
         Some(Way::Range { lo, hi }) => Pass::Range { lo, hi },
         Some(Way::Loop(set)) => {
             let off: Vec<u8> = (0..0x80).filter(|b| !set.contains(*b)).collect();
             // Text: a character past ASCII leads back to the state, by
             // its row or through states of its own, which the IR says.
             if off.len() <= NEEDLES && ((0x80..=0xFF).all(|b| set.contains(b)) || (text && a.passes_text(s))) {
-                return if off.is_empty() { Pass::All } else { Pass::Search(off) };
+                return if off.is_empty() { Pass::All } else { Pass::Search(off, 0) };
             }
             let stays: [bool; 256] = std::array::from_fn(|b| set.contains(b as u8));
             let ranges: Vec<(u8, u8)> = set.ranges().into_iter().filter(|(_, hi)| *hi < 0x80).collect();
@@ -183,7 +185,7 @@ fn exits_of(a: &Automaton, s: usize, pass: &Pass) -> Vec<(usize, Vec<(u8, u8)>)>
     let passed = |b: u8| match pass {
         Pass::None => false,
         Pass::All => true,
-        Pass::Search(needles) => !needles.contains(&b),
+        Pass::Search(needles, below) => b >= *below && !needles.contains(&b),
         Pass::Span { stays, .. } | Pass::Table(stays) => stays[b as usize],
         Pass::Range { lo, hi } => (*lo..=*hi).contains(&b),
     };
@@ -524,7 +526,7 @@ impl Printer<'_> {
         let runtime = self.site.runtime();
         match &self.passes[s] {
             // A search is said where the state is come to: see `search`.
-            Pass::None | Pass::Search(_) => quote! {},
+            Pass::None | Pass::Search(..) => quote! {},
             Pass::All => quote! { i = bytes.len(); },
             Pass::Span { stays, lo, hi, holes } => {
                 let table = self.table(stays.iter().map(|stays| *stays as u8).collect(), true);
@@ -559,12 +561,20 @@ impl Printer<'_> {
     /// first, an escape being most often followed by another or by the
     /// end; come to first, it is not.
     fn search(&self, t: usize, back: bool) -> TokenStream2 {
-        let Pass::Search(needles) = &self.passes[t] else { return quote! {} };
+        let Pass::Search(needles, below) = &self.passes[t] else { return quote! {} };
         let (runtime, head) = (self.site.runtime(), SEARCH_HEAD);
-        let search = quote! { i = #runtime::scan::find_any_of::<#head>(bytes, i, &[#(#needles),*]); };
+        let mut exits: Vec<TokenStream2> = needles.iter().map(|b| quote! { #b }).collect();
+        let search = match below {
+            0 => quote! { find_any_of::<#head>(bytes, i, &[#(#needles),*]) },
+            _ => {
+                exits.push(quote! { ..#below });
+                quote! { find_any_of_below::<#head>(bytes, i, &[#(#needles),*], #below) }
+            }
+        };
+        let search = quote! { i = #runtime::scan::#search; };
         if back {
             quote! {
-                if !(i < bytes.len() && ::core::matches!(bytes[i], #(#needles)|*)) {
+                if !(i < bytes.len() && ::core::matches!(bytes[i], #(#exits)|*)) {
                     #search
                 }
             }

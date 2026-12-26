@@ -365,9 +365,9 @@ fn kinds_of(a: &Automaton) -> usize {
 enum Skip {
     /// To the end of the input.
     All,
-    /// By words, to the first of these bytes, or the first past ASCII
-    /// where `high` is not.
-    Needles { needles: Vec<u8>, high: bool },
+    /// By words, to the first of these bytes or below `below`, or the
+    /// first past ASCII where `high` is not.
+    Needles { needles: Vec<u8>, below: u8, high: bool },
     /// By words, to the first byte outside `lo..=hi`, which is ASCII.
     Range { lo: u8, hi: u8 },
     /// A byte at a time, by the set's table.
@@ -380,15 +380,15 @@ const NEEDLES: usize = 6;
 
 fn skip_of(way: Way) -> Skip {
     match way {
-        Way::Needles { n: 0, high: true, .. } => Skip::All,
-        Way::Needles { needles, n, high } => Skip::Needles { needles: needles[..n as usize].to_vec(), high },
+        Way::Needles { n: 0, below: 0, high: true, .. } => Skip::All,
+        Way::Needles { needles, n, below, high } => Skip::Needles { needles: needles[..n as usize].to_vec(), below, high },
         Way::Range { lo, hi } if hi < 0x80 => Skip::Range { lo, hi },
         Way::Range { lo, hi } => Skip::Table(std::array::from_fn(|byte| (lo as usize..=hi as usize).contains(&byte))),
         Way::Loop(set) => {
             let needles: Vec<u8> = (0..0x80).filter(|byte| !set.contains(*byte)).collect();
             let high = (0x80..=0xFFu8).filter(|byte| set.contains(*byte)).count();
             match needles.len() <= NEEDLES && (high == 0 || high == 0x80) {
-                true => Skip::Needles { needles, high: high != 0 },
+                true => Skip::Needles { needles, below: 0, high: high != 0 },
                 false => Skip::Table(std::array::from_fn(|byte| set.contains(byte as u8))),
             }
         }
@@ -398,7 +398,9 @@ fn skip_of(way: Way) -> Skip {
 /// The words a way reads.
 fn words_of(way: Way) -> Vec<u64> {
     match skip_of(way) {
-        Skip::Needles { needles, .. } => std::iter::once(LO).chain(needles.iter().map(|needle| *needle as u64 * LO)).collect(),
+        Skip::Needles { needles, below, .. } => {
+            std::iter::once(LO).chain(needles.iter().map(|needle| *needle as u64 * LO)).chain((below > 0).then_some(below as u64 * LO)).collect()
+        }
         Skip::Range { lo, hi } => vec![lo as u64 * LO, (0x7F - hi) as u64 * LO],
         Skip::All | Skip::Table(_) => Vec::new(),
     }
@@ -750,15 +752,22 @@ impl<'a> Gen<'a, '_> {
                 self.b.def_var(self.i, self.len);
                 self.b.ins().jump(miss, &[]);
             }
-            Skip::Needles { needles, high } => {
+            Skip::Needles { needles, below, high } => {
                 let needles = &needles[..];
                 self.b.ins().jump(words, &[]);
                 by_words(
                     self,
                     // A byte that is a needle is nothing once the needle
-                    // is taken from it, and a borrow marks only above one.
+                    // is taken from it, and a borrow marks only above one;
+                    // a byte below `below` borrows itself.
                     &|g, w| {
                         let mut all = if high { None } else { Some(w) };
+                        if below > 0 {
+                            let spread = g.konst(below as u64 * LO);
+                            let less = g.b.ins().isub(w, spread);
+                            let under = g.b.ins().band_not(less, w);
+                            all = Some(all.map_or(under, |all| g.b.ins().bor(all, under)));
+                        }
                         for needle in needles {
                             let (spread, lo) = (g.konst(*needle as u64 * LO), g.konst(LO));
                             let x = g.b.ins().bxor(w, spread);
@@ -771,6 +780,10 @@ impl<'a> Gen<'a, '_> {
                     },
                     &|g, c| {
                         let mut leaves = if high { None } else { Some(g.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, c, 0x80)) };
+                        if below > 0 {
+                            let under = g.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, c, below as i64);
+                            leaves = Some(leaves.map_or(under, |leaves| g.b.ins().bor(leaves, under)));
+                        }
                         for needle in needles {
                             let is = g.b.ins().icmp_imm_u(IntCC::Equal, c, *needle as i64);
                             leaves = Some(leaves.map_or(is, |leaves| g.b.ins().bor(leaves, is)));
@@ -837,7 +850,7 @@ impl<'a> Gen<'a, '_> {
     fn passed(way: Option<Way>) -> [bool; 256] {
         std::array::from_fn(|byte| match way {
             None => false,
-            Some(Way::Needles { needles, n, high }) => !needles[..n as usize].contains(&(byte as u8)) && (byte < 0x80 || high),
+            Some(Way::Needles { needles, n, below, high }) => !needles[..n as usize].contains(&(byte as u8)) && byte >= below as usize && (byte < 0x80 || high),
             Some(Way::Loop(set)) => set.contains(byte as u8),
             Some(Way::Range { lo, hi }) => (lo as usize..=hi as usize).contains(&byte),
         })

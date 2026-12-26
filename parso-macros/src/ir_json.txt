@@ -1,9 +1,9 @@
 lexer JsonToken
 lexer ir: text, 11 kinds
 mode 0: kinds 0..11, sep 09, ws 09-0a 0d 20
-  38 states: plain 1..=24, passed, final from 29; start 1; tables 06404afb7957c46f
-  25: loop 30-39, ends kind 1
+  38 states: plain 1..=24, passed, final from 29; start 1; tables a49a7e9a9d4f5268
+  25: needles 22 5c and below 20
   26: loop 30-39, ends kind 1
   27: loop 30-39, ends kind 1
-  28: needles 22 5c
+  28: loop 30-39, ends kind 1
   final, of kinds: 6 7 4 5 2 3 0 10 8 9

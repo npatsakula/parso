@@ -1,7 +1,7 @@
 lexer JsonToken
   mode main: 11 tokens; one automaton of 141 states
     emitted: the automaton as code, a state a block
-    Str       alone a run passed over by words, 33 states
+    Str       alone a byte a step, 33 states
     Num       alone a byte a step, 37 states
     LBrace    alone a byte a step, 9 states
     RBrace    alone a byte a step, 9 states

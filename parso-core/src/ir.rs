@@ -60,11 +60,13 @@ impl std::error::Error for NoIr {}
 /// How a state is passed without a step of the table a byte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// Every ASCII byte but the first `n` of `needles` leads the state to
-    /// itself, a string's body. `high` is whether the bytes past ASCII
-    /// do too: by the row, or, of text, because every character read
-    /// from the state comes back to it.
-    Needles { needles: [u8; 3], n: u8, high: bool },
+    /// Every ASCII byte but the first `n` of `needles` and those below
+    /// `below` leads the state to itself, a string's body; `below` is 0
+    /// but where the body refuses the control characters, as JSON's
+    /// does (RFC 8259 §7). `high` is whether the bytes past ASCII do
+    /// too: by the row, or, of text, because every character read from
+    /// the state comes back to it.
+    Needles { needles: [u8; 3], n: u8, below: u8, high: bool },
     /// The bytes of the set lead the state to itself: a name's body.
     Loop(ByteSet),
     /// [`Way::Loop`] of the bytes `lo..=hi`: a number's digits.
@@ -344,11 +346,16 @@ impl Automaton {
             }
             let stays = |b: usize| row[b] as usize == s;
             let exits: Vec<u8> = (0..0x80).filter(|b| !stays(*b)).map(|b| b as u8).collect();
+            // Past three, the exits may be the bytes from 0 up and three,
+            // where an ASCII byte is left to stay and the bytes past it
+            // do: a body of ASCII alone is a range or a loop.
+            let below = if exits.len() <= 3 || exits.len() == 0x80 { 0 } else { exits.iter().zip(0u8..).take_while(|(b, k)| **b == *k).count() };
+            let exits = &exits[below..];
             let high = (0x80..256).all(stays) || (alphabet == Alphabet::Utf8 && exits.len() <= 3 && old.utf8_closed(s));
-            if exits.len() <= 3 && (high || !(0x80..256).any(stays)) {
+            if exits.len() <= 3 && (high || (below == 0 && !(0x80..256).any(stays))) {
                 let mut needles = [0u8; 3];
-                needles[..exits.len()].copy_from_slice(&exits);
-                (sort[s], way[s]) = (1, Some(Way::Needles { needles, n: exits.len() as u8, high }));
+                needles[..exits.len()].copy_from_slice(exits);
+                (sort[s], way[s]) = (1, Some(Way::Needles { needles, n: exits.len() as u8, below: below as u8, high }));
                 continue;
             }
             let stay: Vec<u8> = (0..256).filter(|b| stays(*b)).map(|b| b as u8).collect();
@@ -438,21 +445,21 @@ impl Automaton {
                     return (false, Some((accept[state] as usize - 1, i)));
                 }
                 match ways[state - plain - 1] {
-                    Way::Needles { needles, n, high } => {
+                    Way::Needles { needles, n, below, high } => {
                         let (needles, high) = (&needles[..n as usize], high && whole);
-                        if needles.is_empty() && high {
+                        if needles.is_empty() && below == 0 && high {
                             i = len;
                         } else if high {
                             // The byte the state is entered at is asked
                             // first: an escape is most often followed by
                             // another, or by the end.
-                            if !(i < len && needles.contains(&bytes[i])) {
-                                i = crate::scan::find_any_of::<2>(bytes, i, needles);
+                            if !(i < len && (needles.contains(&bytes[i]) || bytes[i] < below)) {
+                                i = crate::scan::find_any_of_below::<2>(bytes, i, needles, below);
                             }
                         } else {
                             'words: while i + 8 <= len {
                                 let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-                                let mut exit = v & HI != 0;
+                                let mut exit = v & HI != 0 || v.wrapping_sub(below as u64 * LO) & !v & HI != 0;
                                 for needle in needles {
                                     let x = v ^ (*needle as u64 * LO);
                                     exit |= x.wrapping_sub(LO) & !x & HI != 0;
@@ -462,7 +469,7 @@ impl Automaton {
                                 }
                                 i += 8;
                             }
-                            while i < len && bytes[i] < 0x80 && !needles.contains(&bytes[i]) {
+                            while i < len && bytes[i] < 0x80 && bytes[i] >= below && !needles.contains(&bytes[i]) {
                                 i += 1;
                             }
                         }
@@ -538,9 +545,10 @@ impl Automaton {
         for (s, way) in (plain + 1..first_final).zip(&*self.ways) {
             let stays = |b: u8| self.row(s)[b as usize] as usize == s;
             let ok = match *way {
-                Way::Needles { needles, n, high } => {
+                Way::Needles { needles, n, below, high } => {
                     n <= 3
-                        && (0..0x80).all(|b| needles[..n as usize].contains(&b) || stays(b))
+                        && below <= 0x80
+                        && (0..0x80).all(|b| needles[..n as usize].contains(&b) || b < below || stays(b))
                         && (!high || (0x80..=0xFF).all(stays) || (alphabet == Alphabet::Utf8 && !inside[s] && self.utf8_closed(s)))
                 }
                 Way::Loop(stay) => (0..=255u8).all(|b| !stay.contains(b) || stays(b)),
@@ -861,10 +869,11 @@ impl LexIr {
             for (s, way) in (a.plain as usize + 1..).zip(&*a.ways) {
                 let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.first_kind + a.accept[s] as u32 - 1) };
                 match way {
-                    Way::Needles { needles, n, high } => writeln!(
+                    Way::Needles { needles, n, below, high } => writeln!(
                         out,
-                        "  {s}: needles {}{}{accept}",
+                        "  {s}: needles {}{}{}{accept}",
                         needles[..*n as usize].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+                        if *below == 0 { String::new() } else { format!(" and below {below:02x}") },
                         if *high { "" } else { " and past ASCII" }
                     ),
                     Way::Loop(stay) => writeln!(out, "  {s}: loop {}{accept}", bytes(stay)),
@@ -938,7 +947,7 @@ impl LexIr {
                 .ways
                 .iter()
                 .map(|way| match way {
-                    Way::Needles { needles, n, high } => format!("{core}::ir::Way::Needles {{ needles: {needles:?}, n: {n}, high: {high} }}"),
+                    Way::Needles { needles, n, below, high } => format!("{core}::ir::Way::Needles {{ needles: {needles:?}, n: {n}, below: {below}, high: {high} }}"),
                     Way::Loop(stay) => format!("{core}::ir::Way::Loop({})", set(stay)),
                     Way::Range { lo, hi } => format!("{core}::ir::Way::Range {{ lo: {lo}, hi: {hi} }}"),
                 })
@@ -1225,9 +1234,9 @@ mod tests {
                 let Tables::Merged(a) = &mut bad.modes.to_mut()[0].automaton else { unreachable!() };
                 a.ways.to_mut()[at] = match (a.ways[at], damage) {
                     // A needle fewer: a byte that leaves is skipped.
-                    (Way::Needles { needles, n, high }, 0) if n > 0 => Way::Needles { needles, n: n - 1, high },
+                    (Way::Needles { needles, n, below, high }, 0) if n > 0 => Way::Needles { needles, n: n - 1, below, high },
                     // High bytes said to stay where they do not.
-                    (Way::Needles { needles, n, high: false }, 1) => Way::Needles { needles, n, high: true },
+                    (Way::Needles { needles, n, below, high: false }, 1) => Way::Needles { needles, n, below, high: true },
                     (Way::Range { lo, hi }, 2) if hi < 255 => Way::Range { lo, hi: hi + 1 },
                     (Way::Range { lo, hi }, 3) if lo > 0 => Way::Range { lo: lo - 1, hi },
                     (Way::Loop(stay), 2) => Way::Loop(stay.union(ByteSet::single(b'"'))),

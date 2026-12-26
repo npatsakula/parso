@@ -180,13 +180,26 @@ pub fn find_any_of<const HEAD: usize>(
     needles: &[u8],
 ) -> usize {
     debug_assert!(!needles.is_empty());
+    find_any_of_below::<HEAD>(bytes, from, needles, 0)
+}
+
+/// [`find_any_of`], or the first byte below `below` (at most 0x80): a
+/// body that refuses the control characters, a JSON string's.
+#[inline]
+pub fn find_any_of_below<const HEAD: usize>(
+    bytes: &[u8],
+    from: usize,
+    needles: &[u8],
+    below: u8,
+) -> usize {
     let mut i = from;
     for _ in 0..HEAD {
         let Some(word) = bytes.get(i..i + 8) else {
-            return find_any_of_swar(bytes, i, needles);
+            return find_any_of_swar(bytes, i, needles, below);
         };
         let v = u64::from_le_bytes(word.try_into().unwrap());
-        let mut marks = 0;
+        // As exact as a needle's: a borrow marks only above a byte below.
+        let mut marks = v.wrapping_sub((below as u64).wrapping_mul(ONES)) & !v & HIGH;
         for &n in needles {
             let x = v ^ (n as u64).wrapping_mul(ONES);
             marks |= x.wrapping_sub(ONES) & !x & HIGH;
@@ -200,17 +213,20 @@ pub fn find_any_of<const HEAD: usize>(
     }
     let level = Level::new();
     dispatch!(level, simd =>
-        find_any_of_vec(simd, bytes, i, needles)
+        find_any_of_vec(simd, bytes, i, needles, below)
     )
 }
 
 /// The SWAR-8 tier: chunks while no needle appears, then the scalar
 /// resolve (≤7 bytes) — today's body-skip shape, moved inside.
 #[inline(always)]
-fn find_any_of_swar(bytes: &[u8], from: usize, needles: &[u8]) -> usize {
+fn find_any_of_swar(bytes: &[u8], from: usize, needles: &[u8], below: u8) -> usize {
     let mut i = from;
     'chunks: while i + 8 <= bytes.len() {
         let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        if v.wrapping_sub((below as u64).wrapping_mul(ONES)) & !v & HIGH != 0 {
+            break 'chunks;
+        }
         for &n in needles {
             if has_zero(v ^ (n as u64).wrapping_mul(ONES)) {
                 break 'chunks;
@@ -218,7 +234,7 @@ fn find_any_of_swar(bytes: &[u8], from: usize, needles: &[u8]) -> usize {
         }
         i += 8;
     }
-    while i < bytes.len() && !needles.contains(&bytes[i]) {
+    while i < bytes.len() && bytes[i] >= below && !needles.contains(&bytes[i]) {
         i += 1;
     }
     i
@@ -231,21 +247,24 @@ fn find_any_of_vec<S: Simd>(
     bytes: &[u8],
     from: usize,
     needles: &[u8],
+    below: u8,
 ) -> usize {
     let width = S::u8s::LEN;
     let mut i = from;
     while i + width <= bytes.len() {
         let chunk = S::u8s::from_slice(simd, &bytes[i..i + width]);
-        let mut hit = 0u64;
+        // The lanes joined before they are made bits, once a chunk.
+        let mut hit = chunk.simd_lt(S::u8s::splat(simd, below));
         for &n in needles {
-            hit |= chunk.simd_eq(S::u8s::splat(simd, n)).to_bitmask();
+            hit = hit | chunk.simd_eq(S::u8s::splat(simd, n));
         }
+        let hit = hit.to_bitmask();
         if hit != 0 {
             return i + hit.trailing_zeros() as usize;
         }
         i += width;
     }
-    find_any_of_swar(bytes, i, needles)
+    find_any_of_swar(bytes, i, needles, below)
 }
 
 // ---------------------------------------------------------------------
@@ -507,6 +526,27 @@ mod proptests {
                 find_any_of::<4>(&bytes, from, &[1, 4]),
                 ref_find_any_of(&bytes, from, &[1, 4]),
             );
+        }
+
+        /// Below a byte too, over bytes of every value: a high one is
+        /// not below 0x20, and borrows from one below mark only above it.
+        #[test]
+        fn find_any_of_below_matches_reference(
+            bytes in proptest::collection::vec(
+                proptest::prop_oneof![0x20u8..0x80, proptest::arbitrary::any::<u8>()],
+                0..200,
+            ),
+            from in 0usize..40,
+        ) {
+            let from = from % (bytes.len() + 1);
+            let want = (from..bytes.len()).find(|i| bytes[*i] < 0x20 || b"\"\\".contains(&bytes[*i])).unwrap_or(bytes.len());
+            for got in [
+                find_any_of_below::<0>(&bytes, from, b"\"\\", 0x20),
+                find_any_of_below::<2>(&bytes, from, b"\"\\", 0x20),
+                find_any_of_below::<4>(&bytes, from, b"\"\\", 0x20),
+            ] {
+                prop_assert_eq!(got, want);
+            }
         }
 
         #[test]
