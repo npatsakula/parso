@@ -38,6 +38,11 @@ const DOCS: &[&str] = &[
     "<a a=\"1\" b='2' c=\"&amp;&lt;&gt;&quot;&apos;\"/>",
     "<a x=\"&#38;&#x26;\"/>",
     "<a>x/y p?q w:t</a>",
+    // A verbatim word prefix then an entity in the SAME run — the
+    // build path's seeded-prefix shape (the raw-mode bench caught its
+    // first draft; this doc keeps it pinned in every tier).
+    "<a>word &amp; more</a>",
+    "<a>lead &#65; tail</a>",
     "<a>x=5</a>",
     "<!-- prolog comment --><a/>",
     "<?xml version=\"1.0\"?><a/>",

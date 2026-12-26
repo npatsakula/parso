@@ -1063,21 +1063,22 @@ impl<'a, S: TokSource<'a, Error>> EventCursor<'a, S> {
         }
         // Seed the builder with the verbatim prefix (empty when
         // `first` itself was an entity, or the probe's first peek
-        // violated) and continue at the violating span — it sits
-        // buffered (peeked, not consumed), so the seed consumes it.
-        // The loop's convention: `span` is already pulled.
+        // violated) and continue at the violating span — re-peeked
+        // (raw peeks index without buffering, pull peeks read the
+        // buffer; either way it is the next unconsumed token) and
+        // consumed here. The loop's convention: `span` is already
+        // pulled. (The raw-mode bench caught the first draft assuming
+        // the pull mode's buffer — its shape joined the corpus.)
         let (mut acc, mut prev_end, mut span) = if !have_prefix {
             // The pre-scan rejected `first` itself.
             (Acc::None, first.start, first)
         } else {
-            let prefix = &self.input[first.start..verbatim_end];
+            let prefix = self.input[first.start..verbatim_end].to_string();
             let next = self
-                .pending
-                .front()
-                .copied()
-                .expect("the violating peek stays buffered");
+                .peek()?
+                .expect("the probe peeked the violating span");
             self.consume(); // the prefix spans plus the violating one
-            (Acc::Built(prefix.to_string()), verbatim_end, next)
+            (Acc::Built(prefix), verbatim_end, next)
         };
         loop {
             if prev_end < span.start {
