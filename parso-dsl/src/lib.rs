@@ -26,22 +26,32 @@ pub mod report;
 pub mod text;
 mod tree;
 
-/// Where in its source a part of a description stands. What the number
-/// means is its maker's: a byte of the text for a description loaded
-/// from text, the place of a span in a table for one a macro read.
-///
-/// Any two are equal: descriptions are compared by what they say, and
-/// not by where it was said.
-#[derive(Clone, Copy, Debug, Default)]
+/// Where in its source something stands. What the number means is its
+/// maker's: a byte of the text for a description loaded from text, the
+/// place of a span in a table for one a macro read. Two are equal where
+/// they are one place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pos(pub u32);
 
-impl PartialEq for Pos {
-    fn eq(&self, _: &Pos) -> bool {
+/// A [`Pos`] held by a part of a description, which is compared by what
+/// it says and not by where it was said: any two are equal, so that two
+/// descriptions alike but for their places are equal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct At(pub u32);
+
+impl PartialEq for At {
+    fn eq(&self, _: &At) -> bool {
         true
     }
 }
 
-impl Eq for Pos {}
+impl Eq for At {}
+
+impl From<At> for Pos {
+    fn from(at: At) -> Pos {
+        Pos(at.0)
+    }
+}
 
 /// Why a description is refused, and the part it is refused at: a
 /// message, and where the refusal has more to say, what to say at `at`,
@@ -62,8 +72,8 @@ pub struct Error {
 }
 
 impl Error {
-    pub fn new(at: Pos, message: impl Into<String>) -> Error {
-        Error { at, message: message.into(), label: String::new(), labels: Vec::new(), notes: Vec::new(), help: None }
+    pub fn new(at: impl Into<Pos>, message: impl Into<String>) -> Error {
+        Error { at: at.into(), message: message.into(), label: String::new(), labels: Vec::new(), notes: Vec::new(), help: None }
     }
 
     /// The error over `src`, the text a description was loaded from,

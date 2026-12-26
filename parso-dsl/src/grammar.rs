@@ -1,6 +1,6 @@
 //! A grammar: rules over a lexer's tokens, their operators in tiers.
 
-use crate::{Error, Pos};
+use crate::{Error, At};
 use parso_core::cfg::{Grammar as Checked, Sym};
 use parso_core::nu::Certificate;
 use std::collections::BTreeSet;
@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 pub enum Item {
     Char(char),
     /// A rule or a token, by its name.
-    Ref(String, Pos),
+    Ref(String, At),
     /// Text a rule of a parser says as itself, `"+"`, `"true"`: only a
     /// parser's grammar has these, and [`split`](crate::parser::split)
     /// makes a terminal of each.
-    Text(String, Pos),
+    Text(String, At),
     /// `[ … ]`, `x?`, `( … )?` — optional.
     Opt(Vec<Item>),
     /// `( … )*` / `( … )+`, `x*` / `x+`.
@@ -56,7 +56,7 @@ pub struct Alt {
     pub items: Vec<Item>,
     pub label: String,
     /// Where the label stands.
-    pub pos: Pos,
+    pub pos: At,
 }
 
 /// One alternative of a group: its items, and the label it may have.
@@ -94,7 +94,7 @@ pub struct Tier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub tiers: Vec<Tier>,
     pub alts: Vec<Alt>,
 }
@@ -103,7 +103,7 @@ pub struct Rule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Named {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
 }
 
 /// `terminal '+' = Plus;`
@@ -117,7 +117,7 @@ pub struct Terminal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grammar {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// `tokens path;`: the lexer's module, as written.
     pub tokens: Option<String>,
     pub start: Option<Named>,
@@ -156,10 +156,10 @@ pub type Alts = Vec<(Vec<Item>, String)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lowered {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub start: String,
     /// The rules, a rule with tiers being its first.
-    pub rules: Vec<(String, Pos, Alts)>,
+    pub rules: Vec<(String, At, Alts)>,
     /// The tiers of rules that have them, the first aside, which is the
     /// rule: `(nonterminal, rule, productions)`.
     pub tiers: Vec<(String, String, Alts)>,
@@ -184,7 +184,7 @@ pub struct Lowered {
 pub struct Place {
     pub nt: String,
     pub label: String,
-    pub pos: Pos,
+    pub pos: At,
 }
 
 /// A nonterminal of `x?`, `x*`, `x+`, a group or `sep`: the item as it
@@ -419,7 +419,7 @@ impl Grammar {
     /// `tokens`, a lexer's, or that a `terminal` or `ignore` says and is
     /// none of `tokens`: refused at the name.
     pub fn unknown(&self, tokens: &[String]) -> Option<Error> {
-        fn first<'i>(items: &'i [Item], bad: &dyn Fn(&str) -> bool) -> Option<(&'i str, Pos)> {
+        fn first<'i>(items: &'i [Item], bad: &dyn Fn(&str) -> bool) -> Option<(&'i str, At)> {
             items.iter().find_map(|item| match item {
                 Item::Ref(name, pos) if bad(name) => Some((name.as_str(), *pos)),
                 Item::Ref(..) | Item::Char(_) | Item::Text(..) | Item::Tier(_) => None,
@@ -448,7 +448,7 @@ impl Grammar {
     /// group to and the next tier on the other; anywhere else the rule
     /// is the whole of it.
     #[allow(clippy::type_complexity)]
-    fn tiers(&self) -> Result<(Vec<(String, Pos, Alts)>, Vec<(String, String, Alts)>), Error> {
+    fn tiers(&self) -> Result<(Vec<(String, At, Alts)>, Vec<(String, String, Alts)>), Error> {
         let plain = |alts: &[Alt]| -> Alts { alts.iter().map(|alt| (alt.items.clone(), alt.label.clone())).collect() };
         let (mut rules, mut tiers) = (Vec::new(), Vec::new());
         // A tier that has a name, and the nonterminal it is.
@@ -523,7 +523,7 @@ impl Grammar {
     /// The grammar's rows, and what can be refused of it before the
     /// engine sees them.
     pub fn lower(&self) -> Result<Lowered, Error> {
-        fn text(items: &[Item]) -> Option<Pos> {
+        fn text(items: &[Item]) -> Option<At> {
             items.iter().find_map(|item| match item {
                 Item::Text(_, pos) => Some(*pos),
                 Item::Char(_) | Item::Ref(..) | Item::Tier(_) => None,

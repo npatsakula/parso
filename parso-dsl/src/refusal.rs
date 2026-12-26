@@ -14,7 +14,7 @@
 //! refusal pays for it.
 
 use crate::grammar::{Built, Item, Lowered, NEXT_TIER, Sugar};
-use crate::{Error, Pos};
+use crate::{Error, At};
 use parso_core::cfg::{Ast, Sym, Tok};
 use parso_core::lr::{ExpectedTerm, Lr, Move, Refusal};
 use parso_core::nu::{Certificate, Position};
@@ -279,7 +279,7 @@ impl Said<'_> {
 
     /// Where a production is written: its label, or, for a tier's step
     /// to the next, its rule.
-    fn place(&self, prod: &Prod) -> Pos {
+    fn place(&self, prod: &Prod) -> At {
         let lowered = self.lowered;
         match self.written_prod(prod) {
             Some((nt, label)) => lowered.places.iter().find(|place| place.nt == nt && place.label == label).map(|place| place.pos),
@@ -565,7 +565,7 @@ impl Said<'_> {
     /// The refusal, at the first production involved and labelled at
     /// each other.
     fn error(&self, message: String, involved: &[Prod], notes: Vec<String>, help: Option<String>, first: &str, other: &str) -> Error {
-        let mut places: Vec<(Pos, String)> = Vec::new();
+        let mut places: Vec<(At, String)> = Vec::new();
         let mut seen: Vec<Prod> = Vec::new();
         for prod in involved {
             if seen.contains(prod) {
@@ -579,7 +579,7 @@ impl Said<'_> {
         if !places.is_empty() {
             error.label = places.remove(0).1;
         }
-        error.labels = places;
+        error.labels = places.into_iter().map(|(at, said)| (at.into(), said)).collect();
         error.notes = notes;
         error.help = help;
         error

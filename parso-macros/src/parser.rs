@@ -317,7 +317,7 @@ fn comments_of(lexer: &[Vec<TokenTree>]) -> (Vec<parso_dsl::lexer::Comment>, Opt
             continue;
         }
         at = at.or(Some(s[0].span()));
-        comments.push(parso_dsl::lexer::Comment { pos: parso_dsl::Pos(0), open, close: close.flatten() });
+        comments.push(parso_dsl::lexer::Comment { pos: parso_dsl::At(0), open, close: close.flatten() });
     }
     (comments, at)
 }

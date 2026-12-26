@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 
-use crate::{Error, Pos};
+use crate::{Error, At};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Delim {
@@ -37,12 +37,12 @@ pub(crate) enum Kind {
     Punct(char, bool),
     Lit(Lit),
     /// The trees inside, and where the closing bracket is.
-    Group(Delim, Vec<Tree>, Pos),
+    Group(Delim, Vec<Tree>, At),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Tree {
-    pub at: Pos,
+    pub at: At,
     pub kind: Kind,
 }
 
@@ -86,12 +86,12 @@ impl Lexer<'_> {
         Some(c)
     }
 
-    fn pos(&self) -> Pos {
-        Pos(self.origin + self.at as u32)
+    fn pos(&self) -> At {
+        At(self.origin + self.at as u32)
     }
 
     fn refuse<T>(&self, at: usize, message: &str) -> Result<T, Error> {
-        Err(Error::new(Pos(self.origin + at as u32), message))
+        Err(Error::new(At(self.origin + at as u32), message))
     }
 
     /// Past blanks and comments; a doc comment is the attribute it stands for.
@@ -131,7 +131,7 @@ impl Lexer<'_> {
                 let text = &rest[..end];
                 let doc = (text.starts_with("/**") && !text.starts_with("/***") && text.len() > 4) || text.starts_with("/*!");
                 if doc {
-                    doc_attr(out, Pos(self.origin + start as u32), text.starts_with("/*!"), text[3..end - 2].to_string());
+                    doc_attr(out, At(self.origin + start as u32), text.starts_with("/*!"), text[3..end - 2].to_string());
                 }
                 self.at += end;
             } else {
@@ -412,7 +412,7 @@ impl Lexer<'_> {
 }
 
 /// `#[doc = "…"]`, which a doc comment is.
-fn doc_attr(out: &mut Vec<Tree>, at: Pos, inner: bool, text: String) {
+fn doc_attr(out: &mut Vec<Tree>, at: At, inner: bool, text: String) {
     out.push(Tree { at, kind: Kind::Punct('#', inner) });
     if inner {
         out.push(Tree { at, kind: Kind::Punct('!', false) });
@@ -436,7 +436,7 @@ pub(crate) fn trees_from(src: &str, origin: u32) -> Result<Vec<Tree>, Error> {
 }
 
 /// What was left unread, the first of it, and in which brackets.
-pub(crate) type Unread = Cell<Option<(Pos, Option<Delim>)>>;
+pub(crate) type Unread = Cell<Option<(At, Option<Delim>)>>;
 
 /// A place among trees. What is left unread when it is dropped is
 /// remembered, the first such of a reading, and said if nothing else is.
@@ -444,7 +444,7 @@ pub(crate) struct Cursor<'a> {
     trees: &'a [Tree],
     at: usize,
     /// Where the trees end: the closing bracket, or the end of the text.
-    end: Pos,
+    end: At,
     delim: Option<Delim>,
     unread: &'a Unread,
 }
@@ -460,7 +460,7 @@ impl Drop for Cursor<'_> {
 }
 
 /// Reads `trees` to their end with `read`.
-pub(crate) fn read<T>(trees: &[Tree], end: Pos, read: impl FnOnce(&mut Cursor<'_>) -> Result<T, Error>) -> Result<T, Error> {
+pub(crate) fn read<T>(trees: &[Tree], end: At, read: impl FnOnce(&mut Cursor<'_>) -> Result<T, Error>) -> Result<T, Error> {
     let unread = Cell::new(None);
     let mut cursor = Cursor { trees, at: 0, end, delim: None, unread: &unread };
     let out = read(&mut cursor);
@@ -490,7 +490,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Where the next tree is, or where they end.
-    pub fn pos(&self) -> Pos {
+    pub fn pos(&self) -> At {
         self.trees.get(self.at).map_or(self.end, |tree| tree.at)
     }
 
@@ -519,7 +519,7 @@ impl<'a> Cursor<'a> {
         self.at += trees;
     }
 
-    pub fn ident(&mut self) -> Result<(String, Pos), Error> {
+    pub fn ident(&mut self) -> Result<(String, At), Error> {
         let at = self.pos();
         match self.word(0) {
             Some(word) if KEYWORDS.contains(&word) => Err(self.error(&format!("expected identifier, found keyword `{word}`"))),
@@ -542,7 +542,7 @@ impl<'a> Cursor<'a> {
         punct.chars().enumerate().all(|(i, c)| matches!(self.kind(i), Some(Kind::Punct(p, joint)) if *p == c && (i == last || *joint)))
     }
 
-    pub fn eat(&mut self, punct: &str) -> Option<Pos> {
+    pub fn eat(&mut self, punct: &str) -> Option<At> {
         let at = self.pos();
         self.peek(punct).then(|| {
             self.at += punct.chars().count();
@@ -550,7 +550,7 @@ impl<'a> Cursor<'a> {
         })
     }
 
-    pub fn punct(&mut self, punct: &str) -> Result<Pos, Error> {
+    pub fn punct(&mut self, punct: &str) -> Result<At, Error> {
         // Said where the input ends as anywhere else, with no word of the end.
         self.eat(punct).ok_or_else(|| Error::new(self.pos(), format!("expected `{punct}`")))
     }
@@ -568,7 +568,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// Into the brackets that are next: the cursor inside, and where they open.
-    pub fn group(&mut self, delim: Delim) -> Result<(Cursor<'a>, Pos), Error> {
+    pub fn group(&mut self, delim: Delim) -> Result<(Cursor<'a>, At), Error> {
         let at = self.pos();
         match self.kind(0) {
             Some(Kind::Group(d, inner, end)) if *d == delim => {
@@ -598,7 +598,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub fn lit(&mut self) -> Result<(Lit, Pos), Error> {
+    pub fn lit(&mut self) -> Result<(Lit, At), Error> {
         let at = self.pos();
         let (lit, trees) = self.literal().ok_or_else(|| self.error("expected literal"))?;
         self.at += trees;
@@ -621,14 +621,14 @@ impl<'a> Cursor<'a> {
         matches!(self.literal(), Some((Lit::Int(_), _)))
     }
 
-    pub fn string(&mut self) -> Result<(String, Pos), Error> {
+    pub fn string(&mut self) -> Result<(String, At), Error> {
         match self.literal() {
             Some((Lit::Str(text), _)) => Ok((text, self.lit()?.1)),
             _ => Err(self.error("expected string literal")),
         }
     }
 
-    pub fn char(&mut self) -> Result<(char, Pos), Error> {
+    pub fn char(&mut self) -> Result<(char, At), Error> {
         match self.literal() {
             Some((Lit::Char(c), _)) => Ok((c, self.lit()?.1)),
             _ => Err(self.error("expected character literal")),
@@ -636,7 +636,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// An integer, as its digits.
-    pub fn int(&mut self) -> Result<(String, Pos), Error> {
+    pub fn int(&mut self) -> Result<(String, At), Error> {
         match self.literal() {
             Some((Lit::Int(digits), _)) => Ok((digits, self.lit()?.1)),
             _ => Err(self.error("expected integer literal")),
@@ -645,7 +645,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// `digits` as a number of `T`, or what `T` says of them.
-pub(crate) fn number<T: std::str::FromStr>(digits: &(String, Pos)) -> Result<T, Error>
+pub(crate) fn number<T: std::str::FromStr>(digits: &(String, At)) -> Result<T, Error>
 where
     T::Err: std::fmt::Display,
 {

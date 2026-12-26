@@ -53,7 +53,7 @@ use syn::{Ident, Lit, Token};
 
 use parso_dsl::grammar::{Alt, Assoc, Choice, Item as SeqItem, Named, Rule, Terminal, Tier, NEXT_TIER};
 use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
-use parso_dsl::Pos;
+use parso_dsl::At;
 
 mod ast;
 mod bytes;
@@ -193,7 +193,7 @@ struct ModeInput {
     tokens: Vec<(Ident, Expr, Then)>,
 }
 
-/// The spans of what a macro read, a [`Pos`] of the description being
+/// The spans of what a macro read, a [`At`] of the description being
 /// the place of one: `parso-dsl` knows no span, and says where an error
 /// is by the position it was given.
 #[derive(Default, Clone)]
@@ -204,13 +204,13 @@ struct Spans {
 }
 
 impl Spans {
-    fn at(&mut self, span: Span) -> Pos {
+    fn at(&mut self, span: Span) -> At {
         self.spans.push(span);
-        Pos(self.spans.len() as u32 - 1)
+        At(self.spans.len() as u32 - 1)
     }
 
-    fn span(&self, pos: Pos) -> Span {
-        self.spans[pos.0 as usize]
+    fn span(&self, pos: impl Into<parso_dsl::Pos>) -> Span {
+        self.spans[pos.into().0 as usize]
     }
 
     /// A refusal as plain lines, `note: …` and `help: …` after its
@@ -225,7 +225,7 @@ impl Spans {
     }
 
     /// The identifier a description kept as its text.
-    fn ident(&self, name: &str, pos: Pos) -> Ident {
+    fn ident(&self, name: &str, pos: At) -> Ident {
         match name.strip_prefix("r#") {
             Some(raw) => Ident::new_raw(raw, self.span(pos)),
             None => Ident::new(name, self.span(pos)),
@@ -2114,7 +2114,7 @@ impl GrammarInput {
             label_spans: Vec::new(),
             model: parso_dsl::grammar::Grammar {
                 name: String::new(),
-                pos: Pos(0),
+                pos: At(0),
                 tokens: None,
                 start: None,
                 labels: Vec::new(),

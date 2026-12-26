@@ -2,10 +2,10 @@
 //! it is refused for and where.
 
 use parso_dsl::lexer::{Expr, ExprKind, Let, Lexer, Mode, Then, Token};
-use parso_dsl::Pos;
+use parso_dsl::At;
 
 fn at(pos: u32, kind: ExprKind) -> Expr {
-    Expr { pos: Pos(pos), kind }
+    Expr { pos: At(pos), kind }
 }
 
 fn letters() -> ExprKind {
@@ -13,13 +13,13 @@ fn letters() -> ExprKind {
 }
 
 fn token(name: &str, pos: u32, kind: ExprKind) -> Token {
-    Token { name: name.to_string(), pos: Pos(pos), expr: at(pos, kind), then: Then::Stay }
+    Token { name: name.to_string(), pos: At(pos), expr: at(pos, kind), then: Then::Stay }
 }
 
 fn lexer(tokens: Vec<Token>) -> Lexer {
     Lexer {
         name: "T".to_string(),
-        pos: Pos(100),
+        pos: At(100),
         lets: Vec::new(),
         ws: at(101, ExprKind::Sym(' ')),
         tokens,
@@ -43,7 +43,7 @@ fn a_position_is_no_part_of_what_is_said() {
 #[test]
 fn a_name_is_what_it_was_given() {
     let mut named = lexer(vec![token("Id", 1, ExprKind::Named("word".to_string()))]);
-    named.lets.push(Let { name: "word".to_string(), pos: Pos(2), expr: at(3, letters()) });
+    named.lets.push(Let { name: "word".to_string(), pos: At(2), expr: at(3, letters()) });
     let lowered = named.lower().unwrap();
     assert_eq!(lowered.modes[0].tokens[0].expr, at(1, letters()));
     assert_eq!(lowered.modes[0].tokens[0].expr.pos.0, 1);
@@ -62,12 +62,12 @@ fn a_name_is_known_from_its_line_on() {
     assert_eq!((e.at.0, e.message.as_str()), (1, "nothing is named `word`: say `let word = …;` on a line before this one"));
 
     let mut own = lexer(vec![token("Id", 1, letters())]);
-    own.lets.push(Let { name: "word".to_string(), pos: Pos(2), expr: at(3, ExprKind::Named("word".to_string())) });
+    own.lets.push(Let { name: "word".to_string(), pos: At(2), expr: at(3, ExprKind::Named("word".to_string())) });
     assert_eq!(own.lower().unwrap_err().at.0, 3);
 
     let mut twice = lexer(vec![token("Id", 1, letters())]);
-    twice.lets.push(Let { name: "word".to_string(), pos: Pos(2), expr: at(3, letters()) });
-    twice.lets.push(Let { name: "word".to_string(), pos: Pos(4), expr: at(5, letters()) });
+    twice.lets.push(Let { name: "word".to_string(), pos: At(2), expr: at(3, letters()) });
+    twice.lets.push(Let { name: "word".to_string(), pos: At(4), expr: at(5, letters()) });
     let e = twice.lower().unwrap_err();
     assert_eq!((e.at.0, e.message.as_str()), (4, "`word` is named twice"));
 }
@@ -114,14 +114,14 @@ fn modes_are_named_and_checked() {
     let quote = || ExprKind::Sym('"');
     let string = Mode {
         name: "string".to_string(),
-        pos: Pos(20),
+        pos: At(20),
         ws: None,
         tokens: vec![
             token("Chars", 21, ExprKind::Plus(Box::new(at(0, ExprKind::Class(vec![('"', '"')], true))))),
             Token { then: Then::Pop, ..token("End", 22, quote()) },
         ],
     };
-    let open = |mode: &str| Token { then: Then::Push(mode.to_string(), Pos(11)), ..token("Quote", 10, quote()) };
+    let open = |mode: &str| Token { then: Then::Push(mode.to_string(), At(11)), ..token("Quote", 10, quote()) };
     let mut moded = lexer(vec![open("string"), token("Id", 12, letters())]);
     moded.modes.push(string.clone());
     let lowered = moded.lower().unwrap();
@@ -138,7 +138,7 @@ fn modes_are_named_and_checked() {
     assert_eq!((e.at.0, e.message.as_str()), (11, "no mode is named `text`"));
 
     let mut twice = moded.clone();
-    twice.modes.push(Mode { pos: Pos(30), tokens: Vec::new(), ..string.clone() });
+    twice.modes.push(Mode { pos: At(30), tokens: Vec::new(), ..string.clone() });
     let e = twice.lower().unwrap().moded().err().unwrap();
     assert_eq!((e.at.0, e.message.as_str()), (30, "mode `string` is declared twice (`main` is the top level)"));
 

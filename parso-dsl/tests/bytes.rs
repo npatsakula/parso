@@ -3,18 +3,18 @@
 
 use parso_core::counted::{Count, Then};
 use parso_dsl::bytes::{Action, Bytes, End, Form, Let, Lexer, Token};
-use parso_dsl::Pos;
+use parso_dsl::At;
 
 fn form(pos: u32, header: Bytes, action: Action) -> Form {
-    Form { pos: Pos(pos), header, action, action_pos: Pos(pos + 1) }
+    Form { pos: At(pos), header, action, action_pos: At(pos + 1) }
 }
 
 fn token(name: &str, pos: u32, forms: Vec<Form>) -> Token {
-    Token { name: name.to_string(), pos: Pos(pos), forms, top: false }
+    Token { name: name.to_string(), pos: At(pos), forms, top: false }
 }
 
 fn lexer(tokens: Vec<Token>) -> Lexer {
-    Lexer { name: "T".to_string(), pos: Pos(100), lets: Vec::new(), tokens, end: None }
+    Lexer { name: "T".to_string(), pos: At(100), lets: Vec::new(), tokens, end: None }
 }
 
 fn byte(b: u8) -> Bytes {
@@ -48,8 +48,8 @@ fn a_described_lexer_is_built() {
         token("Str", 3, vec![form(4, byte(0xD9), Action::Bytes(Count::field(1), false))]),
         token("Arr", 5, vec![form(6, byte(0xDC), Action::Items(Count::field(1), false))]),
     ]);
-    described.lets.push(Let { name: "nil".to_string(), pos: Pos(7), bytes: byte(0xC0) });
-    described.end = Some(End { name: "End".to_string(), pos: Pos(8), close: None });
+    described.lets.push(Let { name: "nil".to_string(), pos: At(7), bytes: byte(0xC0) });
+    described.end = Some(End { name: "End".to_string(), pos: At(8), close: None });
     let lowered = described.lower().unwrap();
     assert_eq!(lowered.tokens[0].forms[0].header, byte(0xC0));
     assert_eq!(lowered.forms().iter().map(|(kind, _)| *kind).collect::<Vec<_>>(), [0, 1, 2]);
@@ -69,7 +69,7 @@ fn a_refusal_stands_where_it_was_said() {
     assert_eq!(said(&items), (2, "a container closes with an end token: name it with `end End;`".to_string()));
 
     let mut ends = lexer(vec![token("Nil", 1, vec![form(2, byte(0xC0), Action::Plain)])]);
-    ends.end = Some(End { name: "End".to_string(), pos: Pos(8), close: None });
+    ends.end = Some(End { name: "End".to_string(), pos: At(8), close: None });
     assert_eq!(said(&ends), (8, "no token has `items(…)` or `extent(…)`, so nothing ends".to_string()));
 
     let open = lexer(vec![token("Arr", 1, vec![form(2, byte(0x9F), Action::Open)])]);

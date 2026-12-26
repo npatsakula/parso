@@ -4,28 +4,28 @@
 use parso_core::cfg::Sym;
 use parso_core::nu::Certificate;
 use parso_dsl::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Rule, Terminal, Tier, NEXT_TIER};
-use parso_dsl::Pos;
+use parso_dsl::At;
 
 fn name(name: &str, pos: u32) -> Named {
-    Named { name: name.to_string(), pos: Pos(pos) }
+    Named { name: name.to_string(), pos: At(pos) }
 }
 
 fn r(name: &str) -> Item {
-    Item::Ref(name.to_string(), Pos(0))
+    Item::Ref(name.to_string(), At(0))
 }
 
 fn alt(items: Vec<Item>, label: &str) -> Alt {
-    Alt { items, label: label.to_string(), pos: Pos(0) }
+    Alt { items, label: label.to_string(), pos: At(0) }
 }
 
 fn rule(name: &str, pos: u32, alts: Vec<Alt>) -> Rule {
-    Rule { name: name.to_string(), pos: Pos(pos), tiers: Vec::new(), alts }
+    Rule { name: name.to_string(), pos: At(pos), tiers: Vec::new(), alts }
 }
 
 fn grammar(start: &str, rules: Vec<Rule>) -> Grammar {
     Grammar {
         name: "g".to_string(),
-        pos: Pos(100),
+        pos: At(100),
         tokens: None,
         start: Some(name(start, 101)),
         labels: Vec::new(),
@@ -152,12 +152,17 @@ fn a_refusal_stands_where_it_was_said() {
 /// at the production, and the tier that says how it groups.
 #[test]
 fn an_ambiguous_grammar_is_refused_with_its_witness() {
-    let add = Alt { pos: Pos(7), ..alt(vec![r("e"), Item::Char('+'), r("e")], "add") };
+    let add = Alt { pos: At(7), ..alt(vec![r("e"), Item::Char('+'), r("e")], "add") };
     let e = rule("e", 1, vec![add, alt(vec![r("Id")], "one")]);
     let lowered = grammar("e", vec![e]).lower().unwrap();
     let built = lowered.built().unwrap();
     let refusal = lowered.refusal(&built, &built.certify(&"e"), &[]).unwrap();
-    assert_eq!(refusal.at.0, 7);
+    assert_eq!(refusal.at, parso_dsl::Pos(7));
+    // A refusal's place is compared: the same words elsewhere are another.
+    assert_ne!(parso_dsl::Error::new(parso_dsl::Pos(7), "x"), parso_dsl::Error::new(parso_dsl::Pos(8), "x"));
+    // A description's are not: two parts alike but for where they stand
+    // are equal.
+    assert_eq!(Alt { pos: At(1), ..alt(vec![r("e")], "one") }, Alt { pos: At(2), ..alt(vec![r("e")], "one") });
     assert_eq!(refusal.message, "the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees");
     assert_eq!(refusal.label, "a production of a tree of it: `e → e '+' e` (\"add\")");
     assert!(refusal.labels.is_empty(), "{refusal:?}");
@@ -174,8 +179,8 @@ fn an_ambiguous_grammar_is_refused_with_its_witness() {
 #[test]
 fn a_conflict_is_said_in_the_grammars_words() {
     let list = Item::Rep { items: vec![r("Id")], plus: false };
-    let one = Alt { pos: Pos(3), ..alt(vec![list.clone(), r("Id")], "one") };
-    let two = Alt { pos: Pos(4), ..alt(vec![list, r("Id"), r("Id")], "two") };
+    let one = Alt { pos: At(3), ..alt(vec![list.clone(), r("Id")], "one") };
+    let two = Alt { pos: At(4), ..alt(vec![list, r("Id"), r("Id")], "two") };
     let s = rule("s", 1, vec![one, two]);
     let lowered = grammar("s", vec![s]).lower().unwrap();
     let built = lowered.built().unwrap();

@@ -1,7 +1,7 @@
 //! A lexer over bytes: tokens that abut, each a header and what the
 //! header counts.
 
-use crate::{Error, Pos};
+use crate::{Error, At};
 use parso_core::counted::{Count, CountFrom, CountedCtorError, CountedLexer, Form as CheckedForm, Then, Written};
 use parso_core::re::Re;
 
@@ -82,7 +82,7 @@ impl Bytes {
     }
 
     /// The expression with what each name stands for in the name's place.
-    fn resolved(&self, lets: &[Let], at: Pos) -> Result<Bytes, Error> {
+    fn resolved(&self, lets: &[Let], at: At) -> Result<Bytes, Error> {
         let all = |parts: &[Bytes]| parts.iter().map(|part| part.resolved(lets, at)).collect::<Result<Vec<_>, _>>();
         let one = |inner: &Bytes| inner.resolved(lets, at).map(Box::new);
         Ok(match self {
@@ -107,7 +107,7 @@ impl Bytes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Let {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub bytes: Bytes,
 }
 
@@ -129,20 +129,20 @@ pub enum Action {
 /// One form of a token: `header [bytes(…) | items(…) | extent(…)]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Form {
-    pub pos: Pos,
+    pub pos: At,
     /// As written: with no field of a count in it, and nothing at all
     /// where the form is its count's field alone.
     pub header: Bytes,
     pub action: Action,
     /// Where the action's word stands.
-    pub action_pos: Pos,
+    pub action_pos: At,
 }
 
 /// A form as the engine is built from it: the header with its count's
 /// field, and what follows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweredForm {
-    pub pos: Pos,
+    pub pos: At,
     pub header: Bytes,
     pub then: Then,
 }
@@ -192,7 +192,7 @@ impl Form {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub forms: Vec<Form>,
     /// The token that stands outside every container: its one form is
     /// no form of the lexer's.
@@ -203,17 +203,17 @@ pub struct Token {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct End {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// The end token's own bytes, which close a container of
     /// `items(..)`, and where they stand.
-    pub close: Option<(Pos, Bytes)>,
+    pub close: Option<(At, Bytes)>,
 }
 
 /// A byte lexer as it is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lexer {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// Every `let`, in the order written.
     pub lets: Vec<Let>,
     pub tokens: Vec<Token>,
@@ -224,7 +224,7 @@ pub struct Lexer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweredToken {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// None for the top token.
     pub forms: Vec<LoweredForm>,
 }
@@ -233,10 +233,10 @@ pub struct LoweredToken {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lowered {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub tokens: Vec<LoweredToken>,
     /// The end token's name and where it is declared.
-    pub end: Option<(String, Pos)>,
+    pub end: Option<(String, At)>,
     pub close: Option<LoweredForm>,
     /// The top token, by its place among `tokens`, and its form.
     pub top: Option<(usize, LoweredForm)>,

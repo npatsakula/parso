@@ -4,30 +4,30 @@
 use parso_dsl::grammar::{Alt, Grammar, Item, Named, Rule};
 use parso_dsl::lexer::{Expr, ExprKind, Lexer, Then, Token};
 use parso_dsl::parser::{split, Parser, Tokens};
-use parso_dsl::Pos;
+use parso_dsl::At;
 
 fn expr(kind: ExprKind) -> Expr {
-    Expr { pos: Pos(0), kind }
+    Expr { pos: At(0), kind }
 }
 
 fn token(name: &str, pos: u32, kind: ExprKind) -> Token {
-    Token { name: name.to_string(), pos: Pos(pos), expr: expr(kind), then: Then::Stay }
+    Token { name: name.to_string(), pos: At(pos), expr: expr(kind), then: Then::Stay }
 }
 
 fn text(text: &str, pos: u32) -> Item {
-    Item::Text(text.to_string(), Pos(pos))
+    Item::Text(text.to_string(), At(pos))
 }
 
 fn r(name: &str) -> Item {
-    Item::Ref(name.to_string(), Pos(0))
+    Item::Ref(name.to_string(), At(0))
 }
 
 fn parser(tokens: Vec<Token>, alts: Vec<(Vec<Item>, &str)>) -> Parser {
-    let alts = alts.into_iter().map(|(items, label)| Alt { items, label: label.to_string(), pos: Pos(0) }).collect();
+    let alts = alts.into_iter().map(|(items, label)| Alt { items, label: label.to_string(), pos: At(0) }).collect();
     Parser {
         tokens: Tokens::Text(Lexer {
             name: "calc".to_string(),
-            pos: Pos(100),
+            pos: At(100),
             lets: Vec::new(),
             ws: expr(ExprKind::Sym(' ')),
             tokens,
@@ -37,15 +37,15 @@ fn parser(tokens: Vec<Token>, alts: Vec<(Vec<Item>, &str)>) -> Parser {
         }),
         grammar: Grammar {
             name: "calc".to_string(),
-            pos: Pos(100),
+            pos: At(100),
             tokens: None,
-            start: Some(Named { name: "e".to_string(), pos: Pos(101) }),
+            start: Some(Named { name: "e".to_string(), pos: At(101) }),
             labels: Vec::new(),
             token_labels: vec![("Minus".to_string(), "a minus".to_string()), ("Num".to_string(), "a number".to_string())],
             terminals: Vec::new(),
             ignores: Vec::new(),
             nesting: None,
-            rules: vec![Rule { name: "e".to_string(), pos: Pos(1), tiers: Vec::new(), alts }],
+            rules: vec![Rule { name: "e".to_string(), pos: At(1), tiers: Vec::new(), alts }],
             skips: Vec::new(),
             chooses: Vec::new(),
             tables: false,

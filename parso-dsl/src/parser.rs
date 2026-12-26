@@ -9,7 +9,7 @@
 use crate::bytes::{Action, Bytes};
 use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Terminal};
 use crate::lexer::{Comment, Expr, ExprKind, Let, Mode, Then, Token};
-use crate::{Error, Pos};
+use crate::{Error, At};
 
 /// The tokens of a parser: a lexer over text or over bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub struct Parser {
 /// `start`, which are the parser's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Extension {
-    pub pos: Pos,
+    pub pos: At,
     pub lets: Vec<Let>,
     /// Tokens of the top level, after the parser's.
     pub tokens: Vec<Token>,
@@ -63,7 +63,7 @@ impl Parser {
             }
             Tokens::Bytes(_) => {}
             Tokens::Text(lexer) => {
-                let twice = |name: &str, pos: Pos| Error::new(pos, format!("`{name}` is a token of the parser already"));
+                let twice = |name: &str, pos: At| Error::new(pos, format!("`{name}` is a token of the parser already"));
                 lexer.pos = more.pos;
                 lexer.lets.extend(more.lets.iter().cloned());
                 for token in &more.tokens {
@@ -157,7 +157,7 @@ struct Rewrite<'a> {
     lits: Vec<Lit>,
     /// Tokens the lexer part declares as one piece of text, each with
     /// the text: the top level's first, then each mode's.
-    declared: &'a [(String, String, Pos)],
+    declared: &'a [(String, String, At)],
     taken: &'a [String],
 }
 
@@ -197,7 +197,7 @@ impl Rewrite<'_> {
     /// The exact terminal for `text`. Said by a token's name it is that
     /// token's; said as text it is the first token declared as that
     /// text, or one made for it.
-    fn terminal(&mut self, text: &str, pos: Pos, named: Option<&String>) -> Item {
+    fn terminal(&mut self, text: &str, pos: At, named: Option<&String>) -> Item {
         let declared = named.cloned().or_else(|| self.declared.iter().find(|(_, t, _)| t == text).map(|(token, _, _)| token.clone()));
         // A declared token is where it was declared, a made one where
         // its text is first said.
@@ -290,7 +290,7 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
         };
         Some((token.name.clone(), text, token.pos))
     };
-    let (declared, mut taken, moded): (Vec<(String, String, Pos)>, Vec<String>, bool) = match &parser.tokens {
+    let (declared, mut taken, moded): (Vec<(String, String, At)>, Vec<String>, bool) = match &parser.tokens {
         Tokens::Text(lexer) => {
             let modes = lexer.modes.iter().flat_map(|mode| &mode.tokens);
             let declared = lexer.tokens.iter().chain(modes.clone()).filter_map(literal).collect();
@@ -306,7 +306,7 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
             let plain = |token: &&crate::bytes::Token| {
                 !token.top && matches!(&token.forms[..], [form] if form.action == Action::Plain && matches!(form.header, Bytes::Text(_)))
             };
-            let named = |name: &String, pos: Pos| (name.clone(), name.clone(), pos);
+            let named = |name: &String, pos: At| (name.clone(), name.clone(), pos);
             let tokens = lexer.tokens.iter().filter(plain).map(|token| named(&token.name, token.pos));
             // `end Name;`: a token of no bytes, exact.
             let declared = tokens.chain(lexer.end.iter().map(|end| named(&end.name, end.pos))).collect();

@@ -1,6 +1,6 @@
 //! A lexer over text: its tokens as expressions, whitespace, modes.
 
-use crate::{Error, Pos};
+use crate::{Error, At};
 use parso_core::ir::{LexIr, NoIr};
 use parso_core::lex::{LexCtorError, Lexer as Checked};
 use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedLexer, Transition};
@@ -14,7 +14,7 @@ pub const MAX_TOKENS: usize = 254;
 /// A token's expression, or a part of one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expr {
-    pub pos: Pos,
+    pub pos: At,
     pub kind: ExprKind,
 }
 
@@ -42,8 +42,8 @@ pub enum ExprKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Then {
     Stay,
-    Push(String, Pos),
-    Goto(String, Pos),
+    Push(String, At),
+    Goto(String, At),
     Pop,
 }
 
@@ -51,7 +51,7 @@ pub enum Then {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub expr: Expr,
     pub then: Then,
 }
@@ -61,7 +61,7 @@ pub struct Token {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Let {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub expr: Expr,
 }
 
@@ -69,7 +69,7 @@ pub struct Let {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mode {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// `None` is a raw mode: nothing is skipped, its tokens abut.
     pub ws: Option<Expr>,
     pub tokens: Vec<Token>,
@@ -79,7 +79,7 @@ pub struct Mode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lexer {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// Every `let`, in the order written, wherever it stands.
     pub lets: Vec<Let>,
     pub ws: Expr,
@@ -106,7 +106,7 @@ pub struct Lexer {
 /// next `Comment1`, and so on. `parser!` ignores them all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comment {
-    pub pos: Pos,
+    pub pos: At,
     pub open: String,
     /// `None` for a comment to the end of its line.
     pub close: Option<String>,
@@ -130,8 +130,8 @@ impl Comment {
 
     /// The tokens `comments` make, in the order their kinds are: each
     /// opening, then the line comments' mode's two where there is one.
-    pub fn tokens(comments: &[Comment]) -> Vec<(String, Pos)> {
-        let mut out: Vec<(String, Pos)> = comments.iter().enumerate().map(|(n, c)| (Comment::token(n), c.pos)).collect();
+    pub fn tokens(comments: &[Comment]) -> Vec<(String, At)> {
+        let mut out: Vec<(String, At)> = comments.iter().enumerate().map(|(n, c)| (Comment::token(n), c.pos)).collect();
         if let Some(line) = comments.iter().find(|c| c.close.is_none()) {
             out.push((COMMENT_TEXT.to_string(), line.pos));
             out.push((COMMENT_END.to_string(), line.pos));
@@ -161,7 +161,7 @@ impl Comment {
     }
 
     /// The mode a line comment pushes, the rest of the line in it.
-    fn mode(pos: Pos) -> Mode {
+    fn mode(pos: At) -> Mode {
         let at = |kind| Expr { pos, kind };
         let line = at(ExprKind::Plus(Box::new(at(ExprKind::Class(vec![('\n', '\n')], true)))));
         let text = Token { name: COMMENT_TEXT.to_string(), pos, expr: line, then: Then::Stay };
@@ -312,7 +312,7 @@ fn without_keywords(tokens: &mut [Token]) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoweredMode {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     pub ws: Option<Expr>,
     pub tokens: Vec<Token>,
 }
@@ -321,7 +321,7 @@ pub struct LoweredMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lowered {
     pub name: String,
-    pub pos: Pos,
+    pub pos: At,
     /// The top level first, named `main`, then the modes as declared.
     pub modes: Vec<LoweredMode>,
 }
@@ -506,7 +506,7 @@ impl Lowered {
             };
             let mut tokens = Vec::with_capacity(mode.tokens.len());
             for token in &mode.tokens {
-                let index = |target: &str, at: Pos| {
+                let index = |target: &str, at: At| {
                     self.modes
                         .iter()
                         .position(|m| m.name == target)

@@ -15,10 +15,10 @@ use crate::grammar::{Alt, Assoc, Choice, Grammar, Item, Named, Rule, Terminal, T
 use crate::lexer::{Expr, ExprKind, Then};
 use crate::parser::{Extension, Parser, Tokens};
 use crate::tree::{self, Cursor, Delim, Kind, Lit, Tree, number};
-use crate::{Error, Pos, bytes, lexer};
+use crate::{Error, At, bytes, lexer};
 
-fn end(src: &str) -> Pos {
-    Pos(src.len() as u32)
+fn end(src: &str) -> At {
+    At(src.len() as u32)
 }
 
 /// `Name { ws = …; Token = …; mode m { … } }`, a lexer over text.
@@ -103,9 +103,9 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
 /// A parser's body by its halves: whether it is over bytes, its name
 /// and where, the statements of the lexer and those of the grammar, the
 /// rules last, and where the body closes.
-fn halves<T>(src: &str, origin: u32, read: impl FnOnce(bool, &str, Pos, &[Tree], &[Tree], Pos) -> Result<T, Error>) -> Result<T, Error> {
+fn halves<T>(src: &str, origin: u32, read: impl FnOnce(bool, &str, At, &[Tree], &[Tree], At) -> Result<T, Error>) -> Result<T, Error> {
     let trees = tree::trees_from(src, origin)?;
-    let whole = Pos(origin + src.len() as u32);
+    let whole = At(origin + src.len() as u32);
     let shape = || Error::new(whole, "expected `name { … }` or `pub name { … }`");
     let at = trees.iter().position(|tree| matches!(tree.kind, Kind::Group(Delim::Brace, ..)));
     let at = at.filter(|at| *at > 0 && *at + 1 == trees.len()).ok_or_else(shape)?;
@@ -182,7 +182,7 @@ struct LexerReader {
     lets: Vec<lexer::Let>,
 }
 
-fn lexer_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<lexer::Lexer, Error> {
+fn lexer_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<lexer::Lexer, Error> {
     let (lets, ws, tokens, modes, keywords, comments) = lexer_parts(content)?;
     let Some(ws) = ws else {
         return Err(Error::new(at, "the lexer must define `ws = …` (whitespace)"));
@@ -279,7 +279,7 @@ impl LexerReader {
     }
 
     /// A `mode` block's body, with its braces already open.
-    fn mode_body(&mut self, name: String, at: Pos, body: &mut Cursor<'_>) -> Result<lexer::Mode, Error> {
+    fn mode_body(&mut self, name: String, at: At, body: &mut Cursor<'_>) -> Result<lexer::Mode, Error> {
         let mut ws = None;
         let mut tokens = Vec::new();
         while !body.is_empty() {
@@ -416,7 +416,7 @@ struct BytesReader {
     lets: Vec<bytes::Let>,
 }
 
-fn bytes_body(content: &mut Cursor<'_>, name: String, at: Pos) -> Result<bytes::Lexer, Error> {
+fn bytes_body(content: &mut Cursor<'_>, name: String, at: At) -> Result<bytes::Lexer, Error> {
     let mut cx = BytesReader { lets: Vec::new() };
     let mut tokens: Vec<bytes::Token> = Vec::new();
     let mut end: Option<bytes::End> = None;
@@ -512,8 +512,8 @@ fn is_action(input: &Cursor<'_>) -> bool {
 /// `[k *] source [+ k]` or `[k *] source - k`, or a constant alone; and
 /// whether the field is still to be added to the header.
 fn count(input: &mut Cursor<'_>) -> Result<(Count, bool), Error> {
-    let small = |n: (String, Pos)| n.0.parse::<u8>().map_err(|_| Error::new(n.1, "a constant in a count is 0 to 255"));
-    let signed = |n: (String, Pos)| n.0.parse::<i8>().map_err(|_| Error::new(n.1, "a count has 0 to 127 added to it or taken off it"));
+    let small = |n: (String, At)| n.0.parse::<u8>().map_err(|_| Error::new(n.1, "a constant in a count is 0 to 255"));
+    let signed = |n: (String, At)| n.0.parse::<i8>().map_err(|_| Error::new(n.1, "a count has 0 to 127 added to it or taken off it"));
     let times = if input.peek_int() {
         let n = small(input.int()?)?;
         if input.is_empty() {
@@ -928,7 +928,7 @@ fn path(input: &mut Cursor<'_>) -> Result<String, Error> {
 
 /// `text` is whether a rule may say text as itself, and `partial`
 /// whether a rule may be tiers alone, more of a rule there already is.
-fn grammar_body(content: &mut Cursor<'_>, name: String, at: Pos, text: bool, partial: bool) -> Result<Grammar, Error> {
+fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, text: bool, partial: bool) -> Result<Grammar, Error> {
     let mut out = Grammar {
         name,
         pos: at,
