@@ -169,7 +169,7 @@ fn kind_abi_is_declaration_order() {
 
 #[test]
 fn emitted_lexer_equals_the_mirror() {
-    let emitted = kind::lexer().expect("the checks re-run, deterministically Ok");
+    let emitted = kind::lexer(); // the macro's OnceLock cache
     let (mirror, _) = core_mirror::build();
     // `Re: PartialEq` — rule for rule, order for order
     assert_eq!(emitted.regexes(), mirror.regexes());

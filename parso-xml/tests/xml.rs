@@ -151,7 +151,7 @@ fn walk_all(xml: &Xml, input: &str) -> Result<(), parso_xml::Error> {
 
 #[test]
 fn construction_checks_pass() {
-    let lexer = parso_xml::lexer().expect("the XML token set satisfies all six checks");
+    let lexer = parso_xml::lexer();
     let grammar = parso_xml::grammar();
     assert_eq!(grammar.validate(&"document"), Ok(()));
     assert_eq!(
@@ -255,7 +255,7 @@ fn first_drafts_are_rejected_by_the_checks() {
     assert_eq!(lexed[1].1, vec!['a', '/'], "{lexed:?}");
 
     // The shipped set, for contrast: all six checks pass.
-    let emitted = parso_xml::lexer().expect("the checks re-run, Ok");
+    let emitted = parso_xml::lexer();
     assert!(Lexer::new('\t', ws(), emitted.regexes().to_vec()).is_ok());
 }
 
@@ -290,7 +290,7 @@ fn emitted(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError
 }
 
 fn runtime(input: &str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
-    let lexer = parso_xml::lexer().unwrap();
+    let lexer = parso_xml::lexer();
     let bytes = lexer.compile_bytes().unwrap();
     bytes.lex_str(input).map(|spans| {
         spans
@@ -322,7 +322,7 @@ fn emitted_scanner_agrees_with_runtime_tables() {
 /// compared on the ASCII corpus and kinds everywhere.
 #[test]
 fn char_and_byte_engines_agree_on_offsets() {
-    let lexer = parso_xml::lexer().unwrap();
+    let lexer = parso_xml::lexer();
     let bytes = lexer.compile_bytes().unwrap();
     for input in DOCS.iter().chain(TRAPS.iter()) {
         let char_spans = lexer.lex_spans(input.chars());

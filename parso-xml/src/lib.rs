@@ -197,7 +197,8 @@ fn emitted_spans(input: &str) -> Result<Vec<Spanned>, Error> {
 /// deterministically Ok). The rule list has ONE source: the
 /// `lexer!` invocation — the hand `Re<char>` mirror this delegate
 /// replaced was this format's copy of the bridge's facts.
-pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
+pub fn lexer() -> &'static Lexer<char> {
+    // the macro's own OnceLock cache
     xmllex::lexer()
 }
 
@@ -416,7 +417,6 @@ fn lr_error(
 /// once in [`Xml::new`]; [`Xml::events`], [`Xml::dom`] and
 /// [`Xml::parse_ast`] reuse everything.
 pub struct Xml {
-    lexer: Lexer<char>,
     byte_lexer: ByteLexer,
     grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
     lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
@@ -440,8 +440,21 @@ impl Xml {
     }
 
     /// Like [`Xml::new`], with an explicit nesting limit.
+    /// The shared default handle: construction is DETERMINISTIC (the
+    /// DSL's checks ran at expansion, the bridge proof holds for this
+    /// build), so the default-depth handle is built once and lent.
+    pub fn shared() -> &'static Xml {
+        static SHARED: std::sync::OnceLock<Xml> =
+            std::sync::OnceLock::new();
+        SHARED.get_or_init(|| {
+            Xml::with_max_depth(DEFAULT_MAX_DEPTH)
+                .expect("construction is deterministic: \
+                         validated at expansion, bridge proved")
+        })
+    }
+
     pub fn with_max_depth(max_depth: u32) -> Result<Xml, Error> {
-        let lexer = lexer().map_err(|e| Error::custom(format!("lexer construction failed: {e}")))?;
+        let lexer = xmllex::lexer();
         let byte_lexer = lexer
             .compile_bytes()
             .expect("the XML lexer compiles a byte lexer");
@@ -455,7 +468,7 @@ impl Xml {
         // its rule (`LtSlash` prints "</", the grammar's `\`).
         let bridge = parso_core::compat::Bridge::new(
             &grammar,
-            lexer.regexes(),
+            xmllex::lexer().regexes(),
             &xml_grammar::TERMINALS,
             &xml_grammar::TERMINAL_KINDS,
         )
@@ -464,7 +477,6 @@ impl Xml {
         })?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &"document");
         Ok(Xml {
-            lexer,
             byte_lexer,
             grammar,
             lr,
@@ -563,8 +575,8 @@ impl Xml {
     }
 
     /// The lexer this handle was built from (already checked).
-    pub fn lexer(&self) -> &Lexer<char> {
-        &self.lexer
+    pub fn lexer(&self) -> &'static Lexer<char> {
+        lexer()
     }
 
     /// `print_tokens` after `lex`: the value-normalizing round trip.

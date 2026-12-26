@@ -1413,20 +1413,24 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             }
 
             /// The runtime `Lexer<char>` from the same parsed rules
-            /// the construction checks validated at expansion (the
-            /// checks re-run here, deterministically Ok) — one source
-            /// for the DSL's rule list, never a hand mirror.
+            /// the construction checks validated at expansion — one
+            /// source for the DSL's rule list, never a hand mirror.
+            /// Construction is DETERMINISTIC (the checks re-run the
+            /// same inputs, always Ok), so the instance is built once
+            /// behind a `OnceLock` and lent out.
             #[allow(dead_code)]
-            pub fn lexer()
-            -> ::core::result::Result<
-                #runtime::lex::Lexer<char>,
-                #runtime::lex::LexCtorError,
-            > {
-                #runtime::lex::Lexer::new(
-                    #ws_out,
-                    #runtime_ws,
-                    ::std::vec![#(#runtime_regexes),*],
-                )
+            pub fn lexer() -> &'static #runtime::lex::Lexer<char> {
+                static LOCK: ::std::sync::OnceLock<
+                    #runtime::lex::Lexer<char>,
+                > = ::std::sync::OnceLock::new();
+                LOCK.get_or_init(|| {
+                    #runtime::lex::Lexer::new(
+                        #ws_out,
+                        #runtime_ws,
+                        ::std::vec![#(#runtime_regexes),*],
+                    )
+                    .expect("the checks validated this at expansion")
+                })
             }
 
             /// The grammar-data channel: the facts snapshot (exact

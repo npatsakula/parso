@@ -27,7 +27,7 @@ enum Shape {
 
 #[test]
 fn construction_checks_pass() {
-    let lexer = parso_json::lexer().expect("the JSON token set satisfies all six checks");
+    let lexer = parso_json::lexer();
     let grammar = parso_json::grammar();
     assert_eq!(grammar.validate(&"value"), Ok(()));
     assert_eq!(

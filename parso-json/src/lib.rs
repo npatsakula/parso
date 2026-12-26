@@ -4,9 +4,6 @@
 //! conflict-free, so it parses on the promoted O(n) engine), and
 //! serialization through the reversible printer.
 //!
-//! Enable with the `serde` cargo feature. The crate core stays
-//! zero-dependency.
-//!
 //! The [`Json`] handle is the API: construct once (checks, byte
 //! tables, LR tables), parse and serialize many times.
 //!
@@ -17,7 +14,6 @@
 //! them.
 
 use serde::Deserialize;
-use serde::de::DeserializeSeed;
 use serde::Serialize;
 
 lexer! {
@@ -51,16 +47,6 @@ pub fn scan(input: &str) -> Result<Vec<Spanned>, LexError> {
             })
             .collect()
     })
-}
-
-/// The structural index, emitted by our own macro for this grammar
-/// (the shape gate passed at compile time): one validating pass, one
-/// `(start, end)` pair per token with the token's kind beside it —
-/// the kind the scan itself resolved, no first-byte tables to drift.
-/// `scan` above stays as the compat/reference path; parity is pinned
-/// by the differential suites.
-fn structural_index(input: &str) -> Result<jsontok::Structural, LexError> {
-    jsontok::structural(input)
 }
 
 /// The macro-emitted structural pass (simdjson-style stage 1) for this
@@ -124,7 +110,8 @@ use crate::typed::{
 /// The rule list has ONE source: the `lexer!` invocation (the hand
 /// `Re<char>` mirror this delegate replaced was the sixth copy of
 /// the bridge's facts).
-pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
+pub fn lexer() -> &'static Lexer<char> {
+    // the macro's own OnceLock cache — construction is deterministic
     jsontok::lexer()
 }
 
@@ -265,14 +252,12 @@ fn lr_error(
     Error::syntax(offset, format!("expected {list}, {found}"))
 }
 
-/// A reusable JSON parser: all construction — the six lexer checks, the
-/// byte-level tables, grammar validation, LR(1) compilation — happens
-/// once in [`Json::new`]; [`Json::parse`] and [`Json::to_string`] reuse
-/// everything. The free functions ([`from_str`], [`to_string`],
-/// [`parse_ast`]) construct a fresh `Json` per call and pay that cost
-/// every time.
+/// A reusable JSON parser: all construction — the six lexer checks,
+/// the byte-level tables, grammar validation, the bridge proof, LR(1)
+/// compilation — happens once in [`Json::new`] (or, for the default
+/// depth, never more than once per process via [`Json::shared`]);
+/// [`Json::parse`] and [`Json::to_string`] reuse everything.
 pub struct Json {
-    lexer: Lexer<char>,
     byte_lexer: parso_core::lex::ByteLexer,
     grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
     lr: Option<parso_core::lr::Lr<char, &'static str, &'static str, &'static str>>,
@@ -298,8 +283,21 @@ impl Json {
     }
 
     /// Like [`Json::new`], with an explicit nesting limit.
+    /// The shared default handle: construction is DETERMINISTIC (the
+    /// DSL's checks ran at expansion, the bridge proof holds for this
+    /// build), so the default-depth handle is built once and lent.
+    pub fn shared() -> &'static Json {
+        static SHARED: std::sync::OnceLock<Json> =
+            std::sync::OnceLock::new();
+        SHARED.get_or_init(|| {
+            Json::with_max_depth(DEFAULT_MAX_DEPTH)
+                .expect("construction is deterministic: \
+                         validated at expansion, bridge proved")
+        })
+    }
+
     pub fn with_max_depth(max_depth: u32) -> Result<Json, Error> {
-        let lexer = lexer().map_err(|e| Error::custom(format!("lexer construction failed: {e}")))?;
+        let lexer = jsontok::lexer();
         let byte_lexer = lexer
             .compile_bytes()
             .expect("the JSON lexer compiles a byte lexer");
@@ -313,7 +311,7 @@ impl Json {
         // rules. A drifted mapping dies HERE.
         let bridge = parso_core::compat::Bridge::new(
             &grammar,
-            lexer.regexes(),
+            jsontok::lexer().regexes(),
             &json_grammar::TERMINALS,
             &json_grammar::TERMINAL_KINDS,
         )
@@ -322,7 +320,6 @@ impl Json {
         })?;
         let lr = parso_core::lr::Lr::try_compile(&grammar, &"value");
         Ok(Json {
-            lexer,
             byte_lexer,
             grammar,
             lr,
@@ -331,8 +328,6 @@ impl Json {
         })
     }
 
-    /// Lexes and parses a whole document to the named-AST form (the
-    /// deserialization-free half of [`Json::parse`]).
     /// The PROVED scanner↔parser bridge — kind→terminal lookup and
     /// the rule-derived print spellings, for consumers and tests.
     pub fn bridge(
@@ -341,6 +336,8 @@ impl Json {
         &self.bridge
     }
 
+    /// Lexes and parses a whole document to the named-AST form (the
+    /// deserialization-free half of [`Json::parse`]).
     pub fn parse_ast<'a>(
         &self,
         input: &'a str,
@@ -392,9 +389,10 @@ impl Json {
         Ok(out)
     }
 
-    /// The lexer this handle was built from (already checked).
-    pub fn lexer(&self) -> &Lexer<char> {
-        &self.lexer
+    /// The lexer this handle was built from (already checked,
+    /// cached — the macro's own `OnceLock`).
+    pub fn lexer(&self) -> &'static Lexer<char> {
+        lexer()
     }
 }
 
@@ -473,8 +471,6 @@ impl<T: serde::de::DeserializeOwned> JsonParser<T> {
         self.inner.to_string(value)
     }
 }
-
-/// Renders printed tokens as JSON text.
 
 // ---------------------------------------------------------------------
 // Errors
@@ -560,15 +556,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 // ---------------------------------------------------------------------
 // String escapes
 
-/// Decodes a JSON string body (without quotes); returns a borrowed
-/// slice when there are no escapes, otherwise builds an owned string.
 // ---------------------------------------------------------------------
-// The typed reader prototype: one record shape, read straight off the
-// structural index with no serde machinery — the `parser!` rung's
-// measurement. Fields dispatch on first byte and length, values parse
-// in place, strings borrow when escape-free. Parity with the serde
-// path is pinned by tests; the emitted-reader design discussion
-// follows from its numbers.
+// The read tier's ORACLE: one record shape, read straight off the
+// structural index with no serde machinery — the hand reader the
+// derived tiers race against (still ahead; see BENCHMARKS.md). Fields
+// dispatch on first byte and length, values parse in place, strings
+// borrow when escape-free.
 
 /// The bench document's record, as a plain public type.
 #[derive(Debug, Clone, PartialEq)]
@@ -585,7 +578,7 @@ pub struct Entry {
 /// (the derive default), duplicates last-wins, missing fields error.
 pub fn read_entries(input: &str) -> Result<Vec<Entry>> {
     let b = input.as_bytes();
-    let structural = structural_index(input).map_err(Error::from_lex)?;
+    let structural = scan_structural(input).map_err(Error::from_lex)?;
     let index = structural.spans;
     // Past the last token: a kind that matches nothing, so every
     // expect-path errors with the end-of-input offset.
@@ -889,6 +882,8 @@ const PLAIN: [Option<u8>; 128] = {
     t
 };
 
+/// Decodes a JSON string body (without quotes); returns a borrowed
+/// slice when there are no escapes, otherwise builds an owned string.
 pub(crate) fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
     if !raw.contains('\\') {
         return Ok(std::borrow::Cow::Borrowed(raw));

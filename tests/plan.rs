@@ -74,6 +74,6 @@ fn verified_route_matches_syntactic_on_the_real_grammars() {
 #[cfg(feature = "json")]
 #[test]
 fn plan_fixture_matches_the_emitted_lexer() {
-    let emitted = parso::json::lexer().expect("the checks re-run, Ok");
+    let emitted = parso::json::lexer();
     assert_eq!(emitted.regexes(), plan_common::json());
 }
