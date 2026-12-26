@@ -40,26 +40,14 @@
 //! cross-derive opacity the untagged gate records), so those are
 //! derive-time errors, never silent.
 
-use crate::names::{convert_case, parse_rename_all};
-use syn::spanned::Spanned as _;
+use crate::derive_model::{
+    echoed_params, has_deny_unknown, is_untagged, parse_field, parse_tag, parse_variant, Field, Var, VarKind,
+};
+use crate::names::parse_rename_all;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{Data, DeriveInput, Fields, Ident, Variant};
-
-/// One field of a struct or struct variant.
-struct Field {
-    ident: Ident,
-    json_name: String,
-    /// Read-accepted alternative spellings (write stays canonical).
-    aliases: Vec<String>,
-    /// `#[default]` / `#[default = "path"]` — absent fields route
-    /// here instead of erroring.
-    default: Option<syn::Path>,
-    ty: syn::Type,
-    optional: bool,
-    inner_ty: Option<syn::Type>,
-}
 
 /// Key-signature arms (D2): dispatch by (first content byte, quoted
 /// length), every member of a shared-signature group guarded by an
@@ -130,7 +118,7 @@ fn object_walk(
         .iter()
         .map(|f| {
             let acc = acc_ident(&f.ident);
-            let n = &f.json_name;
+            let n = &f.name;
             let expr = val_expr(
                 life,
                 f.inner_ty.as_ref().unwrap_or(&f.ty),
@@ -226,7 +214,7 @@ fn object_walk(
         .map(|f| {
             let i = &f.ident;
             let acc = acc_ident(i);
-            let n = &f.json_name;
+            let n = &f.name;
             if f.optional {
                 quote! { #i: #acc.flatten(), }
             } else if let Some(p) = &f.default {
@@ -460,36 +448,14 @@ pub fn expand(input: TokenStream) -> TokenStream {
         [only] => only.lifetime.clone(),
         _ => syn::Lifetime::new("'i", proc_macro2::Span::call_site()),
     };
-    let mut generic_params = quote! { #trait_life };
-    for param in &input.generics.params {
-        let p = match param {
-            syn::GenericParam::Lifetime(_) => continue,
-            syn::GenericParam::Type(t) => {
-                let id = &t.ident;
-                let bounds = &t.bounds;
-                if bounds.is_empty() {
-                    quote! { #id }
-                } else {
-                    quote! { #id: #bounds }
-                }
-            }
-            syn::GenericParam::Const(c) => {
-                let id = &c.ident;
-                let ty = &c.ty;
-                quote! { const #id: #ty }
-            }
-        };
-        generic_params.extend(quote! { , #p });
-    }
+    let echoed = echoed_params(&input.generics);
+    let generic_params = quote! { #trait_life #(, #echoed)* };
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
     // `#[untagged]` is a CONTAINER attribute (serde's placement);
     // so is `#[tag = "…"]` (internally tagged) — the two are mutual
     // exclusions, checked where they parse.
-    let untagged = input
-        .attrs
-        .iter()
-        .any(|a| a.path().is_ident("untagged"));
+    let untagged = is_untagged(&input.attrs);
     let tag = match parse_tag(&input.attrs) {
         Ok(t) => t,
         Err(e) => return e.to_compile_error().into(),
@@ -606,111 +572,6 @@ fn struct_bodies(
     deny_unknown: bool,
 ) -> TokenStream2 {
     object_walk(life, quote! { #name }, fs, deny_unknown, &[])
-}
-
-fn parse_field(
-    f: &syn::Field,
-    case: Option<crate::names::Case>,
-) -> Result<Field, syn::Error> {
-    let mut rename: Option<String> = None;
-    for a in &f.attrs {
-        if a.path().is_ident("field") {
-            match &a.meta {
-                syn::Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }),
-                    ..
-                }) => rename = Some(s.value()),
-                _ => {
-                    return Err(syn::Error::new_spanned(a, "expected #[field = \"...\"]"));
-                }
-            }
-        }
-    }
-    let ident = f.ident.clone().expect("named fields have idents");
-    let json_name = rename
-        .or_else(|| {
-            case.and_then(|c| {
-                convert_case(&syn::ext::IdentExt::unraw(&ident).to_string(), c).or_else(|| {
-                    let _ = ident;
-                    None
-                })
-            })
-        })
-        .unwrap_or_else(|| syn::ext::IdentExt::unraw(&ident).to_string());
-    if case.is_some()
-        && json_name.is_empty()
-    {
-        return Err(syn::Error::new(
-            ident.span(),
-            "the field name converts to nothing under \
-             #[rename_all] (name it explicitly with #[field])",
-        ));
-    }
-    let mut aliases = Vec::new();
-    let mut default = None;
-    for a in &f.attrs {
-        if a.path().is_ident("alias") {
-            match &a.meta {
-                syn::Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }),
-                    ..
-                }) => aliases.push(s.value()),
-                _ => {
-                    return Err(syn::Error::new_spanned(a, "expected #[alias = \"...\"]"))
-                }
-            }
-        } else if a.path().is_ident("default") {
-            default = Some(match &a.meta {
-                syn::Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }),
-                    ..
-                }) => syn::parse_str::<syn::Path>(&s.value())?,
-                _ => {
-                    let mut p: syn::Path =
-                        syn::parse_str("Default").unwrap();
-                    let seg = p.segments.last_mut().unwrap();
-                    let _ = seg;
-                    syn::parse_str("::core::default::Default")
-                        .unwrap()
-                }
-            });
-        }
-    }
-    let mut optional = false;
-    let mut inner_ty = None;
-    if let syn::Type::Path(p) = &f.ty
-        && let Some(seg) = p.path.segments.last()
-        && seg.ident == "Option"
-        && let syn::PathArguments::AngleBracketed(args) =
-            &seg.arguments
-        && args.args.len() == 1
-        && let Some(syn::GenericArgument::Type(inner)) =
-            args.args.first()
-    {
-        optional = true;
-        inner_ty = Some(inner.clone());
-    }
-    Ok(Field {
-        ident,
-        json_name,
-        aliases,
-        default,
-        ty: f.ty.clone(),
-        optional,
-        inner_ty,
-    })
 }
 
 // ---- untagged ambiguity analysis -----------------------------------
@@ -1046,138 +907,7 @@ fn untagged_body(
 }
 
 /// `#[deny_unknown]` — strict-schema mode.
-fn has_deny_unknown(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| a.path().is_ident("deny_unknown"))
-}
-
-/// `#[tag = "key"]` — the internally tagged mode's CONTAINER
-/// attribute (serde's placement). Malformed and empty keys error;
-/// `#[untagged]` alongside is a contradiction. Shared by both
-/// derives (one spelling of the gate).
-pub(crate) fn parse_tag(
-    attrs: &[syn::Attribute],
-) -> Result<Option<String>, syn::Error> {
-    let mut tag = None;
-    for a in attrs {
-        if !a.path().is_ident("tag") {
-            continue;
-        }
-        let value = match &a.meta {
-            syn::Meta::NameValue(syn::MetaNameValue {
-                value:
-                    syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    }),
-                ..
-            }) => s.value(),
-            _ => {
-                return Err(syn::Error::new(
-                    a.span(),
-                    "expected #[tag = \"...\"] naming the key that \
-                     carries the variant name",
-                ));
-            }
-        };
-        if value.is_empty() {
-            return Err(syn::Error::new(
-                a.span(),
-                "the tag key cannot be empty",
-            ));
-        }
-        tag = Some(value);
-    }
-    if tag.is_some() && attrs.iter().any(|a| a.path().is_ident("untagged"))
-    {
-        return Err(syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "an enum cannot be both #[untagged] and #[tag = \"...\"] — \
-             untagged dispatches on the payload's shape, #[tag] on a \
-             tag key",
-        ));
-    }
-    Ok(tag)
-}
-
 // ---- the enum lowering ----------------------------------------------
-
-enum VarKind {
-    Unit,
-    Newtype(syn::Type),
-    Tuple(Vec<syn::Type>),
-    Struct(Vec<Field>),
-}
-
-struct Var {
-    json_name: String,
-    ident: Ident,
-    kind: VarKind,
-}
-
-fn parse_variant(
-    v: &Variant,
-    case: Option<crate::names::Case>,
-) -> Result<Var, syn::Error> {
-    let mut rename: Option<String> = None;
-    for a in &v.attrs {
-        if a.path().is_ident("field") {
-            match &a.meta {
-                syn::Meta::NameValue(syn::MetaNameValue {
-                    value:
-                        syn::Expr::Lit(syn::ExprLit {
-                            lit: syn::Lit::Str(s),
-                            ..
-                        }),
-                    ..
-                }) => rename = Some(s.value()),
-                _ => {
-                    return Err(syn::Error::new_spanned(a, "expected #[field = \"...\"]"));
-                }
-            }
-        }
-    }
-    let json_name = rename
-        .or_else(|| {
-            case.and_then(|c| convert_case(&syn::ext::IdentExt::unraw(&v.ident).to_string(), c))
-        })
-        .unwrap_or_else(|| syn::ext::IdentExt::unraw(&v.ident).to_string());
-    if let Some(c) = case
-        && json_name.is_empty()
-    {
-        let _ = c;
-        return Err(syn::Error::new(
-            v.ident.span(),
-            "the variant name converts to nothing under \
-             #[rename_all] (name it explicitly with #[field])",
-        ));
-    }
-    let kind = match &v.fields {
-        Fields::Unit => VarKind::Unit,
-        Fields::Unnamed(u) => {
-            let mut tys = Vec::new();
-            for f in &u.unnamed {
-                tys.push(f.ty.clone());
-            }
-            if tys.len() == 1 {
-                VarKind::Newtype(tys.remove(0))
-            } else {
-                VarKind::Tuple(tys)
-            }
-        }
-        Fields::Named(n) => {
-            let mut fields = Vec::new();
-            for f in &n.named {
-                fields.push(parse_field(f, case)?);
-            }
-            VarKind::Struct(fields)
-        }
-    };
-    Ok(Var {
-        json_name,
-        ident: v.ident.clone(),
-        kind,
-    })
-}
 
 /// The two-shape enum read: bare string → unit variants; one-entry
 /// object → per-kind payload. The tag object pushes a depth+path
@@ -1203,16 +933,16 @@ fn enum_body(
         .collect::<Result<_, _>>()?;
     let mut seen = std::collections::BTreeSet::new();
     for v in &vars {
-        if !seen.insert(v.json_name.clone()) {
+        if !seen.insert(v.name.clone()) {
             return Err(syn::Error::new(
                 v.ident.span(),
-                format!("duplicate variant name `{}`", v.json_name),
+                format!("duplicate variant name `{}`", v.name),
             ));
         }
     }
     let expected: String = vars
         .iter()
-        .map(|v| format!("`{}`", v.json_name))
+        .map(|v| format!("`{}`", v.name))
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -1232,7 +962,7 @@ fn enum_body(
                     )
                 },
             };
-            (v.json_name.clone(), body)
+            (v.name.clone(), body)
         })
         .collect();
     let (string_arms, string_decoded) = sig_arms(string_entries);
@@ -1273,7 +1003,7 @@ fn enum_body(
         .map(|v| {
             let vident = &v.ident;
             let path = quote! { #name::#vident };
-            let vname = &v.json_name;
+            let vname = &v.name;
             let body = match &v.kind {
                 VarKind::Unit => quote! {{
                     // object form never carries a unit variant
@@ -1320,7 +1050,7 @@ fn enum_body(
                     }}
                 }
             };
-            (v.json_name.clone(), body)
+            (v.name.clone(), body)
         })
         .collect();
     let (object_arms, object_decoded) = sig_arms(object_entries);
@@ -1435,10 +1165,10 @@ fn tagged_body(
         .collect::<Result<_, _>>()?;
     let mut seen = std::collections::BTreeSet::new();
     for v in &vars {
-        if !seen.insert(v.json_name.clone()) {
+        if !seen.insert(v.name.clone()) {
             return Err(syn::Error::new(
                 v.ident.span(),
-                format!("duplicate variant name `{}`", v.json_name),
+                format!("duplicate variant name `{}`", v.name),
             ));
         }
     }
@@ -1461,7 +1191,7 @@ fn tagged_body(
     for v in &vars {
         if let VarKind::Struct(fields) = &v.kind {
             for f in fields {
-                let collides = f.json_name == tag
+                let collides = f.name == tag
                     || f.aliases.iter().any(|a| a == tag);
                 if collides {
                     return Err(syn::Error::new(
@@ -1481,7 +1211,7 @@ fn tagged_body(
     }
     let expected: String = vars
         .iter()
-        .map(|v| format!("`{}`", v.json_name))
+        .map(|v| format!("`{}`", v.name))
         .collect::<Vec<_>>()
         .join(", ");
     let deny = has_deny_unknown(enum_attrs);
@@ -1494,7 +1224,7 @@ fn tagged_body(
         .iter()
         .map(|v| {
             (
-                v.json_name.clone(),
+                v.name.clone(),
                 quote! {
                     __tag = ::core::option::Option::Some(__vname);
                 },
@@ -1509,7 +1239,7 @@ fn tagged_body(
         .map(|v| {
             let vident = &v.ident;
             let path = quote! { #name::#vident };
-            let vname = &v.json_name;
+            let vname = &v.name;
             let fields: &[Field] = match &v.kind {
                 VarKind::Unit => &[],
                 VarKind::Struct(fs) => fs.as_slice(),

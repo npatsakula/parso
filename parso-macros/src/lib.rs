@@ -67,6 +67,7 @@ use arms::{
     structural_single_byte_arm, Tail,
 };
 
+mod derive_model;
 mod derive_read_json;
 mod derive_read_xml;
 mod derive_write_json;

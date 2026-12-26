@@ -1328,3 +1328,16 @@ fn readers_say_what_the_grammar_expected() {
     }
     assert!(msg::<(u8, u8)>(r#"[1 2]"#).contains("expected ',' or ']', found `2`"));
 }
+
+/// A type with parameters of its own writes itself: the derive's `impl`
+/// header once began with a comma for it and did not compile.
+#[test]
+fn a_generic_struct_derives_its_writer() {
+    #[derive(parso_json::WriteJson)]
+    struct Wrapped<T: parso_json::WriteJson, const N: usize> {
+        inner: T,
+        many: Vec<T>,
+    }
+    let w = Wrapped::<u8, 3> { inner: 1, many: vec![2, 3] };
+    assert_eq!(parso_json::write(&w).unwrap(), r#"{"inner":1,"many":[2,3]}"#);
+}
