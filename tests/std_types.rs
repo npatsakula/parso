@@ -122,3 +122,67 @@ fn a_map_of_integer_keys_is_read_where_keys_are_text() {
     let e = json::read::<Keyed>(r#"{"ports":{"http":"x"},"flags":{},"letters":{}}"#).unwrap_err();
     assert!(e.to_string().contains(r#"expected an integer as a key, found "http""#), "{e}");
 }
+
+/// A shared or boxed `str` is text, a shared or boxed slice an array, a
+/// `SystemTime` the format's own moment: RFC 3339 text in JSON, an offset
+/// date-time in TOML, MessagePack's timestamp, CBOR's tag 0, BSON's date
+/// (to the millisecond) — before, none was read.
+#[test]
+fn shared_text_slices_and_moments_round_trip() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, msgpack::ReadMsgpack,
+        msgpack::WriteMsgpack, cbor::ReadCbor, cbor::WriteCbor, bson::ReadBson, bson::WriteBson)]
+    struct Later {
+        name: Rc<str>,
+        label: Arc<str>,
+        boxed: Box<str>,
+        at: SystemTime,
+    }
+    /// MessagePack's and CBOR's slices of bytes are byte strings, so a
+    /// slice of other items is written where `[T]` is.
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    struct Slices {
+        boxed: Box<[i32]>,
+        shared: Rc<[i32]>,
+        names: Arc<[String]>,
+    }
+    let v = Later { name: "n".into(), label: "l".into(), boxed: "b".into(), at: UNIX_EPOCH + Duration::from_millis(1_356_351_330_501) };
+    let text = json::write(&v).unwrap();
+    assert!(text.contains(r#""at":"2012-12-24T12:15:30.501Z""#), "{text}");
+    assert_eq!(json::read::<Later>(&text).unwrap(), v);
+    let t = toml::write(&v).unwrap();
+    assert!(t.contains("at = 2012-12-24T12:15:30.501Z"), "{t}");
+    assert_eq!(toml::read::<Later>(&t).unwrap(), v);
+    assert_eq!(msgpack::read::<Later>(&msgpack::write(&v).unwrap()).unwrap(), v);
+    assert_eq!(cbor::read::<Later>(&cbor::write(&v).unwrap()).unwrap(), v);
+    assert_eq!(bson::read::<Later>(&bson::write(&v).unwrap()).unwrap(), v);
+    let fine = UNIX_EPOCH + Duration::new(1, 7);
+    assert_eq!(json::read::<SystemTime>(&json::write(&fine).unwrap()).unwrap(), fine);
+    assert_eq!(cbor::read::<SystemTime>(&cbor::write(&fine).unwrap()).unwrap(), fine);
+    // CBOR's tag 1, seconds since 1970, is read too; a moment of no offset is no moment.
+    assert_eq!(cbor::read::<SystemTime>(&[0xC1, 0x18, 0x2A]).unwrap(), UNIX_EPOCH + Duration::from_secs(42));
+    assert!(toml::read::<Later>("name = 'n'\nlabel = 'l'\nboxed = 'b'\nat = 2012-12-24T12:15:30").is_err());
+    let e = json::read::<SystemTime>(r#""2012-02-30T00:00:00Z""#).unwrap_err();
+    assert!(e.to_string().contains("RFC 3339"), "{e}");
+
+    let s = Slices { boxed: Box::new([1, 2]), shared: Rc::from([3]), names: Arc::from(["a".to_string()]) };
+    assert_eq!(json::write(&s).unwrap(), r#"{"boxed":[1,2],"shared":[3],"names":["a"]}"#);
+    assert_eq!(json::read::<Slices>(&json::write(&s).unwrap()).unwrap(), s);
+    assert_eq!(toml::read::<Slices>(&toml::write(&s).unwrap()).unwrap(), s);
+    assert_eq!(bson::read::<Slices>(&bson::write(&s).unwrap()).unwrap(), s);
+}
+
+/// A 128-bit integer is its digits in JSON, whole; in MessagePack what 64
+/// bits hold, and past them an error — before, neither format read one.
+#[test]
+fn a_128_bit_integer_is_read_where_the_format_holds_it() {
+    assert_eq!(json::write(&u128::MAX).unwrap(), "340282366920938463463374607431768211455");
+    assert_eq!(json::read::<u128>("340282366920938463463374607431768211455").unwrap(), u128::MAX);
+    assert_eq!(json::read::<i128>(&json::write(&i128::MIN).unwrap()).unwrap(), i128::MIN);
+    for n in [u128::from(u64::MAX), 0] {
+        assert_eq!(msgpack::read::<u128>(&msgpack::write(&n).unwrap()).unwrap(), n);
+    }
+    assert_eq!(msgpack::read::<i128>(&msgpack::write(&i128::from(i64::MIN)).unwrap()).unwrap(), i128::from(i64::MIN));
+    let e = msgpack::write(&(u128::from(u64::MAX) + 1)).unwrap_err();
+    assert!(e.to_string().contains("outside what a MessagePack integer holds"), "{e}");
+}

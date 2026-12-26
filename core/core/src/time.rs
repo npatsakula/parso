@@ -70,6 +70,79 @@ pub fn from_unix(secs: i64, nanos: u32) -> Option<SystemTime> {
     whole?.checked_add(Duration::from_nanos(u64::from(nanos)))
 }
 
+/// `secs` since 1970 and `nanos` past them as RFC 3339 writes them, in
+/// UTC: `2012-12-24T12:15:30.501Z`, a fraction of a second only where
+/// there is one, its trailing zeros dropped. `None` before the year 0 or
+/// past 9999, which it has no digits for.
+pub fn to_rfc3339(secs: i64, nanos: u32) -> Option<String> {
+    let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
+    if !(0..=9999).contains(&y) {
+        return None;
+    }
+    let s = secs.rem_euclid(86_400);
+    let mut out = format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    if nanos != 0 {
+        out += format!(".{nanos:09}").trim_end_matches('0');
+    }
+    out.push('Z');
+    Some(out)
+}
+
+/// The moment RFC 3339 text says, as seconds since 1970 and the
+/// nanoseconds past them: `YYYY-MM-DDTHH:MM:SS`, a fraction of a second
+/// (cut to the nanosecond), and `Z` or an offset `±HH:MM`; `T` and `Z`
+/// in either case.
+pub fn from_rfc3339(text: &str) -> Option<(i64, u32)> {
+    let b = text.as_bytes();
+    let digits = |from: usize, n: usize| -> Option<i64> {
+        let part = b.get(from..from + n)?;
+        part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0, |v, d| v * 10 + i64::from(d - b'0')))
+    };
+    let sep = |at: usize, c: &[u8]| b.get(at).is_some_and(|x| c.contains(x));
+    if !(sep(4, b"-") && sep(7, b"-") && sep(10, b"Tt") && sep(13, b":") && sep(16, b":")) {
+        return None;
+    }
+    let (y, mo, d) = (digits(0, 4)?, digits(5, 2)?, digits(8, 2)?);
+    let (h, mi, s) = (digits(11, 2)?, digits(14, 2)?, digits(17, 2)?);
+    if d < 1 || d > i64::from(month_days(y, mo as u32)) || h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    let mut at = 19;
+    let mut nanos = 0;
+    if b.get(at) == Some(&b'.') {
+        let frac = b[at + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        if frac == 0 {
+            return None;
+        }
+        for (k, c) in b[at + 1..at + 1 + frac.min(9)].iter().enumerate() {
+            nanos += u32::from(c - b'0') * 10u32.pow(8 - k as u32);
+        }
+        at += 1 + frac;
+    }
+    let offset = match &b[at..] {
+        b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (oh, om) = (digits(at + 1, 2)?, digits(at + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            (oh * 60 + om) * 60 * if *sign == b'-' { -1 } else { 1 }
+        }
+        _ => return None,
+    };
+    Some((days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + s - offset, nanos))
+}
+
+/// `at` as RFC 3339 text, [`to_rfc3339`], or why it has none.
+pub fn system_time_text(at: std::time::SystemTime) -> Result<String, String> {
+    to_unix(at).and_then(|(s, n)| to_rfc3339(s, n)).ok_or_else(|| format!("{at:?} is outside the years 0 to 9999, which RFC 3339 writes"))
+}
+
+/// The moment RFC 3339 `text` says, [`from_rfc3339`], or why it is none.
+pub fn system_time_of(text: &str) -> Result<SystemTime, String> {
+    from_rfc3339(text).and_then(|(s, n)| from_unix(s, n)).ok_or_else(|| format!("expected an RFC 3339 date and time, found {text:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +164,15 @@ mod tests {
             assert_eq!(to_unix(from_unix(secs, nanos).unwrap()), Some((secs, nanos)));
         }
         assert_eq!(to_unix(UNIX_EPOCH - Duration::from_nanos(1)), Some((-1, 999_999_999)));
+    }
+
+    #[test]
+    fn a_moment_is_rfc_3339_text_to_the_nanosecond() {
+        for (secs, nanos, text) in [(0, 0, "1970-01-01T00:00:00Z"), (1_356_351_330, 501_000_000, "2012-12-24T12:15:30.501Z"), (-1, 1, "1969-12-31T23:59:59.000000001Z")] {
+            assert_eq!(to_rfc3339(secs, nanos).as_deref(), Some(text));
+            assert_eq!(from_rfc3339(text), Some((secs, nanos)));
+        }
+        assert_eq!(from_rfc3339("2012-12-24t13:15:30.5012345678+01:00"), Some((1_356_351_330, 501_234_567)));
+        assert_eq!((from_rfc3339("2012-02-30T00:00:00Z"), from_rfc3339("2012-12-24T12:15:30")), (None, None));
     }
 }

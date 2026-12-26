@@ -86,7 +86,16 @@ macro_rules! number_via_parse {
         }
     )*};
 }
-number_via_parse!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+number_via_parse!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128);
+
+/// A moment as RFC 3339 text, `"2012-12-24T12:15:30.501Z"`, any offset.
+impl<'i> Read<'i, Json> for std::time::SystemTime {
+    const KINDS: u16 = kind::TEXT;
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let parso_core::format::Spanned { value, span } = parso_core::format::Spanned::<Cow<'i, str>>::read(cur)?;
+        parso_core::time::system_time_of(&value).map_err(|e| Error::custom(e).with_span(span))
+    }
+}
 
 impl<'i> Read<'i, Json> for f64 {
     const KINDS: u16 = kind::NUMBER;

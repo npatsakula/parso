@@ -363,6 +363,21 @@ impl Write<Toml> for Datetime {
     }
 }
 
+/// A moment as an offset date-time in UTC, to the nanosecond.
+impl Write<Toml> for std::time::SystemTime {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        use crate::datetime::{Date, Offset, Time};
+        let outside = || Error::custom(format!("{self:?} is outside the years 0 to 9999, which TOML writes"));
+        let (secs, nanos) = parso_core::time::to_unix(*self).ok_or_else(outside)?;
+        let (y, month, day) = parso_core::time::civil_from_days(secs.div_euclid(86_400));
+        let year = u16::try_from(y).ok().filter(|y| *y <= 9999).ok_or_else(outside)?;
+        let s = secs.rem_euclid(86_400);
+        let date = Date { year, month: month as u8, day: day as u8 };
+        let time = Time { hour: (s / 3600) as u8, minute: (s / 60 % 60) as u8, second: (s % 60) as u8, nanosecond: nanos };
+        out.datetime(&Datetime { date: Some(date), time: Some(time), offset: Some(Offset::Z) })
+    }
+}
+
 impl Write<Toml> for str {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.string(self)

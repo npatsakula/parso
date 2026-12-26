@@ -1,6 +1,7 @@
 //! The standard library's types read and written as another type a
 //! format has, for every format that has it: `Rc` and `Arc` as what
-//! they hold; `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]` as an
+//! they hold, and `Box<str>` or `Rc<[T]>` as a string or an array;
+//! `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]` as an
 //! array; `char` as a string of one character; the `NonZero` integers
 //! as their integer; `PhantomData` as `()`; `Duration` as the array
 //! `[secs, nanos]`; the `std::net` addresses and `PathBuf` as text.
@@ -48,6 +49,33 @@ macro_rules! shared {
     )*};
 }
 shared!(Rc, Arc);
+
+/// A shared or boxed string read as text, a shared or boxed slice as an
+/// array; each is written as what it holds, by `Write` of `str` or `[T]`.
+macro_rules! unsized_of {
+    ($($p:ident),*) => {$(
+        impl<'i, F: Format> Read<'i, F> for $p<str>
+        where
+            Cow<'i, str>: Read<'i, F>,
+        {
+            const KINDS: u16 = kind::TEXT;
+            fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
+                Cow::<str>::read(cur).map(|text| $p::from(&*text))
+            }
+        }
+
+        impl<'i, F: Format, T> Read<'i, F> for $p<[T]>
+        where
+            Vec<T>: Read<'i, F>,
+        {
+            const KINDS: u16 = <Vec<T> as Read<'i, F>>::KINDS;
+            fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
+                Vec::<T>::read(cur).map($p::from)
+            }
+        }
+    )*};
+}
+unsized_of!(Box, Rc, Arc);
 
 /// A collection read from an array as a `Vec` is, and written as one of
 /// references to its items, in its order.

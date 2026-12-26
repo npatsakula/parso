@@ -216,3 +216,35 @@ impl<T: Write<Cbor>> Write<Cbor> for Embedded<T> {
         put::bytes(out, &inner)
     }
 }
+
+/// A moment: written as RFC 3339 text under tag 0, to the nanosecond;
+/// read from that, or from seconds since 1970 under tag 1, an integer or
+/// a float.
+impl<'i> Read<'i, Cbor> for std::time::SystemTime {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        use parso_core::format::Spanned;
+        match cur.tag() {
+            Some(0) => {
+                let Spanned { value, span } = Spanned::<Cow<'i, str>>::read(cur)?;
+                parso_core::time::system_time_of(&value).map_err(|e| Error::custom(e).with_span(span))
+            }
+            Some(1) => {
+                let Spanned { value, span } = Spanned::<f64>::read(cur)?;
+                let (secs, frac) = (value.floor(), value - value.floor());
+                let at = (secs.is_finite() && secs.abs() < 9.2e18)
+                    .then(|| parso_core::time::from_unix(secs as i64, ((frac * 1e9) as u32).min(999_999_999)))
+                    .flatten();
+                at.ok_or_else(|| Error::custom(format!("{value} seconds since 1970 is past what a `SystemTime` holds")).with_span(span))
+            }
+            _ => Err(cur.refused("a time, under tag 0 or 1")),
+        }
+    }
+}
+
+impl Write<Cbor> for std::time::SystemTime {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let text = parso_core::time::system_time_text(*self).map_err(Error::custom)?;
+        put::tag(out, 0);
+        put::str(out, &text)
+    }
+}

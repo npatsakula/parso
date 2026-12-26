@@ -130,6 +130,21 @@ one_element! {
         |this, out| put::regex(out, &this.pattern, &this.options))
 }
 
+/// A moment as a date, to the millisecond: a finer one is written with
+/// what is past the millisecond dropped, toward 1970.
+impl<'i> Read<'i, Bson> for std::time::SystemTime {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let parso_core::format::Spanned { value, span } = parso_core::format::Spanned::<DateTime>::read(cur)?;
+        value.to_system_time().ok_or_else(|| Error::custom(format!("{value} is past what a `SystemTime` holds")).with_span(span))
+    }
+}
+
+impl Write<Bson> for std::time::SystemTime {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        DateTime::from_system_time(*self).write(out)
+    }
+}
+
 impl<'i> Read<'i, Bson> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if cur.at_document() {

@@ -180,6 +180,27 @@ write_int!(u8 => write_u64, u16 => write_u64, u32 => write_u64,
     i8 => write_i64, i16 => write_i64, i32 => write_i64,
     i64 => write_i64, isize => write_i64);
 
+/// Past 64 bits as its digits, which a JSON number holds whole.
+macro_rules! write_wide {
+    ($($t:ty),*) => {$(
+        impl Write<Json> for $t {
+            fn write(&self, out: &mut String) -> Result<(), Error> {
+                use std::fmt::Write as _;
+                write!(out, "{self}").expect("a String takes it");
+                Ok(())
+            }
+        }
+    )*};
+}
+write_wide!(u128, i128);
+
+/// A moment as RFC 3339 text in UTC, to the nanosecond.
+impl Write<Json> for std::time::SystemTime {
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        parso_core::time::system_time_text(*self).map_err(Error::custom)?.as_str().write(out)
+    }
+}
+
 impl Write<Json> for f32 {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
@@ -261,6 +282,13 @@ impl<K: TextKey, V: Write<Json>, H> Write<Json> for HashMap<K, V, H> {
 }
 
 impl<T: Write<Json>> Write<Json> for Vec<T> {
+    #[inline]
+    fn write(&self, out: &mut String) -> Result<(), Error> {
+        self.as_slice().write(out)
+    }
+}
+
+impl<T: Write<Json>> Write<Json> for [T] {
     fn write(&self, out: &mut String) -> Result<(), Error> {
         out.reserve(room(self));
         crate::spell!(out, sp::LBracket);

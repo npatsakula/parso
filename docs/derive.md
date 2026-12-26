@@ -71,11 +71,18 @@ In MessagePack, CBOR and BSON, `Vec<u8>`, `[u8; N]`, `&[u8]`,
 
 In JSON, TOML, MessagePack, CBOR and BSON, the standard library's types
 are read and written as another type the format has: `Box`, `Rc` and
-`Arc` as what they hold; `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]`
+`Arc` as what they hold, of a `str` as text and of a slice as an array
+(written where `[T]` is: not in MessagePack and CBOR, whose slice of
+bytes is a byte string); `VecDeque`, `BTreeSet`, `HashSet` and `[T; N]`
 as an array; `char` as a string of one character; `NonZeroU32` and the
 other `NonZero` integers as their integer; `PhantomData` as `()`;
 `Duration` as the array `[secs, nanos]`; `IpAddr`, `SocketAddr` and the
-other `std::net` addresses, and `PathBuf`, as text. A value that is not
+other `std::net` addresses, and `PathBuf`, as text; `SystemTime` as
+the format's moment: RFC 3339 text in JSON (`"2012-12-24T12:15:30.501Z"`),
+an offset date-time in TOML, MessagePack's timestamp, CBOR's tag 0
+(and tag 1 read), BSON's date (to the millisecond, finer dropped). A
+`u128` or `i128` is its digits in JSON, and in MessagePack and CBOR
+what 64 bits hold, an error past them. A value that is not
 one, an array of the wrong length or a `0`, is an error at its span.
 
 A map's key in JSON, TOML and BSON is text: `String`, `Cow<str>`,
@@ -415,9 +422,9 @@ tags, missing against null, and errors at a path (``at
   write bounds, and `validate`'s checks (a `try_from` type does that
   work). serde's `skip_serializing` and `skip_deserializing` are
   `skip_write` and `skip_read` here.
-- **Types not taken:** `Box<[T]>`, `Rc<str>` and `Arc<[T]>`, and
-  `SystemTime`; `u128` past 64 bits in JSON and MessagePack (CBOR
-  refuses it with the range).
+- **Types:** a `Box<[T]>`, `Rc<[T]>` or `Arc<[T]>` of other than
+  bytes is not written in MessagePack and CBOR; a `u128` past 64 bits
+  is refused there.
 - **Refused, by design.** XML, DER and protobuf refuse the keys they
   cannot read (`tag`, `default`, `alias`); deser has no such formats.
   A `Limits::depth` raised far past its default can overflow the stack

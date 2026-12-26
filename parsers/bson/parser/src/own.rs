@@ -182,65 +182,15 @@ impl DateTime {
     /// dropped. `None` before the year 0 or past 9999, which it has no
     /// digits for.
     pub fn to_rfc3339(&self) -> Option<String> {
-        let (secs, ms) = (self.0.div_euclid(1000), self.0.rem_euclid(1000));
-        let (y, mo, d) = time::civil_from_days(secs.div_euclid(86_400));
-        if !(0..=9999).contains(&y) {
-            return None;
-        }
-        let s = secs.rem_euclid(86_400);
-        let mut out = format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
-        if ms != 0 {
-            out += format!(".{ms:03}").trim_end_matches('0');
-        }
-        out.push('Z');
-        Some(out)
+        time::to_rfc3339(self.0.div_euclid(1000), self.0.rem_euclid(1000) as u32 * 1_000_000)
     }
 
     /// The moment RFC 3339 text says, `YYYY-MM-DDTHH:MM:SS`, a fraction
     /// of a second (cut to the millisecond), and `Z` or an offset
     /// `±HH:MM`; `T` and `Z` in either case.
     pub fn parse_rfc3339(text: &str) -> Result<DateTime, Error> {
-        let bad = || Error::custom(format!("{text:?} is no RFC 3339 date and time"));
-        let b = text.as_bytes();
-        let digits = |from: usize, n: usize| -> Option<i64> {
-            let part = b.get(from..from + n)?;
-            part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0, |v, d| v * 10 + i64::from(d - b'0')))
-        };
-        let sep = |at: usize, c: &[u8]| b.get(at).is_some_and(|x| c.contains(x));
-        let ok = sep(4, b"-") && sep(7, b"-") && sep(10, b"Tt") && sep(13, b":") && sep(16, b":");
-        let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) =
-            (digits(0, 4), digits(5, 2), digits(8, 2), digits(11, 2), digits(14, 2), digits(17, 2))
-        else {
-            return Err(bad());
-        };
-        if !ok || d < 1 || d > i64::from(time::month_days(y, mo as u32)) || h > 23 || mi > 59 || s > 59 {
-            return Err(bad());
-        }
-        let mut at = 19;
-        let mut ms = 0;
-        if b.get(at) == Some(&b'.') {
-            let frac = b[at + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
-            if frac == 0 {
-                return Err(bad());
-            }
-            for (k, c) in b[at + 1..at + 1 + frac.min(3)].iter().enumerate() {
-                ms += i64::from(c - b'0') * [100, 10, 1][k];
-            }
-            at += 1 + frac;
-        }
-        let offset = match &b[at..] {
-            b"Z" | b"z" => 0,
-            [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
-                let (Some(oh), Some(om)) = (digits(at + 1, 2), digits(at + 4, 2)) else { return Err(bad()) };
-                if oh > 23 || om > 59 {
-                    return Err(bad());
-                }
-                (oh * 60 + om) * 60 * if *sign == b'-' { -1 } else { 1 }
-            }
-            _ => return Err(bad()),
-        };
-        let secs = time::days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + s - offset;
-        Ok(DateTime(secs * 1000 + ms))
+        let (secs, nanos) = time::from_rfc3339(text).ok_or_else(|| Error::custom(format!("{text:?} is no RFC 3339 date and time")))?;
+        Ok(DateTime(secs * 1000 + i64::from(nanos / 1_000_000)))
     }
 }
 
