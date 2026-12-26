@@ -1399,6 +1399,18 @@ pub fn lexer(input: TokenStream) -> TokenStream {
 // alternative names its production; the node is the rule. `Grammar`
 // construction, validation and LR promotion all run here in the macro:
 // failures become compile errors at the offending rule.
+//
+// **The ambiguity stance** (the original's `contextFree`, and the
+// stance the design note demands: reject, never silently resolve):
+// the DSL is the strict tier. An LR(1)-conflict-free promotion is
+// itself an unambiguity proof — those grammars pay nothing more.
+// A grammar that derives no terminal string is a compile error (the
+// exact productivity fixed point — an LR-promotable grammar can
+// still be useless). Anything the promotion declines gets the
+// budgeted `check_ambiguity`, and a found ambiguity is a compile
+// error naming a witness string. The core `Grammar` with its forest
+// engine remains the permissive tier — ambiguity surfaced as a
+// multi-parse, never ordered away — for callers that want it.
 
 /// One sequence element before sugar lowering.
 #[derive(Clone)]
@@ -1756,9 +1768,86 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         )
         .to_compile_error();
     }
-    // LR promotion is optional (the forest engine is always correct);
-    // nothing to enforce here, but failures of the two hard checks
-    // above never reach the user's build.
+    // The ambiguity stance (the original's `contextFree`: reject at
+    // construction, never resolve silently). First the empty-language
+    // gate — the exact productivity fixed point, because an
+    // LR-promotable grammar can still derive nothing. Then: LR(1)-
+    // conflict-free promotion is itself an unambiguity proof — those
+    // grammars pay nothing more. Anything the promotion declines (a
+    // conflict, or the state cap) gets the budgeted check, and an
+    // ambiguous grammar is a COMPILE ERROR; the core `Grammar` +
+    // forest engine remain the permissive tier for callers that want
+    // ambiguity surfaced instead of rejected.
+    let dump = std::env::var_os("PARSO_DUMP").is_some();
+    let start_nt = start_str.as_str();
+    if grammar.language_is_empty(&start_nt) {
+        return syn::Error::new(
+            parsed.name.span(),
+            "the grammar derives no terminal string \
+             (empty language)",
+        )
+        .to_compile_error();
+    }
+    match parso_core::lr::Lr::try_compile(&grammar, &start_nt) {
+        Some(_) => {
+            if dump {
+                eprintln!(
+                    "grammar {}: LR(1)-clean — unambiguous by construction",
+                    parsed.name
+                );
+            }
+        }
+        None => {
+            let verdict = grammar
+                .check_ambiguity(&start_nt, 6)
+                .expect("the ambiguity budget is 6 >= 1");
+            match verdict {
+                parso_core::cfg::Ambiguity::Ambiguous(witness) => {
+                    let w = witness
+                        .iter()
+                        .map(|t| match t {
+                            parso_core::cfg::Tok::Exact(c) => {
+                                format!("'{c}'")
+                            }
+                            parso_core::cfg::Tok::Payload(p) => {
+                                p.to_string()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    return syn::Error::new(
+                        parsed.name.span(),
+                        format!(
+                            "the grammar is ambiguous: `{w}` parses to \
+                             two or more trees (LR(1) promotion declined; \
+                             the DSL rejects ambiguous grammars — \
+                             parso_core::cfg::Grammar with the forest \
+                             engine is the permissive tier)"
+                        ),
+                    )
+                    .to_compile_error();
+                }
+                parso_core::cfg::Ambiguity::EmptyLang => {
+                    return syn::Error::new(
+                        parsed.name.span(),
+                        "the grammar derives no terminal string \
+                         (empty language)",
+                    )
+                    .to_compile_error();
+                }
+                parso_core::cfg::Ambiguity::SeemsUnambiguous => {
+                    if dump {
+                        eprintln!(
+                            "grammar {}: LR(1) promotion declined; the \
+                             budgeted ambiguity check found none — the \
+                             forest engine serves this grammar",
+                            parsed.name
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     // Emission.
     let module = format_ident!("{}", parsed.name.to_string().to_lowercase());
@@ -1836,5 +1925,54 @@ fn sym_ref(s: &parso_core::cfg::Sym<char, String, String>) -> parso_core::cfg::S
         parso_core::cfg::Sym::Exact(c) => parso_core::cfg::Sym::Exact(*c),
         parso_core::cfg::Sym::Payload(p) => parso_core::cfg::Sym::Payload(p),
         parso_core::cfg::Sym::NonTerm(n) => parso_core::cfg::Sym::NonTerm(n),
+    }
+}
+
+#[cfg(test)]
+mod grammar_tests {
+    use super::*;
+    use quote::quote;
+
+    fn expand(src: proc_macro2::TokenStream) -> String {
+        let parsed: GrammarInput = syn::parse2(src).expect("parses");
+        expand_grammar(parsed).to_string()
+    }
+
+    /// The ambiguity stance: an LR-declined, genuinely ambiguous
+    /// grammar is a COMPILE ERROR naming a witness string (the
+    /// original's `ContextFreeCtorAmbiguous`, wired into the DSL).
+    /// The dangling-else shape — `s ::= 'x' | 'x' 'e' | if ...` in
+    /// its minimal form: two derivations of `a` below.
+    #[test]
+    fn ambiguous_grammar_is_a_compile_error() {
+        // s ::= s s | 'a' — the minimal ambiguous shape: "a a a"
+        // splits two ways.
+        let out = expand(quote! {
+            Amb {
+                start s;
+                rule s { s s = "more", 'a' = "one" }
+            }
+        });
+        assert!(
+            out.contains("the grammar is ambiguous"),
+            "got: {out}"
+        );
+        assert!(out.contains("'a'"), "the witness names its tokens: {out}");
+    }
+
+    /// A grammar whose start derives nothing is rejected at
+    /// construction too (the original's `ContextFreeCtorEmptyLang`).
+    #[test]
+    fn empty_language_is_a_compile_error() {
+        let out = expand(quote! {
+            Empty {
+                start s;
+                rule s { 'a' s = "more" }
+            }
+        });
+        assert!(
+            out.contains("derives no terminal string"),
+            "got: {out}"
+        );
     }
 }

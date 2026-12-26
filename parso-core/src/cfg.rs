@@ -648,6 +648,41 @@ where
     /// derivation trees, but `parse` computes the least fixed point and
     /// returns a finite AST set — this check mirrors that, rather than
     /// rejecting.
+    /// Whether `start` derives any terminal string at all — the
+    /// productivity fixed point (exact, no enumeration budget): a
+    /// nonterminal is productive when some production of it has every
+    /// symbol terminal or productive. The strict tier's empty-language
+    /// gate: an LR-promotable grammar can still derive nothing
+    /// (`s ::= 'a' s` — conflict-free, useless), and the original
+    /// rejects that at construction.
+    pub fn language_is_empty(&self, start: &Nt) -> bool {
+        let mut productive = std::collections::BTreeSet::new();
+        loop {
+            let mut grew = false;
+            'nt: for (_, nts) in self.nodes.iter() {
+                for (nt, prods) in nts.iter() {
+                    if productive.contains(nt) {
+                        continue;
+                    }
+                    for syms in prods.values() {
+                        if syms.iter().all(|s| match s {
+                            Sym::Exact(_) | Sym::Payload(_) => true,
+                            Sym::NonTerm(n) => productive.contains(n),
+                        }) {
+                            productive.insert(nt.clone());
+                            grew = true;
+                            continue 'nt;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        !productive.contains(start)
+    }
+
     pub fn check_ambiguity(
         &self,
         start: &Nt,
@@ -1695,5 +1730,27 @@ mod tests {
         // remaining recursion — arena ASTs would fix it); keep the test
         // about print/parse by skipping it.
         std::mem::forget((ast, reparsed));
+    }
+
+    #[test]
+    fn language_emptiness_is_exact() {
+        // The productivity fixed point answers exactly, where a
+        // budgeted enumeration cannot: this grammar is conflict-free
+        // (it would promote to LR) yet derives nothing.
+        let empty = G::from_prods([
+            ("s", "s", Some("more"), vec![e("a"), n("s")]),
+        ])
+        .unwrap();
+        assert!(empty.language_is_empty(&"s"));
+        // A productive chain through a link-cycled grammar (o.test's
+        // A0/A1 shape): not empty.
+        assert!(!expr_grammar().language_is_empty(&"expr"));
+        // Empty through mutual recursion without a base case.
+        let mutual = G::from_prods([
+            ("s", "s", Some("one"), vec![n("t")]),
+            ("t", "t", Some("two"), vec![n("s")]),
+        ])
+        .unwrap();
+        assert!(mutual.language_is_empty(&"s"));
     }
 }

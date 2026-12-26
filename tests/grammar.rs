@@ -141,6 +141,12 @@ fn sugar_lowers_to_its_desugared_twin() {
     ])
     .unwrap();
     assert_eq!(lists::grammar(), hand);
+    // The sugar stays LR(1)-clean: the construction-time ambiguity
+    // stance costs these grammars nothing (promotion is the proof).
+    assert!(
+        lists::grammar().compile(&lists::START).unwrap().uses_lr(),
+        "the sugar grammar must stay LR(1)-promotable"
+    );
     // And it parses what the sugar promises.
     let lists_grammar = lists::grammar();
     let parser = lists_grammar.compile(&lists::START).unwrap();
@@ -179,4 +185,9 @@ fn groups_become_fresh_nonterminals() {
     ])
     .unwrap();
     assert_eq!(grouped::grammar(), hand);
+    // Same stance pin as `lists`: promotion proves unambiguity.
+    assert!(
+        grouped::grammar().compile(&grouped::START).unwrap().uses_lr(),
+        "the group grammar must stay LR(1)-promotable"
+    );
 }
