@@ -402,7 +402,17 @@ impl Handle {
                     self.said[col].clone()
                 })
                 .collect();
-            return Err(parso_core::syntax::unexpected(offset, expected, found.as_ref()));
+            // The rules in progress, walked for on this cold path only.
+            let before: Vec<u32> = scan.kinds[..e.pos].iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
+            let frames = parso_core::lr::Walk::frames(&*self.lr, self.lr.plan().cols(), e.pos, |i| before[i] as usize);
+            let contexts = frames
+                .iter()
+                .map(|f| parso_core::error::Context {
+                    rule: self.lr.plan().node(f.nt).clone().into(),
+                    at: Some(scan.spans.get(f.pos).map_or(end, |&(from, _)| from as usize)),
+                })
+                .collect();
+            return Err(parso_core::syntax::unexpected(offset, expected, found.as_ref()).with_contexts(contexts));
         }
         // The fold: a node a production, its children in `kids`; beside
         // each value where it starts and how deep it is.

@@ -261,6 +261,7 @@ pub(super) fn direct_lr(
         ExpectedTerm::Exact(e) => quote! { #runtime::lr::ExpectedTerm::Exact(#e) },
         ExpectedTerm::Payload(p) => quote! { #runtime::lr::ExpectedTerm::Payload(#p) },
     });
+    let node_names: Vec<&str> = (0..nts).map(|nt| *plan.node(nt)).collect();
     let (n_actions, n_gotos) = (actions.len(), gotos.len());
     let initial_rows = both(plan.initial());
     if crate::dumping() {
@@ -284,6 +285,9 @@ pub(super) fn direct_lr(
         static __PARSO_ACTIONS: [u32; #n_actions] = [#(#actions),*];
         static __PARSO_GOTOS: [u32; #n_gotos] = [#(#gotos),*];
         const __PARSO_TERMS: [#runtime::lr::ExpectedTerm<char, &'static str>; #cols] = [#(#terms),*];
+        /// Each nonterminal's rule, as an error names what it was parsing.
+        #[allow(dead_code)]
+        static __PARSO_NODES: [&str; #nts] = [#(#node_names),*];
 
         /// What could have stood at `pos`: the tokens before it walked
         /// again and each terminal asked of the tables.
@@ -305,6 +309,24 @@ pub(super) fn direct_lr(
                 pos,
                 expected: expected.into_iter().map(|c| __PARSO_TERMS[c].clone()).collect(),
             }
+        }
+
+        /// The rules in progress at `pos`, innermost first: the tokens
+        /// before it walked again and the parse finished by the tables.
+        /// Asked only where an error is said, so a `ParseError` stays as
+        /// small as it was.
+        #[cold]
+        #[inline(never)]
+        #[allow(dead_code)]
+        fn __parso_frames(kinds: &[u8], pos: usize) -> ::std::vec::Vec<#runtime::lr::Frame> {
+            let rows = #runtime::lr::Rows {
+                actions: &__PARSO_ACTIONS,
+                gotos: &__PARSO_GOTOS,
+                cols: #cols,
+                nts: #nts,
+                initial: #initial_rows,
+            };
+            #runtime::lr::Walk::frames(&rows, #cols, pos, |i: usize| __PARSO_COL[kinds[i] as usize] as usize)
         }
     };
     let parse_kinds = if tabled {

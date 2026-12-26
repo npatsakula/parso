@@ -150,7 +150,11 @@ fn parsed(handle: &Handle, emitted: &Emitted<'_>, docs: &[Vec<u8>], damage: usiz
         let Some(theirs) = (emitted.parse)(input) else { return };
         let ours = handle.parse_bytes(input);
         let shown = String::from_utf8_lossy(&input[..input.len().min(200)]).into_owned();
-        assert_eq!(ours.as_ref().err(), theirs.as_ref(), "{shown:?}");
+        // The same refusal: where, what could have stood there, what was
+        // found. The handle says the rules it was in besides, which an
+        // emitted `grammar!` reader does not ask after.
+        let plain = |e: &SyntaxError| (e.span(), e.expected().cloned(), e.found().cloned());
+        assert_eq!(ours.as_ref().err().map(plain), theirs.as_ref().map(plain), "{shown:?}");
         if let Ok(tree) = &ours {
             let mut tape = Vec::new();
             (emitted.kinds)(&narrow(&tree.tokens().kinds), &mut tape).expect("the emitted tables take it");

@@ -265,7 +265,13 @@ pub struct ParseError<Ex, Pn> {
     pub expected: Vec<ExpectedTerm<Ex, Pn>>,
 }
 
-
+/// A rule in progress where a parse was refused: its nonterminal, and
+/// the token it started at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub nt: usize,
+    pub pos: usize,
+}
 
 impl<Ex: std::fmt::Debug, Pn: std::fmt::Debug> std::fmt::Display for ParseError<Ex, Pn> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -308,7 +314,7 @@ pub enum Step<S> {
 
 /// LR tables as a walk needs them, for what an error says.
 pub trait Walk {
-    type State: Copy;
+    type State: Copy + Eq + std::hash::Hash;
     fn initial(&self) -> Self::State;
     fn step(&self, state: Self::State, col: usize) -> Step<Self::State>;
     /// The state reached by `nt` over `under`.
@@ -341,6 +347,114 @@ pub trait Walk {
             }
         }
         self.expected_over(cols, &stack)
+    }
+
+    /// The rules in progress after the first `pos` tokens, innermost
+    /// first, each with the token it started at: what an error says it
+    /// was parsing.
+    ///
+    /// The tables keep no items, so the parse is finished instead: the
+    /// tokens walked again, each with where its symbol started, and then
+    /// the shortest way on to an accept, by fewest tokens shifted, found
+    /// breadth first over the tables alone: a state that reduces alike
+    /// whatever comes is reduced at once, and of two ways as deep into
+    /// the stack as it was, as high above it and in the same state, the
+    /// first is kept, for every way can be finished and the first is the
+    /// shorter (16384 ways at most, else none is said). Each reduction
+    /// on that way of two symbols or more that takes in tokens both from
+    /// before `pos` and from the way on is a rule those were in and had
+    /// not finished. Cold, as `expected` is.
+    fn frames(&self, cols: usize, pos: usize, col: impl Fn(usize) -> usize) -> Vec<Frame> {
+        let mut stack = vec![(self.initial(), 0usize)];
+        for i in 0..pos {
+            let c = col(i);
+            loop {
+                let top = stack.last().expect("a state").0;
+                match self.step(top, c) {
+                    Step::Shift(next) => {
+                        stack.push((next, i));
+                        break;
+                    }
+                    Step::Reduce(len, nt) => {
+                        let start = if len == 0 { i } else { stack[stack.len() - len].1 };
+                        stack.truncate(stack.len() - len);
+                        stack.push((self.goto(stack.last().expect("a state").0, nt), start));
+                    }
+                    Step::Accept | Step::Error => return Vec::new(),
+                }
+            }
+        }
+        // A way on: how much of the stack as it was is `left`, the states
+        // above it, and the frames so far. Each state above says whether
+        // it holds a token of the way on, and where it starts if it holds
+        // one from before `pos` (a rule made again of those holds no new
+        // token, and starts where they did).
+        #[derive(Clone)]
+        struct Way<S> {
+            left: usize,
+            above: Vec<(S, bool, Option<usize>)>,
+            frames: Vec<Frame>,
+        }
+        let reduce = |way: &mut Way<Self::State>, len: usize, nt: usize| {
+            let off = len.min(way.above.len());
+            let popped: Vec<_> = way.above.drain(way.above.len() - off..).collect();
+            let fresh = popped.iter().any(|e| e.1);
+            let start = if len > off {
+                way.left -= len - off;
+                Some(stack[way.left].1)
+            } else {
+                popped.first().and_then(|e| e.2)
+            };
+            // A rule of old symbols and new is one the input was in and
+            // had not finished; a rule of one symbol is only its child.
+            if let (true, Some(at), true) = (fresh, start, len > 1) {
+                if way.frames.last().is_none_or(|f| f.nt != nt || f.pos != at) {
+                    way.frames.push(Frame { nt, pos: at });
+                }
+            }
+            let under = way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
+            way.above.push((self.goto(under, nt), fresh, start));
+        };
+        let top = |way: &Way<Self::State>| way.above.last().map_or(stack[way.left - 1].0, |e| e.0);
+        // The one reduction a state makes whatever comes, if it is so.
+        let forced = |state: Self::State| {
+            let mut one = None;
+            for c in 0..cols {
+                match self.step(state, c) {
+                    Step::Error => {}
+                    Step::Reduce(len, nt) if one.is_none_or(|o| o == (len, nt)) => one = Some((len, nt)),
+                    _ => return None,
+                }
+            }
+            one
+        };
+        const MOST: usize = 1 << 14;
+        let mut seen = std::collections::HashSet::from([(stack.len(), 0, stack[stack.len() - 1].0)]);
+        let mut queue = std::collections::VecDeque::from([Way { left: stack.len(), above: Vec::new(), frames: Vec::new() }]);
+        while let Some(from) = queue.pop_front() {
+            for c in 0..cols {
+                let mut way = from.clone();
+                loop {
+                    match self.step(top(&way), c) {
+                        Step::Accept => return way.frames,
+                        Step::Error => break,
+                        Step::Reduce(len, nt) => reduce(&mut way, len, nt),
+                        Step::Shift(next) => {
+                            way.above.push((next, true, None));
+                            while let Some((len, nt)) = forced(top(&way)) {
+                                reduce(&mut way, len, nt);
+                            }
+                            let key = (way.left, way.above.len(), top(&way));
+                            if seen.len() < MOST && seen.insert(key) {
+                                queue.push_back(way);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
     }
 
     /// The columns the tables take with `stack` the states a parse has
@@ -1093,7 +1207,10 @@ where
     /// walked again, cold.
     #[cold]
     fn refused_at(&self, cols: &[u32], pos: usize) -> ParseError<Ex, Pn> {
-        ParseError { pos, expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect() }
+        ParseError {
+            pos,
+            expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect(),
+        }
     }
 
     /// Each token's column, `u32::MAX` for one no terminal is.

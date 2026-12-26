@@ -183,10 +183,15 @@ fn the_tree_keeps_what_was_written() {
 #[test]
 fn an_error_says_where_and_what_could_stand_there() {
     let said = |text: &str| parse(text).unwrap_err().to_string();
-    assert!(said("{ a = 1 }").starts_with("syntax error at byte 8: expected ") && said("{ a = 1 }").ends_with("found `}`"));
-    assert_eq!(said("let a = 1; a"), "expected '.' or '=', found end of input at byte 12");
+    // A refusal inside a binding says so, and the expression it is in.
+    let missing = said("{ a = 1 }");
+    assert!(missing.starts_with("syntax error at byte 8: expected ") && missing.ends_with("found `}` while parsing `bind` in `expr`"), "{missing}");
+    assert!(said("{ x = f (g 1; }").ends_with("found `;` while parsing `expr` in `bind` in `expr`"));
+    // At the end, inside the binding `a` began.
+    assert_eq!(said("let a = 1; a"), "expected '.' or '=', found end of input inside `bind` at byte 12");
     let cut = parse("let a = 1; a").unwrap_err();
-    assert!(matches!(cut.kind(), parso_nix::ErrorKind::Eof { .. }), "{cut:?}");
+    let parso_nix::ErrorKind::Eof { open: Some(open), .. } = cut.kind() else { panic!("{cut:?}") };
+    assert_eq!((&*open.what, open.at.clone()), ("`bind`", Some(11..11)));
     assert_eq!(said("\"abc"), "the input ends inside 1 mode at byte 4");
 }
 

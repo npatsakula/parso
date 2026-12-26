@@ -1013,7 +1013,14 @@ pub(super) fn ast_mod(
                     #too_deep_said
                     let expected: ::std::vec::Vec<::std::string::String> =
                         e.expected.iter().map(super::describe_expected).collect();
-                    #runtime::syntax::unexpected(offset, expected, found)
+                    let contexts = super::__parso_frames(&scan.kinds, e.pos)
+                        .iter()
+                        .map(|f| #runtime::error::Context {
+                            rule: ::std::borrow::Cow::Borrowed(super::__PARSO_NODES[f.nt]),
+                            at: ::core::option::Option::Some(scan.spans.get(f.pos).map_or(input.len(), |&(from, _)| from as usize)),
+                        })
+                        .collect();
+                    #runtime::syntax::unexpected(offset, expected, found).with_contexts(contexts)
                 })
             }
 

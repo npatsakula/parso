@@ -79,7 +79,7 @@ fn operators_group_by_their_tier_and_its_side() {
 fn what_a_tier_does_not_take_is_refused() {
     let said = |text: &str| calc::parse(text).unwrap_err().to_string();
     // Operators of a tier that doesn't group stand once.
-    assert!(said("1 == 2 == 3").starts_with("syntax error at byte 7: expected ") && said("1 == 2 == 3").ends_with("found `==`"));
+    assert!(said("1 == 2 == 3").starts_with("syntax error at byte 7: expected ") && said("1 == 2 == 3").contains("found `==`"), "{}", said("1 == 2 == 3"));
     assert_eq!(parsed("(1 == 2) == 3"), "((1 == 2) == 3)");
     // A looser form is no operand of a tighter one unless in parentheses.
     assert!(said("1 + x => x").contains("at byte 6"), "{}", said("1 + x => x"));

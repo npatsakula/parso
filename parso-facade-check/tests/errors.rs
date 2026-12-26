@@ -104,3 +104,42 @@ fn an_error_says_its_line_and_column_and_shows_them() {
     assert!(shown.contains(&format!("{} | {line}", at.line)), "{shown}");
     assert!(shown.ends_with('^'), "{shown}");
 }
+
+// A grammar of calc, as examples/calc.rs has it.
+
+parso::parser! {
+    calc {
+        ws  = [' ' '\t' '\n'];
+        Num = ['0'..='9']+ ('.' ['0'..='9']+)?;
+        label Num = "a number";
+        start expr;
+        rule expr {
+            expr "+" term = "add",
+            expr "-" term = "sub",
+            term          = "term",
+        }
+        rule term {
+            term "*" atom = "mul",
+            term "/" atom = "div",
+            atom          = "atom",
+        }
+        rule atom {
+            Num          = "num",
+            "(" expr ")" = "paren",
+            "-" atom     = "neg",
+        }
+    }
+}
+
+/// A grammar's error says the rules it was in, innermost first, as
+/// docs/errors.md has it.
+#[test]
+fn a_grammar_says_the_rules_it_was_parsing() {
+    let e = calc::parse("2 * (3 + )").unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "syntax error at byte 9: expected '(', '-' or a number, found `)` while parsing `expr` in `atom` in `term`"
+    );
+    let ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e}") };
+    assert_eq!(contexts.iter().map(|c| (&*c.rule, c.at)).collect::<Vec<_>>(), [("expr", Some(5)), ("atom", Some(4)), ("term", Some(0))]);
+}

@@ -464,9 +464,17 @@ fn parse_is_the_lexer_and_the_tree_in_one_call() {
     }
     let said = |text: &str| calc::parse(text).unwrap_err().to_string();
     // The grammar refused a token, at its first byte.
-    assert_eq!(said("1 + * 2"), "syntax error at byte 4: expected '(', '-', Id or Num, found `*`");
-    // It wanted more.
-    assert_eq!(said("(1 + 2"), "expected ')', '*', '+' or '-', found end of input at byte 6");
+    assert_eq!(said("1 + * 2"), "syntax error at byte 4: expected '(', '-', Id or Num, found `*` while parsing `expr`");
+    // It wanted more, inside a rule it had begun.
+    assert_eq!(said("(1 + 2"), "expected ')', '*', '+' or '-', found end of input inside `atom` at byte 6");
+    // A refusal inside a rule names the rules in progress, innermost first.
+    assert_eq!(
+        said("(1 + * 2)"),
+        "syntax error at byte 5: expected '(', '-', Id or Num, found `*` while parsing `expr` in `atom`"
+    );
+    let e = calc::parse("(1 + * 2)").unwrap_err();
+    let parso::ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e}") };
+    assert_eq!(contexts.iter().map(|c| (&*c.rule, c.at)).collect::<Vec<_>>(), [("expr", Some(1)), ("atom", Some(0))]);
     // The lexer refused a byte.
     let e = calc::parse("1 + $").unwrap_err();
     assert_eq!(e.offset(), Some(4));

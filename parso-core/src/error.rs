@@ -245,8 +245,29 @@ impl Error {
     /// innermost first.
     #[cold]
     pub fn with_contexts(mut self, rules: Vec<Context>) -> Error {
-        if let ErrorKind::Syntax { contexts, .. } = &mut self.0.kind {
-            *contexts = rules;
+        // A tier of precedence, `expr$lvl2`, is its rule; and a rule in
+        // itself, tier in tier, one rule from where the outermost began.
+        let mut kept: Vec<Context> = Vec::with_capacity(rules.len());
+        for mut c in rules {
+            if let Some(cut) = c.rule.find('$') {
+                match &mut c.rule {
+                    Cow::Borrowed(s) => *s = &s[..cut],
+                    Cow::Owned(s) => s.truncate(cut),
+                }
+            }
+            match kept.last_mut() {
+                Some(last) if last.rule == c.rule => last.at = c.at,
+                _ => kept.push(c),
+            }
+        }
+        let rules = kept;
+        match &mut self.0.kind {
+            ErrorKind::Syntax { contexts, .. } => *contexts = rules,
+            // At the end of input the innermost is what is still open.
+            ErrorKind::Eof { open: open @ None, .. } => {
+                *open = rules.into_iter().next().map(|c| Open { what: format!("`{}`", c.rule).into(), at: c.at.map(|at| at..at) });
+            }
+            _ => {}
         }
         self
     }
@@ -416,10 +437,16 @@ impl Error {
                     Expected::Token => format!("no token starts with {found}"),
                     expected => format!("expected {expected}, found {found}"),
                 };
-                for (i, context) in contexts.iter().enumerate() {
+                // Three at most, a rule in itself said once.
+                let mut rules: Vec<&str> = contexts.iter().map(|c| &*c.rule).collect();
+                rules.dedup();
+                for (i, rule) in rules.iter().take(3).enumerate() {
                     out.push_str(if i == 0 { " while parsing `" } else { " in `" });
-                    out.push_str(&context.rule);
+                    out.push_str(rule);
                     out.push('`');
+                }
+                if rules.len() > 3 {
+                    out.push_str(" in ...");
                 }
                 out
             }
@@ -695,6 +722,20 @@ mod tests {
         let ErrorKind::Eof { expected: Expected::Names(names), open: None } = seven.kind() else { panic!("{seven:?}") };
         assert_eq!((names.len(), &*names[6]), (7, "t6"));
         assert_eq!(seven.found(), Some(&Found::End));
+    }
+
+    #[test]
+    fn a_tier_is_its_rule_and_a_rule_in_itself_is_said_once() {
+        let c = |rule: &'static str, at| Context { rule: rule.into(), at: Some(at) };
+        let e = Error::syntax(9, Expected::Rule("a term".into()), Found::Text(")".into()))
+            .with_contexts(vec![c("expr$lvl2", 8), c("expr$lvl1", 5), c("atom", 4), c("expr", 0)]);
+        let ErrorKind::Syntax { contexts, .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!(contexts.iter().map(|c| (&*c.rule, c.at)).collect::<Vec<_>>(), [("expr", Some(5)), ("atom", Some(4)), ("expr", Some(0))]);
+        assert!(e.message().ends_with("while parsing `expr` in `atom` in `expr`"), "{e}");
+        // At the end of input, the innermost is what is open.
+        let e = Error::syntax(3, Expected::Rule("a term".into()), Found::End).with_contexts(vec![c("expr$lvl1", 1)]);
+        let ErrorKind::Eof { open: Some(open), .. } = e.kind() else { panic!("{e:?}") };
+        assert_eq!((&*open.what, open.at.clone()), ("`expr`", Some(1..1)));
     }
 
     #[test]
