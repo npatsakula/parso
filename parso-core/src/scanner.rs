@@ -39,11 +39,10 @@ pub trait Scanner {
     /// than one) is skipped here and not by `is_ws`.
     #[inline(always)]
     fn skip_ws(b: &[u8], mut p: usize) -> usize {
-        // The hoisted countdown the emission rides: near the end the
-        // plain loop; past eight whitespace bytes, the kernel (a
-        // per-gap call for the 2–6 byte indents measurably loses — the
-        // countdown rides the old bounds-check train and the kernel
-        // engages only where vector width pays). An empty `ws_bytes`
+        // A countdown: near the end the plain loop; up to eight
+        // whitespace bytes a loop with no bounds check; past them the
+        // kernel (a call per gap loses on the 2–6 byte indents, so the
+        // kernel is called only where vector width pays). An empty `ws_bytes`
         // never passes the first check.
         if p < b.len() && Self::is_ws(b[p]) {
             if b.len() - p >= 9 {

@@ -132,7 +132,8 @@
 //!
 //! Not here: a group as a type, which is passed over, each end held to its start;
 //! the fields a struct has no place for, which are not kept; an
-//! enum's number that is no variant, which is refused; a default
+//! enum's number that is no variant, refused where the enum is closed
+//! (an enum with a variant that holds an `i32` keeps it there); a default
 //! other than zero; a message of a `oneof` that stands twice is the
 //! second, where a message field that stands twice is the fields of
 //! both.

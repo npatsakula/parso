@@ -105,10 +105,8 @@ impl<Ex: fmt::Display, Pn: fmt::Display> fmt::Display for CompatError<Ex, Pn> {
                 write!(
                     f,
                     "the lexer has {rules} rules but {kinds} carry \
-                     terminals — a token kind with no terminal \
-                     would parse as nothing (or as its neighbour, \
-                     as the retired catch-all arms did); declare \
-                     every token"
+                     terminals: a token of a kind with no terminal \
+                     would parse as nothing; declare every token"
                 )
             }
             CompatError::CfgTerminalAbsent(t) => write!(
@@ -375,7 +373,7 @@ mod tests {
         );
         let msg = err.to_string();
         assert!(
-            msg.contains("4 rules but 3") && msg.contains("catch-all"),
+            msg.contains("4 rules but 3") && msg.contains("declare every token"),
             "{msg}"
         );
     }

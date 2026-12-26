@@ -1,4 +1,4 @@
-//! Records: lines of fields, read into types. An experiment.
+//! Records: lines of fields, read into types.
 //!
 //! A record is a fixed run of fields and the literals between them:
 //! `{ip} - {user} [{time}] {status}`. No token is decided ahead of the

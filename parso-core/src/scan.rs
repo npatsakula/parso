@@ -1,8 +1,8 @@
 //! The scan primitives — the byte-loop shapes every emitted scanner
 //! walks (skip a whitespace run, scan a range or a span, skip to a
-//! needle), as one stratum with two tiers.
+//! needle), in two layers.
 //!
-//! * the **fearless tier**: one
+//! * the **vector layer**: one
 //!   `dispatch!`-multiversioned kernel per primitive, one vector
 //!   compare per needle byte, masks folded to one bitmask, the first
 //!   relevant bit extracted (`trailing_zeros`/`trailing_ones`).
@@ -10,29 +10,27 @@
 //!   choice (`fearless_simd`, v1.x, stable, `#![forbid(unsafe_code)]`
 //!   holds on our side of it). The level is `Level::new()` at each
 //!   call, which is a constant off x86 and cached by the crate on it;
-//! * the **sub-width layers**: exactly the loops the emission inlined
-//!   before this module existed (the class-table walk, the SWAR-8
-//!   body skip, the scalar member walk) close every kernel's tail —
-//!   zero regression risk by construction, and `#[inline]` entries so
-//!   they inline back into the scanners the way the old loops did
-//!   (kept inline: a shared out-of-line `skip_ws` measured slower).
+//! * the **sub-width layer**: plain byte loops (the class-table walk,
+//!   the SWAR-8 body skip, the scalar member walk) close every
+//!   kernel's tail, and their `#[inline]` entries inline into the
+//!   scanners that call them (a shared out-of-line `skip_ws` measured
+//!   slower).
 //!
-//! The tiers follow where vector scanning pays, as other scanners find: nobody
+//! The layers follow where vector scanning pays, as other scanners find: nobody
 //! vector-scans a tiny set over 0–1 byte gaps (simdjson's whitespace
 //! is a classify set its stage 2 never sees; memchr goes scalar below
 //! one vector width; regex-automata accelerates only ≤3-exit states).
-//! The dense case is answered at the CALL SITES — inline heads that
-//! cost exactly the old loop for the common gap and make zero calls —
-//! so the kernels only ever see runs long enough to pay: a
-//! `first_not_in_set` whose floor is branchless SWAR beats the old
-//! table loop precisely where it is called, and is never invoked
-//! where it would not be.
+//! The dense case is answered at the call sites, by inline heads that
+//! take the common short gap in a byte loop and make no call, so the
+//! kernels see only runs long enough to pay: `first_not_in_set`, whose
+//! floor is branchless SWAR, beats a table loop where it is called,
+//! and is not called where it would not.
 //!
 //! Interiors are layered — width-vector chunks, then the 8-byte SWAR
 //! (or the class-table walk, where the exit set is too wide for SWAR
 //! to pay), then a ≤7-byte scalar tail. A plain vector-then-scalar
-//! kernel would be SLOWER than the old inline SWAR-8 for bodies of
-//! 8..width bytes (every json string, every xml attribute).
+//! kernel would be slower than an inline SWAR-8 for bodies of
+//! 8..width bytes (every JSON string, every XML attribute).
 
 use fearless_simd::{dispatch, Level, Simd, SimdBase, SimdMask};
 
@@ -270,10 +268,10 @@ fn find_any_of_vec<S: Simd>(
 
 /// Index of the first byte at/after `from` that is NOT one of
 /// `members`, or `bytes.len()`. The whitespace skip: `members` is the
-/// ws set (tiny — both facades' ws is four bytes). The call sites'
-/// inline heads already consumed the 0–2 byte gaps at the old loop's
-/// cost before calling, so this only sees runs long enough for the
-/// branchless SWAR floor to beat a mispredicting byte loop.
+/// ws set (tiny: JSON's and XML's are four bytes). The call sites'
+/// inline heads take the 0–2 byte gaps in a byte loop before calling,
+/// so this sees only runs long enough for the branchless SWAR floor to
+/// beat a mispredicting byte loop.
 #[inline]
 pub(crate) fn first_not_in_set(bytes: &[u8], from: usize, members: &[u8]) -> usize {
     debug_assert!(!members.is_empty());
@@ -335,7 +333,7 @@ fn first_not_in_set_vec<S: Simd>(
 
 // ---------------------------------------------------------------------
 // Tests: edge ladders per kernel, plus proptest differentials against
-// obvious scalar references (pinning the fearless tier and the floors
+// obvious scalar references (pinning the vector layer and the floors
 // to the same answers across builds).
 
 #[cfg(test)]
