@@ -43,7 +43,7 @@ use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::Ident;
 
-use crate::Spans;
+use crate::spans::Spans;
 use parso_core::counted::{Count, CountFrom, Then, Written};
 use parso_dsl::bytes::{Bytes, LoweredForm};
 
@@ -143,7 +143,7 @@ impl Parse for ByteLexerInput {
 impl ByteSource {
     /// Reads a lexer by `parso_dsl::text`.
     pub(crate) fn read(input: TokenStream2) -> syn::Result<Self> {
-        let (_, vis, rest) = crate::macro_head(input, false)?;
+        let (_, vis, rest) = crate::head::macro_head(input, false)?;
         let mut spans = Spans::default();
         let model = spans.read(rest, parso_dsl::text::bytes_in)?;
         Ok(ByteSource { vis, name: spans.ident(&model.name, model.pos), model, spans })
@@ -282,7 +282,7 @@ fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
 }
 
 pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStream2 {
-    if crate::explaining()
+    if crate::dump::explaining()
         && let Ok(report) = parso_dsl::report::bytes(&parsed.model)
     {
         eprint!("{report}");
@@ -301,7 +301,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
     let indices: Vec<usize> = (0..variants.len()).collect();
     let kinds: Vec<Ident> = variants.iter().map(|v| format_ident!("K_{}", v)).collect();
     let markers: Vec<Ident> = variants.iter().map(|v| format_ident!("__token_{}", v)).collect();
-    let token_trait = super::token_trait(name, &variants);
+    let token_trait = crate::bridge::token_trait(name, &variants);
     let kind_count = variants.len();
     let end_kind = tokens.len();
 
@@ -358,7 +358,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         if let Err(why) = ir.verify() {
             panic!("the headers' IR is not their automaton: {why}");
         }
-        if crate::dumping() {
+        if crate::dump::dumping() {
             eprintln!("headers: {}", crate::ir_arms::census(a, crate::ir_arms::CODED_STATES));
         }
         let code = match by_table(a) {
@@ -538,7 +538,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> TokenStr
         }
     };
 
-    let dsl = crate::dsl_const("lexer", &parso_dsl::print::bytes(&parsed.model));
+    let dsl = crate::lexer::dsl_const("lexer", &parso_dsl::print::bytes(&parsed.model));
     quote! {
         #[allow(non_camel_case_types, non_upper_case_globals)]
         #vis mod #module {

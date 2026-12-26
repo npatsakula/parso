@@ -17,7 +17,7 @@ use proc_macro2::{Ident, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 
 use crate::descent::MacroPlan;
-use parso_dsl::grammar::{Lowered, Made};
+use parso_dsl::grammar::{Lowered, Made, NEXT_TIER};
 
 /// What a nonterminal is, as the lowering says it ([`Made`]), a group's
 /// number aside.
@@ -152,7 +152,7 @@ impl Cx<'_, '_> {
     /// The production that takes a tier to the next: it makes nothing,
     /// the value under it being the rule's already.
     fn is_next(&self, r: u32) -> bool {
-        self.plan.rule_prod(r).is_some_and(|p| *p == crate::NEXT_TIER)
+        self.plan.rule_prod(r).is_some_and(|p| *p == NEXT_TIER)
     }
 
     /// The production of `a` with this label. Rule numbers follow how
@@ -400,6 +400,7 @@ impl Cx<'_, '_> {
     }
 }
 
+
 /// `pub mod ast`, or why this grammar can't have one.
 pub(super) fn ast_mod(
     plan: &MacroPlan<'_>,
@@ -412,9 +413,73 @@ pub(super) fn ast_mod(
     nesting: Option<u32>,
     spanned: bool,
 ) -> Result<TokenStream2, String> {
-    // `nesting N;`: how deep each value is goes beside where it started,
-    // and the fold stops at the first one past the limit.
-    let pop_depth = nesting.map(|_| quote! { deep = deep.max(depths.pop().expect("one depth per value")); });
+    let model = AstModel::of(plan, start, spans, spanned)?;
+    let types = model.types()?;
+    let fold = model.fold_actions(nesting, runtime);
+    let leaves = model.leaves();
+    Ok(model.entry_points(runtime, one_pass, tokens, ignored, nesting, &types, &fold, &leaves))
+}
+
+/// The grammar as its tree is written from, the walk of it run once:
+/// every nonterminal's class, name and rules, what each enum holds by
+/// value, where a box goes, and which types borrow. The emitters below
+/// read it.
+struct AstModel<'a, 'g> {
+    /// The start rule's nonterminal.
+    start: u32,
+    /// The plan's nonterminals, by index.
+    nts: &'a [&'g str],
+    /// How many nonterminals there are.
+    n: usize,
+    /// What each nonterminal is, as the lowering says it, and of which
+    /// rule.
+    origin: Vec<(&'a str, Made)>,
+    /// The analysis: the classes, names, boxes and borrows, and the
+    /// plan and spans they were made of.
+    cx: Cx<'a, 'g>,
+}
+
+/// One nonterminal's value stack, `s3` the third's.
+fn stack(a: u32) -> Ident {
+    format_ident!("s{}", a)
+}
+
+/// A rule's production complete, as the method its reduction calls,
+/// `r7` the seventh rule's: the fold calls it for a reduction and the
+/// descent where it finishes the production, so the two build one tree
+/// by one piece of code.
+fn action(r: u32) -> Ident {
+    format_ident!("r{}", r)
+}
+
+/// What the fold's emission is: the value stacks the `Build` holds, a
+/// field of each, the arms the reduce tape matches, and the action
+/// methods a reduction calls.
+struct FoldOut {
+    stacks: Vec<Ident>,
+    stack_fields: Vec<TokenStream2>,
+    arms: Vec<TokenStream2>,
+    actions: Vec<TokenStream2>,
+}
+
+/// What the leaves' emission is: a function a nonterminal, and the one
+/// of the start rule.
+struct LeavesOut {
+    leaf_fns: Vec<TokenStream2>,
+    root_leaves: Ident,
+}
+
+impl<'a, 'g> AstModel<'a, 'g> {
+    /// The walk: what every nonterminal is and is named, what each enum
+    /// holds by value, where a box must go and which types borrow, and
+    /// every refusal a grammar whose tree can't be written says here
+    /// and not while it is emitted.
+    fn of(
+        plan: &'a MacroPlan<'g>,
+        start: u32,
+        spans: &'a NameSpans<'a>,
+        spanned: bool,
+    ) -> Result<AstModel<'a, 'g>, String> {
     let nts = plan.nonterminals();
     let n = nts.len();
     let origin: Vec<(&str, Made)> = nts.iter().map(|name| spans.lowered.origin(name)).collect();
@@ -430,7 +495,7 @@ pub(super) fn ast_mod(
         .collect();
     let mut rules_of = vec![Vec::new(); n];
     for r in 1..plan.rules() as u32 {
-        if plan.rule_prod(r).is_some_and(|p| *p == crate::NEXT_TIER) {
+        if plan.rule_prod(r).is_some_and(|p| *p == NEXT_TIER) {
             continue;
         }
         rules_of[canon[plan.rule_lhs(r) as usize] as usize].push(r);
@@ -653,8 +718,14 @@ pub(super) fn ast_mod(
             }
         }
     }
+        Ok(AstModel { start, nts, n, origin, cx })
+    }
 
-    // ---- the types
+    /// The tree's types: an enum a rule and a group, a variant a
+    /// production, a struct where a rule has one production with no
+    /// label.
+    fn types(&self) -> Result<Vec<TokenStream2>, String> {
+        let (cx, nts, origin, spanned, plan, n) = (&self.cx, self.nts, &self.origin, self.cx.spanned, self.cx.plan, self.n);
     let mut types = Vec::new();
     for a in 0..n as u32 {
         if !cx.is_enum(a) {
@@ -803,23 +874,28 @@ pub(super) fn ast_mod(
             });
         }
     }
+        Ok(types)
+    }
 
-    // ---- the fold: one value stack per nonterminal, and one of where
-    // each value on them started, since a reduction says only where it
-    // ended.
-    let stack = |a: u32| format_ident!("s{}", a);
+    /// The fold: one value stack per nonterminal, and one of where each
+    /// value on them started, since a reduction says only where it
+    /// ended.
+    fn fold_actions(&self, nesting: Option<u32>, runtime: &TokenStream2) -> FoldOut {
+        let (cx, nts, plan, spanned, n) = (&self.cx, self.nts, self.cx.plan, self.cx.spanned, self.n);
+    // `nesting N;`: how deep each value is goes beside where it started,
+    // and the fold stops at the first one past the limit.
+    let pop_depth = nesting.map(|_| quote! { deep = deep.max(depths.pop().expect("one depth per value")); });
+
     // A tier's values are its rule's, on its rule's stack.
     let own = |a: &u32| cx.class[*a as usize] != Class::Tier;
     let stacks: Vec<Ident> = (0..n as u32).filter(own).map(stack).collect();
-    let stack_fields = (0..n as u32).filter(own).map(|a| {
+    let stack_fields: Vec<TokenStream2> = (0..n as u32).filter(own).map(|a| {
         let s = stack(a);
         let t = if cx.counted(a) { quote! { usize } } else { cx.ty(a) };
         quote! { #s: ::std::vec::Vec<#t>, }
-    });
-    // What a rule's production does when it is complete, as a method:
-    // the fold calls it for a reduction and the descent where it finishes
-    // the production, so the two build one tree by one piece of code.
-    let action = |r: u32| format_ident!("r{}", r);
+    })
+    .collect();
+
     let mut arms = Vec::new();
     let mut actions = Vec::new();
     for r in 1..plan.rules() as u32 {
@@ -1026,9 +1102,14 @@ pub(super) fn ast_mod(
             }
         });
     }
+        FoldOut { stacks, stack_fields, arms, actions }
+    }
 
-    // ---- the way back: a tree's terminals in input order, exact ones
-    // included, which is the tree read as the sentence it was parsed from.
+    /// The way back: a tree's terminals in input order, exact ones
+    /// included, which is the tree read as the sentence it was parsed
+    /// from.
+    fn leaves(&self) -> LeavesOut {
+        let (cx, plan, spanned, n, start) = (&self.cx, self.cx.plan, self.cx.spanned, self.n, self.start);
     let leaf_fn = |a: u32| format_ident!("leaves_{}", a);
     // The statements for a run of symbols whose carriers are bound, by
     // reference, to `b<d>`.
@@ -1163,7 +1244,27 @@ pub(super) fn ast_mod(
         });
     }
     let root_leaves = leaf_fn(start);
+        LeavesOut { leaf_fns, root_leaves }
+    }
 
+    /// The module the tree is in, and its entry points: the root type,
+    /// `parse` and `parse_tokens`, the fold's `Build`, the leaves, and
+    /// the recovering parse, around the types, actions and leaf
+    /// functions the emitters above made.
+    fn entry_points(
+        &self,
+        runtime: &TokenStream2,
+        one_pass: bool,
+        tokens: &syn::Path,
+        ignored: &[Ident],
+        nesting: Option<u32>,
+        types: &[TokenStream2],
+        fold: &FoldOut,
+        leaves: &LeavesOut,
+    ) -> TokenStream2 {
+        let (cx, nts, plan, spanned, start) = (&self.cx, self.nts, self.cx.plan, self.cx.spanned, self.start);
+        let FoldOut { stacks, stack_fields, arms, actions } = fold;
+        let LeavesOut { leaf_fns, root_leaves } = leaves;
     assert!(cx.class[start as usize] == Class::Rule, "a grammar starts at a rule it names");
     let root_stack = stack(start);
     let root_ty = cx.ty(start);
@@ -1436,7 +1537,7 @@ pub(super) fn ast_mod(
         }
     };
     let parse_as_use = spanned.then(|| quote! { pub use self::ast::parse_as; });
-    Ok(quote! {
+    quote! {
         #descend
 
         pub use self::ast::parse;
@@ -1606,15 +1707,15 @@ pub(super) fn ast_mod(
 
             #spanned_entries
         }
-    })
+    }
+    }
 }
-
 #[cfg(test)]
 mod tests {
     use quote::quote;
 
     fn refused(rules: proc_macro2::TokenStream) -> String {
-        let out = crate::parser_tokens(quote! {
+        let out = crate::parser::parser_tokens(quote! {
             pub p {
                 ws = [' '];
                 Id = ['a'..='z']+;

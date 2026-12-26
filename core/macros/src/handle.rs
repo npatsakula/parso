@@ -5,7 +5,7 @@
 //! program asks for it.
 
 use parso_core::lr::Lr;
-use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use std::cell::RefCell;
 
@@ -37,23 +37,6 @@ pub(crate) fn keeping<T>(want: bool, expand: impl FnOnce() -> T) -> (T, Option<S
     (out, kept)
 }
 
-/// Where `parso_dsl` is for emitted code: the facade's `dsl`, or the
-/// crate itself where it is a dependency. `None` for a crate that has
-/// neither, which then has no `handle()`.
-pub(crate) fn resolve_dsl() -> Option<TokenStream2> {
-    use proc_macro_crate::FoundCrate;
-    if let Ok(FoundCrate::Name(name)) = proc_macro_crate::crate_name("parso") {
-        let ident = Ident::new(&name, Span::call_site());
-        return Some(quote! { ::#ident::dsl });
-    }
-    match proc_macro_crate::crate_name("parso-dsl") {
-        Ok(FoundCrate::Name(name)) => {
-            let ident = Ident::new(&name, Span::call_site());
-            Some(quote! { ::#ident })
-        }
-        _ => None,
-    }
-}
 
 /// Whether the lexer's expansion, `pub mod token { … }`, has an `IR`.
 pub(crate) fn has_ir(lexer: &TokenStream2) -> bool {

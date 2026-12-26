@@ -1074,7 +1074,7 @@ fn print_impl(input: &DeriveInput, rt: &TokenStream2) -> syn::Result<TokenStream
 /// `#[derive(Scan)]`. A refusal leaves the trait implemented by a body
 /// never reached, so the one mistake is the one error.
 pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
-    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::resolve_record()) {
+    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::paths::resolve_record()) {
         (Ok(input), Ok(rt)) => (input, rt),
         (Err(e), _) | (_, Err(e)) => return e.to_compile_error(),
     };
@@ -1101,7 +1101,7 @@ pub(crate) fn expand_scan(input: TokenStream2) -> TokenStream2 {
 
 /// `#[derive(Print)]`, with the same stand-in where it is refused.
 pub(crate) fn expand_print(input: TokenStream2) -> TokenStream2 {
-    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::resolve_record()) {
+    let (input, rt) = match (syn::parse2::<DeriveInput>(input), crate::paths::resolve_record()) {
         (Ok(input), Ok(rt)) => (input, rt),
         (Err(e), _) | (_, Err(e)) => return e.to_compile_error(),
     };

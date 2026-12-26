@@ -8,27 +8,13 @@
 //! markers, the `Node` and `Prod` enums. They are read from the raw tokens
 //! and not from a parse, since a parse is what may have failed.
 
-use proc_macro2::{Delimiter, Ident, Span, TokenStream as TokenStream2, TokenTree};
+use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
+
+use crate::head::head;
 
 pub(crate) use parso_derive::is_only_error;
 
-/// The visibility written before the name, the name, and the body in
-/// braces: `pub Name { … }` or `name { … }`, attributes passed over.
-pub(crate) fn head(input: TokenStream2) -> Option<(TokenStream2, Ident, TokenStream2)> {
-    let tokens: Vec<TokenTree> = input.into_iter().collect();
-    let at = tokens.windows(2).position(|w| {
-        matches!(&w[0], TokenTree::Ident(i) if i != "pub")
-            && matches!(&w[1], TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
-    })?;
-    let vis_from = tokens[..at].iter().position(|t| matches!(t, TokenTree::Ident(i) if i == "pub")).unwrap_or(at);
-    // `bytes` before the name marks a byte lexer and is no part of the visibility.
-    let marked = at > 0 && matches!(&tokens[at - 1], TokenTree::Ident(i) if i == "bytes");
-    let vis_from = vis_from.min(at - usize::from(marked));
-    let vis = tokens[vis_from..at - usize::from(marked)].iter().cloned().collect();
-    let (TokenTree::Ident(name), TokenTree::Group(body)) = (&tokens[at], &tokens[at + 1]) else { return None };
-    Some((vis, name.clone(), body.stream()))
-}
 
 fn module_of(name: &Ident) -> Ident {
     Ident::new(&name.to_string().to_lowercase(), name.span())
@@ -98,7 +84,7 @@ pub(crate) fn lexer_module(vis: &TokenStream2, name: &Ident, variants: &[Ident],
     let kinds = variants.iter().map(|v| Ident::new(&format!("K_{v}"), v.span()));
     let spellings = variants.iter().map(|v| Ident::new(&format!("S_{v}"), v.span()));
     let markers = variants.iter().map(|v| Ident::new(&format!("__token_{v}"), v.span()));
-    let token_trait = super::token_trait(name, &variants.iter().collect::<Vec<_>>());
+    let token_trait = crate::bridge::token_trait(name, &variants.iter().collect::<Vec<_>>());
     // What a grammar's `reader` stands on, so that it has no error of
     // its own to add to the lexer's.
     let ahead = runtime.map(|runtime| {

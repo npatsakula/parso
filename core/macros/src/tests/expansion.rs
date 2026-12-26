@@ -1,0 +1,158 @@
+use crate::grammar::{expand_grammar, GrammarInput};
+use crate::lexer::{expand_lexer, LexerInput};
+use proc_macro2::TokenStream as TokenStream2;
+use quote::{format_ident, quote};
+
+/// A grammar's expansion, or what its parse refused.
+fn grammar(src: TokenStream2) -> String {
+    syn::parse2::<GrammarInput>(src).map_or_else(|e| e.to_string(), |g| expand_grammar(g).to_string())
+}
+
+/// A lexer's expansion, or what its parse refused.
+fn lexer(src: TokenStream2) -> String {
+    syn::parse2::<LexerInput>(src).map_or_else(|e| e.to_string(), |l| expand_lexer(l).to_string())
+}
+
+/// What the macros refuse that no other layer does: the bridge's
+/// terminals, `skip`, `choose`, `steps`, `ast`, separated lists and a
+/// lexer's kind cap; and a grammar parso-dsl refuses, which reaches
+/// `compile_error!` with its words.
+#[test]
+fn what_is_refused_is_said() {
+    let decided = |decl: TokenStream2| grammar(quote! {
+        g { tokens toks; start e; terminal '+' = Plus; #decl rule e { e '+' Id = "add", Id = "id", } }
+    });
+    let mut decls = Vec::new();
+    for i in 0..255 {
+        let (n, lit) = (format_ident!("T{i}"), format!("t{i} "));
+        decls.push(quote! { #n = #lit; });
+    }
+    for (out, want) in [
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; rule s { 'a' 'b' = "two" } } }), "the grammar uses 'b' but no"),
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'b' = B; rule s { 'a' = "one" } } }), "dead vocabulary"),
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'a' = B; rule s { 'a' = "one" } } }), "terminal 'a' is declared twice"),
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; terminal 'b' = A; rule s { 'a' 'b' = "two" } } }), "`A` backs two terminals"),
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = s; rule s { 'a' = "one" } } }), "`s` is a rule, not a lexer token"),
+        (grammar(quote! { g { start s; terminal 'a' = A; rule s { 'a' = "one" } } }), "need a `tokens <module>;` path"),
+        (grammar(quote! { g { tokens lex; start s; terminal 'a' = A; rule s { 'a' A = "two" } } }), "cannot be both an exact terminal and a payload"),
+        (grammar(quote! { g { start s; rule s { sep(, ';') = "s", } } }), "needs an item"),
+        (grammar(quote! { g { start s; rule s { sep(Id) = "s", } } }), "then the separator"),
+        (grammar(quote! { g { start s; rule s { sep1(Id, ) = "s", } } }), "needs a separator"),
+        (grammar(quote! { g { start s; rule s { sep(Id, ';', Id) = "s", } } }), "after the separator"),
+        (decided(quote! { skip e; }), "begins with itself"),
+        (grammar(quote! { g { start e; skip e; rule e { Id = "id", } } }), "needs `tokens`"),
+        (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; skip f; rule e { Id '+' = "id", } } }), "no such rule"),
+        (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; skip e; skip e; rule e { Id '+' = "id", } } }), "declared twice"),
+        (decided(quote! { choose e; }), "not decided by one token"),
+        (grammar(quote! { g { start e; choose e; rule e { Id = "id", } } }), "needs `tokens`"),
+        (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; choose e, f; rule e { Id '+' = "id", } } }), "`choose f`: no such rule"),
+        (grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; choose e, e; rule e { Id '+' = "id", } } }), "declared twice"),
+        (decided(quote! { steps; }), "`steps` needs every rule decided by one token"),
+        (grammar(quote! { g { start e; steps; rule e { Id = "id", } } }), "needs `tokens`"),
+        (grammar(quote! { g { tokens toks; start e; steps; steps; rule e { Id = "id", } } }), "`steps` is declared twice"),
+        (grammar(quote! { g { start e; ast; rule e { Id = "id", } } }), "`ast` folds the tape of the direct LR tier"),
+        (grammar(quote! { g { start e; ast; ast; rule e { Id = "id", } } }), "`ast` is declared twice"),
+        (grammar(quote! { g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' sep(Id, Op) = "list", } } }), "has a separator that carries text or a rule"),
+        (grammar(quote! { g { tokens toks; start a_b; terminal '(' = Open; ast; rule a_b { '(' aB = "x", } rule aB { Id = "y", } } }), "would both be the type `AB`"),
+        (grammar(quote! { g { tokens toks; start e; terminal '(' = Open; ast; rule e { '(' = "a_b", Id = "aB", } } }), "would both be the variant `AB`"),
+        (lexer(quote! { Big { ws = [' ']; #(#decls)* } }), "at most 254 tokens"),
+        (lexer(quote! { Bad { ws = [' ']; A = "a" => jump x; } }), "expected"),
+        // parso-dsl's refusals, with their words: a witness, the tables'
+        // conflict, an empty language, two tokens by name.
+        (grammar(quote! { g { start s; rule s { s s = "more", 'a' = "one" } } }), "the grammar is ambiguous"),
+        (grammar(quote! { g { start s; rule s { ( Id? )* = "s", } } }), "may be two trees of one sentence"),
+        (grammar(quote! { g { start s; rule s { 'a' s 'a' = "aa", 'b' s 'b' = "bb", 'a' = "a", 'b' = "b", = "empty", } } }), "no ambiguous string of up to 8 tokens was found, which is not a proof"),
+        (grammar(quote! { g { start s; rule s { 'a' s = "more", } } }), "derives no terminal string"),
+        (lexer(quote! { Bad { ws = [' ']; Let = "let"; Id = ['a'..='z']+; } }), "tokens `Let` and `Id` both match `let`"),
+        (lexer(quote! { Bad { ws = [' ']; A = "a"; B = "a" ' ' "b"; } }), "token `A` with whitespace after it can be read as the start of token `B`: `a b` is read as one `B`"),
+        (lexer(quote! { Bad { ws = [' ']; A = "a" => push x; mode x { B = "b" => pop; C = "b"; } } }), "in mode `x`, tokens `B` and `C` both match `b`"),
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+}
+
+/// The grammar of Safin's post, which a budgeted check once waved
+/// through, is refused with its witness; `:` is `::`, `>` is `==>`,
+/// `!` is `!!`.
+#[test]
+fn the_posts_grammar_is_refused_with_its_witness() {
+    let out = grammar(quote! {
+        pts {
+            start t0;
+            rule t0 { t1 = "up", '!' Id ':' t0 '.' t0 = "pi", }
+            rule t1 { t2 = "up", t2 '>' t1 = "imp", }
+            rule t2 { t3 = "up", }
+            rule t3 { t4 = "up", t4 ':' t0 = "ann", '%' Id ':' t0 '.' t3 = "lam", }
+            rule t4 { t999 = "up", }
+            rule t999 { t1000 = "up", t999 t1000 = "app", }
+            rule t1000 { Id = "id", '(' t0 ')' = "par", }
+        }
+    });
+    assert!(out.contains("ambiguous") && out.contains("Id ':' Id '>' Id"), "{out}");
+}
+
+/// What is taken: a grammar of no bridge, past LR(1), the post's
+/// grammar fixed, a rule called `sep`, a token called `mode`, a rule
+/// both skipped and chosen.
+#[test]
+fn what_is_taken_expands() {
+    for out in [
+        grammar(quote! { g { tokens lex; start s; rule s { 'x' = "one" } } }),
+        grammar(quote! { g { start s; rule s { a 'x' 'y' = "left", b 'x' 'z' = "right", } rule a { 'q' = "q", } rule b { 'q' = "q", } } }),
+        grammar(quote! { g { start t3; rule t3 { t1000 = "up", t1000 ':' t3 = "ann", } rule t1000 { Id = "id", } } }),
+        grammar(quote! { g { start s; rule s { sep ';' sep = "two", } rule sep { Id = "id", } } }),
+        grammar(quote! {
+            g { tokens toks; start e; terminal '+' = Plus; skip e; choose e, t; rule e { Id t = "e", } rule t { = "none", '+' Id t = "more", } }
+        }),
+        lexer(quote! { Small { ws = [' ']; mode = "a"; } }),
+    ] {
+        assert!(!out.contains("compile_error"), "{out}");
+    }
+}
+
+/// What a grammar's user names: a function per `skip` and `choose`
+/// rule, `steps` and `ast` modules, a spelling per exact terminal,
+/// and the one-pass tree only where one token decides.
+#[test]
+fn what_is_emitted_is_named_by_the_grammar() {
+    let out = grammar(quote! {
+        g {
+            tokens toks; start e; terminal '+' = Plus; terminal '(' = Open; terminal ')' = Close;
+            skip atom; choose e, atom; steps; ast; label atom = "an atom";
+            rule e { atom t = "e", }
+            rule t { = "none", '+' atom t = "more", }
+            rule atom { Id = "id", '(' e ')' = "paren", }
+        }
+    });
+    for name in [
+        "fn skip_atom ", "fn skip_atom_expected ", "fn choose_e ", "fn choose_e_expected ", "fn choose_e_expected_text ",
+        "fn choose_atom ", "pub mod steps", "pub mod ast", "pub mod spelling", "pub fn parse_tokens_by_tape <",
+        "pub fn parse_recovering", "pub fn lossless",
+    ] {
+        assert!(out.contains(name), "{name} in {out}");
+    }
+    assert!(out.contains("\"an atom\"") && out.contains("toks :: S_Plus"), "{out}");
+    // Left recursion is the tables' alone: the fold, and no walk.
+    let out = grammar(quote! { g { tokens toks; start e; terminal '+' = Plus; ast; rule e { e '+' Id = "add", Id = "one", } } });
+    assert!(out.contains("pub fn fold < 'i >") && !out.contains("parse_tokens_by_tape"), "{out}");
+}
+
+/// The named kind ABI, with modes as without: a const per token in
+/// declaration order, the count, the inverse, the lexer, and the
+/// spelling of a token that is one literal.
+#[test]
+fn the_kind_abi_is_emitted() {
+    let plain = lexer(quote! { Small { ws = [' ']; A = "a"; B = "bb"; Id = ['c'..='z']+; } });
+    let moded = lexer(quote! {
+        Nested { ws = [' ']; Word = ['a'..='z']+; Open = "(" => push inner; mode inner { Text = ['a'..='z']+; Close = ")" => pop; } }
+    });
+    for (out, items) in [
+        (&plain, ["K_A", "K_B", "pub const S_A : & str = \"a\" ;", "pub const S_B : & str = \"bb\" ;"]),
+        (&moded, ["K_Word", "K_Close", "pub const S_Open : & str = \"(\" ;", "pub const S_Close : & str = \")\" ;"]),
+    ] {
+        for item in items.iter().chain(&["KIND_COUNT", "kind_index", "pub fn lexer"]) {
+            assert!(out.contains(item), "{item}");
+        }
+        assert!(!out.contains("compile_error") && !out.contains("const S_Id") && !out.contains("const S_Word"));
+    }
+}
