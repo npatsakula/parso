@@ -110,7 +110,7 @@ impl<'i> Read<'i, Bson> for f64 {
 impl<'i> Read<'i, Bson> for f32 {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        f64::read(cur).map(|value| value as f32)
+        <f64 as Read<'i, Bson>>::read(cur).map(|value| value as f32)
     }
 }
 
@@ -146,14 +146,14 @@ impl<'i> Read<'i, Bson> for &'i str {
 impl<'i> Read<'i, Bson> for String {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        <&str>::read(cur).map(str::to_owned)
+        <&'i str as Read<'i, Bson>>::read(cur).map(str::to_owned)
     }
 }
 
 impl<'i> Read<'i, Bson> for Cow<'i, str> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        <&str>::read(cur).map(Cow::Borrowed)
+        <&'i str as Read<'i, Bson>>::read(cur).map(Cow::Borrowed)
     }
 }
 

@@ -76,6 +76,8 @@ http = ["dep:parso-http", "macros"]
 toml = ["dep:parso-toml", "macros"]
 # `parso_bson` as `parso::bson`.
 bson = ["dep:parso-bson", "macros"]
+# MongoDB's Extended JSON on `parso::bson::Value`.
+bson-extjson = ["bson", "parso-bson/extjson"]
 # `parso_der` as `parso::der`.
 der = ["dep:parso-der", "macros"]
 # `parso_protobuf` as `parso::protobuf`.

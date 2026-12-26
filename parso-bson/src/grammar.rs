@@ -115,6 +115,80 @@ parso_macros::parser! {
     }
 }
 
+/// For a walk that does not lex what it passes over ([`crate::project`]):
+/// the element at `at` of `doc`, a document's bytes from its length to
+/// its closing zero — its name, the bytes of its value (a document's or
+/// an array's whole, length and all), the byte of its type, and where the
+/// next element starts. `None` at the document's closing zero, and an
+/// error where the bytes are not an element within the document: the
+/// lengths and names the lexer above reads, held to its bounds, and no
+/// more (a string's zero, a value's bytes are not looked at).
+#[allow(clippy::type_complexity)]
+pub fn element_at(doc: &[u8], at: usize) -> Result<Option<(u8, &[u8], &[u8], usize)>, usize> {
+    let end = doc.len() - 1;
+    let kind = *doc.get(at).ok_or(at)?;
+    if kind == 0x00 {
+        return if at == end { Ok(None) } else { Err(at) };
+    }
+    let name_end = at + 1 + doc[at + 1..end].iter().position(|&b| b == 0).ok_or(at)?;
+    let v = name_end + 1;
+    let len32 = |from: usize| -> Result<usize, usize> {
+        let bytes = doc.get(from..from + 4).ok_or(at)?;
+        usize::try_from(i32::from_le_bytes(bytes.try_into().expect("four"))).map_err(|_| at)
+    };
+    let len = match kind {
+        0x06 | 0x0A | 0x7F | 0xFF => 0,
+        0x08 => 1,
+        0x10 => 4,
+        0x01 | 0x09 | 0x11 | 0x12 => 8,
+        0x07 => 12,
+        0x13 => 16,
+        0x02 | 0x0D | 0x0E => 4 + len32(v)?.max(1),
+        0x03 | 0x04 | 0x0F => len32(v)?.max(5),
+        0x05 => 5 + len32(v)?,
+        0x0C => 4 + len32(v)? + 12,
+        0x0B => {
+            let first = doc[v..end].iter().position(|&b| b == 0).ok_or(at)?;
+            let second = doc[v + first + 1..end].iter().position(|&b| b == 0).ok_or(at)?;
+            first + second + 2
+        }
+        _ => return Err(at),
+    };
+    let next = v.checked_add(len).filter(|&n| n <= end).ok_or(at)?;
+    Ok(Some((kind, &doc[at + 1..name_end], &doc[v..next], next)))
+}
+
+/// The byte of a document's type, and of an array's, as [`element_at`]
+/// gives them.
+pub const DOCUMENT: u8 = 0x03;
+pub const ARRAY: u8 = 0x04;
+
+/// A document's bytes, `elements` between its length and its zero.
+pub fn wrap(out: &mut Vec<u8>, elements: impl FnOnce(&mut Vec<u8>) -> Result<(), crate::Error>) -> Result<(), crate::Error> {
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    elements(out)?;
+    out.push(0);
+    let len = i32::try_from(out.len() - at).map_err(|_| crate::Error::custom("a document is longer than its length can say"))?;
+    out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+/// An element's type and name, before its value.
+pub fn head(out: &mut Vec<u8>, kind: u8, name: &[u8]) {
+    out.push(kind);
+    out.extend_from_slice(name);
+    out.push(0);
+}
+
+/// The document `bytes` start with, as its length says: its bytes, or
+/// `None` where they are not that long or do not end in a zero.
+pub fn outer(bytes: &[u8]) -> Option<&[u8]> {
+    let len = usize::try_from(i32::from_le_bytes(bytes.get(..4)?.try_into().ok()?)).ok()?;
+    let doc = bytes.get(..len.max(5))?;
+    (doc.last() == Some(&0)).then_some(doc)
+}
+
 /// An element's name: its bytes after the one of its type, up to the zero.
 #[inline]
 pub fn name(element: &[u8]) -> &[u8] {

@@ -205,7 +205,7 @@ impl Write<Bson> for Value<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Value::Double(value) => put::double(out, *value),
-            Value::String(text) => text.write(out),
+            Value::String(text) => put::str(out, text),
             Value::Document(elements) => {
                 put::map(out, elements.len())?;
                 elements.iter().try_for_each(|(name, value)| {

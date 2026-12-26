@@ -36,8 +36,17 @@
 //! * [`Value`] is any value, its text and bytes borrowed from the input,
 //!   a document its elements in their order.
 //! * [`ObjectId`], [`DateTime`], [`Timestamp`], [`Binary`],
-//!   [`Decimal128`] and [`Regex`] are the values that are BSON's own, as
-//!   fields of a struct.
+//!   [`Decimal128`], [`Regex`] and [`Uuid`] are the values that are
+//!   BSON's own, as fields of a struct: an id made (`ObjectId::new`) and
+//!   read for its time and hex, a date to and from `SystemTime` and RFC
+//!   3339, a decimal to and from its text as the spec has it, a UUID as
+//!   bytes of subtype 4.
+//! * [`doc!`] and [`bson!`] write a [`Value`] as JSON is written.
+//! * [`project`] reads some fields of a document, the rest passed over by
+//!   their lengths and the walk ended where every field asked for is
+//!   found.
+//! * `extjson` (the feature of that name) is MongoDB's Extended JSON, both
+//!   forms, written and read through `parso-json`.
 //! * [`Reader`] is the cursor a [`Read<'_, Bson>`](crate::Read) written by hand reads from,
 //!   and [`Writer`] what a [`Write<Bson>`](crate::Write) writes into.
 //! * [`grammar`] is BSON's definition, the tokens and the rules in one
@@ -45,9 +54,10 @@
 //!   from it, and every reader here goes by its kinds, so bytes the
 //!   grammar refuses are refused by all of them.
 //!
-//! Not here: a decimal's value, which is its sixteen bytes; the scope
-//! of code with a scope, which is held to being a document and is read
-//! when asked for; bytes of kind 2, whose inner length is not looked at.
+//! Not here: a decimal's arithmetic; the scope of code with a scope,
+//! which is held to being a document and is read when asked for; bytes
+//! of kind 2, whose inner length is not looked at; Extended JSON's legacy
+//! forms of version 1.
 #![forbid(unsafe_code)]
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
@@ -56,6 +66,8 @@ pub use parso_core::format::{Format, Limits, Key, Read, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Items, Reader, Record, Token};
+pub use own::Uuid;
+pub use project::{project, project_bytes};
 pub use value::{Binary, DateTime, Decimal128, Document, ObjectId, Regex, Timestamp, Value};
 pub use write::{encoded_len, write, write_into, write_to, Writer};
 
@@ -109,8 +121,13 @@ pub mod __private {
     }
 }
 
+mod doc;
 mod error;
+#[cfg(feature = "extjson")]
+pub mod extjson;
 pub mod grammar;
+mod own;
+mod project;
 mod read;
 mod reader;
 mod value;
