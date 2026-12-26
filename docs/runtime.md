@@ -97,14 +97,25 @@ Where no token is added the lexer is kept and only the grammar is built.
 BENCHMARKS.md, "A parser built while a program runs". Nix's handle is
 built in 0.2 s, three quarters of it the checks of the lexer's tokens
 against each other; extended by a rule in 34 ms, by a rule that says new
-text in 0.2 s. It lexes at a third to a seventh of the emitted scanner on
-JSON and half on Nix, walking an automaton where the emitted code takes a
-token by its shape.
+text in 0.2 s.
+
+A handle lexes by the lexer's IR, `parso_core::ir::LexIr`: each mode's
+merged automaton, and for some states the way past them, a string's body
+by a search for what ends it, a name's or a number's by a loop, a state
+that accepts and leads nowhere ending its token at once. A way is a fact
+of its state's row and is held to it, `LexIr::verify`; `PARSO_DUMP=ir`
+prints a lexer's as it is built. By cycles it lexes at a half to seven
+tenths of the emitted scanner on JSON and nine tenths on TOML and Nix;
+its parse is slower than that, the walk of the tables being most of it
+(BENCHMARKS.md, "A handle lexes by the lexer's IR").
 
 ## Not here
 
 - Typed results: a handle gives names, the macros types.
 - A grammar that is not LR(1), which the forest engine of
   `parso_core::cfg` takes.
-- A handle that runs the planner's shapes, and a JIT: later, on the
-  numbers above.
+- An IR of the grammar's tables, the Rust the macros emit printed from
+  the IR, and a JIT: the next rungs of the plan.
+- An IR of a lexer over bytes that counts, or of one whose whitespace
+  is no set of ASCII: those are run by the engines that walk a state a
+  byte.

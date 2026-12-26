@@ -113,10 +113,16 @@ struct LexerInput {
     model: parso_dsl::lexer::Lexer,
 }
 
-/// `PARSO_DUMP` set, to anything but `explain`: what was planned and
-/// what is emitted, in full, to stderr.
+/// `PARSO_DUMP` set, to anything but `explain` or `ir`: what was planned
+/// and what is emitted, in full, to stderr.
 fn dumping() -> bool {
-    std::env::var_os("PARSO_DUMP").is_some_and(|what| what != "explain")
+    std::env::var_os("PARSO_DUMP").is_some_and(|what| what != "explain" && what != "ir")
+}
+
+/// `PARSO_DUMP=ir`: a lexer's IR, `parso_core::ir::LexIr::dump`, and
+/// nothing else.
+fn dumping_ir() -> bool {
+    std::env::var_os("PARSO_DUMP").is_some_and(|what| what == "ir")
 }
 
 /// `PARSO_DUMP=explain`: what the description costs, `parso::dsl::report`'s
@@ -1127,6 +1133,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         && let Ok(report) = parso_dsl::report::lexer(&parsed.model)
     {
         eprint!("{report}");
+    }
+    if dumping_ir()
+        && let Ok(Ok(ir)) = parsed.lowered.ir()
+    {
+        eprint!("lexer {}\n{}", parsed.model.name, ir.dump());
     }
     let runtime = match resolve_runtime() {
         Ok(r) => r,
@@ -5174,6 +5185,62 @@ End    ::= "\""
             }
             assert_eq!(text, std::fs::read_to_string(&path).unwrap_or_default(), "{golden}");
         }
+    }
+
+    /// The IR of each lexer of text a crate has, held to a file beside
+    /// this one; and every lexer of text in the repository has an IR
+    /// that holds: each way is of its state's row.
+    #[test]
+    fn irs_are_what_they_were() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let ir = |tokens: &parso_dsl::lexer::Lexer| {
+            let ir = tokens.lower().unwrap().ir().unwrap().unwrap_or_else(|e| panic!("{}: {e}", tokens.name));
+            ir.verify().unwrap_or_else(|e| panic!("{}: {e}", tokens.name));
+            format!("lexer {}\n{}", tokens.name, ir.dump())
+        };
+        for (golden, file) in [
+            ("ir_json.txt", "parso-json/src/grammar.rs"),
+            ("ir_xml.txt", "parso-xml/src/grammar.rs"),
+            ("ir_toml.txt", "parso-toml/src/grammar.rs"),
+            ("ir_nix.txt", "parso-nix/src/grammar.rs"),
+        ] {
+            let source = std::fs::read_to_string(root.join(file)).unwrap();
+            let mut found = Vec::new();
+            calls(source.parse().unwrap(), &mut found);
+            let mut text = String::new();
+            for (name, input) in found {
+                match described(&name, input) {
+                    Described::Lexer(tokens) | Described::Parser(parso_dsl::parser::Parser { tokens: parso_dsl::parser::Tokens::Text(tokens), .. }) => text += &ir(&tokens),
+                    _ => {}
+                }
+            }
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(golden);
+            if std::env::var_os("PARSO_BLESS").is_some() {
+                std::fs::write(&path, &text).unwrap();
+            }
+            assert_eq!(text, std::fs::read_to_string(&path).unwrap_or_default(), "{golden}");
+        }
+        let mut held = 0;
+        for file in sources(root, false).into_iter().chain(sources(root, true)) {
+            let Ok(tokens) = std::fs::read_to_string(&file).unwrap().parse::<TokenStream2>() else { continue };
+            let mut found = Vec::new();
+            calls(tokens, &mut found);
+            for (name, input) in found {
+                let Ok(described) = read(&name, input) else { continue };
+                match described {
+                    Described::Lexer(tokens) | Described::Parser(parso_dsl::parser::Parser { tokens: parso_dsl::parser::Tokens::Text(tokens), .. }) => {
+                        // A lexer a test wrote to be refused has none, and
+                        // one written to be over the cap of states.
+                        if tokens.lower().is_ok_and(|lowered| lowered.ir().is_ok_and(|ir| ir.is_ok())) {
+                            ir(&tokens);
+                            held += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(held >= 30, "{held} lexers of text held");
     }
 
     /// The EBNF of a grammar and of a parser a crate has, each held to

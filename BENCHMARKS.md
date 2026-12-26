@@ -3502,3 +3502,52 @@ place for each.
 Not shown: that a printer derives this. The number's blocks in a row are the automaton
 having no way back, which a printer has to find, and where a join is not so plain it
 copies a block or walks the table. One grammar, and the one the shapes were tuned on.
+
+## A handle lexes by the lexer's IR (2026-11-16, M4 Max, parso-plan-lab)
+
+Rungs J3 and J4 of the IR plan: `parso_core::ir::LexIr`, each mode's merged automaton
+trimmed, with the way past a state where its row has one, needles, a loop, a range, or
+a final state; made of a lexer that was built, held to its rows by `verify`, run by the
+interpreter in the same file. `Handle::lex` scans through it, the kinds and the spans
+written as they are read. Bin `accel`, cycles a byte on a performance core, the least
+of 7 passes; before is the handle at 9e9e9ec, the probe is `accel.rs` with all on:
+
+| document | before | by the IR | probe | emitted | of emitted |
+|---|---:|---:|---:|---:|---:|
+| `canada.json` | 10.21 | 2.96 | 2.70 | 1.42 | 0.48 |
+| `citm_catalog.json` | 7.20 | 2.06 | 1.86 | 1.42 | 0.69 |
+| `twitter.json` | 6.27 | 1.99 | 1.96 | 1.23 | 0.62 |
+| `github_events.json` | 4.07 | 1.69 | 1.67 | 1.12 | 0.66 |
+| `gsoc-2018.json` | 1.76 | 0.83 | 0.82 | 0.57 | 0.69 |
+| `mesh.json` | 11.33 | 3.62 | 3.16 | 1.94 | 0.54 |
+| `twitterescaped.json` | 6.20 | 3.90 | 3.39 | 1.48 | 0.38 |
+| `Cargo.lock` (TOML) | 9.54 | 4.55 | 4.01 | 4.15 | 0.91 |
+| `huge.xml` | 7.52 | 3.62 | 3.36 | 2.21 | 0.61 |
+| `gigantic.svg` | 2.28 | 1.34 | 1.09 | 0.42 | 0.31 |
+| nixpkgs, 34,232 files | 11.05 | 5.68 | 5.28 | 5.30 | 0.93 |
+
+Two to three and a half times the handle before on JSON, twice on TOML, XML and Nix.
+What the IR has past the probe's tenth is `ignore` asked a token and a loop's set as
+bits and no table.
+
+The trimmed automata, states of all modes, with a way, final: JSON 38, 4, 10 (141
+states before the ones that lead to no token are out, most of them a character of
+UTF-8 half read on the way to nothing); XML 243, 28, 28; TOML 339, 32, 34; Nix 169,
+19, 39.
+
+A handle's `parse`, cycles a byte, by its parts, and the emitted scanner with its walk
+(Nix's emitted figure is `ast::parse`, to typed nodes):
+
+| document | lex | walk | fold | parse | before | emitted |
+|---|---:|---:|---:|---:|---:|---:|
+| `canada.json` | 3.05 | 9.52 | 2.83 | 15.39 | 22.55 | 3.08 |
+| `citm_catalog.json` | 2.06 | 4.05 | 1.18 | 7.29 | 12.47 | 2.29 |
+| `twitter.json` | 1.97 | 4.38 | 1.15 | 7.51 | 11.80 | 2.08 |
+| `mesh.json` | 3.71 | 8.58 | 4.54 | 16.83 | 24.48 | 4.52 |
+| nixpkgs | 5.65 | 10.81 | 4.72 | 21.18 | 26.97 | 17.49 |
+
+The walk of the tables is now more than half of a parse, and is the parser IR's.
+
+Not done: a lexer over bytes that counts and one whose whitespace is no set of ASCII
+have no IR and are run as before; a mode over the cap of states has none and a handle
+of it is refused, as it was; the edge of a buffer is `ByteLexer::scan_step`'s still.

@@ -1,6 +1,7 @@
 //! A lexer over text: its tokens as expressions, whitespace, modes.
 
 use crate::{Error, Pos};
+use parso_core::ir::{LexIr, NoIr};
 use parso_core::lex::{LexCtorError, Lexer as Checked};
 use parso_core::modes::{Mode as CheckedMode, ModeToken, ModedLexer, Transition};
 use parso_core::re::Re;
@@ -282,6 +283,15 @@ impl Lexer {
 
 impl Lowered {
     /// Whether the lexer has modes, or a token that changes one.
+    /// The lexer's IR, of the lexer built and so held to the
+    /// construction checks; or why it has none, the lexer being sound.
+    pub fn ir(&self) -> Result<Result<LexIr, NoIr>, Error> {
+        Ok(match self.is_moded() {
+            false => LexIr::of_text(&self.plain()?.checked),
+            true => LexIr::of_modes(&self.moded()?.checked),
+        })
+    }
+
     pub fn is_moded(&self) -> bool {
         self.modes.len() > 1 || self.modes[0].tokens.iter().any(|t| t.then != Then::Stay)
     }

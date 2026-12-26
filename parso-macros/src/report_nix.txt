@@ -1,86 +1,87 @@
 lexer Token
-  mode main: 56 tokens; at run time one automaton of 429 states
+  mode main: 56 tokens; one automaton of 429 states
     emitted: the automaton, since `Float` is no literal, run, delimited or staged shape
-    Colon       automaton               at run time a byte a step, 9 states
-    At          automaton               at run time a byte a step, 9 states
-    Assert      automaton               at run time a byte a step, 29 states
-    Semi        automaton               at run time a byte a step, 9 states
-    With        automaton               at run time a byte a step, 21 states
-    Let         automaton               at run time a byte a step, 17 states
-    In          automaton               at run time a byte a step, 13 states
-    If          automaton               at run time a byte a step, 13 states
-    Then        automaton               at run time a byte a step, 21 states
-    Else        automaton               at run time a byte a step, 21 states
-    PipeGt      automaton               at run time a byte a step, 13 states
-    LtPipe      automaton               at run time a byte a step, 13 states
-    MinusGt     automaton               at run time a byte a step, 13 states
-    PipePipe    automaton               at run time a byte a step, 13 states
-    AmpAmp      automaton               at run time a byte a step, 13 states
-    EqEq        automaton               at run time a byte a step, 13 states
-    BangEq      automaton               at run time a byte a step, 13 states
-    Lt          automaton               at run time a byte a step, 9 states
-    LtEq        automaton               at run time a byte a step, 13 states
-    Gt          automaton               at run time a byte a step, 9 states
-    GtEq        automaton               at run time a byte a step, 13 states
-    SlashSlash  automaton               at run time a byte a step, 13 states
-    Bang        automaton               at run time a byte a step, 9 states
-    Plus        automaton               at run time a byte a step, 9 states
-    Minus       automaton               at run time a byte a step, 9 states
-    Star        automaton               at run time a byte a step, 9 states
-    Slash       automaton               at run time a byte a step, 9 states
-    PlusPlus    automaton               at run time a byte a step, 13 states
-    Question    automaton               at run time a byte a step, 9 states
-    Dot         automaton               at run time a byte a step, 9 states
-    Or          automaton               at run time a byte a step, 13 states
-    LParen      automaton               at run time a byte a step, 9 states
-    RParen      automaton               at run time a byte a step, 9 states
-    Rec         automaton               at run time a byte a step, 17 states
-    LBracket    automaton               at run time a byte a step, 9 states
-    RBracket    automaton               at run time a byte a step, 9 states
-    DotDotDot   automaton               at run time a byte a step, 17 states
-    Comma       automaton               at run time a byte a step, 9 states
-    Eq          automaton               at run time a byte a step, 9 states
-    Inherit     automaton               at run time a byte a step, 33 states
-    Id          automaton               at run time a byte a step, 105 states
-    Int         automaton               at run time a byte a step, 9 states
-    Float       automaton               at run time a byte a step, 33 states
-    Path        automaton               at run time a byte a step, 13 states
-    Home        automaton               at run time a byte a step, 17 states
-    Slashed     automaton               at run time a byte a step, 25 states
-    Search      automaton               at run time a byte a step, 17 states
-    Uri         automaton               at run time a byte a step, 17 states
-    PathOpen    automaton               at run time a byte a step, 25 states
-    Open        automaton               at run time a byte a step, 9 states
-    Close       automaton               at run time a byte a step, 9 states
-    Splice      automaton               at run time a byte a step, 13 states
-    Quote       automaton               at run time a byte a step, 9 states
-    Quotes      automaton               at run time a byte a step, 13 states
-    Hash        automaton               at run time a byte a step, 9 states
-    Block       automaton               at run time a run passed over by words, 21 states
-  mode text: 6 tokens; at run time one automaton of 33 states
+    Colon       automaton               alone a byte a step, 9 states
+    At          automaton               alone a byte a step, 9 states
+    Assert      automaton               alone a byte a step, 29 states
+    Semi        automaton               alone a byte a step, 9 states
+    With        automaton               alone a byte a step, 21 states
+    Let         automaton               alone a byte a step, 17 states
+    In          automaton               alone a byte a step, 13 states
+    If          automaton               alone a byte a step, 13 states
+    Then        automaton               alone a byte a step, 21 states
+    Else        automaton               alone a byte a step, 21 states
+    PipeGt      automaton               alone a byte a step, 13 states
+    LtPipe      automaton               alone a byte a step, 13 states
+    MinusGt     automaton               alone a byte a step, 13 states
+    PipePipe    automaton               alone a byte a step, 13 states
+    AmpAmp      automaton               alone a byte a step, 13 states
+    EqEq        automaton               alone a byte a step, 13 states
+    BangEq      automaton               alone a byte a step, 13 states
+    Lt          automaton               alone a byte a step, 9 states
+    LtEq        automaton               alone a byte a step, 13 states
+    Gt          automaton               alone a byte a step, 9 states
+    GtEq        automaton               alone a byte a step, 13 states
+    SlashSlash  automaton               alone a byte a step, 13 states
+    Bang        automaton               alone a byte a step, 9 states
+    Plus        automaton               alone a byte a step, 9 states
+    Minus       automaton               alone a byte a step, 9 states
+    Star        automaton               alone a byte a step, 9 states
+    Slash       automaton               alone a byte a step, 9 states
+    PlusPlus    automaton               alone a byte a step, 13 states
+    Question    automaton               alone a byte a step, 9 states
+    Dot         automaton               alone a byte a step, 9 states
+    Or          automaton               alone a byte a step, 13 states
+    LParen      automaton               alone a byte a step, 9 states
+    RParen      automaton               alone a byte a step, 9 states
+    Rec         automaton               alone a byte a step, 17 states
+    LBracket    automaton               alone a byte a step, 9 states
+    RBracket    automaton               alone a byte a step, 9 states
+    DotDotDot   automaton               alone a byte a step, 17 states
+    Comma       automaton               alone a byte a step, 9 states
+    Eq          automaton               alone a byte a step, 9 states
+    Inherit     automaton               alone a byte a step, 33 states
+    Id          automaton               alone a byte a step, 105 states
+    Int         automaton               alone a byte a step, 9 states
+    Float       automaton               alone a byte a step, 33 states
+    Path        automaton               alone a byte a step, 13 states
+    Home        automaton               alone a byte a step, 17 states
+    Slashed     automaton               alone a byte a step, 25 states
+    Search      automaton               alone a byte a step, 17 states
+    Uri         automaton               alone a byte a step, 17 states
+    PathOpen    automaton               alone a byte a step, 25 states
+    Open        automaton               alone a byte a step, 9 states
+    Close       automaton               alone a byte a step, 9 states
+    Splice      automaton               alone a byte a step, 13 states
+    Quote       automaton               alone a byte a step, 9 states
+    Quotes      automaton               alone a byte a step, 13 states
+    Hash        automaton               alone a byte a step, 9 states
+    Block       automaton               alone a run passed over by words, 21 states
+  mode text: 6 tokens; one automaton of 33 states
     emitted: the automaton, since `Escape` is no literal, run, delimited or staged shape
-    Chars     automaton               at run time a run passed over by words, 9 states
-    Escape    automaton               at run time a byte a step, 13 states
-    Dollar    automaton               at run time a byte a step, 9 states
-    Dollars   automaton               at run time a byte a step, 13 states
-    Interp    automaton               at run time a byte a step, 13 states
-    EndQuote  automaton               at run time a byte a step, 9 states
-  mode lines: 10 tokens; at run time one automaton of 49 states
+    Chars     automaton               alone a run passed over by words, 9 states
+    Escape    automaton               alone a byte a step, 13 states
+    Dollar    automaton               alone a byte a step, 9 states
+    Dollars   automaton               alone a byte a step, 13 states
+    Interp    automaton               alone a byte a step, 13 states
+    EndQuote  automaton               alone a byte a step, 9 states
+  mode lines: 10 tokens; one automaton of 49 states
     emitted: the automaton, since `LQuoted` is no literal, run, delimited or staged shape
-    LChars      automaton               at run time a run passed over by words, 9 states
-    LQuote      automaton               at run time a byte a step, 9 states
-    LQuoted     automaton               at run time a byte a step, 13 states
-    LDollar     automaton               at run time a byte a step, 9 states
-    LDollars    automaton               at run time a byte a step, 13 states
-    LTwo        automaton               at run time a byte a step, 17 states
-    LEscDollar  automaton               at run time a byte a step, 17 states
-    LEscape     automaton               at run time a byte a step, 21 states
-    LInterp     automaton               at run time a byte a step, 13 states
-    EndQuotes   automaton               at run time a byte a step, 13 states
-  mode comment: 2 tokens; at run time one automaton of 13 states
+    LChars      automaton               alone a run passed over by words, 9 states
+    LQuote      automaton               alone a byte a step, 9 states
+    LQuoted     automaton               alone a byte a step, 13 states
+    LDollar     automaton               alone a byte a step, 9 states
+    LDollars    automaton               alone a byte a step, 13 states
+    LTwo        automaton               alone a byte a step, 17 states
+    LEscDollar  automaton               alone a byte a step, 17 states
+    LEscape     automaton               alone a byte a step, 21 states
+    LInterp     automaton               alone a byte a step, 13 states
+    EndQuotes   automaton               alone a byte a step, 13 states
+  mode comment: 2 tokens; one automaton of 13 states
     emitted: the automaton, since another mode has no shapes
-    Words    automaton               at run time a run passed over by words, 9 states
-    EndLine  automaton               at run time a byte a step, 9 states
+    Words    automaton               alone a run passed over by words, 9 states
+    EndLine  automaton               alone a byte a step, 9 states
+  at run time, by the IR: 169 states, 19 passed by a way of their own, 39 final
 grammar grammar
   38 nonterminals, 117 productions
   LR(1): 3324 states canonical, 206 merged, 719 walked; 70 columns, 77652 cells

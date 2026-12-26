@@ -415,6 +415,11 @@ impl<T: Probe> ModedLexer<T> {
         self.then[kind]
     }
 
+    /// Each mode's separator, none for a raw mode.
+    pub(crate) fn separators(&self) -> impl Iterator<Item = Option<T>> + '_ {
+        self.modes.iter().map(|mode| mode.sep.clone())
+    }
+
     /// Lexes the whole input.
     pub fn lex(&self, input: impl IntoIterator<Item = T>) -> Result<Vec<Lexed<T>>, ModedLexError> {
         let mut out = Vec::new();
@@ -546,6 +551,12 @@ impl ModedByteLexer {
     /// The transition of a flat kind.
     pub fn transition(&self, kind: usize) -> Transition {
         self.then[kind]
+    }
+
+    /// Each mode's engine with the flat kind of its first token, and
+    /// the transitions by flat kind: what the IR is made of.
+    pub(crate) fn parts(&self) -> (&[(ByteLexer, usize)], &[Transition]) {
+        (&self.modes, &self.then)
     }
 
     /// Lexes a whole `str` into spans with flat kinds.

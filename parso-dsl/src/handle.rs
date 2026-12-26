@@ -16,6 +16,7 @@
 //! to give.
 
 use parso_core::counted::CountedEngine;
+use parso_core::ir::{LexIr, NoIr};
 use parso_core::lex::{ByteLexer, Spanned};
 use parso_core::lr::{ExpectedTerm, Lr};
 use parso_core::modes::{ModedByteLexer, ModedLexError};
@@ -28,6 +29,10 @@ use crate::{Error, Pos, text};
 use std::sync::Arc;
 
 enum Scanner {
+    /// A lexer of text, by its IR.
+    Ir(LexIr),
+    /// One that has no IR, its whitespace being no set of ASCII: by the
+    /// engines that walk a state a byte.
     Plain(ByteLexer),
     Moded(ModedByteLexer),
     Counted(CountedEngine),
@@ -153,9 +158,11 @@ impl Handle {
             Tokens::Text(lexer) => {
                 let lowered = lexer.lower()?;
                 let names = lowered.modes.iter().flat_map(|mode| &mode.tokens).map(|token| token.name.clone()).collect();
-                let scanner = match lowered.is_moded() {
-                    false => Scanner::Plain(lowered.plain()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
-                    true => Scanner::Moded(lowered.moded()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
+                let scanner = match (lowered.ir()?, lowered.is_moded()) {
+                    (Ok(ir), _) => Scanner::Ir(ir),
+                    (Err(NoIr::States), _) => return Err(over_cap(lexer.pos)),
+                    (Err(NoIr::Whitespace), false) => Scanner::Plain(lowered.plain()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
+                    (Err(NoIr::Whitespace), true) => Scanner::Moded(lowered.moded()?.checked.compile_bytes().ok_or_else(|| over_cap(lexer.pos))?),
                 };
                 (names, Arc::new(scanner))
             }
@@ -237,6 +244,26 @@ impl Handle {
     pub fn lex(&self, input: &str) -> Result<Scan, SyntaxError> {
         let end = input.len();
         let (tokens, open) = match &*self.scanner {
+            Scanner::Ir(ir) => {
+                // The kinds and the spans straight from the scanner, what
+                // `ignore` names left out as it is read.
+                let mut scan = Scan { kinds: Vec::with_capacity(end / 8 + 1), spans: Vec::with_capacity(end / 8 + 1) };
+                let mut last_ignored = false;
+                let open = ir
+                    .lex_str(input, |kind, from, to| {
+                        last_ignored = self.ignored[kind];
+                        if !last_ignored {
+                            scan.kinds.push(kind as u32);
+                            scan.spans.push((from as u32, to as u32));
+                        }
+                    })
+                    .map_err(|e| e.into_syntax(end))?;
+                // A comment may be the last thing there is, with nothing to end it.
+                if open > 1 || (open == 1 && !last_ignored) {
+                    return Err(ModedLexError::Unclosed { depth: open }.into_syntax(end));
+                }
+                return Ok(scan);
+            }
             Scanner::Plain(lexer) => (lexer.lex_str(input).map_err(|e| e.into_syntax(end))?, 0),
             Scanner::Moded(lexer) => lexer.lex_str_open(input).map_err(|e| e.into_syntax(end))?,
             Scanner::Counted(engine) => (engine.lex(input.as_bytes()).map_err(|e| e.into_syntax(end))?, 0),

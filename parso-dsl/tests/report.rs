@@ -50,7 +50,7 @@ fn a_parser_is_explained() {
     assert_eq!(report.grammar.undecided, ["expr", "expr$lvl1", "expr$lvl2"]);
     assert_eq!(report.grammar.certificate.as_deref(), Ok("unambiguous, being LR(1); parsed in one pass"));
     let said = report.to_string();
-    assert!(said.starts_with("lexer Token\n  mode main: 8 tokens; at run time one automaton of "), "{said}");
+    assert!(said.starts_with("lexer Token\n  mode main: 8 tokens; one automaton of "), "{said}");
     assert!(said.contains("    emitted: a shape a token, by its first byte\n"), "{said}");
     assert!(said.contains("\n  one token does not decide from the top, at expr, expr$lvl1, expr$lvl2: parsed by the tables\n"), "{said}");
 }

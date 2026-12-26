@@ -1,0 +1,65 @@
+lexer TomlLex
+lexer ir: text, 45 kinds
+mode 0: kinds 0..13, sep 09, ws 09 20
+  32 states: plain 1..=19, passed, final from 23; start 1; tables f11ea0f4e2560210
+  20: loop 09 20-21 23-5b 5d-7e
+  21: loop 09 20-26 28-7e
+  22: loop 2d 30-39 41-5a 5f 61-7a, ends kind 2
+  final, of kinds: 0 1 11 5 6 12 3 4 8 10
+mode 1: kinds 13..26, sep none, ws 
+  141 states: plain 1..=118, passed, final from 133; start 1; tables f0ceb754b8326d7a
+  119: loop 09 20, ends kind 13
+  120: loop 09 20-21 23-5b 5d-7e
+  121: loop 09 20-26 28-7e
+  122: loop 30-39, ends kind 18
+  123: loop 09-0a 20-21 23-5b 5d-7e
+  124: loop 09-0a 20-26 28-7e
+  125: loop 30-39, ends kind 19
+  126: loop 30-39, ends kind 19
+  127: loop 30-31, ends kind 18
+  128: loop 30-37, ends kind 18
+  129: loop 30-39 41-46 61-66, ends kind 18
+  130: loop 09 20
+  131: loop 30-39, ends kind 23
+  132: loop 30-39, ends kind 21
+  final, of kinds: 24 25 14 16 19 20 15 17 21
+mode 2: kinds 26..43, sep 09, ws 09 20
+  156 states: plain 1..=128, passed, final from 143; start 1; tables c87f819d94f351fc
+  129: loop 09 20-7e
+  130: loop 09 20-21 23-5b 5d-7e
+  131: loop 09 20-26 28-7e
+  132: loop 30-39, ends kind 32
+  133: loop 09-0a 20-21 23-5b 5d-7e
+  134: loop 09-0a 20-26 28-7e
+  135: loop 30-39, ends kind 33
+  136: loop 30-39, ends kind 33
+  137: loop 30-31, ends kind 32
+  138: loop 30-37, ends kind 32
+  139: loop 30-39 41-46 61-66, ends kind 32
+  140: loop 09 20
+  141: loop 30-39, ends kind 37
+  142: loop 30-39, ends kind 35
+  final, of kinds: 26 41 39 42 40 27 28 30 33 34 38 29 31 35
+mode 3: kinds 43..45, sep none, ws 
+  10 states: plain 1..=8, passed, final from 10; start 1; tables 57a8bcc7ecbb73f7
+  9: loop 09 20-7e, ends kind 43
+  final, of kinds: 44
+kind 1: Push(3)
+kind 6: Push(1)
+kind 12: Pop
+kind 14: Pop
+kind 15: Pop
+kind 16: Pop
+kind 17: Pop
+kind 18: Pop
+kind 19: Pop
+kind 20: Pop
+kind 21: Pop
+kind 22: Pop
+kind 23: Pop
+kind 24: Goto(2)
+kind 25: Goto(0)
+kind 39: Push(2)
+kind 40: Push(0)
+kind 42: Pop
+kind 44: Pop

@@ -1,17 +1,18 @@
 lexer JsonToken
-  mode main: 11 tokens; at run time one automaton of 141 states
+  mode main: 11 tokens; one automaton of 141 states
     emitted: a shape a token, by its first byte
-    Str       delimited               at run time a run passed over by words, 33 states
-    Num       staged                  at run time a byte a step, 37 states
-    LBrace    literal                 at run time a byte a step, 9 states
-    RBrace    literal                 at run time a byte a step, 9 states
-    LBracket  literal                 at run time a byte a step, 9 states
-    RBracket  literal                 at run time a byte a step, 9 states
-    Comma     literal                 at run time a byte a step, 9 states
-    Colon     literal                 at run time a byte a step, 9 states
-    True      literal                 at run time a byte a step, 21 states
-    False     literal                 at run time a byte a step, 25 states
-    Null      literal                 at run time a byte a step, 21 states
+    Str       delimited               alone a run passed over by words, 33 states
+    Num       staged                  alone a byte a step, 37 states
+    LBrace    literal                 alone a byte a step, 9 states
+    RBrace    literal                 alone a byte a step, 9 states
+    LBracket  literal                 alone a byte a step, 9 states
+    RBracket  literal                 alone a byte a step, 9 states
+    Comma     literal                 alone a byte a step, 9 states
+    Colon     literal                 alone a byte a step, 9 states
+    True      literal                 alone a byte a step, 21 states
+    False     literal                 alone a byte a step, 25 states
+    Null      literal                 alone a byte a step, 21 states
+  at run time, by the IR: 38 states, 4 passed by a way of their own, 10 final
 grammar json_grammar
   8 nonterminals, 18 productions
   LR(1): 50 states canonical, 28 merged, 28 walked; 12 columns, 560 cells

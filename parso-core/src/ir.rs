@@ -1,0 +1,838 @@
+//! The lexer's IR: what every way of running a lexer is given, the
+//! interpreter here, the Rust the macros print, a JIT.
+//!
+//! A [`LexIr`] is, for each mode, the merged automaton of the mode's
+//! tokens over bytes, trimmed, and for some of its states the [`Way`]
+//! past them. The automaton is what the lexer means; a way is a fact of
+//! one state's own row, so it is checked against that row and nothing
+//! else ([`LexIr::verify`]), and a lexer run by its ways reads what the
+//! automaton walked a byte a step reads.
+//!
+//! States are numbered so that one compare tells a plain state from the
+//! rest: 0 is dead, then the plain states, walked a byte a step, then
+//! the states with a way, then the final ones, which accept and lead
+//! nowhere, so a token ends there with no byte read after it.
+//!
+//! One rule runs every mode: walk from the start, remember the last
+//! state that accepted, and when no state follows give that token, or
+//! say where the lexer is stuck. A longest match, a keyword that is
+//! also a name's prefix and a token that ends early are that rule and
+//! need none of their own.
+//!
+//! An IR is made only of a lexer that was built, so held to the six
+//! construction checks: [`LexIr::of_text`], [`LexIr::of_raw`],
+//! [`LexIr::of_modes`]. [`LexIr::print`] is the other side of the
+//! lexer, tokens to the text that lexes back to them.
+
+use crate::bytes::{ByteLexer, MergedByteDfa};
+use crate::lex::{ByteSet, Expected, LexError, Lexer};
+use crate::modes::{ModeStack, ModedByteLexer, ModedLexError, ModedLexer, Transition};
+
+/// What the input is: text, where a character past ASCII is whole, or
+/// bytes, of which nothing is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alphabet {
+    Utf8,
+    Raw,
+}
+
+/// Why a lexer has no IR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoIr {
+    /// The merged automaton of a mode is over its cap of states.
+    States,
+    /// Whitespace that is not a set of ASCII characters.
+    Whitespace,
+}
+
+impl std::fmt::Display for NoIr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NoIr::States => "a mode's merged automaton is over its cap of states",
+            NoIr::Whitespace => "the whitespace is not a set of ASCII characters",
+        })
+    }
+}
+
+impl std::error::Error for NoIr {}
+
+/// How a state is passed without a step of the table a byte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// Every ASCII byte but the first `n` of `needles` leads the state to
+    /// itself, a string's body. `high` is whether the bytes past ASCII
+    /// do too: by the row, or, of text, because every character read
+    /// from the state comes back to it.
+    Needles { needles: [u8; 3], n: u8, high: bool },
+    /// The bytes of the set lead the state to itself: a name's body.
+    Loop(ByteSet),
+    /// [`Way::Loop`] of the bytes `lo..=hi`: a number's digits.
+    Range { lo: u8, hi: u8 },
+}
+
+/// One mode's automaton. State 0 is dead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Automaton {
+    /// `[state * 256 + byte]`.
+    trans: Box<[u16]>,
+    /// 0, or the mode's kind and one.
+    accept: Box<[u16]>,
+    start: u16,
+    /// States `1..=plain` have no way.
+    plain: u16,
+    /// States from here accept and lead nowhere.
+    first_final: u16,
+    /// The ways of states `plain + 1..first_final`.
+    ways: Box<[Way]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeIr {
+    /// What is printed between two tokens; none in a raw mode, whose
+    /// tokens abut.
+    sep: Option<Box<[u8]>>,
+    ws: ByteSet,
+    /// `ws` as a table, which is what the loop over whitespace reads.
+    skips: Box<[bool; 256]>,
+    /// The flat kind of the mode's first token, and how many it has.
+    first_kind: u32,
+    kinds: u32,
+    automaton: Automaton,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexIr {
+    alphabet: Alphabet,
+    modes: Box<[ModeIr]>,
+    /// What a token does to the stack of modes, by flat kind.
+    then: Box<[Transition]>,
+}
+
+const LO: u64 = 0x0101_0101_0101_0101;
+const HI: u64 = 0x8080_8080_8080_8080;
+
+/// The forms of a character of UTF-8 past ASCII: the first byte's range,
+/// the second's, and how many of `80..=BF` follow.
+const UTF8: [(u8, u8, u8, u8, u8); 8] = [
+    (0xC2, 0xDF, 0x80, 0xBF, 0),
+    (0xE0, 0xE0, 0xA0, 0xBF, 1),
+    (0xE1, 0xEC, 0x80, 0xBF, 1),
+    (0xED, 0xED, 0x80, 0x9F, 1),
+    (0xEE, 0xEF, 0x80, 0xBF, 1),
+    (0xF0, 0xF0, 0x90, 0xBF, 2),
+    (0xF1, 0xF3, 0x80, 0xBF, 2),
+    (0xF4, 0xF4, 0x80, 0x8F, 2),
+];
+
+impl Automaton {
+    fn states(&self) -> usize {
+        self.accept.len()
+    }
+
+    fn row(&self, state: usize) -> &[u16] {
+        &self.trans[state * 256..state * 256 + 256]
+    }
+
+    /// Whether every character past ASCII, read from `s`, leads back to
+    /// `s` through states no token ends in.
+    fn utf8_closed(&self, s: usize) -> bool {
+        let step = |from: &[usize], lo: u8, hi: u8| -> Option<Vec<usize>> {
+            let mut to: Vec<usize> = Vec::new();
+            for q in from {
+                for b in lo..=hi {
+                    let next = self.trans[q * 256 + b as usize] as usize;
+                    if next == 0 {
+                        return None;
+                    }
+                    if !to.contains(&next) {
+                        to.push(next);
+                    }
+                }
+            }
+            Some(to)
+        };
+        let inner = |states: &[usize]| states.iter().all(|q| self.accept[*q] == 0);
+        UTF8.iter().all(|&(lead_lo, lead_hi, lo, hi, more)| {
+            let Some(mut at) = step(&[s], lead_lo, lead_hi) else { return false };
+            for (lo, hi) in std::iter::once((lo, hi)).chain((0..more).map(|_| (0x80, 0xBF))) {
+                match inner(&at).then(|| step(&at, lo, hi)).flatten() {
+                    Some(next) => at = next,
+                    None => return false,
+                }
+            }
+            at == [s]
+        })
+    }
+
+    /// For each state, whether text can leave the lexer in it inside a
+    /// character: the states reached from the start by whole characters
+    /// are walked with where in a character each byte is.
+    fn inside_a_character(&self) -> Vec<bool> {
+        // 0 is between characters; then one, two, three of `80..=BF` to
+        // come; then the second byte after E0, ED, F0, F4.
+        let next = |phase: usize, b: u8| -> Option<usize> {
+            let within = |lo: u8, hi: u8, to: usize| (lo..=hi).contains(&b).then_some(to);
+            match phase {
+                0 => match b {
+                    0..=0x7F => Some(0),
+                    0xC2..=0xDF => Some(1),
+                    0xE0 => Some(4),
+                    0xE1..=0xEC | 0xEE..=0xEF => Some(2),
+                    0xED => Some(5),
+                    0xF0 => Some(6),
+                    0xF1..=0xF3 => Some(3),
+                    0xF4 => Some(7),
+                    _ => None,
+                },
+                1 => within(0x80, 0xBF, 0),
+                2 => within(0x80, 0xBF, 1),
+                3 => within(0x80, 0xBF, 2),
+                4 => within(0xA0, 0xBF, 1),
+                5 => within(0x80, 0x9F, 1),
+                6 => within(0x90, 0xBF, 2),
+                _ => within(0x80, 0x8F, 2),
+            }
+        };
+        let n = self.states();
+        let mut seen = vec![[false; 8]; n];
+        seen[self.start as usize][0] = true;
+        let mut work = vec![(self.start as usize, 0usize)];
+        while let Some((state, phase)) = work.pop() {
+            for b in 0..=255u8 {
+                let to = self.row(state)[b as usize] as usize;
+                if to != 0
+                    && let Some(phase) = next(phase, b)
+                    && !seen[to][phase]
+                {
+                    seen[to][phase] = true;
+                    work.push((to, phase));
+                }
+            }
+        }
+        seen.iter().map(|phases| phases[1..].iter().any(|at| *at)).collect()
+    }
+
+    /// The automaton of merged tables: trimmed, each state given its
+    /// way, and numbered plain, passed, final.
+    fn of(merged: &MergedByteDfa, alphabet: Alphabet) -> Automaton {
+        let n = merged.accepting.len();
+        let accepts = |s: usize| merged.accepting[s].is_some();
+        // What reaches an accepting state; the rest is dead.
+        let mut reaches: Vec<bool> = (0..n).map(accepts).collect();
+        loop {
+            let mut grew = false;
+            for s in (1..n).rev() {
+                if !reaches[s] && merged.transitions[s * 256..s * 256 + 256].iter().any(|to| reaches[*to as usize]) {
+                    reaches[s] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        let trimmed = |s: usize, b: usize| {
+            let to = merged.transitions[s * 256 + b] as usize;
+            if reaches[to] { to } else { 0 }
+        };
+        // The states in the old numbering, to ask a row of before the
+        // ways are known.
+        let old = Automaton {
+            trans: (0..n * 256).map(|at| trimmed(at / 256, at % 256) as u16).collect(),
+            accept: (0..n).map(|s| merged.accepting[s].map_or(0, |kind| kind as u16 + 1)).collect(),
+            start: merged.start as u16,
+            plain: 0,
+            first_final: 0,
+            ways: Box::new([]),
+        };
+        // 0 plain, 1 passed, 2 final; a state nothing reaches an
+        // accepting state from is left out.
+        let mut sort = vec![0u8; n];
+        let mut way: Vec<Option<Way>> = vec![None; n];
+        for s in (1..n).filter(|s| reaches[*s]) {
+            let row = old.row(s);
+            if accepts(s) && row.iter().all(|to| *to == 0) {
+                sort[s] = 2;
+                continue;
+            }
+            let stays = |b: usize| row[b] as usize == s;
+            let exits: Vec<u8> = (0..0x80).filter(|b| !stays(*b)).map(|b| b as u8).collect();
+            let high = (0x80..256).all(stays) || (alphabet == Alphabet::Utf8 && exits.len() <= 3 && old.utf8_closed(s));
+            if exits.len() <= 3 && (high || !(0x80..256).any(stays)) {
+                let mut needles = [0u8; 3];
+                needles[..exits.len()].copy_from_slice(&exits);
+                (sort[s], way[s]) = (1, Some(Way::Needles { needles, n: exits.len() as u8, high }));
+                continue;
+            }
+            let stay: Vec<u8> = (0..256).filter(|b| stays(*b)).map(|b| b as u8).collect();
+            if let (Some(&lo), Some(&hi)) = (stay.first(), stay.last()) {
+                let ranged = (hi - lo) as usize + 1 == stay.len();
+                let set = stay.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b)));
+                (sort[s], way[s]) = (1, Some(if ranged { Way::Range { lo, hi } } else { Way::Loop(set) }));
+            }
+        }
+        let mut order: Vec<usize> = (1..n).filter(|s| reaches[*s]).collect();
+        order.sort_by_key(|s| sort[*s]);
+        let mut new = vec![0u16; n];
+        for (at, s) in order.iter().enumerate() {
+            new[*s] = at as u16 + 1;
+        }
+        let count = |of: u8| order.iter().filter(|s| sort[**s] == of).count() as u16;
+        let states = order.len() + 1;
+        let (mut trans, mut accept) = (vec![0u16; states * 256], vec![0u16; states]);
+        for s in &order {
+            let at = new[*s] as usize;
+            for b in 0..256 {
+                trans[at * 256 + b] = new[old.trans[s * 256 + b] as usize];
+            }
+            accept[at] = old.accept[*s];
+        }
+        Automaton {
+            trans: trans.into(),
+            accept: accept.into(),
+            start: new[merged.start as usize],
+            plain: count(0),
+            first_final: count(0) + count(1) + 1,
+            ways: order.iter().filter_map(|s| way[*s]).collect(),
+        }
+    }
+
+    /// The longest token at `from`: its kind in the mode and where it
+    /// ends.
+    #[inline(always)]
+    fn token(&self, bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+        let len = bytes.len();
+        let (plain, first_final) = (self.plain as usize, self.first_final as usize);
+        let mut state = self.start as usize;
+        let mut best: Option<(usize, usize)> = None;
+        let mut i = from;
+        while i < len {
+            state = self.trans[state * 256 + bytes[i] as usize] as usize;
+            i += 1;
+            if state.wrapping_sub(1) >= plain {
+                if state == 0 {
+                    return best;
+                }
+                if state >= first_final {
+                    return Some((self.accept[state] as usize - 1, i));
+                }
+                match self.ways[state - plain - 1] {
+                    Way::Needles { needles, n, high } => {
+                        let needles = &needles[..n as usize];
+                        if needles.is_empty() && high {
+                            i = len;
+                        } else if high {
+                            // The byte the state is entered at is asked
+                            // first: an escape is most often followed by
+                            // another, or by the end.
+                            if !(i < len && needles.contains(&bytes[i])) {
+                                i = crate::scan::find_any_of::<2>(bytes, i, needles);
+                            }
+                        } else {
+                            'words: while i + 8 <= len {
+                                let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+                                let mut exit = v & HI != 0;
+                                for needle in needles {
+                                    let x = v ^ (*needle as u64 * LO);
+                                    exit |= x.wrapping_sub(LO) & !x & HI != 0;
+                                }
+                                if exit {
+                                    break 'words;
+                                }
+                                i += 8;
+                            }
+                            while i < len && bytes[i] < 0x80 && !needles.contains(&bytes[i]) {
+                                i += 1;
+                            }
+                        }
+                    }
+                    Way::Loop(stay) => {
+                        while i < len && stay.contains(bytes[i]) {
+                            i += 1;
+                        }
+                    }
+                    Way::Range { lo, hi } => {
+                        while i < len && bytes[i].wrapping_sub(lo) <= hi - lo {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            let kind = self.accept[state];
+            if kind != 0 {
+                best = Some((kind as usize - 1, i));
+            }
+        }
+        best
+    }
+
+    /// Where the lexer is stuck at `from`, a token having started there
+    /// that nothing ends: the bytes that could have gone on, and the one
+    /// that did not. Cold.
+    fn stuck(&self, bytes: &[u8], from: usize) -> LexError {
+        let (mut state, mut i) = (self.start as usize, from);
+        while let Some(&b) = bytes.get(i)
+            && self.row(state)[b as usize] != 0
+        {
+            state = self.row(state)[b as usize] as usize;
+            i += 1;
+        }
+        let live = (0..=255u8).filter(|b| self.row(state)[*b as usize] != 0).fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(b)));
+        LexError { offset: from, expected: Expected::Bytes(live), found: bytes.get(i).copied() }
+    }
+
+    /// The state the whole of `text` leads to from the start.
+    fn end_of(&self, text: &[u8]) -> usize {
+        text.iter().fold(self.start as usize, |state, b| self.row(state)[*b as usize] as usize)
+    }
+
+    fn verify(&self, alphabet: Alphabet, kinds: u32) -> Result<(), String> {
+        let n = self.states();
+        let (plain, first_final) = (self.plain as usize, self.first_final as usize);
+        if n == 0 || self.trans.len() != n * 256 || plain >= first_final || first_final > n || self.ways.len() != first_final - plain - 1 {
+            return Err("the tables are not of one size".to_string());
+        }
+        if self.start == 0 || self.start as usize >= n || self.accept[0] != 0 || self.row(0).iter().any(|to| *to != 0) {
+            return Err("state 0 is not dead, or the start is".to_string());
+        }
+        if self.trans.iter().any(|to| *to as usize >= n) || self.accept.iter().any(|kind| *kind as u32 > kinds) {
+            return Err("a state or a kind is past the last".to_string());
+        }
+        let mut reaches: Vec<bool> = self.accept.iter().map(|kind| *kind != 0).collect();
+        loop {
+            let mut grew = false;
+            for s in (1..n).rev() {
+                if !reaches[s] && self.row(s).iter().any(|to| reaches[*to as usize]) {
+                    reaches[s] = true;
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        if let Some(s) = (1..n).find(|s| !reaches[*s]) {
+            return Err(format!("state {s} leads to no token: the automaton is not trimmed"));
+        }
+        for s in first_final..n {
+            if self.accept[s] == 0 || self.row(s).iter().any(|to| *to != 0) {
+                return Err(format!("state {s} is final and does not accept, or leads on"));
+            }
+        }
+        // Text is skipped by whole characters, which is sound only of a
+        // state the lexer is never left in inside one; and a token ends
+        // between characters, the next starting where it ends.
+        let inside = match alphabet {
+            Alphabet::Utf8 => self.inside_a_character(),
+            Alphabet::Raw => vec![false; n],
+        };
+        if let Some(s) = (1..n).find(|s| inside[*s] && self.accept[*s] != 0) {
+            return Err(format!("state {s} ends a token inside a character"));
+        }
+        for (s, way) in (plain + 1..first_final).zip(&self.ways) {
+            let stays = |b: u8| self.row(s)[b as usize] as usize == s;
+            let ok = match *way {
+                Way::Needles { needles, n, high } => {
+                    n <= 3
+                        && (0..0x80).all(|b| needles[..n as usize].contains(&b) || stays(b))
+                        && (!high || (0x80..=0xFF).all(stays) || (alphabet == Alphabet::Utf8 && !inside[s] && self.utf8_closed(s)))
+                }
+                Way::Loop(stay) => (0..=255u8).all(|b| !stay.contains(b) || stays(b)),
+                Way::Range { lo, hi } => lo <= hi && (lo..=hi).all(stays),
+            };
+            if !ok {
+                return Err(format!("state {s} is not passed as it says: {way:?}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LexIr {
+    /// The IR of a lexer of text.
+    pub fn of_text(lexer: &Lexer<char>) -> Result<LexIr, NoIr> {
+        let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
+        let mut sep = [0u8; 4];
+        let sep = lexer.separator().encode_utf8(&mut sep).as_bytes().into();
+        Ok(LexIr { alphabet: Alphabet::Utf8, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0, Alphabet::Utf8)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+    }
+
+    /// The IR of a lexer of bytes.
+    pub fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
+        let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
+        let sep = Box::new([*lexer.separator()]);
+        Ok(LexIr { alphabet: Alphabet::Raw, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0, Alphabet::Raw)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+    }
+
+    /// The IR of a lexer of text with modes.
+    pub fn of_modes(lexer: &ModedLexer<char>) -> Result<LexIr, NoIr> {
+        let bytes: ModedByteLexer = lexer.compile_bytes().ok_or(NoIr::States)?;
+        let (parts, then) = bytes.parts();
+        let modes = parts
+            .iter()
+            .zip(lexer.separators())
+            .map(|((bytes, first_kind), sep)| {
+                let mut utf8 = [0u8; 4];
+                ModeIr::of(bytes, sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().into()), *first_kind, Alphabet::Utf8)
+            })
+            .collect::<Result<Box<[ModeIr]>, NoIr>>()?;
+        Ok(LexIr { alphabet: Alphabet::Utf8, modes, then: then.into() })
+    }
+
+    pub fn alphabet(&self) -> Alphabet {
+        self.alphabet
+    }
+
+    /// How many modes, and how many kinds across them.
+    pub fn modes(&self) -> usize {
+        self.modes.len()
+    }
+
+    pub fn kinds(&self) -> usize {
+        self.then.len()
+    }
+
+    /// What a token of `kind` does to the stack of modes.
+    pub fn then(&self, kind: usize) -> Transition {
+        self.then[kind]
+    }
+
+    /// Of all the modes: the states, and of them the ones with a way and
+    /// the final ones.
+    pub fn census(&self) -> [usize; 3] {
+        self.modes.iter().fold([0; 3], |[states, passed, finals], mode| {
+            let a = &mode.automaton;
+            [states + a.states() - 1, passed + a.ways.len(), finals + a.states() - a.first_final as usize]
+        })
+    }
+
+    /// Holds every way to its state's row, every final state to
+    /// accepting and leading nowhere, and the tables to their sizes. An
+    /// IR one of the constructors gave passes; this is for one that was
+    /// made another way.
+    pub fn verify(&self) -> Result<(), String> {
+        if self.modes.is_empty() {
+            return Err("no mode".to_string());
+        }
+        let mut next = 0;
+        for (at, mode) in self.modes.iter().enumerate() {
+            if mode.first_kind != next {
+                return Err(format!("mode {at}: its kinds do not follow the mode's before"));
+            }
+            next += mode.kinds;
+            mode.automaton.verify(self.alphabet, mode.kinds).map_err(|e| format!("mode {at}: {e}"))?;
+        }
+        if next as usize != self.then.len() {
+            return Err("the transitions are not one a kind".to_string());
+        }
+        match self.then.iter().find(|then| matches!(then, Transition::Push(mode) | Transition::Goto(mode) if *mode >= self.modes.len())) {
+            Some(then) => Err(format!("{then:?} is to no mode")),
+            None => Ok(()),
+        }
+    }
+
+    /// The tokens of text to `sink`, the kind, where it starts and where
+    /// it ends; then how many modes the input ends inside.
+    #[inline]
+    pub fn lex_str(&self, input: &str, sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
+        self.lex(input.as_bytes(), sink)
+    }
+
+    /// [`LexIr::lex_str`] of bytes. An IR of text holds them to UTF-8
+    /// first, its ways being true of whole characters.
+    #[inline]
+    pub fn lex_bytes(&self, input: &[u8], sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
+        if self.alphabet == Alphabet::Utf8
+            && let Err(e) = std::str::from_utf8(input)
+        {
+            return Err(ModedLexError::Stuck(LexError::at(e.valid_up_to())));
+        }
+        self.lex(input, sink)
+    }
+
+    #[inline(always)]
+    fn lex(&self, bytes: &[u8], mut sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
+        // A lexer of one mode has no stack to keep.
+        if let [mode] = &*self.modes {
+            let mut pos = 0;
+            loop {
+                while pos < bytes.len() && mode.skips[bytes[pos] as usize] {
+                    pos += 1;
+                }
+                if pos == bytes.len() {
+                    return Ok(0);
+                }
+                let Some((kind, end)) = mode.automaton.token(bytes, pos) else {
+                    return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
+                };
+                sink(kind, pos, end);
+                pos = end;
+            }
+        }
+        let mut stack = ModeStack::new();
+        let mut pos = 0;
+        loop {
+            let mode = &self.modes[stack.current()];
+            while pos < bytes.len() && mode.skips[bytes[pos] as usize] {
+                pos += 1;
+            }
+            if pos == bytes.len() {
+                return Ok(stack.depth());
+            }
+            let Some((kind, end)) = mode.automaton.token(bytes, pos) else {
+                return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
+            };
+            let kind = mode.first_kind as usize + kind;
+            stack.apply(self.then[kind]).map_err(|_| ModedLexError::PopAtBase { offset: pos })?;
+            sink(kind, pos, end);
+            pos = end;
+        }
+    }
+
+    /// The text of tokens, each a kind and what it is spelled: a mode's
+    /// separator before each token lexed in it but the first, the tokens
+    /// of a raw mode abutting. `None` where a text is not of its kind, a
+    /// kind is not of the mode the tokens before it lead to, the modes
+    /// are not all left at the end, or the text does not lex back to the
+    /// tokens.
+    pub fn print(&self, tokens: &[(usize, &[u8])]) -> Option<Vec<u8>> {
+        let mut stack = ModeStack::new();
+        let mut out = Vec::new();
+        for (index, (kind, text)) in tokens.iter().enumerate() {
+            let mode = &self.modes[stack.current()];
+            let local = kind.checked_sub(mode.first_kind as usize).filter(|local| *local < mode.kinds as usize)?;
+            if mode.automaton.accept[mode.automaton.end_of(text)] as usize != local + 1 {
+                return None;
+            }
+            if index > 0
+                && let Some(sep) = &mode.sep
+            {
+                out.extend_from_slice(sep);
+            }
+            out.extend_from_slice(text);
+            stack.apply(self.then[*kind]).ok()?;
+        }
+        if stack.depth() != 0 {
+            return None;
+        }
+        let mut at = 0;
+        let back = self.lex(&out, |kind, from, to| {
+            if tokens.get(at).is_some_and(|(k, text)| *k == kind && **text == out[from..to]) {
+                at += 1;
+            } else {
+                at = usize::MAX;
+            }
+        });
+        (back == Ok(0) && at == tokens.len()).then_some(out)
+    }
+
+    /// The IR as text: each mode's sizes, a digest of its tables, and
+    /// every state that has a way or is final.
+    pub fn dump(&self) -> String {
+        use std::fmt::Write;
+        let bytes = |set: &ByteSet| set.ranges().iter().map(|(lo, hi)| if lo == hi { format!("{lo:02x}") } else { format!("{lo:02x}-{hi:02x}") }).collect::<Vec<_>>().join(" ");
+        let mut out = format!("lexer ir: {}, {} kinds\n", if self.alphabet == Alphabet::Utf8 { "text" } else { "bytes" }, self.then.len());
+        for (at, mode) in self.modes.iter().enumerate() {
+            let a = &mode.automaton;
+            let digest = a.trans.iter().chain(a.accept.iter()).fold(0xcbf2_9ce4_8422_2325u64, |hash, word| (hash ^ *word as u64).wrapping_mul(0x0100_0000_01b3));
+            let sep = mode.sep.as_ref().map_or("none".to_string(), |sep| sep.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
+            writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {}", mode.first_kind, mode.first_kind + mode.kinds, bytes(&mode.ws)).unwrap();
+            writeln!(out, "  {} states: plain 1..={}, passed, final from {}; start {}; tables {digest:016x}", a.states() - 1, a.plain, a.first_final, a.start).unwrap();
+            for (s, way) in (a.plain as usize + 1..).zip(&a.ways) {
+                let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.first_kind + a.accept[s] as u32 - 1) };
+                match way {
+                    Way::Needles { needles, n, high } => writeln!(
+                        out,
+                        "  {s}: needles {}{}{accept}",
+                        needles[..*n as usize].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "),
+                        if *high { "" } else { " and past ASCII" }
+                    ),
+                    Way::Loop(stay) => writeln!(out, "  {s}: loop {}{accept}", bytes(stay)),
+                    Way::Range { lo, hi } => writeln!(out, "  {s}: loop {lo:02x}-{hi:02x}{accept}"),
+                }
+                .unwrap();
+            }
+            let finals: Vec<String> = (a.first_final as usize..a.states()).map(|s| (mode.first_kind + a.accept[s] as u32 - 1).to_string()).collect();
+            writeln!(out, "  final, of kinds: {}", finals.join(" ")).unwrap();
+        }
+        for (kind, then) in self.then.iter().enumerate().filter(|(_, then)| **then != Transition::Stay) {
+            writeln!(out, "kind {kind}: {then:?}").unwrap();
+        }
+        out
+    }
+}
+
+impl ModeIr {
+    fn of(bytes: &ByteLexer, sep: Option<Box<[u8]>>, first_kind: usize, alphabet: Alphabet) -> Result<ModeIr, NoIr> {
+        let ws = match (&bytes.ws_bytes, &sep) {
+            (Some(ws), _) => ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))),
+            // A raw mode skips nothing.
+            (None, None) => ByteSet::empty(),
+            (None, Some(_)) => return Err(NoIr::Whitespace),
+        };
+        let merged = bytes.merged.as_ref().ok_or(NoIr::States)?;
+        let mut skips = Box::new([false; 256]);
+        for b in 0..=255u8 {
+            skips[b as usize] = ws.contains(b);
+        }
+        Ok(ModeIr { sep, ws, skips, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: Automaton::of(merged, alphabet) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::modes::{Mode, ModeToken};
+    use crate::re::Re;
+
+    fn s(x: &str) -> Re<char> {
+        Re::string(x.chars())
+    }
+
+    /// Names with keywords taken out, a string with escapes, numbers and
+    /// two operators one of which starts the other.
+    fn lexer() -> Lexer<char> {
+        let letter = Re::set('a'..='z');
+        let name = letter.clone().plus().inter(s("if").complement()).inter(s("in").complement());
+        let string = Re::sym('"').concat(Re::not_set(['"', '\\']).union(Re::sym('\\').concat(Re::any())).star()).concat(Re::sym('"'));
+        let number = Re::set('0'..='9').plus();
+        Lexer::new(' ', Re::set([' ', '\n']), vec![s("if"), s("in"), name, string, number, s("<<"), s("<"), s("=")]).unwrap()
+    }
+
+    fn tokens(ir: &LexIr, input: &str) -> Result<(Vec<(usize, usize, usize)>, usize), ModedLexError> {
+        let mut out = Vec::new();
+        let open = ir.lex_str(input, |kind, from, to| out.push((kind, from, to)))?;
+        Ok((out, open))
+    }
+
+    #[test]
+    fn an_ir_lexes_what_the_engine_lexes() {
+        let lexer = lexer();
+        let ir = LexIr::of_text(&lexer).unwrap();
+        ir.verify().unwrap();
+        let [states, passed, finals] = ir.census();
+        assert!(passed >= 3 && finals >= 2 && states > passed + finals, "{}", ir.dump());
+        // A string takes characters past ASCII, so some states are inside
+        // one, and none of those has a way or ends a token.
+        let a = &ir.modes[0].automaton;
+        let inside = a.inside_a_character();
+        assert!(inside.iter().any(|at| *at));
+        assert!((1..a.states()).all(|s| !inside[s] || (s <= a.plain as usize && a.accept[s] == 0)));
+        let engine = lexer.compile_bytes().unwrap();
+        for input in ["if x << 12 = \"a\\\"b\" in\ny", "iff inn i", "\"żółw \\\\ ü\" < <<<", "", "  ", "x \"open", "x ?", "12ab", "\"\\", "ż"] {
+            let want = engine.lex_str(input).map(|spans| spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>());
+            match (tokens(&ir, input), want) {
+                (Ok((ours, 0)), Ok(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (Err(ModedLexError::Stuck(ours)), Err(theirs)) => assert_eq!(ours, theirs, "{input:?}"),
+                (ours, theirs) => panic!("{input:?}: {ours:?} and {theirs:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_way_that_is_not_its_row_is_refused() {
+        let ir = LexIr::of_text(&lexer()).unwrap();
+        let ways = ir.modes[0].automaton.ways.len();
+        let mut refused = 0;
+        for at in 0..ways {
+            for damage in 0..4 {
+                let mut bad = ir.clone();
+                let a = &mut bad.modes[0].automaton;
+                a.ways[at] = match (a.ways[at], damage) {
+                    // A needle fewer: a byte that leaves is skipped.
+                    (Way::Needles { needles, n, high }, 0) if n > 0 => Way::Needles { needles, n: n - 1, high },
+                    // High bytes said to stay where they do not.
+                    (Way::Needles { needles, n, high: false }, 1) => Way::Needles { needles, n, high: true },
+                    (Way::Range { lo, hi }, 2) if hi < 255 => Way::Range { lo, hi: hi + 1 },
+                    (Way::Range { lo, hi }, 3) if lo > 0 => Way::Range { lo: lo - 1, hi },
+                    (Way::Loop(stay), 2) => Way::Loop(stay.union(ByteSet::single(b'"'))),
+                    _ => continue,
+                };
+                assert!(bad.verify().is_err(), "way {at} damaged as {damage} is taken: {:?}", bad.modes[0].automaton.ways[at]);
+                refused += 1;
+            }
+        }
+        assert!(refused >= 4, "{refused} of {ways} ways damaged");
+        // A final state that leads on, a state past the last, a kind past
+        // the last, and tables cut short.
+        let a = &ir.modes[0].automaton;
+        let (last, start) = (a.states() - 1, a.start);
+        let damaged: [&dyn Fn(&mut Automaton); 5] = [
+            &|a| a.trans[last * 256 + b'x' as usize] = start,
+            &|a| a.trans[start as usize * 256] = last as u16 + 1,
+            &|a| a.accept[last] = 99,
+            &|a| a.first_final -= 1,
+            &|a| a.accept[last] = 0,
+        ];
+        for (at, damage) in damaged.iter().enumerate() {
+            let mut bad = ir.clone();
+            damage(&mut bad.modes[0].automaton);
+            assert!(bad.verify().is_err(), "damage {at} is taken");
+        }
+    }
+
+    #[test]
+    fn tokens_print_to_the_text_that_lexes_back() {
+        let ir = LexIr::of_text(&lexer()).unwrap();
+        let spelled: [(usize, &[u8]); 5] = [(0, b"if"), (2, b"x"), (5, b"<<"), (4, b"12"), (3, "\"ż\"".as_bytes())];
+        let text = ir.print(&spelled).unwrap();
+        assert_eq!(text, "if x << 12 \"ż\"".as_bytes());
+        // A keyword spelled as a name, a text of another kind, a kind
+        // past the last.
+        assert_eq!(ir.print(&[(2, b"if")]), None);
+        assert_eq!(ir.print(&[(4, b"x")]), None);
+        assert_eq!(ir.print(&[(9, b"x")]), None);
+    }
+
+    #[test]
+    fn modes_are_followed_and_raw_tokens_abut() {
+        // A string as tokens of a raw mode: its text, an escape, its end.
+        let main = Mode {
+            ws: Some((' ', Re::sym(' '))),
+            tokens: vec![
+                ModeToken { re: Re::set('a'..='z').plus(), then: Transition::Stay },
+                ModeToken { re: Re::sym('"'), then: Transition::Push(1) },
+            ],
+        };
+        let text = Mode {
+            ws: None,
+            tokens: vec![
+                ModeToken { re: Re::not_set(['"', '\\']).plus(), then: Transition::Stay },
+                ModeToken { re: Re::sym('\\').concat(Re::any()), then: Transition::Stay },
+                ModeToken { re: Re::sym('"'), then: Transition::Pop },
+            ],
+        };
+        let lexer = ModedLexer::new(vec![main, text]).unwrap();
+        let ir = LexIr::of_modes(&lexer).unwrap();
+        ir.verify().unwrap();
+        let engine = lexer.compile_bytes().unwrap();
+        for input in ["ab \"c d\\\"é\" e", "\"\"", "a \"open", "\"a\\", "a ? b"] {
+            let want = engine.lex_str_open(input).map(|(spans, open)| (spans.iter().map(|t| (t.kind, t.start, t.start + t.len)).collect::<Vec<_>>(), open));
+            assert_eq!(tokens(&ir, input), want, "{input:?}");
+        }
+        let spelled: [(usize, &[u8]); 5] = [(0, b"ab"), (1, b"\""), (2, b"c d"), (4, b"\""), (0, b"e")];
+        assert_eq!(ir.print(&spelled).unwrap(), b"ab \"c d\" e");
+        // Two texts that abut are one when lexed back; a mode left open.
+        assert_eq!(ir.print(&[(1, b"\""), (2, b"c"), (2, b"d"), (4, b"\"")]), None);
+        assert_eq!(ir.print(&[(1, b"\""), (2, b"c")]), None);
+        assert!(ir.dump().contains("kind 1: Push(1)"), "{}", ir.dump());
+    }
+
+    #[test]
+    fn bytes_have_no_characters() {
+        // High bytes are bytes: a body of anything but a quote.
+        let quote = Re::sym(b'"');
+        let string = quote.clone().concat(Re::not_set([b'"']).star()).concat(quote);
+        let lexer = Lexer::<u8>::new(0xC1, Re::sym(0xC1), vec![string, Re::set(b'0'..=b'9').plus()]).unwrap();
+        let ir = LexIr::of_raw(&lexer).unwrap();
+        ir.verify().unwrap();
+        let input = b"\"a\xff\xfe\"\xc112\xc1\"\"";
+        let mut out = Vec::new();
+        assert_eq!(ir.lex_bytes(input, |kind, from, to| out.push((kind, from, to))), Ok(0));
+        let engine: Vec<_> = lexer.compile_bytes().unwrap().lex_bytes(input).unwrap().iter().map(|t| (t.kind, t.start, t.start + t.len)).collect();
+        assert_eq!(out, engine);
+        // An IR of text does not read bytes that are no text.
+        let text = LexIr::of_text(&self::lexer()).unwrap();
+        assert!(matches!(text.lex_bytes(b"x \xff", |_, _, _| {}), Err(ModedLexError::Stuck(e)) if e.offset == 2));
+    }
+}

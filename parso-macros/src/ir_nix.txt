@@ -1,0 +1,45 @@
+lexer Token
+lexer ir: text, 34 kinds
+mode 0: kinds 0..16, sep 09, ws 09-0a 0d 20
+  47 states: plain 1..=22, passed, final from 39; start 1; tables 2430cc17b6a82fed
+  23: loop 2b 2d-2e 30-39 41-5a 5f 61-7a
+  24: loop 30-39, ends kind 1
+  25: loop 2d 30-39 41-5a 61-7a, ends kind 0
+  26: loop 2d 30-39 41-5a 5f 61-7a, ends kind 0
+  27: loop 30-39, ends kind 2
+  28: loop 2b 2d-2e 30-39 41-5a 5f 61-7a, ends kind 3
+  29: loop 2b 2d-39 41-5a 5f 61-7a
+  30: loop 30-39, ends kind 1
+  31: loop 2b 2d-2e 30-39 41-5a 5f 61-7a
+  32: loop 27 2d 30-39 41-5a 5f 61-7a, ends kind 0
+  33: loop 2b 2d-2e 30-39 41-5a 61-7a
+  34: loop 2a-2a
+  35: loop 21 24-27 2a-3a 3d 3f-5a 5f 61-7a 7e, ends kind 7
+  36: loop 2b 2d-2e 30-39 41-5a 5f 61-7a, ends kind 4
+  37: loop 30-39, ends kind 2
+  38: needles 2a
+  final, of kinds: 12 14 9 10 11 13 8 6 15
+mode 1: kinds 16..22, sep none, ws 
+  20 states: plain 1..=15, passed, final from 17; start 1; tables 4479684b8c511311
+  16: needles 22 24 5c, ends kind 16
+  final, of kinds: 21 19 20 17
+mode 2: kinds 22..32, sep none, ws 
+  27 states: plain 1..=20, passed, final from 22; start 1; tables 3ed818ca81f34d8a
+  21: needles 24 27, ends kind 22
+  final, of kinds: 26 30 24 28 27 29
+mode 3: kinds 32..34, sep none, ws 
+  9 states: plain 1..=7, passed, final from 9; start 1; tables c96b823d4e4efec2
+  8: needles 0a, ends kind 32
+  final, of kinds: 33
+kind 8: Push(0)
+kind 9: Push(0)
+kind 10: Pop
+kind 11: Push(0)
+kind 12: Push(1)
+kind 13: Push(2)
+kind 14: Push(3)
+kind 20: Push(0)
+kind 21: Pop
+kind 30: Push(0)
+kind 31: Pop
+kind 33: Pop

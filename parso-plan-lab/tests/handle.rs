@@ -231,6 +231,33 @@ fn json_is_read_as_emitted() {
     assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
 
+/// XML's tokens, six modes of them: its grammar is walked by hand, so
+/// only the lexing is held.
+#[test]
+fn xml_is_lexed_as_emitted() {
+    use parso_xml::grammar::{xml_grammar, xmllex};
+    let lexer = Tokens::Text(text::lexer(xmllex::DSL).unwrap());
+    let handle = Handle::from_parts(&lexer, &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
+    let mut docs: Vec<Vec<u8>> = [
+        "<?xml version=\"1.0\"?><!-- c --><a b=\"c\" d='é'>t &amp; <![CDATA[x]]><e/></a>",
+        "<a>\n  <b>ż</b>\n</a>\n",
+        "",
+    ]
+    .iter()
+    .map(|doc| doc.as_bytes().to_vec())
+    .collect();
+    for ext in [".xml", ".svg", ".plist", ".fodt"] {
+        docs.extend(corpus("xml", ext, 4).into_iter().filter(|doc| doc.len() < 4_000_000));
+    }
+    let emitted = |input: &[u8]| {
+        let input = text_of(input)?;
+        Some(xmllex::structural(input).map(|scan| flat(&scan.kinds, &scan.spans)).map_err(|e| e.into_syntax(input.len())))
+    };
+    let (cases, taken) = held(&handle, &emitted, &docs, 40);
+    println!("{taken} taken of {cases}");
+    assert!(cases > 60 && taken >= 2 && taken < cases, "{taken} of {cases}");
+}
+
 #[test]
 fn toml_is_read_as_emitted() {
     use parso_toml::grammar::{toml_grammar, tomllex};

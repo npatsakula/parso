@@ -68,6 +68,11 @@ pub struct ModeReport {
 pub struct LexerReport {
     pub name: String,
     pub modes: Vec<ModeReport>,
+    /// What a lexer built at run time runs, its IR: the states of all
+    /// the modes once those that lead to no token are out, and of them
+    /// the ones passed by a way of their own and the final ones; or why
+    /// there is no IR and the automata are walked a state a byte.
+    pub ir: Result<[usize; 3], String>,
 }
 
 /// A lexer over bytes: its forms by what follows the header.
@@ -190,7 +195,8 @@ pub fn lexer(lexer: &lexer::Lexer) -> Result<LexerReport, Error> {
             token.emitted = Scan::Automaton;
         }
     }
-    Ok(LexerReport { name: lowered.name.clone(), modes })
+    let ir = lowered.ir()?.map(|ir| ir.census()).map_err(|e| e.to_string());
+    Ok(LexerReport { name: lowered.name.clone(), modes, ir })
 }
 
 /// What a lexer over bytes is made of; refused as the lexer is.
@@ -320,9 +326,9 @@ impl fmt::Display for LexerReport {
         for mode in &self.modes {
             let merged = match mode.merged {
                 Some(states) => format!("one automaton of {states} states"),
-                None => "its automaton over the cap, the tokens tried one at a time".to_string(),
+                None => "its automaton over the cap".to_string(),
             };
-            writeln!(f, "  mode {}: {} tokens; at run time {merged}", mode.name, mode.tokens.len())?;
+            writeln!(f, "  mode {}: {} tokens; {merged}", mode.name, mode.tokens.len())?;
             match &mode.shapes {
                 Ok(()) if shaped => writeln!(f, "    emitted: a shape a token, by its first byte")?,
                 Ok(()) => writeln!(f, "    emitted: the automaton, since another mode has no shapes")?,
@@ -336,8 +342,12 @@ impl fmt::Display for LexerReport {
                     None => "not analysed",
                 };
                 let states = token.states.map_or(String::new(), |states| format!(", {states} states"));
-                writeln!(f, "    {:width$}  {:22}  at run time {run}{states}", token.name, token.emitted.to_string())?;
+                writeln!(f, "    {:width$}  {:22}  alone {run}{states}", token.name, token.emitted.to_string())?;
             }
+        }
+        match &self.ir {
+            Ok([states, passed, finals]) => writeln!(f, "  at run time, by the IR: {states} states, {passed} passed by a way of their own, {finals} final")?,
+            Err(why) => writeln!(f, "  at run time: no IR, {why}; the automata are walked a state a byte")?,
         }
         Ok(())
     }
