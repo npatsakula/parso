@@ -754,59 +754,46 @@ fn pull_matches_lex_data() {
 }
 
 
-// The tier-2 grammar: eight ~600-byte literals with distinct first
-// bytes blow the merged-state cap (~4800 > 4096), so the fallback is
-// the lexer's `IR`, an automaton a token, in BOTH tails — the only
-// grammar in the tree whose pull path exercises `next_span_at` (and
-// whose literals exercise the compiled group arms beside it). Num is
-// staged, so its successes go through the IR too, not just its errors.
+// A lexer the emitted code cannot print: its tokens are small, but
+// merged they count `a`s modulo 5, 7, 11 and 13, 5005 states, past the
+// cap, so its IR keeps an automaton a token and the emitted `lex` and
+// `next_token` are the IR's `next_span` and `next_span_at`.
 parso::lexer! {
-    Big {
-        ws    = [' '];
-        A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        C = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-        D = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
-        E = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-        F = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        G = "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
-        H = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
-        Num  = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
-        Ident = ['m'..='z']+;
+    Apart {
+        ws = [' '];
+        Five = ("aaaaa")+ "v";
+        Seven = ("aaaaaaa")+ "w";
+        Eleven = ("aaaaaaaaaaa")+ "x";
+        Thirteen = ("aaaaaaaaaaaaa")+ "y";
+        Num = ['0'..='9']+;
     }
 }
 
 #[test]
-fn pull_matches_lex_big() {
-    let a600 = "a".repeat(600);
-    let b600 = "b".repeat(600);
-    let mut a599 = a600.clone();
-    a599.pop();
-    let mut docs: Vec<String> = vec![
-        String::new(), " ".into(), "@".into(), "0".into(),
-        "-1.5e10".into(), "1.".into(), "01".into(), "mmmm".into(),
-        "m".into(), "z z".into(), "9".into(), "1 2 3".into(),
-        "i".into(),
+fn pull_matches_lex_apart() {
+    assert!(matches!(apart::IR.mode(0).tables(), parso::ir::Tables::Apart(all) if all.len() == 5));
+    let a = |n: usize| "a".repeat(n);
+    let docs: Vec<String> = vec![
+        String::new(), " ".into(), "\u{3000}".into(), "@".into(), "12".into(), "1 2\u{3000}3".into(),
+        format!("{}v", a(5)), format!("{}v", a(10)), format!("{}w", a(7)), format!("{}x 7", a(22)),
+        format!("{}y\u{3000}{}v", a(13), a(5)), format!("{}v", a(7)), a(5), format!("{}y", a(65)),
+        format!("{}z", a(5)), "\u{3001}".into(),
     ];
-    docs.push(a600.clone());
-    docs.push(a599);
-    docs.push(b600.clone());
-    // Longest-wins: the literal then an identifier and a number.
-    docs.push(format!("{a600} m2 42"));
     let docs: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
     pull_matches_lex(
         &docs,
         |doc| {
-            big::lex(doc).map(|v| {
+            apart::lex(doc).map(|v| {
                 v.spans
-                        .iter()
-                        .zip(&v.kinds)
-                        .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
-                        .collect::<Vec<_>>()
+                    .iter()
+                    .zip(&v.kinds)
+                    .map(|(&(start, end), &k)| (k as usize, start as usize..end as usize))
+                    .collect::<Vec<_>>()
             })
         },
-        big::next_token,
+        apart::next_token,
     );
+    assert_eq!(apart::lex(&format!("{} 9", a(65) + "y")).unwrap().kinds, [3, 4]);
 }
 
 
