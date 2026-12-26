@@ -289,9 +289,10 @@ impl fmt::Display for Name<'_> {
                 f.write_str("=")?;
                 match a.value.text() {
                     Some(text) => {
+                        let count = text.chars().count();
                         for (k, c) in text.chars().enumerate() {
                             let lead = k == 0 && (c == '#' || c == ' ');
-                            let trail = k + 1 == text.chars().count() && c == ' ';
+                            let trail = k + 1 == count && c == ' ';
                             if c.is_ascii_control() {
                                 write!(f, "\\{:02x}", c as u8)?;
                                 continue;

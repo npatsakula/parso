@@ -175,3 +175,22 @@ fn room_for_a_count_is_capped_in_bytes() {
     eprintln!("msgpack nested counts: peak {peak} bytes of a {size}-byte input");
     assert!(peak <= 64 * size + levels * parso_core::counted::ROOM, "peak {peak}");
 }
+
+
+/// x509 `Name` Display: one attribute of a text of n characters.
+#[test]
+fn der_name_display() {
+    use parso_der::grammar::put::length;
+    let tlv = |tag: u8, body: &[u8]| {
+        let mut out = vec![tag];
+        length(&mut out, body.len()).unwrap();
+        out.extend_from_slice(body);
+        out
+    };
+    linear("der name display", 10_000, |n| {
+        let atv = [&[0x06, 0x03, 0x55, 0x04, 0x03][..], &tlv(0x0c, &vec![b'a'; n])].concat();
+        let name = tlv(0x30, &tlv(0x31, &tlv(0x30, &atv)));
+        let name = parso_der::read::<parso_der::x509::Name<'_>>(&name).unwrap();
+        assert_eq!(name.to_string().len(), n + 3);
+    });
+}
