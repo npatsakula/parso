@@ -64,7 +64,9 @@ pub fn read_delimited_with<'i, T: Read<'i, Proto>>(input: &'i [u8], limits: crat
             _ => Err(Error::syntax(9, "a varint of ten bytes at most", "a longer one")),
         };
     };
-    let (len, took) = crate::grammar::varint_of(&input[..=end]);
+    let Some((len, took)) = crate::grammar::varint(&input[..=end]) else {
+        return Err(Error::syntax(end, "a length of 64 bits", "a varint past them"));
+    };
     let Some(whole) = usize::try_from(len).ok().and_then(|len| len.checked_add(took)) else {
         return Err(Error::limit(0, "bytes in a message", usize::MAX));
     };

@@ -286,6 +286,19 @@ fn a_reader_is_driven_by_hand() {
     assert_eq!(cur.end_message().unwrap_err().to_string(), "syntax error at byte 2: expected a value inside its container, found one past the container's end");
 }
 
+/// A length that overflows 64 bits is refused, not taken wrapped: nine
+/// bytes of 0x80 and a tenth of 0x02 are bit 64.
+#[test]
+fn a_delimited_length_past_64_bits_is_refused() {
+    #[derive(Debug, PartialEq, parso_protobuf::ReadProto)]
+    struct M {
+        a: u32,
+    }
+    let bytes = [[0x80; 9].as_slice(), &[0x02, 0x08, 0x01]].concat();
+    let said = parso_protobuf::read_delimited::<M>(&bytes).map(|_| ()).unwrap_err().to_string();
+    assert_eq!(said, "syntax error at byte 9: expected a length of 64 bits, found a varint past them");
+}
+
 /// Messages in messages: entered as deep as the lexer's limit and
 /// refused past it; passed over, they are bytes.
 #[test]
