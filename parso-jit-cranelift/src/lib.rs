@@ -26,11 +26,12 @@
 //! # What the `unsafe` here rests on
 //!
 //! This is the one crate of parso that does not forbid `unsafe`, and
-//! it has nine blocks of it. For the walk and for the scan each: the
-//! pointer to the code is made a function, the function is called, the
-//! vectors written are made as long as what was written, and the words
-//! past the buffers are read back in the checked mode. And the code is
-//! freed, once for both. Each says what it rests on.
+//! it has eight blocks of it. For the walk and for the scan each: the
+//! pointer to the code is made a function, the function is called, and
+//! the vectors written are closed. Once for both: a vector closed is
+//! made as long as what was written, the words past it read back in the
+//! checked mode (`Guard::close`), and the code is freed. Each says
+//! what it rests on.
 //!
 //! The code is a leaf: it calls nothing and traps nowhere. The walk
 //! reads the kinds it is given below their count, and writes a stack of
@@ -59,6 +60,7 @@ use parso_core::ir::{CompiledScan, LexIr};
 use parso_core::ir_walk::{Backend, Cell, CompiledWalk, Declined, Interp, Landing, ParseIr};
 use parso_core::tape::Reduction;
 use std::collections::HashMap;
+use std::mem::offset_of;
 use std::sync::{Arc, Mutex};
 
 mod scan;
@@ -89,7 +91,18 @@ struct Frame {
     end: usize,
 }
 
-const _: () = assert!(std::mem::offset_of!(Frame, pos) == 48 && std::mem::offset_of!(Frame, end) == 72 && std::mem::size_of::<usize>() == 8);
+// Each field is a word, read and written by the code at its offset.
+const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 10 * 8);
+const KINDS: i32 = offset_of!(Frame, kinds) as i32;
+const COUNT: i32 = offset_of!(Frame, count) as i32;
+const STACK: i32 = offset_of!(Frame, stack) as i32;
+const STACK_ROOM: i32 = offset_of!(Frame, stack_room) as i32;
+const TAPE: i32 = offset_of!(Frame, tape) as i32;
+const TAPE_ROOM: i32 = offset_of!(Frame, tape_room) as i32;
+const POS: i32 = offset_of!(Frame, pos) as i32;
+const SP: i32 = offset_of!(Frame, sp) as i32;
+const TP: i32 = offset_of!(Frame, tp) as i32;
+const END: i32 = offset_of!(Frame, end) as i32;
 
 /// `(frame)` to how it stopped.
 type Code = unsafe extern "C" fn(*mut Frame) -> i64;
@@ -103,7 +116,8 @@ const TAPE_FULL: i64 = 2;
 /// The token at `pos` refused.
 const REFUSED: i64 = 3;
 /// The stack had fewer states than a rule takes off: the tables are no
-/// tables of a grammar. Not met of an IR that was built.
+/// tables of a grammar. Not met of an IR that holds, which every IR
+/// compiled is: a panic.
 const BROKEN: i64 = 4;
 /// Every kind taken and no end after them.
 const MORE: i64 = 5;
@@ -139,12 +153,18 @@ impl Cranelift {
     }
 }
 
+/// What the walk and the scan ask before they compile: a machine
+/// compiled for, and an IR that holds.
+fn gate(verify: impl FnOnce() -> Result<(), String>) -> Result<(), Declined> {
+    if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+        return Err(Declined("the Cranelift back end compiles for aarch64 macOS".to_string()));
+    }
+    verify().map_err(|why| Declined(format!("the IR does not hold: {why}")))
+}
+
 impl Backend for Cranelift {
     fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined> {
-        if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-            return Err(Declined("the Cranelift back end compiles for aarch64 macOS".to_string()));
-        }
-        ir.verify().map_err(|why| Declined(format!("the IR does not hold: {why}")))?;
+        gate(|| ir.verify())?;
         let (module, code) = compile(ir, col_of, self.checked).map_err(Declined)?;
         let reference = match self.checked {
             true => Some(Interp.walk(ir, col_of)?),
@@ -153,7 +173,7 @@ impl Backend for Cranelift {
         Ok(Arc::new(Compiled { code, _memory: module, initial: ir.initial() as u32, reference }))
     }
 
-    fn scan(&self, ir: &LexIr, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
+    fn scan(&self, ir: &Arc<LexIr>, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
         scan::scan(ir, ignored, self.checked)
     }
 }
@@ -218,6 +238,58 @@ fn define(module: &mut JITModule, id: cranelift_module::FuncId, ctx: &mut cranel
     Ok(module.get_finalized_function(id))
 }
 
+/// The buffers a call of the code writes, the walk's and the scan's: a
+/// vector's room after what it has, and in the checked mode `CANARIES`
+/// words past each, held to what they were after the call.
+#[derive(Clone, Copy)]
+struct Guard(usize);
+
+impl Guard {
+    fn of(checked: bool) -> Guard {
+        Guard(if checked { CANARIES } else { 0 })
+    }
+
+    /// Where the code writes a vector's items from `from`, `written` of
+    /// them there already: `room` reserved from `from`, the canaries past.
+    fn open<T: Copy>(self, v: &mut Vec<T>, written: usize, room: usize, canary: T) -> *mut T {
+        v.reserve(room - written + self.0);
+        let spare = v.spare_capacity_mut();
+        for slot in &mut spare[room - written..room - written + self.0] {
+            slot.write(canary);
+        }
+        spare.as_mut_ptr().cast::<T>().wrapping_sub(written)
+    }
+
+    /// The vector as long as the code wrote it, `count` items from
+    /// `from`, the canaries past its room held to what they were.
+    ///
+    /// # Safety
+    /// `at` is what [`Guard::open`] gave of `v` with this `room`, `v` not
+    /// touched since, and the code wrote each item from where it was
+    /// opened to `count`, whole and below `room`.
+    unsafe fn close<T: Copy + PartialEq>(self, v: &mut Vec<T>, at: *mut T, from: usize, count: usize, room: usize, canary: T, what: &str) {
+        // SAFETY: the words past the room were written by `open` and are
+        // inside what it reserved; the items to `count` were written by
+        // the code, the caller says, below the room reserved.
+        unsafe {
+            assert!(std::slice::from_raw_parts(at.add(room), self.0).iter().all(|word| *word == canary), "the compiled {what} wrote past its room");
+            v.set_len(from + count);
+        }
+    }
+
+    /// A stack's room, the canaries past it.
+    fn open_stack(self, stack: &mut Vec<u32>) -> usize {
+        let room = stack.len();
+        stack.resize(room + self.0, CANARY);
+        room
+    }
+
+    fn close_stack(self, stack: &mut Vec<u32>, room: usize, what: &str) {
+        assert!(stack[room..].iter().all(|word| *word == CANARY), "the compiled {what} wrote past its stack");
+        stack.truncate(room);
+    }
+}
+
 /// A walk compiled, and the memory its code is in.
 struct Compiled {
     code: Code,
@@ -234,7 +306,7 @@ impl Compiled {
     fn run(&self, kinds: &[u32], tape: &mut Vec<Reduction>, end: bool) -> (i64, usize, Vec<u32>) {
         let from = tape.len();
         let checked = self.reference.is_some();
-        let guard = if checked { CANARIES } else { 0 };
+        let guard = Guard::of(checked);
         // A stack of some depth, and two reductions a token; the checked
         // mode begins with room for one of each, so the code is stopped
         // and gone on with.
@@ -243,14 +315,10 @@ impl Compiled {
         let mut room = if checked { 1 } else { kinds.len() * 2 + 64 };
         let mut frame =
             Frame { kinds: kinds.as_ptr(), count: kinds.len(), stack: std::ptr::null_mut(), stack_room: 0, tape: std::ptr::null_mut(), tape_room: 0, pos: 0, sp: 1, tp: 0, end: end as usize };
+        let canary = Reduction { rule: CANARY as u16, end: CANARY };
         loop {
-            let stack_room = stack.len();
-            stack.resize(stack_room + guard, CANARY);
-            tape.reserve(room - frame.tp + guard);
-            for at in room - frame.tp..room - frame.tp + guard {
-                tape.spare_capacity_mut()[at].write(Reduction { rule: CANARY as u16, end: CANARY });
-            }
-            frame.tape = tape.spare_capacity_mut().as_mut_ptr().cast::<Reduction>().wrapping_sub(frame.tp);
+            let stack_room = guard.open_stack(&mut stack);
+            frame.tape = guard.open(tape, frame.tp, room, canary);
             (frame.tape_room, frame.stack, frame.stack_room) = (room, stack.as_mut_ptr(), stack_room);
             let written = frame.tp;
             // SAFETY: the code was compiled for this signature and is
@@ -267,22 +335,12 @@ impl Compiled {
             // is this one's; where the code does not store `pos`, `sp` or
             // `tp` they stay as set, inside what they bound.
             let code = unsafe { (self.code)(&mut frame) };
-            assert!(code == BROKEN || (frame.tp >= written && frame.tp <= room && frame.sp >= 1 && frame.sp <= stack_room && frame.pos <= kinds.len()));
-            if guard != 0 {
-                // SAFETY: the words past the room were written above,
-                // through `spare_capacity_mut`, and are inside what was
-                // reserved.
-                let tape_end = unsafe { std::slice::from_raw_parts(frame.tape.add(room), guard) };
-                assert!(tape_end.iter().all(|r| r.rule == CANARY as u16 && r.end == CANARY), "the compiled walk wrote past its tape");
-                assert!(stack[stack_room..].iter().all(|word| *word == CANARY), "the compiled walk wrote past its stack");
-            }
-            stack.truncate(stack_room);
-            if code == BROKEN {
-                return (code, frame.pos, Vec::new());
-            }
+            assert!(code != BROKEN, "the compiled walk took more states off its stack than it had, of an IR that holds");
+            assert!(frame.tp >= written && frame.tp <= room && frame.sp >= 1 && frame.sp <= stack_room && frame.pos <= kinds.len());
+            guard.close_stack(&mut stack, stack_room, "walk");
             // SAFETY: the code wrote the reductions from `written` to
-            // `tp`, each whole, below `room`, which is reserved.
-            unsafe { tape.set_len(from + frame.tp) };
+            // `tp`, each whole, below `room`, into what `open` gave.
+            unsafe { guard.close(tape, frame.tape, from, frame.tp, room, canary, "walk") };
             match code {
                 STACK_FULL => stack.resize(stack_room * 2, 0),
                 // A step writes 256 reductions at most. The checked
@@ -303,13 +361,8 @@ impl CompiledWalk for Compiled {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
         let from = tape.len();
         let (code, pos, _) = self.run(kinds, tape, true);
-        let answer = match code {
-            DONE => Ok(()),
-            REFUSED => Err(pos),
-            // Tables that are no grammar's: the interpreter says so in
-            // its own way.
-            _ => Err(usize::MAX),
-        };
+        // Given the end, the walk stops at it or at the token refused.
+        let answer = if code == DONE { Ok(()) } else { Err(pos) };
         if let Some(reference) = &self.reference {
             let mut theirs = tape[..from].to_vec();
             let want = reference.walk(kinds, &mut theirs);
@@ -341,7 +394,7 @@ struct Cx {
 fn write(b: &mut FunctionBuilder, cx: &Cx, rule: u16) {
     let tp = b.use_var(cx.tp);
     let at = b.ins().ishl_imm_u(tp, 3);
-    let tape = b.ins().load(types::I64, cx.flags, cx.frame, 4 * 8);
+    let tape = b.ins().load(types::I64, cx.flags, cx.frame, TAPE);
     let addr = b.ins().iadd(tape, at);
     let rule = b.ins().iconst(types::I16, rule as i64);
     b.ins().store(cx.flags, rule, addr, 0);
@@ -394,10 +447,10 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
         let frame = b.block_params(entry)[0];
         let flags = MemFlagsData::new().with_notrap();
         // The frame, read once.
-        let fields: Vec<Value> = (0..10).map(|at| b.ins().load(types::I64, flags, frame, at as i32 * 8)).collect();
-        let field = |_b: &mut FunctionBuilder, at: usize| fields[at];
-        let [kinds_at, count, stack, stack_room, tape_room] = [0, 1, 2, 3, 5];
-        let [pos0, sp0, tp0] = [6, 7, 8].map(|at| field(&mut b, at));
+        let fields: Vec<Value> = (0..std::mem::size_of::<Frame>() as i32).step_by(8).map(|at| b.ins().load(types::I64, flags, frame, at)).collect();
+        let field = |_b: &mut FunctionBuilder, at: i32| fields[at as usize / 8];
+        let [kinds_at, count, stack, stack_room, tape_room] = [KINDS, COUNT, STACK, STACK_ROOM, TAPE_ROOM];
+        let [pos0, sp0, tp0] = [POS, SP, TP].map(|at| field(&mut b, at));
         let [pos, sp, tp] = [(); 3].map(|()| b.declare_var(types::I64));
         for (var, value) in [(pos, pos0), (sp, sp0), (tp, tp0)] {
             b.def_var(var, value);
@@ -466,7 +519,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                     let kind = b.ins().uload32(flags, addr, 0);
                     b.ins().jump(state[s], &[BlockArg::Value(kind)]);
                     b.switch_to_block(past);
-                    let end = field(&mut b, 9);
+                    let end = field(&mut b, END);
                     b.ins().brif(end, ended, &[], more, &[]);
                     b.switch_to_block(ended);
                     let kind = b.ins().iconst(types::I64, end_kind);
@@ -660,15 +713,15 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
         for (block, code) in [(done, DONE), (stack_full, STACK_FULL), (tape_full, TAPE_FULL), (refused, REFUSED), (broken, BROKEN), (more, MORE)] {
             b.switch_to_block(block);
             let stored: &[(i32, Variable)] = match code {
-                DONE => &[(8, tp)],
-                REFUSED => &[(6, pos)],
+                DONE => &[(TP, tp)],
+                REFUSED => &[(POS, pos)],
                 BROKEN => &[],
-                MORE => &[(7, sp)],
-                _ => &[(6, pos), (7, sp), (8, tp)],
+                MORE => &[(SP, sp)],
+                _ => &[(POS, pos), (SP, sp), (TP, tp)],
             };
             for &(field, var) in stored {
                 let value = b.use_var(var);
-                b.ins().store(flags, value, frame, field * 8);
+                b.ins().store(flags, value, frame, field);
             }
             let code = b.ins().iconst(types::I64, code);
             b.ins().return_(&[code]);

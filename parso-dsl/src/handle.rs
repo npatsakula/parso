@@ -488,11 +488,8 @@ impl Handle {
         // the walk has before it, the tokens before it walked again,
         // cold.
         tape.truncate(from);
-        match kinds.get(..pos).and_then(|before| walk.stack(before)) {
-            Some(stack) => Err(ir_walk::refused(&self.built.lr, &stack, pos.checked_sub(1).map(|at| self.col(kinds[at])), pos)),
-            // Tables that are no grammar's: they say it in their way.
-            None => self.built.lr.parse_cols(&kinds.iter().map(|kind| self.col(*kind)).collect::<Vec<_>>(), tape),
-        }
+        let stack = walk.stack(&kinds[..pos]).expect("the tokens before the one refused are taken");
+        Err(ir_walk::refused(&self.built.lr, &stack, pos.checked_sub(1).map(|at| self.col(kinds[at])), pos))
     }
 
     /// `found` is a token's text as an error shows it, the token being
@@ -527,8 +524,9 @@ impl Handle {
         // each value where it starts and how deep it is.
         let (mut nodes, mut kids): (Vec<Node>, Vec<u32>) = (Vec::with_capacity(tape.len()), Vec::new());
         let mut stack: Vec<(u32, u32, u32)> = Vec::new();
+        let (rules, nesting) = (&self.built.rules, self.built.nesting);
         for r in &tape {
-            let rule = &self.built.rules[r.rule as usize];
+            let rule = &rules[r.rule as usize];
             let (first, mut cursor, mut deep) = (kids.len(), r.end, 0u32);
             for sym in rule.syms.iter().rev() {
                 match sym {
@@ -549,9 +547,9 @@ impl Handle {
             // A rule's production is a level of the tree; a list or an
             // option is in its holder's.
             let deep = deep + u32::from(rule.level);
-            if let Some(limit) = self.built.nesting.filter(|limit| deep > *limit) {
+            if nesting.is_some_and(|limit| deep > limit) {
                 let (offset, _) = at((r.end as usize).saturating_sub(1));
-                return Err(SyntaxError::limit(offset, "nesting", limit as usize));
+                return Err(SyntaxError::limit(offset, "nesting", nesting.unwrap_or(0) as usize));
             }
             stack.push((nodes.len() as u32, cursor, deep));
             nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });

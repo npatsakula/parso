@@ -23,7 +23,7 @@
 //! long. What is declined is a token or whitespace of no bytes, and
 //! more states in all than `STATES`, which the interpreter lexes.
 
-use crate::{Memory, define, module};
+use crate::{CANARY, Guard, Memory, define, gate, module};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AbiParam, Block, BlockArg, InstBuilder, JumpTableData, MemFlagsData, Value, types};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -32,6 +32,7 @@ use parso_core::ir::{Automaton, CompiledScan, LexIr, Tables, Way};
 use parso_core::ir_walk::{Backend as _, Declined, Interp};
 use parso_core::modes::{ModedLexError, Transition};
 use std::collections::HashMap;
+use std::mem::offset_of;
 use std::sync::Arc;
 
 // The code writes a span where Rust reads one.
@@ -58,7 +59,19 @@ struct Frame {
     ign_end: usize,
 }
 
-const _: () = assert!(std::mem::offset_of!(Frame, pos) == 56 && std::mem::offset_of!(Frame, ign_end) == 80 && std::mem::size_of::<usize>() == 8);
+// Each field is a word, read and written by the code at its offset.
+const _: () = assert!(std::mem::size_of::<usize>() == 8 && std::mem::size_of::<Frame>() == 11 * 8);
+const BYTES: i32 = offset_of!(Frame, bytes) as i32;
+const LEN: i32 = offset_of!(Frame, len) as i32;
+const KINDS: i32 = offset_of!(Frame, kinds) as i32;
+const SPANS: i32 = offset_of!(Frame, spans) as i32;
+const ROOM: i32 = offset_of!(Frame, room) as i32;
+const STACK: i32 = offset_of!(Frame, stack) as i32;
+const STACK_ROOM: i32 = offset_of!(Frame, stack_room) as i32;
+const POS: i32 = offset_of!(Frame, pos) as i32;
+const COUNT: i32 = offset_of!(Frame, count) as i32;
+const SP: i32 = offset_of!(Frame, sp) as i32;
+const IGN_END: i32 = offset_of!(Frame, ign_end) as i32;
 
 /// `(frame, the code's tables)` to how it stopped.
 type Code = unsafe extern "C" fn(*mut Frame, *const u64) -> i64;
@@ -88,14 +101,8 @@ const SPACES: usize = 8;
 const HELD: usize = 10;
 const STATES: usize = 1 << 15;
 
-const CANARY: u32 = 0xC0DE_CAFE;
-const CANARIES: usize = 8;
-
-pub(crate) fn scan(ir: &LexIr, ignored: &[bool], checked: bool) -> Result<Arc<dyn CompiledScan>, Declined> {
-    if !cfg!(all(target_arch = "aarch64", target_os = "macos")) {
-        return Err(Declined("the Cranelift back end compiles for aarch64 macOS".to_string()));
-    }
-    ir.verify().map_err(|why| Declined(format!("the IR does not hold: {why}")))?;
+pub(crate) fn scan(ir: &Arc<LexIr>, ignored: &[bool], checked: bool) -> Result<Arc<dyn CompiledScan>, Declined> {
+    gate(|| ir.verify())?;
     if ignored.len() != ir.kinds() {
         return Err(Declined("the ignored kinds are not the lexer's".to_string()));
     }
@@ -127,7 +134,7 @@ struct Compiled {
     tables: Box<[u64]>,
     _memory: Memory,
     /// What says why an input is refused, from where the code stopped.
-    ir: LexIr,
+    ir: Arc<LexIr>,
     /// For an input the code does not take, and in the checked mode.
     interpreter: Arc<dyn CompiledScan>,
     checked: bool,
@@ -140,7 +147,7 @@ impl CompiledScan for Compiled {
             return self.interpreter.scan(input, kinds, spans);
         }
         let (kinds_from, spans_from) = (kinds.len(), spans.len());
-        let guard = if self.checked { CANARIES } else { 0 };
+        let guard = Guard::of(self.checked);
         // The checked mode begins with little room, so the code is
         // stopped and run again.
         let mut stack: Vec<u32> = vec![0; if self.checked { 1 } else { 16 }];
@@ -148,16 +155,9 @@ impl CompiledScan for Compiled {
         let mut frame =
             Frame { bytes: input.as_ptr(), len: input.len(), kinds: std::ptr::null_mut(), spans: std::ptr::null_mut(), room: 0, stack: std::ptr::null_mut(), stack_room: 0, pos: 0, count: 0, sp: 1, ign_end: 0 };
         let stopped = loop {
-            let stack_room = stack.len();
-            stack.resize(stack_room + guard, CANARY);
-            kinds.reserve(room + guard);
-            spans.reserve(room + guard);
-            for at in room - frame.count..room - frame.count + guard {
-                kinds.spare_capacity_mut()[at].write(CANARY);
-                spans.spare_capacity_mut()[at].write((CANARY, CANARY));
-            }
-            frame.kinds = kinds.spare_capacity_mut().as_mut_ptr().cast::<u32>().wrapping_sub(frame.count);
-            frame.spans = spans.spare_capacity_mut().as_mut_ptr().cast::<(u32, u32)>().wrapping_sub(frame.count);
+            let stack_room = guard.open_stack(&mut stack);
+            frame.kinds = guard.open(kinds, frame.count, room, CANARY);
+            frame.spans = guard.open(spans, frame.count, room, (CANARY, CANARY));
             (frame.room, frame.stack, frame.stack_room) = (room, stack.as_mut_ptr(), stack_room);
             let written = frame.count;
             // SAFETY: the code was compiled for this signature and is
@@ -174,26 +174,12 @@ impl CompiledScan for Compiled {
             // is this one's.
             let code = unsafe { (self.code)(&mut frame, self.tables.as_ptr()) };
             assert!(frame.count >= written && frame.count <= room && frame.sp >= 1 && frame.sp <= stack_room && frame.pos <= input.len());
-            if guard != 0 {
-                // SAFETY: the words past the rooms were written above,
-                // through `spare_capacity_mut`, and are inside what was
-                // reserved.
-                let (kinds_end, spans_end) = unsafe {
-                    (
-                        std::slice::from_raw_parts(frame.kinds.add(room), guard),
-                        std::slice::from_raw_parts(frame.spans.add(room), guard),
-                    )
-                };
-                assert!(kinds_end.iter().all(|word| *word == CANARY), "the compiled scan wrote past its kinds");
-                assert!(spans_end.iter().all(|span| *span == (CANARY, CANARY)), "the compiled scan wrote past its spans");
-                assert!(stack[stack_room..].iter().all(|word| *word == CANARY), "the compiled scan wrote past its stack");
-            }
-            stack.truncate(stack_room);
+            guard.close_stack(&mut stack, stack_room, "scan");
             // SAFETY: the code wrote the tokens from `written` to
-            // `count`, each whole, both below `room`, which is reserved.
+            // `count`, each whole, both below `room`, into what `open` gave.
             unsafe {
-                kinds.set_len(kinds_from + frame.count);
-                spans.set_len(spans_from + frame.count);
+                guard.close(kinds, frame.kinds, kinds_from, frame.count, room, CANARY, "scan's kinds");
+                guard.close(spans, frame.spans, spans_from, frame.count, room, (CANARY, CANARY), "scan's spans");
             }
             match code {
                 // A token takes a byte at least.
@@ -1119,8 +1105,8 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         b.switch_to_block(entry);
         let [frame, tables] = b.block_params(entry)[..] else { unreachable!() };
         let flags = MemFlagsData::new().with_notrap();
-        let field = |b: &mut FunctionBuilder, at: usize| b.ins().load(types::I64, flags, frame, at as i32 * 8);
-        let [bytes, len, kinds, spans, room, stack, stack_room, pos, count, sp, ign_end] = std::array::from_fn(|at| field(&mut b, at));
+        let [bytes, len, kinds, spans, room, stack, stack_room, pos, count, sp, ign_end] =
+            [BYTES, LEN, KINDS, SPANS, ROOM, STACK, STACK_ROOM, POS, COUNT, SP, IGN_END].map(|at| b.ins().load(types::I64, flags, frame, at));
         // The words the ways read, the first of them kept in registers.
         let mut pool = Pool::default();
         let mut wanted: Vec<u64> = Vec::new();
@@ -1255,9 +1241,9 @@ fn compile(ir: &LexIr, ignored: &[bool], verify: bool) -> Result<(Memory, Code, 
         // token it did not finish.
         for (block, code, at) in [(done, DONE, i), (full, FULL, start), (stack_full, STACK_FULL, start), (refused, REFUSED, start), (popped, POPPED, start), (broken, BROKEN, start)] {
             g.b.switch_to_block(block);
-            for (field, var) in [(7, at), (8, count_var), (9, sp_var), (10, ign_end_var)] {
+            for (field, var) in [(POS, at), (COUNT, count_var), (SP, sp_var), (IGN_END, ign_end_var)] {
                 let value = g.b.use_var(var);
-                g.b.ins().store(flags, value, frame, field * 8);
+                g.b.ins().store(flags, value, frame, field);
             }
             let code = g.b.ins().iconst(types::I64, code);
             g.b.ins().return_(&[code]);

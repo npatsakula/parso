@@ -168,8 +168,9 @@ fn a_handle_parses_as_it_did() {
 }
 
 /// The three scans of an IR: the interpreter's, compiled, and checked.
-fn scans(ir: &parso_core::ir::LexIr) -> [Arc<dyn parso_core::ir::CompiledScan>; 3] {
+fn scans(ir: parso_core::ir::LexIr) -> [Arc<dyn parso_core::ir::CompiledScan>; 3] {
     use parso_core::ir_walk::{Backend, Interp};
+    let ir = &Arc::new(ir);
     let ignored = vec![false; ir.kinds()];
     [Interp.scan(ir, &ignored), Cranelift::new().scan(ir, &ignored), Cranelift::checked().scan(ir, &ignored)].map(Result::unwrap)
 }
@@ -201,7 +202,7 @@ fn whitespace_of_comments_is_skipped_as_the_interpreter_skips_it() {
     let tokens = vec![Re::set('a'..='z').plus(), Re::set('0'..='9').plus(), Re::sym('*'), s("**"), Re::sym('-')];
     let ir = parso_core::ir::LexIr::of_text(&Lexer::new(' ', ws, tokens).unwrap()).unwrap();
     assert!(ir.dump().contains("ws an automaton"), "{}", ir.dump());
-    let scans = scans(&ir);
+    let scans = scans(ir);
     let pieces = ["a", "1", " ", "\n", "/", "*", "\u{a0}", "/*x*/", "//", "é", "**/"];
     let (mut taken, mut refused) = (0, 0);
     for len in 0..=6u32 {
@@ -333,12 +334,12 @@ fn a_lexer_it_does_not_compile_is_declined() {
     // made of, all of them.
     let late = |x: char, y: char| (0..12).fold(Re::set([x, y]).star().concat(Re::sym(x)), |re, _| re.concat(Re::set([x, y])));
     let tokens = vec![late('a', 'b'), late('c', 'd'), late('e', 'f'), late('g', 'h'), late('i', 'j')];
-    let ir = LexIr::of_text(&Lexer::new(' ', Re::sym(' '), tokens).unwrap()).unwrap();
+    let ir = Arc::new(LexIr::of_text(&Lexer::new(' ', Re::sym(' '), tokens).unwrap()).unwrap());
     let declined = Cranelift::checked().scan(&ir, &[false; 5]).err().map(|why| why.0);
     assert!(declined.as_ref().is_some_and(|why| why.ends_with("states are more than are compiled")), "{declined:?}");
     match Lexer::new(' ', Re::sym(' ').star(), vec![Re::set('a'..='z').plus()]) {
         Ok(lexer) => {
-            let ir = LexIr::of_text(&lexer).unwrap();
+            let ir = Arc::new(LexIr::of_text(&lexer).unwrap());
             assert_eq!(Cranelift::checked().scan(&ir, &[false]).err().map(|why| why.0).as_deref(), Some("mode 0's whitespace may be no bytes"));
         }
         // No lexer has it, only an IR made by hand.
