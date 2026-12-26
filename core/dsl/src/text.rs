@@ -1098,12 +1098,13 @@ enum Directive {
     Ast,
     Semantics,
     Output,
+    Silent,
     Lang,
 }
 
 impl Directive {
     /// Every directive, in the order the body's refusal says them.
-    const ALL: [Directive; 15] = [
+    const ALL: [Directive; 16] = [
         Directive::Tokens,
         Directive::Start,
         Directive::Label,
@@ -1118,6 +1119,7 @@ impl Directive {
         Directive::Ast,
         Directive::Semantics,
         Directive::Output,
+        Directive::Silent,
         Directive::Lang,
     ];
 
@@ -1138,6 +1140,7 @@ impl Directive {
             Directive::Ast => "ast",
             Directive::Semantics => "semantics",
             Directive::Output => "output",
+            Directive::Silent => "silent",
             Directive::Lang => "lang",
         }
     }
@@ -1174,6 +1177,7 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
         ast_spans: false,
         semantics: None,
         output: None,
+        silents: Vec::new(),
         steps: None,
         reader: None,
         lang: None,
@@ -1291,6 +1295,17 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                 }
                 if partial {
                     return Err(Error::new(kw_at, "`output;` is the parser's: an extension adds rules to a parser whose stops are its own"));
+                }
+            }
+            Directive::Silent => {
+                if partial {
+                    return Err(Error::new(kw_at, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own"));
+                }
+                loop {
+                    out.silents.push(named(content)?);
+                    if content.eat(",").is_none() {
+                        break;
+                    }
                 }
             }
             Directive::Tables => out.tables = true,

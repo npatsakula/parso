@@ -185,3 +185,41 @@ fn output_names_are_read_printed_and_refused() {
     assert_eq!(extended.message, "`output;` is the parser's: an extension adds rules to a parser whose stops are its own");
     let _ = parser;
 }
+
+/// `silent` names structural rules omitted from `Semantics`: read where it
+/// stands, round-tripped through `print`, and refused without `semantics;`,
+/// for unknown/duplicate rules, for `start`, or inside an extension.
+#[test]
+fn silent_rules_are_read_printed_and_refused() {
+    let src = r#"g { start e; semantics; silent a, b; rule e { a b = "e", } rule a { A = "a", } rule b { B = "b", } }"#;
+    let grammar = text::grammar(src).unwrap();
+    assert_eq!(grammar.silents.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    let printed = print::grammar(&grammar);
+    assert!(printed.contains("silent a, b;"), "{printed}");
+    assert_eq!(text::grammar(&printed).unwrap(), grammar);
+    assert_eq!(print::grammar(&text::grammar(&printed).unwrap()), printed);
+    assert!(text::grammar(r#"g { start e; semantics; rule e { A = "y", } }"#).unwrap().silents.is_empty());
+
+    let refused = |src: &str| {
+        let e = text::grammar(src).and_then(|g| g.lower()).unwrap_err();
+        e.message
+    };
+    assert_eq!(
+        refused(r#"g { start e; silent a; rule e { a = "e", } rule a { A = "a", } }"#),
+        "`silent` omits rules from `Semantics`: say `semantics;`"
+    );
+    assert_eq!(
+        refused(r#"g { start e; semantics; silent nope; rule e { A = "e", } }"#),
+        "`silent nope`: no such rule"
+    );
+    assert_eq!(
+        refused(r#"g { start e; semantics; silent a, a; rule e { a = "e", } rule a { A = "a", } }"#),
+        "`silent a` is declared twice"
+    );
+    assert_eq!(
+        refused(r#"g { start e; semantics; silent e; rule e { A = "e", } }"#),
+        "`silent e`: the start rule cannot be silent"
+    );
+    let extended = text::extension(r#"more { silent a; rule e { Id Id = "two", } }"#).unwrap_err();
+    assert_eq!(extended.message, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own");
+}

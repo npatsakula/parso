@@ -2875,3 +2875,94 @@ fn a_regions_step_stops_after_its_budget_of_commits_and_says_where_each_stood() 
     assert_eq!(session.take_root(), batch);
     assert_eq!(state.events, by_batch.events);
 }
+
+// `silent` rules emit no trait type or methods, omit themselves from caller
+// method arguments, do not bump nesting depth, and preserve exact spans and
+// agreement across every entry point (LR batch, parse, tape, fold, session).
+parso::parser! {
+    silent_doc {
+        ws = [' '];
+        L = "(";
+        R = ")";
+        BL = "[";
+        BR = "]";
+        Num = ['0'..='9']+;
+        start doc;
+        semantics;
+        silent wrap, sep;
+        nesting 2;
+        rule doc { wrap BL item sep BR = "doc" }
+        rule item { Num = "num" }
+        rule wrap { sep = "w" }
+        rule sep { L R = "pair", = "nil" }
+    }
+}
+
+struct SilentState {
+    events: Vec<Event>,
+}
+
+impl<'i> silent_doc::semantics::Semantics<'i> for SilentState {
+    type Error = Overflow;
+    type Doc = ();
+    type Item = &'i str;
+    fn item_num(&mut self, span: Span, text: &'i str) -> Result<&'i str, Overflow> {
+        self.events.push(event("item", span));
+        Ok(text)
+    }
+    fn doc_doc(&mut self, span: Span, text: &'i str) -> Result<(), Overflow> {
+        self.events.push(event(if text == "42" { "doc42" } else { "doc" }, span));
+        Ok(())
+    }
+}
+
+#[test]
+fn silent_rules_omit_trait_items_and_agree_across_entry_points() {
+    for text in ["[42]", "()[42]", "[42()]", "()[42()]", "[42", ""] {
+        let scan = silent_doc::token::structural(text).unwrap();
+        let mut by_parse = SilentState { events: Vec::new() };
+        let parsed = silent_doc::semantics::parse(text, &mut by_parse);
+        let mut by_tokens = SilentState { events: Vec::new() };
+        let tokens = silent_doc::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut by_tokens);
+        assert_eq!(parsed, tokens, "{text}");
+        assert_eq!(by_parse.events, by_tokens.events, "{text}");
+
+        let mut tape = Vec::new();
+        if silent_doc::grammar::parse_kinds(&scan.kinds, &mut tape).is_ok() {
+            assert!(parsed.is_ok(), "{text}");
+            let mut by_tape = SilentState { events: Vec::new() };
+            let taped = silent_doc::semantics::parse_tokens_by_tape(text, &scan.spans, &scan.kinds, &mut by_tape);
+            let mut by_fold = SilentState { events: Vec::new() };
+            let folded = silent_doc::semantics::fold(text, &scan.spans, &tape, &mut by_fold);
+            assert_eq!(taped, tokens, "{text}");
+            assert_eq!(folded, tokens, "{text}");
+            assert_eq!(by_tape.events, by_tokens.events, "{text}");
+            assert_eq!(by_fold.events, by_tokens.events, "{text}");
+
+            // Session (Frames descent) agrees too.
+            let mut by_sess = SilentState { events: Vec::new() };
+            let mut session = silent_doc::semantics::Parser::new(text, &scan.spans);
+            let mut next = 0usize;
+            loop {
+                let p = if next < scan.kinds.len() {
+                    let k = scan.kinds[next];
+                    next += 1;
+                    session.advance(silent_doc::semantics::Input::Token(k), &mut by_sess)
+                } else {
+                    session.advance(silent_doc::semantics::Input::Eof, &mut by_sess)
+                };
+                match p {
+                    silent_doc::semantics::Progress::NeedInput => {}
+                    silent_doc::semantics::Progress::Output => {}
+                    silent_doc::semantics::Progress::Finished => break,
+                    silent_doc::semantics::Progress::Error => panic!("unexpected error on {text}: {:?}", session.take_error()),
+                }
+            }
+            assert_eq!(by_sess.events, by_tokens.events, "{text}");
+        }
+    }
+    // Verify exact span on `()[42()]` covers the whole input including silent `wrap`.
+    let mut state = SilentState { events: Vec::new() };
+    assert!(silent_doc::semantics::parse("()[42()]", &mut state).is_ok());
+    assert_eq!(state.events, [("item", 3..5), ("doc42", 0..8)]);
+}

@@ -71,6 +71,9 @@ enum Class {
     /// A tier of a rule that has them: no type of its own, its
     /// productions being the rule's.
     Tier,
+    /// A structural rule omitted from `Semantics` via `silent`: no
+    /// associated type, no trait methods, no nesting bump.
+    Silent,
 }
 
 fn class_of(made: Made) -> Class {
@@ -3137,8 +3140,9 @@ pub(super) fn semantics_mod(
     nesting: Option<u32>,
     lr: Option<&MacroLr<'_>>,
     output: &[(String, Span)],
+    silents: &[(String, Span)],
 ) -> Result<TokenStream2, syn::Error> {
-    let mut model = Model::of(plan, start, spans)?;
+    let mut model = Model::of(plan, start, spans, silents)?;
     let (types, methods) = model.trait_items()?;
     let fold = model.fold_actions(nesting, runtime)?;
     model.check_output(output)?;
@@ -3167,11 +3171,16 @@ impl<'a, 'g> Model<'a, 'g> {
     /// not while they are emitted: two types or two methods of one name,
     /// a type named as the trait's own `Error`, and a separator a `Vec`
     /// of items would drop.
-    fn of(plan: &'a MacroPlan<'g>, start: u32, spans: &'a NameSpans<'a>) -> Result<Model<'a, 'g>, syn::Error> {
+    fn of(plan: &'a MacroPlan<'g>, start: u32, spans: &'a NameSpans<'a>, silents: &[(String, Span)]) -> Result<Model<'a, 'g>, syn::Error> {
         let nts = plan.nonterminals();
         let n = nts.len();
         let origin: Vec<(&'a str, Made)> = nts.iter().map(|name| spans.lowered.origin(name)).collect();
-        let class: Vec<Class> = origin.iter().map(|&(_, made)| class_of(made)).collect();
+        let mut class: Vec<Class> = origin.iter().map(|&(_, made)| class_of(made)).collect();
+        for a in 0..n {
+            if class[a] == Class::Rule && silents.iter().any(|(name, _)| name == nts[a]) {
+                class[a] = Class::Silent;
+            }
+        }
         let canon: Vec<u32> = (0..n)
             .map(|a| match class[a] {
                 Class::Tier => {
@@ -3418,9 +3427,13 @@ impl<'a, 'g> Model<'a, 'g> {
             .next()
     }
 
+    fn is_silent(&self, sym: &PlanSym) -> bool {
+        matches!(*sym, PlanSym::Nt(b) if self.class[b as usize] == Class::Silent)
+    }
+
     fn carries(&self, sym: &PlanSym) -> bool {
         match *sym {
-            PlanSym::Nt(_) => true,
+            PlanSym::Nt(b) => self.class[b as usize] != Class::Silent,
             PlanSym::Term(col) => matches!(self.plan.term(col), ExpectedTerm::Term(Term::Payload(_))),
         }
     }
@@ -3485,6 +3498,7 @@ impl<'a, 'g> Model<'a, 'g> {
                 let body = self.seq_ty(&item, via);
                 quote! { ::std::vec::Vec<#body> }
             }
+            Class::Silent => quote! { () },
             Class::Tier => unreachable!("a tier is named by its rule"),
         }
     }
@@ -3539,8 +3553,11 @@ impl<'a, 'g> Model<'a, 'g> {
         assert_eq!(carriers.len(), taken.len(), "a value a carrier");
         // The carriers by their place, as they are taken.
         let by_place: Vec<(usize, TokenStream2)> = carriers.iter().zip(taken).map(|((d, _, _), v)| (*d, self.finished(r, *d, v.clone()))).collect();
-        let range = |range: std::ops::Range<usize>| -> Vec<TokenStream2> { by_place.iter().filter(|(d, _)| range.contains(d)).map(|(_, v)| v.clone()).collect() };
+        let range = |range: std::ops::Range<usize>| -> Vec<TokenStream2> {
+            by_place.iter().filter(|(d, _)| range.contains(d) && !self.is_silent(&syms[*d])).map(|(_, v)| v.clone()).collect()
+        };
         Ok(match class {
+            Class::Silent => quote! { ::core::result::Result::Ok(()) },
             Class::Rule | Class::Group | Class::Action => {
                 let args = range(0..n);
                 let (name, _, at) = self.method(r);
@@ -3587,7 +3604,7 @@ impl<'a, 'g> Model<'a, 'g> {
 
     /// `()`, `T` or `(T, U, …)` for the symbols that carry something.
     fn seq_ty(&self, syms: &[PlanSym], via: Via) -> TokenStream2 {
-        let tys: Vec<_> = syms.iter().filter_map(|s| self.sym_ty(s, via)).collect();
+        let tys: Vec<_> = syms.iter().filter(|s| !self.is_silent(s)).filter_map(|s| self.sym_ty(s, via)).collect();
         match tys.len() {
             0 => quote! { () },
             1 => tys.into_iter().next().expect("one"),
@@ -3629,6 +3646,7 @@ impl<'a, 'g> Model<'a, 'g> {
             let args: Vec<_> = self
                 .syms(r)
                 .iter()
+                .filter(|s| !self.is_silent(s))
                 .filter_map(|s| self.sym_ty(s, Via::Self_))
                 .enumerate()
                 .map(|(d, t)| (format_ident!("a{d}"), t))
@@ -3718,7 +3736,9 @@ impl<'a, 'g> Model<'a, 'g> {
                             pos = #start;
                             #pop_depth
                         });
-                        vals[d] = Some(v);
+                        if self.class[b as usize] != Class::Silent {
+                            vals[d] = Some(v);
+                        }
                     }
                 }
             }
@@ -3783,6 +3803,7 @@ impl<'a, 'g> Model<'a, 'g> {
                     };
                     quote! { #s.push((pos, #v)); }
                 }
+                Class::Silent => quote! { #s.push((pos, ())); },
                 Class::Tier => unreachable!("a tier is named by its rule"),
             };
             // An enum is a level of the tree; a list or an option is in

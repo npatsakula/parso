@@ -775,6 +775,12 @@ pub(crate) fn expand_grammar(
         .as_ref()
         .map(|(_, names)| names.iter().map(|named| (named.name.clone(), parsed.spans.span(named.pos))).collect())
         .unwrap_or_default();
+    let silents: Vec<(String, Span)> = parsed
+        .model
+        .silents
+        .iter()
+        .map(|named| (named.name.clone(), parsed.spans.span(named.pos)))
+        .collect();
     // ---- the semantics: the direct LR tier's tape, folded into the
     // user's types by the user's methods. No predictive walk, even where
     // one token decides every production: a method runs once per
@@ -804,7 +810,7 @@ pub(crate) fn expand_grammar(
             if descent.is_some() && !kinds_named {
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
-            semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice())?
+            semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice(), silents.as_slice())?
         }
     };
     // ---- how each exact terminal is written: its token's one spelling,

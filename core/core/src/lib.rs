@@ -34,6 +34,7 @@ pub mod gplan;
 pub mod ir;
 pub mod ir_walk;
 pub mod re;
+pub mod walk_ir;
 
 mod bytes;
 pub mod scan;
@@ -63,6 +64,6 @@ pub use bytes::LangTables;
 pub mod __private {
     pub use crate::{
         cfg, compat, counted, error, facts, gplan, ir, ir_walk, lex, lossless, lr, modes, nu, re,
-        read, recover, scan, scanner, source, span, stream, syntax, tape,
+        read, recover, scan, scanner, source, span, stream, syntax, tape, walk_ir,
     };
 }

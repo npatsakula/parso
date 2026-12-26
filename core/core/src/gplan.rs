@@ -221,6 +221,16 @@ where
         &self.nts
     }
 
+    /// The start rule's nonterminal index.
+    pub fn start(&self) -> u32 {
+        self.start
+    }
+
+    /// The lowered grammar shared with the LR(1) builder.
+    pub(crate) fn lowered(&self) -> &Lowered<Ex, Pn, Pr> {
+        &self.lowered
+    }
+
     /// Whether `nt` and everything it reaches is decided by one token.
     pub fn predictive(&self, nt: u32) -> bool {
         self.predictive[nt as usize]

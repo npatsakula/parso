@@ -175,6 +175,10 @@ pub struct Grammar {
     /// stop, and the walk between two stops is a descent through the
     /// productions with what it collects in locals.
     pub output: Option<(At, Vec<Named>)>,
+    /// `silent name, name;`: structural rules omitted from `Semantics`
+    /// (no associated type or trait methods, no nesting bump), allowing
+    /// O(1) tail-call elimination in `WalkIr`.
+    pub silents: Vec<Named>,
     pub steps: Option<At>,
     pub reader: Option<At>,
     /// `lang;`: the parser's language as a `pub const LANG` — where it
@@ -778,6 +782,12 @@ impl Grammar {
         }
         // What the macros are asked of rules, here for a handle too:
         // `skip` and `choose` name a rule, each once under its word.
+        if !self.silents.is_empty() && self.semantics.is_none() {
+            return Err(Error::new(
+                self.silents[0].pos,
+                "`silent` omits rules from `Semantics`: say `semantics;`",
+            ));
+        }
         let mut declared: Vec<(&str, &str)> = Vec::new();
         for (what, named) in self.skips.iter().map(|named| ("skip", named)).chain(self.chooses.iter().map(|named| ("choose", named))) {
             if !rule_names.contains(&named.name) {
@@ -787,6 +797,18 @@ impl Grammar {
                 return Err(Error::new(named.pos, format!("`{what} {name}` is declared twice", name = named.name)));
             }
             declared.push((what, &named.name));
+        }
+        for named in &self.silents {
+            if !rule_names.contains(&named.name) {
+                return Err(Error::new(named.pos, format!("`silent {name}`: no such rule", name = named.name)));
+            }
+            if declared.contains(&("silent", named.name.as_str())) {
+                return Err(Error::new(named.pos, format!("`silent {name}` is declared twice", name = named.name)));
+            }
+            if named.name == start.name {
+                return Err(Error::new(named.pos, format!("`silent {name}`: the start rule cannot be silent", name = named.name)));
+            }
+            declared.push(("silent", &named.name));
         }
 
         // ---- the scanner↔parser bridge (C1's syntactic half) --------

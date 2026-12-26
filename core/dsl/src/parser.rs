@@ -479,6 +479,7 @@ impl Parser {
             ast_spans: false,
             semantics: None,
             output: None,
+            silents: Vec::new(),
             steps: None,
             reader: None,
             lang: None,

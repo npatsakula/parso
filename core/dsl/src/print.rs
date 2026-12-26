@@ -425,6 +425,7 @@ fn grammar_statements(grammar: &Grammar, whole: bool, out: &mut String) {
         }
         writeln!(out, ";").unwrap();
     }
+    names("silent", &grammar.silents, out);
     for rule in &grammar.rules {
         writeln!(out, "{INDENT}rule {} {{", rule.name).unwrap();
         let inner = format!("{INDENT}{INDENT}");

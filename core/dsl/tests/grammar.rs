@@ -180,3 +180,12 @@ fn a_conflict_is_said_in_the_grammars_words() {
     assert!(!all.contains('$'), "{all}");
     assert!(all.contains("Id*"), "{all}");
 }
+
+#[test]
+fn silent_rules_lower_without_changing_grammar() {
+    let (grammar, lowered) = lowered(r#"g { start s; semantics; silent skip; rule s { skip Id = "s", } rule skip { A = "a", } }"#);
+    let proven = lowered.prove(&grammar, &[], By::Forest).ok().unwrap();
+    assert_eq!(proven.certificate, Certificate::Lr1);
+    assert_eq!(rows(&lowered, "s"), pairs(&[("s", "skip Id")]));
+    assert_eq!(rows(&lowered, "skip"), pairs(&[("a", "A")]));
+}
