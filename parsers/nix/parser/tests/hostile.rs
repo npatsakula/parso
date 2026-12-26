@@ -23,8 +23,12 @@ unsafe impl GlobalAlloc for Peak {
 #[global_allocator]
 static ALLOC: Peak = Peak;
 
+/// One test at a time: the one counts what all hold, the other times.
+static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The most memory `f` holds at once above what was held before.
 fn most_held(f: impl FnOnce()) -> usize {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let before = HELD.load(Relaxed);
     MOST.store(before, Relaxed);
     f();
@@ -49,4 +53,26 @@ fn a_recovering_parse_of_open_brackets_is_linear() {
         let each = four.saturating_sub(one) / (3 * n);
         assert!(each < 1024, "from {n} brackets to {}: {each} bytes each", 4 * n);
     }
+}
+
+/// Selects one after another, `a.a.a…`, are lexed in time linear in
+/// them: at each name the walk of a path, which must come to a `/`,
+/// read to the end of the input and backed up, and does so once. 80,000
+/// of them took 6.3 s.
+#[test]
+fn a_long_select_is_lexed_in_linear_time() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let time = |n: usize| {
+        let text = format!("x{}", ".a".repeat(n));
+        (0..3)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                assert!(parso_nix::parse(&text).is_ok());
+                at.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (n, eight) = (time(20_000), time(160_000));
+    assert!(eight < n * 24, "{n:?} for 20,000, {eight:?} for 160,000");
 }

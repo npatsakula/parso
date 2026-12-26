@@ -65,6 +65,16 @@ pub(crate) trait Site {
     fn text(&self) -> bool {
         true
     }
+    /// The mode whose automaton it is, where `failed`, a
+    /// `&mut parso_core::ir::Failed` of the whole input, is in scope:
+    /// what is learnt of where walks lead nowhere.
+    fn learns(&self) -> Option<usize> {
+        None
+    }
+    /// The `&mut parso_core::ir::Failed`, where the site learns.
+    fn failed(&self) -> TokenStream2 {
+        quote! { failed }
+    }
 }
 
 enum Item {
@@ -96,6 +106,12 @@ struct Printer<'a> {
     root: Vec<bool>,
     /// A token may have ended before the state is come to.
     after_an_end: Vec<bool>,
+    /// A walk may go on from the state as far as the input and back up,
+    /// `Automaton::far`, where the site learns.
+    far: Vec<bool>,
+    /// The far states and those they lead to through states that end no
+    /// token: where a walk that went far dies.
+    beyond: Vec<bool>,
     depth: Vec<usize>,
     /// The start is come to once, with a byte to read: nothing leads
     /// back to it and it has no way.
@@ -253,6 +269,8 @@ fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut Stri
         coded: vec![false; n],
         root: vec![false; n],
         after_an_end: vec![false; n],
+        far: if site.learns().is_some() { a.far() } else { vec![false; n] },
+        beyond: Vec::new(),
         depth: vec![usize::MAX; n],
         plain_start: false,
         knot_of: std::cell::RefCell::new(vec![None; n]),
@@ -260,6 +278,17 @@ fn print(a: &Automaton, site: &dyn Site, budget: usize, census: Option<&mut Stri
         tables: Default::default(),
         uses: Default::default(),
     };
+    p.beyond = p.far.clone();
+    let mut work: Vec<usize> = (0..n).filter(|s| p.far[*s]).collect();
+    while let Some(s) = work.pop() {
+        for &to in a.row(s) {
+            let to = to as usize;
+            if to != 0 && a.accepts(to).is_none() && !p.beyond[to] {
+                p.beyond[to] = true;
+                work.push(to);
+            }
+        }
+    }
     let items = p.plan(budget);
     if let Some(census) = census {
         fn count(items: &[Item], of: &dyn Fn(&Item) -> bool) -> usize {
@@ -440,14 +469,18 @@ impl Printer<'_> {
         });
         let (tabled, kept) = self.uses.get();
         let start = self.a.start();
+        let learn = self.learn(None);
         let region = if tabled {
             let resumed = self.site.resume();
             quote! {
                 let __from: usize = '__table: { #region };
-                if let ::core::option::Option::Some((__k, __e)) = #resumed {
+                let (__resumed, __at) = #resumed;
+                i = __at;
+                if let ::core::option::Option::Some((__k, __e)) = __resumed {
                     __kind = __k as u8;
                     __end = __e;
                 }
+                #learn
             }
         } else {
             region
@@ -591,13 +624,32 @@ impl Printer<'_> {
         self.a.accepts(s).is_some() && self.exits[s].iter().any(|(t, _)| !self.is_final(*t) && self.a.accepts(*t).is_none())
     }
 
+    /// What a walk that backed up far past the last end says it passed,
+    /// where a state `s` past a far one, or any, `None`, is left: in the
+    /// code of such a state's end and after the tables, and not where
+    /// every token that is kept ends.
+    fn learn(&self, s: Option<usize>) -> TokenStream2 {
+        match self.site.learns() {
+            Some(mode) if s.map_or(self.far.iter().any(|far| *far), |s| self.beyond[s]) => {
+                let (runtime, failed) = (self.site.runtime(), self.site.failed());
+                quote! {
+                    if i - __end >= #runtime::ir::FAR_TAIL && __end != start {
+                        IR.learn(#mode, #failed, bytes, start, __end);
+                    }
+                }
+            }
+            _ => quote! {},
+        }
+    }
+
     /// No byte leads on from `s`.
     fn die(&self, s: usize) -> TokenStream2 {
         match self.a.accepts(s) {
             Some(kind) => self.site.accept(Kind::Is(kind)),
             None if self.after_an_end[s] => {
                 self.uses.set((self.uses.get().0, true));
-                quote! { break '__back; }
+                let learn = self.learn(Some(s));
+                quote! { #learn break '__back; }
             }
             None => self.site.refuse(),
         }
@@ -613,6 +665,20 @@ impl Printer<'_> {
             }
         });
         let die = self.die(s);
+        // Where a walk may go far, what is learnt is asked first: at a
+        // place or a run, which every way round passes.
+        let known = match self.site.learns() {
+            Some(mode) if self.far[s] && self.after_an_end[s] && (self.root[s] || self.passes[s] != Pass::None) => {
+                self.uses.set((self.uses.get().0, true));
+                let failed = self.site.failed();
+                quote! {
+                    if #failed.knows(#mode, #s, i) {
+                        break '__back;
+                    }
+                }
+            }
+            _ => quote! {},
+        };
         let first = s == self.a.start() && self.plain_start;
         let some = |pattern: TokenStream2| if first { pattern } else { quote! { ::core::option::Option::Some(#pattern) } };
         let mut arms = Vec::new();
@@ -657,6 +723,7 @@ impl Printer<'_> {
         }
         let byte = if first { quote! { bytes[i] } } else { quote! { bytes.get(i).copied() } };
         quote! {
+            #known
             #way
             #keep
             match #byte {

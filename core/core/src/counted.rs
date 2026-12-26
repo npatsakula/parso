@@ -726,14 +726,14 @@ pub struct ByIr {
 /// The header at `input[at..]` by the headers' IR, the form its kind.
 #[inline]
 fn header_by_ir(headers: &crate::ir::LexIr, forms: &[(usize, Then)], input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
-    let (form, len) = headers.next_span_at(input, at)?.expect("not at the end");
+    let (form, len) = headers.next_span_at(input, at, None)?.expect("not at the end");
     let (kind, then) = forms[form];
     Ok((kind, then, len))
 }
 
 /// The top form's header at `input[at..]` by its IR.
 fn top_by_ir(header: &crate::ir::LexIr, kind: usize, then: Then, input: &[u8], at: usize) -> Result<(usize, Then, usize), LexError> {
-    header.next_span_at(input, at).map(|found| {
+    header.next_span_at(input, at, None).map(|found| {
         let (_, len) = found.expect("not at the end");
         (kind, then, len)
     })

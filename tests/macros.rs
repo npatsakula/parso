@@ -173,9 +173,9 @@ fn by_ir(ir: &LexIr, input: &str) -> Tokens {
     }
 }
 
-fn pull_walk(doc: &str, pull: fn(&[u8], &mut usize) -> Result<Option<(u8, usize, usize)>, LexError>) -> Tokens {
-    let (bytes, mut out, mut pos) = (doc.as_bytes(), Vec::new(), 0usize);
-    while let Some((k, s, l)) = pull(bytes, &mut pos)? {
+fn pull_walk(doc: &str, pull: fn(&[u8], &mut usize, &mut parso::ir::Failed) -> Result<Option<(u8, usize, usize)>, LexError>) -> Tokens {
+    let (bytes, mut out, mut pos, mut failed) = (doc.as_bytes(), Vec::new(), 0usize, Default::default());
+    while let Some((k, s, l)) = pull(bytes, &mut pos, &mut failed)? {
         out.push((k as usize, s..s + l));
     }
     Ok(out)
@@ -540,5 +540,47 @@ fn sql_quote_escapes_agree_across_paths() {
             }
             (x, y) => panic!("verdict divergence on {doc:?}: {x:?} vs {y:?}"),
         }
+    }
+}
+
+lexer! {
+    Paths {
+        ws = [' '];
+        Name = ['a'..='z']+;
+        Dot = ".";
+        Path = ['a'..='z' '.']+ '/';
+    }
+}
+
+/// A token that must end in `/` after names and dots, beside names and a
+/// dot: in `a.a.a…` the walk of a path from each name reads to the end
+/// and backs up. Each scan gives the tokens the IR built on the call
+/// does, learning as it goes where walks lead nowhere, and the walks are
+/// as long as the input once: 64,000 names cost about sixteen times
+/// what 4,000 do, where each name was a walk to the end.
+#[test]
+fn a_walk_that_backs_up_far_is_walked_once() {
+    let ir = ir_of(paths::lexer());
+    for doc in ["a.a.a", "a.a/a.a", "a.b.c/d", "a. a.b/", &"ab.".repeat(40), &format!("{}/", "a.".repeat(40)), &format!("{}a/ a", "a.".repeat(40)), &format!("{}a.{}/", "a.".repeat(40), "b.".repeat(40))] {
+        agrees!(paths, &ir, doc);
+    }
+    let time = |n: usize, scan: &dyn Fn(&str) -> usize| {
+        let text = format!("x{}", ".a".repeat(n));
+        (0..3)
+            .map(|_| {
+                let at = std::time::Instant::now();
+                assert_eq!(scan(&text), 2 * n + 1);
+                at.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let scans: [(&str, &dyn Fn(&str) -> usize); 2] = [
+        ("structural", &|text| paths::structural(text).unwrap().kinds.len()),
+        ("next_token", &|text| pull_walk(text, paths::next_token).unwrap().len()),
+    ];
+    for (name, scan) in scans {
+        let (n, sixteen) = (time(4_000, scan), time(64_000, scan));
+        assert!(sixteen < n * 48, "{name}: {n:?} for 4,000, {sixteen:?} for 64,000");
     }
 }

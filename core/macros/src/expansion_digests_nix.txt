@@ -1,1 +1,1 @@
-parsers/nix/parser/src/grammar.rs 0 parser! 2516004 bytes ad10a798c52ad135
+parsers/nix/parser/src/grammar.rs 0 parser! 2519077 bytes 92183866f8e4dd17

@@ -73,6 +73,54 @@ pub enum Way {
     Range { lo: u8, hi: u8 },
 }
 
+/// A walk past the last token that ended at least this long is
+/// learnt from: shorter, it costs what its states are many at most.
+pub const FAR_TAIL: usize = 32;
+
+/// What a lexer has learnt of the whole input as it went: states of a
+/// mode, each at a byte of the input, from which no token ends, so a
+/// walk come to one ends with the token it had (Reps, "Maximal-Munch"
+/// Tokenization in Linear Time, 1998). A walk that went far past its
+/// last token and backed up says what it passed, and the next that
+/// comes to it does not go on, so a lexer's walks are as long as the
+/// input once and not again for each token, as `a.a.a…` of a token
+/// that must end in `/` was. Of one input, whole: one that ends where
+/// more may come is not learnt from.
+#[derive(Clone, Debug, Default)]
+pub struct Failed(std::collections::HashSet<(u32, usize), std::hash::BuildHasherDefault<std::hash::DefaultHasher>>);
+
+impl Failed {
+    /// Whether a walk of `mode` in `state` with the bytes before `at`
+    /// read ends no token: it need not go on.
+    #[inline(always)]
+    pub fn knows(&self, mode: usize, state: usize, at: usize) -> bool {
+        !self.0.is_empty() && self.has(mode, state, at)
+    }
+
+    #[inline(never)]
+    fn has(&self, mode: usize, state: usize, at: usize) -> bool {
+        self.0.contains(&(((mode as u32) << 16) | state as u32, at))
+    }
+
+    /// Of a walk of `a`, `mode`'s, from `start`, whose last token ended
+    /// at `end` and which read [`FAR_TAIL`] past it or more: each state
+    /// it was in past `end`, where. Walked again a byte at a time to
+    /// where it dies or the input ends, or to a state known, past which
+    /// all is.
+    #[cold]
+    #[inline(never)]
+    pub fn learn(&mut self, a: &Automaton, mode: usize, bytes: &[u8], start: usize, end: usize) {
+        let (mut state, mut i) = (a.start as usize, start);
+        while let Some(b) = bytes.get(i) {
+            state = a.row(state)[*b as usize] as usize;
+            i += 1;
+            if state == 0 || (i > end && !self.0.insert((((mode as u32) << 16) | state as u32, i))) {
+                return;
+            }
+        }
+    }
+}
+
 /// One mode's automaton. State 0 is dead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Automaton {
@@ -112,8 +160,15 @@ impl Tables {
     /// [`Automaton::token`] of the mode.
     #[inline(always)]
     fn token(&self, bytes: &[u8], from: usize, whole: bool) -> (bool, Option<(usize, usize)>) {
+        self.walk(bytes, from, whole, None)
+    }
+
+    /// [`Automaton::walk`] of the mode; the tokens each of their own
+    /// automaton are walked without what is learnt.
+    #[inline(always)]
+    fn walk(&self, bytes: &[u8], from: usize, whole: bool, memo: Option<(&mut Failed, usize)>) -> (bool, Option<(usize, usize)>) {
         match self {
-            Tables::Merged(one) => one.token(bytes, from, whole),
+            Tables::Merged(one) => one.walk(bytes, from, whole, memo),
             Tables::Apart(all) => all.iter().enumerate().fold((false, None), |(live, best), (kind, one)| {
                 let (alive, token) = one.token(bytes, from, whole);
                 let best = match (token, best) {
@@ -212,6 +267,39 @@ impl Automaton {
     /// The state a byte leads `state` to, by byte; 0 is to nowhere.
     pub fn row(&self, state: usize) -> &[u16] {
         &self.trans[state * 256..state * 256 + 256]
+    }
+
+    /// By state, whether a walk may go on from it as far as the input
+    /// and back up: it ends no token, one that does comes before it, and
+    /// it leads back to itself through states that end none. A walk past
+    /// the last token that ended is otherwise as long as the states are
+    /// many at most.
+    pub fn far(&self) -> Vec<bool> {
+        let n = self.states();
+        let next = |s: usize| self.row(s).iter().map(|to| *to as usize).filter(|to| *to != 0);
+        let reached = |from: Vec<usize>| {
+            let (mut seen, mut stack) = (vec![false; n], from);
+            while let Some(s) = stack.pop() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.extend(next(s));
+                }
+            }
+            seen
+        };
+        let after = reached((1..n).filter(|s| self.accept[*s] != 0).flat_map(next).collect());
+        let open = |s: usize| next(s).filter(|to| self.accept[*to] == 0);
+        let back = |s: usize| {
+            let (mut seen, mut stack) = (vec![false; n], open(s).collect::<Vec<_>>());
+            while let Some(t) = stack.pop() {
+                if !seen[t] {
+                    seen[t] = true;
+                    stack.extend(open(t));
+                }
+            }
+            seen[s]
+        };
+        (0..n).map(|s| after[s] && self.accept[s] == 0 && back(s)).collect()
     }
 
     /// [`Way::Needles`] of `s`, if its row is one: every ASCII byte but
@@ -457,6 +545,20 @@ impl Automaton {
     /// true of whole characters alone is taken only then.
     #[inline(always)]
     pub(crate) fn token(&self, bytes: &[u8], from: usize, whole: bool) -> (bool, Option<(usize, usize)>) {
+        self.walk(bytes, from, whole, None)
+    }
+
+    /// [`Automaton::token`] of a whole input, with what is learnt of it,
+    /// `mode`'s, asked and added to: see [`Failed`].
+    #[inline(always)]
+    pub(crate) fn walk(&self, bytes: &[u8], from: usize, whole: bool, mut memo: Option<(&mut Failed, usize)>) -> (bool, Option<(usize, usize)>) {
+        let learn = |memo: &mut Option<(&mut Failed, usize)>, best: Option<(usize, usize)>, i: usize| {
+            if let (Some((failed, mode)), Some((_, end))) = (memo, best) {
+                if i - end >= FAR_TAIL {
+                    failed.learn(self, *mode, bytes, from, end);
+                }
+            }
+        };
         let len = bytes.len();
         let (plain, first_final) = (self.plain as usize, self.first_final as usize);
         // The tables once, being borrowed or owned.
@@ -467,8 +569,15 @@ impl Automaton {
         while i < len {
             state = trans[state * 256 + bytes[i] as usize] as usize;
             i += 1;
+            // Asked before a way passes a run.
+            if let Some((failed, mode)) = &memo {
+                if best.is_some() && accept[state] == 0 && failed.knows(*mode, state, i) {
+                    return (false, best);
+                }
+            }
             if state.wrapping_sub(1) >= plain {
                 if state == 0 {
+                    learn(&mut memo, best, i);
                     return (false, best);
                 }
                 if state >= first_final {
@@ -521,6 +630,7 @@ impl Automaton {
                 best = Some((kind as usize - 1, i));
             }
         }
+        learn(&mut memo, best, i);
         (true, best)
     }
 
@@ -699,6 +809,7 @@ impl LexIr {
     #[inline(always)]
     fn lex(&self, bytes: &[u8], whole: bool, mut sink: impl FnMut(usize, usize, usize)) -> Result<usize, ModedLexError> {
         // A lexer of one mode has no stack to keep.
+        let mut failed = Failed::default();
         if let [mode] = &*self.modes {
             let mut pos = 0;
             loop {
@@ -706,7 +817,7 @@ impl LexIr {
                 if pos == bytes.len() {
                     return Ok(0);
                 }
-                let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, whole) else {
+                let (_, Some((kind, end))) = mode.automaton.walk(bytes, pos, whole, Some((&mut failed, 0))) else {
                     return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
                 };
                 sink(kind, pos, end);
@@ -716,12 +827,13 @@ impl LexIr {
         let mut stack = ModeStack::new();
         let mut pos = 0;
         loop {
-            let mode = &self.modes[stack.current()];
+            let m = stack.current();
+            let mode = &self.modes[m];
             pos = mode.skip(bytes, pos);
             if pos == bytes.len() {
                 return Ok(stack.depth());
             }
-            let (_, Some((kind, end))) = mode.automaton.token(bytes, pos, whole) else {
+            let (_, Some((kind, end))) = mode.automaton.walk(bytes, pos, whole, Some((&mut failed, m))) else {
                 return Err(ModedLexError::Stuck(mode.automaton.stuck(bytes, pos)));
             };
             let kind = mode.first_kind as usize + kind;
@@ -759,14 +871,14 @@ impl LexIr {
 
     /// The next token of a lexer of one mode: past the whitespace at
     /// `pos`, the token there, `pos` after it; `None` at the end.
-    pub fn next_span(&self, input: &str, pos: &mut usize) -> Result<Option<Spanned>, LexError> {
+    pub fn next_span(&self, input: &str, pos: &mut usize, failed: &mut Failed) -> Result<Option<Spanned>, LexError> {
         let (mode, bytes) = (&self.modes[0], input.as_bytes());
         *pos = mode.skip(bytes, *pos);
         if *pos == bytes.len() {
             return Ok(None);
         }
         let start = *pos;
-        match mode.automaton.token(bytes, start, true) {
+        match mode.automaton.walk(bytes, start, true, Some((failed, 0))) {
             (_, Some((kind, end))) => {
                 *pos = end;
                 Ok(Some(Spanned { kind, start, len: end - start }))
@@ -776,13 +888,15 @@ impl LexIr {
     }
 
     /// The token of a lexer of one mode that starts at `at`, its kind
-    /// and its length, no whitespace passed; `None` at the end.
-    pub fn next_span_at(&self, bytes: &[u8], at: usize) -> Result<Option<(usize, usize)>, LexError> {
+    /// and its length, no whitespace passed; `None` at the end. `failed`
+    /// is what is learnt of `bytes`, where the walks of one input are
+    /// asked one after another.
+    pub fn next_span_at(&self, bytes: &[u8], at: usize, failed: Option<&mut Failed>) -> Result<Option<(usize, usize)>, LexError> {
         if at >= bytes.len() {
             return Ok(None);
         }
         let mode = &self.modes[0];
-        match mode.automaton.token(bytes, at, self.alphabet == Alphabet::Raw) {
+        match mode.automaton.walk(bytes, at, self.alphabet == Alphabet::Raw, failed.map(|failed| (failed, 0))) {
             (_, Some((kind, end))) => Ok(Some((kind, end - at))),
             _ => Err(mode.automaton.stuck(bytes, at)),
         }
@@ -1064,20 +1178,45 @@ impl LexIr {
     /// it ends, the state's own end among them. What code printed from
     /// the rows asks where it has no code for a state; a row a byte,
     /// no way taken.
+    ///
+    /// Beside it, where the walk stopped; a state `failed` knows stops
+    /// it.
     #[doc(hidden)]
-    pub fn resume(&self, mode: usize, state: usize, bytes: &[u8], at: usize) -> Option<(usize, usize)> {
-        let Tables::Merged(a) = &self.modes[mode].automaton else { return None };
-        let (mut state, mut i, mut best) = (state, at, None);
+    pub fn resume(&self, mode: usize, state: usize, bytes: &[u8], at: usize, failed: &Failed) -> (Option<(usize, usize)>, usize) {
+        // Nothing learnt, nothing asked a byte.
+        match failed.0.is_empty() {
+            true => self.resume_by::<false>(mode, state, bytes, at, failed),
+            false => self.resume_by::<true>(mode, state, bytes, at, failed),
+        }
+    }
+
+    #[inline(always)]
+    fn resume_by<const ASK: bool>(&self, mode: usize, state: usize, bytes: &[u8], mut at: usize, failed: &Failed) -> (Option<(usize, usize)>, usize) {
+        let Tables::Merged(a) = &self.modes[mode].automaton else { return (None, at) };
+        let (mut state, mut best) = (state, None);
         loop {
-            if let Some(kind) = a.accepts(state) {
-                best = Some((kind, i));
+            match a.accepts(state) {
+                Some(kind) => best = Some((kind, at)),
+                None if ASK && failed.has(mode, state, at) => return (best, at),
+                None => {}
             }
-            let Some(b) = bytes.get(i) else { return best };
+            let Some(b) = bytes.get(at) else { return (best, at) };
             state = a.row(state)[*b as usize] as usize;
             if state == 0 {
-                return best;
+                return (best, at);
             }
-            i += 1;
+            at += 1;
+        }
+    }
+
+    /// [`Failed::learn`] of `mode`'s automaton: what printed code says,
+    /// cold, where a walk backed up far.
+    #[doc(hidden)]
+    #[cold]
+    #[inline(never)]
+    pub fn learn(&self, mode: usize, failed: &mut Failed, bytes: &[u8], start: usize, end: usize) {
+        if let Tables::Merged(a) = &self.modes[mode].automaton {
+            failed.learn(a, mode, bytes, start, end);
         }
     }
 
@@ -1212,6 +1351,36 @@ mod tests {
         for input in ["if x << 12 = \"a\\\"b\" in\ny", "iff inn i", "\"żółw \\\\ ü\" < <<<", "", "  ", "x \"open", "x ?", "12ab", "\"\\", "ż"] {
             held(&lexer, &ir, input);
         }
+    }
+
+    /// A token that must end in `/` after names and dots, `a.b/`, beside
+    /// names and a dot: in `a.a.a…` its walk from each name reads to the
+    /// end and backs up. What is learnt of the input changes no token,
+    /// and the walks are as long as the input once: 4,000 names cost
+    /// what 64,000 do in a sixteenth of the bytes, where each name was a
+    /// walk to the end.
+    #[test]
+    fn a_walk_that_backs_up_far_is_not_walked_again() {
+        let name = Re::set('a'..='z').plus();
+        let path = Re::set(('a'..='z').chain(['.'])).plus().concat(Re::sym('/'));
+        let lexer = Lexer::new(' ', Re::sym(' '), vec![name, s("."), path]).unwrap();
+        let ir = LexIr::of_text(&lexer).unwrap();
+        for input in ["a.a.a", "a.a/a.a", "a.b.c/d", "a. a.b/", &"ab.".repeat(40), &format!("{}/", "a.".repeat(40)), &format!("{}a/ a", "a.".repeat(40))] {
+            held(&lexer, &ir, input);
+        }
+        let time = |n: usize| {
+            let text = format!("x{}", ".a".repeat(n));
+            (0..3)
+                .map(|_| {
+                    let at = std::time::Instant::now();
+                    assert_eq!(tokens(&ir, &text).unwrap().0.len(), 2 * n + 1);
+                    at.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (n, sixteen) = (time(4_000), time(64_000));
+        assert!(sixteen < n * 48, "{n:?} for 4,000, {sixteen:?} for 64,000");
     }
 
     /// Whitespace that is no set of bytes, a comment to the end of its

@@ -76,5 +76,9 @@ pub trait Scanner {
     /// not whitespace (a whitespace byte is reported as stuck —
     /// well-defined, honest; past-the-end yields a position-only
     /// error rather than a panic).
-    fn scan_one(b: &[u8], from: usize) -> Result<(u8, usize), LexError>;
+    ///
+    /// `failed` is what the scans of `b` so far learnt of it, which a
+    /// caller asking for its tokens one after another keeps: see
+    /// [`Failed`](crate::ir::Failed).
+    fn scan_one(b: &[u8], from: usize, failed: &mut crate::ir::Failed) -> Result<(u8, usize), LexError>;
 }

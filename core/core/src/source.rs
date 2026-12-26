@@ -46,6 +46,8 @@ pub(crate) struct ScanSource<'a, Sc: Scanner> {
     /// byte, surfaced once by the wrapper — the same `LexError` data
     /// the batch paths report, kept idempotent.
     sticky: Option<LexError>,
+    /// What the scans have learnt of the input.
+    failed: crate::ir::Failed,
     _sc: PhantomData<fn() -> Sc>,
 }
 
@@ -55,6 +57,7 @@ impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
             input,
             pos: 0,
             sticky: None,
+            failed: crate::ir::Failed::default(),
             _sc: PhantomData,
         }
     }
@@ -71,7 +74,7 @@ impl<'a, Sc: Scanner> ScanSource<'a, Sc> {
         if p >= b.len() {
             return Tok { kind: TK_END, start: 0, len: 0 };
         }
-        match Sc::scan_one(b, p) {
+        match Sc::scan_one(b, p, &mut self.failed) {
             Ok((kind, len)) => {
                 self.pos = p + len;
                 Tok {

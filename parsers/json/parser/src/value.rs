@@ -45,7 +45,7 @@ impl<'i> NumText<'i> {
         // the grammar's baked scanner (the same compiled one-token
         // core the fused cursor rides)
         type Tok = crate::grammar::jsontoken::JsonToken;
-        match Tok::scan_one(s.as_bytes(), 0) {
+        match Tok::scan_one(s.as_bytes(), 0, &mut Default::default()) {
             Ok((1, len)) if len == s.len() => {
                 Some(NumText(Cow::Owned(s.to_owned())))
             }

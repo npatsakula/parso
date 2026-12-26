@@ -518,11 +518,15 @@ impl ir_arms::Site for PlainSite<'_> {
     }
 
     fn resume(&self) -> TokenStream2 {
-        quote! { IR.resume(0, __from, bytes, i) }
+        quote! { IR.resume(0, __from, bytes, i, failed) }
     }
 
     fn runtime(&self) -> &TokenStream2 {
         self.runtime
+    }
+
+    fn learns(&self) -> Option<usize> {
+        Some(0)
     }
 }
 
@@ -736,13 +740,13 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
         ),
         None => (
             quote! {
-                while let ::core::option::Option::Some(s) = IR.next_span(input, &mut i)? {
+                while let ::core::option::Option::Some(s) = IR.next_span(input, &mut i, failed)? {
                     out.push((s.start as u32, (s.start + s.len) as u32));
                     kinds.push(s.kind as u8);
                 }
             },
             quote! {
-                IR.next_span_at(bytes, start).map(|token| token.map(|(kind, len)| (kind as u8, len)))
+                IR.next_span_at(bytes, start, ::core::option::Option::Some(failed)).map(|token| token.map(|(kind, len)| (kind as u8, len)))
             },
         ),
     };
@@ -888,6 +892,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             pub fn __parso_scan_at(
                 bytes: &[u8],
                 start: usize,
+                failed: &mut #runtime::ir::Failed,
             ) -> ::core::result::Result<
                 ::core::option::Option<(u8, usize)>,
                 #runtime::lex::LexError,
@@ -910,13 +915,14 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
             pub fn next_token(
                 bytes: &[u8],
                 pos: &mut usize,
+                failed: &mut #runtime::ir::Failed,
             ) -> ::core::result::Result<
                 ::core::option::Option<(u8, usize, usize)>,
                 #runtime::lex::LexError,
             > {
                 #pull_ws_skip
                 let start = *pos;
-                match __parso_scan_at(bytes, start)? {
+                match __parso_scan_at(bytes, start, failed)? {
                     ::core::option::Option::Some((kind, len)) => {
                         *pos = start + len;
                         ::core::result::Result::Ok(
@@ -949,11 +955,12 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 fn scan_one(
                     b: &[u8],
                     from: usize,
+                    failed: &mut #runtime::ir::Failed,
                 ) -> ::core::result::Result<
                     (u8, usize),
                     #runtime::lex::LexError,
                 > {
-                    match __parso_scan_at(b, from) {
+                    match __parso_scan_at(b, from, failed) {
                         ::core::result::Result::Ok(
                             ::core::option::Option::Some(t),
                         ) => ::core::result::Result::Ok(t),
@@ -1060,6 +1067,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
                 ::core::assert!(kinds.is_empty() && kinds.capacity() >= bytes.len());
                 ::core::assert!(out.is_empty() && out.capacity() > bytes.len() / 3);
                 let mut i = 0usize;
+                let failed = &mut #runtime::ir::Failed::default();
                 #structural_token
                 ::core::result::Result::Ok(())
             }
@@ -1131,11 +1139,19 @@ impl ir_arms::Site for ModeSite<'_> {
 
     fn resume(&self) -> TokenStream2 {
         let mode = self.mode;
-        quote! { IR.resume(#mode, __from, bytes, i) }
+        quote! { IR.resume(#mode, __from, bytes, i, scan.failed) }
     }
 
     fn runtime(&self) -> &TokenStream2 {
         self.runtime
+    }
+
+    fn learns(&self) -> Option<usize> {
+        Some(self.mode)
+    }
+
+    fn failed(&self) -> TokenStream2 {
+        quote! { scan.failed }
     }
 }
 
@@ -1175,9 +1191,11 @@ fn moded_structural_code(
             fn #f(
                 bytes: &[u8],
                 from: usize,
-                out: &mut ::std::vec::Vec<(u32, u32)>,
-                kinds: &mut ::std::vec::Vec<u8>,
+                scan: &mut __Scan<'_>,
             ) -> ::core::result::Result<usize, #runtime::lex::LexError> {
+                // The memo through `scan` where it is asked or added to,
+                // which is seldom: not a pointer more held by the loop.
+                let (out, kinds) = (&mut scan.out, &mut scan.kinds);
                 #[allow(non_upper_case_globals, dead_code)]
                 const WS: [bool; 256] = [#(#ws_table),*];
                 #[allow(dead_code)]
@@ -1194,7 +1212,7 @@ fn moded_structural_code(
                 ::core::result::Result::Ok(i)
             }
         });
-        calls.push(quote! { #m => #f(bytes, i, &mut out, &mut kinds), });
+        calls.push(quote! { #m => #f(bytes, i, &mut scan), });
     }
     Some(quote! {
         /// One scan's tokens: spans and flat kinds, side by side.
@@ -1202,6 +1220,15 @@ fn moded_structural_code(
         pub struct Structural {
             pub spans: ::std::vec::Vec<(u32, u32)>,
             pub kinds: ::std::vec::Vec<u8>,
+        }
+
+        /// What the scan of one input fills, and what it learns of it, lent
+        /// to each mode's scan: one pointer.
+        #[doc(hidden)]
+        pub struct __Scan<'f> {
+            out: ::std::vec::Vec<(u32, u32)>,
+            kinds: ::std::vec::Vec<u8>,
+            failed: &'f mut #runtime::ir::Failed,
         }
 
         #(#fns)*
@@ -1225,27 +1252,39 @@ fn moded_structural_code(
         pub fn structural_open(
             input: &str,
         ) -> ::core::result::Result<(Structural, usize), #runtime::modes::ModedLexError> {
+            // Held here, and lent: the scan owns nothing more to drop.
+            scan_open(input, &mut #runtime::ir::Failed::default())
+        }
+
+        #[inline(never)]
+        fn scan_open(
+            input: &str,
+            failed: &mut #runtime::ir::Failed,
+        ) -> ::core::result::Result<(Structural, usize), #runtime::modes::ModedLexError> {
             const THEN: [#runtime::modes::Transition; #transition_count] = [#(#transitions),*];
             let bytes = input.as_bytes();
-            let mut out = ::std::vec::Vec::with_capacity(bytes.len() / 3 + 1);
-            let mut kinds = ::std::vec::Vec::with_capacity(bytes.len());
+            let mut scan = __Scan {
+                out: ::std::vec::Vec::with_capacity(bytes.len() / 3 + 1),
+                kinds: ::std::vec::Vec::with_capacity(bytes.len()),
+                failed,
+            };
             let mut stack = #runtime::modes::ModeStack::new();
             let mut i = 0usize;
             while i < bytes.len() {
-                let mark = kinds.len();
+                let mark = scan.kinds.len();
                 i = match stack.current() {
                     #(#calls)*
                     _ => ::core::unreachable!("the stack holds modes the macro numbered"),
                 }
                 .map_err(#runtime::modes::ModedLexError::Stuck)?;
-                if kinds.len() > mark {
-                    let start = out[out.len() - 1].0 as usize;
+                if scan.kinds.len() > mark {
+                    let start = scan.out[scan.out.len() - 1].0 as usize;
                     stack
-                        .apply(THEN[kinds[kinds.len() - 1] as usize])
+                        .apply(THEN[scan.kinds[scan.kinds.len() - 1] as usize])
                         .map_err(|_| #runtime::modes::ModedLexError::PopAtBase { offset: start })?;
                 }
             }
-            ::core::result::Result::Ok((Structural { spans: out, kinds }, stack.depth()))
+            ::core::result::Result::Ok((Structural { spans: scan.out, kinds: scan.kinds }, stack.depth()))
         }
     })
 }
@@ -2901,7 +2940,7 @@ mod expansion_digests {
                 }
             }
         }
-        assert_eq!(seen, 89, "the 93 expansions less the four templates");
+        assert_eq!(seen, 90, "the 94 expansions less the four templates");
     }
 
     /// What a parser's text is: the tokens, then the rules, a part in

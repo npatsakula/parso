@@ -205,7 +205,8 @@ impl crate::ir_arms::Site for HeaderSite<'_> {
     }
 
     fn resume(&self) -> TokenStream2 {
-        quote! { IR.resume(0, __from, bytes, i) }
+        let runtime = self.runtime;
+        quote! { IR.resume(0, __from, bytes, i, &#runtime::ir::Failed::default()) }
     }
 
     fn runtime(&self) -> &TokenStream2 {

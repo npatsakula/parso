@@ -24,8 +24,8 @@ macro_rules! surfaces {
             lex: |t| $module::lex(t).map(|s| (s.spans, s.kinds)),
             pull: |t| {
                 let (bytes, mut pos) = (t.as_bytes(), 0);
-                let (mut spans, mut kinds) = (vec![], vec![]);
-                while let Some((kind, start, len)) = $module::next_token(bytes, &mut pos)? {
+                let (mut spans, mut kinds, mut failed) = (vec![], vec![], Default::default());
+                while let Some((kind, start, len)) = $module::next_token(bytes, &mut pos, &mut failed)? {
                     assert!(len > 0, "an empty token would never end the loop");
                     spans.push((start as u32, (start + len) as u32));
                     kinds.push(kind);
