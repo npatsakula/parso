@@ -16,6 +16,7 @@ mod file;
 mod grammar;
 mod handle;
 mod head;
+mod include;
 mod ir_arms;
 mod lexer;
 mod lexer_moded;

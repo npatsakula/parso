@@ -62,3 +62,13 @@ pub(crate) fn resolve_record() -> Result<TokenStream2, syn::Error> {
 pub(crate) fn resolve_dsl() -> Option<TokenStream2> {
     (neither("parso-dsl").is_none()).then(|| parso_derive::runtime("parso-dsl", "dsl"))
 }
+
+/// Where `parser!` is for the include lane's fetch round: the callback
+/// a `description!` is invoked with, which the export feeds the
+/// description it fetched back into. `parso-macros` where the crate
+/// being compiled depends on it, the `parso` facade where it has that
+/// — either way the macro at a path the invocation can name, as
+/// `runtime` finds a crate.
+pub(crate) fn resolve_parser() -> TokenStream2 {
+    parso_derive::runtime("parso-macros", "")
+}

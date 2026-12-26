@@ -82,14 +82,14 @@ pub fn grammar_in(trees: &[Tree], end: At) -> Result<Grammar, Error> {
 
 /// `name { … }` or `bytes name { … }`, a parser: the statements of a
 /// lexer and of a grammar in one body, a rule saying text as itself.
-/// A `use name as d;` is refused: no parser is given for one —
+/// A `use path as d;` is refused: no parser is given for one —
 /// [`parser_with`] reads a description that has them.
 pub fn parser(src: &str) -> Result<Parser, Error> {
     parser_with(src, &|_| None)
 }
 
-/// [`parser`] whose `use name as d;` statements are resolved by
-/// `resolve`: what it gives for `name` is included under `d` by
+/// [`parser`] whose `use path as d;` statements are resolved by
+/// `resolve`: what it gives for `path` is included under `d` by
 /// [`Parser::include`], its rules and tokens a sub-language of the
 /// parser's, the whole checked as one parser is. What it gives nothing
 /// for is refused, as [`parser`] refuses a `use` at all.
@@ -114,8 +114,8 @@ pub fn parser_in(trees: &[Tree], end: At, resolve: &dyn Fn(&str) -> Option<Parse
         let grammar = tree::read(directives, close, |content| grammar_body(content, name.to_string(), name_at, Body::Parser))?;
         let mut parser = Parser { tokens, grammar, uses: Vec::new(), text: None };
         for use_ in uses {
-            let Some(inner) = resolve(&use_.name) else {
-                return Err(Error::new(use_.at, format!("a use names no parser the reader gave: `{}` is not one of them", use_.name)));
+            let Some(inner) = resolve(&use_.path) else {
+                return Err(Error::new(use_.at, format!("a use names no parser the reader gave: `{}` is not one of them", use_.path)));
             };
             parser = parser.include(&use_.alias, use_.at, &inner, use_.mode.as_deref())?;
         }
@@ -150,11 +150,13 @@ pub fn extension(src: &str) -> Result<Extension, Error> {
     })
 }
 
-/// `use name as d;` or `use name as d in mode;`: what a `use` says, the
-/// parser it names resolved by whoever read the description
-/// ([`parser_with`]), included under the alias, in the mode.
+/// `use path as d;` or `use path as d in mode;`: what a `use` says, the
+/// parser it names — a path, `inner::date`, whose last segment is the
+/// parser and the rest where it is — resolved by whoever read the
+/// description ([`parser_with`]), included under the alias, in the
+/// mode.
 struct Said {
-    name: String,
+    path: String,
     alias: String,
     mode: Option<String>,
     /// Where the alias is: the parser is included there, and a refusal
@@ -162,26 +164,42 @@ struct Said {
     at: At,
 }
 
-/// One `use` statement, its `;` and all.
+/// One `use` statement, its `;` and all: `use`, the path, `as`, the
+/// alias, and `in mode` or `;`. The path is as many segments as it is
+/// written with, `inner::date` or `::inner::date`.
 fn said_use(statement: &[Tree]) -> Result<Said, Error> {
-    let shape = || Error::new(statement[0].at, "expected `use name as d;` or `use name as d in mode;`");
-    let word = |tree: &Tree| match &tree.kind {
-        Kind::Ident(word) => Some(word.clone()),
-        _ => None,
-    };
-    let (name, alias, mode, at) = match statement {
-        [_, name, as_, alias, _] if word(as_).as_deref() == Some("as") => (word(name), word(alias), None, alias.at),
-        [_, name, as_, alias, in_, mode, _]
-            if word(as_).as_deref() == Some("as") && word(in_).as_deref() == Some("in") && word(mode).is_some() =>
-        {
-            (word(name), word(alias), word(mode), alias.at)
+    let shape = || Error::new(statement[0].at, "expected `use path as d;` or `use path as d in mode;`");
+    let end = statement[statement.len() - 1].at;
+    tree::read(statement, end, |input| {
+        if input.word(0) != Some("use") {
+            return Err(shape());
         }
-        _ => return Err(shape()),
-    };
-    match (name, alias) {
-        (Some(name), Some(alias)) => Ok(Said { name, alias, mode, at }),
-        _ => Err(shape()),
-    }
+        input.skip(1);
+        let path = path(input)?;
+        if input.word(0) != Some("as") {
+            return Err(Error::new(input.pos(), "expected `as` and then the alias the parser is included under"));
+        }
+        input.skip(1);
+        let at = input.pos();
+        let Some(alias) = input.name(0) else {
+            return Err(Error::new(at, "expected the alias the parser is included under"));
+        };
+        input.skip(1);
+        let mode = match input.word(0) {
+            Some("in") => {
+                input.skip(1);
+                let at = input.pos();
+                let Some(mode) = input.name(0) else {
+                    return Err(Error::new(at, "expected the mode the parser is included in"));
+                };
+                input.skip(1);
+                Some(mode.to_string())
+            }
+            _ => None,
+        };
+        input.punct(";")?;
+        Ok(Said { path, alias: alias.to_string(), mode, at })
+    })
 }
 
 /// A parser's body by its halves: whether it is over bytes, its name

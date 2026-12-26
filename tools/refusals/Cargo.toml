@@ -7,7 +7,13 @@ publish = false
 # Programs the macros refuse, one an example: what is said of each and
 # where is pinned by `tools/plan-lab/pins.py spans`. None of them builds,
 # so this is a workspace of its own and no member of parso's.
+#
+# The include lane's two-crate fixture is here too, `inner` and `outer`:
+# what a `use` in one crate names in another, the members this
+# workspace adds beside the refusals.
 [workspace]
+members = ["inner", "outer"]
 
 [dependencies]
 parso = { path = "../..", features = ["macros", "der", "protobuf", "json", "toml", "msgpack", "cbor", "xml", "bson"] }
+inner = { path = "inner" }

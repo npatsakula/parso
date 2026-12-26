@@ -128,6 +128,35 @@ fn printed(described: &Described) -> String {
     }
 }
 
+/// The parsers a file has, for the `use`s of one of them: a `use`'s
+/// path names one by its last segment, as the include lane's fetch
+/// round resolves it, here without the rounds — the parser read with
+/// the others of the file.
+struct Peers<'a> {
+    of: &'a [(String, TokenStream2)],
+    reading: std::cell::RefCell<Vec<String>>,
+}
+
+impl Peers<'_> {
+    /// The parser a `use`'s path names, read of the file's own — its
+    /// `use`s resolved the same way, a cycle of them no parser, as the
+    /// fetch rounds leave a refusal.
+    fn resolve(&self, path: &str) -> Option<parso_dsl::parser::Parser> {
+        let name = path.rsplit("::").next().unwrap_or(path);
+        if self.reading.borrow().iter().any(|read| read == name) {
+            return None;
+        }
+        let peer = self.of.iter().find(|(kind, input)| {
+            kind == "parser" && crate::head::head(input.clone()).is_some_and(|(_, found, _)| found == name)
+        });
+        let text = peer?.1.to_string();
+        self.reading.borrow_mut().push(name.to_string());
+        let parser = parso_dsl::text::parser_with(&text, &|path| self.resolve(path));
+        self.reading.borrow_mut().pop();
+        parser.ok()
+    }
+}
+
 /// Every lexer, grammar and parser in the repository is printed to
 /// text that the macros read back to the same description.
 #[test]
@@ -140,22 +169,37 @@ fn what_is_printed_reads_back_the_same() {
             let Ok(tokens) = text.parse::<TokenStream2>() else { continue };
             let mut found = Vec::new();
             calls(tokens, &mut found);
-            for (name, input) in found {
-                // The four in `macro_rules!` are templates, `$name` in them.
-                let Ok(first) = read(&name, input) else {
+            for (name, input) in &found {
+                // A parser whose `use` names a parser of the file is
+                // read with it: the includer as the include lane
+                // expands it, its `use`s resolved. The four in
+                // `macro_rules!` are templates, `$name` in them.
+                let read_in = |input: TokenStream2| match read(name, input.clone()) {
+                    Ok(described) => Ok(described),
+                    Err(e) if name == "parser" => {
+                        let peers = Peers { of: &found, reading: std::cell::RefCell::new(Vec::new()) };
+                        let mut spans = Spans::default();
+                        spans
+                            .read(input, |trees, end| parso_dsl::text::parser_in(trees, end, &|path| peers.resolve(path)))
+                            .map(Described::Parser)
+                            .map_err(|_| e)
+                    }
+                    Err(e) => Err(e),
+                };
+                let Ok(first) = read_in(input.clone()) else {
                     assert!(file.ends_with("tests/plan_forced.rs"), "{}: a {name}! is not read", file.display());
                     continue;
                 };
                 let text = printed(&first);
                 let tokens: TokenStream2 = text.parse().unwrap_or_else(|e| panic!("{}: {e}\n{text}", file.display()));
-                let again = read(&name, tokens).unwrap_or_else(|e| panic!("{}: a {name}! is not read back, {e}\n{text}", file.display()));
+                let again = read(name, tokens).unwrap_or_else(|e| panic!("{}: a {name}! is not read back, {e}\n{text}", file.display()));
                 assert!(first == again, "{}: a {name}! is not what its text reads as\n{text}", file.display());
                 assert_eq!(text, printed(&again));
                 seen += 1;
             }
         }
     }
-    assert_eq!(seen, 93, "the 97 expansions less the four templates");
+    assert_eq!(seen, 95, "the 99 expansions less the four templates");
 }
 
 /// What a parser's text is: the tokens, then the rules, a part in

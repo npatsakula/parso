@@ -6,7 +6,9 @@ use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
 use syn::Lit;
 
 use parso_dsl::At;
+use parso_dsl::parser::Use;
 use parso_dsl::text::Tree;
+use std::sync::Arc;
 
 /// The spans of what a macro read, a [`At`] of the description being
 /// the place of one: `parso-dsl` knows no span, and says where an error
@@ -14,6 +16,12 @@ use parso_dsl::text::Tree;
 #[derive(Default, Clone)]
 pub(crate) struct Spans {
     spans: Vec<Span>,
+    /// Each `use` of the description read, in the order the whole's
+    /// sources are numbered: where the alias is, the parser it
+    /// included, and the text of it — for a place of an included
+    /// parser to be drawn at the `use` with a note of its line there
+    /// (a [`Use`], as the dsl holds it).
+    uses: Vec<(String, At, Option<Arc<str>>)>,
 }
 
 impl Spans {
@@ -23,16 +31,57 @@ impl Spans {
     }
 
     pub(crate) fn span(&self, pos: impl Into<parso_dsl::Pos>) -> Span {
-        self.spans[pos.into().at as usize]
+        // A place of a parser a `use` included is the `use`: what the
+        // emission names it by, as a refusal says it.
+        let at = self.place(pos.into()).0;
+        self.spans[at.at as usize]
+    }
+
+    /// The `use`s of the description read, kept for the places of what
+    /// they included: each source id of a position in what follows is
+    /// an index here plus one.
+    pub(crate) fn set_uses(&mut self, uses: &[Use]) {
+        self.uses = uses.iter().map(|use_| (use_.alias.clone(), use_.at, use_.text.clone())).collect();
+    }
+
+    /// A place as the dsl would move it: to the `use` that included
+    /// the parser it is of, each with a note of its line there — the
+    /// walk of `parso-dsl`'s `placed`, over spans. Returns where it
+    /// lands, a place of this description, and the notes.
+    fn place(&self, mut at: parso_dsl::Pos) -> (parso_dsl::Pos, Vec<String>) {
+        let mut notes = Vec::new();
+        while at.source != 0 {
+            let Some((alias, use_at, text)) = self.uses.get(at.source as usize - 1) else { break };
+            if let Some(text) = text {
+                notes.push(format!("in `{alias}`: `{}`", line(text, at.at)));
+            }
+            at = parso_dsl::Pos { at: use_at.at, source: use_at.source };
+        }
+        (at, notes)
     }
 
     /// A refusal as plain lines, `note: …` and `help: …` after its
     /// message, at its place; each other place it is about an error of
-    /// its own there, a macro's error having one span.
+    /// its own there, a macro's error having one span. A place of a
+    /// parser a `use` included is at the `use`, with a note of its
+    /// line in the parser.
     pub(crate) fn error(&self, e: &parso_dsl::Error) -> syn::Error {
-        let mut error = syn::Error::new(self.span(e.at), e.to_string());
-        for (at, said) in &e.labels {
-            error.combine(syn::Error::new(self.span(*at), said));
+        let (at, notes) = self.place(e.at);
+        let mut message = e.message.clone();
+        // The dsl's own notes first, then the walk's, as `placed` keeps
+        // them.
+        for note in e.notes.iter().chain(notes.iter()) {
+            message.push_str("\nnote: ");
+            message.push_str(note);
+        }
+        if let Some(help) = &e.help {
+            message.push_str("\nhelp: ");
+            message.push_str(help);
+        }
+        let mut error = syn::Error::new(self.span(at), message);
+        for (pos, said) in &e.labels {
+            let (pos, _) = self.place(*pos);
+            error.combine(syn::Error::new(self.span(pos), said));
         }
         error
     }
@@ -49,7 +98,7 @@ impl Spans {
     /// trees: the tokens made trees, each at its span, a group's close
     /// at the span of its closing bracket, as `syn` says the end of a
     /// group, and the end of the input at the call.
-    pub(crate) fn read<T>(&mut self, input: TokenStream2, read: fn(&[Tree], At) -> Result<T, parso_dsl::Error>) -> syn::Result<T> {
+    pub(crate) fn read<T>(&mut self, input: TokenStream2, read: impl FnOnce(&[Tree], At) -> Result<T, parso_dsl::Error>) -> syn::Result<T> {
         let trees = self.trees(input);
         let end = self.at(Span::call_site());
         read(&trees, end).map_err(|e| self.error(&e))
@@ -101,4 +150,17 @@ impl Spans {
         let at = self.at(token.span());
         out.push(Tree { at, kind });
     }
+}
+
+/// The line `at` is of `text`, trimmed: what a note of a place inside a
+/// parser a `use` included quotes — `parso-dsl`'s, over the text the
+/// fetched description was printed to.
+fn line(text: &str, at: u32) -> &str {
+    let mut end = (at as usize).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let start = text[..end].rfind('\n').map_or(0, |at| at + 1);
+    let end = text[start..].find('\n').map_or(text.len(), |at| start + at);
+    text[start..end].trim()
 }

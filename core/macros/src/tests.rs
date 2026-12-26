@@ -2,5 +2,6 @@
 //! digests of every expansion this repository has.
 
 mod expansion;
+mod include;
 mod plan;
 mod digests;

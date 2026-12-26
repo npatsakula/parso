@@ -1,0 +1,11 @@
+[package]
+name = "inner"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The inner half of the include lane's two-crate fixture: a parser
+# another crate includes by a `use`, through the `description!` its
+# `parser!` exports.
+[dependencies]
+parso = { path = "../../../", features = ["macros"] }

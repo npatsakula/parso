@@ -483,6 +483,70 @@ fn main() {
 Without `ast;`, a grammar gives `parse_kinds`, which writes the reductions
 to a tape, for a reader that builds its own values.
 
+## Including a parser
+
+A `use` in a `parser!` includes another parser's language as a part of
+its own. `use path as d;` names the parser by where it is — `inner::date`,
+a crate and the parser's module in it, or a module of this crate — and
+includes it under `d`: its rule `stamp` is `d_stamp`, its token `Year`
+is `DYear`, a `let`, a tier or a mode is `d_<name>`. The rules of it
+that no rule here reaches are left out.
+
+```rust
+mod inner {
+    parso::parser! {
+        pub date {
+            ws = [' '];
+            let digit = ['0'..='9'];
+            Year = digit digit digit digit;
+            Two  = digit digit;
+            start stamp;
+            rule stamp { date:date "T" time:time }
+            rule date  { year:Year "-" month:Two "-" day:Two }
+            rule time  { hour:Two ":" minute:Two }
+        }
+    }
+}
+
+parso::parser! {
+    pub conf {
+        use inner::date as d;
+        ws = [' '];
+        Key = ['a'..='z' '_']+;
+        start entry;
+        rule entry { key:Key "=" on:d_date }
+    }
+}
+
+fn main() {
+    let tree = conf::parse("born = 1999-12-31").unwrap();
+    assert_eq!(tree.key, "born");
+    assert_eq!(tree.on.span().range(), 7..17);
+}
+```
+
+The parser is fetched at expansion time: every `parser!` of text
+exports its description as `description!` beside its module, the
+includer invokes it and merges what it is fed back, the whole checked
+as one parser is. Each includer pays for proving the union: a grammar
+that is ambiguous or tokens that overlap are refused here as the
+includer's own would be, at the `use`, with a note of the line in the
+parser included — every place in another crate collapses to the `use`
+that included it. Two parsers that both include a third are refused,
+the diamond's tokens two under different names and both matching the
+same text.
+
+The inner's tokens join the top level, and what skips between them must
+be what skipped them there. Where its language is read inside one of
+the includer's tokens — a `mode`, delimited by the one token that opens
+and closes it — the `use` names the mode, `use … as d in mode;`, and
+the inner's tokens join that mode. The inner's `ws`, `start`, `nesting`
+and what it asks a macro to emit are its own and are not included. The
+includer's tree has types of its own for the included rules, copies of
+their shapes and not the inner's, and it exports its whole — the union,
+the `use`s gone — so whoever includes it fetches that and fetches
+nothing of the inner's again.
+
 ## A description in a file
 
 `parser!(pub file = "src/calc.parso")` reads the description from a file

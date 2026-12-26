@@ -40,6 +40,7 @@ use crate::file;
 use crate::grammar::{expand_grammar, GrammarInput, GrammarOut};
 use crate::handle;
 use crate::head::head;
+use crate::include;
 use crate::lexer::{LexerOut, LexerSource, expand_lexer};
 use crate::paths::resolve_runtime;
 use crate::spans::Spans;
@@ -161,20 +162,61 @@ pub(crate) fn parser_tokens(input: TokenStream2) -> TokenStream2 {
 /// kept (see `stub`) — what `file` expands of a description's own
 /// file, too.
 pub(crate) fn parser_stayed(input: TokenStream2) -> Result<TokenStream2, Refused> {
-    use parso_dsl::parser::{Split, Tokens};
+    if let Some(round) = include::round(&input) {
+        // `@included "<crate>" { <tokens> } …`: a fetch round, what the
+        // export of the parser a `use` names fed the callback. The
+        // parser the `use` is in is read with it.
+        return include::run(round);
+    }
     if let Some(out) = file::expand(&input, file::Kind::Parser, parser_stayed) {
         return Ok(out);
     }
+    expand_parser(input, &include::State::default())
+}
+
+/// `parser!` on tokens with what its `use`s have fetched: the
+/// description read and split by `parso-dsl`, each `use` resolved by
+/// what a round fetched through the named parser's export, and each
+/// half expanded as its own macro expands it. Where anything is
+/// refused, the refusal, and beside it the names a refused half has
+/// (see `stub`). A `use` naming what no round fetched yet is the next
+/// round, its `description!` invoked with a callback of this macro's.
+pub(crate) fn expand_parser(input: TokenStream2, fetches: &include::State) -> Result<TokenStream2, Refused> {
+    use parso_dsl::parser::{Split, Tokens};
     let head = head(input.clone());
     let bytes = bytes::is_byte_lexer(&input);
     let mut spans = Spans::default();
-    let read = spans.read(input, |trees, end| parso_dsl::text::parser_in(trees, end, &|_| None)).and_then(|written| {
-        let split = parso_dsl::parser::split(&written).map_err(|e| spans.error(&e))?;
-        Ok((written, split))
-    });
+    let wants = std::cell::RefCell::new(include::Wants::default());
+    let read = spans.read(input.clone(), |trees, end| parso_dsl::text::parser_in(trees, end, &|path| fetches.resolve(path, &wants)));
+    let read = match read {
+        Ok(written) => {
+            // The `use`s of what was read, kept for the places of the
+            // parsers they included: a refusal in one is drawn at the
+            // `use`, with a note of its line there.
+            spans.set_uses(&written.uses);
+            match parso_dsl::parser::split(&written) {
+                Ok(split) => Ok((written, split)),
+                Err(e) => Err(spans.error(&e)),
+            }
+        }
+        Err(e) => Err(e),
+    };
     let (written, Split { tokens, grammar: split, spelling }) = match read {
         Ok(read) => read,
         Err(e) => {
+            // A `use` names a parser no round fetched: the next round
+            // fetches its description, given this parser's own and
+            // what the rounds have.
+            if let Some(path) = wants.borrow().missing() {
+                let at = include::use_at(&input, &path);
+                return Ok(include::fetch(&path, at, &input, &fetches.fetched));
+            }
+            if let Some((path, error)) = wants.borrow_mut().broken() {
+                return Err(Refused::from(syn::Error::new(
+                    Span::call_site(),
+                    format!("the description fetched of `{path}` is not one: {error}"),
+                )));
+            }
             // Nothing read: the names are what the tokens say.
             let mut refused = Refused::from(e);
             if let Some((vis, name, body)) = head {

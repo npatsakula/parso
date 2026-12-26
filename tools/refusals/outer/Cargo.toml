@@ -1,0 +1,11 @@
+[package]
+name = "outer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The outer half of the include lane's two-crate fixture: a parser
+# whose `use` names another crate's, the union expanded as one parser.
+[dependencies]
+inner = { path = "../inner" }
+parso = { path = "../../../", features = ["macros"] }

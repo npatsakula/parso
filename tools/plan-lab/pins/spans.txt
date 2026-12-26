@@ -74,6 +74,9 @@ refuse_grammar_skip_unknown.rs:15:14-15:15 `skip f`: no such rule
 refuse_grammar_terminal_twice.rs:15:24-15:28 terminal '+' is declared twice — one char, one token
 refuse_grammar_unknown_token.rs:16:20-16:26 `tokens::Number` is no token of the lexer `Vocab`
 refuse_grammar_unreachable.rs:14:14-14:15 unreachable rule
+refuse_include_ambiguous.rs:13:47-13:54 a production of another tree of it: `value → Key '=' d_date ';'` ("stamp")
+refuse_include_ambiguous.rs:14:52-14:57 the grammar is ambiguous: `Key '=' DYear '-' DTwo '-' DTwo ';'` parses to two or more trees note: it is read as Key '=' DYear '-' DTwo '-' DTwo ';' and as Key '=' (DYear '-' DTwo '-' DTwo) ';' note: one token of lookahead does not decide: after `Key '=' DYear '-' DTwo '-' DTwo`, with ';' next, the LR(1) tables can end `d_date → DYear '-' DTwo '-' DTwo` ("") or read ';', going on in `value → Key '=' DYear '-' DTwo '-' DTwo • ';'` ("raw") note: the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest engine is the permissive tier help: rewrite one of the productions "raw" and "stamp" so that only one tree derives `Key '=' DYear '-' DTwo '-' DTwo ';'`
+refuse_include_overlap.rs:8:28-8:29 the lexer fails construction: tokens `Int` and `DYear` both match `0000`, and no order decides between tokens: make them disjoint (a keyword that is also a name is read as the name and told apart after) note: in `d`: `Year = digit digit digit digit;`
 refuse_lexer_adjacent.rs:7:9-7:11 the lexer fails construction: token `A` with whitespace after it can be read as the start of token `Ab`: `a b` is read as one `Ab`
 refuse_lexer_bad_expr.rs:6:29-6:30 expected an expression
 refuse_lexer_let_twice.rs:7:13-7:14 `d` is named twice
