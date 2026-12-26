@@ -34,6 +34,7 @@
 use crate::ir::{CompiledScan, LexIr};
 use crate::lr::{Action, Lr, ParseError};
 use crate::tape::Reduction;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 const KIND: u64 = 3;
@@ -52,12 +53,12 @@ pub struct ParseIr {
     /// `[state << col_bits | col]`. A shift is a [`landing`]; a
     /// reduction the rule from bit 2, its length from bit 19, its
     /// nonterminal from bit 32.
-    cells: Box<[u64]>,
+    cells: Cow<'static, [u64]>,
     /// `[state << nt_bits | nt]`, a [`landing`] marked as a shift is,
     /// or nothing.
-    gotos: Box<[u64]>,
+    gotos: Cow<'static, [u64]>,
     /// The rules of the landings, one's after another's.
-    after: Box<[u16]>,
+    after: Cow<'static, [u16]>,
     col_bits: u32,
     nt_bits: u32,
     eof: usize,
@@ -220,8 +221,8 @@ impl ParseIr {
             landing(next, &rules, &mut after)
         };
         let (col_bits, nt_bits) = (cols.next_power_of_two().trailing_zeros(), nts.max(1).next_power_of_two().trailing_zeros());
-        let mut cells = vec![0; states << col_bits].into_boxed_slice();
-        let mut gotos = vec![0; states << nt_bits].into_boxed_slice();
+        let mut cells = vec![0; states << col_bits];
+        let mut gotos = vec![0; states << nt_bits];
         for state in 0..states {
             for col in 0..cols {
                 cells[state << col_bits | col] = match plan.action(state, col) {
@@ -240,7 +241,7 @@ impl ParseIr {
                 }
             }
         }
-        Some(ParseIr { cells, gotos, after: after.into(), col_bits, nt_bits, eof: cols - 1, nts, rules: plan.rules(), initial: plan.initial() })
+        Some(ParseIr { cells: cells.into(), gotos: gotos.into(), after: after.into(), col_bits, nt_bits, eof: cols - 1, nts, rules: plan.rules(), initial: plan.initial() })
     }
 
     pub fn states(&self) -> usize {
@@ -339,15 +340,15 @@ impl ParseIr {
     /// with none being a token no rule takes; or the token the tables
     /// refuse, `kinds.len()` where it is the end they refuse. What is
     /// written to a tape that is refused is not the tables' own.
-    pub fn walk(&self, kinds: &[u32], col_of: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
+    pub fn walk<K: Copy + Into<u32>, C: Copy + Into<u32>>(&self, kinds: &[K], col_of: &[C], tape: &mut Vec<Reduction>) -> Result<(), usize> {
         let mut stack: Vec<u32> = Vec::with_capacity(64);
         stack.push(self.initial);
         let mut state = self.initial as usize;
         let mut pos = 0;
         loop {
             let col = match kinds.get(pos) {
-                Some(kind) => match col_of.get(*kind as usize) {
-                    Some(col) if (*col as usize) < self.eof => *col as usize,
+                Some(kind) => match col_of.get((*kind).into() as usize).map(|col| (*col).into() as usize) {
+                    Some(col) if col < self.eof => col,
                     _ => return Err(pos),
                 },
                 None => self.eof,
@@ -408,6 +409,39 @@ impl ParseIr {
             tape.extend(self.after[start..start + rules].iter().map(|rule| Reduction { rule: *rule, end: pos as u32 }));
         }
         (landing >> 2) as usize & (STATES - 1)
+    }
+}
+
+impl ParseIr {
+    /// The Rust of this IR as a constant, [`baked`] being at `core`'s
+    /// `ir_walk::baked`: an expression, equal to this IR.
+    pub fn bake(&self, core: &str) -> String {
+        let list = |items: &mut dyn Iterator<Item = String>| items.collect::<Vec<_>>().join(",");
+        format!(
+            "{core}::ir_walk::baked::parse_ir(&[{}], &[{}], &[{}], {}, {}, {}, {}, {}, {})",
+            list(&mut self.cells.iter().map(u64::to_string)),
+            list(&mut self.gotos.iter().map(u64::to_string)),
+            list(&mut self.after.iter().map(u16::to_string)),
+            self.col_bits,
+            self.nt_bits,
+            self.eof,
+            self.nts,
+            self.rules,
+            self.initial,
+        )
+    }
+}
+
+/// What a baked [`ParseIr`] is made of, for the macros: the tables
+/// borrowed, nothing checked, the macro having made them of tables it
+/// checked.
+#[doc(hidden)]
+pub mod baked {
+    use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    pub const fn parse_ir(cells: &'static [u64], gotos: &'static [u64], after: &'static [u16], col_bits: u32, nt_bits: u32, eof: usize, nts: usize, rules: usize, initial: u32) -> ParseIr {
+        ParseIr { cells: Cow::Borrowed(cells), gotos: Cow::Borrowed(gotos), after: Cow::Borrowed(after), col_bits, nt_bits, eof, nts, rules, initial }
     }
 }
 
@@ -479,7 +513,7 @@ mod tests {
         }
         assert!(taken > 30 && refused > 100_000, "{taken} taken, {refused} refused");
         // A kind past the table is a token no rule takes.
-        assert_eq!(ir.walk(&[99], &col_of, &mut Vec::new()), Err(0));
+        assert_eq!(ir.walk(&[99u32], &col_of, &mut Vec::new()), Err(0));
         // The interpreter as a back end is that walk.
         let by_backend = Interp.walk(&ir, &col_of).unwrap();
         let (n, plus) = (col('n').unwrap() as u32, col('+').unwrap() as u32);
@@ -508,14 +542,14 @@ mod tests {
         let goto = ir.gotos.iter().position(|cell| *cell != 0).unwrap();
         let damaged: [&dyn Fn(&mut ParseIr); 7] = [
             // A shift to a state past the last.
-            &|ir| ir.cells[shift] = (ir.states() as u64) << 2 | SHIFT,
+            &|ir| ir.cells.to_mut()[shift] = (ir.states() as u64) << 2 | SHIFT,
             // A landing by rules that are not in the table.
-            &|ir| ir.cells[shift] |= 0xFF << 24 | 0xFFFF_FFFF << 32,
+            &|ir| ir.cells.to_mut()[shift] |= 0xFF << 24 | 0xFFFF_FFFF << 32,
             // A reduction by a rule past the last, and to no nonterminal.
-            &|ir| ir.cells[reduce] |= 0xFFFF << 2,
-            &|ir| ir.cells[reduce] |= 0xFFFF << 32,
-            &|ir| ir.gotos[goto] = (ir.states() as u64) << 2 | SHIFT,
-            &|ir| ir.gotos[goto] = REDUCE,
+            &|ir| ir.cells.to_mut()[reduce] |= 0xFFFF << 2,
+            &|ir| ir.cells.to_mut()[reduce] |= 0xFFFF << 32,
+            &|ir| ir.gotos.to_mut()[goto] = (ir.states() as u64) << 2 | SHIFT,
+            &|ir| ir.gotos.to_mut()[goto] = REDUCE,
             &|ir| ir.initial = ir.states() as u32,
         ];
         for (at, damage) in damaged.iter().enumerate() {

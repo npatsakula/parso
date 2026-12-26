@@ -41,9 +41,9 @@ tests/descent.rs 3 grammar! 27390 bytes 112a56ea1aba96e5
 tests/direct_lr.rs 0 lexer! 34388 bytes 06082c0dbd7faee8
 tests/direct_lr.rs 1 grammar! 22158 bytes cfad60498d0fb6c0
 tests/direct_lr.rs 2 grammar! 17185 bytes d9ef6f344e039861
-tests/direct_lr.rs 3 grammar! 13843 bytes c85ff20f5d031070
+tests/direct_lr.rs 3 grammar! 14545 bytes 942b21eb6e60cb87
 tests/direct_lr.rs 4 grammar! 60593 bytes a56e36c72dc67c65
-tests/direct_lr.rs 5 grammar! 21381 bytes 2c1a62edd7d1f7d3
+tests/direct_lr.rs 5 grammar! 28792 bytes 22f97fbe8522c460
 tests/direct_lr.rs 6 grammar! 10560 bytes 50b4872c726e97dc
 tests/direct_lr.rs 7 grammar! 15034 bytes 89d234dc0c1b3357
 tests/grammar.rs 0 lexer! 21139 bytes 98e02e09c3980847

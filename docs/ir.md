@@ -139,8 +139,9 @@ the walk goes on by `LexIr::resume` over `IR`. `#[plan(states = N)]`
 lowers that budget, for tests. A lexer with `gap` whitespace or a mode
 past the cap has no printed scanner and lexes by `IR`. Errors are
 `LexIr::refusal`, cold. The walk is printed from `ParseIr`'s cells, a
-state a `match` of the token, under `MAX_DIRECT_STATES`; past it the
-tables are walked as data. A counted lexer's headers: a table by first
+state a `match` of the token, under `MAX_DIRECT_STATES`; past it, or
+where a grammar says `tables;`, the IR is baked, `ParseIr::bake`, and
+walked by `ParseIr::walk`. A counted lexer's headers: a table by first
 byte where that settles each header; a table a byte for a prefix code
 with no way in it; else printed as a text lexer's is.
 

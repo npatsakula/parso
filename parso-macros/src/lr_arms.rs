@@ -1,8 +1,8 @@
-//! The direct-coded LR tier: the tables `Lr::try_compile` builds, emitted
-//! as one `match` per state over dense token kinds. Safe Rust, a heap
-//! stack, and the same decisions and errors as `Lr::parse`, which stays
-//! the reference tier. The tables are written out as data beside it, for
-//! what an error says and for a grammar of too many states to be code.
+//! The emitted LR walk: the grammar's `ParseIr`, printed as one `match`
+//! per state over dense token kinds, or past `MAX_DIRECT_STATES` baked
+//! and walked by `ParseIr::walk`. Safe Rust, a heap stack, and the same
+//! decisions and errors as `Lr::parse`, which stays the reference. The
+//! tables are written out as data beside it for what an error says.
 
 use parso_core::ir_walk::{Cell, Landing, ParseIr};
 use parso_core::lr::{Action, ExpectedTerm, Lr};
@@ -11,8 +11,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 
 /// Past this many states the emitted `match` costs more compile time and
-/// memory than a compiler should be asked for, so the same tables are
-/// walked as data by one loop. The states counted are the merged ones:
+/// memory than a compiler should be asked for, so the same IR is baked
+/// and walked as data. The states counted are the merged ones:
 /// a language's grammar is some hundreds and under this.
 const MAX_DIRECT_STATES: usize = 2048;
 
@@ -252,7 +252,6 @@ pub(super) fn direct_lr(
         .flat_map(|&s| (0..nts).map(move |nt| (s, nt)))
         .map(|(s, nt)| plan.goto(s, nt).map_or(u32::MAX, both))
         .collect();
-    let eof = (0..cols).find(|&c| matches!(plan.term(c), ExpectedTerm::Eof)).expect("the end of input is a column") as u8;
     let col_sets = (0..cols).filter(|&c| !matches!(plan.term(c), ExpectedTerm::Eof)).map(|c| {
         let (k, c) = (kind_const(c), c as u8);
         quote! { cols[#k as usize] = #c; }
@@ -267,14 +266,14 @@ pub(super) fn direct_lr(
     if crate::dumping() {
         eprintln!(
             "lr: {states} states, {}: {} rows of actions, {} of gotos, {} bytes",
-            if tabled { "walked from tables" } else { "a `match` each" },
+            if tabled { "its IR walked" } else { "a `match` each" },
             action_first.len(),
             goto_first.len(),
             4 * (n_actions + n_gotos)
         );
     }
-    // The tables as data: what a grammar past the direct tier is walked
-    // from, and what any grammar's error is said from.
+    // The tables as data: what an error is said from, cold, a step at a
+    // time as the tables take them and not as the fold does.
     let tables = quote! {
         /// The grammar's column of a lexer's kind, 255 for a kind no rule names.
         static __PARSO_COL: [u8; 256] = {
@@ -309,12 +308,28 @@ pub(super) fn direct_lr(
         }
     };
     let parse_kinds = if tabled {
+        // The IR the direct form is printed from, baked and walked.
+        if let Err(why) = ir.verify() {
+            panic!("the grammar's walk is not its tables: {why}");
+        }
+        let baked: TokenStream2 = ir.bake(&runtime.to_string()).parse().expect("an expression");
         quote! {
+            /// This grammar's walk: its tables in cells that say a whole
+            /// step, a rule of one symbol that follows a shift or a goto
+            /// of itself written with it. Checked as the macro expanded.
+            static __PARSO_WALK: #runtime::ir_walk::ParseIr = #baked;
+
             /// Parses dense token kinds into a reduce tape, appending to
-            /// `tape`: this grammar's LR(1) tables, written out and walked,
-            /// with the decisions and errors of `Lr::parse`. `pos` in an
-            /// error indexes `kinds`, and a kind this grammar doesn't use
-            /// is an error there. Inputs past `u32::MAX` tokens panic.
+            /// `tape`: this grammar's LR(1) tables walked as data, with
+            /// the decisions and errors of `Lr::parse`. `pos` in an error
+            /// indexes `kinds`, and a kind this grammar doesn't use is an
+            /// error there. Inputs past `u32::MAX` tokens panic.
+            ///
+            /// What a refused input leaves in `tape` is not what the tables
+            /// would have: a rule of one symbol that always follows a shift
+            /// or a goto is written with it, before the token after it is
+            /// looked at. A caller that reads the tape after an error reads
+            /// no parse.
             pub fn parse_kinds(
                 kinds: &[u8],
                 tape: &mut ::std::vec::Vec<#runtime::tape::Reduction>,
@@ -322,43 +337,7 @@ pub(super) fn direct_lr(
                 ::core::assert!(kinds.len() <= u32::MAX as usize);
                 // Room for two reductions a token, so the walk seldom grows it.
                 tape.reserve(kinds.len() * 2);
-                // The rows of gotos of the states under the one the walk is in.
-                let mut stack: ::std::vec::Vec<u16> = ::std::vec::Vec::with_capacity(64);
-                // The state the walk is in: its row of actions, and of gotos above it.
-                let mut rows: u32 = #initial_rows;
-                let mut pos = 0usize;
-                let column = |pos: usize| match kinds.get(pos) {
-                    ::core::option::Option::Some(&kind) => __PARSO_COL[kind as usize],
-                    ::core::option::Option::None => #eof,
-                };
-                let mut col = column(0);
-                loop {
-                    if col == 255 {
-                        return ::core::result::Result::Err(__parso_error(kinds, pos));
-                    }
-                    let action = __PARSO_ACTIONS[(rows & 0x3FFF) as usize * #cols + col as usize];
-                    match action & 3 {
-                        1 => {
-                            stack.push((rows >> 16) as u16);
-                            rows = (action >> 2) & 0x3FFF | (action >> 16) << 16;
-                            pos += 1;
-                            col = column(pos);
-                        }
-                        2 => {
-                            tape.push(#runtime::tape::Reduction { rule: ((action >> 2) & 0x3FFF) as u16, end: pos as u32 });
-                            let len = ((action >> 16) & 0x3F) as usize;
-                            if len == 0 {
-                                stack.push((rows >> 16) as u16);
-                            } else {
-                                stack.truncate(stack.len() + 1 - len);
-                            }
-                            let under = stack[stack.len() - 1] as usize;
-                            rows = __PARSO_GOTOS[under * #nts + (action >> 22) as usize];
-                        }
-                        3 => return ::core::result::Result::Ok(()),
-                        _ => return ::core::result::Result::Err(__parso_error(kinds, pos)),
-                    }
-                }
+                __PARSO_WALK.walk(kinds, &__PARSO_COL, tape).map_err(|pos| __parso_error(kinds, pos))
             }
         }
     } else {
