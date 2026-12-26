@@ -22,6 +22,20 @@ pub trait At<'i>: Read<'i, Der> {
     fn at(cur: &Reader<'i>) -> bool;
 }
 
+/// A type whose values have a tag of their own, which `[n] IMPLICIT`
+/// may stand in place of: every type read but a `CHOICE`, an enum,
+/// and `ANY`, [`Raw`](crate::Raw) and [`Value`](crate::Value), which
+/// are any of several tags. An `IMPLICIT` tag on one of those would put
+/// a tag in place of no tag, and the first variant would read whatever
+/// stood under it, so [`Implicit`](crate::Implicit) asks this of what it
+/// holds. A derived struct has it; a derived enum does not.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no tag of its own for `IMPLICIT` to replace",
+    label = "a CHOICE, or ANY",
+    note = "a CHOICE or an ANY is tagged `#[explicit = N]`, a tag around it, and not `#[implicit = N]`"
+)]
+pub trait OwnTag {}
+
 /// Reads one value as `T` and requires the input to end there.
 pub fn read<'i, T: Read<'i, Der>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
@@ -66,6 +80,8 @@ macro_rules! integers {
                 cur.at(Tag::INTEGER)
             }
         }
+
+        impl OwnTag for $t {}
     )*};
 }
 integers!(i8: signed, i16: signed, i32: signed, i64: signed, isize: signed, i128: signed);
@@ -153,6 +169,14 @@ impl<'i> At<'i> for Cow<'i, str> {
     }
 }
 
+impl OwnTag for bool {}
+impl OwnTag for () {}
+impl OwnTag for &str {}
+impl OwnTag for String {}
+impl OwnTag for Cow<'_, str> {}
+impl<T: OwnTag> OwnTag for Box<T> {}
+impl<T> OwnTag for Vec<T> {}
+
 /// A `Box` is read as what it holds, by `parso_core::format`.
 impl<'i, T: At<'i>> At<'i> for Box<T> {
     fn at(cur: &Reader<'i>) -> bool {
@@ -210,6 +234,8 @@ macro_rules! tuples {
                 cur.at(Tag::SEQUENCE)
             }
         }
+
+        impl<$($name),+> OwnTag for ($($name,)+) {}
     )*};
 }
 tuples! {

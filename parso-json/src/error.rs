@@ -17,7 +17,9 @@ enum ErrorKind {
 }
 
 impl Error {
-    pub(crate) fn custom(msg: impl Into<String>) -> Error {
+    /// An error of no byte of the input, as a hand-written `Read`
+    /// refuses a value it was given whole: one that is out of its range.
+    pub fn custom(msg: impl Into<String>) -> Error {
         Error {
             kind: ErrorKind::Message(msg.into()),
         }

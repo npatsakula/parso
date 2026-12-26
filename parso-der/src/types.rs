@@ -4,7 +4,7 @@
 //! kind, whole or as a tree.
 
 use crate::grammar::{integer, Tag};
-use crate::{At, Der, Error, Read, Reader, Write, Writer};
+use crate::{At, Der, Error, OwnTag, Read, Reader, Write, Writer};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -48,6 +48,8 @@ macro_rules! of_bytes {
                 cur.at(Tag::$tag)
             }
         }
+
+        impl<'i> OwnTag for $t {}
     )*};
 }
 of_bytes! {
@@ -254,14 +256,21 @@ impl<const N: u32, T: Write<Der>> Write<Der> for Explicit<N, T> {
     }
 }
 
-impl<'i, const N: u32, T: Read<'i, Der>> Read<'i, Der> for Implicit<N, T> {
+impl<const N: u32, T> OwnTag for Explicit<N, T> {}
+impl<const N: u32, T> OwnTag for Implicit<N, T> {}
+impl<T> OwnTag for SetOf<T> {}
+impl OwnTag for Oid<'_> {}
+
+/// A value under `[N]` in place of its own tag, which it must have: not
+/// a `CHOICE` or an `ANY`, [`OwnTag`].
+impl<'i, const N: u32, T: Read<'i, Der> + OwnTag> Read<'i, Der> for Implicit<N, T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.implicit(Tag::context(N));
         T::read(cur).map(Implicit)
     }
 }
 
-impl<'i, const N: u32, T: Read<'i, Der>> At<'i> for Implicit<N, T> {
+impl<'i, const N: u32, T: Read<'i, Der> + OwnTag> At<'i> for Implicit<N, T> {
     fn at(cur: &Reader<'i>) -> bool {
         cur.at(Tag::context(N))
     }
@@ -317,6 +326,9 @@ impl<'i> Read<'i, Der> for Raw<'i> {
     }
 }
 
+/// Any value at all stands here where one does: an `Option<Raw>` takes
+/// whatever comes next, so it is the last field of a struct, and a
+/// `Raw` the last variant of a choice; the derive refuses one elsewhere.
 impl<'i> At<'i> for Raw<'i> {
     fn at(cur: &Reader<'i>) -> bool {
         cur.more()
@@ -355,6 +367,8 @@ impl<'i> Read<'i, Der> for Value<'i> {
     }
 }
 
+/// Any value at all, as [`Raw`]'s: last, where it is optional or a
+/// choice's variant.
 impl<'i> At<'i> for Value<'i> {
     fn at(cur: &Reader<'i>) -> bool {
         cur.more()

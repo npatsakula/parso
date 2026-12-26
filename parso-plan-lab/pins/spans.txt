@@ -1,6 +1,9 @@
 refuse_bytes_end_twice.rs:7:9-7:12 the end token is declared twice
 refuse_bytes_not_prefix_free.rs:6:13-6:17 the lexer fails construction: a `A` can be the start of a `B`, and nothing stands between a byte lexer's tokens, so where the first ends would depend on what follows it
 refuse_bytes_ws.rs:5:9-5:11 a byte lexer has no `ws`: its tokens abut and nothing is skipped between them
+refuse_der_implicit_choice.rs:11:10-11:17 `Name` has no tag of its own for `IMPLICIT` to replace
+refuse_der_optional_any.rs:13:9-13:16 an ANY is whatever value stands here, and no variant after it would be read: it is the last variant, or under a tag, `#[explicit = N]`
+refuse_der_optional_any.rs:7:12-7:27 an optional ANY takes whatever value comes next: it is the last field, or under a tag, `#[explicit = N]`
 refuse_grammar_ambiguous.rs:11:5-11:6 the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)
 refuse_grammar_no_start.rs:12:15-12:22 start names no rule
 refuse_grammar_rule_twice.rs:13:14-13:15 duplicate rule

@@ -8,13 +8,16 @@
 //!
 //! On a field or a variant, `#[explicit = 0]` is `[0] EXPLICIT`, a tag
 //! around the value, and `#[implicit = 0]` is `[0] IMPLICIT`, a tag in
-//! place of its own. A field that is an `Option` is `OPTIONAL`, and a
+//! place of its own, which a choice and an `ANY` have not: an
+//! `IMPLICIT` one of those is refused where the type is read
+//! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
 //! tag on it is on the value it may hold.
 
 use parso_derive::model::{echoed_params, option_inner, trait_lifetime};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
+use syn::spanned::Spanned as _;
 use syn::{Data, DeriveInput, Fields};
 
 /// The tag a field or a variant is under.
@@ -52,17 +55,18 @@ fn read_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
     let wrapped = |of: &syn::Type| match tagged {
         Tagged::Own => quote! { #of },
         Tagged::Explicit(n) => quote! { #KRATE::Explicit<#n, #of> },
-        Tagged::Implicit(n) => quote! { #KRATE::Implicit<#n, #of> },
+        Tagged::Implicit(n) => quote_spanned! {of.span()=> #KRATE::Implicit<#n, #of> },
     };
     match (tagged, optional, inner) {
         (Tagged::Own, ..) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur)? },
         (_, true, Some(inner)) => {
             let wrapped = wrapped(&inner);
-            quote! { <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.map(|tagged| tagged.0) }
+            quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.map(|tagged| tagged.0) }
         }
         _ => {
+            // Spanned at the type, where a tag it cannot take is said.
             let wrapped = wrapped(ty);
-            quote! { <#wrapped as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.0 }
+            quote_spanned! {ty.span()=> <#wrapped as #KRATE::Read<'_, #KRATE::Der>>::read(cur)?.0 }
         }
     }
 }
@@ -112,6 +116,19 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     Ok(tagged) => tagged,
                     Err(e) => return e.to_compile_error(),
                 };
+                let (optional, inner) = option_inner(&field.ty);
+                if optional
+                    && matches!(tagged, Tagged::Own)
+                    && place + 1 < data.fields.len()
+                    && inner.as_ref().is_some_and(is_any)
+                {
+                    return syn::Error::new_spanned(
+                        &field.ty,
+                        "an optional ANY takes whatever value comes next: it is the last field, \
+                         or under a tag, `#[explicit = N]`",
+                    )
+                    .to_compile_error();
+                }
                 let held = format_ident!("__f{place}");
                 let read = read_of(&field.ty, &tagged);
                 reads.push(quote! { let #held = #read; });
@@ -138,11 +155,19 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
         Data::Enum(data) => {
             let mut ats = Vec::new();
             let mut arms = Vec::new();
-            for variant in &data.variants {
+            for (place, variant) in data.variants.iter().enumerate() {
                 let (ty, tagged) = match held_by(variant) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
+                if matches!(tagged, Tagged::Own) && place + 1 < data.variants.len() && is_any(ty) {
+                    return syn::Error::new_spanned(
+                        ty,
+                        "an ANY is whatever value stands here, and no variant after it would \
+                         be read: it is the last variant, or under a tag, `#[explicit = N]`",
+                    )
+                    .to_compile_error();
+                }
                 let (ident, at, read) = (&variant.ident, at_of(ty, &tagged), read_of(ty, &tagged));
                 arms.push(quote! {
                     if #at {
@@ -163,7 +188,11 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
     };
     let life = trait_lifetime(&input.generics);
     let echoed = echoed_params(&input.generics);
-    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    // A struct is a SEQUENCE, under a tag an IMPLICIT one may replace; a
+    // choice has none.
+    let own_tag = matches!(input.data, Data::Struct(_))
+        .then(|| quote! { impl #impl_generics #KRATE::OwnTag for #name #ty_generics #where_clause {} });
     quote! {
         const _: () = {
             impl<#life #(, #echoed)*> #KRATE::Read<#life, #KRATE::Der> for #name #ty_generics #where_clause {
@@ -177,8 +206,17 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     #at
                 }
             }
+
+            #own_tag
         };
     }
+}
+
+/// Whether `ty` is one of the crate's types of any value, `Raw` or
+/// `Value`, by its name: what an `Option` of, or a choice's variant
+/// before others, would read whatever comes next.
+fn is_any(ty: &syn::Type) -> bool {
+    matches!(ty, syn::Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Raw" || s.ident == "Value"))
 }
 
 /// The one type a variant holds, and its tag.
@@ -223,11 +261,19 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
         }
         Data::Enum(data) => {
             let mut arms = Vec::new();
-            for variant in &data.variants {
+            for (place, variant) in data.variants.iter().enumerate() {
                 let (ty, tagged) = match held_by(variant) {
                     Ok(held) => held,
                     Err(e) => return e.to_compile_error(),
                 };
+                if matches!(tagged, Tagged::Own) && place + 1 < data.variants.len() && is_any(ty) {
+                    return syn::Error::new_spanned(
+                        ty,
+                        "an ANY is whatever value stands here, and no variant after it would \
+                         be read: it is the last variant, or under a tag, `#[explicit = N]`",
+                    )
+                    .to_compile_error();
+                }
                 let (ident, write) = (&variant.ident, write_of(quote! { held }, ty, &tagged));
                 arms.push(quote! { #name::#ident(held) => { #write } });
             }

@@ -18,7 +18,9 @@ struct Inner {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
-    pub(crate) fn custom(what: impl Into<String>) -> Error {
+    /// An error of no byte of the input, as a hand-written `Read`
+    /// refuses a value it was given whole: one that is out of its range.
+    pub fn custom(what: impl Into<String>) -> Error {
         Error(Box::new(Inner { offset: None, what: what.into() }))
     }
 

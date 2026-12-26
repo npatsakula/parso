@@ -309,7 +309,7 @@ fn the_traps() {
     typed::<Explicit<0, u8>>(&[0xA1, 0x03, 2, 1, 1], "0: expected [0], found [1]");
     typed::<Implicit<0, u8>>(&[0x02, 0x01, 0x01], "0: expected [0], found INTEGER");
     let any = "a value of any kind has no tag of its own for another to stand in place of";
-    typed::<Implicit<0, Raw<'_>>>(&[0x80, 0x01, 0x01], &format!("0: {any}"));
+    // `Implicit<0, Raw>` is not read at all: a `Raw` has no `OwnTag`.
     typed::<UtcTime<'_>>(&[0x18, 0x01, b'Z'], "0: expected UTCTime, found GeneralizedTime");
     typed::<GeneralizedTime<'_>>(&[0x18, 0x01, 0xFF], "0: a time is ASCII");
 
