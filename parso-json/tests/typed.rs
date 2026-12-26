@@ -249,3 +249,68 @@ fn simd_source_matches_the_scanner() {
         assert!(read::<Vec<u64>>(doc).is_err(), "{doc} must reject at walk");
     }
 }
+
+// ---------------------------------------------------------------------
+// The fused cursor's differential (docs/fused-walk.md rung 1): the
+// pull token stream must equal the emitted scanner's — spans, kinds,
+// verdicts — because both derive from the same automata (first-kind
+// dispatch + the token's own DFA vs the merged emission).
+#[test]
+fn fused_cursor_matches_the_scanner() {
+    use parso_json::{FusedSource, JsonSource, StructuralSource};
+
+    fn stream_scanner(doc: &str) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
+        let mut s = StructuralSource::new(doc)?;
+        let mut out = Vec::new();
+        while let Some(t) = s.next_token()? {
+            out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+        }
+        Ok(out)
+    }
+    fn stream_fused(doc: &str) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
+        let mut s = FusedSource::new(doc)?;
+        let mut out = Vec::new();
+        while let Some(t) = s.next_token()? {
+            out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+        }
+        Ok(out)
+    }
+
+    let corpus = [
+        r#"{"id": 1, "name": "a", "tags": ["x", "y"], "active": true, "score": 1.5}"#,
+        r#"[1, -2.5e3, "a\tb", true, null, {"nested": [1, {"deep": false}]}]"#,
+        r#""top""#,
+        "42",
+        "[]",
+        "{}",
+        r#"[[],{},[{}]]"#,
+        r#""😀""#,
+        r#"[0, -0, 0.0, 1e-3, 1E+3]"#,
+        r#"{ "id": 01 }"#, // walk-level rejection on both (two Num tokens)
+    ];
+    for doc in corpus {
+        assert_eq!(
+            stream_scanner(doc).unwrap(),
+            stream_fused(doc).unwrap(),
+            "{doc}"
+        );
+    }
+
+    // verdicts on traps
+    let traps = [
+        r#"{"id": }"#,
+        r#"{ "id": 1. }"#,
+        r#"{ "id": 1e }"#,
+        r#"{"a": tru}"#,
+        r#""unterminated"#,
+        r#"{ "a": "\q" }"#,
+        "@",
+    ];
+    for doc in traps {
+        assert_eq!(
+            stream_scanner(doc).is_err(),
+            stream_fused(doc).is_err(),
+            "verdict on {doc}"
+        );
+    }
+}

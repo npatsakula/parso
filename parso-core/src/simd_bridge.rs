@@ -124,4 +124,29 @@ impl BridgeFacts {
     pub fn kind_of_byte(&self, b: u8) -> Option<u8> {
         self.first_kind(b)
     }
+
+    /// Scans one token of `kind` starting AT `from`: walks the
+    /// token's DFA until it dies, returning the longest accepting
+    /// length — maximal munch with grammar validation in the single
+    /// walk (the fused cursor's one scanning primitive; structural
+    /// literals, strings, numbers, keywords all scan by it
+    /// uniformly — a literal's DFA accepts at 1).
+    pub fn scan_dfa(&self, kind: usize, bytes: &[u8], from: usize) -> Option<usize> {
+        let dfa = self.facts.tokens.get(kind)?;
+        let mut state = dfa.start;
+        let mut best = usize::from(dfa.accepting[state as usize]);
+        let mut i = from;
+        while i < bytes.len() {
+            let next = dfa.transitions[state as usize * 256 + bytes[i] as usize];
+            if next == 0 {
+                break;
+            }
+            state = next;
+            i += 1;
+            if dfa.accepting[state as usize] {
+                best = i - from;
+            }
+        }
+        (best > 0).then_some(best)
+    }
 }

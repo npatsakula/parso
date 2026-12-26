@@ -1016,10 +1016,10 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             /// the facts' exact first-kind table with per-token byte
             /// DFAs for candidate verification — the grammar is never
             /// re-described by hand anywhere downstream.
-            #[cfg(feature = "simd")]
             pub fn __parso_simd_facts()
-            -> ::core::option::Option<::parso_core::simd_bridge::BridgeFacts>
-            {
+            -> ::core::option::Option<
+                ::parso_core::simd_bridge::BridgeFacts,
+            > {
                 ::parso_core::simd_bridge::bridge_facts(
                     &#runtime_ws,
                     &::std::vec![#(#runtime_regexes),*],
