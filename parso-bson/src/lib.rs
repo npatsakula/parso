@@ -62,7 +62,7 @@
 //! forms of version 1.
 #![forbid(unsafe_code)]
 
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadBson, WriteBson};
 pub use parso_core::format::{Format, Key, Limits, Read, Record, Spanned, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
@@ -122,7 +122,6 @@ pub mod __private {
 }
 
 mod doc;
-mod error;
 #[cfg(feature = "extjson")]
 pub mod extjson;
 pub mod grammar;

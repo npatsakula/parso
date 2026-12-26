@@ -90,14 +90,13 @@
 
 mod body;
 mod chunked;
-mod error;
 pub mod grammar;
 mod head;
 mod status;
 
 pub use body::BodyKind;
 pub use chunked::{ChunkLimits, Chunked, Extensions, Piece, CHUNK_LIMITS};
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use status::Status;
 

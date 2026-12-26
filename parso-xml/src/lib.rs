@@ -106,7 +106,7 @@ mod typed;
 mod write;
 
 pub use dom::{Document, Element, Node, dom};
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use events::{Attr, Event, Events, events};
 pub use stream::{DEFAULT_MAX_WINDOW, EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, XML_NAMESPACE, each, read, read_with};

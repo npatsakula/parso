@@ -10,7 +10,7 @@ use parso_core::cfg::Ast;
 
 use crate::grammar::xml_grammar::{Node, Prod};
 use crate::events::{attr_value, expand_entity};
-use crate::error::{ErrorKind, Expected, Found};
+use crate::{ErrorKind, Expected, Found};
 use crate::grammar::XmlTok;
 use crate::Error;
 

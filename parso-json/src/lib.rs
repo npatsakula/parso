@@ -45,7 +45,7 @@
 //!   compiles, so nothing is built at run time, and text the grammar
 //!   refuses (`01`, `"a\q"`, a trailing comma) is refused by all of them.
 
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
 pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
@@ -65,7 +65,6 @@ impl parso_core::format::Format for Json {
     type WriteError = Error;
 }
 
-mod error;
 pub mod grammar;
 mod inline;
 mod input;

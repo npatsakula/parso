@@ -66,7 +66,7 @@ pub mod syntax {
 }
 
 pub use parso_core::diagnostic::Diagnostics;
-pub use parso_core::error::{Error, ErrorKind};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use syntax::Expr;
 
 /// Reads `text` into its tree, [`Expr`]: the lexer, then the rules. The

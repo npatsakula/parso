@@ -87,7 +87,7 @@
 // The derives name the crate by its name, as its users do, here too.
 extern crate self as parso_der;
 
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use grammar::{Class, Tag};
 pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
@@ -132,7 +132,6 @@ pub mod __private {
     }
 }
 
-mod error;
 pub mod grammar;
 mod read;
 mod reader;

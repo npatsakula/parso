@@ -126,7 +126,7 @@
 //! protocols ask for in place of the bytewise one.
 #![forbid(unsafe_code)]
 
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadCbor, WriteCbor};
 pub use parso_core::format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
@@ -183,7 +183,6 @@ pub mod __private {
 }
 
 mod canonical;
-mod error;
 pub mod grammar;
 mod read;
 mod reader;

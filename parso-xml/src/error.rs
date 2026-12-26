@@ -1,10 +1,7 @@
-//! The one error type, parso-core's: its kind, the bytes it is at, what
-//! was expected and found there, and the path of elements to it, which
-//! the typed reader keeps as it goes.
+//! The modal scan's failures as the one error type, parso-core's.
 
+use parso_core::error::{Error, ErrorKind, Expected, Open};
 use parso_core::modes::ModedLexError;
-
-pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 
 /// A failure of the modal scan. An input that ends with an element open
 /// is said at no byte: the walk that finds it says where.

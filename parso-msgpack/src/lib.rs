@@ -90,7 +90,7 @@
 
 #![forbid(unsafe_code)]
 
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
 pub use parso_record_derive::{ReadMsgpack, WriteMsgpack};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
@@ -165,7 +165,6 @@ pub mod __private {
     }
 }
 
-mod error;
 mod ext;
 pub mod grammar;
 mod read;

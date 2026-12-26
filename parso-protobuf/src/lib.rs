@@ -132,7 +132,7 @@
 // What `include_proto!` and the derives name this crate by, here too.
 extern crate self as parso_protobuf;
 
-pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
+pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_core::format::{Format, Limits, Read, Write};
 pub use parso_protobuf_derive::{include_proto, ReadProto, WriteProto};
 #[doc(hidden)]
@@ -160,7 +160,6 @@ impl Format for Proto {
     type WriteError = std::convert::Infallible;
 }
 
-mod error;
 pub mod grammar;
 mod read;
 mod reader;
