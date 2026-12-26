@@ -28,3 +28,7 @@ harness = false
 name = "json"
 harness = false
 required-features = ["serde"]
+
+[[example]]
+name = "profile"
+required-features = ["serde"]
