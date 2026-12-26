@@ -3,7 +3,7 @@
 
 use parso_msgpack::grammar::msgpack::token;
 use parso_msgpack::grammar::put;
-use parso_msgpack::{read, write, Msgpack, Read, Reader, Value, Write};
+use parso_msgpack::{read, write, Integer, Msgpack, Read, Reader, Value, Write};
 use proptest::prelude::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -105,8 +105,7 @@ fn as_rmpv(value: &Value<'_>) -> rmpv::Value {
     match value {
         Value::Nil => V::Nil,
         Value::Bool(b) => V::from(*b),
-        Value::Int(n) => V::from(*n),
-        Value::UInt(n) => V::from(*n),
+        Value::Int(n) => n.as_i64().map_or_else(|| V::from(n.as_u64().unwrap()), V::from),
         Value::F32(f) => V::F32(*f),
         Value::F64(f) => V::F64(*f),
         Value::Str(s) => V::from(*s),
@@ -341,15 +340,21 @@ fn the_traps() {
     assert_eq!(read::<BTreeMap<u8, u8>>(&twice).unwrap(), BTreeMap::from([(1, 3)]));
     assert_eq!(
         read::<Value<'_>>(&twice).unwrap(),
-        Value::Map(vec![(Value::Int(1), Value::Int(2)), (Value::Int(1), Value::Int(3))])
+        Value::Map(vec![(Value::Int(1u8.into()), Value::Int(2u8.into())), (Value::Int(1u8.into()), Value::Int(3u8.into()))])
     );
     // Nil is `None`, and `Some(None)` is not told from it.
     assert_eq!(read::<Option<u8>>(&[0xc0]).unwrap(), None);
     assert_eq!(read::<Option<Option<u8>>>(&[0xc0]).unwrap(), None);
-    // An integer above `i64` is its own variant of `Value`.
+    // An integer is one variant of `Value`, whatever its form, and a
+    // write holds it to the format's range.
     let top = write(&u64::MAX).unwrap();
-    assert_eq!(read::<Value<'_>>(&top).unwrap(), Value::UInt(u64::MAX));
-    assert_eq!(read::<Value<'_>>(&write(&(i64::MAX as u64)).unwrap()).unwrap(), Value::Int(i64::MAX));
+    assert_eq!(read::<Value<'_>>(&top).unwrap(), Value::Int(u64::MAX.into()));
+    assert_eq!(read::<Value<'_>>(&write(&(i64::MAX as u64)).unwrap()).unwrap(), Value::Int(i64::MAX.into()));
+    assert_eq!(write(&Value::Int(5u8.into())).unwrap(), write(&5u8).unwrap());
+    assert_eq!(write(&Value::Int(i64::MIN.into())).unwrap(), write(&i64::MIN).unwrap());
+    assert!(Integer::try_from(i128::from(u64::MAX) + 1).is_err() && Integer::try_from(i128::from(i64::MIN) - 1).is_err());
+    assert_eq!(Integer::try_from(-1i128).unwrap(), Integer::from(-1i8));
+    assert_eq!(Integer::from(7i64), Integer::from(7u8));
     // A count the input can't hold makes no room for itself.
     assert_eq!(
         refusal::<Vec<u64>>(&[0xdd, 0xff, 0xff, 0xff, 0xff, 1]),

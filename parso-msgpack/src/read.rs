@@ -12,7 +12,7 @@ parso_core::read_entry_points!(Msgpack, Reader);
 
 /// An integer token's number: the format has two ranges, and a number
 /// is in the unsigned one unless it is negative.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Int {
     Unsigned(u64),
     Negative(i64),
@@ -28,7 +28,7 @@ impl std::fmt::Display for Int {
 }
 
 impl Int {
-    fn signed(n: i64) -> Int {
+    pub(crate) fn signed(n: i64) -> Int {
         if n < 0 { Int::Negative(n) } else { Int::Unsigned(n as u64) }
     }
 
@@ -39,7 +39,7 @@ impl Int {
         }
     }
 
-    fn as_i128(self) -> i128 {
+    pub(crate) fn as_i128(self) -> i128 {
         match self {
             Int::Unsigned(n) => i128::from(n),
             Int::Negative(n) => i128::from(n),

@@ -11,10 +11,8 @@ use crate::{Error, Msgpack, Read, Reader, Write};
 pub enum Value<'i> {
     Nil,
     Bool(bool),
-    /// An integer that fits `i64`, whatever form it was written in.
-    Int(i64),
-    /// An integer above `i64::MAX`.
-    UInt(u64),
+    /// An integer, whatever form it was written in.
+    Int(Integer),
     F32(f32),
     F64(f64),
     Str(&'i str),
@@ -24,6 +22,64 @@ pub enum Value<'i> {
     Map(Vec<(Value<'i>, Value<'i>)>),
     /// An extension: its type and its data.
     Ext(i8, &'i [u8]),
+}
+
+/// A MessagePack integer: from `-2^63` to `2^64 - 1`, the format's
+/// range, and only that, so a write of one is never refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Integer(Int);
+
+impl Integer {
+    pub fn as_i64(self) -> Option<i64> {
+        match self.0 {
+            Int::Negative(n) => Some(n),
+            Int::Unsigned(n) => i64::try_from(n).ok(),
+        }
+    }
+
+    pub fn as_u64(self) -> Option<u64> {
+        match self.0 {
+            Int::Unsigned(n) => Some(n),
+            Int::Negative(_) => None,
+        }
+    }
+
+    pub fn to_i128(self) -> i128 {
+        self.0.as_i128()
+    }
+}
+
+impl std::fmt::Display for Integer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+macro_rules! integer_from {
+    ($($signed:ty),* ; $($unsigned:ty),*) => {
+        $(impl From<$signed> for Integer {
+            fn from(n: $signed) -> Integer {
+                Integer(Int::signed(i64::from(n)))
+            }
+        })*
+        $(impl From<$unsigned> for Integer {
+            fn from(n: $unsigned) -> Integer {
+                Integer(Int::Unsigned(u64::from(n)))
+            }
+        })*
+    };
+}
+integer_from!(i8, i16, i32, i64; u8, u16, u32, u64);
+
+/// `None` past the format's range.
+impl TryFrom<i128> for Integer {
+    type Error = std::num::TryFromIntError;
+    fn try_from(n: i128) -> Result<Integer, Self::Error> {
+        match u64::try_from(n) {
+            Ok(n) => Ok(Integer(Int::Unsigned(n))),
+            Err(_) => i64::try_from(n).map(|n| Integer(Int::Negative(n))),
+        }
+    }
 }
 
 /// Reads as deep as the lexer lets a document nest, which is 512.
@@ -52,10 +108,7 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
         }
         let (prod, token) = cur.next_value("a value")?;
         if let Some(n) = integer_inline(cur, &prod, token) {
-            return Ok(match n {
-                Int::Negative(n) => Value::Int(n),
-                Int::Unsigned(n) => i64::try_from(n).map_or(Value::UInt(n), Value::Int),
-            });
+            return Ok(Value::Int(Integer(n)));
         }
         let body = cur.lexer().body(token);
         Ok(match prod {
@@ -79,8 +132,8 @@ impl Write<Msgpack> for Value<'_> {
         match self {
             Value::Nil => put::null(out),
             Value::Bool(b) => put::bool(out, *b),
-            Value::Int(n) => put::int(out, *n),
-            Value::UInt(n) => put::uint(out, *n),
+            Value::Int(Integer(Int::Unsigned(n))) => put::uint(out, *n),
+            Value::Int(Integer(Int::Negative(n))) => put::int(out, *n),
             Value::F32(f) => put::f32(out, *f),
             Value::F64(f) => put::f64(out, *f),
             Value::Str(s) => put::str(out, s)?,

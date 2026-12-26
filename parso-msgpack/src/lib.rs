@@ -97,7 +97,7 @@ pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Reader, Token};
 pub use ext::{Ext, Timestamp};
-pub use value::Value;
+pub use value::{Integer, Value};
 pub use write::{encoded_len, write, write_into, write_to};
 
 /// MessagePack as a [`Format`]: a value is read from a [`Reader`] and
