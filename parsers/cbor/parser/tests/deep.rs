@@ -63,3 +63,28 @@ fn an_embedded_item_counts_the_depth_around_it() {
     let error = read(2_000).expect_err("past the depth");
     assert!(matches!(error.kind(), parso_cbor::ErrorKind::Limit { what: "nesting", .. }), "{error}");
 }
+
+/// `run` on a thread of 1 MiB.
+fn small(run: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().stack_size(1 << 20).spawn(run).unwrap().join().unwrap();
+}
+
+/// A value built by hand one past the depth the reader reads, or
+/// 100,000 deep, is refused by the write, on a thread of 1 MiB; one at
+/// the depth is written. A deeper one took the stack down before.
+#[test]
+fn a_value_built_past_the_depth_is_refused_by_the_write() {
+    small(|| {
+        let limit = parso_cbor::Limits::COUNTED.depth;
+        let nested = |depth: usize| (0..depth).fold(parso_cbor::Value::Null, |v, _| parso_cbor::Value::Array(vec![v]));
+        assert!(parso_cbor::write(&nested(limit)).is_ok());
+        for depth in [limit + 1, 100_000] {
+            let v = nested(depth);
+            let e = parso_cbor::write(&v).unwrap_err();
+            assert!(matches!(e.kind(), parso_cbor::ErrorKind::Limit { limit: l, .. } if *l == limit), "{e}");
+            // Its drop recurses as deep, which is not this test's.
+            std::mem::forget(v);
+        }
+    });
+}
+

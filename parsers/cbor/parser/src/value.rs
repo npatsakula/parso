@@ -3,7 +3,8 @@
 use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, put};
 use crate::read::{float, integer};
-use crate::{Cbor, Error, Read, Reader, Write};
+use crate::{Cbor, Error, Format, Read, Reader, Write};
+use parso_core::format::nest;
 use std::borrow::Cow;
 
 /// Any CBOR value. Strings and bytes borrow from the input where they
@@ -77,8 +78,18 @@ impl<'i> Read<'i, Cbor> for Value<'i> {
     }
 }
 
+/// Nests as deep as the reader reads, [`Cbor::LIMITS`], a tag a level
+/// as the reader counts one; deeper is refused.
 impl Write<Cbor> for Value<'_> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.write_in(out, Cbor::LIMITS.depth)
+    }
+}
+
+impl Value<'_> {
+    /// The value written with `left` levels of nesting to go.
+    fn write_in(&self, out: &mut Vec<u8>, left: usize) -> Result<(), Error> {
+        let deeper = || left.checked_sub(1).ok_or_else(|| nest::too_deep(Cbor::LIMITS.depth));
         match self {
             Value::Null => put::null(out),
             Value::Undefined => put::undefined(out),
@@ -89,18 +100,21 @@ impl Write<Cbor> for Value<'_> {
             Value::Bytes(b) => put::bytes(out, b)?,
             Value::Simple(n) => put::simple(out, *n)?,
             Value::Tag(number, value) => {
+                let left = deeper()?;
                 put::tag(out, *number);
-                value.write(out)?;
+                value.write_in(out, left)?;
             }
             Value::Array(items) => {
+                let left = deeper()?;
                 put::array(out, items.len())?;
-                items.iter().try_for_each(|item| item.write(out))?;
+                items.iter().try_for_each(|item| item.write_in(out, left))?;
             }
             Value::Map(pairs) => {
+                let left = deeper()?;
                 put::map(out, pairs.len())?;
                 for (key, value) in pairs {
-                    key.write(out)?;
-                    value.write(out)?;
+                    key.write_in(out, left)?;
+                    value.write_in(out, left)?;
                 }
             }
         }

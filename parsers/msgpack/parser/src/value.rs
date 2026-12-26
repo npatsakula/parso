@@ -3,7 +3,8 @@
 use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
 use crate::read::{float, integer_inline, Int};
-use crate::{Error, Msgpack, Read, Reader, Write};
+use crate::{Error, Format, Msgpack, Read, Reader, Write};
+use parso_core::format::nest;
 
 /// Any MessagePack value. Strings, bytes and extension data borrow
 /// from the input.
@@ -127,8 +128,17 @@ impl<'i> Read<'i, Msgpack> for Value<'i> {
     }
 }
 
+/// Nests as deep as the reader reads, [`Msgpack::LIMITS`]; deeper is
+/// refused.
 impl Write<Msgpack> for Value<'_> {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        self.write_in(out, Msgpack::LIMITS.depth)
+    }
+}
+
+impl Value<'_> {
+    /// The value written with `left` levels of nesting to go.
+    fn write_in(&self, out: &mut Vec<u8>, left: usize) -> Result<(), Error> {
         match self {
             Value::Nil => put::null(out),
             Value::Bool(b) => put::bool(out, *b),
@@ -140,14 +150,16 @@ impl Write<Msgpack> for Value<'_> {
             Value::Bin(b) => put::bytes(out, b)?,
             Value::Ext(ty, data) => put::ext(out, *ty, data)?,
             Value::Array(items) => {
+                let left = left.checked_sub(1).ok_or_else(|| nest::too_deep(Msgpack::LIMITS.depth))?;
                 put::array(out, items.len())?;
-                items.iter().try_for_each(|item| item.write(out))?;
+                items.iter().try_for_each(|item| item.write_in(out, left))?;
             }
             Value::Map(pairs) => {
+                let left = left.checked_sub(1).ok_or_else(|| nest::too_deep(Msgpack::LIMITS.depth))?;
                 put::map(out, pairs.len())?;
                 for (key, value) in pairs {
-                    key.write(out)?;
-                    value.write(out)?;
+                    key.write_in(out, left)?;
+                    value.write_in(out, left)?;
                 }
             }
         }

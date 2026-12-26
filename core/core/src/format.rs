@@ -687,6 +687,22 @@ pub mod sink {
     }
 }
 
+/// Nesting on the write side: a write goes no deeper than the format's
+/// reader reads, so a value built deeper by hand is an error and not the
+/// stack's end. MessagePack's and CBOR's `Value` count down a level a
+/// container, and a writer that keeps what it has open (TOML's, DER's,
+/// XML's) counts there.
+pub mod nest {
+    use crate::error::{Error, ErrorKind};
+
+    /// The error of a write past `limit`: an
+    /// [`ErrorKind::Limit`] of `"nesting"`, at no byte.
+    #[cold]
+    pub fn too_deep(limit: usize) -> Error {
+        Error::new(ErrorKind::Limit { what: "nesting", limit })
+    }
+}
+
 /// What a read refuses past, as a value: a format's `read_with` takes
 /// it, and its `read` is `read_with` of the format's own,
 /// [`Format::LIMITS`]. Built from that by struct update:

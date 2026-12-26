@@ -9,7 +9,7 @@ use parso_core::format::Write;
 /// Where the write fails, `out` is as it was.
 pub fn write_into<T: Write<Der> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
     let at = out.len();
-    let mut writer = Writer { out: std::mem::take(out), implicit: None };
+    let mut writer = Writer { out: std::mem::take(out), implicit: None, depth: 0 };
     let written = value.write(&mut writer);
     *out = writer.out;
     if written.is_err() {
@@ -23,12 +23,14 @@ parso_core::write_entry_points! {
     own Der
 }
 
-/// What a [`Write<Der>`](crate::Write) writes into: the bytes so far, and the tag the
-/// next value is to stand under in place of its own.
+/// What a [`Write<Der>`](crate::Write) writes into: the bytes so far, the tag the
+/// next value is to stand under in place of its own, and how many
+/// constructed values are open.
 #[derive(Default)]
 pub struct Writer {
     out: Vec<u8>,
     implicit: Option<Tag>,
+    depth: usize,
 }
 
 impl Writer {
@@ -56,15 +58,22 @@ impl Writer {
     }
 
     /// A constructed value: its identifier, what `body` writes, and
-    /// the length of that before it.
+    /// the length of that before it. One past the depth the reader
+    /// reads is refused.
     pub fn constructed(&mut self, tag: Tag, body: impl FnOnce(&mut Writer) -> Result<(), Error>) -> Result<(), Error> {
+        let limit = <crate::Der as crate::Format>::LIMITS.depth;
+        if self.depth >= limit {
+            return Err(parso_core::format::nest::too_deep(limit));
+        }
         let tag = self.implicit.take().unwrap_or(tag);
         put::identifier(&mut self.out, tag, true);
         // One byte for a length under 128, the common one; a longer
         // one is put in when it is known, and what was written moves.
         let mark = self.out.len();
         self.out.push(0);
+        self.depth += 1;
         body(self)?;
+        self.depth -= 1;
         let len = self.out.len() - mark - 1;
         if len < 0x80 {
             self.out[mark] = len as u8;

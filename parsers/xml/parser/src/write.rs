@@ -78,6 +78,10 @@ impl Writer {
     pub fn start(&mut self, tag: &str) -> Result<(), Error> {
         name(tag)?;
         self.content();
+        // Each element open but this one, as deep as the reader reads.
+        if self.defaults.len() >= crate::Limits::DEFAULT.depth {
+            return Err(parso_core::format::nest::too_deep(crate::Limits::DEFAULT.depth));
+        }
         self.out.push('<');
         self.out.push_str(tag);
         self.open = true;

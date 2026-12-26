@@ -145,6 +145,7 @@ impl Writer {
     /// Begins a table of `len` keys, each written as a string and then
     /// its value.
     pub fn table(&mut self, len: usize) -> Result<(), Error> {
+        self.deeper()?;
         match len {
             0 => self.put(Made::Table(Vec::new())),
             _ => {
@@ -154,8 +155,18 @@ impl Writer {
         }
     }
 
+    /// A table or an array may open here: one past the depth the reader
+    /// reads, the document's table a level, is refused.
+    fn deeper(&self) -> Result<(), Error> {
+        match self.open.len() >= <crate::Toml as crate::Format>::LIMITS.depth {
+            true => Err(parso_core::format::nest::too_deep(<crate::Toml as crate::Format>::LIMITS.depth)),
+            false => Ok(()),
+        }
+    }
+
     /// Begins an array of `len` items.
     pub fn array(&mut self, len: usize) -> Result<(), Error> {
+        self.deeper()?;
         match len {
             0 => self.put(Made::Array(Vec::new())),
             _ => {
