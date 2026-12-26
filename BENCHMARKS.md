@@ -535,3 +535,34 @@ first-kind dispatch instead of automaton steps on structural chars).
 Realistic target with full validation semantics kept: 20–30%.
 Design note: docs/fused-walk.md (the data-driven cursor, pull-mode
 derive lowering, the path stack, the rungs).
+
+### The fused rung, two receipts (2026-11-01)
+
+E1 (examples/fused_floor.rs) put the merge's ceiling at 39% (hand
+one-pass 0.934 ms / 583 MiB/s vs batch derive 1.300 ms / 419 MiB/s).
+Then two implementations measured the hard way to the same lesson:
+
+1. **Pull-mode walk over a runtime facts cursor: 5.49 ms.** The
+   cursor walked per-token DFAs through a OnceLock-fetched BridgeFacts
+   — interpretation, not compilation.
+2. **The same walk over expansion-baked static tables: 5.2 ms.** The
+   `Scanner` trait now exists (semantics-only: `first_kind`, `is_ws`,
+   `scan_one`; the implementation owns its alphabet layout — the
+   maintainer's design), `lexer!` computes the facts AT EXPANSION and
+   bakes `[u8;256]` sentinel tables + per-token DFAs as statics, and
+   the fused source rides it. Static memory bought 5% — the cost was
+   never the OnceLock or the Vec; **it is per-byte table walking
+   itself**. The emitted scanner compiles the same DFAs into
+   jump-table dispatch + SWAR bodies at 538 µs; any table walk is
+   ~3.5× off that, whatever the storage class.
+3. **Pull-mode over the compiled batch: 3.44 ms** (vs index-mode's
+   1.48 ms) — the walk's own pull calls, Spanned construction, and
+   peek double-pulls cost 2.3× over index arithmetic.
+
+The shipping default is the fastest correct pairing currently
+emittable (compiled batch + pull-mode walk). The 39% ceiling needs
+rung (b): the compiled pull form — `lexer!` emitting `next_token`
+from the same plan (SWAR bodies, baked dispatch, one token returned)
+— which is the same move the SIMD discussion was deferred for; the
+`Scanner` trait is its landing zone (a compiled impl overrides
+`scan_one`; every consumer rides it unchanged).

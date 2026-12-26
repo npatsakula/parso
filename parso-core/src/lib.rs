@@ -16,6 +16,7 @@ pub mod shape;
 mod bytes;
 #[cfg(feature = "simd")]
 pub mod simd;
+pub mod scanner;
 pub mod simd_bridge;
 pub mod lr;
 pub mod lex;

@@ -982,6 +982,61 @@ pub fn lexer(input: TokenStream) -> TokenStream {
         }
     });
 
+
+    // -----------------------------------------------------------------
+    // The scanner statics: the facts computed AT EXPANSION (analysis
+    // only — the checks already ran above) and baked as tables. The
+    // alphabet layout is this emission's business: 255 = the none
+    // sentinel (the gate caps kinds at 254).
+    let scanner_decls: Vec<TokenStream2> = {
+        let mut decls = Vec::new();
+        let facts = parso_core::facts::TokenFacts::of_regexes(
+            &to_re(&parsed.ws),
+            &lowered,
+        );
+        if let Some(facts) = &facts {
+            // FIRST_KIND: smallest kind whose exact firsts contain b
+            let mut table: Vec<u8> = vec![255u8; 256];
+            for (kind, set) in facts.firsts.iter().enumerate() {
+                for b in 0..=255u8 {
+                    if set.contains(b) && table[b as usize] == 255 {
+                        table[b as usize] = kind as u8;
+                    }
+                }
+            }
+            decls.push(quote! {
+                #[doc(hidden)]
+                pub const FIRST_KIND: [u8; 256] = [#(#table),*];
+            });
+            // per-token DFAs as statics, then the table
+            let mut entries: Vec<TokenStream2> = Vec::new();
+            for (k, dfa) in facts.tokens.iter().enumerate() {
+                let tname = format_ident!("__PARSO_SCAN_T{}", k);
+                let aname = format_ident!("__PARSO_SCAN_A{}", k);
+                let trans: Vec<u32> = dfa.transitions.clone();
+                let acc: Vec<bool> = dfa.accepting.clone();
+                let tn = trans.len();
+                let an = acc.len();
+                let start = dfa.start;
+                decls.push(quote! {
+                    #[doc(hidden)]
+                    pub static #tname: [u32; #tn] = [#(#trans),*];
+                    #[doc(hidden)]
+                    pub static #aname: [bool; #an] = [#(#acc),*];
+                });
+                entries.push(quote! { (&#tname, &#aname, #start) });
+            }
+            let entries_len = entries.len();
+            decls.push(quote! {
+                #[doc(hidden)]
+                pub static SCANNER_TOKENS: [(&'static [u32],
+                    &'static [bool], u32); #entries_len] =
+                    [#(#entries),*];
+            });
+        }
+        decls
+    };
+
     let expanded = quote! {
         #vis mod #module {
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -996,6 +1051,7 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             #[allow(non_upper_case_globals)]
             const DISPATCH: [u8; 256] = [#(#dispatch),*];
             #(#class_tables)*
+            #(#scanner_decls)*
 
             #once_lock
 
@@ -1016,6 +1072,39 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             /// the facts' exact first-kind table with per-token byte
             /// DFAs for candidate verification — the grammar is never
             /// re-described by hand anywhere downstream.
+            /// The unified scanner (parso_core::scanner::Scanner):
+            /// static tables computed AT EXPANSION from the same Re
+            /// description the checks and the emission consumed — the
+            /// alphabet layout (256-wide, sentinel 255) is this
+            /// impl's business, not the trait's.
+            impl ::parso_core::scanner::Scanner for #name {
+                fn first_kind(b: u8) -> ::core::option::Option<u8> {
+                    ::core::option::Option::Some(FIRST_KIND[b as usize])
+                }
+                fn is_ws(b: u8) -> bool {
+                    WS[b as usize]
+                }
+                fn scan_one(
+                    b: &[u8],
+                    from: usize,
+                ) -> ::core::option::Option<(u8, usize)> {
+                    match FIRST_KIND[b[from] as usize] {
+                        255 => ::core::option::Option::None,
+                        k => {
+                            let t = &SCANNER_TOKENS[k as usize];
+                            ::parso_core::scanner::scan_flat(
+                                t.0,
+                                t.1,
+                                t.2,
+                                b,
+                                from,
+                            )
+                            .map(|len| (k, len))
+                        }
+                    }
+                }
+            }
+
             pub fn __parso_simd_facts()
             -> ::core::option::Option<
                 ::parso_core::simd_bridge::BridgeFacts,

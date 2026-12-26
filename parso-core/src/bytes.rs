@@ -49,9 +49,9 @@ fn has_zero_byte(v: u64) -> bool {
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
 #[derive(Clone, Debug)]
 pub struct ByteDfa {
-    pub(crate) transitions: Vec<u32>,
-    pub(crate) accepting: Vec<bool>,
-    pub(crate) start: u32,
+    pub transitions: Vec<u32>,
+    pub accepting: Vec<bool>,
+    pub start: u32,
 }
 
 impl ByteDfa {

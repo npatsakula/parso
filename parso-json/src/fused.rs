@@ -13,16 +13,11 @@
 
 use crate::typed::JsonSource;
 use crate::{Error, Spanned};
-use parso_core::simd_bridge::{bridge_facts, BridgeFacts};
-use std::sync::OnceLock;
+use parso_core::scanner::Scanner;
 
-static FACTS: OnceLock<Option<BridgeFacts>> = OnceLock::new();
-
-fn facts() -> Option<&'static BridgeFacts> {
-    FACTS
-        .get_or_init(|| crate::jsontok::__parso_simd_facts())
-        .as_ref()
-}
+/// The grammar's baked scanner (lexer! emitted the tables at
+/// expansion — static data, no runtime construction).
+use crate::jsontok::JsonTok as Sc;
 
 /// The path stack the walk maintains: per-container frames (keys and
 /// array indices), pushed and popped as the walk opens them — cheaper
@@ -47,11 +42,6 @@ pub struct FusedCursor<'i> {
 
 impl<'i> FusedCursor<'i> {
     pub fn new(input: &'i str) -> Result<Self, Error> {
-        if facts().is_none() {
-            return Err(Error::custom(
-                "fused cursor unavailable for this grammar",
-            ));
-        }
         Ok(FusedCursor {
             input,
             pos: 0,
@@ -67,11 +57,9 @@ impl<'i> FusedCursor<'i> {
     }
 
     fn skip_ws(&mut self) {
-        let f = facts().expect("checked at construction");
-        let ws: &Vec<u8> = &f.ws;
         let b = self.input.as_bytes();
         let mut p = self.pos;
-        while p < b.len() && ws.contains(&b[p]) {
+        while p < b.len() && Sc::is_ws(b[p]) {
             p += 1;
         }
         self.pos = p;
@@ -85,20 +73,13 @@ impl<'i> FusedCursor<'i> {
             return Ok(Some(t));
         }
         self.skip_ws();
-        let f = facts().expect("checked at construction");
         let b = self.bytes();
         if self.pos >= b.len() {
             return Ok(None);
         }
         let start = self.pos;
-        let Some(kind) = f.first_kind(b[start]) else {
-            return Err(Error::syntax(
-                start,
-                format!("unexpected byte `{}`", b[start] as char),
-            ));
-        };
-        match f.scan_dfa(kind as usize, b, start) {
-            Some(len) => {
+        match Sc::scan_one(b, start) {
+            Some((kind, len)) => {
                 self.pos = start + len;
                 Ok(Some(Spanned {
                     kind: kind as usize,
@@ -108,7 +89,7 @@ impl<'i> FusedCursor<'i> {
             }
             None => Err(Error::syntax(
                 start,
-                format!("invalid token at byte {start}"),
+                format!("unexpected byte `{}`", b[start] as char),
             )),
         }
     }
@@ -277,6 +258,25 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
         self.cursor.pos = i;
         self.cursor.pending = None;
     }
+    fn push_frame(&mut self, key: &str) {
+        self.cursor.frames.push(Frame {
+            key: key.to_string(),
+            index: None,
+        });
+        self.cursor.depth += 1;
+    }
+    fn pop_frame(&mut self) {
+        self.cursor.frames.pop();
+        self.cursor.depth -= 1;
+    }
+    fn set_frame_key(&mut self, key: &str) {
+        if let Some(last) = self.cursor.frames.last_mut() {
+            last.key = key.to_string();
+        }
+    }
+    fn bump_frame(&mut self) {
+        self.cursor.bump_index();
+    }
     fn path_here(&self, at: usize) -> Vec<(String, Option<usize>)> {
         // the maintained stack IS the path (rendered from it; the
         // `at` parameter is honored only for the frames below it —
@@ -289,7 +289,3 @@ impl<'a> JsonSource<'a> for FusedSource<'a> {
             .collect()
     }
 }
-
-// bridge_facts re-exported for symmetry with the simd source's docs
-#[allow(unused_imports)]
-use bridge_facts as _bridge_facts;

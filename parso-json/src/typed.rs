@@ -48,6 +48,12 @@ pub trait JsonSource<'i> {
         let _ = at;
         Vec::new()
     }
+    // --- frame hooks (the fused walk's maintained path; batch
+    // sources reconstruct instead and take the no-ops) ---
+    fn push_frame(&mut self, _key: &str) {}
+    fn pop_frame(&mut self) {}
+    fn set_frame_key(&mut self, _key: &str) {}
+    fn bump_frame(&mut self) {}
 }
 
 /// The structural source: the simdjson-style stage 1 — spans and
@@ -441,6 +447,13 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
         self.text_range(ks + 1, ke - 1) == lit
     }
 
+    /// Content-bounds key comparison (pull mode's convention: the
+    /// caller computed the inside-the-quotes range already).
+    #[inline]
+    pub fn key_content_is(&self, ks: u32, ke: u32, lit: &str) -> bool {
+        self.text_range(ks, ke) == lit
+    }
+
     /// Whether the raw key carries escapes (the slow-path trigger).
     #[inline]
     pub fn key_is_escaped(&self, ks: u32, ke: u32) -> bool {
@@ -480,7 +493,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     // --- pulls (hand readers, adapters, the derive's slow path) ---
 
     #[inline]
-    fn pull(&mut self) -> Result<Option<Spanned>, Error> {
+    fn pull_opt(&mut self) -> Result<Option<Spanned>, Error> {
         match self.pending.take() {
             Some(t) => Ok(Some(t)),
             None => self.src.next_token(),
@@ -488,11 +501,11 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     }
 
     pub fn next_token(&mut self) -> Result<Option<Spanned>, Error> {
-        self.pull()
+        self.pull_opt()
     }
 
     fn expect(&mut self, want: usize, what: &str) -> Result<Spanned, Error> {
-        let t = match self.pull()? {
+        let t = match self.pull_opt()? {
             Some(t) => t,
             None => {
                 return Err(self.error_here(format!(
@@ -515,7 +528,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     pub fn begin_object(&mut self) -> Result<bool, Error> {
         self.enter()?;
         self.expect(K_LBRACE, "'{'")?;
-        match self.pull()? {
+        match self.pull_opt()? {
             Some(t) if t.kind == K_RBRACE => {
                 self.depth -= 1;
                 Ok(false)
@@ -530,7 +543,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
 
     /// The next key's raw token (the `:` consumed), or `None` at `}`.
     pub fn next_key(&mut self) -> Result<Option<Spanned>, Error> {
-        let t = match self.pull()? {
+        let t = match self.pull_opt()? {
             Some(t) => t,
             None => {
                 return Err(
@@ -579,7 +592,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     pub fn begin_array(&mut self) -> Result<bool, Error> {
         self.enter()?;
         self.expect(K_LBRACKET, "'['")?;
-        match self.pull()? {
+        match self.pull_opt()? {
             Some(t) if t.kind == K_RBRACKET => {
                 self.depth -= 1;
                 Ok(false)
@@ -594,7 +607,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
 
     /// `true` when another element follows (the `,` consumed).
     pub fn next_element(&mut self) -> Result<bool, Error> {
-        let t = match self.pull()? {
+        let t = match self.pull_opt()? {
             Some(t) => t,
             None => {
                 return Err(self.error_here(
@@ -624,7 +637,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
 
     /// Pulls one token for a scalar read — consumed on success.
     pub fn pull_value(&mut self) -> Result<Spanned, Error> {
-        match self.pull()? {
+        match self.pull_opt()? {
             Some(t) => Ok(t),
             None => Err(
                 self.error_here("expected a value, found end of input")
@@ -634,7 +647,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
 
     /// Peeks the next token's kind and span WITHOUT consuming it.
     pub fn peek_kind(&mut self) -> Result<(usize, Spanned), Error> {
-        match self.pull()? {
+        match self.pull_opt()? {
             Some(t) => {
                 self.pending = Some(t);
                 Ok((t.kind, t))
@@ -643,6 +656,59 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
                 self.error_here("expected a value, found end of input")
             ),
         }
+    }
+
+    /// A token's text borrowed for `'i` (the pull-mode reads).
+    #[inline]
+    pub fn text_i(&self, span: Spanned) -> &'i str {
+        &self.src.input()[span.start..span.start + span.len]
+    }
+
+    /// Pulls one token — the pull-mode walk's heartbeat (consumed on
+    /// success; kind checks are the caller's).
+    #[inline]
+    pub fn pull(&mut self) -> Result<Spanned, Error> {
+        self.pull_value()
+    }
+
+    /// Frame hooks (depth here, path frames on the source).
+    #[inline]
+    pub fn f_enter(&mut self, key: &'static str) -> Result<(), Error> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err(self.error_here("nesting limit exceeded"));
+        }
+        self.src.push_frame(key);
+        Ok(())
+    }
+    #[inline]
+    pub fn f_exit(&mut self) {
+        self.depth -= 1;
+        self.src.pop_frame();
+    }
+    #[inline]
+    pub fn f_key(&mut self, key: &'static str) {
+        self.src.set_frame_key(key);
+    }
+    #[inline]
+    pub fn f_bump(&mut self) {
+        self.src.bump_frame();
+    }
+
+    /// An error at a pulled token's position (the pull-mode channel:
+    /// the offset is the token's start; the path from the source).
+    pub fn err_span(
+        &self,
+        t: Spanned,
+        what: impl std::fmt::Display,
+    ) -> Error {
+        self.render_err(self.src.index(), t.start, what)
+    }
+
+    /// `what, found <token>` — the pull-mode value error.
+    pub fn value_err_span(&self, t: Spanned, what: &str) -> Error {
+        let found = self.text_i(t);
+        self.err_span(t, format!("{what}, found `{}`", found.escape_debug()))
     }
 
     pub fn consume_peeked(&mut self) {
@@ -657,7 +723,7 @@ impl<'i, S: JsonSource<'i>> JsonTyped<'i, S> {
     pub fn skip_value(&mut self) -> Result<(), Error> {
         let mut depth = 0i64;
         loop {
-            let t = match self.pull()? {
+            let t = match self.pull_opt()? {
                 Some(t) => t,
                 None => {
                     return Err(self.error_here(
@@ -866,9 +932,12 @@ impl<'i> ReadJson<'i> for Cow<'i, str> {
 
 /// Reads one json value of `T` and requires the input to end there.
 pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
-    #[cfg(feature = "simd")]
-    let mut cur = JsonTyped::new(crate::simd_source::SimdStructuralSource::new(input)?);
-    #[cfg(not(feature = "simd"))]
+    // The fused tier: the baked Scanner's static tables under the
+    // pull-mode walk — one pass, no batch.
+    // The shipped pairing: the emitted scanner's compiled batch under
+    // the pull-mode walk (the fused tier over baked statics measures
+    // 5.2 ms — per-byte table walks are interpretation speed however
+    // the tables are stored; compiled emission is rung (b)).
     let mut cur = JsonTyped::new(StructuralSource::new(input)?);
     let v = cur.value::<T>()?;
     if let Some(t) = cur.next_token()? {

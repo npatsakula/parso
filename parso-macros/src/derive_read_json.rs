@@ -1,24 +1,16 @@
-//! `#[derive(ReadJson)]` (docs/readjson.md) — a LOWERING compiler,
-//! the same move `lexer!` made for scanning: the macro knows the
-//! field list, the types, the dispatch, and generates the walk
-//! itself — index arithmetic over the source's raw token array in the
-//! user's crate. Nothing generic remains in the hot path; rustc sees
-//! a specialized reader.
-//!
-//! Generated shape per struct:
-//!
-//! * `read` — the fast path: `match (first key byte, key length)`
-//!   dispatch (collision-guarded), values inlined by type (numbers
-//!   parse from the token slice, strings unescape, arrays loop),
-//!   duplicates and separators inline, depth through `enter`/`exit`
-//!   (one call per container);
-//! * `__parso_read_json_slow_<Name>` — the exotic-key twin (escaped
-//!   key spellings like `"id"`): the driver-based object walk,
-//!   correctness over speed, entered by restart from the object start.
+//! `#[derive(ReadJson)]` (docs/readjson.md, docs/fused-walk.md rung
+//! 2) — the lowering compiler, PULL MODE: the generated walk pulls
+//! tokens into registers from the cursor (no index arithmetic over a
+//! materialized batch — the fused tier), hands the cursor down
+//! sequentially for nested reads, and maintains the path through the
+//! source's frame hooks. Everything is still derived from the field
+//! list and types; the grammar never appears here.
 //!
 //! Attribute syntax: `#[field = "jsonName"]` renames. `Option<T>`
-//! fields are absent-tolerant and null-rejecting (absent ≠ null);
-//! `Vec<T>` fields read repeated elements.
+//! fields are absent-tolerant and null-rejecting; `Vec<T>` fields
+//! read repeated elements. Escaped key spellings dispatch through a
+//! cold decoded match (pull mode cannot restart an object — the
+//! decoded arms are generated alongside the signature arms).
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -104,209 +96,9 @@ pub fn expand(input: TokenStream) -> TokenStream {
         });
     }
 
-    // ---- the value expression: reads at `p`, advances `p` ---------
-
-    fn generic_arg(seg: &syn::PathSegment) -> &syn::Type {
-        match &seg.arguments {
-            syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
-                match args.args.first() {
-                    Some(syn::GenericArgument::Type(t)) => t,
-                    _ => unreachable!("one generic argument"),
-                }
-            }
-            _ => unreachable!("Option/Vec with one argument"),
-        }
-    }
-
-    fn val_expr(life: &syn::Lifetime, ty: &syn::Type) -> TokenStream2 {
-        // &'i str: the zero-copy borrow — clean content borrows the
-        // input, escapes are an honest error.
-        if let syn::Type::Reference(r) = ty
-            && matches!(&*r.elem, syn::Type::Path(pp)
-                if pp.path.segments.last().is_some_and(|s| s.ident == "str"))
-        {
-            return quote! {{
-                if cur.kind_at(p) != 0 {
-                    return ::core::result::Result::Err(
-                        cur.value_err(p, "expected a string"),
-                    );
-                }
-                let (vs, ve) = cur.pair_at(p);
-                p += 1;
-                if cur.text_range(vs, ve).as_bytes()
-                    .contains(&b'\\')
-                {
-                    return ::core::result::Result::Err(
-                        cur.value_err(
-                            p - 1,
-                            "string contains escapes and cannot borrow \
-                             — use Cow or String",
-                        ),
-                    );
-                }
-                cur.borrow_range(vs + 1, ve - 1)
-            }};
-        }
-        let path = match ty {
-            syn::Type::Path(p) => p.clone(),
-            _ => {
-                // custom type: sync to the driver and delegate
-                return quote! {{
-                    cur.set_pos(p);
-                    let val = <#ty as ::parso_json::ReadJson<#life>>::read(cur)?;
-                    p = cur.pos();
-                    val
-                }};
-            }
-        };
-        let seg = path.path.segments.last().expect("non-empty path").clone();
-        let id = seg.ident.to_string();
-        match id.as_str() {
-            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32"
-            | "i64" | "isize" | "f32" | "f64" => {
-                let t = &seg.ident;
-                quote! {{
-                    if cur.kind_at(p) != 1 {
-                        return ::core::result::Result::Err(
-                            cur.value_err(p, "expected a number"),
-                        );
-                    }
-                    let (vs, ve) = cur.pair_at(p);
-                    p += 1;
-                    match cur.text_range(vs, ve).parse::<#t>() {
-                        ::core::result::Result::Ok(v) => v,
-                        ::core::result::Result::Err(_) => {
-                            let m = ::std::format!(
-                                "invalid number `{}`",
-                                cur.text_range(vs, ve)
-                            );
-                            return ::core::result::Result::Err(
-                                cur.err_at(p - 1, m),
-                            );
-                        }
-                    }
-                }}
-            }
-            "bool" => quote! {{
-                if cur.kind_at(p) == 8 {
-                    p += 1;
-                    true
-                } else if cur.kind_at(p) == 9 {
-                    p += 1;
-                    false
-                } else {
-                    return ::core::result::Result::Err(
-                        cur.value_err(p, "expected a boolean"),
-                    );
-                }
-            }},
-            "String" => quote! {{
-                if cur.kind_at(p) != 0 {
-                    return ::core::result::Result::Err(
-                        cur.value_err(p, "expected a string"),
-                    );
-                }
-                let (vs, ve) = cur.pair_at(p);
-                p += 1;
-                match ::parso_json::unescape_value(
-                    cur.text_range(vs + 1, ve - 1),
-                ) {
-                    ::core::result::Result::Ok(d) => d.into_owned(),
-                    ::core::result::Result::Err(e) => {
-                        return ::core::result::Result::Err(e)
-                    }
-                }
-            }},
-            "Option" => {
-                let inner = generic_arg(&seg);
-                let inner_expr = val_expr(life, inner);
-                quote! {{
-                    if cur.kind_at(p) == 10 {
-                        p += 1;
-                        ::core::option::Option::None
-                    } else {
-                        ::core::option::Option::Some(#inner_expr)
-                    }
-                }}
-            }
-            "Cow" => quote! {{
-                if cur.kind_at(p) != 0 {
-                    return ::core::result::Result::Err(
-                        cur.value_err(p, "expected a string"),
-                    );
-                }
-                let (vs, ve) = cur.pair_at(p);
-                p += 1;
-                if cur.text_range(vs, ve).as_bytes()
-                    .contains(&b'\\')
-                {
-                    // borrow_range, not text_range: the escaped branch
-                    // must produce Cow<'i, str> (text_range's elided
-                    // &self borrow would tie the Cow to the cursor)
-                    match ::parso_json::unescape_value(
-                        cur.borrow_range(vs + 1, ve - 1),
-                    ) {
-                        ::core::result::Result::Ok(d) => d,
-                        ::core::result::Result::Err(e) => {
-                            return ::core::result::Result::Err(e)
-                        }
-                    }
-                } else {
-                    ::std::borrow::Cow::Borrowed(
-                        cur.borrow_range(vs + 1, ve - 1),
-                    )
-                }
-            }},
-            "Vec" => {
-                let inner = generic_arg(&seg);
-                let elem = val_expr(life, inner);
-                quote! {{
-                    if cur.kind_at(p) != 4 {
-                        return ::core::result::Result::Err(
-                            cur.value_err(p, "expected '['"),
-                        );
-                    }
-                    cur.enter()?;
-                    p += 1;
-                    let mut v = ::std::vec::Vec::new();
-                    if cur.kind_at(p) != 5 {
-                        loop {
-                            v.push(#elem);
-                            if cur.kind_at(p) == 6 {
-                                p += 1;
-                            } else if cur.kind_at(p) == 5 {
-                                p += 1;
-                                break;
-                            } else {
-                                return ::core::result::Result::Err(
-                                    cur.value_err(p, "expected ',' or ']'"),
-                                );
-                            }
-                        }
-                    } else {
-                        p += 1;
-                    }
-                    cur.exit();
-                    v
-                }}
-            }
-            _ => quote! {{
-                cur.set_pos(p);
-                let val = <#ty as ::parso_json::ReadJson<#life>>::read(cur)?;
-                p = cur.pos();
-                val
-            }},
-        }
-    }
-
-    // The trait lifetime: the struct's own lifetime when it has
-    // exactly one (struct Book<'i> { name: &'i str }), a fresh 'i
-    // otherwise. Other params echo alongside.
-    let trait_life = match input
-        .generics
-        .lifetimes()
-        .collect::<Vec<_>>()
-        .as_slice()
+    // The trait lifetime: the struct's own when it has exactly one,
+    // a fresh 'i otherwise; other params echo alongside.
+    let trait_life = match input.generics.lifetimes().collect::<Vec<_>>().as_slice()
     {
         [only] => only.lifetime.clone(),
         _ => syn::Lifetime::new("'i", proc_macro2::Span::call_site()),
@@ -314,12 +106,7 @@ pub fn expand(input: TokenStream) -> TokenStream {
     let mut generic_params = quote! { #trait_life };
     for param in &input.generics.params {
         let p = match param {
-            // lifetimes: the single-lifetime case is trait_life
-            // itself (echoing it again duplicates the param); more
-            // than one lifetime is unsupported v1
-            syn::GenericParam::Lifetime(_) => {
-                continue;
-            }
+            syn::GenericParam::Lifetime(_) => continue,
             syn::GenericParam::Type(t) => {
                 let id = &t.ident;
                 let bounds = &t.bounds;
@@ -339,49 +126,251 @@ pub fn expand(input: TokenStream) -> TokenStream {
     }
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
 
-    // ---- the fast arms ---------------------------------------------
+    // ---- the value expression: pulls a token, converts -----------
+
+    fn generic_arg(seg: &syn::PathSegment) -> &syn::Type {
+        match &seg.arguments {
+            syn::PathArguments::AngleBracketed(args) if args.args.len() == 1 => {
+                match args.args.first() {
+                    Some(syn::GenericArgument::Type(t)) => t,
+                    _ => unreachable!("one generic argument"),
+                }
+            }
+            _ => unreachable!("Option/Vec with one argument"),
+        }
+    }
+
+    fn val_expr(
+        life: &syn::Lifetime,
+        ty: &syn::Type,
+    ) -> TokenStream2 {
+        if let syn::Type::Reference(r) = ty
+            && matches!(&*r.elem, syn::Type::Path(pp)
+                if pp.path.segments.last().is_some_and(|s| s.ident == "str"))
+        {
+            return quote! {{
+                let v = cur.pull()?;
+                if v.kind != 0 {
+                    return ::core::result::Result::Err(
+                        cur.value_err_span(v, "expected a string"),
+                    );
+                }
+                if cur.text_i(v).as_bytes().contains(&b'\\') {
+                    return ::core::result::Result::Err(
+                        cur.value_err_span(
+                            v,
+                            "string contains escapes and cannot borrow \\
+                             — use Cow or String",
+                        ),
+                    );
+                }
+                cur.borrow_range(
+                    v.start as u32 + 1,
+                    (v.start + v.len) as u32 - 1,
+                )
+            }};
+        }
+        let path = match ty {
+            syn::Type::Path(p) => p.clone(),
+            _ => {
+                return quote! {{
+                    <#ty as ::parso_json::ReadJson<#life>>::read(cur)?
+                }};
+            }
+        };
+        let seg = path.path.segments.last().expect("non-empty path").clone();
+        let id = seg.ident.to_string();
+        match id.as_str() {
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32"
+            | "i64" | "isize" | "f32" | "f64" => {
+                let t = &seg.ident;
+                quote! {{
+                    let v = cur.pull()?;
+                    if v.kind != 1 {
+                        return ::core::result::Result::Err(
+                            cur.value_err_span(v, "expected a number"),
+                        );
+                    }
+                    match cur.text_i(v).parse::<#t>() {
+                        ::core::result::Result::Ok(x) => x,
+                        ::core::result::Result::Err(_) => {
+                            let m = ::std::format!(
+                                "invalid number `{}`",
+                                cur.text_i(v)
+                            );
+                            return ::core::result::Result::Err(
+                                cur.err_span(v, m),
+                            );
+                        }
+                    }
+                }}
+            }
+            "bool" => quote! {{
+                let v = cur.pull()?;
+                match v.kind {
+                    8 => true,
+                    9 => false,
+                    _ => {
+                        return ::core::result::Result::Err(
+                            cur.value_err_span(v, "expected a boolean"),
+                        )
+                    }
+                }
+            }},
+            "String" => quote! {{
+                let v = cur.pull()?;
+                if v.kind != 0 {
+                    return ::core::result::Result::Err(
+                        cur.value_err_span(v, "expected a string"),
+                    );
+                }
+                let body = cur.borrow_range(
+                    v.start as u32 + 1,
+                    (v.start + v.len) as u32 - 1,
+                );
+                match ::parso_json::unescape_value(body) {
+                    ::core::result::Result::Ok(d) => d.into_owned(),
+                    ::core::result::Result::Err(e) => {
+                        return ::core::result::Result::Err(e)
+                    }
+                }
+            }},
+            "Cow" => quote! {{
+                let v = cur.pull()?;
+                if v.kind != 0 {
+                    return ::core::result::Result::Err(
+                        cur.value_err_span(v, "expected a string"),
+                    );
+                }
+                let body = cur.borrow_range(
+                    v.start as u32 + 1,
+                    (v.start + v.len) as u32 - 1,
+                );
+                if !body.as_bytes().contains(&b'\\') {
+                    ::std::borrow::Cow::Borrowed(body)
+                } else {
+                    match ::parso_json::unescape_value(body) {
+                        ::core::result::Result::Ok(d) => d,
+                        ::core::result::Result::Err(e) => {
+                            return ::core::result::Result::Err(e)
+                        }
+                    }
+                }
+            }},
+            "Option" => {
+                let inner = generic_arg(&seg);
+                let inner_expr = val_expr(life, inner);
+                quote! {{
+                    if cur.peek_kind()?.0 == 10 {
+                        cur.consume_peeked();
+                        ::core::option::Option::None
+                    } else {
+                        ::core::option::Option::Some(#inner_expr)
+                    }
+                }}
+            }
+            "Vec" => {
+                let inner = generic_arg(&seg);
+                let elem = val_expr(life, inner);
+                quote! {{
+                    let v = cur.pull()?;
+                    if v.kind != 4 {
+                        return ::core::result::Result::Err(
+                            cur.value_err_span(v, "expected '['"),
+                        );
+                    }
+                    cur.f_enter("")?;
+                    let mut out = ::std::vec::Vec::new();
+                    if cur.peek_kind()?.0 != 5 {
+                        loop {
+                            cur.f_bump();
+                            out.push(#elem);
+                            let s = cur.pull()?;
+                            match s.kind {
+                                6 => continue,
+                                5 => break,
+                                _ => {
+                                    return ::core::result::Result::Err(
+                                        cur.value_err_span(
+                                            s,
+                                            "expected ',' or ']'",
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        cur.consume_peeked();
+                    }
+                    cur.f_exit();
+                    out
+                }}
+            }
+            _ => quote! {{
+                <#ty as ::parso_json::ReadJson<#life>>::read(cur)?
+            }},
+        }
+    }
+
+    // ---- the signature arms and the decoded twins ------------------
 
     let mut seen: HashSet<(u8, usize)> = HashSet::new();
     let mut arms: Vec<TokenStream2> = Vec::new();
+    let mut decoded_arms: Vec<TokenStream2> = Vec::new();
     for f in &fs {
         let acc = &f.ident;
         let n = &f.json_name;
         let expr = val_expr(&trait_life, &f.ty);
         let bytes = n.as_bytes();
         let first = bytes[0];
-        // u32: the key-signature arithmetic is over token offsets
+        // u32: the signature arithmetic is over token offsets
         let len = bytes.len() as u32;
         let guard = if seen.contains(&(first, len as usize)) {
-            quote! { if cur.key_matches(ks, ke, #n) }
+            quote! { if cur.key_content_is(ks, ke, #n) }
         } else {
             seen.insert((first, len as usize));
             quote! {}
         };
         let null_check = if f.optional {
             quote! {
-                if cur.kind_at(p) == 10 {
+                if cur.peek_kind()?.0 == 10 {
                     let m = concat!(
                         "null where a value was expected for `", #n, "`"
                     );
-                    return ::core::result::Result::Err(cur.value_err(p, m));
+                    return ::core::result::Result::Err(
+                        cur.error_here(m),
+                    );
                 }
             }
         } else {
             quote! {}
         };
-        arms.push(quote! {
-            (#first, #len) #guard => {
-                if #acc.is_some() {
-                    let m = concat!("duplicate field `", #n, "`");
-                    return ::core::result::Result::Err(cur.err_at(kk, m));
-                }
-                #null_check
-                #acc = ::core::option::Option::Some(#expr);
+        let body = quote! {
+            if #acc.is_some() {
+                let m = concat!("duplicate field `", #n, "`");
+                return ::core::result::Result::Err(cur.error_here(m));
             }
-        });
+            cur.f_key(#n);
+            #null_check
+            #acc = ::core::option::Option::Some(#expr);
+        };
+        arms.push(quote! { (#first, #len) #guard => { #body } });
+        decoded_arms.push(quote! { #n => { #body } });
     }
 
-    // ---- the assembly and declarations ------------------------------
+    // ---- declarations and assembly -----------------------------------
+
+    let acc_decls: Vec<_> = fs
+        .iter()
+        .map(|f| {
+            let i = &f.ident;
+            let t = &f.ty;
+            quote! {
+                let mut #i: ::core::option::Option<#t> =
+                    ::core::option::Option::None;
+            }
+        })
+        .collect();
 
     let assemble: Vec<_> = fs
         .iter()
@@ -398,62 +387,10 @@ pub fn expand(input: TokenStream) -> TokenStream {
         })
         .collect();
 
-    let acc_decls: Vec<_> = fs
-        .iter()
-        .map(|f| {
-            let i = &f.ident;
-            let t = &f.ty;
-            quote! {
-                let mut #i: ::core::option::Option<#t> =
-                    ::core::option::Option::None;
-            }
-        })
-        .collect();
-
-    // ---- the slow twin ------------------------------------------------
-
-    let slow_arms: Vec<_> = fs
-        .iter()
-        .map(|f| {
-            let i = &f.ident;
-            let n = &f.json_name;
-            let t = &f.ty;
-            let null_check = if f.optional {
-                quote! {
-                    if cur.peek_kind()?.0 == 10 {
-                        let m = concat!(
-                            "null where a value was expected for `", #n, "`"
-                        );
-                        return ::core::result::Result::Err(
-                            cur.error_here(m),
-                        );
-                    }
-                }
-            } else {
-                quote! {}
-            };
-            quote! {
-                #n => {
-                    if #i.is_some() {
-                        let m = concat!("duplicate field `", #n, "`");
-                        return ::core::result::Result::Err(
-                            cur.error_here(m),
-                        );
-                    }
-                    #null_check
-                    #i = ::core::option::Option::Some(
-                        cur.value::<#t>()?,
-                    );
-                }
-            }
-        })
-        .collect();
-
     let slow_fn = format_ident!(
         "__parso_read_json_slow_{}",
         name.to_string().to_lowercase(),
     );
-
 
     let expanded = quote! {
         const _: () = {
@@ -462,95 +399,105 @@ pub fn expand(input: TokenStream) -> TokenStream {
                 fn read<S: ::parso_json::JsonSource<#trait_life>>(
                     cur: &mut ::parso_json::JsonTyped<#trait_life, S>,
                 ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
-                    // The fast path: the walk IS this code — index
-                    // arithmetic over the source's token array.
-                    let mut p = cur.pos();
-                    let obj_start = p;
-                    if cur.kind_at(p) != 2 {
+                    // The pull-mode walk: tokens in registers, the
+                    // cursor handed down, the path maintained through
+                    // frame hooks.
+                    let t = cur.pull()?;
+                    if t.kind != 2 {
                         return ::core::result::Result::Err(
-                            cur.value_err(p, "expected '{'"),
+                            cur.value_err_span(t, "expected '{'"),
                         );
                     }
-                    cur.enter()?;
-                    p += 1;
+                    cur.f_enter("")?;
                     #( #acc_decls )*
-                    if cur.kind_at(p) == 3 {
-                        cur.exit();
-                        cur.set_pos(p + 1);
-                    } else {
+                    let mut t = cur.pull()?;
+                    if t.kind != 3 {
                         'fields: loop {
-                            if cur.kind_at(p) != 0 {
+                            if t.kind != 0 {
                                 return ::core::result::Result::Err(
-                                    cur.value_err(
-                                        p, "expected a string key",
+                                    cur.value_err_span(
+                                        t, "expected a string key",
                                     ),
                                 );
                             }
-                            let (ks, ke) = cur.pair_at(p);
-                            let kk = p;
-                            p += 1;
-                            if cur.kind_at(p) != 7 {
+                            let ks = t.start as u32 + 1;
+                            let ke = (t.start + t.len) as u32 - 1;
+                            let c = cur.pull()?;
+                            if c.kind != 7 {
                                 return ::core::result::Result::Err(
-                                    cur.value_err(p, "expected ':'"),
+                                    cur.value_err_span(c, "expected ':'"),
                                 );
                             }
-                            p += 1;
-                            match (cur.byte_at(ks + 1), ke - ks - 2) {
+                            match (cur.byte_at(ks), ke - ks) {
                                 #( #arms )*
                                 _ => {
-                                    if cur.key_is_escaped(ks, ke) {
-                                        // exotic spelling: restart the
-                                        // object through the slow twin
-                                        cur.set_pos(obj_start);
-                                        return #slow_fn(cur);
+                                    // escaped known spellings dispatch
+                                    // cold (pull mode cannot restart an
+                                    // object); anything else skips at
+                                    // the token level
+                                    let raw = cur.borrow_range(ks, ke);
+                                    if raw.as_bytes().contains(&b'\\') {
+                                        let key =
+                                            ::parso_json::unescape_value(raw)?
+                                                .into_owned();
+                                        match key.as_str() {
+                                            #( #decoded_arms )*
+                                            _ => cur.skip_value()?,
+                                        }
+                                    } else {
+                                        cur.skip_value()?;
                                     }
-                                    p = cur.skip_from(p)?;
                                 }
                             }
-                            match cur.kind_at(p) {
-                                6 => p += 1,
-                                3 => {
-                                    p += 1;
-                                    break 'fields;
+                            let s = cur.pull()?;
+                            match s.kind {
+                                6 => {
+                                    t = cur.pull()?;
+                                    if t.kind == 3 {
+                                        return ::core::result::Result::Err(
+                                            cur.value_err_span(
+                                                t,
+                                                "expected a string key",
+                                            ),
+                                        );
+                                    }
+                                    continue 'fields;
                                 }
+                                3 => break 'fields,
                                 _ => {
                                     return ::core::result::Result::Err(
-                                        cur.value_err(
-                                            p,
+                                        cur.value_err_span(
+                                            s,
                                             "expected ',' or '}'",
                                         ),
                                     )
                                 }
                             }
                         }
-                        cur.exit();
-                        cur.set_pos(p);
                     }
+                    cur.f_exit();
                     ::core::result::Result::Ok(#name { #( #assemble )* })
                 }
             }
 
+            // The driver-tier twin over any source — the escaped-key
+            // cold path's shape and a differential target. Unreferenced
+            // in the fast path (pull mode dispatches decoded arms
+            // inline); kept for hand callers and tests.
+            #[allow(dead_code)]
             fn #slow_fn<#generic_params, S: ::parso_json::JsonSource<#trait_life>>(
                 cur: &mut ::parso_json::JsonTyped<#trait_life, S>,
             ) -> ::core::result::Result<#name #ty_generics, ::parso_json::Error> {
-                // The exotic-key twin: escaped key spellings decode and
-                // dispatch through the driver — cold by construction.
                 #( #acc_decls )*
                 if cur.begin_object()? {
                     while let Some(k) = cur.next_key()? {
                         if cur.key_has_escape(k) {
                             let key = cur.decode_key(k)?;
                             match key.as_str() {
-                                #( #slow_arms )*
+                                #( #decoded_arms )*
                                 _ => cur.skip_value()?,
                             }
                         } else {
-                            // raw keys own the fast path; a hand caller
-                            // reaching here still walks correctly
-                            if false {
-                                // shape symmetry: the raw dispatch is
-                                // the fast path's, never this arm's
-                            }
                             cur.skip_value()?;
                         }
                     }
@@ -559,8 +506,5 @@ pub fn expand(input: TokenStream) -> TokenStream {
             }
         };
     };
-    if std::env::var_os("PARSO_DUMP").is_some() {
-        eprintln!("{expanded}");
-    }
     expanded.into()
 }
