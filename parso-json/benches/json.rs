@@ -13,7 +13,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use criterion::black_box;
 use criterion::criterion_group;
 use criterion::criterion_main;
-use criterion::profiler::Profiler;
 use criterion::Criterion;
 use criterion::Throughput;
 use parso_json::Json;
@@ -353,29 +352,8 @@ fn convert(t: &JsonTok<'_>) -> &'static str {
     }
 }
 
-/// gperftools hook, active only under `--profile-time` (see the
-/// criterion profiling guide; criterion 0.5 dropped its cpuprofiler
-/// feature, so the trait is implemented by hand).
-struct Gperf;
-
-impl Profiler for Gperf {
-    fn start_profiling(&mut self, benchmark_id: &str, _dir: &std::path::Path) {
-        let name = benchmark_id.replace(['/', '\\', ' '], "_");
-        cpuprofiler::PROFILER
-            .lock()
-            .unwrap()
-            .start(format!("{name}.pb"))
-            .expect("profiler start");
-    }
-
-    fn stop_profiling(&mut self, _benchmark_id: &str, _dir: &std::path::Path) {
-        cpuprofiler::PROFILER
-            .lock()
-            .unwrap()
-            .stop()
-            .expect("profiler stop");
-    }
-}
+#[path = "../../benches/support/gperf.rs"]
+mod gperf;
 
 /// The parser tiers alone, on prebuilt tokens: the boxed AST and the
 /// table tape are the references for the direct-coded tier.
@@ -702,7 +680,7 @@ fn bench_json(c: &mut Criterion) {
 
 criterion_group! {
     name = benches;
-    config = Criterion::default().with_profiler(Gperf);
+    config = gperf::config();
     targets = bench_json, bench_json_random, bench_lr_tiers
 }
 criterion_main!(benches);

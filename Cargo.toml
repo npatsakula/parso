@@ -91,11 +91,14 @@ jit = ["dep:parso-jit-cranelift"]
 [dev-dependencies]
 proptest = "1"
 criterion = { version = "0.5", default-features = false }
-# Dev-only: the gperftools hook behind `--profile-time` in the benches.
-cpuprofiler = "0.0.4"
 mimalloc = "0.1"
 # Dev-only: the oracle the counted lexer's MessagePack is held to.
 rmpv = "1"
+
+# The gperftools hook behind `--profile-time`, under `RUSTFLAGS="--cfg gperf"`
+# (benches/support/gperf.rs).
+[target.'cfg(gperf)'.dev-dependencies]
+cpuprofiler = "0.0.4"
 
 [[example]]
 name = "calc"
@@ -120,3 +123,7 @@ required-features = ["macros"]
 
 [profile.release]
 debug = 1
+
+[lints.rust]
+# `--cfg gperf` builds the benches' profiler hook (benches/support/gperf.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gperf)'] }

@@ -12,8 +12,6 @@ serde = "1"
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
-# Dev-only: the gperftools hook behind `--profile-time` in benches/json.rs.
-cpuprofiler = "0.0.4"
 mimalloc = "0.1"
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +21,15 @@ serde = { version = "1", features = ["derive"] }
 # its correctly rounded reading, as `str::parse` is.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
+# The gperftools hook behind `--profile-time`, under `RUSTFLAGS="--cfg gperf"`
+# (benches/support/gperf.rs).
+[target.'cfg(gperf)'.dev-dependencies]
+cpuprofiler = "0.0.4"
+
 [[bench]]
 name = "json"
 harness = false
+
+[lints.rust]
+# `--cfg gperf` builds the benches' profiler hook (benches/support/gperf.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(gperf)'] }

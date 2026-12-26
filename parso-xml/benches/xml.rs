@@ -13,33 +13,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use criterion::black_box;
 use criterion::criterion_group;
 use criterion::criterion_main;
-use criterion::profiler::Profiler;
 use criterion::Criterion;
 use criterion::Throughput;
 use parso_xml::Xml;
 
-/// gperftools hook, active only under `--profile-time` (see
-/// parso-json/benches/json.rs).
-struct Gperf;
-
-impl Profiler for Gperf {
-    fn start_profiling(&mut self, benchmark_id: &str, _dir: &std::path::Path) {
-        let name = benchmark_id.replace(['/', '\\', ' '], "_");
-        cpuprofiler::PROFILER
-            .lock()
-            .unwrap()
-            .start(format!("{name}.pb"))
-            .expect("profiler start");
-    }
-
-    fn stop_profiling(&mut self, _benchmark_id: &str, _dir: &std::path::Path) {
-        cpuprofiler::PROFILER
-            .lock()
-            .unwrap()
-            .stop()
-            .expect("profiler stop");
-    }
-}
+#[path = "../../benches/support/gperf.rs"]
+mod gperf;
 
 /// A mixed-content catalog: elements with attributes, text runs with
 /// entities, CDATA, comments, PIs — ~1 MB, deterministic.
@@ -277,7 +256,7 @@ fn bench_xml(c: &mut Criterion) {
 
 criterion_group! {
     name = benches;
-    config = Criterion::default().with_profiler(Gperf);
+    config = gperf::config();
     targets = bench_xml
 }
 criterion_main!(benches);
