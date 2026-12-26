@@ -7,6 +7,19 @@ use quote::quote;
 mod read;
 mod write;
 
+/// Where emitted code finds `parso_xml`: by its name where the user
+/// depends on it, as `parso::xml` through the facade otherwise.
+#[derive(Clone, Copy)]
+struct Krate;
+
+impl quote::ToTokens for Krate {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        tokens.extend(parso_derive::runtime("parso-xml", "xml"));
+    }
+}
+
+const KRATE: Krate = Krate;
+
 /// `#[derive(ReadXml)]` — docs/typed.md rung 4: the ceremony-hider,
 /// generating straight-line monomorphized reads on the `Typed`
 /// cursor (attribute syntax in `read.rs`).
@@ -27,8 +40,8 @@ fn write_stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_xml::WriteXml for #name #ty_generics #where_clause {
-            fn write(&self, _: &str, _: &mut ::parso_xml::Writer) -> ::core::result::Result<(), ::parso_xml::Error> {
+        impl #impl_generics #KRATE::WriteXml for #name #ty_generics #where_clause {
+            fn write(&self, _: &str, _: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }
@@ -40,16 +53,16 @@ fn stand_in(input: &syn::DeriveInput) -> proc_macro2::TokenStream {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_xml::ReadXml for #name #ty_generics #where_clause {
+        impl #impl_generics #KRATE::ReadXml for #name #ty_generics #where_clause {
             type State = ();
-            fn head(_: &::parso_xml::ElementHead<'_>) -> ::core::result::Result<(), ::parso_xml::Error> {
+            fn head(_: &#KRATE::ElementHead<'_>) -> ::core::result::Result<(), #KRATE::Error> {
                 ::core::unimplemented!()
             }
-            fn body<S: ::parso_xml::EventSource>(
-                _: &mut ::parso_xml::Typed<S>,
+            fn body<S: #KRATE::EventSource>(
+                _: &mut #KRATE::Typed<S>,
                 _: (),
                 _: bool,
-            ) -> ::core::result::Result<Self, ::parso_xml::Error> {
+            ) -> ::core::result::Result<Self, #KRATE::Error> {
                 ::core::unimplemented!()
             }
         }

@@ -32,10 +32,12 @@
 //! circles and paths in the order they stand.
 //!
 //! What crosses from `head` to `body` is a generated type in a `const _`
-//! block (serde's hygiene pattern); paths are absolute `::parso_xml::`.
+//! block (serde's hygiene pattern); paths are absolute, `::parso_xml::`
+//! or `::parso::xml::` through the facade (`KRATE`).
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
+use crate::KRATE;
 use quote::{format_ident, quote};
 use parso_derive::model::{self, Fmt, OwnKey, Place, Value};
 use syn::{Data, DeriveInput, Fields, Ident};
@@ -239,7 +241,7 @@ fn expand_struct(
             quote! {
                 __Pending::Unknown(name) => {
                     let _ = closed;
-                    return Err(cur.error_at_child(::parso_xml::ErrorKind::Unknown {
+                    return Err(cur.error_at_child(#KRATE::ErrorKind::Unknown {
                         what: "element",
                         name: ::std::string::ToString::to_string(&name),
                         nearest: ::core::option::Option::None,
@@ -263,7 +265,7 @@ fn expand_struct(
     let variant: Vec<Ident> = (0..children.len()).map(|i| format_ident!("C{}", i)).collect();
     let pending_variants = children.iter().zip(&variant).map(|(c, v)| {
         let ty = &c.ty;
-        quote! { #v(<#ty as ::parso_xml::ReadXml>::State, &'static str), }
+        quote! { #v(<#ty as #KRATE::ReadXml>::State, &'static str), }
     });
     let slots = children.iter().zip(&slot).map(|(c, s)| {
         let ty = &c.ty;
@@ -277,8 +279,8 @@ fn expand_struct(
         // Where no namespace is said here, the name as written, as it was
         // before namespaces; the child's own type may still say one.
         let route = match ns {
-            Some(_) => quote! { ::parso_xml::__private::tag_in::<#ty>(head, #tag, <#name as ::parso_xml::ReadXml>::NS) },
-            None => quote! { ::parso_xml::__private::tag_in::<#ty>(head, #tag, ::core::option::Option::None) },
+            Some(_) => quote! { #KRATE::__private::tag_in::<#ty>(head, #tag, <#name as #KRATE::ReadXml>::NS) },
+            None => quote! { #KRATE::__private::tag_in::<#ty>(head, #tag, ::core::option::Option::None) },
         };
         let index = match c.many {
             Many::All => quote! { ::core::option::Option::Some(#s.len()) },
@@ -286,7 +288,7 @@ fn expand_struct(
         };
         quote! {
             if let ::core::option::Option::Some(tag) = #route.map_err(|e| (e, #tag, #index))? {
-                return match <#ty as ::parso_xml::ReadXml>::head(head) {
+                return match <#ty as #KRATE::ReadXml>::head(head) {
                     Ok(st) => Ok(__Pending::#v(st, tag)),
                     Err(e) => Err((e, tag, #index)),
                 };
@@ -305,7 +307,7 @@ fn expand_struct(
             _ => quote! {
                 __Pending::#v(st, tag) => {
                     if #s.is_some() {
-                        return Err(cur.error_at_child(::parso_xml::ErrorKind::Duplicate {
+                        return Err(cur.error_at_child(#KRATE::ErrorKind::Duplicate {
                             what: "element",
                             name: ::std::string::String::from(#tag),
                             first: ::core::option::Option::None,
@@ -325,7 +327,7 @@ fn expand_struct(
                 #f: match #s {
                     ::core::option::Option::Some(v) => v,
                     ::core::option::Option::None => {
-                        return Err(cur.error_in_element(::parso_xml::ErrorKind::Missing {
+                        return Err(cur.error_in_element(#KRATE::ErrorKind::Missing {
                             field: ::std::borrow::Cow::Borrowed(concat!("<", #tag, ">")),
                         }));
                     }
@@ -339,7 +341,7 @@ fn expand_struct(
             quote! { let mut __text = ::std::string::String::new(); },
             quote! { ::core::option::Option::Some(&mut __text) },
             quote! {
-                #f: match <#ty as ::parso_xml::HeadValue>::from_text(__text) {
+                #f: match <#ty as #KRATE::HeadValue>::from_text(__text) {
                     Ok(v) => v,
                     Err(e) => return Err(cur.in_element(e)),
                 },
@@ -365,27 +367,27 @@ fn expand_struct(
                 #unknown_variant
             }
 
-            impl ::parso_xml::ReadXml for #name {
+            impl #KRATE::ReadXml for #name {
                 type State = #state_name;
                 #ns_const
                 #namespaced
                 fn head(
-                    head: &::parso_xml::ElementHead<'_>,
-                ) -> Result<#state_name, ::parso_xml::Error> {
+                    head: &#KRATE::ElementHead<'_>,
+                ) -> Result<#state_name, #KRATE::Error> {
                     #head_check
                     Ok(#state_name { #( #head_reads )* })
                 }
-                fn body<S: ::parso_xml::EventSource>(
-                    cur: &mut ::parso_xml::Typed<S>,
+                fn body<S: #KRATE::EventSource>(
+                    cur: &mut #KRATE::Typed<S>,
                     state: #state_name,
                     closed: bool,
-                ) -> Result<#name, ::parso_xml::Error> {
+                ) -> Result<#name, #KRATE::Error> {
                     #( #slots )*
                     #text_slot
                     if !closed {
                         while let ::core::option::Option::Some((pending, closed)) = cur.child(
                             #text_arg,
-                            |head: &::parso_xml::ElementHead<'_>| {
+                            |head: &#KRATE::ElementHead<'_>| {
                                 #( #routes )*
                                 #unknown_route
                             },
@@ -426,14 +428,15 @@ fn ns_walk<'t>(ns: &Option<String>, types: impl Iterator<Item = &'t syn::Type>) 
     if ns.is_some() || types.is_empty() {
         return (quote! {}, quote! {});
     }
-    let found = quote! { static __NS: ::parso_xml::__private::NsFound = ::parso_xml::__private::NsFound::new(); };
+    let found = quote! { static __NS: #KRATE::__private::NsFound = #KRATE::__private::NsFound::new(); };
+    let walks = types.iter().map(|ty| quote! { <#ty as #KRATE::ReadXml>::__ns_walk(walk) });
     let fns = quote! {
         #[inline]
         fn namespaced() -> bool {
-            __NS.get(<Self as ::parso_xml::ReadXml>::__ns_walk)
+            __NS.get(<Self as #KRATE::ReadXml>::__ns_walk)
         }
-        fn __ns_walk(walk: &mut ::parso_xml::__private::NsWalk) -> bool {
-            walk.enter(&__NS).unwrap_or_else(|| false #( || <#types as ::parso_xml::ReadXml>::__ns_walk(walk) )*)
+        fn __ns_walk(walk: &mut #KRATE::__private::NsWalk) -> bool {
+            walk.enter(&__NS).unwrap_or_else(|| false #( || #walks )*)
         }
     };
     (found, fns)
@@ -481,7 +484,7 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
     let slot: Vec<Ident> = (0..variants.len()).map(|i| format_ident!("V{}", i)).collect();
     let tags: Vec<&String> = variants.iter().map(|v| &v.tag).collect();
     let state_variants = variants.iter().zip(&slot).map(|(v, s)| match &v.ty {
-        Some(ty) => quote! { #s(<#ty as ::parso_xml::ReadXml>::State), },
+        Some(ty) => quote! { #s(<#ty as #KRATE::ReadXml>::State), },
         None => quote! { #s, },
     });
     let ns_const = ns_const(ns);
@@ -489,7 +492,7 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
     let heads: Vec<TokenStream2> = variants.iter().zip(&slot).map(|(v, s)| {
         let tag = &v.tag;
         match &v.ty {
-            Some(ty) => quote! { #tag => Ok(#state_name::#s(<#ty as ::parso_xml::ReadXml>::head(head)?)), },
+            Some(ty) => quote! { #tag => Ok(#state_name::#s(<#ty as #KRATE::ReadXml>::head(head)?)), },
             None => quote! { #tag => Ok(#state_name::#s), },
         }
     }).collect();
@@ -497,12 +500,12 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
         let (ident, tag) = (&v.ident, &v.tag);
         match &v.ty {
             Some(ty) => quote! {
-                #state_name::#s(st) => Ok(#name::#ident(<#ty as ::parso_xml::ReadXml>::body(cur, st, closed)?)),
+                #state_name::#s(st) => Ok(#name::#ident(<#ty as #KRATE::ReadXml>::body(cur, st, closed)?)),
             },
             None => quote! {
                 #state_name::#s => {
                     if !closed && cur.child(::core::option::Option::None, |_| Ok::<(), _>(()))?.is_some() {
-                        return Err(cur.error_at_child(::parso_xml::ErrorKind::Type {
+                        return Err(cur.error_at_child(#KRATE::ErrorKind::Type {
                             expected: ::std::borrow::Cow::Borrowed(concat!("an empty <", #tag, ">")),
                             found: ::std::borrow::Cow::Borrowed("one with a child"),
                         }));
@@ -522,15 +525,15 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
                 #( #state_variants )*
             }
 
-            impl ::parso_xml::ReadXml for #name {
+            impl #KRATE::ReadXml for #name {
                 type State = #state_name;
                 const TAGS: ::core::option::Option<&'static [&'static str]> =
                     ::core::option::Option::Some(&[ #( #tags ),* ]);
                 #ns_const
                 #namespaced
                 fn head(
-                    head: &::parso_xml::ElementHead<'_>,
-                ) -> Result<#state_name, ::parso_xml::Error> {
+                    head: &#KRATE::ElementHead<'_>,
+                ) -> Result<#state_name, #KRATE::Error> {
                     match head.name {
                         #( #heads )*
                         // Routed here by its namespace, under a prefix.
@@ -540,11 +543,11 @@ fn expand_enum(name: &Ident, data: &syn::DataEnum, ns: &Option<String>) -> syn::
                         },
                     }
                 }
-                fn body<S: ::parso_xml::EventSource>(
-                    cur: &mut ::parso_xml::Typed<S>,
+                fn body<S: #KRATE::EventSource>(
+                    cur: &mut #KRATE::Typed<S>,
                     state: #state_name,
                     closed: bool,
-                ) -> Result<#name, ::parso_xml::Error> {
+                ) -> Result<#name, #KRATE::Error> {
                     match state {
                         #( #bodies )*
                     }

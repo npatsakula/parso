@@ -136,6 +136,7 @@
 //!   re-exported;
 //! * [`protobuf`] (feature `protobuf`) — the protobuf wire format, the
 //!   `parso-protobuf` member re-exported;
+//! * [`xml`] (feature `xml`) — XML, the `parso-xml` member re-exported;
 //! * [`http`] (feature `http`) — HTTP/1 heads, strict or by profile, the
 //!   length of the body after one and a chunked body read, the
 //!   `parso-http` member re-exported;
@@ -222,6 +223,9 @@ pub use parso_der as der;
 
 #[cfg(feature = "protobuf")]
 pub use parso_protobuf as protobuf;
+
+#[cfg(feature = "xml")]
+pub use parso_xml as xml;
 
 #[cfg(feature = "jit")]
 pub use parso_jit_cranelift as jit;

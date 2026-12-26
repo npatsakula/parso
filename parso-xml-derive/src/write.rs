@@ -11,6 +11,7 @@
 use crate::read::{container, marks};
 use parso_derive::model::Place;
 use proc_macro2::TokenStream as TokenStream2;
+use crate::KRATE;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields};
 
@@ -43,8 +44,8 @@ pub(crate) fn expand_input(input: &DeriveInput) -> syn::Result<TokenStream2> {
         Data::Union(_) => return Err(syn::Error::new(name.span(), "WriteXml derives on structs and enums")),
     };
     Ok(quote! {
-        impl #impl_generics ::parso_xml::WriteXml for #name #ty_generics #where_clause {
-            fn write(&self, tag: &str, out: &mut ::parso_xml::Writer) -> ::core::result::Result<(), ::parso_xml::Error> {
+        impl #impl_generics #KRATE::WriteXml for #name #ty_generics #where_clause {
+            fn write(&self, tag: &str, out: &mut #KRATE::Writer) -> ::core::result::Result<(), #KRATE::Error> {
                 #body
             }
         }
@@ -67,10 +68,10 @@ fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>
             attrs.push(match crate::read::inside(&f.ty, "Option") {
                 Some(_) => quote! {
                     if let ::core::option::Option::Some(v) = &self.#field {
-                        out.attr(#n, &::parso_xml::WriteValue::value_text(v))?;
+                        out.attr(#n, &#KRATE::WriteValue::value_text(v))?;
                     }
                 },
-                None => quote! { out.attr(#n, &::parso_xml::WriteValue::value_text(&self.#field))?; },
+                None => quote! { out.attr(#n, &#KRATE::WriteValue::value_text(&self.#field))?; },
             });
         } else if m.text {
             if text.is_some() {
@@ -79,10 +80,10 @@ fn write_struct(fields: &syn::punctuated::Punctuated<syn::Field, syn::Token![,]>
             if m.tag.is_some() {
                 return Err(syn::Error::new(field.span(), "`#[xml(text)]` is the element's own text and has no name"));
             }
-            text = Some(quote! { out.text(&::parso_xml::WriteValue::value_text(&self.#field))?; });
+            text = Some(quote! { out.text(&#KRATE::WriteValue::value_text(&self.#field))?; });
         } else {
             let n = m.tag.unwrap_or(own);
-            children.push(quote! { ::parso_xml::WriteXml::write(&self.#field, #n, out)?; });
+            children.push(quote! { #KRATE::WriteXml::write(&self.#field, #n, out)?; });
         }
     }
     Ok(quote! {
@@ -126,7 +127,7 @@ fn write_enum(name: &syn::Ident, data: &syn::DataEnum, ns: &TokenStream2) -> syn
             Fields::Unnamed(f) if f.unnamed.len() == 1 => quote! {
                 #name::#ident(v) => {
                     #ns
-                    ::parso_xml::WriteXml::write(v, #tag, out)
+                    #KRATE::WriteXml::write(v, #tag, out)
                 }
             },
             _ => {

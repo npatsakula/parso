@@ -1163,6 +1163,7 @@ dependencies = [
  "parso-protobuf",
  "parso-record",
  "parso-toml",
+ "parso-xml",
  "proptest",
  "rmpv",
 ]

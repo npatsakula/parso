@@ -47,6 +47,7 @@ parso-toml = { path = "parso-toml", version = "0.1.0", optional = true }
 parso-bson = { path = "parso-bson", version = "0.1.0", optional = true }
 parso-der = { path = "parso-der", version = "0.1.0", optional = true }
 parso-protobuf = { path = "parso-protobuf", version = "0.1.0", optional = true }
+parso-xml = { path = "parso-xml", version = "0.1.0", optional = true }
 parso-nix = { path = "parso-nix", version = "0.1.0", optional = true }
 parso-http = { path = "parso-http", version = "0.1.0", optional = true }
 parso-jit-cranelift = { path = "parso-jit-cranelift", version = "0.1.0", optional = true }
@@ -61,9 +62,6 @@ miette = ["parso-core/miette"]
 # `parso_json` as `parso::json` (the macros are how its scanners are
 # generated).
 json = ["dep:parso-json", "macros"]
-# The historical name of the json feature, kept so existing build
-# commands keep working.
-serde = ["json"]
 # `parso_msgpack` as `parso::msgpack`.
 msgpack = ["dep:parso-msgpack", "macros"]
 # `parso_cbor` as `parso::cbor`.
@@ -82,6 +80,8 @@ bson-extjson = ["bson", "parso-bson/extjson"]
 der = ["dep:parso-der", "macros"]
 # `parso_protobuf` as `parso::protobuf`.
 protobuf = ["dep:parso-protobuf", "macros"]
+# `parso_xml` as `parso::xml`.
+xml = ["dep:parso-xml", "macros"]
 macros = ["dep:parso-macros"]
 # `parso::stream::Buffered::next_async`, the stream of values over a
 # tokio `AsyncRead`: off by default, tokio's version pinned.
