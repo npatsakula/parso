@@ -1,0 +1,454 @@
+//! The `lexer!` proc macro: a token-definition DSL whose grammars are
+//! validated **at compile time** by the same construction checks the
+//! runtime engine uses (`parso_core::lex::Lexer::new` — the six
+//! reversibility checks). A grammar that would fail construction
+//! becomes a compile error pointing at the DSL.
+//!
+//! ```ignore
+//! parso::lexer! {
+//!     Kind {
+//!         ws    = [' ' '\n' '\t'];
+//!         Ident = ['a'..='z'] ['a'..='z' '0'..='9']*;
+//!         Int   = ['0'..='9']+;
+//!         Let   = "let";
+//!     }
+//! }
+//! ```
+//!
+//! Emits: an enum with one variant per token (declaration order) and
+//! `fn lex(&str) -> Result<Vec<(Kind, Range<usize>)>, LexError>` over
+//! **byte** spans, using the byte-level UTF-8 automata. The whitespace
+//! must be a plain character set; its smallest character becomes the
+//! separator the checks require.
+//!
+//! Expression syntax, by precedence: alternation `a | b`, sequence by
+//! juxtaposition, postfix `*` `+` `?`, and atoms: string literals
+//! `"let"`, character literals `'x'`, classes `['a'..='z' '_']` with
+//! optional negation `[^'"' '\\']`, and groups `( ... )`.
+
+use proc_macro::TokenStream;
+use proc_macro2::{Span, TokenStream as TokenStream2};
+use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
+use syn::{Ident, Lit, Token};
+
+use parso_core::lex::Lexer;
+use parso_core::re::Re;
+
+// ---------------------------------------------------------------------
+// The DSL's abstract syntax
+
+struct LexerInput {
+    name: Ident,
+    ws: Expr,
+    /// (variant name, expression) in declaration order.
+    tokens: Vec<(Ident, Expr)>,
+}
+
+impl Parse for LexerInput {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let name: Ident = input.parse()?;
+        if name == "ws" {
+            return Err(syn::Error::new(name.span(), "`ws` is reserved"));
+        }
+        let content;
+        syn::braced!(content in input);
+        let mut ws: Option<Expr> = None;
+        let mut tokens = Vec::new();
+        while !content.is_empty() {
+            let ident: Ident = content.parse()?;
+            if ident != "ws" && tokens.iter().any(|(n, _)| *n == ident) {
+                return Err(syn::Error::new(ident.span(), "duplicate token name"));
+            }
+            content.parse::<Token![=]>()?;
+            let expr = Expr::parse_top(&content)?;
+            content.parse::<Token![;]>()?;
+            if ident == "ws" {
+                ws = Some(expr);
+            } else {
+                tokens.push((ident, expr));
+            }
+        }
+        let Some(ws) = ws else {
+            return Err(syn::Error::new(
+                name.span(),
+                "the lexer must define `ws = …` (whitespace)",
+            ));
+        };
+        if tokens.is_empty() {
+            return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
+        }
+        Ok(LexerInput { name, ws, tokens })
+    }
+}
+
+struct Expr {
+    span: Span,
+    kind: ExprKind,
+}
+
+enum ExprKind {
+    Sym(char),
+    Str(String),
+    /// Character class: ranges, negated or not.
+    Class(Vec<(char, char)>, bool),
+    Concat(Vec<Expr>),
+    Alt(Vec<Expr>),
+    /// Language subtraction, left-associated: `a - b - c`.
+    Diff(Vec<Expr>),
+    Star(Box<Expr>),
+    Plus(Box<Expr>),
+    Opt(Box<Expr>),
+}
+
+impl Expr {
+    /// Alternation level: `diff | diff | …`.
+    fn parse_top(input: ParseStream) -> syn::Result<Expr> {
+        let mut branches = vec![Self::parse_diff(input)?];
+        while input.peek(Token![|]) {
+            input.parse::<Token![|]>()?;
+            branches.push(Self::parse_diff(input)?);
+        }
+        Ok(if branches.len() == 1 {
+            branches.pop().expect("one branch")
+        } else {
+            let span = branches.first().expect("nonempty").span;
+            Expr { span, kind: ExprKind::Alt(branches) }
+        })
+    }
+
+    /// Difference level: `seq - seq - …` — language subtraction, the
+    /// keyword-versus-identifier pattern (`Ident = ['a'..='z']+ - "let"`).
+    fn parse_diff(input: ParseStream) -> syn::Result<Expr> {
+        let first = Self::parse_seq(input)?;
+        if !input.peek(Token![-]) {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        while input.peek(Token![-]) {
+            input.parse::<Token![-]>()?;
+            terms.push(Self::parse_seq(input)?);
+        }
+        let span = terms.first().expect("nonempty").span;
+        Ok(Expr { span, kind: ExprKind::Diff(terms) })
+    }
+
+    /// Sequence level: juxtaposed postfix atoms.
+    fn parse_seq(input: ParseStream) -> syn::Result<Expr> {
+        let mut parts = Vec::new();
+        while !(input.is_empty()
+            || input.peek(Token![;])
+            || input.peek(Token![|])
+            || input.peek(Token![-]))
+        {
+            parts.push(Self::parse_postfix(input)?);
+        }
+        if parts.is_empty() {
+            return Err(input.error("expected an expression"));
+        }
+        Ok(if parts.len() == 1 {
+            parts.pop().expect("one part")
+        } else {
+            let span = parts.first().expect("nonempty").span;
+            Expr { span, kind: ExprKind::Concat(parts) }
+        })
+    }
+
+    fn parse_postfix(input: ParseStream) -> syn::Result<Expr> {
+        let mut atom = Self::parse_atom(input)?;
+        loop {
+            let kind = if input.peek(Token![*]) {
+                input.parse::<Token![*]>()?;
+                ExprKind::Star
+            } else if input.peek(Token![+]) {
+                input.parse::<Token![+]>()?;
+                ExprKind::Plus
+            } else if input.peek(Token![?]) {
+                input.parse::<Token![?]>()?;
+                ExprKind::Opt
+            } else {
+                return Ok(atom);
+            };
+            let span = atom.span;
+            atom = Expr { span, kind: kind(Box::new(atom)) };
+        }
+    }
+
+    fn parse_atom(input: ParseStream) -> syn::Result<Expr> {
+        let span = input.span();
+        if input.peek(syn::token::Bracket) {
+            let inner;
+            let group = syn::bracketed!(inner in input);
+            let _ = group;
+            let mut expr = Self::parse_class(&inner)?;
+            expr.span = span;
+            return Ok(expr);
+        }
+        if input.peek(syn::token::Paren) {
+            let inner;
+            syn::parenthesized!(inner in input);
+            return Self::parse_top(&inner);
+        }
+        let lit: Lit = input.parse()?;
+        match lit {
+            Lit::Str(s) => Ok(Expr { span: s.span(), kind: ExprKind::Str(s.value()) }),
+            Lit::Char(c) => Ok(Expr { span: c.span(), kind: ExprKind::Sym(c.value()) }),
+            other => Err(syn::Error::new(other.span(), "expected a literal, class or group")),
+        }
+    }
+
+    fn parse_class(input: ParseStream) -> syn::Result<Expr> {
+        let span = input.span();
+        let negated = if input.peek(Token![^]) {
+            input.parse::<Token![^]>()?;
+            true
+        } else {
+            false
+        };
+        let mut ranges = Vec::new();
+        while !input.is_empty() {
+            let lo: Lit = input.parse()?;
+            let Lit::Char(lo) = lo else {
+                return Err(syn::Error::new(lo.span(), "classes contain character literals"));
+            };
+            let lo = lo.value();
+            let hi = if input.peek(Token![..=]) {
+                input.parse::<Token![..=]>()?;
+                let hi: Lit = input.parse()?;
+                let hi_span = hi.span();
+                let Lit::Char(hi) = hi else {
+                    return Err(syn::Error::new(hi_span, "range end must be a character"));
+                };
+                let hi = hi.value();
+                if hi < lo {
+                    return Err(syn::Error::new(hi_span, "range end precedes its start"));
+                }
+                hi
+            } else if input.peek(Token![..]) {
+                input.parse::<Token![..]>()?;
+                let hi: Lit = input.parse()?;
+                let Lit::Char(hi) = hi else {
+                    return Err(syn::Error::new(hi.span(), "range end must be a character"));
+                };
+                let hi_span = hi.span();
+                let hi = hi.value();
+                if hi < lo {
+                    return Err(syn::Error::new(hi_span, "range end precedes its start"));
+                }
+                hi
+            } else {
+                lo
+            };
+            ranges.push((lo, hi));
+        }
+        if ranges.is_empty() {
+            return Err(syn::Error::new(span, "empty character class"));
+        }
+        Ok(Expr { span, kind: ExprKind::Class(ranges, negated) })
+    }
+}
+
+// ---------------------------------------------------------------------
+// Lowering: to runtime values (compile-time checking) and to code.
+
+fn expand_ranges(ranges: &[(char, char)]) -> Vec<char> {
+    let mut out = Vec::new();
+    for &(lo, hi) in ranges {
+        let mut c = lo as u32;
+        while c <= hi as u32 {
+            if let Some(ch) = char::from_u32(c) {
+                out.push(ch);
+            }
+            c += 1;
+        }
+    }
+    out
+}
+
+fn to_re(expr: &Expr) -> Re<char> {
+    match &expr.kind {
+        ExprKind::Sym(c) => Re::sym(*c),
+        ExprKind::Str(s) => Re::string(s.chars()),
+        ExprKind::Class(ranges, false) => Re::set(expand_ranges(ranges)),
+        ExprKind::Class(ranges, true) => Re::not_set(expand_ranges(ranges)),
+        ExprKind::Concat(parts) => Re::concat_all(parts.iter().map(to_re)),
+        ExprKind::Alt(parts) => Re::union_all(parts.iter().map(to_re)),
+        ExprKind::Diff(parts) => {
+            let mut iter = parts.iter().map(to_re);
+            let mut acc = iter.next().expect("nonempty");
+            for sub in iter {
+                acc = acc.inter(sub.complement());
+            }
+            acc
+        }
+        ExprKind::Star(inner) => to_re(inner).star(),
+        ExprKind::Plus(inner) => to_re(inner).plus(),
+        ExprKind::Opt(inner) => to_re(inner).opt(),
+    }
+}
+
+fn to_tokens(expr: &Expr) -> TokenStream2 {
+    match &expr.kind {
+        ExprKind::Sym(c) => quote! { ::parso::re::Re::sym(#c) },
+        ExprKind::Str(s) => quote! { ::parso::re::Re::string(#s.chars()) },
+        ExprKind::Class(ranges, false) => {
+            let chars = expand_ranges(ranges);
+            quote! { ::parso::re::Re::set([#(#chars),*]) }
+        }
+        ExprKind::Class(ranges, true) => {
+            let chars = expand_ranges(ranges);
+            quote! { ::parso::re::Re::not_set([#(#chars),*]) }
+        }
+        ExprKind::Concat(parts) => {
+            let parts = parts.iter().map(to_tokens);
+            quote! { ::parso::re::Re::concat_all([#(#parts),*]) }
+        }
+        ExprKind::Alt(parts) => {
+            let parts = parts.iter().map(to_tokens);
+            quote! { ::parso::re::Re::union_all([#(#parts),*]) }
+        }
+        ExprKind::Diff(parts) => {
+            let parts = parts.iter().map(to_tokens);
+            quote! {{
+                let mut iter = [#(#parts),*].into_iter();
+                let mut acc = iter.next().expect("nonempty");
+                for sub in iter {
+                    acc = acc.inter(sub.complement());
+                }
+                acc
+            }}
+        }
+        ExprKind::Star(inner) => {
+            let inner = to_tokens(inner);
+            quote! { #inner.star() }
+        }
+        ExprKind::Plus(inner) => {
+            let inner = to_tokens(inner);
+            quote! { #inner.plus() }
+        }
+        ExprKind::Opt(inner) => {
+            let inner = to_tokens(inner);
+            quote! { #inner.opt() }
+        }
+    }
+}
+
+/// The whitespace must be a plain character set; its smallest character
+/// is the separator the construction checks need.
+fn ws_chars(expr: &Expr) -> syn::Result<Vec<char>> {
+    fn collect(expr: &Expr, out: &mut Vec<char>) -> bool {
+        match &expr.kind {
+            ExprKind::Sym(c) => {
+                out.push(*c);
+                true
+            }
+            ExprKind::Class(ranges, false) => {
+                out.extend(expand_ranges(ranges));
+                true
+            }
+            ExprKind::Alt(parts) => parts.iter().all(|p| collect(p, out)),
+            _ => false,
+        }
+    }
+    let mut chars = Vec::new();
+    if !collect(expr, &mut chars) || chars.is_empty() {
+        return Err(syn::Error::new(
+            expr.span,
+            "`ws` must be a plain character set (literals, classes, `|`)",
+        ));
+    }
+    Ok(chars)
+}
+
+// ---------------------------------------------------------------------
+// The macro
+
+#[proc_macro]
+pub fn lexer(input: TokenStream) -> TokenStream {
+    let parsed: LexerInput = match syn::parse(input) {
+        Ok(p) => p,
+        Err(e) => return e.to_compile_error().into(),
+    };
+
+    // Compile-time checking: run the real construction checks on the
+    // lowered expressions.
+    let ws_re = to_re(&parsed.ws);
+    let regexes: Vec<Re<char>> = parsed.tokens.iter().map(|(_, e)| to_re(e)).collect();
+    let ws_chars = match ws_chars(&parsed.ws) {
+        Ok(c) => c,
+        Err(e) => return e.to_compile_error().into(),
+    };
+    let mut sorted = ws_chars;
+    sorted.sort_unstable();
+    let ws_out = sorted[0];
+    if let Err(e) = Lexer::new(ws_out, ws_re, regexes) {
+        return syn::Error::new(
+            parsed.name.span(),
+            format!("the lexer fails construction: {e}"),
+        )
+        .to_compile_error()
+        .into();
+    }
+
+    // Emission: the enum, and `lex` over the byte-level automata,
+    // constructed once behind a `OnceLock`.
+    let name = &parsed.name;
+    let variants: Vec<&Ident> = parsed.tokens.iter().map(|(n, _)| n).collect();
+    let runtime_regexes: Vec<TokenStream2> =
+        parsed.tokens.iter().map(|(_, e)| to_tokens(e)).collect();
+    let runtime_ws = to_tokens(&parsed.ws);
+    let lexers_ident = format_ident!("__PARSO_LEXERS_{}", name);
+    let kind_arms: Vec<TokenStream2> = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| quote! { #i => #name::#v, })
+        .collect();
+    // Emitted under a module named after the enum (lowercased), so
+    // several lexers coexist: `kind::lex(..)`, `kind::Kind::Let`.
+    let module = format_ident!("{}", name.to_string().to_lowercase());
+    let expanded = quote! {
+        mod #module {
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            pub enum #name {
+                #(#variants),*
+            }
+
+            pub fn lex(
+            input: &str,
+        ) -> ::core::result::Result<
+            ::std::vec::Vec<(#name, ::core::ops::Range<usize>)>,
+            ::parso::lex::LexError,
+        > {
+            static #lexers_ident: ::std::sync::OnceLock<(
+                ::parso::lex::Lexer<char>,
+                ::parso::lex::ByteLexer,
+            )> = ::std::sync::OnceLock::new();
+            let (lexer, bytes) = #lexers_ident.get_or_init(|| {
+                let lexer = ::parso::lex::Lexer::new(
+                    #ws_out,
+                    #runtime_ws,
+                    ::std::vec![#(#runtime_regexes),*],
+                )
+                .expect("grammar validated at compile time");
+                let bytes = lexer
+                    .compile_bytes()
+                    .expect("automata compiled at compile time");
+                (lexer, bytes)
+            });
+            bytes.lex_str(input).map(|spans| {
+                spans
+                    .into_iter()
+                    .map(|s| {
+                        let kind = match s.kind {
+                            #(#kind_arms)*
+                            _ => ::core::unreachable!("kind indices come from the macro"),
+                        };
+                        (kind, s.start..s.start + s.len)
+                    })
+                    .collect()
+                })
+            }
+        }
+    };
+    expanded.into()
+}

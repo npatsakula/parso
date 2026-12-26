@@ -1,17 +1,26 @@
-//! parso — runtime-constructible, provably reversible lexers and CFG parsers.
+//! parso — runtime-constructible, provably reversible lexers and CFG
+//! parsers, a Rust port of Askar Safin's Haskell `Lex.hs`.
 //!
-//! A Rust port of the ideas in Askar Safin's Haskell `Lex.hs`:
+//! The engine lives in [`parso_core`]; this crate is the facade:
 //!
-//! * [`re`] — extended regular expressions (with intersection and complement)
-//!   built on Brzozowski derivatives with canonicalizing smart constructors.
+//! * [`re`] — extended regular expressions (intersection, complement)
+//!   on Brzozowski derivatives, DFAs and merged product automata;
+//! * [`lex`] — the reversible lexer: six decidable construction
+//!   checks, byte-level UTF-8 automata, run-state SWAR skipping;
+//! * [`cfg`] — grammar IR, validation, an LR(1)-promoting parser, a
+//!   minimal-parenthesization reversible printer, ambiguity checking;
+//! * [`json`] (feature `serde`) — serde JSON on the whole stack;
+//! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
+//!   at compile time.
 
 #![forbid(unsafe_code)]
 
-pub mod cfg;
-pub mod re;
+pub use parso_core::cfg;
+pub use parso_core::lex;
+pub use parso_core::re;
 
 #[cfg(feature = "serde")]
-pub mod json;
-mod bytes;
-mod lr;
-pub mod lex;
+pub use parso_core::json;
+
+#[cfg(feature = "macros")]
+pub use parso_macros::lexer;
