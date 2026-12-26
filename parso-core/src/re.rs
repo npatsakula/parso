@@ -207,6 +207,65 @@ impl<T: Clone + Ord> Re<T> {
         self.union(Re::Eps)
     }
 
+    /// Bounded repetition, `r{lo..=hi}`: `lo` copies then `hi − lo`
+    /// optionals. Pure lowering — the construction checks apply to the
+    /// result unchanged. Panics outside `lo <= hi <= REPEAT_LIMIT`
+    /// (a misuse caught at construction time; inside `lexer!` that is
+    /// compile time).
+    pub fn repeat(self, lo: usize, hi: usize) -> Self {
+        assert!(lo <= hi, "repeat: lower bound {lo} exceeds upper {hi}");
+        assert!(hi <= REPEAT_LIMIT, "repeat: {hi} exceeds REPEAT_LIMIT ({REPEAT_LIMIT})");
+        let mut parts: Vec<Re<T>> = Vec::with_capacity(hi);
+        for _ in 0..lo {
+            parts.push(self.clone());
+        }
+        for _ in lo..hi {
+            parts.push(self.clone().opt());
+        }
+        Re::concat_all(parts)
+    }
+
+    /// Fixed-width length-prefixed repetition: `base`, then exactly
+    /// `width` digits from `digit` (which must be a [`Re::Set`]),
+    /// encoding `n` in base `|digit|`, then `n` copies of `body` —
+    /// `#03xxx` under `counted('#', 0-9, 2, x)`. Lowers to the union
+    /// over **all** `n < |digit|^width`; panics past
+    /// `COUNTED_LIMIT` unions — a capped union would accept `#03x` but
+    /// reject a longer count the field can still encode, which is a
+    /// correctness lie, not a cap. (Variable-width length prefixes are
+    /// context-sensitive and out of reach for any regex frontend by
+    /// design; they belong to a consumer that reads the count and
+    /// drives the loop itself.)
+    pub fn counted(base: Self, digit: Self, width: usize, body: Self) -> Self {
+        let digits: Vec<T> = match &digit {
+            Re::Set(items) => items.iter().cloned().collect(),
+            _ => panic!("counted: the digit argument must be Re::Set"),
+        };
+        let radix = digits.len();
+        assert!(radix >= 2, "counted: the digit set needs at least two digits");
+        let combos = radix.pow(width as u32);
+        assert!(
+            combos <= COUNTED_LIMIT,
+            "counted: {radix}^{width} = {combos} exceeds COUNTED_LIMIT ({COUNTED_LIMIT})"
+        );
+        let mut arms: Vec<Re<T>> = Vec::with_capacity(combos);
+        for n in 0..combos {
+            // n in base `radix`, zero-padded to `width` digits.
+            let mut word = vec![digits[0].clone(); width];
+            let mut rest = n;
+            for slot in word.iter_mut().rev() {
+                *slot = digits[rest % radix].clone();
+                rest /= radix;
+            }
+            let mut arm = Re::string(word);
+            for _ in 0..n {
+                arm = arm.concat(body.clone());
+            }
+            arms.push(arm);
+        }
+        base.concat(Re::union_all(arms))
+    }
+
     /// Does the expression match the empty string?
     pub fn nullable(&self) -> bool {
         match self {
@@ -352,6 +411,23 @@ impl Re<char> {
     pub fn denotes_empty_language(&self) -> bool {
         self.equivalent(&Re::Empty)
     }
+
+    /// Case-insensitive ASCII string: each ASCII letter becomes the
+    /// two-letter class, every other char stays exact (no multi-char
+    /// case folding — `ß`, `ﬁ` and friends are not folded).
+    pub fn string_ci(items: impl IntoIterator<Item = char>) -> Self {
+        let parts: Vec<Re<char>> = items
+            .into_iter()
+            .map(|c| {
+                if c.is_ascii_alphabetic() {
+                    Re::set([c.to_ascii_lowercase(), c.to_ascii_uppercase()])
+                } else {
+                    Re::sym(c)
+                }
+            })
+            .collect();
+        Re::concat_all(parts)
+    }
 }
 
 /// Knows how to find a symbol outside a given finite set — needed to
@@ -402,6 +478,13 @@ pub struct Dfa<T> {
 /// Upper bound on compiled automaton size; pathological expressions
 /// (intersection-heavy) can be exponential.
 pub const DFA_STATE_LIMIT: usize = 1 << 16;
+
+/// Cap for [`Re::repeat`] bounds — construction-time misuse.
+pub const REPEAT_LIMIT: usize = 1024;
+
+/// Cap for [`Re::counted`] unions — past this the unroll would not
+/// compile in reasonable time or space for a token regex.
+pub const COUNTED_LIMIT: usize = 4096;
 
 /// [`Re::compile_dfa`] failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1133,5 +1216,105 @@ mod tests {
         // Display.
         assert_eq!(Re::set(['a', 'b']).to_string(), "['a', 'b']");
         assert_eq!(Re::not_set(['a']).to_string(), "[^'a']");
+    }
+
+    #[test]
+    fn repeat_lowers_to_the_right_language() {
+        use super::*;
+        let r = Re::sym('a');
+        let hand = Re::sym('a')
+            .clone()
+            .concat(Re::sym('a').clone())
+            .concat(Re::sym('a').clone().opt())
+            .concat(Re::sym('a').clone().opt());
+        assert!(Re::sym('a').repeat(2, 4).equivalent(&hand));
+        for (text, ok) in [
+            ("a", false),
+            ("aa", true),
+            ("aaa", true),
+            ("aaaa", true),
+            ("aaaaa", false),
+        ] {
+            assert_eq!(Re::sym('a').repeat(2, 4).matches(text.chars()), ok, "{text}");
+        }
+        // Closed bounds: exact copies.
+        assert!(r.repeat(3, 3).equivalent(&Re::string("aaa".chars())));
+    }
+
+    #[test]
+    fn counted_is_the_exact_length_language() {
+        use super::*;
+        let digit = Re::set('0'..='9');
+        let re = Re::counted(Re::sym('#'), digit, 2, Re::sym('x'));
+        // Enumerate both directions up to the encoding bound.
+        for n in 0..100usize {
+            let text = format!("#{n:02}{}", "x".repeat(n));
+            assert!(re.matches(text.chars()), "must accept {text:?}");
+            let short = format!("#{n:02}{}", "x".repeat(n.saturating_sub(1)));
+            if n > 0 {
+                assert!(!re.matches(short.chars()), "must reject {short:?}");
+            }
+            let long = format!("#{n:02}{}", "x".repeat(n + 1));
+            assert!(!re.matches(long.chars()), "must reject {long:?}");
+        }
+        // The zero count: `#00` with nothing after it.
+        assert!(re.matches("#00".chars()));
+        // Wrong prefix or width: rejected.
+        assert!(!re.matches("00".chars()));
+        assert!(!re.matches("#0x".chars()));
+    }
+
+    #[test]
+    fn counted_and_repeat_survive_the_construction_checks() {
+        use crate::lex::Lexer;
+        let digit = Re::set('0'..='9');
+        let hex = Re::counted(Re::sym('#'), digit, 1, Re::set(['a'..='f'].into_iter().flatten()));
+        let lexer =
+            Lexer::new(' ', Re::set([' ']), vec![hex]).expect("counted token passes the checks");
+        let engine = lexer.compile_bytes().expect("byte tables compile");
+        assert_eq!(
+            engine
+                .lex_str("#3abc")
+                .unwrap()
+                .iter()
+                .map(|t| (t.kind, t.start, t.len))
+                .collect::<Vec<_>>(),
+            vec![(0, 0, 5)]
+        );
+        assert!(engine.lex_str("#3abcd").is_err(), "past the count: error");
+    }
+
+    #[test]
+    fn string_ci_folds_ascii_only() {
+        use super::*;
+        let re = Re::string_ci("let".chars());
+        for text in ["let", "Let", "lEt", "LEt", "leT", "LeT", "lET", "LET"] {
+            assert!(re.matches(text.chars()), "{text}");
+        }
+        assert!(!re.matches("lett".chars()));
+        assert!(!re.matches("le".chars()));
+        // Non-ASCII stays exact: é has no single-char fold here.
+        let re = Re::string_ci("é".chars());
+        assert!(re.matches("é".chars()));
+        assert!(!re.matches("É".chars()));
+    }
+
+    #[test]
+    #[should_panic(expected = "REPEAT_LIMIT")]
+    fn repeat_past_the_limit_panics() {
+        use super::*;
+        Re::sym('a').repeat(0, 5000);
+    }
+
+    #[test]
+    #[should_panic(expected = "COUNTED_LIMIT")]
+    fn counted_past_the_limit_panics() {
+        use super::*;
+        Re::counted(
+            Re::sym('#'),
+            Re::set('0'..='9'),
+            5,
+            Re::sym('x'),
+        );
     }
 }

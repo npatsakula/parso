@@ -1161,8 +1161,11 @@ mod tests {
                 );
             }
             let text = std::str::from_utf8(bytes).unwrap();
-            let project = |r: Result<Vec<crate::lex::Spanned>, _>| {
+            // Errors pin by offset: the byte engine computes an
+            // expected set, the char engine reports position only.
+            let project = |r: Result<Vec<crate::lex::Spanned>, crate::lex::LexError>| {
                 r.map(|v| v.into_iter().map(|t| (t.kind, t.start, t.len)).collect::<Vec<_>>())
+                    .map_err(|e| e.offset)
             };
             assert_eq!(
                 project(lexer.lex_spans(text.chars())),
