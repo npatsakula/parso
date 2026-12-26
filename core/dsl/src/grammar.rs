@@ -283,6 +283,19 @@ fn names_of(items: &[Item]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// A label is a variant of the typed vocabulary: with `$` read as `_`,
+/// an identifier that a raw one can stand for, or empty (a rule's only
+/// production, or a group's unnamed alternative).
+fn check_label(label: &str, pos: At) -> Result<(), Error> {
+    let name = label.replace('$', "_");
+    let mut chars = name.chars();
+    let ident = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if label.is_empty() || ident && !matches!(name.as_str(), "_" | "self" | "Self" | "super" | "crate") {
+        return Ok(());
+    }
+    Err(Error::new(pos, "a label names a variant: a letter or `_`, then letters, digits and `_`"))
+}
+
 /// Names stand on a production's own symbols and a group's
 /// alternatives', once each, and nowhere deeper.
 fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
@@ -315,6 +328,7 @@ fn check_names(items: &[Item], own: bool) -> Result<(), Error> {
                 let mut labels: Vec<&str> = Vec::new();
                 for alt in alts {
                     if let Some(label) = &alt.label {
+                        check_label(&label.name, label.pos)?;
                         if labels.contains(&label.name.as_str()) {
                             return Err(Error::new(label.pos, format!("two alternatives of a group are `{}`", label.name)));
                         }
@@ -609,6 +623,7 @@ impl Grammar {
                 ));
             }
             for alt in all() {
+                check_label(&alt.label, alt.pos)?;
                 check_names(&alt.items, true)?;
             }
         }

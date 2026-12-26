@@ -94,6 +94,10 @@ fn a_refusal_stands_where_it_was_said() {
         is("a", "duplicate production `one` in rule `a`")
     );
     assert_eq!(refused(r#"g { start a; rule a { left { a = "same" } Id = "one", } }"#.to_string()).0, "a");
+    let named = "a label names a variant: a letter or `_`, then letters, digits and `_`";
+    assert_eq!(refused(r#"g { start a; rule a { Id = "x-y", Id Id = "two words", } }"#.to_string()), is(r#""x-y","#, named));
+    assert_eq!(refused(r#"g { start a; rule a { (Id = "b c" | Id Id = "d") = "e", } }"#.to_string()), is(r#""b"#, named));
+    assert_eq!(refused(r#"g { start a; rule a { Id = "self", Id Id = "two", } }"#.to_string()), is(r#""self","#, named));
 
     let sum = r#"rule a { Id '+' Id = "add", }"#;
     assert_eq!(refused(format!("g {{ start a; terminal '+' = Plus; {sum} }}")).0, "g");

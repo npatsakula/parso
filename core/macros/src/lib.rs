@@ -1958,7 +1958,9 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         if names.iter().any(|(_, o)| o == orig) {
             return Ok(());
         }
-        let mut v = variant_of(orig);
+        let Some(mut v) = variant_of(orig) else {
+            return Err(syn::Error::new(span.unwrap_or_else(|| parsed.name.span()), format!("`{orig}` names no variant")));
+        };
         if let Some(span) = span {
             v.set_span(span);
         }
@@ -2469,17 +2471,15 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
 /// The typed vocabulary's variant: the DSL spelling verbatim, `$`
 /// (illegal in identifiers) becomes `_`, keywords ride `r#` (json's
 /// `"true"`/`"false"` prods) — Display still renders the original.
-fn variant_of(name: &str) -> proc_macro2::Ident {
+/// `None` for a name no variant can have, which the DSL's lowering
+/// refuses at its label before this is reached.
+fn variant_of(name: &str) -> Option<proc_macro2::Ident> {
     // A rule's only production, which has no label.
     if name.is_empty() {
-        return proc_macro2::Ident::new("__only", Span::call_site());
+        return Some(proc_macro2::Ident::new("__only", Span::call_site()));
     }
     let sanitized = name.replace('$', "_");
-    if let Ok(id) = syn::parse_str::<proc_macro2::Ident>(&sanitized) {
-        return id;
-    }
-    syn::parse_str::<proc_macro2::Ident>(&format!("r#{sanitized}"))
-        .expect("sanitized names are ident-shaped")
+    syn::parse_str::<proc_macro2::Ident>(&sanitized).or_else(|_| syn::parse_str(&format!("r#{sanitized}"))).ok()
 }
 
 #[cfg(test)]
