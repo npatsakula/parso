@@ -96,7 +96,7 @@ fn field_read(life: &syn::Lifetime, f: &Field) -> TokenStream2 {
     if let Some(with) = &f.with {
         return quote! { #with::read(cur)? };
     }
-    if f.optional {
+    if f.optional() {
         let expr = val_expr(life, f.inner_ty.as_ref().expect("an Option's type"));
         return quote! {
             if ::core::matches!(#KRATE::__private::json_grammar::choose_value(cur.peek_raw().kind), ::core::option::Option::Some(#KRATE::__private::json_grammar::Prod::null)) {
@@ -130,10 +130,10 @@ fn absent(f: &Field, container_default: bool, prefix: TokenStream2) -> TokenStre
     if container_default {
         return quote! { __d.#member };
     }
-    if f.optional {
+    if f.optional() {
         return quote! { ::core::option::Option::None };
     }
-    if f.skip {
+    if f.skip() {
         return quote! { ::core::default::Default::default() };
     }
     let n = &f.name;
@@ -175,8 +175,8 @@ fn object_walk(
     container_default: Option<&syn::Expr>,
 ) -> TokenStream2 {
     let fs: Vec<&Field> = all.iter().filter(|f| f.is_keyed()).collect();
-    let flats: Vec<&Field> = all.iter().filter(|f| f.flatten).collect();
-    let rest = all.iter().find(|f| f.rest);
+    let flats: Vec<&Field> = all.iter().filter(|f| f.flatten().is_some()).collect();
+    let rest = all.iter().find(|f| f.rest());
     // Every field accumulates in an `Option` of its own type, so an `Option<T>` field
     // can tell absent from a present null and still refuse a repeat of either.
     let mut acc_decls: Vec<_> = fs
@@ -231,15 +231,15 @@ fn object_walk(
         .iter()
         .map(|f| {
             let member = &f.member;
-            if f.rest {
+            if f.rest() {
                 return quote! { #member: __parso_rest, };
             }
-            if f.flatten {
-                let (i, of, prefix) = (flat_ident(&f.ident), fields_of(life, &f.ty), &f.prefix);
+            if let Some(prefix) = f.flatten() {
+                let (i, of) = (flat_ident(&f.ident), fields_of(life, &f.ty));
                 return quote! { #member: #of::finish(#i, cur, 0, #prefix)?, };
             }
             let absent = absent(f, container_default.is_some(), quote! { "" });
-            if f.skip {
+            if f.skip() {
                 return quote! { #member: #absent, };
             }
             let acc = acc_ident(&f.ident);
@@ -382,7 +382,7 @@ fn rich_fallback(
         quote! { if __kb == #b { cur.skip_value()?; break '__key; } }
     });
     let offers = flats.iter().map(|f| {
-        let (i, of, prefix) = (flat_ident(&f.ident), fields_of(life, &f.ty), &f.prefix);
+        let (i, of, prefix) = (flat_ident(&f.ident), fields_of(life, &f.ty), f.flatten().unwrap_or_default());
         quote! {
             if let ::core::option::Option::Some(__k) = #KRATE::__private::Key::Text(__kb).strip(#prefix)
                 && #of::offer(&mut #i, __k, 0, cur)?
@@ -399,7 +399,7 @@ fn rich_fallback(
         }
     });
     let names = flats.iter().map(|f| {
-        let (of, prefix) = (fields_of(life, &f.ty), &f.prefix);
+        let (of, prefix) = (fields_of(life, &f.ty), f.flatten().unwrap_or_default());
         quote! { #of::names(#prefix, &mut __names); }
     });
     let deny = deny_unknown.then(|| {
@@ -593,9 +593,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
     } else {
         match &c.body {
             Body::Struct(shape) => {
-                let one = (c.transparent || matches!(shape, MShape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
-                    .then(|| c.only_field())
-                    .flatten();
+                let one = c.newtype();
                 match (one, shape) {
                     (Some(only), _) => {
                         let members = shape.fields().iter().map(|f| {
@@ -610,7 +608,7 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
                         });
                         quote! { ::core::result::Result::Ok(Self { #(#members),* }) }
                     }
-                    (None, MShape::Named(fields)) if c.array => {
+                    (None, MShape::Named(fields)) if c.array.is_some() => {
                         let read = tuple_read(&life, quote! { Self }, fields, &format!("`{name}`"));
                         quote! { ::core::result::Result::Ok(#read) }
                     }
@@ -671,12 +669,10 @@ fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
     }
     match &c.body {
         Body::Struct(shape) => {
-            let one = (c.transparent || matches!(shape, MShape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
-                .then(|| c.only_field())
-                .flatten();
+            let one = c.newtype();
             match (one, shape) {
                 (Some(only), _) => field_kinds(only, read_trait),
-                (None, MShape::Named(_)) if !c.array => quote! { #kind::MAP },
+                (None, MShape::Named(_)) if !c.array.is_some() => quote! { #kind::MAP },
                 (None, MShape::Unit) => quote! { <() as #read_trait>::KINDS },
                 (None, _) => quote! { #kind::ARRAY },
             }
@@ -698,7 +694,7 @@ fn container_kinds(c: &Container, read_trait: &TokenStream2) -> TokenStream2 {
 
 /// A tuple struct's or variant's fields by place, `[a, b, …]`: the value.
 fn tuple_read(life: &syn::Lifetime, path: TokenStream2, fields: &[Field], what: &str) -> TokenStream2 {
-    let read: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+    let read: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
     let n = read.len();
     let binds: Vec<Ident> = (0..n).map(|k| format_ident!("e{k}")).collect();
     let elems: Vec<TokenStream2> = read.iter().map(|f| field_read(life, f)).collect();
@@ -707,7 +703,7 @@ fn tuple_read(life: &syn::Lifetime, path: TokenStream2, fields: &[Field], what: 
         .iter()
         .map(|f| {
             let member = &f.member;
-            if f.skip {
+            if f.skip() {
                 let d = place_default(f);
                 quote! { #member: #d }
             } else {
@@ -742,11 +738,11 @@ fn fields_impl_of(
     where_clause: &TokenStream2,
 ) -> (TokenStream2, TokenStream2) {
     let name = &c.ident;
-    let slotted: Vec<&Field> = fields.iter().filter(|f| !f.skip && !f.rest).collect();
+    let slotted: Vec<&Field> = fields.iter().filter(|f| f.slotted()).collect();
     let slots: Vec<Ident> = (0..slotted.len()).map(|k| format_ident!("__f{k}")).collect();
     let tys = slotted.iter().map(|f| {
         let ty = &f.ty;
-        if f.flatten {
+        if f.flatten().is_some() {
             let of = fields_of(life, ty);
             quote! { #of::Slots }
         } else {
@@ -754,7 +750,7 @@ fn fields_impl_of(
         }
     });
     let inits = slotted.iter().map(|f| {
-        if f.flatten {
+        if f.flatten().is_some() {
             let of = fields_of(life, &f.ty);
             quote! { #of::slots() }
         } else {
@@ -765,8 +761,8 @@ fn fields_impl_of(
     let mut offers = Vec::new();
     let mut names = Vec::new();
     for (f, s) in slotted.iter().zip(&slots) {
-        if f.flatten {
-            let (of, prefix) = (fields_of(life, &f.ty), &f.prefix);
+        if let Some(prefix) = f.flatten() {
+            let of = fields_of(life, &f.ty);
             offers.push(quote! {
                 if let ::core::option::Option::Some(__k) = __key.strip(#prefix)
                     && #of::offer(#s, __k, __key_at, cur)?
@@ -800,17 +796,17 @@ fn fields_impl_of(
     let mut k = 0usize;
     let members = fields.iter().map(|f| {
         let member = &f.member;
-        if f.rest {
+        if f.rest() {
             return quote! { #member: #KRATE::__private::Rest::new() };
         }
-        if f.skip {
+        if f.skip() {
             let a = absent(f, c.default.is_some(), quote! { __prefix });
             return quote! { #member: #a };
         }
         let s = &slots[k];
         k += 1;
-        if f.flatten {
-            let (of, prefix) = (fields_of(life, &f.ty), &f.prefix);
+        if let Some(prefix) = f.flatten() {
+            let of = fields_of(life, &f.ty);
             return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
         }
         let a = absent(f, c.default.is_some(), quote! { __prefix });

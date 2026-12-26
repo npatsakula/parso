@@ -45,17 +45,16 @@ fn value_of(f: &Field, access: TokenStream2, ty: &syn::Type) -> TokenStream2 {
 /// field `skip_if` says so of left out. A flattened field writes its
 /// own pairs, a `rest` field the ones it kept.
 fn field_block(f: &Field, access: TokenStream2) -> TokenStream2 {
-    if f.skip {
+    if f.skip() {
         return quote! {};
     }
-    if f.flatten {
-        let prefix = &f.prefix;
+    if let Some(prefix) = f.flatten() {
         return quote! {
             #KRATE::__private::WriteFields::<#KRATE::Json>::write_fields(#access, out, &[__prefix, #prefix].concat())?;
             first = out.ends_with('{');
         };
     }
-    if f.rest {
+    if f.rest() {
         return quote! {
             for (_, __raw) in (#access).iter() {
                 #KRATE::__private::write_raw(out, __raw);
@@ -83,7 +82,7 @@ fn field_block(f: &Field, access: TokenStream2) -> TokenStream2 {
         Some(p) => quote! { if !#p(#access) { #inner } },
         None => inner,
     };
-    if f.optional && !f.keep_none {
+    if f.optional() && !f.keep_none {
         let value = match &f.with {
             Some(_) => value_of(f, access.clone(), &f.ty),
             None => write_expr(quote! { v }, f.inner_ty.as_ref().expect("an Option's type")),
@@ -119,7 +118,7 @@ fn object_body(blocks: Vec<TokenStream2>) -> TokenStream2 {
 /// Values by place, `[a, b, …]`: the fields not skipped.
 fn array_body(fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
     let mut parts: Vec<TokenStream2> = Vec::new();
-    for (k, f) in fields.iter().filter(|f| !f.skip).enumerate() {
+    for (k, f) in fields.iter().filter(|f| !f.skip()).enumerate() {
         if k > 0 {
             parts.push(quote! { #KRATE::spell!(out, #KRATE::__private::json_grammar::spelling::Comma); });
         }
@@ -134,7 +133,7 @@ fn array_body(fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> Toke
 
 /// What a tuple struct or a variant holds: one value, or an array.
 fn tuple_body(fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
-    let written: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+    let written: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
     match written.as_slice() {
         [one] => value_of(one, access(one), &one.ty),
         _ => array_body(fields, access),
@@ -287,21 +286,19 @@ fn expand_container(c: &Container) -> syn::Result<TokenStream2> {
     } else {
         match &c.body {
             Body::Struct(shape) => {
-                let one = (c.transparent || matches!(shape, MShape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
-                    .then(|| c.only_field())
-                    .flatten();
+                let one = c.newtype();
                 match (one, shape) {
                     (Some(only), _) => value_of(only, by_self(only), &only.ty),
-                    (None, MShape::Named(fields)) if c.array => array_body(fields, &by_self),
+                    (None, MShape::Named(fields)) if c.array.is_some() => array_body(fields, &by_self),
                     (None, MShape::Named(fields)) => {
                         let blocks: Vec<TokenStream2> = fields.iter().map(|f| field_block(f, by_self(f))).collect();
-                        let count = fields.iter().filter(|f| !f.skip).map(|f| {
+                        let count = fields.iter().filter(|f| !f.skip()).map(|f| {
                             let a = by_self(f);
-                            let n = if f.flatten {
+                            let n = if f.flatten().is_some() {
                                 quote! { #KRATE::__private::WriteFields::<#KRATE::Json>::count(#a) }
-                            } else if f.rest {
+                            } else if f.rest() {
                                 quote! { (#a).len() }
-                            } else if f.optional && !f.keep_none {
+                            } else if f.optional() && !f.keep_none {
                                 quote! { usize::from(::core::option::Option::is_some(#a)) }
                             } else {
                                 quote! { 1usize }

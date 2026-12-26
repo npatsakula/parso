@@ -175,7 +175,7 @@ impl Gen<'_> {
                 });
                 quote! { <() as #read>::KINDS }
             }
-            Shape::Tuple(fields) => match fields.iter().filter(|f| !f.skip).collect::<Vec<_>>()[..] {
+            Shape::Tuple(fields) => match fields.iter().filter(|f| !f.skip()).collect::<Vec<_>>()[..] {
                 [one] => self.field_kinds(one),
                 _ => quote! { #krate::__private::kind::ARRAY },
             },
@@ -224,13 +224,13 @@ impl Gen<'_> {
         if let Some(e) = &f.default {
             return quote! { #e };
         }
-        if self.c.default.is_some() && !f.flatten && matches!(self.c.body, Body::Struct(_)) {
+        if self.c.default.is_some() && f.flatten().is_none() && matches!(self.c.body, Body::Struct(_)) {
             return quote! { __d.#member };
         }
-        if f.optional {
+        if f.optional() {
             return quote! { ::core::option::Option::None };
         }
-        if f.skip {
+        if f.skip() {
             return quote! { ::core::default::Default::default() };
         }
         let name = &f.name;
@@ -246,10 +246,10 @@ impl Gen<'_> {
     fn slot_tys(&self, fields: &[Field]) -> Vec<TokenStream2> {
         fields
             .iter()
-            .filter(|f| !f.skip && !f.rest)
+            .filter(|f| f.slotted())
             .map(|f| {
                 let ty = &f.ty;
-                if f.flatten {
+                if f.flatten().is_some() {
                     let of = self.fields_of(ty);
                     quote! { #of::Slots }
                 } else {
@@ -262,9 +262,9 @@ impl Gen<'_> {
     fn slot_inits(&self, fields: &[Field]) -> Vec<TokenStream2> {
         fields
             .iter()
-            .filter(|f| !f.skip && !f.rest)
+            .filter(|f| f.slotted())
             .map(|f| {
-                if f.flatten {
+                if f.flatten().is_some() {
                     let of = self.fields_of(&f.ty);
                     quote! { #of::slots() }
                 } else {
@@ -276,7 +276,7 @@ impl Gen<'_> {
 
     /// The slots' locals, in order.
     fn slot_names(fields: &[Field]) -> Vec<Ident> {
-        (0..fields.iter().filter(|f| !f.skip && !f.rest).count()).map(slot).collect()
+        (0..fields.iter().filter(|f| f.slotted()).count()).map(slot).collect()
     }
 
     /// A block that takes `__key` into its field's slot, each slot a
@@ -288,13 +288,13 @@ impl Gen<'_> {
         let mut flat = Vec::new();
         let mut k = 0usize;
         for f in fields {
-            if f.skip || f.rest {
+            if !f.slotted() {
                 continue;
             }
             let s = slot(k);
             k += 1;
-            if f.flatten {
-                let (of, prefix) = (self.fields_of(&f.ty), &f.prefix);
+            if let Some(prefix) = f.flatten() {
+                let of = self.fields_of(&f.ty);
                 flat.push(quote! {
                     if let ::core::option::Option::Some(__k) = __key.strip(#prefix)
                         && #of::offer(#s, __k, __key_at, cur)?
@@ -352,17 +352,17 @@ impl Gen<'_> {
         let krate = self.krate();
         let members = fields.iter().map(|f| {
             let member = &f.member;
-            if f.rest {
+            if f.rest() {
                 return quote! { #member: #krate::__private::Rest::new() };
             }
-            if f.skip {
+            if f.skip() {
                 let absent = self.absent(f);
                 return quote! { #member: #absent };
             }
             let s = slot(k);
             k += 1;
-            if f.flatten {
-                let (of, prefix) = (self.fields_of(&f.ty), &f.prefix);
+            if let Some(prefix) = f.flatten() {
+                let of = self.fields_of(&f.ty);
                 return quote! { #member: #of::finish(#s, cur, __at, &[__prefix, #prefix].concat())? };
             }
             let absent = self.absent(f);
@@ -420,9 +420,9 @@ impl Gen<'_> {
 
     /// Statements pushing the names of `fields` onto `__names`, each after `__prefix`.
     fn names(&self, fields: &[Field]) -> TokenStream2 {
-        let each = fields.iter().filter(|f| !f.skip && !f.rest).map(|f| {
-            if f.flatten {
-                let (of, prefix) = (self.fields_of(&f.ty), &f.prefix);
+        let each = fields.iter().filter(|f| f.slotted()).map(|f| {
+            if let Some(prefix) = f.flatten() {
+                let of = self.fields_of(&f.ty);
                 quote! { #of::names(&[__prefix, #prefix].concat(), &mut __names); }
             } else {
                 let name = match f.key {
@@ -438,7 +438,7 @@ impl Gen<'_> {
     /// Reading by place into the slots, each a `&mut` local.
     fn by_place(&self, fields: &[Field], shown: &str) -> TokenStream2 {
         let krate = self.krate();
-        if fields.iter().any(|f| f.flatten) {
+        if fields.iter().any(|f| f.flatten().is_some()) {
             return quote! {
                 return ::core::result::Result::Err(#krate::Error::mismatch(__at, "a map, which a struct with flattened fields is read from", "an array"));
             };
@@ -446,7 +446,7 @@ impl Gen<'_> {
         let mut k = 0usize;
         let mut each = Vec::new();
         for f in fields {
-            if f.skip || f.rest {
+            if !f.slotted() {
                 continue;
             }
             let s = slot(k);
@@ -525,10 +525,10 @@ impl Gen<'_> {
             }}
             }
             Shape::Tuple(fields) => {
-                let read: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+                let read: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
                 let members = fields.iter().map(|f| {
                     let member = &f.member;
-                    if f.skip {
+                    if f.skip() {
                         let d = f.default.as_ref().map_or(quote! { ::core::default::Default::default() }, |e| quote! { #e });
                         quote! { #member: #d }
                     } else {
@@ -569,7 +569,7 @@ impl Gen<'_> {
             quote! { <#from as #read_trait>::KINDS }
         } else {
             match &c.body {
-                Body::Struct(shape) => match (c.transparent).then(|| c.only_field()).flatten() {
+                Body::Struct(shape) => match c.transparent.is_some().then(|| c.only_field()).flatten() {
                     Some(only) => self.field_kinds(only),
                     None => self.shape_kinds(shape),
                 },
@@ -595,9 +595,7 @@ impl Gen<'_> {
         } else {
             match &c.body {
                 Body::Struct(shape) => {
-                    let one = (c.transparent || matches!(shape, Shape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
-                        .then(|| c.only_field())
-                        .flatten();
+                    let one = c.newtype();
                     match (one, shape) {
                         (Some(only), _) => {
                             let members = shape.fields().iter().map(|f| {
@@ -705,7 +703,7 @@ impl Gen<'_> {
     fn struct_read(&self, fields: &[Field]) -> TokenStream2 {
         let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
         let of = quote! { <Self as #krate::__private::Fields<#life, #marker>> };
-        let rest = fields.iter().find(|f| f.rest);
+        let rest = fields.iter().find(|f| f.rest());
         let names = Self::slot_names(fields);
         let unknown = self.unknown(rest, quote! { #of::names("", &mut __names); }, &[]);
         let by_place = self.by_place(fields, &self.c.ident.to_string());
@@ -940,19 +938,18 @@ impl Gen<'_> {
             ));
         }
         for f in fields {
-            if f.skip {
+            if f.skip() {
                 continue;
             }
             let a = access(f);
-            if f.flatten {
-                let prefix = &f.prefix;
+            if let Some(prefix) = f.flatten() {
                 count.push(quote! { #krate::__private::WriteFields::<#marker>::count(#a) });
                 stmts.push((None, quote! {
                     #krate::__private::WriteFields::<#marker>::write_fields(#a, out, &[__prefix, #prefix].concat())?;
                 }));
                 continue;
             }
-            if f.rest {
+            if f.rest() {
                 count.push(quote! { (#a).len() });
                 stmts.push((None, quote! {
                     for (_, __raw) in (#a).iter() {
@@ -962,7 +959,7 @@ impl Gen<'_> {
                 continue;
             }
             let mut cond = Vec::new();
-            if f.optional && !f.keep_none {
+            if f.optional() && !f.keep_none {
                 cond.push(quote! { ::core::option::Option::is_some(#a) });
             }
             if let Some(p) = &f.skip_if {
@@ -999,7 +996,7 @@ impl Gen<'_> {
     /// Fields written by place: every one not skipped, a `None` as null.
     fn write_array(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2) -> TokenStream2 {
         let krate = self.krate();
-        let written: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+        let written: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
         let n = written.len();
         let each = written.iter().map(|f| self.write_value(f, &access(f)));
         quote! {
@@ -1011,7 +1008,7 @@ impl Gen<'_> {
     /// A record written whole: as a map, or under `array` an array.
     fn write_record(&self, fields: &[Field], access: &dyn Fn(&Field) -> TokenStream2, tag: Option<(&str, &str)>) -> TokenStream2 {
         let krate = self.krate();
-        if self.c.array && tag.is_none() {
+        if self.c.array.is_some() && tag.is_none() {
             return self.write_array(fields, access);
         }
         let (count, stmts) = self.write_map(fields, access, tag);
@@ -1029,7 +1026,7 @@ impl Gen<'_> {
         match shape {
             Shape::Unit => quote! { #write(&(), out)?; },
             Shape::Tuple(fields) => {
-                let written: Vec<&Field> = fields.iter().filter(|f| !f.skip).collect();
+                let written: Vec<&Field> = fields.iter().filter(|f| !f.skip()).collect();
                 if written.len() == 1 {
                     self.write_value(written[0], &access(written[0]))
                 } else {
@@ -1082,9 +1079,7 @@ impl Gen<'_> {
         } else {
             match &c.body {
                 Body::Struct(shape) => {
-                    let one = (c.transparent || matches!(shape, Shape::Tuple(f) if f.iter().filter(|f| !f.skip).count() == 1))
-                        .then(|| c.only_field())
-                        .flatten();
+                    let one = c.newtype();
                     match (one, shape) {
                         (Some(only), _) => self.write_value(only, &by_self(only)),
                         (None, Shape::Named(fields)) => {
@@ -1103,7 +1098,7 @@ impl Gen<'_> {
                                     }
                                 }
                             };
-                            if c.array {
+                            if c.array.is_some() {
                                 self.write_array(fields, &by_self)
                             } else {
                                 quote! {

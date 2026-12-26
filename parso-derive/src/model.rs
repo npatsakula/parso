@@ -112,6 +112,12 @@ impl Fmt {
         matches!(self, Fmt::Cbor)
     }
 
+    /// Whether a type spelt as bytes, `Vec<u8>` and the like, is written
+    /// as the format's byte string.
+    pub fn has_bytes(self) -> bool {
+        matches!(self, Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)
+    }
+
     /// Whether unknown fields can be kept as their bytes and written back.
     pub fn keeps_rest(self) -> bool {
         matches!(self, Fmt::Json | Fmt::Msgpack | Fmt::Cbor | Fmt::Bson)
@@ -178,34 +184,68 @@ pub struct Field {
     pub aliases: Vec<String>,
     /// What an absent field is: `default` alone is `Default::default()`.
     pub default: Option<syn::Expr>,
-    /// Neither read nor written: it is its default.
-    pub skip: bool,
+    /// Whether it is read by a key of its own, and if not what it is.
+    pub role: Role,
     /// Not written where the function says so of it.
     pub skip_if: Option<syn::Path>,
     /// A `None` written as null and not left out.
     pub keep_none: bool,
     /// Read by `module::read` and written by `module::write`.
     pub with: Option<syn::Path>,
-    /// Its fields are the record's own, under `prefix`.
-    pub flatten: bool,
-    pub prefix: String,
-    /// The keys no field takes, kept.
-    pub rest: bool,
     /// A byte string, where the format has them.
     pub bytes: bool,
     pub ty: syn::Type,
-    /// Whether the type is an `Option`, and of what.
-    pub optional: bool,
+    /// What the type is an `Option` of, where it is one.
     pub inner_ty: Option<syn::Type>,
     /// The field, for an error to point at.
     pub span: Span,
     pub said: Keys,
 }
 
+/// What a field is of its record, one of `skip`, `flatten` and `rest`
+/// or none.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Role {
+    /// Read and written under its name or key.
+    Keyed,
+    /// Neither read nor written: it is its default.
+    Skip,
+    /// Its fields are the record's own, under the prefix.
+    Flatten(String),
+    /// The keys no field takes, kept.
+    Rest,
+}
+
 impl Field {
     /// Whether a read takes it from the input: no `skip`, `flatten` or `rest`.
     pub fn is_keyed(&self) -> bool {
-        !self.skip && !self.flatten && !self.rest
+        self.role == Role::Keyed
+    }
+
+    pub fn skip(&self) -> bool {
+        self.role == Role::Skip
+    }
+
+    pub fn rest(&self) -> bool {
+        self.role == Role::Rest
+    }
+
+    /// Whether a read keeps a slot for it: read by its key, or flattened.
+    pub fn slotted(&self) -> bool {
+        !matches!(self.role, Role::Skip | Role::Rest)
+    }
+
+    /// The prefix of a flattened field's fields' names.
+    pub fn flatten(&self) -> Option<&str> {
+        match &self.role {
+            Role::Flatten(prefix) => Some(prefix),
+            _ => None,
+        }
+    }
+
+    /// Whether the type is an `Option`.
+    pub fn optional(&self) -> bool {
+        self.inner_ty.is_some()
     }
 
     /// Every name it is read by.
@@ -216,7 +256,7 @@ impl Field {
     /// What an absent field is, as an expression, where it has one:
     /// its default, or `None` for an `Option`.
     pub fn absent(&self) -> Option<TokenStream2> {
-        match (&self.default, self.optional) {
+        match (&self.default, self.optional()) {
             (Some(e), _) => Some(quote! { #e }),
             (None, true) => Some(quote! { ::core::option::Option::None }),
             (None, false) => None,
@@ -290,29 +330,19 @@ pub struct Container {
     /// `default` on the container: the value an absent field takes its
     /// default from, the type's `Default`.
     pub default: Option<syn::Expr>,
-    pub transparent: bool,
+    /// Where `transparent` was said.
+    pub transparent: Option<Span>,
     pub from: Option<syn::Type>,
     pub try_from: Option<syn::Type>,
     pub into: Option<syn::Type>,
     /// `bound = "…"`: the bounds the impl has, in place of the derive's.
     pub bound: Option<Vec<syn::WherePredicate>>,
     pub tagging: Tagging,
-    pub array: bool,
+    /// Where `array` was said.
+    pub array: Option<Span>,
     pub allow_undecided: bool,
     pub said: Keys,
     pub body: Body,
-    /// Where the attributes said what they said, for errors after parsing.
-    pub spans: Spans,
-}
-
-/// Where a container attribute stands, for an error about it.
-#[derive(Clone, Default)]
-pub struct Spans {
-    pub tag: Option<Span>,
-    pub untagged: Option<Span>,
-    pub transparent: Option<Span>,
-    pub array: Option<Span>,
-    pub default: Option<Span>,
 }
 
 impl Container {
@@ -325,9 +355,19 @@ impl Container {
 
     /// The one field a `transparent` struct, or one of one field, is.
     pub fn only_field(&self) -> Option<&Field> {
-        let mut read = self.fields().iter().filter(|f| !f.skip);
+        let mut read = self.fields().iter().filter(|f| !f.skip());
         let one = read.next()?;
         read.next().is_none().then_some(one)
+    }
+
+    /// The field a struct is read and written as, being `transparent` or
+    /// a tuple of one field (others `skip`ped).
+    pub fn newtype(&self) -> Option<&Field> {
+        let one = match &self.body {
+            Body::Struct(Shape::Tuple(f)) => f.iter().filter(|f| !f.skip()).count() == 1,
+            _ => false,
+        };
+        (self.transparent.is_some() || one).then(|| self.only_field()).flatten()
     }
 }
 
@@ -646,14 +686,6 @@ fn default_expr() -> syn::Expr {
 
 // ---- the model -------------------------------------------------------
 
-/// `Option<T>` → `(true, Some(T))`; everything else `(false, None)`.
-pub fn option_inner(ty: &syn::Type) -> (bool, Option<syn::Type>) {
-    match inside(ty, "Option") {
-        Some(inner) => (true, Some(inner.clone())),
-        None => (false, None),
-    }
-}
-
 /// `Wrapper<Inner>` for the named wrapper, as the type spells it.
 pub fn inside<'t>(ty: &'t syn::Type, wrapper: &str) -> Option<&'t syn::Type> {
     if let syn::Type::Path(p) = ty
@@ -724,7 +756,6 @@ fn parse_field(
         Some(id) => spelled(id, case, "field")?,
         None => place.to_string(),
     };
-    let (optional, inner_ty) = option_inner(&f.ty);
     let mut field = Field {
         member,
         ident,
@@ -732,25 +763,22 @@ fn parse_field(
         key: None,
         aliases: Vec::new(),
         default: None,
-        skip: false,
+        role: Role::Keyed,
         skip_if: None,
         keep_none: false,
         with: None,
-        flatten: false,
-        prefix: String::new(),
-        rest: false,
         bytes: false,
         ty: f.ty.clone(),
-        optional,
-        inner_ty,
+        inner_ty: inside(&f.ty, "Option").cloned(),
         span: f.span(),
         said: Keys::default(),
     };
     let mut own_aliases: Option<Vec<String>> = None;
     let mut aliases = Vec::new();
     let mut key = None;
-    let mut prefix_at = None;
+    let mut prefix = None;
     let mut keep_none_at = None;
+    let (mut skip, mut flatten, mut rest) = (false, false, false);
     field.said = Keys(said(&f.attrs, fmt, Place::Field, own)?);
     for s in field.said.0.clone() {
         match s.key.as_str() {
@@ -778,7 +806,7 @@ fn parse_field(
                     _ => default_expr(),
                 })
             }
-            "skip" => field.skip = true,
+            "skip" => skip = true,
             "skip_if" => {
                 if let Value::Path(p) = s.value {
                     field.skip_if = Some(p)
@@ -793,17 +821,14 @@ fn parse_field(
                     field.with = Some(p)
                 }
             }
-            "flatten" => field.flatten = true,
-            "prefix" => {
-                field.prefix = str_of(&s.value);
-                prefix_at = Some(s.span);
-            }
+            "flatten" => flatten = true,
+            "prefix" => prefix = Some((str_of(&s.value), s.span)),
             "key" => {
                 if let Value::Int(n, _) = s.value {
                     key = Some(n)
                 }
             }
-            "rest" => field.rest = true,
+            "rest" => rest = true,
             "bytes" => field.bytes = true,
             _ => {}
         }
@@ -818,31 +843,30 @@ fn parse_field(
         }
     }
     field.name = name;
-    if !field.bytes && is_bytes(&field.ty) && matches!(fmt, Fmt::Msgpack | Fmt::Cbor | Fmt::Bson) {
+    if fmt.has_bytes() && (is_bytes(&field.ty) || field.inner_ty.as_ref().is_some_and(is_bytes)) {
         field.bytes = true;
     }
-    if field.optional && !field.bytes && field.inner_ty.as_ref().is_some_and(is_bytes) && matches!(fmt, Fmt::Msgpack | Fmt::Cbor | Fmt::Bson) {
-        field.bytes = true;
-    }
-    if prefix_at.is_some() && !field.flatten {
-        return Err(syn::Error::new(prefix_at.unwrap(), "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
+    if let Some((_, span)) = &prefix
+        && !flatten
+    {
+        return Err(syn::Error::new(*span, "`prefix` is said of a `flatten` field, the names of whose fields it begins"));
     }
     if let Some(span) = keep_none_at {
-        if !field.optional {
+        if !field.optional() {
             return Err(syn::Error::new(span, "`keep_none` is said of an `Option` field"));
         }
-        if !fmt.has_null() && matches!(fmt, Fmt::Toml) {
+        if !fmt.has_null() {
             return Err(syn::Error::new(span, format!("{} has no null to write a `None` as", fmt.shown())));
         }
     }
-    let marks = [field.flatten, field.rest, field.skip].iter().filter(|m| **m).count();
-    if marks > 1 {
-        return Err(syn::Error::new(field.span, "a field is one of `flatten`, `rest` and `skip`, not more"));
-    }
-    if field.flatten && (field.with.is_some() || field.default.is_some() && !field.optional) {
-        // a default on a flattened struct is allowed: absent fields are its own
-    }
-    if field.rest && !fmt.keeps_rest() {
+    field.role = match (skip, flatten, rest) {
+        (false, false, false) => Role::Keyed,
+        (true, false, false) => Role::Skip,
+        (false, true, false) => Role::Flatten(prefix.map(|(p, _)| p).unwrap_or_default()),
+        (false, false, true) => Role::Rest,
+        _ => return Err(syn::Error::new(field.span, "a field is one of `flatten`, `rest` and `skip`, not more")),
+    };
+    if rest && !fmt.keeps_rest() {
         return Err(syn::Error::new(field.span, format!("{} keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON", fmt.shown())));
     }
     Ok(field)
@@ -900,7 +924,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
     // The fields of a struct variant are named under the enum's convention too.
     let shape = parse_fields(&v.fields, case, fmt, own)?;
     for f in shape.fields() {
-        if f.flatten || f.rest {
+        if !f.is_keyed() && !f.skip() {
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
         }
     }
@@ -919,20 +943,18 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         rename_all: None,
         deny_unknown: false,
         default: None,
-        transparent: false,
+        transparent: None,
         from: None,
         try_from: None,
         into: None,
         bound: None,
         tagging: Tagging::External,
-        array: false,
+        array: None,
         allow_undecided: false,
         said: Keys::default(),
         body: Body::Struct(Shape::Unit),
-        spans: Spans::default(),
     };
-    let mut tag = None;
-    let mut untagged = false;
+    let (mut tag, mut untagged) = (None, None);
     c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
     for s in c.said.0.clone() {
         match s.key.as_str() {
@@ -948,16 +970,12 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             }
             "deny_unknown" => c.deny_unknown = true,
             "default" => {
-                c.spans.default = Some(s.span);
                 c.default = Some(match s.value {
                     Value::Expr(e) => e,
                     _ => default_expr(),
                 })
             }
-            "transparent" => {
-                c.transparent = true;
-                c.spans.transparent = Some(s.span)
-            }
+            "transparent" => c.transparent = Some(s.span),
             "from" => c.from = if let Value::Type(t) = s.value { Some(t) } else { None },
             "try_from" => c.try_from = if let Value::Type(t) = s.value { Some(t) } else { None },
             "into" => c.into = if let Value::Type(t) = s.value { Some(t) } else { None },
@@ -973,17 +991,10 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 if lit.value().is_empty() {
                     return Err(syn::Error::new_spanned(lit, "the tag key cannot be empty"));
                 }
-                c.spans.tag = Some(s.span);
-                tag = Some(lit.value());
+                tag = Some((lit.value(), s.span));
             }
-            "untagged" => {
-                untagged = true;
-                c.spans.untagged = Some(s.span)
-            }
-            "array" => {
-                c.array = true;
-                c.spans.array = Some(s.span)
-            }
+            "untagged" => untagged = Some(s.span),
+            "array" => c.array = Some(s.span),
             "allow_undecided" => c.allow_undecided = true,
             // MessagePack's `ext`, and the format's own keys, are the
             // derive's to read from `said`.
@@ -991,23 +1002,24 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         }
     }
     c.rename_all = rename_all;
+    let tagged_at = tag.as_ref().map(|(_, span)| *span).or(untagged);
     c.tagging = match (tag, untagged) {
-        (Some(_), true) => {
+        (Some(_), Some(span)) => {
             return Err(syn::Error::new(
-                c.spans.untagged.unwrap(),
+                span,
                 "an enum cannot be both `untagged` and `tag = \"…\"`: untagged dispatches on the payload's shape, `tag` on a key",
             ));
         }
-        (Some(t), false) => Tagging::Internal(t),
-        (None, true) => Tagging::Untagged,
-        (None, false) => Tagging::External,
+        (Some((t, _)), None) => Tagging::Internal(t),
+        (None, Some(_)) => Tagging::Untagged,
+        (None, None) => Tagging::External,
     };
     if c.from.is_some() && c.try_from.is_some() {
         return Err(syn::Error::new(input.ident.span(), "a type is read `from` one type or `try_from` one, not both"));
     }
     c.body = match &input.data {
         Data::Struct(s) => {
-            if let Some(span) = c.spans.tag.or(c.spans.untagged) {
+            if let Some(span) = tagged_at {
                 return Err(syn::Error::new(span, "`tag` and `untagged` are said of an enum"));
             }
             Body::Struct(parse_fields(&s.fields, rename_all, fmt, own)?)
@@ -1016,7 +1028,7 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
             if e.variants.is_empty() && fmt != Fmt::Proto {
                 return Err(syn::Error::new(input.ident.span(), "an enum of no variants has no value to read or write"));
             }
-            if let Some(span) = c.spans.transparent {
+            if let Some(span) = c.transparent {
                 return Err(syn::Error::new(span, "`transparent` is said of a struct of one field"));
             }
             Body::Enum(e.variants.iter().map(|v| parse_variant(v, rename_all, fmt, own)).collect::<syn::Result<_>>()?)
@@ -1034,25 +1046,22 @@ fn check(c: &Container) -> syn::Result<()> {
     match &c.body {
         Body::Struct(shape) => {
             distinct_fields(&c.ident, shape.fields())?;
-            if c.transparent && c.only_field().is_none() {
-                return Err(syn::Error::new(c.spans.transparent.unwrap(), "`transparent` is said of a struct of one field (others `skip`ped)"));
+            if let Some(span) = c.transparent
+                && c.only_field().is_none()
+            {
+                return Err(syn::Error::new(span, "`transparent` is said of a struct of one field (others `skip`ped)"));
             }
-            let rests = shape.fields().iter().filter(|f| f.rest).count();
+            let rests = shape.fields().iter().filter(|f| f.rest()).count();
             if rests > 1 {
                 return Err(syn::Error::new(c.ident.span(), "a struct keeps its unknown fields in one `rest` field"));
             }
-            let flat = shape.fields().iter().find(|f| f.flatten || f.rest);
+            let flat = shape.fields().iter().find(|f| !f.is_keyed() && !f.skip());
             if let Some(f) = flat {
                 if !matches!(shape, Shape::Named(_)) {
                     return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of the fields of a struct of named fields"));
                 }
-                if c.array {
+                if c.array.is_some() {
                     return Err(syn::Error::new(f.span, "a struct written as an array has no keys to `flatten` or keep in `rest`"));
-                }
-            }
-            for f in shape.fields() {
-                if f.skip && f.default.is_none() && c.default.is_none() && !f.optional {
-                    // `Default::default()` it is, as serde has it.
                 }
             }
         }
@@ -1350,12 +1359,12 @@ pub fn keys(
             std::iter::once(first).chain(f.aliases.iter().cloned())
         })
         .collect();
-    let flat: Vec<&Field> = fields.iter().filter(|f| f.flatten && !f.skip).collect();
-    let pairs = flat.iter().map(|f| {
-        let (prefix, of) = (&f.prefix, of(&f.ty, life));
+    let flat: Vec<(&Field, &str)> = fields.iter().filter_map(|f| Some((f, f.flatten()?))).collect();
+    let pairs = flat.iter().map(|(f, prefix)| {
+        let of = of(&f.ty, life);
         quote! { (#prefix, &#of::KEYS) }
     });
-    let rest = fields.iter().any(|f| f.rest);
+    let rest = fields.iter().any(Field::rest);
     let konst = quote! {
         const KEYS: #private::Keys = #private::Keys { own: &[#(#own),*], flat: &[#(#pairs),*], rest: #rest };
     };
@@ -1372,13 +1381,13 @@ pub fn keys(
     };
     if generics.type_params().next().is_some() || generics.const_params().next().is_some() {
         let outer = of(&syn::parse_quote! { Self }, life);
-        let checks = flat.iter().enumerate().map(|(i, f)| check(&outer, i, f));
+        let checks = flat.iter().enumerate().map(|(i, (f, _))| check(&outer, i, f));
         return (konst, quote! {}, quote! { const { #(#checks)* }; });
     }
     let name = &c.ident;
     let statics = generics.lifetimes().map(|_| quote! { 'static });
     let outer = of(&syn::parse_quote! { #name<#(#statics),*> }, &quote! { 'static });
-    let checks = flat.iter().enumerate().map(|(i, f)| {
+    let checks = flat.iter().enumerate().map(|(i, (f, _))| {
         let check = check(&outer, i, f);
         quote::quote_spanned! { f.member.span()=> const _: () = #check; }
     });

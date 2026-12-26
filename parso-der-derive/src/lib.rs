@@ -13,7 +13,7 @@
 //! (`parso_der::OwnTag`). A field that is an `Option` is `OPTIONAL`, and a
 //! tag on it is on the value it may hold.
 
-use parso_derive::model::{self, echoed_params, option_inner, trait_lifetime, Body, Container, Fmt, Keys, OwnKey, Place, Value};
+use parso_derive::model::{self, echoed_params, inside, trait_lifetime, Body, Container, Fmt, Keys, OwnKey, Place, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote, quote_spanned};
@@ -102,16 +102,15 @@ fn marks(said: &Keys) -> syn::Result<Marks> {
 /// The type a value of `ty` is read as, and what makes the value of it.
 /// `step` is what an error read under it has put in front of its path.
 fn read_of(ty: &syn::Type, tagged: &Tagged, step: TokenStream2) -> TokenStream2 {
-    let (optional, inner) = option_inner(ty);
     let wrapped = |of: &syn::Type| match tagged {
         Tagged::Own => quote! { #of },
         Tagged::Explicit(n) => quote! { #KRATE::Explicit<#n, #of> },
         Tagged::Implicit(n) => quote_spanned! {of.span()=> #KRATE::Implicit<#n, #of> },
     };
-    match (tagged, optional, inner) {
-        (Tagged::Own, ..) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)? },
-        (_, true, Some(inner)) => {
-            let wrapped = wrapped(&inner);
+    match (tagged, inside(ty, "Option")) {
+        (Tagged::Own, _) => quote! { <#ty as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)? },
+        (_, Some(inner)) => {
+            let wrapped = wrapped(inner);
             quote_spanned! {ty.span()=> <::core::option::Option<#wrapped> as #KRATE::Read<'_, #KRATE::Der>>::read(cur).map_err(|e| #step)?.map(|tagged| tagged.0) }
         }
         _ => {
@@ -142,7 +141,7 @@ fn write_of(value: TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream
             #KRATE::Write::<#KRATE::Der>::write(#value, out)?;
         },
     };
-    match (tagged, option_inner(ty).0) {
+    match (tagged, inside(ty, "Option").is_some()) {
         (Tagged::Explicit(_) | Tagged::Implicit(_), true) => {
             let held = one(quote! { held });
             quote! { if let ::core::option::Option::Some(held) = #value { #held } }
@@ -175,8 +174,8 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                     Err(e) => return e.to_compile_error(),
                 };
                 let default = f.default.as_ref();
-                let (optional, inner) = option_inner(&field.ty);
-                tags.push((optional || default.is_some(), tag_of(inner.as_ref().unwrap_or(&field.ty), &tagged), &field.ty));
+                let (optional, inner) = (f.optional(), f.inner_ty.as_ref());
+                tags.push((optional || default.is_some(), tag_of(inner.unwrap_or(&field.ty), &tagged), &field.ty));
                 if optional && default.is_some() {
                     return syn::Error::new_spanned(
                         &field.ty,
@@ -187,7 +186,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 if optional
                     && matches!(tagged, Tagged::Own)
                     && place + 1 < data.fields.len()
-                    && inner.as_ref().is_some_and(is_any)
+                    && inner.is_some_and(is_any)
                 {
                     return syn::Error::new_spanned(
                         &field.ty,
