@@ -1715,7 +1715,7 @@ fn adjacent_body(life: &syn::Lifetime, name: &Ident, vars: &[Var], deny: bool, (
             #(#known)|* => {}
             #unknown
         }
-        cur.rewind(__mark);
+        cur.reread(__mark)?;
         let mut __held = ::core::option::Option::None;
         if cur.begin_object()? {
             while let ::core::option::Option::Some(__k) = cur.next_key()? {
@@ -1947,7 +1947,7 @@ fn tagged_body(
         };
         cur.exit();
         // ---- pass 2: the variant's own walk over the same bytes ----
-        cur.rewind(__mark);
+        cur.reread(__mark)?;
         match __name.as_str() {
             #( #walk_arms )*
             _ => {

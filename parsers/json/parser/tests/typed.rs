@@ -1952,3 +1952,35 @@ fn a_struct_flattens_a_map_and_a_tagged_enum() {
     let job = Job { name: "j".to_string(), kind: Kind::B { b: 2, note: String::new() }, extra: [("x".to_string(), 7)].into() };
     assert_eq!(read::<Job>(&flat).unwrap(), job);
 }
+
+/// An internally tagged enum finds its tag in a pass over the whole
+/// object and reads it again: nested in itself, each level reads all
+/// the ones inside again, and what it reads again is charged as an
+/// untagged enum's tries are, so 2,000 deep is refused at a limit
+/// rather than read in work that grows as the square of the depth.
+#[test]
+fn a_tag_found_last_charges_its_reread() {
+    #[derive(ReadJson, Debug, PartialEq)]
+    #[parso(tag = "t")]
+    enum Node {
+        Leaf,
+        Wrap { inner: Box<Node> },
+    }
+    let nest = |d: usize| format!("{}{{\"t\":\"Leaf\"}}{}", "{\"inner\":".repeat(d), ",\"t\":\"Wrap\"}".repeat(d));
+    let deep = |d: usize| {
+        let doc = nest(d);
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || parso_json::read_with::<Node>(&doc, parso_json::Limits::depth(4096)).map(|_| ()))
+            .unwrap()
+            .join()
+            .unwrap()
+    };
+    let mut want = Node::Leaf;
+    for _ in 0..126 {
+        want = Node::Wrap { inner: Box::new(want) };
+    }
+    assert_eq!(read::<Node>(&nest(126)).unwrap(), want);
+    let e = deep(2000).unwrap_err();
+    assert!(matches!(e.kind(), parso_json::ErrorKind::Limit { .. }), "{e}");
+}

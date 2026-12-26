@@ -780,9 +780,10 @@ pub mod kind {
     pub const ANY: u16 = 0xFF;
 }
 
-/// What the variants an untagged enum tries have read again, kept
-/// across the rewinds between them: each try that failed is the bytes
-/// from its start to where it failed, read once more by the next. Past
+/// What the variants an untagged enum tries have read again, or a
+/// tagged enum after the search for its tag, kept across the rewinds:
+/// each try that failed, or each search, is the bytes from its start to
+/// where it stopped, read once more by what follows. Past
 /// [`Rereads::TIMES`] the bytes read, or that times
 /// [`Rereads::FLOOR`] for a short input, the read is refused, so a
 /// value whose variants hold one another costs time in proportion to
@@ -807,7 +808,7 @@ impl Rereads {
         self.bytes += to.saturating_sub(from) + 1;
         let most = Self::TIMES * self.furthest.max(Self::FLOOR);
         match self.bytes > most {
-            true => Err(crate::error::Error::limit(to, "bytes read again by an untagged enum's variants", most)),
+            true => Err(crate::error::Error::limit(to, "bytes read again by an enum's variant tries or tag search", most)),
             false => Ok(()),
         }
     }

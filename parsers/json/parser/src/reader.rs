@@ -436,6 +436,16 @@ impl<'i> Reader<'i> {
         Ok(())
     }
 
+    /// Back to `mark` to read again what a tagged enum's search for its
+    /// tag passed over, charged as [`Self::retry`] charges.
+    #[doc(hidden)]
+    #[cold]
+    pub fn reread(&mut self, mark: (usize, u32)) -> Result<(), Error> {
+        self.rereads.charge(mark.0, self.pos()).map_err(|e| e.with_span(self.byte_pos() as usize..self.byte_pos() as usize))?;
+        self.rewind(mark);
+        Ok(())
+    }
+
     #[doc(hidden)]
     /// Content-bounds key comparison (pull mode's convention: the
     /// caller computed the inside-the-quotes range already).
