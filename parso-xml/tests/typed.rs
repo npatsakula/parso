@@ -1,9 +1,9 @@
-//! The typed experiment's acceptance bar (docs/typed.md rung 2): the
-//! same `ReadXml` over BOTH sources (resident walker, streaming
-//! driver), content parity with the DOM path, and the path-error
-//! pins — an error's `path()`, `library.book[0].pages`, and its byte.
+//! The typed reader: the same `ReadXml` over both sources (resident
+//! walker, streaming driver), content parity with the DOM path, the
+//! path-error pins — an error's `path()`, `library.book[0].pages`, and
+//! its byte — and a reader written by hand.
 
-use parso_xml::{ElementHead, Error, ErrorKind, Event, EventSource, ReadXml, Typed, Xml};
+use parso_xml::{Cdata, ElementHead, Error, ErrorKind, Event, EventSource, ReadXml, Typed, Xml};
 use std::io::Cursor;
 
 /// An error's byte, message and path in one line, `byte 9: … (path: a.b[0])`, for
@@ -13,150 +13,68 @@ fn placed(e: &Error) -> String {
     format!("byte {}: {}{path}", e.offset().unwrap_or(0), e.message())
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, ReadXml)]
 struct Book {
+    #[xml(attr)]
     id: u64,
     title: String,
     author: String,
     pages: u64,
-    note: String,
+    note: Cdata,
+    #[parso(name = "abstract")]
     abstract_text: String,
 }
 
-impl ReadXml for Book {
-    type State = u64;
-    fn head(h: &ElementHead<'_>) -> Result<u64, Error> {
-        h.require("id")
-    }
-    fn body<S: EventSource>(
-        cur: &mut Typed<S>,
-        id: u64,
-        closed: bool,
-    ) -> Result<Book, Error> {
-        if closed {
-            return Err(cur.error_here(ErrorKind::Custom { message: "expected a book's children".to_string() }));
-        }
-        let title = cur.element::<String>("title")?;
-        let author = cur.element::<String>("author")?;
-        let pages = cur.element::<u64>("pages")?;
-        // The note is CDATA — the raw-pull escape hatch, owned
-        // extraction per pull (the lending discipline: nothing
-        // borrowed crosses a pull).
-        // The lending discipline: each pull's outcome becomes owned
-        // before the next (errors included — the message is built
-        // while the event lives, the reporting after).
-        loop {
-            let step: Result<bool, String> =
-                match cur.next_raw_at()? {
-                    Some((Event::StartTag { name, .. }, _)) => {
-                        Ok(name == "note")
-                    }
-                    Some((other, _)) => Err(format!(
-                        "expected <note>, found {other:?}"
-                    )),
-                    None => Err("expected <note>".to_string()),
-                };
-            match step {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(msg) => return Err(cur.error_here(ErrorKind::Custom { message: msg.to_string() })),
-            }
-        }
-        let note = match cur.next_raw_at()? {
-            Some((Event::Cdata(t), _)) => t.to_string(),
-            Some((other, _)) => {
-                format!("__err__: expected CDATA, found {other:?}")
-            }
-            None => "__err__: expected CDATA".to_string(),
-        };
-        if let Some(msg) = note.strip_prefix("__err__: ") {
-            return Err(cur.error_here(ErrorKind::Custom { message: msg.to_string() }));
-        }
-        let closed: Result<(), String> = match cur.next_raw_at()? {
-            Some((Event::EndTag { .. }, _)) => Ok(()),
-            Some((other, _)) => {
-                Err(format!("expected </note>, found {other:?}"))
-            }
-            None => Err("expected </note>".to_string()),
-        };
-        if let Err(msg) = closed {
-            return Err(cur.error_here(ErrorKind::Custom { message: msg.to_string() }));
-        }
-        let abstract_text = cur.element::<String>("abstract")?;
-        Ok(Book { id, title, author, pages, note, abstract_text })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, ReadXml)]
 struct Library {
-    books: Vec<Book>,
+    book: Vec<Book>,
 }
 
-impl ReadXml for Library {
-    type State = ();
-    fn head(_: &ElementHead<'_>) -> Result<(), Error> {
-        Ok(())
-    }
-    fn body<S: EventSource>(
-        cur: &mut Typed<S>,
-        (): (),
-        closed: bool,
-    ) -> Result<Library, Error> {
-        if closed {
-            return Err(cur.error_here(ErrorKind::Custom { message: "expected the library's children".to_string() }));
-        }
-        Ok(Library { books: cur.elements::<Book>("book")? })
-    }
-}
-
-fn doc(entries: usize) -> String {
+/// A library of `entries` books, and the books it holds.
+fn doc(entries: usize) -> (String, Vec<Book>) {
     let mut out = String::from("<library>\n");
+    let mut books = Vec::new();
     for i in 0..entries {
+        let (author, pages) = (i % 7, 100 + i % 900);
         out.push_str(&format!(
             "  <book id=\"{i}\"><title>Title {i}: words</title>\
-             <author>Author {} and Co</author><pages>{}</pages>\
+             <author>Author {author} and Co</author><pages>{pages}</pages>\
              <note><![CDATA[raw {i} & <b>]]></note>\
              <abstract>plain text {i} here</abstract></book>\n",
-            i % 7,
-            100 + i % 900,
         ));
+        books.push(Book {
+            id: i as u64,
+            title: format!("Title {i}: words"),
+            author: format!("Author {author} and Co"),
+            pages: pages as u64,
+            note: Cdata(format!("raw {i} & <b>")),
+            abstract_text: format!("plain text {i} here"),
+        });
     }
     out.push_str("</library>\n");
-    out
+    (out, books)
 }
 
 fn read_resident(xml: &Xml, doc: &str) -> Result<Library, Error> {
-    let mut cur = Typed::new(xml.events(doc));
-    let lib = cur.element::<Library>("library")?;
-    Ok(lib)
+    Typed::new(xml.events(doc)).element::<Library>("library")
 }
 
 fn read_streaming(xml: &Xml, doc: &str) -> Result<Library, Error> {
-    let mut cur = Typed::new(
-        xml.events_reader(Cursor::new(doc.as_bytes())).with_window(256),
-    );
-    let lib = cur.element::<Library>("library")?;
-    Ok(lib)
+    Typed::new(xml.events_reader(Cursor::new(doc.as_bytes())).with_window(256)).element::<Library>("library")
 }
 
 #[test]
 fn both_sources_read_the_same_library() {
     let xml = Xml::new();
-    let doc = doc(50);
-    let a = read_resident(&xml, &doc).expect("resident reads");
-    let b = read_streaming(&xml, &doc).expect("streaming reads");
-    assert_eq!(a, b);
-    assert_eq!(a.books.len(), 50);
-    assert_eq!(a.books[7].id, 7);
-    assert_eq!(a.books[7].pages, 107);
-    assert_eq!(a.books[7].note, "raw 7 & <b>");
-    assert_eq!(a.books[7].title, "Title 7: words");
+    let (doc, books) = doc(50);
+    assert_eq!(read_resident(&xml, &doc).expect("resident reads").book, books);
+    assert_eq!(read_streaming(&xml, &doc).expect("streaming reads").book, books);
 }
 
 #[test]
 fn typed_reads_agree_with_the_dom() {
     let xml = Xml::new();
-    let doc = doc(10);
+    let (doc, _) = doc(10);
     let lib = read_resident(&xml, &doc).expect("reads");
     let dom = xml.dom(&doc).expect("dom builds");
     let books: Vec<_> = dom
@@ -168,24 +86,23 @@ fn typed_reads_agree_with_the_dom() {
             parso_xml::Node::Text(_) => None,
         })
         .collect();
-    assert_eq!(lib.books.len(), books.len());
-    for (typed, el) in lib.books.iter().zip(&books) {
-        let attr = el
-            .attrs
-            .iter()
-            .find(|a| a.name == "id")
-            .expect("id attr");
+    assert_eq!(lib.book.len(), books.len());
+    for (typed, el) in lib.book.iter().zip(&books) {
+        let attr = el.attrs.iter().find(|a| a.name == "id").expect("id attr");
         assert_eq!(typed.id.to_string(), attr.value);
         let child = |name: &str| {
             el.children
                 .iter()
                 .find_map(|n| match n {
-                    parso_xml::Node::Element(e) if e.name == name => {
-                        Some(e.children.iter().map(|c| match c {
-                            parso_xml::Node::Text(t) => t.to_string(),
-                            _ => String::new(),
-                        }).collect::<String>())
-                    }
+                    parso_xml::Node::Element(e) if e.name == name => Some(
+                        e.children
+                            .iter()
+                            .map(|c| match c {
+                                parso_xml::Node::Text(t) => t.to_string(),
+                                _ => String::new(),
+                            })
+                            .collect::<String>(),
+                    ),
                     _ => None,
                 })
                 .unwrap_or_default()
@@ -216,74 +133,48 @@ fn path_errors_carry_offsets_and_paths() {
     let msg = err.to_string();
     assert!(msg.contains("expected u64, found `xx`"), "{msg}");
     assert_eq!(err.path_text(), "library.book[0].pages", "{msg}");
-
-    // Wrong order: the next element names what it found.
-    let bad = "<library><book id=\"1\"><author>a</author></book></library>";
-    let err = read_resident(&xml, bad).unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("expected <title>, found <author>"), "{msg}");
-    assert_eq!(err.path_text(), "library.book[0]", "{msg}");
 }
 
-// ---------------------------------------------------------------------
-// The derive (rung 4): same reads, generated — the parity gate.
-
-use parso_xml::Cdata;
-
-#[derive(Debug, Clone, PartialEq, ReadXml)]
-struct DerivedBook {
-    #[xml(attr)]
-    id: u64,
-    title: String,
-    author: String,
-    pages: u64,
-    note: Cdata,
-    #[parso(name = "abstract")]
-    abstract_text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, ReadXml)]
-struct DerivedLibrary {
-    book: Vec<DerivedBook>,
-}
-
+/// A reader written by hand: an attribute required, a child read by
+/// name, and a CDATA section pulled raw, each pull's outcome owned
+/// before the next.
 #[test]
-fn derive_matches_the_hand_written_reader() {
-    let xml = Xml::new();
-    let doc = doc(50);
-    let hand = read_resident(&xml, &doc).expect("hand reads");
-    let derived_resident = {
-        let mut cur = Typed::new(xml.events(&doc));
-        cur.element::<DerivedLibrary>("library").expect("derive reads")
-    };
-    let derived_streaming = {
-        let mut cur = Typed::new(
-            xml.events_reader(Cursor::new(doc.as_bytes())).with_window(300),
-        );
-        cur.element::<DerivedLibrary>("library").expect("derive streams")
-    };
-    assert_eq!(derived_resident, derived_streaming);
-    assert_eq!(derived_resident.book.len(), hand.books.len());
-    for (d, h) in derived_resident.book.iter().zip(&hand.books) {
-        assert_eq!(d.id, h.id);
-        assert_eq!(d.title, h.title);
-        assert_eq!(d.pages, h.pages);
-        assert_eq!(d.note.0, h.note);
-        assert_eq!(d.abstract_text, h.abstract_text);
+fn a_reader_is_driven_by_hand() {
+    #[derive(Debug, PartialEq)]
+    struct Note {
+        id: u64,
+        title: String,
+        text: String,
     }
-}
-
-#[test]
-fn derive_path_errors_match_hand_errors() {
-    let xml = Xml::new();
-    let bad = "<library><book id=\"x\"><title>t</title></book></library>";
-    let mut cur = Typed::new(xml.events(bad));
-    let err = cur
-        .element::<DerivedLibrary>("library")
-        .unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("expected u64, found `x`"), "{msg}");
-    assert_eq!(err.path_text(), "library.book[0]", "{msg}");
+    impl ReadXml for Note {
+        type State = u64;
+        fn head(h: &ElementHead<'_>) -> Result<u64, Error> {
+            h.require("id")
+        }
+        fn body<S: EventSource>(cur: &mut Typed<S>, id: u64, closed: bool) -> Result<Note, Error> {
+            let title = if closed { String::new() } else { cur.element::<String>("title")? };
+            let text = match cur.next_raw_at()? {
+                Some((Event::Cdata(t), _)) => Some(t.to_string()),
+                _ => None,
+            };
+            let text = text.ok_or_else(|| cur.error_here(ErrorKind::Custom { message: "expected CDATA".into() }))?;
+            Ok(Note { id, title, text })
+        }
+    }
+    let read = |doc: &str| Typed::new(Xml::new().events(doc)).element::<Note>("note");
+    let streamed = |doc: &str| Typed::new(Xml::new().events_reader(doc.as_bytes()).with_window(3)).element::<Note>("note");
+    let doc = "<note id='3'><title>t</title><![CDATA[raw & <b>]]></note>";
+    let want = Note { id: 3, title: "t".into(), text: "raw & <b>".into() };
+    assert_eq!(read(doc).unwrap(), want);
+    assert_eq!(streamed(doc).unwrap(), want);
+    for (doc, says) in [
+        ("<note><title>t</title><![CDATA[x]]></note>", "byte 0: missing field `@id`"),
+        ("<note id='3'><title>t</title>x</note>", "byte 30: expected CDATA (path: note)"),
+        ("<note id='3'><author>a</author></note>", "expected <title>, found <author> (path: note)"),
+    ] {
+        assert!(placed(&read(doc).unwrap_err()).contains(says), "{doc}: {}", placed(&read(doc).unwrap_err()));
+        assert!(streamed(doc).is_err(), "{doc}");
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -577,18 +468,21 @@ fn what_a_reader_by_name_refuses() {
     assert_eq!(read.books[0].text, "ac");
 }
 
+/// The generators' source of choices, a linear congruential one.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+}
+
 /// Documents written by a generator that knows what they hold: the children of a
 /// shelf in a shuffled order, the optional ones there or not, unasked ones and
 /// comments among them, text cut into runs, CDATA and references.
 #[test]
 fn generated_shelves_read_as_what_was_written() {
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self, n: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((self.0 >> 33) as usize) % n
-        }
-    }
     // Text as a document writes it and as it reads: runs, CDATA, references, a comment.
     fn text(r: &mut Rng) -> (String, String) {
         let (mut wrote, mut reads) = (String::new(), String::new());
@@ -809,13 +703,6 @@ fn a_strict_reader_names_what_it_wasnt_asked_for() {
 /// rest by the name of the first unasked thing.
 #[test]
 fn strict_is_lax_where_nothing_is_unasked() {
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self, n: usize) -> usize {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            ((self.0 >> 33) as usize) % n
-        }
-    }
     let xml = Xml::new();
     let mut r = Rng(0x5eed_517c);
     let (mut clean, mut refused) = (0, 0);
