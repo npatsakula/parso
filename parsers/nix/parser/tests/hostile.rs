@@ -76,3 +76,14 @@ fn a_long_select_is_lexed_in_linear_time() {
     let (n, eight) = (time(20_000), time(160_000));
     assert!(eight < n * 24, "{n:?} for 20,000, {eight:?} for 160,000");
 }
+
+/// A recovering parse nested past the limit says so, with no tree:
+/// the repairs find nothing to repair, and once left it no error.
+#[test]
+fn a_recovering_parse_past_the_nesting_limit_says_so() {
+    let text = format!("{}1{}", "(".repeat(513), ")".repeat(513));
+    let got = parso_nix::parse_recovering(&text);
+    assert!(got.tree.is_none() && got.lossless.is_none());
+    assert_eq!(got.errors.len(), 1, "{:?}", got.errors);
+    assert!(matches!(got.errors[0].kind(), parso_nix::ErrorKind::Limit { .. }), "{:?}", got.errors);
+}

@@ -475,7 +475,12 @@ where
                 _ => error,
             });
         }
-        if !recovered.whole {
+        // No repair where the parse failed: its error is not one of
+        // syntax (nesting past the limit), and stands, with no tree.
+        if errors.is_empty() {
+            errors.push(first);
+        }
+        if !recovered.whole || recovered.repairs.is_empty() {
             return Repaired { tree: None, lossless: None, errors };
         }
         // The repaired tokens' spans: one put in stands, of no bytes,
