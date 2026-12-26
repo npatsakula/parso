@@ -60,13 +60,9 @@
 //! # Ok::<(), parso_cbor::Error>(())
 //! ```
 //!
-//! The attributes are every format's, `#[parso(...)]`, and the format's
-//! own beside them, `#[cbor(...)]`, which wins: `name = "…"`,
-//! `alias = "…"`, `default` or `default = <expr>`, `skip`, `skip_if`,
-//! `keep_none`, `with = module`, `flatten` with `prefix = "…"`,
-//! `key = 1`, `rest`, on a field; `rename_all`, `deny_unknown`, `array`,
-//! `transparent`, `from`, `into`, `tag`, `untagged` on the type; see
-//! `parso_derive::model` for the whole list.
+//! The attributes, `#[parso(...)]` and CBOR's own `#[cbor(...)]`, are in
+//! `docs/derive.md`, rendered as `parso::guide::derive`; `#[cbor(key = 1)]`
+//! makes a field's key an integer, as COSE and CWT have them.
 //!
 //! What is written is the format's preferred form: an integer or a
 //! length in the fewest bytes, a float in the narrowest of the three

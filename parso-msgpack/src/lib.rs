@@ -49,13 +49,9 @@
 //! # Ok::<(), parso_msgpack::Error>(())
 //! ```
 //!
-//! The attributes are every format's, `#[parso(...)]`, and the format's
-//! own beside them, `#[msgpack(...)]`, which wins: `name = "…"`,
-//! `alias = "…"`, `default` or `default = <expr>`, `skip`, `skip_if`,
-//! `keep_none`, `with = module`, `flatten` with `prefix = "…"`,
-//! `key = 1`, `rest`, on a field; `rename_all`, `deny_unknown`, `array`,
-//! `transparent`, `from`, `into`, `tag`, `untagged` on the type; see
-//! `parso_derive::model` for the whole list.
+//! The attributes, `#[parso(...)]` and MessagePack's own
+//! `#[msgpack(...)]`, are in `docs/derive.md`, rendered as
+//! `parso::guide::derive`; MessagePack's alone is `ext = n`, below.
 //!
 //! What else is here:
 //!

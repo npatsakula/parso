@@ -22,8 +22,9 @@
 //! A struct is a document of its fields by name, and is read from one
 //! with its elements in any order; an enum is written as `serde` writes
 //! one, a variant of no fields as its name and any other as a document
-//! of one element. The attributes are the other formats':
-//! `#[parso(...)]`, and BSON's own `#[bson(...)]`, which wins.
+//! of one element. The attributes, `#[parso(...)]` and BSON's own
+//! `#[bson(...)]`, are in `docs/derive.md`, rendered as
+//! `parso::guide::derive`.
 //!
 //! An integer is 32 bits where the type is at most that and 64 where it
 //! is wider, and is read from either; one that does not fit 64 bits

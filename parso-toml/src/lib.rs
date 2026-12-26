@@ -51,13 +51,9 @@
 //! # Ok::<(), parso_toml::Error>(())
 //! ```
 //!
-//! The attributes are every format's, `#[parso(...)]`, and the format's
-//! own beside them, `#[toml(...)]`, which wins: `name = "…"`,
-//! `alias = "…"`, `default` or `default = <expr>`, `skip`, `skip_if`,
-//! `keep_none`, `with = module`, `flatten` with `prefix = "…"`,
-//! `key = 1`, on a field; `rename_all`, `deny_unknown`, `array`,
-//! `transparent`, `from`, `into`, `tag`, `untagged` on the type; see
-//! `parso_derive::model` for the whole list.
+//! The attributes, `#[parso(...)]` and TOML's own `#[toml(...)]`, are in
+//! `docs/derive.md`, rendered as `parso::guide::derive`; TOML has no null,
+//! so `keep_none` is refused, and no `rest`.
 //!
 //! A document's tables are written in pieces a file apart, so it is put
 //! together before anything is read from it. [`read`] does both and

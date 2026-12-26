@@ -15,7 +15,7 @@
 //!
 //! A `flatten` field's fields are the map's own, each name after the
 //! field's `prefix`: every struct derived here also has the hidden
-//! [`Fields`](parso_core::format::Fields) and `WriteFields`, by which
+//! `parso_core::format::Fields` and `WriteFields`, by which
 //! the key loop of a struct it is flattened into offers it each key its
 //! own fields do not take, one at a time, the value read where it
 //! stands. Nothing is buffered.

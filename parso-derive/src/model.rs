@@ -19,21 +19,9 @@
 //! A namespace of another format is that format's derive's to read, and
 //! goes unread here.
 //!
-//! On a struct or an enum: `rename_all = "camelCase"` (an enum's names
-//! its variants, as serde's does), `deny_unknown`,
-//! `default` (the type's `Default` fills what is absent), `transparent`,
-//! `from = T`, `try_from = T`, `into = T`, `bound = "T: Trait"`,
-//! `array` (fields by place), and on an enum `tag = "type"`, `untagged`,
-//! `allow_undecided`, `rename_all_fields = "…"` (the fields of its struct
-//! variants).
-//!
-//! On a field: `name = "…"`, `alias = "…"` (any number), `default` or
-//! `default = <expr>`, `skip`, `skip_if = path`, `keep_none`,
-//! `with = module`, `flatten`, `prefix = "db_"` (with `flatten`),
-//! `key = 1`, `rest`, `bytes`.
-//!
-//! On a variant: `name = "…"`, `alias = "…"`, `index = 1`, `other`,
-//! `rename_all = "…"` (its fields, over the enum's `rename_all_fields`).
+//! Every key, where it goes and which formats read it, is in
+//! `docs/derive.md` (rendered as `parso::guide::derive`); `KEYS` is
+//! the list this module parses.
 //!
 //! A key that is no attribute here, or one in the wrong place, is a
 //! compile error under the attribute that says it.

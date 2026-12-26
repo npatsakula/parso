@@ -23,14 +23,14 @@ fn msgpack() -> Format {
 
 /// `#[derive(ReadCbor)]`: a struct from a map by its fields' names
 /// or an array by their places, an enum as `ciborium` writes one
-/// (attribute syntax in `parso_derive::record`).
+/// (the attributes: `docs/derive.md`, `parso::guide::derive`).
 #[proc_macro_derive(ReadCbor, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_cbor(input: TokenStream) -> TokenStream {
     record::derive_read(input.into(), &format("parso-cbor", "cbor", "Cbor", Fmt::Cbor)).into()
 }
 
 /// `#[derive(WriteCbor)]`: a struct as a map of its fields by name,
-/// or under `#[array]` an array of them.
+/// or under `#[parso(array)]` an array of them.
 #[proc_macro_derive(WriteCbor, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_cbor(input: TokenStream) -> TokenStream {
     record::derive_write(input.into(), &format("parso-cbor", "cbor", "Cbor", Fmt::Cbor)).into()
@@ -38,14 +38,14 @@ pub fn derive_write_cbor(input: TokenStream) -> TokenStream {
 
 /// `#[derive(ReadBson)]`: a struct from a document by its fields' names
 /// or an array by their places, an enum as the `bson` crate writes one
-/// (attribute syntax in `parso_derive::record`).
+/// (the attributes: `docs/derive.md`, `parso::guide::derive`).
 #[proc_macro_derive(ReadBson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_bson(input: TokenStream) -> TokenStream {
     record::derive_read(input.into(), &format("parso-bson", "bson", "Bson", Fmt::Bson)).into()
 }
 
 /// `#[derive(WriteBson)]`: a struct as a document of its fields by
-/// name, or under `#[array]` an array of them.
+/// name, or under `#[parso(array)]` an array of them.
 #[proc_macro_derive(WriteBson, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_bson(input: TokenStream) -> TokenStream {
     record::derive_write(input.into(), &format("parso-bson", "bson", "Bson", Fmt::Bson)).into()
@@ -53,7 +53,7 @@ pub fn derive_write_bson(input: TokenStream) -> TokenStream {
 
 /// `#[derive(ReadToml)]`: a struct from a table by its fields' names, an
 /// enum as `serde` has one, a variant of no fields its name and any
-/// other a table of one key (attribute syntax in `parso_derive::record`).
+/// other a table of one key (the attributes: `docs/derive.md`, `parso::guide::derive`).
 #[proc_macro_derive(ReadToml, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_toml(input: TokenStream) -> TokenStream {
     record::derive_read(input.into(), &format("parso-toml", "toml", "Toml", Fmt::Toml)).into()
@@ -67,7 +67,7 @@ pub fn derive_write_toml(input: TokenStream) -> TokenStream {
 
 /// `#[derive(ReadMsgpack)]`: a struct from a map by its fields' names
 /// or an array by their places, an enum as `rmp-serde` writes one
-/// (attribute syntax in `parso_derive::record`); a newtype of bytes under
+/// (the attributes: `docs/derive.md`, `parso::guide::derive`); a newtype of bytes under
 /// `#[msgpack(ext = N)]` from an extension of type `N`.
 #[proc_macro_derive(ReadMsgpack, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_read_msgpack(input: TokenStream) -> TokenStream {
@@ -76,7 +76,7 @@ pub fn derive_read_msgpack(input: TokenStream) -> TokenStream {
 }
 
 /// `#[derive(WriteMsgpack)]`: a struct as a map of its fields by name,
-/// or under `#[array]` an array of them; a newtype of bytes under
+/// or under `#[parso(array)]` an array of them; a newtype of bytes under
 /// `#[msgpack(ext = N)]` as an extension of type `N`.
 #[proc_macro_derive(WriteMsgpack, attributes(parso, json, toml, msgpack, cbor, bson, xml, der, proto))]
 pub fn derive_write_msgpack(input: TokenStream) -> TokenStream {
