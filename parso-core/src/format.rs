@@ -386,8 +386,37 @@ pub mod sink {
     }
 }
 
+/// What a read refuses past, as a value: a format's `read_with` takes
+/// it, and its `read` is `read_with` of the format's own,
+/// [`Format::LIMITS`]. Built from that by struct update:
+/// `Limits { depth: 16, ..Msgpack::LIMITS }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// How deep containers may nest: arrays and maps, documents,
+    /// constructed values, messages in messages. One past it is an
+    /// [`ErrorKind::Limit`](crate::error::ErrorKind::Limit) of
+    /// `"nesting"` at the container that is one too deep.
+    pub depth: usize,
+}
+
+impl Limits {
+    /// The limits of a format whose containers nest as deep as `depth`.
+    pub const fn depth(depth: usize) -> Limits {
+        Limits { depth }
+    }
+
+    /// The same, nesting as deep as `depth`.
+    pub const fn with_depth(self, depth: usize) -> Limits {
+        Limits { depth, ..self }
+    }
+}
+
 /// A format: what its values are read from and written into.
 pub trait Format {
+    /// What a read refuses past unless told otherwise: what `read` reads
+    /// under and `read_with` is given to change. Nesting as deep as 128
+    /// unless the format says.
+    const LIMITS: Limits = Limits { depth: 128 };
     /// The cursor a value is read from, over input that lives for `'i`.
     type Reader<'i>;
     /// What a value is written into.

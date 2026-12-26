@@ -219,8 +219,14 @@ that keeps its place, which is not built.
 line cut at `Ho st` is no header, but it may yet be a request line, so
 it is waited for and refused at its newline, where `httparse`, which
 knows a header is due, refuses at the space. The same inputs are
-refused; a caller bounds a head's length either way, as it bounds what
-it keeps for a length a message says of itself and never sends.
+refused. What bounds a head is `parso_http::Limits` (`request_with`,
+`response_with`; `request` is under `LIMITS`, 100 headers, a head of 64
+KiB, a line of 8 KiB): each is refused as soon as the bytes that are
+there pass it, whole or cut, so a peer that sends headers forever is an
+`ErrorKind::Limit` at 101 headers or 64 KiB and never an endless
+`Needed`. What a message says of its own length is bounded by
+`Buffered::max_message`, and how deep its containers nest by the
+format's `Limits` (`read_with`, `read_prefix_with`).
 
 Held to: every cut of a written value is `Needed` and the whole is the
 value, in each of the four formats, `Needed` exact past a BSON or DER

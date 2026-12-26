@@ -68,9 +68,9 @@
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use grammar::{Class, Tag};
-pub use parso_core::format::{Format, Read, Write};
+pub use parso_core::format::{Format, Limits, Read, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
-pub use read::{read, read_prefix, At, OwnTag};
+pub use read::{read, read_prefix, read_prefix_with, read_with, At, OwnTag};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::Reader;
 pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
@@ -85,6 +85,8 @@ pub use write::{encoded_len, write, write_into, write_to, Writer};
 pub struct Der;
 
 impl Format for Der {
+    /// Containers nest 512 deep, the counted lexer's default.
+    const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
     type Reader<'i> = Reader<'i>;
     type Writer = Writer;
     type Error = Error;

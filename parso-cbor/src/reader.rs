@@ -53,6 +53,13 @@ impl Items {
 }
 
 impl<'i> Reader<'i> {
+    /// The same cursor under `limits`: containers nest as deep as
+    /// `limits.depth`. Asked before the first read.
+    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+        self.lexer_mut().set_max_depth(limits.depth);
+        self
+    }
+
     /// The input's bytes from `at` to the next token: what a value read
     /// since `at` stood on, as a kept field's raw bytes are taken.
     #[doc(hidden)]

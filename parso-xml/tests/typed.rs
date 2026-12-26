@@ -906,3 +906,14 @@ fn numbers_and_booleans_read_as_xml_schema_spells_them() {
     }
     assert_eq!(parso_xml::read::<Item>("<item id=' 7 ' on='1'/>", "item").unwrap(), Item { id: 7, on: true });
 }
+
+#[test]
+fn elements_nest_as_deep_as_the_limits_say() {
+    use parso_xml::{read_with, Limits};
+    let nested = |n: usize| format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+    assert!(read_with::<Any>(&nested(5), "a", Limits::depth(5)).is_ok());
+    let e = read_with::<Any>(&nested(6), "a", Limits::depth(5)).unwrap_err();
+    assert!(matches!(e.kind(), parso_xml::ErrorKind::Limit { what: "nesting", limit: 5 }), "{e}");
+    assert!(parso_xml::read::<Any>(&nested(128), "a").is_ok());
+    assert!(parso_xml::read::<Any>(&nested(129), "a").is_err());
+}

@@ -20,6 +20,17 @@ pub fn read<'i, T: Read<'i, Cbor>>(input: &'i [u8]) -> Result<T, Error> {
     Ok(value)
 }
 
+/// [`read`] under `limits` in place of [`Cbor`]'s, [`Format::LIMITS`](crate::Format::LIMITS):
+/// `read_with::<T>(bytes, Limits { depth: 16, ..Cbor::LIMITS })`.
+pub fn read_with<'i, T: Read<'i, Cbor>>(input: &'i [u8], limits: crate::Limits) -> Result<T, Error> {
+    let mut cur = Reader::new(input).with_limits(limits);
+    let value = cur.value::<T>()?;
+    if !cur.is_done()? {
+        return Err(cur.error_here("the end of the input", "more bytes"));
+    }
+    Ok(value)
+}
+
 /// Reads one value off the front of `input`, which may hold more after
 /// it or not yet all of it: the value and how many bytes it took, or
 /// [`Prefix::Needed`] where the input ends before the value does, at its
@@ -28,7 +39,12 @@ pub fn read<'i, T: Read<'i, Cbor>>(input: &'i [u8]) -> Result<T, Error> {
 /// a length. An error is of the bytes that are there. What a stream of
 /// values is read by, [`Buffered`](crate::Buffered).
 pub fn read_prefix<'i, T: Read<'i, Cbor>>(input: &'i [u8]) -> Result<Prefix<T>, Error> {
-    let mut cur = Reader::new(input);
+    read_prefix_with(input, <Cbor as crate::Format>::LIMITS)
+}
+
+/// [`read_prefix`] under `limits`.
+pub fn read_prefix_with<'i, T: Read<'i, Cbor>>(input: &'i [u8], limits: crate::Limits) -> Result<Prefix<T>, Error> {
+    let mut cur = Reader::new(input).with_limits(limits);
     let read = cur.value::<T>().map(|value| (value, cur.pos()));
     Prefix::of_read(read, cur.ran_out(), input.len())
 }

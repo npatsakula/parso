@@ -23,6 +23,17 @@ pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
     Ok(v)
 }
 
+/// [`read`] under `limits` in place of [`Json`]'s, nesting 128 deep:
+/// `read_with::<T>(text, Limits { depth: 16, ..Json::LIMITS })`.
+pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_core::format::Limits) -> Result<T, Error> {
+    let mut cur = Reader::new(input)?.with_limits(limits);
+    let v = cur.value::<T>()?;
+    if let Some(t) = cur.next_token()? {
+        return Err(Error::syntax(t.start, "the end of the input", "more after the value"));
+    }
+    Ok(v)
+}
+
 /// The number at `t` does not fit `target`.
 #[cold]
 #[inline(never)]

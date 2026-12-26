@@ -22,6 +22,13 @@ use crate::Error;
 pub type Reader<'i> = crate::grammar::proto::Reader<'i, Error>;
 
 impl<'i> Reader<'i> {
+    /// The same cursor under `limits`: containers nest as deep as
+    /// `limits.depth`. Asked before the first read.
+    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+        self.lexer_mut().set_max_depth(limits.depth);
+        self
+    }
+
     /// The number of the field ahead, or `None` where the message
     /// ends, and where what stands there is no field.
     #[inline]

@@ -90,10 +90,10 @@
 #![forbid(unsafe_code)]
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Read, Write};
+pub use parso_core::format::{Format, Limits, Read, Write};
 pub use parso_protobuf_derive::{ReadProto, WriteProto};
 pub use parso_core::stream::{Buffered, Prefix};
-pub use read::{read, read_delimited, Merge, ReadField, ReadOneof, ReadValue};
+pub use read::{read, read_delimited, read_delimited_with, read_with, Merge, ReadField, ReadOneof, ReadValue};
 pub use reader::Reader;
 pub use types::{Field, Fixed, Sint, Value};
 pub use write::{encoded_len, write, write_delimited, write_into, write_to, WriteField, WriteOneof, WriteValue};
@@ -109,6 +109,8 @@ pub use write::{encoded_len, write, write_delimited, write_into, write_to, Write
 pub struct Proto;
 
 impl Format for Proto {
+    /// Containers nest 512 deep, the counted lexer's default.
+    const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
     type Reader<'i> = Reader<'i>;
     type Writer = Vec<u8>;
     type Error = Error;

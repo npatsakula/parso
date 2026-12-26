@@ -173,6 +173,12 @@ impl<'i> Reader<'i> {
         self
     }
 
+    /// The same cursor under `limits`: containers nest as deep as
+    /// `limits.depth`.
+    pub fn with_limits(self, limits: parso_core::format::Limits) -> Self {
+        self.with_max_depth(u32::try_from(limits.depth).unwrap_or(u32::MAX))
+    }
+
     // --- errors (all &self: coexist with text borrows) -----------
 
     /// The error renderer: the path is reconstructed here (cold) —

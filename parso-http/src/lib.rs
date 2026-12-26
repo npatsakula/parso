@@ -130,48 +130,110 @@ impl<'i> Framing<'i> {
     }
 }
 
+/// What a head is refused past, each once it is over: a head whose
+/// bytes, a line's bytes or the headers' number pass a limit is an
+/// [`ErrorKind::Limit`], said where the line or the head begins, as soon
+/// as the bytes that are there pass it, cut or whole. A source that
+/// sends a head with no end is refused at `head` bytes and not waited
+/// on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// The most headers.
+    pub headers: usize,
+    /// The most bytes of a head, the empty line that ends it with them.
+    pub head: usize,
+    /// The most bytes of a line, its newline with them.
+    pub line: usize,
+}
+
+/// What [`request`] and [`response`] read under: 100 headers, a head of
+/// 64 KiB, a line of 8 KiB.
+pub const LIMITS: Limits = Limits { headers: 100, head: 64 << 10, line: 8 << 10 };
+
+impl Default for Limits {
+    fn default() -> Limits {
+        LIMITS
+    }
+}
+
 /// Reads a request's head off the front of `input`: the head and how
 /// many bytes it took, or [`Prefix::Needed`] where the input ends before
-/// the head does, a head saying no length of its own.
+/// the head does, a head saying no length of its own. Under [`LIMITS`].
 pub fn request(input: &[u8]) -> Result<Prefix<Request<'_>>> {
+    request_with(input, LIMITS)
+}
+
+/// [`request`] under `limits`.
+pub fn request_with(input: &[u8], limits: Limits) -> Result<Prefix<Request<'_>>> {
     let mut cur = Reader::new(input);
-    let read = read_request(&mut cur);
-    Prefix::of_read(read, cur.ran_out(), input.len())
+    let read = read_request(&mut cur, &limits);
+    bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, &limits)
 }
 
 /// Reads a response's head off the front of `input`: the head and how
 /// many bytes it took, or [`Prefix::Needed`] where the input ends before
-/// the head does.
+/// the head does. Under [`LIMITS`].
 pub fn response(input: &[u8]) -> Result<Prefix<Response<'_>>> {
-    let mut cur = Reader::new(input);
-    let read = read_response(&mut cur);
-    Prefix::of_read(read, cur.ran_out(), input.len())
+    response_with(input, LIMITS)
 }
 
-fn read_request<'i>(cur: &mut Reader<'i, Error>) -> Result<(Request<'i>, usize)> {
-    let line = first_line(cur, Prod::request, "a request line")?;
+/// [`response`] under `limits`.
+pub fn response_with(input: &[u8], limits: Limits) -> Result<Prefix<Response<'_>>> {
+    let mut cur = Reader::new(input);
+    let read = read_response(&mut cur, &limits);
+    bounded(Prefix::of_read(read, cur.ran_out(), input.len())?, input, &limits)
+}
+
+/// A head read whole is held to `head`; one cut, to `head` and the line
+/// it is cut in to `line`: what is there already passes them, so no
+/// more bytes would mend it.
+fn bounded<T>(read: Prefix<T>, input: &[u8], limits: &Limits) -> Result<Prefix<T>> {
+    match read {
+        Prefix::Value(_, took) if took > limits.head => Err(Error::limit(0, "bytes in a head", limits.head)),
+        Prefix::Needed(_) if input.len() > limits.head => Err(Error::limit(0, "bytes in a head", limits.head)),
+        Prefix::Needed(n) => {
+            let start = input.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+            match input.len() - start > limits.line {
+                true => Err(Error::limit(start, "bytes in a line", limits.line)),
+                false => Ok(Prefix::Needed(n)),
+            }
+        }
+        read => Ok(read),
+    }
+}
+
+/// A line read whole, held to `line`.
+fn line_within(start: usize, len: usize, limits: &Limits) -> Result<()> {
+    match len > limits.line {
+        true => Err(Error::limit(start, "bytes in a line", limits.line)),
+        false => Ok(()),
+    }
+}
+
+fn read_request<'i>(cur: &mut Reader<'i, Error>, limits: &Limits) -> Result<(Request<'i>, usize)> {
+    let line = first_line(cur, Prod::request, "a request line", limits)?;
     // `METHOD target HTTP/1.x`: the method to the first space, the
     // version the last eight bytes.
     let space = line.iter().position(|&b| b == b' ').expect("a request line has a space");
     let (method, target) = (ascii(&line[..space]), ascii(&line[space + 1..line.len() - 9]));
     let minor = line[line.len() - 1] - b'0';
-    let (headers, took) = headers(cur)?;
+    let (headers, took) = headers(cur, limits)?;
     Ok((Request { method, target, minor, headers }, took))
 }
 
-fn read_response<'i>(cur: &mut Reader<'i, Error>) -> Result<(Response<'i>, usize)> {
-    let line = first_line(cur, Prod::response, "a status line")?;
+fn read_response<'i>(cur: &mut Reader<'i, Error>, limits: &Limits) -> Result<(Response<'i>, usize)> {
+    let line = first_line(cur, Prod::response, "a status line", limits)?;
     // `HTTP/1.x ddd` and then nothing, or a space and the reason.
     let minor = line[7] - b'0';
     let status = line[9..12].iter().fold(0, |n, &d| n * 10 + (d - b'0') as u16);
     let reason = line.get(13..).unwrap_or_default();
-    let (headers, took) = headers(cur)?;
+    let (headers, took) = headers(cur, limits)?;
     Ok((Response { minor, status, reason, headers }, took))
 }
 
 /// The head's first line with its newline left off, past the empty
 /// lines before it.
-fn first_line<'i>(cur: &mut Reader<'i, Error>, wanted: Prod, what: &str) -> Result<&'i [u8]> {
+fn first_line<'i>(cur: &mut Reader<'i, Error>, wanted: Prod, what: &str, limits: &Limits) -> Result<&'i [u8]> {
     while cur.peek().is_some_and(|token| token.kind == K_Blank) {
         cur.bump();
     }
@@ -179,12 +241,13 @@ fn first_line<'i>(cur: &mut Reader<'i, Error>, wanted: Prod, what: &str) -> Resu
         return Err(cur.refused(what));
     }
     let (_, token) = cur.next_line(what)?;
+    line_within(token.start(), token.len(), limits)?;
     Ok(line(cur.text(token)))
 }
 
 /// The headers and the empty line after them: the headers, and where
 /// the head ends.
-fn headers<'i>(cur: &mut Reader<'i, Error>) -> Result<(Vec<Header<'i>>, usize)> {
+fn headers<'i>(cur: &mut Reader<'i, Error>, limits: &Limits) -> Result<(Vec<Header<'i>>, usize)> {
     let mut headers = Vec::new();
     let mut framing = Framing::default();
     loop {
@@ -197,6 +260,10 @@ fn headers<'i>(cur: &mut Reader<'i, Error>) -> Result<(Vec<Header<'i>>, usize)> 
             }
             return Ok((headers, token.start() + token.len()));
         }
+        if headers.len() == limits.headers {
+            return Err(Error::limit(token.start(), "headers", limits.headers));
+        }
+        line_within(token.start(), token.len(), limits)?;
         let text = line(cur.text(token));
         let colon = text.iter().position(|&b| b == b':').expect("a header has a colon");
         let header = Header { name: ascii(&text[..colon]), value: text[colon + 1..].trim_ascii() };

@@ -29,6 +29,13 @@ impl<'i> Reader<'i> {
         Reader { cur: crate::grammar::der::Reader::new(input), implicit: None }
     }
 
+    /// The same cursor under `limits`: values nest as deep as
+    /// `limits.depth`. Asked before the first read.
+    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+        self.cur.lexer_mut().set_max_depth(limits.depth);
+        self
+    }
+
     /// Reads one value of `T`.
     #[inline]
     pub fn value<T: crate::Read<'i, crate::Der>>(&mut self) -> Result<T, Error> {

@@ -421,3 +421,150 @@ fn an_http_head_is_read_off_a_socket_a_byte_at_a_time() {
     }
     assert_eq!(got, 5);
 }
+
+/// Whether `e` is the nesting limit `limit`.
+fn too_deep(e: &parso::Error, limit: usize) -> bool {
+    matches!(e.kind(), ErrorKind::Limit { what: "nesting", limit: l } if *l == limit)
+}
+
+type Deep = Vec<Vec<Vec<Vec<u8>>>>;
+
+fn deep() -> Deep {
+    vec![vec![vec![vec![1, 2]], vec![]]]
+}
+
+#[derive(Debug, Clone, PartialEq, parso::protobuf::ReadProto, parso::protobuf::WriteProto)]
+struct Node {
+    #[parso(key = 1)]
+    id: u32,
+    #[parso(key = 2)]
+    next: Option<Box<Node>>,
+}
+
+fn chain(n: u32) -> Node {
+    (1..n).fold(Node { id: n, next: None }, |next, id| Node { id, next: Some(Box::new(next)) })
+}
+
+#[test]
+fn every_format_reads_under_a_depth_it_is_given() {
+    use parso::format::{Format, Limits};
+    // Four arrays deep: read under four, refused under three.
+    macro_rules! binary {
+        ($fmt:ident, $F:ty) => {{
+            let bytes = parso::$fmt::write(&deep()).unwrap();
+            let four = Limits { depth: 4, ..<$F as Format>::LIMITS };
+            assert_eq!(parso::$fmt::read_with::<Deep>(&bytes, four).unwrap(), deep(), "{}", stringify!($fmt));
+            let e = parso::$fmt::read_with::<Deep>(&bytes, four.with_depth(3)).unwrap_err();
+            assert!(too_deep(&e, 3), "{}: {e}", stringify!($fmt));
+            let e = parso::$fmt::read_prefix_with::<Deep>(&bytes, four.with_depth(3)).unwrap_err();
+            assert!(too_deep(&e, 3), "{}: {e}", stringify!($fmt));
+        }};
+    }
+    binary!(msgpack, parso::msgpack::Msgpack);
+    binary!(cbor, parso::cbor::Cbor);
+    binary!(der, parso::der::Der);
+
+    let text = parso::json::write(&deep()).unwrap();
+    assert_eq!(parso::json::read_with::<Deep>(&text, Limits::depth(4)).unwrap(), deep());
+    assert!(too_deep(&parso::json::read_with::<Deep>(&text, Limits::depth(3)).unwrap_err(), 3));
+
+    // A document is a container: a table of arrays four deep is five.
+    #[derive(Debug, PartialEq, parso::toml::ReadToml, parso::toml::WriteToml, parso::bson::ReadBson, parso::bson::WriteBson)]
+    struct Doc {
+        a: Deep,
+    }
+    let text = parso::toml::write(&Doc { a: deep() }).unwrap();
+    assert_eq!(parso::toml::read_with::<Doc>(&text, Limits::depth(4)).unwrap(), Doc { a: deep() });
+    assert!(too_deep(&parso::toml::read_with::<Doc>(&text, Limits::depth(3)).unwrap_err(), 3));
+    let bytes = parso::bson::write(&Doc { a: deep() }).unwrap();
+    assert_eq!(parso::bson::read_with::<Doc>(&bytes, Limits::depth(5)).unwrap(), Doc { a: deep() });
+    assert!(too_deep(&parso::bson::read_with::<Doc>(&bytes, Limits::depth(4)).unwrap_err(), 4));
+
+    // Messages in messages.
+    let bytes = parso::protobuf::write(&chain(10));
+    assert_eq!(parso::protobuf::read_with::<Node>(&bytes, Limits::depth(9)).unwrap(), chain(10));
+    assert!(too_deep(&parso::protobuf::read_with::<Node>(&bytes, Limits::depth(8)).unwrap_err(), 8));
+
+}
+
+#[test]
+fn the_default_depths_are_what_they_were() {
+    use parso::format::{Format, Limits};
+    assert_eq!(parso::json::Json::LIMITS, Limits::depth(128));
+    assert_eq!(parso::toml::Toml::LIMITS, Limits::depth(128));
+    for format in [parso::msgpack::Msgpack::LIMITS, parso::cbor::Cbor::LIMITS, parso::bson::Bson::LIMITS, parso::der::Der::LIMITS, parso::protobuf::Proto::LIMITS] {
+        assert_eq!(format, Limits::depth(512));
+    }
+    let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert!(parso::json::read::<parso::json::Value>(&nested(128)).is_ok());
+    assert!(too_deep(&parso::json::read::<parso::json::Value>(&nested(129)).unwrap_err(), 128));
+    let mut bytes = vec![0x91; 512];
+    bytes.push(0xC0);
+    assert!(parso::msgpack::read::<parso::msgpack::Value>(&bytes).is_ok());
+    bytes.insert(0, 0x91);
+    assert!(too_deep(&parso::msgpack::read::<parso::msgpack::Value>(&bytes).unwrap_err(), 512));
+    assert!(parso::msgpack::read_with::<parso::msgpack::Value>(&bytes, Limits::depth(513)).is_ok());
+}
+
+#[test]
+fn an_http_head_is_refused_once_over_a_limit() {
+    use parso::http::{request, request_with, response_with, Buffered, Limits, Prefix, LIMITS};
+    let limit = |e: &parso::Error, what: &str, l: usize| matches!(e.kind(), ErrorKind::Limit { what: w, limit } if *w == what && *limit == l);
+    let head = |headers: usize| {
+        let mut h = String::from("GET / HTTP/1.1\r\n");
+        for i in 0..headers {
+            h.push_str(&format!("X-{i}: v\r\n"));
+        }
+        h.push_str("\r\n");
+        h.into_bytes()
+    };
+    // Headers: as many as allowed, then one more.
+    let few = Limits { headers: 3, ..LIMITS };
+    assert!(matches!(request_with(&head(3), few).unwrap(), Prefix::Value(..)));
+    let e = request_with(&head(4), few).unwrap_err();
+    assert!(limit(&e, "headers", 3), "{e}");
+    assert_eq!(e.offset(), Some(16 + 3 * 8));
+    // And refused while cut, before the head ends.
+    assert!(limit(&request_with(&head(4)[..49], few).unwrap_err(), "headers", 3));
+    assert!(limit(&request(&head(101)).unwrap_err(), "headers", 100));
+
+    // A line: whole, and cut once it is past the limit.
+    let short = Limits { line: 20, ..LIMITS };
+    let long = b"GET / HTTP/1.1\r\nX-Long: 0123456789abcdef\r\n\r\n";
+    let e = request_with(long, short).unwrap_err();
+    assert!(limit(&e, "bytes in a line", 20), "{e}");
+    assert_eq!(e.offset(), Some(16));
+    assert!(matches!(request_with(&long[..30], short).unwrap(), Prefix::Needed(_)));
+    let e = request_with(&long[..37], short).unwrap_err();
+    assert!(limit(&e, "bytes in a line", 20), "{e}");
+    let e = response_with(b"HTTP/1.1 200 a reason longer than twenty bytes\r\n\r\n", short).unwrap_err();
+    assert!(limit(&e, "bytes in a line", 20), "{e}");
+
+    // A head: whole, and cut.
+    let small = Limits { head: 40, ..LIMITS };
+    assert!(matches!(request_with(&head(2), small).unwrap(), Prefix::Value(_, 34)));
+    assert!(limit(&request_with(&head(4), small).unwrap_err(), "bytes in a head", 40));
+    assert!(limit(&request_with(&head(4)[..45], small).unwrap_err(), "bytes in a head", 40));
+
+    // A peer that sends headers forever is refused, not waited on.
+    struct Endless(usize);
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let line = b"X-More: and more and more\r\n";
+            let n = buf.len().min(7);
+            for (i, b) in buf[..n].iter_mut().enumerate() {
+                *b = if self.0 + i < 16 { b"GET / HTTP/1.1\r\n"[self.0 + i] } else { line[(self.0 + i - 16) % line.len()] };
+            }
+            self.0 += n;
+            Ok(n)
+        }
+    }
+    let mut stream = Buffered::new(Endless(0));
+    let e = stream.next(|b| Ok(request(b)?.map(|_| ()))).unwrap_err();
+    assert!(limit(&e, "headers", 100), "{e}");
+    let mut stream = Buffered::new(Endless(0));
+    let roomy = Limits { headers: usize::MAX, ..LIMITS };
+    let e = stream.next(|b| Ok(request_with(b, roomy)?.map(|_| ()))).unwrap_err();
+    assert!(limit(&e, "bytes in a head", 64 << 10), "{e}");
+    assert!(stream.bytes().len() <= (64 << 10) + 7);
+}

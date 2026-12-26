@@ -83,9 +83,9 @@ fn table(at: usize, how: How) -> Node<'static> {
 }
 
 /// Reads `input` into its root table.
-pub(crate) fn parse(input: &str) -> Result<Node<'_>, Error> {
+pub(crate) fn parse(input: &str, depth: usize) -> Result<Node<'_>, Error> {
     let (scan, _) = tomllex::structural_open(input).map_err(|e| no_token(input, e))?;
-    nesting(&scan)?;
+    nesting(&scan, depth)?;
     // An input that ends in a mode ends in a comment, or the grammar refuses it.
     let Document::Document(first, rest) =
         toml_grammar::ast::parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| refused(input, &scan, &e))?;
@@ -103,15 +103,16 @@ pub(crate) fn parse(input: &str) -> Result<Node<'_>, Error> {
     Ok(Node { at: 0, how: How::Header, what: What::Table(root) })
 }
 
-/// Refuses a document nested past [`MAX_DEPTH`], before a tree that deep is made.
-fn nesting(scan: &tomllex::Structural) -> Result<(), Error> {
+/// Refuses a document nested past `max`, [`MAX_DEPTH`] unless said,
+/// before a tree that deep is made.
+fn nesting(scan: &tomllex::Structural, max: usize) -> Result<(), Error> {
     let mut depth = 0usize;
     for (&kind, &(from, _)) in scan.kinds.iter().zip(&scan.spans) {
         match kind {
             tomllex::K_Array | tomllex::K_Nested | tomllex::K_Inline | tomllex::K_Table => {
                 depth += 1;
-                if depth > MAX_DEPTH {
-                    return Err(Error::limit(from as usize, "nesting", MAX_DEPTH));
+                if depth > max {
+                    return Err(Error::limit(from as usize, "nesting", max));
                 }
             }
             tomllex::K_End | tomllex::K_EndInline => depth = depth.saturating_sub(1),

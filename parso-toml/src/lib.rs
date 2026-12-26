@@ -103,9 +103,9 @@
 pub use datetime::{Date, Datetime, Offset, Time};
 pub use document::MAX_DEPTH;
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Key, Read, Write};
+pub use parso_core::format::{Format, Key, Limits, Read, Write};
 pub use parso_toml_derive::{ReadToml, WriteToml};
-pub use read::{read, Document};
+pub use read::{read, read_with, Document};
 pub use reader::{Items, Reader, Record};
 pub use value::Value;
 pub use write::{write, write_into, write_to, Writer};
@@ -118,6 +118,8 @@ pub use write::{write, write_into, write_to, Writer};
 pub struct Toml;
 
 impl Format for Toml {
+    /// Arrays and inline tables nest [`MAX_DEPTH`] deep.
+    const LIMITS: Limits = Limits { depth: MAX_DEPTH };
     type Reader<'t> = Reader<'t>;
     type Writer = Writer;
     type Error = Error;

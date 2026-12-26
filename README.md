@@ -85,6 +85,41 @@ notes, which `parso::diagnostic::render` draws in the layout of
 `ariadne`, and the features `ariadne` and `miette` hand to those crates.
 `docs/errors.md` says both layers.
 
+## Input, output and limits
+
+Every format reads under `Limits` and writes into a buffer that can be
+the caller's:
+
+```rust
+use parso::format::{Format, Limits};
+
+let mut buf = Vec::new();
+for event in &events {
+    parso::msgpack::write_into(event, &mut buf)?; // appended; reused across a loop
+}
+parso::cbor::write_to(&point, &mut socket)?; // any io::Write
+let len = parso::bson::encoded_len(&doc)?;
+let text = parso::json::write_pretty(&config, "  ")?; // serde_json's layout
+
+// Nesting past what you allow is ErrorKind::Limit { what: "nesting", .. }.
+let v: Deep = parso::msgpack::read_with(&bytes, Limits { depth: 16, ..parso::msgpack::Msgpack::LIMITS })?;
+
+// JSON from bytes (held to UTF-8), an io::Read, or many values in one buffer.
+let c: Config = parso::json::read_slice(&bytes)?;
+for line in parso::json::lines::<Event>(&ndjson) { /* one Result a line, bad lines skipped past */ }
+
+// Values off a socket: `read_prefix` says how many bytes a value still
+// needs (exact where a header says its length), `Buffered` waits for them
+// and refuses a message past `max_message`.
+let mut stream = parso::msgpack::Buffered::new(socket).with_max_message(1 << 20);
+while let Some(event) = stream.next(|b| parso::msgpack::read_prefix::<Event>(b))? { /* ... */ }
+```
+
+HTTP heads are refused once over `parso::http::Limits` (header count,
+head and line length). With the `tokio` feature, `parso::stream::AsyncBuffered`
+is the same loop over an `AsyncRead`. `docs/streaming.md` and
+`docs/writejson.md` say how.
+
 `parso-derive` is what the derives are built from, for a format of your
 own. `parso-plan-lab` holds the benchmarks and the agreement runs against
 other crates (`serde_json`, `quick-xml`, `rmp`, `ciborium`, `bson`,

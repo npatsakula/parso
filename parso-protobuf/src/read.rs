@@ -40,6 +40,17 @@ pub fn read<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<T, Error> {
     }
 }
 
+/// [`read`] under `limits` in place of [`Proto`]'s: messages in
+/// messages nest as deep as `limits.depth`.
+pub fn read_with<'i, T: Read<'i, Proto>>(input: &'i [u8], limits: crate::Limits) -> Result<T, Error> {
+    let mut cur = Reader::new(input).with_limits(limits);
+    let message = T::read(&mut cur)?;
+    match cur.is_done()? {
+        true => Ok(message),
+        false => Err(cur.refused("a field")),
+    }
+}
+
 /// Reads a message under its length, a varint, off the front of
 /// `input`: the message and how many bytes the two took, or
 /// [`Prefix::Needed`] where the input ends before the message does, with
@@ -47,6 +58,11 @@ pub fn read<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<T, Error> {
 /// [`write_delimited`](crate::write_delimited) writes, and a stream of
 /// messages is: [`Buffered`](crate::Buffered) reads it.
 pub fn read_delimited<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<Prefix<T>, Error> {
+    read_delimited_with(input, <Proto as crate::Format>::LIMITS)
+}
+
+/// [`read_delimited`] under `limits`.
+pub fn read_delimited_with<'i, T: Read<'i, Proto>>(input: &'i [u8], limits: crate::Limits) -> Result<Prefix<T>, Error> {
     let Some(end) = input.iter().take(10).position(|&b| b < 0x80) else {
         return match input.len() {
             0..10 => Ok(Prefix::Needed(input.len() + 1)),
@@ -58,7 +74,7 @@ pub fn read_delimited<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<Prefix<
         return Err(Error::limit(0, "bytes in a message", usize::MAX));
     };
     match input.get(took..whole) {
-        Some(message) => read(message).map(|message| Prefix::Value(message, whole)).map_err(|e| e.shifted(took)),
+        Some(message) => read_with(message, limits).map(|message| Prefix::Value(message, whole)).map_err(|e| e.shifted(took)),
         None => Ok(Prefix::Needed(whole)),
     }
 }

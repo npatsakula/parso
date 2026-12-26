@@ -69,9 +69,9 @@
 #![forbid(unsafe_code)]
 
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Key, Read, Write};
+pub use parso_core::format::{Format, Limits, Key, Read, Write};
 pub use parso_msgpack_derive::{ReadMsgpack, WriteMsgpack};
-pub use read::{read, read_prefix};
+pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Prefix};
 pub use reader::{Reader, Record, Token};
 pub use value::Value;
@@ -85,6 +85,8 @@ pub use write::{encoded_len, write, write_into, write_to};
 pub struct Msgpack;
 
 impl Format for Msgpack {
+    /// Containers nest 512 deep, the counted lexer's default.
+    const LIMITS: parso_core::format::Limits = parso_core::format::Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
     type Reader<'i> = Reader<'i>;
     type Writer = Vec<u8>;
     type Error = Error;

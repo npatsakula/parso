@@ -25,7 +25,13 @@ impl<'i> Document<'i> {
     /// Reads `input`, a whole file: every line of it, and every rule of
     /// what a table may be.
     pub fn parse(input: &'i str) -> Result<Document<'i>, Error> {
-        document::parse(input).map(|root| Document { root })
+        Document::parse_with(input, <Toml as crate::Format>::LIMITS)
+    }
+
+    /// [`Document::parse`] under `limits`: arrays and inline tables
+    /// nest as deep as `limits.depth`.
+    pub fn parse_with(input: &'i str, limits: crate::Limits) -> Result<Document<'i>, Error> {
+        document::parse(input, limits.depth).map(|root| Document { root })
     }
 
     /// The document as a `T`.
@@ -49,6 +55,12 @@ impl<'i> Document<'i> {
 /// `&str` in it reads from a [`Document`].
 pub fn read<T: for<'t> Read<'t, Toml>>(input: &str) -> Result<T, Error> {
     Document::parse(input)?.read()
+}
+
+/// [`read`] under `limits` in place of [`Toml`]'s:
+/// `read_with::<T>(text, Limits { depth: 16, ..Toml::LIMITS })`.
+pub fn read_with<T: for<'t> Read<'t, Toml>>(input: &str, limits: crate::Limits) -> Result<T, Error> {
+    Document::parse_with(input, limits)?.read()
 }
 
 macro_rules! integers {

@@ -43,9 +43,9 @@
 pub use error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
-pub use parso_core::format::{Read, Write};
+pub use parso_core::format::{Format, Limits, Read, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
-pub use read::read;
+pub use read::{read, read_with};
 pub use reader::Reader;
 pub use value::{NumText, Value};
 pub use with_serde::{Json, DEFAULT_MAX_DEPTH};

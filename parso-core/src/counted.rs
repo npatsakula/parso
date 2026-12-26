@@ -925,6 +925,12 @@ impl<'a, H: Headers> Cursor<'a, H> {
         self.count
     }
 
+    /// Containers nest as deep as `max` from here on: one opened past it
+    /// is [`CountedError::TooDeep`].
+    pub fn set_max_depth(&mut self, max: usize) {
+        self.max_depth = max;
+    }
+
     /// How many containers are open.
     pub fn depth(&self) -> usize {
         self.frames.len()
@@ -1343,6 +1349,19 @@ impl<'i, H: Headers> Ahead<'i, H> {
             ahead.bump_any();
         }
         ahead
+    }
+
+    /// Containers nest as deep as `max`: what a format's `read_with`
+    /// sets before the first read. Where the token ahead already opened
+    /// more, as one container opened by the first token past a `max` of
+    /// zero, the lexer fails there.
+    pub fn set_max_depth(&mut self, max: usize) {
+        self.cursor.set_max_depth(max);
+        if self.cursor.depth() > max && self.failed.is_none() {
+            let start = self.ahead.start as usize;
+            self.ahead = Token::none(start);
+            self.failed = Some(CountedError::TooDeep { offset: start, limit: max });
+        }
     }
 
     /// The cursor's last token as it is kept here.

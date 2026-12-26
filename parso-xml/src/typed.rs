@@ -857,6 +857,13 @@ pub fn read<T: ReadXml>(input: &str, root: &str) -> Result<T, Error> {
     Typed::new(crate::events(input)).element(root)
 }
 
+/// [`read`] under `limits`: elements nest as deep as `limits.depth`, 128
+/// unless said ([`DEFAULT_MAX_DEPTH`](crate::DEFAULT_MAX_DEPTH)).
+pub fn read_with<T: ReadXml>(input: &str, root: &str, limits: parso_core::format::Limits) -> Result<T, Error> {
+    let depth = u32::try_from(limits.depth).unwrap_or(u32::MAX);
+    Typed::new(crate::Xml::with_max_depth(depth).events(input)).element(root)
+}
+
 /// `expected` where `found` stands, or the end of input.
 #[cold]
 fn wanted(expected: String, found: Found) -> ErrorKind {
