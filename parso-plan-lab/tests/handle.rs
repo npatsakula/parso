@@ -1,15 +1,20 @@
 //! A handle, the parser built of a description while a program runs,
 //! against the one the macros emit of the same description: the same
-//! kinds, the same spans, and the same error at the same byte, on
-//! documents and on documents damaged. The descriptions are the `DSL`
-//! of each crate's own module, read back from text.
+//! kinds, the same spans, and the same error at the same byte; then
+//! the same reductions, and where the tokens are refused the same
+//! place, the same tokens that could have stood there and the same
+//! words; on documents and on documents damaged, by their bytes and by
+//! their tokens. The descriptions are the `DSL` of each crate's own
+//! module, read back from text.
 //!
 //! The lab's corpora are read where they are there; without them the
 //! documents are those written here and the repository's own files.
 
 use std::path::Path;
 
+use parso_core::lr::{ExpectedTerm, ParseError};
 use parso_core::syntax::{Lexing, SyntaxError};
+use parso_core::tape::Reduction;
 use parso_dsl::handle::Handle;
 use parso_dsl::parser::Tokens;
 use parso_dsl::text;
@@ -85,8 +90,103 @@ fn text_of(input: &[u8]) -> Option<&str> {
     std::str::from_utf8(input).ok()
 }
 
+/// Where tokens are refused and what could have stood there, the names
+/// being `&str` of one parser and `String` of the other.
+type Refused = (usize, Vec<String>);
+
+fn refused<P: std::fmt::Display>(error: ParseError<char, P>) -> Refused {
+    let said = |term: &ExpectedTerm<char, P>| match term {
+        ExpectedTerm::Exact(c) => format!("{c:?}"),
+        ExpectedTerm::Payload(p) => p.to_string(),
+        ExpectedTerm::Eof => "the end".to_string(),
+    };
+    (error.pos, error.expected.iter().map(said).collect())
+}
+
+/// What an emitted parser gives the handle to be held to: the
+/// reductions of kinds, and what its `parse` refuses an input for, an
+/// input that is no text being none of a text parser's.
+struct Emitted<'a> {
+    kinds: &'a dyn Fn(&[u8], &mut Vec<Reduction>) -> Result<(), Refused>,
+    parse: &'a dyn Fn(&[u8]) -> Option<Option<SyntaxError>>,
+}
+
+/// Each document and each damaged by its bytes, `damage` times: what
+/// the handle's `parse` refuses it for is what the emitted `parse`
+/// does, to the word, and the reductions of a tree are those of the
+/// emitted `parse_kinds`. Then each document's tokens, and those with a
+/// token taken out, put in or changed: the same reductions, or refused
+/// at the same token for the same ones. How many cases, and how many
+/// were taken.
+fn parsed(handle: &Handle, emitted: &Emitted<'_>, docs: &[Vec<u8>], damage: usize) -> (usize, usize) {
+    let (mut cases, mut taken) = (0, 0);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below.max(1) as u64) as usize
+    };
+    let narrow = |kinds: &[u32]| kinds.iter().map(|kind| *kind as u8).collect::<Vec<u8>>();
+    let mut bytes = |input: &[u8]| {
+        let Some(theirs) = (emitted.parse)(input) else { return };
+        let ours = handle.parse_bytes(input);
+        let shown = String::from_utf8_lossy(&input[..input.len().min(200)]).into_owned();
+        assert_eq!(ours.as_ref().err(), theirs.as_ref(), "{shown:?}");
+        if let Ok(tree) = &ours {
+            let mut tape = Vec::new();
+            (emitted.kinds)(&narrow(&tree.tokens().kinds), &mut tape).expect("the emitted tables take it");
+            assert_eq!(tree.tape(), tape, "{shown:?}");
+        }
+        cases += 1;
+        taken += usize::from(ours.is_ok());
+    };
+    for doc in docs {
+        bytes(doc);
+        for _ in 0..damage {
+            let mut damaged = doc.clone();
+            let at = next(damaged.len());
+            match next(3) {
+                0 => {
+                    damaged.remove(at);
+                }
+                1 => damaged.insert(at, damaged[at]),
+                _ => damaged[at] = doc[next(doc.len())],
+            }
+            bytes(&damaged);
+        }
+    }
+    let all = handle.kinds().len();
+    for doc in docs {
+        let Ok(scan) = handle.lex_bytes(doc) else { continue };
+        for case in 0..=damage {
+            let mut kinds = scan.kinds.clone();
+            if case > 0 && !kinds.is_empty() {
+                let at = next(kinds.len());
+                match next(3) {
+                    0 => {
+                        kinds.remove(at);
+                    }
+                    1 => kinds.insert(at, next(all) as u32),
+                    _ => kinds[at] = next(all) as u32,
+                }
+            }
+            let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+            let ours_said = handle.parse_kinds(&kinds, &mut ours).map_err(refused);
+            let theirs_said = (emitted.kinds)(&narrow(&kinds), &mut theirs);
+            assert_eq!(ours_said, theirs_said, "case {case}");
+            if ours_said.is_ok() {
+                assert_eq!(ours, theirs, "case {case}");
+            }
+            cases += 1;
+            taken += usize::from(ours_said.is_ok());
+        }
+    }
+    (cases, taken)
+}
+
 #[test]
-fn json_is_lexed_as_emitted() {
+fn json_is_read_as_emitted() {
     use parso_json::grammar::{json_grammar, jsontoken};
     let lexer = Tokens::Text(text::lexer(jsontoken::DSL).unwrap());
     let handle = Handle::from_parts(&lexer, &text::grammar(json_grammar::DSL).unwrap()).unwrap();
@@ -107,10 +207,32 @@ fn json_is_lexed_as_emitted() {
     let (cases, taken) = held(&handle, &emitted, &docs, 60);
     println!("{taken} taken of {cases}");
     assert!(cases > 200 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
+
+    let emitted = Emitted {
+        kinds: &|kinds, tape| json_grammar::parse_kinds(kinds, tape).map_err(refused),
+        // JSON's grammar asks for no tree, so no `parse` is emitted for
+        // it: what one would say, of the pieces that are.
+        parse: &|input| {
+            let input = text_of(input)?;
+            let scan = match jsontoken::structural(input) {
+                Ok(scan) => scan,
+                Err(e) => return Some(Some(e.into_syntax(input.len()))),
+            };
+            let Err(e) = json_grammar::parse_kinds(&scan.kinds, &mut Vec::new()) else { return Some(None) };
+            let expected: Vec<String> = e.expected.iter().map(json_grammar::describe_expected).collect();
+            Some(Some(match scan.spans.get(e.pos) {
+                Some(&(from, to)) => SyntaxError::unexpected(from as usize, &expected, Some(&input[from as usize..to as usize])),
+                None => SyntaxError::unexpected(input.len(), &expected, None::<&str>),
+            }))
+        },
+    };
+    let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
+    println!("{taken} parsed of {cases}");
+    assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
 
 #[test]
-fn toml_is_lexed_as_emitted() {
+fn toml_is_read_as_emitted() {
     use parso_toml::grammar::{toml_grammar, tomllex};
     let lexer = Tokens::Text(text::lexer(tomllex::DSL).unwrap());
     let handle = Handle::from_parts(&lexer, &text::grammar(toml_grammar::DSL).unwrap()).unwrap();
@@ -130,10 +252,18 @@ fn toml_is_lexed_as_emitted() {
     let (cases, taken) = held(&handle, &emitted, &docs, 40);
     println!("{taken} taken of {cases}");
     assert!(cases > 400 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
+
+    let emitted = Emitted {
+        kinds: &|kinds, tape| toml_grammar::parse_kinds(kinds, tape).map_err(refused),
+        parse: &|input| Some(toml_grammar::ast::parse(text_of(input)?).err()),
+    };
+    let (cases, taken) = parsed(&handle, &emitted, &docs, 40);
+    println!("{taken} parsed of {cases}");
+    assert!(cases > 800 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }
 
 #[test]
-fn nix_is_lexed_as_emitted() {
+fn nix_is_read_as_emitted() {
     use parso_nix::grammar::nix::{self, token};
     let handle = Handle::build(&text::parser(nix::DSL).unwrap()).unwrap();
     let mut docs: Vec<Vec<u8>> = [
@@ -168,10 +298,25 @@ fn nix_is_lexed_as_emitted() {
     let (cases, taken) = held(&handle, &emitted, &docs, 30);
     println!("{taken} taken of {cases}");
     assert!(cases > 250 && taken >= 6 && taken < cases, "{taken} of {cases}");
+
+    // A tree a level past the grammar's `nesting`, and one at it.
+    for deep in [2046, 2047, 2048, 2049, 3000] {
+        docs.push(format!("{}x{}", "(".repeat(deep), ")".repeat(deep)).into_bytes());
+        docs.push(format!("{}x{}", "[".repeat(deep), "]".repeat(deep)).into_bytes());
+    }
+    let emitted = Emitted {
+        kinds: &|kinds, tape| nix::grammar::parse_kinds(kinds, tape).map_err(refused),
+        parse: &|input| Some(nix::grammar::ast::parse(text_of(input)?).err()),
+    };
+    let (cases, taken) = parsed(&handle, &emitted, &docs, 30);
+    println!("{taken} parsed of {cases}");
+    assert!(cases > 500 && taken >= 6 && taken < cases, "{taken} of {cases}");
+    let too_deep = handle.parse(&format!("{}x{}", "(".repeat(3000), ")".repeat(3000))).err().expect("past the limit");
+    assert_eq!(too_deep.message, "nested too deep");
 }
 
 #[test]
-fn msgpack_is_lexed_as_emitted() {
+fn msgpack_is_read_as_emitted() {
     use parso_msgpack::grammar::msgpack::{self, token};
     let handle = Handle::build(&text::parser(msgpack::DSL).unwrap()).unwrap();
     let mut docs: Vec<Vec<u8>> = Vec::new();
@@ -188,4 +333,12 @@ fn msgpack_is_lexed_as_emitted() {
     let (cases, taken) = held(&handle, &emitted, &docs, 60);
     println!("{taken} taken of {cases}");
     assert!(cases > 100 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
+
+    let emitted = Emitted {
+        kinds: &|kinds, tape| msgpack::grammar::parse_kinds(kinds, tape).map_err(refused),
+        parse: &|input| Some(msgpack::grammar::ast::parse(input).err()),
+    };
+    let (cases, taken) = parsed(&handle, &emitted, &docs, 60);
+    println!("{taken} parsed of {cases}");
+    assert!(cases > 200 && taken >= docs.len() && taken < cases, "{taken} of {cases}");
 }

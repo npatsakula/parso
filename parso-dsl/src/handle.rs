@@ -7,13 +7,22 @@
 //! tokens a grammar ignores are taken out, and an input that ends
 //! inside one mode with such a token last, a comment nothing closes, is
 //! whole.
+//!
+//! And it parses as the emitted parser does: the same reductions, by
+//! tables built here of the same grammar, the same error in the same
+//! words, and the same limit on how deep a tree may be. What it gives
+//! is a [`Tree`] whose nodes are known by the names the description
+//! says, a rule's and a production's label, since there are no types
+//! to give.
 
 use parso_core::counted::CountedEngine;
 use parso_core::lex::{ByteLexer, Spanned};
+use parso_core::lr::{ExpectedTerm, Lr};
 use parso_core::modes::{ModedByteLexer, ModedLexError};
-use parso_core::syntax::{Lexing, SyntaxError};
+use parso_core::syntax::{Found, Lexing, SyntaxError};
+use parso_core::tape::{Child, Reduction, RuleSym};
 
-use crate::grammar::Grammar;
+use crate::grammar::{Grammar, NEXT_TIER, Row};
 use crate::parser::{Parser, Split, Tokens, split};
 use crate::Error;
 
@@ -35,6 +44,36 @@ pub struct Handle {
     names: Vec<String>,
     scanner: Scanner,
     ignored: Vec<bool>,
+    lr: Lr<char, String, String, String>,
+    /// A kind's column of the tables, `u32::MAX` for a token no rule names.
+    cols: Vec<u32>,
+    /// A column as an error says it, by the grammar's `label`s.
+    said: Vec<String>,
+    rules: Vec<Rule>,
+    nesting: Option<u32>,
+}
+
+/// A production as the tables number it.
+struct Rule {
+    /// The rule it is written in: a tier's is its rule's.
+    name: String,
+    label: Option<String>,
+    syms: Vec<RuleSym>,
+    /// Whether it is of `x?`, `x*`, `x+`, a group or `sep`, which is no
+    /// node of its own.
+    sugar: bool,
+    /// Whether it is a level of the tree: a rule's production or a
+    /// group's, a list or an option being in its holder's.
+    level: bool,
+}
+
+/// A token's text, already as an error shows it.
+struct Said(String);
+
+impl Found for Said {
+    fn found(&self) -> String {
+        self.0.clone()
+    }
 }
 
 impl Handle {
@@ -87,7 +126,49 @@ impl Handle {
                 None => return Err(Error::new(name.pos, format!("`{}` is no token of the lexer", name.name))),
             }
         }
-        Ok(Handle { names, scanner, ignored })
+        let known = |name: &String| names.iter().position(|token| token == name);
+        if let Some(terminal) = grammar.terminals.iter().find(|terminal| known(&terminal.token.name).is_none()) {
+            return Err(Error::new(terminal.token.pos, format!("`{}` is no token of the lexer", terminal.token.name)));
+        }
+        // The tables, of the same rows in the same order as the macro's.
+        let rows: Vec<Row> = lowered.rows.clone();
+        let owned = parso_core::cfg::Grammar::from_prods(rows).expect("built once already");
+        let Some(lr) = Lr::try_compile(&owned, &lowered.start) else {
+            return Err(Error::new(grammar.pos, "the grammar is not LR(1), and a handle parses by LR(1) tables"));
+        };
+        let lr = lr.without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+        let plan = lr.plan();
+        let said: Vec<String> = (0..plan.cols())
+            .map(|col| match plan.term(col) {
+                ExpectedTerm::Exact(c) => grammar.labels.iter().find(|(exact, _)| *exact == c).map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
+                ExpectedTerm::Payload(p) => grammar.token_labels.iter().find(|(token, _)| *token == p).map_or(p, |(_, text)| text.clone()),
+                ExpectedTerm::Eof => "end of input".to_string(),
+            })
+            .collect();
+        let cols = names
+            .iter()
+            .map(|name| {
+                let term = match grammar.terminals.iter().find(|terminal| terminal.token.name == *name) {
+                    Some(terminal) => ExpectedTerm::Exact(terminal.exact),
+                    None => ExpectedTerm::Payload(name.clone()),
+                };
+                (0..plan.cols()).find(|col| plan.term(*col) == term).map_or(u32::MAX, |col| col as u32)
+            })
+            .collect();
+        let rules = (0..plan.rules())
+            .map(|rule| {
+                let lhs = plan.rule_lhs(rule);
+                // The augmented start is no nonterminal's, and is never reduced.
+                let nt = if lhs < plan.nonterminals() { plan.node(lhs).as_str() } else { "" };
+                let (name, sugar) = match lowered.tiers.iter().find(|(tier, _, _)| tier == nt) {
+                    Some((_, rule, _)) => (rule.clone(), false),
+                    None => (nt.to_string(), nt.contains('$')),
+                };
+                let level = !sugar || nt.split_once('$').is_some_and(|(_, made)| made.starts_with("grp"));
+                Rule { name, label: plan.rule_prod(rule).cloned(), syms: plan.rule_syms(rule), sugar, level }
+            })
+            .collect();
+        Ok(Handle { names, scanner, ignored, lr, cols, said, rules, nesting: grammar.nesting })
     }
 
     /// The tokens' names, a kind's at its number.
@@ -120,6 +201,89 @@ impl Handle {
         }
     }
 
+    /// The tree of `input`, or where it is refused, in bytes, and what
+    /// could have stood there, by the grammar's `label`s.
+    pub fn parse(&self, input: &str) -> Result<Tree<'_>, SyntaxError> {
+        let scan = self.lex(input)?;
+        self.tree(scan, input.len(), |from, to| input[from..to].found())
+    }
+
+    /// [`Handle::parse`] of bytes; a lexer over text takes them as UTF-8.
+    pub fn parse_bytes(&self, input: &[u8]) -> Result<Tree<'_>, SyntaxError> {
+        if !matches!(self.scanner, Scanner::Counted(_)) {
+            return match std::str::from_utf8(input) {
+                Ok(text) => self.parse(text),
+                Err(e) => Err(SyntaxError { offset: e.valid_up_to(), message: "the input is not UTF-8".to_string() }),
+            };
+        }
+        let scan = self.lex_bytes(input)?;
+        self.tree(scan, input.len(), |from, to| input[from..to].found())
+    }
+
+    /// The reductions of `kinds`, a lexer's kinds with the ignored ones
+    /// taken out, as the emitted `parse_kinds` gives them.
+    pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
+        let cols: Vec<u32> = kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
+        self.lr.parse_cols(&cols, tape)
+    }
+
+    /// `found` is a token's text as an error shows it, the token being
+    /// at these bytes.
+    fn tree(&self, scan: Scan, end: usize, found: impl Fn(usize, usize) -> String) -> Result<Tree<'_>, SyntaxError> {
+        let at = |pos: usize| match scan.spans.get(pos) {
+            Some(&(from, to)) => (from as usize, Some(Said(found(from as usize, to as usize)))),
+            None => (end, None),
+        };
+        let mut tape = Vec::new();
+        if let Err(e) = self.parse_kinds(&scan.kinds, &mut tape) {
+            let (offset, found) = at(e.pos);
+            let expected: Vec<String> = e
+                .expected
+                .iter()
+                .map(|term| {
+                    let col = (0..self.said.len()).find(|col| self.lr.plan().term(*col) == *term).expect("a column of the tables");
+                    self.said[col].clone()
+                })
+                .collect();
+            return Err(SyntaxError::unexpected(offset, &expected, found.as_ref()));
+        }
+        // The fold: a node a production, its children in `kids`; beside
+        // each value where it starts and how deep it is.
+        let (mut nodes, mut kids): (Vec<Node>, Vec<u32>) = (Vec::with_capacity(tape.len()), Vec::new());
+        let mut stack: Vec<(u32, u32, u32)> = Vec::new();
+        for r in &tape {
+            let rule = &self.rules[r.rule as usize];
+            let (first, mut cursor, mut deep) = (kids.len(), r.end, 0u32);
+            for sym in rule.syms.iter().rev() {
+                match sym {
+                    RuleSym::Exact => cursor -= 1,
+                    RuleSym::Payload => {
+                        cursor -= 1;
+                        kids.push(cursor | TOKEN);
+                    }
+                    RuleSym::Nt => {
+                        let (child, start, depth) = stack.pop().expect("the tape is of these rules");
+                        kids.push(child);
+                        cursor = start;
+                        deep = deep.max(depth);
+                    }
+                }
+            }
+            kids[first..].reverse();
+            // A rule's production is a level of the tree; a list or an
+            // option is in its holder's.
+            let deep = deep + u32::from(rule.level);
+            if self.nesting.is_some_and(|limit| deep > limit) {
+                let (offset, _) = at((r.end as usize).saturating_sub(1));
+                return Err(SyntaxError { offset, message: "nested too deep".to_string() });
+            }
+            stack.push((nodes.len() as u32, cursor, deep));
+            nodes.push(Node { rule: r.rule, kids: first as u32, from: cursor, to: r.end });
+        }
+        let (root, _, _) = stack.pop().expect("a parse reduces at least once");
+        Ok(Tree { handle: self, scan, end: end as u32, tape, nodes, kids, root })
+    }
+
     /// What the grammar sees of what was lexed: `open` is how many
     /// modes the input ends inside.
     fn seen(&self, tokens: Vec<Spanned>, open: usize, end: usize) -> Result<Scan, SyntaxError> {
@@ -134,5 +298,134 @@ impl Handle {
             scan.spans.push((token.start as u32, (token.start + token.len) as u32));
         }
         Ok(scan)
+    }
+}
+
+const TOKEN: u32 = 1 << 31;
+
+struct Node {
+    rule: u16,
+    /// Where its children start in `kids`; they end where the next node's start.
+    kids: u32,
+    /// Its tokens, from one to before another.
+    from: u32,
+    to: u32,
+}
+
+/// What a walk of a [`Tree`] meets, in the order of the input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Enter(u32),
+    Token(u32),
+    Leave(u32),
+}
+
+/// A parse: the tokens the grammar saw and the productions over them.
+///
+/// A node is a production of a rule, and is known by the rule's name
+/// and the production's label. A tier's productions are its rule's.
+/// What `x?`, `x*`, `x+`, a group and `sep` hold are children of the
+/// production they are written in, in order, with no node between. A
+/// child is a node or a token that has a name; text a rule says,
+/// `"+"`, is no child, and is in the node's span.
+pub struct Tree<'h> {
+    handle: &'h Handle,
+    scan: Scan,
+    end: u32,
+    tape: Vec<Reduction>,
+    nodes: Vec<Node>,
+    kids: Vec<u32>,
+    root: u32,
+}
+
+impl Tree<'_> {
+    /// The node of the start rule.
+    pub fn root(&self) -> u32 {
+        self.root
+    }
+
+    /// The rule `node` is a production of.
+    pub fn rule(&self, node: u32) -> &str {
+        &self.handle.rules[self.nodes[node as usize].rule as usize].name
+    }
+
+    /// The label of `node`'s production.
+    pub fn label(&self, node: u32) -> &str {
+        self.handle.rules[self.nodes[node as usize].rule as usize].label.as_deref().unwrap_or("")
+    }
+
+    fn raw(&self, node: u32) -> &[u32] {
+        let at = node as usize;
+        let end = self.nodes.get(at + 1).map_or(self.kids.len(), |next| next.kids as usize);
+        &self.kids[self.nodes[at].kids as usize..end]
+    }
+
+    fn sugar(&self, node: u32) -> bool {
+        self.handle.rules[self.nodes[node as usize].rule as usize].sugar
+    }
+
+    /// The children of `node`, left to right.
+    pub fn children(&self, node: u32) -> Vec<Child> {
+        let mut out = Vec::new();
+        let mut todo: Vec<u32> = self.raw(node).iter().rev().copied().collect();
+        while let Some(child) = todo.pop() {
+            match child {
+                token if token & TOKEN != 0 => out.push(Child::Token(token & !TOKEN)),
+                inner if self.sugar(inner) => todo.extend(self.raw(inner).iter().rev()),
+                inner => out.push(Child::Node(inner)),
+            }
+        }
+        out
+    }
+
+    /// The bytes of `node`, from its first token to the end of its last.
+    pub fn span(&self, node: u32) -> (u32, u32) {
+        let Node { from, to, .. } = self.nodes[node as usize];
+        match from == to {
+            // A production of nothing is where the next token starts.
+            true => {
+                let at = self.scan.spans.get(from as usize).map_or(self.end, |span| span.0);
+                (at, at)
+            }
+            false => (self.scan.spans[from as usize].0, self.scan.spans[to as usize - 1].1),
+        }
+    }
+
+    /// The name of a token's kind.
+    pub fn kind(&self, token: u32) -> &str {
+        &self.handle.names[self.scan.kinds[token as usize] as usize]
+    }
+
+    /// The bytes of a token.
+    pub fn token_span(&self, token: u32) -> (u32, u32) {
+        self.scan.spans[token as usize]
+    }
+
+    /// The tokens the grammar saw.
+    pub fn tokens(&self) -> &Scan {
+        &self.scan
+    }
+
+    /// The reductions, as the emitted `parse_kinds` writes them.
+    pub fn tape(&self) -> &[Reduction] {
+        &self.tape
+    }
+
+    /// The tree walked from its root: a node entered, its children, the
+    /// node left.
+    pub fn events(&self) -> Vec<Event> {
+        let mut out = Vec::new();
+        let mut todo = vec![Event::Enter(self.root)];
+        while let Some(event) = todo.pop() {
+            out.push(event);
+            if let Event::Enter(node) = event {
+                todo.push(Event::Leave(node));
+                todo.extend(self.children(node).into_iter().rev().map(|child| match child {
+                    Child::Token(token) => Event::Token(token),
+                    Child::Node(inner) => Event::Enter(inner),
+                }));
+            }
+        }
+        out
     }
 }

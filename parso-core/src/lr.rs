@@ -1090,6 +1090,45 @@ where
         }
     }
 
+    /// [`Lr::parse_tape`] of tokens that are already their columns, as
+    /// [`LrPlan::term`] numbers them: for a caller that keeps a table
+    /// from its lexer's kinds to them. A column that is none of a
+    /// terminal's is a token no rule takes, an error where it stands.
+    pub fn parse_cols(&self, cols: &[u32], tape: &mut Vec<Reduction>) -> Result<(), ParseError<Ex, Pn>> {
+        let refused = |pos: usize| ParseError {
+            pos,
+            expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect(),
+        };
+        let mut state_stack = Vec::with_capacity(64);
+        state_stack.push(self.initial);
+        let mut pos = 0usize;
+        loop {
+            let col = match cols.get(pos) {
+                Some(&col) if col < self.eof_col => col,
+                Some(_) => return Err(refused(pos)),
+                None => self.eof_col,
+            };
+            let state = *state_stack.last().expect("non-empty state stack");
+            match self.actions[state as usize * self.cols + col as usize] {
+                Action::Error => return Err(refused(pos)),
+                Action::Shift(next) => {
+                    state_stack.push(next);
+                    pos += 1;
+                }
+                Action::Accept => return Ok(()),
+                Action::Reduce(r) => {
+                    let rule = &self.rules[r as usize];
+                    tape.push(Reduction { rule: r as u16, end: pos as u32 });
+                    state_stack.truncate(state_stack.len() - rule.syms.len());
+                    let top = *state_stack.last().expect("non-empty state stack");
+                    let next = self.gotos[top as usize * self.node_of.len() + rule.lhs as usize]
+                        .expect("goto exists for reachable reduction");
+                    state_stack.push(next);
+                }
+            }
+        }
+    }
+
     /// The failure at `pos`: the terminals the tables would take there,
     /// in terminal (column) order (cold path).
     fn error_at<Pl>(

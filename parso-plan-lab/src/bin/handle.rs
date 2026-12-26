@@ -7,8 +7,10 @@
 //! lexer lowered and held to its checks, its automata over bytes, the
 //! grammar lowered and built, its certificate, its tables; then the
 //! whole of `Handle`'s construction, which is all of them. Then MB/s of
-//! the handle's `lex` and of the emitted scanner on the corpora that
-//! are there.
+//! the handle's `lex` and of the emitted scanner, and of its `parse`
+//! and of the emitted parser, on the corpora that are there: JSON's
+//! grammar emits no tree, so its emitted column is the scanner and the
+//! reductions; Nix's is the tree in its types.
 
 use std::hint::black_box;
 use std::path::Path;
@@ -133,7 +135,7 @@ fn main() {
         stages("nix", passes, &read, &|| Handle::build(&text::parser(nix::DSL).unwrap()).unwrap());
     }
 
-    println!("\nlexing, MB/s         handle  emitted");
+    println!("\nMB/s                    lex  emitted    parse  emitted");
     let text_of = |docs: Vec<(String, Vec<u8>)>| docs.into_iter().filter_map(|(name, doc)| Some((name, String::from_utf8(doc).ok()?))).collect::<Vec<_>>();
     {
         use parso_json::grammar::{json_grammar, jsontoken};
@@ -142,7 +144,13 @@ fn main() {
             let docs = [doc];
             let ours = rate(passes, &docs, &|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len()));
             let theirs = rate(passes, &docs, &|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()));
-            println!("{name:20} {ours:7.0} {theirs:8.0}");
+            let tree = rate(passes, &docs, &|doc| handle.parse(doc).map_or(0, |tree| tree.tape().len()));
+            let tape = rate(passes, &docs, &|doc| {
+                let scan = jsontoken::structural(doc).unwrap();
+                let mut tape = Vec::new();
+                json_grammar::parse_kinds(&scan.kinds, &mut tape).map_or(0, |()| tape.len())
+            });
+            println!("{name:20} {ours:7.0} {theirs:8.0} {tree:8.0} {tape:8.0}");
         }
     }
     {
@@ -152,7 +160,9 @@ fn main() {
         if !docs.is_empty() {
             let ours = rate(passes, &docs, &|doc| handle.lex(doc).map_or(0, |scan| scan.kinds.len()));
             let theirs = rate(passes, &docs, &|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()));
-            println!("{:20} {ours:7.0} {theirs:8.0}", format!("nix, {} files", docs.len()));
+            let tree = rate(passes, &docs, &|doc| handle.parse(doc).map_or(0, |tree| tree.tape().len()));
+            let typed = rate(passes, &docs, &|doc| usize::from(nix::grammar::ast::parse(doc).is_ok()));
+            println!("{:20} {ours:7.0} {theirs:8.0} {tree:8.0} {typed:8.0}", format!("nix, {} files", docs.len()));
         }
     }
 }

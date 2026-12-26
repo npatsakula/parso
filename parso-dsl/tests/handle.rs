@@ -1,6 +1,8 @@
-//! A parser built while a program runs, from its text: what it lexes.
+//! A parser built while a program runs, from its text: what it lexes
+//! and the tree it parses to.
 
-use parso_dsl::handle::Handle;
+use parso_core::tape::Child;
+use parso_dsl::handle::{Event, Handle, Tree};
 use parso_dsl::text;
 
 const CALC: &str = r#"calc {
@@ -47,4 +49,81 @@ fn a_description_is_refused() {
     assert_eq!(refused(&ignores), "`Remark` is no token of the lexer");
     let ambiguous = CALC.replace("left { expr \"*\" expr = \"mul\" }", "").replace("left { expr \"+\" expr = \"add\" }", "").replace("Num = \"num\",", "expr \"+\" expr = \"add\", Num = \"num\",");
     assert!(refused(&ambiguous).starts_with("the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees"));
+}
+
+/// A tree as text: a node its rule and label around its children, a
+/// token its kind and its text.
+fn shown(tree: &Tree<'_>, input: &str) -> String {
+    let mut out = String::new();
+    for event in tree.events() {
+        match event {
+            Event::Enter(node) => out.push_str(&format!("({}.{} ", tree.rule(node), tree.label(node))),
+            Event::Token(token) => {
+                let (from, to) = tree.token_span(token);
+                out.push_str(&format!("{}:{} ", tree.kind(token), &input[from as usize..to as usize]));
+            }
+            Event::Leave(_) => {
+                out.truncate(out.trim_end().len());
+                out.push_str(") ");
+            }
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Nodes by the names the description says: a tier's production is its
+/// rule's, text a rule says is no child, and what sugar holds are
+/// children of the production it is written in.
+#[test]
+fn a_parser_of_text_parses_to_a_tree() {
+    let handle = Handle::build(&text::parser(CALC).unwrap()).unwrap();
+    let input = "a + 12 * (b + c) # the rest";
+    let tree = handle.parse(input).unwrap();
+    assert_eq!(
+        shown(&tree, input),
+        "(expr.add (expr.id Id:a) (expr.mul (expr.num Num:12) (expr.paren (expr.add (expr.id Id:b) (expr.id Id:c)))))"
+    );
+    let root = tree.root();
+    assert_eq!((tree.rule(root), tree.label(root)), ("expr", "add"));
+    assert_eq!(tree.span(root), (0, 16));
+    let [Child::Node(left), Child::Node(right)] = tree.children(root)[..] else { panic!("two operands") };
+    assert_eq!((tree.span(left), tree.span(right)), ((0, 1), (4, 16)));
+    assert_eq!(tree.tokens().kinds.len(), 9);
+    assert_eq!(handle.parse_bytes(input.as_bytes()).unwrap().tape(), tree.tape());
+
+    let lists = text::parser(
+        r#"list {
+            ws = [' '];
+            Id = ['a'..='z']+;
+            start items;
+            rule items { "[" sep(item, ",") "]" = "all" }
+            rule item { Id ("=" Id)? = "pair", "[" Id* "]" = "many" }
+        }"#,
+    )
+    .unwrap();
+    let handle = Handle::build(&lists).unwrap();
+    let input = "[a, b = c, [d e f], []]";
+    let tree = handle.parse(input).unwrap();
+    assert_eq!(
+        shown(&tree, input),
+        "(items.all (item.pair Id:a) (item.pair Id:b Id:c) (item.many Id:d Id:e Id:f) (item.many))"
+    );
+    let last = *tree.children(tree.root()).last().unwrap();
+    let Child::Node(last) = last else { panic!("a node") };
+    assert_eq!(tree.span(last), (20, 22));
+}
+
+/// An input the rules refuse, where it is and by the grammar's words.
+#[test]
+fn an_input_is_refused_in_the_grammars_words() {
+    let labelled = CALC.replace("start expr;", "start expr;\n    label Num = \"a number\";\n    label Id = \"a name\";");
+    let handle = Handle::build(&text::parser(&labelled).unwrap()).unwrap();
+    let refused = |input: &str| {
+        let error = handle.parse(input).err().expect("refused");
+        (error.offset, error.message)
+    };
+    assert_eq!(refused("a + * b"), (4, "expected '(', a name or a number, found `*`".to_string()));
+    assert_eq!(refused("(a"), (2, "expected ')', '*' or '+', found end of input".to_string()));
+    assert_eq!(refused("a b # and a comment"), (2, "expected '*', '+' or end of input, found `b`".to_string()));
+    assert_eq!(refused("a ? b").0, 2);
 }
