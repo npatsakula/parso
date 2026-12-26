@@ -340,6 +340,14 @@ pub trait Walk {
                 }
             }
         }
+        self.expected_over(cols, &stack)
+    }
+
+    /// The columns the tables take with `stack` the states a parse has
+    /// once it has shifted a token, before it looks at the next: what
+    /// [`Walk::expected`] asks after its replay, for a caller that has
+    /// the stack.
+    fn expected_over(&self, cols: usize, stack: &[Self::State]) -> Vec<usize> {
         // A column's reductions over the stack as it stands: how much of
         // it is left, and what they put on it.
         let mut above = Vec::new();
@@ -1090,12 +1098,11 @@ where
         }
     }
 
-    /// The error of [`Lr::parse_cols`] where a walk of the same tables
-    /// was refused at token `pos`, or at the end where it is
-    /// `cols.len()`: what could have stood there, the tokens before it
-    /// walked once, cold, and not to where it is refused first.
+    /// The error of [`Lr::parse_cols`] at token `pos`, or at the end
+    /// where it is `cols.len()`: what could have stood there, the tokens
+    /// before it walked again, cold.
     #[cold]
-    pub fn refused_at(&self, cols: &[u32], pos: usize) -> ParseError<Ex, Pn> {
+    fn refused_at(&self, cols: &[u32], pos: usize) -> ParseError<Ex, Pn> {
         ParseError { pos, expected: self.expected(self.cols, pos, |i| cols[i] as usize).into_iter().map(|c| self.plan().term(c)).collect() }
     }
 

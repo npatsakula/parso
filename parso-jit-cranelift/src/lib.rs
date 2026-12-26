@@ -37,9 +37,13 @@
 //! and a stack of modes below the room it is told each has. Every such
 //! access has its compare in the code, so no table of an IR is trusted
 //! for where memory is touched, only for what is lexed and parsed. At
-//! the end of a buffer the code stops and says which was full; the walk
-//! is run again with more, and the scan goes on from the token it
-//! stopped at. [`Cranelift::checked`] is the mode that does not take
+//! the end of a buffer the code stops and says which was full, and is
+//! gone on with from where it stopped: the walk from the state on top
+//! of its stack, a step asking for all the room it takes before it does
+//! any of it, and the scan from the token it stopped at. The walk
+//! stops, too, at the end of what it is given where no end of input is
+//! said to follow, which is how a refused input's error is said from
+//! its stack. [`Cranelift::checked`] is the mode that does not take
 //! this on trust: Cranelift's verifier, words past each buffer held to
 //! what they were, and every scan and walk held to the interpreter's.
 
@@ -62,17 +66,45 @@ const _: () = assert!(
     std::mem::size_of::<Reduction>() == 8 && std::mem::offset_of!(Reduction, rule) == 0 && std::mem::offset_of!(Reduction, end) == 4
 );
 
-/// `(kinds, their count, stack, its room, tape, its room)`, the rooms
-/// in states and in reductions, to how many reductions were written;
-/// or below nothing: [`STACK_FULL`], [`TAPE_FULL`], [`BROKEN`], or the
-/// token refused, its bits turned.
-type Code = unsafe extern "C" fn(*const u32, usize, *mut u32, usize, *mut Reduction, usize) -> i64;
+/// What the walk is handed and hands back. It reads `kinds` below
+/// `count`, writes `stack` below `stack_room` states and `tape` below
+/// `tape_room` reductions, and leaves where it stopped: `pos`, the
+/// token it is at, `sp`, the states on the stack, and `tp`, the
+/// reductions written. `end` is 1 where the end of input follows the
+/// kinds, and 0 where the walk stops at them. It is gone on with from
+/// the state on top of the stack, shown the token at `pos`.
+#[repr(C)]
+struct Frame {
+    kinds: *const u32,
+    count: usize,
+    stack: *mut u32,
+    stack_room: usize,
+    tape: *mut Reduction,
+    tape_room: usize,
+    pos: usize,
+    sp: usize,
+    tp: usize,
+    end: usize,
+}
 
-const STACK_FULL: i64 = i64::MIN;
-const TAPE_FULL: i64 = i64::MIN + 1;
+const _: () = assert!(std::mem::offset_of!(Frame, pos) == 48 && std::mem::offset_of!(Frame, end) == 72 && std::mem::size_of::<usize>() == 8);
+
+/// `(frame)` to how it stopped.
+type Code = unsafe extern "C" fn(*mut Frame) -> i64;
+
+/// Taken, to the end of input.
+const DONE: i64 = 0;
+/// A step wants room the stack or the tape has not: nothing of it is
+/// done, and the walk is gone on with from it.
+const STACK_FULL: i64 = 1;
+const TAPE_FULL: i64 = 2;
+/// The token at `pos` refused.
+const REFUSED: i64 = 3;
 /// The stack had fewer states than a rule takes off: the tables are no
 /// tables of a grammar. Not met of an IR that was built.
-const BROKEN: i64 = i64::MIN + 2;
+const BROKEN: i64 = 4;
+/// Every kind taken and no end after them.
+const MORE: i64 = 5;
 
 /// A state has at most this many tokens it takes for them to be asked
 /// one by one; with more it jumps by a table.
@@ -116,7 +148,7 @@ impl Backend for Cranelift {
             true => Some(Interp.walk(ir, col_of)?),
             false => None,
         };
-        Ok(Arc::new(Compiled { code, _memory: module, reference }))
+        Ok(Arc::new(Compiled { code, _memory: module, initial: ir.initial() as u32, reference }))
     }
 
     fn scan(&self, ir: &LexIr, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined> {
@@ -188,63 +220,90 @@ fn define(module: &mut JITModule, id: cranelift_module::FuncId, ctx: &mut cranel
 struct Compiled {
     code: Code,
     _memory: Memory,
+    initial: u32,
     /// The interpreter, in the checked mode.
     reference: Option<Arc<dyn CompiledWalk>>,
+}
+
+impl Compiled {
+    /// The code run over `kinds` from the start, gone on with where a
+    /// buffer was full: how it stopped, the token it stopped at and the
+    /// stack, the reductions after what `tape` had.
+    fn run(&self, kinds: &[u32], tape: &mut Vec<Reduction>, end: bool) -> (i64, usize, Vec<u32>) {
+        let from = tape.len();
+        let checked = self.reference.is_some();
+        let guard = if checked { CANARIES } else { 0 };
+        // A stack of some depth, and two reductions a token; the checked
+        // mode begins with room for one of each, so the code is stopped
+        // and gone on with.
+        let mut stack: Vec<u32> = vec![0; if checked { 1 } else { 256 }];
+        stack[0] = self.initial;
+        let mut room = if checked { 1 } else { kinds.len() * 2 + 64 };
+        let mut frame =
+            Frame { kinds: kinds.as_ptr(), count: kinds.len(), stack: std::ptr::null_mut(), stack_room: 0, tape: std::ptr::null_mut(), tape_room: 0, pos: 0, sp: 1, tp: 0, end: end as usize };
+        loop {
+            let stack_room = stack.len();
+            stack.resize(stack_room + guard, CANARY);
+            tape.reserve(room - frame.tp + guard);
+            for at in room - frame.tp..room - frame.tp + guard {
+                tape.spare_capacity_mut()[at].write(Reduction { rule: CANARY as u16, end: CANARY });
+            }
+            frame.tape = tape.spare_capacity_mut().as_mut_ptr().cast::<Reduction>().wrapping_sub(frame.tp);
+            (frame.tape_room, frame.stack, frame.stack_room) = (room, stack.as_mut_ptr(), stack_room);
+            let written = frame.tp;
+            // SAFETY: the code was compiled for this signature and is
+            // alive, `self` holding its memory. `kinds` is read below
+            // `count`, a compare before each load (`fetch`, `resume`).
+            // `tape` is the vector's from `from`, its length being that
+            // and `tp` more, set below after each call, and has `room`
+            // reductions reserved; a step that writes asks first that
+            // all it writes is below `room` (`step`). `stack` has
+            // `stack_room` states, all written; a state is read and
+            // written below that, a step that pushes asking for room
+            // first and a goto asking that the state under its rule is
+            // inside the stack and one above it too (`goto`). The frame
+            // is this one's; where the code does not store `pos`, `sp` or
+            // `tp` they stay as set, inside what they bound.
+            let code = unsafe { (self.code)(&mut frame) };
+            assert!(code == BROKEN || (frame.tp >= written && frame.tp <= room && frame.sp >= 1 && frame.sp <= stack_room && frame.pos <= kinds.len()));
+            if guard != 0 {
+                // SAFETY: the words past the room were written above,
+                // through `spare_capacity_mut`, and are inside what was
+                // reserved.
+                let tape_end = unsafe { std::slice::from_raw_parts(frame.tape.add(room), guard) };
+                assert!(tape_end.iter().all(|r| r.rule == CANARY as u16 && r.end == CANARY), "the compiled walk wrote past its tape");
+                assert!(stack[stack_room..].iter().all(|word| *word == CANARY), "the compiled walk wrote past its stack");
+            }
+            stack.truncate(stack_room);
+            if code == BROKEN {
+                return (code, frame.pos, Vec::new());
+            }
+            // SAFETY: the code wrote the reductions from `written` to
+            // `tp`, each whole, below `room`, which is reserved.
+            unsafe { tape.set_len(from + frame.tp) };
+            match code {
+                STACK_FULL => stack.resize(stack_room * 2, 0),
+                // A step writes 256 reductions at most.
+                TAPE_FULL => room = frame.tp + if checked { 2 } else { room.max(256) },
+                stopped => {
+                    stack.truncate(frame.sp);
+                    return (stopped, frame.pos, stack);
+                }
+            }
+        }
+    }
 }
 
 impl CompiledWalk for Compiled {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
         let from = tape.len();
-        let guard = if self.reference.is_some() { CANARIES } else { 0 };
-        // A state a token and some over, which a list that nests to its
-        // right comes near, and two reductions a token; an input past
-        // either is walked again with more. Room that is not come to
-        // is not touched.
-        let (mut stack_room, mut tape_room) = (kinds.len() + 64, kinds.len() * 2 + 64);
-        let answer = loop {
-            let mut stack: Vec<u32> = Vec::with_capacity(stack_room + guard);
-            tape.reserve(tape_room + guard);
-            if guard != 0 {
-                stack.resize(stack_room + guard, CANARY);
-                tape.resize(from + tape_room + guard, Reduction { rule: CANARY as u16, end: CANARY });
-                tape.truncate(from);
-            }
-            // SAFETY: `kinds` is read below `kinds.len()`. `stack` has
-            // room for `stack_room` states and `tape`, past its `from`
-            // reductions, for `tape_room`, both just reserved, and the
-            // code writes each below the room it is told, by a compare
-            // before every store (`compile`: `push`, `write`), and reads
-            // the stack only where it wrote, below its top and at or
-            // above nothing (`under`). The code was compiled for this
-            // signature and is alive, `self` holding its memory.
-            let code = unsafe { (self.code)(kinds.as_ptr(), kinds.len(), stack.as_mut_ptr(), stack_room, tape.as_mut_ptr().add(from), tape_room) };
-            if guard != 0 {
-                // SAFETY: the words past the rooms were written above,
-                // by `resize`, and are inside what was reserved.
-                let (stack_end, tape_end) = unsafe {
-                    (
-                        std::slice::from_raw_parts(stack.as_ptr().add(stack_room), guard),
-                        std::slice::from_raw_parts(tape.as_ptr().add(from + tape_room), guard),
-                    )
-                };
-                assert!(stack_end.iter().all(|word| *word == CANARY), "the compiled walk wrote past its stack");
-                assert!(tape_end.iter().all(|r| r.rule == CANARY as u16 && r.end == CANARY), "the compiled walk wrote past its tape");
-            }
-            match code {
-                STACK_FULL => stack_room *= 2,
-                TAPE_FULL => tape_room *= 2,
-                written if written >= 0 => {
-                    assert!(written as usize <= tape_room);
-                    // SAFETY: the code wrote `written` reductions from
-                    // `from` on, whole, and no more than the room.
-                    unsafe { tape.set_len(from + written as usize) };
-                    break Ok(());
-                }
-                // Tables that are no grammar's: the interpreter says so
-                // in its own way.
-                BROKEN => break Err(usize::MAX),
-                refused => break Err(!refused as usize),
-            }
+        let (code, pos, _) = self.run(kinds, tape, true);
+        let answer = match code {
+            DONE => Ok(()),
+            REFUSED => Err(pos),
+            // Tables that are no grammar's: the interpreter says so in
+            // its own way.
+            _ => Err(usize::MAX),
         };
         if let Some(reference) = &self.reference {
             let mut theirs = tape[..from].to_vec();
@@ -254,25 +313,31 @@ impl CompiledWalk for Compiled {
         }
         answer
     }
+
+    fn stack(&self, kinds: &[u32]) -> Option<Vec<u32>> {
+        let (code, _, stack) = self.run(kinds, &mut Vec::new(), false);
+        let stack = (code == MORE).then_some(stack);
+        if let Some(reference) = &self.reference {
+            assert_eq!(stack, reference.stack(kinds), "the compiled walk and the interpreter stop apart");
+        }
+        stack
+    }
 }
 
 struct Cx {
     flags: MemFlagsData,
-    tape: Value,
-    tape_room: Value,
+    frame: Value,
     pos: Variable,
     tp: Variable,
-    tape_full: Block,
 }
 
-/// A reduction written, behind the compare with the tape's room.
+/// A reduction written at `tp`, below the tape's room by the compare
+/// the step it is of made first (`step`).
 fn write(b: &mut FunctionBuilder, cx: &Cx, rule: u16) {
-    let (ok, tp) = (b.create_block(), b.use_var(cx.tp));
-    let room = b.ins().icmp(IntCC::UnsignedLessThan, tp, cx.tape_room);
-    b.ins().brif(room, ok, &[], cx.tape_full, &[]);
-    b.switch_to_block(ok);
+    let tp = b.use_var(cx.tp);
     let at = b.ins().ishl_imm_u(tp, 3);
-    let addr = b.ins().iadd(cx.tape, at);
+    let tape = b.ins().load(types::I64, cx.flags, cx.frame, 4 * 8);
+    let addr = b.ins().iadd(tape, at);
     let rule = b.ins().iconst(types::I16, rule as i64);
     b.ins().store(cx.flags, rule, addr, 0);
     let pos = b.use_var(cx.pos);
@@ -281,9 +346,12 @@ fn write(b: &mut FunctionBuilder, cx: &Cx, rule: u16) {
     b.def_var(cx.tp, tp);
 }
 
-/// The walk of `ir` as code: the module that holds it and the function. Every access to memory is here with its compare:
-/// `push` before a state is stored, `write` before a reduction is, the
-/// count before a kind is read, and `under` before the stack is read.
+/// The walk of `ir` as code: the module that holds it and the function.
+/// Every access to memory is here with its compare: `step` before a
+/// step pushes a state or writes a reduction, `goto` before the state
+/// under a rule is read and the one it goes to is pushed, `fetch` and
+/// `resume` before a kind is read, and `resume` before the top of the
+/// stack is.
 fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory, Code), String> {
     let (states, nts, eof_col) = (ir.states(), ir.nonterminals(), ir.cols() - 1);
     // A kind as the code is shown it, and one more: the end of input.
@@ -298,12 +366,12 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
         let first = cells.next()?;
         (matches!(first, Cell::Reduce { .. }) && cells.all(|cell| cell == first)).then_some(first)
     };
+    // The most rules a goto by a nonterminal writes.
+    let most: Vec<usize> = (0..nts).map(|nt| (0..states).filter_map(|under| ir.goto(under, nt)).map(|to| to.rules.len()).max().unwrap_or(0)).collect();
 
     let mut module = module(verify)?;
     let mut sig = module.make_signature();
-    for _ in 0..6 {
-        sig.params.push(AbiParam::new(types::I64));
-    }
+    sig.params.push(AbiParam::new(types::I64));
     sig.returns.push(AbiParam::new(types::I64));
     let id = module.declare_function("walk", Linkage::Local, &sig).map_err(|e| e.to_string())?;
     let mut ctx = module.make_context();
@@ -314,19 +382,23 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
-        let [kinds_at, count, stack, stack_room, tape, tape_room] = b.block_params(entry)[..] else { unreachable!() };
+        let frame = b.block_params(entry)[0];
         let flags = MemFlagsData::new().with_notrap();
+        // The frame, read once.
+        let fields: Vec<Value> = (0..10).map(|at| b.ins().load(types::I64, flags, frame, at as i32 * 8)).collect();
+        let field = |_b: &mut FunctionBuilder, at: usize| fields[at];
+        let [kinds_at, count, stack, stack_room, tape_room] = [0, 1, 2, 3, 5];
+        let [pos0, sp0, tp0] = [6, 7, 8].map(|at| field(&mut b, at));
         let [pos, sp, tp] = [(); 3].map(|()| b.declare_var(types::I64));
-        let zero = b.ins().iconst(types::I64, 0);
-        for var in [pos, sp, tp] {
-            b.def_var(var, zero);
+        for (var, value) in [(pos, pos0), (sp, sp0), (tp, tp0)] {
+            b.def_var(var, value);
         }
-        let [stack_full, tape_full, broken, refused, done] = [(); 5].map(|()| b.create_block());
-        let cx = Cx { flags, tape, tape_room, pos, tp, tape_full };
+        let [stack_full, tape_full, broken, refused, done, more, resume] = [(); 7].map(|()| b.create_block());
+        let cx = Cx { flags, frame, pos, tp };
         // A state with the token it is shown, a kind or `eof`.
         let state: Vec<Block> = (0..states).map(|_| b.create_block()).collect();
-        // A state pushed, shown the token it was come to with; and
-        // pushed after a shift, shown the next.
+        // A state pushed after a goto, shown the token it was come to
+        // with; and pushed after a shift, shown the next.
         let push: Vec<Block> = (0..states).map(|_| b.create_block()).collect();
         let fetch: Vec<Block> = (0..states).map(|_| b.create_block()).collect();
         // A nonterminal gone on by, from the state on top.
@@ -334,32 +406,61 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
         for block in state.iter().chain(&push).chain(&goto) {
             b.append_block_param(*block, types::I64);
         }
-        b.ins().jump(fetch[ir.initial()], &[]);
+        b.ins().jump(resume, &[]);
+
+        // `resume`: the state on top of the stack, read inside it and
+        // taken off, to be pushed again and shown the token at `pos`.
+        b.switch_to_block(resume);
+        let (ok, top) = (b.create_block(), b.use_var(sp));
+        let top = b.ins().iadd_imm_s(top, -1);
+        let room = field(&mut b, stack_room);
+        let inside = b.ins().icmp(IntCC::UnsignedLessThan, top, room);
+        b.ins().brif(inside, ok, &[], broken, &[]);
+        b.switch_to_block(ok);
+        b.def_var(sp, top);
+        let at = b.ins().ishl_imm_u(top, 2);
+        let base = field(&mut b, stack);
+        let addr = b.ins().iadd(base, at);
+        let on_top = b.ins().load(types::I32, flags, addr, 0);
+        let calls: Vec<_> = fetch.iter().map(|block| b.func.dfg.block_call(*block, &[])).collect();
+        let default = b.func.dfg.block_call(broken, &[]);
+        let table = b.create_jump_table(JumpTableData::new(default, &calls));
+        b.ins().br_table(on_top, table);
 
         for s in 0..states {
             for (block, shifted) in [(push[s], false), (fetch[s], true)] {
                 b.switch_to_block(block);
-                // `push`: a state is stored below the stack's room.
-                let (ok, top) = (b.create_block(), b.use_var(sp));
-                let room = b.ins().icmp(IntCC::UnsignedLessThan, top, stack_room);
-                b.ins().brif(room, ok, &[], stack_full, &[]);
-                b.switch_to_block(ok);
+                // A state is stored at `sp`, below the stack's room by
+                // the compare of the step, the goto or `resume` that came
+                // here.
+                let top = b.use_var(sp);
                 let at = b.ins().ishl_imm_u(top, 2);
-                let addr = b.ins().iadd(stack, at);
+                let base = field(&mut b, stack);
+                let addr = b.ins().iadd(base, at);
                 let id = b.ins().iconst(types::I32, s as i64);
                 b.ins().store(flags, id, addr, 0);
                 let top = b.ins().iadd_imm_s(top, 1);
                 b.def_var(sp, top);
                 if shifted {
-                    // A kind is read below their count.
-                    let (read, at) = (b.create_block(), b.use_var(pos));
-                    let more = b.ins().icmp(IntCC::UnsignedLessThan, at, count);
-                    let end = b.ins().iconst(types::I64, eof as i64);
-                    b.ins().brif(more, read, &[], state[s], &[BlockArg::Value(end)]);
+                    // The token at `pos`, read below the count; at the
+                    // count the end of input, or a stop where none
+                    // follows.
+                    let [read, past, ended] = [(); 3].map(|()| b.create_block());
+                    let at = b.use_var(pos);
+                    let kinds = field(&mut b, count);
+                    let more_kinds = b.ins().icmp(IntCC::UnsignedLessThan, at, kinds);
+                    b.ins().brif(more_kinds, read, &[], past, &[]);
                     b.switch_to_block(read);
                     let at = b.ins().ishl_imm_u(at, 2);
-                    let addr = b.ins().iadd(kinds_at, at);
+                    let base = field(&mut b, kinds_at);
+                    let addr = b.ins().iadd(base, at);
                     let kind = b.ins().uload32(flags, addr, 0);
+                    b.ins().jump(state[s], &[BlockArg::Value(kind)]);
+                    b.switch_to_block(past);
+                    let end = field(&mut b, 9);
+                    b.ins().brif(end, ended, &[], more, &[]);
+                    b.switch_to_block(ended);
+                    let kind = b.ins().iconst(types::I64, eof as i64);
                     b.ins().jump(state[s], &[BlockArg::Value(kind)]);
                 } else {
                     let shown = b.block_params(block)[0];
@@ -386,16 +487,19 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
             }
             b.switch_to_block(goto[nt]);
             let shown = b.block_params(goto[nt])[0];
-            // `under`: the state under a rule is read inside the stack,
-            // one below its top, and a top a rule took too much off is
-            // past the room, the top being unsigned.
+            // `goto`: the state under a rule is read at `sp - 1` and the
+            // one gone to stored at `sp`, so `1 <= sp < room`; a top a
+            // rule took too much off is past it, the top being unsigned.
             let (ok, top) = (b.create_block(), b.use_var(sp));
+            let room = field(&mut b, stack_room);
+            let below_room = b.ins().iadd_imm_s(room, -1);
             let top = b.ins().iadd_imm_s(top, -1);
-            let inside = b.ins().icmp(IntCC::UnsignedLessThan, top, stack_room);
+            let inside = b.ins().icmp(IntCC::UnsignedLessThan, top, below_room);
             b.ins().brif(inside, ok, &[], broken, &[]);
             b.switch_to_block(ok);
             let at = b.ins().ishl_imm_u(top, 2);
-            let addr = b.ins().iadd(stack, at);
+            let base = field(&mut b, stack);
+            let addr = b.ins().iadd(base, at);
             let under = b.ins().load(types::I32, flags, addr, 0);
             let calls: Vec<_> = (0..states)
                 .map(|under| match landings.get(&(under, nt)) {
@@ -407,6 +511,35 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
             let table = b.create_jump_table(JumpTableData::new(default, &calls));
             b.ins().br_table(under, table);
         }
+
+        // `step`: room for what a step pushes and writes, asked before
+        // anything of it is done, so a step that has none is stopped
+        // and is gone on with from the state it is of.
+        let step = |b: &mut FunctionBuilder, pushes: bool, writes: usize| {
+            if pushes {
+                let ok = b.create_block();
+                let top = b.use_var(sp);
+                let room = field(b, stack_room);
+                let room = b.ins().icmp(IntCC::UnsignedLessThan, top, room);
+                b.ins().brif(room, ok, &[], stack_full, &[]);
+                b.switch_to_block(ok);
+            }
+            if writes > 0 {
+                // `tp + writes <= room`, as `tp < room` for one.
+                let ok = b.create_block();
+                let tp = b.use_var(tp);
+                let room = field(b, tape_room);
+                let room = match writes {
+                    1 => b.ins().icmp(IntCC::UnsignedLessThan, tp, room),
+                    _ => {
+                        let past = b.ins().iadd_imm_s(tp, writes as i64);
+                        b.ins().icmp(IntCC::UnsignedLessThanOrEqual, past, room)
+                    }
+                };
+                b.ins().brif(room, ok, &[], tape_full, &[]);
+                b.switch_to_block(ok);
+            }
+        };
 
         for s in 0..states {
             b.switch_to_block(state[s]);
@@ -465,6 +598,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                 b.switch_to_block(block);
                 match cell {
                     Cell::Shift(Landing { state: to, rules }) => {
+                        step(&mut b, true, rules.len());
                         let at = b.use_var(pos);
                         let at = b.ins().iadd_imm_s(at, 1);
                         b.def_var(pos, at);
@@ -474,14 +608,20 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
                         b.ins().jump(fetch[to], &[]);
                     }
                     Cell::Reduce { rule, len, nt } => {
-                        write(&mut b, &cx, rule);
                         if len == 0 {
-                            // The state under an empty rule is this one.
+                            // The state under an empty rule is this one,
+                            // and the one it goes to is pushed on it.
                             match landings.get(&(s, nt)) {
-                                Some(landing) => b.ins().jump(*landing, &[BlockArg::Value(shown)]),
+                                Some(landing) => {
+                                    step(&mut b, true, 1 + ir.goto(s, nt).map_or(0, |to| to.rules.len()));
+                                    write(&mut b, &cx, rule);
+                                    b.ins().jump(*landing, &[BlockArg::Value(shown)])
+                                }
                                 None => b.ins().jump(refused, &[]),
                             };
                         } else {
+                            step(&mut b, false, 1 + most[nt]);
+                            write(&mut b, &cx, rule);
                             let top = b.use_var(sp);
                             let top = b.ins().iadd_imm_s(top, -(len as i64));
                             b.def_var(sp, top);
@@ -493,15 +633,25 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
             }
         }
 
-        b.switch_to_block(done);
-        let written = b.use_var(tp);
-        b.ins().return_(&[written]);
-        b.switch_to_block(refused);
-        let at = b.use_var(pos);
-        let code = b.ins().bnot(at);
-        b.ins().return_(&[code]);
-        for (block, code) in [(stack_full, STACK_FULL), (tape_full, TAPE_FULL), (broken, BROKEN)] {
+        // Where it stopped, as much as is read of it: the reductions
+        // written where it is taken, the token it refused, the stack
+        // where the kinds ran out, all of it where it is gone on with.
+        // A stop thousands of blocks come to, as a refusal is, is slow
+        // to compile by each value it is given; what is not stored
+        // stays as it was, inside what it bounds.
+        for (block, code) in [(done, DONE), (stack_full, STACK_FULL), (tape_full, TAPE_FULL), (refused, REFUSED), (broken, BROKEN), (more, MORE)] {
             b.switch_to_block(block);
+            let stored: &[(i32, Variable)] = match code {
+                DONE => &[(8, tp)],
+                REFUSED => &[(6, pos)],
+                BROKEN => &[],
+                MORE => &[(7, sp)],
+                _ => &[(6, pos), (7, sp), (8, tp)],
+            };
+            for &(field, var) in stored {
+                let value = b.use_var(var);
+                b.ins().store(flags, value, frame, field * 8);
+            }
             let code = b.ins().iconst(types::I64, code);
             b.ins().return_(&[code]);
         }
@@ -510,7 +660,7 @@ fn compile<'a>(ir: &'a ParseIr, col_of: &[u32], verify: bool) -> Result<(Memory,
     }
     let at = define(&mut module, id, &mut ctx, "walk")?;
     // SAFETY: the function at this address was compiled just above with
-    // the signature of `Code`, six words in and one out by the C
+    // the signature of `Code`, one word in and one out by the C
     // convention, and its memory was made executable by
     // `finalize_definitions`; it lives until the module is freed, which
     // `Memory` does as the walk that holds it is dropped and not before.

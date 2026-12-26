@@ -10,6 +10,9 @@
 //! needles over UTF-8, the search kernel, a byte looked at before it,
 //! loops by a range and paths added one after another, and the emitted
 //! scanner.
+//! `accel PASSES jit` is the handles' parts and scans alone, the
+//! probes left out; `accel PASSES refused` what a refused input costs a
+//! handle.
 //! `accel PASSES derived` is rung J2 alone: JSON's scanner written by
 //! hand as it would be printed from the rows, beside the emitted one.
 //! `LAB_MBS=1` prints MB/s by the least time instead, `LAB_CYC=1` cycles
@@ -221,6 +224,9 @@ fn parts(name: &str, handle: &Handle, emitted: [&dyn Fn(&str) -> usize; 2], docs
     let started = std::time::Instant::now();
     let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
     println!("\n{name}: {} kinds, the scan and the walk compiled in {:.1} ms{}", handle.kinds().len(), started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    if std::env::var_os("LAB_COMPILE").is_some() {
+        return;
+    }
     println!("{name}: a handle's parse by its parts\n{:24} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}", "", "lex", "jit lex", "walk", "jit walk", "fold", "parse", "jit all", "emit lex", "emit all", "tok/byte", "red/tok");
     for (doc, docs) in docs {
         let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
@@ -261,6 +267,9 @@ fn scans(name: &str, handle: &Handle, emitted: &dyn Fn(&str) -> usize, docs: &[(
     let started = std::time::Instant::now();
     let by_code = handle.with_backend(std::sync::Arc::new(parso_jit_cranelift::Cranelift::new()));
     println!("\n{name}: {} kinds, the scan and the walk compiled in {:.1} ms{}", handle.kinds().len(), started.elapsed().as_secs_f64() * 1e3, by_code.declined().map_or(String::new(), |why| format!(" (declined: {why})")));
+    if std::env::var_os("LAB_COMPILE").is_some() {
+        return;
+    }
     println!("{:24} {:>8} {:>8} {:>8}", "", "lex", "jit lex", "emit lex");
     for (doc, docs) in docs {
         let figure = |run: &dyn Fn(&str) -> usize| cost(passes, mode, docs, run);
@@ -359,6 +368,8 @@ fn main() {
     fn each(docs: &[(String, String)]) -> Vec<(String, Vec<&str>)> {
         docs.iter().map(|(name, doc)| (name.clone(), vec![doc.as_str()])).collect()
     }
+    // `accel PASSES jit`: the back ends' tables alone, no probe.
+    let probes = std::env::args().nth(2).as_deref() != Some("jit");
     if std::env::args().nth(2).as_deref() == Some("refused") {
         use parso_json::grammar::{json_grammar, jsontoken};
         let handle = Handle::from_parts(&Tokens::Text(text::lexer(jsontoken::DSL).unwrap()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
@@ -373,7 +384,7 @@ fn main() {
         let lexer = text::lexer(jsontoken::DSL).unwrap();
         let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(json_grammar::DSL).unwrap()).unwrap();
         let docs = files("json", &[".json"]);
-        rows("json", &lexer, &handle, &|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
+        if probes { rows("json", &lexer, &handle, &|doc| jsontoken::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode); }
         let whole = |doc: &str| {
             let scan = jsontoken::structural(doc).unwrap();
             let mut tape = Vec::new();
@@ -387,7 +398,7 @@ fn main() {
         let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(toml_grammar::DSL).unwrap()).unwrap();
         let lock = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../Cargo.lock")).unwrap();
         let docs = [("Cargo.lock".to_string(), lock)];
-        rows("toml", &lexer, &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode);
+        if probes { rows("toml", &lexer, &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode); }
         scans("toml", &handle, &|doc| tomllex::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &each(&docs), passes, mode);
     }
     {
@@ -395,7 +406,7 @@ fn main() {
         let lexer = text::lexer(xmllex::DSL).unwrap();
         let handle = Handle::from_parts(&Tokens::Text(lexer.clone()), &text::grammar(xml_grammar::DSL).unwrap()).unwrap();
         let docs = files("xml", &[".xml", ".svg", ".plist", ".fodt"]);
-        rows("xml", &lexer, &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
+        if probes { rows("xml", &lexer, &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode); }
         scans("xml", &handle, &|doc| xmllex::structural(doc).map_or(0, |scan| scan.kinds.len()), &each(&docs), passes, mode);
     }
     {
@@ -406,7 +417,7 @@ fn main() {
         let docs = files("nix", &[".nix"]);
         if !docs.is_empty() {
             let all = [(format!("nix, {} files", docs.len()), docs.iter().map(|(_, doc)| doc.as_str()).collect::<Vec<_>>())];
-            rows("nix", &lexer, &handle, &|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &all, passes, mode);
+            if probes { rows("nix", &lexer, &handle, &|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &all, passes, mode); }
             parts("nix", &handle, [&|doc| token::structural_open(doc).map_or(0, |(scan, _)| scan.kinds.len()), &|doc| {
                 // The emitted scanner and the emitted walk, as JSON's column is.
                 let (scan, _) = token::structural_open(doc).unwrap();

@@ -61,6 +61,10 @@ fn every_short_input_is_walked_as_the_interpreter_walks_it() {
                 })
                 .collect();
             let want = walked(&interp, &input);
+            // And as the tables say it, walked a token at a time.
+            let mut tape = vec![Reduction { rule: 7, end: 7 }];
+            let by_tables = interp.parse_kinds_by_tables(&input, &mut tape).map(|()| tape).map_err(|e| (e.pos, format!("{:?}", e.expected)));
+            assert_eq!(by_tables, want, "{input:?}");
             assert_eq!(walked(&jit, &input), want, "{input:?}");
             assert_eq!(walked(&checked, &input), want, "{input:?}");
             match want {
@@ -110,6 +114,9 @@ fn the_walk_alone_answers_as_the_interpreter() {
             let answer = interp.walk(&input, &mut want);
             assert_eq!(code.walk(&input, &mut got), answer, "{input:?}");
             assert_eq!(checked.walk(&input, &mut held), answer, "{input:?}");
+            // The stack a refusal is said from, no end after the kinds.
+            let stack = interp.stack(&input);
+            assert!(code.stack(&input) == stack && checked.stack(&input) == stack, "{input:?}");
             if answer.is_ok() {
                 assert!(got == want && held == want, "{input:?}");
                 taken += 1;
@@ -121,7 +128,8 @@ fn the_walk_alone_answers_as_the_interpreter() {
 
 /// Past the first room of the stack and of the tape: brackets five
 /// thousand deep, and a sum of forty thousand names, each three
-/// reductions, are walked again with more and to the same tape.
+/// reductions, are gone on with from where the walk stopped, to the
+/// same tape; and refused deep, the error is the tables'.
 #[test]
 fn a_buffer_that_is_full_is_made_longer() {
     let [interp, jit, checked] = handles(CALC);
@@ -135,8 +143,38 @@ fn a_buffer_that_is_full_is_made_longer() {
         assert!(want.as_ref().map_or(true, |tape| tape.len() > scan.kinds.len() / 3));
         assert_eq!(walked(&jit, &scan.kinds), want);
         assert_eq!(walked(&checked, &scan.kinds), want);
+        let mut tape = vec![Reduction { rule: 7, end: 7 }];
+        let by_tables = interp.parse_kinds_by_tables(&scan.kinds, &mut tape).map(|()| tape).map_err(|e| (e.pos, format!("{:?}", e.expected)));
+        assert_eq!(by_tables, want);
     }
     assert!(walked(&jit, &interp.lex(&cut).unwrap().kinds).is_err());
+}
+
+/// Long inputs damaged at every token, one dropped, doubled or put a
+/// kind of no use in its place: the token refused and what could have
+/// stood there are the tables', said from the compiled walk's stack,
+/// deep in the stack and the tape past their first room.
+#[test]
+fn a_damaged_input_is_refused_as_the_tables_refuse_it() {
+    let [interp, jit, checked] = handles(CALC);
+    let input = format!("[{}]", (0..60).map(|i| format!("{}a{i} + {i} * (b{})", "(".repeat(i % 7), ")".repeat(i % 7))).collect::<Vec<_>>().join(", "));
+    let kinds = interp.lex(&input).unwrap().kinds;
+    let stray = interp.kinds().len() as u32 + 1;
+    let mut refused = 0;
+    for at in 0..kinds.len() {
+        let dropped = [&kinds[..at], &kinds[at + 1..]].concat();
+        let doubled = [&kinds[..=at], &kinds[at..]].concat();
+        let stranger = [&kinds[..at], &[stray], &kinds[at + 1..]].concat();
+        for damaged in [dropped, doubled, stranger] {
+            let mut tape = vec![Reduction { rule: 7, end: 7 }];
+            let want = interp.parse_kinds_by_tables(&damaged, &mut tape).map(|()| tape).map_err(|e| (e.pos, format!("{:?}", e.expected)));
+            for handle in [&interp, &jit, &checked] {
+                assert_eq!(walked(handle, &damaged), want, "{at}");
+            }
+            refused += want.is_err() as usize;
+        }
+    }
+    assert!(refused > kinds.len() * 2, "{refused} of {}", kinds.len() * 3);
 }
 
 /// A whole parse through the compiled walk is the interpreter's: the

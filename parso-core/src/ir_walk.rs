@@ -18,8 +18,10 @@
 //! that the tables refuse, a shift being of a token that may follow
 //! what is on the stack; the walk is refused at the same token, having
 //! written rules more. So where it is refused it says only at which
-//! token, and what could have stood there is asked of the tables it was
-//! made of, cold.
+//! token, and what could have stood there is said cold: the walk is run
+//! again to that token, no end after it, and gives its stack, which is
+//! the tables' but for the rules the last shift went on through
+//! ([`refused`]).
 //!
 //! A [`Backend`] is a way of running the walk: [`Interp`], the walk of
 //! the cells here, or one that compiles them. A handle is given one and
@@ -30,7 +32,7 @@
 //! cell names is one the IR has.
 
 use crate::ir::{CompiledScan, LexIr};
-use crate::lr::{Action, Lr};
+use crate::lr::{Action, Lr, ParseError};
 use crate::tape::Reduction;
 use std::sync::Arc;
 
@@ -90,6 +92,11 @@ pub enum Cell<'a> {
 /// refused is nothing the tables say, and is the caller's to drop.
 pub trait CompiledWalk: Send + Sync {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize>;
+
+    /// The states on the stack once every token of `kinds` is taken,
+    /// with no end of input after them; `None` where one is refused.
+    /// What an error at `kinds.len()` is said from, by [`refused`].
+    fn stack(&self, kinds: &[u32]) -> Option<Vec<u32>>;
 }
 
 /// Why a back end makes no walk of an IR: the machine is not one it
@@ -130,6 +137,36 @@ impl CompiledWalk for Interpreted {
     fn walk(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), usize> {
         self.ir.walk(kinds, &self.col_of, tape)
     }
+
+    fn stack(&self, kinds: &[u32]) -> Option<Vec<u32>> {
+        self.ir.stack(kinds, &self.col_of)
+    }
+}
+
+/// The error of a walk refused at token `pos`, `lr` being the tables its
+/// IR was made of, `stack` the walk's once the tokens before `pos` are
+/// taken ([`CompiledWalk::stack`]) and `last` the column of the one
+/// before it. That stack is the tables' but at its top: where a shift
+/// landed in a state left by one rule alone, of one symbol, the walk
+/// wrote the rule and went on with no token looked at, where the tables
+/// reduce only by the tokens that may follow. So the top is put back to
+/// the state the shift led to, under which the tables ask each column.
+#[cold]
+pub fn refused<Ex: Ord + Clone, Pn: Ord + Clone, Pr: Ord + Clone, Nd: Ord + Clone>(
+    lr: &Lr<Ex, Pn, Pr, Nd>,
+    stack: &[u32],
+    last: Option<u32>,
+    pos: usize,
+) -> crate::lr::ParseError<Ex, Pn> {
+    use crate::lr::Walk;
+    let mut stack = stack.to_vec();
+    if let (Some(last), [.., under, top]) = (last, &mut stack[..])
+        && let Action::Shift(to) = lr.plan().action(*under as usize, last as usize)
+    {
+        *top = to;
+    }
+    let plan = lr.plan();
+    ParseError { pos, expected: lr.expected_over(plan.cols(), &stack).into_iter().map(|col| plan.term(col)).collect() }
 }
 
 impl Backend for Interp {
@@ -336,6 +373,33 @@ impl ParseIr {
         }
     }
 
+    /// [`CompiledWalk::stack`] of the interpreter.
+    pub fn stack(&self, kinds: &[u32], col_of: &[u32]) -> Option<Vec<u32>> {
+        let mut stack: Vec<u32> = vec![self.initial];
+        let (mut state, mut tape) = (self.initial as usize, Vec::new());
+        for (pos, kind) in kinds.iter().enumerate() {
+            let col = match col_of.get(*kind as usize) {
+                Some(col) if (*col as usize) < self.eof => *col as usize,
+                _ => return None,
+            };
+            let mut cell = self.cells[state << self.col_bits | col];
+            while cell & KIND == REDUCE {
+                stack.truncate(stack.len() - (cell >> 19 & (LEN as u64 - 1)) as usize);
+                let under = *stack.last()? as usize;
+                state = self.land(self.gotos[under << self.nt_bits | (cell >> 32) as usize], pos, &mut tape);
+                stack.push(state as u32);
+                cell = self.cells[state << self.col_bits | col];
+            }
+            if cell & KIND != SHIFT {
+                return None;
+            }
+            state = self.land(cell, pos + 1, &mut tape);
+            stack.push(state as u32);
+            tape.clear();
+        }
+        Some(stack)
+    }
+
     #[inline(always)]
     fn land(&self, landing: u64, pos: usize, tape: &mut Vec<Reduction>) -> usize {
         let rules = (landing >> 24 & 0xFF) as usize;
@@ -404,6 +468,9 @@ mod tests {
                     }
                     (Err(e), Err(pos)) => {
                         assert_eq!(e.pos, pos, "{kinds:?}");
+                        // Said from the walk's stack as the tables say it.
+                        let stack = ir.stack(&kinds[..pos], &col_of).expect("taken to the token refused");
+                        assert_eq!(super::refused(&lr, &stack, pos.checked_sub(1).map(|at| cols[at]), pos), e, "{kinds:?}");
                         refused += 1;
                     }
                     (tables, ir) => panic!("{kinds:?}: the tables {tables:?}, the IR {ir:?}"),

@@ -4115,3 +4115,47 @@ The interpreter's handle gains the same way, its scan having dropped its error t
 What is left of a refused walk is the replay: by cycles it is still twice a parse
 taken, the tables' walk a token at a time being several times the compiled walk's;
 see the next section.
+
+## A refused walk said from its stack, and a full buffer gone on with (2026-11-16, M4 Max, parso-plan-lab)
+
+After the section above the error of a refused walk was the tables' replay, a token
+at a time. Now the compiled walk is run again to the token before the one it refused,
+with no end said to follow: it stops where the kinds run out and gives its stack
+(`CompiledWalk::stack`), and the error is said from that stack (`ir_walk::refused`):
+its top is the state the walk folded to, put back as the shift the tables take there,
+and `Walk::expected_over` asks the tables what could have stood after it. The
+interpreter's walk does the same; a handle with no walk asks the tables as before
+(`Handle::parse_kinds_by_tables`, kept to hold the two to each other). And where the
+stack or the tape is full the compiled walk stops at the state it has come to,
+nothing of the step done, and is gone on with from its frame, its stack and where it
+was, as the scan is; it began again from the start. The room is asked by a step
+(a shift, a rule of no symbols) and by a goto, the frame read once into values; a
+stop stores only what is read of it, a refusal its token, which kept Nix's walk from
+compiling at six times the base, the stores at the thousands of refusals each a merge.
+
+Bin `accel PASSES refused` as above, before and after, cycles on a performance core
+of 7 and instructions the least of 3:
+
+| document | cycles jit walk refused | ins jit walk refused | cycles jit taken |
+|---|---|---|---|
+| `canada.json` | 11.93 to 3.49 | 28.35 to 20.98 | 5.52 |
+| `citm_catalog.json` | 5.17 to 1.69 | 13.29 to 9.82 | 2.58 to 2.65 |
+| `mesh.json` | 9.17 to 3.41 | 33.39 to 24.19 | 7.05 to 7.12 |
+| `twitter.json` | 5.53 to 1.85 | 14.43 to 10.63 | 2.81 to 2.77 |
+| nixpkgs, 34,168 files | 18.26 to 9.91 | 43.70 to 35.32 | 11.46 to 11.29 |
+
+A refused walk is now under a parse taken. The walk alone, bin `accel PASSES jit`,
+the compiled walk a byte: instructions fewer on every JSON document but
+`numbers.json` (6.33 to 6.39), `twitter.json` 3.26 to 3.12, `canada.json` 7.11 to
+6.95, nixpkgs 9.28 to 7.62; cycles 0.73 to 0.75 on `canada.json`, 0.37 to 0.40 on
+`twitter.json`, 0.64 to 0.76 on `numbers.json`, 1.00 to 1.10 on `mesh.json`, the
+worst, and nixpkgs 1.89 to 1.82; a few hundredths of a cycle a byte of a parse of
+five and more. Compiled, Nix's scan and walk 274 ms to 242, its walk 929,288 bytes
+to 783,556; JSON 12.3 ms to 12.7.
+
+Tried and not kept: the room asked once as a state is come to, for all its next step
+could want, compiled smallest (229 ms) but its walk 25% to 50% more cycles on JSON,
+the tape's room read from the frame at each use; the frame read at its uses, fewer
+spills and 17% more instructions on JSON; and the walk resumed by a table of states
+with the state passed to it, the jump by table to a thousand blocks with arguments
+costing Nix 0.9 s to compile, where it now jumps to where a state reads its token.

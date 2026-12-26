@@ -17,7 +17,7 @@
 
 use parso_core::counted::CountedEngine;
 use parso_core::ir::{CompiledScan, LexIr, NoIr};
-use parso_core::ir_walk::{Backend, CompiledWalk, Interp, ParseIr};
+use parso_core::ir_walk::{self, Backend, CompiledWalk, Interp, ParseIr};
 use parso_core::lex::Spanned;
 use parso_core::lr::{ExpectedTerm, Lr};
 use parso_core::modes::ModedLexError;
@@ -357,21 +357,29 @@ impl Handle {
     /// taken out, as the emitted `parse_kinds` gives them.
     pub fn parse_kinds(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
         let from = tape.len();
-        let refused = match &self.walk {
-            Some(walk) => match walk.walk(kinds, tape) {
-                Ok(()) => return Ok(()),
-                Err(pos) => Some(pos).filter(|pos| *pos <= kinds.len()),
-            },
-            None => None,
+        let cols = |kinds: &[u32]| -> Vec<u32> { kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect() };
+        let Some(walk) = &self.walk else { return self.lr.parse_cols(&cols(kinds), tape) };
+        let pos = match walk.walk(kinds, tape) {
+            Ok(()) => return Ok(()),
+            Err(pos) => pos,
         };
-        // Refused: what could have stood there is the tables' to say,
-        // cold, the tokens before it walked once more.
+        // Refused: what could have stood there is said from the stack
+        // the walk has before it, the tokens before it walked again,
+        // cold.
         tape.truncate(from);
-        let cols: Vec<u32> = kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
-        match refused {
-            Some(pos) => Err(self.lr.refused_at(&cols, pos)),
-            None => self.lr.parse_cols(&cols, tape),
+        match kinds.get(..pos).and_then(|before| walk.stack(before)) {
+            Some(stack) => Err(ir_walk::refused(&self.lr, &stack, pos.checked_sub(1).map(|at| cols(&kinds[at..=at])[0]), pos)),
+            // Tables that are no grammar's: they say it in their way.
+            None => self.lr.parse_cols(&cols(kinds), tape),
         }
+    }
+
+    /// [`Handle::parse_kinds`] by the tables a handle's walk is made
+    /// of, step by step: what the walk is held to.
+    #[doc(hidden)]
+    pub fn parse_kinds_by_tables(&self, kinds: &[u32], tape: &mut Vec<Reduction>) -> Result<(), parso_core::lr::ParseError<char, String>> {
+        let cols: Vec<u32> = kinds.iter().map(|kind| self.cols.get(*kind as usize).copied().unwrap_or(u32::MAX)).collect();
+        self.lr.parse_cols(&cols, tape)
     }
 
     /// `found` is a token's text as an error shows it, the token being

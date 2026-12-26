@@ -198,9 +198,14 @@ walk are compiled again.
 
 A refused input is not lexed again: the scan stops at the token it
 found none for, with its stack of modes, and the IR says why from
-there, as the interpreter does. The walk says which token it refused,
-and what could have stood there is asked of the tables, the tokens
-before it walked once more, cold, as the emitted parser does.
+there, as the interpreter does. The walk says which token it refused;
+the compiled walk is run again to the token before it with no end
+said to follow, stops there and gives its stack, and the tables say
+what could have stood there from that stack, the state the walk folded
+on top put back as the tables have it (`ir_walk::refused`). A buffer
+that fills stops the walk at the state it is in, nothing of its next
+step done, and the walk is gone on with from its stack, as the scan
+is from its frame.
 
 ## Not here
 
