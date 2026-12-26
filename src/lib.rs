@@ -192,6 +192,10 @@ pub mod guide {
 
     #[doc = include_str!("../docs/readers.md")]
     pub mod readers {}
+
+    #[cfg(all(feature = "json", feature = "msgpack", feature = "cbor", feature = "toml", feature = "bson", feature = "xml"))]
+    #[doc = include_str!("../docs/derive.md")]
+    pub mod derive {}
 }
 
 // What `steps;` refuses at compile time, kept as doctests that must fail.

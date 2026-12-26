@@ -183,7 +183,13 @@ assert_eq!(kinds, [Tpl::Tick, Tpl::Chars, Tpl::Interp, Tpl::Ident, Tpl::RBrace, 
 - Kinds are numbered across all modes in declaration order.
 
 The checks above hold per mode, and check 5 also follows the tokens that
-can come next through raw modes. The mode stack is on the heap, so deep
+can come next through raw modes. That keeps the lexer reversible: printing
+replays the transitions and puts a mode's separator before each token
+(none in a raw mode), and lexing the printed text holds the same mode stack
+as lexing the original, so a different token would have to cross the first
+separator printing inserted, which check 5 rules out. Two raw tokens that
+touch, `Chars("a") Chars("b")`, print as one `Chars`; printing re-lexes its
+output and returns `None` for such a sequence. The mode stack is on the heap, so deep
 nesting costs memory, not the call stack.
 
 ## Lexers over bytes
@@ -393,8 +399,7 @@ reader, checked against the LR tables:
 
 They need the rule to be decided by one token of lookahead (LL(1)); the
 macro refuses otherwise and prints the conflict. `docs/readers.md` describes
-them, and the facade's crate documentation has a reader written with
-`choose` and `skip`.
+them, with a reader written on `choose` and `skip`.
 
 ## `grammar!` with a separate lexer
 
