@@ -922,7 +922,7 @@ pub(crate) fn expand_grammar(
             /// declarations.
             pub fn describe_expected(
                 t: &#runtime::lr::ExpectedTerm<char, &'static str>,
-            ) -> String {
+            ) -> ::std::string::String {
                 match t {
                     #(#label_arms)*
                     #(#token_label_arms)*

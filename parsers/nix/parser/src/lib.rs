@@ -47,7 +47,7 @@
 //! - A path with `${` in it is its first part and the interpolation,
 //!   [`ExprKind::PathInterp`](syntax::ExprKind::PathInterp), and what follows the closing brace is read as
 //!   what it would be alone, `./a${b}.c` a selection of `c`.
-//! - A tree nests no deeper than 2,048, counting every rule on the way
+//! - A tree nests no deeper than 512, counting every rule on the way
 //!   down: it is dropped and printed that deep, and past that a parse is
 //!   refused, `nested too deep`.
 //! - Comments and layout are not in the typed tree; [`lossless`] gives

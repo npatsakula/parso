@@ -655,6 +655,9 @@ impl Grammar {
             let tier_item = |i: usize| if i == 0 { Item::Ref(rule.name.clone(), rule.pos) } else { Item::Tier(tier_nt(i)) };
             for (i, tier) in rule.tiers.iter().enumerate() {
                 if let Some(name) = &tier.name {
+                    if self.rules.iter().any(|r| r.name == name.name) {
+                        return Err(Error::new(name.pos, format!("tier `{}` has the same name as a rule", name.name)));
+                    }
                     if named.iter().any(|(n, _)| *n == name.name) {
                         return Err(Error::new(name.pos, "two tiers have this name"));
                     }
@@ -679,12 +682,15 @@ impl Grammar {
                             "a production of a tier that is the rule alone: the next tier is reached without one",
                         ));
                     }
-                    let last = items.len() - 1;
-                    if own(&items[0]) {
-                        put(&mut items[0], tier_item(if tier.assoc == Assoc::Left { i } else { i + 1 }));
-                    }
-                    if last > 0 && own(&items[last]) {
-                        put(&mut items[last], tier_item(if tier.assoc == Assoc::Right { i } else { i + 1 }));
+                    let first = items.iter().position(|it| !matches!(it.unnamed(), Item::Action(..)));
+                    let last = items.iter().rposition(|it| !matches!(it.unnamed(), Item::Action(..)));
+                    if let Some(first) = first {
+                        if own(&items[first]) {
+                            put(&mut items[first], tier_item(if tier.assoc == Assoc::Left { i } else { i + 1 }));
+                        }
+                        if let Some(last) = last && last > first && own(&items[last]) {
+                            put(&mut items[last], tier_item(if tier.assoc == Assoc::Right { i } else { i + 1 }));
+                        }
                     }
                 }
                 alts.push((vec![tier_item(i + 1)], NEXT_TIER.to_string()));
@@ -845,10 +851,26 @@ impl Grammar {
 
         // Lower every rule, distributing groups first.
         let mut lowering = Lowering { rule_names: &rule_names, rows: Vec::new(), sugar: Vec::new(), token_refs: Vec::new(), counter: 0, fields: Vec::new() };
+        let dup_pos = |rule: &str, label: &str, fallback: At| -> At {
+            self.rules
+                .iter()
+                .find(|r| r.name == rule)
+                .and_then(|r| {
+                    r.tiers
+                        .iter()
+                        .flat_map(|t| &t.alts)
+                        .chain(r.alts.iter())
+                        .rev()
+                        .find(|a| a.label == label)
+                        .map(|a| a.pos)
+                })
+                .unwrap_or(fallback)
+        };
+        let mut seen_prods: std::collections::BTreeMap<String, BTreeSet<String>> = std::collections::BTreeMap::new();
         for (rule, pos, alts) in &rules {
-            let mut seen_prods = BTreeSet::new();
+            let seen = seen_prods.entry(rule.clone()).or_default();
             for (items, prod) in alts {
-                if !seen_prods.insert(prod.clone()) {
+                if prod != NEXT_TIER && !seen.insert(prod.clone()) {
                     return Err(Error::new(*pos, format!("duplicate production `{prod}` in rule `{rule}`")));
                 }
                 let owner = (rule.clone(), prod.clone());
@@ -863,7 +885,12 @@ impl Grammar {
         // The tiers of a rule are nonterminals of their own, and what sugar
         // lowers to in them is named after the rule.
         for (nt, rule, alts) in &tiers {
+            let pos = self.rules.iter().find(|r| r.name == *rule).map_or(self.pos, |r| r.pos);
+            let seen = seen_prods.entry(rule.clone()).or_default();
             for (items, prod) in alts {
+                if prod != NEXT_TIER && !seen.insert(prod.clone()) {
+                    return Err(Error::new(dup_pos(rule, prod, pos), format!("duplicate production `{prod}` in rule `{rule}`")));
+                }
                 let owner = (nt.clone(), prod.clone());
                 let syms = lowering.seq(items, rule, &owner);
                 let names = names_of(items);

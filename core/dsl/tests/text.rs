@@ -223,3 +223,9 @@ fn silent_rules_are_read_printed_and_refused() {
     let extended = text::extension(r#"more { silent a; rule e { Id Id = "two", } }"#).unwrap_err();
     assert_eq!(extended.message, "`silent` is the parser's: an extension adds rules to a parser whose semantics are its own");
 }
+
+#[test]
+fn exclusive_char_range_is_refused() {
+    let err = text::lexer(r#"L { ws = [' ']; A = ['a'..'z']+; }"#).unwrap_err();
+    assert_eq!(err.message, "character ranges are inclusive: write `'a'..='z'`");
+}

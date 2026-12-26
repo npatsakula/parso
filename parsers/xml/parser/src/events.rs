@@ -113,7 +113,7 @@ pub struct Attr<'a> {
 }
 
 /// The event walk: a pull API backed by the grammar-generated `WalkIr`
-/// session ([`crate::grammar::events::Session`]). Construct via
+/// session (`crate::grammar::events::Session`). Construct via
 /// [`Xml::events`](crate::Xml::events).
 pub struct Events<'a> {
     session: crate::grammar::events::Session<'a>,

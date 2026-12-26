@@ -34,7 +34,7 @@ fn mutate(r: &mut Rng, corpus: &[Vec<u8>], dict: &[&[u8]]) -> Vec<u8> {
     v
 }
 
-pub fn fuzz(target: &str, secs: u64, seed: u64, f: &dyn Fn(&[u8]), corpus: Vec<Vec<u8>>, dict: &[&[u8]]) -> String {
+pub fn fuzz(target: &str, secs: u64, seed: u64, f: &dyn Fn(&[u8]), corpus: Vec<Vec<u8>>, dict: &[&[u8]]) -> (String, u64) {
     panic::set_hook(Box::new(|_| {}));
     let log = std::env::var("FUZZ_LOG").is_ok();
     let mut r = Rng(seed | 1);
@@ -61,5 +61,5 @@ pub fn fuzz(target: &str, secs: u64, seed: u64, f: &dyn Fn(&[u8]), corpus: Vec<V
             }
         }
     }
-    format!("{target}: {runs} runs, {panics} panics ({} distinct), slowest {:?} on {} bytes", seen.len(), slow.0, slow.1)
+    (format!("{target}: {runs} runs, {panics} panics ({} distinct), slowest {:?} on {} bytes", seen.len(), slow.0, slow.1), panics)
 }

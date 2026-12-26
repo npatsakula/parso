@@ -250,7 +250,8 @@ fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree
             }
             // Both are always on, and may be written.
             _ => match Directive::of(kw) {
-                Some(Directive::Ast | Directive::Reader) => {}
+                Some(Directive::Ast) => {}
+                Some(Directive::Reader) => directives.extend_from_slice(statement),
                 Some(Directive::Tokens | Directive::Terminal) => {
                     return Err(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
                 }
@@ -514,13 +515,15 @@ impl LexerReader {
                 (Lit::Char(lo), _) => lo,
                 (_, at) => return Err(Error::new(at, "classes contain character literals")),
             };
-            let hi = if input.eat("..=").is_some() || input.eat("..").is_some() {
+            let hi = if input.eat("..=").is_some() {
                 let (hi, hi_at) = input.lit()?;
                 let Lit::Char(hi) = hi else { return Err(Error::new(hi_at, "range end must be a character")) };
                 if hi < lo {
                     return Err(Error::new(hi_at, "range end precedes its start"));
                 }
                 hi
+            } else if let Some(dots_at) = input.eat("..") {
+                return Err(Error::new(dots_at, "character ranges are inclusive: write `'a'..='z'`"));
             } else {
                 lo
             };

@@ -15,10 +15,20 @@ fn main() {
         "all" => targets::ALL.to_vec(),
         one => vec![one],
     };
+    let mut failed = false;
     for name in names {
         match targets::run(name, secs, seed) {
-            Some(said) => println!("{said}"),
-            None => eprintln!("no format {name}"),
+            Some((said, panics)) => {
+                println!("{said}");
+                failed |= panics > 0;
+            }
+            None => {
+                eprintln!("no format {name}");
+                failed = true;
+            }
         }
+    }
+    if failed {
+        std::process::exit(1);
     }
 }

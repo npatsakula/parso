@@ -144,4 +144,4 @@ refuse_xml.rs:33:5-33:6 evaluation panicked: `a` and `b` both read the element `
 refuse_xml.rs:40:5-40:6 evaluation panicked: `a` and `b` both read the element `<item>`: a field before this one reads it too, and would take its value
 refuse_xml.rs:47:5-47:9 evaluation panicked: `item` and `kids` both read the element `<item>`: a field before this one reads it too, and would take its value
 refuse_xml.rs:53:5-53:9 evaluation panicked: `kids` and `item` both read the element `<item>`: a field before this one reads it too, and would take its value
-types.rs:643:67-643:100 evaluation panicked: an object identifier's first number is 0, 1 or 2
+types.rs:675:67-675:100 evaluation panicked: an object identifier's first number is 0, 1 or 2

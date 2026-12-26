@@ -97,7 +97,7 @@ where
     Pr: Ord + Clone,
     Nt: Ord + Clone,
 {
-    /// Builds a [`ParsePlan`] directly from compiled [`Lr`] tables, sharing
+    /// Builds a [`ParsePlan`] directly from compiled [`crate::lr::Lr`] tables, sharing
     /// the tables' exact 1-based rule and nonterminal numbering.
     pub fn from_lr(lr: &crate::lr::Lr<Ex, Pn, Pr, Nt>) -> ParsePlan<Ex, Pn, Nt, Pr> {
         ParsePlan::new(lr.lowered_view(), lr.nodes().to_vec())

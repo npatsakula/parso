@@ -12,12 +12,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Check parso-core with warnings denied
-        run: RUSTFLAGS="-D warnings" cargo check -p parso-core
-      - name: Run workspace tests
-        run: cargo test --profile test-fast --workspace
-      - name: Run macro expansion digest tests
-        run: cargo test --profile test-fast -p parso-macros -- --include-ignored
+      - name: Check workspace with warnings denied
+        run: |
+          RUSTFLAGS="-D warnings" cargo check --workspace --lib --bins
+          RUSTFLAGS="-D warnings" cargo check --workspace --all-features --lib --bins
+      - name: Run workspace tests (default features)
+        run: |
+          cargo test --profile test-fast --workspace --exclude parso-plan-lab
+          cargo test --profile test-fast -p parso-plan-lab --test growth
+      - name: Run workspace tests (all features)
+        run: cargo test --profile test-fast --workspace --all-features --exclude parso-plan-lab
+      - name: Run facade no-default-features tests
+        run: cargo test --profile test-fast -p parso --no-default-features
+      - name: Run macro and derive expansion digest tests
+        run: |
+          cargo test --profile test-fast -p parso-macros -- --include-ignored
+          cargo test --profile test-fast -p parso-keyed-derive -- --ignored
+          cargo test --profile test-fast -p parso-json-derive -- --ignored
+      - name: Check rustdoc with warnings denied
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
+      - name: Check macro refusal pins
+        run: python3 tools/plan-lab/pins.py spans && python3 tools/plan-lab/pins.py builds
+      - name: Run cross-crate parser include tests
+        run: cargo test --manifest-path tools/refusals/outer/Cargo.toml
+
+  jit-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Cranelift JIT tests
+        run: cargo test --profile test-fast -p parso-jit-cranelift
 
   formal:
     runs-on: ubuntu-latest

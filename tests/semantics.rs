@@ -2939,7 +2939,7 @@ fn silent_rules_omit_trait_items_and_agree_across_entry_points() {
             assert_eq!(by_tape.events, by_tokens.events, "{text}");
             assert_eq!(by_fold.events, by_tokens.events, "{text}");
 
-            // Session (Frames descent) agrees too.
+            // Session (structured walk) agrees too.
             let mut by_sess = SilentState { events: Vec::new() };
             let mut session = silent_doc::semantics::Parser::new(text, &scan.spans);
             let mut next = 0usize;

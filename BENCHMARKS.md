@@ -97,14 +97,18 @@ unpacked by hand under `corpora/nix`.
 | `accel` | a handle's lexer and walk: interpreted, compiled by Cranelift, and emitted |
 
 `counters` (PMU events per token, `sudo`), `profile` (what each document is
-made of), `numstr` and `floatparts` (number and string conversion costs),
-`skiptier` (a table-driven `skip`, kept with its negative result) and `digest`
-(a hash of every reader's output, to show two builds read alike) are
+made of), `numstr` and `floatparts` (number and string conversion costs), and
+`digest` (a hash of every reader's output, to show two builds read alike) are
 diagnostics. The criterion benches in `benches/` and `parsers/json/parser/benches/`
 are built by `cargo bench --no-run` to keep them compiling; the figures
 below come from the lab.
 
 ## Current figures
+
+> Note: the table below was captured on 2026-11-19 at `c2ffd72`, before the
+> `grammar-walks` structured `WalkIr` / cursor-fused semantic walk changes
+> (which replaced XML's hand-written `Events` walk and migrated all format
+> parsers onto the generated structured walk).
 
 Taken on 2026-11-19 at `c2ffd72` with the commands above, 9 passes (5 for
 `handle` and `accel`, 3 for `nix`), on a machine with other work on it.

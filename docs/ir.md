@@ -101,13 +101,35 @@ held to (`Lr::parse` to a tree built as it goes, `parse_tape` and
 grammar whose tables are past what a cell has bits for has no
 `ParseIr`, and `Handle::build` refuses it.
 
+## `WalkIr`
+
+`parso_core::walk_ir::WalkIr` lowers a grammar's `Lr` tables and predictive
+`ParsePlan` into strongly connected components classified as `Acyclic`,
+`TailLoop`, `CollectLoop`, `Cyclic`, or `LrSubwalk`. Non-cyclic components
+run directly with typed locals or iterative loops, cyclic components use
+explicit continuation frames with bounded chaining, and non-predictive
+sub-components delegate to embedded `ParseIr` LR subwalks. `verify_walk_ir`
+validates every shape, rank, SCC, and frame-slot bound in Verus;
+`WalkIr::interp` runs it directly and the Cranelift back end compiles it via
+`core/jit-cranelift/src/walk_ir.rs`.
+
 ## Back ends
 
-`parso_core::ir_walk::Backend` is a way of running the two:
+`parso_core::ir_walk::Backend` is a way of running the IRs:
 
 ```rust
 fn walk(&self, ir: &ParseIr, col_of: &[u32]) -> Result<Arc<dyn CompiledWalk>, Declined>;
-fn scan(&self, ir: &LexIr, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined>; // default: the interpreter's
+fn wants_walk_ir(&self) -> bool { false }
+fn walk_structured(
+    &self,
+    walk_ir: &WalkIr,
+    ir: &ParseIr,
+    col_of: &[u32],
+) -> Result<Arc<dyn CompiledWalk>, Declined> {
+    let _ = walk_ir;
+    self.walk(ir, col_of)
+}
+fn scan(&self, ir: &Arc<LexIr>, ignored: &[bool]) -> Result<Arc<dyn CompiledScan>, Declined>; // default: the interpreter's
 ```
 
 - `CompiledScan::scan(input, kinds, spans)` appends the kinds and spans
@@ -128,7 +150,7 @@ the interpreter, and `Handle::declined` says why, of the walk and of the scan.
 |---|---|---|---|
 | emitted Rust | `core/macros/src/ir_arms.rs` | `lr_arms.rs` | at compile time, every macro |
 | interpreter | `LexIr::lex_str`, `scan_step` | `ParseIr::walk`, `Interp` | everywhere, safe |
-| Cranelift | `core/jit-cranelift/src/scan.rs` | `lib.rs` | aarch64 macOS, the one crate with `unsafe` |
+| Cranelift | `core/jit-cranelift/src/scan.rs` | `lib.rs`, `walk_ir.rs` | aarch64 macOS, the one crate with `unsafe` |
 
 **Emitted.** A mode's automaton printed as Rust, a state a block: a
 state one other leads to inside that one's arm, a state several lead to

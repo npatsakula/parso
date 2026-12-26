@@ -48,7 +48,7 @@ fn txt(v: &[&str]) -> Vec<Vec<u8>> { v.iter().map(|s| s.as_bytes().to_vec()).col
 pub const ALL: &[&str] = &["json", "msgpack", "cbor", "bson", "der", "protobuf", "toml", "xml", "http"];
 
 /// Fuzzes the reads of format `t` for `secs` seconds from `seed`.
-pub fn run(t: &str, secs: u64, seed: u64) -> Option<String> {
+pub fn run(t: &str, secs: u64, seed: u64) -> Option<(String, u64)> {
     Some(match t {
         "json" => fuzz(t, secs, seed, &|b| {
             let x = lossy(b);

@@ -656,8 +656,22 @@ impl<'a> Rewrite<'a> {
                 let ch = match (chars.next(), chars.next()) {
                     // Two tokens of two modes may be the one character.
                     (Some(only), None) if !self.chars.contains(&only) => only,
-                    // The private use area, a character no text is written with.
-                    _ => char::from_u32(0xE000 + self.lits.len() as u32).expect("in the private use area"),
+                    // The private use area, starting at `0xE000 + self.lits.len()`
+                    // and skipping any code point already taken so a literal PUA
+                    // char can never collide with a synthetic one.
+                    _ => {
+                        let mut code = 0xE000u32 + self.lits.len() as u32;
+                        loop {
+                            if code > 0xF8FF && code < 0xF_0000 {
+                                code = 0xF_0000;
+                            }
+                            let cand = char::from_u32(code).expect("in the private use area");
+                            if !self.chars.contains(&cand) {
+                                break cand;
+                            }
+                            code += 1;
+                        }
+                    }
                 };
                 let (token, made) = match declared {
                     Some(token) => (token, false),
@@ -864,6 +878,9 @@ pub fn split(parser: &Parser) -> Result<Split, Error> {
     let mut ignores = source.ignores.clone();
     if let Tokens::Text(lexer) = &parser.tokens {
         ignores.extend(Comment::tokens(&lexer.comments).into_iter().map(|(name, pos)| Named { name, pos }));
+    }
+    if moded && let Some(at) = source.reader {
+        return Err(Error::new(at, "`reader;` is not supported on a parser with modes"));
     }
     let grammar = Grammar {
         name: GRAMMAR.to_string(),

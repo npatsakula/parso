@@ -2,15 +2,12 @@
 //! (`Session`) fed a document's tokens one at a time, stopping after each
 //! positioned action, which is where an event is made, and read as a pull
 //! reader — `Session::next_event` gives one committed event a call and
-//! keeps the rest, the walk's
-//! refusals and its cursor included. The specialized walk is still the
-//! public one ([`Events`](crate::Events)): the session reads an
-//! element-heavy document about three times slower (the bench
-//! `events/pull`), the LR walk's and the action stacks' cost per reduction
-//! against the walk's own stack. [`build`](events::build) folds the session
-//! into a batch — the walk's events and verdict, what it made before a
-//! refusal kept ([`Built`](events::Built)) — and the differential tests
-//! hold both to the walk, the session step by step.
+//! keeps the rest, the walk's refusals and its cursor included. The
+//! generated structured semantic walk (`semantics;`) now powers the public
+//! [`Events`](crate::Events) reader directly. [`build`](events::build) folds
+//! the session into a batch — the walk's events and verdict, what it made
+//! before a refusal kept ([`Built`](events::Built)) — and the differential
+//! tests hold both to the walk, the session step by step.
 //!
 //! How it goes:
 //!

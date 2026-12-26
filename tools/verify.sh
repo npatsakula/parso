@@ -48,7 +48,7 @@ export SCCACHE_DIR=${SCCACHE_DIR:-$S/sccache}
 mkdir -p "$V"
 # Every step sets `failed` where it fails; the last line exits with it.
 failed=0
-rsync -a --delete --itemize-changes --exclude /target --exclude /.git --exclude /.claude/worktrees --exclude /tools/plan-lab/corpora "$R/" "$V/" > "$S/rsync.out" 2>&1 || { failed=1; echo "rsync exit=$?:"; cat "$S/rsync.out"; }
+rsync -a --delete --itemize-changes --exclude /target --exclude /.git --exclude /.delta --exclude /.claude/worktrees --exclude /tools/plan-lab/corpora --exclude /tools/fuzz/target --exclude /tools/refusals/target "$R/" "$V/" > "$S/rsync.out" 2>&1 || { failed=1; echo "rsync exit=$?:"; cat "$S/rsync.out"; }
 awk '$1 ~ /^>f/ {print substr($0, index($0, $2))}' "$S/rsync.out" > "$S/changed"
 cd "$V" || exit 1
 t0=$(date +%s); lap() { t1=$(date +%s); echo "time $1 $((t1-t0))s"; t0=$t1; }

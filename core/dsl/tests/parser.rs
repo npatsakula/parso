@@ -91,3 +91,19 @@ fn only_the_text_rules_write_is_taken_out_of_other_tokens() {
     assert!(refused.contains("tokens `Id` and `Kw` both match `if`"), "{refused}");
     assert_eq!(built(&parser("keywords;", "Kw")), Ok(()));
 }
+
+#[test]
+fn pua_literal_does_not_collide_with_synthetic_terminal_and_moded_reader_refused() {
+    // Both orders: "\u{E000}" before "==" and "==" before "\u{E000}".
+    for pair in [r#""\u{E000}" "==" "#, r#""==" "\u{E000}" "#] {
+        let src = format!(r#"p {{ ws = [' ']; start s; rule s {{ {pair} = "s", }} }}"#);
+        let parsed = text::parser(&src).unwrap();
+        let s = split(&parsed).unwrap();
+        assert_eq!(s.grammar.terminals.len(), 2);
+        assert_ne!(s.grammar.terminals[0].exact, s.grammar.terminals[1].exact, "{pair}");
+    }
+
+    let moded = r#"p { ws = [' ']; reader; Quote = '"' => push s; mode s { End = '"' => pop; } start r; rule r { Quote End = "r", } }"#;
+    let err = split(&text::parser(moded).unwrap()).unwrap_err();
+    assert_eq!(err.message, "`reader;` is not supported on a parser with modes");
+}

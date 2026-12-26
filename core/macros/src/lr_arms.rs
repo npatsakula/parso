@@ -1230,7 +1230,7 @@ pub(super) fn direct_lr(
         ) -> ::core::result::Result<(), #runtime::lr::ParseError<char, &'static str>> {
             ::core::assert!(kinds.len() <= u32::MAX as usize);
             // Room for two reductions a token, so the walk seldom grows it.
-            tape.reserve(kinds.len() * 2);
+            tape.reserve(kinds.len().saturating_mul(2));
             let out = tape;
             let mut own = ::core::mem::take(out);
             let tape = &mut own;

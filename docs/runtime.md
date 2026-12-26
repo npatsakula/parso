@@ -220,8 +220,11 @@ one: `Parser::include` is the same without the text.
 ## Back ends and cost
 
 A handle lexes by the lexer's IR (`parso_core::ir::LexIr`) and walks the
-grammar's tables by the parser's IR (`parso_core::ir_walk::ParseIr`). What
-runs them is a back end, `parso_core::ir_walk::Backend`:
+grammar's tables by the parser's IR (`parso_core::ir_walk::ParseIr`), or by
+its structured `parso_core::walk_ir::WalkIr` when the back end requests it
+via `Backend::wants_walk_ir` (which `Cranelift` compiles through
+`Backend::walk_structured`). What runs them is a back end,
+`parso_core::ir_walk::Backend`:
 
 | back end | what it is | when to use it |
 |---|---|---|

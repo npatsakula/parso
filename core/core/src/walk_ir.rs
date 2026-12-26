@@ -212,7 +212,7 @@ pub struct FrameSlot {
     pub slot: u16,
 }
 
-/// Validation failure returned by [`verify_walk_ir`].
+/// Validation failure returned by `verify_walk_ir`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkVerifyError {
     BadShape,

@@ -189,3 +189,37 @@ fn silent_rules_lower_without_changing_grammar() {
     assert_eq!(rows(&lowered, "s"), pairs(&[("s", "skip Id")]));
     assert_eq!(rows(&lowered, "skip"), pairs(&[("a", "A")]));
 }
+
+#[test]
+fn tier_corner_cases_actions_and_collisions() {
+    // Trailing @action still rewrites left-assoc RHS to the next tier.
+    let (_, lowered_act) = lowered(
+        r#"g { start expr; semantics; rule expr { left { expr '+' expr @add = "add" } Id = "id", } }"#,
+    );
+    let expr_rows = rows(&lowered_act, "expr");
+    assert_eq!(expr_rows, pairs(&[("add", "expr$act1"), ("$next", "expr$lvl1")]), "{expr_rows:?}");
+    let act_rows = rows(&lowered_act, "expr$act1");
+    assert_eq!(act_rows, pairs(&[("$action", "expr '+' expr$lvl1")]), "{act_rows:?}");
+
+    // Tier named the same as a rule is refused.
+    let e = text::grammar(r#"g { start expr; rule expr { left expr { expr '+' expr = "add" } Id = "id", } }"#)
+        .and_then(|g| g.lower())
+        .unwrap_err();
+    assert_eq!(e.message, "tier `expr` has the same name as a rule");
+
+    // Duplicate production label across tiers of the same rule is refused.
+    let e = text::grammar(
+        r#"g { start expr; rule expr { left { expr '+' expr = "dup" } left { expr '*' expr = "dup" } Id = "id", } }"#,
+    )
+    .and_then(|g| g.lower())
+    .unwrap_err();
+    assert_eq!(e.message, "duplicate production `dup` in rule `expr`");
+
+    // Duplicate production label between tier and operand is refused.
+    let e = text::grammar(
+        r#"g { start expr; rule expr { left { expr '+' expr = "dup" } Id = "dup", } }"#,
+    )
+    .and_then(|g| g.lower())
+    .unwrap_err();
+    assert_eq!(e.message, "duplicate production `dup` in rule `expr`");
+}

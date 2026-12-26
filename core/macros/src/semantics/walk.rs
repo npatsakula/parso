@@ -5082,8 +5082,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         let mut boxed_structs = Vec::new();
         let mut collect_enums = Vec::new();
         let mut sc_mk_fns = Vec::new();
-        let mut sess_extra_conts: Vec<SessExtraCont> = Vec::new();
-        let mut next_sc_id = 0u32;
 
         // Track which non-Cyclic `R{r}` / `TL{a}` / `CL{a}` variants are boxed.
         let mut boxed_rules: BTreeSet<u32> = BTreeSet::new();
@@ -5610,12 +5608,9 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 self.const_follow[lhs as usize].clone().map(FollowExpr::Static)
             };
             let mut pc_counter = 0u16;
-            let r_next = Self::max_slot_in_ops(&ops[1..], 0) + 1;
             let fvar = format_ident!("R{r}");
             let cur_is_boxed = !is_cyc && boxed_rules.contains(&r);
             let mut sc_state = SessChainState {
-                extra_conts: &mut sess_extra_conts,
-                next_sc_id: &mut next_sc_id,
                 spans_expr: &spans_expr,
                 need_td,
                 cur_fvar: &fvar,
@@ -5630,9 +5625,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 cf_var.as_ref(),
                 a_takes,
                 is_cyc,
-                &[],
-                r_next,
-                0,
                 &mut sc_state,
                 &make_push_nt,
                 &push_code_for_call,
@@ -5693,15 +5685,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         }
 
-        // Wait: Cyclic `R{r}` frames may have extra chained fields not in unchained `sess_rule_fields(r, ops)`.
-        // Store a per-Cyclic-rule constructor helper `SessFrame::__mk_r_{r}`? Actually even simpler:
-        // we rebuild `make_init_rule_frame` info for Cyclic rules right here using a second map!
-        // Let's keep `frame_variants` exact by generating `mk_r_fns`? No — we don't even have
-        // Cyclic `R{r}` pushed in `make_push_nt` with wrong fields if we collect them first!
-        // Let's instead emit a `SessFrame::__mk_r_{r}(__pos[, __nf])` helper for every Cyclic rule
-        // (and `make_push_nt` / `PushFrame` / `TailJump` calls `SessFrame::__mk_r_{r}`).
-        let _ = sc_mk_fns;
-
         // 2. Emit `F{f}` for every `FramePlan` (reused when unchained at slot 0).
         let mut f_all_fields: BTreeMap<u32, BTreeMap<String, TokenStream2>> = BTreeMap::new();
         for fid in 0..self.ir.frames.len() as u32 {
@@ -5738,11 +5721,8 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 self.frame_const_follow[fid as usize].clone().map(FollowExpr::Static)
             };
             let mut pc_counter = 1u16;
-            let r_next = Self::max_slot_in_ops(r_ops, fslots.len() as u16) + 1;
             let fvar = format_ident!("F{fid}");
             let mut sc_state = SessChainState {
-                extra_conts: &mut sess_extra_conts,
-                next_sc_id: &mut next_sc_id,
                 spans_expr: &spans_expr,
                 need_td,
                 cur_fvar: &fvar,
@@ -5757,9 +5737,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 cf_var.as_ref(),
                 f_takes,
                 true,
-                &[],
-                r_next,
-                0,
                 &mut sc_state,
                 &make_push_nt,
                 &push_code_for_call,
@@ -5805,137 +5782,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 },
             });
             f_all_fields.insert(fid, used_fields);
-        }
-
-        // 2b. Emit `SC{cid}` worklist for chained continuations.
-        let mut sc_i = 0usize;
-        while sc_i < sess_extra_conts.len() {
-            let cid = sess_extra_conts[sc_i].id;
-            let saved_slots = sess_extra_conts[sc_i].saved_slots.clone();
-            let saved_follows = sess_extra_conts[sc_i].saved_follows.clone();
-            let pending = sess_extra_conts[sc_i].pending_resumes.clone();
-            let next_slot = sess_extra_conts[sc_i].next_slot;
-            sc_i += 1;
-
-            let mut used_fields: BTreeMap<String, TokenStream2> = BTreeMap::new();
-            used_fields.insert("pc".into(), quote! { u16 });
-            for (n, t) in &saved_slots {
-                used_fields.insert(n.to_string(), t.clone());
-            }
-            for fv in &saved_follows {
-                used_fields.insert(fv.to_string(), self.follow_ty.clone());
-            }
-            if need_td {
-                used_fields.insert("saved_tail_deep".into(), quote! { u32 });
-            }
-
-            let last_pr = pending.last().expect("non-empty pending");
-            let child_nt = last_pr.child_nt;
-            let last_ar = last_pr.active.last().expect("innermost");
-            let cvar = Self::slot_var(last_ar.slot, last_ar.next_sym);
-            let mut cvar_ty = None;
-            if !self.is_silent_nt(child_nt) {
-                let ty = self.nt_ret_ty(child_nt);
-                used_fields.insert(cvar.to_string(), quote! { ::core::option::Option<#ty> });
-                cvar_ty = Some(ty);
-            }
-            let _ = &cvar_ty;
-            let recv_arm = if self.needs_pending_ret(child_nt) {
-                let store_c = (!self.is_silent_nt(child_nt)).then(|| {
-                    let uw = unwrap_val(child_nt, quote! { __rv });
-                    quote! { *#cvar = ::core::option::Option::Some(#uw); }
-                });
-                let merge_cd = self.nesting.map(|_| {
-                    let pdv = Self::deep_var(last_pr.child_parent_slot);
-                    used_fields.entry(pdv.to_string()).or_insert_with(|| quote! { u32 });
-                    quote! { *#pdv = (*#pdv).max(__rd); }
-                });
-                let restore_td = need_td.then(|| quote! { *cur_tail_deep = *saved_tail_deep; });
-                quote! {
-                    if __p == 0 {
-                        let (__rv, __rd) = pending_ret.take().expect("cyclic child ret");
-                        #restore_td
-                        #store_c
-                        #merge_cd
-                        __p = 1;
-                    }
-                }
-            } else {
-                quote! {
-                    if __p == 0 {
-                        __p = 1;
-                    }
-                }
-            };
-
-            let mut pc_counter = 1u16;
-            let fvar = format_ident!("SC{cid}");
-            let mut sc_state = SessChainState {
-                extra_conts: &mut sess_extra_conts,
-                next_sc_id: &mut next_sc_id,
-                spans_expr: &spans_expr,
-                need_td,
-                cur_fvar: &fvar,
-                cur_is_boxed: false,
-            };
-            let body = self.emit_sess_inline_resume_chain(
-                pending,
-                false,
-                &mut pc_counter,
-                &mut used_fields,
-                next_slot,
-                0,
-                &mut sc_state,
-                &make_push_nt,
-                &push_code_for_call,
-                &wrap_val,
-                &unwrap_val,
-            )?;
-
-            let fdefs: Vec<_> = used_fields.iter().map(|(n, t)| { let id = format_ident!("{n}"); quote! { #id: #t, } }).collect();
-            let fnames: Vec<_> = used_fields.keys().map(|n| { let id = format_ident!("{n}"); quote! { #id, } }).collect();
-            frame_variants.push(quote! { #fvar { #(#fdefs)* }, });
-            frame_arms.push(quote! {
-                SessFrame::#fvar { #(#fnames)* } => {
-                    let mut __p = *pc;
-                    #recv_arm
-                    #body
-                },
-            });
-
-            // Build `SessFrame::__mk_sc_{cid}(init_pc, saved_args...)` constructor.
-            let mk_name = format_ident!("__mk_sc_{cid}");
-            let mut saved_keys = BTreeSet::new();
-            let mut params = vec![quote! { pc: u16 }];
-            for (n, t) in &saved_slots {
-                saved_keys.insert(n.to_string());
-                params.push(quote! { #n: #t });
-            }
-            for fv in &saved_follows {
-                saved_keys.insert(fv.to_string());
-                let fty = &self.follow_ty;
-                params.push(quote! { #fv: #fty });
-            }
-            if need_td {
-                saved_keys.insert("saved_tail_deep".into());
-                params.push(quote! { saved_tail_deep: u32 });
-            }
-            let inits: Vec<_> = used_fields.keys().map(|ns| {
-                let id = format_ident!("{ns}");
-                if ns == "pc" || saved_keys.contains(ns) {
-                    quote! { #id, }
-                } else if ns.starts_with("began_") || ns.starts_with("deep_") || ns == "leaf_began" {
-                    quote! { #id: 0, }
-                } else {
-                    quote! { #id: ::core::option::Option::None, }
-                }
-            }).collect();
-            sc_mk_fns.push(quote! {
-                #[inline]
-                fn #mk_name(#(#params),*) -> Self {
-                    SessFrame::#fvar { #(#inits)* }
-                }
-            });
         }
 
         // Emit `SessFrame::__mk_f_{fid}(...)` constructors so unchained pushes always
@@ -7160,30 +7006,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         fields
     }
 
-    #[allow(dead_code)]
-    fn sess_init_rule_frame(&self, r: u32, follow_init: Option<TokenStream2>, _save_td: bool) -> TokenStream2 {
-        let rp = &self.ir.rules[r as usize];
-        let ops = &self.ir.ops[rp.ops_start as usize..(rp.ops_start + rp.ops_len) as usize];
-        let fields = self.sess_rule_fields(r, ops, false);
-        let fvar = format_ident!("R{r}");
-        let inits = fields.iter().map(|(n, _)| {
-            let s = n.to_string();
-            if s == "pc" {
-                quote! { pc: 0, }
-            } else if s == "follow" {
-                let fi = follow_init.as_ref().expect("follow init");
-                quote! { follow: #fi, }
-            } else if s == "began_0" {
-                quote! { began_0: *pos as u32, }
-            } else if s.starts_with("began_") || s.starts_with("deep_") || s == "leaf_began" {
-                quote! { #n: 0, }
-            } else {
-                quote! { #n: ::core::option::Option::None, }
-            }
-        });
-        quote! { SessFrame::#fvar { #(#inits)* } }
-    }
-
     fn sess_tail_loop_fields(&self, a: u32) -> Vec<(Ident, TokenStream2)> {
         let is_list = !self.is_silent_nt(a);
         let mut fields = vec![(format_ident!("state"), quote! { u16 })];
@@ -7264,90 +7086,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
             }
         }
         fields
-    }
-
-    fn ops_have_field_conflict(
-        &self,
-        r: u32,
-        ops: &[Op],
-        slot_base: u16,
-        used_fields: &BTreeMap<String, TokenStream2>,
-    ) -> bool {
-        let mut active = vec![ActiveRule { rule: r, next_sym: 0, slot: slot_base }];
-        let check = |name: String, ty: TokenStream2| -> bool {
-            if let Some(prev) = used_fields.get(&name) {
-                prev.to_string() != ty.to_string()
-            } else {
-                false
-            }
-        };
-        for &op in ops {
-            match op {
-                Op::Begin { slot } => {
-                    let top = *active.last().expect("active");
-                    let PlanSym::Nt(b) = self.syms_of[top.rule as usize][top.next_sym] else {
-                        unreachable!();
-                    };
-                    let cr = self.ir.nts[b as usize].single_prod.expect("single_prod");
-                    active.push(ActiveRule { rule: cr, next_sym: 0, slot });
-                }
-                Op::Shift { payload, .. } => {
-                    let top = active.last_mut().expect("active");
-                    if payload {
-                        let key = Self::slot_var(top.slot, top.next_sym).to_string();
-                        if check(key, quote! { ::core::option::Option<&'i Text> }) {
-                            return true;
-                        }
-                    }
-                    top.next_sym += 1;
-                }
-                Op::LeafChild { rule, .. } | Op::EmptyChild { rule, .. } => {
-                    let top = active.last_mut().expect("active");
-                    let sym = self.syms_of[top.rule as usize][top.next_sym];
-                    if self.model.carries(&sym) && !self.is_silent_nt(self.model.lhs(rule)) {
-                        let ty = self.model.sym_ty(&sym, Via::S).expect("ty");
-                        let key = Self::slot_var(top.slot, top.next_sym).to_string();
-                        if check(key, quote! { ::core::option::Option<#ty> }) {
-                            return true;
-                        }
-                    }
-                    top.next_sym += 1;
-                }
-                Op::CallAcyclic { .. } | Op::CallMachine { .. } | Op::CallLrSubwalk { .. } => {
-                    let nt = match op {
-                        Op::CallLrSubwalk { subwalk, .. } => self.ir.subwalk_metas[subwalk as usize].entry_nt,
-                        Op::CallAcyclic { nt, .. } | Op::CallMachine { nt, .. } => nt,
-                        _ => unreachable!(),
-                    };
-                    let top = active.last_mut().expect("active");
-                    if !self.is_silent_nt(nt) {
-                        let ty = self.nt_ret_ty(nt);
-                        let key = Self::slot_var(top.slot, top.next_sym).to_string();
-                        if check(key, quote! { ::core::option::Option<#ty> }) {
-                            return true;
-                        }
-                    }
-                    top.next_sym += 1;
-                }
-                Op::Close { rule, parent_slot, .. } => {
-                    active.pop();
-                    if parent_slot.is_some() {
-                        let parent = active.last_mut().expect("parent");
-                        let lhs = self.model.lhs(rule);
-                        if !self.is_silent_nt(lhs) {
-                            let ty = self.nt_ret_ty(lhs);
-                            let key = Self::slot_var(parent.slot, parent.next_sym).to_string();
-                            if check(key, quote! { ::core::option::Option<#ty> }) {
-                                return true;
-                            }
-                        }
-                        parent.next_sym += 1;
-                    }
-                }
-                Op::Need { .. } | Op::TailJump { .. } | Op::PushFrame { .. } => {}
-            }
-        }
-        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7865,46 +7603,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_sess_inline_resume_chain(
-        &self,
-        mut pending: Vec<PendingResume>,
-        store_already_done: bool,
-        pc_counter: &mut u16,
-        used_fields: &mut BTreeMap<String, TokenStream2>,
-        next_slot: u16,
-        chain_depth: usize,
-        sc_state: &mut SessChainState<'_>,
-        make_push_nt: &dyn Fn(u32, Option<TokenStream2>, &TokenStream2, &TokenStream2) -> syn::Result<TokenStream2>,
-        push_code_for_call: &dyn Fn(u32, FollowRef, Option<&FollowExpr>, &Ident, &Ident, u16, u16, u16, Option<&Ident>, Option<&Ident>, &TokenStream2, &dyn Fn(u32, Option<TokenStream2>, &TokenStream2, &TokenStream2) -> syn::Result<TokenStream2>) -> syn::Result<Option<TokenStream2>>,
-        wrap_val: &dyn Fn(u32, TokenStream2) -> TokenStream2,
-        unwrap_val: &dyn Fn(u32, TokenStream2) -> TokenStream2,
-    ) -> syn::Result<TokenStream2> {
-        let pr = pending.pop().expect("non-empty pending resume chain");
-        let _ = store_already_done;
-        let mut active = pr.active;
-        active.last_mut().expect("active rule in resume").next_sym += 1;
-        let r_next = next_slot.max(Self::max_slot_in_ops(&pr.ops, 0) + 1);
-        self.emit_sess_ops_inner(
-            &pr.ops,
-            active,
-            pc_counter,
-            used_fields,
-            pr.follow.as_ref(),
-            pr.follow_var.as_ref(),
-            pr.takes_follow,
-            true,
-            &pending,
-            r_next,
-            chain_depth,
-            sc_state,
-            make_push_nt,
-            push_code_for_call,
-            wrap_val,
-            unwrap_val,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn emit_sess_ops_inner(
         &self,
         ops: &[Op],
@@ -7915,9 +7613,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
         caller_follow_var: Option<&Ident>,
         caller_takes_follow: bool,
         is_cyclic: bool,
-        pending: &[PendingResume],
-        next_slot: u16,
-        chain_depth: usize,
         sc_state: &mut SessChainState<'_>,
         make_push_nt: &dyn Fn(u32, Option<TokenStream2>, &TokenStream2, &TokenStream2) -> syn::Result<TokenStream2>,
         push_code_for_call: &dyn Fn(u32, FollowRef, Option<&FollowExpr>, &Ident, &Ident, u16, u16, u16, Option<&Ident>, Option<&Ident>, &TokenStream2, &dyn Fn(u32, Option<TokenStream2>, &TokenStream2, &TokenStream2) -> syn::Result<TokenStream2>) -> syn::Result<Option<TokenStream2>>,
@@ -8366,52 +8061,6 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                             });
                             parent.next_sym += 1;
                         }
-                        None if !pending.is_empty() => {
-                            // Inline resume chain! Store result into parent slot BEFORE commit pause.
-                            let parent_pr = pending.last().expect("parent pending");
-                            let parent_ar = parent_pr.active.last().expect("parent active");
-                            let psv = Self::slot_var(parent_ar.slot, parent_ar.next_sym);
-                            let assign = if !self.is_silent_nt(lhs) {
-                                let ty = self.nt_ret_ty(lhs);
-                                used_fields.entry(psv.to_string()).or_insert_with(|| quote! { ::core::option::Option<#ty> });
-                                quote! { *#psv = ::core::option::Option::Some(match #call { ::core::result::Result::Ok(v) => v, ::core::result::Result::Err(e) => { *first = ::core::option::Option::Some(Error::Semantic(e)); *pos = __pos; *pc = #cur_pc; return Outcome::Finding; } }); }
-                            } else {
-                                quote! { if let ::core::result::Result::Err(e) = #call { *first = ::core::option::Option::Some(Error::Semantic(e)); *pos = __pos; *pc = #cur_pc; return Outcome::Finding; } }
-                            };
-                            let merge = self.nesting.map(|_| {
-                                let pdv = Self::deep_var(parent_pr.child_parent_slot);
-                                used_fields.entry(pdv.to_string()).or_insert_with(|| quote! { u32 });
-                                quote! { *#pdv = (*#pdv).max(#deep_expr); }
-                            });
-                            let resume_pc = cur_pc + 1;
-                            *pc_counter = resume_pc;
-                            let cc = commit_check(commit, resume_pc);
-                            arms.push(quote! {
-                                if __p == #cur_pc {
-                                    #span_stmt
-                                    #assign
-                                    #nest_stmt
-                                    #merge
-                                    __p = #resume_pc;
-                                    #cc
-                                }
-                            });
-                            let resumed = self.emit_sess_inline_resume_chain(
-                                pending.to_vec(),
-                                true,
-                                pc_counter,
-                                used_fields,
-                                next_slot,
-                                chain_depth,
-                                sc_state,
-                                make_push_nt,
-                                push_code_for_call,
-                                wrap_val,
-                                unwrap_val,
-                            )?;
-                            arms.push(resumed);
-                            return Ok(quote! { #(#arms)* });
-                        }
                         None => {
                             *pc_counter = cur_pc + 1;
                             let bind = if !self.is_silent_nt(lhs) {
@@ -8580,329 +8229,75 @@ impl<'a, 'm, 'g> Ctx<'a, 'm, 'g> {
                 }
                 Op::PushFrame { frame_id, target_nt, follow } => {
                     let cur_pc = *pc_counter;
-                    let fp = &self.ir.frames[frame_id as usize];
-                    let rule_slot_base = active[0].slot;
-                    let shifted_r_ops: Vec<Op> = self
-                        .frame_resume_ops(frame_id)
-                        .iter()
-                        .map(|&op| Self::shift_op_slots(op, rule_slot_base))
-                        .collect();
-                    let cur_pr = PendingResume {
-                        ops: shifted_r_ops,
-                        active: active.clone(),
-                        child_nt: target_nt,
-                        child_parent_slot: fp.child_parent_slot + rule_slot_base,
-                        follow: caller_follow.cloned(),
-                        follow_var: caller_follow_var.cloned(),
-                        takes_follow: caller_takes_follow,
-                        sep_seeded_rule: None,
-                    };
-                    let mut all_pending = pending.to_vec();
-                    let cur_max = Self::max_slot_in_ops(&cur_pr.ops, active.iter().map(|a| a.slot).max().unwrap_or(0));
-                    let child_slot_base = next_slot.max(cur_max + 1);
-                    all_pending.push(cur_pr);
-
                     let fe = self.follow_expr(follow, caller_follow);
                     let f_set_target = self.follow_arg_for_callee(target_nt, follow, caller_follow);
-                    let rec_opt = self.single_chainable_rec_rule(target_nt);
-                    let already_held = all_pending
-                        .iter()
-                        .any(|pr| pr.active.iter().any(|ar| self.model.lhs(ar.rule) == target_nt));
-                    let can_chain = false;
-                    let _ = (chain_depth, sc_state.extra_conts.len(), &rec_opt, already_held);
 
-                    if can_chain {
-                        let rec_r = rec_opt.expect("checked");
-                        *pc_counter = cur_pc + 1;
-                        let mut branch_blocks = Vec::new();
-                        let mut branch_slot_cursor = child_slot_base;
-                        let disp = self.emit_nt_dispatch(
-                            target_nt,
-                            quote! { __k },
-                            &fe,
-                            quote! { *pos = __pos; *pc = #cur_pc; return Outcome::Refused; },
-                            |target_r, _is_empty| {
-                                let b_start = *pc_counter;
-                                let raw_ops = self.rule_ops(target_r);
-                                // Pick a slot base that has no field-type collision with
-                                // sibling branches already emitted into `used_fields`.
-                                let mut b_slot_base = child_slot_base;
-                                loop {
-                                    let probe: Vec<Op> = raw_ops[1..]
-                                        .iter()
-                                        .map(|&op| Self::shift_op_slots(op, b_slot_base))
-                                        .collect();
-                                    let conflict = self.ops_have_field_conflict(target_r, &probe, b_slot_base, used_fields);
-                                    if !conflict {
-                                        break;
-                                    }
-                                    let used_max = Self::max_slot_in_ops(&probe, b_slot_base);
-                                    branch_slot_cursor = branch_slot_cursor.max(used_max + 1);
-                                    b_slot_base = branch_slot_cursor;
-                                }
-                                let shifted: Vec<Op> = raw_ops[1..]
-                                    .iter()
-                                    .map(|&op| Self::shift_op_slots(op, b_slot_base))
-                                    .collect();
-                                let rec_next = branch_slot_cursor.max(Self::max_slot_in_ops(&shifted, b_slot_base) + 1);
-                                if target_r == rec_r {
-                                    let mut prefix = TokenStream2::new();
-                                    if self.rule_needs_began[target_r as usize] {
-                                        let bv = Self::began_var(b_slot_base);
-                                        used_fields.entry(bv.to_string()).or_insert_with(|| quote! { u32 });
-                                        prefix.extend(quote! { *#bv = __pos as u32; });
-                                    }
-                                    if self.nesting.is_some() {
-                                        let dv = Self::deep_var(b_slot_base);
-                                        used_fields.entry(dv.to_string()).or_insert_with(|| quote! { u32 });
-                                        prefix.extend(quote! { *#dv = 0u32; });
-                                    }
-                                    let (cf_opt, cf_var, cf_takes) = if self.takes_follow[target_nt as usize] {
-                                        let fv = format_ident!("__cf_{b_slot_base}");
-                                        used_fields.entry(fv.to_string()).or_insert_with(|| self.follow_ty.clone());
-                                        let fe_init = f_set_target.as_ref().expect("target follow");
-                                        prefix.extend(quote! { *#fv = #fe_init; });
-                                        (Some(FollowExpr::Dyn(quote! { (*#fv) })), Some(fv), true)
-                                    } else {
-                                        (self.const_follow[target_nt as usize].clone().map(FollowExpr::Static), None, false)
-                                    };
-                                    let inner = self.emit_sess_ops_inner(
-                                        &shifted,
-                                        vec![ActiveRule { rule: target_r, next_sym: 0, slot: b_slot_base }],
-                                        pc_counter,
-                                        used_fields,
-                                        cf_opt.as_ref(),
-                                        cf_var.as_ref(),
-                                        cf_takes,
-                                        true,
-                                        &all_pending,
-                                        rec_next,
-                                        chain_depth + 1,
-                                        sc_state,
-                                        make_push_nt,
-                                        push_code_for_call,
-                                        wrap_val,
-                                        unwrap_val,
-                                    )?;
-                                    let b_end = *pc_counter;
-                                    branch_blocks.push(quote! {
-                                        if __p >= #b_start && __p < #b_end {
-                                            #inner
-                                        }
-                                    });
-                                    Ok(quote! {
-                                        #prefix
-                                        __p = #b_start;
-                                    })
-                                } else {
-                                    // Direct target rule: run inline, then inline resume chain!
-                                    let mut prefix = TokenStream2::new();
-                                    if self.rule_needs_began[target_r as usize] {
-                                        let bv = Self::began_var(b_slot_base);
-                                        used_fields.entry(bv.to_string()).or_insert_with(|| quote! { u32 });
-                                        prefix.extend(quote! { *#bv = __pos as u32; });
-                                    }
-                                    if self.nesting.is_some() {
-                                        let dv = Self::deep_var(b_slot_base);
-                                        used_fields.entry(dv.to_string()).or_insert_with(|| quote! { u32 });
-                                        prefix.extend(quote! { *#dv = 0u32; });
-                                    }
-                                    let inner = self.emit_sess_ops_inner(
-                                        &shifted,
-                                        vec![ActiveRule { rule: target_r, next_sym: 0, slot: b_slot_base }],
-                                        pc_counter,
-                                        used_fields,
-                                        Some(&fe),
-                                        None,
-                                        false,
-                                        true,
-                                        &all_pending,
-                                        rec_next,
-                                        chain_depth,
-                                        sc_state,
-                                        make_push_nt,
-                                        push_code_for_call,
-                                        wrap_val,
-                                        unwrap_val,
-                                    )?;
-                                    let b_end = *pc_counter;
-                                    branch_blocks.push(quote! {
-                                        if __p >= #b_start && __p < #b_end {
-                                            #inner
-                                        }
-                                    });
-                                    Ok(quote! {
-                                        #prefix
-                                        __p = #b_start;
-                                    })
-                                }
-                            },
-                        )?;
-                        arms.push(quote! {
-                            if __p == #cur_pc {
-                                if __la == __NEED { *pos = __pos; *pc = #cur_pc; return Outcome::NeedInput; }
-                                let __k = __la as u8;
-                                #disp
-                            }
-                            #(#branch_blocks)*
-                        });
-                        return Ok(quote! { #(#arms)* });
-                    }
-
-                    // Non-chained PushFrame: reuse `F{frame_id}` at slot 0, or allocate `SC{cid}`.
+                    // Non-chained PushFrame: always reuse `F{frame_id}` at slot 0.
+                    assert_eq!(active[0].slot, 0, "unchained session PushFrame expects slot 0");
+                    assert!(
+                        !caller_takes_follow || caller_follow_var.is_some_and(|v| v == "follow"),
+                        "unchained session PushFrame expects `follow` var"
+                    );
                     *pc_counter = cur_pc + 1;
-                    let reuse_f = all_pending.len() == 1
-                        && all_pending[0].active[0].slot == 0
-                        && (!all_pending[0].takes_follow
-                            || all_pending[0].follow_var.as_ref().is_some_and(|v| v == "follow"));
-                    let (cont_mk, make_set_c) = if reuse_f {
-                        let fslots = self.ir.frame_slots(frame_id);
-                        let mk = format_ident!("__mk_f_{frame_id}");
-                        let mut seen = BTreeSet::new();
-                        let mut args_fn = |init_pc: u16| -> TokenStream2 {
-                            let mut args = vec![quote! { #init_pc }];
-                            seen.clear();
-                            for fs in fslots.iter() {
-                                if self.rule_needs_began[fs.rule as usize] {
-                                    let bv = Self::began_var(fs.slot);
-                                    if seen.insert(bv.to_string()) {
-                                        args.push(quote! { *#bv });
-                                    }
+                    let fslots = self.ir.frame_slots(frame_id);
+                    let mk = format_ident!("__mk_f_{frame_id}");
+                    let mut seen = BTreeSet::new();
+                    let mut args_fn = |init_pc: u16| -> TokenStream2 {
+                        let mut args = vec![quote! { #init_pc }];
+                        seen.clear();
+                        for fs in fslots.iter() {
+                            if self.rule_needs_began[fs.rule as usize] {
+                                let bv = Self::began_var(fs.slot);
+                                if seen.insert(bv.to_string()) {
+                                    args.push(quote! { *#bv });
                                 }
-                                if self.nesting.is_some() {
-                                    let dv = Self::deep_var(fs.slot);
-                                    if seen.insert(dv.to_string()) {
-                                        args.push(quote! { *#dv });
-                                    }
+                            }
+                            if self.nesting.is_some() {
+                                let dv = Self::deep_var(fs.slot);
+                                if seen.insert(dv.to_string()) {
+                                    args.push(quote! { *#dv });
                                 }
-                                let syms = &self.syms_of[fs.rule as usize];
-                                for (d, _, _) in &self.carriers_of[fs.rule as usize] {
-                                    if *d < fs.dot as usize && !self.model.is_silent(&syms[*d]) {
-                                        let sv = Self::slot_var(fs.slot, *d);
-                                        if seen.insert(sv.to_string()) {
-                                            args.push(quote! { #sv.take() });
-                                        }
+                            }
+                            let syms = &self.syms_of[fs.rule as usize];
+                            for (d, _, _) in &self.carriers_of[fs.rule as usize] {
+                                if *d < fs.dot as usize && !self.model.is_silent(&syms[*d]) {
+                                    let sv = Self::slot_var(fs.slot, *d);
+                                    if seen.insert(sv.to_string()) {
+                                        args.push(quote! { #sv.take() });
                                     }
                                 }
                             }
-                            if self.frame_takes_follow[frame_id as usize] {
-                                args.push(quote! { *follow });
-                            }
-                            if need_td {
-                                args.push(quote! { *cur_tail_deep });
-                            }
-                            quote! { SessFrame::#mk(#(#args),*) }
-                        };
-                        let fvar = format_ident!("F{frame_id}");
-                        let last_fs = *fslots.last().expect("slot");
-                        let cvar = Self::slot_var(last_fs.slot, last_fs.dot as usize);
-                        let pdv = Self::deep_var(last_fs.slot);
-                        let set_c = {
-                            let cv_set = (!self.is_silent_nt(target_nt)).then(|| quote! { *#cvar = ::core::option::Option::Some(__ev); });
-                            let dv_set = self.nesting.map(|_| quote! { *#pdv = (*#pdv).max(__ed); });
-                            if cv_set.is_some() || dv_set.is_some() {
-                                let mut pats = Vec::new();
-                                if cv_set.is_some() { pats.push(quote! { #cvar }); }
-                                if dv_set.is_some() { pats.push(quote! { #pdv }); }
-                                Some(quote! {
-                                    if let SessFrame::#fvar { #(#pats,)* .. } = frames.last_mut().expect("frame") {
-                                        #cv_set
-                                        #dv_set
-                                    }
-                                })
-                            } else {
-                                None
-                            }
-                        };
-                        ((args_fn(0), args_fn(1)), set_c)
-                    } else {
-                        let mut seen = BTreeSet::new();
-                        let mut saved_slots: Vec<(Ident, TokenStream2)> = Vec::new();
-                        let mut saved_follows: Vec<Ident> = Vec::new();
-                        let mut arg_exprs_0 = vec![quote! { 0u16 }];
-                        let mut arg_exprs_1 = vec![quote! { 1u16 }];
-                        for pr in &all_pending {
-                            for ar in &pr.active {
-                                if self.rule_needs_began[ar.rule as usize] {
-                                    let bv = Self::began_var(ar.slot);
-                                    if seen.insert(bv.to_string()) {
-                                        used_fields.entry(bv.to_string()).or_insert_with(|| quote! { u32 });
-                                        saved_slots.push((bv.clone(), quote! { u32 }));
-                                        arg_exprs_0.push(quote! { *#bv });
-                                        arg_exprs_1.push(quote! { *#bv });
-                                    }
-                                }
-                                if self.nesting.is_some() {
-                                    let dv = Self::deep_var(ar.slot);
-                                    if seen.insert(dv.to_string()) {
-                                        used_fields.entry(dv.to_string()).or_insert_with(|| quote! { u32 });
-                                        saved_slots.push((dv.clone(), quote! { u32 }));
-                                        arg_exprs_0.push(quote! { *#dv });
-                                        arg_exprs_1.push(quote! { *#dv });
-                                    }
-                                }
-                                let syms = &self.syms_of[ar.rule as usize];
-                                for (d, ty, _) in &self.carriers_of[ar.rule as usize] {
-                                    if *d < ar.next_sym && !self.model.is_silent(&syms[*d]) {
-                                        let sv = Self::slot_var(ar.slot, *d);
-                                        if seen.insert(sv.to_string()) {
-                                            used_fields.entry(sv.to_string()).or_insert_with(|| quote! { ::core::option::Option<#ty> });
-                                            saved_slots.push((sv.clone(), quote! { ::core::option::Option<#ty> }));
-                                            arg_exprs_0.push(quote! { #sv.take() });
-                                            arg_exprs_1.push(quote! { #sv.take() });
-                                        }
-                                    }
-                                }
-                            }
-                            if pr.takes_follow
-                                && let Some(ref fv) = pr.follow_var
-                                && seen.insert(fv.to_string())
-                            {
-                                used_fields.entry(fv.to_string()).or_insert_with(|| self.follow_ty.clone());
-                                saved_follows.push(fv.clone());
-                                arg_exprs_0.push(quote! { *#fv });
-                                arg_exprs_1.push(quote! { *#fv });
-                            }
+                        }
+                        if self.frame_takes_follow[frame_id as usize] {
+                            args.push(quote! { *follow });
                         }
                         if need_td {
-                            arg_exprs_0.push(quote! { *cur_tail_deep });
-                            arg_exprs_1.push(quote! { *cur_tail_deep });
+                            args.push(quote! { *cur_tail_deep });
                         }
-                        let cid = *sc_state.next_sc_id;
-                        *sc_state.next_sc_id += 1;
-                        let mk = format_ident!("__mk_sc_{cid}");
-                        let fvar = format_ident!("SC{cid}");
-                        let last_pr = all_pending.last().expect("pending");
-                        let last_ar = last_pr.active.last().expect("inner");
-                        let cvar = Self::slot_var(last_ar.slot, last_ar.next_sym);
-                        let pdv = Self::deep_var(last_pr.child_parent_slot);
-                        sc_state.extra_conts.push(SessExtraCont {
-                            id: cid,
-                            saved_slots,
-                            saved_follows,
-                            pending_resumes: all_pending.clone(),
-                            next_slot: child_slot_base,
-                        });
-                        let set_c = {
-                            let cv_set = (!self.is_silent_nt(target_nt)).then(|| quote! { *#cvar = ::core::option::Option::Some(__ev); });
-                            let dv_set = self.nesting.map(|_| quote! { *#pdv = (*#pdv).max(__ed); });
-                            if cv_set.is_some() || dv_set.is_some() {
-                                let mut pats = Vec::new();
-                                if cv_set.is_some() { pats.push(quote! { #cvar }); }
-                                if dv_set.is_some() { pats.push(quote! { #pdv }); }
-                                Some(quote! {
-                                    if let SessFrame::#fvar { #(#pats,)* .. } = frames.last_mut().expect("frame") {
-                                        #cv_set
-                                        #dv_set
-                                    }
-                                })
-                            } else {
-                                None
-                            }
-                        };
-                        ((quote! { SessFrame::#mk(#(#arg_exprs_0),*) }, quote! { SessFrame::#mk(#(#arg_exprs_1),*) }), set_c)
+                        quote! { SessFrame::#mk(#(#args),*) }
                     };
-                    let (cont0, cont1) = cont_mk;
+                    let fvar = format_ident!("F{frame_id}");
+                    let last_fs = *fslots.last().expect("slot");
+                    let cvar = Self::slot_var(last_fs.slot, last_fs.dot as usize);
+                    let pdv = Self::deep_var(last_fs.slot);
+                    let make_set_c = {
+                        let cv_set = (!self.is_silent_nt(target_nt)).then(|| quote! { *#cvar = ::core::option::Option::Some(__ev); });
+                        let dv_set = self.nesting.map(|_| quote! { *#pdv = (*#pdv).max(__ed); });
+                        if cv_set.is_some() || dv_set.is_some() {
+                            let mut pats = Vec::new();
+                            if cv_set.is_some() { pats.push(quote! { #cvar }); }
+                            if dv_set.is_some() { pats.push(quote! { #pdv }); }
+                            Some(quote! {
+                                if let SessFrame::#fvar { #(#pats,)* .. } = frames.last_mut().expect("frame") {
+                                    #cv_set
+                                    #dv_set
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    let (cont0, cont1) = (args_fn(0), args_fn(1));
                     let shift = make_shift(quote! { __k });
                     let disp = self.emit_nt_dispatch(
                         target_nt,
@@ -11893,17 +11288,7 @@ struct SccPullState {
     next_pid: u32,
 }
 
-struct SessExtraCont {
-    id: u32,
-    saved_slots: Vec<(Ident, TokenStream2)>,
-    saved_follows: Vec<Ident>,
-    pending_resumes: Vec<PendingResume>,
-    next_slot: u16,
-}
-
 struct SessChainState<'a> {
-    extra_conts: &'a mut Vec<SessExtraCont>,
-    next_sc_id: &'a mut u32,
     spans_expr: &'a TokenStream2,
     need_td: bool,
     cur_fvar: &'a Ident,

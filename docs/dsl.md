@@ -214,6 +214,7 @@ start rule;                      the rule the input is
 rule name { productions }        a rule
 label Token = "a number";        how an error names a token, or a rule
 ignore Comment, Space;           tokens no rule sees
+silent rule_a, rule_b;           rules whose values are not carried in `semantics;`
 nesting 512;                     how deep a tree may nest
 tables;                          LR tables as data rather than code
 lang;                            the language it reads, as `LANG`
