@@ -141,7 +141,7 @@ fn main() {
         }
     }
     // Whitespace inside text runs: the bytes the rejoin re-emits.
-    for (k, r) in &spans {
+    for (_k, r) in &spans {
         if false {
             continue;
         }
