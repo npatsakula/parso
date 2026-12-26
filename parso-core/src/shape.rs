@@ -26,10 +26,22 @@ pub struct Run {
 
 impl Run {
     /// The class as a byte table: one lookup per byte, no linear scan.
+    /// `high_continues` covers the bytes ≥ 0x80 only — initializing
+    /// the whole table to it was D5's first find (every low byte
+    /// "continuing" a negated class), invisible to the emitted-code
+    /// differentials because the emitted tables are built correctly
+    /// and this table feeds only the reference walks.
     pub fn table(&self) -> [bool; 256] {
-        let mut t = [self.high_continues; 256];
+        let mut t = [false; 256];
+        if self.high_continues {
+            for b in 0x80..256 {
+                t[b] = true;
+            }
+        }
         for &c in &self.class {
-            t[c as u8 as usize] = true;
+            if (c as u32) < 0x80 {
+                t[c as u32 as usize] = true;
+            }
         }
         t
     }
@@ -1159,6 +1171,56 @@ pub fn structural_arms_with_firsts(
     Some((arms, dispatch))
 }
 
+/// The reference scan of one structural arm: the arm's shape decides
+/// the match exactly as the emitted code does. This is the D5
+/// verifier's walker — the differential pins it against each token's
+/// own language matcher (`Re::longest_prefix`), so a recognizer that
+/// accepts a shape not equal to the token's language cannot ship
+/// silently; the prose soundness conditions become a test.
+pub fn scan_arm(
+    arm: &StructuralArm,
+    bytes: &[u8],
+    start: usize,
+) -> Option<usize> {
+    match arm {
+        StructuralArm::Lit(lit) => {
+            let len = lit.len();
+            (bytes.len() - start >= len
+                && chars_eq_bytes(lit, &bytes[start..start + len]))
+                .then_some(len)
+        }
+        StructuralArm::Run(run) => {
+            // The run walk from `scan`: longest class run, then walk
+            // back through exact exclusions (the language is C+ minus
+            // strings, so the longest valid prefix steps down while it
+            // equals an exclusion).
+            let table = run.table();
+            let mut i = start;
+            while i < bytes.len() && table[bytes[i] as usize] {
+                i += 1;
+            }
+            let mut len = i - start;
+            'walk: while len > 0 {
+                for e in &run.excluded {
+                    if e.len() == len
+                        && chars_eq_bytes(e, &bytes[start..start + len])
+                    {
+                        len -= 1;
+                        continue 'walk;
+                    }
+                }
+                break;
+            }
+            (len > 0).then_some(len)
+        }
+        StructuralArm::Delimited(d) => scan_delimited(d, bytes, start),
+        StructuralArm::Staged(st) => scan_staged(st, bytes, start),
+        StructuralArm::Family(f) => {
+            scan_family(f, bytes, start).map(|(_, len)| len)
+        }
+    }
+}
+
 /// The group scan: each contender's longest match, then the maximum.
 /// Returns `None` when no member matches (the caller falls back to the
 /// tables, which are always right).
@@ -1242,6 +1304,14 @@ pub fn scan_delimited(d: &Delimited, bytes: &[u8], start: usize) -> Option<usize
         return last;
     }
     let close = ascii_bytes(&d.close)?;
+    // When the escape mark is the close mark (SQL `''`), a greedy
+    // escape can eat what would have closed the token; the emitted
+    // arm records every such position and falls back to the latest at
+    // EOF — the reference mirrors it (D5 found the gap: `'''`).
+    let esc_is_close = d.escapes.as_ref().is_some_and(|(e0, _)| {
+        (*e0 as u32 as u8) == (d.close[0] as u32 as u8)
+    });
+    let mut alt_close: Option<usize> = None;
     let mut i = start + open.len();
     loop {
         // Body: everything that is not a needle.
@@ -1249,6 +1319,12 @@ pub fn scan_delimited(d: &Delimited, bytes: &[u8], start: usize) -> Option<usize
             i += 1;
         }
         if i >= bytes.len() {
+            if let Some(a) = alt_close
+                && a + close.len() <= bytes.len()
+                && &bytes[a..a + close.len()] == &close
+            {
+                return Some(a + close.len() - start);
+            }
             return None; // unterminated
         }
         let needle = bytes[i];
@@ -1257,6 +1333,9 @@ pub fn scan_delimited(d: &Delimited, bytes: &[u8], start: usize) -> Option<usize
         if let Some((esc0, kinds)) = &d.escapes
             && needle == (*esc0 as u32 as u8)
         {
+            if esc_is_close {
+                alt_close = Some(i);
+            }
             let mut handled = false;
             for kind in kinds {
                 match kind {
@@ -1626,7 +1705,10 @@ mod tests {
         assert_eq!(scan("''"), Some(2));
         assert_eq!(scan("'ab'"), Some(4));
         assert_eq!(scan("'a''b'"), Some(6));
-        assert_eq!(scan("'a''"), None);
+        // The greedy escape ate the close, the EOF fallback takes the
+        // last esc₀==close₀ position: `'a'` — the language's answer
+        // (D5 found the reference returning None here).
+        assert_eq!(scan("'a''"), Some(3));
     }
 
     #[test]
