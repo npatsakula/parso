@@ -39,6 +39,7 @@ Depend on `parso` with a format's feature (`json`, `xml`, `toml`,
 |---|---|---|
 | `.` | `parso` | the facade: `lexer!`, `grammar!`, `parser!` (feature `macros`) and each format by its feature |
 | `core/core` | `parso-core` | the engine: lexers, LR tables, the IR and its walks |
+| `core/format` | `parso-format` | the format runtime: `Read`, `Write`, `Fields`, limits, kinds, sinks, nesting, `time`, `escape`, `base64` |
 | `core/macros` | `parso-macros` | `lexer!`, `grammar!` and `parser!` |
 | `core/dsl` | `parso-dsl` | a description as a value, read from text or built while a program runs |
 | `core/derive` | `parso-derive` | what a format's derive is built from, for a format of your own |

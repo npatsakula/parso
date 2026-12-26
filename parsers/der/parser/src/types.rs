@@ -158,7 +158,7 @@ fn time_form(b: &[u8], utc: bool) -> bool {
         [b'Z'] => true,
         _ => false,
     };
-    rest && year != 0 && (1..=parso_core::time::month_days(i64::from(year), mo)).contains(&d) && h < 24 && mi < 60 && s < 60
+    rest && year != 0 && (1..=parso_format::time::month_days(i64::from(year), mo)).contains(&d) && h < 24 && mi < 60 && s < 60
 }
 
 impl Write<Der> for Integer<'_> {

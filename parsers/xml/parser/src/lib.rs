@@ -117,7 +117,7 @@ pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol,
 pub use events::{Attr, Event, Events, events};
 pub use stream::{DEFAULT_MAX_WINDOW, EventStep, ReaderEvents, StreamEvents};
 pub use typed::{Any, Cdata, ElementHead, EventSource, HeadValue, ReadXml, Typed, XML_NAMESPACE, each, read, read_with};
-pub use parso_core::format::Limits;
+pub use parso_format::Limits;
 // The derive and the trait share the name (serde's pattern: they
 // live in different namespaces and resolve by use site).
 pub use parso_xml_derive::{ReadXml, WriteXml};

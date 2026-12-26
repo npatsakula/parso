@@ -22,6 +22,15 @@
 //! protobuf's merge of a message read twice, is a trait of that format's
 //! crate beside these.
 
+#![forbid(unsafe_code)]
+
+pub mod base64;
+pub mod escape;
+pub mod time;
+mod via;
+
+pub use parso_core::{error, stream};
+
 use std::borrow::Cow;
 
 /// How a struct's fields stand in the input, as a record format's
@@ -90,10 +99,10 @@ pub trait Fields<'i, F: Format>: Sized {
     /// Reads the value at the cursor into the field `key` names, if one
     /// does, and says whether one did; the cursor is left alone where
     /// none did. A repeated key is an error, at `at`, where the key stands.
-    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error>;
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error>;
     /// The struct from its fields, at the end of the map: an absent
     /// field its default or an error at `at`, named after `prefix`.
-    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, crate::error::Error>;
+    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, parso_core::error::Error>;
     /// The names of the fields, after `prefix`: for "did you mean".
     fn names(prefix: &str, out: &mut Vec<String>);
     /// The keys it reads, by which the struct it is flattened into
@@ -109,12 +118,12 @@ impl<'i, F: Format, T: Fields<'i, F>> Fields<'i, F> for Option<T> {
     fn slots() -> Self::Slots {
         (T::slots(), false)
     }
-    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error> {
+    fn offer(slots: &mut Self::Slots, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
         let took = T::offer(&mut slots.0, key, at, cur)?;
         slots.1 |= took;
         Ok(took)
     }
-    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, crate::error::Error> {
+    fn finish(slots: Self::Slots, cur: &mut F::Reader<'i>, at: usize, prefix: &str) -> Result<Self, parso_core::error::Error> {
         match slots.1 {
             true => T::finish(slots.0, cur, at, prefix).map(Some),
             false => Ok(None),
@@ -148,16 +157,16 @@ fn offer_to_map<'i, F: Format, K: FromTextKey<'i>, V: Read<'i, F>>(
     at: usize,
     cur: &mut F::Reader<'i>,
     mut insert: impl FnMut(K, V) -> bool,
-) -> Result<bool, crate::error::Error> {
+) -> Result<bool, parso_core::error::Error> {
     let text = match key {
         Key::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         Key::Int(n) => n.to_string(),
         _ => return Ok(false),
     };
-    let k = K::from_text(Cow::Owned(text.clone())).map_err(|e| crate::error::Error::custom(e).with_span(at..at))?;
+    let k = K::from_text(Cow::Owned(text.clone())).map_err(|e| parso_core::error::Error::custom(e).with_span(at..at))?;
     match insert(k, V::read(cur)?) {
         true => Ok(true),
-        false => Err(crate::error::Error::duplicate(at, "key", text)),
+        false => Err(parso_core::error::Error::duplicate(at, "key", text)),
     }
 }
 
@@ -166,10 +175,10 @@ impl<'i, F: Format, K: FromTextKey<'i> + Ord, V: Read<'i, F>> Fields<'i, F> for 
     fn slots() -> Self {
         Self::new()
     }
-    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error> {
+    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
         offer_to_map::<F, K, V>(key, at, cur, |k, v| slots.insert(k, v).is_none())
     }
-    fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, crate::error::Error> {
+    fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, parso_core::error::Error> {
         Ok(slots)
     }
     fn names(_: &str, _: &mut Vec<String>) {}
@@ -187,10 +196,10 @@ where
     fn slots() -> Self {
         Self::default()
     }
-    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, crate::error::Error> {
+    fn offer(slots: &mut Self, key: Key<'_>, at: usize, cur: &mut F::Reader<'i>) -> Result<bool, parso_core::error::Error> {
         offer_to_map::<F, K, V>(key, at, cur, |k, v| slots.insert(k, v).is_none())
     }
-    fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, crate::error::Error> {
+    fn finish(slots: Self, _: &mut F::Reader<'i>, _: usize, _: &str) -> Result<Self, parso_core::error::Error> {
         Ok(slots)
     }
     fn names(_: &str, _: &mut Vec<String>) {}
@@ -204,11 +213,11 @@ where
 #[macro_export]
 macro_rules! write_fields_of_maps {
     ($fmt:ty, $put:path) => {
-        impl<K: $crate::format::TextKey, V: $crate::format::Write<$fmt>> $crate::format::WriteFields<$fmt> for ::std::collections::BTreeMap<K, V> {
+        impl<K: $crate::TextKey, V: $crate::Write<$fmt>> $crate::WriteFields<$fmt> for ::std::collections::BTreeMap<K, V> {
             fn count(&self) -> usize {
                 self.len()
             }
-            fn write_fields(&self, out: &mut <$fmt as $crate::format::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::format::Format>::WriteError> {
+            fn write_fields(&self, out: &mut <$fmt as $crate::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::Format>::WriteError> {
                 for (k, v) in self {
                     $put(out, &[prefix, &k.to_text()].concat())?;
                     v.write(out)?;
@@ -216,11 +225,11 @@ macro_rules! write_fields_of_maps {
                 ::core::result::Result::Ok(())
             }
         }
-        impl<K: $crate::format::TextKey, V: $crate::format::Write<$fmt>, S> $crate::format::WriteFields<$fmt> for ::std::collections::HashMap<K, V, S> {
+        impl<K: $crate::TextKey, V: $crate::Write<$fmt>, S> $crate::WriteFields<$fmt> for ::std::collections::HashMap<K, V, S> {
             fn count(&self) -> usize {
                 self.len()
             }
-            fn write_fields(&self, out: &mut <$fmt as $crate::format::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::format::Format>::WriteError> {
+            fn write_fields(&self, out: &mut <$fmt as $crate::Format>::Writer, prefix: &str) -> ::core::result::Result<(), <$fmt as $crate::Format>::WriteError> {
                 for (k, v) in self {
                     $put(out, &[prefix, &k.to_text()].concat())?;
                     v.write(out)?;
@@ -610,7 +619,7 @@ impl<F: Format, T: Write<F>> Write<F> for WithRaw<'_, T> {
 /// loop that writes many values into one buffer allocates no more
 /// after the first.
 pub mod sink {
-    use crate::error::Error;
+    use parso_core::error::Error;
     use std::cell::Cell;
     use std::io;
 
@@ -671,7 +680,7 @@ pub mod sink {
 
     /// The bytes `write` makes, written into `sink` whole: what a
     /// format's `write_to` is. An error of the sink is an
-    /// [`ErrorKind::Io`](crate::error::ErrorKind::Io).
+    /// [`ErrorKind::Io`](parso_core::error::ErrorKind::Io).
     pub fn to_io(sink: &mut impl io::Write, write: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>) -> Result<(), Error> {
         scratch(|buf| {
             write(buf)?;
@@ -693,9 +702,9 @@ pub mod sink {
 /// container, and a writer that keeps what it has open (TOML's, DER's,
 /// XML's) counts there; a derived write of a type that holds itself
 /// into a bare buffer (JSON's, MessagePack's, CBOR's) counts on the
-/// thread, by [`deeper`].
+/// thread, by [`nest::deeper`].
 pub mod nest {
-    use crate::error::{Error, ErrorKind};
+    use parso_core::error::{Error, ErrorKind};
     use std::cell::Cell;
 
     std::thread_local!(static DEPTH: Cell<usize> = const { Cell::new(0) });
@@ -738,7 +747,7 @@ pub mod nest {
 pub struct Limits {
     /// How deep containers may nest: arrays and maps, documents,
     /// constructed values, messages in messages. One past it is an
-    /// [`ErrorKind::Limit`](crate::error::ErrorKind::Limit) of
+    /// [`ErrorKind::Limit`](parso_core::error::ErrorKind::Limit) of
     /// `"nesting"` at the container that is one too deep.
     ///
     /// A value is read, written, cloned, compared, printed and dropped
@@ -755,7 +764,7 @@ impl Limits {
 
     /// Containers nest 512 deep, the counted lexer's default: the
     /// limits of the binary formats.
-    pub const COUNTED: Limits = Limits { depth: crate::counted::CountedLexer::DEFAULT_MAX_DEPTH };
+    pub const COUNTED: Limits = Limits { depth: parso_core::counted::CountedLexer::DEFAULT_MAX_DEPTH };
 
     /// The limits of a format whose containers nest as deep as `depth`.
     pub const fn depth(depth: usize) -> Limits {
@@ -803,7 +812,7 @@ pub trait Read<'i, F: Format>: Sized {
     /// value ahead. Any kind unless the type says.
     const KINDS: u16 = kind::ANY;
 
-    fn read(cur: &mut F::Reader<'i>) -> Result<Self, crate::error::Error>;
+    fn read(cur: &mut F::Reader<'i>) -> Result<Self, parso_core::error::Error>;
 }
 
 /// The kinds of value a format's reader tells apart before it reads
@@ -823,40 +832,6 @@ pub mod kind {
     pub const ANY: u16 = 0xFF;
 }
 
-/// What the variants an untagged enum tries have read again, or a
-/// tagged enum after the search for its tag, kept across the rewinds:
-/// each try that failed, or each search, is the bytes from its start to
-/// where it stopped, read once more by what follows. Past
-/// [`Rereads::TIMES`] the bytes read, or that times
-/// [`Rereads::FLOOR`] for a short input, the read is refused, so a
-/// value whose variants hold one another costs time in proportion to
-/// its length and not to two to the power of its depth.
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Rereads {
-    bytes: usize,
-    furthest: usize,
-}
-
-impl Rereads {
-    pub const TIMES: usize = 32;
-    pub const FLOOR: usize = 1 << 16;
-
-    /// A try from `from` that failed at `to`: an
-    /// [`ErrorKind::Limit`](crate::error::ErrorKind::Limit) there where
-    /// the tries are past the budget.
-    #[cold]
-    pub fn charge(&mut self, from: usize, to: usize) -> Result<(), crate::error::Error> {
-        self.furthest = self.furthest.max(to);
-        self.bytes += to.saturating_sub(from) + 1;
-        let most = Self::TIMES * self.furthest.max(Self::FLOOR);
-        match self.bytes > most {
-            true => Err(crate::error::Error::limit(to, "bytes read again by an enum's variant tries or tag search", most)),
-            false => Ok(()),
-        }
-    }
-}
-
 /// A type written in the format `F`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not written as {F}",
@@ -869,7 +844,7 @@ pub trait Write<F: Format> {
 
 impl<'i, F: Format, T: Read<'i, F>> Read<'i, F> for Box<T> {
     #[inline]
-    fn read(cur: &mut F::Reader<'i>) -> Result<Self, crate::error::Error> {
+    fn read(cur: &mut F::Reader<'i>) -> Result<Self, parso_core::error::Error> {
         T::read(cur).map(Box::new)
     }
 }
@@ -904,15 +879,15 @@ impl<F: Format, T: Write<F> + ToOwned + ?Sized> Write<F> for Cow<'_, T> {
 macro_rules! read_entry_points {
     ($fmt:ident, $reader:ident) => {
         /// Reads one value of `T` and requires the input to end there.
-        pub fn read<'i, T: $crate::format::Read<'i, $fmt>>(input: &'i [u8]) -> Result<T, $crate::error::Error> {
-            read_with(input, <$fmt as $crate::format::Format>::LIMITS)
+        pub fn read<'i, T: $crate::Read<'i, $fmt>>(input: &'i [u8]) -> Result<T, $crate::error::Error> {
+            read_with(input, <$fmt as $crate::Format>::LIMITS)
         }
 
         #[doc = concat!("[`read`] under `limits` in place of [`", stringify!($fmt), "`]'s, [`Format::LIMITS`](crate::Format::LIMITS):")]
         #[doc = concat!("`read_with::<T>(bytes, Limits { depth: 16, ..", stringify!($fmt), "::LIMITS })`.")]
-        pub fn read_with<'i, T: $crate::format::Read<'i, $fmt>>(
+        pub fn read_with<'i, T: $crate::Read<'i, $fmt>>(
             input: &'i [u8],
-            limits: $crate::format::Limits,
+            limits: $crate::Limits,
         ) -> Result<T, $crate::error::Error> {
             let mut cur = $reader::new(input).with_limits(limits);
             let value = cur.value::<T>()?;
@@ -931,16 +906,16 @@ macro_rules! read_entry_points {
         /// the value needs at least: exactly as many where the header cut says
         /// a length. An error is of the bytes that are there. What a stream of
         /// values is read by, [`Buffered`](crate::Buffered).
-        pub fn read_prefix<'i, T: $crate::format::Read<'i, $fmt>>(
+        pub fn read_prefix<'i, T: $crate::Read<'i, $fmt>>(
             input: &'i [u8],
         ) -> Result<$crate::stream::Prefix<T>, $crate::error::Error> {
-            read_prefix_with(input, <$fmt as $crate::format::Format>::LIMITS)
+            read_prefix_with(input, <$fmt as $crate::Format>::LIMITS)
         }
 
         /// [`read_prefix`] under `limits`.
-        pub fn read_prefix_with<'i, T: $crate::format::Read<'i, $fmt>>(
+        pub fn read_prefix_with<'i, T: $crate::Read<'i, $fmt>>(
             input: &'i [u8],
-            limits: $crate::format::Limits,
+            limits: $crate::Limits,
         ) -> Result<$crate::stream::Prefix<T>, $crate::error::Error> {
             let mut cur = $reader::new(input).with_limits(limits);
             let read = cur.value::<T>().map(|value| (value, cur.pos()));
@@ -958,7 +933,7 @@ macro_rules! read_entry_points {
 macro_rules! write_entry_points {
     ($(#[$doc:meta])* own $fmt:ident) => {
         $(#[$doc])*
-        pub fn write<T: $crate::format::Write<$fmt> + ?Sized>(value: &T) -> Result<Vec<u8>, $crate::error::Error> {
+        pub fn write<T: $crate::Write<$fmt> + ?Sized>(value: &T) -> Result<Vec<u8>, $crate::error::Error> {
             let mut out = Vec::new();
             write_into(value, &mut out)?;
             Ok(out)
@@ -967,7 +942,7 @@ macro_rules! write_entry_points {
     };
     ($(#[$doc:meta])* $fmt:ident) => {
         $(#[$doc])*
-        pub fn write<T: $crate::format::Write<$fmt> + ?Sized>(value: &T) -> Result<Vec<u8>, $crate::error::Error> {
+        pub fn write<T: $crate::Write<$fmt> + ?Sized>(value: &T) -> Result<Vec<u8>, $crate::error::Error> {
             let mut out = Vec::new();
             value.write(&mut out)?;
             Ok(out)
@@ -976,11 +951,11 @@ macro_rules! write_entry_points {
         /// [`write`] appended to `out`, a buffer kept for the next value: a
         /// loop of writes into one buffer allocates no more after the first.
         /// Where the write fails, `out` is as it was.
-        pub fn write_into<T: $crate::format::Write<$fmt> + ?Sized>(
+        pub fn write_into<T: $crate::Write<$fmt> + ?Sized>(
             value: &T,
             out: &mut Vec<u8>,
         ) -> Result<(), $crate::error::Error> {
-            $crate::format::sink::append(out, |out| value.write(out))
+            $crate::sink::append(out, |out| value.write(out))
         }
         $crate::write_entry_points!(@sinks $fmt);
     };
@@ -988,17 +963,17 @@ macro_rules! write_entry_points {
         /// [`write`] into `sink`, an [`std::io::Write`]: the value is written
         /// into a buffer the thread keeps and the buffer into the sink, whole.
         /// A failure of the sink is an [`ErrorKind::Io`](crate::ErrorKind::Io).
-        pub fn write_to<T: $crate::format::Write<$fmt> + ?Sized>(
+        pub fn write_to<T: $crate::Write<$fmt> + ?Sized>(
             value: &T,
             mut sink: impl std::io::Write,
         ) -> Result<(), $crate::error::Error> {
-            $crate::format::sink::to_io(&mut sink, |out| write_into(value, out))
+            $crate::sink::to_io(&mut sink, |out| write_into(value, out))
         }
 
         /// How many bytes [`write`] makes of `value`: it writes them, into a
         /// buffer the thread keeps, and costs what a write costs.
-        pub fn encoded_len<T: $crate::format::Write<$fmt> + ?Sized>(value: &T) -> Result<usize, $crate::error::Error> {
-            $crate::format::sink::measure(|out| write_into(value, out))
+        pub fn encoded_len<T: $crate::Write<$fmt> + ?Sized>(value: &T) -> Result<usize, $crate::error::Error> {
+            $crate::sink::measure(|out| write_into(value, out))
         }
     };
 }
@@ -1018,13 +993,13 @@ macro_rules! std_writes {
         $crate::std_writes!(@each $fmt, bool => put::bool);
         $crate::std_writes!(@each $fmt, () => |out, ()| put::null(out));
 
-        impl $crate::format::Write<$fmt> for str {
+        impl $crate::Write<$fmt> for str {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 put::str(out, self)
             }
         }
 
-        impl $crate::format::Write<$fmt> for String {
+        impl $crate::Write<$fmt> for String {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 put::str(out, self)
             }
@@ -1033,13 +1008,13 @@ macro_rules! std_writes {
         /// A slice of bytes is a byte string, as `&[u8]` is read from one;
         /// so are a `&[u8]` and a `Cow<[u8]>`, by what it is behind them.
         /// A `Vec<u8>` is an array of integers.
-        impl $crate::format::Write<$fmt> for [u8] {
+        impl $crate::Write<$fmt> for [u8] {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 put::bytes(out, self)
             }
         }
 
-        impl<T: $crate::format::Write<$fmt>> $crate::format::Write<$fmt> for Option<T> {
+        impl<T: $crate::Write<$fmt>> $crate::Write<$fmt> for Option<T> {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 match self {
                     Some(value) => value.write(out),
@@ -1051,7 +1026,7 @@ macro_rules! std_writes {
             }
         }
 
-        impl<T: $crate::format::Write<$fmt>> $crate::format::Write<$fmt> for Vec<T> {
+        impl<T: $crate::Write<$fmt>> $crate::Write<$fmt> for Vec<T> {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 put::array(out, self.len())?;
                 self.iter().try_for_each(|item| item.write(out))
@@ -1066,7 +1041,7 @@ macro_rules! std_writes {
         $crate::std_writes!(@tuple $fmt, 4: A 0, B 1, C 2, D 3);
 
         /// A value's bytes as they were read, written as they stood.
-        impl $crate::format::Write<$fmt> for $crate::format::Raw<'_> {
+        impl $crate::Write<$fmt> for $crate::Raw<'_> {
             #[inline]
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 out.extend_from_slice(self.0);
@@ -1075,7 +1050,7 @@ macro_rules! std_writes {
         }
     };
     (@each $fmt:ident, $($t:ty)+ => $put:expr) => {$(
-        impl $crate::format::Write<$fmt> for $t {
+        impl $crate::Write<$fmt> for $t {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 ($put)(out, *self);
                 Ok(())
@@ -1083,7 +1058,7 @@ macro_rules! std_writes {
         }
     )+};
     (@map $fmt:ident, $map:ty $(, $s:ident)?) => {
-        impl<K: $crate::format::Write<$fmt>, V: $crate::format::Write<$fmt> $(, $s)?> $crate::format::Write<$fmt> for $map {
+        impl<K: $crate::Write<$fmt>, V: $crate::Write<$fmt> $(, $s)?> $crate::Write<$fmt> for $map {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 put::map(out, self.len())?;
                 self.iter().try_for_each(|(key, value)| {
@@ -1094,7 +1069,7 @@ macro_rules! std_writes {
         }
     };
     (@tuple $fmt:ident, $n:literal: $($t:ident $i:tt),+) => {
-        impl<$($t: $crate::format::Write<$fmt>),+> $crate::format::Write<$fmt> for ($($t,)+) {
+        impl<$($t: $crate::Write<$fmt>),+> $crate::Write<$fmt> for ($($t,)+) {
             fn write(&self, out: &mut Vec<u8>) -> Result<(), $crate::error::Error> {
                 put::array(out, $n)?;
                 $(self.$i.write(out)?;)+
@@ -1118,8 +1093,8 @@ mod tests {
     }
 
     impl<'i> Read<'i, Lines> for u32 {
-        fn read(cur: &mut std::str::Lines<'i>) -> Result<u32, crate::error::Error> {
-            let refused = || crate::error::Error::unexpected(0, ["a number".to_owned()], None);
+        fn read(cur: &mut std::str::Lines<'i>) -> Result<u32, parso_core::error::Error> {
+            let refused = || parso_core::error::Error::unexpected(0, ["a number".to_owned()], None);
             cur.next().ok_or_else(refused)?.parse().map_err(|_| refused())
         }
     }

@@ -2,7 +2,7 @@
 
 use crate::grammar::put;
 use crate::{Bson, Error};
-use parso_core::format::Write;
+use parso_format::Write;
 use std::collections::{BTreeMap, HashMap};
 
 /// [`write`](fn@write) appended to `out`, a buffer kept for the next document: a
@@ -23,7 +23,7 @@ pub fn write_into<T: Write<Bson> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Resu
     }
 }
 
-parso_core::write_entry_points! {
+parso_format::write_entry_points! {
     /// Writes one document. The failures are a value that is no document
     /// at the top, a name that is no string or holds a zero byte, an
     /// integer past 64 bits with a sign, and a length past 31 bits.
@@ -282,7 +282,7 @@ impl<T: Write<Bson>> Write<Bson> for Vec<T> {
     }
 }
 
-impl<K: parso_core::format::TextKey, V: Write<Bson>> Write<Bson> for BTreeMap<K, V> {
+impl<K: parso_format::TextKey, V: Write<Bson>> Write<Bson> for BTreeMap<K, V> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -292,7 +292,7 @@ impl<K: parso_core::format::TextKey, V: Write<Bson>> Write<Bson> for BTreeMap<K,
     }
 }
 
-impl<K: parso_core::format::TextKey, V: Write<Bson>, S> Write<Bson> for HashMap<K, V, S> {
+impl<K: parso_format::TextKey, V: Write<Bson>, S> Write<Bson> for HashMap<K, V, S> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         put::map(out, self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -321,4 +321,4 @@ tuples! {
 }
 
 // A flattened map writes its pairs among the struct's own.
-parso_core::write_fields_of_maps!(crate::Bson, crate::grammar::put::str);
+parso_format::write_fields_of_maps!(crate::Bson, crate::grammar::put::str);

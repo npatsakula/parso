@@ -141,7 +141,7 @@ pub struct Reader<'i> {
     /// stand are different rules of the grammar.
     first_key: bool,
     /// What an untagged enum's tries have read again, kept across a rewind.
-    rereads: parso_core::format::Rereads,
+    rereads: parso_core::read::Rereads,
     /// A replay of the tokens for an error's path, kept where the last
     /// untagged enum's tries began (`floor`): the paths of the errors
     /// its tries throw away go on from it, and not from the first token.
@@ -208,7 +208,7 @@ impl<'i> Reader<'i> {
 
     /// The same cursor under `limits`: containers nest as deep as
     /// `limits.depth`.
-    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+    pub fn with_limits(mut self, limits: parso_format::Limits) -> Self {
         self.max_depth = limits.depth_u32();
         self
     }
@@ -403,12 +403,12 @@ impl<'i> Reader<'i> {
         self.depth -= 1;
     }
 
-    /// The kind of the value ahead, `parso_core::format::kind`'s bits:
+    /// The kind of the value ahead, `parso_format::kind`'s bits:
     /// what an untagged enum tries its variants by. Any where none is.
     #[doc(hidden)]
     pub fn value_kind(&self) -> u16 {
         use crate::grammar::json_grammar::{choose_value, Prod};
-        use parso_core::format::kind;
+        use parso_format::kind;
         match choose_value(self.src.token().kind) {
             Some(Prod::null) => kind::NULL,
             Some(Prod::r#true | Prod::r#false) => kind::BOOL,
@@ -423,7 +423,7 @@ impl<'i> Reader<'i> {
     /// After an untagged enum's variant failed with `e`: back to `mark`,
     /// a [`Self::checkpoint`], for the next to try; but not past a
     /// limit, and what the tries read again charged
-    /// (`parso_core::format::Rereads`, here in tokens).
+    /// (`parso_core::read::Rereads`, here in tokens).
     #[doc(hidden)]
     #[cold]
     pub fn retry(&mut self, mark: (usize, u32), e: Error) -> Result<(), Error> {

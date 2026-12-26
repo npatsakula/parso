@@ -24,7 +24,7 @@ pub type Reader<'i> = crate::grammar::proto::Reader<'i>;
 impl<'i> Reader<'i> {
     /// The same cursor under `limits`: containers nest as deep as
     /// `limits.depth`. Asked before the first read.
-    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+    pub fn with_limits(mut self, limits: parso_format::Limits) -> Self {
         self.lexer_mut().set_max_depth(limits.depth);
         self
     }

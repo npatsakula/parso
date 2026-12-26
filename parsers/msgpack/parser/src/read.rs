@@ -3,12 +3,12 @@
 use crate::grammar::msgpack::grammar::Prod;
 use crate::reader::{Reader, Token};
 use crate::{Error, Msgpack};
-use parso_core::format::{kind, Read};
+use parso_format::{kind, Read};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-parso_core::read_entry_points!(Msgpack, Reader);
+parso_format::read_entry_points!(Msgpack, Reader);
 
 /// An integer token's number: the format has two ranges, and a number
 /// is in the unsigned one unless it is negative.
@@ -319,31 +319,31 @@ macro_rules! tuples {
 tuples! { (A) (A, B) (A, B, C) (A, B, C, D) }
 
 /// A value's bytes as they stood, unread: `Raw`, `Spanned` and `WithRaw`.
-impl<'i> Read<'i, Msgpack> for parso_core::format::Raw<'i> {
+impl<'i> Read<'i, Msgpack> for parso_format::Raw<'i> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         cur.skip_value()?;
-        Ok(parso_core::format::Raw(cur.raw_since(at)))
+        Ok(parso_format::Raw(cur.raw_since(at)))
     }
 }
 
-impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_core::format::Spanned<T> {
+impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_format::Spanned<T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::Spanned { value, span: at..cur.pos() })
+        Ok(parso_format::Spanned { value, span: at..cur.pos() })
     }
 }
 
-impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_core::format::WithRaw<'i, T> {
+impl<'i, T: Read<'i, Msgpack>> Read<'i, Msgpack> for parso_format::WithRaw<'i, T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::WithRaw { value, raw: parso_core::format::Raw(cur.raw_since(at)) })
+        Ok(parso_format::WithRaw { value, raw: parso_format::Raw(cur.raw_since(at)) })
     }
 }

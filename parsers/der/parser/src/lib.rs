@@ -94,7 +94,7 @@ extern crate self as parso_der;
 
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use grammar::{Class, Tag};
-pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
+pub use parso_format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
 pub use read::{read, read_prefix, read_prefix_with, read_with, At, OwnTag, Tags};
 pub use parso_core::stream::{Buffered, Prefix};
@@ -112,7 +112,7 @@ pub use write::{encoded_len, write, write_into, write_to, Writer};
 pub struct Der;
 
 impl Format for Der {
-    const LIMITS: parso_core::format::Limits = parso_core::format::Limits::COUNTED;
+    const LIMITS: parso_format::Limits = parso_format::Limits::COUNTED;
     type Reader<'i> = Reader<'i>;
     type Writer = Writer;
     type WriteError = Error;

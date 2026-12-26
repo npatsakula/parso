@@ -9,7 +9,7 @@ use crate::{Binary, Bson, DateTime, Decimal128, Error, ObjectId, Read, Reader, W
 use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use parso_core::time;
+use parso_format::time;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Sixty-four bits for an id that is to differ from every other: the

@@ -1154,6 +1154,7 @@ dependencies = [
  "parso-core",
  "parso-der",
  "parso-dsl",
+ "parso-format",
  "parso-http",
  "parso-jit-cranelift",
  "parso-json",
@@ -1175,6 +1176,7 @@ dependencies = [
  "bson",
  "libc",
  "parso-core",
+ "parso-format",
  "parso-json",
  "parso-macros",
  "parso-record-derive",
@@ -1189,6 +1191,7 @@ version = "0.1.0"
 dependencies = [
  "ciborium",
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
  "proptest",
@@ -1223,6 +1226,7 @@ dependencies = [
  "der",
  "parso-core",
  "parso-der-derive",
+ "parso-format",
  "parso-macros",
  "pem-rfc7468",
  "proptest",
@@ -1272,6 +1276,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "parso-format"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+]
+
+[[package]]
 name = "parso-http"
 version = "0.1.0"
 dependencies = [
@@ -1302,6 +1313,7 @@ dependencies = [
  "criterion",
  "mimalloc",
  "parso-core",
+ "parso-format",
  "parso-json-derive",
  "parso-macros",
  "parso-record",
@@ -1338,6 +1350,7 @@ name = "parso-msgpack"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
  "proptest",
@@ -1402,6 +1415,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-protobuf-derive",
  "proptest",
@@ -1453,6 +1467,7 @@ name = "parso-toml"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
  "proptest",
@@ -1471,6 +1486,7 @@ dependencies = [
  "criterion",
  "mimalloc",
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-xml-derive",
  "proptest",

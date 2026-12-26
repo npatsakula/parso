@@ -134,7 +134,7 @@ one_element! {
 /// what is past the millisecond dropped, toward 1970.
 impl<'i> Read<'i, Bson> for std::time::SystemTime {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        let parso_core::format::Spanned { value, span } = parso_core::format::Spanned::<DateTime>::read(cur)?;
+        let parso_format::Spanned { value, span } = parso_format::Spanned::<DateTime>::read(cur)?;
         value.to_system_time().ok_or_else(|| Error::custom(format!("{value} is past what a `SystemTime` holds")).with_span(span))
     }
 }

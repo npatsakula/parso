@@ -5,7 +5,7 @@
 
 use crate::grammar::{signed, unsigned, Class, Tag};
 use crate::{Der, Error, Reader};
-use parso_core::format::Read;
+use parso_format::Read;
 use std::borrow::Cow;
 
 /// The tags a value of a type may stand under: one, several (a choice,
@@ -180,7 +180,7 @@ pub trait At<'i>: Read<'i, Der> {
 )]
 pub trait OwnTag {}
 
-parso_core::read_entry_points!(Der, Reader);
+parso_format::read_entry_points!(Der, Reader);
 
 macro_rules! integers {
     ($($t:ty: $wide:ident),*) => {$(
@@ -286,7 +286,7 @@ impl OwnTag for Cow<'_, str> {}
 impl<T: OwnTag> OwnTag for Box<T> {}
 impl<T> OwnTag for Vec<T> {}
 
-/// A `Box` is read as what it holds, by `parso_core::format`.
+/// A `Box` is read as what it holds, by `parso_format`.
 impl<'i, T: At<'i>> At<'i> for Box<T> {
     const FIRST: Tags = T::FIRST;
 }

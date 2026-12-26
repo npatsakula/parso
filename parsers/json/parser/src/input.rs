@@ -3,7 +3,7 @@
 
 use crate::reader::Reader;
 use crate::{Error, Found, Json};
-use parso_core::format::Read;
+use parso_format::Read;
 use std::marker::PhantomData;
 
 /// The bytes as text, or the error at the first byte that is not UTF-8.

@@ -2,16 +2,16 @@
 
 use crate::grammar::put;
 use crate::{Cbor, Error};
-use parso_core::format::Write;
+use parso_format::Write;
 
-parso_core::write_entry_points! {
+parso_format::write_entry_points! {
     /// Writes one value. The only failures are a type's own: an integer
     /// of 128 bits outside what the format holds, a simple value it keeps
     /// for itself.
     Cbor
 }
 
-parso_core::std_writes!(Cbor);
+parso_format::std_writes!(Cbor);
 
 impl Write<Cbor> for i128 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
@@ -29,4 +29,4 @@ impl Write<Cbor> for u128 {
 }
 
 // A flattened map writes its pairs among the struct's own.
-parso_core::write_fields_of_maps!(crate::Cbor, crate::grammar::put::str);
+parso_format::write_fields_of_maps!(crate::Cbor, crate::grammar::put::str);

@@ -53,7 +53,7 @@ impl TryFrom<Timestamp> for std::time::SystemTime {
         if !(0..1_000_000_000).contains(&at.nanos) {
             return Err(OutOfRange);
         }
-        parso_core::time::from_unix(at.seconds, at.nanos as u32).ok_or(OutOfRange)
+        parso_format::time::from_unix(at.seconds, at.nanos as u32).ok_or(OutOfRange)
     }
 }
 
@@ -61,7 +61,7 @@ impl TryFrom<std::time::SystemTime> for Timestamp {
     type Error = OutOfRange;
 
     fn try_from(at: std::time::SystemTime) -> Result<Self, OutOfRange> {
-        let (seconds, nanos) = parso_core::time::to_unix(at).ok_or(OutOfRange)?;
+        let (seconds, nanos) = parso_format::time::to_unix(at).ok_or(OutOfRange)?;
         Ok(Timestamp { seconds, nanos: nanos as i32 })
     }
 }

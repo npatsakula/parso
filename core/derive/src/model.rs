@@ -104,7 +104,7 @@ impl Fmt {
     }
 
     /// Whether a derived write counts its nesting on the thread
-    /// (`parso_core::format::nest`): a format whose writer is a bare
+    /// (`parso_format::nest`): a format whose writer is a bare
     /// buffer. The others' writers count what they have open, and
     /// protobuf's write cannot fail.
     pub fn nests_on_thread(self) -> bool {

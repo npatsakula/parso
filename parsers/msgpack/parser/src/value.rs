@@ -4,7 +4,7 @@ use crate::grammar::msgpack::grammar::Prod;
 use crate::grammar::put;
 use crate::read::{float, integer_inline, Int};
 use crate::{Error, Format, Msgpack, Read, Reader, Write};
-use parso_core::format::nest;
+use parso_format::nest;
 
 /// Any MessagePack value. Strings, bytes and extension data borrow
 /// from the input.

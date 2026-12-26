@@ -5,7 +5,7 @@
 
 use crate::grammar::{put, wire, zigzag};
 use crate::{Fixed, Proto, Sint};
-use parso_core::format::Write;
+use parso_format::Write;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,7 +26,7 @@ pub fn write_into<T: Write<Proto> + ?Sized>(message: &T, out: &mut Vec<u8>) {
 /// into a buffer the thread keeps and the buffer into the sink, whole.
 /// The only failure is the sink's, an [`ErrorKind::Io`](crate::ErrorKind::Io).
 pub fn write_to<T: Write<Proto> + ?Sized>(message: &T, mut sink: impl std::io::Write) -> Result<(), crate::Error> {
-    parso_core::format::sink::to_io(&mut sink, |out| {
+    parso_format::sink::to_io(&mut sink, |out| {
         write_into(message, out);
         Ok::<(), crate::Error>(())
     })
@@ -35,7 +35,7 @@ pub fn write_to<T: Write<Proto> + ?Sized>(message: &T, mut sink: impl std::io::W
 /// How many bytes [`write`](fn@write) makes of `message`: it writes them, into a
 /// buffer the thread keeps, and costs what a write costs.
 pub fn encoded_len<T: Write<Proto> + ?Sized>(message: &T) -> usize {
-    let Ok(len) = parso_core::format::sink::measure(|out| message.write(out));
+    let Ok(len) = parso_format::sink::measure(|out| message.write(out));
     len
 }
 

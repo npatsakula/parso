@@ -148,7 +148,7 @@ struct Readme;
 extern crate self as parso_protobuf;
 
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
-pub use parso_core::format::{Format, Limits, Read, Write};
+pub use parso_format::{Format, Limits, Read, Write};
 pub use parso_protobuf_derive::{include_proto, ReadProto, WriteProto};
 #[doc(hidden)]
 pub use parso_protobuf_derive::__well_known;
@@ -169,7 +169,7 @@ pub use write::{encoded_len, write, write_delimited, write_into, write_to, Write
 pub struct Proto;
 
 impl Format for Proto {
-    const LIMITS: parso_core::format::Limits = parso_core::format::Limits::COUNTED;
+    const LIMITS: parso_format::Limits = parso_format::Limits::COUNTED;
     type Reader<'i> = Reader<'i>;
     type Writer = Vec<u8>;
     type WriteError = std::convert::Infallible;

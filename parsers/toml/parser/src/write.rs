@@ -7,8 +7,8 @@
 //! holds.
 
 use crate::{Datetime, Error, Toml};
-use parso_core::escape::{EscapeMap, EscapeSpec};
-use parso_core::format::Write;
+use parso_format::escape::{EscapeMap, EscapeSpec};
+use parso_format::Write;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
@@ -159,7 +159,7 @@ impl Writer {
     /// reads, the document's table a level, is refused.
     fn deeper(&self) -> Result<(), Error> {
         match self.open.len() >= <crate::Toml as crate::Format>::LIMITS.depth {
-            true => Err(parso_core::format::nest::too_deep(<crate::Toml as crate::Format>::LIMITS.depth)),
+            true => Err(parso_format::nest::too_deep(<crate::Toml as crate::Format>::LIMITS.depth)),
             false => Ok(()),
         }
     }
@@ -379,8 +379,8 @@ impl Write<Toml> for std::time::SystemTime {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         use crate::datetime::{Date, Offset, Time};
         let outside = || Error::custom(format!("{self:?} is outside the years 0 to 9999, which TOML writes"));
-        let (secs, nanos) = parso_core::time::to_unix(*self).ok_or_else(outside)?;
-        let (y, month, day) = parso_core::time::civil_from_days(secs.div_euclid(86_400));
+        let (secs, nanos) = parso_format::time::to_unix(*self).ok_or_else(outside)?;
+        let (y, month, day) = parso_format::time::civil_from_days(secs.div_euclid(86_400));
         let date = u16::try_from(y).ok().and_then(|y| Date::new(y, month as u8, day as u8)).ok_or_else(outside)?;
         let s = secs.rem_euclid(86_400);
         let time = Time::new((s / 3600) as u8, (s / 60 % 60) as u8, (s % 60) as u8, nanos).ok_or_else(outside)?;
@@ -423,7 +423,7 @@ impl<T: Write<Toml>> Write<Toml> for Vec<T> {
     }
 }
 
-impl<K: parso_core::format::TextKey, V: Write<Toml>> Write<Toml> for BTreeMap<K, V> {
+impl<K: parso_format::TextKey, V: Write<Toml>> Write<Toml> for BTreeMap<K, V> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.table(self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -433,7 +433,7 @@ impl<K: parso_core::format::TextKey, V: Write<Toml>> Write<Toml> for BTreeMap<K,
     }
 }
 
-impl<K: parso_core::format::TextKey, V: Write<Toml>, S> Write<Toml> for HashMap<K, V, S> {
+impl<K: parso_format::TextKey, V: Write<Toml>, S> Write<Toml> for HashMap<K, V, S> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.table(self.len())?;
         self.iter().try_for_each(|(key, value)| {
@@ -491,4 +491,4 @@ pub(crate) fn key_text<S: AsRef<str>>(parts: &[S]) -> String {
 }
 
 // A flattened map writes its pairs among the struct's own.
-parso_core::write_fields_of_maps!(crate::Toml, crate::grammar::put::str);
+parso_format::write_fields_of_maps!(crate::Toml, crate::grammar::put::str);

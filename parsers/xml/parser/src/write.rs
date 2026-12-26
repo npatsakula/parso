@@ -80,7 +80,7 @@ impl Writer {
         // said before anything of it is written: a caller that catches
         // the refusal finds the writer as it was.
         if self.defaults.len() + usize::from(self.open) >= crate::Limits::DEFAULT.depth {
-            return Err(parso_core::format::nest::too_deep(crate::Limits::DEFAULT.depth));
+            return Err(parso_format::nest::too_deep(crate::Limits::DEFAULT.depth));
         }
         name(tag)?;
         self.content();

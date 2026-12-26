@@ -11,8 +11,8 @@ use crate::grammar::json_grammar::spelling as sp;
 use crate::number::{write_f64, write_i64, write_u64};
 use crate::string::write_json_string;
 use crate::{Error, Json};
-use parso_core::format::Write;
-use parso_core::format::TextKey;
+use parso_format::Write;
+use parso_format::TextKey;
 use std::collections::{BTreeMap, HashMap};
 
 /// Writes a token as the lexer spells it, one of `json_grammar::spelling`. A
@@ -65,7 +65,7 @@ pub fn write<T: Write<Json> + ?Sized>(value: &T) -> Result<String, Error> {
 /// loop of writes into one string allocates no more after the first.
 /// Where the write fails, `out` is as it was.
 pub fn write_into<T: Write<Json> + ?Sized>(value: &T, out: &mut String) -> Result<(), Error> {
-    parso_core::format::sink::append(out, |out| value.write(out))
+    parso_format::sink::append(out, |out| value.write(out))
 }
 
 /// [`write`](fn@write) into `sink`, an [`std::io::Write`]: the value is written
@@ -203,7 +203,7 @@ write_wide!(u128, i128);
 /// A moment as RFC 3339 text in UTC, to the nanosecond.
 impl Write<Json> for std::time::SystemTime {
     fn write(&self, out: &mut String) -> Result<(), Error> {
-        parso_core::time::system_time_text(*self).map_err(Error::custom)?.as_str().write(out)
+        parso_format::time::system_time_text(*self).map_err(Error::custom)?.as_str().write(out)
     }
 }
 
@@ -344,7 +344,7 @@ tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6);
 tuple_json!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7);
 
 /// A value's text as it was read, written as it stood.
-impl Write<Json> for parso_core::format::Raw<'_> {
+impl Write<Json> for parso_format::Raw<'_> {
     #[inline]
     fn write(&self, out: &mut String) -> Result<(), Error> {
         match std::str::from_utf8(self.0) {
@@ -368,4 +368,4 @@ fn put_key(out: &mut String, key: &str) -> Result<(), Error> {
     Ok(())
 }
 
-parso_core::write_fields_of_maps!(crate::Json, put_key);
+parso_format::write_fields_of_maps!(crate::Json, put_key);

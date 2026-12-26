@@ -3,18 +3,18 @@
 use crate::grammar::put;
 use crate::Msgpack;
 
-parso_core::write_entry_points! {
+parso_format::write_entry_points! {
     /// Writes one value. The only failure is a string, a byte string or a
     /// container longer than four gigabytes or items, which the format
     /// cannot say.
     Msgpack
 }
 
-parso_core::std_writes!(Msgpack);
+parso_format::std_writes!(Msgpack);
 
 /// A 128-bit integer where 64 bits hold it, which is all a MessagePack
 /// integer has; past them an error.
-impl parso_core::format::Write<Msgpack> for u128 {
+impl parso_format::Write<Msgpack> for u128 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), parso_core::error::Error> {
         match u64::try_from(*self) {
             Ok(n) => Ok(put::uint(out, n)),
@@ -23,7 +23,7 @@ impl parso_core::format::Write<Msgpack> for u128 {
     }
 }
 
-impl parso_core::format::Write<Msgpack> for i128 {
+impl parso_format::Write<Msgpack> for i128 {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), parso_core::error::Error> {
         match (u64::try_from(*self), i64::try_from(*self)) {
             (Ok(n), _) => Ok(put::uint(out, n)),
@@ -34,4 +34,4 @@ impl parso_core::format::Write<Msgpack> for i128 {
 }
 
 // A flattened map writes its pairs among the struct's own.
-parso_core::write_fields_of_maps!(crate::Msgpack, crate::grammar::put::str);
+parso_format::write_fields_of_maps!(crate::Msgpack, crate::grammar::put::str);

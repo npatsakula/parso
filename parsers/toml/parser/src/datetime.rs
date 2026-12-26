@@ -63,7 +63,7 @@ impl Datetime {
 impl Date {
     /// The day, if the calendar has it and the year is at most 9999.
     pub fn new(year: u16, month: u8, day: u8) -> Option<Date> {
-        let days = parso_core::time::month_days(i64::from(year), u32::from(month));
+        let days = parso_format::time::month_days(i64::from(year), u32::from(month));
         (year <= 9999 && day >= 1 && u32::from(day) <= days).then_some(Date { year, month, day })
     }
     pub fn year(&self) -> u16 {
@@ -122,7 +122,7 @@ impl Date {
     fn parse(text: &[u8], at: usize) -> Result<Date, Error> {
         let year = u16::from(two(text, 0)) * 100 + u16::from(two(text, 2));
         let (month, day) = (two(text, 5), two(text, 8));
-        let days = match parso_core::time::month_days(i64::from(year), u32::from(month)) {
+        let days = match parso_format::time::month_days(i64::from(year), u32::from(month)) {
             0 => return Err(Error::range(at + 5, format!("{month:02}"), "a month, 01 to 12")),
             days => days as u8,
         };

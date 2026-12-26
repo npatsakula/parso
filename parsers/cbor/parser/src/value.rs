@@ -4,7 +4,7 @@ use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, put};
 use crate::read::{float, integer};
 use crate::{Cbor, Error, Format, Read, Reader, Write};
-use parso_core::format::nest;
+use parso_format::nest;
 use std::borrow::Cow;
 
 /// Any CBOR value. Strings and bytes borrow from the input where they
@@ -246,17 +246,17 @@ impl<T: Write<Cbor>> Write<Cbor> for Embedded<T> {
 /// a float.
 impl<'i> Read<'i, Cbor> for std::time::SystemTime {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        use parso_core::format::Spanned;
+        use parso_format::Spanned;
         match cur.tag() {
             Some(0) => {
                 let Spanned { value, span } = Spanned::<Cow<'i, str>>::read(cur)?;
-                parso_core::time::system_time_of(&value).map_err(|e| Error::custom(e).with_span(span))
+                parso_format::time::system_time_of(&value).map_err(|e| Error::custom(e).with_span(span))
             }
             Some(1) => {
                 let Spanned { value, span } = Spanned::<f64>::read(cur)?;
                 let (secs, frac) = (value.floor(), value - value.floor());
                 let at = (secs.is_finite() && secs.abs() < 9.2e18)
-                    .then(|| parso_core::time::from_unix(secs as i64, ((frac * 1e9) as u32).min(999_999_999)))
+                    .then(|| parso_format::time::from_unix(secs as i64, ((frac * 1e9) as u32).min(999_999_999)))
                     .flatten();
                 at.ok_or_else(|| Error::custom(format!("{value} seconds since 1970 is past what a `SystemTime` holds")).with_span(span))
             }
@@ -267,7 +267,7 @@ impl<'i> Read<'i, Cbor> for std::time::SystemTime {
 
 impl Write<Cbor> for std::time::SystemTime {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Error> {
-        let text = parso_core::time::system_time_text(*self).map_err(Error::custom)?;
+        let text = parso_format::time::system_time_text(*self).map_err(Error::custom)?;
         put::tag(out, 0);
         put::str(out, &text)
     }

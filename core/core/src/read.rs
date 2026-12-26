@@ -66,6 +66,40 @@ pub trait Lookahead<'i>: Kinds {
     fn found(&self, token: Self::Token, words: &str) -> crate::error::Found;
 }
 
+/// What the variants an untagged enum tries have read again, or a
+/// tagged enum after the search for its tag, kept across the rewinds:
+/// each try that failed, or each search, is the bytes from its start to
+/// where it stopped, read once more by what follows. Past
+/// [`Rereads::TIMES`] the bytes read, or that times
+/// [`Rereads::FLOOR`] for a short input, the read is refused, so a
+/// value whose variants hold one another costs time in proportion to
+/// its length and not to two to the power of its depth.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rereads {
+    bytes: usize,
+    furthest: usize,
+}
+
+impl Rereads {
+    pub const TIMES: usize = 32;
+    pub const FLOOR: usize = 1 << 16;
+
+    /// A try from `from` that failed at `to`: an
+    /// [`ErrorKind::Limit`](crate::error::ErrorKind::Limit) there where
+    /// the tries are past the budget.
+    #[cold]
+    pub fn charge(&mut self, from: usize, to: usize) -> Result<(), Error> {
+        self.furthest = self.furthest.max(to);
+        self.bytes += to.saturating_sub(from) + 1;
+        let most = Self::TIMES * self.furthest.max(Self::FLOOR);
+        match self.bytes > most {
+            true => Err(Error::limit(to, "bytes read again by an enum's variant tries or tag search", most)),
+            false => Ok(()),
+        }
+    }
+}
+
 /// A cursor over a [`Lookahead`]: tokens taken one at a time, and the
 /// errors for the ones that were not what was wanted.
 ///
@@ -79,7 +113,7 @@ pub struct Reader<'i, A> {
     /// Whether a token was asked for where the input had run out.
     ran_out: Cell<bool>,
     /// What an untagged enum's tries have read again, kept across a rewind.
-    rereads: crate::format::Rereads,
+    rereads: Rereads,
     /// The untagged enums being read, each a level of nesting.
     nest: usize,
     marker: PhantomData<&'i ()>,
@@ -233,7 +267,7 @@ impl<'i, A: Lookahead<'i> + Clone> Reader<'i, A> {
     /// where the try began, for the next variant to try. Not where the
     /// input ran out, which more bytes may mend and the next variant
     /// must not read past, nor past a limit: `e` is then the read's.
-    /// What the tries have read again is charged, [`Rereads`](crate::format::Rereads).
+    /// What the tries have read again is charged, [`Rereads`].
     #[cold]
     pub fn retry(&mut self, mark: &Self, e: Error) -> Result<(), Error> {
         if self.ran_out() || matches!(e.kind(), crate::error::ErrorKind::Limit { .. }) {

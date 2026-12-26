@@ -2,7 +2,7 @@
 
 use crate::document::{self, Node, What};
 use crate::{Datetime, Error, Reader, Toml};
-use parso_core::format::{kind, Read};
+use parso_format::{kind, Read};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
@@ -138,9 +138,9 @@ impl<'t> Read<'t, Toml> for std::time::SystemTime {
             return Err(Reader::unexpected(node, "an offset date-time"));
         };
         let minutes = i64::from(o.as_minutes().unwrap_or(0));
-        let days = parso_core::time::days_from_civil(i64::from(d.year()), u32::from(d.month()), u32::from(d.day()));
+        let days = parso_format::time::days_from_civil(i64::from(d.year()), u32::from(d.month()), u32::from(d.day()));
         let secs = days * 86_400 + i64::from(t.hour()) * 3600 + (i64::from(t.minute()) - minutes) * 60 + i64::from(t.second());
-        parso_core::time::from_unix(secs, t.nanosecond()).ok_or_else(|| Reader::unexpected(node, "a moment a `SystemTime` holds"))
+        parso_format::time::from_unix(secs, t.nanosecond()).ok_or_else(|| Reader::unexpected(node, "a moment a `SystemTime` holds"))
     }
 }
 
@@ -171,12 +171,12 @@ impl<'t> Read<'t, Toml> for Cow<'t, str> {
 
 /// A value and where it begins: a TOML document is read from its tree,
 /// which keeps where each value starts, so the span is empty there.
-impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for parso_core::format::Spanned<T> {
+impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for parso_format::Spanned<T> {
     const KINDS: u16 = T::KINDS;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let at = cur.pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::Spanned { value, span: at..at })
+        Ok(parso_format::Spanned { value, span: at..at })
     }
 }
 
@@ -203,7 +203,7 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
 }
 
 /// A table of any keys, each made of its text.
-impl<'t, K: parso_core::format::FromTextKey<'t> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
+impl<'t, K: parso_format::FromTextKey<'t> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         let mut left = cur.begin_table()?;
@@ -220,7 +220,7 @@ impl<'t, K: parso_core::format::FromTextKey<'t> + Ord, V: Read<'t, Toml>> Read<'
 
 impl<'t, K, V, S> Read<'t, Toml> for HashMap<K, V, S>
 where
-    K: parso_core::format::FromTextKey<'t> + Eq + Hash,
+    K: parso_format::FromTextKey<'t> + Eq + Hash,
     V: Read<'t, Toml>,
     S: BuildHasher + Default,
 {

@@ -13,7 +13,7 @@ use crate::grammar::bson::grammar::Prod;
 use crate::grammar::bson::token::{K_Doc, K_End, K_Stop};
 use crate::grammar::{name, CLOSING};
 use crate::Error;
-use parso_core::format::{kind, Key, Record};
+use parso_format::{kind, Key, Record};
 
 pub use parso_core::counted::Token;
 
@@ -80,7 +80,7 @@ impl<'i> Reader<'i> {
 
     /// The same cursor under `limits`: containers nest as deep as
     /// `limits.depth`. Asked before the first read.
-    pub fn with_limits(mut self, limits: parso_core::format::Limits) -> Self {
+    pub fn with_limits(mut self, limits: parso_format::Limits) -> Self {
         self.lexer_mut().set_max_depth(limits.depth);
         self
     }

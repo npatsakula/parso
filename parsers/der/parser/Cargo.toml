@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 parso-core = { path = "../../../core/core", version = "0.1.0" }
+parso-format = { path = "../../../core/format", version = "0.1.0" }
 parso-macros = { path = "../../../core/macros", version = "0.1.0" }
 parso-der-derive = { path = "../derive", version = "0.1.0" }
 

@@ -2,7 +2,7 @@
 
 use crate::grammar::{put, Tag};
 use crate::{Der, Error};
-use parso_core::format::Write;
+use parso_format::Write;
 
 /// [`write`](fn@write) appended to `out`, a buffer kept for the next value: a
 /// loop of writes into one buffer allocates no more after the first.
@@ -18,7 +18,7 @@ pub fn write_into<T: Write<Der> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Resul
     written
 }
 
-parso_core::write_entry_points! {
+parso_format::write_entry_points! {
     /// `value` as DER.
     own Der
 }
@@ -63,7 +63,7 @@ impl Writer {
     pub fn constructed(&mut self, tag: Tag, body: impl FnOnce(&mut Writer) -> Result<(), Error>) -> Result<(), Error> {
         let limit = <crate::Der as crate::Format>::LIMITS.depth;
         if self.depth >= limit {
-            return Err(parso_core::format::nest::too_deep(limit));
+            return Err(parso_format::nest::too_deep(limit));
         }
         let tag = self.implicit.take().unwrap_or(tag);
         put::identifier(&mut self.out, tag, true);

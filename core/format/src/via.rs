@@ -11,8 +11,8 @@
 //! the wrong length or a `0` for a `NonZeroU32`, is an error at its
 //! span.
 
-use crate::error::Error;
-use crate::format::{kind, Format, Read, Spanned, Write};
+use parso_core::error::Error;
+use crate::{kind, Format, Read, Spanned, Write};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash};

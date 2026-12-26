@@ -1329,7 +1329,7 @@ pub fn read<T: ReadXml>(input: &str, root: &str) -> Result<T, Error> {
 
 /// [`read`] under `limits`: elements nest as deep as `limits.depth`, 128
 /// unless said ([`Limits::DEFAULT`](crate::Limits::DEFAULT)).
-pub fn read_with<T: ReadXml>(input: &str, root: &str, limits: parso_core::format::Limits) -> Result<T, Error> {
+pub fn read_with<T: ReadXml>(input: &str, root: &str, limits: parso_format::Limits) -> Result<T, Error> {
     let mut typed = Typed::new(crate::Xml::with_limits(limits).events(input));
     let t = typed.element(root)?;
     typed.finish().map(|()| t)

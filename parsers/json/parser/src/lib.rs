@@ -53,7 +53,7 @@ struct Readme;
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use inline::Inline;
 pub use input::{lines, read_from, read_slice, values, Lines, Values};
-pub use parso_core::format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
+pub use parso_format::{Format, Limits, Raw, Read, Spanned, WithRaw, Write};
 pub use parso_json_derive::{ReadJson, WriteJson};
 pub use pointer::{at, at_in, Pointer};
 pub use read::{read, read_with};
@@ -62,9 +62,9 @@ pub use value::{NumText, Value};
 pub use with_serde::Json;
 pub use write::{pretty, write, write_into, write_pretty, write_to};
 
-/// JSON as a [`parso_core::format::Format`]: a value is read from a
+/// JSON as a [`parso_format::Format`]: a value is read from a
 /// [`Reader`] and written into a `String`.
-impl parso_core::format::Format for Json {
+impl parso_format::Format for Json {
     type Reader<'i> = Reader<'i>;
     type Writer = String;
     type WriteError = Error;
@@ -92,7 +92,7 @@ pub mod __private {
     pub use crate::string::{unescape, write_json_string};
     pub use crate::write::room;
     pub use parso_core::error::nearest;
-    pub use parso_core::format::{kind, nest, Fields, Key, Keys, Rest, WriteFields};
+    pub use parso_format::{kind, nest, Fields, Key, Keys, Rest, WriteFields};
 
     /// A kept pair, `"key": value` as it stood, written back after the
     /// comma it is owed.

@@ -33,7 +33,7 @@ pub use parso_core::diagnostic;
 pub use parso_core::diagnostic::Diagnostic;
 pub use parso_core::error;
 pub use parso_core::error::{Error, ErrorKind};
-pub use parso_core::format;
+pub use parso_format as format;
 pub use parso_core::ir;
 pub use parso_core::ir_walk;
 pub use parso_core::lex;

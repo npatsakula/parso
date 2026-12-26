@@ -15,7 +15,7 @@
 //!
 //! A `flatten` field's fields are the map's own, each name after the
 //! field's `prefix`: every struct derived here also has the hidden
-//! `parso_core::format::Fields` and `WriteFields`, by which
+//! `parso_format::Fields` and `WriteFields`, by which
 //! the key loop of a struct it is flattened into offers it each key its
 //! own fields do not take, one at a time, the value read where it
 //! stands. Nothing is buffered.
@@ -37,7 +37,7 @@
 //!
 //! What is emitted calls the crate that [`Format`] names, which is to
 //! have, `Marker` being its type that is the format,
-//! `parso_core::format::Format` with `Reader<'i> = Reader<'i>`,
+//! `parso_format::Format` with `Reader<'i> = Reader<'i>`,
 //! `Error = Error` and `WriteError = Error`:
 //!
 //! ```text
@@ -60,7 +60,7 @@ pub struct Format {
     /// Its crate, as emitted code names it: `::parso_msgpack`.
     pub krate: TokenStream2,
     /// Its name: the type in that crate that is the format,
-    /// `parso_core::format::Format`, as `Msgpack`; and the derives' after
+    /// `parso_format::Format`, as `Msgpack`; and the derives' after
     /// `Read` and `Write`, `ReadMsgpack` and `WriteMsgpack`.
     pub name: &'static str,
     /// Which of the formats it is, for its attributes and what it can say.

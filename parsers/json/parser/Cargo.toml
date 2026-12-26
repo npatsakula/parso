@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-parso-core = { path = "../../../core/core", version = "0.1.0", features = ["serde"] }
+parso-core = { path = "../../../core/core", version = "0.1.0" }
+parso-format = { path = "../../../core/format", version = "0.1.0", features = ["serde"] }
 parso-record = { path = "../../../core/record", version = "0.1.0" }
 parso-macros = { path = "../../../core/macros", version = "0.1.0" }
 parso-json-derive = { path = "../derive", version = "0.1.0" }

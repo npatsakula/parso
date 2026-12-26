@@ -753,7 +753,7 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
 
     // The bytes a delimited token's body stops at, the escape tier's
     // STRUCTURAL half: writers join their policy bytes around these
-    // (parso_core::escape). Read off the IR: a token whose first byte
+    // (parso_format::escape). Read off the IR: a token whose first byte
     // leads to a state of its own passed by its needles, a string's body.
     let escape_needle_decls: Vec<TokenStream2> = ir
         .as_ref()

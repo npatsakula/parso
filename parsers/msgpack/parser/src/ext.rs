@@ -63,12 +63,12 @@ impl Timestamp {
 
     /// `at`, or `None` where it is past what 64 bits of seconds hold.
     pub fn from_system_time(at: SystemTime) -> Option<Timestamp> {
-        parso_core::time::to_unix(at).map(|(secs, nanos)| Timestamp { secs, nanos })
+        parso_format::time::to_unix(at).map(|(secs, nanos)| Timestamp { secs, nanos })
     }
 
     /// The moment, or `None` where `SystemTime` does not reach it.
     pub fn to_system_time(&self) -> Option<SystemTime> {
-        parso_core::time::from_unix(self.secs, self.nanos)
+        parso_format::time::from_unix(self.secs, self.nanos)
     }
 
     /// Its data, in the narrowest width that holds it.

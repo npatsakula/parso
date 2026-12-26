@@ -8,8 +8,8 @@ use crate::grammar::json_grammar::{self as g, steps as st, Prod};
 use crate::reader::{accept, Reader};
 use crate::string::unescape;
 use crate::{Error, ErrorKind, Json};
-use parso_core::format::{kind, Read};
-use parso_core::format::FromTextKey;
+use parso_format::{kind, Read};
+use parso_format::FromTextKey;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
@@ -26,7 +26,7 @@ pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
 
 /// [`read`] under `limits` in place of [`Json`]'s, nesting 128 deep:
 /// `read_with::<T>(text, Limits { depth: 16, ..Json::LIMITS })`.
-pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_core::format::Limits) -> Result<T, Error> {
+pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_format::Limits) -> Result<T, Error> {
     let mut cur = Reader::new(input)?.with_limits(limits);
     let v = cur.value::<T>().map_err(|e| cur.placed(e))?;
     if let Some(t) = cur.next_token()? {
@@ -92,8 +92,8 @@ number_via_parse!(u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128
 impl<'i> Read<'i, Json> for std::time::SystemTime {
     const KINDS: u16 = kind::TEXT;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
-        let parso_core::format::Spanned { value, span } = parso_core::format::Spanned::<Cow<'i, str>>::read(cur)?;
-        parso_core::time::system_time_of(&value).map_err(|e| Error::custom(e).with_span(span))
+        let parso_format::Spanned { value, span } = parso_format::Spanned::<Cow<'i, str>>::read(cur)?;
+        parso_format::time::system_time_of(&value).map_err(|e| Error::custom(e).with_span(span))
     }
 }
 
@@ -189,7 +189,7 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for Vec<T> {
 /// key `7` of a `HashMap<u32, V>`. A repeated key is an error, the same
 /// as a repeated field in a derived struct, where `serde_json` keeps the
 /// last one. `insert` hands a repeated key back.
-fn read_map<'i, K: FromTextKey<'i> + parso_core::format::TextKey, V: Read<'i, Json>>(
+fn read_map<'i, K: FromTextKey<'i> + parso_format::TextKey, V: Read<'i, Json>>(
     cur: &mut Reader<'i>,
     mut insert: impl FnMut(K, V) -> Option<K>,
 ) -> Result<(), Error> {
@@ -211,7 +211,7 @@ fn read_map<'i, K: FromTextKey<'i> + parso_core::format::TextKey, V: Read<'i, Js
     }
 }
 
-impl<'i, K: FromTextKey<'i> + parso_core::format::TextKey + Ord, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<K, V> {
+impl<'i, K: FromTextKey<'i> + parso_format::TextKey + Ord, V: Read<'i, Json>> Read<'i, Json> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::btree_map::Entry;
@@ -227,7 +227,7 @@ impl<'i, K: FromTextKey<'i> + parso_core::format::TextKey + Ord, V: Read<'i, Jso
     }
 }
 
-impl<'i, K: FromTextKey<'i> + parso_core::format::TextKey + Eq + std::hash::Hash, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap<K, V, H> {
+impl<'i, K: FromTextKey<'i> + parso_format::TextKey + Eq + std::hash::Hash, V: Read<'i, Json>, H: BuildHasher + Default> Read<'i, Json> for HashMap<K, V, H> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         use std::collections::hash_map::Entry;
@@ -369,32 +369,32 @@ tuple_json!(7; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6);
 tuple_json!(8; T0 e0 0, T1 e1 1, T2 e2 2, T3 e3 3, T4 e4 4, T5 e5 5, T6 e6 6, T7 e7 7);
 
 /// A value's text as it stood, unread: `Raw`, `Spanned` and `WithRaw`.
-impl<'i> Read<'i, Json> for parso_core::format::Raw<'i> {
+impl<'i> Read<'i, Json> for parso_format::Raw<'i> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.byte_pos();
         cur.skip_value()?;
-        Ok(parso_core::format::Raw(cur.raw_since(at).as_bytes()))
+        Ok(parso_format::Raw(cur.raw_since(at).as_bytes()))
     }
 }
 
-impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::Spanned<T> {
+impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_format::Spanned<T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.byte_pos();
         let value = T::read(cur)?;
         let end = at as usize + cur.raw_since(at).len();
-        Ok(parso_core::format::Spanned { value, span: at as usize..end })
+        Ok(parso_format::Spanned { value, span: at as usize..end })
     }
 }
 
-impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_core::format::WithRaw<'i, T> {
+impl<'i, T: Read<'i, Json>> Read<'i, Json> for parso_format::WithRaw<'i, T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.byte_pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::WithRaw { value, raw: parso_core::format::Raw(cur.raw_since(at).as_bytes()) })
+        Ok(parso_format::WithRaw { value, raw: parso_format::Raw(cur.raw_since(at).as_bytes()) })
     }
 }

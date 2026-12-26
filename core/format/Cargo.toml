@@ -1,0 +1,15 @@
+[package]
+name = "parso-format"
+version = "0.1.0"
+edition = "2024"
+description = "The format runtime every format's crate builds on: Read, Write, Fields, Limits, kinds, sinks, nesting, time, escape, base64"
+
+[dependencies]
+parso-core = { path = "../core", version = "0.1.0" }
+
+[features]
+# `serde::de::Error` for `Error` is implemented in `parso-core`, which
+# owns the type; this is the feature a format's crate and the facade
+# forward to it, so the serde bridge has one name wherever it is asked
+# for.
+serde = ["parso-core/serde"]

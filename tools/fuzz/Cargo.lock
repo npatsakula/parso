@@ -41,6 +41,7 @@ name = "parso-bson"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
 ]
@@ -50,6 +51,7 @@ name = "parso-cbor"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
 ]
@@ -68,6 +70,7 @@ version = "0.1.0"
 dependencies = [
  "parso-core",
  "parso-der-derive",
+ "parso-format",
  "parso-macros",
 ]
 
@@ -93,6 +96,13 @@ dependencies = [
 
 [[package]]
 name = "parso-dsl"
+version = "0.1.0"
+dependencies = [
+ "parso-core",
+]
+
+[[package]]
+name = "parso-format"
 version = "0.1.0"
 dependencies = [
  "parso-core",
@@ -127,6 +137,7 @@ name = "parso-json"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-json-derive",
  "parso-macros",
  "parso-record",
@@ -161,6 +172,7 @@ name = "parso-msgpack"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
 ]
@@ -170,6 +182,7 @@ name = "parso-protobuf"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-protobuf-derive",
 ]
@@ -218,6 +231,7 @@ name = "parso-toml"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-record-derive",
 ]
@@ -227,6 +241,7 @@ name = "parso-xml"
 version = "0.1.0"
 dependencies = [
  "parso-core",
+ "parso-format",
  "parso-macros",
  "parso-xml-derive",
 ]

@@ -8,7 +8,7 @@
 
 use crate::document::{Node, Table, What};
 use crate::{Error, Key, Read, Toml};
-use parso_core::format::{kind, Record};
+use parso_format::{kind, Record};
 use std::borrow::Cow;
 
 
@@ -31,7 +31,7 @@ pub struct Reader<'t> {
     /// key borrowed from it is drawn where it stands.
     input: Option<&'t str>,
     /// What an untagged enum's tries have read again, kept across a rewind.
-    rereads: parso_core::format::Rereads,
+    rereads: parso_core::read::Rereads,
     /// The untagged enums being read, each a level of nesting.
     nest: usize,
     /// How deep containers and untagged enums may nest together.
@@ -251,7 +251,7 @@ impl<'t> Reader<'t> {
 
     /// After an untagged enum's variant failed with `e`: back to `mark`
     /// for the next to try, but not past a limit, and what the tries
-    /// read again charged ([`Rereads`](parso_core::format::Rereads)).
+    /// read again charged ([`Rereads`](parso_core::read::Rereads)).
     #[cold]
     pub fn retry(&mut self, mark: &Self, e: Error) -> Result<(), Error> {
         if matches!(e.kind(), crate::ErrorKind::Limit { .. }) {

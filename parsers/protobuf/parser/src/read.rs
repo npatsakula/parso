@@ -6,7 +6,7 @@
 
 use crate::grammar::{unzigzag, varint};
 use crate::{Error, Fixed, Proto, Reader, Sint};
-use parso_core::format::Read;
+use parso_format::Read;
 use parso_core::stream::Prefix;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};

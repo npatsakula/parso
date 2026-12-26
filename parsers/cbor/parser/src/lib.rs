@@ -129,7 +129,7 @@ struct Readme;
 
 pub use parso_core::error::{Context, Error, ErrorKind, Expected, Found, LineCol, Open, Result, Segment};
 pub use parso_record_derive::{ReadCbor, WriteCbor};
-pub use parso_core::format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
+pub use parso_format::{Format, Key, Limits, Raw, Read, Record, Spanned, WithRaw, Write};
 pub use read::{read, read_prefix, read_prefix_with, read_with};
 pub use parso_core::stream::{Buffered, Ends, Prefix};
 
@@ -159,7 +159,7 @@ pub use write::{encoded_len, write, write_into, write_to};
 pub struct Cbor;
 
 impl Format for Cbor {
-    const LIMITS: parso_core::format::Limits = parso_core::format::Limits::COUNTED;
+    const LIMITS: parso_format::Limits = parso_format::Limits::COUNTED;
     type Reader<'i> = Reader<'i>;
     type Writer = Vec<u8>;
     type WriteError = Error;
@@ -168,7 +168,7 @@ impl Format for Cbor {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_core::format::{kind, nest, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
+    pub use parso_format::{kind, nest, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
     use crate::{Error, Reader};
 
     /// A byte string, or a null where the type has one.

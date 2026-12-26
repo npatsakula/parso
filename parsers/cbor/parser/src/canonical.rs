@@ -20,7 +20,7 @@
 //! [`write`](crate::write) already writes what it writes this way, but
 //! for the order of the pairs of a map whose order is its own (a
 //! `HashMap`'s; a `BTreeMap`'s, which is the keys' `Ord`; a
-//! [`Value`](crate::Value)'s, as read) and for a [`Raw`](parso_core::format::Raw)'s
+//! [`Value`](crate::Value)'s, as read) and for a [`Raw`](parso_format::Raw)'s
 //! bytes, written as they stood; a derived struct writes its fields in
 //! this order already, sorted when it is expanded, but where it
 //! `flatten`s another or keeps the `rest`. [`write_canonical`] writes

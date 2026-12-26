@@ -139,7 +139,7 @@ impl<'i> Value<'i> {
         match self {
             Value::Double(v) if relaxed && v.is_finite() && !(*v == 0.0 && v.is_sign_negative()) => num(format!("{v:?}")),
             Value::Double(v) => obj([("$numberDouble", s(double_text(*v)))]),
-            Value::Binary(b) => obj([("$binary", obj([("base64", s(parso_core::base64::encode(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
+            Value::Binary(b) => obj([("$binary", obj([("base64", s(parso_format::base64::encode(&b.bytes))), ("subType", s(format!("{:02x}", b.subtype)))]))]),
             Value::Undefined => obj([("$undefined", Json::Bool(true))]),
             Value::ObjectId(id) => obj([("$oid", s(id.to_hex()))]),
             Value::Boolean(b) => Json::Bool(*b),
@@ -260,7 +260,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         ["$numberDecimal"] => Value::Decimal128(text(value, "a string of a decimal")?.parse::<Decimal128>()?),
         ["$binary"] => {
             exactly(value, &["base64", "subType"])?;
-            let bytes = parso_core::base64::decode(&text(field(value, "base64", first)?, "base64")?).ok_or_else(|| bad("base64"))?;
+            let bytes = parso_format::base64::decode(&text(field(value, "base64", first)?, "base64")?).ok_or_else(|| bad("base64"))?;
             let sub = text(field(value, "subType", first)?, "a subtype")?;
             let subtype = match sub.len() {
                 1 | 2 => u8::from_str_radix(&sub, 16).map_err(|_| bad("a subtype of hex digits"))?,

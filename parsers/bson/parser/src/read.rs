@@ -4,12 +4,12 @@ use crate::grammar::bson::grammar::Prod;
 use crate::grammar::{fixed, string};
 use crate::reader::{Reader, Token};
 use crate::{Bson, Error};
-use parso_core::format::{kind, Read};
+use parso_format::{kind, Read};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-parso_core::read_entry_points!(Bson, Reader);
+parso_format::read_entry_points!(Bson, Reader);
 
 /// An integer element's number, or `None` for one that is not one.
 #[inline]
@@ -153,7 +153,7 @@ impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for Vec<T> {
 }
 
 /// A document, its names the keys.
-impl<'i, K: parso_core::format::FromTextKey<'i> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<K, V> {
+impl<'i, K: parso_format::FromTextKey<'i> + Ord, V: Read<'i, Bson>> Read<'i, Bson> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_document()?;
@@ -168,7 +168,7 @@ impl<'i, K: parso_core::format::FromTextKey<'i> + Ord, V: Read<'i, Bson>> Read<'
     }
 }
 
-impl<'i, K: parso_core::format::FromTextKey<'i> + Eq + Hash, V: Read<'i, Bson>, S: BuildHasher + Default> Read<'i, Bson> for HashMap<K, V, S> {
+impl<'i, K: parso_format::FromTextKey<'i> + Eq + Hash, V: Read<'i, Bson>, S: BuildHasher + Default> Read<'i, Bson> for HashMap<K, V, S> {
     const KINDS: u16 = kind::MAP;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut items = cur.begin_document()?;
@@ -205,12 +205,12 @@ tuples! {
 
 /// Where a value stood: `Spanned`. (A value's bytes alone are no
 /// element, which wants its type and name, so `Raw` is not BSON's.)
-impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for parso_core::format::Spanned<T> {
+impl<'i, T: Read<'i, Bson>> Read<'i, Bson> for parso_format::Spanned<T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::Spanned { value, span: at..cur.pos() })
+        Ok(parso_format::Spanned { value, span: at..cur.pos() })
     }
 }

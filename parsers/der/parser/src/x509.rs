@@ -33,7 +33,7 @@ use crate::{
 };
 use std::borrow::Cow;
 use std::fmt;
-use parso_core::time;
+use parso_format::time;
 use std::time::SystemTime;
 
 pub use crate::{BmpString, NumericString, PrintableString, TeletexString, UniversalString, Utf8String, VisibleString};
@@ -651,7 +651,7 @@ pub mod pem {
     /// `der` as PEM under `label`: base64 in lines of 64 characters
     /// (RFC 7468 §2), each ended by a line feed.
     pub fn encode(label: &str, der: &[u8]) -> String {
-        let b64 = parso_core::base64::encode(der);
+        let b64 = parso_format::base64::encode(der);
         let mut out = format!("-----BEGIN {label}-----\n");
         for line in b64.as_bytes().chunks(64) {
             out.push_str(std::str::from_utf8(line).expect("ASCII"));
@@ -679,7 +679,7 @@ pub mod pem {
                     if *l != end {
                         return Err(Error::custom(format!("line {}: `END {end}` closes `BEGIN {l}`", n + 1)));
                     }
-                    let bytes = parso_core::base64::decode(body).ok_or_else(|| Error::custom(format!("line {}: the block is not base64", n + 1)))?;
+                    let bytes = parso_format::base64::decode(body).ok_or_else(|| Error::custom(format!("line {}: the block is not base64", n + 1)))?;
                     out.push((std::mem::take(l), bytes));
                     open = None;
                 }

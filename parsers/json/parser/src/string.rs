@@ -9,7 +9,7 @@ use crate::{Error, ErrorKind, Result};
 fn bad(found: &'static str) -> Error {
     Error::new(ErrorKind::Syntax { expected: "an escape".into(), found: found.into(), contexts: Vec::new() })
 }
-use parso_core::escape::{EscapeMap, EscapeSpec};
+use parso_format::escape::{EscapeMap, EscapeSpec};
 use std::borrow::Cow;
 
 /// The escape mappings, ONE table for both directions: (the char

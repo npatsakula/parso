@@ -129,7 +129,7 @@ pub fn read<'i, T: Read<'i, Json>>(input: &'i str) -> Result<T, Error> {
 }
 
 /// [`read`] under `limits`, as [`crate::read_with`].
-pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_core::format::Limits) -> Result<T, Error> {
+pub fn read_with<'i, T: Read<'i, Json>>(input: &'i str, limits: parso_format::Limits) -> Result<T, Error> {
     crate::read::read_whole(Reader::jsonc(input)?.with_limits(limits))
 }
 

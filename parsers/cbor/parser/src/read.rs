@@ -4,12 +4,12 @@ use crate::grammar::cbor::grammar::Prod;
 use crate::grammar::{argument, half};
 use crate::reader::{utf8, Reader, Token};
 use crate::{Cbor, Error};
-use parso_core::format::{kind, Read};
+use parso_format::{kind, Read};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-parso_core::read_entry_points!(Cbor, Reader);
+parso_format::read_entry_points!(Cbor, Reader);
 
 /// An integer token's number, from `-2^64` to `2^64 - 1`, or `None` for
 /// a token that is not one.
@@ -278,31 +278,31 @@ macro_rules! tuples {
 tuples! { (A) (A, B) (A, B, C) (A, B, C, D) }
 
 /// A value's bytes as they stood, unread: `Raw`, `Spanned` and `WithRaw`.
-impl<'i> Read<'i, Cbor> for parso_core::format::Raw<'i> {
+impl<'i> Read<'i, Cbor> for parso_format::Raw<'i> {
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         cur.skip_value()?;
-        Ok(parso_core::format::Raw(cur.raw_since(at)))
+        Ok(parso_format::Raw(cur.raw_since(at)))
     }
 }
 
-impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::Spanned<T> {
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_format::Spanned<T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::Spanned { value, span: at..cur.pos() })
+        Ok(parso_format::Spanned { value, span: at..cur.pos() })
     }
 }
 
-impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_core::format::WithRaw<'i, T> {
+impl<'i, T: Read<'i, Cbor>> Read<'i, Cbor> for parso_format::WithRaw<'i, T> {
     const KINDS: u16 = T::KINDS;
     #[inline]
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let value = T::read(cur)?;
-        Ok(parso_core::format::WithRaw { value, raw: parso_core::format::Raw(cur.raw_since(at)) })
+        Ok(parso_format::WithRaw { value, raw: parso_format::Raw(cur.raw_since(at)) })
     }
 }
