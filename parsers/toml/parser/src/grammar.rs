@@ -103,6 +103,8 @@ grammar! {
     toml_grammar {
         tokens tomllex;
         start document;
+        semantics;
+        silent lines, end, opt_text, opt_endnote, opt_pad, line, key, key_rest, items, items_after, gap, fields, fields_after, brk;
         terminal '#' = Hash;
         terminal '.' = Dot;
         terminal '=' = Eq;
@@ -159,82 +161,114 @@ grammar! {
         label Table = "a value";
 
         rule document {
-            line ( end line )* = "document",
+            line lines = "document",
+        }
+        rule lines {
+                           = "nil",
+            end line lines = "cons",
         }
         // What ends a line. A comment's own end may be the input's.
         rule end {
-            Newline               = "newline",
-            '#' Text? EndNote?    = "comment",
+            Newline                  = "newline",
+            '#' opt_text opt_endnote = "comment",
+        }
+        rule opt_text {
+                 = "none",
+            Text = "some",
+        }
+        rule opt_endnote {
+                    = "none",
+            EndNote = "some",
+        }
+        rule opt_pad {
+                = "none",
+            Pad = "some",
         }
         rule line {
-                              = "blank",
-            pair              = "pair",
-            Header key ']'    = "table",
-            Tables key '>'    = "tables",
+                                   = "blank",
+            pair                   = "pair",
+            Header key ']' @header = "table",
+            Tables key '>' @tables = "tables",
         }
         // The first part apart from the rest: most keys have one, and a list
         // of none costs nothing.
         rule key {
-            part ( '.' part )* = "key",
+            part key_rest = "key",
+        }
+        rule key_rest {
+                              = "nil",
+            '.' part key_rest = "cons",
         }
         rule part {
-            Bare              = "bare",
-            Quoted            = "quoted",
-            Literal           = "literal",
+            Bare    = "bare",
+            Quoted  = "quoted",
+            Literal = "literal",
         }
         rule value {
-            Str               = "string",
-            MlStr             = "lines",
-            LitStr            = "literal",
-            MlLitStr          = "raw_lines",
-            Int               = "integer",
-            Float             = "float",
-            Bool              = "boolean",
-            DateTime          = "date_time",
-            Date              = "date",
-            Time              = "time",
-            Array items ')'   = "array",
-            Inline fields '}' = "inline",
+            Str                             = "string",
+            MlStr                           = "lines",
+            LitStr                          = "literal",
+            MlLitStr                        = "raw_lines",
+            Int                             = "integer",
+            Float                           = "float",
+            Bool                            = "boolean",
+            DateTime                        = "date_time",
+            Date                            = "date",
+            Time                            = "time",
+            Array @begin_array items ')'    = "array",
+            Inline @begin_inline fields '}' = "inline",
         }
         rule item {
-            AStr              = "string",
-            AMlStr            = "lines",
-            ALitStr           = "literal",
-            AMlLitStr         = "raw_lines",
-            AInt              = "integer",
-            AFloat            = "float",
-            ABool             = "boolean",
-            ADateTime         = "date_time",
-            ADate             = "date",
-            ATime             = "time",
-            AZoned            = "zoned",
-            Nested items ')'  = "array",
-            Table fields '}'  = "inline",
+            AStr                                  = "string",
+            AMlStr                                = "lines",
+            ALitStr                               = "literal",
+            AMlLitStr                             = "raw_lines",
+            AInt                                  = "integer",
+            AFloat                                = "float",
+            ABool                                 = "boolean",
+            ADateTime                             = "date_time",
+            ADate                                 = "date",
+            ATime                                 = "time",
+            AZoned                                = "zoned",
+            Nested @begin_nested_array items ')'  = "array",
+            Table @begin_nested_inline fields '}' = "inline",
         }
         // Whether a comma is there is said of each item, and that only the last
-        // may be without one is the document's to hold (`document.rs`): a list
-        // that may end in its separator is not decided by one token where lines
-        // and comments stand between, and written as a rule that holds itself
-        // its tree would be as deep as the list is long.
+        // may be without one is the document's to hold (`document.rs`): `items`
+        // refuses a leading or doubled comma, while `items_after` accepts an
+        // adjacent item (for space-separated date+time or missing-comma error).
         rule items {
-            gap* ( item gap* [ ';' gap* ] )* = "items",
+                             = "nil",
+            gap items        = "gap",
+            item items_after = "item",
+        }
+        rule items_after {
+                             = "nil",
+            gap items_after  = "gap",
+            ';' @sep items   = "sep",
+            item items_after = "item",
         }
         rule gap {
-            Line               = "line",
-            Note               = "comment",
+            Line = "line",
+            Note = "comment",
         }
         rule fields {
-            breaks ( pair breaks [ ',' breaks ] )* = "fields",
+                              = "nil",
+            brk fields        = "brk",
+            pair fields_after = "pair",
+        }
+        rule fields_after {
+                              = "nil",
+            brk fields_after  = "brk",
+            ',' @comma fields = "comma",
+            pair fields_after = "pair",
         }
         rule pair {
-            key '=' Pad? value = "pair",
-        }
-        rule breaks {
-            brk*              = "breaks",
+            key '=' @pair_key opt_pad value = "pair",
         }
         rule brk {
-            Newline               = "newline",
-            '#' Text? EndNote     = "comment",
+            Newline              = "newline",
+            '#' opt_text EndNote = "comment",
         }
     }
 }
