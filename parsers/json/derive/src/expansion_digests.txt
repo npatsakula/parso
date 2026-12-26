@@ -2,6 +2,10 @@ struct true 28392 bytes bb42d53102b4d14f
 struct false 6280 bytes e1d807c99cbc10ea
 newtype true 1219 bytes ea9104646d666428
 newtype false 391 bytes 1e2ad9e43059fe18
+text key newtype true 1804 bytes b5daae06ba38e86f
+text key newtype false 391 bytes 1e2ad9e43059fe18
+text key enum true 7253 bytes 1c6ee54f9e6e50ea
+text key enum false 513 bytes 345c7593f8891756
 unit true 759 bytes f55e54fb1ccad8d1
 unit false 415 bytes 4096a2b4df4aa8a9
 tuple true 4982 bytes d391d3ea4184de15

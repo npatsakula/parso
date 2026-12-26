@@ -2030,6 +2030,9 @@ pub fn echoed_params(generics: &syn::Generics) -> Vec<TokenStream2> {
 pub(crate) mod fixtures {
     use super::{OwnKey, Place, Spec};
 
+    /// `text_key`, as JSON's, TOML's and BSON's specs have it.
+    const TEXT_KEY: OwnKey = OwnKey { key: "text_key", places: &[Place::Container], valued: false };
+
     pub(crate) const JSON: Spec = Spec {
         ns: "json",
         shown: "JSON",
@@ -2041,7 +2044,7 @@ pub(crate) mod fixtures {
         nests_on_thread: true,
         by_name: true,
         empty_enum: false,
-        own_keys: &[],
+        own_keys: &[TEXT_KEY],
         refuses: &[],
         passes: &[("ext", "MessagePack", "msgpack")],
     };
@@ -2089,7 +2092,7 @@ pub(crate) mod fixtures {
         nests_on_thread: false,
         by_name: true,
         empty_enum: false,
-        own_keys: &[],
+        own_keys: &[TEXT_KEY],
         refuses: &[(&[Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON")],
         passes: &[("ext", "MessagePack", "msgpack")],
     };
@@ -2105,7 +2108,7 @@ pub(crate) mod fixtures {
         nests_on_thread: false,
         by_name: true,
         empty_enum: false,
-        own_keys: &[],
+        own_keys: &[TEXT_KEY],
         refuses: &[
             (&[Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON"),
         ],

@@ -750,6 +750,9 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
         (Body::Enum { .. }, Tagging::Untagged, false) if !c.untagged.is_empty() => order.consts(c),
         _ => quote! {},
     };
+    // A type's text as a map's key where it says `#[json(text_key)]` and
+    // is one of the two shapes that spell a key (`emit::text_key`).
+    let text_key = emit::text_key(c, krate);
     Ok(quote! {
         const _: () = {
             #header #read_trait for #name #ty_generics #where_clause {
@@ -766,6 +769,7 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
             #told
             #vchecks
             #fields_impl
+            #text_key
         };
     })
 }
@@ -1233,11 +1237,13 @@ fn adjacent_body(
         None => quote! { cur.value::<::std::string::String>()? },
     };
     let other_key = match deny {
+        // The key's text is the `Cow` the reader gives, borrowed where it
+        // has no escape; the error keeps its own.
         true => quote! {
             return ::core::result::Result::Err(cur.error_of(#krate::ErrorKind::Unknown {
                 what: "field",
                 nearest: ::core::option::Option::None,
-                name: __key,
+                name: __key.into_owned(),
                 of: None,
             }))
         },
@@ -2086,6 +2092,8 @@ mod digest_tests {
                 },
             ),
             ("newtype", quote! { struct N(u64); }),
+            ("text key newtype", quote! { #[json(text_key)] struct N(u64); }),
+            ("text key enum", quote! { #[json(text_key)] #[parso(rename_all = "kebab-case")] enum E { Auto, #[parso(alias = "quit")] BreakWay } }),
             ("unit", quote! { struct U; }),
             ("tuple", quote! { struct T(u8, bool, #[parso(skip)] u16); }),
             ("array", quote! { #[parso(array)] struct A { a: u8, b: u16 } }),

@@ -100,7 +100,7 @@ impl Format for Bson {
 /// What derived code names and nothing else should.
 #[doc(hidden)]
 pub mod __private {
-    pub use parso_format::{find_tag, lang, kind, CountFields, Fields, FromBytes, Keys, Rest, ToBytes, WriteFields};
+    pub use parso_format::{find_tag, lang, kind, CountFields, Fields, FromBytes, FromTextKey, Keys, Rest, TextKey, ToBytes, WriteFields};
 
     /// A kept element's bytes, written back as they were.
     #[inline]

@@ -2,7 +2,7 @@
 //! from one value position; `'i` is the input's lifetime, which fields of
 //! `&'i str` and `Cow<'i, str>` borrow (zero copy where the text has no
 //! escape; `Cow` owns exactly the escaped ones, and `&'i str` refuses
-//! them).
+//! them) — a map's key too.
 
 use crate::grammar::json_grammar::{self as g, steps as st, Prod};
 use crate::reader::{accept, Reader};
@@ -189,7 +189,8 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for Vec<T> {
 }
 
 /// One object into a map, each key made by [`FromTextKey`]: `"7"` is the
-/// key `7` of a `HashMap<u32, V>`. A repeated key is an error, the same
+/// key `7` of a `HashMap<u32, V>`, and a `&str` key borrows the input
+/// where the key has no escape. A repeated key is an error, the same
 /// as a repeated field in a derived struct, where `serde_json` keeps the
 /// last one. `insert` hands a repeated key back.
 fn read_map<'i, K: FromTextKey<'i> + parso_format::TextKey, V: Read<'i, Json>>(
@@ -205,7 +206,7 @@ fn read_map<'i, K: FromTextKey<'i> + parso_format::TextKey, V: Read<'i, Json>>(
         };
         // The key's own index: it and its `:` are what was just taken.
         let at = cur.pos() - 2;
-        let key = K::from_text(Cow::Owned(cur.decode_key(t)?)).map_err(|message| cur.err_at(at, ErrorKind::Custom { message }))?;
+        let key = K::from_text(cur.decode_key(t)?).map_err(|message| cur.err_at(at, ErrorKind::Custom { message }))?;
         let value = cur.value::<V>()?;
         if let Some(key) = insert(key, value) {
             let (first, name) = (None, key.to_text().into_owned());

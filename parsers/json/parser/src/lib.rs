@@ -105,7 +105,7 @@ pub mod __private {
     pub use crate::string::{unescape, write_json_string};
     pub use crate::write::room;
     pub use parso_core::error::nearest;
-    pub use parso_format::{kind, lang, nest, Fields, Key, Keys, Rest, WriteFields};
+    pub use parso_format::{kind, lang, nest, Fields, FromTextKey, Key, Keys, Rest, TextKey, WriteFields};
 
     /// A kept pair, `"key": value` as it stood, written back after the
     /// comma it is owed.

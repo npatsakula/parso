@@ -30,6 +30,7 @@ use parso_core::syntax::Lexing;
 use parso_core::lex::Spanned;
 use parso_core::read::{Batch, Lookahead};
 use parso_core::source::{Tok, TK_END};
+use std::borrow::Cow;
 
 /// A held token read by the position it stands at, or the error for it.
 macro_rules! accept {
@@ -717,11 +718,12 @@ impl<'i> Reader<'i> {
             && &raw[1..raw.len() - 1] == lit
     }
 
-    pub fn decode_key(&self, span: Spanned) -> Result<String, Error> {
+    /// The key's text: borrowed from the input where it has no escape,
+    /// owned where it has — the `Cow` [`unescape`](crate::string::unescape)
+    /// gives — so a `&str` key borrows what a `&str` value does.
+    pub fn decode_key(&self, span: Spanned) -> Result<Cow<'i, str>, Error> {
         let raw = self.text_at(span);
-        crate::string::unescape(&raw[1..raw.len() - 1])
-            .map(|k| k.into_owned())
-            .map_err(|e| e.with_span(span.start + 1..span.start + 1))
+        crate::string::unescape(&raw[1..raw.len() - 1]).map_err(|e| e.with_span(span.start + 1..span.start + 1))
     }
 
     /// Consumes `[`; `false` when the array is empty.

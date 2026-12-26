@@ -14,6 +14,22 @@ newtype bson true 581 bytes 32147f419925dea9
 newtype bson false 414 bytes dfdb51827629cefa
 newtype toml true 581 bytes fd7f4b2fd2c78c57
 newtype toml false 414 bytes b7da9c8efc328766
+text key newtype msgpack true 614 bytes d6df3f3c5c6c6113
+text key newtype msgpack false 444 bytes 5bfc0d45727d0986
+text key newtype cbor true 581 bytes b6cd17da18e283ab
+text key newtype cbor false 414 bytes 900bf111007abdae
+text key newtype bson true 581 bytes 32147f419925dea9
+text key newtype bson false 414 bytes dfdb51827629cefa
+text key newtype toml true 1166 bytes 73a55ae18d8ed696
+text key newtype toml false 414 bytes b7da9c8efc328766
+text key enum msgpack true 12382 bytes 1368f6d23f01429e
+text key enum msgpack false 539 bytes fe8ba37b3c2cd652
+text key enum cbor true 12325 bytes 28da5fc0d0681188
+text key enum cbor false 512 bytes 9f8fffeb7a5fc0a0
+text key enum bson true 12325 bytes 232bb15b55fecb9e
+text key enum bson false 512 bytes eb307ed71d86375a
+text key enum toml true 13093 bytes a32f3475c89d9af8
+text key enum toml false 512 bytes e731bbba6c905d14
 unit msgpack true 674 bytes 4aec59e0b8ff675e
 unit msgpack false 438 bytes d3ba42d8ee20d276
 unit cbor true 632 bytes 031a1f314a8130f8

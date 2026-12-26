@@ -71,6 +71,7 @@ the key, with the nearest valid key suggested.
 | `skip` | variant | never read, and an error when written |
 | `default` | variant | under `tag`, what a map without the tag reads as |
 | `ext = n` | newtype of bytes | a MessagePack extension of type `n` |
+| `text_key` | struct of one field, enum of unit variants | said in a format's own namespace, `#[json(text_key)]`, `#[toml(text_key)]`, `#[bson(text_key)]`: the type is a map's key, and that format's `Read` derive says `TextKey` and `FromTextKey` for it — the newtype's field's text, the enum's names and `alias`es; said once, in one of them |
 
 In MessagePack, CBOR and BSON, a sequence of `u8` is a byte string
 by its type — `Vec<u8>`, `[u8; N]`, `&[u8]`, `Cow<[u8]>` and
@@ -100,8 +101,57 @@ one, an array of the wrong length or a `0`, is an error at its span.
 A map's key in JSON, TOML and BSON is text: `String`, `Cow<str>`,
 `&str`, `Box<str>`, `Rc<str>` and `Arc<str>` as themselves, and an
 integer, a `bool` or a `char` as its text, so `BTreeMap<u16, String>`
-is `{"80": "http"}`. The traits are `parso::format::TextKey` and
-`FromTextKey`, for a key type of one's own.
+is `{"80": "http"}`; a `&str` key borrows the input where the key has
+no escape. The traits are `parso::format::TextKey` and `FromTextKey`,
+for a key type of one's own. A newtype of a key type or an enum of unit
+variants alone has them said by the `Read` derive of a format whose
+keys are text, where the type says `text_key` in that format's
+namespace — once, in one of them: the traits are one pair for every
+format, and no derive sees which others a type derives, so a second
+`impl` would conflict.
+
+```rust
+use parso::json::{self, ReadJson, WriteJson};
+use std::collections::BTreeMap;
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[parso(rename_all = "kebab-case")]
+#[json(text_key)]
+enum Color { Red, #[parso(alias = "green")] Greenish }
+
+#[derive(ReadJson, WriteJson, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[json(text_key)]
+struct Port(u16);
+
+let colors: BTreeMap<Color, u8> = [(Color::Red, 1), (Color::Greenish, 2)].into_iter().collect();
+assert_eq!(json::write(&colors).unwrap(), r#"{"red":1,"greenish":2}"#);
+assert_eq!(json::read::<BTreeMap<Color, u8>>(r#"{"green":2,"red":1}"#).unwrap(), colors);
+let ports: BTreeMap<Port, bool> = [(Port(80), true)].into_iter().collect();
+assert_eq!(json::write(&ports).unwrap(), r#"{"80":true}"#);
+assert_eq!(json::read::<BTreeMap<Port, bool>>(r#"{"80":true}"#).unwrap(), ports);
+let e = json::read::<BTreeMap<Color, u8>>(r#"{"puce":1}"#).unwrap_err();
+assert!(e.to_string().contains("expected one of `red`, `greenish`, `green` as a key, found \"puce\""), "{e}");
+```
+
+A newtype's one field is asked to be a key, so one of what is no key is
+refused by the compiler, and `text_key` in two namespaces is refused:
+
+```compile_fail
+use parso::json::{ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson)]
+#[json(text_key)]
+struct Bytes(Vec<u8>);
+```
+
+```compile_fail
+use parso::json::{ReadJson, WriteJson};
+
+#[derive(ReadJson, WriteJson)]
+#[json(text_key)]
+#[toml(text_key)]
+enum E { A }
+```
 
 **A key that does not apply to a format.** `ext` only affects
 MessagePack's encoding, so the other derives ignore it in

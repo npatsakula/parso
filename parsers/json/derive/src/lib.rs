@@ -29,7 +29,9 @@ const SPEC: parso_derive::model::Spec = parso_derive::model::Spec {
     nests_on_thread: true,
     by_name: true,
     empty_enum: false,
-    own_keys: &[],
+    // `text_key`: the type is a map's key, its `TextKey` and
+    // `FromTextKey` said by `ReadJson` beside its read.
+    own_keys: &[parso_derive::model::OwnKey { key: "text_key", places: &[parso_derive::model::Place::Container], valued: false }],
     refuses: &[],
     // `ext = N` is MessagePack's alone: passed over where
     // `#[parso(...)]` says it, refused here.

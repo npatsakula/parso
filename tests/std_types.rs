@@ -136,6 +136,78 @@ fn a_map_of_integer_keys_is_read_where_keys_are_text() {
     assert!(e.to_string().contains(r#"expected an integer as a key, found "http""#), "{e}");
 }
 
+/// A `&str` key borrows the input where the key has no escape, as a
+/// `&str` value does, and refuses one that has — before, JSON copied
+/// every key it read, so no `&str` key was borrowed and every one was
+/// refused.
+#[test]
+fn a_str_key_borrows_the_input_where_it_has_no_escape() {
+    use std::collections::HashMap;
+    assert_eq!(json::read::<HashMap<&str, u8>>(r#"{"a":1}"#).unwrap(), [("a", 1)].into_iter().collect::<HashMap<_, _>>());
+    let e = json::read::<HashMap<&str, u8>>(r#"{"\u0061":1}"#).unwrap_err();
+    assert!(e.to_string().contains("not borrowed from the input"), "{e}");
+    let owned: HashMap<std::borrow::Cow<str>, u8> = json::read(r#"{"\u0061":1}"#).unwrap();
+    assert!(matches!(owned.get("a"), Some(1)));
+}
+
+/// A map's key of a type of one's own is its text: a newtype of a key
+/// type — its field's text — and an enum of unit variants alone, its
+/// names and `alias`es as `rename_all` spells them. The `Read` derive of
+/// a format whose keys are text says `TextKey` and `FromTextKey` for it
+/// where the type says `text_key` in that format's namespace, once for
+/// the formats a type derives — no derive sees which others a type has,
+/// and a second `impl` would be E0119. Before, neither compiled as a key.
+#[test]
+fn a_map_s_key_of_one_s_own_type_is_its_text() {
+    use std::collections::{BTreeMap, HashMap};
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    #[parso(rename_all = "kebab-case")]
+    #[json(text_key)]
+    enum Color {
+        Red,
+        #[parso(alias = "green")] Greenish,
+        Blue,
+    }
+    #[derive(Debug, PartialEq, Eq, Hash, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    #[json(text_key)]
+    struct Name(String);
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    #[json(text_key)]
+    struct Id(u32);
+    #[derive(Debug, PartialEq, json::ReadJson, json::WriteJson, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    struct Keyed {
+        colors: BTreeMap<Color, u8>,
+        names: HashMap<Name, u8>,
+        ids: BTreeMap<Id, bool>,
+    }
+    let v = Keyed {
+        colors: [(Color::Red, 1), (Color::Greenish, 2)].into(),
+        names: [(Name("a".to_string()), 3)].into(),
+        ids: [(Id(7), true)].into(),
+    };
+    let text = json::write(&v).unwrap();
+    assert_eq!(text, r#"{"colors":{"red":1,"greenish":2},"names":{"a":3},"ids":{"7":true}}"#);
+    assert_eq!(json::read::<Keyed>(&text).unwrap(), v);
+    assert_eq!(toml::read::<Keyed>(&toml::write(&v).unwrap()).unwrap(), v);
+    assert_eq!(bson::read::<Keyed>(&bson::write(&v).unwrap()).unwrap(), v);
+    // An alias reads; a name no variant has is refused where the key stands.
+    assert_eq!(json::read::<BTreeMap<Color, u8>>(r#"{"green":1}"#).unwrap(), [(Color::Greenish, 1)].into_iter().collect());
+    let e = json::read::<BTreeMap<Color, u8>>(r#"{"puce":1}"#).unwrap_err();
+    assert!(e.to_string().contains("expected one of `red`, `greenish`, `green`, `blue` as a key, found \"puce\""), "{e}");
+    assert_eq!(e.span(), Some(1..1), "where the key stands");
+    let e = json::read::<BTreeMap<Id, u8>>(r#"{"x":1}"#).unwrap_err();
+    assert!(e.to_string().contains("expected an integer as a key, found \"x\""), "{e}");
+    // The record derive says it too, from the namespace of either of its
+    // text-keyed formats; the other's derive passes it over.
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, toml::ReadToml, toml::WriteToml, bson::ReadBson, bson::WriteBson)]
+    #[toml(text_key)]
+    struct Code(u16);
+    let codes: BTreeMap<Code, u8> = [(Code(80), 1)].into_iter().collect();
+    assert_eq!(toml::write(&codes).unwrap(), "80 = 1\n");
+    assert_eq!(toml::read::<BTreeMap<Code, u8>>(&toml::write(&codes).unwrap()).unwrap(), codes);
+    assert_eq!(bson::read::<BTreeMap<Code, u8>>(&bson::write(&codes).unwrap()).unwrap(), codes);
+}
+
 /// A shared or boxed `str` is text, a shared or boxed slice an array, a
 /// `SystemTime` the format's own moment: RFC 3339 text in JSON, an offset
 /// date-time in TOML, MessagePack's timestamp, CBOR's tag 0, BSON's date

@@ -8,7 +8,9 @@
 //! type is read, what a unit's kinds are, the message of a field that
 //! is missing — and the untagged order check, [`Order`], which the
 //! record derive said and JSON's own walk of the spellings stood in
-//! for until it said the same.
+//! for until it said the same — and a type's text as a map's key, in a
+//! format whose maps' keys are text, where the type says `text_key`
+//! ([`text_key`]), said once for every format.
 
 use crate::model::{echoed_params, trait_lifetime, Body, Container, Field, Layout, Names, Repr, Shape, Tagging, Var, Via};
 use crate::untagged::{Leaf, Pair};
@@ -636,6 +638,151 @@ pub fn index_tag(
     Some(quote! { match #read { #(#each)* #tail } })
 }
 
+// ---- a map's text key -----------------------------------------------------
+//
+// A map's key in a format whose keys are text — JSON's, TOML's and
+// BSON's — is written by `parso_format::TextKey` and read back by
+// `FromTextKey`. The standard library's key types say them in
+// `parso_format::via`; a type of one's own has them said by the `Read`
+// derive of such a format where the type says `text_key` in that
+// format's namespace and is one of the two shapes that spell a key: a
+// newtype of a key type and an enum of unit variants alone. Said once,
+// in one format's namespace: the traits are one pair for every format,
+// and no derive sees which others a type derives, so a second would be
+// E0119.
+
+/// Whether `key` is said on the type in a namespace that is neither
+/// `parso` nor the format's own: another format's, which its derive
+/// alone reads.
+fn said_elsewhere(c: &Container, key: &str) -> bool {
+    c.input.attrs.iter().any(|a| {
+        !a.path().is_ident("parso")
+            && !a.path().is_ident(c.spec.ns)
+            && matches!(&a.meta, syn::Meta::List(l) if l.tokens.to_string().split([' ', ',', '(', '=']).any(|t| t == key))
+    })
+}
+
+/// The variants of an enum of unit variants alone, told apart by their
+/// names and read as itself: the names its text is, which the trie of
+/// them a record format's `Read::TEXT` holds ([`crate::record`]) and its
+/// text as a map's key ([`text_key`]) are both made of. `None` for any
+/// other type: a variant that holds a value is a map, an `other` reads
+/// any name, a `repr` reads a number, a type read `from` or `try_from`
+/// another reads what that one reads, and an enum of no variant reads
+/// none.
+pub fn unit_variants(c: &Container) -> Option<&[Var]> {
+    let Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::External, .. }, .. } = &c.body else { return None };
+    (c.read.is_own() && !vars.is_empty() && vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other)).then_some(vars.as_slice())
+}
+
+/// The `where` clause of an impl of the type's own predicates and
+/// `added` beside them, or nothing where there is neither.
+fn where_and(c: &Container, added: Option<TokenStream2>) -> TokenStream2 {
+    let own: Vec<_> = c.input.generics.where_clause.iter().flat_map(|w| w.predicates.iter()).map(|p| quote! { #p }).collect();
+    let added: Vec<_> = added.into_iter().collect();
+    match (own.is_empty(), added.is_empty()) {
+        (true, true) => quote! {},
+        _ => quote! { where #(#own,)* #(#added)* },
+    }
+}
+
+/// A type's text as a map's key, where the type says `text_key` in the
+/// format's own namespace and is [`unit_variants`]' — its names and
+/// `alias`es, written by the write name — or a newtype ([`Layout::Newtype`],
+/// read and written as its own type): the field's text. `impl TextKey`
+/// and `impl FromTextKey<'i>` for it, the traits as `#krate::__private::`'s;
+/// a newtype's where clause is its field's type a key — `where K:
+/// TextKey` — so a newtype of a type parameter is a key where the
+/// parameter is, and one of what is no key is refused there by the
+/// compiler, at the clause. Nothing for a type that says no `text_key`.
+/// A refusal, a `compile_error!`, for a type read or written through a
+/// conversion (`from`, `try_from`, `into`) or `validate`d — what it
+/// spells is another type's, or checked where it is read, which a key's
+/// text cannot say — for an enum with a `skip`ped variant, which no
+/// text is written as, and for `text_key` said in another format's
+/// namespace too, which would say the traits twice.
+pub fn text_key(c: &Container, krate: &TokenStream2) -> TokenStream2 {
+    let Some(said) = c.said.get("text_key") else { return quote! {} };
+    let refuse = |at: proc_macro2::Span, what: &str| syn::Error::new(at, format!("`text_key`: {what}")).to_compile_error();
+    if said_elsewhere(c, "text_key") {
+        return refuse(said.span, "said in another format's namespace too; the traits are one pair for every format, so it is said once, in one of them");
+    }
+    let not = |what: &str| refuse(said.span, &format!("the type is {what}, which spells no key of its own; a newtype of a key type or an enum of unit variants alone does"));
+    if !c.read.is_own() || !c.write.is_own() || c.validate.is_some() {
+        return not("read or written through a conversion, or `validate`d");
+    }
+    let name = &c.ident;
+    let (text_key, from_text_key) = (quote! { #krate::__private::TextKey }, quote! { #krate::__private::FromTextKey });
+    let (cow, result, string) = (quote! { ::std::borrow::Cow }, quote! { ::core::result::Result }, quote! { ::std::string::String });
+    let (impl_generics, ty_generics, _) = c.input.generics.split_for_impl();
+    let (life, echoed) = (trait_lifetime(&c.input.generics), echoed_params(&c.input.generics));
+    let from_text = |where_clause: &TokenStream2, body: TokenStream2| {
+        quote! {
+            impl<#life #(, #echoed)*> #from_text_key<#life> for #name #ty_generics #where_clause {
+                fn from_text(text: #cow<#life, str>) -> #result<Self, #string> {
+                    #body
+                }
+            }
+        }
+    };
+    match &c.body {
+        Body::Struct { shape, layout: Layout::Newtype(at), .. } => {
+            let f = &shape.fields()[*at];
+            if !f.is_keyed() || !f.read.is_own() || !f.write.is_own() || f.validate.is_some() {
+                return not("a newtype whose one field is read or written through a conversion, or `validate`d");
+            }
+            let (ty, member) = (&f.ty, &f.member);
+            let (written_where, read_where) = (where_and(c, Some(quote! { #ty: #text_key })), where_and(c, Some(quote! { #ty: #from_text_key<#life> })));
+            let read = from_text(&read_where, quote! {
+                #from_text_key::from_text(text).map(|__v| #name { #member: __v })
+            });
+            quote! {
+                impl #impl_generics #text_key for #name #ty_generics #written_where {
+                    fn to_text(&self) -> #cow<'_, str> {
+                        #text_key::to_text(&self.#member)
+                    }
+                }
+                #read
+            }
+        }
+        Body::Enum { .. } => {
+            let Some(vars) = unit_variants(c) else { return not("neither a newtype nor an enum of unit variants alone") };
+            if !c.skipped().is_empty() {
+                return not("an enum with a `skip`ped variant, which no text is written as");
+            }
+            // Written, a variant is its write name; read, by each of its
+            // names — the names the enum's own read takes.
+            let written = vars.iter().map(|v| {
+                let id = &v.ident;
+                let text = v.write_name.as_ref().unwrap_or(&v.name);
+                quote! { #name::#id => #cow::Borrowed(#text), }
+            });
+            let read = vars.iter().map(|v| {
+                let id = &v.ident;
+                let pats = v.read_names().map(|n| quote! { #n });
+                quote! { #(#pats)|* => #result::Ok(#name::#id), }
+            });
+            let said: Vec<String> = vars.iter().flat_map(|v| v.read_names()).map(|n| format!("`{n}`")).collect();
+            let (said, own) = (said.join(", "), where_and(c, None));
+            let from_text = from_text(&own, quote! {
+                match text.as_ref() {
+                    #(#read)*
+                    _ => #result::Err(::std::format!("expected one of {} as a key, found {text:?}", #said)),
+                }
+            });
+            quote! {
+                impl #impl_generics #text_key for #name #ty_generics #own {
+                    fn to_text(&self) -> #cow<'_, str> {
+                        match self { #(#written)* }
+                    }
+                }
+                #from_text
+            }
+        }
+        _ => not("neither a newtype nor an enum of unit variants alone"),
+    }
+}
+
 // ---- the untagged order check, every by-name format's ------------------
 //
 // The record derive's and JSON's each held an untagged enum's order its
@@ -837,6 +984,117 @@ impl Order<'_> {
 mod tests {
     use super::*;
     use quote::quote;
+
+    fn json(src: &str) -> Container {
+        crate::model::parse(&syn::parse_str(src).unwrap(), &crate::model::fixtures::JSON, crate::model::Direction::Read).unwrap()
+    }
+
+    /// The text-key impls `ReadJson` says of `src`, whitespace-free, as
+    /// [`flat`] makes what is expected of them.
+    fn said(src: &str) -> String {
+        flat(&text_key(&json(src), &quote! { ::parso_json }).to_string())
+    }
+
+    fn flat(s: &str) -> String {
+        s.split_whitespace().collect()
+    }
+
+    fn has(out: &str, what: &str) -> bool {
+        let (out, what) = (flat(out), flat(what));
+        out.contains(&what)
+    }
+
+    /// A newtype of a key type and an enum of unit variants alone are a
+    /// map's text key where the type says `text_key`: `TextKey` written by
+    /// the newtype's field and by the variants' write names, `FromTextKey`
+    /// read by the field and by each of the variants' names and `alias`es,
+    /// the rest refused naming them; a newtype's where clause its field a
+    /// key, so a newtype of a type parameter compiles and is a key where
+    /// the parameter is one, and one of what is no key is refused by the
+    /// compiler there (`docs/derive.md`). Nothing is said for a type that
+    /// says no `text_key`, and the parent said nothing for any.
+    #[test]
+    fn a_newtype_and_a_unit_enum_say_the_text_key_where_text_key_is_said() {
+        assert_eq!(text_key(&json("struct N(u64);"), &quote! { ::parso_json }).to_string(), "", "not said: nothing");
+        let out = said(r#"#[json(text_key)] struct N(String);"#);
+        assert!(has(&out, r#"impl ::parso_json::__private::TextKey for N where String: ::parso_json::__private::TextKey { fn to_text(&self) -> ::std::borrow::Cow<'_, str> { ::parso_json::__private::TextKey::to_text(&self.0) } }"#), "{out}");
+        assert!(has(&out, r#"impl<'i> ::parso_json::__private::FromTextKey<'i> for N where String: ::parso_json::__private::FromTextKey<'i> { fn from_text(text: ::std::borrow::Cow<'i, str>) -> ::core::result::Result<Self, ::std::string::String> { ::parso_json::__private::FromTextKey::from_text(text).map(|__v| N { 0: __v }) } }"#), "{out}");
+        let out = said(r#"#[json(text_key)] #[parso(transparent)] struct T { inner: u32 }"#);
+        assert!(has(&out, r#"::parso_json::__private::TextKey::to_text(&self.inner)"#) && has(&out, r#"|__v| T { inner: __v }"#), "a named newtype by its member: {out}");
+        let out = said(r#"#[json(text_key)] struct W<T>(T) where T: Clone;"#);
+        assert!(has(&out, r#"impl<T> ::parso_json::__private::TextKey for W<T> where T: Clone, T: ::parso_json::__private::TextKey {"#), "the type's own where clause beside the field's: {out}");
+        assert!(has(&out, r#"impl<'i, T> ::parso_json::__private::FromTextKey<'i> for W<T> where T: Clone, T: ::parso_json::__private::FromTextKey<'i> {"#), "{out}");
+
+        let out = said(r#"#[parso(rename_all = "kebab-case")] #[json(text_key)] enum E { Auto, #[parso(alias = "quit")] BreakWay }"#);
+        assert!(has(&out, r#"match self { E::Auto => ::std::borrow::Cow::Borrowed("auto"), E::BreakWay => ::std::borrow::Cow::Borrowed("break-way"), }"#), "written by the names: {out}");
+        assert!(has(&out, r#"match text.as_ref() { "auto" => ::core::result::Result::Ok(E::Auto), "break-way" | "quit" => ::core::result::Result::Ok(E::BreakWay), _ => ::core::result::Result::Err(::std::format!("expected one of {} as a key, found {text:?}", "`auto`, `break-way`, `quit`")), }"#), "read by the names and aliases: {out}");
+        // The write name where `rename_all` splits them.
+        let out = said(r#"#[parso(rename_all(read = "snake_case", write = "UPPERCASE"))] #[json(text_key)] enum E { OneTwo }"#);
+        assert!(has(&out, r#"E::OneTwo => ::std::borrow::Cow::Borrowed("ONETWO")"#) && has(&out, r#""one_two" => ::core::result::Result::Ok(E::OneTwo)"#), "{out}");
+    }
+
+    /// What is no key's shape is refused where `text_key` is said of it,
+    /// as a type read or written through a conversion or `validate`d is:
+    /// the names of the two shapes, in the message.
+    #[test]
+    fn text_key_is_refused_of_what_spells_no_key() {
+        let refuse = |src: &str, what: &str| {
+            let out = said(src);
+            assert!(has(&out, "compile_error") && has(&out, what), "{src}: {out}");
+        };
+        let neither = "the type is neither a newtype nor an enum of unit variants alone, which spells no key of its own";
+        refuse(r#"#[json(text_key)] struct S { a: u8 }"#, neither);
+        refuse(r#"#[json(text_key)] enum E { A, N(u64) }"#, neither);
+        refuse(r#"#[json(text_key)] #[parso(tag = "t")] enum E { A }"#, neither);
+        refuse(r#"#[json(text_key)] #[parso(repr)] enum E { A }"#, neither);
+        refuse(r#"#[json(text_key)] enum E { A, #[parso(other)] Other }"#, neither);
+        refuse(r#"#[json(text_key)] enum E { A, #[parso(skip)] B }"#, "the type is an enum with a `skip`ped variant, which no text is written as");
+        refuse(r#"#[json(text_key)] #[parso(from = Under)] struct N(Under);"#, "the type is read or written through a conversion, or `validate`d");
+        refuse(r#"#[json(text_key)] #[parso(validate = check)] struct N(String);"#, "the type is read or written through a conversion, or `validate`d");
+        refuse(r#"#[json(text_key)] struct N(#[parso(as = A)] String);"#, "the type is a newtype whose one field is read or written through a conversion, or `validate`d");
+        // The unit-variant predicate is the trie's: the same types, no more.
+        for src in [r#"enum E { A, B }"#, r#"#[parso(rename_all = "kebab-case")] enum E { BreakWay }"#] {
+            assert!(unit_variants(&json(src)).is_some(), "{src}");
+        }
+        for src in [
+            r#"enum E { A, N(u64) }"#,
+            r#"enum E { A, #[parso(other)] Other }"#,
+            r#"#[parso(repr)] enum E { A, B }"#,
+            r#"#[parso(untagged)] enum E { N(u64), S(String) }"#,
+            r#"#[parso(tag = "t")] enum E { A, B }"#,
+            r#"#[parso(from = Under)] enum E { A, B }"#,
+            r#"struct S { a: u8 }"#,
+        ] {
+            assert!(unit_variants(&json(src)).is_none(), "{src}");
+        }
+    }
+
+    /// `text_key` is said once, in one format's namespace: said in
+    /// another's too, the derive refuses it — a second `impl` of the one
+    /// pair would be E0119, and no derive sees which others a type
+    /// derives.
+    #[test]
+    fn text_key_is_said_once() {
+        let out = said(r#"#[json(text_key)] #[toml(text_key)] enum E { A }"#);
+        assert!(has(&out, "compile_error") && has(&out, "said in another format's namespace too"), "{out}");
+        // Another format's namespace is not read: MessagePack's derive,
+        // whose keys may be integers and which says no text key, sees
+        // `#[json(text_key)]` and says nothing.
+        let msgpack = crate::model::parse(&syn::parse_str(r#"#[json(text_key)] enum E { A }"#).unwrap(), &crate::model::fixtures::MSGPACK, crate::model::Direction::Read).unwrap();
+        assert!(unit_variants(&msgpack).is_some() && text_key(&msgpack, &quote! { ::parso_msgpack }).to_string().is_empty(), "the other's namespace is not read");
+        // In the shared namespace it is no key — it names which derive
+        // speaks, so it goes in a format's own — and in the namespace of a
+        // format whose keys are not text.
+        let refused = |src: String, spec: &'static crate::model::Spec| {
+            crate::model::parse(&syn::parse_str(&src).unwrap(), spec, crate::model::Direction::Read).err().expect("refused")
+        };
+        let e = refused(r#"#[parso(text_key)] enum E { A }"#.to_string(), &crate::model::fixtures::JSON);
+        assert!(e.to_string().contains("`text_key` is no attribute of a struct or an enum here"), "{e}");
+        for spec in [&crate::model::fixtures::MSGPACK, &crate::model::fixtures::CBOR, &crate::model::fixtures::XML] {
+            let own = refused(format!(r#"#[{}(text_key)] struct N(u64);"#, spec.ns), spec);
+            assert!(own.to_string().contains("`text_key` is no attribute"), "{}: {own}", spec.shown);
+        }
+    }
 
     #[test]
     fn bounds_are_added_or_said() {

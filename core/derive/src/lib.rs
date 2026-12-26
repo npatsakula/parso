@@ -14,7 +14,8 @@
 //!   record derive and a format's own derive both say: said once,
 //!   with a parameter where the formats' emissions differ — the
 //!   untagged order check's consts and checks among them,
-//!   [`emit::Order`].
+//!   [`emit::Order`], and a type's text as a map's key where it says
+//!   `text_key`, [`emit::text_key`].
 //! - [`fields`] is a derived struct's hidden `Fields` and `WriteFields` —
 //!   what a struct that has it `flatten`ed reads and writes through — and
 //!   an enum's with a `tag`, emitted once for the record derive and

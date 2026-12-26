@@ -40,7 +40,11 @@
 //! languages of what they read. A name no variant has is
 //! the `other` variant where one is. An enum of unit variants alone says
 //! its `Read::TEXT`: the trie of its names and `alias`es, `exact`, so
-//! beside a text adapter's language it is told apart by name.
+//! beside a text adapter's language it is told apart by name. Where it
+//! says `text_key` in the format's own namespace, and a newtype of a key
+//! type does too, the read says beside itself the type's text as a map's
+//! key, `TextKey` and `FromTextKey` ([`emit::text_key`]) — the formats
+//! whose keys are text have the key among their `own_keys`.
 //!
 //! What is emitted calls the crate that [`Format`] names, which is to
 //! have, `Marker` being its type that is the format,
@@ -49,7 +53,7 @@
 //!
 //! ```text
 //! krate::{Format, Key, Read, ReadAs, Write, WriteAs, Marker, Error, Reader, Record}, Key and Record parso-core's
-//! krate::Got, krate::__private::{kind, lang, find_tag, Fields, WriteFields, CountFields, Rest, FromBytes, ToBytes, write_raw}
+//! krate::Got, krate::__private::{kind, lang, find_tag, Fields, WriteFields, CountFields, Rest, FromBytes, ToBytes, write_raw, TextKey, FromTextKey}
 //! Reader: Clone, parso_format::RecordReader (its pos, begin_record, more, key and skip_value said once for find_tag)
 //! Reader::{pos, value, skip_value, begin_record, more, key, raw_since,
 //!          begin_array_of, end_array_of, begin_variant -> (Key, bool), end_variant,
@@ -65,7 +69,7 @@
 
 use crate::emit;
 use crate::fields::{self, Dialect, Pending};
-use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Repr, Shape, Spec, Tagging, Var, Via};
+use crate::model::{self, trait_lifetime, Body, Container, Direction, Field, Layout, Shape, Spec, Tagging, Var, Via};
 use parso_core::re::Re;
 use parso_core::LangTables;
 use proc_macro2::{Literal, TokenStream as TokenStream2};
@@ -175,19 +179,13 @@ fn names_text(c: &Container, krate: &TokenStream2) -> Option<TokenStream2> {
     })
 }
 
-/// The trie of an enum of unit variants alone, read by their names: its
-/// names and `alias`es as the tables a `Lang` holds, exactly the texts
-/// it reads — built as `lang;` builds a parser's. `None` for any other
-/// type: an `other` variant reads any name; a type read `from` or
-/// `try_from` another reads what that one reads, its own to say; and a
-/// trie past what the tables address — more states and classes together
-/// than a `u16` transition names — is left unsaid too.
+/// The trie of an enum of unit variants alone, read by their names
+/// ([`emit::unit_variants`]): its names and `alias`es as the tables a
+/// `Lang` holds, exactly the texts it reads — built as `lang;` builds a
+/// parser's. A trie past what the tables address — more states and
+/// classes together than a `u16` transition names — is left unsaid.
 fn names_tables(c: &Container) -> Option<LangTables> {
-    let Body::Enum { vars, repr: Repr::Tagged { tagging: Tagging::External, .. }, .. } = &c.body else { return None };
-    if !c.read.is_own() || vars.is_empty() || !vars.iter().all(|v| matches!(v.shape, Shape::Unit) && !v.other) {
-        return None;
-    }
-    let names = vars.iter().flat_map(|v| v.read_names()).map(|n| Re::string(n.chars()));
+    let names = emit::unit_variants(c)?.iter().flat_map(|v| v.read_names()).map(|n| Re::string(n.chars()));
     LangTables::of(&Re::union_all(names))
 }
 
@@ -1563,7 +1561,12 @@ pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
     };
     let format = &own;
     let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.read_impl();
-    quote! { const _: () = { #out }; }
+    // A type's text as a map's key where it says `text_key` in this
+    // format's namespace and is a key's shape ([`emit::text_key`]): the
+    // format whose keys are text have the key among their `own_keys`,
+    // and the rest refuse it in theirs.
+    let text_key = emit::text_key(c, &format.krate);
+    quote! { const _: () = { #out #text_key }; }
 }
 
 /// [`read_of`] for the `Write` derive.
@@ -1668,6 +1671,8 @@ mod tests {
                 },
             ),
             ("newtype", quote! { struct N(u64); }),
+            ("text key newtype", quote! { #[toml(text_key)] struct N(u64); }),
+            ("text key enum", quote! { #[toml(text_key)] #[parso(rename_all = "kebab-case")] enum E { Auto, #[parso(alias = "quit")] BreakWay } }),
             ("unit", quote! { struct U; }),
             ("tuple", quote! { struct T(u8, bool, #[parso(skip)] u16); }),
             ("array", quote! { #[parso(array)] struct A { a: u8, b: u16 } }),

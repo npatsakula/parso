@@ -340,13 +340,26 @@ where
 /// A map's key in a format whose keys are text, JSON's, TOML's and
 /// BSON's, as it is written: a string as itself; an integer, a `bool`
 /// or a `char` as its text, `"7"`, so that `HashMap<u32, V>` is read and
-/// written there. [`FromTextKey`] reads it back.
+/// written there. [`FromTextKey`] reads it back. A type of one's own is
+/// a key where its `Read` derive says `text_key` in such a format's
+/// namespace and it is a newtype of a key type or an enum of unit
+/// variants alone; any other says the two traits itself.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not a map's text key",
+    label = "no `TextKey` for `{Self}`: it is not written as a key's text",
+    note = "a newtype of a key type or an enum of unit variants alone is one where its `Read` derive says `text_key` in a format's namespace: `#[json(text_key)]`, `#[toml(text_key)]` or `#[bson(text_key)]`, said once; any other type implements `TextKey` and `FromTextKey` itself"
+)]
 pub trait TextKey {
     /// The text it is written as.
     fn to_text(&self) -> Cow<'_, str>;
 }
 
 /// A map's key made of its text, where [`TextKey`] wrote it.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not made of a map's text key",
+    label = "no `FromTextKey` for `{Self}`: it is not read from a key's text",
+    note = "a newtype of a key type or an enum of unit variants alone is one where its `Read` derive says `text_key` in a format's namespace: `#[json(text_key)]`, `#[toml(text_key)]` or `#[bson(text_key)]`, said once; any other type implements `TextKey` and `FromTextKey` itself"
+)]
 pub trait FromTextKey<'i>: Sized {
     /// The key made of its text, or why it cannot be.
     fn from_text(text: Cow<'i, str>) -> Result<Self, String>;

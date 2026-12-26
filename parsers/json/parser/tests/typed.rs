@@ -1195,6 +1195,30 @@ fn maps_write_and_read_back() {
     assert_eq!(parso_json::write(&BTreeMap::<String, u32>::new()).unwrap(), "{}");
 }
 
+/// A key with no escape is borrowed from the input, as a `&str` value
+/// is, and one with an escape is owned: what `decode_key` gives a hand
+/// reader and a map's read passes `FromTextKey`, so a `&str` key reads
+/// where the key is clean — before, every key was copied, and every
+/// `&str` key refused.
+#[test]
+fn a_map_key_borrows_the_input_where_it_has_no_escape() {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use parso_json::Reader;
+    assert_eq!(read::<HashMap<&str, u8>>(r#"{"a":1}"#).unwrap(), [("a", 1)].into_iter().collect());
+    let e = read::<HashMap<&str, u8>>(r#"{"\u0061":1}"#).unwrap_err();
+    assert!(e.to_string().contains("not borrowed from the input"), "{e}");
+    assert_eq!(read::<HashMap<Cow<str>, u8>>(r#"{"\u0061":1}"#).unwrap(), [(Cow::Borrowed("a"), 1)].into_iter().collect());
+    let mut cur = Reader::new(r#"{"a":"b"}"#).unwrap();
+    assert!(cur.begin_object().unwrap());
+    let k = cur.next_key().unwrap().unwrap();
+    assert!(matches!(cur.decode_key(k).unwrap(), Cow::Borrowed("a")));
+    let mut cur = Reader::new(r#"{"\u0062":1}"#).unwrap();
+    assert!(cur.begin_object().unwrap());
+    let k = cur.next_key().unwrap().unwrap();
+    assert!(matches!(cur.decode_key(k).unwrap(), Cow::Owned(_)));
+}
+
 #[derive(Debug, PartialEq, ReadJson, Deserialize)]
 struct Nullable {
     a: Option<u32>,
@@ -1305,7 +1329,7 @@ fn the_driver_tier_reads_only_json() {
         let mut out = Vec::new();
         if cur.begin_object()? {
             while let Some(k) = cur.next_key()? {
-                out.push(cur.decode_key(k)?);
+                out.push(cur.decode_key(k)?.into_owned());
                 cur.skip_value()?;
             }
         }

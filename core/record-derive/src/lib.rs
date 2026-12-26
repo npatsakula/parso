@@ -13,6 +13,12 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 
+/// `text_key` in a format's own namespace: the type is a map's key — a
+/// newtype of a key type or an enum of unit variants alone — and the
+/// format's `Read` derive says `TextKey` and `FromTextKey` for it beside
+/// its read, once for every format ([`parso_derive::emit::text_key`]).
+const TEXT_KEY: model::OwnKey = model::OwnKey { key: "text_key", places: &[model::Place::Container], valued: false };
+
 /// MessagePack, as its derive says it: the model's every question of
 /// the format answered here, and what the record emission asks.
 const MSGPACK: Spec = Spec {
@@ -64,7 +70,9 @@ const BSON: Spec = Spec {
     nests_on_thread: false,
     by_name: true,
     empty_enum: false,
-    own_keys: &[],
+    // `text_key`: the type is a map's key, its `TextKey` and
+    // `FromTextKey` said by `ReadBson` beside its read.
+    own_keys: &[TEXT_KEY],
     refuses: &[(&[model::Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON")],
     passes: &[("ext", "MessagePack", "msgpack")],
 };
@@ -82,7 +90,8 @@ const TOML: Spec = Spec {
     nests_on_thread: false,
     by_name: true,
     empty_enum: false,
-    own_keys: &[],
+    // `text_key`, as `BSON` has it: said by `ReadToml`.
+    own_keys: &[TEXT_KEY],
     refuses: &[
         (&[model::Place::Variant], &["index"], ": a variant is named by an integer in MessagePack and CBOR, and under a `tag` in JSON"),
     ],
