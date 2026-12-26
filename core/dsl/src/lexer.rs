@@ -355,6 +355,21 @@ impl Expr {
         }
     }
 
+    /// The one text the expression is, where every part of it is a
+    /// literal: `"a" "b"` the text `"ab"`, `'a'` and `"ab"` themselves.
+    /// `None` where a class, a choice, a repetition or a word in any
+    /// case is in it — no one spelling. What a token's spelling const
+    /// is written for, and what the core [`Re::literal`] says of the
+    /// language the expression is.
+    pub fn literal(&self) -> Option<String> {
+        match &self.kind {
+            ExprKind::Sym(c) => Some(c.to_string()),
+            ExprKind::Str(s) => Some(s.clone()),
+            ExprKind::Concat(parts) => parts.iter().map(Expr::literal).collect(),
+            _ => None,
+        }
+    }
+
     /// The language of a lowered expression.
     pub fn re(&self) -> Re<char> {
         match &self.kind {

@@ -386,7 +386,7 @@ impl Handle {
             return Err(unknown);
         }
         let proved = parso_core::re::bounded_by(GRAMMAR_WORK, || {
-            lowered.prove(spelling, By::Tables("a handle parses by LR(1) tables only"))
+            lowered.prove(grammar, spelling, By::Tables("a handle parses by LR(1) tables only"))
         });
         let proven = match proved {
             Some(Ok(proven)) => proven,
@@ -441,12 +441,10 @@ impl Handle {
             }
         }
         let plan = lr.plan();
+        // What each column's terminal is called by: the grammar's one
+        // wording of a terminal, its `label` words where it says them.
         let said: Vec<String> = (0..plan.cols())
-            .map(|col| match plan.term(Col(col as u32)) {
-                ExpectedTerm::Term(Term::Exact(c)) => grammar.labels.iter().find(|(exact, _)| *exact == c).map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
-                ExpectedTerm::Term(Term::Payload(p)) => grammar.token_labels.iter().find(|(token, _)| *token == p).map_or(p, |(_, text)| text.clone()),
-                ExpectedTerm::Eof => "end of input".to_string(),
-            })
+            .map(|col| grammar.said(&plan.term(Col(col as u32))))
             .collect();
         let cols: Vec<u32> = names
             .iter()

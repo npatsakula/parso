@@ -2,7 +2,7 @@
 
 use crate::{Error, At};
 use parso_core::cfg::{Checked, Sym};
-use parso_core::lr::{Lr, Refusal};
+use parso_core::lr::{ExpectedTerm, Lr, Refusal, Term};
 use parso_core::nu::Certificate;
 use std::collections::BTreeSet;
 
@@ -490,6 +490,32 @@ impl Lowering<'_> {
 }
 
 impl Grammar {
+    /// What an error calls a terminal by: the words its `label` says
+    /// where the grammar declares one, else the terminal itself in
+    /// quotes; a token by its `label`'s words, else its name; the end
+    /// of input as such. The one wording of a terminal, read of the
+    /// grammar's own word tables — what the macros' compile-time
+    /// report, the handle, the report and the refusal each said their
+    /// own way before. `Pn` is the name's type, borrowed (`&str`) or
+    /// owned (`String`), as the caller's tables hold it.
+    pub fn said<Pn: AsRef<str>>(&self, term: &ExpectedTerm<char, Pn>) -> String {
+        match term {
+            ExpectedTerm::Term(Term::Exact(c)) => self
+                .labels
+                .iter()
+                .find(|(exact, _)| exact == c)
+                .map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
+            ExpectedTerm::Term(Term::Payload(p)) => {
+                let name: &str = p.as_ref();
+                self.token_labels
+                    .iter()
+                    .find(|(token, _)| token == name)
+                    .map_or_else(|| name.to_string(), |(_, text)| text.clone())
+            }
+            ExpectedTerm::Eof => "end of input".to_string(),
+        }
+    }
+
     /// The first name a rule says that is no rule, no tier and none of
     /// `tokens`, a lexer's, or that a `terminal` or `ignore` says and is
     /// none of `tokens`: refused at the name.
@@ -900,8 +926,10 @@ impl Lowered {
     ///
     /// `spelling` is what a parser's exact terminals stand for, each as
     /// it is to be shown; one that has none is shown as its character.
-    /// Nothing is worked out for a grammar that is proven.
-    pub fn prove(&self, spelling: &[(char, String)], by: By) -> Result<Proven<'_>, Unproven<'_>> {
+    /// Nothing is worked out for a grammar that is proven. `model` is
+    /// the grammar this was lowered of — its word tables are what a
+    /// refusal says a terminal by ([`Grammar::said`]).
+    pub fn prove(&self, model: &Grammar, spelling: &[(char, String)], by: By) -> Result<Proven<'_>, Unproven<'_>> {
         let none = || Construction { lr: None, canonical: 0, refusal: None };
         let rows = self
             .rows
@@ -927,7 +955,7 @@ impl Lowered {
             By::Forest => None,
             By::Tables(instead) => Some(instead),
         };
-        match crate::refusal::refusal(self, &built, &certificate, spelling, instead, construction.refusal.as_ref()) {
+        match crate::refusal::refusal(self, model, &built, &certificate, spelling, instead, construction.refusal.as_ref()) {
             Some(error) => Err(Unproven { error, certificate: Some(certificate), construction }),
             None => Ok(Proven { grammar, start: self.start.as_str(), certificate, construction }),
         }

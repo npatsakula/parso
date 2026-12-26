@@ -225,14 +225,16 @@ fn halves<T>(trees: &[Tree], whole: At, read: impl FnOnce(bool, &str, At, &[Tree
         match kw.as_str() {
             "mode" if !is_bytes => tokens.extend_from_slice(statement),
             "use" if !is_bytes => uses.push(said_use(statement)?),
-            "terminal" | "tokens" => {
-                return Err(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
-            }
             "rule" => rules.extend_from_slice(statement),
             // Both are always on, and may be written.
-            "ast" | "reader" => {}
-            "start" | "label" | "skip" | "choose" | "ignore" | "nesting" | "tables" | "steps" => directives.extend_from_slice(statement),
-            _ => tokens.extend_from_slice(statement),
+            _ => match Directive::of(kw) {
+                Some(Directive::Ast | Directive::Reader) => {}
+                Some(Directive::Tokens | Directive::Terminal) => {
+                    return Err(Error::new(first.at, format!("`{kw}` is `grammar!`'s: here a rule names a token by its name or by its text")));
+                }
+                Some(_) => directives.extend_from_slice(statement),
+                None => tokens.extend_from_slice(statement),
+            },
         }
     }
     directives.extend(rules);
@@ -1037,6 +1039,73 @@ enum Body {
     Extension,
 }
 
+/// A directive a grammar's or a parser's body says, `tokens path;` to
+/// `ast spans;`: the words the halves' dispatch and the body's own
+/// reader both read, and the body's refusal says — one table of them,
+/// and not a list of words in each of its readers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Directive {
+    Tokens,
+    Start,
+    Label,
+    Terminal,
+    Skip,
+    Choose,
+    Ignore,
+    Nesting,
+    Tables,
+    Steps,
+    Reader,
+    Ast,
+}
+
+impl Directive {
+    /// Every directive, in the order the body's refusal says them.
+    const ALL: [Directive; 12] = [
+        Directive::Tokens,
+        Directive::Start,
+        Directive::Label,
+        Directive::Terminal,
+        Directive::Skip,
+        Directive::Choose,
+        Directive::Ignore,
+        Directive::Nesting,
+        Directive::Tables,
+        Directive::Steps,
+        Directive::Reader,
+        Directive::Ast,
+    ];
+
+    /// The word it is said by.
+    fn word(self) -> &'static str {
+        match self {
+            Directive::Tokens => "tokens",
+            Directive::Start => "start",
+            Directive::Label => "label",
+            Directive::Terminal => "terminal",
+            Directive::Skip => "skip",
+            Directive::Choose => "choose",
+            Directive::Ignore => "ignore",
+            Directive::Nesting => "nesting",
+            Directive::Tables => "tables",
+            Directive::Steps => "steps",
+            Directive::Reader => "reader",
+            Directive::Ast => "ast",
+        }
+    }
+
+    /// The directive a word says, `None` where it says none.
+    fn of(word: &str) -> Option<Directive> {
+        Self::ALL.into_iter().find(|directive| directive.word() == word)
+    }
+
+    /// Every directive's word, in the order the body's refusal says
+    /// them, each quoted: what `expected …` lists.
+    fn words() -> String {
+        Self::ALL.iter().map(|directive| format!("`{}`", directive.word())).collect::<Vec<_>>().join(", ")
+    }
+}
+
 fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> Result<Grammar, Error> {
     let (text, partial) = (body != Body::Grammar, body == Body::Extension);
     let mut out = Grammar {
@@ -1061,24 +1130,9 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
     let named = |input: &mut Cursor<'_>| input.ident().map(|(name, pos)| Named { name, pos });
     while !content.is_empty() {
         let (kw, kw_at) = content.ident()?;
-        match kw.as_str() {
-            "tokens" => {
-                let pos = content.pos();
-                out.tokens = Some(Named { name: path(content)?, pos });
-            }
-            "start" => out.start = Some(named(content)?),
-            "label" => {
-                if content.peek_char() {
-                    let (c, _) = content.char()?;
-                    content.punct("=")?;
-                    out.labels.push((c, content.string()?.0));
-                } else {
-                    let (token, _) = content.ident()?;
-                    content.punct("=")?;
-                    out.token_labels.push((token, content.string()?.0));
-                }
-            }
-            "rule" => {
+        let directive = match Directive::of(&kw) {
+            Some(directive) => directive,
+            None if kw == "rule" => {
                 let (rule, rule_at) = content.ident()?;
                 let (mut body, _) = content.group(Delim::Brace)?;
                 let mut tiers: Vec<Tier> = Vec::new();
@@ -1111,22 +1165,45 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                 out.rules.push(Rule { name: rule, pos: rule_at, tiers, alts });
                 continue;
             }
-            "terminal" => {
+            None => {
+                return Err(Error::new(kw_at, format!("expected {} or `rule`, got `{kw}`", Directive::words())));
+            }
+        };
+        match directive {
+            Directive::Tokens => {
+                let pos = content.pos();
+                out.tokens = Some(Named { name: path(content)?, pos });
+            }
+            Directive::Start => out.start = Some(named(content)?),
+            Directive::Label => {
+                if content.peek_char() {
+                    let (c, _) = content.char()?;
+                    content.punct("=")?;
+                    out.labels.push((c, content.string()?.0));
+                } else {
+                    let (token, _) = content.ident()?;
+                    content.punct("=")?;
+                    out.token_labels.push((token, content.string()?.0));
+                }
+            }
+            Directive::Terminal => {
                 let (exact, _) = content.char()?;
                 content.punct("=")?;
                 out.terminals.push(Terminal { exact, token: named(content)? });
             }
-            "skip" => out.skips.push(named(content)?),
-            "ast" | "steps" | "reader" => {
-                let flag = match kw.as_str() {
-                    "ast" => &mut out.ast,
-                    "steps" => &mut out.steps,
+            Directive::Skip => out.skips.push(named(content)?),
+            Directive::Ast | Directive::Steps | Directive::Reader => {
+                let flag = match directive {
+                    Directive::Ast => &mut out.ast,
+                    Directive::Steps => &mut out.steps,
                     _ => &mut out.reader,
                 };
                 if flag.replace(kw_at).is_some() {
                     return Err(Error::new(kw_at, format!("`{kw}` is declared twice")));
                 }
-                if kw == "ast" && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos())) {
+                if directive == Directive::Ast
+                    && let Some((word, at)) = content.name(0).map(|w| (w.to_string(), content.pos()))
+                {
                     if word != "spans" {
                         return Err(Error::new(at, "expected `;` or `spans`: `ast;` or `ast spans;`"));
                     }
@@ -1134,27 +1211,18 @@ fn grammar_body(content: &mut Cursor<'_>, name: String, at: At, body: Body) -> R
                     out.ast_spans = true;
                 }
             }
-            "tables" => out.tables = true,
-            "nesting" => out.nesting = Some(number(&content.int()?)?),
-            "ignore" | "choose" => loop {
+            Directive::Tables => out.tables = true,
+            Directive::Nesting => out.nesting = Some(number(&content.int()?)?),
+            Directive::Ignore | Directive::Choose => loop {
                 let name = named(content)?;
-                match kw.as_str() {
-                    "ignore" => out.ignores.push(name),
+                match directive {
+                    Directive::Ignore => out.ignores.push(name),
                     _ => out.chooses.push(name),
                 }
                 if content.eat(",").is_none() {
                     break;
                 }
             },
-            other => {
-                return Err(Error::new(
-                    kw_at,
-                    format!(
-                        "expected `tokens`, `start`, `label`, \
-                         `terminal`, `skip`, `choose`, `ignore`, `nesting`, `tables`, `steps`, `reader`, `ast` or `rule`, got `{other}`"
-                    ),
-                ));
-            }
         }
         content.punct(";")?;
     }

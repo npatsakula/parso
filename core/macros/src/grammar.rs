@@ -262,7 +262,7 @@ pub(crate) fn expand_grammar(
         }),
         None => By::Forest,
     };
-    let proven = match lowered.prove(&parsed.spelling, by) {
+    let proven = match lowered.prove(&parsed.model, &parsed.spelling, by) {
         Ok(proven) => proven,
         Err(unproven) => return Err(parsed.spans.error(&unproven.error).into()),
     };
@@ -369,33 +369,37 @@ pub(crate) fn expand_grammar(
 
     // Emission.
     let module = Ident::new(&parsed.name.to_string().to_lowercase(), parsed.name.span());
-    // A row's node is its nonterminal, by construction (see the vocabulary note).
-    let row_code = rows.iter().map(|(_, nt, prod, syms)| {
+    // A row's node is its nonterminal, by construction (see the vocabulary
+    // note); the row said in its parts, the quote's repetition taking them
+    // in lockstep with the row's symbols one level in.
+    let node_code: Vec<TokenStream2> = rows.iter().map(|(_, nt, _, _)| {
         let nv = node_of(nt);
-        let sym_code = syms.iter().map(|s| match s {
-            Sym::Exact(c) => quote! { #runtime::cfg::Sym::Exact(#c) },
-            Sym::Payload(p) => quote! { #runtime::cfg::Sym::Payload(#p) },
-            Sym::NonTerm(n) => {
-                let v = node_of(n);
-                quote! { #runtime::cfg::Sym::NonTerm(Node::#v) }
-            }
-        });
-        match prod {
-            Some(p) => {
-                let pv = &prod_vocab
-                    .iter()
-                    .find(|(_, o)| o == p)
-                    .expect("every prod entered the vocabulary")
-                    .0;
-                quote! {
-                    (Node::#nv, Node::#nv, ::core::option::Option::Some(Prod::#pv), ::std::vec![#(#sym_code),*]),
-                }
-            }
-            None => quote! {
-                (Node::#nv, Node::#nv, ::core::option::Option::None, ::std::vec![#(#sym_code),*]),
-            },
+        quote! { Node::#nv }
+    }).collect();
+    let prod_code: Vec<TokenStream2> = rows.iter().map(|(_, _, prod, _)| match prod {
+        Some(p) => {
+            let pv = &prod_vocab
+                .iter()
+                .find(|(_, o)| o == p)
+                .expect("every prod entered the vocabulary")
+                .0;
+            quote! { ::core::option::Option::Some(Prod::#pv) }
         }
-    });
+        None => quote! { ::core::option::Option::None },
+    }).collect();
+    let sym_code: Vec<Vec<TokenStream2>> = rows
+        .iter()
+        .map(|(_, _, _, syms)| {
+            syms.iter().map(|s| match s {
+                Sym::Exact(c) => quote! { #runtime::cfg::Sym::Exact(#c) },
+                Sym::Payload(p) => quote! { #runtime::cfg::Sym::Payload(#p) },
+                Sym::NonTerm(n) => {
+                    let v = node_of(n);
+                    quote! { #runtime::cfg::Sym::NonTerm(Node::#v) }
+                }
+            }).collect()
+        })
+        .collect();
     let node_variants = node_vocab.iter().map(|(v, _)| quote! { #v });
     let prod_variants = prod_vocab.iter().map(|(v, _)| quote! { #v });
     let node_display = node_vocab.iter().map(|(v, o)| {
@@ -599,18 +603,10 @@ pub(crate) fn expand_grammar(
                 .0
                 .clone()
         };
-        // What `describe_expected` says at run time, said here.
-        let describe_term = |t: &parso_core::lr::ExpectedTerm<char, &str>| match t {
-            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Exact(c)) => labels
-                .iter()
-                .find(|(x, _)| x == c)
-                .map_or_else(|| format!("'{c}'"), |(_, text)| text.clone()),
-            parso_core::lr::ExpectedTerm::Term(parso_core::lr::Term::Payload(p)) => token_labels
-                .iter()
-                .find(|(n, _)| n == p)
-                .map_or_else(|| p.to_string(), |(_, text)| text.clone()),
-            parso_core::lr::ExpectedTerm::Eof => "end of input".to_string(),
-        };
+        // What `describe_expected` says at run time, said here: the
+        // grammar's one wording of a terminal, its `label` words where
+        // it says them (see `Grammar::said`).
+        let describe_term = |t: &parso_core::lr::ExpectedTerm<char, &str>| parsed.model.said(t);
         let mut seen = std::collections::BTreeSet::new();
         let declared = skips
             .iter()
@@ -855,7 +851,7 @@ pub(crate) fn expand_grammar(
             pub fn grammar(
             ) -> #runtime::cfg::Grammar<char, &'static str, Node, Prod, Node> {
                 #runtime::cfg::Grammar::from_prods([
-                    #(#row_code)*
+                    #((#node_code, #node_code, #prod_code, ::std::vec![#(#sym_code),*]),)*
                 ])
                 .expect("validated at compile time")
             }

@@ -1,0 +1,6 @@
+// A lexer in a file, for `lexer!(file = …)`, whose token is two
+// literals beside each other: the one text they spell.
+Two {
+    ws  = [' '];
+    Tok = "a" "b";
+}

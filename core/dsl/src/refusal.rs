@@ -30,13 +30,14 @@ type Prod = (String, String);
 /// of a grammar that is refused.
 pub(crate) fn refusal(
     lowered: &Lowered,
+    grammar: &crate::grammar::Grammar,
     built: &Checked<'_, char, &str, &str, &str, &str>,
     certificate: &Certificate<char, &str, &str>,
     spelling: &[(char, String)],
     tables: Option<&str>,
     conflict: Option<&Refusal<char, &str, &str>>,
 ) -> Option<Error> {
-    let said = Said { lowered, spelling };
+    let said = Said { lowered, grammar, spelling };
     let permissive = "the DSL takes only grammars it proves unambiguous; `parso_core::cfg::Grammar` with the forest \
                       engine is the permissive tier";
     match certificate {
@@ -137,6 +138,9 @@ pub(crate) fn refusal(
 /// The grammar's names as the grammar says them.
 struct Said<'l> {
     lowered: &'l Lowered,
+    /// The grammar as it is written, its word tables what a terminal is
+    /// said by ([`Grammar::said`](crate::grammar::Grammar::said)).
+    grammar: &'l crate::grammar::Grammar,
     spelling: &'l [(char, String)],
 }
 
@@ -150,12 +154,11 @@ enum Operator {
 }
 
 impl Said<'_> {
-    /// An exact terminal as an error shows it.
+    /// An exact terminal as an error shows it: the grammar's one
+    /// wording of a terminal, by its `label` words where one is
+    /// declared, else the terminal itself in quotes.
     fn exact(&self, c: char) -> String {
-        match self.spelling.iter().find(|(exact, _)| *exact == c) {
-            Some((_, shown)) => shown.clone(),
-            None => format!("'{c}'"),
-        }
+        self.grammar.said(&ExpectedTerm::Term(Term::Exact::<char, &str>(c)))
     }
 
     /// An exact terminal as a rule writes it: a parser's text in double
@@ -450,11 +453,7 @@ impl Said<'_> {
     /// Where the LR(1) construction stops: what is read to there, the
     /// token next, and the two things to do.
     fn conflict(&self, conflict: &parso_core::lr::Conflict<char, &str, &str>) -> String {
-        let token = match &conflict.lookahead {
-            ExpectedTerm::Term(Term::Exact(c)) => self.exact(*c),
-            ExpectedTerm::Term(Term::Payload(p)) => p.to_string(),
-            ExpectedTerm::Eof => "the end of input".to_string(),
-        };
+        let token = self.grammar.said(&conflict.lookahead);
         let shift = || {
             let on: Vec<String> = self
                 .goes_on(conflict)

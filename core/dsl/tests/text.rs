@@ -66,8 +66,7 @@ fn a_parser_is_read_from_text() {
     let Tokens::Text(tokens) = &halves.tokens else { panic!("a lexer over text") };
     let Built::Plain(plain) = tokens.lower().unwrap().build().unwrap() else { panic!("a lexer of no modes") };
     assert_eq!(plain.checked.lex("let x = f(1, 2.5) ^ 2".chars()).map(|tokens| tokens.len()), Ok(11));
-    let lowered = halves.grammar.lower().unwrap();
-    assert_eq!(lowered.prove(&[], By::Forest).unwrap().certificate, Certificate::Lr1);
+    assert_eq!(halves.grammar.lower().unwrap().prove(&halves.grammar, &[], By::Forest).unwrap().certificate, Certificate::Lr1);
 }
 
 /// A lexer over bytes and a grammar beside it, each from its own text.

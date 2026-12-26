@@ -14,7 +14,7 @@ use crate::bridge::token_trait;
 use crate::dump::dumping;
 use crate::ir_arms;
 use crate::lexer::{
-    LexerInput, LexerOut, dsl_const, ir_static, literals_static, named, spelling_consts, to_tokens,
+    LexerInput, LexerOut, dsl_const, ir_static, literals_static, named, spelling_consts,
     ws_skip_code,
 };
 
@@ -256,30 +256,34 @@ pub(crate) fn expand_moded_lexer(
             Transition::Push(index) => quote! { #runtime::modes::Transition::Push(#index) },
         })
         .collect();
-    let mut mode_code = Vec::with_capacity(modes.len());
+    // The modes' whitespace and tokens, their expressions baked: the
+    // value each is, a class one literal however wide (see `Re::bake`).
+    let core = runtime.to_string();
     let mut thens = transition_codes.iter();
-    for (mode, sep) in modes.iter().zip(&moded.seps) {
-        let token_code = mode.tokens.iter().zip(thens.by_ref()).map(|((_, expr, _), transition_code)| {
-            let re = to_tokens(expr, runtime);
-            quote! {
-                #runtime::modes::ModeToken { re: #re, then: #transition_code }
-            }
-        });
-        let token_code: Vec<TokenStream2> = token_code.collect();
-        let ws_code = match (sep, mode.ws) {
+    let ws_code: Vec<TokenStream2> = modes
+        .iter()
+        .zip(&moded.seps)
+        .map(|(mode, sep)| match (sep, mode.ws) {
             (Some(sep), Some(expr)) => {
-                let re = to_tokens(expr, runtime);
+                let re = crate::baked(&expr.re().bake(&core));
                 quote! { ::core::option::Option::Some((#sep, #re)) }
             }
             _ => quote! { ::core::option::Option::None },
-        };
-        mode_code.push(quote! {
-            #runtime::modes::Mode {
-                ws: #ws_code,
-                tokens: ::std::vec![#(#token_code),*],
-            }
-        });
-    }
+        })
+        .collect();
+    let token_code: Vec<Vec<TokenStream2>> = modes
+        .iter()
+        .map(|mode| {
+            mode.tokens
+                .iter()
+                .zip(thens.by_ref())
+                .map(|((_, expr, _), transition_code)| {
+                    let re = crate::baked(&expr.re().bake(&core));
+                    quote! { #runtime::modes::ModeToken { re: #re, then: #transition_code } }
+                })
+                .collect()
+        })
+        .collect();
 
     // The scan tier, when every mode has code: each mode is a scan of its own that
     // returns when one of its tokens changes the mode.
@@ -368,7 +372,9 @@ pub(crate) fn expand_moded_lexer(
             /// often keeps it.
             #[allow(dead_code)]
             pub fn lexer() -> #runtime::modes::ModedLexer<char> {
-                #runtime::modes::ModedLexer::new(::std::vec![#(#mode_code),*])
+                #runtime::modes::ModedLexer::new(::std::vec![
+                    #(#runtime::modes::Mode { ws: #ws_code, tokens: ::std::vec![#(#token_code),*] }),*
+                ])
                     .expect("the checks validated this at expansion")
             }
 

@@ -7,7 +7,7 @@ use quote::{format_ident, quote};
 use std::sync::Arc;
 use syn::parse::{Parse, ParseStream};
 
-use parso_dsl::lexer::{expand_ranges, Expr, ExprKind, Then};
+use parso_dsl::lexer::{Expr, ExprKind, Then};
 
 use crate::abi::{KindAbi, kind_abi};
 use crate::bridge::token_trait;
@@ -162,20 +162,22 @@ impl LexerSource {
 /// `S_<Token>` for every token that is one literal: the text a writer
 /// has to produce for the lexer to read that token back. A token with a
 /// class, a choice or a repetition in it has no one spelling and gets no
-/// const, so naming it is a compile error.
+/// const, so naming it is a compile error. A token of literals beside
+/// each other is the one text they spell (`"a" "b"` the text `"ab"`).
 pub(crate) fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a Expr)>) -> TokenStream2 {
     let consts = tokens.filter_map(|(v, e)| {
-        let text = match &e.kind {
-            ExprKind::Sym(c) => c.to_string(),
-            ExprKind::Str(s) => s.clone(),
+        let (text, folded) = match &e.kind {
             // Written as it was declared, read in any case.
-            ExprKind::Fold(s) => s.clone(),
-            _ => return None,
+            ExprKind::Fold(s) => (s.clone(), true),
+            _ => match e.literal() {
+                Some(text) => (text, false),
+                None => return None,
+            },
         };
         let name = format_ident!("S_{}", v);
-        let doc = match &e.kind {
-            ExprKind::Fold(_) => format!("How `{v}` is spelled: this text, which the token is in any case."),
-            _ => format!("How `{v}` is spelled: the token is this text and nothing else."),
+        let doc = match folded {
+            true => format!("How `{v}` is spelled: this text, which the token is in any case."),
+            false => format!("How `{v}` is spelled: the token is this text and nothing else."),
         };
         Some(quote! {
             #[doc = #doc]
@@ -188,54 +190,6 @@ pub(crate) fn spelling_consts<'a>(tokens: impl Iterator<Item = (&'a Ident, &'a E
 
 // ---------------------------------------------------------------------
 // Lowering: to runtime values (compile-time checking) and to code.
-
-pub(crate) fn to_tokens(expr: &Expr, runtime: &TokenStream2) -> TokenStream2 {
-    match &expr.kind {
-        ExprKind::Sym(c) => quote! { #runtime::re::Re::sym(#c) },
-        ExprKind::Str(s) => quote! { #runtime::re::Re::string(#s.chars()) },
-        ExprKind::Fold(s) => quote! { #runtime::re::Re::string_ci(#s.chars()) },
-        ExprKind::Class(ranges, false) => {
-            let chars = expand_ranges(ranges);
-            quote! { #runtime::re::Re::set([#(#chars),*]) }
-        }
-        ExprKind::Class(ranges, true) => {
-            let chars = expand_ranges(ranges);
-            quote! { #runtime::re::Re::not_set([#(#chars),*]) }
-        }
-        ExprKind::Concat(parts) => {
-            let parts = parts.iter().map(|p| to_tokens(p, runtime));
-            quote! { #runtime::re::Re::concat_all([#(#parts),*]) }
-        }
-        ExprKind::Alt(parts) => {
-            let parts = parts.iter().map(|p| to_tokens(p, runtime));
-            quote! { #runtime::re::Re::union_all([#(#parts),*]) }
-        }
-        ExprKind::Diff(parts) => {
-            let parts = parts.iter().map(|p| to_tokens(p, runtime));
-            quote! {{
-                let mut iter = [#(#parts),*].into_iter();
-                let mut acc = iter.next().expect("nonempty");
-                for sub in iter {
-                    acc = acc.inter(sub.complement());
-                }
-                acc
-            }}
-        }
-        ExprKind::Star(inner) => {
-            let inner = to_tokens(inner, runtime);
-            quote! { #inner.star() }
-        }
-        ExprKind::Plus(inner) => {
-            let inner = to_tokens(inner, runtime);
-            quote! { #inner.plus() }
-        }
-        ExprKind::Opt(inner) => {
-            let inner = to_tokens(inner, runtime);
-            quote! { #inner.opt() }
-        }
-        ExprKind::Named(name) => unreachable!("`{name}` in a lowered expression"),
-    }
-}
 
 /// The loop past whitespace, by the table `WS`: gaps are a few bytes, and
 /// faster kernels measured slower on them.
@@ -401,11 +355,15 @@ pub(crate) fn expand_lexer(parsed: LexerInput) -> Result<LexerOut, Refused> {
     let tokens = named(&parsed.spans, &main.tokens);
     let ws = main.ws.as_ref().expect("the top level has whitespace");
     let variants: Vec<&Ident> = tokens.iter().map(|(n, _, _)| n).collect();
+    // The lexer's expressions, baked: the value each is, as the Rust of
+    // it — a class one literal however wide, so the emitted `lexer()`
+    // is not a literal a member of one.
+    let core = runtime.to_string();
     let runtime_regexes: Vec<TokenStream2> = tokens
         .iter()
-        .map(|(_, e, _)| to_tokens(e, &runtime))
+        .map(|(_, e, _)| crate::baked(&e.re().bake(&core)))
         .collect();
-    let runtime_ws = to_tokens(ws, &runtime);
+    let runtime_ws: TokenStream2 = crate::baked(&ws.re().bake(&core));
     let kind_arms: Vec<TokenStream2> = variants
         .iter()
         .enumerate()

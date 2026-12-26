@@ -229,6 +229,31 @@ impl Then {
             _ => None,
         }
     }
+
+    /// The Rust of this `Then` as a value, `core` the path of this
+    /// crate: what a macro writes of the form it already checked, so
+    /// that what it emits of what follows a header is this value and
+    /// not the constructors said again per shape. A `Count` is written
+    /// as it is, all its parts public.
+    pub fn bake(&self, core: &str) -> String {
+        // A count's parts are written with their suffixes, as the
+        // literals of their types: what a table of them in a static
+        // is held to.
+        let written = |Count { from, times, plus }: &Count| {
+            let from = match from {
+                CountFrom::Tag(mask) => format!("{core}::counted::CountFrom::Tag({mask}u8)"),
+                CountFrom::Field(width) => format!("{core}::counted::CountFrom::Field({width}u8)"),
+            };
+            format!("{core}::counted::Count {{ from: {from}, times: {times}u8, plus: {plus}i8 }}")
+        };
+        match *self {
+            Then::OPEN => format!("{core}::counted::Then::OPEN"),
+            Then::CLOSE => format!("{core}::counted::Then::CLOSE"),
+            Then::Plain => format!("{core}::counted::Then::Plain"),
+            Then::Bytes(count) => format!("{core}::counted::Then::Bytes({})", written(&count)),
+            Then::Items(count) => format!("{core}::counted::Then::Items({})", written(&count)),
+        }
+    }
 }
 
 /// One spelling of a token. A kind may have several: an array's count

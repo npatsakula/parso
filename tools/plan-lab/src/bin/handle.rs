@@ -60,10 +60,10 @@ fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar),
             black_box(grammar.lower().is_ok());
         }),
         least(passes, || {
-            drop(black_box(grammar_lowered.prove(&[], By::Forest)));
+            drop(black_box(grammar_lowered.prove(&grammar, &[], By::Forest)));
         }),
         least(passes, || {
-            let lr = grammar_lowered.prove(&[], By::Tables("")).ok().and_then(|proven| proven.tables()).unwrap().without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
+            let lr = grammar_lowered.prove(&grammar, &[], By::Tables("")).ok().and_then(|proven| proven.tables()).unwrap().without_units(|prod| prod.is_some_and(|p| *p == NEXT_TIER));
             black_box(lr.plan().states());
         }),
         least(passes, || {

@@ -47,8 +47,8 @@ use crate::Refused;
 use crate::abi::kind_abi;
 use crate::lexer::LexerOut;
 use crate::spans::Spans;
-use parso_core::counted::{Count, CountFrom, Then, Written};
-use parso_dsl::bytes::{Bytes, LoweredForm};
+use parso_core::counted::{Then, Written};
+use parso_dsl::bytes::LoweredForm;
 
 /// Whether the macro's input is `[pub] bytes Name { … }`.
 pub(crate) fn is_byte_lexer(input: &TokenStream2) -> bool {
@@ -72,50 +72,6 @@ pub(crate) struct ByteLexerInput {
     /// The lexer as it is written, for `DSL`.
     pub(crate) model: parso_dsl::bytes::Lexer,
 }
-
-/// The same expression built at run time.
-fn header_tokens(bytes: &Bytes, re: &TokenStream2) -> TokenStream2 {
-    let all = |parts: &[Bytes]| parts.iter().map(|p| header_tokens(p, re)).collect::<Vec<_>>();
-    match bytes {
-        Bytes::Class(ranges, negated) => {
-            let (lo, hi): (Vec<u8>, Vec<u8>) = ranges.iter().copied().unzip();
-            let members = quote! { [#((#lo, #hi)),*].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi) };
-            if *negated { quote! { #re::not_set(#members) } } else { quote! { #re::set(#members) } }
-        }
-        Bytes::Text(text) => quote! { #re::string([#(#text),*]) },
-        Bytes::Any => quote! { #re::any() },
-        Bytes::Concat(parts) => {
-            let parts = all(parts);
-            quote! { #re::concat_all([#(#parts),*]) }
-        }
-        Bytes::Alt(parts) => {
-            let parts = all(parts);
-            quote! { #re::union_all([#(#parts),*]) }
-        }
-        Bytes::Star(inner) => {
-            let inner = header_tokens(inner, re);
-            quote! { #inner.star() }
-        }
-        Bytes::Plus(inner) => {
-            let inner = header_tokens(inner, re);
-            quote! { #inner.plus() }
-        }
-        Bytes::Opt(inner) => {
-            let inner = header_tokens(inner, re);
-            quote! { #inner.opt() }
-        }
-        Bytes::Times(inner, n) => {
-            let inner = header_tokens(inner, re);
-            quote! { #inner.repeat(#n, #n) }
-        }
-        Bytes::Upto(inner, n) => {
-            let inner = header_tokens(inner, re);
-            quote! { #inner.repeat(0, #n) }
-        }
-        Bytes::Named(name) => unreachable!("`{name}` in a lowered expression"),
-    }
-}
-
 
 /// A byte lexer as it was read, before anything is made of it.
 pub(crate) struct ByteSource {
@@ -266,31 +222,6 @@ fn by_table(a: &parso_core::ir::Automaton) -> Option<TokenStream2> {
     })
 }
 
-fn then_tokens(then: Then, counted: &TokenStream2) -> TokenStream2 {
-    let count = |c: Count| {
-        let (times, plus) = (c.times, c.plus);
-        let from = match c.from {
-            CountFrom::Tag(mask) => quote! { #counted::CountFrom::Tag(#mask) },
-            CountFrom::Field(width) => quote! { #counted::CountFrom::Field(#width) },
-        };
-        quote! { #counted::Count { from: #from, times: #times, plus: #plus } }
-    };
-    match then {
-        Then::OPEN => quote! { #counted::Then::OPEN },
-        Then::CLOSE => quote! { #counted::Then::CLOSE },
-        Then::Plain => quote! { #counted::Then::Plain },
-        Then::Bytes(c) => {
-            let c = count(c);
-            quote! { #counted::Then::Bytes(#c) }
-        }
-        Then::Items(c) => {
-            let c = count(c);
-            quote! { #counted::Then::Items(#c) }
-        }
-
-    }
-}
-
 pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<LexerOut, Refused> {
     if crate::dump::explaining()
         && let Ok(report) = parso_dsl::report::bytes(&parsed.model)
@@ -313,7 +244,13 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
 
     let module = Ident::new(&name.to_string().to_lowercase(), name.span());
     let counted = quote! { #runtime::counted };
-    let re = quote! { #runtime::re::Re::<u8> };
+    // A form's header and what follows it, baked: the value each is, as
+    // the Rust of it (`Re::bake`, `Then::bake`) — a class one literal
+    // however wide.
+    let core = runtime.to_string();
+    let baked = |form: &LoweredForm| -> (TokenStream2, TokenStream2) {
+        (crate::baked(&form.header.re().bake(&core)), crate::baked(&form.then.bake(&core)))
+    };
     let variants: Vec<&Ident> = tokens.iter().map(|(v, _)| v).chain(end.iter()).collect();
     let indices: Vec<usize> = (0..variants.len()).collect();
     let markers: Vec<Ident> = variants
@@ -363,8 +300,8 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
     let end_spelling = quote! { #(#end_spelling)* };
 
     let form_kinds: Vec<usize> = listed.iter().map(|(kind, _)| *kind).collect();
-    let form_headers: Vec<TokenStream2> = listed.iter().map(|(_, form)| header_tokens(&form.header, &re)).collect();
-    let form_thens: Vec<TokenStream2> = listed.iter().map(|(_, form)| then_tokens(form.then, &counted)).collect();
+    let (form_headers, form_thens): (Vec<TokenStream2>, Vec<TokenStream2>) =
+        listed.iter().map(|(_, form)| baked(form)).unzip();
 
     // The scanner: a table where a first byte settles a header, the
     // run-time engine where it doesn't.
@@ -375,7 +312,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
         Then::Plain => false,
     });
     let with_top = top.as_ref().map(|(kind, form)| {
-        let (header, then) = (header_tokens(&form.header, &re), then_tokens(form.then, &counted));
+        let (header, then) = baked(form);
         quote! { .and_then(|lexer| lexer.with_top(#counted::Form { kind: #kind, header: #header, then: #then })) }
     });
 
@@ -414,7 +351,8 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
     let long = lexer.longest_header().is_none_or(|n| n > parso_core::counted::HEADER_MOST);
     let first = lexer.first_bytes().map(|first| {
         let rows = first.iter().map(|row| {
-            let (kind, header, then) = (row.kind, row.header, then_tokens(row.then, &counted));
+            let (kind, header) = (row.kind, row.header);
+            let then = crate::baked(&row.then.bake(&core));
             quote! { #counted::FirstByte { kind: #kind, header: #header, then: #then } }
         });
         quote! {
@@ -432,7 +370,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
         (None, _) => Some(quote! {}),
         (Some(_), None) => None,
         (Some((kind, form)), Some(walk)) => {
-            let then = then_tokens(form.then, &counted);
+            let then = crate::baked(&form.then.bake(&core));
             Some(quote! {
                 #[inline]
                 fn top(&self, input: &[u8], at: usize) -> ::core::option::Option<#header> {
@@ -469,7 +407,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
                 (None, Some(walk)) => {
                     let form_count = listed.len();
                     let rows = listed.iter().map(|(kind, form)| {
-                        let (kind, then) = (*kind as u8, then_tokens(form.then, &counted));
+                        let (kind, then) = (*kind as u8, crate::baked(&form.then.bake(&core)));
                         quote! { (#kind, #then) }
                     });
                     let tables = quote! {
@@ -540,7 +478,7 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
             let top_ir = match (&top, lexer.top_ir().map(bake)) {
                 (None, _) => quote! { ::core::option::Option::None },
                 (Some((kind, form)), Some(ir)) => {
-                    let then = then_tokens(form.then, &counted);
+                    let then = crate::baked(&form.then.bake(&core));
                     quote! {{
                         static TOP: #runtime::ir::LexIr = #ir;
                         ::core::option::Option::Some((&TOP, #kind, #then))
@@ -692,6 +630,8 @@ pub(crate) fn expand(parsed: ByteLexerInput, runtime: &TokenStream2) -> Result<L
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parso_core::counted::Count;
+    use parso_dsl::bytes::Bytes;
 
     fn parse(text: &str) -> syn::Result<ByteLexerInput> {
         syn::parse_str::<ByteLexerInput>(text)

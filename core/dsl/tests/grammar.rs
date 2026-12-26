@@ -6,8 +6,10 @@ use parso_core::nu::Certificate;
 use parso_dsl::grammar::{Alt, By, Lowered, NEXT_TIER};
 use parso_dsl::{text, At};
 
-fn lowered(src: &str) -> Lowered {
-    text::grammar(src).unwrap().lower().unwrap()
+fn lowered(src: &str) -> (parso_dsl::grammar::Grammar, Lowered) {
+    let grammar = text::grammar(src).unwrap();
+    let lowered = grammar.lower().unwrap();
+    (grammar, lowered)
 }
 
 /// What a grammar is refused for, and the text from where it says so.
@@ -39,7 +41,7 @@ fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
 /// and the next tier on the other.
 #[test]
 fn tiers_are_nonterminals() {
-    let lowered = lowered(
+    let (grammar, lowered) = lowered(
         r#"g { start e; rule e {
             left { e '+' e = "add" }
             right pow { e '^' e = "pow" }
@@ -54,7 +56,7 @@ fn tiers_are_nonterminals() {
     assert_eq!(rows(&lowered, "e$lvl3"), pairs(&[("num", "Num"), ("paren", "'(' e$lvl1 ')'")]));
     assert_eq!(lowered.token_refs, ["Num"]);
 
-    let proven = lowered.prove(&[], By::Forest).ok().unwrap();
+    let proven = lowered.prove(&grammar, &[], By::Forest).ok().unwrap();
     assert_eq!(proven.certificate, Certificate::Lr1);
 }
 
@@ -62,7 +64,7 @@ fn tiers_are_nonterminals() {
 /// after their rule, numbered as they are met.
 #[test]
 fn sugar_is_rows_named_after_the_rule() {
-    let lowered = lowered(r#"g { start s; rule s { A? B* C+ (D | E) sep(F, ',') = "all", } }"#);
+    let (_, lowered) = lowered(r#"g { start s; rule s { A? B* C+ (D | E) sep(F, ',') = "all", } }"#);
     assert_eq!(rows(&lowered, "s"), pairs(&[("all", "s$opt1 s$rep2 s$rep3 s$grp4 s$sep5")]));
     assert_eq!(rows(&lowered, "s$opt1"), pairs(&[("empty", ""), ("some", "A")]));
     assert_eq!(rows(&lowered, "s$rep2"), pairs(&[("empty", ""), ("more", "B s$rep2")]));
@@ -99,7 +101,7 @@ fn a_refusal_stands_where_it_was_said() {
 
     let sum = r#"rule a { Id '+' Id = "add", }"#;
     assert_eq!(refused(format!("g {{ start a; terminal '+' = Plus; {sum} }}")).0, "g");
-    assert!(lowered(&format!("g {{ tokens vocab; start a; terminal '+' = Plus; {sum} }}")).strict_bridge);
+    assert!(lowered(&format!("g {{ tokens vocab; start a; terminal '+' = Plus; {sum} }}")).1.strict_bridge);
     assert_eq!(
         refused(format!("g {{ tokens vocab; start a; terminal '+' = Plus; terminal '+' = Add; {sum} }}")),
         is("Add;", "terminal '+' is declared twice — one char, one token")
@@ -116,8 +118,8 @@ fn a_refusal_stands_where_it_was_said() {
 #[test]
 fn an_ambiguous_grammar_is_refused_with_its_witness() {
     let src = r#"g { start e; rule e { e '+' e = "add", Id = "one", } }"#;
-    let lowered = lowered(src);
-    let refusal = lowered.prove(&[], By::Forest).err().unwrap().error;
+    let (grammar, lowered) = lowered(src);
+    let refusal = lowered.prove(&grammar, &[], By::Forest).err().unwrap().error;
     // At the production, which stands where its label does.
     assert!(src[refusal.at.at as usize..].starts_with("\"add\""));
     // A refusal's place is compared: the same words elsewhere are another.
@@ -141,8 +143,8 @@ fn an_ambiguous_grammar_is_refused_with_its_witness() {
 /// nonterminal the lowering makes.
 #[test]
 fn a_conflict_is_said_in_the_grammars_words() {
-    let lowered = lowered(r#"g { start s; rule s { Id* Id = "one", Id* Id Id = "two", } }"#);
-    let all = lowered.prove(&[], By::Forest).err().unwrap().error.to_string();
+    let (grammar, lowered) = lowered(r#"g { start s; rule s { Id* Id = "one", Id* Id Id = "two", } }"#);
+    let all = lowered.prove(&grammar, &[], By::Forest).err().unwrap().error.to_string();
     assert!(!all.contains('$'), "{all}");
     assert!(all.contains("Id*"), "{all}");
 }

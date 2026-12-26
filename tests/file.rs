@@ -50,6 +50,20 @@ fn a_lexer_and_a_grammar_are_read_from_files() {
     assert!(lists::grammar().checked(&lists::START).is_ok_and(|checked| checked.lr().is_some()));
 }
 
+parso::lexer!(pub file = "tests/parso/spelled.lexer");
+parso::grammar!(file = "tests/parso/spelled.grammar");
+
+/// A token of literals beside each other is one text, and the lexer's
+/// spelling const is emitted for it, so the grammar's spelling tier
+/// compiles: the parent emitted no `S_Tok` for `Tok = "a" "b";` and the
+/// tier's `two::S_Tok` was a compile error ("cannot find `S_Tok`").
+#[test]
+fn a_token_of_two_literals_has_one_spelling() {
+    assert_eq!(spelled::spelling::Tok, "ab");
+    let scan = two::structural("ab ab").unwrap();
+    assert_eq!(scan.kinds, [two::K_Tok, two::K_Tok]);
+}
+
 /// `handle()` parses as the handle built of the description: the same
 /// trees, the same refusals in the same words, and the tables the same
 /// tables.

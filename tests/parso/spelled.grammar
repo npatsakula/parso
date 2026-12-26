@@ -1,0 +1,11 @@
+// A grammar in a file, for `grammar!(file = …)`: its tokens those of
+// `two`, the lexer beside it, and its one exact terminal the token
+// that is two literals beside each other.
+spelled {
+    tokens two;
+    start s;
+    terminal 'a' = Tok;
+    rule s {
+        'a' = "one",
+    }
+}

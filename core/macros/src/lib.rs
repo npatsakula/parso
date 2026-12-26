@@ -59,6 +59,14 @@ impl From<syn::Error> for Refused {
     }
 }
 
+/// What a core `bake` wrote, as tokens: the value expression a macro
+/// interpolates of a value it already built and checked. The one place
+/// the baked text is read back — `Re::bake`, `Then::bake` — where the
+/// printers of those values stood before, one per shape.
+pub(crate) fn baked(text: &str) -> TokenStream2 {
+    text.parse().expect("a bake writes an expression")
+}
+
 /// `#[derive(Scan)]`: a record, a line of fields, read by the pattern
 /// in `#[scan("{ip} - {user} [{time}] {status}")]` on the type. A field
 /// that is text is ended by what follows it; any other type ends itself

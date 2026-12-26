@@ -199,10 +199,9 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
     let built = lowered.built()?;
     let start = lowered.start.as_str();
     let checked = built.checked(&start).map_err(|e| Error::new(lowered.pos, format!("the grammar fails validation: {e}")))?;
-    let exact = |c: &char| match spelling.iter().find(|(exact, _)| exact == c) {
-        Some((_, shown)) => shown.clone(),
-        None => format!("'{c}'"),
-    };
+    // An exact terminal as an error shows it: the grammar's one wording
+    // of one, by its `label` words where the grammar says them.
+    let exact = |c: &char| grammar.said(&ExpectedTerm::Term(Term::Exact::<char, &str>(*c)));
     let shown = |syms: &[Sym<char, &str, &str>]| -> String {
         let words: Vec<String> = syms
             .iter()
@@ -234,11 +233,7 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
             None => match stopped {
                 Some(Refusal::States(states)) => Err(format!("the canonical construction was stopped at {states} states")),
                 Some(Refusal::Conflict(conflict)) => {
-                    let token = match &conflict.lookahead {
-                        ExpectedTerm::Term(Term::Exact(c)) => exact(c),
-                        ExpectedTerm::Term(Term::Payload(name)) => name.to_string(),
-                        ExpectedTerm::Eof => "the end of input".to_string(),
-                    };
+                    let token = grammar.said(&conflict.lookahead);
                     let moves = conflict.moves.each_ref().map(|one| match one {
                         Move::Shift => "it is read".to_string(),
                         Move::Accept => "the input ends".to_string(),
@@ -257,7 +252,7 @@ pub fn grammar(grammar: &Grammar, spelling: &[(char, String)]) -> Result<Grammar
             },
         }
     };
-    let (certificate, tables) = match lowered.prove(spelling, By::Forest) {
+    let (certificate, tables) = match lowered.prove(grammar, spelling, By::Forest) {
         Ok(proven) => {
             let certificate = match &proven.certificate {
                 Certificate::Noncanonical { lookahead } => Ok(format!(

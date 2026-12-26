@@ -1,6 +1,6 @@
 use crate::grammar::{expand_grammar, GrammarInput};
 use crate::lexer::{expand_lexer, lexer_stayed, LexerInput};
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 
 /// A grammar's expansion, or what its parse refused.
@@ -161,6 +161,62 @@ fn the_kind_abi_is_emitted() {
         }
         assert!(!out.contains("compile_error") && !out.contains("const S_Id") && !out.contains("const S_Word"));
     }
+}
+
+/// The tokens of the `lexer()` fn an expansion emitted — the reference
+/// lexer's construction, which a wide class must not blow up: the fn's
+/// brace group found and counted, a group one token and its own trees
+/// counted within it.
+fn lexer_fn_tokens(module: &TokenStream2) -> usize {
+    fn count(tokens: TokenStream2) -> usize {
+        tokens
+            .into_iter()
+            .map(|tree| match tree {
+                TokenTree::Group(group) => 1 + count(group.stream()),
+                _ => 1,
+            })
+            .sum()
+    }
+    // The expansion is `pub mod name { … }`: the fn is inside the brace.
+    let body = module
+        .clone()
+        .into_iter()
+        .find_map(|tree| match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Some(group.stream()),
+            _ => None,
+        })
+        .expect("the expansion is a module");
+    let trees: Vec<TokenTree> = body.into_iter().collect();
+    let at = trees
+        .windows(2)
+        .position(|w| {
+            matches!(&w[0], TokenTree::Ident(id) if id == "fn")
+                && matches!(&w[1], TokenTree::Ident(id) if id == "lexer")
+        })
+        .expect("the expansion has a lexer fn");
+    let body = trees[at..]
+        .iter()
+        .find_map(|tree| match tree {
+            TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Some(group.stream()),
+            _ => None,
+        })
+        .expect("the lexer fn has a body");
+    count(body)
+}
+
+/// A class of every character past ASCII is one literal in the emitted
+/// `lexer()` and not a literal a member: the parent's emission of
+/// `['\u{80}'..='\u{10FFFF}']` was about 1.1M char literals, which
+/// every compile of the module paid for as tokens.
+#[test]
+fn a_wide_class_is_one_literal_in_the_emitted_lexer() {
+    let parsed = syn::parse2::<LexerInput>(quote! {
+        Wide { ws = [' ']; Word = ['\u{80}'..='\u{10FFFF}']; }
+    })
+    .expect("parses");
+    let out = expand_lexer(parsed).expect("expands");
+    let tokens = lexer_fn_tokens(&out.module);
+    assert!(tokens < 200, "{tokens} tokens in the emitted lexer()");
 }
 
 /// A refusal carries what stays of the names: `out` is the errors the

@@ -496,6 +496,140 @@ impl<T: Clone + Ord> Re<T> {
     }
 }
 
+/// What [`Re::bake`] writes a symbol as: a literal of it, a sequence
+/// of them as one literal — the characters of a string for `char`, a
+/// byte string for `u8` — and a class as one expression: one literal
+/// for `char`, however many members, so a wide class is one token and
+/// not a literal a member; `u8`'s members coalesced into ranges, a
+/// class of at most 256 of them staying what a range or two says.
+///
+/// The bake seam: implemented here for `char` and `u8` alone.
+#[doc(hidden)]
+pub trait Baked: Clone + Ord {
+    /// The symbol as a Rust literal.
+    fn literal(&self) -> String;
+    /// The symbols, in their order, as one expression whose items are
+    /// them.
+    fn sequence(parts: &[Self]) -> String;
+    /// A class's members, as one expression whose items are them.
+    fn members(members: &BTreeSet<Self>) -> String;
+}
+
+impl Baked for char {
+    fn literal(&self) -> String {
+        format!("{self:?}")
+    }
+
+    fn sequence(parts: &[char]) -> String {
+        format!("{:?}.chars()", parts.iter().collect::<String>())
+    }
+
+    fn members(members: &BTreeSet<char>) -> String {
+        Self::sequence(&members.iter().copied().collect::<Vec<_>>())
+    }
+}
+
+impl Baked for u8 {
+    fn literal(&self) -> String {
+        format!("{self}")
+    }
+
+    fn sequence(parts: &[u8]) -> String {
+        let mut text = String::from("b\"");
+        for &byte in parts {
+            match byte {
+                b'"' => text.push_str("\\\""),
+                b'\\' => text.push_str("\\\\"),
+                0x20..=0x7E => text.push(byte as char),
+                _ => text.push_str(&format!("\\x{byte:02X}")),
+            }
+        }
+        text.push('"');
+        format!("{text}.iter().copied()")
+    }
+
+    fn members(members: &BTreeSet<u8>) -> String {
+        let mut ranges: Vec<(u8, u8)> = Vec::new();
+        for &byte in members {
+            match ranges.last_mut() {
+                Some((_, hi)) if u16::from(*hi) + 1 == u16::from(byte) => *hi = byte,
+                _ => ranges.push((byte, byte)),
+            }
+        }
+        let ranges = ranges.iter().map(|(lo, hi)| format!("({lo}, {hi})")).collect::<Vec<_>>().join(", ");
+        format!("[{ranges}].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi)")
+    }
+}
+
+impl<T: Baked> Re<T> {
+    /// The Rust of this expression as a value, `core` the path of this
+    /// crate: what a macro writes of an expression it already built and
+    /// checked, so that the reference lexer it emits is built of baked
+    /// expressions and not of the constructors said again per shape. A
+    /// class is one literal however many members it has, so a wide one
+    /// is one token and not a literal a member; the value is this
+    /// expression's, the structure as it is, nothing built again.
+    pub fn bake(&self, core: &str) -> String {
+        fn list<'a, T: Baked + 'a>(parts: impl Iterator<Item = &'a Re<T>>, what: &str, core: &str) -> String {
+            format!("{core}::re::baked::{what}([{}])", parts.map(|part| part.bake(core)).collect::<Vec<_>>().join(", "))
+        }
+        match self {
+            Re::Empty => format!("{core}::re::Re::Empty"),
+            Re::Eps => format!("{core}::re::Re::Eps"),
+            Re::Any => format!("{core}::re::Re::Any"),
+            Re::Sym(t) => format!("{core}::re::Re::Sym({})", t.literal()),
+            Re::Set(members) => format!("{core}::re::baked::set({})", T::members(members)),
+            Re::SetNot(members) => format!("{core}::re::baked::not_set({})", T::members(members)),
+            // A string of symbols is one literal, as the constructor
+            // [`Re::string`] writes it.
+            Re::Concat(parts) if parts.len() > 1 && parts.iter().all(|part| matches!(part, Re::Sym(_))) => {
+                let symbols: Vec<T> = parts.iter().map(|part| match part { Re::Sym(t) => t.clone(), _ => unreachable!("the parts are symbols") }).collect();
+                format!("{core}::re::Re::string({})", T::sequence(&symbols))
+            }
+            Re::Concat(parts) => list(parts.iter(), "concat", core),
+            Re::Union(parts) => list(parts.iter(), "union", core),
+            Re::Inter(parts) => list(parts.iter(), "inter", core),
+            Re::Complement(inner) => format!("{core}::re::Re::Complement(::std::boxed::Box::new({}))", inner.bake(core)),
+            Re::Star(inner) => format!("{core}::re::Re::Star(::std::boxed::Box::new({}))", inner.bake(core)),
+        }
+    }
+}
+
+/// The constructors [`Re::bake`] writes, the shapes a literal cannot
+/// say: a class by its members, a concatenation, a union, an
+/// intersection. Each builds the value as the expression baked already
+/// was; nothing is checked or canonicalized again.
+#[doc(hidden)]
+pub mod baked {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// A class of these members.
+    pub fn set<T: Clone + Ord>(members: impl IntoIterator<Item = T>) -> Re<T> {
+        Re::Set(Class(Arc::new(members.into_iter().collect::<BTreeSet<T>>())))
+    }
+
+    /// The class of everything but these members.
+    pub fn not_set<T: Clone + Ord>(members: impl IntoIterator<Item = T>) -> Re<T> {
+        Re::SetNot(Class(Arc::new(members.into_iter().collect::<BTreeSet<T>>())))
+    }
+
+    /// Concatenation of the parts, as written.
+    pub fn concat<T: Clone + Ord>(parts: impl IntoIterator<Item = Re<T>>) -> Re<T> {
+        Re::Concat(parts.into_iter().collect())
+    }
+
+    /// Union of the parts, as written.
+    pub fn union<T: Clone + Ord>(parts: impl IntoIterator<Item = Re<T>>) -> Re<T> {
+        Re::Union(parts.into_iter().collect())
+    }
+
+    /// Intersection of the parts, as written.
+    pub fn inter<T: Clone + Ord>(parts: impl IntoIterator<Item = Re<T>>) -> Re<T> {
+        Re::Inter(parts.into_iter().collect())
+    }
+}
+
 impl Re<char> {
     /// The one text the expression is, where it is a fixed literal: a
     /// character, or characters one after another.
@@ -517,7 +651,6 @@ impl Re<char> {
     pub fn denotes_empty_language(&self) -> bool {
         self.equivalent(&Re::Empty)
     }
-
     /// A shortest text of the language, `None` where it is empty or the
     /// walk is past its work: breadth first over the derivatives, the
     /// characters the expression names tried before one it does not, so
@@ -1062,6 +1195,84 @@ impl fmt::Display for Re<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `bake` writes: the constructor each shape is said by, and
+    /// a class one literal however many members — no member spelled
+    /// apart, so a wide class is one token and not a literal a member.
+    #[test]
+    fn bake_says_the_expression() {
+        let core = "parso_core";
+        assert_eq!(Re::<char>::Empty.bake(core), "parso_core::re::Re::Empty");
+        assert_eq!(Re::<char>::Eps.bake(core), "parso_core::re::Re::Eps");
+        assert_eq!(Re::<char>::any().bake(core), "parso_core::re::Re::Any");
+        assert_eq!(a().bake(core), "parso_core::re::Re::Sym('a')");
+        // A string of symbols is one literal, as `Re::string` writes it,
+        // a repeated symbol kept: "aa" is not "a".
+        assert_eq!(Re::string("ab".chars()).bake(core), "parso_core::re::Re::string(\"ab\".chars())");
+        assert_eq!(Re::string("aa".chars()).bake(core), "parso_core::re::Re::string(\"aa\".chars())");
+        assert_eq!(
+            Re::set(['a', 'b']).bake(core),
+            "parso_core::re::baked::set(\"ab\".chars())"
+        );
+        assert_eq!(
+            Re::not_set(['a']).bake(core),
+            "parso_core::re::baked::not_set(\"a\".chars())"
+        );
+        assert_eq!(
+            a().star().bake(core),
+            "parso_core::re::Re::Star(::std::boxed::Box::new(parso_core::re::Re::Sym('a')))"
+        );
+        assert_eq!(
+            a().complement().bake(core),
+            "parso_core::re::Re::Complement(::std::boxed::Box::new(parso_core::re::Re::Sym('a')))"
+        );
+        assert_eq!(
+            a().concat(b()).bake(core),
+            "parso_core::re::Re::string(\"ab\".chars())"
+        );
+        // A concatenation of other shapes: the parts, one list.
+        assert_eq!(
+            Re::set(['a', 'b']).concat(b()).bake(core),
+            "parso_core::re::baked::concat([parso_core::re::baked::set(\"ab\".chars()), parso_core::re::Re::Sym('b')])"
+        );
+        assert_eq!(
+            a().union(b()).bake(core),
+            "parso_core::re::baked::union([parso_core::re::Re::Sym('a'), parso_core::re::Re::Sym('b')])"
+        );
+        // Language subtraction, as the dsl lowers it.
+        assert_eq!(
+            Re::sym('a').inter(Re::string("ab".chars()).complement()).bake(core),
+            "parso_core::re::baked::inter([parso_core::re::Re::Sym('a'), \
+             parso_core::re::Re::Complement(::std::boxed::Box::new(parso_core::re::Re::string(\"ab\".chars())))])"
+        );
+        // Over bytes: a byte string, every byte it cannot spell escaped.
+        assert_eq!(
+            Re::<u8>::string(b"PK\x03".iter().copied()).bake(core),
+            "parso_core::re::Re::string(b\"PK\\x03\".iter().copied())"
+        );
+        // Over bytes: a class's members coalesced into ranges, a text
+        // one byte string.
+        assert_eq!(
+            Re::<u8>::set(0xA0..=0xA2).bake(core),
+            "parso_core::re::baked::set([(160, 162)].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi))"
+        );
+        assert_eq!(
+            Re::<u8>::not_set(0x00..=0x1F).bake(core),
+            "parso_core::re::baked::not_set([(0, 31)].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi))"
+        );
+        // Ranges that meet are one, and ones apart stay apart.
+        assert_eq!(
+            Re::<u8>::set([1, 2, 3, 7]).bake(core),
+            "parso_core::re::baked::set([(1, 3), (7, 7)].into_iter().flat_map(|(lo, hi): (u8, u8)| lo..=hi))"
+        );
+        // A wide class is one literal: every character past ASCII, the
+        // parent's 1.1M literals one string.
+        let wide = Re::not_set('\u{0}'..='\u{7F}');
+        let baked = wide.bake(core);
+        assert!(baked.starts_with("parso_core::re::baked::not_set(\""), "{baked}");
+        assert!(baked.ends_with("\".chars())"), "{baked}");
+        assert!(!baked.contains(", "), "{baked}");
+    }
 
     /// Each ASCII letter in either case, and nothing else folded.
     #[test]
