@@ -317,12 +317,12 @@ fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Result<TokenStr
                     Tagging::Untagged => untagged_body(krate, name, vars, &by_bind, &skipped)?,
                     Tagging::Internal(tag) => {
                         fields_impl = tagged_write_fields(krate, c, vars, tag, &by_bind, &skipped);
-                        tagged_write_body(krate, name, vars, tag, &by_bind, &skipped)
+                        tagged_write_body(krate, c, name, vars, tag, &by_bind, &skipped)
                     }
                     Tagging::Adjacent(tag, content) => {
-                        adjacent_write_body(krate, name, vars, tag, content, &by_bind, &skipped)
+                        adjacent_write_body(krate, c, name, vars, tag, content, &by_bind, &skipped)
                     }
-                    Tagging::External => enum_body(krate, name, vars, &by_bind, &skipped),
+                    Tagging::External => enum_body(krate, c, name, vars, &by_bind, &skipped),
                 }
             }
         }
@@ -407,6 +407,7 @@ fn untagged_body(
 /// all stay in `object_body`.
 fn tagged_write_body(
     krate: &TokenStream2,
+    c: &Container,
     name: &Ident,
     vars: &[Var],
     tag: &str,
@@ -415,11 +416,17 @@ fn tagged_write_body(
 ) -> TokenStream2 {
     let arms = vars.iter().map(|v| {
         let (vident, pat) = (&v.ident, bind(v));
-        let (vname, pat) = match Container::holds_name(v) {
-            true => (quote! { ::core::convert::AsRef::<str>::as_ref(__n) }, quote! { (__n) }),
+        let (guard, vname, pat) = match Container::holds_name(v) {
+            // The name it holds is the tag's value: refused where a
+            // variant is read by it.
+            true => (
+                c.other_guard(&quote! { #krate::Error }),
+                quote! { ::core::convert::AsRef::<str>::as_ref(__n) },
+                quote! { (__n) },
+            ),
             false => {
                 let vname = &v.name;
-                (quote! { #vname }, pat)
+                (quote! {}, quote! { #vname }, pat)
             }
         };
         let named = tag_value(krate, v, &vname);
@@ -442,7 +449,7 @@ fn tagged_write_body(
             );
         }
         let inner = object_body(krate, blocks);
-        quote! { #name::#vident #pat => { #inner } }
+        quote! { #name::#vident #pat => { #guard #inner } }
     });
     quote! {
         match self {
@@ -487,11 +494,18 @@ fn tagged_write_fields(
     let (mut counts, mut writes) = (Vec::new(), Vec::new());
     for v in vars {
         let vident = &v.ident;
-        let (pat, text, fields) = match Container::holds_name(v) {
-            true => (quote! { (__n) }, quote! { ::core::convert::AsRef::<str>::as_ref(__n) }, &[][..]),
+        let (guard, pat, text, fields) = match Container::holds_name(v) {
+            // The name it holds is the tag's value: refused where a
+            // variant is read by it.
+            true => (
+                c.other_guard(&quote! { #krate::Error }),
+                quote! { (__n) },
+                quote! { ::core::convert::AsRef::<str>::as_ref(__n) },
+                &[][..],
+            ),
             false => {
                 let vname = &v.name;
-                (bind(v), quote! { #vname }, v.shape.fields())
+                (quote! {}, bind(v), quote! { #vname }, v.shape.fields())
             }
         };
         let named = tag_value(krate, v, &text);
@@ -503,6 +517,7 @@ fn tagged_write_fields(
         let blocks = fields.iter().map(|f| field_block(krate, f, by_bind(f)));
         writes.push(quote! {
             #name::#vident #pat => {
+                #guard
                 if !first {
                     #krate::spell!(out, #krate::__private::json_grammar::spelling::Comma);
                 }
@@ -551,8 +566,10 @@ fn tag_value(krate: &TokenStream2, v: &Var, text: &TokenStream2) -> TokenStream2
 
 /// `tag = "t", content = "c"`: `{"t": name, "c": what it holds}`, a
 /// unit variant's the tag alone.
+#[allow(clippy::too_many_arguments)]
 fn adjacent_write_body(
     krate: &TokenStream2,
+    c: &Container,
     name: &Ident,
     vars: &[Var],
     tag: &str,
@@ -563,9 +580,15 @@ fn adjacent_write_body(
     let sp = quote! { #krate::__private::json_grammar::spelling };
     let arms = vars.iter().map(|v| {
         let (vident, vname) = (&v.ident, &v.name);
-        let (pat, named) = match Container::holds_name(v) {
-            true => (quote! { (__n) }, quote! { ::core::convert::AsRef::<str>::as_ref(__n) }),
-            false => (bind(v), quote! { #vname }),
+        let (guard, pat, named) = match Container::holds_name(v) {
+            // The name it holds is the tag's value: refused where a
+            // variant is read by it.
+            true => (
+                c.other_guard(&quote! { #krate::Error }),
+                quote! { (__n) },
+                quote! { ::core::convert::AsRef::<str>::as_ref(__n) },
+            ),
+            false => (quote! {}, bind(v), quote! { #vname }),
         };
         let named = tag_value(krate, v, &named);
         let held = match &v.shape {
@@ -597,6 +620,7 @@ fn adjacent_write_body(
         };
         quote! {
             #name::#vident #pat => {
+                #guard
                 #krate::spell!(out, #sp::LBrace);
                 #krate::__private::write_json_string(#tag, out);
                 #krate::spell!(out, #sp::Colon);
@@ -616,6 +640,7 @@ fn adjacent_write_body(
 
 fn enum_body(
     krate: &TokenStream2,
+    c: &Container,
     name: &Ident,
     vars: &[Var],
     by_bind: &dyn Fn(&Field) -> TokenStream2,
@@ -625,8 +650,14 @@ fn enum_body(
         let (vname, vident, pat) = (&v.name, &v.ident, bind(v));
         let path = quote! { #name::#vident };
         if Container::holds_name(v) {
+            // The name it holds is written where a variant's name is:
+            // refused where a variant is read by it.
+            let guard = c.other_guard(&quote! { #krate::Error });
             return quote! {
-                #path(__n) => #krate::__private::write_json_string(::core::convert::AsRef::<str>::as_ref(__n), out),
+                #path(__n) => {
+                    #guard
+                    #krate::__private::write_json_string(::core::convert::AsRef::<str>::as_ref(__n), out);
+                }
             };
         }
         let inner = match &v.shape {

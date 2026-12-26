@@ -498,6 +498,34 @@ impl Container {
         quote! { #(#arms)* }
     }
 
+    /// The guard of a write of an `other` variant that holds the name,
+    /// refused where the name is one a variant is read by: the bytes it
+    /// writes are that variant's, and would read back as it. `__n` is
+    /// the name the write's arm holds, `error` the format's `Error`
+    /// type. The names are as the write's container holds them — the
+    /// read's where the enum's names are not split by
+    /// `rename_all(read = …, write = …)`.
+    pub fn other_guard(&self, error: &TokenStream2) -> TokenStream2 {
+        let Body::Enum(vars) = &self.body else { return quote! {} };
+        let name = &self.ident;
+        let arms = vars.iter().filter(|v| !v.other).map(|v| {
+            let id = &v.ident;
+            let said = format!("an `other` written as the name `{{}}` would read back as `{name}::{id}`");
+            let pats = v.read_names().map(|n| quote! { #n });
+            quote! {
+                #(#pats)|* => return ::core::result::Result::Err(
+                    #error::custom(::std::format!(#said, ::core::convert::AsRef::<str>::as_ref(__n))),
+                ),
+            }
+        });
+        quote! {
+            match ::core::convert::AsRef::<str>::as_ref(__n) {
+                #(#arms)*
+                _ => {}
+            }
+        }
+    }
+
     /// Every field of the struct or of each variant.
     fn every_field(&self) -> Vec<&Field> {
         match &self.body {
@@ -1564,9 +1592,17 @@ fn check(c: &mut Container) -> syn::Result<()> {
                 if let Some(w) = vars.iter().find(|w| !w.other && w.index.is_none()) {
                     return Err(syn::Error::new(w.span, format!("in JSON the tag is a number where a variant has an `index`, so each has one: `{}` has none", w.ident)));
                 }
-                if let Some(o) = vars.iter().find(|o| Container::holds_name(o)) {
-                    return Err(syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`"));
-                }
+            }
+            // An `other` that holds the name is read where the tag is
+            // text: an `index` — an integer key, or in JSON the tag's
+            // value — names a variant by no text it could hold. The
+            // model refuses it, the write derive's check as the read's.
+            if matches!(c.tagging, Tagging::Internal(_) | Tagging::Adjacent(..))
+                && (c.fmt == Fmt::Json || c.fmt.int_keys())
+                && vars.iter().any(|v| v.index.is_some())
+                && let Some(o) = vars.iter().find(|o| Container::holds_name(o))
+            {
+                return Err(syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`"));
             }
             let defaults: Vec<&Var> = vars.iter().filter(|v| v.default).collect();
             if let Some(v) = defaults.first()
@@ -1581,7 +1617,7 @@ fn check(c: &mut Container) -> syn::Result<()> {
             if others.len() > 1 {
                 return Err(syn::Error::new(others[1].span, "one variant is `other`, what an unknown name reads as"));
             }
-            if let Tagging::Internal(tag) = &c.tagging {
+            if let Tagging::Internal(_) = &c.tagging {
                 for v in vars {
                     if let Shape::Tuple(_) = &v.shape
                         && !Container::holds_name(v)
@@ -1592,13 +1628,27 @@ fn check(c: &mut Container) -> syn::Result<()> {
                              place has none to write there (make it a struct variant, or one of one value whose fields are written)",
                         ));
                     }
-                    for f in v.shape.fields() {
-                        if f.read_names().any(|n| n == tag || c.tag_aliases.iter().any(|a| a == n)) {
+                }
+            }
+            // One set of the keys the tag, and the content, are read
+            // by: a field read or written by one of them would be read
+            // where that key is and written twice.
+            let mut held: Vec<(&str, &str)> = Vec::new();
+            if let Tagging::Internal(tag) | Tagging::Adjacent(tag, _) = &c.tagging {
+                held.extend(std::iter::once(tag.as_str()).chain(c.tag_aliases.iter().map(String::as_str)).map(|k| (k, "tag")));
+            }
+            if let Tagging::Adjacent(_, content) = &c.tagging {
+                held.extend(std::iter::once(content.as_str()).chain(c.content_aliases.iter().map(String::as_str)).map(|k| (k, "content")));
+            }
+            for v in vars {
+                for f in v.shape.fields() {
+                    for (k, what) in &held {
+                        if f.read_names().any(|n| n == *k) || f.write_name.as_deref() == Some(*k) {
                             return Err(syn::Error::new(
                                 f.span,
                                 format!(
-                                    "the tag key `{tag}` collides with a field of variant `{}`: the tag would be read where \
-                                     the field is and written twice; rename the field or the tag",
+                                    "the {what} key `{k}` collides with a field of variant `{}`: the {what} would be read \
+                                     where the field is and written twice; rename the field or the {what}",
                                     v.ident
                                 ),
                             ));
@@ -1665,11 +1715,13 @@ fn holds_only(ty: &syn::Type, of: &Ident) -> bool {
     }
 }
 
-/// Two fields of one name could not both be read.
+/// Two fields of one name could not both be read; two written by one
+/// name, or one key, would be one pair written twice. A field skipped
+/// one way alone is checked only the other way.
 fn distinct_fields(of: &Ident, fields: &[Field]) -> syn::Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     let mut keys = std::collections::BTreeSet::new();
-    for f in fields.iter().filter(|f| f.is_keyed()) {
+    for f in fields.iter().filter(|f| f.is_keyed() && !f.skip_read) {
         for n in f.read_names() {
             if !seen.insert(n) {
                 return Err(syn::Error::new(f.span, format!("`{of}` has two fields named `{n}`")));
@@ -1679,6 +1731,22 @@ fn distinct_fields(of: &Ident, fields: &[Field]) -> syn::Result<()> {
             && !keys.insert(k)
         {
             return Err(syn::Error::new(f.span, format!("`{of}` has two fields of the key {k}")));
+        }
+    }
+    let mut written = std::collections::BTreeMap::new();
+    let mut wkeys = std::collections::BTreeSet::new();
+    for f in fields.iter().filter(|f| f.is_keyed() && !f.skip_write) {
+        let w = match f.key {
+            Some(k) => {
+                if !wkeys.insert(k) {
+                    return Err(syn::Error::new(f.span, format!("`{of}` writes two fields of the key {k}")));
+                }
+                continue;
+            }
+            None => f.write_name.as_deref().unwrap_or(&f.name),
+        };
+        if let Some(first) = written.insert(w, &f.ident) {
+            return Err(syn::Error::new(f.span, format!("`{of}` writes two fields as `{w}`: `{first}` and `{}`", f.ident)));
         }
     }
     Ok(())
@@ -1932,9 +2000,34 @@ mod tests {
             ("#[parso] struct S { a: u8 }", "write it as `#[parso(...)]`"),
             ("#[parso(crate = \"x\")] struct S { a: u8 }", "`crate` names one format's crate, so it goes in that format's own namespace, `#[toml(...)]`"),
             ("#[parso(rename_all = \"Title\")] struct S { a: u8 }", "unknown rename_all convention"),
+            // Two fields written by one name: one key written twice.
+            (
+                "#[parso(rename_all(read = \"lowercase\", write = \"camelCase\"))] struct S { foo_bar: u8, fooBar: u8 }",
+                "`S` writes two fields as `fooBar`: `foo_bar` and `fooBar`",
+            ),
+            (
+                "#[parso(rename_all_fields(read = \"lowercase\", write = \"camelCase\"))] enum E { V { foo_bar: u8, fooBar: u8 } }",
+                "`V` writes two fields as `fooBar`",
+            ),
+            // One set of the keys the tag, and the content, are read by.
+            ("#[parso(tag = \"t\", content = \"c\")] enum E { V { c: u8 } }", "the content key `c` collides with a field of variant `V`"),
+            (
+                "#[parso(rename_all_fields(read = \"UPPERCASE\", write = \"camelCase\"), tag = \"kind\")] enum E { V { kind: u8 } }",
+                "the tag key `kind` collides with a field of variant `V`",
+            ),
         ] {
             let got = refusal(src, Fmt::Toml);
             assert!(got.contains(want), "{src}: {got}");
+        }
+        // An `other` that holds the name, where a variant's `index` is
+        // the tag: the model refuses it, the write derive's check as
+        // the read's.
+        for (src, fmt) in [
+            ("#[parso(tag = \"t\")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) }", Fmt::Json),
+            ("#[parso(tag = \"t\")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) }", Fmt::Msgpack),
+        ] {
+            let got = refusal(src, fmt);
+            assert!(got.contains("an `other` that holds the name is read where the tag is text, not an `index`"), "{src}: {got}");
         }
     }
 

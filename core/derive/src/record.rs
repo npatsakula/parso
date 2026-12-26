@@ -908,10 +908,7 @@ impl Gen<'_> {
             quote! { (::core::option::Option::None, #(#pats)|*) => #name::#vident, }
         });
         let known = vars.iter().filter(|v| !v.other).flat_map(|v| v.read_names().map(|n| Literal::byte_string(n.as_bytes())).collect::<Vec<_>>());
-        let tag_value = match self.tag_name(vars) {
-            Ok(read) => read,
-            Err(refused) => return refused,
-        };
+        let tag_value = self.tag_name(vars);
         let unknown = match vars.iter().find(|v| v.other) {
             Some(o) => {
                 let id = &o.ident;
@@ -998,14 +995,11 @@ impl Gen<'_> {
     /// The tag's value, the variant's name: text, or, where a variant has
     /// an `index`, a key, an integer or text, made the name either way;
     /// `__value_at` where it stands.
-    fn tag_name(&self, vars: &[Var]) -> Result<TokenStream2, TokenStream2> {
+    fn tag_name(&self, vars: &[Var]) -> TokenStream2 {
         let (krate, life) = (self.krate(), &self.life);
-        Ok(match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
+        match self.f.fmt.int_keys() && vars.iter().any(|v| v.index.is_some()) {
             false => quote! { cur.value::<::std::borrow::Cow<#life, str>>()? },
             true => {
-                if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
-                    return Err(syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error());
-                }
                 let each = vars.iter().filter(|v| !v.other).map(|v| {
                     let (pats, vname) = (self.var_pats(v), &v.name);
                     quote! { #(#pats)|* => ::std::borrow::Cow::Borrowed(#vname), }
@@ -1027,7 +1021,7 @@ impl Gen<'_> {
                 };
                 quote! { match cur.key()? { #(#each)* #unknown } }
             }
-        })
+        }
     }
 
     /// `Fields` for an enum with `tag`, flattened into a struct: the tag
@@ -1039,10 +1033,7 @@ impl Gen<'_> {
         let (krate, life, marker) = (self.krate(), &self.life, self.f.marker());
         let name = &self.c.ident;
         let tag_pat = self.text_keys(tag, &self.c.tag_aliases);
-        let tag_name = match self.tag_name(vars) {
-            Ok(read) => read,
-            Err(refused) => return refused,
-        };
+        let tag_name = self.tag_name(vars);
         let all: Vec<Field> = vars.iter().flat_map(|v| v.shape.fields().iter().cloned()).collect();
         let ints = matches!(self.f.fmt, Fmt::Msgpack | Fmt::Cbor);
         let of = |ty: &syn::Type, life: &TokenStream2| quote! { <#ty as #krate::__private::Fields<#life, #marker>> };
@@ -1279,9 +1270,6 @@ impl Gen<'_> {
     /// variant chosen as it is read.
     fn read_internal_by_index(&self, vars: &[Var], tag: &str) -> TokenStream2 {
         let wanted = format!("a map with the tag `{tag}`");
-        if let Some(o) = vars.iter().find(|v| Container::holds_name(v)) {
-            return syn::Error::new(o.span, "an `other` that holds the name is read where the tag is text, not an `index`").to_compile_error();
-        }
         let krate = self.krate();
         let missing = match vars.iter().position(|v| v.default) {
             Some(k) => quote! { #k },
@@ -1695,8 +1683,15 @@ impl Gen<'_> {
         let (mut counts, mut writes) = (Vec::new(), Vec::new());
         for v in vars {
             let (vident, vname) = (&v.ident, &v.name);
-            let (pat, named, fields) = match Container::holds_name(v) {
-                true => (quote! { (__n) }, quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; }, &[][..]),
+            let (guard, pat, named, fields) = match Container::holds_name(v) {
+                // The name it holds is the tag's, written in its place:
+                // refused where a variant is read by it.
+                true => (
+                    self.c.other_guard(&quote! { #krate::Error }),
+                    quote! { (__n) },
+                    quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; },
+                    &[][..],
+                ),
                 false => {
                     let named = match v.index {
                         Some(i) if self.f.fmt.int_keys() => {
@@ -1705,12 +1700,12 @@ impl Gen<'_> {
                         }
                         _ => quote! { #krate::grammar::put::str(out, #vname)?; },
                     };
-                    (Self::bind(v), named, v.shape.fields())
+                    (quote! {}, Self::bind(v), named, v.shape.fields())
                 }
             };
             let (count, stmts) = self.write_map(fields, by_bind, Some((tag, &named)));
             counts.push(quote! { #name::#vident #pat => #count, });
-            writes.push(quote! { #name::#vident #pat => { #stmts } });
+            writes.push(quote! { #name::#vident #pat => { #guard #stmts } });
         }
         let skipped = self.c.skipped_arms(&quote! { #krate::Error });
         let skipped_count = match self.c.skipped.is_empty() {
@@ -1726,13 +1721,15 @@ impl Gen<'_> {
         let arms = vars.iter().map(|v| {
             let (vident, vname) = (&v.ident, &v.name);
             if Container::holds_name(v) {
-                // The name it holds, where a variant's name is written.
+                // The name it holds, where a variant's name is written:
+                // refused where a variant is read by it.
+                let guard = self.c.other_guard(&quote! { #krate::Error });
                 let named = quote! { #krate::grammar::put::str(out, ::core::convert::AsRef::<str>::as_ref(__n))?; };
                 let body = match &self.c.tagging {
                     Tagging::Internal(tag) | Tagging::Adjacent(tag, _) => self.write_record(&[], by_bind, Some((tag, &named))),
                     _ => named,
                 };
-                return quote! { #name::#vident(__n) => { #body } };
+                return quote! { #name::#vident(__n) => { #guard #body } };
             }
             let pat = Self::bind(v);
             let named = match v.index {
@@ -1912,5 +1909,17 @@ mod tests {
         )
         .to_string();
         assert!(!out.contains("not told apart by kind"), "{out}");
+    }
+
+    /// An `other` that holds the name, where a variant's `index` is the
+    /// tag: both derives refuse it — before, only the read's emission
+    /// did, so a `WriteMsgpack` of it compiled.
+    #[test]
+    fn an_other_that_holds_the_name_is_refused_where_an_index_is_the_tag() {
+        let src = quote! { #[parso(tag = "t")] enum E { #[parso(index = 1)] A, #[parso(other)] Other(String) } };
+        for out in [expand_read(src.clone(), &msgpack()), expand_write(src, &msgpack())] {
+            let out = out.to_string();
+            assert!(out.contains("an `other` that holds the name is read where the tag is text, not an `index`"), "{out}");
+        }
     }
 }

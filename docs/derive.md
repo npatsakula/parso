@@ -68,7 +68,7 @@ the key, with the nearest valid key suggested.
 | `repr` | enum of unit variants | read and written as its discriminant, `Level::High as i64` |
 | `allow_undecided` | enum | accept an untagged enum its check cannot decide |
 | `index = n` | variant | an integer that names the variant (MessagePack, CBOR; in JSON the `tag`'s value) |
-| `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back |
+| `other` | variant | read for any name no other variant has; `Other(String)` holds that name and writes it back, an error where it is a variant's own, for what it writes would read back as that variant |
 | `skip` | variant | never read, and an error when written |
 | `default` | variant | under `tag`, what a map without the tag reads as |
 | `ext = n` | newtype of bytes | a MessagePack extension of type `n` |
@@ -121,7 +121,11 @@ Fields and variants are written under their Rust names unless
 `SCREAMING-KEBAB-CASE`, converted exactly as serde converts them. On an
 enum, `rename_all` names the variants, not their fields; the fields are
 named by `rename_all_fields` on the enum or `rename_all` on the variant.
-`name` always wins over a convention.
+`name` always wins over a convention. A direction takes a name once:
+two fields of one struct or variant read by one name are an error, and
+so are two written by one, under a `rename_all(read = …, write = …)`
+whose write side meets; a field `skip_read` or `skip_write` is checked
+only the other way.
 
 ```rust
 use parso::json::{ReadJson, WriteJson};

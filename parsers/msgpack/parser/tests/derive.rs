@@ -349,6 +349,14 @@ fn an_other_variant_holds_its_name_and_a_skipped_one_is_not_written() {
     for event in [Event::Click { x: 1 }, Event::Unknown("scroll".to_string())] {
         assert_eq!(read::<Event>(&write(&event).unwrap()).unwrap(), event);
     }
+    // A name a variant is read by is not an `other`'s to write: what it
+    // writes would read back as that variant.
+    for e in [
+        write(&Shell::Other("Bash".to_string())).unwrap_err(),
+        write(&Event::Unknown("Click".to_string())).unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("would read back"), "{e}");
+    }
 }
 
 /// A variant's field may be `flatten`ed, and under a `tag` a variant of

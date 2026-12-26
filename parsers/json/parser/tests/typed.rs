@@ -1727,6 +1727,26 @@ fn an_other_variant_holds_its_name_and_a_skipped_one_is_not_written() {
     for event in [Event::Click { x: 1 }, Event::Unknown("scroll".to_string())] {
         assert_eq!(read::<Event>(&parso_json::write(&event).unwrap()).unwrap(), event);
     }
+    // A name a variant is read by is not an `other`'s to write: what it
+    // writes would read back as that variant — a bare name, under a
+    // `tag`, and under `tag` and `content` alike.
+    for e in [
+        parso_json::write(&Shell::Other("Bash".to_string())).unwrap_err(),
+        parso_json::write(&Event::Unknown("Click".to_string())).unwrap_err(),
+    ] {
+        assert!(e.to_string().contains("would read back"), "{e}");
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(tag = "t", content = "c")]
+    enum Adj {
+        A { x: u32 },
+        #[parso(other)]
+        Other(String),
+    }
+    for adj in [Adj::A { x: 1 }, Adj::Other("hex".to_string())] {
+        assert_eq!(read::<Adj>(&parso_json::write(&adj).unwrap()).unwrap(), adj);
+    }
+    assert!(parso_json::write(&Adj::Other("A".to_string())).is_err());
 }
 
 /// A variant's field may be `flatten`ed, and under a `tag` a variant of
