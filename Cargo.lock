@@ -405,6 +405,8 @@ dependencies = [
  "criterion",
  "mimalloc",
  "proptest",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

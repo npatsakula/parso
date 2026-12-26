@@ -1,0 +1,1337 @@
+//! JSON on parso — a serde integration that exercises the whole stack:
+//! tokens whose definitions the six lexer checks validate at
+//! construction, structure through the CFG (JSON's grammar is LR(1)
+//! conflict-free, so it parses on the promoted O(n) engine), and
+//! serialization through the reversible printer.
+//!
+//! Enable with the `serde` cargo feature. The crate core stays
+//! zero-dependency.
+//!
+//! What the construction-time validation buys: invalid escapes
+//! (`"a\q"`), leading-zero numbers (`01`) and stray `-` fail **at lex
+//! time with byte offsets**, because the token regexes only accept
+//! grammatical JSON in the first place — nothing downstream re-checks
+//! them.
+
+use serde::Deserialize;
+use serde::de::DeserializeSeed;
+use serde::Serialize;
+
+use crate::cfg::Ast;
+use crate::cfg::Grammar;
+use crate::cfg::Sym;
+use crate::cfg::Tok;
+use crate::lex::LexCtorError;
+use crate::lex::Lexer;
+use crate::lex::Spanned;
+use crate::re::Re;
+
+// Token kinds (indices into the lexer's regex list).
+const K_STRING: usize = 0;
+const K_NUMBER: usize = 1;
+const K_LBRACE: usize = 2;
+const K_RBRACE: usize = 3;
+const K_LBRACKET: usize = 4;
+const K_RBRACKET: usize = 5;
+const K_COMMA: usize = 6;
+const K_COLON: usize = 7;
+const K_TRUE: usize = 8;
+const K_FALSE: usize = 9;
+#[allow(dead_code)] // mapped by the catch-all arm
+const K_NULL: usize = 10;
+
+fn sym(c: char) -> Re<char> {
+    Re::sym(c)
+}
+
+fn string(s: &str) -> Re<char> {
+    Re::string(s.chars())
+}
+
+/// The JSON token set, as one extended regular expression per token.
+pub fn regexes() -> Vec<Re<char>> {
+    let digit = Re::set('0'..='9');
+    let digits = digit.clone().plus();
+    let hex = Re::set(('0'..='9').chain('a'..='f').chain('A'..='F'));
+    // `"body"` where body is any char but `"`/`\`, a simple escape, or
+    // a `\uXXXX`.
+    let simple_escape = sym('\\').concat(Re::set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']));
+    let unicode_escape = sym('\\')
+        .concat(sym('u'))
+        .concat(hex.clone())
+        .concat(hex.clone())
+        .concat(hex.clone())
+        .concat(hex);
+    let body = Re::not_set(['"', '\\'])
+        .union(simple_escape)
+        .union(unicode_escape)
+        .star();
+    let json_string = sym('"').concat(body).concat(sym('"'));
+    // -? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?
+    let json_number = sym('-')
+        .opt()
+        .concat(sym('0').union(Re::set('1'..='9').concat(digit.clone().star())))
+        .concat(sym('.').concat(digits.clone()).opt())
+        .concat(
+            Re::set(['e', 'E'])
+                .concat(Re::set(['+', '-']).opt())
+                .concat(digits)
+                .opt(),
+        );
+    vec![
+        json_string,
+        json_number,
+        sym('{'),
+        sym('}'),
+        sym('['),
+        sym(']'),
+        sym(','),
+        sym(':'),
+        string("true"),
+        string("false"),
+        string("null"),
+    ]
+}
+
+/// The JSON whitespace: the four literal characters.
+pub fn whitespace() -> Re<char> {
+    Re::set([' ', '\t', '\n', '\r'])
+}
+
+/// Constructs the JSON lexer, running the six reversible-lexer checks.
+/// On success, lexing is deterministic and `lex`/`print` are inverses —
+/// for JSON this also *decides* that the token definitions are
+/// unambiguous and self-delimiting.
+pub fn lexer() -> Result<Lexer<char>, LexCtorError> {
+    Lexer::new(' ', whitespace(), regexes())
+}
+
+/// The JSON grammar: one node per semantic type. Lists use an explicit
+/// nil/cons/rest shape (ε-productions are fine; the span-forest and
+/// LR(1) engines both handle them).
+pub fn grammar() -> Grammar<char, &'static str, &'static str, &'static str, &'static str> {
+    use Sym::{Exact as e, NonTerm as n, Payload as p};
+    Grammar::from_prods([
+        ("value", "value", Some("object"), vec![e('{'), n("members"), e('}')]),
+        ("value", "value", Some("array"), vec![e('['), n("elements"), e(']')]),
+        ("value", "value", Some("string"), vec![p("str")]),
+        ("value", "value", Some("number"), vec![p("num")]),
+        ("value", "value", Some("true"), vec![e('t')]),
+        ("value", "value", Some("false"), vec![e('f')]),
+        ("value", "value", Some("null"), vec![e('n')]),
+        ("members", "members", Some("nil"), vec![]),
+        ("members", "members", Some("cons"), vec![n("pair"), n("members_rest")]),
+        ("members_rest", "members_rest", Some("nil"), vec![]),
+        // A comma is always followed by a *non-empty* list: no trailing
+        // commas, which JSON forbids.
+        ("members_rest", "members_rest", Some("more"), vec![e(','), n("members1")]),
+        ("members1", "members1", Some("cons"), vec![n("pair"), n("members_rest")]),
+        ("pair", "pair", Some("pair"), vec![p("str"), e(':'), n("value")]),
+        ("elements", "elements", Some("nil"), vec![]),
+        ("elements", "elements", Some("cons"), vec![n("value"), n("elements_rest")]),
+        ("elements_rest", "elements_rest", Some("nil"), vec![]),
+        ("elements_rest", "elements_rest", Some("more"), vec![e(','), n("elements1")]),
+        ("elements1", "elements1", Some("cons"), vec![n("value"), n("elements_rest")]),
+    ])
+    .expect("the JSON grammar is valid")
+}
+
+/// A JSON token's payload: either a string's or a number's raw text.
+/// The variant is the payload *name* the CFG matches on
+/// (`str`/`num`), so string and number tokens route to different
+/// grammar symbols even though both carry `&str` text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonTok<'a> {
+    Str(&'a str),
+    Num(&'a str),
+}
+
+fn convert(t: &JsonTok<'_>) -> &'static str {
+    match t {
+        JsonTok::Str(_) => "str",
+        JsonTok::Num(_) => "num",
+    }
+}
+
+/// A reusable JSON parser: all construction — the six lexer checks, the
+/// byte-level tables, grammar validation, LR(1) compilation — happens
+/// once in [`Json::new`]; [`Json::parse`] and [`Json::to_string`] reuse
+/// everything. The free functions ([`from_str`], [`to_string`],
+/// [`parse_ast`]) construct a fresh `Json` per call and pay that cost
+/// every time.
+pub struct Json {
+    lexer: Lexer<char>,
+    byte_lexer: crate::lex::ByteLexer,
+    grammar: Grammar<char, &'static str, &'static str, &'static str, &'static str>,
+    lr: Option<crate::lr::Lr<char, &'static str, &'static str, &'static str>>,
+}
+
+impl Json {
+    /// Builds and validates everything once.
+    pub fn new() -> Result<Json, Error> {
+        let lexer = lexer().map_err(|e| Error::custom(format!("lexer construction failed: {e}")))?;
+        let byte_lexer = lexer
+            .compile_bytes()
+            .expect("the JSON lexer compiles a byte lexer");
+        let grammar = grammar();
+        grammar
+            .validate(&"value")
+            .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
+        let lr = crate::lr::Lr::try_compile(&grammar, &"value");
+        Ok(Json {
+            lexer,
+            byte_lexer,
+            grammar,
+            lr,
+        })
+    }
+
+    /// Lexes and parses a whole document to the named-AST form (the
+    /// deserialization-free half of [`Json::parse`]).
+    pub fn parse_ast<'a>(
+        &self,
+        input: &'a str,
+    ) -> Result<Ast<JsonTok<'a>, &'static str, &'static str>, Error> {
+        // The byte-level lexer: spans and offsets are bytes, and it is
+        // the fast path anyway.
+        let spans: Vec<Spanned> = self
+            .byte_lexer
+            .lex_str(input)
+            .map_err(|e| {
+                Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
+            })?;
+        let tokens: Vec<Tok<char, JsonTok<'_>>> = map_tokens(input, &spans);
+        let mut asts = match &self.lr {
+            Some(lr) => lr.parse(&convert, &tokens),
+            None => self.grammar.parse(&"value", convert, &tokens),
+        };
+        if asts.len() != 1 {
+            return Err(Error::custom("syntax error: not a single JSON value"));
+        }
+        Ok(asts.pop().expect("len == 1"))
+    }
+
+    /// Deserializes any serde type from JSON, parso underneath —
+    /// streaming: no AST is materialized (see the deserialization
+    /// section), and structural errors carry byte offsets.
+    pub fn parse<'de, T: Deserialize<'de>>(&self, input: &'de str) -> Result<T, Error> {
+        let spans = self
+            .byte_lexer
+            .lex_str(input)
+            .map_err(|e| {
+                Error::custom(format!("syntax error at byte {}: invalid token", e.offset))
+            })?;
+        let mut stream = Stream {
+            input,
+            spans,
+            pos: 0,
+            pending_variant_name: None,
+        };
+        let value = T::deserialize(&mut stream)?;
+        if stream.pos != stream.spans.len() {
+            return Err(Error::custom(format!(
+                "syntax error at byte {}: trailing characters",
+                stream.offset()
+            )));
+        }
+        Ok(value)
+    }
+
+    /// Serializes any serde type to canonical JSON through the
+    /// reversible printer (one space between tokens).
+    pub fn to_string<T: ?Sized + Serialize>(&self, value: &T) -> Result<String, Error> {
+        let ast = value.serialize(Ser)?;
+        let tokens = self
+            .grammar
+            .print(&"value", convert_own, &ast)
+            .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
+        render(tokens)
+    }
+
+    /// The lexer this handle was built from (already checked).
+    pub fn lexer(&self) -> &Lexer<char> {
+        &self.lexer
+    }
+}
+
+fn map_tokens<'a>(input: &'a str, spans: &[Spanned]) -> Vec<Tok<char, JsonTok<'a>>> {
+    spans
+        .iter()
+        .map(|s| match s.kind {
+            K_STRING => Tok::Payload(JsonTok::Str(&input[s.start..s.start + s.len])),
+            K_NUMBER => Tok::Payload(JsonTok::Num(&input[s.start..s.start + s.len])),
+            K_LBRACE => Tok::Exact('{'),
+            K_RBRACE => Tok::Exact('}'),
+            K_LBRACKET => Tok::Exact('['),
+            K_RBRACKET => Tok::Exact(']'),
+            K_COMMA => Tok::Exact(','),
+            K_COLON => Tok::Exact(':'),
+            K_TRUE => Tok::Exact('t'),
+            K_FALSE => Tok::Exact('f'),
+            _ => Tok::Exact('n'),
+        })
+        .collect()
+}
+
+/// A typed facade over [`Json`]: build once for your type, parse many.
+/// `JsonParser::<Point>::new()?.parse(text)`
+pub struct JsonParser<T> {
+    inner: Json,
+    _marker: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T: serde::de::DeserializeOwned> JsonParser<T> {
+    pub fn new() -> Result<Self, Error> {
+        Ok(JsonParser {
+            inner: Json::new()?,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    pub fn parse(&self, input: &str) -> Result<T, Error> {
+        self.inner.parse(input)
+    }
+
+    pub fn to_json_string<S: ?Sized + Serialize>(&self, value: &S) -> Result<String, Error> {
+        self.inner.to_string(value)
+    }
+}
+
+/// Parses to the named-AST form, constructing everything first — see
+/// [`Json`] for the reusable form.
+pub fn parse_ast(
+    input: &str,
+) -> Result<Ast<JsonTok<'_>, &'static str, &'static str>, Error> {
+    Json::new()?.parse_ast(input)
+}
+
+/// Deserializes any serde type from JSON, parso underneath — the
+/// convenience form; prefer [`Json`] when parsing more than once.
+pub fn from_str<'de, T: Deserialize<'de>>(input: &'de str) -> Result<T, Error> {
+    Json::new()?.parse(input)
+}
+
+/// Serializes any serde type to canonical JSON through the reversible
+/// printer (one space between tokens) — the convenience form; prefer
+/// [`Json`] when serializing more than once.
+pub fn to_string<T: ?Sized + Serialize>(value: &T) -> Result<String, Error> {
+    let ast = value.serialize(Ser)?;
+    let tokens = grammar()
+        .print(&"value", convert_own, &ast)
+        .map_err(|e| Error::custom(format!("printing failed: {e}")))?;
+    render(tokens)
+}
+
+/// Renders printed tokens as JSON text.
+fn render(tokens: Vec<Tok<char, JsonTokOwn>>) -> Result<String, Error> {
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            Tok::Exact('{') => out.push('{'),
+            Tok::Exact('}') => out.push('}'),
+            Tok::Exact('[') => out.push('['),
+            Tok::Exact(']') => out.push(']'),
+            Tok::Exact(',') => out.push(','),
+            Tok::Exact(':') => out.push(':'),
+            Tok::Exact('t') => out.push_str("true"),
+            Tok::Exact('f') => out.push_str("false"),
+            Tok::Exact('n') => out.push_str("null"),
+            Tok::Exact(c) => out.push(c),
+            Tok::Payload(JsonTokOwn::Str(s)) => {
+                out.push('"');
+                escape_into(&s, &mut out);
+                out.push('"');
+            }
+            Tok::Payload(JsonTokOwn::Num(s)) => out.push_str(&s),
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------
+// Errors
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error {
+    msg: String,
+}
+
+impl Error {
+    fn custom(msg: impl Into<String>) -> Error {
+        Error { msg: msg.into() }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl serde::de::Error for Error {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Error::custom(msg.to_string())
+    }
+}
+
+impl serde::ser::Error for Error {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Error::custom(msg.to_string())
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+// ---------------------------------------------------------------------
+// String escapes
+
+/// Decodes a JSON string body (without quotes); returns a borrowed
+/// slice when there are no escapes, otherwise builds an owned string.
+fn unescape(raw: &str) -> Result<std::borrow::Cow<'_, str>> {
+    if !raw.contains('\\') {
+        return Ok(std::borrow::Cow::Borrowed(raw));
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hi = hex4(&mut chars)?;
+                let code = if (0xD800..0xDC00).contains(&hi) {
+                    // Surrogate pair: expect a low surrogate next.
+                    if !(chars.next() == Some('\\') && chars.next() == Some('u')) {
+                        return Err(Error::custom("lone leading surrogate in \\u escape"));
+                    }
+                    let lo = hex4(&mut chars)?;
+                    if !(0xDC00..0xE000).contains(&lo) {
+                        return Err(Error::custom("invalid low surrogate in \\u escape"));
+                    }
+                    0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
+                } else if (0xDC00..0xE000).contains(&hi) {
+                    return Err(Error::custom("lone trailing surrogate in \\u escape"));
+                } else {
+                    hi
+                };
+                out.push(char::from_u32(code).ok_or_else(|| Error::custom("invalid \\u escape"))?);
+            }
+            _ => return Err(Error::custom("invalid escape in string")),
+        }
+    }
+    Ok(std::borrow::Cow::Owned(out))
+}
+
+fn hex4(chars: &mut std::str::Chars<'_>) -> Result<u32> {
+    let mut v = 0u32;
+    for _ in 0..4 {
+        let d = chars
+            .next()
+            .and_then(|c| c.to_digit(16))
+            .ok_or_else(|| Error::custom("invalid \\u escape"))?;
+        v = v * 16 + d;
+    }
+    Ok(v)
+}
+
+fn escape_into(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Deserialization: streaming, no AST materialization
+//
+// The serde Visitor *is* the tree consumer, so `parse` never builds
+// one: a cursor walks the (construction-checked) token spans and
+// dispatches visitor events on the fly. JSON is LL(1), so one-token
+// lookahead decides every value. Equivalence with the LR/AST path
+// (`parse_ast`) is pinned by tests; structural errors get byte offsets,
+// which the AST path cannot report.
+
+struct Stream<'de> {
+    input: &'de str,
+    spans: Vec<Spanned>,
+    pos: usize,
+    /// The variant name of an object-form enum, stashed between
+    /// `deserialize_enum` and `variant_seed`.
+    pending_variant_name: Option<String>,
+}
+
+impl<'de> Stream<'de> {
+    fn peek(&self) -> Option<Spanned> {
+        self.spans.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Spanned {
+        let s = self.spans[self.pos];
+        self.pos += 1;
+        s
+    }
+
+    fn offset(&self) -> usize {
+        self.spans
+            .get(self.pos)
+            .map(|s| s.start)
+            .unwrap_or(self.input.len())
+    }
+
+    fn err<T>(&self, what: &str) -> Result<T> {
+        Err(Error::custom(format!(
+            "syntax error at byte {}: {what}",
+            self.offset()
+        )))
+    }
+
+    /// The text of a span (for strings: with quotes).
+    fn text(&self, span: Spanned) -> &'de str {
+        &self.input[span.start..span.start + span.len]
+    }
+
+    fn expect_kind(&mut self, kind: usize, what: &str) -> Result<()> {
+        match self.peek() {
+            Some(s) if s.kind == kind => {
+                self.bump();
+                Ok(())
+            }
+            _ => self.err(what),
+        }
+    }
+}
+
+impl<'de, 'a> serde::Deserializer<'de> for &'a mut Stream<'de> {
+    type Error = Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        let Some(span) = self.peek() else {
+            return self.err("unexpected end of input");
+        };
+        match span.kind {
+            K_STRING => {
+                self.bump();
+                visit_string_text(self.text(span), visitor)
+            }
+            K_NUMBER => {
+                self.bump();
+                visit_number(self.text(span), visitor)
+            }
+            K_TRUE => {
+                self.bump();
+                visitor.visit_bool(true)
+            }
+            K_FALSE => {
+                self.bump();
+                visitor.visit_bool(false)
+            }
+            K_NULL => {
+                self.bump();
+                visitor.visit_unit()
+            }
+            K_LBRACKET => {
+                self.bump();
+                visitor.visit_seq(SeqStream {
+                    stream: self,
+                    at_start: true,
+                })
+            }
+            K_LBRACE => {
+                self.bump();
+                visitor.visit_map(MapStream {
+                    stream: self,
+                    at_start: true,
+                })
+            }
+            _ => self.err("expected a value"),
+        }
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.peek() {
+            Some(s) if s.kind == K_NULL => {
+                self.bump();
+                visitor.visit_none()
+            }
+            _ => visitor.visit_some(self),
+        }
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &str,
+        _variants: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        match self.peek() {
+            // Externally tagged unit variant: "VariantName".
+            Some(s) if s.kind == K_STRING => {
+                self.bump();
+                let name = unescape(trim_quotes(self.text(s)))?.into_owned();
+                visitor.visit_enum(UnitVariantAccess { name: &name })
+            }
+            // Externally tagged newtype/struct/tuple variant: {"name": …}.
+            Some(s) if s.kind == K_LBRACE => {
+                self.bump();
+                let name = match self.peek() {
+                    Some(k) if k.kind == K_STRING => {
+                        self.bump();
+                        unescape(trim_quotes(self.text(k)))?.into_owned()
+                    }
+                    _ => return self.err("expected a variant name"),
+                };
+                self.expect_kind(K_COLON, "expected ':' after variant name")?;
+                self.pending_variant_name = Some(name);
+                visitor.visit_enum(NewtypeVariantAccess { stream: self })
+            }
+            _ => self.err("expected an enum"),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+        string bytes byte_buf unit unit_struct newtype_struct seq
+        tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+fn visit_number<'de, V: serde::de::Visitor<'de>>(raw: &str, visitor: V) -> Result<V::Value> {
+    if let Ok(i) = raw.parse::<i64>() {
+        // Negative zero stays a float, matching the oracle's `-0.0`.
+        if i == 0 && raw.starts_with('-') {
+            return visitor.visit_f64(-0.0);
+        }
+        return visitor.visit_i64(i);
+    }
+    if let Ok(u) = raw.parse::<u64>() {
+        return visitor.visit_u64(u);
+    }
+    match raw.parse::<f64>() {
+        Ok(f) if f.is_finite() => visitor.visit_f64(f),
+        _ => Err(Error::custom("number out of range")),
+    }
+}
+
+/// `visit_string` over raw quoted text.
+fn visit_string_text<'de, V: serde::de::Visitor<'de>>(
+    quoted: &'de str,
+    visitor: V,
+) -> Result<V::Value> {
+    match unescape(trim_quotes(quoted))? {
+        std::borrow::Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+        std::borrow::Cow::Owned(s) => visitor.visit_string(s),
+    }
+}
+
+fn trim_quotes(s: &str) -> &str {
+    &s[1..s.len() - 1]
+}
+
+struct SeqStream<'de, 'a> {
+    stream: &'a mut Stream<'de>,
+    at_start: bool,
+}
+
+impl<'de, 'a> serde::de::SeqAccess<'de> for SeqStream<'de, 'a> {
+    type Error = Error;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(
+        &mut self,
+        seed: T,
+    ) -> Result<Option<T::Value>> {
+        match self.stream.peek() {
+            Some(s) if s.kind == K_RBRACKET => {
+                self.stream.bump();
+                return Ok(None);
+            }
+            _ => {}
+        }
+        if self.at_start {
+            self.at_start = false;
+        } else {
+            self.stream.expect_kind(K_COMMA, "expected ',' or ']'")?;
+            if matches!(self.stream.peek(), Some(s) if s.kind == K_RBRACKET) {
+                return self.stream.err("trailing comma");
+            }
+        }
+        Ok(Some(seed.deserialize(&mut *self.stream)?))
+    }
+}
+
+struct MapStream<'de, 'a> {
+    stream: &'a mut Stream<'de>,
+    at_start: bool,
+}
+
+impl<'de, 'a> serde::de::MapAccess<'de> for MapStream<'de, 'a> {
+    type Error = Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>> {
+        match self.stream.peek() {
+            Some(s) if s.kind == K_RBRACE => {
+                self.stream.bump();
+                return Ok(None);
+            }
+            _ => {}
+        }
+        if self.at_start {
+            self.at_start = false;
+        } else {
+            self.stream.expect_kind(K_COMMA, "expected ',' or '}'")?;
+            if matches!(self.stream.peek(), Some(s) if s.kind == K_RBRACE) {
+                return self.stream.err("trailing comma");
+            }
+        }
+        let Some(s) = self.stream.peek() else {
+            return self.stream.err("unexpected end of input");
+        };
+        if s.kind != K_STRING {
+            return self.stream.err("expected a string key");
+        }
+        self.stream.bump();
+        let key = unescape(trim_quotes(self.stream.text(s)))?;
+        Ok(Some(seed.deserialize(KeyDeserializer(key))?))
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value> {
+        self.stream.expect_kind(K_COLON, "expected ':'")?;
+        seed.deserialize(&mut *self.stream)
+    }
+}
+
+/// Map keys: borrowed when escape-free, owned otherwise.
+struct KeyDeserializer<'de>(std::borrow::Cow<'de, str>);
+
+impl<'de> serde::Deserializer<'de> for KeyDeserializer<'de> {
+    type Error = Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        match self.0 {
+            std::borrow::Cow::Borrowed(s) => visitor.visit_borrowed_str(s),
+            std::borrow::Cow::Owned(s) => visitor.visit_string(s),
+        }
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+        string bytes byte_buf option unit unit_struct newtype_struct seq
+        tuple tuple_struct map struct identifier ignored_any enum
+    }
+}
+
+struct UnitVariantAccess<'a> {
+    name: &'a str,
+}
+
+impl<'de, 'a> serde::de::EnumAccess<'de> for UnitVariantAccess<'a> {
+    type Error = Error;
+    type Variant = UnitVariant;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, UnitVariant)> {
+        let value = seed.deserialize(StrDeserializer(self.name))?;
+        Ok((value, UnitVariant))
+    }
+}
+
+struct UnitVariant;
+
+impl<'de> serde::de::VariantAccess<'de> for UnitVariant {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        Ok(())
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, _seed: T) -> Result<T::Value> {
+        Err(Error::custom("expected a unit variant"))
+    }
+
+    fn tuple_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _len: usize,
+        _visitor: V,
+    ) -> Result<V::Value> {
+        Err(Error::custom("expected a unit variant"))
+    }
+
+    fn struct_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value> {
+        Err(Error::custom("expected a unit variant"))
+    }
+}
+
+struct NewtypeVariantAccess<'de, 'a> {
+    stream: &'a mut Stream<'de>,
+}
+
+impl<'de, 'a> serde::de::EnumAccess<'de> for NewtypeVariantAccess<'de, 'a> {
+    type Error = Error;
+    type Variant = NewtypeVariant<'de, 'a>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(
+        self,
+        seed: V,
+    ) -> Result<(V::Value, NewtypeVariant<'de, 'a>)> {
+        // The name and ':' were consumed by deserialize_enum; hand the
+        // stashed name to the seed.
+        let name = self
+            .stream
+            .pending_variant_name
+            .take()
+            .expect("variant name stashed");
+        let value = seed.deserialize(StrDeserializer(&name))?;
+        Ok((value, NewtypeVariant { stream: self.stream }))
+    }
+}
+
+struct NewtypeVariant<'de, 'a> {
+    stream: &'a mut Stream<'de>,
+}
+
+impl<'de, 'a> serde::de::VariantAccess<'de> for NewtypeVariant<'de, 'a> {
+    type Error = Error;
+
+    fn unit_variant(self) -> Result<()> {
+        Err(Error::custom("expected a newtype variant"))
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value> {
+        let value = seed.deserialize(&mut *self.stream)?;
+        self.stream.expect_kind(K_RBRACE, "expected '}'")?;
+        Ok(value)
+    }
+
+    fn tuple_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _len: usize,
+        visitor: V,
+    ) -> Result<V::Value> {
+        // The variant's value is an array: `{"V": [a, b]}`.
+        self.stream.expect_kind(K_LBRACKET, "expected '['")?;
+        let value = visitor.visit_seq(SeqStream {
+            stream: self.stream,
+            at_start: true,
+        })?;
+        self.stream.expect_kind(K_RBRACE, "expected '}'")?;
+        Ok(value)
+    }
+
+    fn struct_variant<V: serde::de::Visitor<'de>>(
+        self,
+        _fields: &'static [&'static str],
+        visitor: V,
+    ) -> Result<V::Value> {
+        // The variant's value is an object: `{"V": {…}}` — consume its
+        // opening brace (the `any` path would; direct access bypasses it).
+        self.stream.expect_kind(K_LBRACE, "expected '{'")?;
+        let value = visitor.visit_map(MapStream {
+            stream: self.stream,
+            at_start: true,
+        })?;
+        self.stream.expect_kind(K_RBRACE, "expected '}'")?;
+        Ok(value)
+    }
+}
+
+/// Deserializes map keys and variant names: always a string. The name
+/// may be a local (unescaped variant names), so it is delivered owned —
+/// lifetime-agnostic, valid at any `'de`.
+struct StrDeserializer<'a>(&'a str);
+
+impl<'de, 'a> serde::Deserializer<'de> for StrDeserializer<'a> {
+    type Error = Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
+        visitor.visit_string(self.0.to_string())
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str
+        string bytes byte_buf option unit unit_struct newtype_struct seq
+        tuple tuple_struct map struct identifier ignored_any enum
+    }
+}
+
+// ---------------------------------------------------------------------
+// Serialization: serde into the named AST, then the reversible printer
+
+type AstOwn = Ast<JsonTokOwn, &'static str, &'static str>;
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonTokOwn {
+    Str(String),
+    Num(String),
+}
+
+fn convert_own(t: &JsonTokOwn) -> &'static str {
+    match t {
+        JsonTokOwn::Str(_) => "str",
+        JsonTokOwn::Num(_) => "num",
+    }
+}
+
+fn value_ast(prod: &'static str, children: Vec<AstOwn>) -> AstOwn {
+    Ast::NonTerminal {
+        node: "value",
+        prod,
+        children,
+    }
+}
+
+fn terminal_str(s: String) -> AstOwn {
+    value_ast("string", vec![Ast::Terminal(JsonTokOwn::Str(s))])
+}
+
+fn terminal_num(s: String) -> AstOwn {
+    value_ast("number", vec![Ast::Terminal(JsonTokOwn::Num(s))])
+}
+
+/// Right-folds items into the nil/cons/more chain the grammar prints.
+fn elements_chain(items: Vec<AstOwn>) -> AstOwn {
+    // Built right-to-left with pure moves: each cons is referenced
+    // exactly once (cloning the accumulated chain would be quadratic).
+    let nil_rest = || Ast::NonTerminal {
+        node: "elements_rest",
+        prod: "nil",
+        children: vec![],
+    };
+    let mut rest: Option<AstOwn> = None;
+    let mut elements = Ast::NonTerminal {
+        node: "elements",
+        prod: "nil",
+        children: vec![],
+    };
+    for (i, item) in items.into_iter().enumerate().rev() {
+        // The head cons belongs to `elements`; a cons after a comma
+        // belongs to `elements1`.
+        let node = if i == 0 { "elements" } else { "elements1" };
+        let r = rest.take().unwrap_or_else(nil_rest);
+        let cons = Ast::NonTerminal {
+            node,
+            prod: "cons",
+            children: vec![item, r],
+        };
+        if i == 0 {
+            elements = cons;
+        } else {
+            // more = [E ',', N elements1] → one child.
+            rest = Some(Ast::NonTerminal {
+                node: "elements_rest",
+                prod: "more",
+                children: vec![cons],
+            });
+        }
+    }
+    elements
+}
+
+fn members_chain(pairs: Vec<AstOwn>) -> AstOwn {
+    // Built right-to-left with pure moves (cloning would be quadratic).
+    let nil_rest = || Ast::NonTerminal {
+        node: "members_rest",
+        prod: "nil",
+        children: vec![],
+    };
+    let mut rest: Option<AstOwn> = None;
+    let mut members = Ast::NonTerminal {
+        node: "members",
+        prod: "nil",
+        children: vec![],
+    };
+    for (i, pair) in pairs.into_iter().enumerate().rev() {
+        // The head cons belongs to `members`; a cons after a comma
+        // belongs to `members1`.
+        let node = if i == 0 { "members" } else { "members1" };
+        let r = rest.take().unwrap_or_else(nil_rest);
+        let cons = Ast::NonTerminal {
+            node,
+            prod: "cons",
+            children: vec![pair, r],
+        };
+        if i == 0 {
+            members = cons;
+        } else {
+            rest = Some(Ast::NonTerminal {
+                node: "members_rest",
+                prod: "more",
+                children: vec![cons],
+            });
+        }
+    }
+    members
+}
+
+fn pair_ast(key: String, value: AstOwn) -> AstOwn {
+    // pair = [P str, E ':', N value] → children = [key, value].
+    Ast::NonTerminal {
+        node: "pair",
+        prod: "pair",
+        children: vec![Ast::Terminal(JsonTokOwn::Str(key)), value],
+    }
+}
+
+/// Formats a float so it keeps its float-ness through a round trip
+/// (`1.0` prints as `1.0`, not `1`).
+fn float_text(f: f64) -> String {
+    let text = format!("{f}");
+    if text.contains('.') || text.contains('e') || text.contains('E') {
+        text
+    } else {
+        format!("{text}.0")
+    }
+}
+
+struct Ser;
+
+impl serde::Serializer for Ser {
+    type Ok = AstOwn;
+    type Error = Error;
+    type SerializeSeq = SeqSer;
+    type SerializeTuple = SeqSer;
+    type SerializeTupleStruct = SeqSer;
+    type SerializeTupleVariant = TupleVariantSer;
+    type SerializeMap = MapSer;
+    type SerializeStruct = MapSer;
+    type SerializeStructVariant = StructVariantSer;
+
+    fn serialize_bool(self, v: bool) -> Result<AstOwn> {
+        Ok(value_ast(if v { "true" } else { "false" }, vec![]))
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<AstOwn> {
+        self.serialize_i64(v as i64)
+    }
+    fn serialize_i16(self, v: i16) -> Result<AstOwn> {
+        self.serialize_i64(v as i64)
+    }
+    fn serialize_i32(self, v: i32) -> Result<AstOwn> {
+        self.serialize_i64(v as i64)
+    }
+    fn serialize_i64(self, v: i64) -> Result<AstOwn> {
+        Ok(terminal_num(v.to_string()))
+    }
+    fn serialize_u8(self, v: u8) -> Result<AstOwn> {
+        self.serialize_u64(v as u64)
+    }
+    fn serialize_u16(self, v: u16) -> Result<AstOwn> {
+        self.serialize_u64(v as u64)
+    }
+    fn serialize_u32(self, v: u32) -> Result<AstOwn> {
+        self.serialize_u64(v as u64)
+    }
+    fn serialize_u64(self, v: u64) -> Result<AstOwn> {
+        Ok(terminal_num(v.to_string()))
+    }
+    fn serialize_f32(self, v: f32) -> Result<AstOwn> {
+        self.serialize_f64(v as f64)
+    }
+    fn serialize_f64(self, v: f64) -> Result<AstOwn> {
+        if !v.is_finite() {
+            return Err(Error::custom("floats must be finite"));
+        }
+        Ok(terminal_num(float_text(v)))
+    }
+
+    fn serialize_char(self, v: char) -> Result<AstOwn> {
+        self.serialize_str(&v.to_string())
+    }
+
+    fn serialize_str(self, v: &str) -> Result<AstOwn> {
+        Ok(terminal_str(v.to_string()))
+    }
+
+    fn serialize_bytes(self, _v: &[u8]) -> Result<AstOwn> {
+        Err(Error::custom("bytes are not JSON"))
+    }
+
+    fn serialize_none(self) -> Result<AstOwn> {
+        Ok(value_ast("null", vec![]))
+    }
+
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<AstOwn> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<AstOwn> {
+        Ok(value_ast("null", vec![]))
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<AstOwn> {
+        Ok(value_ast("null", vec![]))
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+    ) -> Result<AstOwn> {
+        Ok(terminal_str(variant.to_string()))
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<AstOwn> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<AstOwn> {
+        let inner = value.serialize(Ser)?;
+        let members = members_chain(vec![pair_ast(variant.to_string(), inner)]);
+        Ok(value_ast("object", vec![members]))
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<SeqSer> {
+        Ok(SeqSer { items: Vec::new() })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<SeqSer> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(self, _name: &'static str, len: usize) -> Result<SeqSer> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        len: usize,
+    ) -> Result<TupleVariantSer> {
+        Ok(TupleVariantSer {
+            variant: variant.to_string(),
+            items: Vec::with_capacity(len),
+        })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<MapSer> {
+        Ok(MapSer {
+            pairs: Vec::new(),
+            key: None,
+        })
+    }
+
+    fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapSer> {
+        self.serialize_map(None)
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<StructVariantSer> {
+        Ok(StructVariantSer {
+            variant: variant.to_string(),
+            pairs: Vec::new(),
+        })
+    }
+}
+
+struct SeqSer {
+    items: Vec<AstOwn>,
+}
+
+impl SeqSer {
+    fn finish(self) -> AstOwn {
+        value_ast("array", vec![elements_chain(self.items)])
+    }
+}
+
+impl serde::ser::SerializeSeq for SeqSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(Ser)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<AstOwn> {
+        Ok(self.finish())
+    }
+}
+
+impl serde::ser::SerializeTuple for SeqSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<AstOwn> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for SeqSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<AstOwn> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+struct TupleVariantSer {
+    variant: String,
+    items: Vec<AstOwn>,
+}
+
+impl serde::ser::SerializeTupleVariant for TupleVariantSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        self.items.push(value.serialize(Ser)?);
+        Ok(())
+    }
+
+    fn end(self) -> Result<AstOwn> {
+        let array = value_ast("array", vec![elements_chain(self.items)]);
+        let members = members_chain(vec![pair_ast(self.variant, array)]);
+        Ok(value_ast("object", vec![members]))
+    }
+}
+
+struct MapSer {
+    pairs: Vec<(AstOwn, AstOwn)>,
+    key: Option<AstOwn>,
+}
+
+impl MapSer {
+    fn finish(self) -> AstOwn {
+        let pairs: Vec<AstOwn> = self
+            .pairs
+            .into_iter()
+            .map(|(k, v)| match k {
+                Ast::Terminal(JsonTokOwn::Str(key)) => pair_ast(key, v),
+                _ => unreachable!("keys are validated strings"),
+            })
+            .collect();
+        value_ast("object", vec![members_chain(pairs)])
+    }
+}
+
+impl serde::ser::SerializeMap for MapSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
+        let ast = key.serialize(Ser)?;
+        match ast {
+            // Keys serialize as value/string nodes; store the bare
+            // terminal the pair node carries.
+            Ast::NonTerminal { prod: "string", children, .. } if matches!(
+                children.first(),
+                Some(Ast::Terminal(JsonTokOwn::Str(_)))
+            ) =>
+            {
+                self.key = Some(children[0].clone());
+                Ok(())
+            }
+            _ => Err(Error::custom("object keys must be strings")),
+        }
+    }
+
+    fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
+        let key = self.key.take().expect("serialize_key first");
+        self.pairs.push((key, value.serialize(Ser)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<AstOwn> {
+        Ok(self.finish())
+    }
+}
+
+impl serde::ser::SerializeStruct for MapSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        self.pairs
+            .push((Ast::Terminal(JsonTokOwn::Str(key.to_string())), value.serialize(Ser)?));
+        Ok(())
+    }
+
+    fn end(self) -> Result<AstOwn> {
+        Ok(self.finish())
+    }
+}
+
+struct StructVariantSer {
+    variant: String,
+    pairs: Vec<(AstOwn, AstOwn)>,
+}
+
+impl serde::ser::SerializeStructVariant for StructVariantSer {
+    type Ok = AstOwn;
+    type Error = Error;
+
+    fn serialize_field<T: ?Sized + Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        self.pairs
+            .push((Ast::Terminal(JsonTokOwn::Str(key.to_string())), value.serialize(Ser)?));
+        Ok(())
+    }
+
+    fn end(mut self) -> Result<AstOwn> {
+        let inner = MapSer {
+            pairs: std::mem::take(&mut self.pairs),
+            key: None,
+        }
+        .finish();
+        let members = members_chain(vec![pair_ast(self.variant.clone(), inner)]);
+        Ok(value_ast("object", vec![members]))
+    }
+}

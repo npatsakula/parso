@@ -10,6 +10,8 @@
 pub mod cfg;
 pub mod re;
 
+#[cfg(feature = "serde")]
+pub mod json;
 mod bytes;
 mod lr;
 pub mod lex;
