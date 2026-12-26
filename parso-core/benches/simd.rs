@@ -92,6 +92,57 @@ fn bench_simd(c: &mut Criterion) {
             )
         })
     });
+    // The classify kernel on json-shaped inputs: the bench document's
+    // shape (boundary-dense, escape-free) and an escape-heavy twin.
+    let json_doc: Vec<u8> = {
+        let mut v = Vec::new();
+        for i in 0..6000 {
+            v.extend_from_slice(
+                format!(
+                    r#"{{"id": {i}, "name": "user{i}", "tags": ["a{i}", "b", "c"], "active": true, "score": {i}.25}},"#
+                )
+                .as_bytes(),
+            );
+        }
+        v
+    };
+    let esc_doc: Vec<u8> = {
+        let mut v = Vec::new();
+        for i in 0..6000 {
+            v.extend_from_slice(
+                format!(
+                    r#"{{"id": {i}, "name": "user\u00e9{i}\n\t", "x": "a\"b"}}"#
+                )
+                .as_bytes(),
+            );
+        }
+        v
+    };
+    const STRUCT: &[u8] = b"{}[],:";
+    g.throughput(criterion::Throughput::Bytes(json_doc.len() as u64));
+    g.bench_function("classify-json", |b| {
+        b.iter(|| {
+            parso_core::simd::classify_sets(
+                black_box(&json_doc),
+                black_box(STRUCT),
+                b'"',
+                b'\\',
+            )
+            .len()
+        })
+    });
+    g.throughput(criterion::Throughput::Bytes(esc_doc.len() as u64));
+    g.bench_function("classify-escapes", |b| {
+        b.iter(|| {
+            parso_core::simd::classify_sets(
+                black_box(&esc_doc),
+                black_box(STRUCT),
+                b'"',
+                b'\\',
+            )
+            .len()
+        })
+    });
     g.finish();
 }
 

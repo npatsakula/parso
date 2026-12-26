@@ -487,3 +487,40 @@ long-run grammars" now has receipts at two scales. The feature stays
 off by default (emission byte-identical without it, dump-verified);
 the differentials run green with the kernel live; the level is
 detected once per process (OnceLock — per-token cpuid was measurable).
+
+### The simd classify rung (2026-11-01, refused with receipts)
+
+The kernel and the architecture are sound; the stage-1 gate failed on
+the bridge's shape, and the refusal is the result.
+
+- **Kernel (landed, generic)**: `classify_sets` — every byte of a
+  native-width chunk classified in parallel against a structural set,
+  a quote, and an escape mark (compare-OR, `to_bitmask`, u64 lanes).
+  Microbenches, idle machine: **6.7 GiB/s** on the json bench shape,
+  **18.6 GiB/s** escape-heavy — against the emitted scanner's
+  1.65 GiB/s structural pass. Uniform engagement confirmed: no
+  run-length sensitivity, the R7 failure mode structurally absent.
+- **The data-driven bridge (landed, the rung's real keep)**: the
+  maintainer caught the first bridge hand-writing the grammar
+  (`valid_number`, `valid_escapes`, hardcoded `{}[],:` — a second,
+  unprovable grammar shadowing the DSL). The rewrite consumes only
+  `BridgeFacts` — facts' exact first-kind tables, the Delimited
+  shape's quote/escape bytes, and **verification by walking each
+  token's own byte DFA** ("mechanism may be hand-written; grammar may
+  not" — now the module doc). The simd-vs-scanner differential is
+  green: spans and kinds equal on the corpus, verdicts equal on
+  traps, `01` pinned as the walk-level rejection it is on both paths
+  (maximal munch in the bridge lexes `Num("0") Num("1")` exactly like
+  the scanner — the differential caught full-slice verification
+  making it a lex error instead).
+- **Stage-1 gate: FAILED** — source construction 2.60 ms vs the
+  scanner's 538 µs, 5× slower. The cause is architectural: the bridge
+  double-walks every byte (classify classifies all of them, then
+  per-token DFA verification walks every token body again — full
+  scanner validation parity), where the scanner walks each byte once.
+  simdjson avoids the second walk by validating lazily at value-read
+  time — a semantic change to the source contract (validation moves
+  from scan to read), a decision to make explicitly if ever taken,
+  not a patch. The kernel stays landed and generic; the simd source
+  stays feature-gated and off by default; the 25% stage-1 gate
+  remains the bar any future attempt must clear.

@@ -370,6 +370,14 @@ fn bench_json(c: &mut Criterion) {
         parso_json::scan(&big).unwrap().len(),
         "the structural pass must produce one position per token"
     );
+    #[cfg(feature = "simd")]
+    g.bench_function("structural-simd", |b| {
+        b.iter(|| {
+            parso_json::SimdStructuralSource::new(black_box(&big))
+                .unwrap()
+                .count()
+        })
+    });
     g.bench_function("structural", |b| {
         b.iter(|| parso_json::scan_structural(black_box(&big)).unwrap())
     });

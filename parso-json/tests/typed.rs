@@ -173,3 +173,79 @@ fn str_fields_reject_escapes_honestly() {
         "{msg}"
     );
 }
+
+// ---------------------------------------------------------------------
+// The simd differential (feature-gated): the data-driven source vs
+// the emitted scanner — spans and kinds equal on valid documents,
+// verdicts equal on traps, BECAUSE both derive from the same token
+// automata (the bridge verifies with the facts' DFAs; the scanner IS
+// them). No grammar is re-described on either side.
+#[cfg(feature = "simd")]
+#[test]
+fn simd_source_matches_the_scanner() {
+    use parso_json::{JsonSource, SimdStructuralSource, StructuralSource};
+
+    fn stream<S: JsonSource<'static>>(mut s: S) -> Result<Vec<(u8, u32, u32)>, parso_json::Error> {
+        let mut out = Vec::new();
+        while let Some(t) = s.next_token()? {
+            out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+        }
+        Ok(out)
+    }
+
+    let corpus = [
+        r#"{"id": 1, "name": "a", "tags": ["x", "y"], "active": true, "score": 1.5}"#,
+        r#"[1, -2.5e3, "aéb", true, null, {"nested": [1, {"deep": false}]}]"#,
+        r#""top-level scalar""#,
+        "42",
+        "[]",
+        "{}",
+        r#"[[],{},[{}]]"#,
+        r#""😀""#,
+        r#"[0, -0, 0.0, 1e-3, 1E+3]"#,
+    ];
+    for doc in corpus {
+        let a = stream(StructuralSource::new(doc).unwrap());
+        let b = stream(SimdStructuralSource::new(doc).unwrap());
+        assert_eq!(a.unwrap(), b.unwrap(), "{doc}");
+    }
+
+    // traps: both reject
+    let traps = [
+        r#"{"id": }"#,
+        r#"{ "id": 1. }"#,       // dangling fraction — Num's DFA dies
+        r#"{ "id": 1e }"#,       // dangling exponent
+        r#"{"a": tru}"#,         // bad keyword — True's DFA dies
+        r#""unterminated"#,      // parity error
+        r#"{ "a": "\q" }"#,      // invalid escape — Str's DFA dies
+        "@",                     // no token starts
+    ];
+    for doc in traps {
+        let a = StructuralSource::new(doc);
+        let b = SimdStructuralSource::new(doc);
+        assert_eq!(a.is_err(), b.is_err(), "verdict on {doc}");
+    }
+    // `01` is a WALK-level rejection on both paths (the scanner lexes
+    // Num("0") Num("1"); the bridge's maximal munch does the same) —
+    // pinned where it lives, the walk:
+    for doc in [r#"{ "id": 01 }"#, r#"[01]"#] {
+        let scanner: Vec<(u8, u32, u32)> = {
+            let mut s = StructuralSource::new(doc).unwrap();
+            let mut out = Vec::new();
+            while let Some(t) = s.next_token().unwrap() {
+                out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+            }
+            out
+        };
+        let bridge = {
+            let mut s = SimdStructuralSource::new(doc).unwrap();
+            let mut out = Vec::new();
+            while let Some(t) = s.next_token().unwrap() {
+                out.push((t.kind as u8, t.start as u32, (t.start + t.len) as u32));
+            }
+            out
+        };
+        assert_eq!(scanner, bridge, "{doc}");
+        assert!(read::<Vec<u64>>(doc).is_err(), "{doc} must reject at walk");
+    }
+}

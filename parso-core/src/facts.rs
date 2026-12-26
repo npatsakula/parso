@@ -35,6 +35,7 @@ use crate::bytes::{
     detect_run, reaches, ByteDfa, ByteLexer, MergedByteDfa, RunSkip,
 };
 use crate::lex::{ByteSet, Lexer};
+use crate::re::Re;
 
 /// Everything the planner needs about a constructed lexer's token set,
 /// computed once. Built from a [`Lexer`] that already passed the six
@@ -43,14 +44,14 @@ use crate::lex::{ByteSet, Lexer};
 #[derive(Debug, Clone)]
 pub struct TokenFacts {
     /// One byte DFA per token, kind order = declaration order (the
-    /// ABI the walkers' `K_*` constants pin). Dark for now — the
-    /// planner (the next rung) is the reader.
-    #[allow(dead_code)]
-    pub(crate) tokens: Vec<ByteDfa>,
+    /// ABI the walkers' `K_*` constants pin). The per-token DFAs are
+    /// the recognizers the simd bridge disposes with (a candidate
+    /// span is verified by walking the token's own automaton — no
+    /// grammar is ever re-described by hand).
+    pub tokens: Vec<ByteDfa>,
     /// The merged product automaton over `tokens`, when it fit the
     /// state cap; `None` means the planner's table tiers are off the
     /// table (same condition as the runtime engine's fallback).
-    /// Dark for now — the planner (the next rung) is the reader.
     #[allow(dead_code)]
     pub(crate) merged: Option<MergedByteDfa>,
     /// Exact productive first bytes per token (see the module docs).
@@ -85,6 +86,17 @@ impl TokenFacts {
     /// Analyzes a constructed lexer. `None` exactly when byte
     /// compilation fails (per-token or ws DFA over the state cap) —
     /// the same `None` [`Lexer::compile_bytes`] returns.
+    /// Facts over a raw token description (the DSL order). The six
+    /// construction checks are the `lexer!` macro's job at expansion
+    /// time; this is analysis, not enforcement.
+    pub fn of_regexes(
+        ws: &Re<char>,
+        tokens: &[Re<char>],
+    ) -> Option<TokenFacts> {
+        let engine = crate::bytes::compile_raw_lexer(ws, tokens)?;
+        Self::from_engine(engine)
+    }
+
     pub fn analyze(lexer: &Lexer<char>) -> Option<TokenFacts> {
         Self::from_engine(crate::bytes::compile(lexer)?)
     }

@@ -393,6 +393,17 @@ impl<T: Probe> Lexer<T> {
         Ok(Lexer { ws, ws_out, regexes })
     }
 
+    /// Like [`Lexer::new`] without the checks — the expansion-time
+    /// `lexer!` macro already ran them; analysis-only callers use
+    /// this to reach the byte engine over a raw description.
+    pub(crate) fn new_unchecked(
+        ws_out: T,
+        ws: Re<T>,
+        regexes: Vec<Re<T>>,
+    ) -> Self {
+        Lexer { ws, ws_out, regexes }
+    }
+
     /// Like [`Lexer::new`] — the derivative engine is the engine now;
     /// kept because the differential suites pin their oracle through
     /// this constructor.

@@ -87,7 +87,11 @@ pub fn scan_structural(
 
 use parso_macros::grammar;
 
+#[cfg(feature = "simd")]
+mod simd_source;
 mod typed;
+#[cfg(feature = "simd")]
+pub use simd_source::SimdStructuralSource;
 pub use typed::{
     read, unescape_value, BatchSource, JsonSource, JsonTyped, ReadJson,
     StructuralSource, EOF_KIND,

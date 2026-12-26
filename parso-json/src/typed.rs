@@ -126,7 +126,7 @@ impl<'i, 'a: 'i> JsonSource<'i> for StructuralSource<'a> {
 /// containers — objects set key segments from their key tokens,
 /// arrays count elements (rendered as `[i]` on the segment before
 /// them, the field the array is the value of).
-fn reconstruct_path(
+pub(crate) fn reconstruct_path(
     spans: &[(u32, u32)],
     kinds: &[u8],
     at: usize,
@@ -866,6 +866,9 @@ impl<'i> ReadJson<'i> for Cow<'i, str> {
 
 /// Reads one json value of `T` and requires the input to end there.
 pub fn read<'i, T: ReadJson<'i>>(input: &'i str) -> Result<T, Error> {
+    #[cfg(feature = "simd")]
+    let mut cur = JsonTyped::new(crate::simd_source::SimdStructuralSource::new(input)?);
+    #[cfg(not(feature = "simd"))]
     let mut cur = JsonTyped::new(StructuralSource::new(input)?);
     let v = cur.value::<T>()?;
     if let Some(t) = cur.next_token()? {

@@ -1,0 +1,127 @@
+//! The simd bridge (feature `simd`): the *data-driven* contract
+//! between the classify kernel and a token stream — the answer to
+//! "the grammar is never re-described by hand."
+//!
+//! [`BridgeFacts`] is derived from the same token description the
+//! checks and the emission consumed (`facts::of_regexes` — the
+//! per-token byte DFAs, the exact productive first bytes). The
+//! bridge's consumers receive:
+//!
+//! * `structural` — the single-char literal tokens' bytes (boundary
+//!   marks);
+//! * per-delimited-token `open`/`escape` lead bytes (the quote and
+//!   the escape mark, from the `Delimited` shape);
+//! * `first_kind(b)` — the facts' exact first-byte→kind table (which
+//!   token *can* start at a byte — `None` when none);
+//! * `verify(kind, bytes)` — walk the token's OWN byte DFA over a
+//!   candidate span: recognition by the automaton the checks proved,
+//!   the D5 rule applied to the simd tier. No grammar lives here.
+
+use crate::facts::TokenFacts;
+use crate::re::Re;
+use crate::shape;
+
+/// The bridge data, all derived — nothing hand-written downstream.
+pub struct BridgeFacts {
+    /// Boundary-mark bytes: single-char literal tokens (`{`, `,`, …).
+    pub structural: Vec<u8>,
+    /// (open lead byte, escape mark byte) per delimited token — the
+    /// quote and the escape for the classify kernel. `escape` 0 when
+    /// the token has none.
+    pub delimiters: Vec<(u8, u8)>,
+    /// Exact productive first-byte→kind table from the facts.
+    first_kind: [Option<u8>; 256],
+    /// Per-token byte DFAs (facts order) — the recognizers.
+    facts: TokenFacts,
+    /// Whitespace bytes (the bridge's ws skip).
+    pub ws: Vec<u8>,
+}
+
+/// Builds the bridge data from the raw description (DSL order): the
+/// same `facts` analysis the planner uses, plus the delimited-shape
+/// extraction the emission uses. `None` when the byte compilation
+/// hits its state cap (the caller falls back to the scanner source).
+pub fn bridge_facts(ws: &Re<char>, tokens: &[Re<char>]) -> Option<BridgeFacts> {
+    let facts = TokenFacts::of_regexes(ws, tokens)?;
+    let mut structural = Vec::new();
+    let mut delimiters = Vec::new();
+    for (kind, re) in tokens.iter().enumerate() {
+        if let Some(lit) = shape::literal(re)
+            && lit.len() == 1
+        {
+            structural.push(lit[0] as u32 as u8);
+            let _ = kind;
+        }
+        if let Some(d) = shape::delimited(re) {
+            let esc = d
+                .escapes
+                .as_ref()
+                .map_or(0, |(e0, _)| *e0 as u32 as u8);
+            delimiters.push((d.open[0] as u32 as u8, esc));
+        }
+    }
+    let mut first_kind = [None; 256];
+    for (kind, set) in facts.firsts.iter().enumerate() {
+        for b in 0..=255u8 {
+            if set.contains(b) && first_kind[b as usize].is_none() {
+                first_kind[b as usize] = Some(kind as u8);
+            }
+        }
+    }
+    let ws_bytes: Vec<u8> = (0..=255u8)
+        .filter(|&b| facts.ws_bytes.as_ref().is_some_and(|w| w.contains(&b)))
+        .collect();
+    Some(BridgeFacts {
+        structural,
+        delimiters,
+        first_kind,
+        facts,
+        ws: ws_bytes,
+    })
+}
+
+impl BridgeFacts {
+    /// Which token can start at `b` (facts' exact productive firsts;
+    /// `None` when none can).
+    #[inline]
+    pub fn first_kind(&self, b: u8) -> Option<u8> {
+        self.first_kind[b as usize]
+    }
+
+    /// The quote/escape pair for the string-like tokens (the classify
+    /// kernel's parameters). Multiple delimited tokens with distinct
+    /// opens each pair their own; the common case is one.
+    pub fn quote_pairs(&self) -> &[(u8, u8)] {
+        &self.delimiters
+    }
+
+    /// Verifies a candidate span by walking the token's OWN byte DFA
+    /// — recognition by the proven automaton, maximal munch over the
+    /// slice: the accepted length, `None` when the slice is not in
+    /// the token's language.
+    pub fn verify(&self, kind: usize, bytes: &[u8]) -> Option<usize> {
+        let dfa = self.facts.tokens.get(kind)?;
+        let mut state = dfa.start;
+        let mut best = None;
+        if dfa.accepting[state as usize] {
+            best = Some(0);
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            state = dfa.transitions[state as usize * 256 + b as usize];
+            if state == 0 {
+                break;
+            }
+            if dfa.accepting[state as usize] {
+                best = Some(i + 1);
+            }
+        }
+        best
+    }
+
+    /// Whether `kind`'s token language contains exactly the empty-ish
+    /// single char at the boundary — for boundary tokens themselves.
+    #[inline]
+    pub fn kind_of_byte(&self, b: u8) -> Option<u8> {
+        self.first_kind(b)
+    }
+}

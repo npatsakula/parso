@@ -48,7 +48,7 @@ fn has_zero_byte(v: u64) -> bool {
 /// A DFA over bytes: row-major `[state][byte]` transition table,
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
 #[derive(Clone, Debug)]
-pub(crate) struct ByteDfa {
+pub struct ByteDfa {
     pub(crate) transitions: Vec<u32>,
     pub(crate) accepting: Vec<bool>,
     pub(crate) start: u32,
@@ -946,6 +946,27 @@ pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
         tokens,
         merged,
     })
+}
+
+/// A `Lexer`-shaped bundle without re-running the checks (the
+/// `lexer!` macro already ran them at expansion time) — the facts'
+/// construction path.
+pub(crate) fn compile_raw_lexer(
+    ws: &Re<char>,
+    tokens: &[Re<char>],
+) -> Option<ByteLexer> {
+    compile(&make_lexer_unchecked(ws, tokens))
+}
+
+/// A `Lexer` over a raw description without re-running the checks —
+/// the checks are the `lexer!` macro's job at expansion time.
+pub(crate) fn make_lexer_unchecked(
+    ws: &Re<char>,
+    tokens: &[Re<char>],
+) -> Lexer<char> {
+    // separator: any byte from ws (the checks pin ws ⊇ {sep}); a
+    // stand-in that satisfies compile's structural needs.
+    Lexer::new_unchecked(' ', ws.clone(), tokens.to_vec())
 }
 
 /// The raw-alphabet twin of [`compile`]: `Re<u8>` token sets compile
