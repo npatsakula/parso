@@ -1024,27 +1024,30 @@ impl EmitCx<'_> {
             }
             b.ins().jump(miss, &[]);
         } else {
-            let here = b.current_block().expect("inside a block");
             let mut targets = vec![miss; self.eof_kind + 1];
             for &(k, target) in pairs {
                 if k <= self.eof_kind {
                     targets[k] = target;
                 }
             }
-            if targets[self.eof_kind] != miss {
+            let eof_guard = if targets[self.eof_kind] != miss {
                 let real = targets[self.eof_kind];
                 let guard = b.create_block();
-                b.switch_to_block(guard);
-                let is_eof = b.ins().icmp_imm_u(IntCC::Equal, la, self.end_kind);
-                b.ins().brif(is_eof, real, &[], miss, &[]);
-                b.switch_to_block(here);
                 targets[self.eof_kind] = guard;
-            }
+                Some((guard, real))
+            } else {
+                None
+            };
             let calls: Vec<_> = targets.iter().map(|&blk| b.func.dfg.block_call(blk, &[])).collect();
             let default = b.func.dfg.block_call(miss, &[]);
             let table = b.create_jump_table(JumpTableData::new(default, &calls));
             let idx = b.ins().ireduce(types::I32, la);
             b.ins().br_table(idx, table);
+            if let Some((guard, real)) = eof_guard {
+                b.switch_to_block(guard);
+                let is_eof = b.ins().icmp_imm_u(IntCC::Equal, la, self.end_kind);
+                b.ins().brif(is_eof, real, &[], miss, &[]);
+            }
         }
     }
 

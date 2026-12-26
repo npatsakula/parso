@@ -301,6 +301,82 @@ pub(crate) proof fn lemma_dfa_walk_dead_prefix_invariant(
     }
 }
 
+/// Every step of `dfa_walk` only keeps or increases the end position of `best`.
+pub(crate) proof fn lemma_dfa_walk_end_ge(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+    state: int,
+    i: int,
+    best: Option<(int, int)>,
+)
+    requires
+        accept.len() >= 1,
+        trans.len() == accept.len() * 256,
+        forall|k: int| 0 <= k < trans.len() ==> (trans[k] as int) < accept.len(),
+        0 <= state < accept.len(),
+        0 <= i <= bytes.len(),
+        best matches Some((_, e)) && e <= i,
+    ensures
+        dfa_walk(trans, accept, bytes, state, i, best).1 matches Some((_, e2))
+            && match best {
+                Some((_, e)) => e2 >= e,
+                None => false,
+            },
+    decreases bytes.len() - i,
+{
+    if i < bytes.len() {
+        let next = trans[state * 256 + bytes[i] as int] as int;
+        if next != 0 {
+            let new_best = if accept[next] != 0 {
+                Some((accept[next] as int - 1, i + 1))
+            } else {
+                best
+            };
+            lemma_dfa_walk_end_ge(trans, accept, bytes, next, i + 1, new_best);
+        }
+    }
+}
+
+/// If a walk starting at `(state, i)` with `best = Some((_, end))` and
+/// `i >= end` never improves `best`, then it never visits any accepting state
+/// before stopping, so it preserves *every* caller's `any_best`.
+pub(crate) proof fn lemma_dfa_walk_past_last_accept(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+    state: int,
+    i: int,
+    best: Option<(int, int)>,
+    end: int,
+    any_best: Option<(int, int)>,
+)
+    requires
+        accept.len() >= 1,
+        trans.len() == accept.len() * 256,
+        forall|k: int| 0 <= k < trans.len() ==> (trans[k] as int) < accept.len(),
+        0 <= state < accept.len(),
+        0 <= i <= bytes.len(),
+        best matches Some((_, e)) && e == end,
+        i >= end,
+        dfa_walk(trans, accept, bytes, state, i, best).1 == best,
+    ensures
+        dfa_walk(trans, accept, bytes, state, i, any_best).1 == any_best,
+    decreases bytes.len() - i,
+{
+    if i < bytes.len() {
+        let next = trans[state * 256 + bytes[i] as int] as int;
+        if next != 0 {
+            if accept[next] != 0 {
+                let nb = Some((accept[next] as int - 1, i + 1));
+                lemma_dfa_walk_end_ge(trans, accept, bytes, next, i + 1, nb);
+                assert(false);
+            }
+            lemma_dfa_walk_past_last_accept(trans, accept, bytes, next, i + 1, best, end, any_best);
+        }
+    }
+}
+
 /// Explicit cursor precondition for `LexIr::scan_step`.
 pub(crate) open spec fn scan_step_cursor_ok(chunk_len: usize, base: u64, pos: u64) -> bool {
     pos >= base
@@ -494,12 +570,7 @@ fn skip_way(
             } else {
                 'words: while i + 8 <= len {
                     let v = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
-                    let mut exit = v & HI != 0 || v.wrapping_sub(below as u64 * LO) & !v & HI != 0;
-                    for needle in needles {
-                        let x = v ^ (*needle as u64 * LO);
-                        exit |= x.wrapping_sub(LO) & !x & HI != 0;
-                    }
-                    if exit {
+                    if needles_swar_exit(v, needles, below) {
                         break 'words;
                     }
                     i += 8;
@@ -694,21 +765,55 @@ pub(crate) fn token_exec(
 #[verifier::external_body]
 pub struct ExFailed(Failed);
 
-#[allow(dead_code)]
-#[verifier::external_type_specification]
-#[verifier::external_body]
-pub struct ExAutomaton(Automaton);
+/// Abstract view of the `(mode, state, at)` entries recorded in a [`Failed`] set.
+pub(crate) uninterp spec fn failed_entries(failed: Failed) -> Set<(usize, usize, usize)>;
 
-pub(crate) uninterp spec fn failed_sound(
+/// Reps' maximal-munch memoization invariant: every recorded `(mode, state, at)`
+/// reaches no accepting state on `bytes[at..]`, so any walk reaching it keeps
+/// whatever `best` it already had.
+pub(crate) open spec fn failed_sound(
     failed: Failed,
     mode: usize,
     trans: Seq<u16>,
     accept: Seq<u16>,
     bytes: Seq<u8>,
-) -> bool;
+) -> bool {
+    forall|s: usize, at: usize|
+        #[trigger] failed_entries(failed).contains((mode, s, at))
+            && 0 < s < accept.len()
+            && at <= bytes.len()
+        ==> forall|best: Option<(int, int)>|
+            #[trigger] dfa_walk(trans, accept, bytes, s as int, at as int, best).1 == best
+}
 
 #[inline(always)]
 #[verifier::external_body]
+fn failed_set_contains(failed: &Failed, mode: usize, state: usize, at: usize) -> (res: bool)
+    requires
+        mode <= u16::MAX as usize,
+        state <= u16::MAX as usize,
+    ensures
+        res == failed_entries(*failed).contains((mode, state, at)),
+    no_unwind
+{
+    !failed.0.is_empty() && failed.has(mode, state, at)
+}
+
+#[inline(always)]
+#[verifier::external_body]
+fn failed_set_insert(failed: &mut Failed, mode: usize, state: usize, at: usize) -> (inserted: bool)
+    requires
+        mode <= u16::MAX as usize,
+        state <= u16::MAX as usize,
+    ensures
+        failed_entries(*final(failed)) == failed_entries(*old(failed)).insert((mode, state, at)),
+        inserted == !failed_entries(*old(failed)).contains((mode, state, at)),
+    no_unwind
+{
+    failed.0.insert((((mode as u32) << 16) | state as u32, at))
+}
+
+#[inline(always)]
 fn failed_knows_exec(
     failed: &Failed,
     mode: usize,
@@ -722,39 +827,182 @@ fn failed_knows_exec(
     requires
         failed_sound(*failed, mode, trans, accept, bytes),
         accept.len() >= 1,
-        0 <= state < accept.len(),
+        0 < state < accept.len(),
+        at <= bytes.len(),
         accept[state as int] == 0,
     ensures
         known ==> dfa_walk(trans, accept, bytes, state as int, at as int, best).1 == best,
     no_unwind
 {
-    failed.knows(mode, state, at)
+    if mode <= u16::MAX as usize && state <= u16::MAX as usize {
+        failed_set_contains(failed, mode, state, at)
+    } else {
+        false
+    }
 }
 
-#[inline(always)]
-#[verifier::external_body]
+#[cold]
+#[inline(never)]
+#[allow(unused_variables, unused_assignments)]
 fn failed_learn_exec(
     failed: &mut Failed,
-    a: &Automaton,
+    trans: &[u16],
+    accept: &[u16],
+    start: u16,
     mode: usize,
     bytes: &[u8],
     from: usize,
     end: usize,
-    Ghost(trans): Ghost<Seq<u16>>,
-    Ghost(accept): Ghost<Seq<u16>>,
+    Ghost(plain): Ghost<usize>,
+    Ghost(first_final): Ghost<usize>,
+    Ghost(ways_len): Ghost<usize>,
+    Ghost(kinds): Ghost<u32>,
 )
     requires
-        failed_sound(*old(failed), mode, trans, accept, bytes@),
+        wf_automaton(trans@, accept@, plain, first_final, start, ways_len, kinds),
+        from <= end <= bytes@.len(),
+        dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).1
+            matches Some((_, e)) && e == end as int,
+        failed_sound(*old(failed), mode, trans@, accept@, bytes@),
     ensures
-        failed_sound(*final(failed), mode, trans, accept, bytes@),
+        failed_sound(*final(failed), mode, trans@, accept@, bytes@),
     no_unwind
 {
-    failed.learn(a, mode, bytes, from, end);
+    if mode > u16::MAX as usize {
+        return;
+    }
+    let len = bytes.len();
+    let mut state: usize = start as usize;
+    let mut i: usize = from;
+    let mut best: Ghost<Option<(int, int)>> = Ghost(None);
+    let ghost target = dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).1;
+    while i < len
+        invariant
+            wf_automaton(trans@, accept@, plain, first_final, start, ways_len, kinds),
+            mode <= u16::MAX as usize,
+            len == bytes@.len(),
+            from <= i <= len,
+            from <= end <= len,
+            0 < state < accept@.len(),
+            target == dfa_walk(trans@, accept@, bytes@, start as int, from as int, None).1,
+            target matches Some((_, e)) && e == end as int,
+            best@ matches Some((_, e)) ==> e <= i,
+            dfa_walk(trans@, accept@, bytes@, state as int, i as int, best@).1 == target,
+            i > end ==> best@ == target,
+            failed_sound(*failed, mode, trans@, accept@, bytes@),
+        decreases len - i,
+    {
+        let byte = bytes[i];
+        let next = trans[state * 256 + byte as usize] as usize;
+        let next_i = i + 1;
+        let ghost next_best: Option<(int, int)> = if accept@[next as int] != 0 {
+            Some((accept@[next as int] as int - 1, next_i as int))
+        } else {
+            best@
+        };
+        if next == 0 {
+            return;
+        }
+        proof {
+            if next_i > end {
+                if next_best != target {
+                    if accept@[next as int] != 0 {
+                        lemma_dfa_walk_end_ge(trans@, accept@, bytes@, next as int, next_i as int, next_best);
+                        assert(false);
+                    } else if next_i > end + 1 {
+                        // Already had i > end, so best@ == target and next_best == best@ == target.
+                        assert(false);
+                    } else {
+                        // next_i == end + 1, so i == end and accept[next] == 0.
+                        // If best@ != target, then dfa_walk from (next, end + 1, best@) must
+                        // accept at some k >= end + 2 > end, contradicting target.1 == end.
+                        lemma_dfa_walk_past_last_accept_contradict(
+                            trans@,
+                            accept@,
+                            bytes@,
+                            next as int,
+                            next_i as int,
+                            best@,
+                            end as int,
+                            target,
+                        );
+                        assert(false);
+                    }
+                }
+            }
+        }
+        state = next;
+        i = next_i;
+        best = Ghost(next_best);
+        if i > end {
+            if state > u16::MAX as usize {
+                return;
+            }
+            proof {
+                assert forall|any_best: Option<(int, int)>|
+                    dfa_walk(trans@, accept@, bytes@, state as int, i as int, any_best).1 == any_best
+                by {
+                    lemma_dfa_walk_past_last_accept(
+                        trans@,
+                        accept@,
+                        bytes@,
+                        state as int,
+                        i as int,
+                        best@,
+                        end as int,
+                        any_best,
+                    );
+                };
+            }
+            let inserted = failed_set_insert(failed, mode, state, i);
+            if !inserted {
+                return;
+            }
+        }
+    }
+}
+
+/// Helper: if `dfa_walk` from `(state, i)` with `i > end` produces
+/// `Some((_, end))`, then `best` must already be `Some((_, end))`.
+proof fn lemma_dfa_walk_past_last_accept_contradict(
+    trans: Seq<u16>,
+    accept: Seq<u16>,
+    bytes: Seq<u8>,
+    state: int,
+    i: int,
+    best: Option<(int, int)>,
+    end: int,
+    target: Option<(int, int)>,
+)
+    requires
+        accept.len() >= 1,
+        trans.len() == accept.len() * 256,
+        forall|k: int| 0 <= k < trans.len() ==> (trans[k] as int) < accept.len(),
+        0 <= state < accept.len(),
+        0 <= i <= bytes.len(),
+        i > end,
+        target matches Some((_, e)) && e == end,
+        best matches Some((_, e)) ==> e < i,
+        dfa_walk(trans, accept, bytes, state, i, best).1 == target,
+    ensures
+        best == target,
+    decreases bytes.len() - i,
+{
+    if i < bytes.len() {
+        let next = trans[state * 256 + bytes[i] as int] as int;
+        if next != 0 {
+            if accept[next] != 0 {
+                let nb = Some((accept[next] as int - 1, i + 1));
+                lemma_dfa_walk_end_ge(trans, accept, bytes, next, i + 1, nb);
+                assert(false);
+            }
+            lemma_dfa_walk_past_last_accept_contradict(trans, accept, bytes, next, i + 1, best, end, target);
+        }
+    }
 }
 
 #[inline(always)]
 pub(crate) fn walk_exec(
-    a: &Automaton,
     trans: &[u16],
     accept: &[u16],
     ways: &[Way],
@@ -807,17 +1055,31 @@ pub(crate) fn walk_exec(
             opt_match_int(prev_best)
         };
         if let Some((failed, mode)) = &memo {
-            if best.is_some() && accept[state] == 0
-                && failed_knows_exec(failed, *mode, state, i, Ghost(trans@), Ghost(accept@), Ghost(bytes@), Ghost(best_at_enter))
-            {
-                return (false, best);
+            if best.is_some() && state != 0 && accept[state] == 0 {
+                let known = failed_knows_exec(failed, *mode, state, i, Ghost(trans@), Ghost(accept@), Ghost(bytes@), Ghost(best_at_enter));
+                if known {
+                    return (false, best);
+                }
             }
         }
         if state.wrapping_sub(1) >= plain {
             if state == 0 {
                 if let (Some((failed, mode)), Some((_, end))) = (memo, best) {
                     if i - end >= FAR_TAIL {
-                        failed_learn_exec(failed, a, mode, bytes, from, end, Ghost(trans@), Ghost(accept@));
+                        failed_learn_exec(
+                            failed,
+                            trans,
+                            accept,
+                            start,
+                            mode,
+                            bytes,
+                            from,
+                            end,
+                            Ghost(plain),
+                            Ghost(first_final),
+                            Ghost(ways.len()),
+                            Ghost(kinds),
+                        );
                     }
                 }
                 return (false, best);
@@ -873,7 +1135,20 @@ pub(crate) fn walk_exec(
     }
     if let (Some((failed, mode)), Some((_, end))) = (memo, best) {
         if i - end >= FAR_TAIL {
-            failed_learn_exec(failed, a, mode, bytes, from, end, Ghost(trans@), Ghost(accept@));
+            failed_learn_exec(
+                failed,
+                trans,
+                accept,
+                start,
+                mode,
+                bytes,
+                from,
+                end,
+                Ghost(plain),
+                Ghost(first_final),
+                Ghost(ways.len()),
+                Ghost(kinds),
+            );
         }
     }
     (true, best)
@@ -1150,7 +1425,7 @@ impl Failed {
     /// read ends no token: it need not go on.
     #[inline(always)]
     pub fn knows(&self, mode: usize, state: usize, at: usize) -> bool {
-        !self.0.is_empty() && self.has(mode, state, at)
+        !self.0.is_empty() && mode <= u16::MAX as usize && state <= u16::MAX as usize && self.has(mode, state, at)
     }
 
     #[inline(never)]
@@ -1166,12 +1441,20 @@ impl Failed {
     #[cold]
     #[inline(never)]
     pub fn learn(&mut self, a: &Automaton, mode: usize, bytes: &[u8], start: usize, end: usize) {
+        if mode > u16::MAX as usize {
+            return;
+        }
         let (mut state, mut i) = (a.start as usize, start);
         while let Some(b) = bytes.get(i) {
             state = a.row(state)[*b as usize] as usize;
             i += 1;
-            if state == 0 || (i > end && !self.0.insert((((mode as u32) << 16) | state as u32, i))) {
+            if state == 0 {
                 return;
+            }
+            if i > end {
+                if state > u16::MAX as usize || !self.0.insert((((mode as u32) << 16) | state as u32, i)) {
+                    return;
+                }
             }
         }
     }
@@ -1300,6 +1583,18 @@ pub struct LexIr {
 
 const LO: u64 = 0x0101_0101_0101_0101;
 const HI: u64 = 0x8080_8080_8080_8080;
+
+/// Tests whether any byte in the little-endian 8-byte word `v` is non-ASCII,
+/// below `below`, or equal to any byte in `needles`.
+#[inline(always)]
+pub(crate) fn needles_swar_exit(v: u64, needles: &[u8], below: u8) -> bool {
+    let mut exit = v & HI != 0 || v.wrapping_sub(below as u64 * LO) & !v & HI != 0;
+    for needle in needles {
+        let x = v ^ (*needle as u64 * LO);
+        exit |= x.wrapping_sub(LO) & !x & HI != 0;
+    }
+    exit
+}
 
 /// The forms of a character of UTF-8 past ASCII: the first byte's range,
 /// the second's, and how many of `80..=BF` follow.
@@ -1620,7 +1915,6 @@ impl Automaton {
     #[inline(always)]
     pub(crate) fn walk(&self, bytes: &[u8], from: usize, whole: bool, memo: Option<(&mut Failed, usize)>) -> (bool, Option<(usize, usize)>) {
         walk_exec(
-            self,
             &self.trans,
             &self.accept,
             &self.ways,

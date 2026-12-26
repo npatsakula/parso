@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main, grammar-walks]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check parso-core with warnings denied
+        run: RUSTFLAGS="-D warnings" cargo check -p parso-core
+      - name: Run workspace tests
+        run: cargo test --profile test-fast --workspace
+      - name: Run macro expansion digest tests
+        run: cargo test --profile test-fast -p parso-macros -- --include-ignored
+
+  formal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache formal verification toolchains
+        id: formal-cache
+        uses: actions/cache@v4
+        with:
+          path: target/formal
+          key: formal-${{ runner.os }}-${{ hashFiles('tools/formal/setup.sh', 'tools/formal/check.sh') }}
+      - name: Install Verus and Kani
+        if: steps.formal-cache.outputs.cache-hit != 'true'
+        run: tools/formal/setup.sh
+      - name: Run formal verification (Kani + Verus)
+        run: tools/formal/check.sh

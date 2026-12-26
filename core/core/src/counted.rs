@@ -1922,3 +1922,42 @@ mod tests {
         assert_eq!(ahead_short.room_for::<u8>(2), 2);
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn varint_never_panics_and_stays_bounded() {
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= 9);
+        let buf: [u8; 9] = kani::any();
+        let header = &buf[..len];
+        let got = varint(header);
+        assert!(got <= WRITTEN_MOST);
+
+        // Reference big-endian 7-bit decode from the tail back to the first
+        // byte without the high bit (or index 0).
+        let mut i = len - 1;
+        let mut expected = header[i] as u64;
+        let mut capped = false;
+        while i > 0 {
+            i -= 1;
+            let b = header[i];
+            if b < 0x80 {
+                break;
+            }
+            if expected > WRITTEN_MOST >> 7 {
+                capped = true;
+                break;
+            }
+            expected = (expected << 7) | ((b & 0x7F) as u64);
+        }
+        if capped || expected >= WRITTEN_MOST {
+            assert_eq!(got, WRITTEN_MOST);
+        } else {
+            assert_eq!(got, expected);
+        }
+    }
+}

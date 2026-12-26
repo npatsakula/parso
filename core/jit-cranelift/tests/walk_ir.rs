@@ -461,3 +461,182 @@ fn concurrent_walk_ir_compile_and_run() {
         }
     });
 }
+
+/// Randomized differential test across all five `SccKind`s (`Acyclic`,
+/// `TailLoop`, `CollectLoop`, `Cyclic` with chain fusion + nullable follow
+/// union, and `LrSubwalk` precedence expressions inside nested records/lists).
+/// Compares `WalkIr::interp`, verified `ParseIr` (`Interp`), `Cranelift::new`,
+/// and `Cranelift::checked` on 300+ valid, truncated, mutated, and deep inputs.
+#[test]
+fn differential_multi_scc_walk_ir_vs_parse_ir_and_jit() {
+    let g: G = Grammar::from_prods([
+        // Acyclic root delegating to cyclic `node`
+        ("root", "root", Some("doc"), vec![nt("node")]),
+        // Cyclic mutual recursion with single-entry chain fusion (`box` -> `inner`)
+        ("node", "node", Some("box"), vec![ex("{"), nt("inner"), ex("}")]),
+        ("node", "node", Some("arr"), vec![ex("["), nt("items"), ex("]")]),
+        ("node", "node", Some("expr"), vec![nt("expr")]),
+        // Single-prod cyclic chain containing nullable `opt` before `}`
+        ("inner", "inner", Some("inner"), vec![nt("pair"), nt("opt_semi"), nt("node")]),
+        ("pair", "pair", Some("pair"), vec![ex("k"), ex("=")]),
+        ("opt_semi", "opt_semi", Some("none"), vec![]),
+        ("opt_semi", "opt_semi", Some("semi"), vec![ex(";")]),
+        // CollectLoop / TailLoop list of nodes
+        ("items", "items", Some("empty"), vec![]),
+        ("items", "items", Some("cons"), vec![nt("node"), nt("items_tail")]),
+        ("items_tail", "items_tail", Some("end"), vec![]),
+        ("items_tail", "items_tail", Some("more"), vec![ex(","), nt("node"), nt("items_tail")]),
+        // Left-recursive LrSubwalk precedence expression
+        ("expr", "expr", Some("add"), vec![nt("expr"), ex("+"), nt("term")]),
+        ("expr", "expr", Some("base"), vec![nt("term")]),
+        ("term", "term", Some("mul"), vec![nt("term"), ex("*"), nt("atom")]),
+        ("term", "term", Some("tbase"), vec![nt("atom")]),
+        ("atom", "atom", Some("num"), vec![ex("n")]),
+        ("atom", "atom", Some("paren"), vec![ex("("), nt("expr"), ex(")")]),
+    ])
+    .unwrap();
+    let checked_g = g.checked(&"root").unwrap();
+    let plan = checked_g.plan();
+    let lr = Lr::try_compile(&checked_g).unwrap();
+    let nt_kinds: Vec<NtKind> = plan
+        .nonterminals()
+        .iter()
+        .map(|name| match *name {
+            "items" | "items_tail" => NtKind::List,
+            _ => NtKind::Rule,
+        })
+        .collect();
+    let wir = WalkIr::build(&plan, &lr, &nt_kinds, None).expect("WalkIr::build");
+    assert_eq!(wir.verify(), Ok(()));
+    let kinds: Vec<SccKind> = wir.nts.iter().map(|n| n.scc_kind).collect();
+    assert!(kinds.contains(&SccKind::Acyclic), "expected Acyclic: {kinds:?}");
+    assert!(kinds.contains(&SccKind::Cyclic), "expected Cyclic: {kinds:?}");
+    assert!(kinds.contains(&SccKind::LrSubwalk), "expected LrSubwalk: {kinds:?}");
+
+    let col_of: Vec<u32> = (0..=plan.eof_col()).collect();
+    let pir = ParseIr::of(&lr).expect("ParseIr::of");
+    let jit = Cranelift::new().walk_structured(&wir, &pir, &col_of).expect("jit");
+    let jit_chk = Cranelift::checked().walk_structured(&wir, &pir, &col_of).expect("checked");
+    let ref_interp = Interp.walk(&pir, &col_of).expect("interp");
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+    fn gen_expr(rng: &mut Rng, depth: usize, out: &mut Vec<&'static str>) {
+        let terms = 1 + rng.below(3);
+        for t in 0..terms {
+            if t > 0 {
+                out.push("+");
+            }
+            let factors = 1 + rng.below(2);
+            for f in 0..factors {
+                if f > 0 {
+                    out.push("*");
+                }
+                if depth > 0 && rng.below(4) == 0 {
+                    out.push("(");
+                    gen_expr(rng, depth - 1, out);
+                    out.push(")");
+                } else {
+                    out.push("n");
+                }
+            }
+        }
+    }
+    fn gen_node(rng: &mut Rng, depth: usize, out: &mut Vec<&'static str>) {
+        if depth == 0 {
+            gen_expr(rng, 1, out);
+            return;
+        }
+        match rng.below(3) {
+            0 => {
+                out.push("{");
+                out.push("k");
+                out.push("=");
+                if rng.below(2) == 0 {
+                    out.push(";");
+                }
+                gen_node(rng, depth - 1, out);
+                out.push("}");
+            }
+            1 => {
+                out.push("[");
+                let count = rng.below(4);
+                for i in 0..count {
+                    if i > 0 {
+                        out.push(",");
+                    }
+                    gen_node(rng, depth - 1, out);
+                }
+                out.push("]");
+            }
+            _ => gen_expr(rng, depth.min(2), out),
+        }
+    }
+
+    let alphabet = ["{", "}", "[", "]", "k", "=", ";", ",", "+", "*", "n", "(", ")"];
+    let mut rng = Rng(0xD1FF_E4E4_71A1_BEEF);
+    let mut inputs: Vec<Vec<u32>> = Vec::with_capacity(320);
+
+    // 160 valid nested inputs + 80 truncated + 80 mutated
+    for i in 0..160 {
+        let mut syms = Vec::new();
+        gen_node(&mut rng, 1 + (i % 5), &mut syms);
+        let tok = cols_of(&plan, &syms);
+        inputs.push(tok.clone());
+        if i % 2 == 0 {
+            let cut = rng.below(tok.len().max(1));
+            inputs.push(tok[..cut].to_vec());
+        } else {
+            let mut mut_tok = tok;
+            if !mut_tok.is_empty() {
+                let pos = rng.below(mut_tok.len());
+                mut_tok[pos] = cols_of(&plan, &[alphabet[rng.below(alphabet.len())]])[0];
+            }
+            inputs.push(mut_tok);
+        }
+    }
+
+    // Plus one deep nesting case (500 levels of `{k= ... }`).
+    let mut deep = Vec::new();
+    for _ in 0..500 {
+        deep.extend(["{", "k", "="]);
+    }
+    deep.push("n");
+    for _ in 0..500 {
+        deep.push("}");
+    }
+    inputs.push(cols_of(&plan, &deep));
+
+    for input in &inputs {
+        let mut walk_events = Vec::new();
+        let r_walk = wir.interp(input, &col_of, None, &mut walk_events);
+        let mut t_ref = Vec::new();
+        let mut t_jit = Vec::new();
+        let mut t_chk = Vec::new();
+        let r_ref = ref_interp.walk(input, &mut t_ref);
+        let r_jit = jit.walk(input, &mut t_jit);
+        let r_chk = jit_chk.walk(input, &mut t_chk);
+
+        assert_eq!(r_walk.is_ok(), r_ref.is_ok(), "WalkIr::interp vs ParseIr mismatch for {input:?}");
+        assert_eq!(r_jit, r_ref, "jit result mismatch for {input:?}");
+        assert_eq!(r_chk, r_ref, "checked result mismatch for {input:?}");
+        if r_ref.is_ok() {
+            let walk_rules: Vec<_> = walk_events.iter().map(|e| e.rule).collect();
+            let ref_rules: Vec<_> = t_ref.iter().map(|r| r.rule).collect();
+            assert_eq!(walk_rules, ref_rules, "WalkIr::interp vs ParseIr rule order mismatch for {input:?}");
+            assert_eq!(t_jit, t_ref, "jit tape mismatch for {input:?}");
+            assert_eq!(t_chk, t_ref, "checked tape mismatch for {input:?}");
+        }
+        assert_eq!(jit.stack(input), ref_interp.stack(input), "stack mismatch for {input:?}");
+    }
+}

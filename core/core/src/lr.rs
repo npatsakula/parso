@@ -1597,251 +1597,6 @@ pub(crate) open spec fn lr1_no_extra_shift_goto_ok(
     lr1_no_extra_shift_goto_ok_upto(items, actions, gotos, rule_offsets, rule_syms, n_states, n_items, cols, nts, n_rules)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_item_expecting(
-    items: &[bool],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    s: usize,
-    sym: usize,
-    n_states: usize,
-    n_items: usize,
-    state_items: usize,
-    cols: usize,
-    n_rules: usize,
-) -> (found: bool)
-    requires
-        s < n_states,
-        n_rules >= 1,
-        cols >= 1,
-        n_items == rule_syms@.len() + n_rules,
-        state_items == n_states * n_items,
-        items@.len() == state_items * cols,
-        items@.len() <= usize::MAX,
-        rule_offsets@.len() == n_rules + 1,
-        forall|ri: int| 0 <= ri < n_rules ==>
-            #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                && rule_offsets@[ri + 1] <= rule_syms@.len(),
-    ensures
-        found ==> has_item_expecting(items@, rule_offsets@, rule_syms@, s as int, sym as int, n_items, cols, n_rules),
-    no_unwind
-{
-    proof {
-        assert((s as int) * (n_items as int) + (n_items as int) <= (state_items as int)) by (nonlinear_arith)
-            requires s < n_states, n_items >= 1, state_items == n_states * n_items;
-    }
-    let s_item_base = s * n_items;
-    let mut r: usize = 0;
-    while r < n_rules
-        invariant
-            0 <= s < n_states,
-            0 <= r <= n_rules,
-            cols >= 1,
-            n_items == rule_syms@.len() + n_rules,
-            state_items == n_states * n_items,
-            items@.len() == state_items * cols,
-            items@.len() <= usize::MAX,
-            s_item_base == s * n_items,
-            s_item_base + n_items <= state_items,
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < n_rules ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-        decreases n_rules - r,
-    {
-        let r_start = rule_offsets[r];
-        let r_end = rule_offsets[r + 1];
-        let rhs_len = r_end - r_start;
-        let mut dot: usize = 0;
-        while dot < rhs_len
-            invariant
-                0 <= s < n_states,
-                0 <= r < n_rules,
-                r_start == rule_offsets@[r as int],
-                r_end == rule_offsets@[r as int + 1],
-                r_start <= r_end <= rule_syms@.len(),
-                rhs_len == r_end - r_start,
-                0 <= dot <= rhs_len,
-                cols >= 1,
-                n_items == rule_syms@.len() + n_rules,
-                state_items == n_states * n_items,
-                items@.len() == state_items * cols,
-                items@.len() <= usize::MAX,
-                s_item_base == s * n_items,
-                s_item_base + n_items <= state_items,
-            decreases rhs_len - dot,
-        {
-            if (rule_syms[r_start + dot] as usize) == sym {
-                let cur_item = r_start + r + dot;
-                proof {
-                    assert(((s_item_base + cur_item) as int) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                        requires
-                            s_item_base + cur_item < state_items,
-                            cols >= 1,
-                            items@.len() == (state_items as int) * (cols as int);
-                }
-                let cur_base = (s_item_base + cur_item) * cols;
-                let mut la: usize = 0;
-                while la < cols
-                    invariant
-                        0 <= s < n_states,
-                        0 <= r < n_rules,
-                        r_start == rule_offsets@[r as int],
-                        r_end == rule_offsets@[r as int + 1],
-                        dot < rhs_len,
-                        rhs_len == r_end - r_start,
-                        (rule_syms@[r_start + dot] as int) == sym as int,
-                        0 <= la <= cols,
-                        cur_item == r_start + r + dot,
-                        cur_base == (s_item_base + cur_item) * cols,
-                        cur_base + cols <= items@.len(),
-                        items@.len() <= usize::MAX,
-                        s_item_base == s * n_items,
-                    decreases cols - la,
-                {
-                    if items[cur_base + la] {
-                        proof {
-                            assert(items@[item_slot(s as int, rule_offsets@[r as int] as int + r + dot, la as int, n_items, cols)]);
-                        }
-                        return true;
-                    }
-                    la += 1;
-                }
-            }
-            dot += 1;
-        }
-        r += 1;
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_lr1_state_no_extra_shift_goto(
-    items: &[bool],
-    actions: &[Action],
-    gotos: &[Option<u32>],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    s: usize,
-    n_states: usize,
-    n_items: usize,
-    state_items: usize,
-    cols: usize,
-    nts: usize,
-    n_rules: usize,
-) -> (ok: bool)
-    requires
-        s < n_states,
-        n_rules >= 1,
-        cols >= 1,
-        n_items == rule_syms@.len() + n_rules,
-        state_items == n_states * n_items,
-        items@.len() == state_items * cols,
-        items@.len() <= usize::MAX,
-        actions@.len() == n_states * cols,
-        actions@.len() <= usize::MAX,
-        gotos@.len() == n_states * nts,
-        gotos@.len() <= usize::MAX,
-        rule_offsets@.len() == n_rules + 1,
-        forall|ri: int| 0 <= ri < n_rules ==>
-            #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                && rule_offsets@[ri + 1] <= rule_syms@.len(),
-    ensures
-        ok ==> (
-            (forall|c: int| 0 <= c < cols ==> match #[trigger] actions@[(s as int) * (cols as int) + c] {
-                Action::Shift(_) => has_item_expecting(items@, rule_offsets@, rule_syms@, s as int, c, n_items, cols, n_rules),
-                _ => true,
-            })
-            && (forall|nt: int| 0 <= nt < nts ==> match #[trigger] gotos@[(s as int) * (nts as int) + nt] {
-                Some(_) => has_item_expecting(items@, rule_offsets@, rule_syms@, s as int, (cols as int) + nt, n_items, cols, n_rules),
-                None => true,
-            })
-        ),
-    no_unwind
-{
-    proof {
-        assert((s as int) * (cols as int) + (cols as int) <= (n_states as int) * (cols as int)) by (nonlinear_arith)
-            requires s < n_states, cols >= 1;
-        assert((s as int) * (nts as int) + (nts as int) <= (n_states as int) * (nts as int)) by (nonlinear_arith)
-            requires s < n_states, nts >= 0;
-    }
-    let s_act_row = s * cols;
-    let s_goto_row = s * nts;
-    let mut c: usize = 0;
-    while c < cols
-        invariant
-            0 <= s < n_states,
-            0 <= c <= cols,
-            n_rules >= 1,
-            cols >= 1,
-            n_items == rule_syms@.len() + n_rules,
-            state_items == n_states * n_items,
-            items@.len() == state_items * cols,
-            items@.len() <= usize::MAX,
-            s_act_row == s * cols,
-            s_act_row + cols <= actions@.len(),
-            actions@.len() <= usize::MAX,
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < n_rules ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-            forall|ci: int| 0 <= ci < c ==> match #[trigger] actions@[s_act_row + ci] {
-                Action::Shift(_) => has_item_expecting(items@, rule_offsets@, rule_syms@, s as int, ci, n_items, cols, n_rules),
-                _ => true,
-            },
-        decreases cols - c,
-    {
-        match actions[s_act_row + c] {
-            Action::Shift(_) => {
-                if !find_item_expecting(items, rule_offsets, rule_syms, s, c, n_states, n_items, state_items, cols, n_rules) {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        c += 1;
-    }
-    let mut nt: usize = 0;
-    while nt < nts
-        invariant
-            0 <= s < n_states,
-            0 <= nt <= nts,
-            n_rules >= 1,
-            cols >= 1,
-            n_items == rule_syms@.len() + n_rules,
-            state_items == n_states * n_items,
-            items@.len() == state_items * cols,
-            items@.len() <= usize::MAX,
-            s_goto_row == s * nts,
-            s_goto_row + nts <= gotos@.len(),
-            gotos@.len() <= usize::MAX,
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < n_rules ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-            forall|nti: int| 0 <= nti < nt ==> match #[trigger] gotos@[s_goto_row + nti] {
-                Some(_) => has_item_expecting(items@, rule_offsets@, rule_syms@, s as int, (cols as int) + nti, n_items, cols, n_rules),
-                None => true,
-            },
-        decreases nts - nt,
-    {
-        match gotos[s_goto_row + nt] {
-            Some(_) => {
-                let sym = match cols.checked_add(nt) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                if !find_item_expecting(items, rule_offsets, rule_syms, s, sym, n_states, n_items, state_items, cols, n_rules) {
-                    return false;
-                }
-            }
-            None => {}
-        }
-        nt += 1;
-    }
-    true
-}
-
 /// One rightmost CFG derivation step using a production `r` (`1 <= r < n_rules`)
 /// of the source grammar `(rule_lhs, rule_offsets, rule_syms, cols)`.
 pub(crate) open spec fn cfg_rightmost_step(
@@ -1956,60 +1711,6 @@ fn exec_bit_at(bits: &[u64], idx: usize) -> (res: bool)
     ((bits[idx / 64] >> ((idx % 64) as u64)) & 1u64) != 0u64
 }
 
-/// Fast word-skipping check: returns `true` iff any bit in `[base, base + len)` is set.
-#[verifier::loop_isolation(false)]
-fn exec_range_any_bit(bits: &[u64], base: usize, len: usize) -> (res: bool)
-    requires
-        base + len <= usize::MAX,
-        base + len <= bits.len() * 64,
-    ensures
-        res == (exists|k: int| 0 <= k < len && #[trigger] bit_at(bits@, base as int + k)),
-{
-    let mut i: usize = 0;
-    while i < len
-        invariant
-            0 <= i <= len,
-            forall|k: int| 0 <= k < i ==> !#[trigger] bit_at(bits@, base as int + k),
-        decreases len - i,
-    {
-        let idx = base + i;
-        if idx % 64 == 0 && len - i >= 64 {
-            let w = bits[idx / 64];
-            if w != 0u64 {
-                let mut b: usize = 0;
-                while b < 64
-                    invariant
-                        0 <= b <= 64,
-                        forall|k: int| i <= k < i + b ==> !#[trigger] bit_at(bits@, base as int + k),
-                    decreases 64 - b,
-                {
-                    if exec_bit_at(bits, idx + b) {
-                        assert(bit_at(bits@, base as int + (i as int + b as int)));
-                        return true;
-                    }
-                    b += 1;
-                }
-            } else {
-                proof {
-                    lemma_zero_word_has_no_bits(w);
-                    assert forall|k: int| i <= k < i + 64 implies !#[trigger] bit_at(bits@, base as int + k) by {
-                        assert((base as int + k) / 64 == (idx as int) / 64);
-                        assert((base as int + k) % 64 == k - (i as int));
-                    };
-                }
-            }
-            i += 64;
-        } else {
-            if exec_bit_at(bits, idx) {
-                assert(bit_at(bits@, base as int + i as int));
-                return true;
-            }
-            i += 1;
-        }
-    }
-    false
-}
-
 /// Compact 16-byte sparse provenance entry for a single `true` LR(1) item at `slot`.
 ///
 /// - `slot`: `((state * n_items + (rule_offsets[rule] + rule + dot)) * cols + la) as u32`
@@ -2065,90 +1766,6 @@ pub(crate) open spec fn entry_prov(entries: Seq<ProvEntry>, e: ProvEntry, n_item
     } else {
         ItemProv::None
     }
-}
-
-/// Verifies a 1-to-1 bijection between `1` bits in `items_bits[0..total_slots)`
-/// and the strictly-sorted `entries` slice, skipping zero `u64` words in O(1).
-#[verifier::rlimit(30)]
-#[verifier::loop_isolation(false)]
-fn verify_sparse_entries_match_bits(
-    items_bits: &[u64],
-    entries: &[ProvEntry],
-    total_slots: usize,
-) -> (ok: bool)
-    requires
-        total_slots <= items_bits.len() * 64,
-    ensures
-        ok ==> (
-            (forall|i: int, j: int| 0 <= i < j < entries@.len() ==> entries@[i].slot < entries@[j].slot)
-            && (forall|i: int| 0 <= i < entries@.len() ==>
-                (entries@[i].slot as int) < total_slots && bit_at(items_bits@, entries@[i].slot as int))
-            && (forall|slot: int| 0 <= slot < total_slots && #[trigger] bit_at(items_bits@, slot) ==>
-                exists|i: int| 0 <= i < entries@.len() && entries@[i].slot as int == slot)
-        ),
-{
-    // 1. Check strict sortedness and upper bound on entries.
-    let mut k: usize = 0;
-    while k < entries.len()
-        invariant
-            0 <= k <= entries@.len(),
-            forall|i: int| 0 <= i < k ==> (entries@[i].slot as int) < total_slots,
-            forall|i: int, j: int| 0 <= i < j < k ==> entries@[i].slot < entries@[j].slot,
-        decreases entries.len() - k,
-    {
-        if (entries[k].slot as usize) >= total_slots {
-            return false;
-        }
-        if k > 0 && entries[k - 1].slot >= entries[k].slot {
-            return false;
-        }
-        k += 1;
-    }
-
-    // 2. Linear word-skipping scan of items_bits matching against entries[ep].
-    let mut ep: usize = 0;
-    let mut slot: usize = 0;
-    while slot < total_slots
-        invariant
-            0 <= slot <= total_slots,
-            0 <= ep <= entries@.len(),
-            forall|i: int| 0 <= i < ep ==> (entries@[i].slot as int) < slot && bit_at(items_bits@, entries@[i].slot as int),
-            forall|i: int| ep <= i < entries@.len() ==> (entries@[i].slot as int) >= slot,
-            forall|s: int| 0 <= s < slot && #[trigger] bit_at(items_bits@, s) ==>
-                exists|i: int| 0 <= i < ep && entries@[i].slot as int == s,
-        decreases total_slots - slot,
-    {
-        if slot % 64 == 0 && total_slots - slot >= 64 {
-            let w = items_bits[slot / 64];
-            if w == 0u64 {
-                if ep < entries.len() && (entries[ep].slot as usize) < slot + 64 {
-                    return false;
-                }
-                proof {
-                    lemma_zero_word_has_no_bits(w);
-                    assert forall|s: int| slot <= s < slot + 64 implies !#[trigger] bit_at(items_bits@, s) by {
-                        assert(s / 64 == (slot as int) / 64);
-                        assert(s % 64 == s - (slot as int));
-                    };
-                }
-                slot += 64;
-                continue;
-            }
-        }
-        if exec_bit_at(items_bits, slot) {
-            if ep >= entries.len() || (entries[ep].slot as usize) != slot {
-                return false;
-            }
-            assert(entries@[ep as int].slot as int == slot);
-            ep += 1;
-        } else {
-            if ep < entries.len() && (entries[ep].slot as usize) == slot {
-                return false;
-            }
-        }
-        slot += 1;
-    }
-    ep == entries.len()
 }
 
 proof fn lemma_rule_offsets_mono(rule_offsets: Seq<usize>, n_rules: usize, a: int, b: int)
@@ -2596,98 +2213,6 @@ fn exec_csr_row_any_la(row_la_words: &[u64], words: usize, k: usize, cols: usize
     false
 }
 
-/// The row of item `item_id` in state `s`, by binary search.
-#[verifier::rlimit(40)]
-fn exec_csr_find_row(
-    row_offsets: &[u32],
-    row_item_ids: &[u32],
-    s: usize,
-    item_id: usize,
-    n_states: usize,
-    n_items: usize,
-) -> (res: Option<usize>)
-    requires
-        s < n_states,
-        item_id < n_items,
-        csr_rows_ok(row_offsets@, row_item_ids@, n_states, n_items),
-    ensures
-        match res {
-            Some(k) => row_offsets@[s as int] <= k < row_offsets@[s as int + 1] && (row_item_ids@[k as int] as int) == item_id as int,
-            None => !csr_core_has(row_offsets@, row_item_ids@, n_states, s as int, item_id as int),
-        },
-{
-    let off_lo = row_offsets[s] as usize;
-    let off_hi = row_offsets[s + 1] as usize;
-    assert(row_offsets@.len() == n_states + 1);
-    assert((row_offsets@[n_states as int] as int) == row_item_ids@.len());
-    assert((row_offsets@[s as int + 1] as int) <= (row_offsets@[n_states as int] as int)) by {
-        lemma_u32_offsets_mono(row_offsets@, n_states as int, s as int + 1, n_states as int);
-    };
-    proof {
-        assert forall|a: int, b: int| off_lo <= a && a < b && b < off_hi implies row_item_ids@[a] < row_item_ids@[b] by {
-            assert(csr_in_range(row_offsets@, s as int, a));
-            assert(csr_in_range(row_offsets@, s as int, b));
-        };
-    }
-    let mut lo: usize = off_lo;
-    let mut hi: usize = off_hi;
-    while lo < hi
-        invariant
-            off_lo <= lo <= hi <= off_hi,
-            off_lo == (row_offsets@[s as int] as int) as usize,
-            off_hi == (row_offsets@[s as int + 1] as int) as usize,
-            off_hi <= row_item_ids@.len(),
-            forall|k: int| off_lo <= k < lo ==> (row_item_ids@[k] as int) < item_id as int,
-            forall|k: int| hi <= k < off_hi ==> (row_item_ids@[k] as int) >= item_id as int,
-            forall|a: int, b: int| off_lo <= a && a < b && b < off_hi ==> row_item_ids@[a] < row_item_ids@[b],
-        decreases hi - lo,
-    {
-        let mid = lo + (hi - lo) / 2;
-        assert(mid < off_hi);
-        if (row_item_ids[mid] as usize) < item_id {
-            assert forall|k: int| off_lo <= k < mid + 1 implies (row_item_ids@[k] as int) < item_id as int by {
-                if k < mid {
-                    assert(row_item_ids@[k] < row_item_ids@[mid as int]);
-                }
-            };
-            lo = mid + 1;
-        } else {
-            assert forall|k: int| mid <= k < off_hi implies (row_item_ids@[k] as int) >= item_id as int by {
-                if k > mid {
-                    assert(row_item_ids@[mid as int] < row_item_ids@[k]);
-                }
-            };
-            hi = mid;
-        }
-    }
-    if lo < off_hi && (row_item_ids[lo] as usize) == item_id {
-        Some(lo)
-    } else {
-        proof {
-            assert(lo == hi);
-            if lo < off_hi {
-                assert((row_item_ids@[lo as int] as int) > item_id as int);
-            }
-            assert forall|k: int| off_lo <= k < off_hi implies (row_item_ids@[k] as int) != item_id as int by {
-                if k < lo {
-                    assert((row_item_ids@[k] as int) < item_id as int);
-                } else {
-                    assert((row_item_ids@[k] as int) >= item_id as int);
-                    if k == lo {
-                        assert(lo == off_hi || (row_item_ids@[lo as int] as int) != item_id as int);
-                    } else {
-                        assert(lo < off_hi);
-                        assert(csr_in_range(row_offsets@, s as int, lo as int));
-                        assert(csr_in_range(row_offsets@, s as int, k));
-                        assert(row_item_ids@[lo as int] < row_item_ids@[k]);
-                    }
-                }
-            };
-        }
-        None
-    }
-}
-
 #[verifier::rlimit(80)]
 proof fn lemma_csr_no_row_from_cursor(
     row_offsets: Seq<u32>,
@@ -2842,6 +2367,7 @@ fn verify_csr_row_index(
 
 #[allow(clippy::too_many_arguments)]
 #[verifier::rlimit(80)]
+#[allow(unused_variables)]
 fn exec_csr_item_at(
     row_offsets: &[u32],
     row_item_ids: &[u32],
@@ -2992,7 +2518,6 @@ fn exec_csr_slot_at(
 }
 
 pub(crate) enum ItemSource<'a> {
-    Bits(&'a [u64]),
     Csr {
         row_offsets: &'a [u32],
         row_item_ids: &'a [u32],
@@ -3009,7 +2534,6 @@ pub(crate) open spec fn item_source_wf(
     cols: usize,
 ) -> bool {
     match source {
-        ItemSource::Bits(bits) => n_states * n_items * cols <= bits@.len() * 64,
         ItemSource::Csr { row_offsets, row_item_ids, row_index, row_la_words, words } =>
             csr_layout_ok(row_offsets@, row_item_ids@, row_la_words@, n_states, n_items, cols, *words)
                 && csr_row_index_ok(row_offsets@, row_item_ids@, row_index@, n_states, n_items),
@@ -3023,7 +2547,6 @@ pub(crate) open spec fn item_source_view(
     cols: usize,
 ) -> Seq<bool> {
     match source {
-        ItemSource::Bits(bits) => bits_view(bits@, (n_states * n_items * cols) as usize),
         ItemSource::Csr { row_offsets, row_item_ids, row_index: _, row_la_words, words } =>
             csr_dense_view(row_offsets@, row_item_ids@, row_la_words@, n_states, n_items, cols, *words),
     }
@@ -3046,13 +2569,6 @@ fn exec_item_source_at(
         res == item_source_view(source, n_states, n_items, cols)[slot as int],
 {
     match source {
-        ItemSource::Bits(bits) => {
-            let res = exec_bit_at(bits, slot);
-            assert(item_source_view(source, n_states, n_items, cols) == bits_view(bits@, (n_states * n_items * cols) as usize));
-            assert(bits_view(bits@, (n_states * n_items * cols) as usize)[slot as int] == bit_at(bits@, slot as int));
-            assert(res == item_source_view(source, n_states, n_items, cols)[slot as int]);
-            res
-        }
         ItemSource::Csr { row_offsets, row_item_ids, row_index, row_la_words, words } => {
             proof {
                 assert((n_states as int) * (n_items as int) <= usize::MAX as int) by (nonlinear_arith)
@@ -3086,24 +2602,6 @@ fn exec_item_source_range_any(
         res == (exists|k: int| 0 <= k < len && #[trigger] item_source_view(source, n_states, n_items, cols)[base as int + k]),
 {
     match source {
-        ItemSource::Bits(bits) => {
-            let res = exec_range_any_bit(bits, base, len);
-            assert forall|k: int| 0 <= k < len
-                implies #[trigger] item_source_view(source, n_states, n_items, cols)[base as int + k]
-                    == bit_at(bits@, base as int + k) by {};
-            proof {
-                if res {
-                    let k = choose|k: int| 0 <= k < len && #[trigger] bit_at(bits@, base as int + k);
-                    assert(item_source_view(source, n_states, n_items, cols)[base as int + k]);
-                }
-                if exists|k: int| 0 <= k < len && #[trigger] item_source_view(source, n_states, n_items, cols)[base as int + k] {
-                    let k = choose|k: int| 0 <= k < len && #[trigger] item_source_view(source, n_states, n_items, cols)[base as int + k];
-                    assert(bit_at(bits@, base as int + k));
-                    assert(res);
-                }
-            }
-            res
-        }
         ItemSource::Csr { .. } => {
             let mut i = 0usize;
             while i < len
@@ -3272,6 +2770,7 @@ proof fn lemma_csr_no_row_in_gap(row_item_ids: Seq<u32>, off_lo: int, kr: int, o
 #[allow(clippy::too_many_arguments)]
 #[verifier::rlimit(4000)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 fn verify_csr_entries_match(
     row_offsets: &[u32],
     row_item_ids: &[u32],
@@ -3922,6 +3421,7 @@ proof fn lemma_sparse_entries_imply_provenance_ok(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_variables)]
 fn verify_one_sparse_entry(
     Ghost(items): Ghost<Seq<bool>>,
     entries: &[ProvEntry],
@@ -4115,119 +3615,6 @@ fn verify_one_sparse_entry(
         }
     } else {
         return false;
-    }
-    true
-}
-
-/// Sparse, bit-packed Verus-verified validator for `lr1_item_provenance_ok`.
-/// Runs in O(total_slots/64 + entries.len() * log(entries.len())) time and O(1) extra memory.
-#[allow(clippy::too_many_arguments)]
-#[verifier::rlimit(1000)]
-#[verifier::loop_isolation(false)]
-pub(crate) fn verify_lr1_item_provenance_sparse(
-    items_bits: &[u64],
-    entries: &[ProvEntry],
-    actions: &[Action],
-    gotos: &[Option<u32>],
-    rule_lhs: &[u32],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    nullable: &[bool],
-    first: &[bool],
-    n_states: usize,
-    n_items: usize,
-    cols: usize,
-    eof_col: usize,
-    nts: usize,
-    initial: u32,
-) -> (ok: bool)
-    ensures
-        ok ==> exists|item_prov: Seq<ItemProv>, item_rank: Seq<u32>|
-            #[trigger] lr1_item_provenance_ok(
-                bits_view(items_bits@, (n_states * n_items * cols) as usize),
-                item_prov,
-                item_rank,
-                actions@,
-                gotos@,
-                rule_lhs@,
-                rule_offsets@,
-                rule_syms@,
-                nullable@,
-                first@,
-                n_states,
-                n_items,
-                cols,
-                eof_col,
-                nts,
-                initial,
-            ),
-{
-    let n_rules = rule_lhs.len();
-    if n_states == 0 || n_states > u32::MAX as usize || n_rules == 0 || cols == 0 || eof_col != cols - 1 || (initial as usize) >= n_states {
-        return false;
-    }
-    if rule_offsets.len() == 0 || rule_offsets.len() - 1 != n_rules || nullable.len() != nts {
-        return false;
-    }
-    if rule_syms.len().checked_add(n_rules) != Some(n_items) {
-        return false;
-    }
-    let sn = match n_states.checked_mul(n_items) {
-        Some(v) => v,
-        None => return false,
-    };
-    let total_slots = match sn.checked_mul(cols) {
-        Some(v) => v,
-        None => return false,
-    };
-    let ic = match n_items.checked_mul(cols) {
-        Some(v) => v,
-        None => return false,
-    };
-    if ic == 0 || total_slots > u32::MAX as usize {
-        return false;
-    }
-    if items_bits.len() < total_slots / 64 + if total_slots % 64 != 0 { 1 } else { 0 } {
-        return false;
-    }
-    if n_states.checked_mul(cols) != Some(actions.len())
-        || n_states.checked_mul(nts) != Some(gotos.len())
-        || nts.checked_mul(cols) != Some(first.len())
-    {
-        return false;
-    }
-    let mut ri: usize = 0;
-    while ri < n_rules
-        invariant
-            0 <= ri <= n_rules,
-            forall|k: int| 0 <= k < ri ==>
-                #[trigger] rule_offsets@[k] <= rule_offsets@[k + 1] && rule_offsets@[k + 1] <= rule_syms@.len(),
-            forall|k: int| 1 <= k < ri ==> (rule_lhs@[k] as int) < nts,
-        decreases n_rules - ri,
-    {
-        if rule_offsets[ri] > rule_offsets[ri + 1] || rule_offsets[ri + 1] > rule_syms.len() || (ri >= 1 && (rule_lhs[ri] as usize) >= nts) {
-            return false;
-        }
-        ri += 1;
-    }
-    if !verify_sparse_entries_match_bits(items_bits, entries, total_slots) {
-        return false;
-    }
-
-    let ghost items_seq = bits_view(items_bits@, total_slots);
-
-    if !verify_provenance_entries_view(
-        Ghost(items_seq), entries, actions, gotos, rule_lhs, rule_offsets, rule_syms,
-        nullable, first, n_states, n_items, cols, eof_col, nts, initial, sn, ic, total_slots,
-    ) {
-        return false;
-    }
-
-    proof {
-        lemma_sparse_entries_imply_provenance_ok(
-            items_seq, entries@, actions@, gotos@, rule_lhs@, rule_offsets@, rule_syms@,
-            nullable@, first@, n_states, n_items, cols, eof_col, nts, initial, total_slots,
-        );
     }
     true
 }
@@ -4427,6 +3814,7 @@ pub(crate) fn verify_lr1_item_provenance_csr(
 
 /// Per-item reverse provenance witness justifying why an LR(1) item
 /// `(state, rule, dot, la)` is present in a canonical state.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ItemProv {
     /// Unused slot (`items[slot] == false`).
@@ -4634,581 +4022,6 @@ fn check_la_in_first_beta_la(
     prefix_nullable && la == parent_la
 }
 
-#[allow(clippy::too_many_arguments)]
-#[verifier::rlimit(40)]
-pub(crate) fn verify_lr1_item_provenance(
-    items: &[bool],
-    item_prov: &[ItemProv],
-    item_rank: &[u32],
-    actions: &[Action],
-    gotos: &[Option<u32>],
-    rule_lhs: &[u32],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    nullable: &[bool],
-    first: &[bool],
-    n_states: usize,
-    n_items: usize,
-    cols: usize,
-    eof_col: usize,
-    nts: usize,
-    initial: u32,
-) -> (ok: bool)
-    ensures
-        ok ==> lr1_item_provenance_ok(
-            items@,
-            item_prov@,
-            item_rank@,
-            actions@,
-            gotos@,
-            rule_lhs@,
-            rule_offsets@,
-            rule_syms@,
-            nullable@,
-            first@,
-            n_states,
-            n_items,
-            cols,
-            eof_col,
-            nts,
-            initial,
-        ),
-    no_unwind
-{
-    let n_rules = rule_lhs.len();
-    if n_states == 0 || n_states > u32::MAX as usize || n_rules == 0 || cols == 0 || eof_col != cols - 1 || (initial as usize) >= n_states {
-        return false;
-    }
-    if rule_offsets.len() == 0 || rule_offsets.len() - 1 != n_rules || nullable.len() != nts {
-        return false;
-    }
-    match rule_syms.len().checked_add(n_rules) {
-        Some(ni) if ni == n_items => {}
-        _ => return false,
-    }
-    let state_items = match n_states.checked_mul(n_items) {
-        Some(v) => v,
-        None => return false,
-    };
-    match state_items.checked_mul(cols) {
-        Some(len) if len == items.len() && len == item_prov.len() && len == item_rank.len() => {}
-        _ => return false,
-    }
-    match n_states.checked_mul(cols) {
-        Some(len) if len == actions.len() => {}
-        _ => return false,
-    }
-    match n_states.checked_mul(nts) {
-        Some(len) if len == gotos.len() => {}
-        _ => return false,
-    }
-    match nts.checked_mul(cols) {
-        Some(len) if len == first.len() => {}
-        _ => return false,
-    }
-    let mut r: usize = 0;
-    while r < n_rules
-        invariant
-            0 <= r <= n_rules == rule_lhs@.len(),
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < r ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-        decreases n_rules - r,
-    {
-        if rule_offsets[r] > rule_offsets[r + 1] || rule_offsets[r + 1] > rule_syms.len() {
-            return false;
-        }
-        r += 1;
-    }
-
-    let mut s: usize = 0;
-    while s < n_states
-        invariant
-            0 <= s <= n_states,
-            n_states <= u32::MAX as usize,
-            n_rules == rule_lhs@.len(),
-            n_rules >= 1,
-            cols >= 1,
-            eof_col == cols - 1,
-            n_items == rule_syms@.len() + n_rules,
-            state_items == n_states * n_items,
-            items@.len() == state_items * cols,
-            items@.len() <= usize::MAX,
-            item_prov@.len() == items@.len(),
-            item_rank@.len() == items@.len(),
-            actions@.len() == n_states * cols,
-            actions@.len() <= usize::MAX,
-            gotos@.len() == n_states * nts,
-            gotos@.len() <= usize::MAX,
-            first@.len() == nts * cols,
-            first@.len() <= usize::MAX,
-            nullable@.len() == nts,
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < n_rules ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-            forall|si: int, ri: int, dot: int, la: int|
-                #![trigger items@[item_slot(si, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]]
-                0 <= si < s && 0 <= ri < n_rules
-                    && 0 <= dot <= (rule_offsets@[ri + 1] as int) - (rule_offsets@[ri] as int)
-                    && 0 <= la < cols
-                    && items@[item_slot(si, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]
-                ==> {
-                    let slot = item_slot(si, rule_offsets@[ri] as int + ri + dot, la, n_items, cols);
-                    match item_prov@[slot] {
-                        ItemProv::None => false,
-                        ItemProv::Init => si == initial as int && ri == 0 && dot == 0 && la == eof_col as int,
-                        ItemProv::Advance { prev_state } => {
-                            let ps = prev_state as int;
-                            let prev_slot = item_slot(ps, rule_offsets@[ri] as int + ri + dot - 1, la, n_items, cols);
-                            let sym = rule_syms@[rule_offsets@[ri] as int + dot - 1] as int;
-                            dot > 0
-                                && 0 <= ps < n_states
-                                && items@[prev_slot]
-                                && item_rank@[prev_slot] < item_rank@[slot]
-                                && if sym < cols as int {
-                                    actions@[ps * (cols as int) + sym] == Action::Shift(si as u32)
-                                } else {
-                                    let b = sym - (cols as int);
-                                    0 <= b < nts && gotos@[ps * (nts as int) + b] == Some(si as u32)
-                                }
-                        }
-                        ItemProv::Closure { parent_rule, parent_dot, parent_la } => {
-                            let pr = parent_rule as int;
-                            let pd = parent_dot as int;
-                            let pla = parent_la as int;
-                            dot == 0
-                                && 1 <= ri
-                                && 0 <= pr < n_rules
-                                && 0 <= pd < (rule_offsets@[pr + 1] as int) - (rule_offsets@[pr] as int)
-                                && 0 <= pla < cols
-                                && ({
-                                    let p_slot = item_slot(si, rule_offsets@[pr] as int + pr + pd, pla, n_items, cols);
-                                    let sym = rule_syms@[rule_offsets@[pr] as int + pd] as int;
-                                    items@[p_slot]
-                                        && item_rank@[p_slot] < item_rank@[slot]
-                                        && sym >= cols as int
-                                        && sym - (cols as int) == rule_lhs@[ri] as int
-                                        && la_in_first_beta_la(
-                                            rule_syms@,
-                                            nullable@,
-                                            first@,
-                                            cols,
-                                            nts,
-                                            rule_offsets@[pr] as int + pd + 1,
-                                            rule_offsets@[pr + 1] as int,
-                                            pla,
-                                            la,
-                                        )
-                                })
-                        }
-                    }
-                },
-        decreases n_states - s,
-    {
-        proof {
-            assert((s as int) * (n_items as int) + (n_items as int) <= (state_items as int)) by (nonlinear_arith)
-                requires s < n_states, n_items >= 1, state_items == n_states * n_items;
-        }
-        let s_item_base = s * n_items;
-        let mut r: usize = 0;
-        while r < n_rules
-            invariant
-                0 <= s < n_states,
-                n_states <= u32::MAX as usize,
-                0 <= r <= n_rules == rule_lhs@.len(),
-                n_rules >= 1,
-                cols >= 1,
-                eof_col == cols - 1,
-                n_items == rule_syms@.len() + n_rules,
-                state_items == n_states * n_items,
-                items@.len() == state_items * cols,
-                items@.len() <= usize::MAX,
-                item_prov@.len() == items@.len(),
-                item_rank@.len() == items@.len(),
-                actions@.len() == n_states * cols,
-                actions@.len() <= usize::MAX,
-                gotos@.len() == n_states * nts,
-                gotos@.len() <= usize::MAX,
-                first@.len() == nts * cols,
-                first@.len() <= usize::MAX,
-                nullable@.len() == nts,
-                s_item_base == s * n_items,
-                s_item_base + n_items <= state_items,
-                rule_offsets@.len() == n_rules + 1,
-                forall|ri: int| 0 <= ri < n_rules ==>
-                    #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                        && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                forall|ri: int, dot: int, la: int|
-                    #![trigger items@[item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]]
-                    0 <= ri < r
-                        && 0 <= dot <= (rule_offsets@[ri + 1] as int) - (rule_offsets@[ri] as int)
-                        && 0 <= la < cols
-                        && items@[item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]
-                    ==> {
-                        let slot = item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols);
-                        match item_prov@[slot] {
-                            ItemProv::None => false,
-                            ItemProv::Init => s == initial as usize && ri == 0 && dot == 0 && la == eof_col as int,
-                            ItemProv::Advance { prev_state } => {
-                                let ps = prev_state as int;
-                                let prev_slot = item_slot(ps, rule_offsets@[ri] as int + ri + dot - 1, la, n_items, cols);
-                                let sym = rule_syms@[rule_offsets@[ri] as int + dot - 1] as int;
-                                dot > 0
-                                    && 0 <= ps < n_states
-                                    && items@[prev_slot]
-                                    && item_rank@[prev_slot] < item_rank@[slot]
-                                    && if sym < cols as int {
-                                        actions@[ps * (cols as int) + sym] == Action::Shift(s as u32)
-                                    } else {
-                                        let b = sym - (cols as int);
-                                        0 <= b < nts && gotos@[ps * (nts as int) + b] == Some(s as u32)
-                                    }
-                            }
-                            ItemProv::Closure { parent_rule, parent_dot, parent_la } => {
-                                let pr = parent_rule as int;
-                                let pd = parent_dot as int;
-                                let pla = parent_la as int;
-                                dot == 0
-                                    && 1 <= ri
-                                    && 0 <= pr < n_rules
-                                    && 0 <= pd < (rule_offsets@[pr + 1] as int) - (rule_offsets@[pr] as int)
-                                    && 0 <= pla < cols
-                                    && ({
-                                        let p_slot = item_slot(s as int, rule_offsets@[pr] as int + pr + pd, pla, n_items, cols);
-                                        let sym = rule_syms@[rule_offsets@[pr] as int + pd] as int;
-                                        items@[p_slot]
-                                            && item_rank@[p_slot] < item_rank@[slot]
-                                            && sym >= cols as int
-                                            && sym - (cols as int) == rule_lhs@[ri] as int
-                                            && la_in_first_beta_la(
-                                                rule_syms@,
-                                                nullable@,
-                                                first@,
-                                                cols,
-                                                nts,
-                                                rule_offsets@[pr] as int + pd + 1,
-                                                rule_offsets@[pr + 1] as int,
-                                                pla,
-                                                la,
-                                            )
-                                    })
-                            }
-                        }
-                    },
-            decreases n_rules - r,
-        {
-            let r_start = rule_offsets[r];
-            let r_end = rule_offsets[r + 1];
-            let rhs_len = r_end - r_start;
-            let mut dot: usize = 0;
-            while dot <= rhs_len
-                invariant
-                    0 <= s < n_states,
-                    n_states <= u32::MAX as usize,
-                    0 <= r < n_rules == rule_lhs@.len(),
-                    r_start == rule_offsets@[r as int],
-                    r_end == rule_offsets@[r as int + 1],
-                    r_start <= r_end <= rule_syms@.len(),
-                    rhs_len == r_end - r_start,
-                    0 <= dot <= rhs_len + 1,
-                    cols >= 1,
-                    eof_col == cols - 1,
-                    n_items == rule_syms@.len() + n_rules,
-                    state_items == n_states * n_items,
-                    items@.len() == state_items * cols,
-                    items@.len() <= usize::MAX,
-                    item_prov@.len() == items@.len(),
-                    item_rank@.len() == items@.len(),
-                    actions@.len() == n_states * cols,
-                    actions@.len() <= usize::MAX,
-                    gotos@.len() == n_states * nts,
-                    gotos@.len() <= usize::MAX,
-                    first@.len() == nts * cols,
-                    first@.len() <= usize::MAX,
-                    nullable@.len() == nts,
-                    s_item_base == s * n_items,
-                    s_item_base + n_items <= state_items,
-                    rule_offsets@.len() == n_rules + 1,
-                    forall|ri: int| 0 <= ri < n_rules ==>
-                        #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                            && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                    forall|di: int, la: int|
-                        #![trigger items@[item_slot(s as int, r_start + r + di, la, n_items, cols)]]
-                        0 <= di < dot && 0 <= la < cols
-                            && items@[item_slot(s as int, r_start + r + di, la, n_items, cols)]
-                        ==> {
-                            let slot = item_slot(s as int, r_start + r + di, la, n_items, cols);
-                            match item_prov@[slot] {
-                                ItemProv::None => false,
-                                ItemProv::Init => s == initial as usize && r == 0 && di == 0 && la == eof_col as int,
-                                ItemProv::Advance { prev_state } => {
-                                    let ps = prev_state as int;
-                                    let prev_slot = item_slot(ps, r_start + r + di - 1, la, n_items, cols);
-                                    let sym = rule_syms@[r_start + di - 1] as int;
-                                    di > 0
-                                        && 0 <= ps < n_states
-                                        && items@[prev_slot]
-                                        && item_rank@[prev_slot] < item_rank@[slot]
-                                        && if sym < cols as int {
-                                            actions@[ps * (cols as int) + sym] == Action::Shift(s as u32)
-                                        } else {
-                                            let b = sym - (cols as int);
-                                            0 <= b < nts && gotos@[ps * (nts as int) + b] == Some(s as u32)
-                                        }
-                                }
-                                ItemProv::Closure { parent_rule, parent_dot, parent_la } => {
-                                    let pr = parent_rule as int;
-                                    let pd = parent_dot as int;
-                                    let pla = parent_la as int;
-                                    di == 0
-                                        && 1 <= r
-                                        && 0 <= pr < n_rules
-                                        && 0 <= pd < (rule_offsets@[pr + 1] as int) - (rule_offsets@[pr] as int)
-                                        && 0 <= pla < cols
-                                        && ({
-                                            let p_slot = item_slot(s as int, rule_offsets@[pr] as int + pr + pd, pla, n_items, cols);
-                                            let sym = rule_syms@[rule_offsets@[pr] as int + pd] as int;
-                                            items@[p_slot]
-                                                && item_rank@[p_slot] < item_rank@[slot]
-                                                && sym >= cols as int
-                                                && sym - (cols as int) == rule_lhs@[r as int] as int
-                                                && la_in_first_beta_la(
-                                                    rule_syms@,
-                                                    nullable@,
-                                                    first@,
-                                                    cols,
-                                                    nts,
-                                                    rule_offsets@[pr] as int + pd + 1,
-                                                    rule_offsets@[pr + 1] as int,
-                                                    pla,
-                                                    la,
-                                                )
-                                        })
-                                }
-                            }
-                        },
-                decreases rhs_len + 1 - dot,
-            {
-                let cur_item = r_start + r + dot;
-                proof {
-                    assert(((s_item_base + cur_item) as int) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                        requires
-                            s_item_base + cur_item < state_items,
-                            cols >= 1,
-                            items@.len() == (state_items as int) * (cols as int);
-                }
-                let cur_base = (s_item_base + cur_item) * cols;
-                let mut la: usize = 0;
-                while la < cols
-                    invariant
-                        0 <= s < n_states,
-                        n_states <= u32::MAX as usize,
-                        0 <= r < n_rules == rule_lhs@.len(),
-                        r_start == rule_offsets@[r as int],
-                        r_end == rule_offsets@[r as int + 1],
-                        r_start <= r_end <= rule_syms@.len(),
-                        dot <= rhs_len,
-                        rhs_len == r_end - r_start,
-                        0 <= la <= cols,
-                        cols >= 1,
-                        eof_col == cols - 1,
-                        n_items == rule_syms@.len() + n_rules,
-                        state_items == n_states * n_items,
-                        cur_item == r_start + r + dot,
-                        cur_item < n_items,
-                        cur_base == (s_item_base + cur_item) * cols,
-                        cur_base + cols <= items@.len(),
-                        items@.len() == state_items * cols,
-                        items@.len() <= usize::MAX,
-                        item_prov@.len() == items@.len(),
-                        item_rank@.len() == items@.len(),
-                        actions@.len() == n_states * cols,
-                        actions@.len() <= usize::MAX,
-                        gotos@.len() == n_states * nts,
-                        gotos@.len() <= usize::MAX,
-                        first@.len() == nts * cols,
-                        first@.len() <= usize::MAX,
-                        nullable@.len() == nts,
-                        s_item_base == s * n_items,
-                        s_item_base + n_items <= state_items,
-                        rule_offsets@.len() == n_rules + 1,
-                        forall|ri: int| 0 <= ri < n_rules ==>
-                            #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                                && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                        forall|lai: int| 0 <= lai < la && #[trigger] items@[cur_base + lai] ==> {
-                            let slot = cur_base + lai;
-                            match item_prov@[slot] {
-                                ItemProv::None => false,
-                                ItemProv::Init => s == initial as usize && r == 0 && dot == 0 && lai == eof_col as int,
-                                ItemProv::Advance { prev_state } => {
-                                    let ps = prev_state as int;
-                                    let prev_slot = item_slot(ps, (cur_item as int) - 1, lai, n_items, cols);
-                                    let sym = rule_syms@[r_start + dot - 1] as int;
-                                    dot > 0
-                                        && 0 <= ps < n_states
-                                        && items@[prev_slot]
-                                        && item_rank@[prev_slot] < item_rank@[slot]
-                                        && if sym < cols as int {
-                                            actions@[ps * (cols as int) + sym] == Action::Shift(s as u32)
-                                        } else {
-                                            let b = sym - (cols as int);
-                                            0 <= b < nts && gotos@[ps * (nts as int) + b] == Some(s as u32)
-                                        }
-                                }
-                                ItemProv::Closure { parent_rule, parent_dot, parent_la } => {
-                                    let pr = parent_rule as int;
-                                    let pd = parent_dot as int;
-                                    let pla = parent_la as int;
-                                    dot == 0
-                                        && 1 <= r
-                                        && 0 <= pr < n_rules
-                                        && 0 <= pd < (rule_offsets@[pr + 1] as int) - (rule_offsets@[pr] as int)
-                                        && 0 <= pla < cols
-                                        && ({
-                                            let p_slot = item_slot(s as int, rule_offsets@[pr] as int + pr + pd, pla, n_items, cols);
-                                            let sym = rule_syms@[rule_offsets@[pr] as int + pd] as int;
-                                            items@[p_slot]
-                                                && item_rank@[p_slot] < item_rank@[slot]
-                                                && sym >= cols as int
-                                                && sym - (cols as int) == rule_lhs@[r as int] as int
-                                                && la_in_first_beta_la(
-                                                    rule_syms@,
-                                                    nullable@,
-                                                    first@,
-                                                    cols,
-                                                    nts,
-                                                    rule_offsets@[pr] as int + pd + 1,
-                                                    rule_offsets@[pr + 1] as int,
-                                                    pla,
-                                                    lai,
-                                                )
-                                        })
-                                }
-                            }
-                        },
-                    decreases cols - la,
-                {
-                    let slot = cur_base + la;
-                    if items[slot] {
-                        match item_prov[slot] {
-                            ItemProv::None => return false,
-                            ItemProv::Init => {
-                                if s != initial as usize || r != 0 || dot != 0 || la != eof_col {
-                                    return false;
-                                }
-                            }
-                            ItemProv::Advance { prev_state } => {
-                                let ps = prev_state as usize;
-                                if dot == 0 || ps >= n_states {
-                                    return false;
-                                }
-                                let prev_item = cur_item - 1;
-                                proof {
-                                    assert((ps as int) * (n_items as int) + (prev_item as int) < (state_items as int)) by (nonlinear_arith)
-                                        requires ps < n_states, prev_item < n_items, state_items == n_states * n_items;
-                                    assert(((ps as int) * (n_items as int) + (prev_item as int)) * (cols as int) + (la as int) < items@.len()) by (nonlinear_arith)
-                                        requires
-                                            (ps as int) * (n_items as int) + (prev_item as int) < (state_items as int),
-                                            la < cols,
-                                            items@.len() == (state_items as int) * (cols as int);
-                                }
-                                let prev_slot = (ps * n_items + prev_item) * cols + la;
-                                if !items[prev_slot] || item_rank[prev_slot] >= item_rank[slot] {
-                                    return false;
-                                }
-                                let sym = rule_syms[r_start + dot - 1] as usize;
-                                if sym < cols {
-                                    proof {
-                                        assert((ps as int) * (cols as int) + (sym as int) < (n_states as int) * (cols as int)) by (nonlinear_arith)
-                                            requires ps < n_states, sym < cols;
-                                    }
-                                    match actions[ps * cols + sym] {
-                                        Action::Shift(t) => {
-                                            if t as usize != s {
-                                                return false;
-                                            }
-                                        }
-                                        _ => return false,
-                                    }
-                                } else {
-                                    let b = sym - cols;
-                                    if b >= nts {
-                                        return false;
-                                    }
-                                    proof {
-                                        assert((ps as int) * (nts as int) + (b as int) < (n_states as int) * (nts as int)) by (nonlinear_arith)
-                                            requires ps < n_states, b < nts;
-                                    }
-                                    match gotos[ps * nts + b] {
-                                        Some(t) => {
-                                            if t as usize != s {
-                                                return false;
-                                            }
-                                        }
-                                        None => return false,
-                                    }
-                                }
-                            }
-                            ItemProv::Closure { parent_rule, parent_dot, parent_la } => {
-                                let pr = parent_rule as usize;
-                                let pd = parent_dot as usize;
-                                let pla = parent_la as usize;
-                                if dot != 0 || r == 0 || pr >= n_rules || pla >= cols {
-                                    return false;
-                                }
-                                proof {
-                                    assert(rule_offsets@[pr as int] <= rule_offsets@[pr as int + 1]);
-                                }
-                                let pr_start = rule_offsets[pr];
-                                let pr_end = rule_offsets[pr + 1];
-                                if pd >= pr_end - pr_start {
-                                    return false;
-                                }
-                                let p_item = pr_start + pr + pd;
-                                proof {
-                                    assert(((s_item_base + p_item) as int) * (cols as int) + (pla as int) < items@.len()) by (nonlinear_arith)
-                                        requires
-                                            s_item_base + p_item < state_items,
-                                            pla < cols,
-                                            items@.len() == (state_items as int) * (cols as int);
-                                }
-                                let p_slot = (s_item_base + p_item) * cols + pla;
-                                if !items[p_slot] || item_rank[p_slot] >= item_rank[slot] {
-                                    return false;
-                                }
-                                let sym = rule_syms[pr_start + pd] as usize;
-                                if sym < cols || sym - cols != rule_lhs[r] as usize {
-                                    return false;
-                                }
-                                if !check_la_in_first_beta_la(
-                                    rule_syms,
-                                    nullable,
-                                    first,
-                                    cols,
-                                    nts,
-                                    pr_start + pd + 1,
-                                    pr_end,
-                                    pla,
-                                    la,
-                                ) {
-                                    return false;
-                                }
-                            }
-                        }
-                    }
-                    la += 1;
-                }
-                dot += 1;
-            }
-            r += 1;
-        }
-        s += 1;
-    }
-    true
-}
-
 #[verifier::opaque]
 pub(crate) open spec fn canon_core_bits_ok(
     items: Seq<bool>,
@@ -5230,6 +4043,7 @@ pub(crate) open spec fn canon_core_bits_ok(
 
 #[verifier::rlimit(30)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 pub(crate) fn verify_canon_core_bits(
     items: &ItemSource,
     core_bits: &[u64],
@@ -5322,8 +4136,9 @@ pub(crate) fn verify_canon_core_bits(
 }
 
 /// Bit-packed, O(1)-core-lookup Verus-verified validator for `lr1_reverse_advance_ok`.
-#[verifier::rlimit(40)]
+#[verifier::rlimit(160)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 pub(crate) fn verify_lr1_reverse_advance_bits(
     items: &ItemSource,
     core_bits: &[u64],
@@ -5644,6 +4459,7 @@ pub(crate) fn verify_lr1_reverse_advance_bits(
 /// Bit-packed, O(1)-core-lookup Verus-verified validator for `lr_merge_core_ok`.
 #[verifier::rlimit(40)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 pub(crate) fn verify_lr_merge_core_cert_bits(
     canon_items: &ItemSource,
     canon_core_bits: &[u64],
@@ -5790,6 +4606,7 @@ pub(crate) fn verify_lr_merge_core_cert_bits(
 
 #[allow(clippy::too_many_arguments)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 fn find_item_expecting_bits(
     items: &ItemSource,
     core_bits: &[u64],
@@ -5964,6 +4781,7 @@ fn verify_lr1_state_no_extra_shift_goto_bits(
 #[allow(clippy::too_many_arguments)]
 #[verifier::rlimit(240)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 fn verify_lr1_state_shift_goto_closure_bits(
     items: &ItemSource,
     core_bits: &[u64],
@@ -6376,6 +5194,7 @@ fn verify_lr1_state_shift_goto_closure_bits(
 #[allow(clippy::too_many_arguments)]
 #[verifier::rlimit(480)]
 #[verifier::loop_isolation(false)]
+#[allow(unused_variables)]
 fn verify_lr1_state_reduce_accept_bits(
     items: &ItemSource,
     core_bits: &[u64],
@@ -6772,6 +5591,11 @@ pub(crate) fn verify_lr1_item_cert_bits(
     }
     assert(ri == n_rules);
     assert(rule_offsets_monotonic(rule_offsets@, rule_syms@, n_rules));
+    proof {
+        assert forall|k: int| 0 <= k < n_rules implies
+            #[trigger] rule_offsets@[k] <= rule_offsets@[k + 1] && rule_offsets@[k + 1] <= rule_syms@.len()
+        by {};
+    }
     let ghost items_seq = item_source_view(items, n_states, n_items, cols);
     assert(0 <= (initial as int) * (n_items as int) + (rule_offsets@[0] as int) < (sn as int)
         && 0 <= ((initial as int) * (n_items as int) + (rule_offsets@[0] as int)) * (cols as int) + (eof_col as int) < (total_slots as int)) by (nonlinear_arith)
@@ -6940,506 +5764,9 @@ pub(crate) open spec fn lr1_reverse_advance_ok(
                 && core_has_item(items, u, rule_offsets[r] as int + r + dot - 1, n_items, cols))
 }
 
-fn exec_core_has_item(
-    items: &[bool],
-    s: usize,
-    item_id: usize,
-    n_items: usize,
-    cols: usize,
-) -> (res: bool)
-    requires
-        cols >= 1,
-        item_id < n_items,
-        (s * n_items + item_id) * cols + cols <= items.len(),
-    ensures
-        res == core_has_item(items@, s as int, item_id as int, n_items, cols),
-{
-    assert((s as int) * (n_items as int) + (item_id as int) < (items@.len() as int)) by (nonlinear_arith)
-        requires
-            cols >= 1,
-            ((s as int) * (n_items as int) + (item_id as int)) * (cols as int) + (cols as int) <= items@.len();
-    let base = (s * n_items + item_id) * cols;
-    let mut la: usize = 0;
-    while la < cols
-        invariant
-            0 <= la <= cols,
-            base == (s * n_items + item_id) * cols,
-            base + cols <= items.len(),
-            forall|k: int| 0 <= k < la ==> !items@[item_slot(s as int, item_id as int, k, n_items, cols)],
-        decreases cols - la,
-    {
-        if items[base + la] {
-            assert(items@[item_slot(s as int, item_id as int, la as int, n_items, cols)]);
-            return true;
-        }
-        la += 1;
-    }
-    false
-}
-
 spec fn rule_offsets_monotonic(rule_offsets: Seq<usize>, rule_syms: Seq<u32>, n_rules: usize) -> bool {
     forall|r: int| 0 <= r < n_rules ==>
         #[trigger] rule_offsets[r] <= rule_offsets[r + 1] && rule_offsets[r + 1] <= rule_syms.len()
-}
-
-#[verifier::rlimit(30)]
-#[verifier::loop_isolation(false)]
-fn verify_lr1_reverse_advance_shifts(
-    items: &[bool],
-    actions: &[Action],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    n_states: usize,
-    n_items: usize,
-    cols: usize,
-    n_rules: usize,
-) -> (ok: bool)
-    requires
-        n_states >= 1,
-        n_rules >= 1,
-        cols >= 1,
-        n_items == rule_syms@.len() + n_rules,
-        items@.len() == n_states * n_items * cols,
-        actions@.len() == n_states * cols,
-        rule_offsets@.len() == n_rules + 1,
-        rule_offsets_monotonic(rule_offsets@, rule_syms@, n_rules),
-    ensures
-        ok ==> (forall|u: int, c: int, t: u32, r: int, dot: int|
-            #![trigger actions@[u * (cols as int) + c], core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-            0 <= u < n_states && 0 <= c < cols && 0 <= r < n_rules
-                && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                && actions@[u * (cols as int) + c] == Action::Shift(t)
-                && core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)
-            ==> (t as int) < n_states
-                && (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == c
-                && core_has_item(items@, u, rule_offsets@[r] as int + r + dot - 1, n_items, cols)),
-{
-    let mut u: usize = 0;
-    let mut row: usize = 0;
-    while u < n_states
-        invariant
-            0 <= u <= n_states,
-            row == u * cols,
-            forall|ui: int, ci: int, t: u32, r: int, dot: int|
-                #![trigger actions@[ui * (cols as int) + ci], core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-                0 <= ui < u && 0 <= ci < cols && 0 <= r < n_rules
-                    && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                    && actions@[ui * (cols as int) + ci] == Action::Shift(t)
-                    && core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)
-                ==> (t as int) < n_states
-                    && (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == ci
-                    && core_has_item(items@, ui, rule_offsets@[r] as int + r + dot - 1, n_items, cols),
-        decreases n_states - u,
-    {
-        assert((u as int) * (cols as int) + (cols as int) <= actions.len()) by (nonlinear_arith)
-            requires
-                0 <= (u as int) < n_states,
-                cols >= 1,
-                actions.len() == (n_states as int) * (cols as int);
-        let mut c: usize = 0;
-        while c < cols
-            invariant
-                0 <= c <= cols,
-                0 <= u < n_states,
-                row == u * cols,
-                row + cols <= actions.len(),
-                forall|ci: int, t: u32, r: int, dot: int|
-                    #![trigger actions@[u as int * (cols as int) + ci], core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-                    0 <= ci < c && 0 <= r < n_rules
-                        && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                        && actions@[u as int * (cols as int) + ci] == Action::Shift(t)
-                        && core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)
-                    ==> (t as int) < n_states
-                        && (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == ci
-                        && core_has_item(items@, u as int, rule_offsets@[r] as int + r + dot - 1, n_items, cols),
-            decreases cols - c,
-        {
-            if let Action::Shift(t) = actions[row + c] {
-                if (t as usize) >= n_states {
-                    return false;
-                }
-                let mut r: usize = 0;
-                while r < n_rules
-                    invariant
-                        0 <= r <= n_rules,
-                        0 <= u < n_states,
-                        0 <= c < cols,
-                        cols >= 1,
-                        (t as int) < n_states,
-                        actions@[u as int * (cols as int) + (c as int)] == Action::Shift(t),
-                        n_items == rule_syms@.len() + n_rules,
-                        items@.len() == n_states * n_items * cols,
-                        rule_offsets@.len() == n_rules + 1,
-                        forall|ri: int, dot: int|
-                            0 <= ri < r && 1 <= dot <= (rule_offsets@[ri + 1] as int) - (rule_offsets@[ri] as int)
-                                && #[trigger] core_has_item(items@, t as int, rule_offsets@[ri] as int + ri + dot, n_items, cols)
-                            ==> (rule_syms@[rule_offsets@[ri] as int + dot - 1] as int) == (c as int)
-                                && core_has_item(items@, u as int, rule_offsets@[ri] as int + ri + dot - 1, n_items, cols),
-                    decreases n_rules - r,
-                {
-                    let start = rule_offsets[r];
-                    let end = rule_offsets[r + 1];
-                    let rhs_len = end - start;
-                    let mut dot: usize = 1;
-                    while dot <= rhs_len
-                        invariant
-                            1 <= dot <= rhs_len + 1,
-                            start == rule_offsets@[r as int],
-                            end == rule_offsets@[r as int + 1],
-                            rhs_len == end - start,
-                            end <= rule_syms@.len(),
-                            r < n_rules,
-                            u < n_states,
-                            cols >= 1,
-                            (t as int) < n_states,
-                            n_items == rule_syms@.len() + n_rules,
-                            items@.len() == n_states * n_items * cols,
-                            forall|d: int| 1 <= d < dot
-                                && #[trigger] core_has_item(items@, t as int, start as int + r as int + d, n_items, cols)
-                            ==> (rule_syms@[start as int + d - 1] as int) == (c as int)
-                                && core_has_item(items@, u as int, start as int + r as int + d - 1, n_items, cols),
-                        decreases rhs_len + 1 - dot,
-                    {
-                        let item_id = start + r + dot;
-                        assert(((t as int) * (n_items as int) + (item_id as int)) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                            requires
-                                0 <= (t as int) < n_states,
-                                0 <= (item_id as int) < n_items,
-                                cols >= 1,
-                                items@.len() == (n_states as int) * (n_items as int) * (cols as int);
-                        if exec_core_has_item(items, t as usize, item_id, n_items, cols) {
-                            assert(((u as int) * (n_items as int) + ((item_id - 1) as int)) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                                requires
-                                    0 <= (u as int) < n_states,
-                                    0 <= ((item_id - 1) as int) < n_items,
-                                    cols >= 1,
-                                    items@.len() == (n_states as int) * (n_items as int) * (cols as int);
-                            if (rule_syms[start + dot - 1] as usize) != c
-                                || !exec_core_has_item(items, u, item_id - 1, n_items, cols)
-                            {
-                                return false;
-                            }
-                        }
-                        dot += 1;
-                    }
-                    r += 1;
-                }
-            }
-            assert forall|t2: u32, r: int, dot: int|
-                #![trigger core_has_item(items@, t2 as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-                0 <= r < n_rules
-                    && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                    && actions@[u as int * (cols as int) + (c as int)] == Action::Shift(t2)
-                implies (t2 as int) < n_states
-                    && (core_has_item(items@, t2 as int, rule_offsets@[r] as int + r + dot, n_items, cols) ==> (
-                        (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == (c as int)
-                            && core_has_item(items@, u as int, rule_offsets@[r] as int + r + dot - 1, n_items, cols)
-                    )) by {
-                assert(actions@[u as int * (cols as int) + (c as int)] == actions@[row as int + (c as int)]);
-            };
-            c += 1;
-        }
-        assert((row as int) + (cols as int) == ((u as int) + 1) * (cols as int)) by (nonlinear_arith)
-            requires row == u * cols;
-        row += cols;
-        u += 1;
-    }
-    true
-}
-
-#[verifier::rlimit(30)]
-#[verifier::loop_isolation(false)]
-fn verify_lr1_reverse_advance_gotos(
-    items: &[bool],
-    gotos: &[Option<u32>],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    n_states: usize,
-    n_items: usize,
-    cols: usize,
-    nts: usize,
-    n_rules: usize,
-) -> (ok: bool)
-    requires
-        n_states >= 1,
-        n_rules >= 1,
-        cols >= 1,
-        n_items == rule_syms@.len() + n_rules,
-        items@.len() == n_states * n_items * cols,
-        gotos@.len() == n_states * nts,
-        rule_offsets@.len() == n_rules + 1,
-        rule_offsets_monotonic(rule_offsets@, rule_syms@, n_rules),
-    ensures
-        ok ==> (forall|u: int, nt: int, t: u32, r: int, dot: int|
-            #![trigger gotos@[u * (nts as int) + nt], core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-            0 <= u < n_states && 0 <= nt < nts && 0 <= r < n_rules
-                && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                && gotos@[u * (nts as int) + nt] == Some(t)
-                && core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)
-            ==> (t as int) < n_states
-                && (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == (cols as int) + nt
-                && core_has_item(items@, u, rule_offsets@[r] as int + r + dot - 1, n_items, cols)),
-{
-    let mut u2: usize = 0;
-    let mut row2: usize = 0;
-    while u2 < n_states
-        invariant
-            0 <= u2 <= n_states,
-            row2 == u2 * nts,
-            forall|ui: int, nti: int, t: u32, r: int, dot: int|
-                #![trigger gotos@[ui * (nts as int) + nti], core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-                0 <= ui < u2 && 0 <= nti < nts && 0 <= r < n_rules
-                    && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                    && gotos@[ui * (nts as int) + nti] == Some(t)
-                    && core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)
-                ==> (t as int) < n_states
-                    && (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == (cols as int) + nti
-                    && core_has_item(items@, ui, rule_offsets@[r] as int + r + dot - 1, n_items, cols),
-        decreases n_states - u2,
-    {
-        assert((u2 as int) * (nts as int) + (nts as int) <= gotos.len()) by (nonlinear_arith)
-            requires
-                0 <= (u2 as int) < n_states,
-                gotos.len() == (n_states as int) * (nts as int);
-        let mut nt: usize = 0;
-        while nt < nts
-            invariant
-                0 <= nt <= nts,
-                0 <= u2 < n_states,
-                row2 == u2 * nts,
-                row2 + nts <= gotos.len(),
-                forall|nti: int, t: u32, r: int, dot: int|
-                    #![trigger gotos@[u2 as int * (nts as int) + nti], core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-                    0 <= nti < nt && 0 <= r < n_rules
-                        && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                        && gotos@[u2 as int * (nts as int) + nti] == Some(t)
-                        && core_has_item(items@, t as int, rule_offsets@[r] as int + r + dot, n_items, cols)
-                    ==> (t as int) < n_states
-                        && (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == (cols as int) + nti
-                        && core_has_item(items@, u2 as int, rule_offsets@[r] as int + r + dot - 1, n_items, cols),
-            decreases nts - nt,
-        {
-            if let Some(t) = gotos[row2 + nt] {
-                if (t as usize) >= n_states {
-                    return false;
-                }
-                let expected_sym = match cols.checked_add(nt) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                let mut r: usize = 0;
-                while r < n_rules
-                    invariant
-                        0 <= r <= n_rules,
-                        0 <= u2 < n_states,
-                        0 <= nt < nts,
-                        cols >= 1,
-                        (t as int) < n_states,
-                        expected_sym == cols + nt,
-                        gotos@[u2 as int * (nts as int) + (nt as int)] == Some(t),
-                        n_items == rule_syms@.len() + n_rules,
-                        items@.len() == n_states * n_items * cols,
-                        rule_offsets@.len() == n_rules + 1,
-                        forall|ri: int, dot: int|
-                            0 <= ri < r && 1 <= dot <= (rule_offsets@[ri + 1] as int) - (rule_offsets@[ri] as int)
-                                && #[trigger] core_has_item(items@, t as int, rule_offsets@[ri] as int + ri + dot, n_items, cols)
-                            ==> (rule_syms@[rule_offsets@[ri] as int + dot - 1] as int) == (cols as int) + (nt as int)
-                                && core_has_item(items@, u2 as int, rule_offsets@[ri] as int + ri + dot - 1, n_items, cols),
-                    decreases n_rules - r,
-                {
-                    let start = rule_offsets[r];
-                    let end = rule_offsets[r + 1];
-                    let rhs_len = end - start;
-                    let mut dot: usize = 1;
-                    while dot <= rhs_len
-                        invariant
-                            1 <= dot <= rhs_len + 1,
-                            start == rule_offsets@[r as int],
-                            end == rule_offsets@[r as int + 1],
-                            rhs_len == end - start,
-                            end <= rule_syms@.len(),
-                            r < n_rules,
-                            u2 < n_states,
-                            cols >= 1,
-                            (t as int) < n_states,
-                            expected_sym == cols + nt,
-                            n_items == rule_syms@.len() + n_rules,
-                            items@.len() == n_states * n_items * cols,
-                            forall|d: int| 1 <= d < dot
-                                && #[trigger] core_has_item(items@, t as int, start as int + r as int + d, n_items, cols)
-                            ==> (rule_syms@[start as int + d - 1] as int) == (cols as int) + (nt as int)
-                                && core_has_item(items@, u2 as int, start as int + r as int + d - 1, n_items, cols),
-                        decreases rhs_len + 1 - dot,
-                    {
-                        let item_id = start + r + dot;
-                        assert(((t as int) * (n_items as int) + (item_id as int)) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                            requires
-                                0 <= (t as int) < n_states,
-                                0 <= (item_id as int) < n_items,
-                                cols >= 1,
-                                items@.len() == (n_states as int) * (n_items as int) * (cols as int);
-                        if exec_core_has_item(items, t as usize, item_id, n_items, cols) {
-                            assert(((u2 as int) * (n_items as int) + ((item_id - 1) as int)) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                                requires
-                                    0 <= (u2 as int) < n_states,
-                                    0 <= ((item_id - 1) as int) < n_items,
-                                    cols >= 1,
-                                    items@.len() == (n_states as int) * (n_items as int) * (cols as int);
-                            if (rule_syms[start + dot - 1] as usize) != expected_sym
-                                || !exec_core_has_item(items, u2, item_id - 1, n_items, cols)
-                            {
-                                return false;
-                            }
-                        }
-                        dot += 1;
-                    }
-                    r += 1;
-                }
-            }
-            assert forall|t2: u32, r: int, dot: int|
-                #![trigger core_has_item(items@, t2 as int, rule_offsets@[r] as int + r + dot, n_items, cols)]
-                0 <= r < n_rules
-                    && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                    && gotos@[u2 as int * (nts as int) + (nt as int)] == Some(t2)
-                implies (t2 as int) < n_states
-                    && (core_has_item(items@, t2 as int, rule_offsets@[r] as int + r + dot, n_items, cols) ==> (
-                        (rule_syms@[rule_offsets@[r] as int + dot - 1] as int) == (cols as int) + (nt as int)
-                            && core_has_item(items@, u2 as int, rule_offsets@[r] as int + r + dot - 1, n_items, cols)
-                    )) by {
-                assert(gotos@[u2 as int * (nts as int) + (nt as int)] == gotos@[row2 as int + (nt as int)]);
-            };
-            nt += 1;
-        }
-        assert((row2 as int) + (nts as int) == ((u2 as int) + 1) * (nts as int)) by (nonlinear_arith)
-            requires row2 == u2 * nts;
-        row2 += nts;
-        u2 += 1;
-    }
-    true
-}
-
-/// Verus-verified exec validator for `lr1_reverse_advance_ok`.
-#[verifier::rlimit(240)]
-#[verifier::loop_isolation(false)]
-pub(crate) fn verify_lr1_reverse_advance(
-    items: &[bool],
-    actions: &[Action],
-    gotos: &[Option<u32>],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    n_states: usize,
-    n_items: usize,
-    cols: usize,
-    nts: usize,
-    n_rules: usize,
-    initial: u32,
-) -> (ok: bool)
-    ensures
-        ok ==> lr1_reverse_advance_ok(
-            items@, actions@, gotos@, rule_offsets@, rule_syms@,
-            n_states, n_items, cols, nts, n_rules, initial,
-        ),
-{
-    if n_states == 0 || n_rules == 0 || cols == 0 || (initial as usize) >= n_states {
-        return false;
-    }
-    if rule_syms.len().checked_add(n_rules) != Some(n_items) {
-        return false;
-    }
-    let sn = match n_states.checked_mul(n_items) {
-        Some(v) => v,
-        None => return false,
-    };
-    if sn.checked_mul(cols) != Some(items.len()) {
-        return false;
-    }
-    if n_states.checked_mul(cols) != Some(actions.len()) {
-        return false;
-    }
-    if n_states.checked_mul(nts) != Some(gotos.len()) {
-        return false;
-    }
-    if n_rules.checked_add(1) != Some(rule_offsets.len()) {
-        return false;
-    }
-    // Check rule_offsets monotonicity and bounds.
-    let mut ri_chk: usize = 0;
-    while ri_chk < n_rules
-        invariant
-            0 <= ri_chk <= n_rules,
-            rule_offsets@.len() == n_rules + 1,
-            forall|r: int| 0 <= r < ri_chk ==>
-                #[trigger] rule_offsets@[r] <= rule_offsets@[r + 1] && rule_offsets@[r + 1] <= rule_syms@.len(),
-        decreases n_rules - ri_chk,
-    {
-        if rule_offsets[ri_chk] > rule_offsets[ri_chk + 1] || rule_offsets[ri_chk + 1] > rule_syms.len() {
-            return false;
-        }
-        ri_chk += 1;
-    }
-
-    assert(ri_chk == n_rules);
-    assert(rule_offsets_monotonic(rule_offsets@, rule_syms@, n_rules));
-
-    if !verify_lr1_reverse_advance_shifts(items, actions, rule_offsets, rule_syms, n_states, n_items, cols, n_rules) {
-        return false;
-    }
-    if !verify_lr1_reverse_advance_gotos(items, gotos, rule_offsets, rule_syms, n_states, n_items, cols, nts, n_rules) {
-        return false;
-    }
-
-    // 1. Initial state has no dot > 0 items.
-    let mut r0: usize = 0;
-    while r0 < n_rules
-        invariant
-            0 <= r0 <= n_rules,
-            n_states >= 1,
-            cols >= 1,
-            (initial as int) < n_states,
-            n_items == rule_syms@.len() + n_rules,
-            items@.len() == n_states * n_items * cols,
-            rule_offsets@.len() == n_rules + 1,
-            forall|r: int, dot: int|
-                0 <= r < r0 && 1 <= dot <= (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int) ==>
-                    !#[trigger] core_has_item(items@, initial as int, rule_offsets@[r] as int + r + dot, n_items, cols),
-        decreases n_rules - r0,
-    {
-        let start = rule_offsets[r0];
-        let end = rule_offsets[r0 + 1];
-        let rhs_len = end - start;
-        let mut dot: usize = 1;
-        while dot <= rhs_len
-            invariant
-                1 <= dot <= rhs_len + 1,
-                start == rule_offsets@[r0 as int],
-                end == rule_offsets@[r0 as int + 1],
-                rhs_len == end - start,
-                end <= rule_syms@.len(),
-                r0 < n_rules,
-                n_states >= 1,
-                cols >= 1,
-                (initial as int) < n_states,
-                n_items == rule_syms@.len() + n_rules,
-                items@.len() == n_states * n_items * cols,
-                forall|d: int| 1 <= d < dot ==>
-                    !#[trigger] core_has_item(items@, initial as int, start as int + r0 as int + d, n_items, cols),
-            decreases rhs_len + 1 - dot,
-        {
-            let item_id = start + r0 + dot;
-            assert(((initial as int) * (n_items as int) + (item_id as int)) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                requires
-                    0 <= (initial as int) < n_states,
-                    0 <= (item_id as int) < n_items,
-                    cols >= 1,
-                    items@.len() == (n_states as int) * (n_items as int) * (cols as int);
-            if exec_core_has_item(items, initial as usize, item_id, n_items, cols) {
-                return false;
-            }
-            dot += 1;
-        }
-        r0 += 1;
-    }
-    true
 }
 
 /// Identical-kernel / union-core certificate for merged states:
@@ -7708,7 +6035,7 @@ proof fn lemma_lr_machine_step_shift_preserves(
     };
 }
 
-#[verifier::rlimit(200)]
+#[verifier::rlimit(400)]
 proof fn lemma_lr_machine_step_reduce_preserves(
     items: Seq<bool>,
     actions: Seq<Action>,
@@ -8747,945 +7074,6 @@ pub(crate) proof fn lemma_lr_cert_end_to_end_step_sound(
     if items[item_slot(cs, rule_offsets[r2 + 1] as int + r2, la, n_items, cols)] {
         assert(canon_actions[cs * (cols as int) + la] == Action::Reduce(r2 as u32));
     }
-}
-
-/// Verifies Shift/Goto dot-advancement, lookahead propagation, and full
-/// FIRST(beta + la) + NULLABLE closure for one canonical state `s`.
-#[allow(clippy::too_many_arguments)]
-#[verifier::rlimit(40)]
-fn verify_lr1_state_shift_goto_closure(
-    items: &[bool],
-    actions: &[Action],
-    gotos: &[Option<u32>],
-    rule_lhs: &[u32],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    nullable: &[bool],
-    first: &[bool],
-    s: usize,
-    n_states: usize,
-    n_items: usize,
-    state_items: usize,
-    cols: usize,
-    nts: usize,
-    n_rules: usize,
-) -> (ok: bool)
-    requires
-        s < n_states,
-        n_rules >= 1,
-        n_rules == rule_lhs@.len(),
-        cols >= 1,
-        n_items == rule_syms@.len() + n_rules,
-        state_items == n_states * n_items,
-        items@.len() == state_items * cols,
-        items@.len() <= usize::MAX,
-        actions@.len() == n_states * cols,
-        actions@.len() <= usize::MAX,
-        gotos@.len() == n_states * nts,
-        gotos@.len() <= usize::MAX,
-        first@.len() == nts * cols,
-        first@.len() <= usize::MAX,
-        nullable@.len() == nts,
-        rule_offsets@.len() == n_rules + 1,
-        forall|ri: int| 0 <= ri < n_rules ==>
-            #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                && rule_offsets@[ri + 1] <= rule_syms@.len(),
-    ensures
-        ok ==> (
-            (forall|r: int, dot: int, la: int|
-                #![trigger items@[item_slot(s as int, rule_offsets@[r] as int + r + dot, la, n_items, cols)]]
-                0 <= r < n_rules
-                    && 0 <= dot < (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                    && 0 <= la < cols
-                    && items@[item_slot(s as int, rule_offsets@[r] as int + r + dot, la, n_items, cols)]
-                ==> {
-                    let sym = rule_syms@[rule_offsets@[r] as int + dot] as int;
-                    let adv_item = rule_offsets@[r] as int + r + dot + 1;
-                    if sym < cols as int {
-                        match actions@[(s as int) * (cols as int) + sym] {
-                            Action::Shift(t) => (t as int) < n_states
-                                && items@[item_slot(t as int, adv_item, la, n_items, cols)],
-                            _ => false,
-                        }
-                    } else {
-                        let b = sym - (cols as int);
-                        0 <= b < nts && match gotos@[(s as int) * (nts as int) + b] {
-                            Some(t) => (t as int) < n_states
-                                && items@[item_slot(t as int, adv_item, la, n_items, cols)],
-                            None => false,
-                        }
-                    }
-                })
-            && (forall|r: int, dot: int, la: int, r2: int|
-                #![trigger items@[item_slot(s as int, rule_offsets@[r] as int + r + dot, la, n_items, cols)], rule_lhs@[r2]]
-                0 <= r < n_rules
-                    && 0 <= dot < (rule_offsets@[r + 1] as int) - (rule_offsets@[r] as int)
-                    && 0 <= la < cols
-                    && 1 <= r2 < n_rules
-                    && items@[item_slot(s as int, rule_offsets@[r] as int + r + dot, la, n_items, cols)]
-                    && (rule_syms@[rule_offsets@[r] as int + dot] as int) >= cols as int
-                    && (rule_lhs@[r2] as int) == (rule_syms@[rule_offsets@[r] as int + dot] as int) - (cols as int)
-                ==> {
-                    let r_start = rule_offsets@[r] as int;
-                    let r_end = rule_offsets@[r + 1] as int;
-                    let r2_item = rule_offsets@[r2] as int + r2;
-                    (suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, r_end)
-                        ==> items@[item_slot(s as int, r2_item, la, n_items, cols)])
-                        && (forall|p: int|
-                            r_start + dot + 1 <= p < r_end
-                                && suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, p)
-                            ==> {
-                                let bsym = (#[trigger] rule_syms@[p]) as int;
-                                if bsym < cols as int {
-                                    items@[item_slot(s as int, r2_item, bsym, n_items, cols)]
-                                } else {
-                                    let b2 = bsym - (cols as int);
-                                    0 <= b2 < nts
-                                        && (forall|t: int| 0 <= t < cols as int && #[trigger] first@[b2 * (cols as int) + t] ==>
-                                            items@[item_slot(s as int, r2_item, t, n_items, cols)])
-                                }
-                            })
-                })
-        ),
-    no_unwind
-{
-    proof {
-        assert((s as int) * (cols as int) + (cols as int) <= (n_states as int) * (cols as int)) by (nonlinear_arith)
-            requires s < n_states, cols >= 1;
-        assert((s as int) * (nts as int) + (nts as int) <= (n_states as int) * (nts as int)) by (nonlinear_arith)
-            requires s < n_states, nts >= 0;
-        assert((s as int) * (n_items as int) + (n_items as int) <= (state_items as int)) by (nonlinear_arith)
-            requires s < n_states, n_items >= 1, state_items == n_states * n_items;
-    }
-    let s_act_row = s * cols;
-    let s_goto_row = s * nts;
-    let s_item_base = s * n_items;
-    let mut r: usize = 0;
-    while r < n_rules
-        invariant
-            0 <= s < n_states,
-            0 <= r <= n_rules == rule_lhs@.len(),
-            n_rules >= 1,
-            cols >= 1,
-            n_items == rule_syms@.len() + n_rules,
-            state_items == n_states * n_items,
-            items@.len() == state_items * cols,
-            items@.len() <= usize::MAX,
-            actions@.len() == n_states * cols,
-            actions@.len() <= usize::MAX,
-            gotos@.len() == n_states * nts,
-            gotos@.len() <= usize::MAX,
-            first@.len() == nts * cols,
-            first@.len() <= usize::MAX,
-            nullable@.len() == nts,
-            s_act_row == s * cols,
-            s_act_row + cols <= actions@.len(),
-            s_goto_row == s * nts,
-            s_goto_row + nts <= gotos@.len(),
-            s_item_base == s * n_items,
-            s_item_base + n_items <= state_items,
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < n_rules ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-            forall|ri: int, dot: int, la: int|
-                #![trigger items@[item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]]
-                0 <= ri < r
-                    && 0 <= dot < (rule_offsets@[ri + 1] as int) - (rule_offsets@[ri] as int)
-                    && 0 <= la < cols
-                    && items@[item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]
-                ==> {
-                    let sym = rule_syms@[rule_offsets@[ri] as int + dot] as int;
-                    let adv_item = rule_offsets@[ri] as int + ri + dot + 1;
-                    if sym < cols as int {
-                        match actions@[s_act_row + sym] {
-                            Action::Shift(t) => (t as int) < n_states
-                                && items@[item_slot(t as int, adv_item, la, n_items, cols)],
-                            _ => false,
-                        }
-                    } else {
-                        let b = sym - (cols as int);
-                        0 <= b < nts && match gotos@[s_goto_row + b] {
-                            Some(t) => (t as int) < n_states
-                                && items@[item_slot(t as int, adv_item, la, n_items, cols)],
-                            None => false,
-                        }
-                    }
-                },
-            forall|ri: int, dot: int, la: int, r2: int|
-                #![trigger items@[item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)], rule_lhs@[r2]]
-                0 <= ri < r
-                    && 0 <= dot < (rule_offsets@[ri + 1] as int) - (rule_offsets@[ri] as int)
-                    && 0 <= la < cols
-                    && 1 <= r2 < n_rules
-                    && items@[item_slot(s as int, rule_offsets@[ri] as int + ri + dot, la, n_items, cols)]
-                    && (rule_syms@[rule_offsets@[ri] as int + dot] as int) >= cols as int
-                    && (rule_lhs@[r2] as int) == (rule_syms@[rule_offsets@[ri] as int + dot] as int) - (cols as int)
-                ==> {
-                    let r_start = rule_offsets@[ri] as int;
-                    let r_end = rule_offsets@[ri + 1] as int;
-                    let r2_item = rule_offsets@[r2] as int + r2;
-                    (suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, r_end)
-                        ==> items@[item_slot(s as int, r2_item, la, n_items, cols)])
-                        && (forall|p: int|
-                            r_start + dot + 1 <= p < r_end
-                                && suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, p)
-                            ==> {
-                                let bsym = (#[trigger] rule_syms@[p]) as int;
-                                if bsym < cols as int {
-                                    items@[item_slot(s as int, r2_item, bsym, n_items, cols)]
-                                } else {
-                                    let b2 = bsym - (cols as int);
-                                    0 <= b2 < nts
-                                        && (forall|t: int| 0 <= t < cols as int && #[trigger] first@[b2 * (cols as int) + t] ==>
-                                            items@[item_slot(s as int, r2_item, t, n_items, cols)])
-                                }
-                            })
-                },
-        decreases n_rules - r,
-    {
-        let r_start = rule_offsets[r];
-        let r_end = rule_offsets[r + 1];
-        let rhs_len = r_end - r_start;
-        let mut dot: usize = 0;
-        while dot < rhs_len
-            invariant
-                0 <= s < n_states,
-                0 <= r < n_rules == rule_lhs@.len(),
-                r_start == rule_offsets@[r as int],
-                r_end == rule_offsets@[r as int + 1],
-                r_start <= r_end <= rule_syms@.len(),
-                rhs_len == r_end - r_start,
-                0 <= dot <= rhs_len,
-                cols >= 1,
-                n_items == rule_syms@.len() + n_rules,
-                state_items == n_states * n_items,
-                items@.len() == state_items * cols,
-                items@.len() <= usize::MAX,
-                actions@.len() == n_states * cols,
-                actions@.len() <= usize::MAX,
-                gotos@.len() == n_states * nts,
-                gotos@.len() <= usize::MAX,
-                first@.len() == nts * cols,
-                first@.len() <= usize::MAX,
-                nullable@.len() == nts,
-                s_act_row == s * cols,
-                s_act_row + cols <= actions@.len(),
-                s_goto_row == s * nts,
-                s_goto_row + nts <= gotos@.len(),
-                s_item_base == s * n_items,
-                s_item_base + n_items <= state_items,
-                rule_offsets@.len() == n_rules + 1,
-                forall|ri: int| 0 <= ri < n_rules ==>
-                    #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                        && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                forall|di: int, la: int|
-                    #![trigger items@[item_slot(s as int, r_start + r + di, la, n_items, cols)]]
-                    0 <= di < dot && 0 <= la < cols
-                        && items@[item_slot(s as int, r_start + r + di, la, n_items, cols)]
-                    ==> {
-                        let sym = rule_syms@[r_start + di] as int;
-                        let adv_item = r_start + r + di + 1;
-                        if sym < cols as int {
-                            match actions@[s_act_row + sym] {
-                                Action::Shift(t) => (t as int) < n_states
-                                    && items@[item_slot(t as int, adv_item, la, n_items, cols)],
-                                _ => false,
-                            }
-                        } else {
-                            let b = sym - (cols as int);
-                            0 <= b < nts && match gotos@[s_goto_row + b] {
-                                Some(t) => (t as int) < n_states
-                                    && items@[item_slot(t as int, adv_item, la, n_items, cols)],
-                                None => false,
-                            }
-                        }
-                    },
-                forall|di: int, la: int, r2: int|
-                    #![trigger items@[item_slot(s as int, r_start + r + di, la, n_items, cols)], rule_lhs@[r2]]
-                    0 <= di < dot && 0 <= la < cols && 1 <= r2 < n_rules
-                        && items@[item_slot(s as int, r_start + r + di, la, n_items, cols)]
-                        && (rule_syms@[r_start + di] as int) >= cols as int
-                        && (rule_lhs@[r2] as int) == (rule_syms@[r_start + di] as int) - (cols as int)
-                    ==> {
-                        let r2_item = rule_offsets@[r2] as int + r2;
-                        (suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + di + 1, r_end as int)
-                            ==> items@[item_slot(s as int, r2_item, la, n_items, cols)])
-                            && (forall|p: int|
-                                r_start + di + 1 <= p < r_end
-                                    && suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + di + 1, p)
-                                ==> {
-                                    let bsym = (#[trigger] rule_syms@[p]) as int;
-                                    if bsym < cols as int {
-                                        items@[item_slot(s as int, r2_item, bsym, n_items, cols)]
-                                    } else {
-                                        let b2 = bsym - (cols as int);
-                                        0 <= b2 < nts
-                                            && (forall|t: int| 0 <= t < cols as int && #[trigger] first@[b2 * (cols as int) + t] ==>
-                                                items@[item_slot(s as int, r2_item, t, n_items, cols)])
-                                    }
-                                })
-                    },
-            decreases rhs_len - dot,
-        {
-            let cur_item = r_start + r + dot;
-            let adv_item = cur_item + 1;
-            let sym = rule_syms[r_start + dot] as usize;
-            proof {
-                assert(((s_item_base + cur_item) as int) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                    requires
-                        s_item_base + cur_item < state_items,
-                        cols >= 1,
-                        items@.len() == (state_items as int) * (cols as int);
-            }
-            let cur_base = (s_item_base + cur_item) * cols;
-            let mut la: usize = 0;
-            while la < cols
-                invariant
-                    0 <= s < n_states,
-                    0 <= r < n_rules == rule_lhs@.len(),
-                    r_start == rule_offsets@[r as int],
-                    r_end == rule_offsets@[r as int + 1],
-                    r_start <= r_end <= rule_syms@.len(),
-                    dot < rhs_len,
-                    rhs_len == r_end - r_start,
-                    sym == rule_syms@[r_start + dot] as usize,
-                    0 <= la <= cols,
-                    cols >= 1,
-                    n_items == rule_syms@.len() + n_rules,
-                    state_items == n_states * n_items,
-                    cur_item == r_start + r + dot,
-                    adv_item == cur_item + 1,
-                    adv_item < n_items,
-                    cur_base == (s_item_base + cur_item) * cols,
-                    cur_base + cols <= items@.len(),
-                    items@.len() == state_items * cols,
-                    items@.len() <= usize::MAX,
-                    actions@.len() == n_states * cols,
-                    actions@.len() <= usize::MAX,
-                    gotos@.len() == n_states * nts,
-                    gotos@.len() <= usize::MAX,
-                    first@.len() == nts * cols,
-                    first@.len() <= usize::MAX,
-                    nullable@.len() == nts,
-                    s_act_row == s * cols,
-                    s_act_row + cols <= actions@.len(),
-                    s_goto_row == s * nts,
-                    s_goto_row + nts <= gotos@.len(),
-                    s_item_base == s * n_items,
-                    s_item_base + n_items <= state_items,
-                    rule_offsets@.len() == n_rules + 1,
-                    forall|ri: int| 0 <= ri < n_rules ==>
-                        #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                            && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                    forall|lai: int| 0 <= lai < la && #[trigger] items@[cur_base + lai] ==> {
-                        if sym < cols {
-                            match actions@[s_act_row + sym] {
-                                Action::Shift(t) => (t as int) < n_states
-                                    && items@[item_slot(t as int, adv_item as int, lai, n_items, cols)],
-                                _ => false,
-                            }
-                        } else {
-                            let b = (sym as int) - (cols as int);
-                            0 <= b < nts && match gotos@[s_goto_row + b] {
-                                Some(t) => (t as int) < n_states
-                                    && items@[item_slot(t as int, adv_item as int, lai, n_items, cols)],
-                                None => false,
-                            }
-                        }
-                    },
-                    forall|lai: int, r2: int|
-                        #![trigger items@[cur_base + lai], rule_lhs@[r2]]
-                        0 <= lai < la && 1 <= r2 < n_rules
-                            && items@[cur_base + lai]
-                            && sym >= cols
-                            && (rule_lhs@[r2] as int) == (sym as int) - (cols as int)
-                        ==> {
-                            let r2_item = rule_offsets@[r2] as int + r2;
-                            (suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, r_end as int)
-                                ==> items@[item_slot(s as int, r2_item, lai, n_items, cols)])
-                                && (forall|p: int|
-                                    r_start + dot + 1 <= p < r_end
-                                        && suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, p)
-                                    ==> {
-                                        let bsym = (#[trigger] rule_syms@[p]) as int;
-                                        if bsym < cols as int {
-                                            items@[item_slot(s as int, r2_item, bsym, n_items, cols)]
-                                        } else {
-                                            let b2 = bsym - (cols as int);
-                                            0 <= b2 < nts
-                                                && (forall|t: int| 0 <= t < cols as int && #[trigger] first@[b2 * (cols as int) + t] ==>
-                                                    items@[item_slot(s as int, r2_item, t, n_items, cols)])
-                                        }
-                                    })
-                        },
-                decreases cols - la,
-            {
-                if items[cur_base + la] {
-                    if sym < cols {
-                        let target = match actions[s_act_row + sym] {
-                            Action::Shift(t) => t as usize,
-                            _ => return false,
-                        };
-                        if target >= n_states {
-                            return false;
-                        }
-                        proof {
-                            assert((target as int) * (n_items as int) + (adv_item as int) < (state_items as int)) by (nonlinear_arith)
-                                requires target < n_states, adv_item < n_items, state_items == n_states * n_items;
-                            assert(((target as int) * (n_items as int) + (adv_item as int)) * (cols as int) + (la as int) < items@.len()) by (nonlinear_arith)
-                                requires
-                                    (target as int) * (n_items as int) + (adv_item as int) < (state_items as int),
-                                    la < cols,
-                                    items@.len() == (state_items as int) * (cols as int);
-                        }
-                        if !items[(target * n_items + adv_item) * cols + la] {
-                            return false;
-                        }
-                    } else {
-                        let b = sym - cols;
-                        if b >= nts {
-                            return false;
-                        }
-                        let target = match gotos[s_goto_row + b] {
-                            Some(t) => t as usize,
-                            None => return false,
-                        };
-                        if target >= n_states {
-                            return false;
-                        }
-                        proof {
-                            assert((target as int) * (n_items as int) + (adv_item as int) < (state_items as int)) by (nonlinear_arith)
-                                requires target < n_states, adv_item < n_items, state_items == n_states * n_items;
-                            assert(((target as int) * (n_items as int) + (adv_item as int)) * (cols as int) + (la as int) < items@.len()) by (nonlinear_arith)
-                                requires
-                                    (target as int) * (n_items as int) + (adv_item as int) < (state_items as int),
-                                    la < cols,
-                                    items@.len() == (state_items as int) * (cols as int);
-                        }
-                        if !items[(target * n_items + adv_item) * cols + la] {
-                            return false;
-                        }
-                        let mut r2: usize = 1;
-                        while r2 < n_rules
-                            invariant
-                                0 <= s < n_states,
-                                1 <= r2 <= n_rules == rule_lhs@.len(),
-                                r_start <= r_end <= rule_syms@.len(),
-                                dot < rhs_len,
-                                rhs_len == r_end - r_start,
-                                la < cols,
-                                b < nts,
-                                cols >= 1,
-                                n_items == rule_syms@.len() + n_rules,
-                                state_items == n_states * n_items,
-                                items@.len() == state_items * cols,
-                                items@.len() <= usize::MAX,
-                                first@.len() == nts * cols,
-                                first@.len() <= usize::MAX,
-                                nullable@.len() == nts,
-                                s_item_base == s * n_items,
-                                s_item_base + n_items <= state_items,
-                                rule_offsets@.len() == n_rules + 1,
-                                forall|ri: int| 0 <= ri < n_rules ==>
-                                    #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                                        && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                                forall|r2i: int| 1 <= r2i < r2 && (#[trigger] rule_lhs@[r2i] as int) == b as int ==> {
-                                    let r2_item = rule_offsets@[r2i] as int + r2i;
-                                    (suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, r_end as int)
-                                        ==> items@[item_slot(s as int, r2_item, la as int, n_items, cols)])
-                                        && (forall|p: int|
-                                            r_start + dot + 1 <= p < r_end
-                                                && suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, p)
-                                            ==> {
-                                                let bsym = (#[trigger] rule_syms@[p]) as int;
-                                                if bsym < cols as int {
-                                                    items@[item_slot(s as int, r2_item, bsym, n_items, cols)]
-                                                } else {
-                                                    let b2 = bsym - (cols as int);
-                                                    0 <= b2 < nts
-                                                        && (forall|t: int| 0 <= t < cols as int && #[trigger] first@[b2 * (cols as int) + t] ==>
-                                                            items@[item_slot(s as int, r2_item, t, n_items, cols)])
-                                                }
-                                            })
-                                },
-                            decreases n_rules - r2,
-                        {
-                            if (rule_lhs[r2] as usize) == b {
-                                proof {
-                                    assert(rule_offsets@[r2 as int] <= rule_offsets@[r2 as int + 1]);
-                                }
-                                let r2_item = rule_offsets[r2] + r2;
-                                proof {
-                                    assert(((s_item_base + r2_item) as int) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                                        requires
-                                            s_item_base + r2_item < state_items,
-                                            cols >= 1,
-                                            items@.len() == (state_items as int) * (cols as int);
-                                }
-                                let r2_base = (s_item_base + r2_item) * cols;
-                                let mut p = r_start + dot + 1;
-                                let mut beta_nullable = true;
-                                while p < r_end && beta_nullable
-                                    invariant
-                                        r_start + dot + 1 <= p <= r_end <= rule_syms@.len(),
-                                        r2_base == (s_item_base + r2_item) * cols,
-                                        r2_base + cols <= items@.len(),
-                                        items@.len() <= usize::MAX,
-                                        first@.len() == nts * cols,
-                                        first@.len() <= usize::MAX,
-                                        nullable@.len() == nts,
-                                        cols >= 1,
-                                        s_item_base == s * n_items,
-                                        beta_nullable ==> suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, p as int),
-                                        !beta_nullable ==> !suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, p as int),
-                                        forall|pi: int|
-                                            r_start + dot + 1 <= pi < p
-                                                && suffix_nullable(rule_syms@, nullable@, cols, nts, r_start + dot + 1, pi)
-                                            ==> {
-                                                let bsym = (#[trigger] rule_syms@[pi]) as int;
-                                                if bsym < cols as int {
-                                                    items@[r2_base + bsym]
-                                                } else {
-                                                    let b2 = bsym - (cols as int);
-                                                    0 <= b2 < nts
-                                                        && (forall|t: int| 0 <= t < cols as int && #[trigger] first@[b2 * (cols as int) + t] ==>
-                                                            items@[r2_base + t])
-                                                }
-                                            },
-                                    decreases r_end - p,
-                                {
-                                    let bsym = rule_syms[p] as usize;
-                                    if bsym < cols {
-                                        if !items[r2_base + bsym] {
-                                            return false;
-                                        }
-                                        beta_nullable = false;
-                                    } else {
-                                        let b2 = bsym - cols;
-                                        if b2 >= nts {
-                                            return false;
-                                        }
-                                        proof {
-                                            assert((b2 as int) * (cols as int) + (cols as int) <= (nts as int) * (cols as int)) by (nonlinear_arith)
-                                                requires b2 < nts, cols >= 1;
-                                        }
-                                        let b2_row = b2 * cols;
-                                        let mut t: usize = 0;
-                                        while t < cols
-                                            invariant
-                                                0 <= t <= cols,
-                                                b2_row == b2 * cols,
-                                                b2_row + cols <= first@.len(),
-                                                first@.len() <= usize::MAX,
-                                                r2_base + cols <= items@.len(),
-                                                items@.len() <= usize::MAX,
-                                                forall|ti: int| 0 <= ti < t && #[trigger] first@[b2_row + ti] ==> items@[r2_base + ti],
-                                            decreases cols - t,
-                                        {
-                                            if first[b2_row + t] && !items[r2_base + t] {
-                                                return false;
-                                            }
-                                            t += 1;
-                                        }
-                                        if !nullable[b2] {
-                                            beta_nullable = false;
-                                        }
-                                    }
-                                    p += 1;
-                                }
-                                if beta_nullable && !items[r2_base + la] {
-                                    return false;
-                                }
-                            }
-                            r2 += 1;
-                        }
-                    }
-                }
-                la += 1;
-            }
-            dot += 1;
-        }
-        r += 1;
-    }
-    true
-}
-
-/// Verifies a complete canonical LR(1) item-set certificate:
-/// - initial state contains `[S' -> . S, eof]`,
-/// - full `FIRST(beta + la)` + `NULLABLE` closure of every nonterminal item,
-/// - exact `Shift` / `Goto` dot-advancement and lookahead propagation (no omitted or extra),
-/// - exact `Reduce` / `Accept` on completed items (no omitted or extra).
-#[allow(clippy::too_many_arguments)]
-#[verifier::rlimit(40)]
-pub(crate) fn verify_lr1_item_cert(
-    items: &[bool],
-    actions: &[Action],
-    gotos: &[Option<u32>],
-    rule_lhs: &[u32],
-    rule_offsets: &[usize],
-    rule_syms: &[u32],
-    nullable: &[bool],
-    first: &[bool],
-    n_states: usize,
-    n_items: usize,
-    cols: usize,
-    eof_col: usize,
-    nts: usize,
-    initial: u32,
-) -> (ok: bool)
-    ensures
-        ok ==> lr1_item_cert_ok(
-            items@,
-            actions@,
-            gotos@,
-            rule_lhs@,
-            rule_offsets@,
-            rule_syms@,
-            nullable@,
-            first@,
-            n_states,
-            n_items,
-            cols,
-            eof_col,
-            nts,
-            initial,
-        ),
-    no_unwind
-{
-    let n_rules = rule_lhs.len();
-    if n_states == 0 || n_rules == 0 || n_rules > u32::MAX as usize || cols == 0 || eof_col != cols - 1 || (initial as usize) >= n_states {
-        return false;
-    }
-    if rule_offsets.len() == 0 || rule_offsets.len() - 1 != n_rules || nullable.len() != nts {
-        return false;
-    }
-    match rule_syms.len().checked_add(n_rules) {
-        Some(ni) if ni == n_items => {}
-        _ => return false,
-    }
-    let state_items = match n_states.checked_mul(n_items) {
-        Some(v) => v,
-        None => return false,
-    };
-    match state_items.checked_mul(cols) {
-        Some(len) if len == items.len() => {}
-        _ => return false,
-    }
-    match n_states.checked_mul(cols) {
-        Some(len) if len == actions.len() => {}
-        _ => return false,
-    }
-    match n_states.checked_mul(nts) {
-        Some(len) if len == gotos.len() => {}
-        _ => return false,
-    }
-    match nts.checked_mul(cols) {
-        Some(len) if len == first.len() => {}
-        _ => return false,
-    }
-    // Check rule_offsets monotonicity and bounds.
-    let mut r: usize = 0;
-    while r < n_rules
-        invariant
-            0 <= r <= n_rules == rule_lhs@.len(),
-            rule_offsets@.len() == n_rules + 1,
-            n_items == rule_syms@.len() + n_rules,
-            forall|ri: int| 0 <= ri < r ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-        decreases n_rules - r,
-    {
-        if rule_offsets[r] > rule_offsets[r + 1] || rule_offsets[r + 1] > rule_syms.len() {
-            return false;
-        }
-        r += 1;
-    }
-
-    // 1. Initial state contains augmented start item [S' -> . S, eof].
-    let init_item = rule_offsets[0];
-    proof {
-        assert((initial as int) * (n_items as int) + (init_item as int) < (n_states as int) * (n_items as int)) by (nonlinear_arith)
-            requires (initial as usize) < n_states, init_item < n_items;
-        assert(((initial as int) * (n_items as int) + (init_item as int)) * (cols as int) + (eof_col as int) < items@.len()) by (nonlinear_arith)
-            requires
-                (initial as int) * (n_items as int) + (init_item as int) < (n_states as int) * (n_items as int),
-                eof_col < cols,
-                items@.len() == (n_states as int) * (n_items as int) * (cols as int);
-    }
-    if !items[((initial as usize) * n_items + init_item) * cols + eof_col] {
-        return false;
-    }
-
-    // 2. For every state, check completed items -> Reduce/Accept, non-completed items -> closure + Shift/Goto.
-    let mut s: usize = 0;
-    while s < n_states
-        invariant
-            0 <= s <= n_states,
-            n_rules == rule_lhs@.len(),
-            n_rules >= 1,
-            cols >= 1,
-            eof_col == cols - 1,
-            n_items == rule_syms@.len() + n_rules,
-            state_items == n_states * n_items,
-            items@.len() == state_items * cols,
-            items@.len() <= usize::MAX,
-            actions@.len() == n_states * cols,
-            actions@.len() <= usize::MAX,
-            gotos@.len() == n_states * nts,
-            gotos@.len() <= usize::MAX,
-            first@.len() == nts * cols,
-            first@.len() <= usize::MAX,
-            nullable@.len() == nts,
-            rule_offsets@.len() == n_rules + 1,
-            forall|ri: int| 0 <= ri < n_rules ==>
-                #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                    && rule_offsets@[ri + 1] <= rule_syms@.len(),
-            forall|si: int, ri: int, la: int|
-                #![trigger items@[item_slot(si, rule_offsets@[ri + 1] as int + ri, la, n_items, cols)]]
-                0 <= si < s && 0 <= ri < n_rules && 0 <= la < cols
-                    && items@[item_slot(si, rule_offsets@[ri + 1] as int + ri, la, n_items, cols)]
-                ==> if ri == 0 {
-                    la == eof_col && actions@[si * (cols as int) + la] == Action::Accept
-                } else {
-                    actions@[si * (cols as int) + la] == Action::Reduce(ri as u32)
-                },
-            forall|si: int, c: int| 0 <= si < s && 0 <= c < cols ==> match #[trigger] actions@[si * (cols as int) + c] {
-                Action::Reduce(r) => 1 <= (r as int) < n_rules
-                    && items@[item_slot(si, rule_offsets@[r as int + 1] as int + (r as int), c, n_items, cols)],
-                Action::Accept => c == eof_col
-                    && items@[item_slot(si, rule_offsets@[1] as int, eof_col as int, n_items, cols)],
-                _ => true,
-            },
-            lr1_shift_goto_ok_upto(items@, actions@, gotos@, rule_offsets@, rule_syms@, s, n_states, n_items, cols, nts, n_rules),
-            lr1_no_extra_shift_goto_ok_upto(items@, actions@, gotos@, rule_offsets@, rule_syms@, s, n_items, cols, nts, n_rules),
-            lr1_closure_ok(items@, rule_lhs@, rule_offsets@, rule_syms@, nullable@, first@, s, n_items, cols, nts, n_rules),
-        decreases n_states - s,
-    {
-        proof {
-            assert((s as int) * (cols as int) + (cols as int) <= (n_states as int) * (cols as int)) by (nonlinear_arith)
-                requires s < n_states, cols >= 1;
-            assert((s as int) * (nts as int) + (nts as int) <= (n_states as int) * (nts as int)) by (nonlinear_arith)
-                requires s < n_states, nts >= 0;
-            assert((s as int) * (n_items as int) + (n_items as int) <= (state_items as int)) by (nonlinear_arith)
-                requires s < n_states, n_items >= 1, state_items == n_states * n_items;
-        }
-        let s_act_row = s * cols;
-        let s_goto_row = s * nts;
-        let s_item_base = s * n_items;
-
-        // 2a. Completed items -> Reduce/Accept.
-        let mut r: usize = 0;
-        while r < n_rules
-            invariant
-                0 <= s < n_states,
-                0 <= r <= n_rules == rule_lhs@.len(),
-                n_rules >= 1,
-                cols >= 1,
-                eof_col == cols - 1,
-                n_items == rule_syms@.len() + n_rules,
-                state_items == n_states * n_items,
-                items@.len() == state_items * cols,
-                items@.len() <= usize::MAX,
-                actions@.len() == n_states * cols,
-                actions@.len() <= usize::MAX,
-                s_act_row == s * cols,
-                s_act_row + cols <= actions@.len(),
-                s_item_base == s * n_items,
-                s_item_base + n_items <= state_items,
-                rule_offsets@.len() == n_rules + 1,
-                forall|ri: int| 0 <= ri < n_rules ==>
-                    #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                        && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                forall|ri: int, la: int|
-                    #![trigger items@[item_slot(s as int, rule_offsets@[ri + 1] as int + ri, la, n_items, cols)]]
-                    0 <= ri < r && 0 <= la < cols
-                        && items@[item_slot(s as int, rule_offsets@[ri + 1] as int + ri, la, n_items, cols)]
-                    ==> if ri == 0 {
-                        la == eof_col && actions@[s_act_row + la] == Action::Accept
-                    } else {
-                        actions@[s_act_row + la] == Action::Reduce(ri as u32)
-                    },
-            decreases n_rules - r,
-        {
-            proof {
-                assert(rule_offsets@[r as int] <= rule_offsets@[r as int + 1]);
-            }
-            let comp_item = rule_offsets[r + 1] + r;
-            proof {
-                assert(comp_item < n_items);
-                assert(((s_item_base + comp_item) as int) * (cols as int) + (cols as int) <= items@.len()) by (nonlinear_arith)
-                    requires
-                        s_item_base + comp_item < state_items,
-                        cols >= 1,
-                        items@.len() == (state_items as int) * (cols as int);
-            }
-            let comp_base = (s_item_base + comp_item) * cols;
-            let mut la: usize = 0;
-            while la < cols
-                invariant
-                    0 <= s < n_states,
-                    0 <= r < n_rules,
-                    0 <= la <= cols,
-                    cols >= 1,
-                    eof_col == cols - 1,
-                    s_act_row == s * cols,
-                    s_act_row + cols <= actions@.len(),
-                    actions@.len() <= usize::MAX,
-                    comp_item == rule_offsets@[r as int + 1] + r,
-                    comp_base == (s_item_base + comp_item) * cols,
-                    comp_base + cols <= items@.len(),
-                    items@.len() <= usize::MAX,
-                    s_item_base == s * n_items,
-                    forall|lai: int| 0 <= lai < la && #[trigger] items@[comp_base + lai] ==> if r == 0 {
-                        lai == eof_col && actions@[s_act_row + lai] == Action::Accept
-                    } else {
-                        actions@[s_act_row + lai] == Action::Reduce(r as u32)
-                    },
-                decreases cols - la,
-            {
-                if items[comp_base + la] {
-                    if r == 0 {
-                        if la != eof_col {
-                            return false;
-                        }
-                        match actions[s_act_row + la] {
-                            Action::Accept => {}
-                            _ => return false,
-                        }
-                    } else {
-                        match actions[s_act_row + la] {
-                            Action::Reduce(ar) => {
-                                if ar as usize != r {
-                                    return false;
-                                }
-                            }
-                            _ => return false,
-                        }
-                    }
-                }
-                la += 1;
-            }
-            r += 1;
-        }
-
-        // 2b. No extra Reduce/Accept actions.
-        let mut c: usize = 0;
-        while c < cols
-            invariant
-                0 <= s < n_states,
-                0 <= c <= cols,
-                n_rules == rule_lhs@.len(),
-                n_rules >= 1,
-                cols >= 1,
-                eof_col == cols - 1,
-                n_items == rule_syms@.len() + n_rules,
-                state_items == n_states * n_items,
-                items@.len() == state_items * cols,
-                items@.len() <= usize::MAX,
-                s_act_row == s * cols,
-                s_act_row + cols <= actions@.len(),
-                actions@.len() <= usize::MAX,
-                s_item_base == s * n_items,
-                s_item_base + n_items <= state_items,
-                rule_offsets@.len() == n_rules + 1,
-                forall|ri: int| 0 <= ri < n_rules ==>
-                    #[trigger] rule_offsets@[ri] <= rule_offsets@[ri + 1]
-                        && rule_offsets@[ri + 1] <= rule_syms@.len(),
-                forall|ci: int| 0 <= ci < c ==> match #[trigger] actions@[s_act_row + ci] {
-                    Action::Reduce(r) => 1 <= (r as int) < n_rules
-                        && items@[item_slot(s as int, rule_offsets@[r as int + 1] as int + (r as int), ci, n_items, cols)],
-                    Action::Accept => ci == eof_col
-                        && items@[item_slot(s as int, rule_offsets@[1] as int, eof_col as int, n_items, cols)],
-                    _ => true,
-                },
-            decreases cols - c,
-        {
-            match actions[s_act_row + c] {
-                Action::Reduce(r) => {
-                    let ru = r as usize;
-                    if ru == 0 || ru >= n_rules {
-                        return false;
-                    }
-                    proof {
-                        assert(rule_offsets@[ru as int] <= rule_offsets@[ru as int + 1]);
-                    }
-                    let comp_item = rule_offsets[ru + 1] + ru;
-                    proof {
-                        assert(comp_item < n_items);
-                        assert(((s_item_base + comp_item) as int) * (cols as int) + (c as int) < items@.len()) by (nonlinear_arith)
-                            requires
-                                s_item_base + comp_item < state_items,
-                                c < cols,
-                                items@.len() == (state_items as int) * (cols as int);
-                    }
-                    if !items[(s_item_base + comp_item) * cols + c] {
-                        return false;
-                    }
-                }
-                Action::Accept => {
-                    if c != eof_col {
-                        return false;
-                    }
-                    let comp_item = rule_offsets[1];
-                    proof {
-                        assert(rule_offsets@[0] <= rule_offsets@[1]);
-                        assert(comp_item < n_items);
-                        assert(((s_item_base + comp_item) as int) * (cols as int) + (eof_col as int) < items@.len()) by (nonlinear_arith)
-                            requires
-                                s_item_base + comp_item < state_items,
-                                eof_col < cols,
-                                items@.len() == (state_items as int) * (cols as int);
-                    }
-                    if !items[(s_item_base + comp_item) * cols + eof_col] {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-            c += 1;
-        }
-
-        // 2c. Non-completed items: closure + Shift/Goto dot-advancement & lookahead propagation.
-        if !verify_lr1_state_shift_goto_closure(
-            items,
-            actions,
-            gotos,
-            rule_lhs,
-            rule_offsets,
-            rule_syms,
-            nullable,
-            first,
-            s,
-            n_states,
-            n_items,
-            state_items,
-            cols,
-            nts,
-            n_rules,
-        ) {
-            return false;
-        }
-        // 2d. No extra Shift or Goto without a backing item in state s.
-        if !verify_lr1_state_no_extra_shift_goto(
-            items,
-            actions,
-            gotos,
-            rule_offsets,
-            rule_syms,
-            s,
-            n_states,
-            n_items,
-            state_items,
-            cols,
-            nts,
-            n_rules,
-        ) {
-            return false;
-        }
-        s += 1;
-    }
-    true
 }
 
 } // verus!
@@ -12236,82 +9624,93 @@ mod cert_tests {
         // s2: (1,1) la=$
         items[(2 * n_items + 3) * cols + 1] = true;
 
-        assert!(verify_lr1_item_cert(
-            &items, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        let build_csr = |dense: &[bool]| -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u64>, Vec<u64>) {
+            let mut row_offsets = Vec::with_capacity(n_states + 1);
+            let mut row_item_ids = Vec::new();
+            let mut row_index = vec![u32::MAX; n_states * n_items];
+            let mut row_la_words = Vec::new();
+            let mut core_bits = vec![0u64; (n_states * n_items) / 64 + 1];
+            let words = 1usize;
+            for s in 0..n_states {
+                row_offsets.push(row_item_ids.len() as u32);
+                for id in 0..n_items {
+                    let mut la_word = 0u64;
+                    for la in 0..cols {
+                        if dense[(s * n_items + id) * cols + la] {
+                            la_word |= 1u64 << la;
+                        }
+                    }
+                    if la_word != 0 {
+                        let kr = row_item_ids.len() as u32;
+                        row_item_ids.push(id as u32);
+                        row_index[s * n_items + id] = kr;
+                        for _ in 0..words {
+                            row_la_words.push(la_word);
+                        }
+                        let cid = s * n_items + id;
+                        core_bits[cid / 64] |= 1u64 << (cid % 64);
+                    }
+                }
+            }
+            row_offsets.push(row_item_ids.len() as u32);
+            (row_offsets, row_item_ids, row_index, row_la_words, core_bits)
+        };
+        let check_cert = |dense: &[bool], acts: &[Action], gts: &[Option<u32>]| -> bool {
+            let (ro, ri, rx, rl, cb) = build_csr(dense);
+            let src = ItemSource::Csr { row_offsets: &ro, row_item_ids: &ri, row_index: &rx, row_la_words: &rl, words: 1 };
+            verify_canon_core_bits(&src, &cb, n_states, n_items, cols)
+                && verify_lr1_item_cert_bits(
+                    &src, &cb, acts, gts, &rule_lhs, &rule_offsets, &rule_syms,
+                    &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
+                )
+        };
+
+        assert!(check_cert(&items, &actions, &gotos));
 
         // 1. Missing closure item [S -> . a, $] in s0
         let mut bad_items = items.clone();
         bad_items[(0 * n_items + 2) * cols + 1] = false;
-        assert!(!verify_lr1_item_cert(
-            &bad_items, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&bad_items, &actions, &gotos));
 
         // 2. Wrong lookahead propagation: remove [S -> a ., $] from s2
         let mut bad_items = items.clone();
         bad_items[(2 * n_items + 3) * cols + 1] = false;
-        assert!(!verify_lr1_item_cert(
-            &bad_items, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&bad_items, &actions, &gotos));
 
         // 3. Wrong shift target (s0 shifts to s1 instead of s2)
         let mut bad_actions = actions;
         bad_actions[0] = Action::Shift(1);
-        assert!(!verify_lr1_item_cert(
-            &items, &bad_actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &bad_actions, &gotos));
 
         // 4. Wrong goto target (s0 gotos s2 instead of s1)
         let mut bad_gotos = gotos;
         bad_gotos[0] = Some(2);
-        assert!(!verify_lr1_item_cert(
-            &items, &actions, &bad_gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &actions, &bad_gotos));
 
         // 5. Missing reduce (s2 on $ becomes Error)
         let mut bad_actions = actions;
         bad_actions[2 * cols + 1] = Action::Error;
-        assert!(!verify_lr1_item_cert(
-            &items, &bad_actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &bad_actions, &gotos));
 
         // 6. Extra reduce (s2 on 'a' becomes Reduce(1) without item)
         let mut bad_actions = actions;
         bad_actions[2 * cols] = Action::Reduce(1);
-        assert!(!verify_lr1_item_cert(
-            &items, &bad_actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &bad_actions, &gotos));
 
         // 7. Extra accept (s0 on $ becomes Accept without item)
         let mut bad_actions = actions;
         bad_actions[1] = Action::Accept;
-        assert!(!verify_lr1_item_cert(
-            &items, &bad_actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &bad_actions, &gotos));
 
         // 8. Extra shift (s1 on 'a' becomes Shift(2) without an item expecting 'a')
         let mut bad_actions = actions;
         bad_actions[1 * cols] = Action::Shift(2);
-        assert!(!verify_lr1_item_cert(
-            &items, &bad_actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &bad_actions, &gotos));
 
         // 9. Extra goto (s1 on S becomes Some(1) without an item expecting S)
         let mut bad_gotos = gotos;
         bad_gotos[1] = Some(1);
-        assert!(!verify_lr1_item_cert(
-            &items, &actions, &bad_gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        assert!(!check_cert(&items, &actions, &bad_gotos));
 
         // 10. Bad merge mapping (maps s2 -> s1, losing Reduce(1))
         assert!(!verify_lr_merge_cert(
@@ -12340,118 +9739,76 @@ mod cert_tests {
             &actions, &gotos, &actions, &gotos, &[0, 1, 1], &[0, 1, 2], &[0, 1, 2], cols, nts, n_states,
         ));
 
-        // 15. Provenance: valid items pass; extra completed item or extra terminal item rejected
-        let mut prov = vec![ItemProv::None; n_states * n_items * cols];
-        let mut rank = vec![0u32; n_states * n_items * cols];
-        prov[(0 * n_items + 0) * cols + 1] = ItemProv::Init;
-        rank[(0 * n_items + 0) * cols + 1] = 0;
-        prov[(0 * n_items + 2) * cols + 1] = ItemProv::Closure { parent_rule: 0, parent_dot: 0, parent_la: 1 };
-        rank[(0 * n_items + 2) * cols + 1] = 1;
-        prov[(1 * n_items + 1) * cols + 1] = ItemProv::Advance { prev_state: 0 };
-        rank[(1 * n_items + 1) * cols + 1] = 1;
-        prov[(2 * n_items + 3) * cols + 1] = ItemProv::Advance { prev_state: 0 };
-        rank[(2 * n_items + 3) * cols + 1] = 2;
-        assert!(verify_lr1_item_provenance(
-            &items, &prov, &rank, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
-
-        // Extra completed item [S -> a ., $] fabricated in s0
-        let mut bad_items = items.clone();
-        bad_items[(0 * n_items + 3) * cols + 1] = true;
-        assert!(!verify_lr1_item_provenance(
-            &bad_items, &prov, &rank, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
-
-        // Extra item before terminal [S -> . a, 'a'] fabricated in s0 (even with forged Closure witness)
-        let mut bad_items = items.clone();
-        let mut bad_prov = prov.clone();
-        let mut bad_rank = rank.clone();
-        bad_items[(0 * n_items + 2) * cols + 0] = true;
-        bad_prov[(0 * n_items + 2) * cols + 0] = ItemProv::Closure { parent_rule: 0, parent_dot: 0, parent_la: 1 };
-        bad_rank[(0 * n_items + 2) * cols + 0] = 1;
-        assert!(!verify_lr1_item_provenance(
-            &bad_items, &bad_prov, &bad_rank, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
-
-        // 16. Reverse-advance: valid passes; dot>0 item in initial state or mismatched Shift item rejected
-        assert!(verify_lr1_reverse_advance(
-            &items, &actions, &gotos, &rule_offsets, &rule_syms, n_states, n_items, cols, nts, rule_lhs.len(), 0,
-        ));
-        let mut bad_init_items = items.clone();
-        bad_init_items[(0 * n_items + 3) * cols + 1] = true;
-        assert!(!verify_lr1_reverse_advance(
-            &bad_init_items, &actions, &gotos, &rule_offsets, &rule_syms, n_states, n_items, cols, nts, rule_lhs.len(), 0,
-        ));
-
-        // 17. Sparse/bit-packed validators: valid passes; mutated bits/entries rejected
-        let total_slots = n_states * n_items * cols;
-        let dense_items = items;
-        let mut items = vec![0u64; total_slots / 64 + 1];
-        let mut core_bits = vec![0u64; (n_states * n_items) / 64 + 1];
-        for s in 0..n_states {
-            for id in 0..n_items {
-                let mut any = false;
-                for la in 0..cols {
-                    let slot = (s * n_items + id) * cols + la;
-                    if dense_items[slot] {
-                        items[slot / 64] |= 1u64 << (slot % 64);
-                        any = true;
-                    }
-                }
-                if any {
-                    let cid = s * n_items + id;
-                    core_bits[cid / 64] |= 1u64 << (cid % 64);
-                }
-            }
-        }
-        assert!(verify_canon_core_bits(&ItemSource::Bits(&items), &core_bits, n_states, n_items, cols));
-        let mut bad_core_bits = core_bits.clone();
-        bad_core_bits[0] ^= 1u64;
-        assert!(!verify_canon_core_bits(&ItemSource::Bits(&items), &bad_core_bits, n_states, n_items, cols));
-
-        assert!(verify_lr1_item_cert_bits(
-            &ItemSource::Bits(&items), &core_bits, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
-            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
-        ));
+        // 15. Production CSR provenance validator: valid passes; forged/missing entries rejected
+        let (ro, ri, rx, rl, core_bits) = build_csr(&items);
+        let src = ItemSource::Csr { row_offsets: &ro, row_item_ids: &ri, row_index: &rx, row_la_words: &rl, words: 1 };
         let entries = vec![
             ProvEntry { slot: ((0 * n_items + 0) * cols + 1) as u32, parent_idx: 0, rank_kind: (0 << 2) | 0, rule_dot: (0 << 16) | 0 },
             ProvEntry { slot: ((0 * n_items + 2) * cols + 1) as u32, parent_idx: 0, rank_kind: (1 << 2) | 2, rule_dot: (1 << 16) | 0 },
             ProvEntry { slot: ((1 * n_items + 1) * cols + 1) as u32, parent_idx: 0, rank_kind: (1 << 2) | 1, rule_dot: (0 << 16) | 1 },
             ProvEntry { slot: ((2 * n_items + 3) * cols + 1) as u32, parent_idx: 1, rank_kind: (2 << 2) | 1, rule_dot: (1 << 16) | 1 },
         ];
-        assert!(verify_lr1_item_provenance_sparse(
-            &items, &entries, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
+        assert!(verify_lr1_item_provenance_csr(
+            &ro, &ri, &rl, 1, &entries, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
             &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
         ));
-        // Missing sparse entry rejected
+        // Missing entry rejected
         let mut bad_entries = entries.clone();
         bad_entries.pop();
-        assert!(!verify_lr1_item_provenance_sparse(
-            &items, &bad_entries, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
+        assert!(!verify_lr1_item_provenance_csr(
+            &ro, &ri, &rl, 1, &bad_entries, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
             &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
         ));
         // Bad parent_idx rejected
         let mut bad_parent = entries.clone();
         bad_parent[3].parent_idx = 2;
-        assert!(!verify_lr1_item_provenance_sparse(
-            &items, &bad_parent, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
+        assert!(!verify_lr1_item_provenance_csr(
+            &ro, &ri, &rl, 1, &bad_parent, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
             &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
         ));
+        // Extra completed item [S -> a ., $] fabricated in s0 rejected
+        let mut bad_items = items.clone();
+        bad_items[(0 * n_items + 3) * cols + 1] = true;
+        let (bro, bri, brx, brl, _) = build_csr(&bad_items);
+        assert!(!verify_lr1_item_provenance_csr(
+            &bro, &bri, &brl, 1, &entries, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
+            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
+        ));
+        // Extra item before terminal [S -> . a, 'a'] fabricated in s0 rejected even with forged Closure witness
+        let mut bad_term_items = items.clone();
+        bad_term_items[(0 * n_items + 2) * cols + 0] = true;
+        let (tro, tri, _trx, trl, _) = build_csr(&bad_term_items);
+        let mut forged_entries = entries.clone();
+        forged_entries.insert(1, ProvEntry { slot: ((0 * n_items + 2) * cols + 0) as u32, parent_idx: 0, rank_kind: (1 << 2) | 2, rule_dot: (1 << 16) | 0 });
+        forged_entries[3].parent_idx = 0;
+        forged_entries[4].parent_idx = 2;
+        assert!(!verify_lr1_item_provenance_csr(
+            &tro, &tri, &trl, 1, &forged_entries, &actions, &gotos, &rule_lhs, &rule_offsets, &rule_syms,
+            &nullable, &first, n_states, n_items, cols, eof_col, nts, 0,
+        ));
+
+        // 16. Production core/reverse-advance/merge-core validators on CSR
+        let mut bad_core_bits = core_bits.clone();
+        bad_core_bits[0] ^= 1u64;
+        assert!(!verify_canon_core_bits(&src, &bad_core_bits, n_states, n_items, cols));
         assert!(verify_lr1_reverse_advance_bits(
-            &ItemSource::Bits(&items), &core_bits, &actions, &gotos, &rule_offsets, &rule_syms,
+            &src, &core_bits, &actions, &gotos, &rule_offsets, &rule_syms,
+            n_states, n_items, cols, nts, rule_lhs.len(), 0,
+        ));
+        let bad_init_src = ItemSource::Csr { row_offsets: &bro, row_item_ids: &bri, row_index: &brx, row_la_words: &brl, words: 1 };
+        let (_, _, _, _, bad_init_core) = build_csr(&bad_items);
+        assert!(!verify_lr1_reverse_advance_bits(
+            &bad_init_src, &bad_init_core, &actions, &gotos, &rule_offsets, &rule_syms,
             n_states, n_items, cols, nts, rule_lhs.len(), 0,
         ));
         assert!(verify_lr_merge_core_cert_bits(
-            &ItemSource::Bits(&items), &core_bits, &core_bits, &[0, 1, 2], &rule_offsets, &rule_syms, n_states, n_states, n_items, cols, rule_lhs.len(),
+            &src, &core_bits, &core_bits, &[0, 1, 2], &rule_offsets, &rule_syms, n_states, n_states, n_items, cols, rule_lhs.len(),
         ));
         assert!(!verify_lr_merge_core_cert_bits(
-            &ItemSource::Bits(&items), &core_bits, &bad_core_bits, &[0, 1, 2], &rule_offsets, &rule_syms, n_states, n_states, n_items, cols, rule_lhs.len(),
+            &src, &core_bits, &bad_core_bits, &[0, 1, 2], &rule_offsets, &rule_syms, n_states, n_states, n_items, cols, rule_lhs.len(),
         ));
         assert!(!verify_lr_merge_core_cert_bits(
-            &ItemSource::Bits(&items), &core_bits, &core_bits, &[0, 1, 1], &rule_offsets, &rule_syms, n_states, n_states, n_items, cols, rule_lhs.len(),
+            &src, &core_bits, &core_bits, &[0, 1, 1], &rule_offsets, &rule_syms, n_states, n_states, n_items, cols, rule_lhs.len(),
         ));
     }
 

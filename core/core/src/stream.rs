@@ -133,6 +133,7 @@ pub(crate) open spec fn buffered_inv(buf_len: usize, start: usize, end: usize) -
 }
 
 #[inline(always)]
+#[allow(unused_variables)]
 pub(crate) fn buffered_consume_step(
     buf_len: usize,
     start: usize,
@@ -155,6 +156,7 @@ pub(crate) fn buffered_consume_step(
 }
 
 #[inline(always)]
+#[allow(unused_variables)]
 pub(crate) fn buffered_read_step(
     buf_len: usize,
     start: usize,
@@ -380,9 +382,69 @@ impl<R> Buffered<R> {
         let n = read?;
         match n {
             0 => self.ended = true,
-            n => self.end += n,
+            n => self.end = buffered_read_step(self.buf.len(), self.start, self.end, n),
         }
         Ok(n)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn buffered_step_helpers_preserve_invariant() {
+        let buf_len: usize = kani::any();
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        let taken: usize = kani::any();
+        kani::assume(start <= end && end <= buf_len);
+
+        let n: usize = kani::any();
+        kani::assume(n <= end - start && taken <= usize::MAX - n);
+        let (new_start, new_taken) = buffered_consume_step(buf_len, start, end, taken, n);
+        assert!(new_start <= end && end <= buf_len);
+        assert_eq!(new_start, start + n);
+        assert_eq!(new_taken, taken + n);
+        assert_eq!(end - new_start, (end - start) - n);
+
+        let read_n: usize = kani::any();
+        kani::assume(read_n <= buf_len - end);
+        let new_end = buffered_read_step(buf_len, start, end, read_n);
+        assert!(start <= new_end && new_end <= buf_len);
+        assert_eq!(new_end, end + read_n);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn buffered_room_and_consume_preserve_slice_bounds() {
+        let cap: usize = kani::any();
+        kani::assume(cap <= 8);
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start <= end && end <= cap);
+        let mut b = Buffered {
+            source: (),
+            buf: vec![0u8; cap],
+            start,
+            end,
+            ended: false,
+            taken: 0,
+            max_message: 8,
+            ends: None,
+        };
+        let take: usize = kani::any();
+        kani::assume(take <= end - start);
+        b.consume(take);
+        assert!(b.start <= b.end && b.end <= b.buf.len());
+        assert_eq!(b.end - b.start, (end - start) - take);
+        if b.start > 0 {
+            b.buf.copy_within(b.start..b.end, 0);
+            b.end -= b.start;
+            b.start = 0;
+        }
+        assert!(b.start <= b.end && b.end <= b.buf.len());
+        assert_eq!(b.end - b.start, (end - start) - take);
     }
 }
 
