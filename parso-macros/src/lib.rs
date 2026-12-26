@@ -452,12 +452,17 @@ pub fn lexer(input: TokenStream) -> TokenStream {
             .into();
         }
     };
-    // The merged automaton for inline emission: when it fit the state
-    // cap, the fallback becomes const tables and the runtime engine is
-    // not built at all; otherwise the runtime fallback stays.
-    let merged_tables = checked
-        .compile_bytes()
-        .and_then(|b| b.merged_automaton_data());
+    // The ONE analysis: the canonical TokenFacts from the checked
+    // lexer — both plans, the merged fallback tables, and the scanner
+    // statics all read this instance. The grammar compiles a single
+    // time at expansion (the merged automaton for inline emission when
+    // it fit the state cap — the fallback becomes const tables and the
+    // runtime engine is not built at all; otherwise the runtime
+    // fallback stays).
+    let facts = parso_core::facts::TokenFacts::analyze(&checked);
+    let merged_tables = facts
+        .as_ref()
+        .and_then(|f| f.merged_automaton_data());
 
     // -----------------------------------------------------------------
     // Planning: the middle-end's single entry, over the lowered
@@ -467,21 +472,25 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     // the module.
     let ws_bytes: Vec<u8> =
         ws_chars.iter().map(|c| *c as u32 as u8).collect();
-    let lex_plan = match parso_core::planner::plan_verified(
-        &checked,
-        &lowered,
-        &ws_bytes,
-        parso_core::planner::Mode::Lex,
-    ) {
-        Some(p) => p,
+    let lex_plan = facts
+        .as_ref()
+        .and_then(|f| {
+            parso_core::planner::plan_over(
+                f,
+                &lowered,
+                &ws_bytes,
+                parso_core::planner::Mode::Lex,
+            )
+        })
         // Byte analysis failed (state caps) — the syntactic view.
-        None => parso_core::planner::plan(
-            &lowered,
-            &ws_bytes,
-            parso_core::planner::Mode::Lex,
-        )
-        .expect("the lex mode always plans"),
-    };
+        .or_else(|| {
+            parso_core::planner::plan(
+                &lowered,
+                &ws_bytes,
+                parso_core::planner::Mode::Lex,
+            )
+        })
+        .expect("the lex mode always plans");
     if std::env::var_os("PARSO_DUMP").is_some() {
         eprintln!("{}", lex_plan.dump());
     }
@@ -522,19 +531,23 @@ pub fn lexer(input: TokenStream) -> TokenStream {
     // the module also emits the simdjson-style stage-1 scan: one
     // validating pass, one (start, end) pair per token.
     let structural_code = {
-        parso_core::planner::plan_verified(
-            &checked,
-            &lowered,
-            &ws_bytes,
-            parso_core::planner::Mode::Structural,
-        )
-        .or_else(|| {
-            parso_core::planner::plan(
-                &lowered,
-                &ws_bytes,
-                parso_core::planner::Mode::Structural,
-            )
-        })
+        facts
+            .as_ref()
+            .and_then(|f| {
+                parso_core::planner::plan_over(
+                    f,
+                    &lowered,
+                    &ws_bytes,
+                    parso_core::planner::Mode::Structural,
+                )
+            })
+            .or_else(|| {
+                parso_core::planner::plan(
+                    &lowered,
+                    &ws_bytes,
+                    parso_core::planner::Mode::Structural,
+                )
+            })
         .map(|planned| {
             if std::env::var_os("PARSO_DUMP").is_some() {
                 eprintln!("{}", planned.dump());
@@ -984,16 +997,12 @@ pub fn lexer(input: TokenStream) -> TokenStream {
 
 
     // -----------------------------------------------------------------
-    // The scanner statics: the facts computed AT EXPANSION (analysis
-    // only — the checks already ran above) and baked as tables. The
+    // The scanner statics: baked from the SAME analysis the plans and
+    // the fallback read (the grammar compiled once, above). The
     // alphabet layout is this emission's business: 255 = the none
     // sentinel (the gate caps kinds at 254).
     let scanner_decls: Vec<TokenStream2> = {
         let mut decls = Vec::new();
-        let facts = parso_core::facts::TokenFacts::of_regexes(
-            &to_re(&parsed.ws),
-            &lowered,
-        );
         if let Some(facts) = &facts {
             // FIRST_KIND: smallest kind whose exact firsts contain b
             let mut table: Vec<u8> = vec![255u8; 256];

@@ -52,7 +52,6 @@ pub struct TokenFacts {
     /// The merged product automaton over `tokens`, when it fit the
     /// state cap; `None` means the planner's table tiers are off the
     /// table (same condition as the runtime engine's fallback).
-    #[allow(dead_code)]
     pub(crate) merged: Option<MergedByteDfa>,
     /// Exact productive first bytes per token (see the module docs).
     pub firsts: Vec<ByteSet>,
@@ -68,6 +67,16 @@ pub struct TokenFacts {
 }
 
 impl TokenFacts {
+    /// The merged automaton's tables for inline emission — the same
+    /// view [`ByteLexer::merged_automaton_data`] gives, so the macro's
+    /// ONE analysis feeds the fallback consts, both plans, and the
+    /// scanner statics alike.
+    pub fn merged_automaton_data(
+        &self,
+    ) -> Option<crate::bytes::MergedAutomatonData> {
+        Some(self.merged.as_ref()?.automaton_data())
+    }
+
     /// The exact firsts projected to the ASCII view the dispatch
     /// tables are built over.
     pub fn ascii_firsts(&self) -> Vec<[bool; 128]> {

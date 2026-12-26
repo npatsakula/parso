@@ -993,18 +993,26 @@ pub(crate) fn compile_raw(lexer: &Lexer<u8>) -> Option<ByteLexer> {
     })
 }
 
+impl MergedByteDfa {
+    /// The emission view of these tables (single-sourced here: the
+    /// engine accessor and the facts accessor both delegate, so the
+    /// `lexer!` fallback and the analysis can never drift).
+    pub(crate) fn automaton_data(&self) -> MergedAutomatonData {
+        MergedAutomatonData {
+            transitions: self.transitions.clone(),
+            accepting: self.accepting.clone(),
+            runs: self.runs.clone(),
+            any_runs: self.any_runs,
+            first_run: self.first_run,
+            start: self.start,
+        }
+    }
+}
+
 impl ByteLexer {
     /// The merged automaton's tables, when it fit the state cap.
     pub fn merged_automaton_data(&self) -> Option<MergedAutomatonData> {
-        let merged = self.merged.as_ref()?;
-        Some(MergedAutomatonData {
-            transitions: merged.transitions.clone(),
-            accepting: merged.accepting.clone(),
-            runs: merged.runs.clone(),
-            any_runs: merged.any_runs,
-            first_run: merged.first_run,
-            start: merged.start,
-        })
+        Some(self.merged.as_ref()?.automaton_data())
     }
 
     /// Lexes a UTF-8 string into byte-offset spans. Errors carry byte

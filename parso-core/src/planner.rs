@@ -72,6 +72,19 @@ pub fn plan_verified(
     mode: Mode,
 ) -> Option<Planned> {
     let facts = crate::facts::TokenFacts::analyze(lexer)?;
+    plan_over(&facts, regexes, ws, mode)
+}
+
+/// [`plan_verified`]'s body over a **precomputed** analysis — the
+/// macro's entry now that it analyzes once and shares the facts across
+/// both modes, the fallback tables, and the scanner statics (the
+/// grammar compiles a single time at expansion).
+pub fn plan_over(
+    facts: &crate::facts::TokenFacts,
+    regexes: &[Re<char>],
+    ws: &[u8],
+    mode: Mode,
+) -> Option<Planned> {
     let firsts = facts.ascii_firsts();
     match mode {
         Mode::Lex => Some(Planned::Groups(shape::plan_with_firsts(
