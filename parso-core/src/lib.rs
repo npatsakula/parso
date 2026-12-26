@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod facts;
 pub mod re;
 pub mod shape;
 

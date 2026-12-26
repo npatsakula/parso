@@ -47,10 +47,11 @@ fn has_zero_byte(v: u64) -> bool {
 
 /// A DFA over bytes: row-major `[state][byte]` transition table,
 /// `CONTINUE` for continuation bytes. State 0 is the dead sink.
-struct ByteDfa {
-    transitions: Vec<u32>,
-    accepting: Vec<bool>,
-    start: u32,
+#[derive(Clone, Debug)]
+pub(crate) struct ByteDfa {
+    pub(crate) transitions: Vec<u32>,
+    pub(crate) accepting: Vec<bool>,
+    pub(crate) start: u32,
 }
 
 impl ByteDfa {
@@ -286,9 +287,10 @@ const MERGED_STATE_LIMIT: usize = 4096;
 /// (-40%). The side table is small, L1-hot, and its load pipelines in
 /// parallel; one unmodified load per byte is the shape that wins in
 /// safe Rust.
-struct MergedByteDfa {
-    transitions: Vec<u32>,
-    accepting: Vec<Option<usize>>,
+#[derive(Clone, Debug)]
+pub(crate) struct MergedByteDfa {
+    pub(crate) transitions: Vec<u32>,
+    pub(crate) accepting: Vec<Option<usize>>,
     /// Per state: run-skip metadata where the row qualifies.
     runs: Vec<Option<RunSkip>>,
     /// Whether any state qualified — the hot loop is chosen once per
@@ -298,7 +300,7 @@ struct MergedByteDfa {
     /// the hot loop gates on `state >= first_run` — one register
     /// compare, no table load per byte.
     first_run: u32,
-    start: u32,
+    pub(crate) start: u32,
 }
 
 /// A state whose row self-loops on a class large enough to scan with
@@ -323,7 +325,11 @@ pub struct RunSkip {
 /// must fit 3 needles, and high bytes must exit uniformly (all or
 /// none). Pure table reasoning — `trans(s, b) == s` for every skipped
 /// byte, so skipping is sound by construction.
-fn detect_run(transitions: &[u32], row_base: usize, s: u32) -> Option<RunSkip> {
+pub(crate) fn detect_run(
+    transitions: &[u32],
+    row_base: usize,
+    s: u32,
+) -> Option<RunSkip> {
     let mut needles = [0u8; 3];
     let mut n = 0usize;
     let mut high_stays = false;
@@ -419,7 +425,7 @@ fn live_row<F: Fn(u32) -> bool>(
 /// generic — the merged tables use `u32` kind+1 tags, single component
 /// DFAs bool tags; the state count comes from the transition table's
 /// width (states are row-major `[state][byte]`).
-fn reaches<F: Fn(u32) -> bool>(
+pub(crate) fn reaches<F: Fn(u32) -> bool>(
     transitions: &[u32],
     is_accepting: F,
     from: u32,
@@ -830,13 +836,13 @@ pub struct MergedAutomatonData {
 /// [`Lexer::compile_bytes`].
 pub struct ByteLexer {
     /// Fast path: whitespace is a run over this byte set.
-    ws_bytes: Option<Vec<u8>>,
+    pub(crate) ws_bytes: Option<Vec<u8>>,
     /// General path: whitespace as a byte DFA.
-    ws: ByteDfa,
-    tokens: Vec<ByteDfa>,
+    pub(crate) ws: ByteDfa,
+    pub(crate) tokens: Vec<ByteDfa>,
     /// The merged product automaton over `tokens`, when it fits the
     /// state cap (one lookup per byte); otherwise the per-token scan.
-    merged: Option<MergedByteDfa>,
+    pub(crate) merged: Option<MergedByteDfa>,
 }
 
 pub(crate) fn compile(lexer: &Lexer<char>) -> Option<ByteLexer> {
