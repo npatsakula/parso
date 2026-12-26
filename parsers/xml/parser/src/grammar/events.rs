@@ -102,33 +102,32 @@ pub fn batch_tokens(input: &str) -> (Vec<(u32, u32)>, Vec<u8>) {
     (spans, kinds)
 }
 
-/// [`build`](build) in one walk that stops at nothing: the descent's hidden
-/// batch (`__parso_parse_tokens_frames`), the regions run through the whole
-/// input with the session's `Builder` fed to its methods. The lab times it
-/// beside the session for what the pauses cost. Two things are the batch's
-/// own, not the session's: the end is the end of input after the last token,
-/// so an event that waits for the synthetic `</` (a run at the end, a
-/// child's end tag at the end) is not made and the grammar refuses there;
-/// and the builder is not told of the tokens as they are shifted, the batch
-/// having no hook for it, so a finding's `<` or `</` is not placed here.
-/// On a valid document the events are the session's.
+/// [`build`](build) in one walk that stops at nothing: the public `WalkIr`
+/// batch (`semantics::parse_tokens`) run through the whole input with the
+/// session's `Builder` fed to its methods. Two things are the batch's own,
+/// not the session's: the end is the end of input after the last token, so
+/// an event that waits for the synthetic `</` (a run at the end, a child's
+/// end tag at the end) is not made and the grammar refuses there; and the
+/// builder is not told of the tokens as they are shifted, so a finding's
+/// `<` or `</` is not placed here. On a valid document the events are the
+/// session's.
 #[doc(hidden)]
-pub fn batch_frames<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
+pub fn batch_walk<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
     let (spans, kinds) = batch_tokens(input);
-    batch_frames_tokens(input, &spans, &kinds, max_depth)
+    batch_walk_tokens(input, &spans, &kinds, max_depth)
 }
 
-/// [`batch_frames`] over tokens lexed already ([`batch_tokens`]): the walk
+/// [`batch_walk`] over tokens lexed already ([`batch_tokens`]): the walk
 /// alone, for a number with the lexing left out.
 #[doc(hidden)]
-pub fn batch_frames_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
+pub fn batch_walk_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
     let mut builder = Builder::new(input, max_depth);
-    let result = semantics::__parso_parse_tokens_frames(input, spans, kinds, &mut builder).map_err(error);
+    let result = semantics::parse_tokens(input, spans, kinds, &mut builder).map_err(error);
     Built { events: builder.events.into(), result }
 }
 
-/// [`batch_frames`] over the public LR batch (`semantics::parse_tokens`): the
-/// LR walk's reductions over the fold's storage, the same `Builder` fed to
+/// [`batch_walk`] over the reference LR batch (`semantics::__parso_parse_tokens_lr`):
+/// the LR walk's reductions over the fold's storage, the same `Builder` fed to
 /// its methods, with the same two differences from the session.
 #[doc(hidden)]
 pub fn batch_lr<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
@@ -140,7 +139,7 @@ pub fn batch_lr<'i>(input: &'i str, max_depth: u32) -> Built<'i> {
 #[doc(hidden)]
 pub fn batch_lr_tokens<'i>(input: &'i str, spans: &[(u32, u32)], kinds: &[u8], max_depth: u32) -> Built<'i> {
     let mut builder = Builder::new(input, max_depth);
-    let result = semantics::parse_tokens(input, spans, kinds, &mut builder).map_err(error);
+    let result = semantics::__parso_parse_tokens_lr(input, spans, kinds, &mut builder).map_err(error);
     Built { events: builder.events.into(), result }
 }
 
@@ -775,53 +774,23 @@ impl<'i> Builder<'i> {
 impl<'i> semantics::Semantics<'i> for Builder<'i> {
     type Error = Error;
     type Document = ();
-    type Prolog = ();
-    type Misc = ();
     type Mitem = ();
-    type Doctype = ();
-    type Docitems = ();
-    type Docitem = ();
-    type Subitems = ();
-    type Subitem = ();
-    type Element = ();
-    type Child = ();
-    type Tag = ();
     type Opened = ();
-    type Close = ();
     type Start = ();
     type Empty = ();
     type End = ();
-    type Attrs = ();
     type Attr = ();
     /// The attribute's name, which `@dup` looked at, for `attr` to pair with its value.
     type Dup = &'i str;
     /// The value decoded, as the walk decodes it once the name is read.
     type Value = Cow<'i, str>;
-    type Content = ();
-    type After = ();
     /// A run's pieces after its first, back to front, each with whether it is a reference.
     type More = Vec<(&'i str, bool)>;
     type RunText = ();
     type RunEntity = ();
     type Markup = ();
 
-    fn document_document(&mut self, _span: Span, _misc: (), _prolog: (), _element: (), _rest: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn prolog_none(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn prolog_doctyped(&mut self, _span: Span, _doctype: (), _misc: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn misc_nil(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn misc_cons(&mut self, _span: Span, _mitem: (), _misc: ()) -> Result<(), Error> {
+    fn document_document(&mut self, _span: Span) -> Result<(), Error> {
         Ok(())
     }
 
@@ -834,92 +803,8 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
         self.pi(span, text)
     }
 
-    fn doctype_doctype(&mut self, _span: Span, _docitems: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn docitems_nil(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn docitems_cons(&mut self, _span: Span, _docitem: (), _docitems: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn docitem_text(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn docitem_dq(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn docitem_sq(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn docitem_subset(&mut self, _span: Span, _subitems: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitems_nil(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitems_cons(&mut self, _span: Span, _subitem: (), _subitems: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_text(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_gt(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_dq(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_sq(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_comment(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_pi(&mut self, _span: Span, _text: &str) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_entity(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_element(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_attlist(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn subitem_notation(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn element_root(&mut self, _span: Span, _tag: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn child_child(&mut self, _span: Span, _tag: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
     /// The tag's late duplicates are the walk's, found once the tag is read; then the tag waits for its close to say which event it is.
-    fn opened(&mut self, _span: Span, name: &'i str, _attrs: ()) -> Result<(), Error> {
+    fn opened(&mut self, _span: Span, name: &'i str) -> Result<(), Error> {
         let attrs = std::mem::take(&mut self.attrs);
         if attrs.len() > checks::FIRST {
             if let Some((_, again)) = checks::repeated_late(attrs.iter().map(|a| a.name)) {
@@ -929,10 +814,6 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
             }
         }
         self.opened = Some((name, attrs));
-        Ok(())
-    }
-
-    fn tag_tag(&mut self, _span: Span, _opened: (), _close: ()) -> Result<(), Error> {
         Ok(())
     }
 
@@ -958,29 +839,13 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
     }
 
     /// The end tag's `>` is read: the innermost element closes, its name held to the end tag's, at the `</`.
-    fn end(&mut self, _span: Span, _start: (), _content: (), end_name: &'i str) -> Result<(), Error> {
+    fn end(&mut self, _span: Span, _start: (), end_name: &'i str) -> Result<(), Error> {
         let (open, _) = self.stack.pop().expect("an end tag is content, so an element is open");
         self.depth -= 1;
         if open != end_name {
             return Err(Error::at(self.closing_at, checks::mismatched(open, end_name)));
         }
         self.events.push_back(Event::EndTag { name: end_name });
-        Ok(())
-    }
-
-    fn close_pair(&mut self, _span: Span, _end: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn close_empty(&mut self, _span: Span, _empty: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn attrs_nil(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn attrs_cons(&mut self, _span: Span, _attr: (), _attrs: ()) -> Result<(), Error> {
         Ok(())
     }
 
@@ -1003,30 +868,6 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
 
     fn value_sq(&mut self, span: Span, text: &'i str) -> Result<Cow<'i, str>, Error> {
         attr_value(text, span.range().start)
-    }
-
-    fn content_nil(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn content_text(&mut self, _span: Span, _run: (), _after: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn content_entity(&mut self, _span: Span, _run: (), _after: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn content_markup(&mut self, _span: Span, _markup: (), _content: ()) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn after_nil(&mut self, _span: Span) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn after_markup(&mut self, _span: Span, _markup: (), _content: ()) -> Result<(), Error> {
-        Ok(())
     }
 
     fn more_nil(&mut self, _span: Span) -> Result<Vec<(&'i str, bool)>, Error> {
@@ -1054,7 +895,7 @@ impl<'i> semantics::Semantics<'i> for Builder<'i> {
         Ok(())
     }
 
-    fn markup_elem(&mut self, _span: Span, _child: ()) -> Result<(), Error> {
+    fn markup_elem(&mut self, _span: Span) -> Result<(), Error> {
         Ok(())
     }
 

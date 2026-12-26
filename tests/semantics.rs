@@ -1154,7 +1154,7 @@ macro_rules! assert_frames_agree {
         let mut by_tape = $init;
         let taped = $grammar::semantics::parse_tokens_by_tape(text, &scan.spans, &scan.kinds, &mut by_tape);
         let mut by_frames = $init;
-        let frames = $grammar::semantics::__parso_parse_tokens_frames(text, &scan.spans, &scan.kinds, &mut by_frames);
+        let frames = $grammar::semantics::__parso_parse_tokens_lr(text, &scan.spans, &scan.kinds, &mut by_frames);
         fn words<E: ::core::fmt::Display>(r: ::core::result::Result<(), E>) -> ::std::string::String {
             match r {
                 ::core::result::Result::Ok(()) => ::std::string::String::from("ok"),
@@ -2965,4 +2965,337 @@ fn silent_rules_omit_trait_items_and_agree_across_entry_points() {
     let mut state = SilentState { events: Vec::new() };
     assert!(silent_doc::semantics::parse("()[42()]", &mut state).is_ok());
     assert_eq!(state.events, [("item", 3..5), ("doc42", 0..8)]);
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: Unified WalkIr emitter regression & stress tests
+// ---------------------------------------------------------------------------
+
+// A mutually-recursive list (`expr*` inside a `Cyclic` SCC) with move-only
+// values: verifies exact input order and zero leaked/double-dropped values on
+// success, semantic error, and syntax error.
+parso::parser! {
+    cyclic_list_move_only {
+        ws = [' '];
+        Num = ['0'..='9']+;
+        start expr;
+        semantics;
+        rule expr {
+            "(" expr* ")" = "list",
+            Num = "num",
+        }
+    }
+}
+
+struct OwnDrop {
+    text: String,
+    alive: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl OwnDrop {
+    fn new(text: String, alive: &std::rc::Rc<std::cell::Cell<usize>>) -> Self {
+        alive.set(alive.get() + 1);
+        OwnDrop { text, alive: std::rc::Rc::clone(alive) }
+    }
+}
+
+impl Drop for OwnDrop {
+    fn drop(&mut self) {
+        self.alive.set(self.alive.get() - 1);
+    }
+}
+
+struct OwnDropState {
+    alive: std::rc::Rc<std::cell::Cell<usize>>,
+    log: Vec<String>,
+    fail_on: Option<&'static str>,
+}
+
+impl OwnDropState {
+    fn new(fail_on: Option<&'static str>) -> Self {
+        OwnDropState {
+            alive: std::rc::Rc::new(std::cell::Cell::new(0)),
+            log: Vec::new(),
+            fail_on,
+        }
+    }
+}
+
+impl<'i> cyclic_list_move_only::semantics::Semantics<'i> for OwnDropState {
+    type Error = &'static str;
+    type Expr = OwnDrop;
+
+    fn expr_list(&mut self, _span: cyclic_list_move_only::semantics::Span, items: Vec<OwnDrop>) -> Result<OwnDrop, &'static str> {
+        let mut s = String::from("[");
+        for (i, item) in items.into_iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&item.text);
+        }
+        s.push(']');
+        self.log.push(format!("list:{s}"));
+        Ok(OwnDrop::new(s, &self.alive))
+    }
+
+    fn expr_num(&mut self, _span: cyclic_list_move_only::semantics::Span, text: &'i str) -> Result<OwnDrop, &'static str> {
+        self.log.push(format!("num:{text}"));
+        if self.fail_on == Some(text) {
+            return Err("boom");
+        }
+        Ok(OwnDrop::new(text.to_string(), &self.alive))
+    }
+}
+
+#[test]
+fn cyclic_list_move_only_preserves_order_and_drops_safely() {
+    // 1. Valid nested list: exact input order & zero leaks across batch, LR, tape, and session.
+    let text = "(1 (2 3) () 4)";
+    let scan = cyclic_list_move_only::token::structural(text).unwrap();
+    let mut s_walk = OwnDropState::new(None);
+    let r_walk = cyclic_list_move_only::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut s_walk).unwrap();
+    let mut s_lr = OwnDropState::new(None);
+    let r_lr = cyclic_list_move_only::semantics::__parso_parse_tokens_lr(text, &scan.spans, &scan.kinds, &mut s_lr).unwrap();
+    assert_eq!(r_walk.text, "[1,[2,3],[],4]");
+    drop(r_walk);
+    assert_eq!(s_walk.alive.get(), 0);
+    assert_eq!(r_lr.text, "[1,[2,3],[],4]");
+    drop(r_lr);
+    assert_eq!(s_lr.alive.get(), 0);
+    assert_eq!(s_walk.log, s_lr.log);
+
+    let mut s_sess = OwnDropState::new(None);
+    let mut sess = cyclic_list_move_only::semantics::Parser::new(text, &scan.spans);
+    let mut idx = 0usize;
+    loop {
+        let p = if idx < scan.kinds.len() {
+            let k = scan.kinds[idx];
+            idx += 1;
+            sess.advance(cyclic_list_move_only::semantics::Input::Token(k), &mut s_sess)
+        } else {
+            sess.advance(cyclic_list_move_only::semantics::Input::Eof, &mut s_sess)
+        };
+        match p {
+            cyclic_list_move_only::semantics::Progress::NeedInput | cyclic_list_move_only::semantics::Progress::Output => {}
+            cyclic_list_move_only::semantics::Progress::Finished => break,
+            cyclic_list_move_only::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+        }
+    }
+    let r_sess = sess.take_root();
+    assert_eq!(r_sess.text, "[1,[2,3],[],4]");
+    drop(r_sess);
+    assert_eq!(s_sess.alive.get(), 0);
+    assert_eq!(s_sess.log, s_lr.log);
+
+    // 2. Semantic error on valid input: no subsequent method runs & zero leaks.
+    let mut s_err = OwnDropState::new(Some("2"));
+    let err = cyclic_list_move_only::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut s_err).err().unwrap();
+    assert_eq!(err, cyclic_list_move_only::semantics::Error::Semantic("boom"));
+    assert_eq!(s_err.alive.get(), 0);
+    assert_eq!(s_err.log, ["num:1", "num:2"]);
+
+    // 3. Syntax error after partial values: zero leaks.
+    let bad = "(1 (2 3)";
+    let scan_bad = cyclic_list_move_only::token::structural(bad).unwrap();
+    let mut s_syn = OwnDropState::new(None);
+    let err = cyclic_list_move_only::semantics::parse_tokens(bad, &scan_bad.spans, &scan_bad.kinds, &mut s_syn).err().unwrap();
+    assert!(matches!(err, cyclic_list_move_only::semantics::Error::Syntax(_)));
+    assert_eq!(s_syn.alive.get(), 0);
+
+    // 4. Semantic error followed by later syntax error: semantic stops, syntax wins, zero leaks.
+    let mut s_prio = OwnDropState::new(Some("2"));
+    let err = cyclic_list_move_only::semantics::parse_tokens(bad, &scan_bad.spans, &scan_bad.kinds, &mut s_prio).err().unwrap();
+    assert!(matches!(err, cyclic_list_move_only::semantics::Error::Syntax(_)));
+    assert_eq!(s_prio.log, ["num:1", "num:2"]);
+    assert_eq!(s_prio.alive.get(), 0);
+}
+
+// Macro-level Blocker 1 regression: fused single-entry chain with nesting limit.
+parso::parser! {
+    blocker1_chain_depth {
+        ws = [' '];
+        A = "a";
+        start doc;
+        semantics;
+        nesting 3;
+        rule doc { item = "doc" }
+        rule item { "(" wrap ")" = "wrap", A = "a" }
+        rule wrap { inner = "w" }
+        rule inner { item = "i" }
+    }
+}
+
+struct ChainDepthState;
+impl<'i> blocker1_chain_depth::semantics::Semantics<'i> for ChainDepthState {
+    type Error = std::convert::Infallible;
+    type Doc = ();
+    type Item = ();
+    type Wrap = ();
+    type Inner = ();
+    fn doc_doc(&mut self, _: blocker1_chain_depth::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { Ok(()) }
+    fn item_wrap(&mut self, _: blocker1_chain_depth::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { Ok(()) }
+    fn item_a(&mut self, _: blocker1_chain_depth::semantics::Span) -> Result<(), std::convert::Infallible> { Ok(()) }
+    fn wrap_w(&mut self, _: blocker1_chain_depth::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { Ok(()) }
+    fn inner_i(&mut self, _: blocker1_chain_depth::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { Ok(()) }
+}
+
+#[test]
+fn macro_blocker1_fused_chain_nesting_matches_lr() {
+    for text in ["a", "(a)", "((a))", "(((a)))"] {
+        let scan = blocker1_chain_depth::token::structural(text).unwrap();
+        let w = blocker1_chain_depth::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut ChainDepthState);
+        let l = blocker1_chain_depth::semantics::__parso_parse_tokens_lr(text, &scan.spans, &scan.kinds, &mut ChainDepthState);
+        let t = blocker1_chain_depth::semantics::parse_tokens_by_tape(text, &scan.spans, &scan.kinds, &mut ChainDepthState);
+        assert_eq!(w, l, "{text}: walk vs lr");
+        assert_eq!(w, t, "{text}: walk vs tape");
+    }
+}
+
+// Macro-level Blocker 2 regression: multi-context nullable non-empty wrapper
+// must NOT run inner semantic methods on invalid lookahead for either context.
+parso::parser! {
+    blocker2_nullable_wrapper {
+        ws = [' '];
+        start s;
+        semantics;
+        rule s {
+            "[" w "a" = "sa",
+            "{" w "b" = "sb",
+        }
+        rule w { opt = "w" }
+        rule opt { "(" ")" = "pair", = "nil" }
+    }
+}
+
+#[derive(Default)]
+struct B2State {
+    events: Vec<&'static str>,
+}
+impl<'i> blocker2_nullable_wrapper::semantics::Semantics<'i> for B2State {
+    type Error = std::convert::Infallible;
+    type S = ();
+    type W = ();
+    type Opt = ();
+    fn s_sa(&mut self, _: blocker2_nullable_wrapper::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { self.events.push("sa"); Ok(()) }
+    fn s_sb(&mut self, _: blocker2_nullable_wrapper::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { self.events.push("sb"); Ok(()) }
+    fn w_w(&mut self, _: blocker2_nullable_wrapper::semantics::Span, _: ()) -> Result<(), std::convert::Infallible> { self.events.push("w"); Ok(()) }
+    fn opt_pair(&mut self, _: blocker2_nullable_wrapper::semantics::Span) -> Result<(), std::convert::Infallible> { self.events.push("pair"); Ok(()) }
+    fn opt_nil(&mut self, _: blocker2_nullable_wrapper::semantics::Span) -> Result<(), std::convert::Infallible> { self.events.push("nil"); Ok(()) }
+}
+
+#[test]
+fn macro_blocker2_nullable_wrapper_runs_no_spurious_methods_on_invalid_input() {
+    for text in ["[a", "{b", "[()a", "{()b"] {
+        let scan = blocker2_nullable_wrapper::token::structural(text).unwrap();
+        let mut sw = B2State::default();
+        let mut sl = B2State::default();
+        assert!(blocker2_nullable_wrapper::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut sw).is_ok());
+        assert!(blocker2_nullable_wrapper::semantics::__parso_parse_tokens_lr(text, &scan.spans, &scan.kinds, &mut sl).is_ok());
+        assert_eq!(sw.events, sl.events, "{text}");
+    }
+    // Crossed contexts `[b` and `{a` MUST refuse with ZERO semantic events!
+    for bad in ["", ")", "[b", "{a"] {
+        let scan = blocker2_nullable_wrapper::token::structural(bad).unwrap();
+        let mut sw = B2State::default();
+        let mut sl = B2State::default();
+        assert!(blocker2_nullable_wrapper::semantics::parse_tokens(bad, &scan.spans, &scan.kinds, &mut sw).is_err(), "{bad:?}");
+        assert!(blocker2_nullable_wrapper::semantics::__parso_parse_tokens_lr(bad, &scan.spans, &scan.kinds, &mut sl).is_err(), "{bad:?}");
+        assert_eq!(sw.events, sl.events, "{bad:?}");
+        assert!(sw.events.is_empty(), "spurious events on {bad:?}: {:?}", sw.events);
+    }
+}
+
+// Empty-only start rule compiles cleanly (no E0392) and agrees across entry points.
+parso::parser! {
+    empty_only_start {
+        ws = [' '];
+        X = "x";
+        start s;
+        semantics;
+        rule s { = "empty" }
+    }
+}
+
+struct EmptyStartState(usize);
+impl<'i> empty_only_start::semantics::Semantics<'i> for EmptyStartState {
+    type Error = std::convert::Infallible;
+    type S = usize;
+    fn s_empty(&mut self, _: empty_only_start::semantics::Span) -> Result<usize, std::convert::Infallible> {
+        self.0 += 1;
+        Ok(self.0)
+    }
+}
+
+#[test]
+fn empty_only_start_compiles_and_agrees() {
+    let mut s = EmptyStartState(0);
+    assert_eq!(empty_only_start::semantics::parse("", &mut s), Ok(1));
+    assert_eq!(s.0, 1);
+    let scan = empty_only_start::token::structural("").unwrap();
+    let mut s2 = EmptyStartState(0);
+    assert_eq!(empty_only_start::semantics::__parso_parse_tokens_lr("", &scan.spans, &scan.kinds, &mut s2), Ok(1));
+    let mut s3 = EmptyStartState(0);
+    let mut sess = empty_only_start::semantics::Parser::new("", &scan.spans);
+    loop {
+        match sess.advance(empty_only_start::semantics::Input::Eof, &mut s3) {
+            empty_only_start::semantics::Progress::NeedInput | empty_only_start::semantics::Progress::Output => {}
+            empty_only_start::semantics::Progress::Finished => break,
+            empty_only_start::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+        }
+    }
+    assert_eq!(sess.take_root(), 1);
+}
+
+// 50,000 flat siblings and 50,000 deep nested elements on a small stack (1 MiB)
+// in BOTH WalkIr batch and WalkIr pull session.
+parso::parser! {
+    deep_and_wide_silent {
+        ws = [' '];
+        L = "<";
+        E = "</>";
+        T = "t";
+        start doc;
+        semantics;
+        silent nodes, node;
+        rule doc { nodes = "doc" }
+        rule nodes { node nodes = "cons", = "nil" }
+        rule node { L nodes E = "elem", T = "text" }
+    }
+}
+
+struct UnitDocState;
+impl<'i> deep_and_wide_silent::semantics::Semantics<'i> for UnitDocState {
+    type Error = std::convert::Infallible;
+    type Doc = ();
+    fn doc_doc(&mut self, _: deep_and_wide_silent::semantics::Span) -> Result<(), std::convert::Infallible> { Ok(()) }
+}
+
+#[test]
+fn fifty_thousand_flat_and_deep_stay_off_call_stack() {
+    parso_test_support::small(|| {
+        let wide = "t".repeat(50_000);
+        let deep = format!("{}{}", "<".repeat(50_000), "</>".repeat(50_000));
+        for text in [&wide, &deep] {
+            let scan = deep_and_wide_silent::token::structural(text).unwrap();
+            assert!(deep_and_wide_silent::semantics::parse_tokens(text, &scan.spans, &scan.kinds, &mut UnitDocState).is_ok());
+
+            let mut sess = deep_and_wide_silent::semantics::Parser::new(text, &scan.spans);
+            let mut idx = 0usize;
+            loop {
+                let p = if idx < scan.kinds.len() {
+                    let k = scan.kinds[idx];
+                    idx += 1;
+                    sess.advance(deep_and_wide_silent::semantics::Input::Token(k), &mut UnitDocState)
+                } else {
+                    sess.advance(deep_and_wide_silent::semantics::Input::Eof, &mut UnitDocState)
+                };
+                match p {
+                    deep_and_wide_silent::semantics::Progress::NeedInput | deep_and_wide_silent::semantics::Progress::Output => {}
+                    deep_and_wide_silent::semantics::Progress::Finished => break,
+                    deep_and_wide_silent::semantics::Progress::Error => panic!("{:?}", sess.take_error()),
+                }
+            }
+            sess.take_root();
+        }
+    });
 }

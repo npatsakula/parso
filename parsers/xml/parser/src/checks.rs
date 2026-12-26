@@ -161,463 +161,171 @@ fn pi_finding(text: &str) -> Option<Error> {
 /// method never refuses.
 pub(crate) struct Checker<'i> {
     max_depth: u32,
-    /// The names of the attributes read so far, in order: each attribute
-    /// reduces as its value is read. A tag is reduced only once all it
-    /// holds is, so an outer tag's names stand in the buffer while the
-    /// inner tags' are pushed after them; each tag's `attrs` says where
-    /// its own begin, and the tag reads that far and cuts back to it.
+    depth: u32,
     names: Vec<&'i str>,
+    opened: Option<(&'i str, Option<Error>)>,
+    stack: Vec<(&'i str, Option<Error>, Option<Error>)>,
+    root_name_err: Option<Error>,
+    val_err: Option<Error>,
 }
 
 impl<'i> Checker<'i> {
     pub(crate) fn new(max_depth: u32) -> Self {
-        Checker { max_depth, names: Vec::new() }
+        Checker {
+            max_depth,
+            depth: 0,
+            names: Vec::new(),
+            opened: None,
+            stack: Vec::new(),
+            root_name_err: None,
+            val_err: None,
+        }
     }
 
     /// The verdict over the whole parse: every name finding first, then
     /// the first value or depth finding.
-    pub(crate) fn finish(&self, root: Summary) -> Result<(), Error> {
-        match root.name {
-            Some(name) => Err(name),
-            None => root.values.check(0, self.max_depth),
+    pub(crate) fn finish(&self, _root: ()) -> Result<(), Error> {
+        self.root_name_err
+            .clone()
+            .or_else(|| self.val_err.clone())
+            .map_or(Ok(()), Err)
+    }
+
+    fn record_name(&mut self, err: Option<Error>) {
+        if err.is_none() {
+            return;
+        }
+        let target = match self.stack.last_mut() {
+            Some(frame) => &mut frame.2,
+            None => &mut self.root_name_err,
+        };
+        if target.is_none() {
+            *target = err;
         }
     }
 
-    /// A summary holding a payload token's own finding, and nothing else.
-    fn finding(&self, first: Option<Error>) -> Summary {
-        Summary { values: Values { first, ..Values::default() }, ..Summary::default() }
+    fn record_val(&mut self, err: Option<Error>) {
+        if self.val_err.is_none() {
+            self.val_err = err;
+        }
     }
 }
 
 impl<'i> semantics::Semantics<'i> for Checker<'i> {
-    /// A method never refuses: a finding is a summary's to carry.
     type Error = Infallible;
-    type Document = Summary;
-    type Prolog = Summary;
-    type Misc = Summary;
-    type Mitem = Summary;
-    type Doctype = Summary;
-    type Docitems = Summary;
-    type Docitem = Summary;
-    type Subitems = Summary;
-    type Subitem = Summary;
-    type Element = Summary;
-    type Child = Summary;
-    type Tag = Summary;
-    /// What `@opened` hands `tag`: the tag's name, where its names begin in
-    /// the buffer, and its attributes' value findings. The duplicate finding
-    /// and the cut-back wait for `tag_tag`, once the element is read: its
-    /// nested tags have cut back their own names by then, so the buffer
-    /// from `names_from` on is exactly this tag's.
-    type Opened = (&'i str, u32, Values);
-    /// A pair's summary and its end tag's name, which no other summary carries.
-    type Close = Closed<'i>;
-    /// `@start` and `@empty` say only that the tag is one kind or the other; the
-    /// checks have nothing to do there.
+    type Document = ();
+    type Mitem = ();
+    type Opened = ();
     type Start = ();
     type Empty = ();
-    /// What `@end` hands `close`: the pair's summary, the contents' findings
-    /// within one more open element, and the end tag's name.
-    type End = Closed<'i>;
-    type Attrs = Summary;
-    type Attr = Summary;
-    /// What `@dup` hands `attr`: where the tag's names begin in the buffer,
-    /// the name pushed there as it is read.
-    type Dup = u32;
-    type Value = Summary;
-    type Content = Summary;
-    type After = Summary;
-    type More = Summary;
-    /// What `@run_text` and `@run_entity` hand `content`: the run's findings,
-    /// which the entity pieces carry and the text pieces don't.
-    type RunText = Summary;
-    type RunEntity = Summary;
-    type Markup = Summary;
+    type End = ();
+    type Attr = ();
+    type Dup = ();
+    type Value = ();
+    type More = ();
+    type RunText = ();
+    type RunEntity = ();
+    type Markup = ();
 
-    // rule document { misc prolog element misc = "document" }
-    fn document_document(
-        &mut self,
-        _span: Span,
-        misc: Summary,
-        prolog: Summary,
-        element: Summary,
-        rest: Summary,
-    ) -> Result<Summary, Infallible> {
-        Ok(misc.before(prolog.before(element.before(rest))))
+    fn document_document(&mut self, _span: Span) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    // rule prolog { = "none", doctype misc = "doctyped" }
-    fn prolog_none(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
+    fn mitem_comment(&mut self, _span: Span, _text: &str) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    fn prolog_doctyped(
-        &mut self,
-        _span: Span,
-        doctype: Summary,
-        misc: Summary,
-    ) -> Result<Summary, Infallible> {
-        Ok(doctype.before(misc))
+    fn mitem_pi(&mut self, _span: Span, text: &str) -> Result<(), Infallible> {
+        self.record_val(pi_finding(text));
+        Ok(())
     }
 
-    // rule misc { = "nil", mitem misc = "cons" }
-    fn misc_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
+    fn opened(&mut self, _span: Span, name: &'i str) -> Result<(), Infallible> {
+        let dup = duplicate_finding(&self.names).map(|n| Error::new(duplicate(n)));
+        self.names.clear();
+        self.opened = Some((name, dup));
+        Ok(())
     }
 
-    fn misc_cons(&mut self, _span: Span, mitem: Summary, misc: Summary) -> Result<Summary, Infallible> {
-        Ok(mitem.before(misc))
-    }
-
-    // rule mitem { TopComment = "comment", TopPI = "pi" }
-    fn mitem_comment(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn mitem_pi(&mut self, _span: Span, text: &str) -> Result<Summary, Infallible> {
-        Ok(self.finding(pi_finding(text)))
-    }
-
-    // rule doctype { 'D' docitems '!' = "doctype" }
-    fn doctype_doctype(&mut self, _span: Span, docitems: Summary) -> Result<Summary, Infallible> {
-        Ok(docitems)
-    }
-
-    // rule docitems { = "nil", docitem docitems = "cons" }
-    fn docitems_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn docitems_cons(&mut self, _span: Span, docitem: Summary, docitems: Summary) -> Result<Summary, Infallible> {
-        Ok(docitem.before(docitems))
-    }
-
-    // rule docitem { DocText = "text", DocDq = "dq", DocSq = "sq", '[' subitems ']' = "subset" }
-    fn docitem_text(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn docitem_dq(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn docitem_sq(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn docitem_subset(&mut self, _span: Span, subitems: Summary) -> Result<Summary, Infallible> {
-        Ok(subitems)
-    }
-
-    // rule subitems { = "nil", subitem subitems = "cons" }
-    fn subitems_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitems_cons(&mut self, _span: Span, subitem: Summary, subitems: Summary) -> Result<Summary, Infallible> {
-        Ok(subitem.before(subitems))
-    }
-
-    // rule subitem { SubText = "text", 'g' = "gt", SubDq = "dq", SubSq = "sq",
-    //                 SubComment = "comment", SubPI = "pi", 'e' = "entity",
-    //                 'l' = "element", 't' = "attlist", 'n' = "notation" }
-    fn subitem_text(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_gt(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_dq(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_sq(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_comment(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_pi(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_entity(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_element(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_attlist(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn subitem_notation(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    // rule element { '<' tag = "root" }
-    fn element_root(&mut self, _span: Span, tag: Summary) -> Result<Summary, Infallible> {
-        Ok(tag)
-    }
-
-    // rule child { '(' tag = "child" }
-    fn child_child(&mut self, _span: Span, tag: Summary) -> Result<Summary, Infallible> {
-        Ok(tag)
-    }
-
-    // rule tag { Name attrs @opened close = "tag" }
-    // `@opened` runs once `Name attrs` is complete, on the `>` or `/>`
-    // after it, and hands the tag's name and its attributes' findings on
-    // to `tag_tag`, which runs once the element is read: the tag's
-    // duplicate attributes are found there, over all its names as the walk
-    // finds them once the tag is read, and the names are cut back from the
-    // buffer there, each nested tag's own cut back by its own `tag_tag`.
-    fn opened(&mut self, _span: Span, name: &'i str, attrs: Summary) -> Result<(&'i str, u32, Values), Infallible> {
-        Ok((name, attrs.names_from, attrs.values))
-    }
-
-    fn tag_tag(&mut self, _span: Span, opened: (&'i str, u32, Values), close: Closed<'i>) -> Result<Summary, Infallible> {
-        // The walk's order within a tag: its duplicate attributes, then
-        // its end tag, then its contents.
-        let (name, names_from, values) = opened;
-        let names_from = names_from as usize;
-        let duplicate = duplicate_finding(&self.names[names_from..])
-            .map(|n| Error::new(duplicate(n)));
-        self.names.truncate(names_from);
-        let mismatch = close
-            .end_name
-            .filter(|b| *b != name)
-            .map(|b| Error::new(mismatched(name, b)));
-        let mut tag = Summary::default();
-        tag.name = duplicate.or(mismatch).or(close.summary.name);
-        tag.values = values.before(close.summary.values);
-        Ok(tag)
-    }
-
-    // rule close { '>' @start content '\\' EndName ')' @end = "pair", '?' @empty = "empty" }
     fn start(&mut self, _span: Span) -> Result<(), Infallible> {
+        let (name, dup) = self.opened.take().expect("`@start` follows `@opened`");
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            self.record_val(Some(Error::new(too_deep(self.max_depth))));
+        }
+        self.stack.push((name, dup, None));
         Ok(())
     }
 
     fn empty(&mut self, _span: Span) -> Result<(), Infallible> {
+        let (_, dup) = self.opened.take().expect("`@empty` follows `@opened`");
+        self.record_name(dup);
         Ok(())
     }
 
-    /// `@end` runs once the end tag's `>` is read: the pair's summary,
-    /// its contents' findings within one more open element.
-    fn end(&mut self, _span: Span, _start: (), content: Summary, end_name: &'i str) -> Result<Closed<'i>, Infallible> {
-        let mut pair = Summary::default();
-        pair.name = content.name;
-        pair.values = content.values.opened();
-        Ok(Closed { summary: pair, end_name: Some(end_name) })
+    fn end(&mut self, _span: Span, _start: (), end_name: &'i str) -> Result<(), Infallible> {
+        let (open, dup, child_err) = self.stack.pop().expect("an end tag closes an open element");
+        self.depth -= 1;
+        let mismatch = (open != end_name).then(|| Error::new(mismatched(open, end_name)));
+        self.record_name(dup.or(mismatch).or(child_err));
+        Ok(())
     }
 
-    fn close_pair(&mut self, _span: Span, end: Closed<'i>) -> Result<Closed<'i>, Infallible> {
-        Ok(end)
-    }
-
-    fn close_empty(&mut self, _span: Span, _empty: ()) -> Result<Closed<'i>, Infallible> {
-        Ok(Closed { summary: Summary::default(), end_name: None })
-    }
-
-    // rule attrs { = "nil", attr attrs = "cons" }
-    fn attrs_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        // An empty list's names begin where the buffer ends.
-        let mut nil = Summary::default();
-        nil.names_from = self.names.len() as u32;
-        Ok(nil)
-    }
-
-    fn attrs_cons(&mut self, _span: Span, attr: Summary, attrs: Summary) -> Result<Summary, Infallible> {
-        Ok(attr.before(attrs))
-    }
-
-    // rule attr { Name @dup '=' value = "attr" }
-    /// `@dup` runs on the `=` after the name: the name is the buffer's
-    /// from there, and says where its tag's names begin. The walk looks
-    /// for a duplicate at the name, before the value is read; here the
-    /// finding waits for `@opened`, which finds every duplicate over the
-    /// whole tag, names before values as the root settles them.
-    fn dup(&mut self, _span: Span, name: &'i str) -> Result<u32, Infallible> {
-        let names_from = self.names.len() as u32;
+    fn dup(&mut self, _span: Span, name: &'i str) -> Result<(), Infallible> {
         self.names.push(name);
-        Ok(names_from)
+        Ok(())
     }
 
-    fn attr_attr(&mut self, _span: Span, names_from: u32, value: Summary) -> Result<Summary, Infallible> {
-        // The attribute's summary is its value's, and says where its
-        // tag's names begin.
-        let mut attr = value;
-        attr.names_from = names_from;
-        Ok(attr)
+    fn attr_attr(&mut self, _span: Span, _name: (), _value: ()) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    // rule value { AttrDq = "dq", AttrSq = "sq" }
-    fn value_dq(&mut self, _span: Span, text: &str) -> Result<Summary, Infallible> {
-        Ok(self.finding(attr_finding(text)))
+    fn value_dq(&mut self, _span: Span, text: &str) -> Result<(), Infallible> {
+        self.record_val(attr_finding(text));
+        Ok(())
     }
 
-    fn value_sq(&mut self, _span: Span, text: &str) -> Result<Summary, Infallible> {
-        Ok(self.finding(attr_finding(text)))
+    fn value_sq(&mut self, _span: Span, text: &str) -> Result<(), Infallible> {
+        self.record_val(attr_finding(text));
+        Ok(())
     }
 
-    // rule content { = "nil", Text more @run_text after = "text", Entity more @run_entity after = "entity",
-    //                markup content = "markup" }
-    fn content_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
+    fn more_nil(&mut self, _span: Span) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    fn content_text(&mut self, _span: Span, run: Summary, after: Summary) -> Result<Summary, Infallible> {
-        Ok(run.before(after))
+    fn more_text(&mut self, _span: Span, _text: &str, _more: ()) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    fn content_entity(&mut self, _span: Span, run: Summary, after: Summary) -> Result<Summary, Infallible> {
-        Ok(run.before(after))
+    fn more_entity(&mut self, _span: Span, text: &str, _more: ()) -> Result<(), Infallible> {
+        self.record_val(entity_finding(text));
+        Ok(())
     }
 
-    fn content_markup(&mut self, _span: Span, markup: Summary, content: Summary) -> Result<Summary, Infallible> {
-        Ok(markup.before(content))
+    fn run_text(&mut self, _span: Span, _text: &str, _more: ()) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    // rule after { = "nil", markup content = "markup" }
-    fn after_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
+    fn run_entity(&mut self, _span: Span, text: &str, _more: ()) -> Result<(), Infallible> {
+        self.record_val(entity_finding(text));
+        Ok(())
     }
 
-    fn after_markup(&mut self, _span: Span, markup: Summary, content: Summary) -> Result<Summary, Infallible> {
-        Ok(markup.before(content))
+    fn markup_elem(&mut self, _span: Span) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    // rule more { = "nil", Text more = "text", Entity more = "entity" }
-    fn more_nil(&mut self, _span: Span) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
+    fn markup_comment(&mut self, _span: Span, _text: &str) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    fn more_text(&mut self, _span: Span, _text: &str, more: Summary) -> Result<Summary, Infallible> {
-        Ok(more)
+    fn markup_cdata(&mut self, _span: Span, _text: &str) -> Result<(), Infallible> {
+        Ok(())
     }
 
-    fn more_entity(&mut self, _span: Span, text: &str, more: Summary) -> Result<Summary, Infallible> {
-        Ok(self.finding(entity_finding(text)).before(more))
-    }
-
-    /// `@run_text` runs once the run is whole: its pieces' findings, which
-    /// the entity pieces carry.
-    fn run_text(&mut self, _span: Span, _text: &str, more: Summary) -> Result<Summary, Infallible> {
-        Ok(more)
-    }
-
-    /// `@run_entity` runs once the run is whole: its first piece's finding,
-    /// a reference that names no character, then its pieces'.
-    fn run_entity(&mut self, _span: Span, text: &str, more: Summary) -> Result<Summary, Infallible> {
-        Ok(self.finding(entity_finding(text)).before(more))
-    }
-
-    // rule markup { child = "elem", Comment = "comment", Cdata = "cdata", PI = "pi" }
-    fn markup_elem(&mut self, _span: Span, child: Summary) -> Result<Summary, Infallible> {
-        Ok(child)
-    }
-
-    fn markup_comment(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn markup_cdata(&mut self, _span: Span, _text: &str) -> Result<Summary, Infallible> {
-        Ok(Summary::default())
-    }
-
-    fn markup_pi(&mut self, _span: Span, text: &str) -> Result<Summary, Infallible> {
-        Ok(self.finding(pi_finding(text)))
-    }
-}
-
-/// A subtree's value and depth findings in document order. Depth is
-/// relative to the subtree, since a subtree is reduced before the
-/// elements around it are: `open` is how many elements the deepest
-/// close within it sits under, `open_before` the deepest close before
-/// the first value finding. Every depth finding is the same refusal,
-/// so which element trips the limit is a count and not an error, and
-/// the root settles it against the depth around the document.
-#[derive(Default)]
-pub(crate) struct Values {
-    first: Option<Error>,
-    open: u32,
-    open_before: u32,
-}
-
-impl Values {
-    /// This sequence, then `next`.
-    fn before(self, next: Values) -> Values {
-        let open_before = if self.first.is_some() {
-            self.open_before
-        } else {
-            self.open.max(next.open_before)
-        };
-        Values {
-            first: self.first.or(next.first),
-            open: self.open.max(next.open),
-            open_before,
-        }
-    }
-
-    /// The same within one more open element: the pair's own close
-    /// comes first in document order, before what it holds.
-    fn opened(self) -> Values {
-        Values {
-            first: self.first,
-            open: self.open.saturating_add(1),
-            open_before: self.open_before.saturating_add(1),
-        }
-    }
-
-    /// The verdict at `depth` open elements around the subtree.
-    fn check(self, depth: u32, max_depth: u32) -> Result<(), Error> {
-        if self
-            .open_before
-            .checked_add(depth)
-            .map_or(true, |open| open > max_depth)
-        {
-            return Err(Error::new(too_deep(max_depth)));
-        }
-        self.first.map_or(Ok(()), Err)
-    }
-}
-
-/// What one nonterminal holds of the checks: its first name finding in
-/// document order, its values, and for an `attrs`, where its tag's names
-/// begin in the checker's buffer. Most nonterminals carry nothing; the
-/// fold reads an empty summary as no finding. A pair's end tag's name is
-/// not here but beside its summary ([`Closed`]): one value per element
-/// and no other summary's to carry, so every summary on the fold's stacks
-/// is the smaller for it.
-#[derive(Default)]
-pub(crate) struct Summary {
-    name: Option<Error>,
-    values: Values,
-    names_from: u32,
-}
-
-/// A close's value: the pair's summary and the name in its end tag, which
-/// `tag` holds the start tag's name against; an empty element's has none.
-pub(crate) struct Closed<'a> {
-    summary: Summary,
-    end_name: Option<&'a str>,
-}
-
-impl Summary {
-    /// This nonterminal's findings, then the next one's in document order.
-    /// A list's names begin where its head's do.
-    fn before(self, next: Summary) -> Summary {
-        Summary {
-            names_from: self.names_from,
-            name: self.name.or(next.name),
-            values: self.values.before(next.values),
-        }
+    fn markup_pi(&mut self, _span: Span, text: &str) -> Result<(), Infallible> {
+        self.record_val(pi_finding(text));
+        Ok(())
     }
 }

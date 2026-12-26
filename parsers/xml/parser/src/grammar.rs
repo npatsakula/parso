@@ -131,6 +131,7 @@ grammar! {
         // instruction at either level. `@opened` and `@dup` are the walk's
         // own: they find, they emit nothing, and run inside the walk.
         output start, empty, end, run_text, run_entity, mitem_comment, mitem_pi, markup_comment, markup_cdata, markup_pi;
+        silent prolog, misc, doctype, docitems, docitem, subitems, subitem, element, child, tag, close, attrs, content, after;
         label '=' = "'=' after an attribute name";
         label attrs = "'>' or an attribute";
         label value = "a quoted value";

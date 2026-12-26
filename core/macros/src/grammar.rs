@@ -803,11 +803,8 @@ pub(crate) fn expand_grammar(
                 .position(|n| *n == start_nt)
                 .expect("the start is a rule") as u32;
             let tokens = tokens_path.as_ref().expect("the direct tier has `tokens`");
-            // A descent reads the kinds by the names the other tiers gave
-            // them, or gives them here, where the tables say one thing of
-            // every reduction a descent would make where the walk does.
-            let descent = lr.as_ref().and_then(|lr| descent::schedule(&plan, lr, &|_| true));
-            if descent.is_some() && !kinds_named {
+            // Emit the dense token kind constants for predictive `WalkIr` semantics.
+            if lr.is_some() && plan.is_ll1() && !kinds_named {
                 descent_tier.extend(descent::kind_consts(&plan, &kind_of));
             }
             semantics::semantics_mod(&plan, start_ix, &runtime, tokens, &name_spans, &ignored, nesting, lr.as_ref(), output.as_slice(), silents.as_slice())?

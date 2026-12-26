@@ -14,4 +14,4 @@ parsers/protobuf/schema/src/syntax.rs 0 parser! 1577539 bytes a7d0722447d8a8ff
 parsers/toml/parser/src/grammar.rs 0 lexer! 627253 bytes acdf8dfef359d9c1
 parsers/toml/parser/src/grammar.rs 1 grammar! 243483 bytes 36d0ed30fc766d87
 parsers/xml/parser/src/grammar.rs 0 lexer! 412557 bytes f8082e633567e3c9
-parsers/xml/parser/src/grammar.rs 1 grammar! 645706 bytes febb9e13bbab5ab8
+parsers/xml/parser/src/grammar.rs 1 grammar! 660258 bytes 6ffa1e8cc5bbd429

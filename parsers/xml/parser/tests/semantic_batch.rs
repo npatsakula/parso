@@ -1,10 +1,11 @@
-//! The two non-pausing batches over the session's `Builder` — the descent's
-//! hidden `__parso_parse_tokens_frames` and the LR walk's public
-//! `parse_tokens` (`grammar::events::batch_frames`, `batch_lr`) — held to the
-//! walk on valid documents: the same events, event for event, and the walk's
-//! acceptance; over tokens lexed already as over tokens lexed inside. Their
-//! end is the batch's own (no synthetic `</`), so on a refusal only the
-//! refusal is held: a document the walk refuses is refused by both.
+//! The two non-pausing batches over the session's `Builder` — the public
+//! `WalkIr` batch (`parse_tokens`) and the reference LR batch
+//! (`__parso_parse_tokens_lr`) via `grammar::events::batch_walk` and
+//! `batch_lr` — held to the walk on valid documents: the same events, event
+//! for event, and the walk's acceptance; over tokens lexed already as over
+//! tokens lexed inside. Their end is the batch's own (no synthetic `</`), so
+//! on a refusal only the refusal is held: a document the walk refuses is
+//! refused by both.
 
 #[path = "fixtures.rs"]
 mod fixtures;
@@ -12,7 +13,7 @@ mod fixtures;
 use parso_xml::Event;
 use parso_xml::Limits;
 use parso_xml::Xml;
-use parso_xml::grammar::events::{batch_frames, batch_frames_tokens, batch_lr, batch_lr_tokens, batch_tokens};
+use parso_xml::grammar::events::{batch_walk, batch_walk_tokens, batch_lr, batch_lr_tokens, batch_tokens};
 
 /// Valid documents: the shapes the session's tests hold it to, each of which
 /// ends with an event the walk makes on its `>` or on a look past it.
@@ -83,7 +84,7 @@ fn walked(doc: &str) -> (Vec<Event<'_>>, Option<parso_xml::Error>) {
 
 fn batches<'d>(doc: &'d str) -> [parso_xml::grammar::events::Built<'d>; 2] {
     let depth = Limits::DEFAULT.depth_u32();
-    [batch_frames(doc, depth), batch_lr(doc, depth)]
+    [batch_walk(doc, depth), batch_lr(doc, depth)]
 }
 
 /// A valid document: the walk's events, in the walk's order, by both batches,
@@ -93,7 +94,7 @@ fn assert_agree(doc: &str) {
     let (events, err) = walked(doc);
     assert!(err.is_none(), "the walk refuses {doc:?}: {:?}", err.unwrap());
     for (which, made) in batches(doc).into_iter().enumerate() {
-        let which = ["the descent's batch", "the LR batch"][which];
+        let which = ["the WalkIr batch", "the LR batch"][which];
         assert!(made.result.is_ok(), "{which} refuses {doc:?}: {:?}", made.result.unwrap_err());
         assert_eq!(made.events, events, "{which} on {doc:?}");
     }
@@ -101,7 +102,7 @@ fn assert_agree(doc: &str) {
     assert_eq!(spans.len(), kinds.len(), "one span per kind");
     let bom = if doc.starts_with('\u{feff}') { "\u{feff}".len() } else { 0 };
     assert_eq!(kinds.len(), parso_xml::grammar::xmllex::structural_open(&doc[bom..]).unwrap().0.spans.len(), "the walk's tokens");
-    assert_eq!(batch_frames_tokens(doc, &spans, &kinds, depth).events, events, "the descent's batch over lexed tokens on {doc:?}");
+    assert_eq!(batch_walk_tokens(doc, &spans, &kinds, depth).events, events, "the WalkIr batch over lexed tokens on {doc:?}");
     assert_eq!(batch_lr_tokens(doc, &spans, &kinds, depth).events, events, "the LR batch over lexed tokens on {doc:?}");
 }
 

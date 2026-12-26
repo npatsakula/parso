@@ -506,6 +506,7 @@ fn check_op(
 
 /// Validates all shapes, indices, follow masks, slot bounds, and acyclic call
 /// rank ordering of a [`WalkIr`].
+#[allow(unused_variables)]
 pub(crate) fn verify_walk_ir(
     cols: usize,
     eof_col: usize,
@@ -859,6 +860,14 @@ impl WalkVerifyError {
     }
 }
 
+/// Saved rule-position metadata for one slot in a [`FramePlan`]'s chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameSlot {
+    pub rule: u32,
+    pub dot: u16,
+    pub slot: u16,
+}
+
 /// A verified, flat walk IR built from a [`ParsePlan`] and certified [`Lr`].
 #[derive(Clone, Debug)]
 pub struct WalkIr {
@@ -874,6 +883,8 @@ pub struct WalkIr {
     pub ops: Vec<Op>,
     pub frames: Vec<FramePlan>,
     pub resume_ops: Vec<Op>,
+    pub frame_slots_start: Vec<u32>,
+    pub frame_slots: Vec<FrameSlot>,
     pub lr_fallback: Option<ParseIr>,
 }
 
@@ -1003,6 +1014,11 @@ impl WalkIr {
         // topo_rank[v] < topo_rank[u].
         let scc_rank = topo_ranks(scc_count, &scc_of, &edges);
 
+        // Precompute static FOLLOW masks for every NT (for TailLoop & TailJump subset checks).
+        let follow_masks: Vec<u32> = (0..n_nts)
+            .map(|a| mask_pool.intern(&follow[a]))
+            .collect();
+
         // Classify each SCC.
         let mut scc_kind = vec![SccKind::LrSubwalk; scc_count];
         let mut has_lr_subwalk = false;
@@ -1017,9 +1033,27 @@ impl WalkIr {
                 if !self_loop[a] {
                     scc_kind[s] = SccKind::Acyclic;
                 } else if tail_alone[a] {
-                    scc_kind[s] = match nt_kinds[a] {
-                        NtKind::List | NtKind::Silent => SccKind::TailLoop,
-                        _ => SccKind::CollectLoop,
+                    let can_tail_loop = matches!(nt_kinds[a], NtKind::List | NtKind::Silent)
+                        && rules_of[a].iter().all(|&r| {
+                            let syms = &rule_syms[r as usize];
+                            let is_self_tail = syms.last() == Some(&PlanSym::Nt(a as u32));
+                            if !is_self_tail {
+                                return true;
+                            }
+                            match schedules[r as usize] {
+                                Some(ReduceSchedule::Eager | ReduceSchedule::Empty) => true,
+                                Some(ReduceSchedule::Lazy(m)) => {
+                                    mask_pool.is_subset(follow_masks[a], m)
+                                }
+                                None => false,
+                            }
+                        });
+                    scc_kind[s] = if can_tail_loop {
+                        SccKind::TailLoop
+                    } else if nt_kinds[a] == NtKind::Silent {
+                        SccKind::Cyclic
+                    } else {
+                        SccKind::CollectLoop
                     };
                 } else {
                     scc_kind[s] = SccKind::Cyclic;
@@ -1087,11 +1121,6 @@ impl WalkIr {
             });
         }
 
-        // Precompute static FOLLOW masks for every NT (for TailJump subset check).
-        let follow_masks: Vec<u32> = (0..n_nts)
-            .map(|a| mask_pool.intern(&follow[a]))
-            .collect();
-
         // Build RulePlan metadata first (ops filled in below).
         let mut rule_plans: Vec<RulePlan> = Vec::with_capacity(n_rules);
         rule_plans.push(RulePlan {
@@ -1158,6 +1187,8 @@ impl WalkIr {
             ops: Vec::new(),
             frames: Vec::new(),
             resume_ops: Vec::new(),
+            frame_slots_start: Vec::new(),
+            frame_slots: Vec::new(),
             leaf_of: &leaf_of,
             empty_only_of: &empty_only_of,
         };
@@ -1194,6 +1225,8 @@ impl WalkIr {
             ops,
             frames,
             resume_ops,
+            frame_slots_start,
+            frame_slots,
             ..
         } = builder;
 
@@ -1216,10 +1249,20 @@ impl WalkIr {
             ops,
             frames,
             resume_ops,
+            frame_slots_start,
+            frame_slots,
             lr_fallback,
         };
         debug_assert_eq!(ir.verify(), Ok(()));
         Some(ir)
+    }
+
+    /// Returns the saved chain metadata for `frame_id`, ordered outermost to
+    /// innermost (`0..frames[frame_id].chain_len`).
+    pub fn frame_slots(&self, frame_id: u32) -> &[FrameSlot] {
+        let start = self.frame_slots_start[frame_id as usize] as usize;
+        let len = self.frames[frame_id as usize].chain_len as usize;
+        &self.frame_slots[start..start + len]
     }
 
     /// Runs the Verus-verified validator over this IR's tables.
@@ -1391,6 +1434,8 @@ struct IrBuilder<'a, Ex, Pn, N, Pr> {
     ops: Vec<Op>,
     frames: Vec<FramePlan>,
     resume_ops: Vec<Op>,
+    frame_slots_start: Vec<u32>,
+    frame_slots: Vec<FrameSlot>,
     leaf_of: &'a dyn Fn(u32) -> Option<(u32, u32, bool)>,
     empty_only_of: &'a dyn Fn(u32) -> Option<u32>,
 }
@@ -1631,8 +1676,8 @@ where
                     };
                     if is_tail
                         && chain.is_empty()
-                        && matches!(lhs_kind, NtKind::Silent | NtKind::List)
-                        && matches!(b_kind, NtKind::Silent | NtKind::List)
+                        && lhs_kind == NtKind::Silent
+                        && b_kind == NtKind::Silent
                         && can_tail_schedule
                     {
                         out.push(Op::TailJump { nt: b, follow });
@@ -1660,6 +1705,20 @@ where
                     let owner_topo_rank = self.nts[lhs as usize].topo_rank;
                     let r_start = self.resume_ops.len() as u32;
                     // Place placeholder FramePlan so nested frames get distinct IDs.
+                    let fs_start = self.frame_slots.len() as u32;
+                    for &(cr, cd, cslot) in chain.iter() {
+                        self.frame_slots.push(FrameSlot {
+                            rule: cr,
+                            dot: cd as u16,
+                            slot: cslot,
+                        });
+                    }
+                    self.frame_slots.push(FrameSlot {
+                        rule: r,
+                        dot: d as u16,
+                        slot,
+                    });
+                    self.frame_slots_start.push(fs_start);
                     self.frames.push(FramePlan {
                         chain_len,
                         slots_saved: chain_len,

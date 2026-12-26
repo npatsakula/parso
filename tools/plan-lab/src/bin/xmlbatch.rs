@@ -16,7 +16,7 @@
 use parso_core::span::Span;
 use parso_plan_lab::median;
 use parso_xml::Event;
-use parso_xml::grammar::events::{batch_frames, batch_frames_tokens, batch_lr, batch_lr_tokens, batch_tokens};
+use parso_xml::grammar::events::{batch_walk, batch_walk_tokens, batch_lr, batch_lr_tokens, batch_tokens};
 use parso_xml::grammar::xml_grammar::semantics::{self, Semantics};
 use std::borrow::Cow;
 use std::hint::black_box;
@@ -30,86 +30,36 @@ struct Noop;
 impl<'i> Semantics<'i> for Noop {
     type Error = parso_xml::Error;
     type Document = ();
-    type Prolog = ();
-    type Misc = ();
     type Mitem = ();
-    type Doctype = ();
-    type Docitems = ();
-    type Docitem = ();
-    type Subitems = ();
-    type Subitem = ();
-    type Element = ();
-    type Child = ();
-    type Tag = ();
     type Opened = ();
-    type Close = ();
     type Start = ();
     type Empty = ();
     type End = ();
-    type Attrs = ();
     type Attr = ();
     type Dup = &'i str;
     type Value = Cow<'i, str>;
-    type Content = ();
-    type After = ();
     type More = Vec<(&'i str, bool)>;
     type RunText = ();
     type RunEntity = ();
     type Markup = ();
 
-    fn document_document(&mut self, _: Span, _: (), _: (), _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn prolog_none(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn prolog_doctyped(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn misc_nil(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn misc_cons(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn document_document(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
     fn mitem_comment(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn mitem_pi(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn doctype_doctype(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn docitems_nil(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn docitems_cons(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn docitem_text(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn docitem_dq(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn docitem_sq(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn docitem_subset(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitems_nil(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitems_cons(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_text(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_gt(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_dq(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_sq(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_comment(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_pi(&mut self, _: Span, _: &str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_entity(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_element(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_attlist(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn subitem_notation(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn element_root(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn child_child(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn opened(&mut self, _: Span, _: &'i str, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn tag_tag(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn opened(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn start(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
     fn empty(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn end(&mut self, _: Span, _: (), _: (), _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn close_pair(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn close_empty(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn attrs_nil(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn attrs_cons(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn end(&mut self, _: Span, _: (), _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn dup(&mut self, _: Span, name: &'i str) -> Result<&'i str, parso_xml::Error> { Ok(name) }
     fn attr_attr(&mut self, _: Span, _: &'i str, _: Cow<'i, str>) -> Result<(), parso_xml::Error> { Ok(()) }
     fn value_dq(&mut self, _: Span, text: &'i str) -> Result<Cow<'i, str>, parso_xml::Error> { Ok(Cow::Borrowed(text)) }
     fn value_sq(&mut self, _: Span, text: &'i str) -> Result<Cow<'i, str>, parso_xml::Error> { Ok(Cow::Borrowed(text)) }
-    fn content_nil(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn content_text(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn content_entity(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn content_markup(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn after_nil(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn after_markup(&mut self, _: Span, _: (), _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
     fn more_nil(&mut self, _: Span) -> Result<Vec<(&'i str, bool)>, parso_xml::Error> { Ok(Vec::new()) }
     fn more_text(&mut self, _: Span, _: &'i str, more: Vec<(&'i str, bool)>) -> Result<Vec<(&'i str, bool)>, parso_xml::Error> { Ok(more) }
     fn more_entity(&mut self, _: Span, _: &'i str, more: Vec<(&'i str, bool)>) -> Result<Vec<(&'i str, bool)>, parso_xml::Error> { Ok(more) }
     fn run_text(&mut self, _: Span, _: &'i str, _: Vec<(&'i str, bool)>) -> Result<(), parso_xml::Error> { Ok(()) }
     fn run_entity(&mut self, _: Span, _: &'i str, _: Vec<(&'i str, bool)>) -> Result<(), parso_xml::Error> { Ok(()) }
-    fn markup_elem(&mut self, _: Span, _: ()) -> Result<(), parso_xml::Error> { Ok(()) }
+    fn markup_elem(&mut self, _: Span) -> Result<(), parso_xml::Error> { Ok(()) }
     fn markup_comment(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn markup_cdata(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
     fn markup_pi(&mut self, _: Span, _: &'i str) -> Result<(), parso_xml::Error> { Ok(()) }
@@ -180,15 +130,15 @@ fn rows(b: &Bench, name: &str, text: &str) {
     // Every path makes the walk's events before anything is timed.
     assert!(pulled(text, budget) == events, "{name}: the pull reader's events are not the walk's");
     assert!(pulled(text, u32::MAX) == events, "{name}: the pull reader's events at one step are not the walk's");
-    for (which, made) in [("the LR batch", batch_lr(text, depth)), ("the descent's batch", batch_frames(text, depth))] {
+    for (which, made) in [("the LR batch", batch_lr(text, depth)), ("the WalkIr batch", batch_walk(text, depth))] {
         assert!(made.result.is_ok(), "{name}: {which} refuses it: {:?}", made.result.unwrap_err());
         assert!(made.events == events, "{name}: {which}'s events are not the walk's");
     }
     let (spans, kinds) = batch_tokens(text);
     assert!(batch_lr_tokens(text, &spans, &kinds, depth).events == events, "{name}: the LR batch over lexed tokens");
-    assert!(batch_frames_tokens(text, &spans, &kinds, depth).events == events, "{name}: the descent's batch over lexed tokens");
-    assert!(semantics::parse_tokens(text, &spans, &kinds, &mut Noop).is_ok(), "{name}: the LR walk refuses it with no semantics");
-    assert!(semantics::__parso_parse_tokens_frames(text, &spans, &kinds, &mut Noop).is_ok(), "{name}: the descent refuses it with no semantics");
+    assert!(batch_walk_tokens(text, &spans, &kinds, depth).events == events, "{name}: the WalkIr batch over lexed tokens");
+    assert!(semantics::__parso_parse_tokens_lr(text, &spans, &kinds, &mut Noop).is_ok(), "{name}: the LR walk refuses it with no semantics");
+    assert!(semantics::parse_tokens(text, &spans, &kinds, &mut Noop).is_ok(), "{name}: the WalkIr batch refuses it with no semantics");
     let n = text.len();
     println!("# {name}: {n} bytes, {} tokens, {} events", kinds.len(), events.len());
     b.row(name, "scan", n, || { black_box(parso_xml::grammar::xmllex::structural_open(black_box(text)).unwrap().0.spans.len()); });
@@ -198,11 +148,11 @@ fn rows(b: &Bench, name: &str, text: &str) {
     b.row(name, "pull-setup", n, || { black_box(parso_xml::__private::semantic_events(black_box(text))); });
     b.row(name, "pull-1step", n, || { black_box(pulled(black_box(text), u32::MAX)); });
     b.row(name, "lr", n, || { black_box(batch_lr(black_box(text), depth)); });
-    b.row(name, "frames", n, || { black_box(batch_frames(black_box(text), depth)); });
+    b.row(name, "batch", n, || { black_box(batch_walk(black_box(text), depth)); });
     b.row(name, "lr-tok", n, || { black_box(batch_lr_tokens(black_box(text), &spans, &kinds, depth)); });
-    b.row(name, "frames-tok", n, || { black_box(batch_frames_tokens(black_box(text), &spans, &kinds, depth)); });
-    b.row(name, "lr-noop", n, || { black_box(semantics::parse_tokens(black_box(text), &spans, &kinds, &mut Noop).unwrap()); });
-    b.row(name, "frames-noop", n, || { black_box(semantics::__parso_parse_tokens_frames(black_box(text), &spans, &kinds, &mut Noop).unwrap()); });
+    b.row(name, "batch-tok", n, || { black_box(batch_walk_tokens(black_box(text), &spans, &kinds, depth)); });
+    b.row(name, "lr-noop", n, || { black_box(semantics::__parso_parse_tokens_lr(black_box(text), &spans, &kinds, &mut Noop).unwrap()); });
+    b.row(name, "batch-noop", n, || { black_box(semantics::parse_tokens(black_box(text), &spans, &kinds, &mut Noop).unwrap()); });
 }
 
 fn main() {
