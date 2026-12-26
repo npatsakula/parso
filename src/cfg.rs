@@ -1,0 +1,1442 @@
+//! The reversible context-free parser's grammar IR and validation —
+//! a port of `contextFree` from Askar Safin's `Lex.hs`.
+//!
+//! A grammar maps `node → nonterminal → production → [symbol]`:
+//!
+//! * a **node** is a semantic type (e.g. "expression"); several
+//!   nonterminals per node express precedence layers for the same type;
+//! * a production is named (`Some`) or is the node's **link**
+//!   (`None`): a production containing exactly one nonterminal
+//!   reference, optionally wrapped in literal tokens. In a multi-
+//!   nonterminal node, links must form a single cycle — this is what
+//!   makes printing produce minimal parentheses later;
+//! * symbols are [`Sym::Exact`] (match a fixed token), [`Sym::Payload`]
+//!   (match any payload with this name, via a conversion function),
+//!   [`Sym::NonTerm`] (recurse).
+//!
+//! Validation rejects: duplicate nonterminal names across nodes,
+//! duplicate production names within a node, dangling nonterminal
+//! references, a missing start symbol, empty nodes, and link-cycle
+//! violations — the same checks, in the same priority order, as
+//! `ContextFreeCtorError` in `Lex.hs`.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
+use std::fmt;
+
+/// A symbol on the right-hand side of a production.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Sym<Ex, Pn, Nt> {
+    /// Matches exactly the token `Exact` (`E` in `Lex.hs`).
+    Exact(Ex),
+    /// Matches a payload token whose payload converts to this name
+    /// (`P` in `Lex.hs`).
+    Payload(Pn),
+    /// A nonterminal reference (`N` in `Lex.hs`).
+    NonTerm(Nt),
+}
+
+/// An input token: either a fixed token or a payload
+/// (`Token` in `Lex.hs`: `Empty empty | Payload payload`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Tok<Ex, Pl> {
+    Exact(Ex),
+    Payload(Pl),
+}
+
+/// A parse result — a *semantic* tree: it records nodes and production
+/// names, never the nonterminal a subtree was parsed at. That omission
+/// is what makes minimal-parenthesis printing possible.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Ast<Pl, Nd, Pr> {
+    Terminal(Pl),
+    NonTerminal {
+        node: Nd,
+        prod: Pr,
+        children: Vec<Ast<Pl, Nd, Pr>>,
+    },
+}
+
+/// Grammar validation and construction errors
+/// (`ContextFreeCtorError` in `Lex.hs`; ambiguity-related errors join
+/// when the ambiguity checker lands).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CfgError<Nt, Pr, Nd> {
+    /// `ContextFreeCtorNTsAreNotUnique` — the same nonterminal name
+    /// under two different nodes.
+    NtsNotUnique(Nt),
+    /// `ContextFreeCtorProdsAreNotUnique` — a production name used
+    /// twice within one node (or the same (nt, production) key twice).
+    ProdsNotUnique(Nd, Option<Pr>),
+    /// `ContextFreeCtorNTNotFound` — a `NonTerm` reference to a
+    /// nonterminal that does not exist.
+    NtNotFound(Nt),
+    /// `ContextFreeCtorStartNotFound` — start symbol is not a
+    /// nonterminal of the grammar.
+    StartNotFound(Nt),
+    /// `ContextFreeCtorNoNTs` — a node with no nonterminals.
+    NoNts(Nd),
+    /// `ContextFreeCtorNothingInSingleNT` — a single-nonterminal node
+    /// must not have a link production.
+    NothingInSingleNt(Nd, Nt),
+    /// `ContextFreeCtorNoNothing` — in a multi-nonterminal node every
+    /// nonterminal needs a link production.
+    NoNothing(Nd, Nt),
+    /// `ContextFreeCtorLinkContainsInfo` — link productions must not
+    /// contain payload symbols.
+    LinkContainsInfo(Nd, Nt),
+    /// `ContextFreeCtorThereShouldBeExactlyOneNTInLink`.
+    NotExactlyOneNtInLink(Nd, Nt),
+    /// `ContextFreeCtorLinkPointsOutside` — a link references a
+    /// nonterminal of another node.
+    LinkPointsOutside(Nd, Nt, Nt),
+    /// `ContextFreeCtorNotLoop` — the links of a node do not form a
+    /// single cycle covering all of its nonterminals.
+    NotALoop(Nd),
+}
+
+impl<Nt, Pr, Nd> fmt::Display for CfgError<Nt, Pr, Nd>
+where
+    Nt: fmt::Display,
+    Pr: fmt::Display,
+    Nd: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CfgError::NtsNotUnique(nt) => {
+                write!(f, "nonterminal `{nt}` appears under two nodes")
+            }
+            CfgError::ProdsNotUnique(nd, pr) => match pr {
+                Some(pr) => write!(f, "production `{pr}` used twice in node `{nd}`"),
+                None => write!(f, "duplicate link production in node `{nd}`"),
+            },
+            CfgError::NtNotFound(nt) => write!(f, "reference to unknown nonterminal `{nt}`"),
+            CfgError::StartNotFound(nt) => write!(f, "start nonterminal `{nt}` not in grammar"),
+            CfgError::NoNts(nd) => write!(f, "node `{nd}` has no nonterminals"),
+            CfgError::NothingInSingleNt(nd, nt) => write!(
+                f,
+                "nonterminal `{nt}` is alone in node `{nd}` and must not have a link"
+            ),
+            CfgError::NoNothing(nd, nt) => write!(
+                f,
+                "nonterminal `{nt}` of multi-nonterminal node `{nd}` has no link"
+            ),
+            CfgError::LinkContainsInfo(nd, nt) => write!(
+                f,
+                "link of `{nt}` in node `{nd}` must not contain payload symbols"
+            ),
+            CfgError::NotExactlyOneNtInLink(nd, nt) => write!(
+                f,
+                "link of `{nt}` in node `{nd}` must contain exactly one nonterminal"
+            ),
+            CfgError::LinkPointsOutside(nd, nt, target) => write!(
+                f,
+                "link of `{nt}` in node `{nd}` points outside the node, to `{target}`"
+            ),
+            CfgError::NotALoop(nd) => write!(
+                f,
+                "links of node `{nd}` do not form a single cycle over its nonterminals"
+            ),
+        }
+    }
+}
+
+impl<Nt, Pr, Nd> std::error::Error for CfgError<Nt, Pr, Nd>
+where
+    Nt: fmt::Display + fmt::Debug,
+    Pr: fmt::Display + fmt::Debug,
+    Nd: fmt::Display + fmt::Debug,
+{
+}
+
+/// Outcome of [`Grammar::check_ambiguity`] — the last stage of
+/// `contextFree`'s construction contract (`Lex.hs:378–386`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ambiguity<Ex, Pn> {
+    /// `ContextFreeCtorEmptyLang` — nothing is derivable from `start`
+    /// within the bound.
+    EmptyLang,
+    /// `ContextFreeCtorAmbiguous` — this string parses to two or more
+    /// distinct ASTs (the shortest witness found).
+    Ambiguous(Vec<Tok<Ex, Pn>>),
+    /// Nothing found up to the limit. Ambiguity is undecidable in
+    /// general, so acquittal is only up to the bound.
+    SeemsUnambiguous,
+}
+
+/// [`Grammar::check_ambiguity`] construction errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AmbiguityError {
+    /// `ContextFreeCtorWrongCount` — the limit must be at least 1.
+    WrongCount,
+}
+
+impl fmt::Display for AmbiguityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AmbiguityError::WrongCount => write!(f, "ambiguity check limit must be ≥ 1"),
+        }
+    }
+}
+
+impl std::error::Error for AmbiguityError {}
+
+/// Productions of one nonterminal: named productions and at most one
+/// link (`None`) production.
+pub type Prods<Ex, Pn, Nt, Pr> = BTreeMap<Option<Pr>, Vec<Sym<Ex, Pn, Nt>>>;
+/// The nonterminals of one node.
+pub type NodeNts<Ex, Pn, Nt, Pr> = BTreeMap<Nt, Prods<Ex, Pn, Nt, Pr>>;
+
+/// A context-free grammar: `node → nonterminal → production → symbols`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grammar<Ex, Pn, Nt, Pr, Nd> {
+    pub nodes: BTreeMap<Nd, NodeNts<Ex, Pn, Nt, Pr>>,
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord,
+    Pn: Ord,
+    Nt: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// Adds a production, rejecting duplicate nonterminal names across
+    /// nodes and duplicate production names within a node.
+    pub fn with_prod(
+        mut self,
+        node: Nd,
+        nt: Nt,
+        prod: Option<Pr>,
+        syms: Vec<Sym<Ex, Pn, Nt>>,
+    ) -> Result<Self, CfgError<Nt, Pr, Nd>> {
+        for (other_node, nts) in &self.nodes {
+            if nts.contains_key(&nt) && other_node != &node {
+                return Err(CfgError::NtsNotUnique(nt));
+            }
+        }
+        let nts = self.nodes.entry(node.clone()).or_default();
+        if let Some(pr) = &prod {
+            let taken = nts
+                .values()
+                .any(|prods| prods.contains_key(&Some(pr.clone())));
+            if taken {
+                return Err(CfgError::ProdsNotUnique(node, Some(pr.clone())));
+            }
+        }
+        let prods = nts.entry(nt).or_default();
+        if prods.contains_key(&prod) {
+            return Err(CfgError::ProdsNotUnique(node, prod));
+        }
+        prods.insert(prod, syms);
+        Ok(self)
+    }
+
+    /// Builds a grammar from `(node, nonterminal, production, symbols)`
+    /// rows.
+    pub fn from_prods(
+        rows: impl IntoIterator<Item = (Nd, Nt, Option<Pr>, Vec<Sym<Ex, Pn, Nt>>)>,
+    ) -> Result<Self, CfgError<Nt, Pr, Nd>> {
+        let mut grammar = Grammar {
+            nodes: BTreeMap::new(),
+        };
+        for (node, nt, prod, syms) in rows {
+            grammar = grammar.with_prod(node, nt, prod, syms)?;
+        }
+        Ok(grammar)
+    }
+
+    /// All nonterminal names, across nodes.
+    pub fn all_nts(&self) -> BTreeSet<&Nt> {
+        self.nodes.values().flat_map(|nts| nts.keys()).collect()
+    }
+
+    /// Runs all validation checks, in the same order as `Lex.hs`, so the
+    /// first error reported matches.
+    pub fn validate(&self, start: &Nt) -> Result<(), CfgError<Nt, Pr, Nd>> {
+        // 1. Nonterminal names are globally unique across nodes.
+        let mut nt_uses: BTreeMap<&Nt, usize> = BTreeMap::new();
+        for nts in self.nodes.values() {
+            for nt in nts.keys() {
+                *nt_uses.entry(nt).or_default() += 1;
+            }
+        }
+        if let Some((nt, _)) = nt_uses.iter().find(|(_, uses)| **uses > 1) {
+            return Err(CfgError::NtsNotUnique((*nt).clone()));
+        }
+
+        // 2. Production names are unique within a node.
+        for (node, nts) in &self.nodes {
+            let mut seen: BTreeSet<&Pr> = BTreeSet::new();
+            for pr in nts.values().flat_map(|prods| prods.keys().flatten()) {
+                if !seen.insert(pr) {
+                    return Err(CfgError::ProdsNotUnique(node.clone(), Some(pr.clone())));
+                }
+            }
+        }
+
+        // 3. Every NonTerm reference exists; start exists.
+        let all_nts = self.all_nts();
+        for prods_of_nt in self.nodes.values().flat_map(|nts| nts.values()) {
+            for syms in prods_of_nt.values() {
+                for sym in syms {
+                    if let Sym::NonTerm(nt) = sym {
+                        if !all_nts.contains(nt) {
+                            return Err(CfgError::NtNotFound(nt.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        if !all_nts.contains(start) {
+            return Err(CfgError::StartNotFound(start.clone()));
+        }
+
+        // 4. Node structure: links exist where needed and form one cycle.
+        for (node, nts) in &self.nodes {
+            match nts.len() {
+                0 => return Err(CfgError::NoNts(node.clone())),
+                1 => {
+                    let (nt, prods) = nts.iter().next().expect("len == 1");
+                    if prods.contains_key(&None) {
+                        return Err(CfgError::NothingInSingleNt(
+                            node.clone(),
+                            nt.clone(),
+                        ));
+                    }
+                }
+                _ => {
+                    let mut links: BTreeMap<&Nt, &Nt> = BTreeMap::new();
+                    for (nt, prods) in nts {
+                        let Some(link) = prods.get(&None) else {
+                            return Err(CfgError::NoNothing(node.clone(), nt.clone()));
+                        };
+                        if link.iter().any(|s| matches!(s, Sym::Payload(_))) {
+                            return Err(CfgError::LinkContainsInfo(node.clone(), nt.clone()));
+                        }
+                        let mut referenced = link.iter().filter_map(|s| match s {
+                            Sym::NonTerm(nt) => Some(nt),
+                            _ => None,
+                        });
+                        let Some(target) = referenced.next() else {
+                            return Err(CfgError::NotExactlyOneNtInLink(
+                                node.clone(),
+                                nt.clone(),
+                            ));
+                        };
+                        if referenced.next().is_some() {
+                            return Err(CfgError::NotExactlyOneNtInLink(
+                                node.clone(),
+                                nt.clone(),
+                            ));
+                        }
+                        if !nts.contains_key(target) {
+                            return Err(CfgError::LinkPointsOutside(
+                                node.clone(),
+                                nt.clone(),
+                                target.clone(),
+                            ));
+                        }
+                        links.insert(nt, target);
+                    }
+                    // `checkPermutation` in `Lex.hs`: injective, and a
+                    // single cycle from the first nonterminal covers all.
+                    let mut targets: BTreeSet<&Nt> = BTreeSet::new();
+                    if links.values().any(|t| !targets.insert(*t)) {
+                        return Err(CfgError::NotALoop(node.clone()));
+                    }
+                    let first = *links.keys().next().expect("node has ≥2 nts");
+                    let mut remaining: BTreeSet<&Nt> = links.keys().copied().collect();
+                    let mut current = first;
+                    while remaining.remove(current) {
+                        current = links[current];
+                    }
+                    if !remaining.is_empty() {
+                        return Err(CfgError::NotALoop(node.clone()));
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Printing errors (`PrintError` in `Lex.hs`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrintError<Nd, Nt, Pr> {
+    /// `PNodeNotFound` — the AST mentions a node the grammar lacks.
+    NodeNotFound(Nd),
+    /// `PWrongNode` — the nonterminal does not belong to this node.
+    WrongNode(Nt),
+    /// `PBadPayload` — a terminal's payload converts to a different
+    /// name than the production expects.
+    BadPayload,
+    /// `PNoPayload` — the production expects a terminal, the AST has a
+    /// nonterminal (or nothing) there.
+    NoPayload,
+    /// `PNoNT` — the production expects a nonterminal child, the AST
+    /// has a terminal (or nothing) there.
+    NoNt,
+    /// `PTooMany` — the AST has more children than the production has
+    /// symbols.
+    TooMany,
+    /// `PNoProd` — the AST's production name is not a production of
+    /// this node.
+    NoProd(Nd, Pr),
+    /// `PTerminal` — printing a bare terminal as the whole tree.
+    Terminal,
+}
+
+impl<Nd, Nt, Pr> fmt::Display for PrintError<Nd, Nt, Pr>
+where
+    Nd: fmt::Display,
+    Nt: fmt::Display,
+    Pr: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PrintError::NodeNotFound(nd) => write!(f, "AST mentions unknown node `{nd}`"),
+            PrintError::WrongNode(nt) => write!(f, "nonterminal `{nt}` not in this node"),
+            PrintError::BadPayload => write!(f, "terminal payload has the wrong name"),
+            PrintError::NoPayload => write!(f, "expected a terminal, found a nonterminal"),
+            PrintError::NoNt => write!(f, "expected a nonterminal, found a terminal"),
+            PrintError::TooMany => write!(f, "too many AST children for this production"),
+            PrintError::NoProd(nd, pr) => {
+                write!(f, "production `{pr}` is not a production of node `{nd}`")
+            }
+            PrintError::Terminal => write!(f, "cannot print a bare terminal as the tree"),
+        }
+    }
+}
+
+impl<Nd, Nt, Pr> std::error::Error for PrintError<Nd, Nt, Pr>
+where
+    Nd: fmt::Display + fmt::Debug,
+    Nt: fmt::Display + fmt::Debug,
+    Pr: fmt::Display + fmt::Debug,
+{
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + PartialEq,
+    Nt: Ord + Clone,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// Prints an AST back to tokens, starting at `start`.
+    ///
+    /// Precondition: `validate` passed for this grammar. The printer
+    /// walks the node's link cycle to place each subtree at the
+    /// nonterminal that can express it — emitting the link's literal
+    /// tokens (the parentheses) only when needed, which is exactly
+    /// minimal parenthesization.
+    ///
+    /// Inverse of parsing:
+    /// `print(ast) = Ok(tokens)` ⟹ `ast` parses from `tokens`;
+    /// if `ast` parses from `tokens`, `print(ast)` succeeds.
+    ///
+    /// Iterative (explicit worklist) — printing depth is bounded by the
+    /// stack, not the AST's, so arbitrarily deep trees print fine.
+    pub fn print<Pl: Clone>(
+        &self,
+        start: &Nt,
+        convert: impl Fn(&Pl) -> Pn,
+        ast: &Ast<Pl, Nd, Pr>,
+    ) -> Result<Vec<Tok<Ex, Pl>>, PrintError<Nd, Nt, Pr>> {
+        let Ast::NonTerminal { node, prod, children } = ast else {
+            return Err(PrintError::Terminal);
+        };
+        let convert = &convert;
+        let mut out = Vec::new();
+        // The worklist: `At` resolves a subtree at a nonterminal (walking
+        // the link cycle when needed); `Syms`/`Link` walk production
+        // bodies. Pushing the remainder before the child keeps order.
+        enum Frame<'x, Pl, Ex, Pn, Nt, Pr, Nd> {
+            At {
+                nt: &'x Nt,
+                node: &'x Nd,
+                prod: &'x Pr,
+                asts: &'x [Ast<Pl, Nd, Pr>],
+            },
+            Syms {
+                syms: &'x [Sym<Ex, Pn, Nt>],
+                i: usize,
+                ai: usize,
+                asts: &'x [Ast<Pl, Nd, Pr>],
+            },
+            Link {
+                syms: &'x [Sym<Ex, Pn, Nt>],
+                i: usize,
+                node: &'x Nd,
+                prod: &'x Pr,
+                asts: &'x [Ast<Pl, Nd, Pr>],
+            },
+        }
+        let mut stack = vec![Frame::At {
+            nt: start,
+            node,
+            prod,
+            asts: children,
+        }];
+        'outer: while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::At { nt, node, prod, asts } => {
+                    let node_nts = self
+                        .nodes
+                        .get(node)
+                        .ok_or_else(|| PrintError::NodeNotFound(node.clone()))?;
+                    let prods = node_nts
+                        .get(nt)
+                        .ok_or_else(|| PrintError::WrongNode(nt.clone()))?;
+                    let in_node = node_nts
+                        .values()
+                        .any(|ps| ps.contains_key(&Some(prod.clone())));
+                    if !in_node {
+                        return Err(PrintError::NoProd(node.clone(), prod.clone()));
+                    }
+                    if let Some(syms) = prods.get(&Some(prod.clone())) {
+                        stack.push(Frame::Syms { syms, i: 0, ai: 0, asts });
+                    } else if let Some(link) = prods.get(&None) {
+                        // Transparent link: literals are emitted; the
+                        // single nonterminal reference moves the *same*
+                        // subtree to the next nonterminal of the cycle.
+                        stack.push(Frame::Link {
+                            syms: link,
+                            i: 0,
+                            node,
+                            prod,
+                            asts,
+                        });
+                    } else {
+                        unreachable!("validated grammars always resolve the production here")
+                    }
+                }
+                Frame::Syms { syms, mut i, mut ai, asts } => {
+                    while i < syms.len() {
+                        match &syms[i] {
+                            Sym::Exact(ex) => {
+                                out.push(Tok::Exact(ex.clone()));
+                                i += 1;
+                            }
+                            Sym::Payload(pn) => match asts.get(ai) {
+                                Some(Ast::Terminal(pl)) => {
+                                    if convert(pl) != *pn {
+                                        return Err(PrintError::BadPayload);
+                                    }
+                                    out.push(Tok::Payload(pl.clone()));
+                                    i += 1;
+                                    ai += 1;
+                                }
+                                _ => return Err(PrintError::NoPayload),
+                            },
+                            Sym::NonTerm(nt) => match asts.get(ai) {
+                                Some(Ast::NonTerminal { node, prod, children }) => {
+                                    let rest = Frame::Syms {
+                                        syms,
+                                        i: i + 1,
+                                        ai: ai + 1,
+                                        asts,
+                                    };
+                                    stack.push(rest);
+                                    stack.push(Frame::At {
+                                        nt,
+                                        node,
+                                        prod,
+                                        asts: children,
+                                    });
+                                    continue 'outer;
+                                }
+                                _ => return Err(PrintError::NoNt),
+                            },
+                        }
+                    }
+                    if ai < asts.len() {
+                        return Err(PrintError::TooMany);
+                    }
+                }
+                Frame::Link { syms, mut i, node, prod, asts } => {
+                    while i < syms.len() {
+                        match &syms[i] {
+                            Sym::Exact(ex) => {
+                                out.push(Tok::Exact(ex.clone()));
+                                i += 1;
+                            }
+                            Sym::Payload(_) => {
+                                unreachable!("validated links carry no payload symbols")
+                            }
+                            Sym::NonTerm(next_nt) => {
+                                let rest = Frame::Link {
+                                    syms,
+                                    i: i + 1,
+                                    node,
+                                    prod,
+                                    asts,
+                                };
+                                stack.push(rest);
+                                stack.push(Frame::At {
+                                    nt: next_nt,
+                                    node,
+                                    prod,
+                                    asts,
+                                });
+                                continue 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord + Clone,
+    Pn: Ord + Clone,
+    Nt: Ord + Clone + fmt::Debug,
+    Pr: Ord + Clone,
+    Nd: Ord + Clone,
+{
+    /// Parses `tokens` starting from `start`, returning **all distinct**
+    /// ASTs. Precondition: `validate` passed (unknown nonterminals panic).
+    ///
+    /// Multiple results mean the grammar is ambiguous on this input —
+    /// ambiguity is surfaced, never hidden by ordering. An empty result
+    /// means no parse. Named productions contribute
+    /// `Ast::NonTerminal`s; link productions are *transparent*: they
+    /// consume their literal tokens but contribute only their single
+    /// child subtree (this is how `a + a * a` and `a + (a * a)` parse to
+    /// the identical AST).
+    ///
+    /// Reference implementation: memoized span-forest over
+    /// `(start, end, nonterminal)`. O(n³·|G|)-ish; a table-driven fast
+    /// path can replace it behind this same signature later.
+    ///
+    /// The reversibility law, testable end to end:
+    /// `ast ∈ parse(tokens)` ⟹ `print(ast) = Ok(tokens')` with
+    /// `ast ∈ parse(tokens')`.
+    pub fn parse<Pl: Clone + PartialEq>(
+        &self,
+        start: &Nt,
+        convert: impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+    ) -> Vec<Ast<Pl, Nd, Pr>> {
+        let mut memo = BTreeMap::new();
+        let mut in_progress = BTreeSet::new();
+        self.forest(&convert, tokens, 0, tokens.len(), start, &mut memo, &mut in_progress)
+    }
+
+    /// Heuristically checks the language for non-emptiness and
+    /// unambiguity — the `CheckCFGAmbiguity.checkAmbiguity` stage of
+    /// `contextFree` (`Lex.hs:378–386`).
+    ///
+    /// Enumerates every string derivable from `start` up to `count`
+    /// terminals (a budgeted search: ambiguity is undecidable, so this
+    /// is sound when it *finds* ambiguity and merely
+    /// [`Ambiguity::SeemsUnambiguous`] when it does not), then parses
+    /// each string and counts distinct ASTs.
+    ///
+    /// Consistency guarantee: this reports ambiguity exactly where
+    /// [`Grammar::parse`] would return two or more ASTs. One deliberate
+    /// deviation from derivation-counting checkers: grammars with
+    /// token-less cycles (`a → a a | ε`) are infinitely ambiguous as
+    /// derivation trees, but `parse` computes the least fixed point and
+    /// returns a finite AST set — this check mirrors that, rather than
+    /// rejecting.
+    pub fn check_ambiguity(
+        &self,
+        start: &Nt,
+        count: usize,
+    ) -> Result<Ambiguity<Ex, Pn>, AmbiguityError> {
+        if count == 0 {
+            return Err(AmbiguityError::WrongCount);
+        }
+        let mut strings: Vec<Vec<Tok<Ex, Pn>>> =
+            self.derivable_strings(start, count).into_iter().collect();
+        if strings.is_empty() {
+            return Ok(Ambiguity::EmptyLang);
+        }
+        strings.sort_by_key(|s| s.len());
+        for string in strings {
+            if self.parse::<Pn>(start, |x: &Pn| x.clone(), &string).len() >= 2 {
+                return Ok(Ambiguity::Ambiguous(string));
+            }
+        }
+        Ok(Ambiguity::SeemsUnambiguous)
+    }
+
+    /// Every string of ≤ `limit` terminals derivable from `start` —
+    /// bounded breadth over sentential forms: states are deduplicated,
+    /// over-long terminal projections are pruned, and a generous
+    /// expansion budget guarantees termination on pathological
+    /// (token-less-cycle) grammars.
+    fn derivable_strings(&self, start: &Nt, limit: usize) -> BTreeSet<Vec<Tok<Ex, Pn>>> {
+        let max_prod_len = self
+            .nodes
+            .values()
+            .flat_map(|nts| nts.values())
+            .flat_map(|prods| prods.values())
+            .map(|syms| syms.len())
+            .max()
+            .unwrap_or(0);
+        let total_prods: usize = self
+            .nodes
+            .values()
+            .flat_map(|nts| nts.values())
+            .map(|prods| prods.len())
+            .sum();
+        let budget = limit * (max_prod_len + 1) + 2 * total_prods + 8;
+
+        let mut visited: BTreeSet<(Vec<Tok<Ex, Pn>>, Vec<Sym<Ex, Pn, Nt>>)> = BTreeSet::new();
+        let mut found: BTreeSet<Vec<Tok<Ex, Pn>>> = BTreeSet::new();
+        let mut expansions = 0usize;
+        let mut queue: VecDeque<(Vec<Tok<Ex, Pn>>, Vec<Sym<Ex, Pn, Nt>>)> =
+            VecDeque::from([(Vec::new(), vec![Sym::NonTerm(start.clone())])]);
+
+        while let Some((string, tail)) = queue.pop_front() {
+            match tail.first() {
+                None => {
+                    found.insert(string);
+                }
+                Some(Sym::NonTerm(nt)) => {
+                    expansions += 1;
+                    if expansions > budget {
+                        break;
+                    }
+                    let (_, prods) = self.node_and_prods_of(nt);
+                    let rest = tail[1..].to_vec();
+                    for syms in prods.values() {
+                        let mut new_tail: Vec<Sym<Ex, Pn, Nt>> = syms.clone();
+                        new_tail.extend(rest.iter().cloned());
+                        // Fold leading terminals into the string so states
+                        // are canonical for deduplication.
+                        let mut new_string = string.clone();
+                        while let Some(sym) = new_tail.first() {
+                            match sym {
+                                Sym::Exact(ex) => {
+                                    new_string.push(Tok::Exact(ex.clone()));
+                                    new_tail.remove(0);
+                                }
+                                Sym::Payload(pn) => {
+                                    new_string.push(Tok::Payload(pn.clone()));
+                                    new_tail.remove(0);
+                                }
+                                Sym::NonTerm(_) => break,
+                            }
+                        }
+                        // Prune on the full terminal projection: anything
+                        // already over the limit can never shrink.
+                        let terminal_projection = new_string.len()
+                            + new_tail
+                                .iter()
+                                .filter(|s| !matches!(s, Sym::NonTerm(_)))
+                                .count();
+                        if terminal_projection > limit {
+                            continue;
+                        }
+                        if visited.insert((new_string.clone(), new_tail.clone())) {
+                            queue.push_back((new_string, new_tail));
+                        }
+                    }
+                }
+                Some(_) => unreachable!("terminals are folded before enqueueing"),
+            }
+        }
+        found
+    }
+
+    /// All distinct ASTs of `nt` spanning `tokens[start..end]`.
+    fn forest<Pl: Clone + PartialEq>(
+        &self,
+        convert: &impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+        start: usize,
+        end: usize,
+        nt: &Nt,
+        memo: &mut BTreeMap<(usize, usize, Nt), Vec<Ast<Pl, Nd, Pr>>>,
+        in_progress: &mut BTreeSet<(usize, usize, Nt)>,
+    ) -> Vec<Ast<Pl, Nd, Pr>> {
+        let key = (start, end, nt.clone());
+        if let Some(done) = memo.get(&key) {
+            return done.clone();
+        }
+        // Cyclic (left-recursive / link-chain) self-reference contributes
+        // nothing: a derivation needing itself over the identical span
+        // consumes no tokens and yields no tree.
+        if in_progress.contains(&key) {
+            return Vec::new();
+        }
+        in_progress.insert(key.clone());
+
+        let (node, prods) = self.node_and_prods_of(nt);
+        let mut results: Vec<Ast<Pl, Nd, Pr>> = Vec::new();
+        for (prod_key, syms) in prods {
+            let mut derivations: Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)> = Vec::new();
+            let mut children = Vec::new();
+            self.match_seq(
+                convert,
+                tokens,
+                syms,
+                start,
+                end,
+                &mut children,
+                &mut derivations,
+                memo,
+                in_progress,
+            );
+            for (reached, children) in derivations {
+                if reached != end {
+                    continue;
+                }
+                match prod_key {
+                    Some(prod) => results.push(Ast::NonTerminal {
+                        node: node.clone(),
+                        prod: prod.clone(),
+                        children,
+                    }),
+                    None => {
+                        // Transparent link: exactly one child by validation.
+                        let [only] = children.as_slice() else {
+                            unreachable!("validated links have exactly one nonterminal")
+                        };
+                        results.push(only.clone());
+                    }
+                }
+            }
+        }
+
+        in_progress.remove(&key);
+        let results = dedup_in_order(results);
+        memo.insert(key, results.clone());
+        results
+    }
+
+    /// Matches a production's symbols from `pos`, collecting AST children
+    /// (`Payload` and `NonTerm` contribute; `Exact` does not). Full
+    /// matches within `limit` are appended as `(end, children)`.
+    #[allow(clippy::too_many_arguments)]
+    fn match_seq<Pl: Clone + PartialEq>(
+        &self,
+        convert: &impl Fn(&Pl) -> Pn,
+        tokens: &[Tok<Ex, Pl>],
+        syms: &[Sym<Ex, Pn, Nt>],
+        pos: usize,
+        limit: usize,
+        children: &mut Vec<Ast<Pl, Nd, Pr>>,
+        out: &mut Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)>,
+        memo: &mut BTreeMap<(usize, usize, Nt), Vec<Ast<Pl, Nd, Pr>>>,
+        in_progress: &mut BTreeSet<(usize, usize, Nt)>,
+    ) {
+        match syms.split_first() {
+            None => out.push((pos, children.clone())),
+            Some((Sym::Exact(ex), rest)) => {
+                if pos < limit && matches!(&tokens[pos], Tok::Exact(t) if t == ex) {
+                    self.match_seq(convert, tokens, rest, pos + 1, limit, children, out, memo, in_progress);
+                }
+            }
+            Some((Sym::Payload(pn), rest)) => {
+                if pos < limit {
+                    if let Tok::Payload(pl) = &tokens[pos] {
+                        if convert(pl) == *pn {
+                            children.push(Ast::Terminal(pl.clone()));
+                            self.match_seq(convert, tokens, rest, pos + 1, limit, children, out, memo, in_progress);
+                            children.pop();
+                        }
+                    }
+                }
+            }
+            Some((Sym::NonTerm(nt), rest)) => {
+                for sub_end in pos..=limit {
+                    let sub = self.forest(convert, tokens, pos, sub_end, nt, memo, in_progress);
+                    for ast in sub {
+                        children.push(ast);
+                        self.match_seq(convert, tokens, rest, sub_end, limit, children, out, memo, in_progress);
+                        children.pop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<Ex, Pn, Nt, Pr, Nd> Grammar<Ex, Pn, Nt, Pr, Nd>
+where
+    Ex: Ord,
+    Pn: Ord,
+    Nt: Ord,
+    Pr: Ord,
+    Nd: Ord,
+{
+    /// The node containing `nt`, and its productions.
+    pub(crate) fn node_and_prods_of(&self, nt: &Nt) -> (&Nd, &Prods<Ex, Pn, Nt, Pr>) {
+        self.nodes
+            .iter()
+            .find_map(|(nd, nts)| nts.get(nt).map(|prods| (nd, prods)))
+            .expect("nonterminal not in grammar (validate first)")
+    }
+}
+
+/// Order-preserving deduplication (quadratic; AST counts are tiny).
+fn dedup_in_order<Pl: Clone + PartialEq, Nd: PartialEq, Pr: PartialEq>(
+    results: Vec<Ast<Pl, Nd, Pr>>,
+) -> Vec<Ast<Pl, Nd, Pr>> {
+    let mut out: Vec<Ast<Pl, Nd, Pr>> = Vec::with_capacity(results.len());
+    for r in results {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type G = Grammar<&'static str, &'static str, &'static str, &'static str, &'static str>;
+    type E = CfgError<&'static str, &'static str, &'static str>;
+
+    fn e(x: &'static str) -> Sym<&'static str, &'static str, &'static str> {
+        Sym::Exact(x)
+    }
+    fn p(x: &'static str) -> Sym<&'static str, &'static str, &'static str> {
+        Sym::Payload(x)
+    }
+    fn n(x: &'static str) -> Sym<&'static str, &'static str, &'static str> {
+        Sym::NonTerm(x)
+    }
+
+    /// The doc example from `Lex.hs:462–475`.
+    fn expr_grammar() -> G {
+        G::from_prods([
+            ("expr", "term", Some("id"), vec![p("id")]),
+            ("expr", "term", None, vec![e("("), n("expr"), e(")")]),
+            ("expr", "product", None, vec![n("term")]),
+            ("expr", "product", Some("times"), vec![n("product"), e("*"), n("term")]),
+            ("expr", "expr", None, vec![n("product")]),
+            ("expr", "expr", Some("plus"), vec![n("expr"), e("+"), n("product")]),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn doc_grammar_validates() {
+        assert_eq!(expr_grammar().validate(&"expr"), Ok(()));
+    }
+
+    /// The two grammars `Main.hs` builds out of `o.test`.
+    #[test]
+    fn o_test_grammars_validate() {
+        let x = G::from_prods([
+            ("X", "X", Some("0"), vec![e("x")]),
+            ("X", "X", Some("1"), vec![n("X"), e("'")]),
+        ])
+        .unwrap();
+        assert_eq!(x.validate(&"X"), Ok(()));
+
+        let a = G::from_prods([
+            ("A", "A1", Some("0"), vec![n("X")]),
+            ("A", "A1", None, vec![e("("), n("A0"), e(")")]),
+            ("A", "A0", None, vec![n("A1")]),
+            ("A", "A0", Some("1"), vec![n("A1"), e("->"), n("A0")]),
+        ])
+        .unwrap();
+        // Referenced `X` must exist for validation to pass.
+        let a = a
+            .with_prod("X", "X", Some("0"), vec![e("x")])
+            .unwrap()
+            .with_prod("X", "X", Some("1"), vec![n("X"), e("'")])
+            .unwrap();
+        assert_eq!(a.validate(&"A0"), Ok(()));
+    }
+
+    #[test]
+    fn duplicate_nt_across_nodes_rejected() {
+        let err = expr_grammar()
+            .with_prod("other", "term", Some("x"), vec![e("t")])
+            .unwrap_err();
+        assert_eq!(err, E::NtsNotUnique("term"));
+    }
+
+    #[test]
+    fn duplicate_prod_in_node_rejected() {
+        let err = expr_grammar()
+            .with_prod("expr", "product", Some("id"), vec![n("term")])
+            .unwrap_err();
+        assert_eq!(err, E::ProdsNotUnique("expr", Some("id")));
+
+        // Same (nt, production) key twice is also a duplicate.
+        let err = G::from_prods([
+            ("expr", "term", Some("id"), vec![p("id")]),
+            ("expr", "term", Some("id"), vec![p("id"), p("id")]),
+        ])
+        .unwrap_err();
+        assert_eq!(err, E::ProdsNotUnique("expr", Some("id")));
+    }
+
+    #[test]
+    fn dangling_nt_reference_rejected() {
+        let err = G::from_prods([
+            ("expr", "expr", Some("id"), vec![n("missing")]),
+        ])
+        .unwrap()
+        .validate(&"expr")
+        .unwrap_err();
+        assert_eq!(err, E::NtNotFound("missing"));
+    }
+
+    #[test]
+    fn missing_start_rejected() {
+        let err = expr_grammar().validate(&"nope").unwrap_err();
+        assert_eq!(err, E::StartNotFound("nope"));
+    }
+
+    #[test]
+    fn empty_node_rejected() {
+        let mut g = expr_grammar();
+        g.nodes.insert("hollow", BTreeMap::new());
+        let err = g.validate(&"expr").unwrap_err();
+        assert_eq!(err, E::NoNts("hollow"));
+    }
+
+    #[test]
+    fn link_in_single_nt_node_rejected() {
+        let err = G::from_prods([
+            ("solo", "s", Some("a"), vec![e("a")]),
+            ("solo", "s", None, vec![n("s")]),
+        ])
+        .unwrap()
+        .validate(&"s")
+        .unwrap_err();
+        assert_eq!(err, E::NothingInSingleNt("solo", "s"));
+    }
+
+    #[test]
+    fn missing_link_in_multi_nt_node_rejected() {
+        let mut g = expr_grammar();
+        // Rename term's link to a named production — now nothing links.
+        let prods = g.nodes.get_mut("expr").unwrap().get_mut("term").unwrap();
+        let link = prods.remove(&None).unwrap();
+        prods.insert(Some("wrap"), link);
+        let err = g.validate(&"expr").unwrap_err();
+        assert_eq!(err, E::NoNothing("expr", "term"));
+    }
+
+    #[test]
+    fn link_with_payload_rejected() {
+        let err = G::from_prods([
+            ("nd", "a", None, vec![e("("), p("x"), n("b"), e(")")]),
+            ("nd", "b", None, vec![n("a")]),
+            ("nd", "a", Some("leaf"), vec![e("a")]),
+            ("nd", "b", Some("leafb"), vec![e("b")]),
+        ])
+        .unwrap()
+        .validate(&"a")
+        .unwrap_err();
+        assert_eq!(err, E::LinkContainsInfo("nd", "a"));
+    }
+
+    #[test]
+    fn link_with_wrong_nt_count_rejected() {
+        // Two nonterminals in a link.
+        let err = G::from_prods([
+            ("nd", "a", None, vec![n("b"), n("b")]),
+            ("nd", "b", None, vec![n("a")]),
+            ("nd", "a", Some("leaf"), vec![e("a")]),
+            ("nd", "b", Some("leafb"), vec![e("b")]),
+        ])
+        .unwrap()
+        .validate(&"a")
+        .unwrap_err();
+        assert_eq!(err, E::NotExactlyOneNtInLink("nd", "a"));
+
+        // Zero nonterminals in a link.
+        let err = G::from_prods([
+            ("nd", "a", None, vec![e("x")]),
+            ("nd", "b", None, vec![n("a")]),
+            ("nd", "a", Some("leaf"), vec![e("a")]),
+            ("nd", "b", Some("leafb"), vec![e("b")]),
+        ])
+        .unwrap()
+        .validate(&"a")
+        .unwrap_err();
+        assert_eq!(err, E::NotExactlyOneNtInLink("nd", "a"));
+    }
+
+    #[test]
+    fn link_pointing_outside_rejected() {
+        let err = G::from_prods([
+            ("nd", "a", None, vec![n("outside")]),
+            ("nd", "b", None, vec![n("a")]),
+            ("nd", "a", Some("leaf"), vec![e("a")]),
+            ("nd", "b", Some("leafb"), vec![e("b")]),
+            ("nd2", "outside", Some("leaf"), vec![e("o")]),
+        ])
+        .unwrap()
+        .validate(&"a")
+        .unwrap_err();
+        assert_eq!(err, E::LinkPointsOutside("nd", "a", "outside"));
+    }
+
+    #[test]
+    fn links_must_form_single_cycle() {
+        // A 2-cycle plus a self-loop is injective but not one cycle.
+        let err = G::from_prods([
+            ("nd", "a", None, vec![n("b")]),
+            ("nd", "b", None, vec![n("a")]),
+            ("nd", "c", None, vec![n("c")]),
+            ("nd", "a", Some("leafa"), vec![e("a")]),
+            ("nd", "b", Some("leafb"), vec![e("b")]),
+            ("nd", "c", Some("leafc"), vec![e("c")]),
+        ])
+        .unwrap()
+        .validate(&"a")
+        .unwrap_err();
+        assert_eq!(err, E::NotALoop("nd"));
+
+        // A chain (not injective) is not a cycle either.
+        let err = G::from_prods([
+            ("nd", "a", None, vec![n("b")]),
+            ("nd", "b", None, vec![n("c")]),
+            ("nd", "c", None, vec![n("b")]),
+            ("nd", "a", Some("leafa"), vec![e("a")]),
+            ("nd", "b", Some("leafb"), vec![e("b")]),
+            ("nd", "c", Some("leafc"), vec![e("c")]),
+        ])
+        .unwrap()
+        .validate(&"a")
+        .unwrap_err();
+        assert_eq!(err, E::NotALoop("nd"));
+    }
+
+    // -----------------------------------------------------------------
+    // Printer (Lex.hs 484–504)
+
+    type A = Ast<&'static str, &'static str, &'static str>;
+    type PE = PrintError<&'static str, &'static str, &'static str>;
+    type T = Tok<&'static str, &'static str>;
+
+    fn term(x: &'static str) -> A {
+        Ast::Terminal(x)
+    }
+    fn nd(node: &'static str, prod: &'static str, children: Vec<A>) -> A {
+        Ast::NonTerminal { node, prod, children }
+    }
+    fn id(x: &'static str) -> A {
+        nd("expr", "id", vec![term(x)])
+    }
+    fn toks2(items: &[T]) -> Vec<T> {
+        items.to_vec()
+    }
+
+    #[test]
+    fn print_flat() {
+        // `a + a * a` needs no parentheses.
+        let g = expr_grammar();
+        let ast = nd("expr", "plus", vec![
+            id("a"),
+            nd("expr", "times", vec![id("a"), id("a")]),
+        ]);
+        assert_eq!(
+            g.print(&"expr", |_: &&'static str| "id", &ast).unwrap(),
+            toks2(&[
+                T::Payload("a"), T::Exact("+"),
+                T::Payload("a"), T::Exact("*"), T::Payload("a"),
+            ])
+        );
+    }
+
+    #[test]
+    fn print_minimal_parens() {
+        // `(a + a) * a`: a `plus` sits where only a `term` is allowed, so
+        // the printer follows term's link `( expr )` — parens appear
+        // exactly when the precedence layering demands them.
+        let g = expr_grammar();
+        let ast = nd("expr", "times", vec![
+            nd("expr", "plus", vec![id("a"), id("a")]),
+            id("a"),
+        ]);
+        assert_eq!(
+            g.print(&"expr", |_: &&'static str| "id", &ast).unwrap(),
+            toks2(&[
+                T::Exact("("), T::Payload("a"), T::Exact("+"), T::Payload("a"), T::Exact(")"),
+                T::Exact("*"), T::Payload("a"),
+            ])
+        );
+    }
+
+    #[test]
+    fn print_error_cases() {
+        let g = expr_grammar();
+        let conv = |_: &&'static str| "id";
+
+        assert_eq!(g.print(&"expr", conv, &term("a")), Err(PE::Terminal));
+        assert_eq!(
+            g.print(&"expr", conv, &nd("ghost", "id", vec![term("a")])),
+            Err(PE::NodeNotFound("ghost"))
+        );
+        assert_eq!(
+            g.print(&"expr", conv, &nd("expr", "nope", vec![term("a")])),
+            Err(PE::NoProd("expr", "nope"))
+        );
+        // Two children for a production with one payload symbol.
+        assert_eq!(
+            g.print(&"expr", conv, &nd("expr", "id", vec![term("a"), term("a")])),
+            Err(PE::TooMany)
+        );
+        // Nonterminal child where a payload symbol expects a terminal.
+        assert_eq!(
+            g.print(&"expr", conv, &nd("expr", "id", vec![id("a")])),
+            Err(PE::NoPayload)
+        );
+        // Terminal child where a nonterminal is expected (`plus` = N expr …).
+        assert_eq!(
+            g.print(&"expr", conv, &nd("expr", "plus", vec![term("a"), id("a")])),
+            Err(PE::NoNt)
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Parser (Lex.hs 478–491)
+
+    fn parse_toks(items: &[T]) -> Vec<T> {
+        items.to_vec()
+    }
+    fn pe(x: &'static str) -> T {
+        T::Payload(x)
+    }
+    fn ex(x: &'static str) -> T {
+        T::Exact(x)
+    }
+
+    fn plus_tree() -> A {
+        // a + a * a
+        nd("expr", "plus", vec![
+            id("a"),
+            nd("expr", "times", vec![id("a"), id("a")]),
+        ])
+    }
+
+    #[test]
+    fn parse_precedence() {
+        let g = expr_grammar();
+        let conv = |_: &&'static str| "id";
+        assert_eq!(
+            g.parse(&"expr", conv, &parse_toks(&[
+                pe("a"), ex("+"), pe("a"), ex("*"), pe("a"),
+            ])),
+            vec![plus_tree()],
+        );
+    }
+
+    #[test]
+    fn parse_parens_collapse() {
+        // Parenthesized input yields the *identical* AST — links are
+        // transparent.
+        let g = expr_grammar();
+        let conv = |_: &&'static str| "id";
+        assert_eq!(
+            g.parse(&"expr", conv, &parse_toks(&[
+                pe("a"), ex("+"), ex("("), pe("a"), ex("*"), pe("a"), ex(")"),
+            ])),
+            vec![plus_tree()],
+        );
+    }
+
+    #[test]
+    fn parse_incomplete_is_empty() {
+        let g = expr_grammar();
+        let conv = |_: &&'static str| "id";
+        assert_eq!(
+            g.parse(&"expr", conv, &parse_toks(&[
+                pe("a"), ex("+"), ex("("), pe("a"), ex("*"), pe("a"),
+            ])),
+            Vec::<A>::new(),
+        );
+    }
+
+    #[test]
+    fn parse_o_test_arrow_grammar() {
+        // The `o.test` inner language: `X -> X` is a right-associated
+        // arrow with payload variables of node X.
+        let g = G::from_prods([
+            ("X", "X", Some("0"), vec![p("X")]),
+            ("X", "X", Some("1"), vec![n("X"), e("'")]),
+            ("A", "A1", Some("0"), vec![n("X")]),
+            ("A", "A1", None, vec![e("("), n("A0"), e(")")]),
+            ("A", "A0", None, vec![n("A1")]),
+            ("A", "A0", Some("1"), vec![n("A1"), e("->"), n("A0")]),
+        ])
+        .unwrap();
+        assert_eq!(g.validate(&"A0"), Ok(()));
+
+        let x_leaf = || nd("X", "0", vec![term("X")]);
+        // The trailing X, parsed at A0, routes through A0's link into
+        // A1's production `0` — links are transparent, so both children
+        // are A/0 nodes.
+        let expected = nd("A", "1", vec![
+            nd("A", "0", vec![x_leaf()]),
+            nd("A", "0", vec![x_leaf()]),
+        ]);
+        assert_eq!(
+            g.parse(&"A0", |x: &&'static str| *x, &parse_toks(&[
+                pe("X"), ex("->"), pe("X"),
+            ])),
+            vec![expected],
+        );
+
+        // Parentheses route through A1's link and still collapse.
+        let parenthesized = nd("A", "1", vec![
+            nd("A", "0", vec![x_leaf()]),
+            nd("A", "1", vec![
+                nd("A", "0", vec![x_leaf()]),
+                nd("A", "0", vec![x_leaf()]),
+            ]),
+        ]);
+        assert_eq!(
+            g.parse(&"A0", |x: &&'static str| *x, &parse_toks(&[
+                pe("X"), ex("->"), ex("("), pe("X"), ex("->"), pe("X"), ex(")"),
+            ])),
+            vec![parenthesized],
+        );
+    }
+
+    #[test]
+    fn ambiguity_is_surfaced_not_hidden() {
+        // Two named productions with identical symbols: both parse.
+        let g = G::from_prods([
+            ("e", "e", Some("x"), vec![e("x")]),
+            ("e", "e", Some("y"), vec![e("x")]),
+        ])
+        .unwrap();
+        assert_eq!(g.validate(&"e"), Ok(()));
+        let results = g.parse(&"e", |_: &&'static str| "x", &parse_toks(&[ex("x")]));
+        assert_eq!(results.len(), 2);
+        assert!(results.contains(&nd("e", "x", vec![])));
+        assert!(results.contains(&nd("e", "y", vec![])));
+    }
+
+    #[test]
+    fn empty_production_parses_empty_input() {
+        let g = G::from_prods([
+            ("e", "e", Some("empty"), vec![]),
+            ("e", "e", Some("one"), vec![e("x")]),
+        ])
+        .unwrap();
+        assert_eq!(g.validate(&"e"), Ok(()));
+        assert_eq!(
+            g.parse(&"e", |_: &&'static str| "x", &[]),
+            vec![nd("e", "empty", vec![])],
+        );
+    }
+
+    #[test]
+    fn parse_print_round_trips() {
+        // Whatever parses, prints; and re-parsing the print output yields
+        // the same single AST.
+        let g = expr_grammar();
+        let conv = |_: &&'static str| "id";
+        let inputs: Vec<Vec<T>> = vec![
+            parse_toks(&[pe("a")]),
+            parse_toks(&[pe("a"), ex("+"), pe("a"), ex("*"), pe("a")]),
+            parse_toks(&[ex("("), pe("a"), ex(")")]),
+            parse_toks(&[pe("a"), ex("*"), ex("("), pe("a"), ex("+"), pe("a"), ex(")")]),
+        ];
+        for tokens in inputs {
+            for ast in g.parse(&"expr", conv, &tokens) {
+                let printed = g.print(&"expr", conv, &ast).expect("parsed AST must print");
+                assert_eq!(g.parse(&"expr", conv, &printed), vec![ast]);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Ambiguity checking (CheckCFGAmbiguity port)
+
+    #[test]
+    fn ambiguity_doc_grammar_is_clean() {
+        let g = expr_grammar();
+        assert_eq!(
+            g.check_ambiguity(&"expr", 10),
+            Ok(Ambiguity::SeemsUnambiguous)
+        );
+    }
+
+    #[test]
+    fn ambiguity_wrong_count() {
+        let g = expr_grammar();
+        assert_eq!(g.check_ambiguity(&"expr", 0), Err(AmbiguityError::WrongCount));
+    }
+
+    #[test]
+    fn ambiguity_classic_associativity() {
+        // e → e + e | id — the textbook ambiguity, visible at length 5.
+        let g = G::from_prods([
+            ("e", "e", Some("plus"), vec![n("e"), e("+"), n("e")]),
+            ("e", "e", Some("id"), vec![p("id")]),
+        ])
+        .unwrap();
+        assert_eq!(g.validate(&"e"), Ok(()));
+        assert_eq!(
+            g.check_ambiguity(&"e", 5),
+            Ok(Ambiguity::Ambiguous(vec![
+                pe("id"), ex("+"), pe("id"), ex("+"), pe("id"),
+            ]))
+        );
+    }
+
+    #[test]
+    fn ambiguity_identical_productions() {
+        let g = G::from_prods([
+            ("e", "e", Some("x"), vec![e("x")]),
+            ("e", "e", Some("y"), vec![e("x")]),
+        ])
+        .unwrap();
+        assert_eq!(
+            g.check_ambiguity(&"e", 3),
+            Ok(Ambiguity::Ambiguous(vec![ex("x")]))
+        );
+    }
+
+    #[test]
+    fn ambiguity_empty_language() {
+        // A self-referential production with no terminals: nothing derivable.
+        let g = G::from_prods([("e", "e", Some("loop"), vec![n("e")])]).unwrap();
+        assert_eq!(g.validate(&"e"), Ok(()));
+        assert_eq!(g.check_ambiguity(&"e", 5), Ok(Ambiguity::EmptyLang));
+    }
+
+    #[test]
+    fn ambiguity_o_test_grammar_is_clean() {
+        let g = G::from_prods([
+            ("X", "X", Some("0"), vec![p("X")]),
+            ("X", "X", Some("1"), vec![n("X"), e("'")]),
+            ("A", "A1", Some("0"), vec![n("X")]),
+            ("A", "A1", None, vec![e("("), n("A0"), e(")")]),
+            ("A", "A0", None, vec![n("A1")]),
+            ("A", "A0", Some("1"), vec![n("A1"), e("->"), n("A0")]),
+        ])
+        .unwrap();
+        assert_eq!(g.check_ambiguity(&"A0", 4), Ok(Ambiguity::SeemsUnambiguous));
+    }
+
+    #[test]
+    fn ambiguity_check_terminates_on_tokenless_cycles() {
+        // a → ε | a a: infinitely many derivation trees, but `parse`
+        // computes the least fixed point and returns one AST for each
+        // string — the check mirrors the parser and terminates.
+        let g = G::from_prods([
+            ("a", "a", Some("empty"), vec![]),
+            ("a", "a", Some("dup"), vec![n("a"), n("a")]),
+        ])
+        .unwrap();
+        assert_eq!(g.validate(&"a"), Ok(()));
+        assert_eq!(g.check_ambiguity(&"a", 3), Ok(Ambiguity::SeemsUnambiguous));
+    }
+
+}
