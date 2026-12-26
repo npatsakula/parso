@@ -253,8 +253,11 @@ fn simd_source_matches_the_scanner() {
 // ---------------------------------------------------------------------
 // The fused cursor's differential (docs/fused-walk.md rung 1): the
 // pull token stream must equal the emitted scanner's — spans, kinds,
-// verdicts — because both derive from the same automata (first-kind
-// dispatch + the token's own DFA vs the merged emission).
+// verdicts — because both derive from the same automata. Since rung
+// (b) the fused path rides the COMPILED pull form (the same plan the
+// batch `lex` walks), so this is the compiled-pull-vs-compiled-batch
+// differential — and the traps pin full error equality (offset +
+// rendered text), the pull form carrying the batch's error guarantee.
 #[test]
 fn fused_cursor_matches_the_scanner() {
     use parso_json::{FusedSource, JsonSource, StructuralSource};
@@ -296,7 +299,9 @@ fn fused_cursor_matches_the_scanner() {
         );
     }
 
-    // verdicts on traps
+    // traps: full error equality — the compiled pull form reports the
+    // engine's own LexError through the same mapping the batch paths
+    // use, so text and offset must match token for token.
     let traps = [
         r#"{"id": }"#,
         r#"{ "id": 1. }"#,
@@ -307,10 +312,15 @@ fn fused_cursor_matches_the_scanner() {
         "@",
     ];
     for doc in traps {
-        assert_eq!(
-            stream_scanner(doc).is_err(),
-            stream_fused(doc).is_err(),
-            "verdict on {doc}"
-        );
+        let a = stream_scanner(doc);
+        let b = stream_fused(doc);
+        match (&a, &b) {
+            (Ok(x), Ok(y)) => assert_eq!(x, y, "{doc}"),
+            (Err(x), Err(y)) => {
+                assert_eq!(x.offset(), y.offset(), "offset on {doc}");
+                assert_eq!(x.to_string(), y.to_string(), "text on {doc}");
+            }
+            _ => panic!("verdict divergence on {doc}: {a:?} vs {b:?}"),
+        }
     }
 }

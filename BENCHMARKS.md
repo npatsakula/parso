@@ -566,3 +566,52 @@ from the same plan (SWAR bodies, baked dispatch, one token returned)
 — which is the same move the SIMD discussion was deferred for; the
 `Scanner` trait is its landing zone (a compiled impl overrides
 `scan_one`; every consumer rides it unchanged).
+
+### Rung (b): the compiled pull form (2026-11-01)
+
+`lexer!` now emits the one-token pull form from the SAME plan the
+batch `lex` emission walks — a `Tail::{Batch, Pull}` seam through the
+three token-completion sites, `__parso_scan_at` (dispatch + group
+arms + fallback, one token returned) and `next_token` (inline ws skip
++ the core, the direct-cursor API) — and the emitted
+`Scanner::scan_one` IS the compiled core. The trait was widened to
+`Result<(u8, usize), LexError>` for it: the pull form carries the
+batch's full error data (expected set, found byte) on the trait
+itself, and the fused cursor maps it through the same `from_lex` the
+batch paths use — pull errors are text- and offset-identical to the
+batch's, pinned by the strengthened `fused_cursor_matches_the_scanner`
+(traps now assert full error equality) and the new
+`pull_matches_lex_{kind,strs,nums,data,big}` differentials (the `Big`
+grammar is the tree's only tier-2/OnceLock grammar, exercising
+`ByteLexer::next_span_at` in the pull tail).
+
+Receipts (idle machine, bench doc):
+
+- **fused-tokens 1.364 ms / 668 MiB/s** — streaming the whole document
+  token by token through the compiled pull. The interpreted walk took
+  ~4.3 ms of scanning alone inside the 5.2 ms receipt; compiled
+  dispatch+SWAR inline bought 2.5× on the same byte stream. The batch
+  structural pass remains 538 µs / 1.65 GiB/s — the remaining gap is
+  per-token overhead (adapter calls, Spanned construction, pending
+  slot), not scanning.
+- **fused-native 4.81 ms** — the derived read over the fused source,
+  vs 5.2 ms interpreted: the compiled scan bought 7.5%. Still behind
+  the batch pairing (parso-native 3.53 ms) because the walk overhead
+  dominates — the fused token stream costs 1.364 ms where batch
+  array reads cost ~0.74 ms (scan + read-back). PB3 (the walk
+  tightening: static frame keys, adapter collapse, register tuples)
+  attacks exactly this; the 8% bar (≤1.36 ms vs read_entries' 1.56)
+  and the E1 ceiling 0.934 both live there.
+- Batch emission byte-identity: the parameterization step's dump diff
+  was EMPTY across all 20 workspace grammars; the additive step's diff
+  removed exactly the 20 old table-walk `scan_one` bodies and added
+  the pull items. `lex` binaries are unchanged by construction, so the
+  lex benches stand.
+
+Expansion size note: the pull tier duplicates the merged fallback
+consts per grammar (fn-local in `lex` and in `__parso_scan_at`) —
+the workspace dump grew 139k → 593k lines. Compile time did not move
+measurably (json/xml touch-rebuild mins unchanged within noise); if it
+ever does, hoisting the tables to module scope shared by both fns is
+the lever — deliberately not taken now to keep the batch emission
+byte-identical.

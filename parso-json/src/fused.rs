@@ -78,20 +78,14 @@ impl<'i> FusedCursor<'i> {
             return Ok(None);
         }
         let start = self.pos;
-        match Sc::scan_one(b, start) {
-            Some((kind, len)) => {
-                self.pos = start + len;
-                Ok(Some(Spanned {
-                    kind: kind as usize,
-                    start,
-                    len,
-                }))
-            }
-            None => Err(Error::syntax(
-                start,
-                format!("unexpected byte `{}`", b[start] as char),
-            )),
-        }
+        let (kind, len) = Sc::scan_one(b, start)
+            .map_err(crate::Error::from_lex)?;
+        self.pos = start + len;
+        Ok(Some(Spanned {
+            kind: kind as usize,
+            start,
+            len,
+        }))
     }
 
     /// Peeks the next token without consuming (one-slot lookahead).

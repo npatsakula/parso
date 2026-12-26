@@ -13,6 +13,35 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::Ident;
 
+/// What a completed token does — the ONE seam between the batch and
+/// pull emissions. `Batch` pushes into `out` and continues `'outer`
+/// (the group tail in `lib.rs`); `Pull` is the same trial code with
+/// the kind *index* in `best`, for the one-token `__parso_scan_at`
+/// (its tail returns instead of pushing). The trials themselves are
+/// tail-independent: maximal munch lives in the `best`/`best_len`
+/// locals either way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tail {
+    Batch,
+    Pull,
+}
+
+impl Tail {
+    /// The value a winning trial stores in `best`: the enum variant
+    /// for the batch loop, the kind index for the pull core.
+    fn best_value(
+        self,
+        name: &Ident,
+        variant: &Ident,
+        kind: usize,
+    ) -> TokenStream2 {
+        match self {
+            Tail::Batch => quote! { #name::#variant },
+            Tail::Pull => quote! { #kind },
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Pattern helpers.
 
@@ -1107,17 +1136,21 @@ pub(super) fn structural_arm_code(
 /// class-run scan with its exclusion walk-back, a literal compare, or
 /// a delimited body skip. Members never error — a failed trial leaves
 /// `best` untouched and the group falls through to the tables, which
-/// are always right.
+/// are always right. The [`Tail`] selects what a win stores in `best`
+/// (the enum variant for the batch loop, the kind index for the pull
+/// core); the trial code itself is shared verbatim.
 pub(super) fn emit_group_member(
     m: &parso_core::shape::Member,
     name: &Ident,
     variants: &[&Ident],
     runtime: &TokenStream2,
+    tail: Tail,
 ) -> TokenStream2 {
     use parso_core::shape::Member;
     match m {
         Member::Run { kind, run } => {
             let variant = &variants[*kind];
+            let win = tail.best_value(name, variant, *kind);
             let table_name = format_ident!("__PARSO_CLASS_{}", variants[*kind]);
             // Walk-back as a loop over the exclusion lengths.
             let cases: Vec<(usize, TokenStream2)> = run
@@ -1164,12 +1197,13 @@ pub(super) fn emit_group_member(
                 #shrink
                 if run_len > best_len {
                     best_len = run_len;
-                    best = ::core::option::Option::Some(#name::#variant);
+                    best = ::core::option::Option::Some(#win);
                 }
             }}
         }
         Member::Lit { kind, lit } => {
             let variant = &variants[*kind];
+            let win = tail.best_value(name, variant, *kind);
             let text: String = lit.iter().collect();
             let len = lit.len();
             quote! {{
@@ -1179,12 +1213,13 @@ pub(super) fn emit_group_member(
                         == #text.as_bytes()
                 {
                     best_len = #len;
-                    best = ::core::option::Option::Some(#name::#variant);
+                    best = ::core::option::Option::Some(#win);
                 }
             }}
         }
         Member::Delimited { kind, d } => {
             let variant = &variants[*kind];
+            let win = tail.best_value(name, variant, *kind);
             let open_s: String = d.open.iter().collect();
             let close_s: String = d.close.iter().collect();
             let open_len = d.open.len();
@@ -1285,7 +1320,7 @@ pub(super) fn emit_group_member(
                     if done && len > best_len {
                         best_len = len;
                         best = ::core::option::Option::Some(
-                            #name::#variant,
+                            #win,
                         );
                     }
                 }

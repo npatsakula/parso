@@ -1120,6 +1120,31 @@ impl ByteLexer {
         }
     }
 
+    /// The one-token core of [`next_span`] over raw bytes with **no
+    /// whitespace handling** — maximal munch at `at`, for the compiled
+    /// pull form's runtime twin (the OnceLock tier: grammars whose
+    /// merged automaton blew the state cap). `Ok(None)` only when
+    /// `at >= bytes.len()`; the caller owns ws and the end check.
+    /// Deliberately not folded into `next_span` — that loop's codegen
+    /// is measured (the −25%/+23.4% notes above).
+    pub fn next_span_at(
+        &self,
+        bytes: &[u8],
+        at: usize,
+    ) -> Result<Option<(usize, usize)>, LexError> {
+        if at >= bytes.len() {
+            return Ok(None);
+        }
+        let matched = match &self.merged {
+            Some(merged) => merged.scan_at(bytes, at),
+            None => self.scan_tokens_at(bytes, at, &mut Vec::new()),
+        };
+        match matched {
+            Some((kind, len)) => Ok(Some((kind, len))),
+            None => Err(stuck_error_lex(&self.merged, &self.tokens, bytes, at)),
+        }
+    }
+
     /// One streaming step over a caller-owned chunk
     /// (docs/streaming.md — the type-level contract: this engine owns
     /// no buffer). `base` is the stream offset of `chunk[0]`; `pos`
@@ -1430,5 +1455,58 @@ mod tests {
         let lexer = Lexer::new(' ', Re::sym(' '), vec![]).unwrap();
         let byte = lexer.compile_bytes().unwrap();
         assert!(byte.merged.is_none());
+    }
+
+    #[test]
+    fn next_span_at_agrees_with_next_span_at_token_starts() {
+        // The compiled pull form's runtime twin (the OnceLock tier's
+        // `__parso_scan_at`) must answer exactly what the resident
+        // pull answers at every token start — same token, same error,
+        // byte-level, ws-free.
+        let lexer = prefix_sharing_lexer();
+        let byte = lexer.compile_bytes().unwrap();
+        for doc in [
+            "ab aab << < = \"a b\" aa",
+            "aab abab < ab",
+            "=<ab",
+            "\"\"",
+        ] {
+            // The resident walk names the token starts.
+            let mut pos = 0usize;
+            let mut starts = Vec::new();
+            while let Some(t) = byte.next_span(doc, &mut pos).unwrap() {
+                starts.push((t.kind, t.start, t.len));
+            }
+            for (kind, start, len) in &starts {
+                assert_eq!(
+                    byte.next_span_at(doc.as_bytes(), *start),
+                    Ok(Some((*kind, *len))),
+                    "token at {start} in {doc:?}"
+                );
+            }
+            // A byte no token starts at: the same stuck error the
+            // resident pull reports, offset included.
+            for bad in [0xff, b'#'] {
+                let doc = format!("ab {}", bad as char);
+                let mut pos = 0usize;
+                let err = loop {
+                    match byte.next_span(&doc, &mut pos) {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => {
+                            panic!("expected a stuck error in {doc:?}")
+                        }
+                        Err(e) => break e,
+                    }
+                };
+                assert_eq!(
+                    byte.next_span_at(doc.as_bytes(), pos),
+                    Err(err),
+                    "stuck at {pos} in {doc:?}"
+                );
+            }
+        }
+        // Past the end is the caller's business — `None`, never a
+        // panic.
+        assert_eq!(byte.next_span_at(b"ab", 2), Ok(None));
     }
 }

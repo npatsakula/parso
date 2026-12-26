@@ -307,6 +307,43 @@ fn bench_json(c: &mut Criterion) {
                     .len()
             })
         });
+        // The fused tier's receipts: the token stream alone (the
+        // compiled pull scanner vs the batch structural pass) and the
+        // whole read over the fused source (the walk rides the same
+        // pulls — rung (b) made `scan_one` compiled).
+        g.bench_function("fused-tokens", |b| {
+            b.iter(|| {
+                use parso_json::JsonSource;
+                let mut s =
+                    parso_json::FusedSource::new(black_box(&big)).unwrap();
+                let mut n = 0usize;
+                while let Some(t) = s.next_token().unwrap() {
+                    n += t.len;
+                }
+                n
+            })
+        });
+        {
+            use parso_json::ReadJson;
+            #[derive(ReadJson)]
+            #[allow(non_camel_case_types, dead_code)]
+            struct FusedEntry {
+                id: u64,
+                name: String,
+                tags: Vec<String>,
+                active: bool,
+                score: f64,
+            }
+            g.bench_function("fused-native", |b| {
+                b.iter(|| {
+                    let mut cur = parso_json::JsonTyped::new(
+                        parso_json::FusedSource::new(black_box(&big))
+                            .unwrap(),
+                    );
+                    cur.value::<Vec<FusedEntry>>().unwrap().len()
+                })
+            });
+        }
     }
     g.bench_function("parso-parse", |b| {
         b.iter(|| json.parse::<Vec<Entry>>(black_box(&big)).unwrap())

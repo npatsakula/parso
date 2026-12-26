@@ -568,6 +568,272 @@ fn structural_scan_matches_lex() {
     }
 }
 
+// ---------------------------------------------------------------------
+// Rung (b): the compiled pull form — `next_token` walks the SAME plan
+// `lex` walks (dispatch, group arms, fallback), one token at a time.
+// Differential: tokens, verdicts, and FULL LexError equality (offset +
+// expected set + found byte) against the batch emission — the pull
+// form carries the batch's error guarantee by construction, and this
+// is what pins that.
+
+use parso::lex::LexError;
+
+fn pull_walk(
+    doc: &str,
+    pull: fn(&[u8], &mut usize) -> Result<Option<(u8, usize, usize)>, LexError>,
+) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError> {
+    let bytes = doc.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        match pull(bytes, &mut pos) {
+            Ok(Some((k, s, l))) => out.push((k as usize, s..s + l)),
+            Ok(None) => return Ok(out),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn pull_matches_lex(
+    docs: &[&str],
+    lex: impl Fn(&str) -> Result<Vec<(usize, std::ops::Range<usize>)>, LexError>,
+    pull: fn(&[u8], &mut usize) -> Result<Option<(u8, usize, usize)>, LexError>,
+) {
+    for doc in docs {
+        let pulled = pull_walk(doc, pull);
+        match (lex(doc), pulled) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "tokens on {doc:?}"),
+            (Err(e1), Err(e2)) => {
+                assert_eq!(e1, e2, "error on {doc:?}");
+            }
+            (a, b) => panic!("verdict divergence on {doc:?}: {a:?} vs {b:?}"),
+        }
+    }
+}
+
+#[test]
+fn pull_matches_lex_kind() {
+    let docs = [
+        "let", "in", "letx", "inlet", "x1", "_a", "Z_9", "42", "0", "007", "==", "=",
+        "===", "\"\"", "\"a b\"", "\"a\\\"b\"", "\"unterminated", "let in", "a=b==c",
+        "  \n\t let x_1 == 42", "l", "i", "n", "le", "inn", "letter", "innn",
+        "let==in= x", "\"\"\"\"", "\\\\", "@", "a @", "@@", "é", "aé", "éa",
+        "", " ", "\t\n", "================",
+    ];
+    pull_matches_lex(
+        &docs,
+        |doc| {
+            kind::lex(doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| {
+                        use kind::Kind::*;
+                        let i = match k {
+                            Ident => 0, Int => 1, Let => 2, In => 3,
+                            Eq => 4, Assign => 5, Str => 6,
+                        };
+                        (i, r)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        },
+        kind::next_token,
+    );
+}
+
+#[test]
+fn pull_matches_lex_strs() {
+    let docs = [
+        r#""""#, r#""abc""#, r#""a b""#, r#""a\nb""#, r#""a\\b""#,
+        r#""\/""#, r#""A""#, r#""😀""#, r#""\u00g4""#, r#""\u004""#,
+        r#""\qb""#, r#""unterminated"#, r#""abc\"#, "\"é中😀\"",
+        "a b", r#" "a" "b" "#, r#""a"a"#, "@", "\"",
+    ];
+    pull_matches_lex(
+        &docs,
+        |doc| {
+            strs::lex(doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| (strs_index(k), r))
+                    .collect::<Vec<_>>()
+            })
+        },
+        strs::next_token,
+    );
+}
+
+#[test]
+fn pull_matches_lex_nums() {
+    let docs = [
+        "0", "1", "123", "-0", "-17", "3.25", "-2.5e10", "1e-3", "0.1", "1E+3",
+        "007", "0 0 7", "1.", "1e", "1e+", "-.", ".5", "1.e3", "-", "--", "1-2",
+        "0.", "00.1", "1e00", "123abc", "a1", "abc", ",", "1, 2, 3", "- 1",
+        "1.2.3", "1e2e3", "9", "e3", "+1", "", " ", "@", "1a2b",
+    ];
+    pull_matches_lex(
+        &docs,
+        |doc| {
+            nums::lex(doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| (nums_index(k), r))
+                    .collect::<Vec<_>>()
+            })
+        },
+        nums::next_token,
+    );
+}
+
+#[test]
+fn pull_matches_lex_data() {
+    let docs = [
+        "0", "-17", "3.25", "-2.5e10", "1e-3", "1E+3", "1e00",
+        r#""\"q\"""#,
+        r#""Aé""#,
+        r#""é中""#,
+        "\u{e9}\u{4e2d} \u{1f600}",
+        r#""😀""#,
+        r#"{ "k" : 1 , "j" : [ true , null ] }"#,
+        "ABC A12",
+        "12ABC 0.5e3 -7",
+        r#""a\qb""#,
+        "1e", "1e+", "1.", "0.5e", "01", "0x1", "-", "- 1", "1e5x",
+        "1.x", "tru", "truu", "nul", "t", "fals", r#""abc"#,
+        r#""abc\"#, r#"""#, r#""a\qb""#, "{ } extra", "@", "AB@",
+        "{}@",
+    ];
+    pull_matches_lex(
+        &docs,
+        |doc| {
+            data::lex(doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| (data_index(k), r))
+                    .collect::<Vec<_>>()
+            })
+        },
+        data::next_token,
+    );
+}
+
+fn data_index(k: data::Data) -> usize {
+    use data::Data::*;
+    match k {
+        Str => 0,
+        Num => 1,
+        Ident => 2,
+        LBrace => 3,
+        RBrace => 4,
+        Comma => 5,
+        True => 6,
+        Null => 7,
+    }
+}
+
+// The tier-2 grammar: eight ~600-byte literals with distinct first
+// bytes blow the merged-state cap (~4800 > 4096), so the fallback is
+// the OnceLock runtime engine in BOTH tails — the only grammar in the
+// tree whose pull path exercises `next_span_at` (and whose literals
+// exercise the compiled group arms beside it). Num is staged, so its
+// successes go through the runtime engine too, not just its errors.
+parso::lexer! {
+    Big {
+        ws    = [' '];
+        A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        C = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        D = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        E = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        F = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        G = "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg";
+        H = "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh";
+        Num  = '-'? ('0' | ['1'..='9'] ['0'..='9']*) ('.' ['0'..='9']+)? (('e' | 'E') ('+' | '-')? ['0'..='9']+)?;
+        Ident = ['m'..='z']+;
+    }
+}
+
+#[test]
+fn pull_matches_lex_big() {
+    let a600 = "a".repeat(600);
+    let b600 = "b".repeat(600);
+    let mut a599 = a600.clone();
+    a599.pop();
+    let mut docs: Vec<String> = vec![
+        String::new(), " ".into(), "@".into(), "0".into(),
+        "-1.5e10".into(), "1.".into(), "01".into(), "mmmm".into(),
+        "m".into(), "z z".into(), "9".into(), "1 2 3".into(),
+        "i".into(),
+    ];
+    docs.push(a600.clone());
+    docs.push(a599);
+    docs.push(b600.clone());
+    // Longest-wins: the literal then an identifier and a number.
+    docs.push(format!("{a600} m2 42"));
+    let docs: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
+    pull_matches_lex(
+        &docs,
+        |doc| {
+            big::lex(doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| (big_index(k), r))
+                    .collect::<Vec<_>>()
+            })
+        },
+        big::next_token,
+    );
+}
+
+fn big_index(k: big::Big) -> usize {
+    use big::Big::*;
+    match k {
+        A => 0,
+        B => 1,
+        C => 2,
+        D => 3,
+        E => 4,
+        F => 5,
+        G => 6,
+        H => 7,
+        Num => 8,
+        Ident => 9,
+    }
+}
+
+#[cfg(test)]
+mod pull_props {
+    use super::{kind, pull_walk};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(500))]
+
+        /// Random byte soup: the compiled pull form and the batch
+        /// emission agree exactly — tokens, verdicts, full errors.
+        #[test]
+        fn pull_agrees_with_lex(
+            input in proptest::collection::vec(
+                prop_oneof![
+                    Just('a'), Just('l'), Just('e'), Just('t'), Just('i'), Just('n'),
+                    Just('x'), Just('Z'), Just('_'), Just('0'), Just('9'),
+                    Just('='), Just('"'), Just('\\'), Just(' '), Just('\n'), Just('\t'),
+                    Just('é'),
+                ], 0..32)
+        ) {
+            let doc: String = input.into_iter().collect();
+            let lex = kind::lex(&doc).map(|v| {
+                v.into_iter()
+                    .map(|(k, r)| {
+                        use kind::Kind::*;
+                        let i = match k {
+                            Ident => 0, Int => 1, Let => 2, In => 3,
+                            Eq => 4, Assign => 5, Str => 6,
+                        };
+                        (i, r)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            prop_assert_eq!(lex, pull_walk(&doc, kind::next_token), "divergence on {:?}", doc);
+        }
+    }
+}
+
 #[test]
 fn expected_sets_are_exact() {
     // The baked sets carry real content: pinned by structure on the
