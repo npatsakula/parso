@@ -1196,23 +1196,24 @@ fn head(major: u8, n: u64) -> Vec<u8> {
 
 /// The `Read` derive of `format` for `input`, or the error it is refused with.
 pub fn expand_read(input: TokenStream2, format: &Format) -> TokenStream2 {
-    let c = match parse(input, format) {
-        Ok(c) => c,
-        Err(e) => return e.to_compile_error(),
-    };
-    let g = Gen { f: format, life: trait_lifetime(&c.input.generics), c: &c };
-    let out = g.read_impl();
-    quote! { const _: () = { #out }; }
+    parse(input, format).map_or_else(|e| e.to_compile_error(), |c| read_of(&c, format))
 }
 
 /// The `Write` derive of `format` for `input`.
 pub fn expand_write(input: TokenStream2, format: &Format) -> TokenStream2 {
-    let c = match parse(input, format) {
-        Ok(c) => c,
-        Err(e) => return e.to_compile_error(),
-    };
-    let g = Gen { f: format, life: trait_lifetime(&c.input.generics), c: &c };
-    let out = g.write_impl();
+    parse(input, format).map_or_else(|e| e.to_compile_error(), |c| write_of(&c, format))
+}
+
+/// The `Read` derive of a container already read off its type, for a
+/// derive that looks at it first, as MessagePack's for `ext`.
+pub fn read_of(c: &Container, format: &Format) -> TokenStream2 {
+    let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.read_impl();
+    quote! { const _: () = { #out }; }
+}
+
+/// [`read_of`] for the `Write` derive.
+pub fn write_of(c: &Container, format: &Format) -> TokenStream2 {
+    let out = Gen { f: format, life: trait_lifetime(&c.input.generics), c }.write_impl();
     quote! { const _: () = { #out }; }
 }
 

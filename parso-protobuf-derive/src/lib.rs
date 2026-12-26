@@ -45,7 +45,7 @@ fn said(attrs: &[syn::Attribute], place: MPlace) -> syn::Result<(Option<u32>, Op
                 unpacked = true;
                 continue;
             }
-            ("key", Value::Int(n)) => *n,
+            ("key", Value::Int(n, _)) => *n,
             ("key", Value::Expr(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }))) => n.base10_parse::<i64>()?,
             ("key", _) => return Err(syn::Error::new(s.span, "a field's number, `key = 1`")),
             (key, _) => {

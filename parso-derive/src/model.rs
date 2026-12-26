@@ -65,10 +65,6 @@ pub enum Fmt {
     Proto,
 }
 
-/// Every namespace of attributes a derive here registers, so that an
-/// attribute of a format a type does not derive is still no error.
-pub const NAMESPACES: [&str; 9] = ["parso", "json", "toml", "msgpack", "cbor", "bson", "xml", "der", "proto"];
-
 impl Fmt {
     /// The namespace of the format's own attributes.
     pub fn ns(self) -> &'static str {
@@ -122,31 +118,19 @@ impl Fmt {
     }
 }
 
-/// A field's or a variant's key where it is not its name: an integer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeyOf {
-    Text(String),
-    Int(i64),
-}
-
-/// A value an attribute of a format's own carries, kept for its derive.
-#[derive(Clone)]
-pub struct Extra {
-    pub key: String,
-    pub value: Option<syn::Expr>,
-    pub span: Span,
-}
-
-/// The attributes of a format's own namespace that are its alone, and
-/// not this crate's: XML's `attr`, DER's `explicit = 0`.
+/// Every key said of a container, a field or a variant, shared or the
+/// format's own, in the order applied: what a derive reads beyond the
+/// model's fields, XML's `attr` or DER's `explicit = 0`, and where a key
+/// stood for an error about it.
 #[derive(Clone, Default)]
-pub struct Extras(pub Vec<Extra>);
+pub struct Keys(pub Vec<Said>);
 
-impl Extras {
-    pub fn get(&self, key: &str) -> Option<&Extra> {
-        self.0.iter().rev().find(|e| e.key == key)
+impl Keys {
+    /// What `key` was said as last, where it was said.
+    pub fn get(&self, key: &str) -> Option<&Said> {
+        self.0.iter().rev().find(|s| s.key == key)
     }
-    pub fn flag(&self, key: &str) -> bool {
+    pub fn has(&self, key: &str) -> bool {
         self.get(key).is_some()
     }
 }
@@ -189,7 +173,7 @@ pub struct Field {
     pub inner_ty: Option<syn::Type>,
     /// The field, for an error to point at.
     pub span: Span,
-    pub extras: Extras,
+    pub said: Keys,
 }
 
 impl Field {
@@ -243,7 +227,7 @@ pub struct Var {
     pub other: bool,
     pub shape: Shape,
     pub span: Span,
-    pub extras: Extras,
+    pub said: Keys,
 }
 
 impl Var {
@@ -289,7 +273,7 @@ pub struct Container {
     pub tagging: Tagging,
     pub array: bool,
     pub allow_undecided: bool,
-    pub extras: Extras,
+    pub said: Keys,
     pub body: Body,
     /// Where the attributes said what they said, for errors after parsing.
     pub spans: Spans,
@@ -410,6 +394,7 @@ pub struct OwnKey {
 }
 
 /// One `key` or `key = value` of an attribute, parsed.
+#[derive(Clone)]
 pub struct Said {
     pub key: String,
     pub span: Span,
@@ -418,10 +403,12 @@ pub struct Said {
     pub own: bool,
 }
 
+#[derive(Clone)]
 pub enum Value {
     None,
     Str(syn::LitStr),
-    Int(i64),
+    /// The integer, and where its digits stand.
+    Int(i64, Span),
     Path(syn::Path),
     Type(syn::Type),
     Expr(syn::Expr),
@@ -539,7 +526,7 @@ fn one(input: ParseStream, fmt: Fmt, place: Place, own: &[OwnKey], ns: bool) -> 
                         syn::Error::new(e.span(), format!("`{name}` takes an integer: `{name} = 1`"))
                     })?;
                     let n: i64 = lit.base10_parse()?;
-                    Value::Int(if neg { -n } else { n })
+                    Value::Int(if neg { -n } else { n }, lit.span())
                 }
                 Kind::Path => Value::Path(
                     path_or_str(input).map_err(|_| syn::Error::new(span, format!("`{name}` takes a path: `{name} = path::to`")))?,
@@ -724,14 +711,15 @@ fn parse_field(
         optional,
         inner_ty,
         span: f.span(),
-        extras: Extras::default(),
+        said: Keys::default(),
     };
     let mut own_aliases: Option<Vec<String>> = None;
     let mut aliases = Vec::new();
     let mut key = None;
     let mut prefix_at = None;
     let mut keep_none_at = None;
-    for s in said(&f.attrs, fmt, Place::Field, own)? {
+    field.said = Keys(said(&f.attrs, fmt, Place::Field, own)?);
+    for s in field.said.0.clone() {
         match s.key.as_str() {
             "name" => {
                 let v = str_of(&s.value);
@@ -778,20 +766,13 @@ fn parse_field(
                 prefix_at = Some(s.span);
             }
             "key" => {
-                if let Value::Int(n) = s.value {
+                if let Value::Int(n, _) = s.value {
                     key = Some((n, s.span))
                 }
             }
             "rest" => field.rest = true,
             "bytes" => field.bytes = true,
-            _ => field.extras.0.push(Extra {
-                key: s.key,
-                value: match s.value {
-                    Value::Expr(e) => Some(e),
-                    _ => None,
-                },
-                span: s.span,
-            }),
+            _ => {}
         }
     }
     field.aliases = own_aliases.unwrap_or(aliases);
@@ -854,8 +835,8 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
     let mut own_aliases: Option<Vec<String>> = None;
     let mut index = None;
     let mut other = false;
-    let mut extras = Extras::default();
-    for s in said(&v.attrs, fmt, Place::Variant, own)? {
+    let said = Keys(said(&v.attrs, fmt, Place::Variant, own)?);
+    for s in said.0.iter().cloned() {
         match s.key.as_str() {
             "name" => {
                 let n = str_of(&s.value);
@@ -872,7 +853,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
                 if s.own { own_aliases.get_or_insert_with(Vec::new).push(n) } else { aliases.push(n) }
             }
             "index" => {
-                if let Value::Int(n) = s.value {
+                if let Value::Int(n, _) = s.value {
                     index = Some(n)
                 }
             }
@@ -882,14 +863,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
                 }
                 other = true
             }
-            _ => extras.0.push(Extra {
-                key: s.key,
-                value: match s.value {
-                    Value::Expr(e) => Some(e),
-                    _ => None,
-                },
-                span: s.span,
-            }),
+            _ => {}
         }
     }
     // The fields of a struct variant are named under the enum's convention too.
@@ -899,7 +873,7 @@ fn parse_variant(v: &syn::Variant, case: Option<Case>, fmt: Fmt, own: &[OwnKey])
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
         }
     }
-    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, shape, span: v.span(), extras })
+    Ok(Var { ident: v.ident.clone(), name, aliases: own_aliases.unwrap_or(aliases), index, other, shape, span: v.span(), said })
 }
 
 /// The container read off `input` for `fmt`: every attribute parsed,
@@ -922,13 +896,14 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         tagging: Tagging::External,
         array: false,
         allow_undecided: false,
-        extras: Extras::default(),
+        said: Keys::default(),
         body: Body::Struct(Shape::Unit),
         spans: Spans::default(),
     };
     let mut tag = None;
     let mut untagged = false;
-    for s in said(&input.attrs, fmt, Place::Container, own)? {
+    c.said = Keys(said(&input.attrs, fmt, Place::Container, own)?);
+    for s in c.said.0.clone() {
         match s.key.as_str() {
             "rename_all" => {
                 let lit = str_lit(&s.value);
@@ -979,17 +954,9 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
                 c.spans.array = Some(s.span)
             }
             "allow_undecided" => c.allow_undecided = true,
-            // MessagePack's derive takes a newtype under `ext` before it
-            // comes here; said with other keys, it is that derive's to refuse.
-            "ext" => {}
-            _ => c.extras.0.push(Extra {
-                key: s.key,
-                value: match s.value {
-                    Value::Expr(e) => Some(e),
-                    _ => None,
-                },
-                span: s.span,
-            }),
+            // MessagePack's `ext`, and the format's own keys, are the
+            // derive's to read from `said`.
+            _ => {}
         }
     }
     c.rename_all = rename_all;
@@ -1194,18 +1161,6 @@ pub fn where_clause(c: &Container, bound: impl Fn(&Ident) -> TokenStream2) -> To
     }
     let own = own.into_iter();
     quote! { where #(#own,)* #(#added,)* }
-}
-
-/// The convention a container's `rename_all` names, for derives that
-/// need no more than that.
-pub fn rename_all(attrs: &[syn::Attribute], fmt: Fmt) -> syn::Result<Option<Case>> {
-    for s in said(attrs, fmt, Place::Container, &[])? {
-        if s.key == "rename_all" {
-            let lit = str_lit(&s.value);
-            return parse_case(&lit.value()).map(Some).ok_or_else(|| syn::Error::new_spanned(lit, "unknown rename_all convention"));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
