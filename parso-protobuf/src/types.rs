@@ -13,7 +13,8 @@ pub struct Fixed<T>(pub T);
 
 use crate::grammar::proto::grammar::Prod;
 use crate::grammar::{put, wire};
-use crate::{Error, ReadProto, Reader, WriteProto};
+use crate::{Error, Merge, Proto, Read, Reader, Write};
+use std::convert::Infallible;
 use std::borrow::Cow;
 
 /// One field of a message as its bytes have it, read with no schema:
@@ -72,7 +73,7 @@ fn field<'i>(cur: &mut Reader<'i>, depth: usize) -> Result<Field<'i>, Error> {
     Ok(Field { number, value })
 }
 
-impl<'i> ReadProto<'i> for Vec<Field<'i>> {
+impl<'i> Read<'i, Proto> for Vec<Field<'i>> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let mut fields = Vec::new();
         while cur.field().is_some() {
@@ -82,8 +83,11 @@ impl<'i> ReadProto<'i> for Vec<Field<'i>> {
     }
 }
 
-impl WriteProto for [Field<'_>] {
-    fn write(&self, out: &mut Vec<u8>) {
+/// Fields that stand twice are each kept, as written.
+impl<'i> Merge<'i> for Vec<Field<'i>> {}
+
+impl Write<Proto> for [Field<'_>] {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Infallible> {
         for Field { number, value } in self {
             match value {
                 Value::Varint(n) => {
@@ -101,16 +105,17 @@ impl WriteProto for [Field<'_>] {
                 Value::Bytes(bytes) => put::delimited(out, *number, |out| out.extend_from_slice(bytes)),
                 Value::Group(fields) => {
                     put::tag(out, *number, wire::START);
-                    fields.write(out);
+                    fields.as_slice().write(out)?;
                     put::tag(out, *number, wire::STOP);
                 }
             }
         }
+        Ok(())
     }
 }
 
-impl WriteProto for Vec<Field<'_>> {
-    fn write(&self, out: &mut Vec<u8>) {
+impl Write<Proto> for Vec<Field<'_>> {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), Infallible> {
         self.as_slice().write(out)
     }
 }

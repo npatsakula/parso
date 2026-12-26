@@ -1,22 +1,17 @@
-//! [`WriteDer`], [`write`], [`Writer`], and the trait for the std types.
+//! [`write`], [`Writer`], and `Write<Der>` for the std types.
 
 use crate::grammar::{put, Tag};
-use crate::Error;
-use std::borrow::Cow;
-
-/// A type that writes itself as one value.
-pub trait WriteDer {
-    fn write(&self, out: &mut Writer) -> Result<(), Error>;
-}
+use crate::{Der, Error};
+use parso_core::format::Write;
 
 /// `value` as DER.
-pub fn write<T: WriteDer + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
+pub fn write<T: Write<Der> + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
     let mut out = Writer::new();
     value.write(&mut out)?;
     Ok(out.into_bytes())
 }
 
-/// What a [`WriteDer`] writes into: the bytes so far, and the tag the
+/// What a [`Write<Der>`](crate::Write) writes into: the bytes so far, and the tag the
 /// next value is to stand under in place of its own.
 #[derive(Default)]
 pub struct Writer {
@@ -81,7 +76,7 @@ impl Writer {
 
 macro_rules! integers {
     ($($t:ty: $wide:ident as $to:ty),*) => {$(
-        impl WriteDer for $t {
+        impl Write<Der> for $t {
             #[inline]
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 let (bytes, from) = put::$wide(*self as $to);
@@ -93,51 +88,33 @@ macro_rules! integers {
 integers!(i8: signed as i128, i16: signed as i128, i32: signed as i128, i64: signed as i128, isize: signed as i128, i128: signed as i128);
 integers!(u8: unsigned as u128, u16: unsigned as u128, u32: unsigned as u128, u64: unsigned as u128, usize: unsigned as u128, u128: unsigned as u128);
 
-impl WriteDer for bool {
+impl Write<Der> for bool {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::BOOLEAN, &[if *self { 0xFF } else { 0x00 }])
     }
 }
 
-impl WriteDer for () {
+impl Write<Der> for () {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::NULL, &[])
     }
 }
 
 /// A `UTF8String`.
-impl WriteDer for str {
+impl Write<Der> for str {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::UTF8_STRING, self.as_bytes())
     }
 }
 
-impl WriteDer for String {
+impl Write<Der> for String {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         self.as_str().write(out)
     }
 }
 
-impl<T: WriteDer + ?Sized> WriteDer for &T {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteDer + ?Sized> WriteDer for Box<T> {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
-impl<T: WriteDer + ToOwned + ?Sized> WriteDer for Cow<'_, T> {
-    fn write(&self, out: &mut Writer) -> Result<(), Error> {
-        (**self).write(out)
-    }
-}
-
 /// `OPTIONAL`: nothing is written for `None`.
-impl<T: WriteDer> WriteDer for Option<T> {
+impl<T: Write<Der>> Write<Der> for Option<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Some(value) => value.write(out),
@@ -147,13 +124,13 @@ impl<T: WriteDer> WriteDer for Option<T> {
 }
 
 /// `SEQUENCE OF`.
-impl<T: WriteDer> WriteDer for [T] {
+impl<T: Write<Der>> Write<Der> for [T] {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.constructed(Tag::SEQUENCE, |out| self.iter().try_for_each(|value| value.write(out)))
     }
 }
 
-impl<T: WriteDer> WriteDer for Vec<T> {
+impl<T: Write<Der>> Write<Der> for Vec<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         self.as_slice().write(out)
     }
@@ -161,7 +138,7 @@ impl<T: WriteDer> WriteDer for Vec<T> {
 
 macro_rules! tuples {
     ($(($($name:ident $at:tt),+))*) => {$(
-        impl<$($name: WriteDer),+> WriteDer for ($($name,)+) {
+        impl<$($name: Write<Der>),+> Write<Der> for ($($name,)+) {
             fn write(&self, out: &mut Writer) -> Result<(), Error> {
                 out.constructed(Tag::SEQUENCE, |out| {
                     $(self.$at.write(out)?;)+

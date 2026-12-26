@@ -7,8 +7,8 @@ use der::{Decode, Encode, Tagged};
 use parso_der::grammar::der as grammar;
 use parso_der::grammar::der::token;
 use parso_der::{
-    read, write, BitString, Class, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, ReadDer,
-    Reader, SetOf, Tag, UtcTime, Value, WriteDer,
+    read, write, BitString, Class, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, Der, Read,
+    Reader, SetOf, Tag, UtcTime, Value, Write,
 };
 use proptest::prelude::*;
 use std::borrow::Cow;
@@ -22,7 +22,7 @@ fn cases() -> u32 {
 /// reader gives the value back from them.
 fn both_ways<T>(value: &T) -> Result<(), TestCaseError>
 where
-    T: WriteDer + for<'i> ReadDer<'i> + Encode + for<'a> Decode<'a> + PartialEq + Debug,
+    T: Write<Der> + for<'i> Read<'i, Der> + Encode + for<'a> Decode<'a> + PartialEq + Debug,
 {
     let ours = write(value).expect("writes");
     let theirs = value.to_der().expect("writes");
@@ -243,7 +243,7 @@ proptest! {
     }
 }
 
-fn refusal<'i, T: ReadDer<'i> + Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Der> + Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 
@@ -278,7 +278,7 @@ fn the_traps() {
         assert!(!theirs_takes(bytes), "{bytes:02x?}");
     }
 
-    fn typed<'i, T: ReadDer<'i> + Debug>(bytes: &'i [u8], said: &str) {
+    fn typed<'i, T: Read<'i, Der> + Debug>(bytes: &'i [u8], said: &str) {
         assert_eq!(refusal::<T>(bytes), format!("syntax error at byte {said}"), "{bytes:02x?}");
     }
     typed::<u8>(&[0x02, 0x02, 0x01, 0x00], "0: 256 does not fit u8");

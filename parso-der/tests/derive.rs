@@ -5,7 +5,7 @@
 
 use der::{Decode, Encode};
 use parso_der::{
-    read, write, BitString, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, ReadDer, SetOf, UtcTime,
+    read, write, BitString, GeneralizedTime, Implicit, Integer, Der, OctetString, Oid, Raw, Read, ReadDer, SetOf, UtcTime,
     WriteDer,
 };
 use proptest::prelude::*;
@@ -260,7 +260,7 @@ fn a_certificate_is_read_and_written_back() {
     }
 }
 
-fn refusal<'i, T: ReadDer<'i> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Der> + std::fmt::Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 

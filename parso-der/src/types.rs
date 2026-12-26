@@ -4,7 +4,7 @@
 //! kind, whole or as a tree.
 
 use crate::grammar::{integer, Tag};
-use crate::{Error, ReadDer, Reader, WriteDer, Writer};
+use crate::{At, Der, Error, Read, Reader, Write, Writer};
 use std::borrow::Cow;
 use std::fmt;
 
@@ -35,15 +35,17 @@ pub struct GeneralizedTime<'i>(pub &'i str);
 
 macro_rules! of_bytes {
     ($(($t:ty, $tag:ident, |$body:ident, $at:ident| $made:expr))*) => {$(
-        impl<'i> ReadDer<'i> for $t {
-            fn at(cur: &Reader<'i>) -> bool {
-                cur.at(Tag::$tag)
-            }
-
+        impl<'i> Read<'i, Der> for $t {
             fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
                 let $at = cur.pos();
                 let $body = cur.primitive(Tag::$tag)?;
                 $made
+            }
+        }
+
+        impl<'i> At<'i> for $t {
+            fn at(cur: &Reader<'i>) -> bool {
+                cur.at(Tag::$tag)
             }
         }
     )*};
@@ -72,19 +74,19 @@ fn ascii(body: &[u8], at: usize) -> Result<&str, Error> {
     }
 }
 
-impl WriteDer for Integer<'_> {
+impl Write<Der> for Integer<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::INTEGER, integer(&self.0).map_err(Error::custom)?)
     }
 }
 
-impl WriteDer for OctetString<'_> {
+impl Write<Der> for OctetString<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::OCTET_STRING, &self.0)
     }
 }
 
-impl WriteDer for BitString<'_> {
+impl Write<Der> for BitString<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         let fits = self.unused < 8
             && self.bytes.last().map_or(self.unused == 0, |last| last & ((1u8 << self.unused) - 1) == 0);
@@ -98,13 +100,13 @@ impl WriteDer for BitString<'_> {
     }
 }
 
-impl WriteDer for UtcTime<'_> {
+impl Write<Der> for UtcTime<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::UTC_TIME, self.0.as_bytes())
     }
 }
 
-impl WriteDer for GeneralizedTime<'_> {
+impl Write<Der> for GeneralizedTime<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::GENERALIZED_TIME, self.0.as_bytes())
     }
@@ -203,11 +205,7 @@ impl fmt::Debug for Oid<'_> {
     }
 }
 
-impl<'i> ReadDer<'i> for Oid<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::OBJECT_IDENTIFIER)
-    }
-
+impl<'i> Read<'i, Der> for Oid<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         let at = cur.pos();
         let body = cur.primitive(Tag::OBJECT_IDENTIFIER)?;
@@ -215,7 +213,13 @@ impl<'i> ReadDer<'i> for Oid<'i> {
     }
 }
 
-impl WriteDer for Oid<'_> {
+impl<'i> At<'i> for Oid<'i> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::OBJECT_IDENTIFIER)
+    }
+}
+
+impl Write<Der> for Oid<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.primitive(Tag::OBJECT_IDENTIFIER, &self.0)
     }
@@ -229,11 +233,7 @@ pub struct Explicit<const N: u32, T>(pub T);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Implicit<const N: u32, T>(pub T);
 
-impl<'i, const N: u32, T: ReadDer<'i>> ReadDer<'i> for Explicit<N, T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::context(N))
-    }
-
+impl<'i, const N: u32, T: Read<'i, Der>> Read<'i, Der> for Explicit<N, T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.begin(Tag::context(N))?;
         let value = T::read(cur)?;
@@ -242,24 +242,32 @@ impl<'i, const N: u32, T: ReadDer<'i>> ReadDer<'i> for Explicit<N, T> {
     }
 }
 
-impl<const N: u32, T: WriteDer> WriteDer for Explicit<N, T> {
+impl<'i, const N: u32, T: Read<'i, Der>> At<'i> for Explicit<N, T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::context(N))
+    }
+}
+
+impl<const N: u32, T: Write<Der>> Write<Der> for Explicit<N, T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.constructed(Tag::context(N), |out| self.0.write(out))
     }
 }
 
-impl<'i, const N: u32, T: ReadDer<'i>> ReadDer<'i> for Implicit<N, T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::context(N))
-    }
-
+impl<'i, const N: u32, T: Read<'i, Der>> Read<'i, Der> for Implicit<N, T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.implicit(Tag::context(N));
         T::read(cur).map(Implicit)
     }
 }
 
-impl<const N: u32, T: WriteDer> WriteDer for Implicit<N, T> {
+impl<'i, const N: u32, T: Read<'i, Der>> At<'i> for Implicit<N, T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::context(N))
+    }
+}
+
+impl<const N: u32, T: Write<Der>> Write<Der> for Implicit<N, T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.implicit(Tag::context(N));
         self.0.write(out)
@@ -271,11 +279,7 @@ impl<const N: u32, T: WriteDer> WriteDer for Implicit<N, T> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SetOf<T>(pub Vec<T>);
 
-impl<'i, T: ReadDer<'i>> ReadDer<'i> for SetOf<T> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.at(Tag::SET)
-    }
-
+impl<'i, T: Read<'i, Der>> Read<'i, Der> for SetOf<T> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.begin(Tag::SET)?;
         let mut out = Vec::new();
@@ -287,7 +291,13 @@ impl<'i, T: ReadDer<'i>> ReadDer<'i> for SetOf<T> {
     }
 }
 
-impl<T: WriteDer> WriteDer for SetOf<T> {
+impl<'i, T: Read<'i, Der>> At<'i> for SetOf<T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::SET)
+    }
+}
+
+impl<T: Write<Der>> Write<Der> for SetOf<T> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         let mut each = self.0.iter().map(crate::write).collect::<Result<Vec<_>, _>>()?;
         each.sort_unstable();
@@ -301,17 +311,19 @@ impl<T: WriteDer> WriteDer for SetOf<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Raw<'i>(pub &'i [u8]);
 
-impl<'i> ReadDer<'i> for Raw<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.more()
-    }
-
+impl<'i> Read<'i, Der> for Raw<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         cur.raw().map(Raw)
     }
 }
 
-impl WriteDer for Raw<'_> {
+impl<'i> At<'i> for Raw<'i> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.more()
+    }
+}
+
+impl Write<Der> for Raw<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         out.raw(self.0)
     }
@@ -325,11 +337,7 @@ pub enum Value<'i> {
     Constructed(Tag, Vec<Value<'i>>),
 }
 
-impl<'i> ReadDer<'i> for Value<'i> {
-    fn at(cur: &Reader<'i>) -> bool {
-        cur.more()
-    }
-
+impl<'i> Read<'i, Der> for Value<'i> {
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         match cur.peek_tag() {
             Some((tag, false)) => Ok(Value::Primitive(tag, Cow::Borrowed(cur.primitive(tag)?))),
@@ -347,7 +355,13 @@ impl<'i> ReadDer<'i> for Value<'i> {
     }
 }
 
-impl WriteDer for Value<'_> {
+impl<'i> At<'i> for Value<'i> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.more()
+    }
+}
+
+impl Write<Der> for Value<'_> {
     fn write(&self, out: &mut Writer) -> Result<(), Error> {
         match self {
             Value::Primitive(tag, body) => out.primitive(*tag, body),

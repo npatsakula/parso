@@ -50,8 +50,10 @@
 //! * [`Raw`] is one value of any kind, whole, its bytes: `ANY`, a
 //!   string that may be of several kinds, and what a signature is made
 //!   over. [`Value`] is any value as a tree.
-//! * [`Reader`] is the cursor a [`ReadDer`] written by hand reads from,
-//!   and [`Writer`] what a [`WriteDer`] writes into.
+//! * [`Reader`] is the cursor a [`Read<'_, Der>`](Read) written by hand
+//!   reads from, and [`Writer`] what a [`Write<Der>`](Write) writes into.
+//!   [`At`] is DER's own beside them: whether a value of a type stands
+//!   at the cursor, which an `Option` and a choice go by.
 //! * [`grammar`] is DER's definition, the tokens and the rule in one
 //!   macro call. The lexer made from it follows a value's length, and
 //!   takes a length and a tag's number written the one way DER has
@@ -66,11 +68,27 @@
 
 pub use error::{Error, Result};
 pub use grammar::{Class, Tag};
+pub use parso_core::format::{Format, Read, Write};
 pub use parso_der_derive::{ReadDer, WriteDer};
-pub use read::{read, read_prefix, ReadDer};
+pub use read::{read, read_prefix, At};
 pub use reader::Reader;
 pub use types::{BitString, Explicit, GeneralizedTime, Implicit, Integer, OctetString, Oid, Raw, SetOf, UtcTime, Value};
-pub use write::{write, WriteDer, Writer};
+pub use write::{write, Writer};
+
+/// DER as a [`Format`]: a value is read from a [`Reader`] and written
+/// into a [`Writer`]. A type is read by [`Read<'_, Der>`] and, to be
+/// `OPTIONAL` or a choice's variant, [`At`]; it is written by
+/// [`Write<Der>`]. `#[derive(ReadDer)]` writes the first two and
+/// `#[derive(WriteDer)]` the last.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Der;
+
+impl Format for Der {
+    type Reader<'i> = Reader<'i>;
+    type Writer = Writer;
+    type Error = Error;
+    type WriteError = Error;
+}
 
 mod error;
 pub mod grammar;

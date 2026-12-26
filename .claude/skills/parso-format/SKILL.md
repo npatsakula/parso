@@ -9,18 +9,36 @@ References: `parso-xml` is the canonical text facade (`grammar.rs` for
 the tokens and rules, `events.rs` for the event walk, `dom.rs`) and
 `parso-msgpack` the canonical binary one (`grammar.rs` one `parser!`,
 `reader.rs` the format's words over the reader `parser!` emits,
-`read.rs`/`write.rs` the traits);
+`read.rs`/`write.rs` the std types' impls);
 read the nearer one first. `parso-json` for the structured `Error` and
 the derives' shared model (`parso-derive/src/model.rs`).
 
+**The traits are not the format's.** A type is read and written by
+`parso_core::format::{Read<'i, F>, Write<F>}`, `F` the format's marker,
+a unit struct named as the derives are (`Json`, `Msgpack`, `Cbor`,
+`Bson`, `Toml`, `Der`, `Proto`), whose `impl Format` says its cursor
+(`type Reader<'i>`), what is written into (`Writer`) and its two
+errors. The format crate `pub use`s `Format`, `Read` and `Write`, and
+`read.rs`/`write.rs` hold the impls for the std types; `Box`, `&T` and
+`Cow` are core's, for every format, and not written again. What a
+format has beside them is a trait of its own over `Read`, as DER's
+`At<'i>: Read<'i, Der>` and protobuf's `Merge<'i>: Read<'i, Proto>`,
+never a method added to the shared one. In a hand-written impl, call a
+std type's read as `<f64 as Read<'_, Json>>::read(cur)` or
+`cur.value::<f64>()`: `f64::read(cur)` names no format, and rustc can't
+tell it from the cursor once two formats are linked. XML stays apart,
+`ReadXml`, its model being a head and a body over any event source.
+
 A format's derives are a proc-macro crate of their own beside it,
-`parso-<format>-derive`, re-exported by the format crate next to its
+`parso-<format>-derive`, re-exported by the format crate next to the
 traits; `parso-macros` has `lexer!`, `grammar!`, `parser!` and the
 record derives and nothing of any format. A derive crate depends on
 `parso-derive`, an ordinary library: `model` for fields, variants and
 attributes, `names` for `#[rename_all]`, `with_stand_in` so a refused
 derive is one error. It emits absolute paths into its format crate,
-`::parso_json::…`. `parso-msgpack-derive` is the small one to read.
+`<T as ::parso_json::Read<'i, ::parso_json::Json>>::read(cur)`,
+`::parso_json::Write::<::parso_json::Json>::write(v, out)`.
+`parso-msgpack-derive` is the small one to read.
 
 ## Work in this order
 
@@ -323,9 +341,11 @@ in hundreds of places. Every tag byte stays in `grammar.rs` beside
 share `#[field]`, `#[alias]`, `#[default]`, `#[rename_all]` with JSON's.
 The derives are not written per format: `parso_derive::record` is the
 whole derive of a format whose structs are maps or arrays, and a derive
-crate names its format's crate and traits to it (`parso-cbor-derive`, 40
-lines); the format's `Reader` then has the words listed at the top of
-`record.rs`, `begin_record`, `more`, `key`, `begin_variant`.
+crate names its format's crate and marker to it, `Format { krate, name:
+"Cbor" }`, and calls `record::derive_read`/`derive_write`
+(`parso-cbor-derive`, 30 lines); the format's `Reader` then has the
+words listed at the top of `record.rs`, `begin_record`, `more`, `key`,
+`begin_variant`.
 
 **parso-cbor** — shipped, the second format on the counted lexer and
 the one to read for a format with brackets as well as counts. A
@@ -375,7 +395,7 @@ read takes the token, so the reader's words are the other formats'.
 A container has no count: `more` looks for an element and else takes
 `Stop` and `End`; the derive calls `end_array_of` and `end_variant`
 after a tuple and a variant, no-ops where a count already closed them.
-The writer is a `Writer` and not a `Vec<u8>` (`Format::out`): it holds
+The writer is a `Writer` and not a `Vec<u8>` (`Format::Writer`): it holds
 the open containers to patch their lengths and the name owed to the
 next value, and refuses a top value that is no document. What a
 length-in-length means, a string's closing zero, code with its scope,
@@ -398,9 +418,9 @@ the emitted `Reader` has no place for (here the tag that stands in
 place of the next value's own, `IMPLICIT`) wraps it: a struct with the
 emitted reader inside. Structs are their fields in order, not by name,
 so the derive is the crate's own, 290 lines, and wraps a field's type
-(`Explicit<N, T>`, `Implicit<N, T>`) and does little else; the read
-trait has `at`, whether a value of the type stands there, which is all
-`OPTIONAL` and `CHOICE` are. Held to the `der` crate and its derives,
+(`Explicit<N, T>`, `Implicit<N, T>`) and does little else; beside
+`Read<'_, Der>` a type has `At`, whether a value of it stands there,
+which is all `OPTIONAL` and `CHOICE` are, and the derive gives both. Held to the `der` crate and its derives,
 and to real certificates read and written back to their bytes against
 `x509-cert`.
 
@@ -418,7 +438,8 @@ token carries something has no exact terminal; `parser!` ties it to the
 lexer by its payloads. Where the oracle takes more than a first grammar
 did (a tag padded past five bytes), widen the tokens, `{..n}`, and keep
 no exception in the damage test. Traits are three: a message
-(`ReadProto`), a field as declared (`ReadField`: `Option`, `Vec`, a
+(`Read<'_, Proto>`, and `Merge` to be a field's value; `Write<Proto>`,
+whose error is `Infallible`), a field as declared (`ReadField`: `Option`, `Vec`, a
 map, how an occurrence merges into what is held) and one value
 (`ReadValue`: its kind, whether it packs); the derive numbers fields in
 order or by `#[tag = n]` and emits a `match` on the number. Lengths are

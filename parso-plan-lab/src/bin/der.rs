@@ -17,7 +17,7 @@
 //!
 //! usage: der [PEM_FILE] [PASSES]
 use der::{Decode, Encode, Tagged};
-use parso_der::{BitString, GeneralizedTime, Integer, OctetString, Oid, Raw, ReadDer, Reader, SetOf, UtcTime, Value, WriteDer};
+use parso_der::{BitString, Der, GeneralizedTime, Integer, OctetString, Oid, Raw, Read, ReadDer, Reader, SetOf, UtcTime, Value, WriteDer};
 use parso_plan_lab::counters;
 use std::hint::black_box;
 use std::time::Instant;
@@ -139,7 +139,7 @@ fn row(doc: &str, stage: &str, size: usize, passes: usize, mut f: impl FnMut()) 
 }
 
 /// Every value of the input as `T`, one after another.
-fn each<'i, T: ReadDer<'i>>(input: &'i [u8]) -> Vec<T> {
+fn each<'i, T: Read<'i, Der>>(input: &'i [u8]) -> Vec<T> {
     let mut cur = Reader::new(input);
     let mut out = Vec::new();
     while !cur.is_done().expect("lexes") {

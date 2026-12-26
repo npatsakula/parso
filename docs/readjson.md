@@ -4,8 +4,11 @@
 > was built from and is kept as written. Since then the sources it weighs
 > were reduced to one, the structural scan, and the names moved: `JsonTyped<S>`
 > is `parso_json::Reader`, with no source parameter, `ReadJson::read` takes
-> `&mut Reader<'i>`, and there is no `JsonSource`. The crate's front page
-> (`parso-json/src/lib.rs`) is the current description.
+> `&mut Reader<'i>`, and there is no `JsonSource`. The trait is no longer
+> JSON's: `ReadJson<'i>` is `parso_core::format::Read<'i, Json>`, one trait
+> every format but XML reads by, and `ReadJson` is the derive's name alone.
+> The crate's front page (`parso-json/src/lib.rs`) is the current
+> description.
 
 The long arc the typed round opened (docs/typed.md): json's typed
 path today is a serde `Deserializer` over our span stream — 1.45×

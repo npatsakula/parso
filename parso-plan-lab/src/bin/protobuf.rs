@@ -194,7 +194,7 @@ fn row(doc: &str, stage: &str, size: usize, passes: usize, mut f: impl FnMut()) 
 
 fn rows<T>(name: &str, message: &T, passes: usize)
 where
-    T: Message + Default + PartialEq + Debug + WriteProto + for<'i> ReadProto<'i>,
+    T: Message + Default + PartialEq + Debug + parso_protobuf::Write<parso_protobuf::Proto> + for<'i> parso_protobuf::Read<'i, parso_protobuf::Proto>,
 {
     let bytes = message.encode_to_vec();
     assert!(parso_protobuf::write(message) == bytes, "{name}: written otherwise than `prost` writes it");

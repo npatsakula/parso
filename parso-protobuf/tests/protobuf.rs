@@ -5,7 +5,7 @@
 use parso_protobuf::grammar::proto as grammar;
 use parso_protobuf::grammar::proto::token;
 use parso_protobuf::grammar::{number, put, unzigzag, varint, varint_of, wire, zigzag};
-use parso_protobuf::{read, write, Field, ReadProto, Reader, Value};
+use parso_protobuf::{read, write, Field, Proto, Read, Reader, Value};
 use prost::encoding::{decode_key, skip_field, DecodeContext};
 use proptest::prelude::*;
 use std::borrow::Cow;
@@ -180,7 +180,7 @@ fn what_is_put_lexes_as_its_token() {
     assert_eq!(std::mem::size_of_val(token::scanner()), 0);
 }
 
-fn refusal<'i, T: ReadProto<'i> + Debug>(bytes: &'i [u8]) -> String {
+fn refusal<'i, T: Read<'i, Proto> + Debug>(bytes: &'i [u8]) -> String {
     read::<T>(bytes).unwrap_err().to_string()
 }
 

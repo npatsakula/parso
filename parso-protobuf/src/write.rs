@@ -1,19 +1,18 @@
-//! [`WriteProto`], [`write`], and what a field's type is to a write.
+//! [`write`], and what a field's type is to a write.
+//!
+//! A message writes its fields by [`Write<Proto>`](crate::Write), which
+//! does not fail: [`Proto`]'s `WriteError` is `Infallible`.
 
 use crate::grammar::{put, wire, zigzag};
-use crate::{Fixed, Sint};
+use crate::{Fixed, Proto, Sint};
+use parso_core::format::Write;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-/// A message: a type that writes its fields.
-pub trait WriteProto {
-    fn write(&self, out: &mut Vec<u8>);
-}
-
 /// The bytes of one message.
-pub fn write<T: WriteProto + ?Sized>(message: &T) -> Vec<u8> {
+pub fn write<T: Write<Proto> + ?Sized>(message: &T) -> Vec<u8> {
     let mut out = Vec::new();
-    message.write(&mut out);
+    let Ok(()) = message.write(&mut out);
     out
 }
 
@@ -239,10 +238,10 @@ impl<K: WriteValue, V: WriteValue> WriteField for BTreeMap<K, V> {
 /// A message as the value of a field: its length and its fields. What
 /// `#[derive(WriteProto)]` makes a message's [`WriteValue`] of.
 #[inline]
-pub fn message<T: WriteProto + ?Sized>(message: &T, out: &mut Vec<u8>) {
+pub fn message<T: Write<Proto> + ?Sized>(message: &T, out: &mut Vec<u8>) {
     let at = out.len();
     out.push(0);
-    message.write(out);
+    let Ok(()) = message.write(out);
     put::length(out, at);
 }
 

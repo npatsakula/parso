@@ -148,13 +148,15 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                 members.push(member);
             }
             quote! {
-                #header #krate::ReadProto<#life> for #this {
+                #header #krate::Read<#life, #krate::Proto> for #this {
                     fn read(cur: &mut #krate::Reader<#life>) -> #result<Self, #krate::Error> {
                         let mut message = #name { #(#members: ::core::default::Default::default()),* };
-                        #krate::ReadProto::merge(&mut message, cur)?;
+                        #krate::Merge::merge(&mut message, cur)?;
                         #result::Ok(message)
                     }
+                }
 
+                #header #krate::Merge<#life> for #this {
                     fn merge(&mut self, cur: &mut #krate::Reader<#life>) -> #result<(), #krate::Error> {
                         while let ::core::option::Option::Some(number) = cur.field() {
                             match number {
@@ -267,9 +269,10 @@ fn expand_write(input: TokenStream2) -> TokenStream2 {
                 }
             });
             quote! {
-                impl #impl_generics #krate::WriteProto for #this {
-                    fn write(&self, #out) {
+                impl #impl_generics #krate::Write<#krate::Proto> for #this {
+                    fn write(&self, #out) -> ::core::result::Result<(), ::core::convert::Infallible> {
                         #(#writes)*
+                        ::core::result::Result::Ok(())
                     }
                 }
 
@@ -347,11 +350,13 @@ fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
     let (name, params) = (&input.ident, &input.generics.params);
     let (_, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl<'__parso_i, #params> ::parso_protobuf::ReadProto<'__parso_i> for #name #ty_generics #where_clause {
+        impl<'__parso_i, #params> ::parso_protobuf::Read<'__parso_i, ::parso_protobuf::Proto> for #name #ty_generics #where_clause {
             fn read(_: &mut ::parso_protobuf::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_protobuf::Error> {
                 ::core::unimplemented!()
             }
         }
+
+        impl<'__parso_i, #params> ::parso_protobuf::Merge<'__parso_i> for #name #ty_generics #where_clause {}
     }
 }
 
@@ -359,8 +364,8 @@ fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
     let name = &input.ident;
     let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
     quote! {
-        impl #impl_generics ::parso_protobuf::WriteProto for #name #ty_generics #where_clause {
-            fn write(&self, _: &mut ::std::vec::Vec<u8>) {
+        impl #impl_generics ::parso_protobuf::Write<::parso_protobuf::Proto> for #name #ty_generics #where_clause {
+            fn write(&self, _: &mut ::std::vec::Vec<u8>) -> ::core::result::Result<(), ::core::convert::Infallible> {
                 ::core::unimplemented!()
             }
         }

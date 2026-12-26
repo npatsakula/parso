@@ -85,11 +85,29 @@
 #![forbid(unsafe_code)]
 
 pub use error::{Error, Result};
+pub use parso_core::format::{Format, Read, Write};
 pub use parso_protobuf_derive::{ReadProto, WriteProto};
-pub use read::{read, ReadField, ReadOneof, ReadProto, ReadValue};
+pub use read::{read, Merge, ReadField, ReadOneof, ReadValue};
 pub use reader::Reader;
 pub use types::{Field, Fixed, Sint, Value};
-pub use write::{write, WriteField, WriteOneof, WriteProto, WriteValue};
+pub use write::{write, WriteField, WriteOneof, WriteValue};
+
+/// Protocol Buffers as a [`Format`]: a message is read from a [`Reader`]
+/// and written into bytes. A message is read by [`Read<'_, Proto>`] and,
+/// to be a field's value, [`Merge`]; it is written by [`Write<Proto>`],
+/// which does not fail. `#[derive(ReadProto)]` writes the first two and
+/// `#[derive(WriteProto)]` the last. A field's type is read and written
+/// by [`ReadField`], [`ReadValue`], [`WriteField`] and [`WriteValue`],
+/// which are this format's alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Proto;
+
+impl Format for Proto {
+    type Reader<'i> = Reader<'i>;
+    type Writer = Vec<u8>;
+    type Error = Error;
+    type WriteError = std::convert::Infallible;
+}
 
 mod error;
 pub mod grammar;

@@ -1,4 +1,4 @@
-//! [`Reader`]: the cursor a [`crate::ReadProto`] reads from.
+//! [`Reader`]: the cursor a [`Read<'_, Proto>`](crate::Read) reads from.
 //!
 //! The cursor is the one `parser!` makes of the grammar: a token lexed
 //! ahead, `peek_field` by the grammar's choice of production. What is

@@ -1,5 +1,11 @@
 # WriteJson — the typed write tier (design note)
 
+> **As the code stands (November 2026).** This note is kept as written.
+> The trait it designs is no longer JSON's: `trait WriteJson` is
+> `parso_core::format::Write<Json>`, one trait every format but XML writes
+> by, with `out` the format's `Writer` (`String` here), and `WriteJson` is
+> the derive's name alone.
+
 The print half of the reversible design, ported (docs/readjson.md is
 the read twin). The original's `lexer` and `contextFree` return
 **(parse, print) pairs**; this tier is the print side for typed

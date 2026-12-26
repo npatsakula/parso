@@ -1,4 +1,4 @@
-//! [`Reader`]: the cursor a [`crate::ReadDer`] reads from.
+//! [`Reader`]: the cursor a [`Read<'_, Der>`](crate::Read) reads from.
 //!
 //! Inside it is the reader `parser!` makes of the grammar, a token
 //! lexed ahead and the grammar's choice of what it begins. What is
@@ -31,7 +31,7 @@ impl<'i> Reader<'i> {
 
     /// Reads one value of `T`.
     #[inline]
-    pub fn value<T: crate::ReadDer<'i>>(&mut self) -> Result<T, Error> {
+    pub fn value<T: crate::Read<'i, crate::Der>>(&mut self) -> Result<T, Error> {
         T::read(self)
     }
 

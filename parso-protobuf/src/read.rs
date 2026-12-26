@@ -1,20 +1,28 @@
-//! [`ReadProto`], [`read`], and what a field's type is to a read.
+//! [`read`], [`Merge`], and what a field's type is to a read.
+//!
+//! A message reads itself from fields, to where they stop, by
+//! [`Read<'_, Proto>`](crate::Read); `'i` is the input's lifetime, and a
+//! `&'i str` field borrows from it.
 
 use crate::grammar::{unzigzag, varint};
-use crate::{Error, Fixed, Reader, Sint};
+use crate::{Error, Fixed, Proto, Reader, Sint};
+use parso_core::format::Read;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash};
 
-/// A message: a type that reads itself from fields, to where they
-/// stop. `'i` is the input's lifetime: a `&'i str` field borrows from
-/// it.
-pub trait ReadProto<'i>: Sized {
-    fn read(cur: &mut Reader<'i>) -> Result<Self, Error>;
-
-    /// Reads one more message's fields into this one: a field of a
-    /// message that stands twice is one message, the format has it,
-    /// of the fields of both. What is here takes the second.
+/// A message read into one there is already: a field of a message that
+/// stands twice is one message, the format has it, of the fields of
+/// both. Protobuf's own, beside [`Read<'_, Proto>`](crate::Read), which
+/// every message has; a message has this as well to be the value of a
+/// field, and `#[derive(ReadProto)]` gives it. What is here, for a
+/// message written by hand, takes the second.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be read into a message there is already",
+    label = "this type has no `Merge<'_>`",
+    note = "a message that is a field's value is merged: derive `ReadProto`, or implement `Merge<'_>` beside `Read<'_, Proto>`"
+)]
+pub trait Merge<'i>: Read<'i, Proto> {
     fn merge(&mut self, cur: &mut Reader<'i>) -> Result<(), Error> {
         *self = Self::read(cur)?;
         Ok(())
@@ -22,7 +30,7 @@ pub trait ReadProto<'i>: Sized {
 }
 
 /// Reads the input as one message of `T`.
-pub fn read<'i, T: ReadProto<'i>>(input: &'i [u8]) -> Result<T, Error> {
+pub fn read<'i, T: Read<'i, Proto>>(input: &'i [u8]) -> Result<T, Error> {
     let mut cur = Reader::new(input);
     let message = T::read(&mut cur)?;
     match cur.is_done()? {
@@ -281,7 +289,7 @@ where
 /// message read, and the bytes left. What `#[derive(ReadProto)]`
 /// makes a message's [`ReadValue`] of.
 #[inline]
-pub fn message<'i, T: ReadProto<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
+pub fn message<'i, T: Read<'i, Proto>>(cur: &mut Reader<'i>) -> Result<T, Error> {
     cur.begin_message()?;
     let message = T::read(cur)?;
     cur.end_message()?;
@@ -290,7 +298,7 @@ pub fn message<'i, T: ReadProto<'i>>(cur: &mut Reader<'i>) -> Result<T, Error> {
 
 /// [`message`] into a message there is already.
 #[inline]
-pub fn merge_message<'i, T: ReadProto<'i>>(held: &mut T, cur: &mut Reader<'i>) -> Result<(), Error> {
+pub fn merge_message<'i, T: Merge<'i>>(held: &mut T, cur: &mut Reader<'i>) -> Result<(), Error> {
     cur.begin_message()?;
     held.merge(cur)?;
     cur.end_message()
