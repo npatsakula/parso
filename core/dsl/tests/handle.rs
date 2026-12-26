@@ -278,7 +278,7 @@ fn an_extension_is_refused() {
         (more[at..more.len().min(at + 6)].to_string(), refused.error.to_string())
     };
     let cases = [
-        ("more { rule expr { expr \"-\" expr = \"sub\" } }", "\"sub\" ", "the grammar is ambiguous: `'(' Id '-' Id '*' Id ')'` parses to two or more trees"),
+        ("more { rule expr { expr \"-\" expr = \"sub\" } }", "\"sub\" ", "the grammar is ambiguous: `Id '*' Id '-' Id` parses to two or more trees"),
         ("more { ws = [' ']; }", "[' '];", "an extension says no `ws`: it is the parser's"),
         ("more { start expr; }", "expr; ", "an extension says no `start`: it is the parser's"),
         ("more { nesting 4; }", "more {", "an extension says no `nesting`: it is the parser's"),

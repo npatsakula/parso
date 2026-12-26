@@ -633,9 +633,8 @@ where
         convert: impl Fn(&Pl) -> Pn,
         tokens: &[Tok<Ex, Pl>],
     ) -> Vec<Ast<Pl, Nd, Pr>> {
-        let mut memo = BTreeMap::new();
-        let mut in_progress = BTreeSet::new();
-        self.forest(&convert, tokens, 0, tokens.len(), start, &mut memo, &mut in_progress).to_vec()
+        let mut walk = Walk { whole: BTreeMap::new(), cut: BTreeMap::new(), in_progress: BTreeMap::new() };
+        self.forest(&convert, tokens, 0, tokens.len(), start, &mut walk).0.to_vec()
     }
 
     /// Whether `start` derives any terminal string at all — the
@@ -788,8 +787,19 @@ where
         }
     }
 
-    /// All distinct ASTs of `nt` spanning `tokens[start..end]`, shared
-    /// with `memo`.
+    /// All distinct ASTs of `nt` spanning `tokens[start..end]`, and the
+    /// nonterminals in progress over the same span, other than `nt`, that
+    /// a cut below it met.
+    ///
+    /// A derivation needing a key over the identical span while that key
+    /// is in progress contributes nothing (a token-less cycle yields no
+    /// tree). Such a cut makes a result depend on what is in progress
+    /// above it: `L` over a span is cut short while `e` over the same
+    /// span is in progress, and is whole once `e` is done. A key a cut
+    /// can meet covers the same tokens as the cut, so it is over the
+    /// same span as every key between them: a result depends at most on
+    /// which nonterminals are in progress over its own span. One that met
+    /// no cut is kept for any; one that did is kept for that set.
     fn forest<Pl: Clone + PartialEq>(
         &self,
         convert: &impl Fn(&Pl) -> Pn,
@@ -797,37 +807,31 @@ where
         start: usize,
         end: usize,
         nt: &Nt,
-        memo: &mut Memo<Pl, Nd, Pr, Nt>,
-        in_progress: &mut BTreeSet<(usize, usize, Nt)>,
-    ) -> Rc<[Ast<Pl, Nd, Pr>]> {
+        walk: &mut Walk<Pl, Nd, Pr, Nt>,
+    ) -> (Rc<[Ast<Pl, Nd, Pr>]>, BTreeSet<Nt>) {
         let key = (start, end, nt.clone());
-        if let Some(done) = memo.get(&key) {
+        if let Some(done) = walk.whole.get(&key) {
+            return (done.clone(), BTreeSet::new());
+        }
+        let above = walk.in_progress.entry((start, end)).or_default();
+        if above.contains(nt) {
+            return (Rc::from([]), BTreeSet::from([nt.clone()]));
+        }
+        let context: Vec<Nt> = above.iter().cloned().collect();
+        let keyed = (key, context);
+        if let Some(done) = walk.cut.get(&keyed) {
             return done.clone();
         }
-        // Cyclic (left-recursive / link-chain) self-reference contributes
-        // nothing: a derivation needing itself over the identical span
-        // consumes no tokens and yields no tree.
-        if in_progress.contains(&key) {
-            return Rc::from([]);
-        }
-        in_progress.insert(key.clone());
+        above.insert(nt.clone());
+        let mut met = BTreeSet::new();
 
         let (node, prods) = self.node_and_prods_of(nt);
         let mut results: Vec<Ast<Pl, Nd, Pr>> = Vec::new();
         for (prod_key, syms) in prods {
             let mut derivations: Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)> = Vec::new();
             let mut children = Vec::new();
-            self.match_seq(
-                convert,
-                tokens,
-                syms,
-                start,
-                end,
-                &mut children,
-                &mut derivations,
-                memo,
-                in_progress,
-            );
+            let mut at = Seq { tokens, start, end, children: &mut children, out: &mut derivations, met: &mut met };
+            self.match_seq(convert, syms, start, &mut at, walk);
             for (reached, mut children) in derivations {
                 if reached != end {
                     continue;
@@ -851,53 +855,57 @@ where
             }
         }
 
-        in_progress.remove(&key);
+        if let Some(above) = walk.in_progress.get_mut(&(start, end)) {
+            above.remove(nt);
+        }
+        met.remove(nt);
         let results: Rc<[Ast<Pl, Nd, Pr>]> = dedup_in_order(results).into();
-        memo.insert(key, results.clone());
-        results
+        if met.is_empty() {
+            walk.whole.insert(keyed.0, results.clone());
+        } else {
+            walk.cut.insert(keyed, (results.clone(), met.clone()));
+        }
+        (results, met)
     }
 
     /// Matches a production's symbols from `pos`, collecting AST children
     /// (`Payload` and `NonTerm` contribute; `Exact` does not). Full
-    /// matches within `limit` are appended as `(end, children)`.
-    #[allow(clippy::too_many_arguments)]
+    /// matches within the span are appended as `(end, children)`.
     fn match_seq<Pl: Clone + PartialEq>(
         &self,
         convert: &impl Fn(&Pl) -> Pn,
-        tokens: &[Tok<Ex, Pl>],
         syms: &[Sym<Ex, Pn, Nt>],
         pos: usize,
-        limit: usize,
-        children: &mut Vec<Ast<Pl, Nd, Pr>>,
-        out: &mut Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)>,
-        memo: &mut Memo<Pl, Nd, Pr, Nt>,
-        in_progress: &mut BTreeSet<(usize, usize, Nt)>,
+        at: &mut Seq<'_, Ex, Pl, Nd, Pr, Nt>,
+        walk: &mut Walk<Pl, Nd, Pr, Nt>,
     ) {
         match syms.split_first() {
-            None => out.push((pos, children.clone())),
+            None => at.out.push((pos, at.children.clone())),
             Some((Sym::Exact(ex), rest)) => {
-                if pos < limit && matches!(&tokens[pos], Tok::Exact(t) if t == ex) {
-                    self.match_seq(convert, tokens, rest, pos + 1, limit, children, out, memo, in_progress);
+                if pos < at.end && matches!(&at.tokens[pos], Tok::Exact(t) if t == ex) {
+                    self.match_seq(convert, rest, pos + 1, at, walk);
                 }
             }
             Some((Sym::Payload(pn), rest)) => {
-                if pos < limit {
-                    if let Tok::Payload(pl) = &tokens[pos] {
-                        if convert(pl) == *pn {
-                            children.push(Ast::Terminal(pl.clone()));
-                            self.match_seq(convert, tokens, rest, pos + 1, limit, children, out, memo, in_progress);
-                            children.pop();
-                        }
-                    }
+                if pos < at.end
+                    && let Tok::Payload(pl) = &at.tokens[pos]
+                    && convert(pl) == *pn
+                {
+                    at.children.push(Ast::Terminal(pl.clone()));
+                    self.match_seq(convert, rest, pos + 1, at, walk);
+                    at.children.pop();
                 }
             }
             Some((Sym::NonTerm(nt), rest)) => {
-                for sub_end in pos..=limit {
-                    let sub = self.forest(convert, tokens, pos, sub_end, nt, memo, in_progress);
+                for sub_end in pos..=at.end {
+                    let (sub, met) = self.forest(convert, at.tokens, pos, sub_end, nt, walk);
+                    if (pos, sub_end) == (at.start, at.end) {
+                        at.met.extend(met);
+                    }
                     for ast in sub.iter() {
-                        children.push(ast.clone());
-                        self.match_seq(convert, tokens, rest, sub_end, limit, children, out, memo, in_progress);
-                        children.pop();
+                        at.children.push(ast.clone());
+                        self.match_seq(convert, rest, sub_end, at, walk);
+                        at.children.pop();
                     }
                 }
             }
@@ -922,9 +930,27 @@ where
     }
 }
 
-/// The forests of a parse by the span and nonterminal they are of.
-type Memo<Pl, Nd, Pr, Nt> = BTreeMap<(usize, usize, Nt), Rc<[Ast<Pl, Nd, Pr>]>>;
+/// A span-forest parse under way: the forests that met no cut, by
+/// span and nonterminal; those that met one, by those and the
+/// nonterminals in progress over the span when they were made, with the
+/// cuts they met; and the nonterminals in progress, by span.
+#[allow(clippy::type_complexity)]
+struct Walk<Pl, Nd, Pr, Nt> {
+    whole: BTreeMap<(usize, usize, Nt), Rc<[Ast<Pl, Nd, Pr>]>>,
+    cut: BTreeMap<((usize, usize, Nt), Vec<Nt>), (Rc<[Ast<Pl, Nd, Pr>]>, BTreeSet<Nt>)>,
+    in_progress: BTreeMap<(usize, usize), BTreeSet<Nt>>,
+}
 
+/// One production being matched over `tokens[start..end]`: the children
+/// so far, the matches found, and the cuts met over the whole span.
+struct Seq<'a, Ex, Pl, Nd, Pr, Nt> {
+    tokens: &'a [Tok<Ex, Pl>],
+    start: usize,
+    end: usize,
+    children: &'a mut Vec<Ast<Pl, Nd, Pr>>,
+    out: &'a mut Vec<(usize, Vec<Ast<Pl, Nd, Pr>>)>,
+    met: &'a mut BTreeSet<Nt>,
+}
 /// The default work cap of [`Grammar::check_ambiguity`]: one unit per
 /// string generated (duplicates included), `(len + 1)²` per parse.
 const SEARCH_WORK_CAP: usize = 2_000_000;
@@ -1578,6 +1604,119 @@ mod tests {
             g.parse(&"e", |_: &&'static str| "x", &[]),
             vec![nd("e", "empty", vec![])],
         );
+    }
+
+    /// `L` over `N*N` is first met while `e` over the same span is in
+    /// progress, so a cut shortens it there; that shortened result must
+    /// not stand for `L` over `N*N` where `e` is done.
+    #[test]
+    fn a_result_cut_by_an_ancestor_is_not_memoized() {
+        let g = G::from_prods([
+            ("e", "e", Some("add"), vec![n("e"), e("+"), n("L")]),
+            ("e", "e", Some("$up"), vec![n("L")]),
+            ("L", "L", Some("mul"), vec![n("e"), e("*"), n("e")]),
+            ("L", "L", Some("num"), vec![p("Num")]),
+        ])
+        .unwrap();
+        let toks = |s: &[&'static str]| -> Vec<Tok<&'static str, &'static str>> {
+            s.iter().map(|&t| if t == "N" { Tok::Payload("Num") } else { Tok::Exact(t) }).collect()
+        };
+        let parse = |s: &[&'static str]| g.parse(&"e", |x: &&'static str| *x, &toks(s)).len();
+        assert_eq!(parse(&["N", "*", "N"]), 1);
+        assert_eq!(parse(&["N", "*", "N", "*", "N"]), 2);
+        assert_eq!(
+            g.check_ambiguity(&"e", 8),
+            Ok(Ambiguity::Ambiguous(toks(&["N", "*", "N", "*", "N"])))
+        );
+    }
+
+    /// Every string an Earley recognizer accepts gets a tree, and none
+    /// other does, on random grammars of four nonterminals and every
+    /// string of up to four tokens, shortest first.
+    #[test]
+    fn the_forest_finds_what_earley_accepts() {
+        use proptest::prelude::*;
+        use proptest::strategy::ValueTree;
+        type Row = (char, Vec<Sym<char, char, char>>);
+        const NTS: [char; 4] = ['S', 'A', 'B', 'C'];
+        let symbol = prop_oneof![
+            3 => prop_oneof![Just('a'), Just('b')].prop_map(Sym::Exact),
+            1 => Just(Sym::Payload('p')),
+            3 => (0..NTS.len()).prop_map(|i| Sym::NonTerm(NTS[i])),
+        ];
+        let rows = proptest::collection::vec(
+            proptest::collection::vec(proptest::collection::vec(symbol, 0..4), 1..4),
+            NTS.len(),
+        );
+        fn earley(rows: &[Row], input: &[Tok<char, char>]) -> bool {
+            let n = input.len();
+            let mut sets = vec![BTreeSet::<(usize, usize, usize)>::new(); n + 1];
+            sets[0].extend(rows.iter().enumerate().filter(|(_, r)| r.0 == 'S').map(|(i, _)| (i, 0, 0)));
+            for i in 0..=n {
+                loop {
+                    let before = sets[i].len();
+                    for (r, dot, from) in sets[i].clone() {
+                        match rows[r].1.get(dot) {
+                            None => {
+                                for (pr, pd, po) in sets[from].clone() {
+                                    if rows[pr].1.get(pd) == Some(&Sym::NonTerm(rows[r].0)) {
+                                        sets[i].insert((pr, pd + 1, po));
+                                    }
+                                }
+                            }
+                            Some(Sym::NonTerm(x)) => {
+                                sets[i].extend(rows.iter().enumerate().filter(|(_, r)| r.0 == *x).map(|(j, _)| (j, 0, i)));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    if sets[i].len() == before {
+                        break;
+                    }
+                }
+                if i < n {
+                    for (r, dot, from) in sets[i].clone() {
+                        let fits = match (rows[r].1.get(dot), &input[i]) {
+                            (Some(Sym::Exact(a)), Tok::Exact(b)) | (Some(Sym::Payload(a)), Tok::Payload(b)) => a == b,
+                            _ => false,
+                        };
+                        if fits {
+                            sets[i + 1].insert((r, dot + 1, from));
+                        }
+                    }
+                }
+            }
+            sets[n].iter().any(|&(r, dot, from)| from == 0 && rows[r].0 == 'S' && dot == rows[r].1.len())
+        }
+        let mut inputs: Vec<Vec<Tok<char, char>>> = vec![vec![]];
+        let mut layer = inputs.clone();
+        for _ in 0..4 {
+            layer = layer
+                .iter()
+                .flat_map(|s| {
+                    [Tok::Exact('a'), Tok::Exact('b'), Tok::Payload('p')].map(|t| [s.clone(), vec![t]].concat())
+                })
+                .collect();
+            inputs.extend(layer.iter().cloned());
+        }
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        for _ in 0..400 {
+            let all = rows.new_tree(&mut runner).unwrap().current();
+            let rows: Vec<Row> = all.into_iter().zip(NTS).flat_map(|(bodies, nt)| bodies.into_iter().map(move |b| (nt, b))).collect();
+            let g = Grammar::<char, char, char, String, char>::from_prods(
+                rows.iter().enumerate().map(|(i, (nt, b))| (*nt, *nt, Some(format!("p{i}")), b.clone())),
+            )
+            .unwrap();
+            for input in &inputs {
+                let trees = g.parse(&'S', |x: &char| *x, input).len();
+                assert_eq!(trees > 0, earley(&rows, input), "{rows:?} on {input:?}");
+                // A grammar this ambiguous costs seconds a string past here
+                // (every tree is made and compared), and says no more.
+                if trees > 64 {
+                    break;
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------
