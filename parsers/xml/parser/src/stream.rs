@@ -19,7 +19,7 @@
 use crate::{Attr, Error, Event, Xml};
 use parso_core::lex::Step;
 use parso_core::ir::LexIr;
-use parso_core::modes::ModeStack;
+use parso_core::modes::{ModeStack, Transition};
 use std::borrow::Cow;
 
 use crate::syntax::{self, st, Next, Place};
@@ -65,6 +65,19 @@ struct Tok {
     end: u64,
 }
 
+/// What [`StreamEvents::rewind`] restores: the walk before one event.
+#[derive(Clone, Copy)]
+struct Mark {
+    pos: u64,
+    pending: Option<Tok>,
+    seen_root: bool,
+    seen_doctype: bool,
+    stack_len: usize,
+    /// The innermost open element, which an end tag pops.
+    top: Option<(usize, u64)>,
+    names_len: usize,
+}
+
 /// Why an in-event pull stopped.
 enum Halt {
     Need,
@@ -84,14 +97,18 @@ pub struct StreamEvents {
     /// The mode the next token lexes in. A token's transition applies when it's taken,
     /// so a pushed-back token hasn't moved it.
     modes: ModeStack,
-    /// `modes` at the start of the event in progress, for a restart.
-    event_modes: ModeStack,
+    /// The depth and the mode of `modes` at the start of the event in
+    /// progress, for a restart ([`restore`]).
+    event_modes: (usize, usize),
     /// One-token pushback (run lookahead).
     pending: Option<Tok>,
     /// The names of the open elements, one after another: a start tag
-    /// and its end tag may live in different windows, so they are kept,
-    /// in one buffer so that a copy of the walk is two.
+    /// and its end tag may live in different windows, so they are kept.
+    /// Those of the open elements are `names[..names_len]`; an end tag
+    /// leaves its name's bytes behind until the next start tag, so that
+    /// a walk rewound over it ([`Mark`]) has them still.
     names: String,
+    names_len: usize,
     /// Open elements: where each's name starts in `names`, and the `<`
     /// offset, where an unclosed-element error points.
     stack: Vec<(usize, u64)>,
@@ -110,15 +127,29 @@ impl Xml {
             engine: &crate::grammar::xmllex::IR,
             pos: 0,
             modes: ModeStack::new(),
-            event_modes: ModeStack::new(),
+            event_modes: (0, 0),
             pending: None,
             names: String::new(),
+            names_len: 0,
             stack: Vec::new(),
             seen_root: false,
             seen_doctype: false,
             max_depth: self.max_depth,
         }
     }
+}
+
+/// `modes` as they were at `(depth, mode)`, the start of an event. An
+/// event moves them one level at most, a start tag pushing one and an end
+/// tag popping one (a DOCTYPE pushes and pops above), and changes no mode
+/// under the one it started in, so the depth and the mode there are all
+/// a restart needs: a copy of the stack would be as deep as the document.
+fn restore(modes: &mut ModeStack, (depth, mode): (usize, usize)) {
+    while modes.depth() > depth {
+        let _ = modes.apply(Transition::Pop);
+    }
+    debug_assert!(modes.depth() + 1 >= depth, "an event pops one mode at most");
+    let _ = modes.apply(if modes.depth() < depth { Transition::Push(mode) } else { Transition::Goto(mode) });
 }
 
 /// A token's text. The lexer's classes take any byte past ASCII as
@@ -153,6 +184,7 @@ impl StreamEvents {
         // held — the differential caught the first draft rewinding
         // PAST it (pos sat after the pending `</`, the reset dropped
         // it, and `</a>` re-derived as a text run).
+        self.event_modes = (self.modes.depth(), self.modes.current());
         if self.pos == 0 && self.pending.is_none() {
             // A UTF-8 byte order mark before the document is passed
             // over, as the resident walk passes it.
@@ -164,14 +196,13 @@ impl StreamEvents {
         }
         let event_start =
             self.pending.map_or(self.pos, |t| t.start).min(self.pos);
-        self.event_modes.copy_from(&self.modes);
         match self.step(window, base, last) {
             Ok(step) => Ok(step),
             Err(Halt::Need) => {
                 // Restart the event against the fuller window.
                 self.pos = event_start;
                 self.pending = None;
-                self.modes.copy_from(&self.event_modes);
+                restore(&mut self.modes, self.event_modes);
                 Ok(EventStep::NeedInput {
                     carry_from: event_start,
                 })
@@ -196,7 +227,7 @@ impl StreamEvents {
                     return Err(Halt::Err(Error::unexpected(self.pos as usize, ["an element"], None)));
                 }
                 if let Some(&(from, at)) = self.stack.last() {
-                    let (name, at) = (&self.names[from..], at as usize);
+                    let (name, at) = (&self.names[from..self.names_len], at as usize);
                     return Err(Halt::Err(Error::unclosed(self.pos as usize, format!("element `{name}`"), Some(at..at + 1 + name.len()))));
                 }
                 return Err(Halt::Done);
@@ -226,6 +257,25 @@ impl StreamEvents {
                 Err(Halt::Err(Error::at(first.start as usize, syntax::refused(place, first.kind as u8, text))))
             }
         }
+    }
+
+    /// Where the walk stands, for [`Self::rewind`] to come back to.
+    fn mark(&self) -> Mark {
+        let (stack_len, top) = (self.stack.len(), self.stack.last().copied());
+        Mark { pos: self.pos, pending: self.pending, seen_root: self.seen_root, seen_doctype: self.seen_doctype, stack_len, top, names_len: self.names_len }
+    }
+
+    /// Back to `m`, taken just before the last [`Self::next_event_step`]:
+    /// one event moves the stack by one element at most, and the name
+    /// of an element it closed is still in `names`.
+    fn rewind(&mut self, m: Mark) {
+        (self.pos, self.pending, self.seen_root, self.seen_doctype) = (m.pos, m.pending, m.seen_root, m.seen_doctype);
+        restore(&mut self.modes, self.event_modes);
+        self.stack.truncate(m.stack_len);
+        if let Some(top) = m.top.filter(|_| self.stack.len() < m.stack_len) {
+            self.stack.push(top);
+        }
+        self.names_len = m.names_len;
     }
 
     /// Where in the document the next token stands.
@@ -396,8 +446,10 @@ impl StreamEvents {
             if self.stack.len() >= self.max_depth as usize {
                 return Err(Halt::Err(Error::at(lt.start as usize, checks::too_deep(self.max_depth))));
             }
-            self.stack.push((self.names.len(), lt.start));
+            self.names.truncate(self.names_len);
+            self.stack.push((self.names_len, lt.start));
             self.names.push_str(name);
+            self.names_len = self.names.len();
         }
         Ok(EventStep::Event(Event::StartTag { name, attrs, self_closing }))
     }
@@ -418,10 +470,11 @@ impl StreamEvents {
         let name = wstr(window, base, name_tok.start, name_tok.end)?;
         let _whole: st::Root = accept!(self, at, self.fetch(window, base, last)?, window, base).1;
         let (from, _open_at) = self.stack.pop().expect("an end tag is content, so an element is open");
-        if self.names[from..] != *name {
-            return Err(Halt::Err(Error::at(ltslash.start as usize, checks::mismatched(&self.names[from..], name))));
+        let open = &self.names[from..self.names_len];
+        if open != name {
+            return Err(Halt::Err(Error::at(ltslash.start as usize, checks::mismatched(open, name))));
         }
-        self.names.truncate(from);
+        self.names_len = from;
         Ok(EventStep::Event(Event::EndTag { name }))
     }
 
@@ -563,8 +616,9 @@ impl<R: std::io::Read> ReaderEvents<R> {
     /// The lending shape — an event borrowing this driver's buffer —
     /// cannot run the pump loop and the borrow in one scope under
     /// NLL: the loop's back edge would flow the window borrow into
-    /// the next fill. So the pump runs on a throwaway cursor clone
-    /// (mutations only, `#![forbid(unsafe_code)]` holds), and the
+    /// the next fill. So the pump probes the cursor and rewinds it to a
+    /// [`Mark`] (`#![forbid(unsafe_code)]` holds; a clone would copy the
+    /// open names, quadratic in a deep document), and the
     /// validated step re-runs on the real cursor as the tail —
     /// deterministic, because a `NeedInput` rewinds the cursor to
     /// the event's start and every other outcome leaves it poised
@@ -587,18 +641,17 @@ impl<R: std::io::Read> ReaderEvents<R> {
             self.fill().map_err(|e| {
                 Error::custom(format!("reading the source failed: {e}"))
             })?;
-            let mut probe = self.cursor.clone();
-            match probe.next_event_step(
+            let mark = self.cursor.mark();
+            let step = self.cursor.next_event_step(
                 &self.buf[..self.filled],
                 self.base,
                 self.eof,
-            ) {
-                Ok(EventStep::Event(Event::Text(Cow::Borrowed(t))))
-                    if skip_blank && crate::typed::is_blank(t) =>
-                {
-                    self.cursor = probe;
-                    return Ok(None);
-                }
+            );
+            if matches!(step, Ok(EventStep::Event(Event::Text(Cow::Borrowed(t)))) if skip_blank && crate::typed::is_blank(t)) {
+                return Ok(None);
+            }
+            self.cursor.rewind(mark);
+            match step {
                 Ok(EventStep::Event(_) | EventStep::Done) if skip_blank => return Ok(None),
                 Ok(EventStep::Event(_)) => break,
                 // A failure belongs to the event that hits it, which is still to be pulled.
