@@ -1,0 +1,359 @@
+//! The values that are ASN.1's own, as fields of a struct: an integer
+//! of any size, bytes, bits, an object identifier, a time, a tag
+//! around a value or in place of its own, a set, and a value of any
+//! kind, whole or as a tree.
+
+use crate::grammar::{integer, Tag};
+use crate::{Error, ReadDer, Reader, WriteDer, Writer};
+use std::borrow::Cow;
+use std::fmt;
+
+/// An `INTEGER` of any size: its bytes, two's complement, the high
+/// byte first, the fewest that say it. A serial number, a modulus.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Integer<'i>(pub Cow<'i, [u8]>);
+
+/// An `OCTET STRING`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OctetString<'i>(pub Cow<'i, [u8]>);
+
+/// A `BIT STRING`: bytes, and how many of the last one's low bits are
+/// no bits of it, which are zero.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BitString<'i> {
+    pub unused: u8,
+    pub bytes: Cow<'i, [u8]>,
+}
+
+/// A `UTCTime` as it is written, `YYMMDDHHMMSSZ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct UtcTime<'i>(pub &'i str);
+
+/// A `GeneralizedTime` as it is written, `YYYYMMDDHHMMSSZ`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GeneralizedTime<'i>(pub &'i str);
+
+macro_rules! of_bytes {
+    ($(($t:ty, $tag:ident, |$body:ident, $at:ident| $made:expr))*) => {$(
+        impl<'i> ReadDer<'i> for $t {
+            fn at(cur: &Reader<'i>) -> bool {
+                cur.at(Tag::$tag)
+            }
+
+            fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+                let $at = cur.pos();
+                let $body = cur.primitive(Tag::$tag)?;
+                $made
+            }
+        }
+    )*};
+}
+of_bytes! {
+    (Integer<'i>, INTEGER,
+        |body, at| integer(body).map(|body| Integer(Cow::Borrowed(body))).map_err(|what| Error::at(at, what)))
+    (OctetString<'i>, OCTET_STRING, |body, _at| Ok(OctetString(Cow::Borrowed(body))))
+    (BitString<'i>, BIT_STRING,
+        |body, at| match body {
+            [unused @ 0..=7, bytes @ ..]
+                if bytes.last().map_or(*unused == 0, |last| last & ((1u8 << unused) - 1) == 0) =>
+            {
+                Ok(BitString { unused: *unused, bytes: Cow::Borrowed(bytes) })
+            }
+            _ => Err(Error::at(at, "a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero")),
+        })
+    (UtcTime<'i>, UTC_TIME, |body, at| ascii(body, at).map(UtcTime))
+    (GeneralizedTime<'i>, GENERALIZED_TIME, |body, at| ascii(body, at).map(GeneralizedTime))
+}
+
+fn ascii(body: &[u8], at: usize) -> Result<&str, Error> {
+    match std::str::from_utf8(body) {
+        Ok(text) if text.is_ascii() => Ok(text),
+        _ => Err(Error::at(at, "a time is ASCII")),
+    }
+}
+
+impl WriteDer for Integer<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.primitive(Tag::INTEGER, integer(&self.0).map_err(Error::custom)?)
+    }
+}
+
+impl WriteDer for OctetString<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.primitive(Tag::OCTET_STRING, &self.0)
+    }
+}
+
+impl WriteDer for BitString<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        let fits = self.unused < 8
+            && self.bytes.last().map_or(self.unused == 0, |last| last & ((1u8 << self.unused) - 1) == 0);
+        if !fits {
+            return Err(Error::custom("a BIT STRING is a count of unused bits, 0 to 7, and bytes whose unused bits are zero"));
+        }
+        let mut body = Vec::with_capacity(1 + self.bytes.len());
+        body.push(self.unused);
+        body.extend_from_slice(&self.bytes);
+        out.primitive(Tag::BIT_STRING, &body)
+    }
+}
+
+impl WriteDer for UtcTime<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.primitive(Tag::UTC_TIME, self.0.as_bytes())
+    }
+}
+
+impl WriteDer for GeneralizedTime<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.primitive(Tag::GENERALIZED_TIME, self.0.as_bytes())
+    }
+}
+
+/// An `OBJECT IDENTIFIER`: numbers that name something, `1.2.840.113549`.
+/// Kept as its bytes, so two are compared without reading a number.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Oid<'i>(Cow<'i, [u8]>);
+
+impl<'i> Oid<'i> {
+    /// The identifier of these numbers: at least two, the first 0, 1
+    /// or 2, and under 0 and 1 a second below 40. `None` otherwise.
+    pub fn new(arcs: &[u64]) -> Option<Oid<'static>> {
+        let (&first, &second, rest) = match arcs {
+            [first, second, rest @ ..] => (first, second, rest),
+            _ => return None,
+        };
+        if first > 2 || (first < 2 && second >= 40) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for arc in std::iter::once((first * 40).checked_add(second)?).chain(rest.iter().copied()) {
+            let groups = (64 - arc.leading_zeros()).div_ceil(7).max(1);
+            for group in (0..groups).rev() {
+                let seven = (arc >> (7 * group)) as u8 & 0x7F;
+                bytes.push(if group == 0 { seven } else { seven | 0x80 });
+            }
+        }
+        Some(Oid(Cow::Owned(bytes)))
+    }
+
+    /// The identifier these bytes are, or `None`: each number seven
+    /// bits a byte with no zero byte before it, and none past 64 bits.
+    pub fn from_bytes(bytes: &'i [u8]) -> Option<Oid<'i>> {
+        let mut groups = 0;
+        for &byte in bytes {
+            if groups == 0 && byte == 0x80 {
+                return None;
+            }
+            groups = if byte & 0x80 != 0 { groups + 1 } else { 0 };
+            if groups > 9 {
+                return None;
+            }
+        }
+        (groups == 0 && !bytes.is_empty()).then_some(Oid(Cow::Borrowed(bytes)))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Its numbers.
+    pub fn arcs(&self) -> impl Iterator<Item = u64> + '_ {
+        let mut bytes = self.0.iter();
+        let mut first = true;
+        let mut held = None;
+        std::iter::from_fn(move || {
+            if let Some(second) = held.take() {
+                return Some(second);
+            }
+            let mut arc = 0u64;
+            loop {
+                let byte = *bytes.next()?;
+                arc = arc << 7 | u64::from(byte & 0x7F);
+                if byte & 0x80 == 0 {
+                    break;
+                }
+            }
+            if !std::mem::take(&mut first) {
+                return Some(arc);
+            }
+            // The first two are one number: forty times the first, and the second.
+            let top = (arc / 40).min(2);
+            held = Some(arc - 40 * top);
+            Some(top)
+        })
+    }
+}
+
+impl fmt::Display for Oid<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (place, arc) in self.arcs().enumerate() {
+            if place > 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{arc}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Oid<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Oid({self})")
+    }
+}
+
+impl<'i> ReadDer<'i> for Oid<'i> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::OBJECT_IDENTIFIER)
+    }
+
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let body = cur.primitive(Tag::OBJECT_IDENTIFIER)?;
+        Oid::from_bytes(body).ok_or_else(|| Error::at(at, "an OBJECT IDENTIFIER's numbers are not as they are written"))
+    }
+}
+
+impl WriteDer for Oid<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.primitive(Tag::OBJECT_IDENTIFIER, &self.0)
+    }
+}
+
+/// `[N] EXPLICIT T`: a value under a tag around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Explicit<const N: u32, T>(pub T);
+
+/// `[N] IMPLICIT T`: a value under a tag in place of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Implicit<const N: u32, T>(pub T);
+
+impl<'i, const N: u32, T: ReadDer<'i>> ReadDer<'i> for Explicit<N, T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::context(N))
+    }
+
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.begin(Tag::context(N))?;
+        let value = T::read(cur)?;
+        cur.end()?;
+        Ok(Explicit(value))
+    }
+}
+
+impl<const N: u32, T: WriteDer> WriteDer for Explicit<N, T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.constructed(Tag::context(N), |out| self.0.write(out))
+    }
+}
+
+impl<'i, const N: u32, T: ReadDer<'i>> ReadDer<'i> for Implicit<N, T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::context(N))
+    }
+
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.implicit(Tag::context(N));
+        T::read(cur).map(Implicit)
+    }
+}
+
+impl<const N: u32, T: WriteDer> WriteDer for Implicit<N, T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.implicit(Tag::context(N));
+        self.0.write(out)
+    }
+}
+
+/// `SET OF`: written with its values in the order of their bytes, as
+/// the rules have it, and read in the order they stand in.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SetOf<T>(pub Vec<T>);
+
+impl<'i, T: ReadDer<'i>> ReadDer<'i> for SetOf<T> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.at(Tag::SET)
+    }
+
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.begin(Tag::SET)?;
+        let mut out = Vec::new();
+        while cur.more() {
+            out.push(T::read(cur)?);
+        }
+        cur.end()?;
+        Ok(SetOf(out))
+    }
+}
+
+impl<T: WriteDer> WriteDer for SetOf<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        let mut each = self.0.iter().map(crate::write).collect::<Result<Vec<_>, _>>()?;
+        each.sort_unstable();
+        out.constructed(Tag::SET, |out| each.iter().try_for_each(|value| out.raw(value)))
+    }
+}
+
+/// One value of any kind, whole: its identifier, its length and its
+/// bytes, held to the grammar and not looked into. `ANY`, and what a
+/// signature is made over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Raw<'i>(pub &'i [u8]);
+
+impl<'i> ReadDer<'i> for Raw<'i> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.more()
+    }
+
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        cur.raw().map(Raw)
+    }
+}
+
+impl WriteDer for Raw<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        out.raw(self.0)
+    }
+}
+
+/// Any value as a tree: a primitive one its tag and bytes, a
+/// constructed one its tag and the values in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value<'i> {
+    Primitive(Tag, Cow<'i, [u8]>),
+    Constructed(Tag, Vec<Value<'i>>),
+}
+
+impl<'i> ReadDer<'i> for Value<'i> {
+    fn at(cur: &Reader<'i>) -> bool {
+        cur.more()
+    }
+
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        match cur.peek_tag() {
+            Some((tag, false)) => Ok(Value::Primitive(tag, Cow::Borrowed(cur.primitive(tag)?))),
+            Some((tag, true)) => {
+                cur.begin(tag)?;
+                let mut values = Vec::new();
+                while cur.more() {
+                    values.push(Value::read(cur)?);
+                }
+                cur.end()?;
+                Ok(Value::Constructed(tag, values))
+            }
+            None => Err(cur.refuse("a value")),
+        }
+    }
+}
+
+impl WriteDer for Value<'_> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Value::Primitive(tag, body) => out.primitive(*tag, body),
+            Value::Constructed(tag, values) => {
+                out.constructed(*tag, |out| values.iter().try_for_each(|value| value.write(out)))
+            }
+        }
+    }
+}

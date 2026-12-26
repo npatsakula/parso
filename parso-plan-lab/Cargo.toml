@@ -25,6 +25,10 @@ toml = "1"
 parso-bson = { path = "../parso-bson" }
 # The same for BSON, the documents that are an object.
 bson = { version = "3", features = ["serde"] }
+parso-der = { path = "../parso-der" }
+# The same for DER: the `der` crate for a tree, and its certificate type for a struct.
+der = { version = "0.8", features = ["derive", "alloc", "oid"] }
+x509-cert = "0.3"
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

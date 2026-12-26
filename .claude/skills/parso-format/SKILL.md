@@ -364,6 +364,27 @@ is checked by the reader of that value from the token's body, not by
 the lexer. Held to the `bson` crate both ways; it sorts a regular
 expression's options and holds an array's names to UTF-8, we do neither.
 
+**parso-der** — shipped, ASN.1 DER on the same containers. Two kinds
+are the whole lexer, `Prim` a token with its bytes and `Cons` an
+`extent`, told apart by one bit of the identifier, a class of first
+bytes; which value it is, is the tag's number, data read off the token
+(`grammar::tag`) and no kind. Lessons: put the encoding's "one way to
+write it" in the tokens, not the readers. `bytes(last)` and `bytes(last
+u16)` read a count from bytes the header already has, so a length's
+bytes are said with their classes and a long form of a short length, a
+zero before a length, a tag's number past 32 bits are no token; the
+damage test found the last one as a value the grammar took and the
+tree reader could not name. A format whose reader needs a word of state
+the emitted `Reader` has no place for (here the tag that stands in
+place of the next value's own, `IMPLICIT`) wraps it: a struct with the
+emitted reader inside. Structs are their fields in order, not by name,
+so the derive is the crate's own, 290 lines, and wraps a field's type
+(`Explicit<N, T>`, `Implicit<N, T>`) and does little else; the read
+trait has `at`, whether a value of the type stands there, which is all
+`OPTIONAL` and `CHOICE` are. Held to the `der` crate and its derives,
+and to real certificates read and written back to their bytes against
+`x509-cert`.
+
 ## The self-improving loop
 
 The engine is normative: when the checks reject a draft, the draft is

@@ -247,8 +247,20 @@ proptest! {
             (None, Err(_)) => {}
             // In an array the names are not looked at, and `bson` holds them to UTF-8.
             (None, Ok(_)) if an_array_has_a_name_not_utf8(&bytes) => {}
+            // Bytes of kind 2 hold a length of their own, which `bson` checks.
+            (None, Ok(value)) if has_old_binary(value) => {}
             (theirs, ours) => prop_assert!(false, "{theirs:?} and {ours:?} of {bytes:02x?}"),
         }
+    }
+}
+
+/// Whether bytes of kind 2 are anywhere in the value.
+fn has_old_binary(value: &Value<'_>) -> bool {
+    match value {
+        Value::Binary(binary) => binary.subtype == 2,
+        Value::Array(values) => values.iter().any(has_old_binary),
+        Value::Document(elements) => elements.iter().any(|(_, value)| has_old_binary(value)),
+        _ => false,
     }
 }
 

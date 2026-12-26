@@ -3044,3 +3044,31 @@ by instructions either way but for the trees of MessagePack and CBOR, `dom` on
 `instruments`, `apache_builds` and `gsoc-2018`, 1.0% to 1.6% more with cycles within
 1.6%, no code of theirs changed; rows no change of ours touches moved from 18% fewer
 (`cib-write`) to 5% more (`rmpv-dom`).
+
+## DER: certificates into structs (2026-11-15, M4 Max, parso-plan-lab)
+
+The first figures for `parso-der`, bin `der`. The document is this machine's root
+certificates, the 123 of `/etc/ssl/cert.pem`, as DER one after another and ten times
+over, 1,371,030 bytes. Before anything is timed each is read into a derived
+`Certificate`, into a tree and by `x509-cert`, written back three ways to the bytes it
+was, and the serial numbers compared. 9 passes, performance cores, the less of two runs:
+
+| stage | instructions a byte | cycles a byte |
+|---|---:|---:|
+| `scan` | 17.64 | 3.54 |
+| `walk` | 20.22 | 3.80 |
+| `dom` | 37.18 | 6.44 |
+| `der-dom` | 29.74 | 6.42 |
+| `typed` | 28.98 | 5.45 |
+| `x509-typed` | 35.19 | 8.52 |
+| `write` | 24.60 | 4.47 |
+| `x509-write` | 29.62 | 5.09 |
+
+`typed` is the derived struct, every field a type, the names' strings and an algorithm's
+parameters kept whole; `x509-typed` is `x509_cert::Certificate::from_der`, which owns what
+it reads, at 56% more cycles. Written, 14% more. `dom` is a tree of every value, and
+`der-dom` the same shape built from `der`'s `AnyRef`, a value at a time: level.
+
+Nothing was tuned. The scan is two thirds of a struct's read. A value's header is found
+by the automaton, the second byte and not the first saying how long it is, and a
+certificate's values are small, eleven and a half bytes a token with the ends counted.

@@ -299,8 +299,11 @@ fn alternatives(input: ParseStream) -> syn::Result<Bytes> {
 
 /// `[k *] source [+ k]` or `[k *] source - k`, the source being
 /// `tag & mask`, a field or `varint`, in parentheses or not; or a
-/// constant alone.
-fn count(input: ParseStream) -> syn::Result<Count> {
+/// constant alone. `last` before a field, or alone for one byte, is
+/// that field in the bytes the header was written with, where a field
+/// by itself is bytes more: the second of the pair is whether the
+/// field is still to be added to the header.
+fn count(input: ParseStream) -> syn::Result<(Count, bool)> {
     let small = |n: LitInt| {
         n.base10_parse::<u8>().map_err(|_| syn::Error::new(n.span(), "a constant in a count is 0 to 255"))
     };
@@ -313,7 +316,7 @@ fn count(input: ParseStream) -> syn::Result<Count> {
         if input.is_empty() {
             // The same count whatever the header: nothing of it is read.
             let plus = i8::try_from(n).map_err(|_| syn::Error::new(input.span(), "a count that is a constant is 0 to 127"))?;
-            return Ok(Count { from: CountFrom::Tag(0), times: 1, plus });
+            return Ok((Count { from: CountFrom::Tag(0), times: 1, plus }, false));
         }
         let star = input.parse::<Token![*]>()?;
         if n == 0 {
@@ -323,9 +326,20 @@ fn count(input: ParseStream) -> syn::Result<Count> {
     } else {
         None
     };
-    let source = |input: ParseStream| -> syn::Result<CountFrom> {
-        let word: Ident = input.parse()?;
-        Ok(match word.to_string().as_str() {
+    let source = |input: ParseStream| -> syn::Result<(CountFrom, bool)> {
+        let mut word: Ident = input.parse()?;
+        // `last`: the field is bytes the header has, said with their classes.
+        let last = word == "last";
+        if last {
+            if !input.peek(Ident) {
+                return Ok((CountFrom::Field(1), false));
+            }
+            word = input.parse()?;
+            if word == "tag" || word == "varint" {
+                return Err(syn::Error::new(word.span(), "`last` is before a field, `last u16`, or alone for the header's last byte"));
+            }
+        }
+        let from = match word.to_string().as_str() {
             "tag" => {
                 input.parse::<Token![&]>()?;
                 CountFrom::Tag(small(input.parse()?)?)
@@ -347,14 +361,17 @@ fn count(input: ParseStream) -> syn::Result<Count> {
                     _ => {
                         return Err(syn::Error::new(
                             word.span(),
-                            "a count is read from `tag & mask`, the header's first byte, from a field the header ends with,                              `u8`, `u16`, `u24`, `u32` … `u64` big-endian or `u16le` … `u64le` little, or from the `varint` it ends with",
+                            "a count is read from `tag & mask`, the header's first byte, from a field the header ends with, \
+                             `u8`, `u16`, `u24`, `u32` … `u64` big-endian or `u16le` … `u64le` little, from the `varint` it ends with, \
+                             or after `last` from such a field in the bytes the header already has",
                         ));
                     }
                 }
             }
-        })
+        };
+        Ok((from, !last))
     };
-    let from = if input.peek(syn::token::Paren) {
+    let (from, add) = if input.peek(syn::token::Paren) {
         let inner;
         syn::parenthesized!(inner in input);
         source(&inner)?
@@ -368,7 +385,7 @@ fn count(input: ParseStream) -> syn::Result<Count> {
     } else {
         0
     };
-    Ok(Count { from, times: times.unwrap_or(1), plus })
+    Ok((Count { from, times: times.unwrap_or(1), plus }, add))
 }
 
 fn form(input: ParseStream) -> syn::Result<FormInput> {
@@ -387,12 +404,13 @@ fn form(input: ParseStream) -> syn::Result<FormInput> {
             }
             return Ok(FormInput { span, header, then: Then::OPEN });
         }
-        let count = count(&inner)?;
+        let (count, add) = count(&inner)?;
         if !inner.is_empty() {
             return Err(inner.error("unexpected input after the count"));
         }
         // A field is the bytes the header ends with, and so is a varint.
         let field = match count.from.written() {
+            _ if !add => None,
             Written::Tag(_) => None,
             Written::Big(width) | Written::Little(width) => {
                 Some(Bytes::Times(Box::new(Bytes::Any), usize::from(width)))
@@ -1108,6 +1126,17 @@ mod tests {
         assert_eq!(named.tokens.len(), 2);
         assert!(refused("bytes T { A = 0x01 name; let name = 0x00; }").contains("`let name = …;`"));
         assert!(refused("bytes T { let n = 0x00; let n = 0x01; A = n; }").contains("`n` is named twice"));
+
+        // `last`: the count's field is bytes the header was written
+        // with, and the header is no longer for it.
+        let last = parse("bytes T { A = 0x30 [0x00..=0x7F] extent(last) | 0x30 0x82 [0x01..=0xFF] any extent(last u16); B = 0x02 bytes(u8); end E; }").unwrap();
+        let forms = &last.tokens[0].1;
+        assert_eq!(forms[0].then.as_extent(), Some(Count::field(1)));
+        assert_eq!(forms[1].then.as_extent(), Some(Count::field(2)));
+        let written = parse("bytes T { A = 0x30 [0x00..=0x7F] | 0x30 0x82 [0x01..=0xFF] any; }").unwrap();
+        assert_eq!(forms[0].header.re(), written.tokens[0].1[0].header.re());
+        assert_eq!(forms[1].header.re(), written.tokens[0].1[1].header.re());
+        assert!(refused("bytes T { A = 0x30 any bytes(last varint); }").contains("`last` is before a field"));
     }
 
     #[test]

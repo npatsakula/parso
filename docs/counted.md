@@ -214,6 +214,20 @@ of the header: `0x01 name bytes(8)` is the name's walk and one step, where
 `0x01 name any{8}` is eight states more. On BSON's documents of numbers
 that was half the scan (BENCHMARKS.md).
 
+A field said by itself is bytes more, any bytes: `0xDA bytes(u16)` is a
+header of three. `last` before it is the same field in the bytes the
+header was written with, so that they can be said with their classes:
+
+```
+Prim = id [0x00..=0x7F] bytes(last)
+     | id 0x81 [0x80..=0xFF] bytes(last)
+     | id 0x82 [0x01..=0xFF] any bytes(last u16);
+```
+
+DER's length, which is written one way: under 128 in its byte, and
+otherwise in the fewest bytes with no zero before them. A long form of a
+short length is then no token, and no reader has to ask.
+
 ## Speed
 
 Two facts of a lexer, neither of a format:

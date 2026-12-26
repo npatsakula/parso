@@ -1,0 +1,292 @@
+//! `#[derive(ReadDer)]` and `#[derive(WriteDer)]`, which `parso_der`
+//! re-exports beside its traits: depend on that crate and not on this.
+//!
+//! A struct is a `SEQUENCE` of its fields in the order written, named
+//! or a tuple's. An enum is a `CHOICE`: each variant holds one value,
+//! and the one read is the first whose value stands at the cursor.
+//!
+//! On a field or a variant, `#[explicit = 0]` is `[0] EXPLICIT`, a tag
+//! around the value, and `#[implicit = 0]` is `[0] IMPLICIT`, a tag in
+//! place of its own. A field that is an `Option` is `OPTIONAL`, and a
+//! tag on it is on the value it may hold.
+
+use parso_derive::model::{echoed_params, option_inner, trait_lifetime};
+use proc_macro::TokenStream;
+use proc_macro2::TokenStream as TokenStream2;
+use quote::{format_ident, quote};
+use syn::{Data, DeriveInput, Fields};
+
+/// The tag a field or a variant is under.
+enum Tagged {
+    Own,
+    Explicit(u32),
+    Implicit(u32),
+}
+
+fn tagged(attrs: &[syn::Attribute]) -> syn::Result<Tagged> {
+    let mut found = Tagged::Own;
+    for attr in attrs {
+        let explicit = attr.path().is_ident("explicit");
+        if !explicit && !attr.path().is_ident("implicit") {
+            continue;
+        }
+        if !matches!(found, Tagged::Own) {
+            return Err(syn::Error::new_spanned(attr, "one tag: `#[explicit = N]` or `#[implicit = N]`"));
+        }
+        let number = match &attr.meta {
+            syn::Meta::NameValue(pair) => match &pair.value {
+                syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(n), .. }) => n.base10_parse::<u32>()?,
+                other => return Err(syn::Error::new_spanned(other, "a tag's number, `#[explicit = 0]`")),
+            },
+            other => return Err(syn::Error::new_spanned(other, "a tag's number, `#[explicit = 0]`")),
+        };
+        found = if explicit { Tagged::Explicit(number) } else { Tagged::Implicit(number) };
+    }
+    Ok(found)
+}
+
+/// The type a value of `ty` is read as, and what makes the value of it.
+fn read_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
+    let (optional, inner) = option_inner(ty);
+    let wrapped = |of: &syn::Type| match tagged {
+        Tagged::Own => quote! { #of },
+        Tagged::Explicit(n) => quote! { ::parso_der::Explicit<#n, #of> },
+        Tagged::Implicit(n) => quote! { ::parso_der::Implicit<#n, #of> },
+    };
+    match (tagged, optional, inner) {
+        (Tagged::Own, ..) => quote! { <#ty as ::parso_der::ReadDer>::read(cur)? },
+        (_, true, Some(inner)) => {
+            let wrapped = wrapped(&inner);
+            quote! { <::core::option::Option<#wrapped> as ::parso_der::ReadDer>::read(cur)?.map(|tagged| tagged.0) }
+        }
+        _ => {
+            let wrapped = wrapped(ty);
+            quote! { <#wrapped as ::parso_der::ReadDer>::read(cur)?.0 }
+        }
+    }
+}
+
+/// Whether a value of `ty` under its tag stands at the cursor.
+fn at_of(ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
+    match tagged {
+        Tagged::Own => quote! { <#ty as ::parso_der::ReadDer>::at(cur) },
+        Tagged::Explicit(n) | Tagged::Implicit(n) => quote! { cur.at(::parso_der::Tag::context(#n)) },
+    }
+}
+
+/// `value`, a reference, written under its tag.
+fn write_of(value: TokenStream2, ty: &syn::Type, tagged: &Tagged) -> TokenStream2 {
+    let one = |value: TokenStream2| match tagged {
+        Tagged::Own => quote! { ::parso_der::WriteDer::write(#value, out)?; },
+        Tagged::Explicit(n) => quote! {
+            out.constructed(::parso_der::Tag::context(#n), |out| ::parso_der::WriteDer::write(#value, out))?;
+        },
+        Tagged::Implicit(n) => quote! {
+            out.implicit(::parso_der::Tag::context(#n));
+            ::parso_der::WriteDer::write(#value, out)?;
+        },
+    };
+    match (tagged, option_inner(ty).0) {
+        (Tagged::Explicit(_) | Tagged::Implicit(_), true) => {
+            let held = one(quote! { held });
+            quote! { if let ::core::option::Option::Some(held) = #value { #held } }
+        }
+        _ => one(value),
+    }
+}
+
+fn expand_read(input: TokenStream2) -> TokenStream2 {
+    let input: DeriveInput = match syn::parse2(input) {
+        Ok(input) => input,
+        Err(e) => return e.to_compile_error(),
+    };
+    let name = &input.ident;
+    let said = name.to_string();
+    let (at, body) = match &input.data {
+        Data::Struct(data) => {
+            let mut reads = Vec::new();
+            let mut names = Vec::new();
+            for (place, field) in data.fields.iter().enumerate() {
+                let tagged = match tagged(&field.attrs) {
+                    Ok(tagged) => tagged,
+                    Err(e) => return e.to_compile_error(),
+                };
+                let held = format_ident!("__f{place}");
+                let read = read_of(&field.ty, &tagged);
+                reads.push(quote! { let #held = #read; });
+                names.push(match &field.ident {
+                    Some(ident) => quote! { #ident: #held },
+                    None => quote! { #held },
+                });
+            }
+            let made = match &data.fields {
+                Fields::Named(_) => quote! { #name { #(#names),* } },
+                Fields::Unnamed(_) => quote! { #name(#(#names),*) },
+                Fields::Unit => quote! { #name },
+            };
+            (
+                quote! { cur.at(::parso_der::Tag::SEQUENCE) },
+                quote! {
+                    cur.begin(::parso_der::Tag::SEQUENCE)?;
+                    #(#reads)*
+                    cur.end()?;
+                    ::core::result::Result::Ok(#made)
+                },
+            )
+        }
+        Data::Enum(data) => {
+            let mut ats = Vec::new();
+            let mut arms = Vec::new();
+            for variant in &data.variants {
+                let (ty, tagged) = match held_by(variant) {
+                    Ok(held) => held,
+                    Err(e) => return e.to_compile_error(),
+                };
+                let (ident, at, read) = (&variant.ident, at_of(ty, &tagged), read_of(ty, &tagged));
+                arms.push(quote! {
+                    if #at {
+                        return ::core::result::Result::Ok(#name::#ident(#read));
+                    }
+                });
+                ats.push(at);
+            }
+            (
+                quote! { false #(|| #ats)* },
+                quote! {
+                    #(#arms)*
+                    ::core::result::Result::Err(cur.refuse(::core::concat!("`", #said, "`")))
+                },
+            )
+        }
+        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no value").to_compile_error(),
+    };
+    let life = trait_lifetime(&input.generics);
+    let echoed = echoed_params(&input.generics);
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        const _: () = {
+            impl<#life #(, #echoed)*> ::parso_der::ReadDer<#life> for #name #ty_generics #where_clause {
+                fn at(cur: &::parso_der::Reader<#life>) -> bool {
+                    #at
+                }
+
+                fn read(cur: &mut ::parso_der::Reader<#life>) -> ::core::result::Result<Self, ::parso_der::Error> {
+                    #body
+                }
+            }
+        };
+    }
+}
+
+/// The one type a variant holds, and its tag.
+fn held_by(variant: &syn::Variant) -> syn::Result<(&syn::Type, Tagged)> {
+    match &variant.fields {
+        Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
+            Ok((&fields.unnamed[0].ty, tagged(&variant.attrs)?))
+        }
+        _ => Err(syn::Error::new_spanned(variant, "a choice's variant holds one value: `Name(Type)`")),
+    }
+}
+
+fn expand_write(input: TokenStream2) -> TokenStream2 {
+    let input: DeriveInput = match syn::parse2(input) {
+        Ok(input) => input,
+        Err(e) => return e.to_compile_error(),
+    };
+    let name = &input.ident;
+    let body = match &input.data {
+        Data::Struct(data) => {
+            let mut writes = Vec::new();
+            for (place, field) in data.fields.iter().enumerate() {
+                let tagged = match tagged(&field.attrs) {
+                    Ok(tagged) => tagged,
+                    Err(e) => return e.to_compile_error(),
+                };
+                let value = match &field.ident {
+                    Some(ident) => quote! { &self.#ident },
+                    None => {
+                        let index = syn::Index::from(place);
+                        quote! { &self.#index }
+                    }
+                };
+                writes.push(write_of(value, &field.ty, &tagged));
+            }
+            quote! {
+                out.constructed(::parso_der::Tag::SEQUENCE, |out| {
+                    #(#writes)*
+                    ::core::result::Result::Ok(())
+                })
+            }
+        }
+        Data::Enum(data) => {
+            let mut arms = Vec::new();
+            for variant in &data.variants {
+                let (ty, tagged) = match held_by(variant) {
+                    Ok(held) => held,
+                    Err(e) => return e.to_compile_error(),
+                };
+                let (ident, write) = (&variant.ident, write_of(quote! { held }, ty, &tagged));
+                arms.push(quote! { #name::#ident(held) => { #write } });
+            }
+            quote! {
+                match self {
+                    #(#arms)*
+                }
+                ::core::result::Result::Ok(())
+            }
+        }
+        Data::Union(_) => return syn::Error::new_spanned(name, "a union is no value").to_compile_error(),
+    };
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        const _: () = {
+            impl #impl_generics ::parso_der::WriteDer for #name #ty_generics #where_clause {
+                fn write(&self, out: &mut ::parso_der::Writer) -> ::core::result::Result<(), ::parso_der::Error> {
+                    #body
+                }
+            }
+        };
+    }
+}
+
+fn read_stand_in(input: &DeriveInput) -> TokenStream2 {
+    let (name, params) = (&input.ident, &input.generics.params);
+    let (_, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl<'__parso_i, #params> ::parso_der::ReadDer<'__parso_i> for #name #ty_generics #where_clause {
+            fn at(_: &::parso_der::Reader<'__parso_i>) -> bool {
+                ::core::unimplemented!()
+            }
+
+            fn read(_: &mut ::parso_der::Reader<'__parso_i>) -> ::core::result::Result<Self, ::parso_der::Error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
+}
+
+fn write_stand_in(input: &DeriveInput) -> TokenStream2 {
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    quote! {
+        impl #impl_generics ::parso_der::WriteDer for #name #ty_generics #where_clause {
+            fn write(&self, _: &mut ::parso_der::Writer) -> ::core::result::Result<(), ::parso_der::Error> {
+                ::core::unimplemented!()
+            }
+        }
+    }
+}
+
+/// `#[derive(ReadDer)]`: a struct from a `SEQUENCE` of its fields in
+/// order, an enum from the one of its variants that stands there.
+#[proc_macro_derive(ReadDer, attributes(explicit, implicit))]
+pub fn derive_read_der(input: TokenStream) -> TokenStream {
+    parso_derive::with_stand_in(input.into(), expand_read, read_stand_in).into()
+}
+
+/// `#[derive(WriteDer)]`: a struct as a `SEQUENCE` of its fields in
+/// order, an enum as the value its variant holds.
+#[proc_macro_derive(WriteDer, attributes(explicit, implicit))]
+pub fn derive_write_der(input: TokenStream) -> TokenStream {
+    parso_derive::with_stand_in(input.into(), expand_write, write_stand_in).into()
+}

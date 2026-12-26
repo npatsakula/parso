@@ -1276,6 +1276,13 @@ impl<'i, H: Headers> Ahead<'i, H> {
         }
     }
 
+    /// The whole input: for what a token's own bytes are not, a
+    /// container with everything in it.
+    #[inline]
+    pub fn input(&self) -> &'i [u8] {
+        self.input
+    }
+
     /// A token's whole bytes, header included.
     #[inline]
     pub fn bytes(&self, token: Token) -> &'i [u8] {
