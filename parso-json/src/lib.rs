@@ -1,7 +1,7 @@
 //! JSON on parso.
 //!
 //! Derive [`ReadJson`] and [`WriteJson`] on your types and call [`read`]
-//! and [`write`]:
+//! and [`write`](fn@write):
 //!
 //! ```
 //! use parso_json::{ReadJson, WriteJson};

@@ -127,7 +127,7 @@
 //! than zero is the `Option`'s to say; an import is not held to what a
 //! file may see.
 //!
-//! [`tonic::ProtoCodec`](crate::tonic) is a gRPC codec of these, behind the
+//! `tonic::ProtoCodec` is a gRPC codec of these, behind the
 //! feature `tonic`.
 //!
 //! Not here: a group as a type, which is passed over, each end held to its start;

@@ -1,11 +1,11 @@
-//! [`write`], the [`Writer`], and `Write<Bson>` for the std types.
+//! [`write`](fn@write), the [`Writer`], and `Write<Bson>` for the std types.
 
 use crate::grammar::put;
 use crate::{Bson, Error};
 use parso_core::format::Write;
 use std::collections::{BTreeMap, HashMap};
 
-/// [`write`] appended to `out`, a buffer kept for the next document: a
+/// [`write`](fn@write) appended to `out`, a buffer kept for the next document: a
 /// loop of writes into one buffer allocates no more after the first.
 /// Where the write fails, `out` is as it was.
 pub fn write_into<T: Write<Bson> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {

@@ -7,7 +7,7 @@
 //! application would, and every pair of readers is checked to agree first.
 //! They leave out fields that can be null, which `Option` fields reject by design.
 //!
-//! usage: typed CORPORA_DIR [PASSES]
+//! usage: `typed CORPORA_DIR [PASSES]`
 //!
 //! `LAB_INS=1` prints instructions a byte and cycles a byte in place of MB/s, for a
 //! machine that has other work on it: see `Bench::row`.

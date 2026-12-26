@@ -392,7 +392,7 @@ pub fn write<T: WriteXml + ?Sized>(value: &T, root: &str) -> Result<String, Erro
     Ok(out.into_string())
 }
 
-/// [`write`] appended to `text`; where it fails, `text` is as it was.
+/// [`write`](fn@write) appended to `text`; where it fails, `text` is as it was.
 pub fn write_into<T: WriteXml + ?Sized>(value: &T, root: &str, text: &mut String) -> Result<(), Error> {
     text.push_str(&write(value, root)?);
     Ok(())

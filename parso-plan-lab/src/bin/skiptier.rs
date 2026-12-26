@@ -13,7 +13,7 @@
 //! Rows are `document stage ns/token` where the stage is `emitted` or `table`,
 //! so lower is better; `ab.py` reads MB/s and is not what runs this.
 //!
-//! usage: skiptier CORPORA_DIR [PASSES]
+//! usage: `skiptier CORPORA_DIR [PASSES]`
 use parso_core::source::KindSlice;
 use parso_macros::{grammar, lexer};
 use parso_plan_lab::{corpora, median, MANIFEST};

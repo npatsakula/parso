@@ -1,6 +1,6 @@
 //! TOML on parso: version 1.1.0 of the format, read and written.
 //!
-//! [`read`] and [`write`] go between a document and the types that
+//! [`read`] and [`write`](fn@write) go between a document and the types that
 //! implement [`Read`] and [`Write`] for [`Toml`]: numbers, strings, `Option`,
 //! `Vec`, maps, tuples, [`Datetime`], and [`Value`] for a document of no
 //! particular type. A type of your own derives both: a struct is a

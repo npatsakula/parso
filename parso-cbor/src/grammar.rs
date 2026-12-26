@@ -214,7 +214,7 @@ pub mod put {
         }
     }
 
-    /// How many bytes [`f64`] writes `value` in: the narrowest width
+    /// How many bytes [`f64`](fn@f64) writes `value` in: the narrowest width
     /// that holds it, and its byte before.
     pub fn f64_len(value: f64) -> usize {
         if super::as_half(value).is_some() {

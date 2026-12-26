@@ -17,7 +17,7 @@
 //! the cycles of the passes a performance core did all of, then MB/s by the
 //! least time.
 //!
-//! usage: http [CORPORA] [PASSES] (`ab.py` hands every lab binary the corpora's
+//! usage: `http [CORPORA] [PASSES]` (`ab.py` hands every lab binary the corpora's
 //! directory, which this one has no use for)
 use parso_http::Profile;
 use parso_plan_lab::counters;

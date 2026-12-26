@@ -1,5 +1,5 @@
 //! A token in registers and the two things that hand tokens out one at
-//! a time: [`ScanSource`], the compiled scanner pulled a token at a
+//! a time: `ScanSource`, the compiled scanner pulled a token at a
 //! call, and the [`Kinds`] and [`Toks`] a recognizer and a step read
 //! from. `next_tok` never crosses a `Result`: the end of the input and
 //! a scanner's failure both give [`TK_END`], and the failure is kept

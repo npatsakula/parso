@@ -15,7 +15,7 @@
 //! the cycles of the passes a performance core did all of, then MB/s by the
 //! least time.
 //!
-//! usage: der [PEM_FILE] [PASSES]
+//! usage: `der [PEM_FILE] [PASSES]`
 use der::{Decode, Encode, Tagged};
 use parso_der::{BitString, Der, GeneralizedTime, Integer, OctetString, Oid, Raw, Read, ReadDer, Reader, SetOf, UtcTime, Value, WriteDer};
 use parso_plan_lab::counters;

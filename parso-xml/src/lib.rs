@@ -20,7 +20,7 @@
 //! # Ok::<(), parso_xml::Error>(())
 //! ```
 //!
-//! [`write`] is the other way, from a type that derives [`WriteXml`],
+//! [`write`](fn@write) is the other way, from a type that derives [`WriteXml`],
 //! which reads the same attributes, so that what it writes reads back.
 //! A type marked `#[xml(ns = "http://www.w3.org/2005/Atom")]` is matched
 //! by its namespace's URI whatever prefix names it, and written with its

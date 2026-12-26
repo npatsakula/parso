@@ -584,7 +584,7 @@ pub trait Read<'i, F: Format>: Sized {
 
 /// The kinds of value a format's reader tells apart before it reads
 /// one, a bit each: a type's [`Read::KINDS`], and what a reader says of
-/// the value ahead, where nothing ahead is [`ANY`].
+/// the value ahead, where nothing ahead is [`ANY`](kind::ANY).
 pub mod kind {
     pub const NULL: u16 = 1;
     pub const BOOL: u16 = 1 << 1;

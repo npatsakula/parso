@@ -12,8 +12,8 @@ mod tests;
 /// JSON through serde: [`Json::parse`] reads any `Deserialize` type and
 /// [`Json::to_string`] writes any `Serialize` one; it is also the format
 /// that [`Read`](crate::Read) and [`Write`](crate::Write) are of. For types of your own without
-/// serde, derive [`ReadJson`] and [`WriteJson`] and call [`read`] and
-/// [`write`].
+/// serde, derive [`ReadJson`](crate::ReadJson) and [`WriteJson`](crate::WriteJson)
+/// and call [`read`](crate::read()) and [`write`](crate::write()).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Json;
 

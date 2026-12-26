@@ -1,6 +1,6 @@
 //! MessagePack on parso.
 //!
-//! [`read`] and [`write`] go between bytes and the types that implement
+//! [`read`] and [`write`](fn@write) go between bytes and the types that implement
 //! [`Read`] and [`Write`] for [`Msgpack`]: numbers, strings, `Option`,
 //! `Vec`, maps, tuples, and [`Value`] for a document of no particular
 //! type.

@@ -1,7 +1,7 @@
 //! A digest of every surface's full result on real documents and on seeded
 //! damage to them. Two builds with the same output tokenize the same way, and
 //! read the same values and report the same errors where a document has a struct.
-//! usage: digest CORPORA_DIR
+//! usage: `digest CORPORA_DIR`
 use parso_plan_lab::docs::*;
 use parso_plan_lab::{corpora, MANIFEST};
 use std::fmt::Debug;

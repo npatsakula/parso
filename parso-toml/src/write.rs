@@ -1,4 +1,4 @@
-//! [`write`], [`Writer`], and `Write<Toml>` for the std types.
+//! [`write`](fn@write), [`Writer`], and `Write<Toml>` for the std types.
 //!
 //! A table's plain values are written before the tables in it, which
 //! are written under headers of their own, so nothing is written until
@@ -23,7 +23,7 @@ pub fn write<T: Write<Toml> + ?Sized>(value: &T) -> Result<String, Error> {
     Ok(text)
 }
 
-/// [`write`] into `sink`, an [`std::io::Write`]: the document is made
+/// [`write`](fn@write) into `sink`, an [`std::io::Write`]: the document is made
 /// whole and then written into the sink. A failure of the sink is an
 /// [`ErrorKind::Io`](crate::ErrorKind::Io).
 pub fn write_to<T: Write<Toml> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
@@ -31,7 +31,7 @@ pub fn write_to<T: Write<Toml> + ?Sized>(value: &T, mut sink: impl std::io::Writ
     sink.write_all(text.as_bytes()).map_err(Error::io)
 }
 
-/// [`write`] appended to `text`; where the write fails, `text` is as it
+/// [`write`](fn@write) appended to `text`; where the write fails, `text` is as it
 /// was. A document appended to another reads as one only where their
 /// tables do not meet.
 pub fn write_into<T: Write<Toml> + ?Sized>(value: &T, text: &mut String) -> Result<(), Error> {

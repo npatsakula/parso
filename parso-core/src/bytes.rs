@@ -324,7 +324,7 @@ pub struct RunSkip {
     pub needles: [u8; 3],
     pub n: u8,
     /// The low bytes `0..below` exit too, as the IR's `Way::Needles`
-    /// has them; 0 of a row [`detect_run`] takes.
+    /// has them; 0 of a row `detect_run` takes.
     pub below: u8,
     pub high_exits: bool,
 }
@@ -591,7 +591,7 @@ pub enum Step {
 }
 
 /// A byte-level fast lexer compiled from a [`Lexer<char>`]; see the
-/// [module](self) docs for the construction. Construct via
+/// `bytes` module's comment for the construction. Construct via
 /// [`Lexer::compile_bytes`].
 pub struct ByteLexer {
     /// Fast path: whitespace is a run over this byte set.

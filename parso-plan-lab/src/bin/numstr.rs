@@ -2,7 +2,7 @@
 //! conversions alone, over texts already found, in nanoseconds each. Prints, per
 //! document, how many floats and strings it has and what each way of converting costs.
 //!
-//! usage: numstr CORPORA [PASSES]
+//! usage: `numstr CORPORA [PASSES]`
 use std::hint::black_box;
 use std::time::Instant;
 

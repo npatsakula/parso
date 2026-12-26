@@ -11,7 +11,7 @@
 //!
 //! Damage is parso-json's tests', on generated documents.
 //!
-//! usage: jsonagree CORPORA_DIR
+//! usage: `jsonagree CORPORA_DIR`
 use parso_json::grammar::JsonGrammar;
 use parso_plan_lab::docs::*;
 use parso_plan_lab::same_debug;

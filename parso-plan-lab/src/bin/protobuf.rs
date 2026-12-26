@@ -22,7 +22,7 @@
 //! the cycles of the passes a performance core did all of, then MB/s by the
 //! least time.
 //!
-//! usage: protobuf [PASSES]
+//! usage: `protobuf [PASSES]`
 use parso_plan_lab::counters;
 use parso_protobuf::{ReadProto, WriteProto};
 use prost::Message;

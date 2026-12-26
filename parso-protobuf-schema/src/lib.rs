@@ -1,8 +1,8 @@
 //! A `.proto` file read by a parso parser, its names looked up, and the
 //! Rust it stands for: what `parso_protobuf::include_proto!` expands to.
 //!
-//! [`syntax`] is the reading, one `parser!`; [`schema`] what the files
-//! say, every type a field names found; [`emit`] the structs and enums,
+//! `syntax` is the reading, one `parser!`; `schema` what the files
+//! say, every type a field names found; `emit` the structs and enums,
 //! which derive `parso_protobuf`'s `ReadProto` and `WriteProto`.
 
 mod emit;

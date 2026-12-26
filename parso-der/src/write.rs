@@ -1,10 +1,10 @@
-//! [`write`], [`Writer`], and `Write<Der>` for the std types.
+//! [`write`](fn@write), [`Writer`], and `Write<Der>` for the std types.
 
 use crate::grammar::{put, Tag};
 use crate::{Der, Error};
 use parso_core::format::Write;
 
-/// [`write`] appended to `out`, a buffer kept for the next value: a
+/// [`write`](fn@write) appended to `out`, a buffer kept for the next value: a
 /// loop of writes into one buffer allocates no more after the first.
 /// Where the write fails, `out` is as it was.
 pub fn write_into<T: Write<Der> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {

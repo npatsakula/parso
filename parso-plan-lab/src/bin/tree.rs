@@ -13,7 +13,7 @@
 //!
 //! Rows are `document stage MB/s`, which is what `ab.py --bin tree` reads.
 //!
-//! usage: tree CORPORA_DIR [PASSES]
+//! usage: `tree CORPORA_DIR [PASSES]`
 use parso_core::tape::Tree;
 use parso_macros::{grammar, lexer};
 use parso_plan_lab::{corpora, median, MANIFEST};

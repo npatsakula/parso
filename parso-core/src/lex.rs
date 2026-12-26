@@ -277,7 +277,7 @@ pub(crate) fn escape_byte(b: u8) -> String {
 impl std::error::Error for LexError {}
 
 /// Knows how to find a symbol outside a given finite set — see
-/// [`Probe`](crate::re::Probe); re-exported here for convenience.
+/// [`Probe`]; re-exported here for convenience.
 pub use crate::re::Probe;
 
 /// A token as a span into the caller's input, zero-copy: `kind` is the

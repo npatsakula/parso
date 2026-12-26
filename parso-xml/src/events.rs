@@ -77,7 +77,7 @@ pub struct Attr<'a> {
 /// before the first event, with its own stack of open elements.
 /// Lexing everything first is the faster way for a walk that reads to
 /// the end: interleaving the scanner's branches with the walk's cost
-/// more than the batch does. Construct via [`Xml::events`].
+/// more than the batch does. Construct via [`Xml::events`](crate::Xml::events).
 pub struct Events<'a> {
     input: &'a str,
     cur: Reader<'a, Batch<'a>>,

@@ -61,6 +61,7 @@ fn traps_are_rejected_with_reasons() {
     assert!(e.offset().is_some(), "{e}");
     // nesting limit is a layer — a recursive value type to go deep
     #[derive(Debug)]
+    #[allow(dead_code)] // read to fail, never looked at
     enum Node {
         Arr(Vec<Node>),
         Num(f64),
@@ -98,8 +99,8 @@ fn traps_are_rejected_with_reasons() {
 
 #[test]
 fn array_paths_carry_indices() {
-    #[derive(ReadJson)]
-    #[derive(Debug)]
+    #[derive(ReadJson, Debug)]
+    #[allow(dead_code)] // read to fail, never looked at
     struct Wrapper {
         items: Vec<Entry>,
     }
@@ -470,6 +471,7 @@ fn enum_recursion_is_depth_guarded() {
     // recursion never bumps depth and a deep document overflows the
     // stack before any limit fires (the round's safety finding).
     #[derive(parso_json::ReadJson, Debug)]
+    #[allow(dead_code)] // read to fail, never looked at
     enum Deep {
         N(Box<Deep>),
     }
@@ -512,6 +514,7 @@ fn enum_variant_names_carry_in_paths() {
     // The tag frame keys the path: `.shape.Rect.w` — the maintained
     // (fused) and reconstructed (batch) paths agree.
     #[derive(parso_json::ReadJson, Debug)]
+    #[allow(dead_code)] // read to fail, never looked at
     struct Holder {
         shape: Shape,
     }

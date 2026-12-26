@@ -2,7 +2,7 @@
 //! converted and with the number's token taken and not converted, against the walk
 //! that skips everything. Nanoseconds a float, best of the passes.
 //!
-//! usage: floatparts CORPORA [PASSES]
+//! usage: `floatparts CORPORA [PASSES]`
 use parso_json::{Reader, ReadJson};
 use std::hint::black_box;
 use std::time::Instant;

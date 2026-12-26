@@ -417,7 +417,7 @@ impl Re<char> {
 }
 
 /// Knows how to find a symbol outside a given finite set — needed to
-/// decide language equivalence/emptiness and to compile [`Dfa`]s.
+/// decide language equivalence/emptiness and to compile `Dfa`s.
 /// Returning `None` is correct when the alphabet consists exactly of
 /// `used`.
 pub trait Probe: Clone + Ord + fmt::Debug {

@@ -15,7 +15,7 @@
 //! has a character taken out, put in or changed, and the two are asked
 //! again; what one refuses alone is counted and shown.
 //!
-//! usage: nix DIR [PASSES] [SHOWN] [DAMAGE]
+//! usage: `nix DIR [PASSES] [SHOWN] [DAMAGE]`
 use parso_plan_lab::counters;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};

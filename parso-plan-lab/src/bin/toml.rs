@@ -12,7 +12,7 @@
 //! the cycles of the passes a performance core did all of (`typed` has the
 //! same columns under `LAB_INS`), then MB/s by the least time.
 //!
-//! usage: toml CORPORA_DIR [PASSES]
+//! usage: `toml CORPORA_DIR [PASSES]`
 use parso_plan_lab::docs::*;
 use parso_plan_lab::{counters, toml_of};
 use std::hint::black_box;

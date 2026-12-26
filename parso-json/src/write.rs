@@ -1,4 +1,4 @@
-//! [`write`], and [`Write`] in JSON for the std types: direct text
+//! [`write`](fn@write), and [`Write`] in JSON for the std types: direct text
 //! emission, no serde dispatch and no tree.
 //!
 //! **The round trip**: `read::<T>(write(v)) == v` for every `v: T` the
@@ -37,7 +37,7 @@ macro_rules! spell {
 /// growth).
 pub const RECORD_HINT: usize = 96;
 
-/// The room given up front to `items`: [`RECORD_HINT`] each for a record,
+/// The room given up front to `items`: `RECORD_HINT` each for a record,
 /// less for a smaller element (a byte's text is at most four, `255,`),
 /// so a long `Vec<u8>` is not given 96 bytes an element.
 #[inline]
@@ -60,14 +60,14 @@ pub fn write<T: Write<Json> + ?Sized>(value: &T) -> Result<String, Error> {
     Ok(out)
 }
 
-/// [`write`] appended to `out`, a string kept for the next value: a
+/// [`write`](fn@write) appended to `out`, a string kept for the next value: a
 /// loop of writes into one string allocates no more after the first.
 /// Where the write fails, `out` is as it was.
 pub fn write_into<T: Write<Json> + ?Sized>(value: &T, out: &mut String) -> Result<(), Error> {
     parso_core::format::sink::append(out, |out| value.write(out))
 }
 
-/// [`write`] into `sink`, an [`std::io::Write`]: the value is written
+/// [`write`](fn@write) into `sink`, an [`std::io::Write`]: the value is written
 /// into a string and the string into the sink, whole. A failure of the
 /// sink is an [`ErrorKind::Io`](crate::ErrorKind::Io).
 pub fn write_to<T: Write<Json> + ?Sized>(value: &T, mut sink: impl std::io::Write) -> Result<(), Error> {
@@ -75,7 +75,7 @@ pub fn write_to<T: Write<Json> + ?Sized>(value: &T, mut sink: impl std::io::Writ
     sink.write_all(text.as_bytes()).map_err(Error::io)
 }
 
-/// [`write`] laid out for a reader: each member and item on a line of
+/// [`write`](fn@write) laid out for a reader: each member and item on a line of
 /// its own, `indent` once more for each level it is in, `": "` between
 /// a key and its value, and an empty object or array as `{}` and `[]`.
 /// `write_pretty(v, "  ")` is what `serde_json::to_string_pretty` writes.
@@ -87,7 +87,7 @@ pub fn write_pretty<T: Write<Json> + ?Sized>(value: &T, indent: &str) -> Result<
 }
 
 /// JSON text laid out as [`write_pretty`] lays out a value: `text` is
-/// held to be JSON, as what [`write`] gives is, and the whitespace
+/// held to be JSON, as what [`write`](fn@write) gives is, and the whitespace
 /// between its tokens is replaced. A string's bytes are kept as they
 /// are.
 pub fn pretty(text: &str, indent: &str) -> String {

@@ -8,6 +8,8 @@ license = "MIT OR Apache-2.0"
 [[bin]]
 name = "parso"
 path = "src/main.rs"
+# Its name is the facade library's; `cargo doc` documents the library.
+doc = false
 
 [dependencies]
 parso-core = { path = "../parso-core", version = "0.1.0" }

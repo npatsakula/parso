@@ -29,7 +29,7 @@ use crate::{Error, Json, Read, Reader, Write};
 /// grammar's own recognizer (`JsonTok::scan_one`, the compiled
 /// one-token core — never a hand-written number grammar) and accepts
 /// only texts that lex as exactly one `Num` token. The read path
-/// uses the internal [`NumText::from_scanner`] (the scanner already
+/// uses the internal `NumText::from_scanner` (the scanner already
 /// proved the token); there is no unchecked public way in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumText<'i>(Cow<'i, str>);

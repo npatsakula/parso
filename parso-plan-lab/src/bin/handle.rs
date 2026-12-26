@@ -48,7 +48,7 @@ fn stages(name: &str, passes: usize, read: &dyn Fn() -> (lexer::Lexer, Grammar),
     let start = grammar_lowered.start.as_str();
     let row = [
         least(passes, || drop(black_box(read()))),
-        least(passes, || drop(black_box(lexer.lower().unwrap().build().is_ok()))),
+        least(passes, || { black_box(lexer.lower().unwrap().build().is_ok()); }),
         match lowered.build().unwrap() {
             Built::Moded(moded) => least(passes, || {
                 black_box(moded.checked.compile_bytes().is_some());

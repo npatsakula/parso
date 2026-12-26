@@ -1,4 +1,4 @@
-//! [`write`], and what a field's type is to a write.
+//! [`write`](fn@write), and what a field's type is to a write.
 //!
 //! A message writes its fields by [`Write<Proto>`](crate::Write), which
 //! does not fail: [`Proto`]'s `WriteError` is `Infallible`.
@@ -16,13 +16,13 @@ pub fn write<T: Write<Proto> + ?Sized>(message: &T) -> Vec<u8> {
     out
 }
 
-/// [`write`] appended to `out`, a buffer kept for the next message: a
+/// [`write`](fn@write) appended to `out`, a buffer kept for the next message: a
 /// loop of writes into one buffer allocates no more after the first.
 pub fn write_into<T: Write<Proto> + ?Sized>(message: &T, out: &mut Vec<u8>) {
     let Ok(()) = message.write(out);
 }
 
-/// [`write`] into `sink`, an [`std::io::Write`]: the message is written
+/// [`write`](fn@write) into `sink`, an [`std::io::Write`]: the message is written
 /// into a buffer the thread keeps and the buffer into the sink, whole.
 /// The only failure is the sink's, an [`ErrorKind::Io`](crate::ErrorKind::Io).
 pub fn write_to<T: Write<Proto> + ?Sized>(message: &T, mut sink: impl std::io::Write) -> Result<(), crate::Error> {
@@ -32,7 +32,7 @@ pub fn write_to<T: Write<Proto> + ?Sized>(message: &T, mut sink: impl std::io::W
     })
 }
 
-/// How many bytes [`write`] makes of `message`: it writes them, into a
+/// How many bytes [`write`](fn@write) makes of `message`: it writes them, into a
 /// buffer the thread keeps, and costs what a write costs.
 pub fn encoded_len<T: Write<Proto> + ?Sized>(message: &T) -> usize {
     let Ok(len) = parso_core::format::sink::measure(|out| message.write(out));

@@ -1,5 +1,5 @@
 //! Times every surface on every document; one line per pair, for floor.py.
-//! usage: floor CORPORA_DIR [INPUT_OFFSET] [PASSES]
+//! usage: `floor CORPORA_DIR [INPUT_OFFSET] [PASSES]`
 use parso_plan_lab::{corpora, median, surfaces, Placed, MANIFEST};
 use std::time::Instant;
 fn main() {
