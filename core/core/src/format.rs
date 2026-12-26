@@ -77,6 +77,11 @@ impl<'i> Key<'i> {
 /// that has it `#[parso(flatten)]`: what its key loop offers each key
 /// none of its own fields takes. Derived, never written by hand.
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no fields to read beside others",
+    label = "flattened, or the one value of a variant under a `tag`",
+    note = "a struct derived with `#[derive(Read{F})]` has its fields read so"
+)]
 pub trait Fields<'i, F: Format>: Sized {
     /// Each field's value so far.
     type Slots;
@@ -210,6 +215,11 @@ const fn same(a: &Pieces, b: &Pieces) -> bool {
 /// The fields of a derived struct written into a map that is another
 /// struct's, by a struct that has it `#[parso(flatten)]`.
 #[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no fields to write beside others",
+    label = "flattened, or the one value of a variant under a `tag`",
+    note = "a struct derived with `#[derive(Write{F})]` has its fields written so"
+)]
 pub trait WriteFields<F: Format> {
     /// How many keys [`WriteFields::write_fields`] writes.
     fn count(&self) -> usize;

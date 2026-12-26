@@ -164,7 +164,9 @@ the name, to its content. Three attributes change that:
 
 - `tag = "type"` (internally tagged): the variant's name is written
   under the key `type`, beside the variant's fields. It applies to unit
-  and struct variants only. The reader finds the tag anywhere in the
+  and struct variants, and to a variant of one value, `Load(Common)`,
+  whose fields stand beside the tag (a variant's field may also be
+  `flatten`ed, as a struct's is). The reader finds the tag anywhere in the
   map, then reads the map again from its start; a missing or repeated
   tag is an error, and a field named like the tag is a compile error.
 - `untagged`: only the content is written. The reader tries each

@@ -1094,7 +1094,7 @@ fn parse_variant(
     }
     let shape = parse_fields(&v.fields, fields_case, fmt, own)?;
     for f in shape.fields() {
-        if !f.is_keyed() && !f.skip() {
+        if f.rest() {
             return Err(syn::Error::new(f.span, "`flatten` and `rest` are said of a struct's fields, not a variant's"));
         }
     }
@@ -1198,6 +1198,21 @@ pub fn parse(input: &DeriveInput, fmt: Fmt, own: &[OwnKey]) -> syn::Result<Conta
         }
         Data::Union(_) => return Err(syn::Error::new(input.ident.span(), "a union is not derived: a struct or an enum is")),
     };
+    // Under a `tag`, a variant that holds one value has that value's
+    // fields beside the tag: its one field is flattened.
+    if fmt.by_name()
+        && let (Body::Enum(vars), Tagging::Internal(_)) = (&mut c.body, &c.tagging)
+    {
+        for v in vars.iter_mut().filter(|v| !v.other) {
+            if let Shape::Tuple(fields) = &mut v.shape
+                && let [one] = &mut fields[..]
+                && one.is_keyed()
+            {
+                one.role = Role::Flatten(String::new());
+                v.shape = Shape::Named(std::mem::take(fields));
+            }
+        }
+    }
     if fmt.by_name() {
         check(&c)?;
     }
@@ -1263,7 +1278,7 @@ fn check(c: &Container) -> syn::Result<()> {
                         return Err(syn::Error::new(
                             v.ident.span(),
                             "an enum with `tag` writes its variants' fields beside the tag: a variant of fields by \
-                             place has none to write there (make it a struct variant)",
+                             place has none to write there (make it a struct variant, or one of one value whose fields are written)",
                         ));
                     }
                     for f in v.shape.fields() {
@@ -1496,7 +1511,7 @@ mod tests {
             ("enum E { #[parso(alias = \"\")] A }", "a name cannot be empty"),
             ("#[parso(tag = \"kind\")] enum E { V { kind: u8 } }", "the tag key `kind` collides"),
             ("#[parso(tag = \"t\")] enum E { V(u8, u8) }", "an enum with `tag`"),
-            ("#[parso(tag = \"t\")] enum E { V(u8) }", "an enum with `tag`"),
+            ("#[parso(tag = \"t\")] enum E { V(u8, u8) }", "an enum with `tag`"),
             ("#[parso(tag = \"t\")] enum E { V { #[parso(alias = \"t\")] kind: u8 } }", "the tag key `t` collides"),
             ("#[parso(tag)] enum E { A }", "`tag` takes a string"),
             ("struct S { #[parso(prefix = \"a_\")] a: u8 }", "`prefix` is said of a `flatten` field"),

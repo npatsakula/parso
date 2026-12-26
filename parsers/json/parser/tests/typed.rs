@@ -1726,3 +1726,44 @@ fn an_other_variant_holds_its_name_and_a_skipped_one_is_not_written() {
         assert_eq!(read::<Event>(&parso_json::write(&event).unwrap()).unwrap(), event);
     }
 }
+
+/// A variant's field may be `flatten`ed, and under a `tag` a variant of
+/// one value has that value's fields beside the tag — before, both were
+/// refused (the review's j09, j37).
+#[test]
+fn a_variant_flattens_a_field_and_a_tagged_newtype_its_fields() {
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Common {
+        id: u64,
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    #[parso(tag = "type")]
+    enum Event {
+        Click {
+            #[parso(flatten)]
+            common: Common,
+            x: u32,
+        },
+        Load(Common),
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    enum Plain {
+        Click {
+            #[parso(flatten)]
+            common: Common,
+            x: u32,
+        },
+    }
+    #[derive(Debug, PartialEq, ReadJson, parso_json::WriteJson)]
+    struct Flat {
+        r#type: String,
+        id: u64,
+    }
+    for event in [Event::Click { common: Common { id: 1 }, x: 2 }, Event::Load(Common { id: 3 })] {
+        assert_eq!(read::<Event>(&parso_json::write(&event).unwrap()).unwrap(), event);
+    }
+    let flat = read::<Flat>(&parso_json::write(&Event::Load(Common { id: 3 })).unwrap()).unwrap();
+    assert_eq!(flat, Flat { r#type: "Load".to_string(), id: 3 });
+    let plain = Plain::Click { common: Common { id: 1 }, x: 2 };
+    assert_eq!(read::<Plain>(&parso_json::write(&plain).unwrap()).unwrap(), plain);
+}

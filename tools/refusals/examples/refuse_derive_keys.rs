@@ -47,6 +47,13 @@ enum Both {
 #[derive(WriteJson)]
 #[parso(tag = "t")]
 enum Tagged {
+    B(i64, i64),
+}
+
+// A tagged enum's variant of one value that has no fields.
+#[derive(WriteJson)]
+#[parso(tag = "t")]
+enum TaggedOne {
     B(i64),
 }
 

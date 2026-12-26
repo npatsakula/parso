@@ -12,20 +12,21 @@ refuse_der_tags.rs:17:8-17:20 an OPTIONAL or DEFAULT field before this one is un
 refuse_der_tags.rs:24:13-24:16 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:30:7-30:10 a variant before this one is under the same tag, INTEGER, and would read this one's value: a CHOICE's tags are distinct, so put one under a tag of its own, `#[der(explicit = N)]`
 refuse_der_tags.rs:9:8-9:11 an OPTIONAL or DEFAULT field before this one is under the same tag, INTEGER, and would read this one's value: put one of them under a tag of its own, `#[der(explicit = N)]`
-refuse_derive_keys.rs:107:5-107:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
-refuse_derive_keys.rs:115:5-115:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
+refuse_derive_keys.rs:103:19-103:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
+refuse_derive_keys.rs:114:5-114:6 untagged variant `C` is unreachable: it holds what `A` holds, so what it writes reads back as `A` (make the two hold different types)
+refuse_derive_keys.rs:122:5-122:6 untagged variant `U` is shadowed by `F`: both read an integer, so what `U` writes reads back as `F`; put `U` first or make the two hold different types
 refuse_derive_keys.rs:13:19-13:20 `name` takes a string: `name = "…"`
 refuse_derive_keys.rs:20:13-20:19 `prefix` is said of a `flatten` field, the names of whose fields it begins
 refuse_derive_keys.rs:27:5-27:6 TOML keeps no fields as their bytes: `rest` is for JSON, MessagePack, CBOR and BSON
 refuse_derive_keys.rs:36:5-36:6 `SameName` has two fields named `x`
 refuse_derive_keys.rs:41:9-41:17 an enum cannot be both `untagged` and `tag = "…"`: untagged dispatches on the payload's shape, `tag` on a key
-refuse_derive_keys.rs:50:5-50:6 an enum with `tag` writes its variants' fields beside the tag: a variant of fields by place has none to write there (make it a struct variant)
-refuse_derive_keys.rs:56:7-56:12 cannot find attribute `field` in this scope
-refuse_derive_keys.rs:64:5-64:6 a struct written as an array has no keys to `flatten` or keep in `rest`
-refuse_derive_keys.rs:77:5-77:11 this field has no number where another field says its own: say every field's, `key = n`, or none
-refuse_derive_keys.rs:83:13-83:18 `bytes` is not read from JSON, which has no byte string: `bytes` is for MessagePack, CBOR and BSON
-refuse_derive_keys.rs:90:13-90:18 `index` is not read from JSON: a variant is named by an integer in MessagePack and CBOR alone, said in `#[msgpack(...)]` or `#[cbor(...)]`
-refuse_derive_keys.rs:96:19-96:34 `allow_undecided` is not read from TOML: it is JSON's, whose derive alone refuses an untagged enum whose variants it cannot tell apart
+refuse_derive_keys.rs:50:5-50:6 an enum with `tag` writes its variants' fields beside the tag: a variant of fields by place has none to write there (make it a struct variant, or one of one value whose fields are written)
+refuse_derive_keys.rs:54:10-54:19 `i64` has no fields to write beside others
+refuse_derive_keys.rs:63:7-63:12 cannot find attribute `field` in this scope
+refuse_derive_keys.rs:71:5-71:6 a struct written as an array has no keys to `flatten` or keep in `rest`
+refuse_derive_keys.rs:84:5-84:11 this field has no number where another field says its own: say every field's, `key = n`, or none
+refuse_derive_keys.rs:90:13-90:18 `bytes` is not read from JSON, which has no byte string: `bytes` is for MessagePack, CBOR and BSON
+refuse_derive_keys.rs:97:13-97:18 `index` is not read from JSON: a variant is named by an integer in MessagePack and CBOR alone, said in `#[msgpack(...)]` or `#[cbor(...)]`
 refuse_derive_shared.rs:11:13-11:17 `nmae` is no attribute of a field here (did you mean `name`?); it may be one of: default, from, try_from, into, name, alias, skip, skip_read, skip_write, skip_if, keep_none, required, with, flatten, prefix, key, rest, bytes
 refuse_derive_shared.rs:18:13-18:22 TOML has no null to write a `None` as
 refuse_derive_shared.rs:25:8-25:27 TOML has no null to tell `Some(None)` from a field left out
