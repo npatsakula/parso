@@ -9,6 +9,7 @@
 
 pub mod cfg;
 pub mod compat;
+pub mod error;
 pub mod escape;
 pub mod facts;
 pub mod format;
@@ -37,7 +38,7 @@ pub mod syntax;
 #[doc(hidden)]
 pub mod __private {
     pub use crate::{
-        cfg, compat, counted, escape, facts, format, gplan, ir, ir_walk, lex, lr, modes, nu, re,
+        cfg, compat, counted, error, escape, facts, format, gplan, ir, ir_walk, lex, lr, modes, nu, re,
         read, scan, scanner, source, stream, syntax, tape,
     };
 }
