@@ -5,7 +5,7 @@
 //! First the verdicts: a file both take, a file both refuse, and the
 //! files one of them refuses alone, each named with what was said of it.
 //! Then, over the files both take, one after another: `scan`, our tokens;
-//! `tree`, our tree; `rnix`, its tree.
+//! `tree`, our tree; `tree ()`, the same with no spans; `rnix`, its tree.
 //!
 //! Figures are instructions a byte and cycles a byte, the least of the passes,
 //! the cycles of the passes a performance core did all of, then MB/s by the
@@ -223,6 +223,12 @@ fn main() {
     row("tree", size, passes, || {
         for text in &both {
             black_box(parso_nix::parse(black_box(text)).unwrap());
+        }
+    });
+    // The same tree with no places in it.
+    row("tree ()", size, passes, || {
+        for text in &both {
+            black_box(parso_nix::syntax::parse_as::<()>(black_box(text)).unwrap());
         }
     });
     row("lossless", size, passes, || {

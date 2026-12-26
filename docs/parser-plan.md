@@ -310,9 +310,21 @@ With `ast spans;`, which `parser!` always says, each rule's type is a
 struct of where it stood and what it is, and its enum is `<Rule>Kind`:
 
 ```rust
-pub struct Expr<'i> { pub span: Span, pub kind: ExprKind<'i> }
-pub enum ExprKind<'i> { Add(Box<Expr<'i>>, Term<'i>), … }
+pub struct Expr<'i, S = Span> { pub span: S, pub kind: ExprKind<'i, S> }
+pub enum ExprKind<'i, S = Span> { Add(Box<Expr<'i, S>>, Term<'i, S>), … }
 ```
+
+`Expr<'i>` is the tree with its spans. What a node keeps of where it
+stood is a type, `S: SpanRepr`, `Span` by default: `parse` gives
+`Expr<'_>`, and `parse_as::<()>` the same tree with no places in it,
+`let tree: Expr<'_, ()> = parse_as(src)?`, each node the size of its
+kind. The fold asks `S::of_tokens(spans, from, end)`, which for `()` is
+nothing, so that tree costs what one of no spans did: Nix's tree is
+73.7 instructions a byte with spans and 68.8 with `()` (69.8 before
+spans were added, the grammar's labels having saved one since). An
+enum of productions that holds no node has no `S` (`AtomKind<'i>`).
+`parse_tokens_as`, `fold`, `try_fold` and `leaves` are generic alike;
+`parse` and `parse_tokens` are the ones that keep `Span`.
 
 `span()` is `parso::Span`, two `u32` byte offsets: the first byte of the
 node's first token to the end of its last, so layout and comments around

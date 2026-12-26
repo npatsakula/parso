@@ -269,7 +269,8 @@ parso::lexer! {                       // parso_macros::lexer! in members
   `ast;` emits `ast::parse_tokens` and an enum per rule, sugar as
   `Option`/`Vec`, boxed only where a rule holds itself (`ast spans;`,
   always on in `parser!`, makes each rule's type a struct of its `span`
-  and its `kind`, at a cost of 3–8% on the lab's JSON tree); use it before
+  and its `kind`, generic over the span, `Expr<'i, S = Span>`: `Span`
+  costs 3–8% of the tree, `parse_as::<()>` nothing); use it before
   writing any walk from `Tree` to types of your own. **Multi-char punctuation needs a single-char `Exact`
   terminal via convert** (json maps `true`→`t`; xml maps `</`→`\`,
   `/>`→`?`), **paired with a `label`** so expected-sets render `</`

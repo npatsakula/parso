@@ -215,12 +215,13 @@ pub(super) fn build_fn(
     name: &proc_macro2::Ident,
     runtime: &TokenStream2,
     into: &TokenStream2,
+    generics: &TokenStream2,
     done: &dyn Fn(u32) -> TokenStream2,
 ) -> TokenStream2 {
     let Machine { arms, first, .. } = machine(plan, entry, runtime, Some(done));
     quote! {
         #[allow(unused_variables, clippy::all)]
-        fn #name(
+        fn #name #generics(
             s: &mut #runtime::source::KindSlice<'_>,
             stack: &mut ::std::vec::Vec<u16>,
             b: &mut #into,

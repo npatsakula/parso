@@ -44,7 +44,9 @@ its `span` and its `kind`. Nothing of the tiers shows. A production that
 names its symbols is a struct variant: `"if" cond:expr "then" then:expr
 "else" else:expr = "if"` is `ExprKind::If { cond, then, r#else }`, and a
 rule of one production with no label is a struct, `rule formal { name:Id
-default:("?" expr)? }` Nix's `Formal { span, name, default }`.
+default:("?" expr)? }` Nix's `Formal { span, name, default }`. The span
+is a type parameter, `Expr<'i, S = Span>`: `parse_as::<()>` reads the
+same tree with no places in it, for what wants its shape alone.
 
 What it lowers to is the stratified grammar a careful author would write:
 a nonterminal a tier, `expr$lvlN`, and a production from each to the next.

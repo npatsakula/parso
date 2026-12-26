@@ -153,6 +153,27 @@ fn every_node_has_its_span() {
     assert_eq!(parso::Span::within(text, x).range(), 11..12);
 }
 
+/// The same tree with no places in it: `Expr<'_, ()>`, by `parse_as`,
+/// each node as small as its kind, the fold looking no token's span up.
+#[test]
+fn a_tree_may_keep_no_spans() {
+    use calc::{AtomKind, Expr, ExprKind, TermKind};
+    let text = " (1 + 2) * x ";
+    let bare: Expr<'_, ()> = calc::parse_as(text).unwrap();
+    let ExprKind::Term(term) = &bare.kind else { panic!("{bare:?}") };
+    let TermKind::Mul(left, atom) = &term.kind else { panic!("{term:?}") };
+    assert!(matches!(atom.kind, AtomKind::Id("x")));
+    let () = left.span();
+    // The same sentence as the tree with spans.
+    let (mut one, mut two) = (Vec::new(), Vec::new());
+    calc::leaves(&bare, &mut |l| one.push(format!("{l:?}")));
+    calc::leaves(&calc::parse(text).unwrap(), &mut |l| two.push(format!("{l:?}")));
+    assert_eq!(one, two);
+    assert!(std::mem::size_of::<Expr<'static, ()>>() < std::mem::size_of::<Expr<'static>>());
+    // Refused alike.
+    assert_eq!(calc::parse_as::<()>("1 +").unwrap_err().to_string(), calc::parse("1 +").unwrap_err().to_string());
+}
+
 /// A named symbol is a field, a rule of one unlabelled production a
 /// struct, a group named by its field and its alternatives by their labels.
 #[test]

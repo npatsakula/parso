@@ -92,8 +92,11 @@ struct Cx<'a, 'g> {
     /// and to the production.
     spans: &'a NameSpans<'a>,
     /// `ast spans;`, as `parser!` always says: a rule's type is a struct
-    /// of its span and its `kind`, the enum of its productions.
+    /// of its span and its `kind`, the enum of its productions, each
+    /// generic over what it keeps of the span, `sparam`.
     spanned: bool,
+    /// The span's type parameter: `S`, unless a rule's type is `S`.
+    sparam: Ident,
 }
 
 /// Where a `grammar!` writes its rules' names and its productions' labels.
@@ -251,11 +254,48 @@ impl Cx<'_, '_> {
 
     fn enum_ty(&self, a: u32) -> TokenStream2 {
         let id = self.enum_ident(a);
-        if self.borrows[a as usize] {
-            quote! { #id<'i> }
-        } else {
-            quote! { #id }
+        let params = self.params(self.borrows[a as usize], self.spanned, false);
+        quote! { #id #params }
+    }
+
+    /// `<'i, S>`, `<'i>`, `<S>` or nothing; with `default`, `S = Span`.
+    fn params(&self, life: bool, span: bool, default: bool) -> TokenStream2 {
+        let s = &self.sparam;
+        let span = match (span, default) {
+            (false, _) => None,
+            (true, false) => Some(quote! { #s }),
+            (true, true) => Some(quote! { #s = Span }),
+        };
+        match (life, span) {
+            (true, Some(span)) => quote! { <'i, #span> },
+            (true, None) => quote! { <'i> },
+            (false, Some(span)) => quote! { <#span> },
+            (false, None) => TokenStream2::new(),
         }
+    }
+
+    /// Whether the type of `a`'s value holds a node, and so the span's
+    /// type: a rule or a group does, being a node, and an option or a
+    /// list where what it holds does.
+    fn holds_span(&self, a: u32) -> bool {
+        if !self.spanned {
+            return false;
+        }
+        match self.class[a as usize] {
+            Class::Rule | Class::Group => true,
+            Class::Opt => self.syms(self.rule_named(a, "some")).iter().any(|s| self.sym_holds_span(s)),
+            Class::Rep | Class::Sep | Class::Tail | Class::Trail => self.list_item(a).iter().any(|s| self.sym_holds_span(s)),
+            Class::Tier => unreachable!("a tier is named by its rule"),
+        }
+    }
+
+    fn sym_holds_span(&self, sym: &PlanSym) -> bool {
+        matches!(*sym, PlanSym::Nt(b) if self.holds_span(b))
+    }
+
+    /// Whether the enum of `a`'s productions holds the span's type.
+    fn kind_holds_span(&self, a: u32) -> bool {
+        self.rules_of[a as usize].iter().any(|&r| self.syms(r).iter().any(|s| self.sym_holds_span(s)))
     }
 
     /// The enum of a rule's productions: the rule's own type, or with
@@ -270,11 +310,8 @@ impl Cx<'_, '_> {
 
     fn kind_ty(&self, a: u32) -> TokenStream2 {
         let id = self.kind_ident(a);
-        if self.borrows[a as usize] {
-            quote! { #id<'i> }
-        } else {
-            quote! { #id }
-        }
+        let params = self.params(self.borrows[a as usize], self.kind_holds_span(a), false);
+        quote! { #id #params }
     }
 
     /// The names of production `r`'s symbols, where it names them.
@@ -462,7 +499,9 @@ pub(super) fn ast_mod(
     if spanned && let Some(other) = taken.get("Span") {
         return Err(format!("`ast`: rule `{other}` would be the type `Span`, which is the tree's own"));
     }
-    let mut cx = Cx { plan, class, canon, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans, spanned };
+    let sparam = ["S", "Sp", "SpanOf"].into_iter().find(|p| !taken.contains_key(*p)).expect("three names are not all rules'");
+    let sparam = format_ident!("{}", sparam);
+    let mut cx = Cx { plan, class, canon, rules_of, parent, inline: vec![BTreeSet::new(); n], boxed: BTreeSet::new(), borrows: vec![false; n], names, spans, spanned, sparam };
 
     // A separator that carries text would be dropped from a `Vec` of
     // items, and a tree that forgets input is not this one.
@@ -625,30 +664,37 @@ pub(super) fn ast_mod(
             let names = cx.field_idents(r).unwrap_or_default();
             let tys: Vec<_> = cx.syms(r).iter().filter_map(|s| cx.sym_ty(s, Place::In(a))).collect();
             let doc = format!("Rule `{}`, of one production.", nts[a as usize]);
-            let lt = cx.borrows[a as usize].then(|| quote! { <'i> });
+            let (sp, life) = (&cx.sparam, cx.borrows[a as usize]);
+            let header = |bound: TokenStream2| match life {
+                true => quote! { <'i, #sp: #bound> },
+                false => quote! { <#sp: #bound> },
+            };
+            let (impl_lt, impl_eq, _) =
+                (header(quote! { ::core::marker::Copy }), header(quote! { ::core::cmp::PartialEq }), header(quote! { ::core::default::Default }));
+            let (id, decl) = (cx.enum_ident(a), cx.params(life, true, true));
             types.push(if spanned {
                 quote! {
                     #[doc = #doc]
                     ///
                     /// Two are equal when their fields are, wherever they stood.
                     #[derive(Clone, Debug)]
-                    pub struct #ty {
+                    pub struct #id #decl {
                         /// Where it stood: its first token's first byte to its
-                        /// last token's end.
-                        pub span: Span,
+                        /// last token's end; `()` in a tree of no places.
+                        pub span: #sp,
                         #(pub #names: #tys,)*
                     }
 
-                    impl #lt #ty {
+                    impl #impl_lt #ty {
                         /// Where it stood: its first token's first byte to its
                         /// last token's end.
                         #[inline]
-                        pub fn span(&self) -> Span {
+                        pub fn span(&self) -> #sp {
                             self.span
                         }
                     }
 
-                    impl #lt ::core::cmp::PartialEq for #ty {
+                    impl #impl_eq ::core::cmp::PartialEq for #ty {
                         fn eq(&self, other: &Self) -> bool {
                             true #(&& self.#names == other.#names)*
                         }
@@ -695,45 +741,53 @@ pub(super) fn ast_mod(
         };
         if spanned {
             let kind = cx.kind_ty(a);
-            let lt = cx.borrows[a as usize].then(|| quote! { <'i> });
+            let (sp, life) = (&cx.sparam, cx.borrows[a as usize]);
+            let header = |bound: TokenStream2| match life {
+                true => quote! { <'i, #sp: #bound> },
+                false => quote! { <#sp: #bound> },
+            };
+            let (impl_lt, impl_eq, impl_default) =
+                (header(quote! { ::core::marker::Copy }), header(quote! { ::core::cmp::PartialEq }), header(quote! { ::core::default::Default }));
+            let (id, decl) = (cx.enum_ident(a), cx.params(life, true, true));
+            let (kind_id, kind_decl) = (cx.kind_ident(a), cx.params(life, cx.kind_holds_span(a), true));
             let kind_doc = format!("{doc} One variant a production: what [`{}`] is.", cx.enum_ident(a));
             types.push(quote! {
                 #[doc = #doc]
                 ///
                 /// Two are equal when their `kind`s are, wherever they stood.
                 #[derive(Clone, Debug)]
-                pub struct #ty {
+                pub struct #id #decl {
                     /// Where it stood: its first token's first byte to its
-                    /// last token's end.
-                    pub span: Span,
+                    /// last token's end; `()` in a tree of no places.
+                    pub span: #sp,
                     pub kind: #kind,
                 }
 
-                impl #lt #ty {
+                impl #impl_lt #ty {
                     /// Where it stood: its first token's first byte to its
                     /// last token's end.
                     #[inline]
-                    pub fn span(&self) -> Span {
+                    pub fn span(&self) -> #sp {
                         self.span
                     }
                 }
 
-                impl #lt ::core::cmp::PartialEq for #ty {
+                impl #impl_eq ::core::cmp::PartialEq for #ty {
                     fn eq(&self, other: &Self) -> bool {
                         self.kind == other.kind
                     }
                 }
 
                 /// A node of no place, for a tree made by hand.
-                impl #lt ::core::convert::From<#kind> for #ty {
+                impl #impl_default ::core::convert::From<#kind> for #ty {
                     fn from(kind: #kind) -> Self {
-                        Self { span: Span::default(), kind }
+                        Self { span: ::core::default::Default::default(), kind }
                     }
                 }
 
                 #[doc = #kind_doc]
                 #[derive(Clone, Debug, PartialEq)]
-                pub enum #kind {
+                pub enum #kind_id #kind_decl {
                     #(#variants),*
                 }
             });
@@ -877,13 +931,9 @@ pub(super) fn ast_mod(
                 let names = cx.field_idents(r);
                 // From the first token's start to the last one's end; a
                 // production of none is empty where the one before it ends.
+                let sp = &cx.sparam;
                 let span = quote! {
-                    span: if pos < end {
-                        Span::new(spans[pos as usize].0, spans[end as usize - 1].1)
-                    } else {
-                        let at = if end == 0 { 0 } else { spans[end as usize - 1].1 };
-                        Span::new(at, at)
-                    },
+                    span: <#sp as #runtime::span::SpanRepr>::of_tokens(spans, pos, end),
                 };
                 if cx.is_struct(a) {
                     let names = names.unwrap_or_default();
@@ -1096,9 +1146,16 @@ pub(super) fn ast_mod(
             // A tail is read through its list.
             Class::Tail | Class::Tier => continue,
         };
+        let generics = match cx.holds_span(a) {
+            true => {
+                let sp = &cx.sparam;
+                quote! { <'i, #sp> }
+            }
+            false => quote! { <'i> },
+        };
         leaf_fns.push(quote! {
             #[allow(unused_variables, clippy::ptr_arg)]
-            fn #f<'i>(v: &#t, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
+            fn #f #generics(v: &#t, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
                 #body
             }
         });
@@ -1112,6 +1169,23 @@ pub(super) fn ast_mod(
         (quote! { Root<'i> }, quote! { Root<'i> })
     } else {
         (quote! { Root }, quote! { Root })
+    };
+    // With spans, each function is generic over what the tree keeps of
+    // them, and `parse` and `parse_tokens` are `parse_as` and
+    // `parse_tokens_as` keeping `Span`.
+    let sp = cx.sparam.clone();
+    let (root_decl, root_use, root_span) = match (spanned, cx.borrows[start as usize]) {
+        (false, _) => (root_decl, root_use.clone(), root_use),
+        (true, true) => (quote! { Root<'i, #sp = Span> }, quote! { Root<'i, #sp> }, quote! { Root<'i, Span> }),
+        (true, false) => (quote! { Root<#sp = Span> }, quote! { Root<#sp> }, quote! { Root<Span> }),
+    };
+    let fgen = match spanned {
+        true => quote! { <'i, #sp: #runtime::span::SpanRepr> },
+        false => quote! { <'i> },
+    };
+    let (pt, pa) = match spanned {
+        true => (format_ident!("parse_tokens_as"), format_ident!("parse_as")),
+        false => (format_ident!("parse_tokens"), format_ident!("parse")),
     };
     let doc_start = format!("The tree of the start rule, `{}`.", nts[start as usize]);
 
@@ -1136,7 +1210,7 @@ pub(super) fn ast_mod(
             /// error is the LR tier's, its `pos` an index into `kinds`:
             /// an input this pass refuses is parsed again by the tables
             /// for what they say of it.
-            pub fn parse_tokens<'i>(
+            pub fn #pt #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
@@ -1154,7 +1228,7 @@ pub(super) fn ast_mod(
             /// [`parse_tokens`] by the reduce tape and [`fold`]: the same
             /// tree in two passes, kept to hold the one pass to.
             #[cold]
-            pub fn parse_tokens_by_tape<'i>(
+            pub fn parse_tokens_by_tape #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
@@ -1170,7 +1244,7 @@ pub(super) fn ast_mod(
             /// Parses tokens into the tree: `kinds` decide the parse and
             /// `spans` find each payload's text in `input`. The error is
             /// the LR tier's, its `pos` an index into `kinds`.
-            pub fn parse_tokens<'i>(
+            pub fn #pt #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 kinds: &[u8],
@@ -1202,14 +1276,26 @@ pub(super) fn ast_mod(
             }
         }
     });
+    let (build_decl, build_impl, build_marker, build_marker_new) = match spanned {
+        true => (
+            quote! { <'i, 's, #sp> },
+            quote! { <'i, 's, #sp: #runtime::span::SpanRepr> Build<'i, 's, #sp> },
+            quote! { _span: ::core::marker::PhantomData<#sp>, },
+            quote! { _span: ::core::marker::PhantomData, },
+        ),
+        false => (quote! { <'i, 's> }, quote! { <'i, 's> Build<'i, 's> }, TokenStream2::new(), TokenStream2::new()),
+    };
     let descend = if one_pass {
         let name = format_ident!("__parso_ast_descend");
-        let into = quote! { ast::Build<'_, '_> };
+        let (into, generics) = match spanned {
+            true => (quote! { ast::Build<'_, '_, #sp> }, quote! { <#sp: #runtime::span::SpanRepr> }),
+            false => (quote! { ast::Build<'_, '_> }, TokenStream2::new()),
+        };
         let done = |r: u32| {
             let act = action(r);
             quote! { b.#act(s.at as u32); }
         };
-        crate::descent::build_fn(plan, start, &name, runtime, &into, &done)
+        crate::descent::build_fn(plan, start, &name, runtime, &into, &generics, &done)
     } else {
         TokenStream2::new()
     };
@@ -1272,12 +1358,35 @@ pub(super) fn ast_mod(
 
     let span_use = spanned.then(|| quote! {
         #[doc(no_inline)]
-        pub use #runtime::span::Span;
+        pub use #runtime::span::{Span, SpanRepr};
     });
+    // `parse` and `parse_tokens`, a tree with spans, beside the ones of
+    // any `SpanRepr`.
+    let spanned_entries = spanned.then(|| quote! {
+        /// Parses `input` into the tree, each node with its [`Span`]:
+        /// [`parse_as`] keeping them.
+        #[inline]
+        pub fn parse<'i>(input: &'i Text) -> ::core::result::Result<#root_span, #runtime::error::Error> {
+            parse_as::<Span>(input)
+        }
+
+        /// Parses tokens into the tree, each node with its [`Span`]:
+        /// [`parse_tokens_as`] keeping them.
+        #[inline]
+        pub fn parse_tokens<'i>(
+            input: &'i Text,
+            spans: &[(u32, u32)],
+            kinds: &[u8],
+        ) -> ::core::result::Result<#root_span, #runtime::lr::ParseError<char, &'static str>> {
+            parse_tokens_as::<Span>(input, spans, kinds)
+        }
+    });
+    let parse_as_use = spanned.then(|| quote! { pub use self::ast::parse_as; });
     Ok(quote! {
         #descend
 
         pub use self::ast::parse;
+        #parse_as_use
 
         /// The grammar's tree in types of its own: an enum per rule, a
         /// variant per production. Exact terminals are not kept, payload
@@ -1306,12 +1415,12 @@ pub(super) fn ast_mod(
             /// Parses `input` into the tree: the lexer named by `tokens`,
             /// then [`parse_tokens`]. The error says where, in bytes, and
             /// what could have stood there, by the grammar's `label`s.
-            pub fn parse<'i>(input: &'i Text) -> ::core::result::Result<#root_use, #runtime::error::Error> {
+            pub fn #pa #fgen(input: &'i Text) -> ::core::result::Result<#root_use, #runtime::error::Error> {
                 #[allow(unused_imports)]
                 use #runtime::error::Error;
                 use #runtime::syntax::Lexing;
                 #scan
-                parse_tokens(input, &scan.spans, &scan.kinds).map_err(|e| {
+                #pt(input, &scan.spans, &scan.kinds).map_err(|e| {
                     let (offset, found): (usize, ::core::option::Option<&Text>) = match scan.spans.get(e.pos) {
                         ::core::option::Option::Some(&(from, to)) => {
                             (from as usize, ::core::option::Option::Some(&input[from as usize..to as usize]))
@@ -1361,7 +1470,7 @@ pub(super) fn ast_mod(
             /// If the tape is not one `parse_kinds` returned `Ok` for
             /// over tokens of these spans.
             #[allow(unused_variables, unused_mut, unused_assignments, clippy::let_unit_value)]
-            pub fn fold<'i>(
+            pub fn fold #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 tape: &[#runtime::tape::Reduction],
@@ -1376,7 +1485,7 @@ pub(super) fn ast_mod(
             /// grammar's `nesting`, if it says one: the end of the
             /// production that was a level too many.
             #[allow(unused_variables, unused_mut, unused_assignments, clippy::let_unit_value)]
-            pub fn try_fold<'i>(
+            pub fn try_fold #fgen(
                 input: &'i Text,
                 spans: &[(u32, u32)],
                 tape: &[#runtime::tape::Reduction],
@@ -1396,16 +1505,17 @@ pub(super) fn ast_mod(
             /// nonterminal, and one of where each value on them started,
             /// since a completed production says only where it ended.
             #[allow(dead_code)]
-            pub(super) struct Build<'i, 's> {
+            pub(super) struct Build #build_decl {
                 input: &'i Text,
                 spans: &'s [(u32, u32)],
                 starts: ::std::vec::Vec<u32>,
                 #depth_fields
                 #(#stack_fields)*
+                #build_marker
             }
 
             #[allow(unused_variables, unused_mut, unused_assignments, dead_code, clippy::let_unit_value)]
-            impl<'i, 's> Build<'i, 's> {
+            impl #build_impl {
                 pub(super) fn new(input: &'i Text, spans: &'s [(u32, u32)]) -> Self {
                     Build {
                         input,
@@ -1413,6 +1523,7 @@ pub(super) fn ast_mod(
                         starts: ::std::vec::Vec::new(),
                         #depth_news
                         #(#stacks: ::std::vec::Vec::new(),)*
+                        #build_marker_new
                     }
                 }
 
@@ -1437,11 +1548,13 @@ pub(super) fn ast_mod(
             /// The tree's terminals in input order, the exact ones it
             /// doesn't keep included: the sentence it was parsed from, as
             /// the grammar spells it. Recurses as deep as the tree nests.
-            pub fn leaves<'i>(root: &#root_use, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
+            pub fn leaves #fgen(root: &#root_use, out: &mut dyn ::core::ops::FnMut(Leaf<'i>)) {
                 #root_leaves(root, out)
             }
 
             #parse_tokens
+
+            #spanned_entries
         }
     })
 }
