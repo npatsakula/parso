@@ -22,6 +22,9 @@
 //! `u64le`, or `varint`, times a constant and plus or minus one; or a
 //! constant alone, `items(1)` for a tag and the one value it is of.
 //!
+//! `let name = [^0x00]* 0x00;` names a part of a token, which a later
+//! line says by the name; it is no token.
+//!
 //! `top Doc = extent(u32le - 4);` is the token that stands outside
 //! every container, where the others stand inside one: a document that
 //! is a length under no tag, and then its elements.
@@ -51,6 +54,11 @@ pub(crate) fn is_byte_lexer(input: &TokenStream2) -> bool {
             && matches!(&w[1], TokenTree::Ident(_))
             && matches!(&w[2], TokenTree::Group(g) if g.delimiter() == proc_macro2::Delimiter::Brace)
     })
+}
+
+thread_local! {
+    /// `let name = …;`: the parts named so far in the lexer being parsed.
+    static NAMED: std::cell::RefCell<Vec<(String, Bytes)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A regular expression over bytes, as written.
@@ -218,10 +226,16 @@ fn atom(input: ParseStream) -> syn::Result<Bytes> {
         if word == "any" {
             return Ok(Bytes::Any);
         }
-        return Err(syn::Error::new(
-            word.span(),
-            format!("expected bytes, found `{word}`: a byte lexer's tokens are `0xC0`, `b\"text\"`, `[0x00..=0x7F]` and `any`"),
-        ));
+        let named = NAMED.with(|named| named.borrow().iter().find(|(name, _)| word == name).map(|(_, part)| part.clone()));
+        return named.ok_or_else(|| {
+            syn::Error::new(
+                word.span(),
+                format!(
+                    "expected bytes, found `{word}`: a byte lexer's tokens are `0xC0`, `b\"text\"`, `[0x00..=0x7F]`, `any` \
+                     and a part named on a line before this one, `let {word} = …;`"
+                ),
+            )
+        });
     }
     match input.parse::<Lit>()? {
         Lit::Byte(b) => Ok(Bytes::Text(vec![b.value()])),
@@ -425,7 +439,25 @@ impl Parse for ByteLexerInput {
         let mut end: Option<Ident> = None;
         let mut close: Option<FormInput> = None;
         let mut top: Option<(usize, FormInput)> = None;
+        NAMED.with(|named| named.borrow_mut().clear());
         while !content.is_empty() {
+            // `let name = …;`: a part of a token and no token.
+            if content.parse::<Option<Token![let]>>()?.is_some() {
+                let named: Ident = content.parse()?;
+                content.parse::<Token![=]>()?;
+                let part = alternatives(&content)?;
+                content.parse::<Token![;]>()?;
+                let twice = NAMED.with(|parts| {
+                    let mut parts = parts.borrow_mut();
+                    let twice = parts.iter().any(|(name, _)| named == name);
+                    parts.push((named.to_string(), part));
+                    twice
+                });
+                if twice || named == "any" {
+                    return Err(syn::Error::new(named.span(), format!("`{named}` is named twice")));
+                }
+                continue;
+            }
             let ident: Ident = content.parse()?;
             let taken = |name: &Ident| tokens.iter().any(|(n, _)| n == name) || end.as_ref() == Some(name);
             if ident == "end" && content.peek(Ident) {
@@ -1068,6 +1100,14 @@ mod tests {
         assert!(refused("bytes T { A = 0x30 bytes(u8 - 200); }").contains("0 to 127"));
         assert!(refused("bytes T { A = 0x30 bytes(u12); }").contains("a count is read from"));
         assert!(refused("bytes T { A = extent(tag & 0x0F); end E; }").contains("can be no bytes at all"));
+
+        // A part with a name is what it names.
+        let named = parse("bytes T { let name = [^0x00]* 0x00; A = 0x01 name any; B = 0x02 name; }").unwrap();
+        let plain = parse("bytes T { A = 0x01 [^0x00]* 0x00 any; B = 0x02 [^0x00]* 0x00; }").unwrap();
+        assert_eq!(named.tokens[0].1[0].header.re(), plain.tokens[0].1[0].header.re());
+        assert_eq!(named.tokens.len(), 2);
+        assert!(refused("bytes T { A = 0x01 name; let name = 0x00; }").contains("`let name = …;`"));
+        assert!(refused("bytes T { let n = 0x00; let n = 0x01; A = n; }").contains("`n` is named twice"));
     }
 
     #[test]

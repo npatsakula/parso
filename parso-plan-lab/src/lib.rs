@@ -83,6 +83,14 @@ pub fn cbor_of(json: &str) -> Vec<u8> {
     out
 }
 
+/// A JSON document that is an object as BSON, as the `bson` crate writes
+/// `serde_json`'s tree of it: every whole number in 64 bits, that tree having
+/// one width for them.
+pub fn bson_of(json: &str) -> Vec<u8> {
+    let tree: serde_json::Value = serde_json::from_str(json).expect("a JSON document");
+    bson::serialize_to_vec(&tree).expect("an object writes as a document")
+}
+
 /// A JSON document that is an object as TOML, as the `toml` crate writes
 /// `serde_json`'s tree of it, tables under headers. The format has no null:
 /// an object's key that holds one is left out, as a field that is `None` is.

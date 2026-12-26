@@ -1,0 +1,12 @@
+[package]
+name = "parso-bson-derive"
+version = "0.1.0"
+edition = "2024"
+description = "The derives of parso-bson, which re-exports them: ReadBson and WriteBson"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+parso-derive = { path = "../parso-derive", version = "0.1.0" }
+quote = "1"

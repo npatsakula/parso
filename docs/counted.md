@@ -205,6 +205,15 @@ name. `parser!` takes `pub bytes name { … }` with rules after the tokens; a
 token that is one literal, and the end token, are exact terminals under
 their own names, the rest payloads whose text is the token's bytes.
 
+`let name = [^0x00]* 0x00;` names a part of a header, as in a char lexer:
+a later line says `name` where it would say the expression. A header whose
+first byte doesn't settle its length, BSON's tag and then a name up to a
+zero byte, is found by the headers' automaton, a table load a byte, so
+write what follows a header of a known width as a count and not as bytes
+of the header: `0x01 name bytes(8)` is the name's walk and one step, where
+`0x01 name any{8}` is eight states more. On BSON's documents of numbers
+that was half the scan (BENCHMARKS.md).
+
 ## Speed
 
 Two facts of a lexer, neither of a format:

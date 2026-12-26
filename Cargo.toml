@@ -16,6 +16,8 @@ members = [
     "parso-msgpack-derive",
     "parso-cbor",
     "parso-cbor-derive",
+    "parso-bson",
+    "parso-bson-derive",
     "parso-toml",
     "parso-toml-derive",
     "parso-facade-check",
@@ -29,6 +31,7 @@ parso-json = { path = "parso-json", version = "0.1.0", optional = true }
 parso-msgpack = { path = "parso-msgpack", version = "0.1.0", optional = true }
 parso-cbor = { path = "parso-cbor", version = "0.1.0", optional = true }
 parso-toml = { path = "parso-toml", version = "0.1.0", optional = true }
+parso-bson = { path = "parso-bson", version = "0.1.0", optional = true }
 
 [features]
 default = []
@@ -45,6 +48,8 @@ msgpack = ["dep:parso-msgpack", "macros"]
 cbor = ["dep:parso-cbor", "macros"]
 # `parso_toml` as `parso::toml`.
 toml = ["dep:parso-toml", "macros"]
+# `parso_bson` as `parso::bson`.
+bson = ["dep:parso-bson", "macros"]
 macros = ["dep:parso-macros"]
 
 [dev-dependencies]

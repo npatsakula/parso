@@ -189,4 +189,18 @@ impl<'t> Reader<'t> {
             _ => Err(Self::unexpected(node, "a variant's name, or a table of one key, its name")),
         }
     }
+
+    /// After the values of [`Reader::begin_array_of`]: nothing, the
+    /// array's length having been held to there.
+    #[inline(always)]
+    pub fn end_array_of(&mut self, _len: usize) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// After what a variant holds: nothing, its table having been held
+    /// to one key where it was begun.
+    #[inline(always)]
+    pub fn end_variant(&mut self, _held: bool) -> Result<(), Error> {
+        Ok(())
+    }
 }

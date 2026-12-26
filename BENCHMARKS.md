@@ -2983,3 +2983,64 @@ with one part in no `Vec`.
 Not done, in the order it would pay: a mode that the scan declines whole could be baked
 for the first bytes that do tell its kinds apart and read from tables for the rest; the
 document could be built off the tokens by `choose` and `steps` with no tree between.
+
+## BSON on containers of bytes (2026-11-15, M4 Max, parso-plan-lab)
+
+The first figures for `parso-bson`, against the `bson` crate, 3.1. The documents are the
+JSON corpus's objects transcoded in memory (`bson_of`: `serde_json`'s tree through
+`bson::serialize_to_vec`, so every whole number is in 64 bits), the structs the other
+formats' rows' own. `typed`, 9 passes, performance cores, the less of two runs, cycles a
+byte; `bson-typed` is `deserialize_from_slice`, that crate's reader over the bytes:
+
+| document | scan | walk | typed | bson-skip | bson-typed | bson / typed | write | bson-write |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `twitter` | 2.22 | 2.26 | 2.98 | 3.54 | 3.85 | 1.29 | 1.15 | 1.14 |
+| `citm_catalog` | 6.58 | 7.02 | 8.80 | 7.05 | 8.36 | 0.95 | 2.54 | 3.43 |
+| `canada` | 6.66 | 7.01 | 8.40 | 6.59 | 8.73 | 1.04 | 2.97 | 4.59 |
+| `mesh` | 2.93 | 3.05 | 3.32 | 4.46 | 4.80 | 1.45 | 4.34 | 3.69 |
+| `random` | 3.93 | 3.96 | 6.64 | 4.65 | 6.89 | 1.04 | 2.32 | 2.29 |
+
+A tree, on the documents nothing was tuned on, against `Document::from_reader`, which owns
+its strings and keeps a map where ours borrows and keeps a list:
+
+| document | scan | walk | dom | bson-dom | bson / dom |
+|---|---:|---:|---:|---:|---:|
+| `apache_builds` | 3.07 | 3.17 | 5.22 | 13.03 | 2.50 |
+| `gsoc-2018` | 0.59 | 0.62 | 1.22 | 3.01 | 2.47 |
+| `instruments` | 3.64 | 3.72 | 7.86 | 18.54 | 2.36 |
+| `marine_ik` | 4.24 | 4.36 | 6.66 | 17.97 | 2.70 |
+| `update-center` | 2.90 | 3.00 | 5.66 | 13.67 | 2.42 |
+
+So a struct is read 5% behind on `citm_catalog`, 4% ahead on `canada` and `random`, and
+29% and 45% ahead on `twitter` and `mesh`; a tree in two fifths of the cycles; written
+level on `twitter` and `random`, a quarter and a third fewer cycles on `citm_catalog` and
+`canada`, and 18% more on `mesh`, an array of numbers, where an element's name is the
+number of its place written out each time; not looked into.
+
+One thing was changed after the first run, and it is the grammar's and no reader's. A
+value of a fixed width was first bytes of its header, `Double = 0x01 name any{8};`. BSON's
+headers are found by their automaton, a first byte not settling where a name ends, so
+those eight bytes were eight states walked a table load at a time. As a count,
+`0x01 name bytes(8)`, they are one step:
+
+| document | scan before | scan | typed before | typed |
+|---|---:|---:|---:|---:|
+| `citm_catalog` | 7.62 | 6.58 | 9.30 | 8.80 |
+| `canada` | 8.02 | 6.66 | 9.82 | 8.40 |
+| `mesh` | 5.76 | 2.93 | 6.16 | 3.32 |
+| `marine_ik` | 6.67 | 4.24 | 8.87 (dom) | 6.66 (dom) |
+
+Before it the struct was 10%, 12% and 27% behind on those three. No row was slower.
+
+The scan is still most of a read, 6.58 of 8.80 on `citm_catalog`, and dear by the byte
+beside MessagePack's 1 to 2: 38 instructions a byte on `citm_catalog` and `canada`. An
+element is a small token there, a tag, a name of a few bytes and eight of a number, and
+its name is walked by the automaton, whose state for `[^0x00]*` opens a search by the
+word for a name that is three bytes long. Where those instructions are was not read off
+the disassembly.
+
+Against the measurements of 9ef01ab, 283 rows of the other formats: ours within 0.7%
+by instructions either way but for the trees of MessagePack and CBOR, `dom` on
+`instruments`, `apache_builds` and `gsoc-2018`, 1.0% to 1.6% more with cycles within
+1.6%, no code of theirs changed; rows no change of ours touches moved from 18% fewer
+(`cib-write`) to 5% more (`rmpv-dom`).

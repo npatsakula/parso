@@ -108,4 +108,17 @@ impl<'i> Reader<'i> {
             _ => Ok((self.value()?, false)),
         }
     }
+
+    /// After the values of [`Reader::begin_array_of`]: nothing, the
+    /// array having said its count.
+    #[inline(always)]
+    pub fn end_array_of(&mut self, _len: usize) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// After what a variant holds: nothing, its map having said its count.
+    #[inline(always)]
+    pub fn end_variant(&mut self, _held: bool) -> Result<(), Error> {
+        Ok(())
+    }
 }

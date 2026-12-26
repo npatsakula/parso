@@ -91,7 +91,7 @@
 //! # }
 //! ```
 //!
-//! The typed readers of [`msgpack`] and [`cbor`] are written on the same cursor;
+//! The typed readers of [`msgpack`], [`cbor`] and [`bson`] are written on the same cursor;
 //! [`read`] is what it stands on.
 //!
 //! # The parts
@@ -111,6 +111,8 @@
 //! * [`cbor`] (feature `cbor`) — CBOR, the `parso-cbor` member
 //!   re-exported;
 //! * [`toml`] (feature `toml`) — TOML, the `parso-toml` member
+//!   re-exported;
+//! * [`bson`] (feature `bson`) — BSON, the `parso-bson` member
 //!   re-exported;
 //! * [`lexer!`] (feature `macros`) — a DSL whose grammars are checked
 //!   at compile time;
@@ -172,6 +174,9 @@ pub use parso_cbor as cbor;
 
 #[cfg(feature = "toml")]
 pub use parso_toml as toml;
+
+#[cfg(feature = "bson")]
+pub use parso_bson as bson;
 
 #[cfg(feature = "macros")]
 pub use parso_macros::{grammar, lexer, parser};

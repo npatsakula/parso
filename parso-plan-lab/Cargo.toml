@@ -22,6 +22,9 @@ ciborium = "0.2"
 parso-toml = { path = "../parso-toml" }
 # The same for TOML, the documents that are a table written as it writes them.
 toml = "1"
+parso-bson = { path = "../parso-bson" }
+# The same for BSON, the documents that are an object.
+bson = { version = "3", features = ["serde"] }
 # For the lab's own `grammar!`, the one `tree` measures a generated tree with.
 parso-core = { path = "../parso-core" }
 parso-macros = { path = "../parso-macros" }

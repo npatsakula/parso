@@ -382,6 +382,44 @@ fn cbor_held_out_rows(b: &Bench, name: &str, bytes: &[u8]) {
     b.row(name, "cib-dom", n, tokens, || { black_box(cib::<ciborium::Value>(black_box(bytes))); });
 }
 
+fn bson_tokens(bytes: &[u8]) -> usize {
+    parso_bson::grammar::bson::token::cursor(bytes).map(|t| t.unwrap()).count()
+}
+
+/// A BSON document through the same stages, beside the same struct through the `bson`
+/// crate; then the struct written, by the bytes written.
+fn bson_rows<T>(b: &Bench, name: &str, bytes: &[u8])
+where
+    T: for<'i> parso_bson::ReadBson<'i> + parso_bson::WriteBson + serde::Serialize,
+    T: for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+{
+    let theirs = |bytes: &[u8]| bson::deserialize_from_slice::<T>(bytes).expect("bson reads");
+    let ours = parso_bson::read::<T>(bytes).unwrap_or_else(|e| panic!("{name} parso: {e}"));
+    assert!(ours == theirs(bytes), "{name}: the readers disagree");
+    let written = parso_bson::write(&ours).unwrap();
+    assert!(written == bson::serialize_to_vec(&ours).unwrap(), "{name}: the writers disagree");
+    let (n, tokens) = (bytes.len(), bson_tokens(bytes));
+    b.row(name, "scan", n, tokens, || { black_box(bson_tokens(black_box(bytes))); });
+    b.row(name, "walk", n, tokens, || { black_box(parso_bson::read::<Skipped>(black_box(bytes)).unwrap()); });
+    b.row(name, "typed", n, tokens, || { black_box(parso_bson::read::<T>(black_box(bytes)).unwrap()); });
+    b.row(name, "bson-skip", n, tokens, || { black_box(bson::deserialize_from_slice::<serde::de::IgnoredAny>(black_box(bytes)).unwrap()); });
+    b.row(name, "bson-typed", n, tokens, || { black_box(theirs(black_box(bytes))); });
+    b.row(name, "write", written.len(), tokens, || { black_box(parso_bson::write(black_box(&ours)).unwrap()); });
+    b.row(name, "bson-write", written.len(), tokens, || { black_box(bson::serialize_to_vec(black_box(&ours)).unwrap()); });
+}
+
+/// A BSON document nothing was tuned on, with no struct: the scan, the tree, and the
+/// `bson` crate's tree as the control, which owns its strings where ours borrows them.
+fn bson_held_out_rows(b: &Bench, name: &str, bytes: &[u8]) {
+    let ours = parso_bson::read::<parso_bson::Value>(bytes).unwrap();
+    assert!(parso_bson::write(&ours).unwrap() == bytes, "{name}: the tree doesn't write back");
+    let (n, tokens) = (bytes.len(), bson_tokens(bytes));
+    b.row(name, "scan", n, tokens, || { black_box(bson_tokens(black_box(bytes))); });
+    b.row(name, "walk", n, tokens, || { black_box(parso_bson::read::<Skipped>(black_box(bytes)).unwrap()); });
+    b.row(name, "dom", n, tokens, || { black_box(parso_bson::read::<parso_bson::Value>(black_box(bytes)).unwrap()); });
+    b.row(name, "bson-dom", n, tokens, || { black_box(bson::Document::from_reader(black_box(bytes)).unwrap()); });
+}
+
 /// How many tokens the lexer pulls from a MessagePack document.
 fn msgpack_tokens(bytes: &[u8]) -> usize {
     parso_msgpack::grammar::msgpack::token::cursor(bytes).map(|t| t.unwrap()).count()
@@ -674,6 +712,20 @@ fn main() {
     for name in ["apache_builds", "gsoc-2018", "instruments", "marine_ik", "update-center"] {
         let bytes = parso_plan_lab::cbor_of(&read("json", &format!("{name}.json")));
         cbor_held_out_rows(&b, &format!("{name}.cbor"), &bytes);
+    }
+    // BSON: the documents that are an object, a document being one.
+    macro_rules! bson { ($t:ty, $n:literal) => {{
+        let bytes = parso_plan_lab::bson_of(&read("json", concat!($n, ".json")));
+        bson_rows::<$t>(&b, concat!($n, ".bson"), &bytes);
+    }}; }
+    bson!(Twitter, "twitter");
+    bson!(Citm, "citm_catalog");
+    bson!(Canada, "canada");
+    bson!(Mesh, "mesh");
+    bson!(RandomDoc, "random");
+    for name in ["apache_builds", "gsoc-2018", "instruments", "marine_ik", "update-center"] {
+        let bytes = parso_plan_lab::bson_of(&read("json", &format!("{name}.json")));
+        bson_held_out_rows(&b, &format!("{name}.bson"), &bytes);
     }
     xml!(RpmMetadata, "rpm_primary.xml", "metadata");
     xml!(RpmOther, "rpm_other.xml", "otherdata");

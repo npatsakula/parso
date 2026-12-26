@@ -344,6 +344,26 @@ are why it reads behind the `toml` crate. The derive is
 and not bytes, because a table's plain values must be written before
 its sub-tables. Held to `toml-test` and to the `toml` crate both ways.
 
+**parso-bson** — shipped, the first format on containers that say
+their length in bytes (`extent(u32le - 4)`, docs/counted.md) and on a
+top form, `top Doc = extent(…);`, a document being a length under no
+tag. One token is an element, tag, name and value: `let name = [^0x00]*
+0x00;` and `Double = 0x01 name bytes(8);`. Lessons: a fixed payload is
+`bytes(8)`, never `any{8}`, which is eight states of the headers'
+automaton walked a byte at a time, and was half the scan on documents
+of numbers. A name is read off the token ahead (`key`) and the value's
+read takes the token, so the reader's words are the other formats'.
+A container has no count: `more` looks for an element and else takes
+`Stop` and `End`; the derive calls `end_array_of` and `end_variant`
+after a tuple and a variant, no-ops where a count already closed them.
+The writer is a `Writer` and not a `Vec<u8>` (`Format::out`): it holds
+the open containers to patch their lengths and the name owed to the
+next value, and refuses a top value that is no document. What a
+length-in-length means, a string's closing zero, code with its scope,
+is checked by the reader of that value from the token's body, not by
+the lexer. Held to the `bson` crate both ways; it sorts a regular
+expression's options and holds an array's names to UTF-8, we do neither.
+
 ## The self-improving loop
 
 The engine is normative: when the checks reject a draft, the draft is

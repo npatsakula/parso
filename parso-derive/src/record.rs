@@ -29,7 +29,9 @@
 //! Reader::more(&mut self, items: &mut Items) -> Result<bool, Error>
 //! Reader::key(&mut self) -> Result<&'i [u8], Error>
 //! Reader::begin_array_of(&mut self, len: usize) -> Result<(), Error>
+//! Reader::end_array_of(&mut self, len: usize) -> Result<(), Error>
 //! Reader::begin_variant(&mut self) -> Result<(&'i str, bool), Error>
+//! Reader::end_variant(&mut self, held: bool) -> Result<(), Error>
 //! krate::grammar::put::{map, array}(out: &mut Out, len: usize) -> Result<(), Error>
 //! krate::grammar::put::str(out: &mut Out, text: &str) -> Result<(), Error>
 //! ```
@@ -39,6 +41,11 @@
 //! `Items` is the format's own, a count or whatever else says when a
 //! container is read: `more` takes one item's place and says whether
 //! there was one, and goes on saying `false` once there was none.
+//!
+//! The two `end_` words are said after the `len` values of a tuple and
+//! after what a variant holds, `held` being what `begin_variant` said.
+//! A format whose containers say a count has nothing to do in them; one
+//! whose containers are closed by bytes of their own takes those there.
 
 use crate::model::{
 
@@ -279,7 +286,9 @@ fn read_enum(krate: &TokenStream2, name: &Ident, vars: &[Var], deny_unknown: boo
                 let len = tys.len();
                 quote! {{
                     cur.begin_array_of(#len)?;
-                    #name::#vident(#(#each),*)
+                    let __tuple = #name::#vident(#(#each),*);
+                    cur.end_array_of(#len)?;
+                    __tuple
                 }}
             }
             VarKind::Struct(fields) => {
@@ -299,12 +308,14 @@ fn read_enum(krate: &TokenStream2, name: &Ident, vars: &[Var], deny_unknown: boo
     quote! {{
         let __at = cur.pos();
         let (__name, __held) = cur.begin_variant()?;
-        match __name {
+        let __variant = match __name {
             #(#arms)*
             __other => return ::core::result::Result::Err(
                 #krate::Error::at(__at, ::std::format!(#unknown, __other)),
             ),
-        }
+        };
+        cur.end_variant(__held)?;
+        __variant
     }}
 }
 

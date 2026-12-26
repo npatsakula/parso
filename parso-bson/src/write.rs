@@ -1,0 +1,309 @@
+//! [`WriteBson`], [`write`], the [`Writer`], and the trait for the std types.
+
+use crate::grammar::put;
+use crate::Error;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+
+/// A type that writes itself as one value. A document is the only
+/// value that stands by itself: a struct or a map.
+///
+/// The law: `read::<T>(&write(&v)?)? == v`.
+pub trait WriteBson {
+    fn write(&self, out: &mut Writer) -> Result<(), Error>;
+}
+
+/// Writes one document. The failures are a value that is no document
+/// at the top, a name that is no string or holds a zero byte, an
+/// integer past 64 bits with a sign, and a length past 31 bits.
+pub fn write<T: WriteBson + ?Sized>(value: &T) -> Result<Vec<u8>, Error> {
+    let mut out = Writer::new();
+    value.write(&mut out)?;
+    out.finish()
+}
+
+/// What a [`WriteBson`] writes into: the bytes so far, and for each
+/// document and array still open where its length is to be written.
+///
+/// A value in a document comes after its name and one in an array
+/// under the number of its place, and either way after the byte of its
+/// type, which is known only when the value is. So a name is written
+/// with a byte kept before it, and the value that follows says what
+/// the byte is.
+pub struct Writer {
+    out: Vec<u8>,
+    open: Vec<Open>,
+    /// Where the byte of a type is owed, a name having been written
+    /// after it: [`NOWHERE`] where none is.
+    owed: usize,
+    started: bool,
+}
+
+const NOWHERE: usize = usize::MAX;
+
+/// A document or an array being written.
+struct Open {
+    /// Where its length goes.
+    length_at: usize,
+    /// How many values it was opened for and has not had.
+    left: usize,
+    array: bool,
+    /// In an array, the place of the next value.
+    place: usize,
+}
+
+impl Writer {
+    fn new() -> Self {
+        Writer { out: Vec::new(), open: Vec::new(), owed: NOWHERE, started: false }
+    }
+
+    fn finish(self) -> Result<Vec<u8>, Error> {
+        match self.open.is_empty() && self.started {
+            true => Ok(self.out),
+            false => Err(Error::custom("a document was opened for more than was written into it")),
+        }
+    }
+
+    /// The start of an element whose type is the byte `kind`: in a
+    /// document that byte where the name before it left room, in an
+    /// array the byte and the place's number as the name. `what` is
+    /// what an error calls the value.
+    pub fn element(&mut self, kind: u8, what: &str) -> Result<(), Error> {
+        let Some(open) = self.open.last_mut() else {
+            return Err(Error::custom(format!("a document is a struct or a map, and this is {what}")));
+        };
+        if open.array {
+            self.out.push(kind);
+            let place = open.place;
+            open.place += 1;
+            // The numbers there are most of, without the formatter.
+            match place {
+                0..=9 => self.out.push(b'0' + place as u8),
+                _ => self.out.extend_from_slice(place.to_string().as_bytes()),
+            }
+            self.out.push(0);
+        } else if self.owed == NOWHERE {
+            return Err(Error::custom(format!("a document's names are strings, and this is {what}")));
+        } else {
+            self.out[self.owed] = kind;
+            self.owed = NOWHERE;
+        }
+        Ok(())
+    }
+
+    /// Writes `text` as a name if a document is owed one here, and
+    /// says whether it was.
+    pub fn name(&mut self, text: &str) -> Result<bool, Error> {
+        match self.open.last() {
+            Some(open) if !open.array && self.owed == NOWHERE => {
+                if text.contains('\0') {
+                    return Err(Error::custom(format!("the name {text:?} holds a zero byte, where a name ends")));
+                }
+                self.owed = self.out.len();
+                self.out.push(0);
+                self.out.extend_from_slice(text.as_bytes());
+                self.out.push(0);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Bytes of the value being written.
+    #[inline]
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.out.extend_from_slice(bytes);
+    }
+
+    /// The end of a value: one fewer owed to the container it is in,
+    /// which is closed if that was its last.
+    pub fn done(&mut self) -> Result<(), Error> {
+        let open = self.open.last_mut().expect("a value was begun in a container");
+        match open.left {
+            0 => Err(Error::custom("more was written into a container than it was opened for")),
+            1 => self.close(),
+            _ => {
+                open.left -= 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Opens a document or an array of `len` values, an element of the
+    /// type `kind` unless it is the document everything is in.
+    pub fn open(&mut self, kind: u8, array: bool, len: usize) -> Result<(), Error> {
+        let what = if array { "an array" } else { "a document" };
+        if !self.open.is_empty() || array || self.started {
+            self.element(kind, what)?;
+        }
+        self.started = true;
+        self.open.push(Open { length_at: self.out.len(), left: len, array, place: 0 });
+        self.out.extend_from_slice(&[0; 4]);
+        match len {
+            0 => self.close(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Closes the innermost container, its values all written, and
+    /// every one around it that it was the last value of.
+    fn close(&mut self) -> Result<(), Error> {
+        while let Some(open) = self.open.pop() {
+            self.out.push(0);
+            let len = i32::try_from(self.out.len() - open.length_at)
+                .map_err(|_| Error::custom("a document is longer than its length can say, two gigabytes"))?;
+            self.out[open.length_at..open.length_at + 4].copy_from_slice(&len.to_le_bytes());
+            match self.open.last_mut() {
+                Some(around) if around.left > 1 => {
+                    around.left -= 1;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Ok(())
+    }
+}
+
+macro_rules! narrow {
+    ($($t:ty),*) => {$(
+        impl WriteBson for $t {
+            fn write(&self, out: &mut Writer) -> Result<(), Error> {
+                put::int32(out, i32::from(*self))
+            }
+        }
+    )*};
+}
+narrow!(i8, i16, i32, u8, u16);
+
+macro_rules! wide {
+    ($($t:ty),*) => {$(
+        impl WriteBson for $t {
+            fn write(&self, out: &mut Writer) -> Result<(), Error> {
+                match i64::try_from(*self) {
+                    Ok(n) => put::int64(out, n),
+                    Err(_) => Err(Error::custom(format!(
+                        "{self} does not fit a 64-bit integer with a sign, the format's widest"
+                    ))),
+                }
+            }
+        }
+    )*};
+}
+wide!(i64, isize, u32, u64, usize, i128, u128);
+
+impl WriteBson for f32 {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::double(out, f64::from(*self))
+    }
+}
+
+impl WriteBson for f64 {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::double(out, *self)
+    }
+}
+
+impl WriteBson for bool {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::bool(out, *self)
+    }
+}
+
+impl WriteBson for () {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::null(out)
+    }
+}
+
+impl WriteBson for str {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::str(out, self)
+    }
+}
+
+impl WriteBson for String {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::str(out, self)
+    }
+}
+
+impl<T: WriteBson + ?Sized> WriteBson for &T {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+impl<T: WriteBson + ?Sized> WriteBson for Box<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+impl<T: WriteBson + ToOwned + ?Sized> WriteBson for Cow<'_, T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        (**self).write(out)
+    }
+}
+
+/// `None` is null.
+impl<T: WriteBson> WriteBson for Option<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        match self {
+            Some(value) => value.write(out),
+            None => put::null(out),
+        }
+    }
+}
+
+impl<T: WriteBson> WriteBson for [T] {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::array(out, self.len())?;
+        self.iter().try_for_each(|item| item.write(out))
+    }
+}
+
+impl<T: WriteBson> WriteBson for Vec<T> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        self[..].write(out)
+    }
+}
+
+impl<K: WriteBson, V: WriteBson> WriteBson for BTreeMap<K, V> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::map(out, self.len())?;
+        self.iter().try_for_each(|(key, value)| {
+            key.write(out)?;
+            value.write(out)
+        })
+    }
+}
+
+impl<K: WriteBson, V: WriteBson, S> WriteBson for HashMap<K, V, S> {
+    fn write(&self, out: &mut Writer) -> Result<(), Error> {
+        put::map(out, self.len())?;
+        self.iter().try_for_each(|(key, value)| {
+            key.write(out)?;
+            value.write(out)
+        })
+    }
+}
+
+macro_rules! tuples {
+    ($(($len:literal; $($name:ident $index:tt),+))*) => {$(
+        impl<$($name: WriteBson),+> WriteBson for ($($name,)+) {
+            fn write(&self, out: &mut Writer) -> Result<(), Error> {
+                put::array(out, $len)?;
+                $( self.$index.write(out)?; )+
+                Ok(())
+            }
+        }
+    )*};
+}
+tuples! {
+    (1; A 0)
+    (2; A 0, B 1)
+    (3; A 0, B 1, C 2)
+    (4; A 0, B 1, C 2, D 3)
+}
