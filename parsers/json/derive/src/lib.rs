@@ -7,6 +7,8 @@
 //! derive's are, `dialect` saying where JSON differs; an untagged enum's
 //! order check from `parso_derive::emit`, the record derive's own.
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use quote::quote;
 

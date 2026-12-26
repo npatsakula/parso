@@ -149,7 +149,12 @@ impl<'i> crate::grammar::proto::semantics::Semantics<'i> for MessageBuilder {
 }
 
 /// Fields that stand twice are each kept, as written.
-impl<'i> Merge<'i> for Vec<Field<'i>> {}
+impl<'i> Merge<'i> for Vec<Field<'i>> {
+    fn merge(&mut self, cur: &mut Reader<'i>) -> Result<(), Error> {
+        self.extend(<Self as Read<'i, Proto>>::read(cur)?);
+        Ok(())
+    }
+}
 
 impl Write<Proto> for [Field<'_>] {
     fn write(&self, out: &mut Vec<u8>) -> Result<(), Infallible> {

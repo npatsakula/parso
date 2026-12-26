@@ -162,6 +162,7 @@ impl<'i> Read<'i, Json> for String {
 impl<'i, T: Read<'i, Json>> Read<'i, Json> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
     const WRITTEN: u16 = kind::NULL | T::WRITTEN;
+    const TEXT: parso_format::lang::Lang = T::TEXT;
     fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
         if g::choose_value(cur.peek_kind()?.0 as u8) == Some(Prod::null) {
             cur.consume_peeked();
@@ -183,6 +184,32 @@ impl<'i, T: Read<'i, Json>> Read<'i, Json> for Vec<T> {
             out.push(cur.value::<T>()?);
             if !cur.next_element()? {
                 return Ok(out);
+            }
+        }
+    }
+}
+
+/// A fixed-length array, bounded to at most `N` elements read.
+impl<'i, T: Read<'i, Json>, const N: usize> Read<'i, Json> for [T; N] {
+    const KINDS: u16 = kind::ARRAY;
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        let at = cur.byte_pos() as usize;
+        if !cur.begin_array()? {
+            return Vec::<T>::new().try_into().map_err(|_| {
+                Error::custom(format!("expected {N} items, found 0")).with_span(at..cur.byte_pos() as usize)
+            });
+        }
+        let mut out = Vec::with_capacity(N.min(1024));
+        loop {
+            if out.len() == N {
+                return Err(Error::custom(format!("expected {N} items, found more")).with_span(at..cur.byte_pos() as usize));
+            }
+            out.push(cur.value::<T>()?);
+            if !cur.next_element()? {
+                let end = cur.byte_pos() as usize;
+                return out.try_into().map_err(|items: Vec<T>| {
+                    Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end)
+                });
             }
         }
     }

@@ -242,7 +242,16 @@ fn offer_to_map<'i, F: Format, K: FromTextKey<'i>, V: Read<'i, F>>(
     mut insert: impl FnMut(K, V) -> bool,
 ) -> Result<bool, parso_core::error::Error> {
     let text = match key {
-        Key::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        Key::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_owned(),
+            Err(e) => {
+                return Err(parso_core::error::Error::syntax(
+                    at + e.valid_up_to(),
+                    "UTF-8 text",
+                    "bytes that are not UTF-8",
+                ));
+            }
+        },
         Key::Int(n) => n.to_string(),
         _ => return Ok(false),
     };
@@ -862,6 +871,12 @@ pub mod nest {
 
     std::thread_local!(static DEPTH: Cell<usize> = const { Cell::new(0) });
 
+    #[cfg(feature = "serde")]
+    #[inline]
+    pub(crate) fn depth() -> usize {
+        DEPTH.get()
+    }
+
     /// `write` a level deeper than the write it is in, refused where
     /// that is past `limit`: what a derived write of a type that holds
     /// itself goes through, its buffer counting nothing.
@@ -1444,6 +1459,7 @@ macro_rules! std_reads {
         impl<'i, T: $crate::Read<'i, $fmt>> $crate::Read<'i, $fmt> for Option<T> {
             const KINDS: u16 = $crate::kind::NULL | T::KINDS;
             const WRITTEN: u16 = $crate::kind::NULL | T::WRITTEN;
+            const TEXT: $crate::lang::Lang = T::TEXT;
             #[inline]
             fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
                 if ($is_null)(cur) {
@@ -1455,6 +1471,7 @@ macro_rules! std_reads {
         }
 
         $crate::std_reads!(@vec $fmt, $reader, $count, $bytes);
+        $crate::std_reads!(@array $fmt, $reader, $count, $bytes);
 
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 1: A 0);
         $crate::std_reads!(@tuple $(#[$spare])* $fmt, $reader, 2: A 0, B 1);
@@ -1572,6 +1589,99 @@ macro_rules! std_reads {
                     }
                 }
                 Ok(out)
+            }
+        }
+    };
+    (@array $fmt:ident, $reader:ident, counted, $bytes:expr) => {
+        impl<'i, T: $crate::Read<'i, $fmt>, const N: usize> $crate::Read<'i, $fmt> for [T; N] {
+            const KINDS: u16 = $crate::seq_kinds::<'i, $fmt, T>();
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let at = cur.pos();
+                if let Some(of_bytes) = <T as $crate::Read<'i, $fmt>>::OF_BYTES {
+                    let b = ($bytes)(cur)?;
+                    let end = cur.pos();
+                    if b.len() != N {
+                        return Err($crate::error::Error::custom(format!("expected {N} items, found {}", b.len())).with_span(at..end));
+                    }
+                    let items = of_bytes(&b);
+                    return items.try_into().map_err(|items: Vec<T>| $crate::error::Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end));
+                }
+                let len = cur.begin_array()?;
+                if len != N {
+                    return Err($crate::error::Error::custom(format!("expected {N} items, found {len}")).with_span(at..cur.pos()));
+                }
+                let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(N));
+                for _ in 0..N {
+                    match T::read(cur) {
+                        Ok(item) => out.push(item),
+                        Err(e) => return Err(e.in_index(out.len())),
+                    }
+                }
+                let end = cur.pos();
+                out.try_into().map_err(|items: Vec<T>| $crate::error::Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end))
+            }
+        }
+    };
+    (@array $fmt:ident, $reader:ident, (cap $count:expr), $bytes:expr) => {
+        impl<'i, T: $crate::Read<'i, $fmt>, const N: usize> $crate::Read<'i, $fmt> for [T; N] {
+            const KINDS: u16 = $crate::seq_kinds::<'i, $fmt, T>();
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let at = cur.pos();
+                if let Some(of_bytes) = <T as $crate::Read<'i, $fmt>>::OF_BYTES {
+                    let b = ($bytes)(cur)?;
+                    let end = cur.pos();
+                    if b.len() != N {
+                        return Err($crate::error::Error::custom(format!("expected {N} items, found {}", b.len())).with_span(at..end));
+                    }
+                    let items = of_bytes(&b);
+                    return items.try_into().map_err(|items: Vec<T>| $crate::error::Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end));
+                }
+                let mut items = cur.begin_array()?;
+                let mut out = Vec::with_capacity(cur.lexer().room_for::<T>(N.min(($count)(&items))));
+                while cur.more(&mut items)? {
+                    if out.len() == N {
+                        return Err($crate::error::Error::custom(format!("expected {N} items, found more")).with_span(at..cur.pos()));
+                    }
+                    match T::read(cur) {
+                        Ok(item) => out.push(item),
+                        Err(e) => return Err(e.in_index(out.len())),
+                    }
+                }
+                let end = cur.pos();
+                out.try_into().map_err(|items: Vec<T>| $crate::error::Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end))
+            }
+        }
+    };
+    (@array $fmt:ident, $reader:ident, bare, $bytes:expr) => {
+        impl<'i, T: $crate::Read<'i, $fmt>, const N: usize> $crate::Read<'i, $fmt> for [T; N] {
+            const KINDS: u16 = $crate::seq_kinds::<'i, $fmt, T>();
+            #[inline]
+            fn read(cur: &mut $reader<'i>) -> Result<Self, $crate::error::Error> {
+                let at = cur.pos();
+                if let Some(of_bytes) = <T as $crate::Read<'i, $fmt>>::OF_BYTES {
+                    let b = ($bytes)(cur)?;
+                    let end = cur.pos();
+                    if b.len() != N {
+                        return Err($crate::error::Error::custom(format!("expected {N} items, found {}", b.len())).with_span(at..end));
+                    }
+                    let items = of_bytes(&b);
+                    return items.try_into().map_err(|items: Vec<T>| $crate::error::Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end));
+                }
+                let mut items = cur.begin_array()?;
+                let mut out = Vec::with_capacity(N.min(1024));
+                while cur.more(&mut items)? {
+                    if out.len() == N {
+                        return Err($crate::error::Error::custom(format!("expected {N} items, found more")).with_span(at..cur.pos()));
+                    }
+                    match T::read(cur) {
+                        Ok(item) => out.push(item),
+                        Err(e) => return Err(e.in_index(out.len())),
+                    }
+                }
+                let end = cur.pos();
+                out.try_into().map_err(|items: Vec<T>| $crate::error::Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end))
             }
         }
     };
@@ -1800,6 +1910,10 @@ mod tests {
         fn room_for<T>(&self, count: usize) -> usize {
             count
         }
+
+        fn pos(&self) -> usize {
+            self.at
+        }
     }
 
     /// The token's number: a digit's value.
@@ -1964,6 +2078,20 @@ mod tests {
         assert!(matches!(err.kind(), parso_core::error::ErrorKind::Duplicate { what: "field", name, .. } if name == "t"));
         assert_eq!(err.offset(), Some(4), "at the second tag's key");
         assert!(tag(&mut walk(&[], Record::Array), &[b"t"]).is_err());
+    }
+
+    #[test]
+    fn offer_to_map_rejects_invalid_utf8_keys() {
+        let mut cur = Cursor { input: b"1", at: 0 };
+        let err = offer_to_map::<Bytes, String, u8>(
+            Key::Text(b"a\xffb"),
+            10,
+            &mut cur,
+            |_, _| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err.kind(), parso_core::error::ErrorKind::Syntax { .. }), "{err}");
+        assert_eq!(err.offset(), Some(11), "{err}");
     }
 }
 

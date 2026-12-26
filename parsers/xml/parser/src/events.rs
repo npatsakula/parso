@@ -211,19 +211,31 @@ pub(crate) fn expand_entity(tok: &str, offset: usize) -> Result<char> {
                 Some(h) => (16, h),
                 None => (10, tail),
             };
-            // Beyond eight digits the value cannot be a scalar; the
-            // bound also keeps the fold inside u32.
-            if digits.is_empty() || digits.len() > 8 {
+            // Beyond eight significant digits the value cannot be a
+            // scalar; strip leading zeros so `&#00000000065;` still parses.
+            if digits.is_empty() {
                 return Err(no_character(offset, tok));
             }
-            u32::from_str_radix(digits, radix).map_err(|_| {
-                no_character(offset, tok)
-            })?
+            let trimmed = digits.trim_start_matches('0');
+            if trimmed.len() > 8 {
+                return Err(no_character(offset, tok));
+            }
+            if trimmed.is_empty() {
+                0
+            } else {
+                u32::from_str_radix(trimmed, radix).map_err(|_| {
+                    no_character(offset, tok)
+                })?
+            }
         }
         _ => {
             return Err(Error::unknown(offset, "entity", tok))
         }
     };
+    // XML 1.0 §2.2 Char production.
+    if !matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF) {
+        return Err(no_character(offset, tok));
+    }
     char::from_u32(code).ok_or_else(|| {
         no_character(offset, tok)
     })
@@ -250,7 +262,7 @@ pub(crate) fn check_attr_value(quoted: &str, offset: usize) -> Result<(), Error>
             .position(|&b| b == b';')
             .map(|p| amp + p)
             .expect("the token regex closes every entity");
-        expand_entity(&body[amp..=end], offset + amp)?;
+        expand_entity(&body[amp..=end], offset + 1 + amp)?;
         from = end + 1;
     }
 }
@@ -286,7 +298,7 @@ fn attr_value_slow<'a>(body: &'a str, first: usize, offset: usize) -> Result<Cow
                     .position(|&b| b == b';')
                     .map(|p| i + p)
                     .expect("the token regex closes every entity");
-                out.push(expand_entity(&body[i..=end], offset + i)?);
+                out.push(expand_entity(&body[i..=end], offset + 1 + i)?);
                 i = end + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -338,11 +350,12 @@ fn step(raw: &[u8], i: usize) -> (usize, usize) {
 /// which is where `n` the value's length stands. Called for an error
 /// alone.
 pub(crate) fn attr_at(raw: &[u8], mut n: usize) -> Range<usize> {
-    let Some(open) = raw.iter().position(|&b| b == b'"') else {
+    let Some(open) = raw.iter().position(|&b| b == b'"' || b == b'\'') else {
         return raw.len()..raw.len();
     };
+    let quote = raw[open];
     let mut i = open + 1;
-    while i < raw.len() && raw[i] != b'"' {
+    while i < raw.len() && raw[i] != quote {
         let (wide, made) = step(raw, i);
         if n < made {
             return i..i + wide;
@@ -392,6 +405,13 @@ mod tests {
         assert!(expand_entity("&#x110000;", 0).is_err(), "past the scalar range");
         assert!(expand_entity("&#xD800;", 0).is_err(), "surrogate");
         assert!(expand_entity("&#99999999999;", 0).is_err(), "overflowing digit run");
+        // Forbidden XML 1.0 §2.2 characters.
+        for bad in ["&#0;", "&#x1;", "&#xB;", "&#xFFFE;", "&#xFFFF;"] {
+            assert!(expand_entity(bad, 0).is_err(), "{bad} must be rejected");
+        }
+        // Leading zeros on numeric character references.
+        assert_eq!(expand_entity("&#00000000065;", 0), Ok('A'));
+        assert_eq!(expand_entity("&#x000000041;", 0), Ok('A'));
     }
 
     #[test]
@@ -402,5 +422,12 @@ mod tests {
         // Each whitespace character becomes one space; runs survive.
         let v = attr_value("\"x\ty\nz\"", 0).unwrap();
         assert_eq!(v, "x y z");
+        // Exact offset of bad entity in attribute value (opening quote at 10, '&' at 12).
+        let e = attr_value("\"a&#0;\"", 10).unwrap_err();
+        assert_eq!(e.offset(), Some(12), "{e}");
+        let e = check_attr_value("\"a&#0;\"", 10).unwrap_err();
+        assert_eq!(e.offset(), Some(12), "{e}");
+        // Single-quoted attribute positioning: decoded "a&b", byte 1 ('&') is "&amp;" at 4..9.
+        assert_eq!(attr_at(b"k='a&amp;b'", 1), 4..9);
     }
 }

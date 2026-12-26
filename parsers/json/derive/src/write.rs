@@ -53,7 +53,7 @@ pub(crate) fn field_block(krate: &TokenStream2, f: &Field, access: TokenStream2)
     if f.rest() {
         return quote! {
             for (_, __raw) in (#access).iter() {
-                #krate::__private::write_raw(out, __raw);
+                #krate::__private::write_raw(out, __raw)?;
             }
             first = out.ends_with('{');
         };
@@ -331,10 +331,11 @@ pub(crate) fn expand_container(krate: &TokenStream2, c: &Container) -> syn::Resu
             }
         }
     };
-    // A type that holds itself is written a level deeper, as deep as
-    // the reader reads: built deeper by hand it is refused, not the
-    // stack's end. Any other pays nothing.
-    let body = match c.holds_itself() {
+    // A type that holds itself or may recurse through another is
+    // written a level deeper, as deep as the reader reads: built
+    // deeper by hand it is refused, not the stack's end. Any other
+    // pays nothing.
+    let body = match c.may_recurse() {
         true => quote! {
             #krate::__private::nest::deeper(<#krate::Json as #krate::Format>::LIMITS.depth, || {
                 #body

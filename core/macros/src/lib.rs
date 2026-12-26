@@ -3,6 +3,8 @@
 //! language with examples that run. (`derive(Scan)` and `derive(Print)`
 //! for records are `parso-record-derive`'s.)
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 

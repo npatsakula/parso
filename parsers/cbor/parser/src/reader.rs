@@ -177,15 +177,17 @@ impl<'i> Reader<'i> {
         at..at
     }
 
-    /// Takes a map's key, to be matched against names: a string that
-    /// says its length as its bytes, not held to UTF-8, and a key of
-    /// any other kind taken whole, [`Key::Other`]. A string in chunks
-    /// is refused.
+    /// Takes a map's key, to be matched against names: any enclosing
+    /// tag is unwrapped, a text string is validated as UTF-8, and a key
+    /// of any other kind is taken whole as [`Key::Other`]. A string in
+    /// chunks is refused.
     #[inline]
     pub fn key(&mut self) -> Result<Key<'i>, Error> {
+        self.untag();
         if self.peek_value() == Some(Prod::text) {
             let (_, token) = self.next_value("a string")?;
-            return Ok(Key::Text(self.lexer().body(token)));
+            let text = utf8(self.lexer().body(token), token)?;
+            return Ok(Key::Text(text.as_bytes()));
         }
         self.other_key()
     }

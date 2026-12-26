@@ -15,6 +15,8 @@
 //! reads and writes it through the adapter `A`, a text one
 //! `as = Text<P>` a `UTF8String`.
 
+#![forbid(unsafe_code)]
+
 use parso_derive::model::{self, inside, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place, Spec, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -486,8 +488,8 @@ fn tag_checks(
     };
     let checks = tags.iter().enumerate().map(|(k, (_, span))| {
         quote_spanned! {*span=>
-            if #krate::__private::any_before_end(&__tags, #k, #sequence) { panic!(#any) }
-            if #krate::__private::meets_before(&__tags, #k, #sequence) { panic!(#meet) }
+            if #krate::__private::any_before_end(&__tags, #k, #sequence) { ::core::panic!(#any) }
+            if #krate::__private::meets_before(&__tags, #k, #sequence) { ::core::panic!(#meet) }
         }
     });
     quote! {

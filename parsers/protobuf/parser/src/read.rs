@@ -289,17 +289,20 @@ where
     K: ReadValue<'i> + Default,
     V: ReadValue<'i> + Default,
 {
-    let (mut key, mut value) = (K::default(), V::default());
+    let (mut key, mut value) = (K::default(), None::<V>);
     cur.begin_message()?;
     while let Some(number) = cur.field() {
         match number {
             1 => key = K::read(cur)?,
-            2 => value = V::read(cur)?,
+            2 => match &mut value {
+                Some(v) => v.merge(cur)?,
+                None => value = Some(V::read(cur)?),
+            },
             _ => cur.skip()?,
         }
     }
     cur.end_message()?;
-    Ok((key, value))
+    Ok((key, value.unwrap_or_default()))
 }
 
 impl<'i, K, V, S> ReadField<'i> for HashMap<K, V, S>

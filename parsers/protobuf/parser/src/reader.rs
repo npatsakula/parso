@@ -151,6 +151,10 @@ impl<'i> Reader<'i> {
             };
             let (at, found) = (self.pos(), number(self.lexer().bytes(token)).0);
             if token.kind == K_Start {
+                let limit = self.lexer().max_depth();
+                if self.lexer().depth().saturating_add(open.len()) >= limit {
+                    return Err(Error::limit(at, "nesting of groups", limit));
+                }
                 open.push(found);
                 self.bump();
             } else if token.kind != K_Stop {

@@ -47,6 +47,8 @@
 //!   refuses (`01`, `"a\q"`, a trailing comma) is refused by all of them.
 
 // The README's example, compiled as a doctest.
+#![forbid(unsafe_code)]
+
 #[cfg(doctest)]
 #[doc = include_str!("../../README.md")]
 struct Readme;
@@ -109,11 +111,14 @@ pub mod __private {
 
     /// A kept pair, `"key": value` as it stood, written back after the
     /// comma it is owed.
-    pub fn write_raw(out: &mut String, raw: &[u8]) {
+    pub fn write_raw(out: &mut String, raw: &[u8]) -> Result<(), crate::Error> {
+        let text = std::str::from_utf8(raw)
+            .map_err(|_| crate::Error::custom("a kept pair is not UTF-8"))?;
         if !out.ends_with('{') {
             out.push(',');
         }
-        out.push_str(std::str::from_utf8(raw).expect("a kept pair is the input's text"));
+        out.push_str(text);
+        Ok(())
     }
 
     /// The comma before a pair, where the object has one before it.

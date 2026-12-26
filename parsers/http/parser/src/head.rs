@@ -9,26 +9,30 @@ use crate::{Error, Header, HeadLimits, Headers, Prefix, Request, Response, Resul
 /// recipient do, the two ways being how one message is smuggled past
 /// another reader as two.
 #[derive(Default)]
-pub(crate) struct Framing<'i> {
-    length: Option<&'i [u8]>,
+pub(crate) struct Framing {
+    length: Option<u64>,
     chunked: bool,
 }
 
-impl<'i> Framing<'i> {
+impl Framing {
     #[inline]
-    pub(crate) fn see(&mut self, header: &Header<'i>, at: usize) -> Result<()> {
+    pub(crate) fn see(&mut self, header: &Header<'_>, at: usize) -> Result<()> {
         match header.name.len() {
             14 if header.name.eq_ignore_ascii_case("content-length") => {
                 // RFC 9112 §6.3 rule 5: one number, or a list of it;
                 // 19 digits or fewer always fit a u64.
                 let value = header.value;
-                if !(1..=19).contains(&value.len()) || !value.iter().all(u8::is_ascii_digit) {
-                    crate::body::content_length(std::slice::from_ref(header)).map_err(|e| e.with_span(at..at))?;
-                }
-                if self.length.is_some_and(|length| length != header.value) {
+                let parsed = if (1..=19).contains(&value.len()) && value.iter().all(u8::is_ascii_digit) {
+                    value.iter().fold(0u64, |n, &d| n * 10 + u64::from(d - b'0'))
+                } else {
+                    crate::body::content_length(std::slice::from_ref(header))
+                        .map_err(|e| e.with_span(at..at))?
+                        .expect("Content-Length header")
+                };
+                if self.length.is_some_and(|length| length != parsed) {
                     return Err(Error::duplicate(at, "header", "Content-Length"));
                 }
-                self.length = Some(header.value);
+                self.length = Some(parsed);
             }
             17 if header.name.eq_ignore_ascii_case("transfer-encoding") => self.chunked = true,
             _ => return Ok(()),

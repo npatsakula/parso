@@ -58,9 +58,9 @@ pub(super) fn scan_impl(input: &DeriveInput, row: &Row, rt: &TokenStream2) -> To
         .map(|field| {
             let name = &field.name;
             let value = match &field.kind {
-                Kind::With(path) => quote_spanned! {path.span()=> #r::with(__cell.bytes, __cell.offset, #name, #path)? },
+                Kind::With(path) => quote_spanned! {path.span()=> #csv::with(__cell, #name, #path)? },
                 Kind::WithBytes(path) => {
-                    quote_spanned! {path.span()=> #r::with_bytes(__cell.bytes, __cell.offset, #name, #path)? }
+                    quote_spanned! {path.span()=> #csv::with_bytes(__cell, #name, #path)? }
                 }
                 _ => quote_spanned! {field.ty.span()=> #csv::FromCell::from_cell(__cell, #name)? },
             };

@@ -19,7 +19,9 @@
 use crate::grammar::json_grammar::spelling as sp;
 use std::borrow::Cow;
 
-use crate::number::{parse_f64, write_f32, write_f64};
+use crate::number::{parse_f64, write_f64};
+#[cfg(feature = "serde")]
+use crate::number::write_f32;
 use crate::string::write_json_string;
 use crate::write::room_unknown;
 use crate::{Error, Json, Read, Reader, Write};
@@ -384,6 +386,18 @@ impl<'i> Read<'i, Json> for Value<'i> {
 
 impl Write<Json> for Value<'_> {
     fn write(&self, out: &mut String) -> Result<(), Error> {
+        let limit = <Json as crate::Format>::LIMITS.depth;
+        self.write_in(out, limit, limit)
+    }
+}
+
+impl Value<'_> {
+    /// Writes the value into `out`, enforcing `max_depth` on container nesting.
+    pub fn write_with_depth(&self, out: &mut String, max_depth: usize) -> Result<(), Error> {
+        self.write_in(out, max_depth, max_depth)
+    }
+
+    fn write_in(&self, out: &mut String, left: usize, limit: usize) -> Result<(), Error> {
         match self {
             Value::Null => crate::spell!(out, sp::Null),
             Value::Bool(true) => crate::spell!(out, sp::True),
@@ -391,6 +405,9 @@ impl Write<Json> for Value<'_> {
             Value::Number(text) => out.push_str(text.as_str()),
             Value::String(s) => write_json_string(s, out),
             Value::Array(items) => {
+                let left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| parso_format::nest::too_deep(limit))?;
                 out.reserve(room_unknown(items.len()));
                 crate::spell!(out, sp::LBracket);
                 let mut first = true;
@@ -399,11 +416,14 @@ impl Write<Json> for Value<'_> {
                         crate::spell!(out, sp::Comma);
                     }
                     first = false;
-                    v.write(out)?;
+                    v.write_in(out, left, limit)?;
                 }
                 crate::spell!(out, sp::RBracket);
             }
             Value::Object(entries) => {
+                let left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| parso_format::nest::too_deep(limit))?;
                 out.reserve(room_unknown(entries.len()));
                 crate::spell!(out, sp::LBrace);
                 let mut first = true;
@@ -414,7 +434,7 @@ impl Write<Json> for Value<'_> {
                     first = false;
                     write_json_string(k, out);
                     crate::spell!(out, sp::Colon);
-                    v.write(out)?;
+                    v.write_in(out, left, limit)?;
                 }
                 crate::spell!(out, sp::RBrace);
             }

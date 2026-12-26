@@ -179,8 +179,7 @@ fn twice(key: &[u8], first: usize, again: usize) -> Error {
 /// core deterministic encoding (RFC 8949 §4.2.1), and refuses it where
 /// it is not, at the first byte that is not: an argument wider than it
 /// need be, a string or a container that says no length, a float wider
-/// than its value, a two-byte simple value under 32 (§3.3: not even
-/// well-formed), a map's key not after the one before it in the order
+/// than its value, a map's key not after the one before it in the order
 /// of their bytes, or a key twice. A strict reading, for a signature
 /// over the bytes or a hash of them (COSE, RFC 9052 §9); the input is
 /// gone through once to be held to these and once to be read, so
@@ -282,8 +281,11 @@ fn check(cur: &mut Reader<'_>, input: &[u8]) -> Result<(), Error> {
                 return Err(Error::syntax(at, "a float in the narrowest width that holds it (RFC 8949 §4.2.1)", "a wider one"));
             }
         }
-        Prod::simple if bytes.len() == 2 && bytes[1] < 32 => {
-            return Err(Error::syntax(at, "a simple value under 32 in one byte (RFC 8949 §3.3)", "two"));
+        Prod::text => {
+            if !shortest(&bytes[..token.header()]) {
+                return Err(wider(at));
+            }
+            crate::reader::utf8(cur.lexer().body(token), token)?;
         }
         _ => {
             if !shortest(&bytes[..token.header()]) {

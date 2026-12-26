@@ -48,3 +48,58 @@ fn a_refused_start_leaves_the_writer_as_it_was() {
         assert!(text.contains("<a x=\"1\"/>"), "{text}");
     });
 }
+
+#[test]
+fn writer_attr_failure_rolls_back_state() {
+    let mut w = parso_xml::Writer::new();
+    w.start("a").unwrap();
+    // Control char '\x01' is rejected by XML 1.0 escaping.
+    assert!(w.attr("bad", "\x01").is_err());
+    w.attr("good", "ok").unwrap();
+    w.end().unwrap();
+    assert_eq!(w.into_string(), "<a good=\"ok\"/>");
+}
+
+#[test]
+fn xml_readers_agree_on_empty_element_depth_contract() {
+    small(|| {
+        let limit = Limits::DEFAULT.depth;
+        // Empty elements open nothing and are accepted at max_depth.
+        let at_limit = format!("{}<leaf/>{}", "<a>".repeat(limit), "</a>".repeat(limit));
+        assert!(parso_xml::dom(&at_limit).is_ok());
+        let mut evs = parso_xml::Xml::new().events(&at_limit);
+        while evs.next_event().unwrap().is_some() {}
+        let mut r = parso_xml::Xml::new().events_reader(at_limit.as_bytes());
+        while r.next_event().unwrap().is_some() {}
+
+        // Opening one more non-empty element past max_depth fails in all 3 readers.
+        let over = format!("{}{}", "<a>".repeat(limit + 1), "</a>".repeat(limit + 1));
+        assert!(parso_xml::dom(&over).is_err());
+        let mut evs = parso_xml::Xml::new().events(&over);
+        let mut saw_err = false;
+        loop {
+            match evs.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "events must reject nesting past max_depth");
+        let mut r = parso_xml::Xml::new().events_reader(over.as_bytes());
+        let mut saw_err = false;
+        loop {
+            match r.next_event() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "events_reader must reject nesting past max_depth");
+    });
+}

@@ -175,6 +175,49 @@ impl<'i> FromCell<'i> for String {
     }
 }
 
+/// Applies `f` to a CSV cell as text, unescaping RFC 4180 doubled
+/// quotes (`""` → `"`) when present.
+#[doc(hidden)]
+#[inline(always)]
+pub fn with<T, E: std::fmt::Display>(
+    cell: Cell<'_>,
+    name: &str,
+    f: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<T, Error> {
+    if !cell.doubled {
+        return super::with(cell.bytes, cell.offset, name, f);
+    }
+    let text = super::text(cell.bytes, cell.offset, name)?;
+    let unescaped = text.replace("\"\"", "\"");
+    f(&unescaped).map_err(|e| Error::custom(e).with_span(cell.offset..cell.offset).in_field(name.to_owned()))
+}
+
+/// Applies `f` to a CSV cell as raw bytes, unescaping RFC 4180 doubled
+/// quotes (`""` → `"`) when present.
+#[doc(hidden)]
+#[inline(always)]
+pub fn with_bytes<T, E: std::fmt::Display>(
+    cell: Cell<'_>,
+    name: &str,
+    f: impl FnOnce(&[u8]) -> Result<T, E>,
+) -> Result<T, Error> {
+    if !cell.doubled {
+        return super::with_bytes(cell.bytes, cell.offset, name, f);
+    }
+    let mut unescaped = Vec::with_capacity(cell.bytes.len());
+    let mut i = 0;
+    while i < cell.bytes.len() {
+        if cell.bytes[i] == b'"' && cell.bytes.get(i + 1) == Some(&b'"') {
+            unescaped.push(b'"');
+            i += 2;
+        } else {
+            unescaped.push(cell.bytes[i]);
+            i += 1;
+        }
+    }
+    f(&unescaped).map_err(|e| Error::custom(e).with_span(cell.offset..cell.offset).in_field(name.to_owned()))
+}
+
 /// Ends a cell written into `out` from `from`: put in quotes, its
 /// quotes written twice, if what was written would not read back as it
 /// is, holding the delimiter, a quote or a line's end, or being what

@@ -37,7 +37,7 @@ fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Result<TokenS
     let c = container(input, Direction::Read)?;
     match &c.model.body {
         Body::Struct { shape: Shape::Named(f), .. } => {
-            expand_struct(krate, &input.ident, f, c.deny.is_some(), &c.ns)
+            expand_struct(krate, &input.ident, &input.generics, f, c.deny.is_some(), &c.ns)
         }
         Body::Struct { .. } => Err(syn::Error::new(
             input.ident.span(),
@@ -48,7 +48,7 @@ fn expand_input(krate: &TokenStream2, input: &DeriveInput) -> syn::Result<TokenS
                 a,
                 "`deny_unknown` goes on a struct; an enum already refuses an element none of its variants names",
             )),
-            None => expand_enum(krate, &c, vars),
+            None => expand_enum(krate, &c, &input.generics, vars),
         },
     }
 }
@@ -130,10 +130,15 @@ enum Many {
 fn expand_struct(
     krate: &TokenStream2,
     name: &Ident,
+    generics: &syn::Generics,
     fields: &[model::Field],
     deny: bool,
     ns: &Option<String>,
 ) -> syn::Result<TokenStream2> {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let has_generics = !generics.params.is_empty();
+    let is_generic = generics.type_params().next().is_some()
+        || generics.const_params().next().is_some();
     /// A field's `as = A`, the adapter the field is read through: the
     /// pair the emission reads, `A` of the field's own type with the
     /// `Option` and `Vec` of the field stripped from both — an `Option`
@@ -224,14 +229,35 @@ fn expand_struct(
             }
         }
     });
-    let meet = match children.len() {
-        0 | 1 => quote! {},
-        _ => quote! {
-            const _: () = {
-                const __SETS: &[(&str, ::core::option::Option<&[&str]>)] = &[ #( #sets ),* ];
-                #( #meets )*
-            };
-        },
+    let (meet_outer, meet_inner) = match children.len() {
+        0 | 1 => (quote! {}, quote! {}),
+        _ if is_generic => {
+            let meets_generic = children.iter().enumerate().skip(1).map(|(i, c)| {
+                quote::quote_spanned! { c.field.span()=>
+                    if let ::core::option::Option::Some((#i, __m)) = #krate::__private::children_meet(__sets.split_at(#i + 1).0) {
+                        ::core::panic!("{}", __m.as_str())
+                    }
+                }
+            });
+            (
+                quote! {},
+                quote! {
+                    const {
+                        let __sets: &[(&str, ::core::option::Option<&[&str]>)] = &[ #( #sets ),* ];
+                        #( #meets_generic )*
+                    };
+                },
+            )
+        }
+        _ => (
+            quote! {
+                const _: () = {
+                    const __SETS: &[(&str, ::core::option::Option<&[&str]>)] = &[ #( #sets ),* ];
+                    #( #meets )*
+                };
+            },
+            quote! {},
+        ),
     };
 
     let state_name = format_ident!("__ParsoReadXmlState_{}", name);
@@ -269,15 +295,15 @@ fn expand_struct(
     let (unknown_variant, unknown_route, unknown_take) = if deny {
         (
             quote! { Unknown(::std::string::String), },
-            quote! { Ok(__Pending::Unknown(::std::string::String::from(head.name))) },
+            quote! { ::core::result::Result::Ok(__Pending::Unknown(::std::string::String::from(head.name))) },
             quote! {
                 __Pending::Unknown(name) => {
                     let _ = closed;
-                    return Err(cur.error_at_child(#krate::ErrorKind::Unknown {
+                    return ::core::result::Result::Err(cur.error_at_child(#krate::ErrorKind::Unknown {
                         what: "element",
                         name: ::std::string::ToString::to_string(&name),
                         nearest: ::core::option::Option::None,
-                        of: None,
+                        of: ::core::option::Option::None,
                     }));
                 }
             },
@@ -285,7 +311,7 @@ fn expand_struct(
     } else {
         (
             quote! { Unknown, },
-            quote! { let _ = head; Ok(__Pending::Unknown) },
+            quote! { let _ = head; ::core::result::Result::Ok(__Pending::Unknown) },
             quote! { __Pending::Unknown => cur.skip_child(closed)?, },
         )
     };
@@ -327,7 +353,7 @@ fn expand_struct(
         // Where no namespace is said here, the name as written, as it was
         // before namespaces; the child's own type may still say one.
         let route = match ns {
-            Some(_) => quote! { #krate::__private::tag_in::<#read>(head, #tag, <#name as #krate::ReadXml>::NS) },
+            Some(_) => quote! { #krate::__private::tag_in::<#read>(head, #tag, <#name #ty_generics as #krate::ReadXml>::NS) },
             None => quote! { #krate::__private::tag_in::<#read>(head, #tag, ::core::option::Option::None) },
         };
         let index = match c.many {
@@ -337,8 +363,8 @@ fn expand_struct(
         quote! {
             if let ::core::option::Option::Some(tag) = #route.map_err(|e| (e, #tag, #index))? {
                 return match <#read as #krate::ReadXml>::head(head) {
-                    Ok(st) => Ok(__Pending::#v(st, tag)),
-                    Err(e) => Err((e, tag, #index)),
+                    ::core::result::Result::Ok(st) => ::core::result::Result::Ok(__Pending::#v(st, tag)),
+                    ::core::result::Result::Err(e) => ::core::result::Result::Err((e, tag, #index)),
                 };
             }
         }
@@ -355,7 +381,7 @@ fn expand_struct(
             _ => quote! {
                 __Pending::#v(st, tag) => {
                     if #s.is_some() {
-                        return Err(cur.error_at_child(#krate::ErrorKind::Duplicate {
+                        return ::core::result::Result::Err(cur.error_at_child(#krate::ErrorKind::Duplicate {
                             what: "element",
                             name: ::std::string::String::from(#tag),
                             first: ::core::option::Option::None,
@@ -376,8 +402,8 @@ fn expand_struct(
                 #f: match #s {
                     ::core::option::Option::Some(v) => v,
                     ::core::option::Option::None => {
-                        return Err(cur.error_in_element(#krate::ErrorKind::Missing {
-                            field: ::std::borrow::Cow::Borrowed(concat!("<", #tag, ">")),
+                        return ::core::result::Result::Err(cur.error_in_element(#krate::ErrorKind::Missing {
+                            field: ::std::borrow::Cow::Borrowed(::core::concat!("<", #tag, ">")),
                         }));
                     }
                 },
@@ -386,8 +412,8 @@ fn expand_struct(
                 #f: match #s {
                     ::core::option::Option::Some(v) => v.0,
                     ::core::option::Option::None => {
-                        return Err(cur.error_in_element(#krate::ErrorKind::Missing {
-                            field: ::std::borrow::Cow::Borrowed(concat!("<", #tag, ">")),
+                        return ::core::result::Result::Err(cur.error_in_element(#krate::ErrorKind::Missing {
+                            field: ::std::borrow::Cow::Borrowed(::core::concat!("<", #tag, ">")),
                         }));
                     }
                 },
@@ -411,8 +437,8 @@ fn expand_struct(
             quote! { ::core::option::Option::Some(&mut __text) },
             quote! {
                 #f: match <#a as #krate::TextAdapter<#t>>::parse(&__text) {
-                    Ok(v) => v,
-                    Err(e) => return Err(cur.text_as(e, &__text, &__places)),
+                    ::core::result::Result::Ok(v) => v,
+                    ::core::result::Result::Err(e) => return ::core::result::Result::Err(cur.text_as(e, &__text, &__places)),
                 },
             },
         ),
@@ -421,8 +447,8 @@ fn expand_struct(
             quote! { ::core::option::Option::Some(&mut __text) },
             quote! {
                 #f: match <#ty as #krate::HeadValue>::from_text(__text) {
-                    Ok(v) => v,
-                    Err(e) => return Err(cur.in_element(e)),
+                    ::core::result::Result::Ok(v) => v,
+                    ::core::result::Result::Err(e) => return ::core::result::Result::Err(cur.in_element(e)),
                 },
             },
         ),
@@ -439,45 +465,61 @@ fn expand_struct(
     };
 
     let ns_const = ns_const(ns);
-    let (ns_node, namespaced) = ns_walk(krate, ns, children.iter().map(read_ty));
+    let (ns_node, namespaced) = ns_walk(krate, ns, is_generic, children.iter().map(read_ty));
+    let (marker_field, marker_init, pending_marker_variant, pending_marker_arm) = if has_generics {
+        (
+            quote! { pub __parso_marker: ::core::marker::PhantomData<fn() -> #name #ty_generics>, },
+            quote! { __parso_marker: ::core::marker::PhantomData, },
+            quote! {
+                #[doc(hidden)]
+                __ParsoMarker(::core::convert::Infallible, ::core::marker::PhantomData<fn() -> #name #ty_generics>),
+            },
+            quote! { __Pending::__ParsoMarker(never, _) => match never {}, },
+        )
+    } else {
+        (quote! {}, quote! {}, quote! {}, quote! {})
+    };
     Ok(quote! {
         const _: () = {
-            #meet
+            #meet_outer
             #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
-            pub struct #state_name {
+            pub struct #state_name #impl_generics #where_clause {
                 #( #head_fields )*
+                #marker_field
             }
 
             #[allow(non_camel_case_types)]
-            enum __Pending {
+            enum __Pending #impl_generics #where_clause {
                 #( #pending_variants )*
                 #unknown_variant
+                #pending_marker_variant
             }
 
-            impl #krate::ReadXml for #name {
-                type State = #state_name;
+            impl #impl_generics #krate::ReadXml for #name #ty_generics #where_clause {
+                type State = #state_name #ty_generics;
                 #ns_const
                 #namespaced
                 fn head(
                     head: &#krate::ElementHead<'_>,
-                ) -> Result<#state_name, #krate::Error> {
+                ) -> ::core::result::Result<#state_name #ty_generics, #krate::Error> {
                     #head_check
-                    Ok(#state_name { #( #head_reads )* })
+                    ::core::result::Result::Ok(#state_name { #( #head_reads )* #marker_init })
                 }
                 fn body<__S: #krate::EventSource>(
                     cur: &mut #krate::Typed<__S>,
-                    state: #state_name,
+                    state: #state_name #ty_generics,
                     closed: bool,
-                ) -> Result<#name, #krate::Error> {
+                ) -> ::core::result::Result<#name #ty_generics, #krate::Error> {
+                    #meet_inner
                     #( #slots )*
                     #text_slot
                     if !closed {
                         while let ::core::option::Option::Some((pending, closed)) = cur.#child_fn(
                             #text_arg,
                             #places_arg
-                            |head: &#krate::ElementHead<'_>| {
+                            |head: &#krate::ElementHead<'_>| -> ::core::result::Result<__Pending #ty_generics, _> {
                                 #( #routes )*
                                 #unknown_route
                             },
@@ -485,10 +527,11 @@ fn expand_struct(
                             match pending {
                                 #( #takes )*
                                 #unknown_take
+                                #pending_marker_arm
                             }
                         }
                     }
-                    Ok(#name {
+                    ::core::result::Result::Ok(#name {
                         #( #state_destructure )*
                         #( #gives )*
                         #text_give
@@ -510,6 +553,7 @@ fn expand_struct(
 fn ns_walk(
     krate: &TokenStream2,
     ns: &Option<String>,
+    is_generic: bool,
     types: impl Iterator<Item = TokenStream2>,
 ) -> (TokenStream2, TokenStream2) {
     let mut seen: Vec<String> = Vec::new();
@@ -524,11 +568,27 @@ fn ns_walk(
     if ns.is_some() || types.is_empty() {
         return (quote! {}, quote! {});
     }
-    let found =
-        quote! { static __NS: #krate::__private::NsFound = #krate::__private::NsFound::new(); };
     let walks = types
         .iter()
         .map(|ty| quote! { <#ty as #krate::ReadXml>::__ns_walk(walk) });
+    if is_generic {
+        let fns = quote! {
+            #[inline]
+            fn namespaced() -> bool {
+                let mut walk = #krate::__private::NsWalk::new();
+                <Self as #krate::ReadXml>::__ns_walk(&mut walk)
+            }
+            fn __ns_walk(walk: &mut #krate::__private::NsWalk) -> bool {
+                if walk.enter_generic(<Self as #krate::ReadXml>::__ns_walk as fn(&mut #krate::__private::NsWalk) -> bool) {
+                    return false;
+                }
+                false #( || #walks )*
+            }
+        };
+        return (quote! {}, fns);
+    }
+    let found =
+        quote! { static __NS: #krate::__private::NsFound = #krate::__private::NsFound::new(); };
     let fns = quote! {
         #[inline]
         fn namespaced() -> bool {
@@ -541,7 +601,16 @@ fn ns_walk(
     (found, fns)
 }
 
-fn expand_enum(krate: &TokenStream2, c: &Container, vars: &[Var]) -> syn::Result<TokenStream2> {
+fn expand_enum(
+    krate: &TokenStream2,
+    c: &Container,
+    generics: &syn::Generics,
+    vars: &[Var],
+) -> syn::Result<TokenStream2> {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let has_generics = !generics.params.is_empty();
+    let is_generic = generics.type_params().next().is_some()
+        || generics.const_params().next().is_some();
     struct Variant {
         ident: Ident,
         tag: String,
@@ -575,7 +644,7 @@ fn expand_enum(krate: &TokenStream2, c: &Container, vars: &[Var]) -> syn::Result
         None => quote! { #s, },
     });
     let ns_const = ns_const(ns);
-    let (ns_node, namespaced) = ns_walk(krate, ns, variants.iter().filter_map(|v| v.ty.as_ref().map(|ty| quote! { #ty })));
+    let (ns_node, namespaced) = ns_walk(krate, ns, is_generic, variants.iter().filter_map(|v| v.ty.as_ref().map(|ty| quote! { #ty })));
     let heads: Vec<TokenStream2> = variants
         .iter()
         .zip(&slot)
@@ -583,9 +652,9 @@ fn expand_enum(krate: &TokenStream2, c: &Container, vars: &[Var]) -> syn::Result
             let tag = &v.tag;
             match &v.ty {
                 Some(ty) => {
-                    quote! { #tag => Ok(#state_name::#s(<#ty as #krate::ReadXml>::head(head)?)), }
+                    quote! { #tag => ::core::result::Result::Ok(#state_name::#s(<#ty as #krate::ReadXml>::head(head)?)), }
                 }
-                None => quote! { #tag => Ok(#state_name::#s), },
+                None => quote! { #tag => ::core::result::Result::Ok(#state_name::#s), },
             }
         })
         .collect();
@@ -593,56 +662,69 @@ fn expand_enum(krate: &TokenStream2, c: &Container, vars: &[Var]) -> syn::Result
         let (ident, tag) = (&v.ident, &v.tag);
         match &v.ty {
             Some(ty) => quote! {
-                #state_name::#s(st) => Ok(#name::#ident(<#ty as #krate::ReadXml>::body(cur, st, closed)?)),
+                #state_name::#s(st) => ::core::result::Result::Ok(#name::#ident(<#ty as #krate::ReadXml>::body(cur, st, closed)?)),
             },
             None => quote! {
                 #state_name::#s => {
-                    if !closed && cur.child(::core::option::Option::None, |_| Ok::<(), _>(()))?.is_some() {
-                        return Err(cur.error_at_child(#krate::ErrorKind::Type {
-                            expected: ::std::borrow::Cow::Borrowed(concat!("an empty <", #tag, ">")),
+                    if !closed && cur.child(::core::option::Option::None, |_| ::core::result::Result::Ok::<(), _>(()))?.is_some() {
+                        return ::core::result::Result::Err(cur.error_at_child(#krate::ErrorKind::Type {
+                            expected: ::std::borrow::Cow::Borrowed(::core::concat!("an empty <", #tag, ">")),
                             found: ::std::borrow::Cow::Borrowed("one with a child"),
                         }));
                     }
-                    Ok(#name::#ident)
+                    ::core::result::Result::Ok(#name::#ident)
                 }
             },
         }
     });
+    let (marker_variant, marker_arm) = if has_generics {
+        (
+            quote! {
+                #[doc(hidden)]
+                __ParsoMarker(::core::convert::Infallible, ::core::marker::PhantomData<fn() -> #name #ty_generics>),
+            },
+            quote! { #state_name::__ParsoMarker(never, _) => match never {}, },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
 
     Ok(quote! {
         const _: () = {
             #ns_node
             #[doc(hidden)]
             #[allow(non_camel_case_types)]
-            pub enum #state_name {
+            pub enum #state_name #impl_generics #where_clause {
                 #( #state_variants )*
+                #marker_variant
             }
 
-            impl #krate::ReadXml for #name {
-                type State = #state_name;
+            impl #impl_generics #krate::ReadXml for #name #ty_generics #where_clause {
+                type State = #state_name #ty_generics;
                 const TAGS: ::core::option::Option<&'static [&'static str]> =
                     ::core::option::Option::Some(&[ #( #tags ),* ]);
                 #ns_const
                 #namespaced
                 fn head(
                     head: &#krate::ElementHead<'_>,
-                ) -> Result<#state_name, #krate::Error> {
+                ) -> ::core::result::Result<#state_name #ty_generics, #krate::Error> {
                     match head.name {
                         #( #heads )*
                         // Routed here by its namespace, under a prefix.
                         _ => match head.local_name() {
                             #( #heads )*
-                            _ => Err(head.error(concat!("no variant of ", stringify!(#name), " reads this element"))),
+                            _ => ::core::result::Result::Err(head.error(::core::concat!("no variant of ", ::core::stringify!(#name), " reads this element"))),
                         },
                     }
                 }
                 fn body<__S: #krate::EventSource>(
                     cur: &mut #krate::Typed<__S>,
-                    state: #state_name,
+                    state: #state_name #ty_generics,
                     closed: bool,
-                ) -> Result<#name, #krate::Error> {
+                ) -> ::core::result::Result<#name #ty_generics, #krate::Error> {
                     match state {
                         #( #bodies )*
+                        #marker_arm
                     }
                 }
             }

@@ -81,6 +81,18 @@ pub struct EscapeSpec<const N: usize> {
 }
 
 impl<const N: usize> EscapeSpec<N> {
+    /// Constructs a validated `EscapeSpec`: `ceiling` must be `<= 0x80`
+    /// and every needle must be ASCII (`< 0x80`).
+    pub const fn new(ceiling: u8, needles: [u8; N]) -> Self {
+        assert!(ceiling <= 0x80, "EscapeSpec ceiling must be <= 0x80");
+        let mut k = 0;
+        while k < N {
+            assert!(needles[k] < 0x80, "EscapeSpec needles must be ASCII (< 0x80)");
+            k += 1;
+        }
+        Self { ceiling, needles }
+    }
+
     #[inline]
     pub fn needs(&self, b: u8) -> bool {
         b < self.ceiling || self.needles.contains(&b)
@@ -112,6 +124,8 @@ impl<const N: usize> EscapeSpec<N> {
         out: &mut String,
         map: &dyn EscapeMap,
     ) {
+        assert!(self.ceiling <= 0x80, "EscapeSpec ceiling must be <= 0x80");
+        assert!(self.needles.iter().all(|&b| b < 0x80), "EscapeSpec needles must be ASCII (< 0x80)");
         let b = s.as_bytes();
         let mut run = 0usize;
         let mut i = 0usize;
@@ -197,6 +211,22 @@ mod tests {
             v = v.wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "EscapeSpec ceiling must be <= 0x80")]
+    fn escape_into_rejects_ceiling_above_ascii() {
+        let spec = EscapeSpec { ceiling: 0x81, needles: [] };
+        let mut out = String::new();
+        spec.escape_into("hello", &mut out, &Map);
+    }
+
+    #[test]
+    #[should_panic(expected = "EscapeSpec needles must be ASCII (< 0x80)")]
+    fn escape_into_rejects_non_ascii_needle() {
+        let spec = EscapeSpec { ceiling: 0, needles: [0x80] };
+        let mut out = String::new();
+        spec.escape_into("hello", &mut out, &Map);
     }
 
     #[test]

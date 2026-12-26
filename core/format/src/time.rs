@@ -20,18 +20,25 @@ pub const fn month_days(year: i64, m: u32) -> u32 {
 
 /// Days since 1970-01-01 of the date `y`-`m`-`d`, before it negative.
 pub const fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
+    let y = if m <= 2 { y as i128 - 1 } else { y as i128 };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
-    let mp = (m as i64 + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let mp = (m as i128 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i128 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    let days = era * 146_097 + doe - 719_468;
+    if days < i64::MIN as i128 {
+        i64::MIN
+    } else if days > i64::MAX as i128 {
+        i64::MAX
+    } else {
+        days as i64
+    }
 }
 
 /// The date, year, month and day, of a count of [`days_from_civil`].
 pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
+    let z = z as i128 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -39,7 +46,7 @@ pub const fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + (m <= 2) as i64, m, d)
+    ((yoe + era * 400 + (m <= 2) as i128) as i64, m, d)
 }
 
 /// `at` as seconds since 1970, before it negative, and the nanoseconds
@@ -63,6 +70,9 @@ pub fn to_unix(at: SystemTime) -> Option<(i64, u32)> {
 /// The moment `secs` since 1970 and `nanos` past them say, or `None`
 /// where a `SystemTime` does not reach it.
 pub fn from_unix(secs: i64, nanos: u32) -> Option<SystemTime> {
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
     let whole = match secs {
         0.. => UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64)),
         _ => UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs())),
@@ -75,6 +85,9 @@ pub fn from_unix(secs: i64, nanos: u32) -> Option<SystemTime> {
 /// there is one, its trailing zeros dropped. `None` before the year 0 or
 /// past 9999, which it has no digits for.
 pub fn to_rfc3339(secs: i64, nanos: u32) -> Option<String> {
+    if nanos >= 1_000_000_000 {
+        return None;
+    }
     let (y, mo, d) = civil_from_days(secs.div_euclid(86_400));
     if !(0..=9999).contains(&y) {
         return None;
@@ -174,5 +187,17 @@ mod tests {
         }
         assert_eq!(from_rfc3339("2012-12-24t13:15:30.5012345678+01:00"), Some((1_356_351_330, 501_234_567)));
         assert_eq!((from_rfc3339("2012-02-30T00:00:00Z"), from_rfc3339("2012-12-24T12:15:30")), (None, None));
+    }
+
+    #[test]
+    fn invalid_nanos_and_extreme_days_are_handled_safely() {
+        assert_eq!(from_unix(0, 1_000_000_000), None);
+        assert_eq!(from_unix(0, u32::MAX), None);
+        assert_eq!(to_rfc3339(0, 1_000_000_000), None);
+        assert_eq!(to_rfc3339(0, u32::MAX), None);
+        let _ = civil_from_days(i64::MIN);
+        let _ = civil_from_days(i64::MAX);
+        assert_eq!(days_from_civil(i64::MAX, 1, 1), i64::MAX);
+        assert_eq!(days_from_civil(i64::MIN, 1, 1), i64::MIN);
     }
 }

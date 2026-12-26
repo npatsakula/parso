@@ -62,3 +62,42 @@ fn extended_json_counts_the_depth_through_scopes() {
     let error = text(2_000).expect_err("past the depth");
     assert!(matches!(error.kind(), parso_bson::ErrorKind::Limit { what: "nesting", .. }), "{error}");
 }
+
+#[derive(Debug, PartialEq, parso_bson::WriteBson)]
+struct BsonNode {
+    next: Option<Box<BsonNode>>,
+}
+
+#[test]
+fn value_and_derived_write_past_depth_are_refused() {
+    parso_test_support::small(|| {
+        let limit = <parso_bson::Bson as parso_bson::Format>::LIMITS.depth;
+        let nested_val = |depth: usize| {
+            let mut v = parso_bson::Value::Document(vec![]);
+            for _ in 1..depth {
+                v = parso_bson::Value::Document(vec![(std::borrow::Cow::Borrowed("a"), v)]);
+            }
+            v
+        };
+        let nested_node = |depth: usize| {
+            let mut n = BsonNode { next: None };
+            for _ in 1..depth {
+                n = BsonNode { next: Some(Box::new(n)) };
+            }
+            n
+        };
+        assert!(parso_bson::write(&nested_val(limit)).is_ok());
+        assert!(parso_bson::write(&nested_node(limit)).is_ok());
+        for depth in [limit + 1, 100_000] {
+            let v = nested_val(depth);
+            let e = parso_bson::write(&v).unwrap_err();
+            assert!(matches!(e.kind(), parso_bson::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit), "{e}");
+            std::mem::forget(v);
+
+            let n = nested_node(depth);
+            let e = parso_bson::write(&n).unwrap_err();
+            assert!(matches!(e.kind(), parso_bson::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit), "{e}");
+            std::mem::forget(n);
+        }
+    });
+}

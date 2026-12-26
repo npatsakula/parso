@@ -412,3 +412,20 @@ fn long_names_are_read_whole() {
     let error = read::<Value>(&named(70_000)).expect_err("a header past 16 bits");
     assert!(matches!(error.kind(), parso_bson::ErrorKind::Limit { .. }), "{error}");
 }
+
+#[cfg(feature = "extjson")]
+#[test]
+fn from_extjson_guards_depth_and_handles_numbers() {
+    let deep = (0..=parso_bson::Limits::COUNTED.depth).fold(parso_json::Value::Null, |v, _| parso_json::Value::Array(vec![v]));
+    let e = Value::from_extjson(&deep).unwrap_err();
+    assert!(matches!(e.kind(), parso_bson::ErrorKind::Limit { what: "nesting", .. }), "{e}");
+    std::mem::forget(deep);
+
+    assert!(Value::parse_extjson("1e1000").is_err());
+
+    let neg_zero = Value::parse_extjson("-0").unwrap();
+    match neg_zero {
+        Value::Double(f) => assert!(f == 0.0 && f.is_sign_negative()),
+        other => panic!("expected Double(-0.0), got {other:?}"),
+    }
+}

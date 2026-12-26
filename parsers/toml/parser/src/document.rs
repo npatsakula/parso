@@ -949,9 +949,25 @@ fn word_at(input: &str, at: usize) -> Found {
 
 fn shown(input: &str, at: usize) -> String {
     let rest = &input[at..];
-    let end = match rest.as_bytes()[0] {
-        quote @ (b'"' | b'\'') => rest[1..].find(quote as char).map_or(rest.len(), |i| i + 2),
-        _ => rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len()),
+    let bytes = rest.as_bytes();
+    let end = match bytes.first() {
+        None => 0,
+        Some(&b'"') => {
+            let mut i = 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => {
+                        i += 1;
+                        break;
+                    }
+                    _ => i += 1,
+                }
+            }
+            i.min(bytes.len())
+        }
+        Some(&b'\'') => rest[1..].find('\'').map_or(rest.len(), |i| i + 2),
+        Some(_) => rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(rest.len()),
     };
     format!("`{}`", &rest[..end])
 }

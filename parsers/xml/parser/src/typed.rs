@@ -399,7 +399,7 @@ impl NsFound {
     #[cold]
     #[inline(never)]
     fn find(&'static self, walk: fn(&mut NsWalk) -> bool) -> bool {
-        let found = walk(&mut NsWalk { seen: Vec::new() });
+        let found = walk(&mut NsWalk::new());
         self.0.store(if found { YES } else { NO }, Ordering::Relaxed);
         found
     }
@@ -412,9 +412,14 @@ impl NsFound {
 #[doc(hidden)]
 pub struct NsWalk {
     seen: Vec<&'static NsFound>,
+    seen_generic: Vec<fn(&mut NsWalk) -> bool>,
 }
 
 impl NsWalk {
+    pub fn new() -> NsWalk {
+        NsWalk { seen: Vec::new(), seen_generic: Vec::new() }
+    }
+
     /// `None` where the type of `found` is to be walked now; its answer
     /// where it is kept, and `false` where the walk has been through it
     /// (whatever is below it is being, or has been, looked at).
@@ -429,6 +434,16 @@ impl NsWalk {
         }
         self.seen.push(found);
         None
+    }
+
+    /// Records a generic type's walk function for cycle breaking; returns
+    /// `true` if it has already been entered in this walk.
+    pub fn enter_generic(&mut self, walk: fn(&mut NsWalk) -> bool) -> bool {
+        if self.seen_generic.iter().any(|s| std::ptr::fn_addr_eq(*s, walk)) {
+            return true;
+        }
+        self.seen_generic.push(walk);
+        false
     }
 }
 

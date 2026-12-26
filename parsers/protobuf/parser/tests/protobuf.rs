@@ -331,6 +331,13 @@ fn nesting_is_read_to_the_limit_and_refused_past_it() {
     assert_eq!(refusal::<Vec<Field<'_>>>(&groups(101)), "nesting of groups past the limit of 100 at byte 100");
     let many = groups(100_000);
     let mut cur = Reader::new(&many);
-    cur.skip().unwrap();
-    assert!(cur.is_done().unwrap());
+    let e = cur.skip().unwrap_err();
+    assert!(matches!(e.kind(), parso_protobuf::ErrorKind::Limit { what: "nesting of groups", .. }), "{e}");
+
+    // Merging repeated Vec<Field> appends rather than overwriting.
+    let f1 = [0x08, 0x01];
+    let f2 = [0x08, 0x02];
+    let mut fields: Vec<Field<'_>> = read(&f1).unwrap();
+    parso_protobuf::Merge::merge(&mut fields, &mut Reader::new(&f2)).unwrap();
+    assert_eq!(fields.len(), 2);
 }

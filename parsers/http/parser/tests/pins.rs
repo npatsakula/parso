@@ -129,4 +129,11 @@ fn a_length_said_two_ways_is_refused() {
     // The same length twice says it one way.
     let (head, _) = request(b"POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length:  3\r\n\r\n").unwrap().value().unwrap();
     assert_eq!(head.headers.named("content-length").count(), 2);
+    // Equivalent normalized values (leading zeros, duplicate list) agree.
+    assert!(request(b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5, 5\r\n\r\n").is_ok());
+    assert!(request(b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 05\r\n\r\n").is_ok());
+    assert_eq!(
+        said(b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
+        "header `Content-Length` given twice at byte 36"
+    );
 }

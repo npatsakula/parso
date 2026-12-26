@@ -329,3 +329,27 @@ fn a_hand_written_reader_that_does_not_say_asks_for_the_scope() {
     let shelf = Typed::new(xml.events(doc)).namespaces().element::<Shelf>("shelf").unwrap();
     assert_eq!(shelf.album.0, vec![Pic { w: 4 }]);
 }
+
+#[derive(ReadXml, Debug, PartialEq)]
+struct Wrap<T: ReadXml> {
+    item: T,
+}
+
+#[derive(ReadXml, Debug, PartialEq)]
+enum WrapEnum<T: ReadXml> {
+    One(T),
+}
+
+#[test]
+fn generic_read_xml_struct_and_enum_track_namespaces() {
+    assert!(<Wrap<Pic> as ReadXml>::namespaced());
+    assert!(!<Wrap<Link> as ReadXml>::namespaced());
+    assert!(<WrapEnum<Pic> as ReadXml>::namespaced());
+    assert!(!<WrapEnum<Link> as ReadXml>::namespaced());
+
+    let w: Wrap<Pic> = read("<wrap xmlns:p='urn:pic'><p:item w='9'/></wrap>", "wrap").unwrap();
+    assert_eq!(w, Wrap { item: Pic { w: 9 } });
+
+    let e: WrapEnum<Link> = read("<one href='ok'/>", "one").unwrap();
+    assert_eq!(e, WrapEnum::One(Link { href: "ok".into() }));
+}

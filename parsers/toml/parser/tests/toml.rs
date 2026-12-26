@@ -491,3 +491,32 @@ fn nesting_has_a_limit_and_no_stack() {
     assert_eq!(doc.get::<u32>("k199999").unwrap(), 199_999);
 }
 
+#[test]
+fn document_get_duplicate_parsed_keys_and_escaped_shown() {
+    // Document::get passes input (for key_span) and parse_with depth via Reader::of.
+    let limits = parso_toml::Limits { depth: 2, ..parso_toml::Limits::DEFAULT };
+    let doc = Document::parse_with("a = [[1]]", limits).unwrap();
+    assert_eq!(doc.get::<Vec<Vec<u32>>>("a").unwrap(), vec![vec![1]]);
+    #[derive(Debug, parso_toml::ReadToml)]
+    #[parso(deny_unknown)]
+    struct Empty {}
+    let doc = Document::parse("[t]\nunknown = 1").unwrap();
+    let e = doc.get::<Empty>("t").unwrap_err();
+    assert_eq!(e.offset(), Some(4), "{e}");
+
+    // Duplicate parsed FromTextKey ("01" and "1" both parse to 1u32).
+    let dup = "\"01\" = 1\n\"1\" = 2\n";
+    let e = parso_toml::read::<BTreeMap<u32, u32>>(dup).unwrap_err();
+    assert!(matches!(e.kind(), parso_toml::ErrorKind::Duplicate { what: "key", .. }), "{e}");
+    let e = parso_toml::read::<std::collections::HashMap<u32, u32>>(dup).unwrap_err();
+    assert!(matches!(e.kind(), parso_toml::ErrorKind::Duplicate { what: "key", .. }), "{e}");
+
+    // Duplicate quoted key containing escaped quote shows full key name.
+    let escaped = "\"a\\\"b\" = 1\n\"a\\\"b\" = 2\n";
+    let e = Document::parse(escaped).unwrap_err();
+    assert!(
+        matches!(e.kind(), parso_toml::ErrorKind::Duplicate { name, .. } if name.contains(r#"a\"b"#)),
+        "{e}"
+    );
+}
+

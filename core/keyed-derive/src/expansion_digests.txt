@@ -183,9 +183,9 @@ validate bson false 1501 bytes 68d4d98b8551414b
 validate toml true 4535 bytes 79b6ca12d7fc3140
 validate toml false 1501 bytes 1c0215f4343cf2e1
 generic msgpack true 5946 bytes cd167c4c1022e84a
-generic msgpack false 2417 bytes bb8f5553efde7c82
+generic msgpack false 2599 bytes 225d0168e6550de4
 generic cbor true 5835 bytes 376670596a0bb130
-generic cbor false 2294 bytes 14e9d9e7b3182a7a
+generic cbor false 2464 bytes dbec05e758ca41e6
 generic bson true 5835 bytes 34cffa837c7ca8ba
 generic bson false 2294 bytes 72ad3ea542f9485c
 generic toml true 5835 bytes bac897268f188eb4

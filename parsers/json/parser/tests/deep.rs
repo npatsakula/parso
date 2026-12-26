@@ -46,3 +46,45 @@ fn a_type_that_holds_itself_built_past_the_depth_is_refused_by_the_write() {
         }
     });
 }
+
+#[test]
+fn a_value_built_past_the_depth_is_refused_by_the_write() {
+    small(|| {
+        let limit = <parso_json::Json as parso_json::Format>::LIMITS.depth;
+        let nested = |depth: usize| (0..depth).fold(parso_json::Value::Null, |v, _| parso_json::Value::Array(vec![v]));
+        let at = nested(limit);
+        let written = parso_json::write(&at).unwrap();
+        assert_eq!(parso_json::read::<parso_json::Value>(&written).unwrap(), at);
+        for depth in [limit + 1, 100_000] {
+            let v = nested(depth);
+            let e = parso_json::write(&v).unwrap_err();
+            assert!(matches!(e.kind(), parso_json::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit), "{e}");
+            std::mem::forget(v);
+        }
+    });
+}
+
+#[derive(Debug, PartialEq, parso_json::ReadJson, parso_json::WriteJson)]
+struct A {
+    b: Option<Box<B>>,
+}
+
+#[derive(Debug, PartialEq, parso_json::ReadJson, parso_json::WriteJson)]
+struct B {
+    a: Option<Box<A>>,
+}
+
+#[test]
+fn mutually_recursive_types_built_past_the_depth_are_refused_by_the_write() {
+    small(|| {
+        let limit = <parso_json::Json as parso_json::Format>::LIMITS.depth;
+        let mut a = A { b: None };
+        for _ in 0..50_000 {
+            let b = B { a: Some(Box::new(a)) };
+            a = A { b: Some(Box::new(b)) };
+        }
+        let e = parso_json::write(&a).unwrap_err();
+        assert!(matches!(e.kind(), parso_json::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit), "{e}");
+        std::mem::forget(a);
+    });
+}

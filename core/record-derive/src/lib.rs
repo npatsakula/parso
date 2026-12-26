@@ -27,6 +27,8 @@
 //! where none reads, a cold function reads each again for its error and
 //! returns the one that read furthest.
 
+#![forbid(unsafe_code)]
+
 mod csv;
 
 use parso_derive::model::trait_lifetime;

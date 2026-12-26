@@ -154,7 +154,7 @@ pub fn at_in<'i, T: Read<'i, Json>>(mut cur: Reader<'i>, pointer: &Pointer<'_>) 
         }
     }
     let value = match found {
-        true => Some(cur.value::<T>()?),
+        true => Some(cur.value::<T>().map_err(|e| cur.placed(e))?),
         false => None,
     };
     // The rest of each container gone into, innermost first.
@@ -184,6 +184,6 @@ fn key_is(cur: &Reader<'_>, key: parso_core::lex::Spanned, token: &str) -> Resul
     let raw = cur.borrow_range(key.start as u32 + 1, (key.start + key.len) as u32 - 1);
     match raw.as_bytes().contains(&b'\\') {
         false => Ok(raw == token),
-        true => Ok(crate::string::unescape(raw)? == token),
+        true => Ok(crate::string::unescape(raw).map_err(|e| e.with_span(key.start + 1..key.start + 1))? == token),
     }
 }

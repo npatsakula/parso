@@ -182,7 +182,11 @@ fn deeper(left: usize) -> Result<usize, Error> {
 impl Value<'_> {
     /// The value as Extended JSON text, with no white space.
     pub fn to_extjson_string(&self, mode: Mode) -> Result<String, Error> {
-        parso_json::write(&self.to_extjson(mode)?).map_err(|e| Error::custom(e.to_string()))
+        let json = self.to_extjson(mode)?;
+        let mut out = String::new();
+        json.write_with_depth(&mut out, Limits::COUNTED.depth.saturating_mul(3))
+            .map_err(|e| Error::custom(e.to_string()))?;
+        Ok(out)
     }
 
     /// The value Extended JSON text says, either form.
@@ -193,25 +197,39 @@ impl Value<'_> {
 
     /// The value a `parso_json::Value` of Extended JSON says.
     pub fn from_extjson(json: &Json<'_>) -> Result<Value<'static>, Error> {
-        Ok(match json {
-            Json::Null => Value::Null,
-            Json::Bool(b) => Value::Boolean(*b),
-            Json::Number(n) => number(n.as_str())?,
-            Json::String(text) => Value::String(Cow::Owned(text.to_string())),
-            Json::Array(values) => Value::Array(values.iter().map(Value::from_extjson).collect::<Result<_, _>>()?),
-            Json::Object(entries) => match wrapper(entries)? {
-                Some(v) => v,
-                None => Value::Document(
-                    entries.iter().map(|(k, v)| Ok((Cow::Owned(k.to_string()), Value::from_extjson(v)?))).collect::<Result<_, Error>>()?,
-                ),
-            },
-        })
+        from_extjson_in(json, Limits::COUNTED.depth)
     }
 }
 
+fn from_extjson_in(json: &Json<'_>, left: usize) -> Result<Value<'static>, Error> {
+    Ok(match json {
+        Json::Null => Value::Null,
+        Json::Bool(b) => Value::Boolean(*b),
+        Json::Number(n) => number(n.as_str())?,
+        Json::String(text) => Value::String(Cow::Owned(text.to_string())),
+        Json::Array(values) => {
+            let left = deeper(left)?;
+            Value::Array(values.iter().map(|v| from_extjson_in(v, left)).collect::<Result<_, _>>()?)
+        }
+        Json::Object(entries) => {
+            let left = deeper(left)?;
+            match wrapper(entries, left)? {
+                Some(v) => v,
+                None => Value::Document(
+                    entries.iter().map(|(k, v)| Ok((Cow::Owned(k.to_string()), from_extjson_in(v, left)?))).collect::<Result<_, Error>>()?,
+                ),
+            }
+        }
+    })
+}
+
 /// A relaxed number: the narrowest integer that holds it, a float where
-/// it has a point or an exponent or no integer holds it.
+/// it has a point or an exponent or no integer holds it, or `-0.0` for
+/// negative zero. Non-finite floats are refused.
 fn number(text: &str) -> Result<Value<'static>, Error> {
+    if text == "-0" {
+        return Ok(Value::Double(-0.0));
+    }
     if !text.contains(['.', 'e', 'E']) {
         if let Ok(n) = text.parse::<i32>() {
             return Ok(Value::Int32(n));
@@ -220,11 +238,15 @@ fn number(text: &str) -> Result<Value<'static>, Error> {
             return Ok(Value::Int64(n));
         }
     }
-    text.parse().map(Value::Double).map_err(|_| Error::custom(format!("{text} is no number")))
+    let v: f64 = text.parse().map_err(|_| Error::custom(format!("{text} is no number")))?;
+    if !v.is_finite() {
+        return Err(Error::custom(format!("{text} does not fit an f64")));
+    }
+    Ok(Value::Double(v))
 }
 
 /// The type an object of a wrapper's keys says, `None` for a document.
-fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>>, Error> {
+fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)], left: usize) -> Result<Option<Value<'static>>, Error> {
     let Some((first, value)) = entries.first() else { return Ok(None) };
     if !first.starts_with('$') {
         return Ok(None);
@@ -273,7 +295,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         ["$code"] => Value::JavaScript(Cow::Owned(text(value, "a string")?)),
         ["$code", "$scope"] | ["$scope", "$code"] => {
             let code = text(field_of(entries, "$code"), "a string")?;
-            let scope = match Value::from_extjson(field_of(entries, "$scope"))? {
+            let scope = match from_extjson_in(field_of(entries, "$scope"), left)? {
                 d @ Value::Document(_) => crate::write(&d)?,
                 _ => return Err(bad("a document as its scope")),
             };
@@ -290,7 +312,7 @@ fn wrapper(entries: &[(Cow<'_, str>, Json<'_>)]) -> Result<Option<Value<'static>
         }
         ["$dbPointer"] => {
             exactly(value, &["$ref", "$id"])?;
-            let Value::ObjectId(id) = Value::from_extjson(field(value, "$id", first)?)? else {
+            let Value::ObjectId(id) = from_extjson_in(field(value, "$id", first)?, left)? else {
                 return Err(bad("an object id as its `$id`"));
             };
             Value::DbPointer(Cow::Owned(text(field(value, "$ref", first)?, "a string")?), id)

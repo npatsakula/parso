@@ -1222,3 +1222,24 @@ fn json_grammar_semantics_matches_value_and_lr() {
         assert_eq!(got_one, want, "{doc}");
     }
 }
+
+#[test]
+fn write_raw_placed_errors_and_bounded_arrays() {
+    let mut out = String::from("{");
+    assert!(parso_json::__private::write_raw(&mut out, b"\"a\":\xff").is_err());
+
+    let e = parso_json::values::<u32>(r#"{"x": "bad"}"#).next().unwrap().unwrap_err();
+    assert_eq!(e.offset(), Some(0), "{e}");
+
+    let cur = parso_json::Reader::new(r#"{"a": {"b": true}}"#).unwrap();
+    let e = parso_json::at_in::<u32>(cur, &parso_json::Pointer::parse("/a/b").unwrap()).unwrap_err();
+    assert!(e.path_text().contains("b"), "{e}");
+
+    let cur = parso_json::Reader::new(r#"{"\uD800": 1}"#).unwrap();
+    let e = parso_json::at_in::<u32>(cur, &parso_json::Pointer::parse("/x").unwrap()).unwrap_err();
+    assert_eq!(e.offset(), Some(2), "{e}");
+
+    // Bounded [T; N] stops at element N without reading/failing on element 4 ("bad").
+    let e = parso_json::read::<[u8; 2]>(r#"[1, 2, 3, "bad"]"#).unwrap_err();
+    assert!(e.to_string().contains("expected 2 items, found more"), "{e}");
+}

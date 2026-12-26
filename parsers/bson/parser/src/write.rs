@@ -174,6 +174,10 @@ impl Writer {
     /// Opens a document or an array of `len` values, an element of its
     /// kind unless it is the document everything is in.
     pub fn open(&mut self, container: Container, len: usize) -> Result<(), Error> {
+        let limit = <Bson as parso_format::Format>::LIMITS.depth;
+        if self.open.len() >= limit {
+            return Err(parso_format::nest::too_deep(limit));
+        }
         let (kind, array) = match container {
             Container::Document => (0x03, false),
             Container::Array => (0x04, true),

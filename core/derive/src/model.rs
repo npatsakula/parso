@@ -729,6 +729,149 @@ impl Container {
         };
         fields.iter().any(|f| names(quote::ToTokens::to_token_stream(&f.ty), &self.ident))
     }
+
+    /// Whether a field holds itself directly OR holds a non-leaf type
+    /// behind a heap-indirection container (`Box`, `Vec`, `Rc`, `Arc`,
+    /// `VecDeque`, `BTreeMap`, `HashMap`, `BTreeSet`, `HashSet`), so
+    /// the type may participate in mutual recursion.
+    pub fn may_recurse(&self) -> bool {
+        fn is_leaf_name(name: &str) -> bool {
+            matches!(
+                name,
+                "bool"
+                    | "char"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "f32"
+                    | "f64"
+                    | "String"
+                    | "str"
+                    | "Duration"
+                    | "SystemTime"
+                    | "IpAddr"
+                    | "Ipv4Addr"
+                    | "Ipv6Addr"
+                    | "SocketAddr"
+                    | "SocketAddrV4"
+                    | "SocketAddrV6"
+                    | "PathBuf"
+                    | "Rest"
+                    | "Raw"
+                    | "TextAt"
+                    | "DateTime"
+                    | "ObjectId"
+                    | "Decimal128"
+                    | "Uuid"
+                    | "Binary"
+                    | "Regex"
+                    | "Timestamp"
+                    | "NonZeroU8"
+                    | "NonZeroU16"
+                    | "NonZeroU32"
+                    | "NonZeroU64"
+                    | "NonZeroU128"
+                    | "NonZeroUsize"
+                    | "NonZeroI8"
+                    | "NonZeroI16"
+                    | "NonZeroI32"
+                    | "NonZeroI64"
+                    | "NonZeroI128"
+                    | "NonZeroIsize"
+            )
+        }
+
+        fn is_wrapper_name(name: &str) -> bool {
+            matches!(
+                name,
+                "Option"
+                    | "Cow"
+                    | "Wrapping"
+                    | "Saturating"
+                    | "Reverse"
+                    | "Cell"
+                    | "Spanned"
+                    | "WithRaw"
+            )
+        }
+
+        fn is_indirection(name: &str) -> Option<usize> {
+            match name {
+                "Box" | "Vec" | "Rc" | "Arc" | "VecDeque" | "BTreeSet" | "HashSet" => Some(1),
+                "BTreeMap" | "HashMap" => Some(2),
+                _ => None,
+            }
+        }
+
+        fn ty_may_recurse(ty: &syn::Type, under_indirection: bool) -> bool {
+            match ty {
+                syn::Type::Path(p) if p.qself.is_none() => {
+                    let Some(seg) = p.path.segments.last() else {
+                        return under_indirection;
+                    };
+                    let name = seg.ident.to_string();
+                    if name == "PhantomData" {
+                        return false;
+                    }
+                    if is_leaf_name(&name) {
+                        return false;
+                    }
+                    let type_args = |max: usize| -> bool {
+                        match &seg.arguments {
+                            syn::PathArguments::AngleBracketed(a) => a
+                                .args
+                                .iter()
+                                .filter_map(|arg| match arg {
+                                    syn::GenericArgument::Type(t) => Some(t),
+                                    _ => None,
+                                })
+                                .take(max)
+                                .any(|t| ty_may_recurse(t, true)),
+                            _ => false,
+                        }
+                    };
+                    if let Some(arity) = is_indirection(&name) {
+                        return type_args(arity);
+                    }
+                    if is_wrapper_name(&name) {
+                        return match &seg.arguments {
+                            syn::PathArguments::AngleBracketed(a) => a.args.iter().any(|arg| match arg {
+                                syn::GenericArgument::Type(t) => ty_may_recurse(t, under_indirection),
+                                _ => false,
+                            }),
+                            _ => under_indirection,
+                        };
+                    }
+                    under_indirection
+                }
+                syn::Type::Reference(r) => ty_may_recurse(&r.elem, under_indirection),
+                syn::Type::Slice(s) => ty_may_recurse(&s.elem, under_indirection),
+                syn::Type::Array(a) => ty_may_recurse(&a.elem, under_indirection),
+                syn::Type::Tuple(t) => t.elems.iter().any(|e| ty_may_recurse(e, under_indirection)),
+                syn::Type::Paren(p) => ty_may_recurse(&p.elem, under_indirection),
+                syn::Type::Group(g) => ty_may_recurse(&g.elem, under_indirection),
+                _ => under_indirection,
+            }
+        }
+
+        if self.holds_itself() {
+            return true;
+        }
+        let fields: Vec<&Field> = match &self.body {
+            Body::Struct { shape, .. } => shape.fields().iter().collect(),
+            Body::Enum { vars, .. } => vars.iter().flat_map(|v| v.shape.fields()).collect(),
+        };
+        fields.iter().filter(|f| !f.skip()).any(|f| ty_may_recurse(&f.ty, false))
+    }
 }
 
 /// The one field a `transparent` struct, or one of one field, is:

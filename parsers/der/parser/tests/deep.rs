@@ -45,3 +45,23 @@ fn a_failed_constructed_leaves_the_depth_it_had() {
         chain(&mut w, limit).expect("the limit still writes after a failure");
     });
 }
+
+#[test]
+fn nested_set_of_enforces_depth_limit() {
+    use parso_der::SetOf;
+    #[derive(parso_der::WriteDer)]
+    enum Node {
+        Leaf(u8),
+        Set(SetOf<Node>),
+    }
+    small(|| {
+        let limit = parso_der::Der::LIMITS.depth;
+        let mut n = Node::Leaf(0);
+        for _ in 0..=limit {
+            n = Node::Set(SetOf(vec![n, Node::Leaf(1)]));
+        }
+        let e = parso_der::write(&n).unwrap_err();
+        assert!(matches!(e.kind(), parso_der::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit), "{e}");
+        std::mem::forget(n);
+    });
+}

@@ -125,7 +125,7 @@ fn bytewise_and_length_first_orders_differ_where_rfc_8949_says() {
 /// Each way of not being deterministic, refused at its byte.
 #[test]
 fn what_is_not_deterministic_is_refused_where_it_is() {
-    let cases: [(&[u8], usize, &str); 12] = [
+    let cases: [(&[u8], usize, &str); 11] = [
         (b"\x18\x17", 0, "an argument in its fewest bytes"),
         (b"\x19\x00\xff", 0, "an argument in its fewest bytes"),
         (b"\x3a\x00\x00\xff\xff", 0, "an argument in its fewest bytes"),
@@ -135,7 +135,6 @@ fn what_is_not_deterministic_is_refused_where_it_is() {
         (b"\x9f\x01\xff", 0, "a length or a count"),
         (b"\x81\x7f\x61a\xff", 1, "a length or a count"),
         (b"\xfa\x3f\x80\x00\x00", 0, "a float in the narrowest width"),
-        (b"\xf8\x05", 0, "a simple value under 32 in one byte"),
         (b"\xa2\x61b\x01\x61a\x02", 4, "a key after the one before it"),
         (b"\xa2\x61a\x01\x61a\x02", 4, "map key"),
     ];
@@ -151,6 +150,13 @@ fn what_is_not_deterministic_is_refused_where_it_is() {
             assert!(read_canonical::<Value<'_>>(&fixed).is_ok());
         }
     }
+    // Two-byte simple values under 32 are ill-formed (RFC 8949 §3.3) and refused everywhere.
+    for bad in [&b"\xf8\x05"[..], b"\xf8\x14"] {
+        assert_eq!(read::<Value<'_>>(bad).unwrap_err().offset(), Some(0), "{bad:02x?}");
+        assert_eq!(read_canonical::<Value<'_>>(bad).unwrap_err().offset(), Some(0), "{bad:02x?}");
+    }
+    // Invalid UTF-8 in a text string is refused by read_canonical.
+    assert!(read_canonical::<Value<'_>>(b"\x62\xff\xfe").is_err());
     // A float as narrow as its value, and every NaN in two bytes.
     for (f, bytes) in [(1.5f64, &b"\xf9\x3e\x00"[..]), (0.1, b"\xfb\x3f\xb9\x99\x99\x99\x99\x99\x9a"), (f64::NAN, b"\xf9\x7e\x00")] {
         assert_eq!(write_canonical(&f).unwrap(), bytes);
@@ -190,4 +196,20 @@ fn a_tag_required_and_an_item_embedded() {
     let m = HashMap::from([("b", 1u8), ("a", 2)]);
     assert_eq!(write_canonical(&Required::<55799, _>(m)).unwrap(), b"\xd9\xd9\xf7\xa2\x61a\x02\x61b\x01");
     let _ = (half(0), put::null);
+}
+
+#[test]
+fn reader_key_validates_utf8_and_untags() {
+    use parso_cbor::Format as _;
+    let mut bad = parso_cbor::Reader::new(b"\xa1\x62\xff\xfe\x01");
+    let mut items = bad.begin_map().unwrap();
+    assert!(bad.more(&mut items).unwrap());
+    assert!(bad.key().is_err());
+
+    let mut tagged = parso_cbor::Reader::new(b"\xa1\xc1\x61a\x07");
+    let mut items = tagged.begin_map().unwrap();
+    assert!(tagged.more(&mut items).unwrap());
+    assert_eq!(tagged.key().unwrap(), parso_format::Key::Text(b"a"));
+    assert_eq!(tagged.value::<u8>().unwrap(), 7);
+    let _ = parso_cbor::Cbor::LIMITS;
 }

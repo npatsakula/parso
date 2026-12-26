@@ -5,6 +5,8 @@
 //! say, every type a field names found; `emit` the structs and enums,
 //! which derive `parso_protobuf`'s `ReadProto` and `WriteProto`.
 
+#![forbid(unsafe_code)]
+
 mod emit;
 mod schema;
 mod syntax;

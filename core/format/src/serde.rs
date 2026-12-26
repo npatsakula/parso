@@ -102,7 +102,7 @@ impl<'i, F: Dynamic, T: Deserialize<'i>> ReadAs<'i, F, T> for Serde {
 
 impl<F: Dynamic, T: Serialize + ?Sized> WriteAs<F, T> for Serde {
     fn write_as(v: &T, out: &mut F::Writer) -> Result<(), F::WriteError> {
-        let c = to_content(v)?;
+        let c = to_content_with(v, F::LIMITS.depth)?;
         F::value(&c)?.write(out)
     }
 }
@@ -118,7 +118,11 @@ pub fn from_content<'i, T: Deserialize<'i>>(c: &Content<'i>) -> Result<T, Error>
 /// Serializes a `T` into a [`Content`]: the pure serde half of the
 /// bridge, over no format at all.
 pub fn to_content<T: Serialize + ?Sized>(v: &T) -> Result<Content<'static>, Error> {
-    v.serialize(ToContent)
+    to_content_with(v, crate::Limits::DEFAULT.depth)
+}
+
+pub(crate) fn to_content_with<T: Serialize + ?Sized>(v: &T, limit: usize) -> Result<Content<'static>, Error> {
+    v.serialize(ToContent { limit })
 }
 
 // --- the deserializer ---------------------------------------------
@@ -442,7 +446,19 @@ impl<'de> IntoDeserializer<'de, Error> for ContentDe<'_, 'de> {
 /// type: no format knowledge — each call one value of the DOM. Enums
 /// as serde_json writes them, a unit variant its name and the rest one
 /// entry of it holding what the variant does.
-struct ToContent;
+struct ToContent {
+    limit: usize,
+}
+
+impl ToContent {
+    #[inline]
+    fn check_depth(&self) -> Result<()> {
+        if crate::nest::depth() >= self.limit {
+            return Err(crate::nest::too_deep(self.limit));
+        }
+        Ok(())
+    }
+}
 
 impl serde::Serializer for ToContent {
     type Ok = Content<'static>;
@@ -517,7 +533,7 @@ impl serde::Serializer for ToContent {
     }
 
     fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<Content<'static>> {
-        value.serialize(ToContent)
+        value.serialize(ToContent { limit: self.limit })
     }
 
     fn serialize_unit(self) -> Result<Content<'static>> {
@@ -542,7 +558,7 @@ impl serde::Serializer for ToContent {
         _name: &'static str,
         value: &T,
     ) -> Result<Content<'static>> {
-        value.serialize(ToContent)
+        value.serialize(ToContent { limit: self.limit })
     }
 
     fn serialize_newtype_variant<T: ?Sized + Serialize>(
@@ -552,11 +568,13 @@ impl serde::Serializer for ToContent {
         variant: &'static str,
         value: &T,
     ) -> Result<Content<'static>> {
-        Ok(one(variant, value.serialize(ToContent)?))
+        let held = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        Ok(one(variant, held))
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<SeqTo> {
-        Ok(SeqTo(Vec::with_capacity(len.unwrap_or(0))))
+        self.check_depth()?;
+        Ok(SeqTo { items: Vec::with_capacity(len.unwrap_or(0)), limit: self.limit })
     }
 
     fn serialize_tuple(self, len: usize) -> Result<SeqTo> {
@@ -574,11 +592,13 @@ impl serde::Serializer for ToContent {
         variant: &'static str,
         _len: usize,
     ) -> Result<TupleVariantTo> {
-        Ok(TupleVariantTo { name: variant, items: Vec::new() })
+        self.check_depth()?;
+        Ok(TupleVariantTo { name: variant, items: Vec::new(), limit: self.limit })
     }
 
     fn serialize_map(self, _len: Option<usize>) -> Result<MapTo> {
-        Ok(MapTo { entries: Vec::new(), key: None })
+        self.check_depth()?;
+        Ok(MapTo { entries: Vec::new(), key: None, limit: self.limit })
     }
 
     fn serialize_struct(self, _name: &'static str, _len: usize) -> Result<MapTo> {
@@ -592,7 +612,8 @@ impl serde::Serializer for ToContent {
         variant: &'static str,
         _len: usize,
     ) -> Result<StructVariantTo> {
-        Ok(StructVariantTo { name: variant, fields: Vec::new() })
+        self.check_depth()?;
+        Ok(StructVariantTo { name: variant, fields: Vec::new(), limit: self.limit })
     }
 }
 
@@ -602,11 +623,15 @@ fn one(name: &str, held: Content<'static>) -> Content<'static> {
 }
 
 /// Sequences and tuples: `[a, b, c]`.
-struct SeqTo(Vec<Content<'static>>);
+struct SeqTo {
+    items: Vec<Content<'static>>,
+    limit: usize,
+}
 
 impl SeqTo {
     fn element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        self.0.push(value.serialize(ToContent)?);
+        let item = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        self.items.push(item);
         Ok(())
     }
 }
@@ -620,7 +645,7 @@ impl SerializeSeq for SeqTo {
     }
 
     fn end(self) -> Result<Content<'static>> {
-        Ok(Content::Seq(self.0))
+        Ok(Content::Seq(self.items))
     }
 }
 
@@ -633,7 +658,7 @@ impl SerializeTuple for SeqTo {
     }
 
     fn end(self) -> Result<Content<'static>> {
-        Ok(Content::Seq(self.0))
+        Ok(Content::Seq(self.items))
     }
 }
 
@@ -646,7 +671,7 @@ impl SerializeTupleStruct for SeqTo {
     }
 
     fn end(self) -> Result<Content<'static>> {
-        Ok(Content::Seq(self.0))
+        Ok(Content::Seq(self.items))
     }
 }
 
@@ -654,6 +679,7 @@ impl SerializeTupleStruct for SeqTo {
 struct TupleVariantTo {
     name: &'static str,
     items: Vec<Content<'static>>,
+    limit: usize,
 }
 
 impl SerializeTupleVariant for TupleVariantTo {
@@ -661,7 +687,8 @@ impl SerializeTupleVariant for TupleVariantTo {
     type Error = Error;
 
     fn serialize_field<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<()> {
-        self.items.push(value.serialize(ToContent)?);
+        let item = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        self.items.push(item);
         Ok(())
     }
 
@@ -674,6 +701,7 @@ impl SerializeTupleVariant for TupleVariantTo {
 struct MapTo {
     entries: Vec<(Content<'static>, Content<'static>)>,
     key: Option<Content<'static>>,
+    limit: usize,
 }
 
 impl SerializeMap for MapTo {
@@ -681,7 +709,7 @@ impl SerializeMap for MapTo {
     type Error = Error;
 
     fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<()> {
-        self.key = Some(key.serialize(ToContent)?);
+        self.key = Some(crate::nest::deeper(self.limit, || key.serialize(ToContent { limit: self.limit }))?);
         Ok(())
     }
 
@@ -690,7 +718,8 @@ impl SerializeMap for MapTo {
             .key
             .take()
             .ok_or_else(|| Error::custom("a map value without its key"))?;
-        self.entries.push((key, value.serialize(ToContent)?));
+        let val = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        self.entries.push((key, val));
         Ok(())
     }
 
@@ -708,7 +737,8 @@ impl SerializeStruct for MapTo {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.entries.push((Content::Text(Cow::Borrowed(key)), value.serialize(ToContent)?));
+        let val = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        self.entries.push((Content::Text(Cow::Borrowed(key)), val));
         Ok(())
     }
 
@@ -721,6 +751,7 @@ impl SerializeStruct for MapTo {
 struct StructVariantTo {
     name: &'static str,
     fields: Vec<(Content<'static>, Content<'static>)>,
+    limit: usize,
 }
 
 impl SerializeStructVariant for StructVariantTo {
@@ -732,7 +763,8 @@ impl SerializeStructVariant for StructVariantTo {
         key: &'static str,
         value: &T,
     ) -> Result<()> {
-        self.fields.push((Content::Text(Cow::Borrowed(key)), value.serialize(ToContent)?));
+        let val = crate::nest::deeper(self.limit, || value.serialize(ToContent { limit: self.limit }))?;
+        self.fields.push((Content::Text(Cow::Borrowed(key)), val));
         Ok(())
     }
 
@@ -757,5 +789,46 @@ mod tests {
         assert_eq!(from_content::<f32>(&Content::F32(0.1)), Ok(0.1f32));
         assert_eq!(from_content::<f64>(&Content::F32(0.1)), Ok(f64::from(0.1f32)));
         assert_eq!(from_content::<f32>(&Content::Float(0.1)), Ok(0.1f32));
+    }
+
+    struct Deep(usize);
+
+    impl Serialize for Deep {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            match self.0 {
+                0 => s.serialize_u8(1),
+                n => s.serialize_some(&Deep(n - 1)).map_err(|e| e),
+            }
+        }
+    }
+
+    struct DeepSeq(usize);
+
+    impl Serialize for DeepSeq {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            match self.0 {
+                0 => s.serialize_u8(1),
+                n => {
+                    let mut seq = s.serialize_seq(Some(1))?;
+                    seq.serialize_element(&DeepSeq(n - 1))?;
+                    seq.end()
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn to_content_enforces_nesting_limit() {
+        let limit = crate::Limits::DEFAULT.depth;
+        assert!(to_content(&DeepSeq(limit)).is_ok());
+        for depth in [limit + 1, 10_000] {
+            let e = to_content(&DeepSeq(depth)).err().expect("past depth limit");
+            assert!(
+                matches!(e.kind(), crate::error::ErrorKind::Limit { what: "nesting", limit: l } if *l == limit),
+                "{e}"
+            );
+        }
+        // Check a single container fails cleanly when already at limit via Deep wrapper in a seq.
+        assert!(to_content(&Deep(1)).is_ok());
     }
 }

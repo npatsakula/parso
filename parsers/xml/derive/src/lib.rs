@@ -1,6 +1,8 @@
 //! `#[derive(ReadXml)]` and `#[derive(WriteXml)]`, which `parso_xml`
 //! re-exports beside its traits: depend on that crate and not on this.
 
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use quote::quote;
 

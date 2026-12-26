@@ -28,7 +28,7 @@ parso_macros::parser! {
         // counts is the one value after it.
         Tag       = [0xC0..=0xD7] items(1) | 0xD8 any items(1) | 0xD9 any{2} items(1) | 0xDA any{4} items(1)
                   | 0xDB any{8} items(1);
-        Simple    = [0xE0..=0xF3] | 0xF8 any;
+        Simple    = [0xE0..=0xF3] | 0xF8 [0x20..=0xFF];
         False     = 0xF4;
         True      = 0xF5;
         Null      = 0xF6;

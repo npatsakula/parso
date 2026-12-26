@@ -142,12 +142,18 @@ impl Writer {
         if self.attrs.iter().any(|&(from, to)| &self.out[from as usize..to as usize] == name_) {
             return Err(Error::custom(format!("the attribute `{name_}` is written twice on the element")));
         }
+        let saved_out = self.out.len();
+        let saved_attrs = self.attrs.len();
         self.out.push(' ');
         let from = self.out.len() as u32;
         self.out.push_str(name_);
         self.attrs.push((from, self.out.len() as u32));
         self.out.push_str("=\"");
-        escape(&mut self.out, value, true)?;
+        if let Err(e) = escape(&mut self.out, value, true) {
+            self.out.truncate(saved_out);
+            self.attrs.truncate(saved_attrs);
+            return Err(e);
+        }
         self.out.push('"');
         Ok(())
     }

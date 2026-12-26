@@ -39,6 +39,7 @@ macro_rules! shared {
         impl<'i, F: Format, T: Read<'i, F>> Read<'i, F> for $p<T> {
             const KINDS: u16 = T::KINDS;
             const WRITTEN: u16 = T::WRITTEN;
+            const TEXT: crate::Lang = T::TEXT;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 T::read(cur).map($p::new)
             }
@@ -60,6 +61,7 @@ macro_rules! held {
         impl<'i, F: Format, $t: Read<'i, F> $(+ $b)?> Read<'i, F> for $p {
             const KINDS: u16 = $t::KINDS;
             const WRITTEN: u16 = $t::WRITTEN;
+            const TEXT: crate::Lang = $t::TEXT;
             fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
                 $t::read(cur).map(|$v| $make)
             }
@@ -141,17 +143,6 @@ array_of! {
     [T] VecDeque<T>;
     [T: Ord] BTreeSet<T>;
     [T: Hash + Eq, S: BuildHasher + Default] HashSet<T, S>;
-}
-
-impl<'i, F: Format, T, const N: usize> Read<'i, F> for [T; N]
-where
-    Vec<T>: Read<'i, F>,
-    Spanned<Vec<T>>: Read<'i, F>,
-{
-    const KINDS: u16 = <Vec<T> as Read<'i, F>>::KINDS;
-    fn read(cur: &mut F::Reader<'i>) -> Result<Self, Error> {
-        via::<F, Vec<T>, _>(cur, |items| items.try_into().map_err(|items: Vec<T>| format!("expected {N} items, found {}", items.len())))
-    }
 }
 
 /// An array is written by its slice: a sequence of `u8` the format's

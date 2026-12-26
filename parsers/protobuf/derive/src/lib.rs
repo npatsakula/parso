@@ -16,6 +16,8 @@
 //! whose variants hold a value each is a `oneof`, every variant under
 //! its `#[proto(key = n)]`.
 
+#![forbid(unsafe_code)]
+
 use parso_derive::model::{self, trait_lifetime, Body, Container, Direction, Keys, OwnKey, Place as MPlace, Spec, Value};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -248,7 +250,7 @@ fn expand_read(input: TokenStream2) -> TokenStream2 {
                         own.push(*number);
                     }
                     Place::Oneof => {
-                        oneofs.push(quote! { if #krate::__private::read_oneof(&mut self.#member, number, cur)? {} else });
+                        oneofs.push(quote! { if #krate::__private::read_oneof(&mut self.#member, number, cur).map_err(|e| #step)? {} else });
                         let shown = match &field.ident {
                             Some(ident) => ident.to_string(),
                             None => at.to_string(),
@@ -432,12 +434,12 @@ fn oneof_numbers(
         let span = field.ident.as_ref().map_or_else(|| syn::spanned::Spanned::span(&field.ty), |i| i.span());
         for n in own {
             let said = format!("the `oneof` `{shown}` has the number {n}, which a field of the message has: each would be read as the other");
-            checks.push(quote::quote_spanned! { span => if #krate::__private::has(#of, #n) { panic!(#said) } });
+            checks.push(quote::quote_spanned! { span => if #krate::__private::has(#of, #n) { ::core::panic!(#said) } });
         }
         for (before, before_shown) in &held[..k] {
             let other = numbers(before);
             let said = format!("the `oneof`s `{before_shown}` and `{shown}` have a number in common: each would be read as the other");
-            checks.push(quote::quote_spanned! { span => if #krate::__private::meet(#other, #of) { panic!(#said) } });
+            checks.push(quote::quote_spanned! { span => if #krate::__private::meet(#other, #of) { ::core::panic!(#said) } });
         }
     }
     if generic {

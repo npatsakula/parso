@@ -566,4 +566,25 @@ mod csv {
         let placed = "name,Country code,population,latitude,note\nOslo,NO,709037,59.91,\n";
         assert_eq!(csv::rows::<City>(placed.as_bytes()).unwrap().next(), Some(rows[0].clone()));
     }
+
+    #[test]
+    fn csv_with_and_with_bytes_unescape_doubled_quotes() {
+        fn take_str(s: &str) -> Result<String, &'static str> {
+            Ok(s.to_owned())
+        }
+        fn take_bytes(b: &[u8]) -> Result<Vec<u8>, &'static str> {
+            Ok(b.to_vec())
+        }
+        #[derive(Scan, Debug, PartialEq)]
+        #[scan(csv)]
+        struct WithRow {
+            #[scan(with = take_str)]
+            a: String,
+            #[scan(with_bytes = take_bytes)]
+            b: Vec<u8>,
+        }
+        let row: WithRow = scan(br#""{""k"":1}","say ""hi""!""#).unwrap();
+        assert_eq!(row.a, r#"{"k":1}"#);
+        assert_eq!(row.b, br#"say "hi"!"#);
+    }
 }

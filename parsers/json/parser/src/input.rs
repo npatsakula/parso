@@ -65,7 +65,7 @@ impl<'i, T: Read<'i, Json>> Iterator for Values<'i, T> {
             self.cur = None;
             return None;
         }
-        let value = cur.value::<T>();
+        let value = cur.value::<T>().map_err(|e| cur.placed(e));
         if value.is_err() {
             self.cur = None;
         }

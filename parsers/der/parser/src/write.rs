@@ -8,8 +8,12 @@ use parso_format::Write;
 /// loop of writes into one buffer allocates no more after the first.
 /// Where the write fails, `out` is as it was.
 pub fn write_into<T: Write<Der> + ?Sized>(value: &T, out: &mut Vec<u8>) -> Result<(), Error> {
+    write_into_at(value, out, 0)
+}
+
+pub(crate) fn write_into_at<T: Write<Der> + ?Sized>(value: &T, out: &mut Vec<u8>, depth: usize) -> Result<(), Error> {
     let at = out.len();
-    let mut writer = Writer { out: std::mem::take(out), implicit: None, depth: 0 };
+    let mut writer = Writer { out: std::mem::take(out), implicit: None, depth };
     let written = value.write(&mut writer);
     *out = writer.out;
     if written.is_err() {
@@ -40,6 +44,10 @@ impl Writer {
 
     pub fn into_bytes(self) -> Vec<u8> {
         self.out
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
     }
 
     /// The next value written is under `tag` in place of its own: an

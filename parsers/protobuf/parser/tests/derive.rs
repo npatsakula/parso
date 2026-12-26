@@ -400,7 +400,7 @@ fn the_refusals() {
     assert_eq!(refusal(&[0x8A, 0x01, 0x01, 0x0C]), "at `inner`: syntax error at byte 3: expected a field, found a group's end");
     assert_eq!(refusal(&[0x8A, 0x01, 0x02, 0x08, 0x80]), "at `inner`: expected any byte, found end of input (byte 3)");
     // A field of a `oneof` of another kind than its variant's.
-    assert_eq!(refusal(&[0xF0, 0x01, 0x01]), "expected a field of bytes under a length, found a varint field at byte 0");
+    assert_eq!(refusal(&[0xF0, 0x01, 0x01]), "at `choice`: expected a field of bytes under a length, found a varint field (byte 0)");
 }
 
 proptest! {
@@ -520,4 +520,44 @@ fn an_enum_is_default_as_its_zero_and_may_be_open() {
     assert_eq!(write(&opened), seven);
     assert_eq!(Open::default(), Open::Low);
     assert_eq!(write(&Opened { level: Open::Unknown(0), packed: vec![] }), []);
+}
+
+#[test]
+fn map_merges_repeated_value_field_and_oneof_reports_field_path() {
+    #[derive(Clone, Debug, Default, PartialEq, ReadProto, WriteProto)]
+    struct Inner {
+        #[parso(key = 1)]
+        a: u32,
+        #[parso(key = 2)]
+        b: u32,
+    }
+    #[derive(Debug, Default, PartialEq, ReadProto, WriteProto)]
+    struct Holder {
+        #[parso(key = 1)]
+        items: HashMap<u32, Inner>,
+    }
+    // Map entry: field 1 = key 7, field 2 = {1: 10}, field 2 = {2: 20} (must merge both!).
+    let entry = [
+        0x08, 0x07, // key = 7
+        0x12, 0x02, 0x08, 0x0a, // value = {a: 10}
+        0x12, 0x02, 0x10, 0x14, // value = {b: 20}
+    ];
+    let msg = [&[0x0a, entry.len() as u8][..], &entry].concat();
+    let h: Holder = read(&msg).unwrap();
+    assert_eq!(h.items.get(&7), Some(&Inner { a: 10, b: 20 }));
+
+    #[derive(Debug, PartialEq, ReadProto)]
+    enum Choice {
+        #[proto(key = 3)]
+        Num(u32),
+    }
+    #[derive(Debug, Default, PartialEq, ReadProto)]
+    struct WithOneof {
+        #[proto(oneof)]
+        pick: Option<Choice>,
+    }
+    // Field 3 with wrong wire type (fixed32 instead of varint).
+    let bad = [0x1d, 0x01, 0x02, 0x03, 0x04];
+    let e = read::<WithOneof>(&bad).unwrap_err();
+    assert_eq!(e.path_text(), "pick", "{e}");
 }

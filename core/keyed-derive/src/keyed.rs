@@ -1288,10 +1288,11 @@ impl Gen<'_> {
                 }
             }
         };
-        // A type that holds itself is written a level deeper, as deep as
-        // the reader reads: built deeper by hand it is refused, not the
-        // stack's end. Any other pays nothing.
-        let body = match self.f.spec.nests_on_thread && c.holds_itself() {
+        // A type that holds itself or may recurse through another is
+        // written a level deeper, as deep as the reader reads: built
+        // deeper by hand it is refused, not the stack's end. Any other
+        // pays nothing.
+        let body = match self.f.spec.nests_on_thread && c.may_recurse() {
             true => quote! {
                 #krate::__private::nest::deeper(<#marker as #krate::Format>::LIMITS.depth, || {
                     #body

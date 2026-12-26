@@ -7,6 +7,8 @@
 //! and its namespace; MessagePack's adds `ext = N` on a newtype of bytes,
 //! an extension of type `N` whose data they are.
 
+#![forbid(unsafe_code)]
+
 mod keyed;
 
 use parso_derive::model::{self, trait_lifetime, Body, Container, Shape, Spec, Value};

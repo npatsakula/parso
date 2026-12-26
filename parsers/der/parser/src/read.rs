@@ -362,6 +362,35 @@ impl<'i, T: At<'i>> At<'i> for Vec<T> {
     const FIRST: Tags = Tags::of(&[Tag::SEQUENCE]);
 }
 
+impl<'i, T: At<'i>, const N: usize> Read<'i, Der> for [T; N] {
+    fn read(cur: &mut Reader<'i>) -> Result<Self, Error> {
+        const { never_absent(T::FIRST) };
+        let start = cur.pos();
+        cur.begin(Tag::SEQUENCE)?;
+        let mut out = Vec::with_capacity(N.min(1024));
+        while cur.more() {
+            if out.len() == N {
+                return Err(Error::custom(format!("expected {N} items, found more")).with_span(start..cur.pos()));
+            }
+            let at = cur.pos();
+            let item = T::read(cur).map_err(|e| e.in_index(out.len()))?;
+            if cur.pos() == at {
+                return Err(read_nothing(at, out.len()));
+            }
+            out.push(item);
+        }
+        cur.end()?;
+        let end = cur.pos();
+        out.try_into().map_err(|items: Vec<T>| {
+            Error::custom(format!("expected {N} items, found {}", items.len())).with_span(start..end)
+        })
+    }
+}
+
+impl<'i, T: At<'i>, const N: usize> At<'i> for [T; N] {
+    const FIRST: Tags = Tags::of(&[Tag::SEQUENCE]);
+}
+
 macro_rules! tuples {
     ($(($($name:ident),+))*) => {$(
         /// A `SEQUENCE` of these in their order.

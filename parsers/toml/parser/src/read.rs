@@ -49,7 +49,7 @@ impl<'i> Document<'i> {
             unreachable!("a document is a table");
         };
         match table.get(key) {
-            Some(node) => Reader::new(node).value(),
+            Some(node) => Reader::of(node, self.input, self.depth).value(),
             None => Err(Error::missing(0, key.to_owned())),
         }
     }
@@ -203,6 +203,7 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Option<T> {
     const KINDS: u16 = kind::NULL | T::KINDS;
     // TOML writes no null: a `None` is an absent key, not a value.
     const WRITTEN: u16 = T::WRITTEN;
+    const TEXT: parso_format::lang::Lang = T::TEXT;
     fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
         T::read(cur).map(Some)
     }
@@ -235,6 +236,26 @@ impl<'t, T: Read<'t, Toml>> Read<'t, Toml> for Vec<T> {
     }
 }
 
+impl<'t, T: Read<'t, Toml>, const N: usize> Read<'t, Toml> for [T; N] {
+    const KINDS: u16 = kind::ARRAY;
+    fn read(cur: &mut Reader<'t>) -> Result<Self, Error> {
+        let at = cur.pos();
+        let mut left = cur.begin_array()?;
+        if left != N {
+            return Err(Error::custom(format!("expected {N} items, found {left}")).with_span(at..cur.pos()));
+        }
+        let mut items = Vec::with_capacity(N.min(1024));
+        while cur.more(&mut left)? {
+            let item = T::read(cur).map_err(|e| e.in_index(items.len()))?;
+            items.push(item);
+        }
+        let end = cur.pos();
+        items.try_into().map_err(|items: Vec<T>| {
+            Error::custom(format!("expected {N} items, found {}", items.len())).with_span(at..end)
+        })
+    }
+}
+
 /// A table of any keys, each made of its text.
 impl<'t, K: parso_format::FromTextKey<'t> + Ord, V: Read<'t, Toml>> Read<'t, Toml> for BTreeMap<K, V> {
     const KINDS: u16 = kind::MAP;
@@ -244,8 +265,11 @@ impl<'t, K: parso_format::FromTextKey<'t> + Ord, V: Read<'t, Toml>> Read<'t, Tom
         while cur.more(&mut left)? {
             let at = cur.pos();
             let name = cur.key_str()?;
+            let k = K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            map.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
+            if map.insert(k, value).is_some() {
+                return Err(Error::duplicate(at, "key", name.to_owned()));
+            }
         }
         Ok(map)
     }
@@ -264,8 +288,11 @@ where
         while cur.more(&mut left)? {
             let at = cur.pos();
             let name = cur.key_str()?;
+            let k = K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?;
             let value = V::read(cur).map_err(|e| e.in_field(name.to_owned()))?;
-            map.insert(K::from_text(std::borrow::Cow::Borrowed(name)).map_err(|e| Error::custom(e).with_span(at..at))?, value);
+            if map.insert(k, value).is_some() {
+                return Err(Error::duplicate(at, "key", name.to_owned()));
+            }
         }
         Ok(map)
     }
