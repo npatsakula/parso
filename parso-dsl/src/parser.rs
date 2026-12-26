@@ -1,0 +1,277 @@
+//! A lexer and a grammar written as one: tokens, and rules that say
+//! punctuation and keywords as the text they are.
+//!
+//! [`split`] is all there is of it: the lexer and the grammar that the
+//! one description stands for, with a token for each piece of text a
+//! rule says, the terminal that ties it to the grammar, and the words an
+//! error calls it by.
+
+use crate::bytes::{Action, Bytes};
+use crate::grammar::{Alt, Grammar, Item, Named, Terminal};
+use crate::lexer::{Expr, ExprKind, Then, Token};
+use crate::{Error, Pos};
+
+/// The tokens of a parser: a lexer over text or over bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tokens {
+    Text(crate::lexer::Lexer),
+    Bytes(crate::bytes::Lexer),
+}
+
+/// A parser as it is written. The grammar's rules may say text,
+/// [`Item::Text`], and name no `tokens` and no `terminal`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Parser {
+    pub tokens: Tokens,
+    pub grammar: Grammar,
+}
+
+/// The two halves of a parser.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Split {
+    pub tokens: Tokens,
+    pub grammar: Grammar,
+    /// For each exact terminal of the grammar, what it stands for as an
+    /// error shows it: the text a rule wrote, in quotes, or for a byte
+    /// lexer the token's name.
+    pub spelling: Vec<(char, String)>,
+}
+
+/// A piece of text a rule names as itself.
+struct Lit {
+    text: String,
+    /// The token it is: one the lexer part declares as this text, or one
+    /// made for it.
+    token: Named,
+    made: bool,
+    /// The grammar's exact terminal for it: the text itself when it is
+    /// one character, a private-use character otherwise.
+    ch: char,
+}
+
+struct Rewrite<'a> {
+    lits: Vec<Lit>,
+    /// Tokens the lexer part declares as one piece of text, each with
+    /// the text: the top level's first, then each mode's.
+    declared: &'a [(String, String, Pos)],
+    taken: &'a [String],
+}
+
+impl Rewrite<'_> {
+    fn alts(&mut self, alts: &[Alt]) -> Vec<Alt> {
+        alts.iter().map(|alt| Alt { items: self.items(&alt.items), ..alt.clone() }).collect()
+    }
+
+    /// A production with text and the names of declared text made
+    /// terminals, sugar looked into.
+    fn items(&mut self, items: &[Item]) -> Vec<Item> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(match item {
+                Item::Text(text, pos) if !text.is_empty() => self.terminal(text, *pos, None),
+                Item::Ref(name, pos) => match self.declared.iter().find(|(declared, _, _)| declared == name) {
+                    Some((_, text, _)) => self.terminal(text, *pos, Some(name)),
+                    None => item.clone(),
+                },
+                Item::Opt(inner) => Item::Opt(self.items(inner)),
+                Item::Rep { items, plus } => Item::Rep { items: self.items(items), plus: *plus },
+                Item::Group(alts) => Item::Group(alts.iter().map(|alt| self.items(alt)).collect()),
+                Item::Sep { item, sep, plus } => {
+                    let item = self.items(item);
+                    Item::Sep { item, sep: self.items(sep), plus: *plus }
+                }
+                Item::Text(..) | Item::Char(_) | Item::Tier(_) => item.clone(),
+            });
+        }
+        out
+    }
+
+    /// The exact terminal for `text`. Said by a token's name it is that
+    /// token's; said as text it is the first token declared as that
+    /// text, or one made for it.
+    fn terminal(&mut self, text: &str, pos: Pos, named: Option<&String>) -> Item {
+        let declared = named.cloned().or_else(|| self.declared.iter().find(|(_, t, _)| t == text).map(|(token, _, _)| token.clone()));
+        // A declared token is where it was declared, a made one where
+        // its text is first said.
+        let declared = declared.map(|token| {
+            let at = self.declared.iter().find(|(name, _, _)| *name == token).map_or(pos, |(_, _, at)| *at);
+            Named { name: token, pos: at }
+        });
+        let found = match &declared {
+            Some(token) => self.lits.iter().position(|l| l.token.name == token.name),
+            None => self.lits.iter().position(|l| l.made && l.text == text),
+        };
+        let at = match found {
+            Some(at) => at,
+            None => {
+                let mut chars = text.chars();
+                let ch = match (chars.next(), chars.next()) {
+                    // Two tokens of two modes may be the one character.
+                    (Some(only), None) if !self.lits.iter().any(|l| l.ch == only) => only,
+                    // The private use area, a character no text is written with.
+                    _ => char::from_u32(0xE000 + self.lits.len() as u32).expect("in the private use area"),
+                };
+                let (token, made) = match declared {
+                    Some(token) => (token, false),
+                    None => (Named { name: self.name_for(text), pos }, true),
+                };
+                self.lits.push(Lit { text: text.to_string(), token, made, ch });
+                self.lits.len() - 1
+            }
+        };
+        Item::Char(self.lits[at].ch)
+    }
+
+    /// A token name for a piece of text: `true` is `True`, `+` is `Plus`,
+    /// `->` is `MinusGt`, `1` is `N1`, and a name already taken gets a number.
+    fn name_for(&self, text: &str) -> String {
+        let word = text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !text.starts_with(|c: char| c.is_ascii_digit());
+        let base: String = if word {
+            text.split('_').filter(|p| !p.is_empty()).map(|p| p[..1].to_ascii_uppercase() + &p[1..]).collect()
+        } else {
+            text.chars().map(punct_name).collect()
+        };
+        // A name is no number: `1` is `N1`.
+        let base = match base.chars().next() {
+            None => "Lit".to_string(),
+            Some(digit) if digit.is_ascii_digit() => format!("N{base}"),
+            Some(_) => base,
+        };
+        let free = |n: &str| !self.taken.iter().any(|t| t == n) && !self.lits.iter().any(|l| l.token.name == n);
+        (0..).map(|i| if i == 0 { base.clone() } else { format!("{base}{i}") }).find(|n| free(n)).expect("some number is free")
+    }
+}
+
+fn punct_name(c: char) -> String {
+    let name = match c {
+        '+' => "Plus", '-' => "Minus", '*' => "Star", '/' => "Slash", '%' => "Percent",
+        '(' => "LParen", ')' => "RParen", '[' => "LBracket", ']' => "RBracket", '{' => "LBrace", '}' => "RBrace",
+        ',' => "Comma", ':' => "Colon", ';' => "Semi", '.' => "Dot", '=' => "Eq", '<' => "Lt", '>' => "Gt",
+        '!' => "Bang", '?' => "Question", '&' => "Amp", '|' => "Pipe", '^' => "Caret", '~' => "Tilde",
+        '@' => "At", '#' => "Hash", '$' => "Dollar", '\\' => "Backslash", '"' => "Quote", '\'' => "Apostrophe",
+        '`' => "Backtick", '_' => "Underscore",
+        c if c.is_ascii_alphanumeric() => return c.to_ascii_uppercase().to_string(),
+        c => return format!("U{:X}", c as u32),
+    };
+    name.to_string()
+}
+
+/// The name the token enum of a parser has, and its grammar.
+pub const TOKENS: &str = "Token";
+pub const GRAMMAR: &str = "grammar";
+
+/// The lexer and the grammar a parser stands for.
+///
+/// A token that is one piece of text carries nothing a tree would keep,
+/// and is an exact terminal of the grammar: by its text where a rule
+/// says the text, and by its name. Text no token is declared as gets a
+/// token made for it, named after the text, before every declared one:
+/// where a keyword is also a word a named token matches, `keywords;`
+/// takes it out of that token. A byte lexer's tokens have no text to be
+/// named by, so one that is a literal is known by its name, and so is
+/// its end token.
+pub fn split(parser: &Parser) -> Result<Split, Error> {
+    let source = &parser.grammar;
+    // Tokens the lexer part declares as one piece of text: `Plus = "+";`.
+    let literal = |token: &Token| {
+        let text = match &token.expr.kind {
+            ExprKind::Sym(c) => c.to_string(),
+            ExprKind::Str(s) => s.clone(),
+            _ => return None,
+        };
+        Some((token.name.clone(), text, token.pos))
+    };
+    let (declared, mut taken, moded): (Vec<(String, String, Pos)>, Vec<String>, bool) = match &parser.tokens {
+        Tokens::Text(lexer) => {
+            let modes = lexer.modes.iter().flat_map(|mode| &mode.tokens);
+            let declared = lexer.tokens.iter().chain(modes.clone()).filter_map(literal).collect();
+            let taken = lexer.tokens.iter().map(|token| token.name.clone()).collect();
+            // A lexer with modes has no cursor that pulls: its tokens
+            // come whole, and so does the tree.
+            let moded = !lexer.modes.is_empty() || lexer.tokens.iter().any(|token| token.then != Then::Stay);
+            (declared, taken, moded)
+        }
+        Tokens::Bytes(lexer) => {
+            let plain = |token: &&crate::bytes::Token| {
+                !token.top && matches!(&token.forms[..], [form] if form.action == Action::Plain && matches!(form.header, Bytes::Text(_)))
+            };
+            let named = |name: &String, pos: Pos| (name.clone(), name.clone(), pos);
+            let tokens = lexer.tokens.iter().filter(plain).map(|token| named(&token.name, token.pos));
+            // `end Name;`: a token of no bytes, exact.
+            let declared = tokens.chain(lexer.end.iter().map(|end| named(&end.name, end.pos))).collect();
+            (declared, lexer.tokens.iter().map(|token| token.name.clone()).collect(), false)
+        }
+    };
+    taken.extend(declared.iter().map(|(token, _, _)| token.clone()));
+
+    // The rules, with each piece of text and each name of a declared one
+    // turned into the exact terminal it stands for.
+    let mut cx = Rewrite { lits: Vec::new(), declared: &declared, taken: &taken };
+    let mut rules = Vec::with_capacity(source.rules.len());
+    for rule in &source.rules {
+        let tiers = rule.tiers.iter().map(|tier| crate::grammar::Tier { alts: cx.alts(&tier.alts), ..tier.clone() }).collect();
+        rules.push(crate::grammar::Rule { tiers, alts: cx.alts(&rule.alts), ..rule.clone() });
+    }
+    let lits = cx.lits;
+
+    let bytes = matches!(parser.tokens, Tokens::Bytes(_));
+    let shown = |text: &str| if bytes { text.to_string() } else { format!("'{text}'") };
+    // `label Name = "words";` for a token that is one literal: the
+    // words are its terminal's, which the grammar knows by a character.
+    let is_lit = |token: &String| lits.iter().any(|l| l.token.name == *token);
+    let said: Vec<&(String, String)> = source.token_labels.iter().filter(|(token, _)| is_lit(token)).collect();
+    let mut labels = Vec::with_capacity(lits.len() + source.labels.len());
+    for lit in &lits {
+        // An error names a terminal by the words a `label` gives its
+        // token, or else by its text, in quotes as it is written, or a
+        // byte lexer's by its token's name.
+        let words = match said.iter().find(|(token, _)| *token == lit.token.name) {
+            Some((_, words)) => words.clone(),
+            None => shown(&lit.text),
+        };
+        labels.push((lit.ch, words));
+    }
+    labels.extend(source.labels.iter().cloned());
+
+    let made = lits.iter().filter(|l| l.made);
+    let tokens = match &parser.tokens {
+        Tokens::Text(lexer) => {
+            // Text before names: where a keyword is also a word a named
+            // token matches, the keyword is the one declared first.
+            let mut tokens: Vec<Token> = made
+                .map(|l| Token {
+                    name: l.token.name.clone(),
+                    pos: l.token.pos,
+                    expr: Expr { pos: l.token.pos, kind: ExprKind::Str(l.text.clone()) },
+                    then: Then::Stay,
+                })
+                .collect();
+            tokens.extend(lexer.tokens.iter().cloned());
+            Tokens::Text(crate::lexer::Lexer { name: TOKENS.to_string(), keywords: true, tokens, ..lexer.clone() })
+        }
+        Tokens::Bytes(lexer) => {
+            if let Some(text) = made.clone().next() {
+                return Err(Error::new(
+                    text.token.pos,
+                    "expected bytes: `0xC0`, `b'a'`, `b\"text\"`, a class in `[…]` or `any`; text in quotes is a char lexer's",
+                ));
+            }
+            Tokens::Bytes(crate::bytes::Lexer { name: TOKENS.to_string(), ..lexer.clone() })
+        }
+    };
+    let grammar = Grammar {
+        name: GRAMMAR.to_string(),
+        tokens: Some("token".to_string()),
+        ast: true,
+        // A reader goes by the lexer's kinds, which a grammar is tied
+        // to by its tokens: it has one where none of them is a literal.
+        reader: !moded,
+        terminals: lits.iter().map(|l| Terminal { exact: l.ch, token: l.token.clone() }).collect(),
+        labels,
+        token_labels: source.token_labels.iter().filter(|(token, _)| !is_lit(token)).cloned().collect(),
+        rules,
+        ..source.clone()
+    };
+    let spelling = lits.iter().map(|l| (l.ch, shown(&l.text))).collect();
+    Ok(Split { tokens, grammar, spelling })
+}

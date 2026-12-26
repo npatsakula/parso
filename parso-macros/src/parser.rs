@@ -43,6 +43,9 @@ pub(crate) struct Lowered {
     /// The grammar half has `reader;`, which a grammar with a literal
     /// token in it gets.
     pub reader: bool,
+    /// What each exact terminal of the grammar half stands for, as an
+    /// error shows it.
+    pub spelling: Vec<(char, String)>,
 }
 
 /// A piece of text a rule names as itself.
@@ -59,7 +62,36 @@ struct Lit {
 
 const GRAMMAR_WORDS: [&str; 12] = ["start", "rule", "label", "skip", "choose", "ignore", "nesting", "tables", "steps", "ast", "reader", "terminal"];
 
-pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
+/// A parser's statements, each sent to the half it is of, and nothing
+/// yet made of them.
+pub(crate) struct Halves {
+    pub vis: TokenStream2,
+    pub name: Ident,
+    /// `bytes` before the name: the lexer half is a byte lexer.
+    pub bytes: bool,
+    lexer: Vec<Vec<TokenTree>>,
+    grammar: Vec<Vec<TokenTree>>,
+    rules: Vec<Vec<TokenTree>>,
+    /// Tokens the lexer part declares as one piece of text: `Plus = "+";`.
+    declared: Vec<(Ident, String)>,
+}
+
+impl Halves {
+    /// The lexer as `lexer!` reads one, and the grammar as `grammar!`
+    /// does but for the text in its rules.
+    pub(crate) fn sources(&self) -> (TokenStream2, TokenStream2) {
+        let stream = |statements: &[Vec<TokenTree>]| -> TokenStream2 { statements.iter().flatten().cloned().collect() };
+        let (lexer, grammar, rules) = (stream(&self.lexer), stream(&self.grammar), stream(&self.rules));
+        let (token_enum, grammar_name) = (Ident::new("Token", self.name.span()), Ident::new("grammar", self.name.span()));
+        let lexer = match self.bytes {
+            true => quote! { pub bytes #token_enum { #lexer } },
+            false => quote! { pub #token_enum { #lexer } },
+        };
+        (lexer, quote! { #grammar_name { #grammar #rules } })
+    }
+}
+
+pub(crate) fn halves(input: TokenStream2) -> syn::Result<Halves> {
     let tokens: Vec<TokenTree> = input.into_iter().collect();
     let at = tokens
         .iter()
@@ -149,7 +181,11 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
             None => {}
         }
     }
+    Ok(Halves { vis, name: name.clone(), bytes, lexer, grammar, rules, declared })
+}
 
+pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
+    let Halves { vis, name, bytes, lexer, mut grammar, rules, declared } = halves(input)?;
     // The rules, with each piece of text and each name of a declared one
     // turned into the exact terminal it stands for.
     let mut lits: Vec<Lit> = Vec::new();
@@ -212,9 +248,11 @@ pub(crate) fn lower(input: TokenStream2) -> syn::Result<Lowered> {
     // A reader goes by the lexer's kinds, which a grammar is tied to by
     // its tokens: `reader;` says so where none of them is a literal.
     let reader = (!moded).then(|| quote! { reader; });
+    let spelling = lits.iter().map(|l| (l.ch, if bytes { l.text.clone() } else { format!("'{}'", l.text) })).collect();
     Ok(Lowered {
+        spelling,
         vis,
-        name: name.clone(),
+        name,
         // Text before names: where a keyword is also a word a named token
         // matches, the keyword is the one declared first.
         lexer: if bytes {

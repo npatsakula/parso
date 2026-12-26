@@ -21,6 +21,7 @@ refuse_lexer_unknown_let.rs:7:22-7:25 nothing is named `dot`: say `let dot = …
 refuse_lexer_unknown_mode.rs:6:30-6:34 no mode is named `text`
 refuse_lexer_ws_overlap.rs:6:9-6:12 the lexer fails construction: token `Pad` and whitespace can each be read as the start of the other
 refuse_parser_ambiguous.rs:4:9-4:13 the grammar is ambiguous: `Num '+' Num '+' Num` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)
+refuse_parser_ambiguous_word.rs:4:9-4:14 the grammar is ambiguous: `'not' Id 'and' Id` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)
 refuse_parser_bytes_conflict.rs:3:1-10:2 cannot find function `structural` in module `token`
 refuse_parser_bytes_conflict.rs:6:16-6:20 the lexer fails construction: a `Int` can be the start of a `Pair`, and nothing stands between a byte lexer's tokens, so where the first ends would depend on what follows it
 refuse_parser_tier_overlap.rs:4:9-4:13 the grammar is ambiguous: `Num '+' Num` parses to two or more trees (the DSL rejects ambiguous grammars — parso_core::cfg::Grammar with the forest engine is the permissive tier)

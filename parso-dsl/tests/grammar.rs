@@ -88,7 +88,7 @@ fn tiers_are_nonterminals() {
     let built = lowered.built().unwrap();
     let certificate = built.certify(&"e");
     assert_eq!(certificate, Certificate::Lr1);
-    assert_eq!(lowered.refusal(&certificate), None);
+    assert_eq!(lowered.refusal(&certificate, &[]), None);
 }
 
 /// `x?`, `x*`, `x+`, `(a | b)` and `sep(x, ',')` are nonterminals named
@@ -153,7 +153,7 @@ fn an_ambiguous_grammar_is_refused_with_its_witness() {
     let e = rule("e", 1, vec![alt(vec![r("e"), Item::Char('+'), r("e")], "add"), alt(vec![r("Id")], "one")]);
     let lowered = grammar("e", vec![e]).lower().unwrap();
     let built = lowered.built().unwrap();
-    let refusal = lowered.refusal(&built.certify(&"e")).unwrap();
+    let refusal = lowered.refusal(&built.certify(&"e"), &[]).unwrap();
     assert_eq!(refusal.at.0, 100);
     assert!(refusal.message.starts_with("the grammar is ambiguous: `Id '+' Id '+' Id` parses to two or more trees"), "{refusal}");
 }

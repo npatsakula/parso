@@ -231,7 +231,6 @@ fn count(input: ParseStream) -> syn::Result<(Count, bool)> {
 
 /// What reading a byte lexer keeps as it goes: the spans, and what
 /// `let` has named so far.
-#[derive(Default)]
 struct ByteParser {
     spans: Spans,
     lets: Vec<Let>,
@@ -379,15 +378,36 @@ impl ByteParser {
     }
 }
 
+/// A byte lexer as it was read, before anything is made of it.
+pub(crate) struct ByteSource {
+    pub(crate) vis: syn::Visibility,
+    pub(crate) name: Ident,
+    pub(crate) model: parso_dsl::bytes::Lexer,
+    pub(crate) spans: Spans,
+}
+
 impl Parse for ByteLexerInput {
     fn parse(input: ParseStream) -> syn::Result<Self> {
+        input.parse::<ByteSource>()?.input()
+    }
+}
+
+impl Parse for ByteSource {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        ByteSource::read(input, Spans::default())
+    }
+}
+
+impl ByteSource {
+    /// Reads a lexer, its spans added to those of `spans`.
+    pub(crate) fn read(input: ParseStream, spans: Spans) -> syn::Result<Self> {
         let vis: syn::Visibility = input.parse()?;
         let marker: Ident = input.parse()?;
         debug_assert_eq!(marker, "bytes");
         let name: Ident = input.parse()?;
         let content;
         syn::braced!(content in input);
-        let mut cx = ByteParser::default();
+        let mut cx = ByteParser { spans, lets: Vec::new() };
         let mut tokens: Vec<Token> = Vec::new();
         let mut end: Option<End> = None;
         let mut top = false;
@@ -464,6 +484,14 @@ impl Parse for ByteLexerInput {
         }
         let ByteParser { mut spans, lets } = cx;
         let model = parso_dsl::bytes::Lexer { name: name.to_string(), pos: spans.at(name.span()), lets, tokens, end };
+        Ok(ByteSource { vis, name, model, spans })
+    }
+}
+
+impl ByteSource {
+    /// What the expansion reads, of the lexer lowered.
+    pub(crate) fn input(self) -> syn::Result<ByteLexerInput> {
+        let ByteSource { vis, name, model, spans } = self;
         let lowered = model.lower().map_err(|e| spans.error(&e))?;
         let form = |form: &LoweredForm| FormInput { header: form.header.clone(), then: form.then };
         Ok(ByteLexerInput {

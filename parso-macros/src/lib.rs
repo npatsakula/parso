@@ -121,17 +121,21 @@ struct ModeInput {
 /// The spans of what a macro read, a [`Pos`] of the description being
 /// the place of one: `parso-dsl` knows no span, and says where an error
 /// is by the position it was given.
-#[derive(Default)]
-struct Spans(Vec<Span>);
+#[derive(Default, Clone)]
+struct Spans {
+    spans: Vec<Span>,
+    /// Whether what is being read is a parser's, whose rules say text.
+    text: bool,
+}
 
 impl Spans {
     fn at(&mut self, span: Span) -> Pos {
-        self.0.push(span);
-        Pos(self.0.len() as u32 - 1)
+        self.spans.push(span);
+        Pos(self.spans.len() as u32 - 1)
     }
 
     fn span(&self, pos: Pos) -> Span {
-        self.0[pos.0 as usize]
+        self.spans[pos.0 as usize]
     }
 
     fn error(&self, e: &parso_dsl::Error) -> syn::Error {
@@ -149,7 +153,6 @@ impl Spans {
 
 /// What reading a lexer keeps as it goes: the spans, and what `let` has
 /// named so far.
-#[derive(Default)]
 struct LexerParser {
     spans: Spans,
     lets: Vec<parso_dsl::lexer::Let>,
@@ -304,8 +307,30 @@ fn parse_plan_attr(
     Ok(o)
 }
 
+/// A lexer as it was read, before anything is made of it.
+struct LexerSource {
+    overrides: parso_core::planner::PlanOverrides,
+    vis: syn::Visibility,
+    name: Ident,
+    model: parso_dsl::lexer::Lexer,
+    spans: Spans,
+}
+
 impl Parse for LexerInput {
     fn parse(input: ParseStream) -> syn::Result<Self> {
+        input.parse::<LexerSource>()?.input()
+    }
+}
+
+impl Parse for LexerSource {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        LexerSource::read(input, Spans::default())
+    }
+}
+
+impl LexerSource {
+    /// Reads a lexer, its spans added to those of `spans`.
+    fn read(input: ParseStream, spans: Spans) -> syn::Result<Self> {
         let overrides = parse_plan_attr(input)?;
         let vis: syn::Visibility = input.parse()?;
         let name: Ident = input.parse()?;
@@ -314,7 +339,7 @@ impl Parse for LexerInput {
         }
         let content;
         syn::braced!(content in input);
-        let mut cx = LexerParser::default();
+        let mut cx = LexerParser { spans, lets: Vec::new() };
         let mut ws: Option<Expr> = None;
         let mut tokens: Vec<parso_dsl::lexer::Token> = Vec::new();
         let mut modes = Vec::new();
@@ -356,12 +381,20 @@ impl Parse for LexerInput {
                 "the lexer must define `ws = …` (whitespace)",
             ));
         };
-        if tokens.is_empty() {
-            return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
-        }
         let LexerParser { mut spans, lets } = cx;
         let model =
             parso_dsl::lexer::Lexer { name: name.to_string(), pos: spans.at(name.span()), lets, ws, tokens, modes, keywords };
+        Ok(LexerSource { overrides, vis, name, model, spans })
+    }
+}
+
+impl LexerSource {
+    /// What the expansion reads, of the lexer lowered.
+    fn input(self) -> syn::Result<LexerInput> {
+        let LexerSource { overrides, vis, name, model, spans } = self;
+        if model.tokens.is_empty() {
+            return Err(syn::Error::new(name.span(), "the lexer has no tokens"));
+        }
         let lowered = model.lower().map_err(|e| spans.error(&e))?;
         let named = |tokens: &[parso_dsl::lexer::Token]| -> Vec<(Ident, Expr, Then)> {
             tokens.iter().map(|t| (spans.ident(&t.name, t.pos), t.expr.clone(), t.then.clone())).collect()
@@ -2402,6 +2435,7 @@ fn parse_alts(
     label_spans: &mut Vec<(String, proc_macro2::Span)>,
     spans: &mut Spans,
 ) -> syn::Result<Vec<Alt>> {
+    // The string after `=` is the production's label, whatever a rule may say.
     let mut alts = Vec::new();
     while !body.is_empty() && peek_tier(body).is_none() {
         let items = parse_seq(body, spans)?;
@@ -2456,6 +2490,9 @@ struct GrammarInput {
     /// again something of this.
     model: parso_dsl::grammar::Grammar,
     spans: Spans,
+    /// For a parser's grammar, what each exact terminal stands for, as
+    /// an error shows it.
+    spelling: Vec<(char, String)>,
 }
 
 fn named(spans: &mut Spans, name: &Ident) -> Named {
@@ -2516,6 +2553,14 @@ fn parse_seq(input: ParseStream<'_>, spans: &mut Spans) -> syn::Result<Vec<SeqIt
             } else {
                 items.extend(alts.remove(0));
             }
+        } else if spans.text && (input.peek(syn::LitChar) || input.peek(syn::LitStr)) {
+            // A parser's rule says text as itself, in either quotes.
+            let (text, span) = match input.parse::<Lit>()? {
+                Lit::Str(s) => (s.value(), s.span()),
+                Lit::Char(c) => (c.value().to_string(), c.span()),
+                _ => unreachable!("peeked"),
+            };
+            items.push(postfix(input, SeqItem::Text(text, spans.at(span)))?);
         } else if input.peek(syn::LitChar) {
             let c: syn::LitChar = input.parse()?;
             items.push(postfix(input, SeqItem::Char(c.value()))?);
@@ -2582,6 +2627,14 @@ fn postfix(input: ParseStream<'_>, item: SeqItem) -> syn::Result<SeqItem> {
 
 impl Parse for GrammarInput {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        GrammarInput::read(input, false, Spans::default())
+    }
+}
+
+impl GrammarInput {
+    /// `text`: the grammar is a parser's, and its rules may say text.
+    /// Its spans are added to those of `spans`.
+    fn read(input: ParseStream<'_>, text: bool, spans: Spans) -> syn::Result<Self> {
         let name: Ident = input.parse()?;
         let content;
         syn::braced!(content in input);
@@ -2620,8 +2673,9 @@ impl Parse for GrammarInput {
                 reader: false,
             },
             spans: Spans::default(),
+            spelling: Vec::new(),
         };
-        let mut spans = Spans::default();
+        let mut spans = Spans { text, ..spans };
         let mut rules: Vec<Rule> = Vec::new();
         while !content.is_empty() {
             let kw: Ident = content.parse()?;
@@ -2781,7 +2835,7 @@ impl Parse for GrammarInput {
 fn collect_ref_spans(items: &[SeqItem], spans: &Spans, out: &mut Vec<(String, proc_macro2::Span)>) {
     for item in items {
         match item {
-            SeqItem::Char(_) | SeqItem::Tier(_) => {}
+            SeqItem::Char(_) | SeqItem::Tier(_) | SeqItem::Text(..) => {}
             SeqItem::Ref(id, pos) => {
                 if !out.iter().any(|(n, _)| id == n) {
                     out.push((id.clone(), spans.span(*pos)));
@@ -2862,6 +2916,13 @@ pub fn parser(input: TokenStream) -> TokenStream {
 
 /// `parser!` on tokens, which a test can make.
 fn parser_tokens(input: TokenStream2) -> TokenStream2 {
+    // The one description, split by `parso-dsl`, is what a parser that
+    // is taken expands from. One that is refused goes the other way,
+    // by its tokens, which asks less of it: a half that does not read
+    // leaves the other whole, and an editor its names.
+    if let Some(taken) = parser_by_model(input.clone()) {
+        return taken;
+    }
     let lowered = match parser::lower(input) {
         Ok(l) => l,
         Err(e) => return e.to_compile_error(),
@@ -2878,7 +2939,7 @@ fn parser_tokens(input: TokenStream2) -> TokenStream2 {
         }
     };
     let mut grammar = match syn::parse2::<GrammarInput>(lowered.grammar.clone()) {
-        Ok(parsed) => expand_grammar(parsed),
+        Ok(parsed) => expand_grammar(GrammarInput { spelling: lowered.spelling, ..parsed }),
         Err(e) => e.to_compile_error(),
     };
     // A refusal of either half keeps that half's names: see `stub`.
@@ -2890,6 +2951,56 @@ fn parser_tokens(input: TokenStream2) -> TokenStream2 {
         grammar.extend(stub::grammar(lowered.grammar));
     }
     parser::wrap(&lowered.vis, &lowered.name, lexer, grammar, !grammar_refused, lowered.reader)
+}
+
+/// `parser!` by its description: both halves read into one table of
+/// spans, split by `parso_dsl::parser::split`, and each expanded as its
+/// own macro expands it. `None` where anything is refused.
+fn parser_by_model(input: TokenStream2) -> Option<TokenStream2> {
+    use parso_dsl::parser::{Parser, Split, Tokens};
+    use syn::parse::Parser as _;
+    enum Source {
+        Text(LexerSource),
+        Bytes(bytes::ByteSource),
+    }
+    let halves = parser::halves(input).ok()?;
+    let (lexer, rules) = halves.sources();
+    let mut source = match halves.bytes {
+        true => Source::Bytes((|input: ParseStream<'_>| bytes::ByteSource::read(input, Spans::default())).parse2(lexer).ok()?),
+        false => Source::Text((|input: ParseStream<'_>| LexerSource::read(input, Spans::default())).parse2(lexer).ok()?),
+    };
+    let (tokens, spans) = match &mut source {
+        Source::Text(source) => (Tokens::Text(source.model.clone()), std::mem::take(&mut source.spans)),
+        Source::Bytes(source) => (Tokens::Bytes(source.model.clone()), std::mem::take(&mut source.spans)),
+    };
+    let mut grammar = (|input: ParseStream<'_>| GrammarInput::read(input, true, spans)).parse2(rules).ok()?;
+    let Split { tokens, grammar: split, spelling } = parso_dsl::parser::split(&Parser { tokens, grammar: grammar.model }).ok()?;
+
+    // The grammar: what `split` made of it, said again for the emission.
+    let here = Span::call_site();
+    grammar.tokens_path = Some(syn::parse_quote!(token));
+    grammar.ast = Some(here);
+    grammar.reader = split.reader.then_some(here);
+    grammar.terminals = split.terminals.iter().map(|t| (t.exact, grammar.spans.ident(&t.token.name, t.token.pos))).collect();
+    grammar.labels = split.labels.clone();
+    grammar.token_labels = split.token_labels.clone();
+    grammar.spelling = spelling;
+    let reader = split.reader;
+    grammar.model = split;
+    let spans = grammar.spans.clone();
+
+    let lexer = match (source, tokens) {
+        (Source::Text(source), Tokens::Text(model)) => expand_lexer(LexerSource { model, spans, ..source }.input().ok()?),
+        (Source::Bytes(source), Tokens::Bytes(model)) => {
+            bytes::expand(bytes::ByteSource { model, spans, ..source }.input().ok()?, &resolve_runtime().ok()?)
+        }
+        _ => unreachable!("a lexer is split to one of its kind"),
+    };
+    let grammar = expand_grammar(grammar);
+    if stub::is_only_error(&lexer) || stub::is_only_error(&grammar) {
+        return None;
+    }
+    Some(parser::wrap(&halves.vis, &halves.name, lexer, grammar, true, reader))
 }
 
 fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
@@ -2925,7 +3036,7 @@ fn expand_grammar(parsed: GrammarInput) -> TokenStream2 {
         eprint!("grammar {}: {}", parsed.name, grammar.parse_plan(&start_nt).dump());
     }
     let certificate = grammar.certify(&start_nt);
-    if let Some(e) = lowered.refusal(&certificate) {
+    if let Some(e) = lowered.refusal(&certificate, &parsed.spelling) {
         return parsed.spans.error(&e).to_compile_error();
     }
     match certificate {
@@ -4536,6 +4647,133 @@ mod expansion_digests {
     /// FNV-1a, 64 bits: a digest with no dependency.
     fn digest(text: &str) -> u64 {
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    }
+
+    /// The lexer and the grammar of a `parser!` two ways: `parser::lower`'s
+    /// rewrite of its tokens read by the two macros' parsers, and the
+    /// one description split by `parso-dsl`.
+    fn two_ways(input: TokenStream2) -> (parso_dsl::parser::Split, parso_dsl::parser::Split) {
+        use parso_dsl::parser::{Parser, Split, Tokens};
+        use syn::parse::Parser as _;
+        let read = |lexer: TokenStream2, grammar: TokenStream2, bytes: bool, text: bool| {
+            let tokens = match bytes {
+                true => Tokens::Bytes(syn::parse2::<bytes::ByteSource>(lexer).unwrap().model),
+                false => Tokens::Text(syn::parse2::<LexerSource>(lexer).unwrap().model),
+            };
+            let grammar = (|input: ParseStream<'_>| GrammarInput::read(input, text, Spans::default())).parse2(grammar).unwrap().model;
+            Parser { tokens, grammar }
+        };
+        let lowered = parser::lower(input.clone()).unwrap();
+        let Parser { tokens, grammar } = read(lowered.lexer, lowered.grammar, lowered.bytes, false);
+        let halves = parser::halves(input).unwrap();
+        let (lexer, rules) = halves.sources();
+        let split = parso_dsl::parser::split(&read(lexer, rules, halves.bytes, true)).unwrap();
+        let spelling = split.spelling.clone();
+        (Split { tokens, grammar, spelling }, split)
+    }
+
+    /// `parso_dsl::parser::split` makes of every `parser!` in the
+    /// repository what the rewrite of its tokens does.
+    #[test]
+    fn a_parser_is_split_as_its_tokens_were_rewritten() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut seen = 0;
+        for nix in [false, true] {
+            for file in sources(root, nix) {
+                let text = std::fs::read_to_string(&file).unwrap();
+                let Ok(tokens) = text.parse::<TokenStream2>() else { continue };
+                let mut found = Vec::new();
+                calls(tokens, &mut found);
+                for (_, input) in found.into_iter().filter(|(name, _)| name == "parser") {
+                    let (rewritten, split) = two_ways(input);
+                    assert!(rewritten.tokens == split.tokens, "{}: the lexers differ\n{:#?}\n{:#?}", file.display(), rewritten.tokens, split.tokens);
+                    assert!(rewritten.grammar == split.grammar, "{}: the grammars differ\n{:#?}\n{:#?}", file.display(), rewritten.grammar, split.grammar);
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen >= 12, "{seen} parsers");
+    }
+
+    /// And of parsers no crate has: text in both quotes and in sugar, a
+    /// `label` of a token that is text, a made name that is taken, text
+    /// two tokens are declared as, modes, bytes.
+    #[test]
+    fn a_parser_of_each_kind_is_split_as_its_tokens_were_rewritten() {
+        let parsers = [
+            quote! {
+                pub calc {
+                    ws = [' '];
+                    Num = ['0'..='9']+;
+                    Minus = "-";
+                    start expr;
+                    label Num = "a number";
+                    label Minus = "a minus";
+                    label '(' = "an opening";
+                    nesting 64;
+                    rule expr {
+                        left { expr "+" expr = "add" }
+                        right pow { expr "^" expr = "pow" }
+                        Minus expr = "neg",
+                        "(" sep(expr, ",") ')' = "list",
+                        ("true" | "false" | "->")? [ "_x" ] = "word",
+                        Num = "+",
+                    }
+                }
+            },
+            quote! { g { ws = [' ']; True = ['a'..='z']+; True1 = "t"; start s; rule s { "true" True "t" "a1" = "s", } } },
+            quote! {
+                pub lang {
+                    ws = [' '];
+                    let letter = ['a'..='z'];
+                    Id = letter+;
+                    Quote = "\"" => push string;
+                    Open = "{";
+                    mode string {
+                        Chars = [^'"' '{']+;
+                        Brace = "{" => push main;
+                        End = "\"" => pop;
+                    }
+                    Close = "}" => pop;
+                    start e;
+                    ignore Id;
+                    rule e {
+                        Quote part* End = "string",
+                        "{" e "}" = "block",
+                        "let" = "word",
+                    }
+                    rule part { Chars = "chars", Brace e Close = "interp" }
+                }
+            },
+            quote! {
+                pub bytes mp {
+                    let nil = 0xC0;
+                    Nil = 0xC0;
+                    True = b"t";
+                    Int = [0x00..=0x7F];
+                    List = [0x90..=0x9F] items(tag & 0x0F);
+                    end End;
+                    start value;
+                    label Nil = "nothing";
+                    rule value { Nil = "nil", True = "true", Int = "int", List value* End = "list" }
+                }
+            },
+            quote! {
+                pub bytes wire {
+                    Varint = [0x08 0x10] [0x00..=0x7F];
+                    Len = [0x0A 0x12] bytes(u8);
+                    start message;
+                    choose field;
+                    rule message { field* = "message" }
+                    rule field { Varint = "varint", Len = "len" }
+                }
+            },
+        ];
+        for input in parsers {
+            let (rewritten, split) = two_ways(input.clone());
+            assert!(rewritten.tokens == split.tokens, "{input}: the lexers differ\n{:#?}\n{:#?}", rewritten.tokens, split.tokens);
+            assert!(rewritten.grammar == split.grammar, "{input}: the grammars differ\n{:#?}\n{:#?}", rewritten.grammar, split.grammar);
+        }
     }
 
     fn held(golden: &str, nix: bool) {

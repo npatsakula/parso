@@ -11,6 +11,10 @@ pub enum Item {
     Char(char),
     /// A rule or a token, by its name.
     Ref(String, Pos),
+    /// Text a rule of a parser says as itself, `"+"`, `"true"`: only a
+    /// parser's grammar has these, and [`split`](crate::parser::split)
+    /// makes a terminal of each.
+    Text(String, Pos),
     /// `[ … ]`, `x?`, `( … )?` — optional.
     Opt(Vec<Item>),
     /// `( … )*` / `( … )+`, `x*` / `x+`.
@@ -143,7 +147,7 @@ fn name_tiers(items: &mut [Item], named: &[(String, String)]) {
                     *item = Item::Tier(nt.clone());
                 }
             }
-            Item::Char(_) | Item::Tier(_) => {}
+            Item::Char(_) | Item::Tier(_) | Item::Text(..) => {}
             Item::Opt(inner) | Item::Rep { items: inner, .. } => name_tiers(inner, named),
             Item::Group(alts) => alts.iter_mut().for_each(|alt| name_tiers(alt, named)),
             Item::Sep { item, sep, .. } => {
@@ -173,6 +177,7 @@ fn lower_seq(
         match item {
             Item::Char(c) => syms.push(Sym::Exact(*c)),
             Item::Tier(nt) => syms.push(Sym::NonTerm(nt.clone())),
+            Item::Text(text, _) => unreachable!("{text:?} in a grammar: `lower` refuses it"),
             Item::Ref(name, _) => {
                 if rule_names.contains(name) {
                     syms.push(Sym::NonTerm(name.clone()));
@@ -320,6 +325,19 @@ impl Grammar {
     /// The grammar's rows, and what can be refused of it before the
     /// engine sees them.
     pub fn lower(&self) -> Result<Lowered, Error> {
+        fn text(items: &[Item]) -> Option<Pos> {
+            items.iter().find_map(|item| match item {
+                Item::Text(_, pos) => Some(*pos),
+                Item::Char(_) | Item::Ref(..) | Item::Tier(_) => None,
+                Item::Opt(inner) | Item::Rep { items: inner, .. } => text(inner),
+                Item::Group(alts) => alts.iter().find_map(|alt| text(alt)),
+                Item::Sep { item, sep, .. } => text(item).or_else(|| text(sep)),
+            })
+        }
+        let alts = self.rules.iter().flat_map(|rule| rule.tiers.iter().flat_map(|tier| &tier.alts).chain(&rule.alts));
+        if let Some(pos) = alts.clone().find_map(|alt| text(&alt.items)) {
+            return Err(Error::new(pos, "text in a rule is a parser's: a grammar names a token, or a character a `terminal` declares"));
+        }
         let (rules, tiers) = self.tiers()?;
         let Some(start) = &self.start else {
             return Err(Error::new(self.pos, "grammar! needs `start <rule>;`"));
@@ -505,9 +523,16 @@ impl Lowered {
     /// the bound would slip through. The core `Grammar` + forest engine
     /// remain the permissive tier for callers that want ambiguity
     /// surfaced instead of rejected.
-    pub fn refusal(&self, certificate: &Certificate<char, &str, &str>) -> Option<Error> {
+    ///
+    /// `spelling` is what a parser's exact terminals stand for, each as
+    /// it is to be shown; one that has none is shown as its character.
+    pub fn refusal(&self, certificate: &Certificate<char, &str, &str>, spelling: &[(char, String)]) -> Option<Error> {
+        let exact = |c: &char| match spelling.iter().find(|(exact, _)| exact == c) {
+            Some((_, shown)) => shown.clone(),
+            None => format!("'{c}'"),
+        };
         let describe_sym = |sym: &Sym<char, &str, &str>| match sym {
-            Sym::Exact(c) => format!("'{c}'"),
+            Sym::Exact(c) => exact(c),
             Sym::Payload(p) => p.to_string(),
             Sym::NonTerm(n) => n.to_string(),
         };
@@ -523,7 +548,7 @@ impl Lowered {
                 let w = witness
                     .iter()
                     .map(|t| match t {
-                        Tok::Exact(c) => format!("'{c}'"),
+                        Tok::Exact(c) => exact(c),
                         Tok::Payload(p) => p.to_string(),
                     })
                     .collect::<Vec<_>>()

@@ -12,6 +12,7 @@
 pub mod bytes;
 pub mod grammar;
 pub mod lexer;
+pub mod parser;
 
 /// Where in its source a part of a description stands. What the number
 /// means is its maker's: a byte of the text for a description loaded
