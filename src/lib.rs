@@ -156,6 +156,8 @@ pub use parso_core::counted;
 pub use parso_dsl as dsl;
 pub use parso_core::facts;
 pub use parso_core::gplan;
+pub use parso_core::ir;
+pub use parso_core::ir_walk;
 pub use parso_core::lex;
 pub use parso_core::lr;
 pub use parso_core::modes;

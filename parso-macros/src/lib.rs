@@ -133,6 +133,23 @@ fn explaining() -> bool {
 
 /// `DSL`, the item every expansion has: its own description, as text
 /// `parso::dsl::text` reads back.
+/// `IR`, the item a lexer of text has where it has an IR: the tables a
+/// lexer built while a program runs is run by, as a constant, held to
+/// `verify` here.
+fn ir_static(lowered: &parso_dsl::lexer::Lowered, runtime: &TokenStream2) -> TokenStream2 {
+    let Ok(Ok(ir)) = lowered.ir() else { return quote! {} };
+    if let Err(why) = ir.verify() {
+        panic!("the lexer's IR is not its automaton: {why}");
+    }
+    let baked: TokenStream2 = ir.bake(&runtime.to_string()).parse().expect("an expression");
+    quote! {
+        /// This lexer's IR: its automaton with the way past a state
+        /// where its row has one, what a lexer built while a program
+        /// runs is run by. Checked as the macro expanded.
+        pub static IR: #runtime::ir::LexIr = #baked;
+    }
+}
+
 fn dsl_const(what: &str, text: &str) -> TokenStream2 {
     let doc = format!(
         " This {what} as it is written, comments and layout aside: what the macro was given, and what \
@@ -1676,9 +1693,11 @@ fn expand_lexer(parsed: LexerInput) -> TokenStream2 {
     };
 
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
+    let ir = ir_static(&parsed.lowered, &runtime);
     let expanded = quote! {
         #vis mod #module {
             #dsl
+            #ir
 
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]
@@ -2335,9 +2354,11 @@ fn expand_moded_lexer(parsed: LexerInput, runtime: &TokenStream2) -> TokenStream
     });
     let kind_count = variants.len();
     let dsl = dsl_const("lexer", &parso_dsl::print::lexer(&parsed.model));
+    let ir = ir_static(&parsed.lowered, &runtime);
     let expanded = quote! {
         #vis mod #module {
             #dsl
+            #ir
 
             #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
             #[repr(u8)]

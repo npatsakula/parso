@@ -24,6 +24,8 @@
 //! [`LexIr::of_modes`]. [`LexIr::print`] is the other side of the
 //! lexer, tokens to the text that lexes back to them.
 
+use std::borrow::Cow;
+
 use crate::bytes::{ByteLexer, MergedByteDfa};
 use crate::lex::{ByteSet, Expected, LexError, Lexer};
 use crate::modes::{ModeStack, ModedByteLexer, ModedLexError, ModedLexer, Transition};
@@ -74,26 +76,26 @@ pub enum Way {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Automaton {
     /// `[state * 256 + byte]`.
-    trans: Box<[u16]>,
+    trans: Cow<'static, [u16]>,
     /// 0, or the mode's kind and one.
-    accept: Box<[u16]>,
+    accept: Cow<'static, [u16]>,
     start: u16,
     /// States `1..=plain` have no way.
     plain: u16,
     /// States from here accept and lead nowhere.
     first_final: u16,
     /// The ways of states `plain + 1..first_final`.
-    ways: Box<[Way]>,
+    ways: Cow<'static, [Way]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModeIr {
     /// What is printed between two tokens; none in a raw mode, whose
     /// tokens abut.
-    sep: Option<Box<[u8]>>,
+    sep: Option<Cow<'static, [u8]>>,
     ws: ByteSet,
     /// `ws` as a table, which is what the loop over whitespace reads.
-    skips: Box<[bool; 256]>,
+    skips: [bool; 256],
     /// The flat kind of the mode's first token, and how many it has.
     first_kind: u32,
     kinds: u32,
@@ -103,9 +105,9 @@ pub struct ModeIr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LexIr {
     alphabet: Alphabet,
-    modes: Box<[ModeIr]>,
+    modes: Cow<'static, [ModeIr]>,
     /// What a token does to the stack of modes, by flat kind.
-    then: Box<[Transition]>,
+    then: Cow<'static, [Transition]>,
 }
 
 const LO: u64 = 0x0101_0101_0101_0101;
@@ -243,7 +245,7 @@ impl Automaton {
             start: merged.start as u16,
             plain: 0,
             first_final: 0,
-            ways: Box::new([]),
+            ways: Cow::Borrowed(&[]),
         };
         // 0 plain, 1 passed, 2 final; a state nothing reaches an
         // accepting state from is left out.
@@ -306,20 +308,22 @@ impl Automaton {
     pub(crate) fn token(&self, bytes: &[u8], from: usize, whole: bool) -> (bool, Option<(usize, usize)>) {
         let len = bytes.len();
         let (plain, first_final) = (self.plain as usize, self.first_final as usize);
+        // The tables once, being borrowed or owned.
+        let (trans, accept, ways): (&[u16], &[u16], &[Way]) = (&self.trans, &self.accept, &self.ways);
         let mut state = self.start as usize;
         let mut best: Option<(usize, usize)> = None;
         let mut i = from;
         while i < len {
-            state = self.trans[state * 256 + bytes[i] as usize] as usize;
+            state = trans[state * 256 + bytes[i] as usize] as usize;
             i += 1;
             if state.wrapping_sub(1) >= plain {
                 if state == 0 {
                     return (false, best);
                 }
                 if state >= first_final {
-                    return (false, Some((self.accept[state] as usize - 1, i)));
+                    return (false, Some((accept[state] as usize - 1, i)));
                 }
-                match self.ways[state - plain - 1] {
+                match ways[state - plain - 1] {
                     Way::Needles { needles, n, high } => {
                         let (needles, high) = (&needles[..n as usize], high && whole);
                         if needles.is_empty() && high {
@@ -361,7 +365,7 @@ impl Automaton {
                     }
                 }
             }
-            let kind = self.accept[state];
+            let kind = accept[state];
             if kind != 0 {
                 best = Some((kind as usize - 1, i));
             }
@@ -432,7 +436,7 @@ impl Automaton {
         if let Some(s) = (1..n).find(|s| inside[*s] && self.accept[*s] != 0) {
             return Err(format!("state {s} ends a token inside a character"));
         }
-        for (s, way) in (plain + 1..first_final).zip(&self.ways) {
+        for (s, way) in (plain + 1..first_final).zip(&*self.ways) {
             let stays = |b: u8| self.row(s)[b as usize] as usize == s;
             let ok = match *way {
                 Way::Needles { needles, n, high } => {
@@ -456,15 +460,15 @@ impl LexIr {
     pub fn of_text(lexer: &Lexer<char>) -> Result<LexIr, NoIr> {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
         let mut sep = [0u8; 4];
-        let sep = lexer.separator().encode_utf8(&mut sep).as_bytes().into();
-        Ok(LexIr { alphabet: Alphabet::Utf8, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+        let sep = lexer.separator().encode_utf8(&mut sep).as_bytes().to_vec();
+        Ok(LexIr { alphabet: Alphabet::Utf8, modes: vec![ModeIr::of(&bytes, Some(sep), 0)?].into(), then: vec![Transition::Stay; lexer.regexes().len()].into() })
     }
 
     /// The IR of a lexer of bytes.
     pub fn of_raw(lexer: &Lexer<u8>) -> Result<LexIr, NoIr> {
         let bytes = lexer.compile_bytes().ok_or(NoIr::States)?;
-        let sep = Box::new([*lexer.separator()]);
-        Ok(LexIr { alphabet: Alphabet::Raw, modes: Box::new([ModeIr::of(&bytes, Some(sep), 0)?]), then: vec![Transition::Stay; lexer.regexes().len()].into() })
+        let sep = vec![*lexer.separator()];
+        Ok(LexIr { alphabet: Alphabet::Raw, modes: vec![ModeIr::of(&bytes, Some(sep), 0)?].into(), then: vec![Transition::Stay; lexer.regexes().len()].into() })
     }
 
     /// The IR of a lexer of text with modes.
@@ -476,10 +480,10 @@ impl LexIr {
             .zip(lexer.separators())
             .map(|((bytes, first_kind), sep)| {
                 let mut utf8 = [0u8; 4];
-                ModeIr::of(bytes, sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().into()), *first_kind)
+                ModeIr::of(bytes, sep.map(|sep| sep.encode_utf8(&mut utf8).as_bytes().to_vec()), *first_kind)
             })
-            .collect::<Result<Box<[ModeIr]>, NoIr>>()?;
-        Ok(LexIr { alphabet: Alphabet::Utf8, modes, then: then.into() })
+            .collect::<Result<Vec<ModeIr>, NoIr>>()?;
+        Ok(LexIr { alphabet: Alphabet::Utf8, modes: modes.into(), then: then.to_vec().into() })
     }
 
     pub fn alphabet(&self) -> Alphabet {
@@ -641,7 +645,7 @@ impl LexIr {
             let sep = mode.sep.as_ref().map_or("none".to_string(), |sep| sep.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" "));
             writeln!(out, "mode {at}: kinds {}..{}, sep {sep}, ws {}", mode.first_kind, mode.first_kind + mode.kinds, bytes(&mode.ws)).unwrap();
             writeln!(out, "  {} states: plain 1..={}, passed, final from {}; start {}; tables {digest:016x}", a.states() - 1, a.plain, a.first_final, a.start).unwrap();
-            for (s, way) in (a.plain as usize + 1..).zip(&a.ways) {
+            for (s, way) in (a.plain as usize + 1..).zip(&*a.ways) {
                 let accept = if a.accept[s] == 0 { String::new() } else { format!(", ends kind {}", mode.first_kind + a.accept[s] as u32 - 1) };
                 match way {
                     Way::Needles { needles, n, high } => writeln!(
@@ -665,19 +669,99 @@ impl LexIr {
     }
 }
 
+const fn skips_of(ws: ByteSet) -> [bool; 256] {
+    let mut skips = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        skips[b] = ws.contains(b as u8);
+        b += 1;
+    }
+    skips
+}
+
+/// An IR as a constant, of the tables another IR printed
+/// ([`LexIr::bake`]). The macros write these, of an IR they made of a
+/// lexer they checked and held to [`LexIr::verify`] as they expanded;
+/// nothing is checked here.
+#[doc(hidden)]
+pub mod baked {
+    use super::*;
+
+    pub const fn automaton(trans: &'static [u16], accept: &'static [u16], start: u16, plain: u16, first_final: u16, ways: &'static [Way]) -> Automaton {
+        Automaton { trans: Cow::Borrowed(trans), accept: Cow::Borrowed(accept), start, plain, first_final, ways: Cow::Borrowed(ways) }
+    }
+
+    pub const fn mode(sep: Option<&'static [u8]>, ws: ByteSet, first_kind: u32, kinds: u32, automaton: Automaton) -> ModeIr {
+        let sep = match sep {
+            Some(sep) => Some(Cow::Borrowed(sep)),
+            None => None,
+        };
+        ModeIr { sep, ws, skips: skips_of(ws), first_kind, kinds, automaton }
+    }
+
+    pub const fn ir(alphabet: Alphabet, modes: &'static [ModeIr], then: &'static [Transition]) -> LexIr {
+        LexIr { alphabet, modes: Cow::Borrowed(modes), then: Cow::Borrowed(then) }
+    }
+}
+
+impl LexIr {
+    /// The Rust of this IR as a constant, [`baked`] being at `core`'s
+    /// `ir::baked`: an expression, equal to this IR.
+    pub fn bake(&self, core: &str) -> String {
+        use std::fmt::Write;
+        let set = |set: &ByteSet| {
+            let ranges: Vec<String> = set.ranges().iter().map(|(lo, hi)| format!(".union({core}::lex::ByteSet::range({lo}, {hi}))")).collect();
+            format!("{core}::lex::ByteSet::empty(){}", ranges.concat())
+        };
+        let list = |items: &[u16]| items.iter().map(u16::to_string).collect::<Vec<_>>().join(",");
+        // The modes in a static of their own: a value of them is not one
+        // a constant may drop.
+        let mut out = format!("{{ static MODES: [{core}::ir::ModeIr; {}] = [", self.modes.len());
+        for mode in &*self.modes {
+            let a = &mode.automaton;
+            let ways: Vec<String> = a
+                .ways
+                .iter()
+                .map(|way| match way {
+                    Way::Needles { needles, n, high } => format!("{core}::ir::Way::Needles {{ needles: {needles:?}, n: {n}, high: {high} }}"),
+                    Way::Loop(stay) => format!("{core}::ir::Way::Loop({})", set(stay)),
+                    Way::Range { lo, hi } => format!("{core}::ir::Way::Range {{ lo: {lo}, hi: {hi} }}"),
+                })
+                .collect();
+            let sep = mode.sep.as_ref().map_or("None".to_string(), |sep| format!("Some(&{:?})", &**sep));
+            write!(
+                out,
+                "{core}::ir::baked::mode({sep}, {}, {}, {}, {core}::ir::baked::automaton(&[{}], &[{}], {}, {}, {}, &[{}])),",
+                set(&mode.ws),
+                mode.first_kind,
+                mode.kinds,
+                list(&a.trans),
+                list(&a.accept),
+                a.start,
+                a.plain,
+                a.first_final,
+                ways.join(",")
+            )
+            .unwrap();
+        }
+        write!(out, "]; {core}::ir::baked::ir({core}::ir::Alphabet::{:?}, &MODES, &[", self.alphabet).unwrap();
+        for then in &*self.then {
+            write!(out, "{core}::modes::Transition::{then:?},").unwrap();
+        }
+        out.push_str("]) }");
+        out
+    }
+}
+
 impl ModeIr {
-    fn of(bytes: &ByteLexer, sep: Option<Box<[u8]>>, first_kind: usize) -> Result<ModeIr, NoIr> {
+    fn of(bytes: &ByteLexer, sep: Option<Vec<u8>>, first_kind: usize) -> Result<ModeIr, NoIr> {
         let ws = match (&bytes.ws_bytes, &sep) {
             (Some(ws), _) => ws.iter().fold(ByteSet::empty(), |set, b| set.union(ByteSet::single(*b))),
             // A raw mode skips nothing.
             (None, None) => ByteSet::empty(),
             (None, Some(_)) => return Err(NoIr::Whitespace),
         };
-        let mut skips = Box::new([false; 256]);
-        for b in 0..=255u8 {
-            skips[b as usize] = ws.contains(b);
-        }
-        Ok(ModeIr { sep, ws, skips, first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: bytes.fast.clone().ok_or(NoIr::States)? })
+        Ok(ModeIr { sep: sep.map(Cow::Owned), ws, skips: skips_of(ws), first_kind: first_kind as u32, kinds: bytes.tokens.len() as u32, automaton: bytes.fast.clone().ok_or(NoIr::States)? })
     }
 }
 
@@ -739,8 +823,8 @@ mod tests {
         for at in 0..ways {
             for damage in 0..4 {
                 let mut bad = ir.clone();
-                let a = &mut bad.modes[0].automaton;
-                a.ways[at] = match (a.ways[at], damage) {
+                let a = &mut bad.modes.to_mut()[0].automaton;
+                a.ways.to_mut()[at] = match (a.ways[at], damage) {
                     // A needle fewer: a byte that leaves is skipped.
                     (Way::Needles { needles, n, high }, 0) if n > 0 => Way::Needles { needles, n: n - 1, high },
                     // High bytes said to stay where they do not.
@@ -760,15 +844,15 @@ mod tests {
         let a = &ir.modes[0].automaton;
         let (last, start) = (a.states() - 1, a.start);
         let damaged: [&dyn Fn(&mut Automaton); 5] = [
-            &|a| a.trans[last * 256 + b'x' as usize] = start,
-            &|a| a.trans[start as usize * 256] = last as u16 + 1,
-            &|a| a.accept[last] = 99,
+            &|a| a.trans.to_mut()[last * 256 + b'x' as usize] = start,
+            &|a| a.trans.to_mut()[start as usize * 256] = last as u16 + 1,
+            &|a| a.accept.to_mut()[last] = 99,
             &|a| a.first_final -= 1,
-            &|a| a.accept[last] = 0,
+            &|a| a.accept.to_mut()[last] = 0,
         ];
         for (at, damage) in damaged.iter().enumerate() {
             let mut bad = ir.clone();
-            damage(&mut bad.modes[0].automaton);
+            damage(&mut bad.modes.to_mut()[0].automaton);
             assert!(bad.verify().is_err(), "damage {at} is taken");
         }
     }

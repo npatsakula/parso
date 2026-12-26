@@ -108,6 +108,11 @@ prints a lexer's as it is built. By cycles it lexes at a half to seven
 tenths of the emitted scanner on JSON and nine tenths on TOML and Nix;
 (BENCHMARKS.md, "A handle lexes by the lexer's IR").
 
+A lexer of text a macro expands has the same IR as a constant, `IR`
+beside `DSL`: the tables written out, held to `verify` as the macro
+expanded and not looked at again, with nothing built when a program
+starts.
+
 It walks the grammar's tables by `parso_core::ir_walk::ParseIr`: a cell
 says a whole step, and a rule of one symbol that a state is left by
 whatever comes next is written with the shift or the goto before it,

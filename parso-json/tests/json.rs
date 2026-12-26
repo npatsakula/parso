@@ -962,3 +962,13 @@ fn the_scan_is_the_table_engines() {
     }
     assert!(indented == 6_000 && refused > 1_000 && refused < 5_000, "{refused} refused");
 }
+
+/// The lexer's `IR` is a constant the macro wrote: the IR made of the
+/// lexer while the program runs.
+#[test]
+fn the_baked_ir_is_the_ir_of_the_lexer() {
+    use parso_json::grammar::jsontoken;
+    let ir = parso_core::ir::LexIr::of_text(jsontoken::lexer()).unwrap();
+    assert_eq!(jsontoken::IR, ir);
+    jsontoken::IR.verify().unwrap();
+}
