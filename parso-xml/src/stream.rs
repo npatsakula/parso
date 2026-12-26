@@ -1,7 +1,7 @@
-//! The streaming event adapter (docs/streaming.md, rung 2b): the
-//! event machine as a **pull over the chunk protocol** — no
-//! materialized batch, the caller's window passed per call, every
-//! borrow in the signature.
+//! XML events pulled from a document that arrives in pieces
+//! (docs/streaming.md): [`StreamEvents`] is given the caller's window on
+//! each call and keeps no buffer, and [`ReaderEvents`] reads from any
+//! `std::io::Read` through a window it owns.
 //!
 //! The cursor owns no buffer and no byte of the document: tokens are
 //! `Step::Token` offsets from [`LexIr::scan_step`], events borrow
@@ -452,22 +452,24 @@ impl StreamEvents {
 }
 
 // ---------------------------------------------------------------------
-// The library window driver (the rung-3 adapter, first-class): a
-// `Read` source through a caller-sized window with the keep-and-grow
-// policy spelled once. The lending shape is the contract — each event
+// The window driver: a `Read` source through a caller-sized window with
+// the keep-and-grow policy spelled once. The lending shape is the contract — each event
 // borrows the driver, and the next call's `&mut self` retires it.
 
 /// Streaming events over any byte source (docs/streaming.md): the
 /// cursor plus the window, owned here so callers don't write drivers.
 ///
-/// ```no_run
+/// ```
 /// # fn main() -> Result<(), parso_xml::Error> {
-/// # let xml = parso_xml::Xml::new();
-/// # let file = std::fs::File::open("doc.xml").expect("open");
-/// let mut r = xml.events_reader(file);
+/// let xml = parso_xml::Xml::new();
+/// // Any `std::io::Read`: a file, a socket, or bytes in memory.
+/// let mut r = xml.events_reader(&b"<a x='1'>hi</a>"[..]);
+/// let mut events = 0;
 /// while let Some(ev) = r.next_event()? {
 ///     println!("{ev:?}");
+///     events += 1;
 /// }
+/// assert_eq!(events, 3);
 /// # Ok(())
 /// # }
 /// ```

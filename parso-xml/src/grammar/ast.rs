@@ -44,7 +44,7 @@ pub struct XmlGrammar {
         xml_grammar::Prod,
         xml_grammar::Node,
     >,
-    /// The PROVED scanner↔parser bridge (C1): kind↔terminal bijection
+    /// The PROVED scanner↔parser bridge: kind↔terminal bijection
     /// plus derived print spellings, closed at construction — a
     /// drifted mapping is a construction failure, never a silent
     /// misparse (`</` lexed but read as `?`'s stand-in, say).
@@ -66,7 +66,7 @@ impl XmlGrammar {
         grammar
             .validate(&xml_grammar::START)
             .map_err(|e| Error::custom(format!("grammar failed: {e}")))?;
-        // The closure proof (C1): the declared mapping vs the runtime
+        // The closure proof: the declared mapping vs the runtime
         // lexer's rules and the grammar's vocabulary — bijection both
         // directions, every exact terminal's spelling derived from
         // its rule (`LtSlash` prints "</", the grammar's `\`).

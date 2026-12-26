@@ -1,5 +1,5 @@
-//! Rung 3 of docs/streaming.md: the convenience driver as an ADAPTER
-//! — nothing here is library surface, and that is the point. This
+//! A window driver written by hand over [`Xml::events_stream`], the loop
+//! [`Xml::events_reader`] has built in (docs/streaming.md). This
 //! binary reads a document from a file (or stdin) through a fixed
 //! 8 KiB window with the caller-side keep-and-grow policy, printing
 //! one line per event. The cursor owns no buffer; this file does.

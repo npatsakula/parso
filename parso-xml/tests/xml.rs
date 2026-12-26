@@ -840,8 +840,7 @@ fn drive(xml: &Xml, doc: &str, cs: usize) -> (Vec<String>, Option<usize>) {
 
 #[test]
 fn streaming_events_match_resident() {
-    // docs/streaming.md rung 2b's acceptance bar: the window-driven
-    // event pull must reproduce the resident events exactly — event
+    // The window-driven event pull (docs/streaming.md) must reproduce the resident events exactly — event
     // sequences (rendered Cow-insensitively), verdicts, and error
     // offsets — at every chunk size, traps included.
     let xml = Xml::new();
@@ -930,11 +929,9 @@ mod fixtures {
 #[test]
 fn external_fixtures_walk_every_tier() {
     use fixtures::FIXTURES;
-    // docs/typed.md rung 5: deser-xml's documents as INPUTS, our
-    // verdicts — every tier must agree on each fixture's verdict, and
-    // accepted fixtures must round-trip (print∘lex). This is the
-    // corpus-enrichment half of the rung; output comparison against
-    // deser is explicitly not part of it.
+    // deser-xml's documents as INPUTS, our verdicts — every tier must
+    // agree on each fixture's verdict, and accepted fixtures must
+    // round-trip (print∘lex). Output is not compared against deser.
 
     let xml = Xml::new();
     let mut accepted = 0usize;
@@ -982,7 +979,7 @@ fn external_fixtures_walk_every_tier() {
     assert!(rejected >= 1, "rejected {rejected}");
 }
 
-/// The scanner↔parser bridge (C1) runs at every `Xml::new` — this
+/// The scanner↔parser bridge runs at every `Xml::new` — this
 /// format's mapping is declared (`terminal '<' = Open; …`) and proved
 /// closed; the print spellings are derived from the rules, free
 /// vocabulary included (`\\`'s token is `Closing`, spelled `</`).

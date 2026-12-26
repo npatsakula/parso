@@ -95,7 +95,7 @@ grammar! {
         label Cdata = "a CDATA section";
         label PI = "a processing instruction";
         label TopPI = "a processing instruction";
-        // The scanner↔parser bridge (C1): every exact terminal linked to the token that
+        // The scanner↔parser bridge: every exact terminal linked to the token that
         // produces it, in a free vocabulary.
         terminal '<' = Open;
         terminal '(' = Child;
